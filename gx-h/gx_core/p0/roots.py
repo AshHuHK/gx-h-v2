@@ -699,12 +699,8 @@ class Roots:
                     if isinstance(gc, dict) and not self._sent_after_claim(row, delivered["event_id"]):
                         return
                     expected = delivered["event_id"]
-                elif isinstance(gc, dict) and gc.get("guidance_id"):
-                    expected = self._guidance_delivery_id(row, gc["guidance_id"])
-                elif isinstance(mc, dict) and mc.get("module_instance_id"):
-                    expected = f"module_turn:{row['task_id']}:a{row['attempt']}"
-                elif isinstance(lc, dict) and lc.get("resume_thread_id") and not lc.get("fallback_used"):
-                    expected = f"lead_turn:{row['task_id']}:a{row['attempt']}"
+                elif (gc or mc or lc):
+                    expected = self._first_turn_delivery_id(row) or f"start:{row['root_key']}"
                 else:
                     expected = delivered["event_id"]
                 if delivered["event_id"] != expected:
@@ -1075,7 +1071,7 @@ class Roots:
                              extra_updates={"owner":lease["owner"],"lease_id":lease["lease_id"],"attempt":attempt})
             t_input = store.loads(task, "input_json", {})
             gc = t_input.get("guidance_continuation") if isinstance(t_input, dict) else None
-            if isinstance(gc, dict) and gc.get("resume_thread_id"):
+            if isinstance(gc, dict) and gc.get("resume_thread_id") and not gc.get("fallback_used"):
                 rebound = self._rebind_for_guidance(task, lease["lease_id"], attempt, gc)
                 if rebound is not None:
                     return rebound
@@ -1113,7 +1109,7 @@ class Roots:
         if not isinstance(brief_obj, dict) or not v62_native.module_scope(brief_obj):
             return None
         mc = t_input.get("module_continuation")
-        if isinstance(mc, dict) and mc.get("resume_thread_id"):
+        if isinstance(mc, dict) and mc.get("resume_thread_id") and not mc.get("fallback_used"):
             return mc
         if attempt <= 1:
             return None
@@ -1149,6 +1145,113 @@ class Roots:
         if not isinstance(lc, dict) or not lc.get("resume_thread_id"):
             return None
         return lc
+
+    def _active_same_thread_continuation(self, row):
+        """Return `(kind, cont)` iff `row` is still bound to the original continuation thread (never after fallback)."""
+        if not row or not row.get("thread_id"):
+            return None, None
+        tid = row["thread_id"]
+        gc = self._task_guidance_continuation(row, include_resumed=True)
+        if gc is not None:
+            orig = gc.get("resume_thread_id")
+            if orig and tid == orig and not gc.get("fallback_used"):
+                return "guidance", gc
+            return None, None
+        mc = self._task_module_continuation(row)
+        if mc is not None:
+            orig = mc.get("resume_thread_id")
+            if orig and tid == orig and not mc.get("fallback_used"):
+                return "module", mc
+            return None, None
+        lc = self._task_lead_continuation(row)
+        if lc is not None:
+            orig = lc.get("resume_thread_id")
+            if orig and tid == orig and not lc.get("fallback_used"):
+                return "lead", lc
+        return None, None
+
+    def _first_turn_delivery_id(self, row):
+        """Shared delivery ID for an active same-thread continuation; None falls back to `start:<root_key>`."""
+        kind, cont = self._active_same_thread_continuation(row)
+        if kind == "guidance":
+            return self._guidance_delivery_id(row, cont["guidance_id"])
+        if kind == "module":
+            return f"module_turn:{row['task_id']}:a{row['attempt']}"
+        if kind == "lead":
+            return f"lead_turn:{row['task_id']}:a{row['attempt']}"
+        return None
+
+    def _has_unresolved_delivery(self, thread_id):
+        if not thread_id:
+            return False
+        return self.conn.execute(
+            "SELECT 1 FROM p0_root_deliveries WHERE run_id=? AND thread_id=? AND state='sending' LIMIT 1",
+            (self.run_id, thread_id),
+        ).fetchone() is not None
+
+    def _finish_superseded_waits(self, row, superseded_keys):
+        """Inside a fallback rebind transaction, close only proven-stale open waits for this superseded delivery."""
+        keys = {k for k in (superseded_keys or ()) if k}
+        if not keys or not row or not row.get("root_key"):
+            return
+        if not self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_attempt_waits'"
+        ).fetchone():
+            return
+        open_waits = self.conn.execute(
+            "SELECT reason, wait_key FROM p0_attempt_waits WHERE root_key=? AND ended_at IS NULL",
+            (row["root_key"],),
+        ).fetchall()
+        for w in open_waits:
+            if w["wait_key"] in keys or (w["wait_key"] or "").startswith("resume:"):
+                waits.finish(self.conn, row["root_key"], w["reason"], w["wait_key"])
+
+    def _record_continuation_binding(self, row, tid, *, gc, mc, lc, fallback_reason=None):
+        """Idempotently record actual thread binding across all materialization success exits."""
+        if not tid:
+            return
+        if gc is not None:
+            from . import module_guidance
+            same = bool(gc.get("resume_thread_id") and tid == gc.get("resume_thread_id") and not gc.get("fallback_used"))
+            module_guidance.record_resumed(
+                self.conn,
+                run_id=self.run_id,
+                guidance_id=gc["guidance_id"],
+                continuation_mode=("resumed_same_thread" if same else "fallback_successor_thread"),
+                resumed_thread_id=tid,
+                pool_id=self._pool_for_row(row),
+                fallback_reason=(None if same else (fallback_reason or "original_root_unavailable")),
+            )
+        elif mc is not None:
+            from . import module_hierarchy
+            same = bool(mc.get("resume_thread_id") and tid == mc.get("resume_thread_id") and not mc.get("fallback_used"))
+            module_hierarchy.record_thread_resumed(
+                self.conn,
+                run_id=self.run_id,
+                module_instance_id=mc["module_instance_id"],
+                task_id=row["task_id"],
+                attempt=row["attempt"],
+                continuation_mode=("resumed_same_thread" if same else "fallback_new_thread"),
+                thread_id=tid,
+                original_thread_id=(tid if same else mc.get("resume_thread_id")),
+                pool_id=self._pool_for_row(row),
+                fallback_reason=(None if same else (fallback_reason or "original_thread_unavailable")),
+            )
+        elif lc is not None:
+            from . import module_hierarchy
+            same = bool(lc.get("resume_thread_id") and tid == lc.get("resume_thread_id") and not lc.get("fallback_used"))
+            module_hierarchy.record_lead_thread_resumed(
+                self.conn,
+                run_id=self.run_id,
+                scope=lc.get("scope", "run"),
+                task_id=row["task_id"],
+                attempt=row["attempt"],
+                continuation_mode=("resumed_same_thread" if same else "fallback_new_thread"),
+                thread_id=tid,
+                original_thread_id=(tid if same else lc.get("resume_thread_id")),
+                pool_id=self._pool_for_row(row),
+                fallback_reason=(None if same else (fallback_reason or "original_thread_unavailable")),
+            )
 
     def _resolve_lead_continuation(self, task, attempt, seat):
         if not self.mode.decision_task(task) or not harness_policy.active(self.conn, self.run_id):
@@ -1342,6 +1445,7 @@ class Roots:
             lease_id = row["lease_id"]
             attempt = row["attempt"]
             if prev.get("root_key") == row["root_key"]:
+                self._finish_superseded_waits(row, {f"lead_turn:{row['task_id']}:a{attempt}"})
                 self.conn.execute(
                     "UPDATE p0_roots SET task_id=?, attempt=?, lease_id=?, brief=?, tool_names_json=? WHERE root_key=?",
                     (
@@ -1465,6 +1569,7 @@ class Roots:
             lease_id = row["lease_id"]
             attempt = row["attempt"]
             if prev.get("root_key") == row["root_key"]:
+                self._finish_superseded_waits(row, {f"module_turn:{row['task_id']}:a{attempt}"})
                 self.conn.execute(
                     "UPDATE p0_roots SET task_id=?, attempt=?, lease_id=?, brief=?, tool_names_json=? WHERE root_key=?",
                     (
@@ -1604,6 +1709,7 @@ class Roots:
             lease_id = row["lease_id"]
             attempt = row["attempt"]
             if prev.get("root_key") == row["root_key"]:
+                self._finish_superseded_waits(row, {self._guidance_delivery_id(row, gc["guidance_id"])})
                 self.conn.execute(
                     "UPDATE p0_roots SET task_id=?, attempt=?, lease_id=?, brief=?, tool_names_json=? WHERE root_key=?",
                     (
@@ -1639,6 +1745,7 @@ class Roots:
                     goal_version=brief_obj.get("goal_version"),
                 )
             t_input["brief"] = brief_obj
+            t_input["guidance_continuation"] = {**gc, "fallback_used": True}
             self.conn.execute("UPDATE tasks SET input_json=? WHERE task_id=?", (store._j(t_input), task["task_id"]))
             refreshed_task = self.conn.execute("SELECT * FROM tasks WHERE task_id=?", (task["task_id"],)).fetchone()
             fresh = self._new_row(task=refreshed_task, lease=lease_id, attempt=attempt)
@@ -1916,7 +2023,7 @@ class Roots:
             return self._row(fresh["root_key"])
 
     def _materialize(self, row, *, fallback_reason=None):
-        gc = self._task_guidance_continuation(row)
+        gc = self._task_guidance_continuation(row, include_resumed=True)
         mc = None if gc is not None else self._task_module_continuation(row)
         lc = None if (gc is not None or mc is not None) else self._task_lead_continuation(row)
         if row["thread_id"]:
@@ -1924,18 +2031,19 @@ class Roots:
             try:
                 self._resume(tid)
             except AppServerResponseError as exc:
-                if gc is not None and tid == gc.get("resume_thread_id"):
-                    reason_text = str(exc)[:500]
-                    fresh = self._fallback_guidance_row(row, gc, reason_text)
-                    return self._materialize(fresh, fallback_reason=reason_text)
-                if mc is not None and tid == mc.get("resume_thread_id"):
-                    reason_text = str(exc)[:500]
-                    fresh = self._fallback_module_row(row, mc, reason_text)
-                    return self._materialize(fresh, fallback_reason=reason_text)
-                if lc is not None and tid == lc.get("resume_thread_id"):
-                    reason_text = str(exc)[:500]
-                    fresh = self._fallback_lead_row(row, lc, reason_text)
-                    return self._materialize(fresh, fallback_reason=reason_text)
+                if not self._has_unresolved_delivery(tid):
+                    if gc is not None and tid == gc.get("resume_thread_id") and not gc.get("fallback_used"):
+                        reason_text = str(exc)[:500]
+                        fresh = self._fallback_guidance_row(row, gc, reason_text)
+                        return self._materialize(fresh, fallback_reason=reason_text)
+                    if mc is not None and tid == mc.get("resume_thread_id") and not mc.get("fallback_used"):
+                        reason_text = str(exc)[:500]
+                        fresh = self._fallback_module_row(row, mc, reason_text)
+                        return self._materialize(fresh, fallback_reason=reason_text)
+                    if lc is not None and tid == lc.get("resume_thread_id") and not lc.get("fallback_used"):
+                        reason_text = str(exc)[:500]
+                        fresh = self._fallback_lead_row(row, lc, reason_text)
+                        return self._materialize(fresh, fallback_reason=reason_text)
                 if not _missing_thread(exc, tid):
                     raise
                 if row["task_id"] is None and self.conn.execute(
@@ -1943,42 +2051,7 @@ class Roots:
                         "SELECT 1 FROM p0_human_inputs WHERE run_id=? LIMIT 1", (tid,self.run_id)).fetchone():
                     return self._materialize(self._replace_settled_main(row, "official Main history missing"))
                 return self._materialize(self._replace_empty_creation(row))
-            if gc is not None and tid == gc.get("resume_thread_id"):
-                from . import module_guidance
-                module_guidance.record_resumed(
-                    self.conn,
-                    run_id=self.run_id,
-                    guidance_id=gc["guidance_id"],
-                    continuation_mode="resumed_same_thread",
-                    resumed_thread_id=tid,
-                    pool_id=self._pool_for_row(row),
-                )
-            elif mc is not None and tid == mc.get("resume_thread_id"):
-                from . import module_hierarchy
-                module_hierarchy.record_thread_resumed(
-                    self.conn,
-                    run_id=self.run_id,
-                    module_instance_id=mc["module_instance_id"],
-                    task_id=row["task_id"],
-                    attempt=row["attempt"],
-                    continuation_mode="resumed_same_thread",
-                    thread_id=tid,
-                    original_thread_id=tid,
-                    pool_id=self._pool_for_row(row),
-                )
-            elif lc is not None and tid == lc.get("resume_thread_id"):
-                from . import module_hierarchy
-                module_hierarchy.record_lead_thread_resumed(
-                    self.conn,
-                    run_id=self.run_id,
-                    scope=lc.get("scope", "run"),
-                    task_id=row["task_id"],
-                    attempt=row["attempt"],
-                    continuation_mode="resumed_same_thread",
-                    thread_id=tid,
-                    original_thread_id=tid,
-                    pool_id=self._pool_for_row(row),
-                )
+            self._record_continuation_binding(row, tid, gc=gc, mc=mc, lc=lc, fallback_reason=fallback_reason)
             if row["task_id"] is None and self._main_needs_new_tools(row) and tid not in self.active_turns:
                 return self._materialize(self._replace_settled_main(row, "refresh installed Main tools"))
             return tid
@@ -2002,6 +2075,7 @@ class Roots:
                 raise OutcomeUnknown("root creation is unresolved in official thread/list; preserved original lease")
             tid = self._bind(row,matches[0])
             self._resume(tid)
+            self._record_continuation_binding(row, tid, gc=gc, mc=mc, lc=lc, fallback_reason=fallback_reason)
             return tid
         if not self._admit_creation(row):
             return self._materialize(self._row(row["root_key"]))
@@ -2017,45 +2091,7 @@ class Roots:
         self._verify_settings(row, result, settings)
         tid = self._bind(row,result["thread"])
         self.loaded.add(tid)
-        if gc is not None:
-            from . import module_guidance
-            module_guidance.record_resumed(
-                self.conn,
-                run_id=self.run_id,
-                guidance_id=gc["guidance_id"],
-                continuation_mode="fallback_successor_thread",
-                resumed_thread_id=tid,
-                pool_id=self._pool_for_row(row),
-                fallback_reason=fallback_reason or "original_root_unavailable",
-            )
-        elif mc is not None:
-            from . import module_hierarchy
-            module_hierarchy.record_thread_resumed(
-                self.conn,
-                run_id=self.run_id,
-                module_instance_id=mc["module_instance_id"],
-                task_id=row["task_id"],
-                attempt=row["attempt"],
-                continuation_mode="fallback_new_thread",
-                thread_id=tid,
-                original_thread_id=mc.get("resume_thread_id"),
-                pool_id=self._pool_for_row(row),
-                fallback_reason=fallback_reason or "original_thread_unavailable",
-            )
-        elif lc is not None:
-            from . import module_hierarchy
-            module_hierarchy.record_lead_thread_resumed(
-                self.conn,
-                run_id=self.run_id,
-                scope=lc.get("scope", "run"),
-                task_id=row["task_id"],
-                attempt=row["attempt"],
-                continuation_mode="fallback_new_thread",
-                thread_id=tid,
-                original_thread_id=lc.get("resume_thread_id"),
-                pool_id=self._pool_for_row(row),
-                fallback_reason=fallback_reason or "original_thread_unavailable",
-            )
+        self._record_continuation_binding(row, tid, gc=gc, mc=mc, lc=lc, fallback_reason=fallback_reason)
         return tid
 
     def _admit_creation(self, row):
@@ -2415,13 +2451,7 @@ class Roots:
         restored = self._restore_transport_turn(row)
         if restored:
             return restored
-        event_id = None
-        if gc := self._task_guidance_continuation(row, include_resumed=True):
-            event_id = self._guidance_delivery_id(row, gc["guidance_id"])
-        elif self._task_module_continuation(row):
-            event_id = f"module_turn:{row['task_id']}:a{row['attempt']}"
-        elif self._task_lead_continuation(row):
-            event_id = f"lead_turn:{row['task_id']}:a{row['attempt']}"
+        event_id = self._first_turn_delivery_id(row)
         # A reused thread may still contain the preceding task's turns. Start the
         # current brief first, then use the same retry path as the original worker.
         if event_id:

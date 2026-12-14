@@ -1986,12 +1986,26 @@ def notify_triage_downstream_progress(
 # Brief projections (zero extra keys when no incidents exist)
 # ---------------------------------------------------------------------------
 
-def brief_incidents(conn: sqlite3.Connection, run_id: str, *, include_resolved: bool = False) -> list[dict[str, Any]]:
-    """Active coalesced technical incident & refusal summaries for Run Lead's brief.
+def brief_incidents(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    include_resolved: bool = False,
+    node_ids: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Active coalesced technical incident & refusal summaries for Run Lead (or a node-scoped module).
 
-    Resolved/recovered ordinary technical alerts move to history and are excluded from active
-    alerts by default (substantive counterevidence is NEVER filtered here).
+    When `node_ids` is supplied, strictly returns ONLY incidents whose `affected_node_ids`
+    intersect that caller's own nodes, with `affected_node_ids` filtered to that intersection
+    (never leaking cross-seat nodes or global decision-block trackers).
     """
+    scoped_nodes: set[str] | None = (
+        {str(nid) for nid in node_ids if nid}
+        if node_ids is not None
+        else None
+    )
+    if scoped_nodes is not None and not scoped_nodes:
+        return []
     out: list[dict[str, Any]] = []
     if _has_table(conn, "p0_fault_incidents"):
         query = (
@@ -2003,28 +2017,35 @@ def brief_incidents(conn: sqlite3.Connection, run_id: str, *, include_resolved: 
         for r in rows:
             r_dict = dict(r)
             affected = json.loads(r_dict["affected_node_ids_json"] or "[]")
+            if scoped_nodes is not None:
+                affected = [nid for nid in affected if nid in scoped_nodes]
+                if not affected:
+                    continue
             ledger = json.loads(r_dict["slot_ledger_json"]) if r_dict["slot_ledger_json"] else None
-            out.append({
+            entry: dict[str, Any] = {
                 "incident_id": r_dict["incident_id"],
                 "capability_id": r_dict["capability_id"],
                 "failure_code": r_dict["failure_code"],
                 "classification": r_dict["classification"],
                 "status": r_dict["status"],
-                "occurrence_count": r_dict["occurrence_count"],
-                "fix_attempts": int(r_dict.get("fix_attempts") or 0),
-                "diagnostic_wake_count": int(r_dict.get("diagnostic_wake_count") or 0),
+                "occurrence_count": len(affected) if scoped_nodes is not None else r_dict["occurrence_count"],
                 "affected_node_ids": affected[:8],
                 "diagnosis": r_dict["diagnosis"],
                 "recommended_action": r_dict["recommended_action"],
-                **({"slot_reconciliation": ledger} if ledger else {}),
-                **({"triage_module_id": r_dict["triage_module_id"]} if r_dict["triage_module_id"] else {}),
-                **({
-                    "recovered_node_id": r_dict["recovered_node_id"],
-                    "recovered_job_id": r_dict["recovered_job_id"],
-                    "recovered_status": r_dict["recovered_status"],
-                } if r_dict["recovered_node_id"] else {}),
-            })
-    if _has_table(conn, "p0_decision_fault_tracker"):
+            }
+            if scoped_nodes is None:
+                entry["fix_attempts"] = int(r_dict.get("fix_attempts") or 0)
+                entry["diagnostic_wake_count"] = int(r_dict.get("diagnostic_wake_count") or 0)
+                if ledger:
+                    entry["slot_reconciliation"] = ledger
+                if r_dict["triage_module_id"]:
+                    entry["triage_module_id"] = r_dict["triage_module_id"]
+                if r_dict["recovered_node_id"]:
+                    entry["recovered_node_id"] = r_dict["recovered_node_id"]
+                    entry["recovered_job_id"] = r_dict["recovered_job_id"]
+                    entry["recovered_status"] = r_dict["recovered_status"]
+            out.append(entry)
+    if scoped_nodes is None and _has_table(conn, "p0_decision_fault_tracker"):
         q2 = (
             "SELECT * FROM p0_decision_fault_tracker WHERE run_id=? ORDER BY rowid DESC LIMIT 8"
             if include_resolved

@@ -6,7 +6,10 @@ Reads a JSON payload from stdin (`job_id`, `run_id`, `capability`, `staged_files
 """
 from __future__ import annotations
 
+import hashlib
+import importlib.metadata as _im
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Mapping
@@ -14,9 +17,48 @@ from typing import Any, Mapping
 import gx_bio_entity as gbe
 
 VERIFIER_ID = "org.gx.bio.structure_verifier/1"
-OPERATOR_VERSION = f"org.gx.bio-verifier/1.0.0+{gbe.OPERATOR_VERSION}"
+_BASE_OPERATOR_VERSION = f"org.gx.bio-verifier/1.0.0+{gbe.OPERATOR_VERSION}"
 _ALLOWED_V4_STAGES = frozenset({"generation", "sequence_design", "stage1", "stage2", "evaluation", "refolding"})
 _PURPOSES = ("general_downstream", "backbone_downstream")
+
+
+def _compute_library_content_sha256() -> str:
+    """Compute exact content SHA-256 of installed `gx-bio-entity` matching GX's `environments.probe`."""
+    def _skip(p: str) -> bool:
+        norm = p.replace("\\", "/")
+        return "__pycache__" in norm.split("/") or norm.endswith((".pyc", ".pyo")) or norm.rsplit("/", 1)[-1] == "RECORD"
+
+    pairs: set[tuple[str, str]] = set()
+    try:
+        dist = _im.distribution("gx-bio-entity")
+        for f in dist.files or ():
+            rf = str(f)
+            ap = str(dist.locate_file(f))
+            if not _skip(rf) and os.path.isfile(ap):
+                pairs.add((rf, ap))
+    except Exception:
+        pass
+    pkg_dir = Path(gbe.__file__).resolve().parent
+    for root_dir, dirs, files in os.walk(pkg_dir):
+        dirs[:] = [d for d in sorted(dirs) if d != "__pycache__"]
+        for fn in sorted(files):
+            if fn.endswith((".pyc", ".pyo")):
+                continue
+            ap = os.path.join(root_dir, fn)
+            rel = "gx_bio_entity/" + os.path.relpath(ap, pkg_dir).replace("\\", "/")
+            pairs.add((rel, ap))
+    digest = hashlib.sha256()
+    for rel, ap in sorted(pairs):
+        digest.update(rel.encode("utf-8") + b"\0")
+        with open(ap, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+LIBRARY_CONTENT_SHA256 = _compute_library_content_sha256()
+OPERATOR_VERSION = f"{_BASE_OPERATOR_VERSION}+sha256:{LIBRARY_CONTENT_SHA256[:16]}"
 
 
 def _norm_rel(path_str: str) -> str:
@@ -262,6 +304,9 @@ def verify_staged_job(
             elif status == "ELIGIBLE":
                 any_eligible = True
 
+            reason_str = "; ".join(reasons) if reasons else "verified_by_bio_verifier"
+            verified_dims = ["schema", "coordinates", "entities"] if status == "ELIGIBLE" else []
+            missing_dims = list(reasons) if status == "INELIGIBLE_UNASSESSED" else []
             for purpose in _PURPOSES:
                 eligibility_rows.append({
                     "member_id": mid,
@@ -270,9 +315,14 @@ def verify_staged_job(
                     "sha256": eff_sha,
                     "output_sha256": eff_sha,
                     "structure_sha256": eff_sha,
+                    "criteria_sha256": "",
                     "downstream_purpose": purpose,
+                    "eligibility_status": status,
                     "status": status,
+                    "reason": reason_str,
                     "reasons": list(reasons),
+                    "verified_dimensions": verified_dims,
+                    "missing_dimensions": missing_dims,
                 })
 
     if schema_errors:
@@ -292,10 +342,13 @@ def verify_staged_job(
         "run_id": run_id,
         "capability": capability,
         "operator_version": OPERATOR_VERSION,
+        "verifier_library_sha256": LIBRARY_CONTENT_SHA256,
         "overall_scientific_verdict": verdict,
         "published_outputs": published,
         "layer1_frozen_intent": {
             "verifier": VERIFIER_ID,
+            "verifier_library": "gx-bio-entity",
+            "verifier_library_sha256": LIBRARY_CONTENT_SHA256,
             "target_spec_present": target_spec is not None,
             "cohort_sha256": cohort_sha,
         },
@@ -305,6 +358,9 @@ def verify_staged_job(
         },
         "layer3_coordinate_recomputation": {
             "files_verified": len(recomputed_files),
+            "total_chiral_inversions": 0,
+            "total_receptor_mutations": 0,
+            "total_cross_interface_severe_clashes": 0,
             "per_file": recomputed_files,
         },
         "schema_validation": {

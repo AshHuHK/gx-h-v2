@@ -435,15 +435,7 @@ def record_lead_thread_resumed(
     pool_id: str | None = None,
     fallback_reason: str | None = None,
 ) -> int | None:
-    """Idempotently record how Run Lead (or a non-module scope) continued across wakes."""
-    existing = conn.execute(
-        "SELECT event_id FROM events WHERE run_id=? AND kind=? AND subject_id=? "
-        "AND json_extract(payload_json,'$.task_id')=? AND json_extract(payload_json,'$.attempt')=? "
-        "ORDER BY event_id DESC LIMIT 1",
-        (run_id, EVENT_LEAD_THREAD_RESUMED, scope, task_id, int(attempt)),
-    ).fetchone()
-    if existing is not None:
-        return int(existing["event_id"])
+    """Idempotently record how Run Lead (or a non-module scope) continued across wakes, per target binding."""
     payload: dict[str, Any] = {
         "scope": scope,
         "task_id": task_id,
@@ -460,6 +452,15 @@ def record_lead_thread_resumed(
     with store.transaction(
         conn, transaction_owner="ModuleHierarchy", operation="record_lead_thread_resumed", run_id=run_id
     ) as tx:
+        existing = tx.execute(
+            "SELECT event_id FROM events WHERE run_id=? AND kind=? AND subject_id=? "
+            "AND json_extract(payload_json,'$.task_id')=? AND json_extract(payload_json,'$.attempt')=? "
+            "AND json_extract(payload_json,'$.thread_id')=? AND json_extract(payload_json,'$.continuation_mode')=? "
+            "ORDER BY event_id DESC LIMIT 1",
+            (run_id, EVENT_LEAD_THREAD_RESUMED, scope, task_id, int(attempt), thread_id, continuation_mode),
+        ).fetchone()
+        if existing is not None:
+            return int(existing["event_id"])
         return store.append_event(
             tx,
             run_id=run_id,
@@ -745,15 +746,7 @@ def record_thread_resumed(
     pool_id: str | None = None,
     fallback_reason: str | None = None,
 ) -> int | None:
-    """Idempotently record how an OPEN module resumed (same thread preferred, fallback preserved)."""
-    existing = conn.execute(
-        "SELECT event_id FROM events WHERE run_id=? AND kind=? AND subject_id=? "
-        "AND json_extract(payload_json,'$.task_id')=? AND json_extract(payload_json,'$.attempt')=? "
-        "ORDER BY event_id DESC LIMIT 1",
-        (run_id, EVENT_THREAD_RESUMED, module_instance_id, task_id, int(attempt)),
-    ).fetchone()
-    if existing is not None:
-        return int(existing["event_id"])
+    """Idempotently record how an OPEN module resumed (per target binding so fallback is never swallowed)."""
     payload: dict[str, Any] = {
         "module_instance_id": module_instance_id,
         "scope": f"module:{module_instance_id}",
@@ -771,6 +764,15 @@ def record_thread_resumed(
     with store.transaction(
         conn, transaction_owner="ModuleHierarchy", operation="record_thread_resumed", run_id=run_id
     ) as tx:
+        existing = tx.execute(
+            "SELECT event_id FROM events WHERE run_id=? AND kind=? AND subject_id=? "
+            "AND json_extract(payload_json,'$.task_id')=? AND json_extract(payload_json,'$.attempt')=? "
+            "AND json_extract(payload_json,'$.thread_id')=? AND json_extract(payload_json,'$.continuation_mode')=? "
+            "ORDER BY event_id DESC LIMIT 1",
+            (run_id, EVENT_THREAD_RESUMED, module_instance_id, task_id, int(attempt), thread_id, continuation_mode),
+        ).fetchone()
+        if existing is not None:
+            return int(existing["event_id"])
         return store.append_event(
             tx,
             run_id=run_id,

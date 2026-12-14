@@ -571,8 +571,18 @@ class Step4BioScienceLayerTests(unittest.TestCase):
             )
             self.assertEqual(receipt["overall_scientific_verdict"], "PARTIALLY_VERIFIED")
             self.assertTrue(receipt["schema_validation"]["valid"])
+            # Verifier library content SHA-256 MUST be recorded in receipt and match environments.probe!
+            p_venv = environments.probe(
+                {"env_id": "venv", "kind": "VENV", "python_executable": str(REPO_ROOT / ".venv/bin/python"),
+                 "requirements": {"gx-bio-entity": ">=1.0.0"}},
+                content_digest_packages=["gx-bio-entity"],
+            )
+            lib_sha = receipt.get("verifier_library_sha256")
+            self.assertEqual(lib_sha, p_venv["package_content_sha256"]["gx-bio-entity"])
+            self.assertEqual(receipt["layer1_frozen_intent"]["verifier_library_sha256"], lib_sha)
+            self.assertIn(lib_sha[:16], receipt["operator_version"])
             status_by_file = {
-                r["output_name"]: r["status"]
+                r["output_name"]: r["eligibility_status"]
                 for r in receipt["consumption_eligibility"]
                 if r["downstream_purpose"] == "general_downstream"
             }
@@ -581,6 +591,45 @@ class Step4BioScienceLayerTests(unittest.TestCase):
             self.assertEqual(status_by_file["structures/c0_s0.pdb"], "ELIGIBLE")
             self.assertEqual(status_by_file["structures/c0_s1.cif"], "INELIGIBLE_CONTRADICTED")
             self.assertEqual(status_by_file["structures/c0_s1.pdb"], "INELIGIBLE_CONTRADICTED")
+
+            # Round-trip through real SQLite consumption_gate.record_receipt_and_eligibility!
+            import sqlite3
+            conn = sqlite3.connect(":memory:")
+            conn.row_factory = sqlite3.Row
+            consumption_gate.ensure_tables(conn)
+            with conn:
+                consumption_gate.record_receipt_and_eligibility(
+                    conn,
+                    run_id="gxr_bio_test",
+                    job_id="gxj_bio_test",
+                    capability="nacraft-aptamer-design@1",
+                    receipt_doc=receipt,
+                    receipt_artifact_ref="gxa_receipt_test",
+                    receipt_sha256="a" * 64,
+                    published_by_name={
+                        "candidate-cohort.json": {"artifact_ref": "gxa_cohort_test", "sha256": _sha256(cohort_path)},
+                        "structures/c0_s0.cif": {"artifact_ref": "gxa_s0_cif", "sha256": _sha256(s0_cif)},
+                        "structures/c0_s0.pdb": {"artifact_ref": "gxa_s0_pdb", "sha256": _sha256(s0_pdb)},
+                        "structures/c0_s1.cif": {"artifact_ref": "gxa_s1_cif", "sha256": _sha256(s1_cif)},
+                        "structures/c0_s1.pdb": {"artifact_ref": "gxa_s1_pdb", "sha256": _sha256(s1_pdb)},
+                    },
+                )
+            db_elig = {
+                r["output_name"]: r["eligibility_status"]
+                for r in conn.execute(
+                    "SELECT output_name, eligibility_status FROM p0_consumption_eligibility WHERE downstream_purpose='general_downstream'"
+                ).fetchall()
+            }
+            self.assertEqual(db_elig["structures/c0_s0.cif"], "ELIGIBLE")
+            self.assertEqual(db_elig["structures/c0_s0.pdb"], "ELIGIBLE")
+            self.assertEqual(db_elig["structures/c0_s1.cif"], "INELIGIBLE_CONTRADICTED")
+            self.assertEqual(db_elig["structures/c0_s1.pdb"], "INELIGIBLE_CONTRADICTED")
+            rec_row = conn.execute("SELECT summary_json, operator_version FROM p0_sci_verification_receipts").fetchone()
+            summary = json.loads(rec_row["summary_json"])
+            self.assertEqual(summary["eligible_member_count"], 2)
+            self.assertEqual(summary["blocked_member_count"], 2)
+            self.assertIn(lib_sha[:16], rec_row["operator_version"])
+            conn.close()
 
             # Also verify atomic top-candidate sync clears stale requests when rank-1 changes to requestless winner!
             (out / "handoff-requests").mkdir()
@@ -625,6 +674,17 @@ class Step4BioScienceLayerTests(unittest.TestCase):
         ]
         o_mixed = lineage_orthogonality.check_orthogonality(mixed_gen, evaluator_family="alphafold3")
         self.assertIsNone(o_mixed["is_cross_architecture_orthogonal"])
+        # None lineage_chain must not raise TypeError, and plugin-declared ecosystem_group works without core table edits!
+        o_none = lineage_orthogonality.check_orthogonality(None, evaluator_family="alphafold3")
+        self.assertIsNone(o_none["is_cross_architecture_orthogonal"])
+        self.assertEqual(o_none["lineage_depth"], 0)
+        o_eco = lineage_orthogonality.check_orthogonality(
+            [{"architecture_family": "future_gen_v1", "ecosystem_group": "future_eco", "stage_role": "generation"}],
+            evaluator_family="future_eval_v2",
+            evaluator_ecosystem="future_eco",
+        )
+        self.assertIs(o_eco["is_cross_architecture_orthogonal"], False)
+        self.assertEqual(o_eco["orthogonality_status"], "same_ecosystem_related_architecture")
 
         # MSA + template content SHA-256 disambiguation
         data_json = {
@@ -674,24 +734,32 @@ class Step4BioScienceLayerTests(unittest.TestCase):
         self.assertEqual(acc_bad["match_mode"], "a3m_query_mismatch")
 
     def test_07_frozen_gx_struct_math_and_zero_plugin_branching_in_core(self):
-        # Frozen gx_libs/gx_struct_math MUST have 0 modified bytes vs 3bb8af9d!
-        diff_sm = subprocess.check_output(
-            ["git", "-C", str(REPO_ROOT), "diff", "3bb8af9d", "--", "gx-h/gx_libs/gx_struct_math/"],
-            text=True,
+        # Verify frozen gx_libs/gx_struct_math & handoff_adapters.py via content SHA-256 (works in non-git archives too!)
+        import os
+
+        sm_dir = GXH_ROOT / "gx_libs/gx_struct_math"
+        h = hashlib.sha256()
+        for root_d, dirs, files in os.walk(sm_dir):
+            dirs[:] = [x for x in sorted(dirs) if x != "__pycache__"]
+            for fn in sorted(files):
+                if fn.endswith((".pyc", ".pyo")):
+                    continue
+                p = Path(root_d) / fn
+                h.update(p.relative_to(sm_dir).as_posix().encode("utf-8") + b"\0" + p.read_bytes() + b"\0")
+        self.assertEqual(
+            h.hexdigest(),
+            "c471a240ad3b82bdcf710032b47729d5061cc0c8b07c0413573d9df5e1c599ef",
+            "gx_libs/gx_struct_math MUST remain 100% byte-frozen!",
         )
-        self.assertEqual(diff_sm.strip(), "", "gx_libs/gx_struct_math MUST remain 100% byte-frozen!")
-        # handoff_adapters.py MUST have 0 edits (no new capability-name branching in gx_core!)
-        diff_ha = subprocess.check_output(
-            ["git", "-C", str(REPO_ROOT), "diff", "3bb8af9d", "--", "gx-h/gx_core/p0/handoff_adapters.py"],
-            text=True,
+        ha_sha = _sha256(GXH_ROOT / "gx_core/p0/handoff_adapters.py")
+        self.assertEqual(
+            ha_sha,
+            "f7e9643f236da8cf1d3cffd5a71ca094ec8dc3ea2fea7d07e6c880a6665277bf",
+            "gx_core/p0/handoff_adapters.py MUST remain 100% unchanged!",
         )
-        self.assertEqual(diff_ha.strip(), "")
-        # Zero 'nacraft' strings anywhere in gx_core diff!
-        diff_core = subprocess.check_output(
-            ["git", "-C", str(REPO_ROOT), "diff", "3bb8af9d", "--", "gx-h/gx_core/"],
-            text=True,
-        )
-        self.assertNotIn("nacraft", diff_core.lower())
+        # Zero 'nacraft' strings anywhere in gx_core source tree!
+        for py in (GXH_ROOT / "gx_core").rglob("*.py"):
+            self.assertNotIn("nacraft", py.read_text(encoding="utf-8").lower(), f"Found nacraft in {py}")
 
 
 if __name__ == "__main__":

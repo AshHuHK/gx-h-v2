@@ -708,8 +708,8 @@ def record_resumed(
         "SELECT * FROM p0_module_guidance WHERE run_id=? AND guidance_id=?",
         (run_id, guidance_id),
     ).fetchone()
-    if row is None or row["resumed_event_id"] is not None:
-        return row["resumed_event_id"] if row else None
+    if row is None:
+        return None
     now = clock.now_iso()
     payload = {
         "guidance_id": guidance_id,
@@ -724,11 +724,19 @@ def record_resumed(
     }
 
     def _write(tx):
+        existing_ev = tx.execute(
+            "SELECT event_id FROM events WHERE run_id=? AND kind=? AND subject_id=? "
+            "AND json_extract(payload_json,'$.guidance_id')=? "
+            "AND json_extract(payload_json,'$.resumed_thread_id')=? "
+            "AND json_extract(payload_json,'$.continuation_mode')=? "
+            "ORDER BY event_id DESC LIMIT 1",
+            (run_id, EVENT_RESUMED, row["module_instance_id"], guidance_id, resumed_thread_id, continuation_mode),
+        ).fetchone()
+        if existing_ev is not None:
+            return int(existing_ev["event_id"])
         cur = tx.execute(
             "SELECT resumed_event_id FROM p0_module_guidance WHERE guidance_id=?", (guidance_id,)
         ).fetchone()
-        if cur and cur["resumed_event_id"] is not None:
-            return cur["resumed_event_id"]
         eid = store.append_event(
             tx,
             run_id=run_id,
@@ -739,12 +747,14 @@ def record_resumed(
             evidence_level="EXECUTION_OBSERVED",
             payload=payload,
         )
-        tx.execute(
-            """UPDATE p0_module_guidance
-               SET continuation_mode=?, fallback_reason=?, resumed_thread_id=?, resumed_event_id=?, resumed_at=?
-               WHERE guidance_id=?""",
-            (continuation_mode, fallback_reason, resumed_thread_id, eid, now, guidance_id),
-        )
+        # Preserve the initial resumed_event_id receipt; only fill it on the first binding.
+        if cur is None or cur["resumed_event_id"] is None:
+            tx.execute(
+                """UPDATE p0_module_guidance
+                   SET continuation_mode=?, fallback_reason=?, resumed_thread_id=?, resumed_event_id=?, resumed_at=?
+                   WHERE guidance_id=?""",
+                (continuation_mode, fallback_reason, resumed_thread_id, eid, now, guidance_id),
+            )
         return eid
 
     if conn.in_transaction:

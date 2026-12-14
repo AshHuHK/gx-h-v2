@@ -6,6 +6,7 @@ callbacks to their Run and existing service owners when executing them.
 
 from __future__ import annotations
 
+import inspect
 import math
 import re
 from collections.abc import Callable, Mapping
@@ -245,14 +246,43 @@ class _CapabilityRegistrar(_Registrar[str, str]):
         self._add(ref, ref)
 
 
+_SIG_SENTINEL = object()
+_GOAL_METHOD_CALL_SHAPES: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {
+    "describe": ((_SIG_SENTINEL,), {}),
+    "validate": ((_SIG_SENTINEL, _SIG_SENTINEL, _SIG_SENTINEL, _SIG_SENTINEL), {"producers": _SIG_SENTINEL}),
+    "bind": ((_SIG_SENTINEL, _SIG_SENTINEL, _SIG_SENTINEL, _SIG_SENTINEL), {}),
+    "project": ((_SIG_SENTINEL,), {}),
+    "dependencies": ((_SIG_SENTINEL, _SIG_SENTINEL), {"probe": _SIG_SENTINEL}),
+    "sufficient_metric": ((_SIG_SENTINEL, _SIG_SENTINEL, _SIG_SENTINEL, _SIG_SENTINEL, _SIG_SENTINEL), {}),
+    "science_contract": ((_SIG_SENTINEL,), {}),
+}
+
+
 class _GoalMethods(_Registrar[str, GoalMethod]):
     def register(self, capability, *, describe=None, validate=None, bind=None, project=None, dependencies=None,
                  sufficient_metric=None, science_contract=None):
         _parse_capability_version(capability)
+        hooks = {
+            "describe": describe, "validate": validate, "bind": bind, "project": project,
+            "dependencies": dependencies, "sufficient_metric": sufficient_metric, "science_contract": science_contract,
+        }
+        for name, hook in hooks.items():
+            if hook is None:
+                continue
+            if not callable(hook):
+                raise TypeError(f"Goal method callback {name!r} for {capability} must be callable")
+            pos, kw = _GOAL_METHOD_CALL_SHAPES[name]
+            try:
+                sig = inspect.signature(hook)
+            except (TypeError, ValueError):
+                continue
+            try:
+                sig.bind(*pos, **kw)
+            except TypeError as exc:
+                raise TypeError(
+                    f"Goal method callback {name!r} for {capability} has incompatible signature {sig}: {exc}"
+                ) from exc
         method = GoalMethod(describe, validate, bind, project, dependencies, sufficient_metric, science_contract)
-        if any(hook is not None and not callable(hook) for hook in
-               (describe, validate, bind, project, dependencies, sufficient_metric, science_contract)):
-            raise TypeError("Goal method callbacks must be callable")
         self._add(capability, method)
 
 

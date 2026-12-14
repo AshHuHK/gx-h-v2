@@ -348,6 +348,11 @@ def _brief(conn, row, nodes, proofs, *, observation_review=None):
     from . import fault_triage, module_guidance
     guidance_history = module_guidance.history_for_module(conn, row["run_id"], row["module_instance_id"])
     triage_ctx = fault_triage.triage_context_for_module(conn, row["run_id"], grant)
+    own_node_ids = [n["node_id"] for n in nodes if isinstance(n, dict) and n.get("node_id")]
+    own_fault_incidents = (
+        fault_triage.brief_incidents(conn, row["run_id"], node_ids=own_node_ids)
+        if own_node_ids else []
+    )
     latest_guidance_reply = (
         guidance_history[-1]["reply"]
         if guidance_history and guidance_history[-1].get("status") == "REPLIED"
@@ -398,6 +403,7 @@ def _brief(conn, row, nodes, proofs, *, observation_review=None):
         **({"latest_guidance_reply": latest_guidance_reply} if latest_guidance_reply else {}),
         **({"predecessor_handoff": predecessor_handoff} if predecessor_handoff else {}),
         **({"fault_triage_context": triage_ctx} if triage_ctx else {}),
+        **({"fault_incidents": own_fault_incidents} if own_fault_incidents else {}),
         **({"child_module_reports": child_reports} if child_reports else {}),
         **({"substantive_counterevidence": sub_ce} if sub_ce else {}),
         **({"open_child_modules": open_child_mods} if open_child_mods else {}),

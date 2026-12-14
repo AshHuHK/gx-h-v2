@@ -29,12 +29,14 @@ before anything is launched against it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sqlite3
+import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from .. import config, contracts
 from ..domain import clock, ids, machines
@@ -60,14 +62,101 @@ _DECLARED_READINESS = ("status", "ready", "readiness", "readiness_basis", "probe
 
 #: Runs inside the probed interpreter with ``-I``. Reads metadata; imports nothing else.
 _CHILD = (
-    "import json,sys,importlib.metadata as m\n"
-    "names=json.loads(sys.argv[1])\n"
-    "out={'python':sys.version.split()[0],'executable':sys.executable,'prefix':sys.prefix,'dists':{}}\n"
+    "import json,os,sys,urllib.parse as up,importlib.metadata as m,importlib.util as u\n"
+    "names,dpkgs=json.loads(sys.argv[1]),(json.loads(sys.argv[2]) if len(sys.argv)>2 else [])\n"
+    "out={'python':sys.version.split()[0],'executable':sys.executable,'prefix':sys.prefix,'dists':{},'dist_files':{}}\n"
     "for n in names:\n"
     "    try: out['dists'][n]=m.version(n)\n"
     "    except Exception: out['dists'][n]=None\n"
+    "skip=lambda p: '__pycache__' in p.replace('\\\\','/').split('/') or p.endswith(('.pyc','.pyo')) or p.replace('\\\\','/').endswith('/RECORD') or p=='RECORD'\n"
+    "def walk(root,pfx=''):\n"
+    "    acc=[]\n"
+    "    for r,ds,fns in os.walk(root):\n"
+    "        ds[:]=[x for x in sorted(ds) if x!='__pycache__']\n"
+    "        acc.extend((pfx+os.path.relpath(os.path.join(r,f),root).replace('\\\\','/'),os.path.join(r,f)) for f in sorted(fns) if not f.endswith(('.pyc','.pyo')))\n"
+    "    return acc\n"
+    "for n in dpkgs:\n"
+    "    fs,src,editable,mods,search=[],[],False,[],[]\n"
+    "    try:\n"
+    "        d=m.distribution(n); rf=[str(f) for f in (d.files or ())]\n"
+    "        fs=[(f,str(d.locate_file(f))) for f in rf if not skip(f) and os.path.isfile(str(d.locate_file(f)))]\n"
+    "        du=d.read_text('direct_url.json')\n"
+    "        if du:\n"
+    "            dj=json.loads(du); editable=bool((dj.get('dir_info') or {}).get('editable'))\n"
+    "            if editable and str(dj.get('url','')).startswith('file://'): search.append(up.unquote(up.urlparse(dj['url']).path))\n"
+    "        for f in rf:\n"
+    "            if f.endswith('.pth'):\n"
+    "                editable=True; pp=str(d.locate_file(f))\n"
+    "                if os.path.isfile(pp):\n"
+    "                    for ln in open(pp,encoding='utf-8',errors='ignore'):\n"
+    "                        s=ln.strip()\n"
+    "                        if s and not s.startswith(('#','import ')) and os.path.isdir(s): search.append(s)\n"
+    "        if not any(f.endswith(('.py','.so','.pyd')) for f,_ in fs): editable=True\n"
+    "        tl=d.read_text('top_level.txt') or ''\n"
+    "        mods.extend(x.strip() for x in tl.splitlines() if x.strip())\n"
+    "    except Exception: pass\n"
+    "    if editable or not fs:\n"
+    "        for mod in dict.fromkeys(mods+[n.replace('-','_')]):\n"
+    "            found=False\n"
+    "            try:\n"
+    "                sp=u.find_spec(mod)\n"
+    "                if sp:\n"
+    "                    for b in (sp.submodule_search_locations or ()):\n"
+    "                        if os.path.isdir(b): src.extend(walk(b,mod+'/')); found=True\n"
+    "                    if not found and sp.origin and os.path.isfile(sp.origin): src.append((mod+'/'+os.path.basename(sp.origin),sp.origin)); found=True\n"
+    "            except Exception: pass\n"
+    "            if not found:\n"
+    "                for base in search:\n"
+    "                    for cand in (os.path.join(base,mod),os.path.join(base,'src',mod)):\n"
+    "                        if os.path.isdir(cand): src.extend(walk(cand,mod+'/')); found=True; break\n"
+    "                        if os.path.isfile(cand+'.py'): src.append((mod+'.py',cand+'.py')); found=True; break\n"
+    "                    if found: break\n"
+    "        fs=sorted(set(fs+src)) if src else []\n"
+    "    out['dist_files'][n]=sorted(set(fs))\n"
     "print(json.dumps(out))\n"
 )
+
+_PKG_CONTENT_CACHE: dict[tuple[tuple[str, int, int, int, int, int], ...], str] = {}
+
+
+def _hash_package_files(file_pairs: Iterable[Any]) -> str | None:
+    """Stat-cached SHA-256 over sorted (rel_path, raw_file_bytes) excluding __pycache__/.pyc."""
+    pairs = sorted(
+        (str(a), str(b)) for item in (file_pairs or ()) if isinstance(item, (list, tuple)) and len(item) == 2
+        for a, b in [(item[0], item[1])]
+        if "__pycache__" not in str(a).replace("\\", "/").split("/") and not str(a).endswith((".pyc", ".pyo"))
+        and str(a).replace("\\", "/").rsplit("/", 1)[-1] != "RECORD"
+    )
+    if not pairs:
+        return None
+    try:
+        stats = [os.stat(ap) for _, ap in pairs]
+    except OSError:
+        return None
+    cache_key = tuple((rel, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                      for (rel, _), st in zip(pairs, stats))
+    # Guard against coarse-tick same-size overwrites (racy-git invariant): only trust stat cache
+    # when every file's mtime/ctime is strictly older than 1s; recently modified files re-hash bytes.
+    racy_cutoff = time.time_ns() - 1_000_000_000
+    cacheable = all(max(st.st_mtime_ns, st.st_ctime_ns) < racy_cutoff for st in stats)
+    if cacheable and (cached := _PKG_CONTENT_CACHE.get(cache_key)) is not None:
+        return cached
+    digest = hashlib.sha256()
+    for rel, ap in pairs:
+        digest.update(rel.encode("utf-8") + b"\0")
+        try:
+            with open(ap, "rb") as fh:
+                while chunk := fh.read(65536):
+                    digest.update(chunk)
+        except OSError:
+            return None
+        digest.update(b"\0")
+    value = digest.hexdigest()
+    if cacheable:
+        if len(_PKG_CONTENT_CACHE) > 256:
+            _PKG_CONTENT_CACHE.clear()
+        _PKG_CONTENT_CACHE[cache_key] = value
+    return value
 
 _MAX_LISTED_DEAD = 40
 _SPECIFIER = re.compile(r"^\s*(==|!=|>=|<=|>|<)\s*([A-Za-z0-9_.+!*-]+)\s*$")
@@ -298,7 +387,7 @@ def dead_console_scripts(prefix: str | None) -> dict[str, Any]:
     return record
 
 
-def probe(spec: Mapping[str, Any]) -> dict[str, Any]:
+def probe(spec: Mapping[str, Any], *, content_digest_packages: Iterable[str] = ()) -> dict[str, Any]:
     """Observe one environment. Runs programs; touches no store."""
     found = spec_problems(spec)
     if found:
@@ -331,7 +420,11 @@ def probe(spec: Mapping[str, Any]) -> dict[str, Any]:
         runnable = bool(entry.get("exists") and entry.get("is_file") and entry.get("executable"))
         if runnable:
             names = sorted(spec.get("requirements") or {})
-            run = procs.run_bounded([python, "-I", "-B", "-c", _CHILD, json.dumps(names)], timeout=timeout)
+            digest_pkgs = sorted({str(p) for p in (content_digest_packages or ()) if isinstance(p, str) and p})
+            argv = [python, "-I", "-B", "-c", _CHILD, json.dumps(names)]
+            if digest_pkgs:
+                argv.append(json.dumps(digest_pkgs))
+            run = procs.run_bounded(argv, timeout=timeout)
             entry["run"] = {k: v for k, v in run.items() if k != "argv"}
             try:
                 entry["reported"] = json.loads((run.get("stdout") or "").strip().splitlines()[-1])
@@ -376,6 +469,13 @@ def probe(spec: Mapping[str, Any]) -> dict[str, Any]:
             unmet.append(f"{name}{specifier} (installed: {installed})")
     if unmet:
         reasons.append("requirements not met: " + "; ".join(unmet))
+    digest_pkgs = sorted({str(p) for p in (content_digest_packages or ()) if isinstance(p, str) and p})
+    if digest_pkgs:
+        dist_files = reported.get("dist_files") or {}
+        record["package_content_sha256"] = {
+            pkg: _hash_package_files(dist_files.get(pkg) or ())
+            for pkg in digest_pkgs
+        }
 
     record["dead_console_scripts"] = dead_console_scripts(paths["prefix"])
     record["declared_executables"] = declared

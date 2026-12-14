@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from pathlib import Path
 import tempfile
 import tomllib
@@ -18,70 +17,19 @@ DEFAULT_OAUTH_CODEX_HOME_DIRNAME = ".codex-gx"
 BRAIN_MODES = ("oauth", "kimi", "mode-a")
 
 COMPUTE_DESIGN_MODULES = frozenset({
-    "molecular_design",
     "workflow_execution",
     "capability_onboarding",
 })
 SCIENCE_ANALYSIS_MODULES = frozenset({
-    "offline_literature_mechanism",
     "literature_research",
     "publication_discovery",
-    "arxiv_investigation",
-    "scholarly_investigation",
-    "scholarly_page_investigation",
     "data_inventory",
     "method_workflow_survey",
     "hypothesis_space",
     "evidence_audit",
-    "structure_qc_review",
     "investigation",
 })
-COMPUTE_DESIGN_TAGS = frozenset({
-    "de_novo_design",
-    "binder_design",
-    "macrocycle_design",
-    "sequence_design",
-    "topological_refold",
-    "cyclic_peptide_design",
-    "binder_interface_design",
-    "inverse_folding_sequence_design",
-    "interface_biophysics_filter",
-    "macrocycle_closure_validation",
-    "macrocycle_refold_evaluation",
-    "backbone_generation",
-    "structure_prediction",
-    "co_folding",
-})
-COMPUTE_DESIGN_CAPABILITY_TOKENS = (
-    "rfd4",
-    "rfpeptide",
-    "bindcraft",
-    "colabdesign",
-    "colabfold",
-    "af2-macrocycle",
-    "protenix",
-    "boltz",
-    "mpnn",
-    "macrocycle-boltzgen",
-    "macrocycle-stage1-filter",
-    "macrocycle-cofold",
-    "macrocycle-boltz2",
-    "macrocycle-closure",
-    "rosetta-macrocycle",
-    "eval-macrocycle",
-    "eval-protein-binder",
-    "apnovo",
-    "biophys",
-    "rosetta-interface",
-    "refold",
-    "cofold",
-)
-_NON_COMPUTE_CAPABILITY_PREFIXES = (
-    "deposited-",
-    "literature-",
-    "scholarly-",
-    "macrocycle-target-prep",
-)
+COMPUTE_DESIGN_TAGS: frozenset[str] = frozenset()
 
 _MODE_PROFILE_FILES = {
     "oauth": "oauth-default.json",
@@ -434,93 +382,10 @@ def pool_codex_config(
     return profiles.codex_config(home=home)
 
 
-def _is_non_compute_capability_id(value: Any) -> bool:
-    if not isinstance(value, str):
-        return False
-    low = value.strip().lower()
-    return bool(low and low.startswith(_NON_COMPUTE_CAPABILITY_PREFIXES))
-
-
-def _is_compute_design(
-    module_id: str | None,
-    capabilities: Iterable[str],
-    capability_cards: Iterable[Mapping[str, Any]],
-    *,
-    compute_modules: frozenset[str] = COMPUTE_DESIGN_MODULES,
-    compute_tags: frozenset[str] = COMPUTE_DESIGN_TAGS,
-) -> bool:
-    if module_id and module_id in compute_modules:
-        return True
-    for card in capability_cards or ():
-        if not isinstance(card, Mapping):
-            continue
-        card_ids = [
-            card.get(id_key)
-            for id_key in ("capability_version", "capability_id", "id", "name")
-            if isinstance(card.get(id_key), str)
-        ]
-        if any(_is_non_compute_capability_id(cid) for cid in card_ids):
-            continue
-        resources = card.get("resources")
-        if isinstance(resources, Mapping) and resources.get("gpu"):
-            return True
-        if isinstance(card.get("cost_class"), str) and card["cost_class"].strip().lower() == "gpu":
-            return True
-        family = card.get("family")
-        if isinstance(family, str) and family.strip().lower() in compute_tags:
-            return True
-        method = card.get("method")
-        if isinstance(method, Mapping):
-            m_family = method.get("family")
-            if isinstance(m_family, str) and m_family.strip().lower() in compute_tags:
-                return True
-        tags = card.get("tags")
-        if isinstance(tags, (list, tuple, set, frozenset)):
-            if any(isinstance(tag, str) and tag.strip().lower() in compute_tags for tag in tags):
-                return True
-        for cid in card_ids:
-            low = cid.strip().lower()
-            if any(tok in low for tok in COMPUTE_DESIGN_CAPABILITY_TOKENS):
-                return True
-    for cap in capabilities or ():
-        if isinstance(cap, str):
-            if _is_non_compute_capability_id(cap):
-                continue
-            low = cap.strip().lower()
-            if any(tok in low for tok in COMPUTE_DESIGN_CAPABILITY_TOKENS):
-                return True
-    return False
-
-
-_NON_COMPUTE_PURPOSE_MARKERS = (
-    "无需计算",
-    "不需要计算",
-    "不跑计算",
-    "不做计算",
-    "不运行计算",
-    "仅文献",
-    "只做文献",
-    "只读",
-    "no compute",
-    "no computation",
-    "without compute",
-    "without computation",
-    "read-only",
-    "read only",
-    "literature only",
-    "literature-only",
-    "analysis only",
-)
 _COMPUTE_PURPOSE_STAGES = frozenset({
     "compute",
     "compute_design",
     "design",
-    "backbone_generation",
-    "sequence_design",
-    "refold",
-    "cofold",
-    "structure_prediction",
-    "docking",
     "simulation",
     "screening",
     "workflow_execution",
@@ -536,85 +401,33 @@ _ANALYSIS_PURPOSE_STAGES = frozenset({
     "inventory",
     "synthesis",
 })
-_COMPUTE_PURPOSE_PHRASES = (
-    "运行计算",
-    "执行计算",
-    "提交作业",
-    "结构预测",
-    "复折叠",
-    "共折叠",
-    "从头设计",
-    "序列设计",
-    "环肽设计",
-    "分子对接",
-    "分子动力学",
-    "上位性计算",
-    "自举",
-    "重采样",
-    "预测结构",
-    "bootstrap",
-    "resample",
-    "run compute",
-    "run computation",
-    "run job",
-    "submit job",
-    "structure prediction",
-    "de novo design",
-    "sequence design",
-    "macrocycle design",
-    "cyclic peptide design",
-    "molecular docking",
-    "md simulation",
-)
 
 
-def _commission_category(
+def _card_declares_compute(
+    card: Mapping[str, Any],
     *,
-    focus: str | None,
-    expected_delivery: str | None,
-    deliverable_stage: str | None,
-    route_intent: str | None,
-    permitted_capabilities: Iterable[str] = (),
-) -> str | None:
-    """Inspect a delegation's actual work purpose separately from its inherited permission ceiling."""
-    stage = (deliverable_stage or "").strip().lower()
-    route = (route_intent or "").strip().lower()
-    for purpose in (stage, route):
-        if purpose in _ANALYSIS_PURPOSE_STAGES:
-            return "science_analysis"
-        if purpose in _COMPUTE_PURPOSE_STAGES:
-            return "compute_design"
-
-    fields = [(value or "").strip().lower().rstrip("。.?!？！") for value in (focus, expected_delivery)]
-    text = " ".join(fields).strip()
-    if not text:
-        return None
-    if any(marker in text for marker in _NON_COMPUTE_PURPOSE_MARKERS):
-        return "science_analysis"
-    # A named operation inside a paper title or review topic is not the requested action.
-    review_action = re.compile(r"^(?:请|please\s+)?(?:综述|概述|总结|审阅|review\b|summari[sz]e\b|survey\b)")
-    if review_action.match(fields[0]):
-        return "science_analysis"
-    for field in fields:
-        if field.startswith(_COMPUTE_PURPOSE_PHRASES):
-            return "compute_design"
-        # Object-first instructions identify the requested operation after the object.
-        if re.match(r"^(?:请)?(?:对|为|将|用|针对)", field) and any(
-            operation in field for operation in _COMPUTE_PURPOSE_PHRASES
-        ):
-            return "compute_design"
-        if re.search(r"\b(?:run|perform|carry out)\s+(?:a\s+)?", field) and any(
-            operation in field for operation in _COMPUTE_PURPOSE_PHRASES
-        ):
-            return "compute_design"
-    for cap in permitted_capabilities or ():
-        if not isinstance(cap, str) or _is_non_compute_capability_id(cap):
-            continue
-        low_cap = cap.strip().lower()
-        base_cap = low_cap.rsplit("@", 1)[0]
-        if (low_cap and low_cap in text) or (len(base_cap) >= 5 and base_cap in text):
-            return "compute_design"
-    return None
+    compute_tags: frozenset[str],
+) -> bool:
+    resources = card.get("resources")
+    if isinstance(resources, Mapping) and resources.get("gpu"):
+        return True
+    cost = card.get("cost_class").strip().lower() if isinstance(card.get("cost_class"), str) else ""
+    if cost == "gpu":
+        return True
+    if cost == "cpu" or not compute_tags:
+        return False
+    family = card.get("family")
+    if isinstance(family, str) and family.strip().lower() in compute_tags:
+        return True
+    method = card.get("method")
+    if isinstance(method, Mapping):
+        m_family = method.get("family")
+        if isinstance(m_family, str) and m_family.strip().lower() in compute_tags:
+            return True
+    tags = card.get("tags")
+    if isinstance(tags, (list, tuple, set, frozenset)):
+        return any(isinstance(tag, str) and tag.strip().lower() in compute_tags for tag in tags)
+    return False
 
 
 def classify_seat_category(
@@ -636,24 +449,10 @@ def classify_seat_category(
     deliverable_stage: str | None = None,
     route_intent: str | None = None,
 ) -> str:
-    del seat_rules  # Reserved for profile-aware classification hooks.
+    """Classify seat category strictly from explicit declarations and resource metadata (no name/domain guessing)."""
+    del seat_rules, focus, expected_delivery, capabilities
     scope_text = (scope or "").strip()
     mod = module_id.strip() if isinstance(module_id, str) and module_id.strip() else None
-    comp_modules = (
-        frozenset(compute_design_modules)
-        if compute_design_modules is not None
-        else COMPUTE_DESIGN_MODULES
-    )
-    comp_tags = (
-        frozenset(t.strip().lower() for t in compute_design_tags if isinstance(t, str))
-        if compute_design_tags is not None
-        else COMPUTE_DESIGN_TAGS
-    )
-    caps = tuple(capabilities or ())
-    cards = tuple(capability_cards or ())
-    # Separate inherited permission ceiling from explicitly requested task capabilities.
-    explicit_caps = () if capabilities_inherited else caps
-    explicit_cards = () if capabilities_inherited else cards
     if isinstance(requested_seat_category, str) and requested_seat_category.strip():
         return requested_seat_category.strip()
     if scope_text == "run":
@@ -663,42 +462,29 @@ def classify_seat_category(
     if scope_text == "main" or role == "main":
         return "main"
     if scope_text.startswith("module:") or mod:
-        sci_modules = (
-            frozenset(science_analysis_modules)
-            if science_analysis_modules is not None
-            else SCIENCE_ANALYSIS_MODULES
-        )
         tool_set = {t for t in (tools or ()) if isinstance(t, str)}
-        if mod == "evidence_audit":
+        if mod == "evidence_audit" or ("gx_review_evidence" in tool_set and "gx_decide_revision" not in tool_set):
             return "evidence_audit"
-        if "gx_review_evidence" in tool_set and "gx_decide_revision" not in tool_set:
-            return "evidence_audit"
-        purpose = _commission_category(focus=focus, expected_delivery=expected_delivery,
-                                      deliverable_stage=deliverable_stage, route_intent=route_intent,
-                                      permitted_capabilities=caps)
-        if purpose:
-            return purpose
-        if _is_compute_design(
-            mod,
-            explicit_caps,
-            explicit_cards,
-            compute_modules=comp_modules,
-            compute_tags=comp_tags,
-        ):
-            return "compute_design"
-        if mod in sci_modules or capabilities_inherited:
-            return "science_analysis"
-        non_excluded_caps = any(not _is_non_compute_capability_id(c) for c in explicit_caps if isinstance(c, str))
-        non_excluded_cards = any(
-            isinstance(card, Mapping)
-            and not any(
-                _is_non_compute_capability_id(card.get(k))
-                for k in ("capability_version", "capability_id", "id", "name")
-            )
-            for card in explicit_cards
+        for purpose in ((deliverable_stage or "").strip().lower(), (route_intent or "").strip().lower()):
+            if purpose in _ANALYSIS_PURPOSE_STAGES:
+                return "science_analysis"
+            if purpose in _COMPUTE_PURPOSE_STAGES:
+                return "compute_design"
+        comp_modules = frozenset(compute_design_modules) if compute_design_modules is not None else COMPUTE_DESIGN_MODULES
+        comp_tags = (
+            frozenset(t.strip().lower() for t in compute_design_tags if isinstance(t, str))
+            if compute_design_tags is not None
+            else COMPUTE_DESIGN_TAGS
         )
-        if "gx_decide_revision" in tool_set and (non_excluded_caps or (not explicit_caps and non_excluded_cards)):
+        sci_modules = frozenset(science_analysis_modules) if science_analysis_modules is not None else SCIENCE_ANALYSIS_MODULES
+        if mod in comp_modules:
             return "compute_design"
+        cards = tuple(capability_cards or ())
+        if not capabilities_inherited:
+            if any(isinstance(card, Mapping) and _card_declares_compute(card, compute_tags=comp_tags) for card in cards):
+                return "compute_design"
+        if mod in sci_modules:
+            return "science_analysis"
         return "science_analysis"
     return "worker"
 

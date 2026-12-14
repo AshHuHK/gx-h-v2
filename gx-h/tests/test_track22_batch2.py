@@ -90,13 +90,14 @@ class Track22Batch2Tests(unittest.TestCase):
                 self.assertEqual(lit_open["seat_spec"]["pool_id"], pools.OAUTH_POOL)
                 self.assertEqual(lit_open["seat_spec"]["model_provider"], "openai")
 
-                # Contrast: a 3-field delegation whose actual work purpose IS compute routes to Kimi compute_design.
+                # Contrast: a delegation whose explicit deliverable_stage IS compute routes to Kimi compute_design.
                 comp_open = study.call(
                     study.lead,
                     v62_native.OPEN,
                     {
                         "question": "运行 fixture-grid@1 计算并筛选候选参数组合",
                         "expected_output": "计算结果矩阵与最优组合",
+                        "deliverable_stage": "compute",
                         "input_refs": [txt_ref],
                     },
                     "open-modea-comp",

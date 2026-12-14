@@ -9,6 +9,7 @@ import selectors
 import tempfile
 import time
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 
 from .. import contracts, metrics
@@ -2696,15 +2697,6 @@ class Roots:
                 # An observer must not turn committed science into a JSON-RPC handler error.
                 logging.getLogger(__name__).warning("GX terminal callback diagnostics unavailable")
 
-    _NATIVE_CHILD_TOOLS = frozenset({
-        "gx_read_artifact",
-        "gx_query_catalog",
-        "gx_read_source",
-        "gx_task_context",
-        "gx_python_transform",
-        "gx_flag_counterevidence",
-    })
-
     def _parent_allows_native_child(self, parent):
         if not self.mode.decision_root(parent):
             return True
@@ -2721,8 +2713,6 @@ class Roots:
         return self._lead_allows_native_multi_agent(parent, packet, seat)
 
     def _verify_native_child_parent(self, tid, turn, tool, *, pool_id=None):
-        if tool not in self._NATIVE_CHILD_TOOLS:
-            raise ScopeDenied("only the assigned GX root may call this tool")
         meter = self._child_meter(tid)
         if not meter and tid in self._ordinary_forks:
             raise ScopeDenied("an ordinary Codex fork has no delegated GX artifact access")
@@ -2748,139 +2738,143 @@ class Roots:
             raise ScopeDenied("the parent root does not expose this tool")
         return meter, parent
 
+    def _child_query_catalog(self, tid, turn, call_id, args, _meter, parent, pool_id, denied_args):
+        from .. import schema
+        from . import catalog_index, catalog_resources, catalog_survey, v62_catalog
+        spec = v62_native.query_tool(v6_native.brief(parent))
+        props = {k: v for k, v in spec["inputSchema"]["properties"].items() if k not in denied_args}
+        if failures := schema.validate(args, {**spec["inputSchema"], "properties": props}):
+            raise SchemaInvalid("Invalid arguments to gx_query_catalog: " + ", ".join(failures))
+        opted_in = self.conn.execute("SELECT json_extract(inputs_json,'$.inputs.discovery_policy') FROM runs WHERE run_id=?", (self.run_id,)).fetchone()
+        if opted_in and opted_in[0] == catalog_survey.POLICY:
+            catalog_index.installed_methods()
+            for name in catalog_resources.REFERENCE_FILES:
+                catalog_resources.reference_index(name)
+        with store.transaction(self.conn, transaction_owner="NativeRoot", operation="child_catalog_query", run_id=self.run_id):
+            _, parent = self._verify_native_child_parent(tid, turn, "gx_query_catalog", pool_id=pool_id)
+            answer = v62_catalog.query(self.conn, self.run_id, v6_native.brief(parent), args)
+            self._record_child_tool_read(tid, turn, call_id, "gx_query_catalog", parent)
+            return answer
+
+    def _child_python_transform(self, tid, turn, call_id, args, meter, parent, pool_id, _denied):
+        from . import python_transform
+        parent_turn = self.active_turns.get(parent["thread_id"]) or meter["owner_turn"]
+        prepared = python_transform.prepare(
+            self.conn, run_id=self.run_id, task_id=parent["task_id"], lease_id=parent["lease_id"],
+            thread_id=parent["thread_id"], turn_id=parent_turn, call_id=call_id, args=args,
+            actor_kind="native_subagent", actor_thread_id=tid, actor_turn_id=turn, actor_call_id=call_id)
+        with store.transaction(self.conn, transaction_owner="NativeRoot", operation="child_python_transform", run_id=self.run_id):
+            _, parent = self._verify_native_child_parent(tid, turn, "gx_python_transform", pool_id=pool_id)
+            answer = python_transform.commit(self.conn, prepared)
+            if answer.get("artifact_ref"):
+                self._allow_refs(parent["root_key"], [answer["artifact_ref"]])
+            return answer
+
+    def _child_read_artifact(self, tid, turn, call_id, args, _meter, parent, pool_id, _denied):
+        answer = self._read_artifact(parent, args, actor_kind="native_subagent", actor_id=tid, thread_id=tid, turn_id=turn, call_id=call_id, pool_id=pool_id)
+        if self.mode.decision_root(parent) and harness_policy.current(self.conn, self.run_id):
+            store.append_event(self.conn, run_id=self.run_id, kind="v6.child.artifact_read", actor=tid,
+                               subject_kind="artifact", subject_id=args["ref"], payload={"thread_id": tid, "turn_id": turn, "call_id": call_id})
+        return answer
+
+    def _child_task_context(self, tid, turn, call_id, args, _meter, parent, _pool_id, _denied):
+        lead = self.mode.decision_root(parent)
+        packet = v6_native.brief(parent) if lead else {}
+        if lead and (not args or (packet.get("scope", "run") == "run" and harness_policy.enabled(packet))):
+            answer = v6_native.current_context(self.conn, parent, topic_page=args if packet.get("scope", "run") == "run" else None)
+        elif not args:
+            answer = hooks_for_run(self.conn, self.run_id).build_task_context(self.conn, self.run_id, parent["task_id"], parent["attempt"])
+        else:
+            raise SchemaInvalid("gx_task_context accepts no arguments in this scope")
+        self._record_child_tool_read(tid, turn, call_id, "gx_task_context", parent)
+        return answer
+
+    def _child_read_source(self, tid, turn, call_id, args, meter, parent, _pool_id, _denied):
+        from . import v62_sources
+        parent_turn = self.active_turns.get(parent["thread_id"]) or meter["owner_turn"]
+        return v62_sources.read_for_subagent(
+            self.conn, args, run_id=self.run_id, parent_root=parent, parent_turn_id=parent_turn,
+            child_thread_id=tid, child_turn_id=turn, child_call_id=call_id,
+            can_read_artifact=lambda ref: self._can_read_artifact_body(parent, ref))
+
+    def _child_flag_counterevidence(self, tid, turn, call_id, args, meter, parent, _pool_id, _denied):
+        from . import v62_reports
+        parent_turn = self.active_turns.get(parent["thread_id"]) or meter["owner_turn"]
+        answer = v62_reports.flag_counterevidence(
+            self.conn, run_id=self.run_id, actor_thread_id=tid, actor_kind="native_subagent",
+            parent_root=parent, parent_turn_id=parent_turn, call_id=call_id, args=args)
+        if answer.get("flag_ref"):
+            self._allow_refs(parent["root_key"], [answer["flag_ref"]])
+        return answer
+
+    def _record_child_tool_read(self, tid, turn, call_id, tool, parent):
+        store.append_event(self.conn, run_id=self.run_id, kind="v6.child.tool_read", actor=tid, subject_kind="tool", subject_id=tool,
+                           payload={"actor_kind": "native_subagent", "tool": tool, "thread_id": tid,
+                                    "parent_thread_id": parent["thread_id"], "turn_id": turn, "call_id": call_id})
+
+    def _child_plugin_goal_tool(self, tid, turn, call_id, args, meter, parent, pool_id, _denied, *, tool_name, access):
+        from . import v6_method_context
+        parent_turn = self.active_turns.get(parent["thread_id"]) or meter["owner_turn"]
+        trow = self.conn.execute("SELECT context_ref FROM v6_decision_tasks WHERE task_id=?", (parent["task_id"],)).fetchone()
+        if trow is None or not trow["context_ref"]:
+            raise ScopeDenied("only an active decision root may delegate plugin Goal tools")
+        answer = v6_method_context.call_tool(
+            self.conn, tool_name, args, run_id=self.run_id, task_id=parent["task_id"], lease_id=parent["lease_id"],
+            context_ref=trow["context_ref"], thread_id=parent["thread_id"], turn_id=parent_turn, call_id=call_id,
+            writable=(access == "append_under_parent"), actor_thread_id=tid, actor_turn_id=turn)
+        with store.transaction(self.conn, transaction_owner="NativeRoot", operation="child_goal_tool_audit", run_id=self.run_id):
+            _, parent = self._verify_native_child_parent(tid, turn, tool_name, pool_id=pool_id)
+            self._record_child_tool_read(tid, turn, call_id, tool_name, parent)
+            if isinstance(answer, dict) and isinstance(answer.get("evaluation_ref"), str):
+                self._allow_refs(parent["root_key"], [answer["evaluation_ref"]])
+        return answer
+
+    _SUBAGENT_TOOL_POLICIES = {
+        "gx_query_catalog": ("read_only", frozenset({"pi_method_scope", "working_plan", "pi_quantities"}), False, _child_query_catalog, "subagent_readonly_catalog"),
+        "gx_python_transform": ("append_under_parent", frozenset(), False, _child_python_transform, "subagent_argument_not_allowed"),
+        "gx_read_artifact": ("read_only", frozenset(), True, _child_read_artifact, "subagent_argument_not_allowed"),
+        "gx_task_context": ("read_only", frozenset(), True, _child_task_context, "subagent_argument_not_allowed"),
+        "gx_read_source": ("read_only", frozenset(), True, _child_read_source, "subagent_argument_not_allowed"),
+        "gx_flag_counterevidence": ("append_under_parent", frozenset(), True, _child_flag_counterevidence, "subagent_argument_not_allowed"),
+    }
+
+    @classmethod
+    def subagent_tool_policy(cls, tool: str, *, goal_tool: Any = None) -> dict:
+        entry = cls._SUBAGENT_TOOL_POLICIES.get(tool)
+        if entry is not None:
+            return dict(zip(("access", "denied_args", "in_tx", "handler", "denied_reason"), entry))
+        sa = getattr(goal_tool, "subagent_access", None)
+        if isinstance(sa, Mapping) and sa.get("access") in ("read_only", "append_under_parent", "seat_only"):
+            return {"access": sa["access"], "denied_args": frozenset(sa.get("denied_args") or ()), "in_tx": False,
+                    "handler": cls._child_plugin_goal_tool, "denied_reason": sa.get("denied_reason") or "subagent_argument_not_allowed",
+                    "plugin_goal_tool": True}
+        return {"access": "seat_only", "denied_args": frozenset(), "in_tx": True, "handler": None, "denied_reason": "subagent_argument_not_allowed"}
+
     def _handle_native_child_call(self, p, *, pool_id=None, observation=None):
-        """Route verified same-pool direct native subagent calls with strict read-only/sandbox boundaries."""
         tid, turn, call_id, tool, args = (p[k] for k in ("threadId", "turnId", "callId", "tool", "arguments"))
         meter, parent = self._verify_native_child_parent(tid, turn, tool, pool_id=pool_id)
         if observation is not None:
             observation["binding"] = parent
-
-        if tool == "gx_query_catalog":
-            if {"pi_method_scope", "working_plan", "pi_quantities"}.intersection(args):
-                raise ScopeDenied(
-                    "Native subagent gx_query_catalog is strictly read-only and cannot modify pi_method_scope, working_plan, or pi_quantities",
-                    details={"reason": "subagent_readonly_catalog"},
-                )
-            from .. import contracts, schema
-            from . import catalog_index, catalog_resources, catalog_survey, v62_catalog
-            packet = v6_native.brief(parent)
-            spec = v62_native.query_tool(packet)
-            props = {k: v for k, v in spec["inputSchema"]["properties"].items()
-                     if k not in ("pi_method_scope", "working_plan", "pi_quantities")}
-            ro_schema = {**spec["inputSchema"], "properties": props}
-            failures = schema.validate(args, ro_schema)
-            if failures:
-                raise SchemaInvalid("Invalid arguments to gx_query_catalog: " + ", ".join(failures))
-            opted_in = self.conn.execute(
-                "SELECT json_extract(inputs_json,'$.inputs.discovery_policy') FROM runs WHERE run_id=?",
-                (self.run_id,),
-            ).fetchone()
-            if opted_in and opted_in[0] == catalog_survey.POLICY:
-                catalog_index.installed_methods()
-                for name in catalog_resources.REFERENCE_FILES:
-                    catalog_resources.reference_index(name)
-            with store.transaction(self.conn, transaction_owner="NativeRoot", operation="child_catalog_query", run_id=self.run_id):
-                _, parent = self._verify_native_child_parent(tid, turn, tool, pool_id=pool_id)
-                answer = v62_catalog.query(self.conn, self.run_id, v6_native.brief(parent), args)
-                store.append_event(
-                    self.conn, run_id=self.run_id, kind="v6.child.tool_read", actor=tid,
-                    subject_kind="tool", subject_id=tool,
-                    payload={"actor_kind": "native_subagent", "tool": tool, "thread_id": tid,
-                             "parent_thread_id": parent["thread_id"], "turn_id": turn, "call_id": call_id},
-                )
-                return answer
-
-        if tool == "gx_python_transform":
-            from . import python_transform
-            parent_turn = self.active_turns.get(parent["thread_id"]) or meter["owner_turn"]
-            prepared = python_transform.prepare(
-                self.conn,
-                run_id=self.run_id,
-                task_id=parent["task_id"],
-                lease_id=parent["lease_id"],
-                thread_id=parent["thread_id"],
-                turn_id=parent_turn,
-                call_id=call_id,
-                args=args,
-                actor_kind="native_subagent",
-                actor_thread_id=tid,
-                actor_turn_id=turn,
-                actor_call_id=call_id,
-            )
-            with store.transaction(self.conn, transaction_owner="NativeRoot", operation="child_python_transform", run_id=self.run_id):
-                _, parent = self._verify_native_child_parent(tid, turn, tool, pool_id=pool_id)
-                answer = python_transform.commit(self.conn, prepared)
-                if answer.get("artifact_ref"):
-                    self._allow_refs(parent["root_key"], [answer["artifact_ref"]])
-                return answer
-
+        goal_tool = None
+        if tool not in self._SUBAGENT_TOOL_POLICIES:
+            from ..plugins import goal as goal_plugins
+            goal_tool = goal_plugins.tools(self.conn, self.run_id).get(tool)
+        policy = self.subagent_tool_policy(tool, goal_tool=goal_tool)
+        if policy["access"] == "seat_only" or policy["handler"] is None:
+            raise ScopeDenied("only the assigned GX root may call this tool",
+                              details={"reason": "subagent_tool_not_allowed", "tool": tool, "subagent_access": policy["access"]})
+        if bad_args := (policy["denied_args"].intersection(args) if isinstance(args, dict) else set()):
+            raise ScopeDenied(f"Native subagent {tool} cannot supply seat-only parameter(s): {', '.join(sorted(bad_args))}",
+                              details={"reason": policy["denied_reason"], "tool": tool, "denied_args": sorted(bad_args)})
+        handler = policy["handler"]
+        if policy.get("plugin_goal_tool"):
+            return handler(self, tid, turn, call_id, args, meter, parent, pool_id, policy["denied_args"],
+                           tool_name=tool, access=policy["access"])
+        if not policy["in_tx"]:
+            return handler(self, tid, turn, call_id, args, meter, parent, pool_id, policy["denied_args"])
         with store.transaction(self.conn, transaction_owner="NativeRoot", operation="child_tool_callback", run_id=self.run_id):
             meter, parent = self._verify_native_child_parent(tid, turn, tool, pool_id=pool_id)
-            if tool == "gx_read_artifact":
-                answer = self._read_artifact(
-                    parent,
-                    args,
-                    actor_kind="native_subagent",
-                    actor_id=tid,
-                    thread_id=tid,
-                    turn_id=turn,
-                    call_id=call_id,
-                    pool_id=pool_id,
-                )
-                if self.mode.decision_root(parent) and harness_policy.current(self.conn, self.run_id):
-                    store.append_event(self.conn, run_id=self.run_id, kind="v6.child.artifact_read", actor=tid,
-                                       subject_kind="artifact", subject_id=args["ref"],
-                                       payload={"thread_id": tid, "turn_id": turn, "call_id": call_id})
-                return answer
-            if tool == "gx_task_context":
-                lead = self.mode.decision_root(parent)
-                packet = v6_native.brief(parent) if lead else {}
-                if lead and (not args or (packet.get("scope", "run") == "run" and harness_policy.enabled(packet))):
-                    answer = v6_native.current_context(self.conn, parent, topic_page=args if packet.get("scope", "run") == "run" else None)
-                elif not args:
-                    answer = hooks_for_run(self.conn, self.run_id).build_task_context(
-                        self.conn, self.run_id, parent["task_id"], parent["attempt"]
-                    )
-                else:
-                    raise SchemaInvalid("gx_task_context accepts no arguments in this scope")
-                store.append_event(
-                    self.conn, run_id=self.run_id, kind="v6.child.tool_read", actor=tid,
-                    subject_kind="tool", subject_id=tool,
-                    payload={"actor_kind": "native_subagent", "tool": tool, "thread_id": tid,
-                             "parent_thread_id": parent["thread_id"], "turn_id": turn, "call_id": call_id},
-                )
-                return answer
-            if tool == "gx_read_source":
-                from . import v62_sources
-                parent_turn = self.active_turns.get(parent["thread_id"]) or meter["owner_turn"]
-                return v62_sources.read_for_subagent(
-                    self.conn,
-                    args,
-                    run_id=self.run_id,
-                    parent_root=parent,
-                    parent_turn_id=parent_turn,
-                    child_thread_id=tid,
-                    child_turn_id=turn,
-                    child_call_id=call_id,
-                    can_read_artifact=lambda ref: self._can_read_artifact_body(parent, ref),
-                )
-            if tool == "gx_flag_counterevidence":
-                from . import v62_reports
-                parent_turn = self.active_turns.get(parent["thread_id"]) or meter["owner_turn"]
-                answer = v62_reports.flag_counterevidence(
-                    self.conn,
-                    run_id=self.run_id,
-                    actor_thread_id=tid,
-                    actor_kind="native_subagent",
-                    parent_root=parent,
-                    parent_turn_id=parent_turn,
-                    call_id=call_id,
-                    args=args,
-                )
-                if answer.get("flag_ref"):
-                    self._allow_refs(parent["root_key"], [answer["flag_ref"]])
-                return answer
-            raise ScopeDenied("only the assigned GX root may call this tool")
+            return handler(self, tid, turn, call_id, args, meter, parent, pool_id, policy["denied_args"])
 
     def _call(self, p, *, pool_id=None, observation=None):
         if p.get("tool") not in ("gx_read_artifact", "gx_read_source"):

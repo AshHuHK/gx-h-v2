@@ -30,20 +30,6 @@ _NON_GOVERNING_ARTIFACT_KINDS = frozenset(
     }
 )
 _RUN_ORIGINAL_ORIGINS = frozenset({"RUN_INPUT", "USER_INPUT", "PI_ORIGINAL", "UPLOAD"})
-CONSTRAINT_KEYS = (
-    "target_spec_ref",
-    "candidate_cohort_ref",
-    "artifact_shas",
-    "hotspot_residues",
-    "forbidden_residues",
-    "forbidden_clearance_angstrom",
-    "residue_offset",
-    "numbering",
-    "signal_peptide_offset",
-    "uniprot_to_auth_offset",
-    "design_constraints",
-    "closure_type",
-)
 HEADER_MAX_BYTES = 6144
 CONSTRAINT_JSON_MAX_BYTES = 262144
 
@@ -1741,219 +1727,90 @@ def _compact_value(value: Any, *, max_list: int = 16, max_str: int = 120) -> Any
     return _excerpt(str(value), max_str)
 
 
-def _is_empty_constraint(value: Any) -> bool:
-    return value is None or value == "" or value == [] or value == {}
-
-
-def _scan_constraints(obj: Any, found: dict[str, Any], *, depth: int = 0, budget: list[int] | None = None) -> None:
-    if budget is None:
-        budget = [128]
-    if depth > 4 or budget[0] <= 0:
-        return
-    budget[0] -= 1
-    if isinstance(obj, dict):
-        for key in CONSTRAINT_KEYS:
-            if key not in obj or obj[key] is None:
-                continue
-            val = obj[key]
-            existing = found.get(key)
-            if key not in found or (_is_empty_constraint(existing) and not _is_empty_constraint(val)):
-                if key == "forbidden_residues" and isinstance(val, list) and val:
-                    found["forbidden_residues_count"] = len(val)
-                elif key == "hotspot_residues" and isinstance(val, list) and val:
-                    found["hotspot_residues_count"] = len(val)
-                found[key] = _compact_value(val)
-        for val in obj.values():
-            if isinstance(val, (dict, list)):
-                _scan_constraints(val, found, depth=depth + 1, budget=budget)
-    elif isinstance(obj, list):
-        for item in obj[:24]:
-            if isinstance(item, (dict, list)):
-                _scan_constraints(item, found, depth=depth + 1, budget=budget)
-
-
-def _classify_named_artifact(kind: str | None, rel_path: str | None) -> str | None:
-    text = f"{kind or ''} {rel_path or ''}".lower().replace("-", "_")
-    if "target_spec" in text or "targetspec" in text:
-        return "target_spec_ref"
-    if "candidate_cohort" in text or "candidatecohort" in text:
-        return "candidate_cohort_ref"
-    return None
+def _load_dict(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        return {}
 
 
 def _bundle_source_refs(bundle: Mapping[str, Any]) -> set[str]:
     """Collect every artifact reference cited as evidence basis anywhere in a report bundle."""
-    refs: set[str] = set()
-    for src in bundle.get("sources") or ():
-        if isinstance(src, Mapping) and isinstance(src.get("artifact_ref"), str) and src["artifact_ref"]:
-            refs.add(src["artifact_ref"])
-    for ref in bundle.get("artifact_refs") or ():
-        if isinstance(ref, str) and ref:
-            refs.add(ref)
-    for finding in bundle.get("findings") or ():
-        if isinstance(finding, Mapping):
-            for ref in finding.get("source_refs") or ():
-                if isinstance(ref, str) and ref:
-                    refs.add(ref)
+    refs = {s["artifact_ref"] for s in (bundle.get("sources") or ()) if isinstance(s, Mapping) and isinstance(s.get("artifact_ref"), str) and s["artifact_ref"]}
+    refs.update(r for r in (bundle.get("artifact_refs") or ()) if isinstance(r, str) and r)
+    findings = [f for f in (bundle.get("findings") or ()) if isinstance(f, Mapping)]
     stmt = bundle.get("researcher_statement")
-    if isinstance(stmt, Mapping):
-        f = stmt.get("finding")
-        if isinstance(f, Mapping):
-            for ref in f.get("source_refs") or ():
-                if isinstance(ref, str) and ref:
-                    refs.add(ref)
+    if isinstance(stmt, Mapping) and isinstance(stmt.get("finding"), Mapping):
+        findings.append(stmt["finding"])
+    for f in findings:
+        refs.update(r for r in (f.get("source_refs") or ()) if isinstance(r, str) and r)
     return refs
 
 
-def _extract_constraints(
-    conn: sqlite3.Connection,
-    run_id: str,
-    bundle: dict[str, Any],
-    visible_refs: set[str],
-    assets: ArtifactService,
-    *,
-    complete_basis: bool = True,
+def _filter_visible_payload(value: Any, visible_refs: set[str], *, depth: int = 0) -> Any:
+    if depth > 4:
+        return None
+    if isinstance(value, str):
+        return None if (visible_refs and value.startswith("gxa_") and value not in visible_refs) else _excerpt(value, 160)
+    if isinstance(value, dict):
+        return {str(k): fv for k, v in value.items()
+                if not (visible_refs and str(k).startswith("gxa_") and str(k) not in visible_refs)
+                and (fv := _filter_visible_payload(v, visible_refs, depth=depth + 1)) is not None}
+    if isinstance(value, list):
+        return [x for v in value[:12] if (x := _filter_visible_payload(v, visible_refs, depth=depth + 1)) is not None]
+    return value
+
+
+def _extract_handoff_evidence(
+    conn: sqlite3.Connection, run_id: str, bundle: dict[str, Any], visible_refs: set[str], *, complete_basis: bool = True,
 ) -> tuple[dict[str, Any], list[str]]:
+    """Domain-agnostic handoff evidence extraction: authorized artifact SHAs + explicit bundle metadata."""
     found: dict[str, Any] = {}
-    critical_refs: list[str] = []
-    # Only scan bundle-level synthesized fields when every artifact backing the report is
-    # visible to this seat; otherwise extract strictly from individually authorized source artifacts.
-    if complete_basis or not visible_refs:
-        _scan_constraints(bundle, found)
-
-    shas: dict[str, str] = {}
-    if isinstance(found.get("artifact_shas"), dict):
-        for k, v in found["artifact_shas"].items():
-            key_str = str(k)
-            if visible_refs and key_str.startswith("gxa_") and key_str not in visible_refs:
-                continue
-            shas[key_str] = str(v)
-
-    source_refs = []
-    for src in bundle.get("sources", ()):
-        if isinstance(src, dict) and isinstance(src.get("artifact_ref"), str):
-            out_names = " ".join(
-                str(r.get("output_name"))
-                for r in (src.get("receipts") or ())
-                if isinstance(r, dict) and r.get("output_name")
-            )
-            source_refs.append((src["artifact_ref"], src.get("sha256"), src.get("kind"), out_names))
-    for ref in bundle.get("artifact_refs", ()):
-        if isinstance(ref, str) and not any(s[0] == ref for s in source_refs):
-            source_refs.append((ref, None, None, ""))
-
-    # Inspect newest source artifacts first so final adopted TargetSpec/CandidateCohort
-    # artifacts take precedence over earlier drafts when both are listed in a report.
-    ordered_sources = list(reversed(source_refs))
-    inspected = 0
-    for ref, sha, kind, out_names in ordered_sources:
-        if visible_refs and ref not in visible_refs:
-            continue
-        meta = conn.execute(
-            "SELECT kind,rel_path,media_type,bytes,sha256 FROM artifacts WHERE run_id=? AND artifact_ref=?",
-            (run_id, ref),
-        ).fetchone()
-        if meta is None:
-            continue
-        art_kind = meta["kind"] or kind
-        art_sha = meta["sha256"] or sha
-        tag = _classify_named_artifact(art_kind, f"{meta['rel_path'] or ''} {out_names}")
-        if tag:
-            found.setdefault(tag, ref)
-            critical_refs.append(ref)
-            if art_sha:
+    if (complete_basis or not visible_refs) and isinstance(bundle.get("structured_constraints"), dict):
+        cleaned = _filter_visible_payload(bundle["structured_constraints"], visible_refs)
+        if isinstance(cleaned, dict):
+            found.update(cleaned)
+    source_refs = [(s["artifact_ref"], s.get("sha256")) for s in bundle.get("sources", ())
+                   if isinstance(s, dict) and isinstance(s.get("artifact_ref"), str)]
+    seen_sr = {r for r, _ in source_refs}
+    source_refs.extend((r, None) for r in bundle.get("artifact_refs", ()) if isinstance(r, str) and r not in seen_sr)
+    authorized = [r for r, _ in source_refs if not visible_refs or r in visible_refs]
+    shas, pinned = {}, []
+    if authorized:
+        ph = ",".join("?" for _ in authorized)
+        meta = {r["artifact_ref"]: r["sha256"] for r in conn.execute(
+            f"SELECT artifact_ref, sha256 FROM artifacts WHERE run_id=? AND artifact_ref IN ({ph})", (run_id, *authorized))}
+        for ref, sha in source_refs:
+            if (not visible_refs or ref in visible_refs) and (art_sha := meta.get(ref) or sha):
                 shas.setdefault(ref, art_sha)
-        media = parsed_content_type(meta["media_type"]).get_content_type()
-        is_json = media == "application/json" or media.endswith("+json") or (meta["rel_path"] or "").lower().endswith(".json")
-        if is_json and (meta["bytes"] or 0) <= CONSTRAINT_JSON_MAX_BYTES and inspected < 8:
-            inspected += 1
-            try:
-                doc = assets.read_json(ref)
-            except Exception:
-                doc = None
-            if isinstance(doc, (dict, list)):
-                if not tag and isinstance(doc, dict):
-                    doc_tag = _classify_named_artifact(
-                        str(doc.get("schema") or doc.get("kind") or ""),
-                        out_names,
-                    )
-                    if doc_tag:
-                        found.setdefault(doc_tag, ref)
-                        critical_refs.append(ref)
-                        if art_sha:
-                            shas.setdefault(ref, art_sha)
-                before_snapshot = dict(found)
-                _scan_constraints(doc, found)
-                if found != before_snapshot:
-                    critical_refs.append(ref)
-                    if art_sha:
-                        shas.setdefault(ref, art_sha)
-
-    if "residue_offset" not in found:
-        for alt_key in ("signal_peptide_offset", "uniprot_to_auth_offset"):
-            if alt_key in found and found[alt_key] is not None:
-                found.setdefault("residue_offset", found[alt_key])
-                break
-        if "residue_offset" not in found and isinstance(found.get("numbering"), dict):
-            num_doc = found["numbering"]
-            for alt_key in ("residue_offset", "signal_peptide_offset", "uniprot_to_auth_offset"):
-                if alt_key in num_doc and num_doc[alt_key] is not None:
-                    found.setdefault("residue_offset", num_doc[alt_key])
-                    break
-
-    if "closure_type" not in found and isinstance(found.get("design_constraints"), dict):
-        chem = found["design_constraints"].get("chemistry")
-        if chem is not None:
-            found.setdefault("closure_type", chem)
-
-    for key in ("target_spec_ref", "candidate_cohort_ref"):
-        ref = found.get(key)
-        if isinstance(ref, str):
-            if visible_refs and ref.startswith("gxa_") and ref not in visible_refs:
-                found.pop(key, None)
-                continue
-            if not visible_refs or ref in visible_refs:
-                critical_refs.append(ref)
-                if ref not in shas:
-                    row = conn.execute(
-                        "SELECT sha256 FROM artifacts WHERE run_id=? AND artifact_ref=?",
-                        (run_id, ref),
-                    ).fetchone()
-                    if row:
-                        shas[ref] = row["sha256"]
-
+                pinned.append(ref)
     if shas:
-        found["artifact_shas"] = _compact_value(shas, max_list=8, max_str=64)
-    elif "artifact_shas" in found:
+        compact_shas = _compact_value(shas, max_list=8, max_str=64)
+        found["artifact_shas"] = compact_shas
+        pinned = list(compact_shas.keys()) if isinstance(compact_shas, dict) else []
+    else:
         found.pop("artifact_shas", None)
-    return found, list(dict.fromkeys(critical_refs))
+    return found, pinned
 
 
 def _finding_excerpt(
-    bundle: dict[str, Any],
-    *,
-    visible_refs: set[str] | None = None,
-    complete_basis: bool = True,
+    bundle: dict[str, Any], *, visible_refs: set[str] | None = None, complete_basis: bool = True,
 ) -> tuple[str, list[str]]:
-    def _section_allowed(source_refs: Any) -> bool:
+    def _allowed(srefs: Any) -> bool:
         if not visible_refs:
             return True
-        if isinstance(source_refs, list) and source_refs:
-            return all(isinstance(r, str) and r in visible_refs for r in source_refs)
-        return complete_basis
+        return all(isinstance(r, str) and r in visible_refs for r in srefs) if (isinstance(srefs, list) and srefs) else complete_basis
 
-    for finding in bundle.get("findings", ()):
-        if isinstance(finding, dict) and isinstance(finding.get("text"), str) and finding["text"].strip():
-            f_refs = finding.get("source_refs", [])
-            if _section_allowed(f_refs):
-                return _excerpt(finding["text"], 220), f_refs
+    candidates = list(bundle.get("findings", ()))
     stmt = bundle.get("researcher_statement")
-    if isinstance(stmt, dict):
-        f = stmt.get("finding")
-        if isinstance(f, dict) and isinstance(f.get("text"), str) and f["text"].strip():
-            f_refs = f.get("source_refs", [])
-            if _section_allowed(f_refs):
-                return _excerpt(f["text"], 220), f_refs
+    if isinstance(stmt, dict) and isinstance(stmt.get("finding"), dict):
+        candidates.append(stmt["finding"])
+    for f in candidates:
+        if isinstance(f, dict) and isinstance(f.get("text"), str) and f["text"].strip() and _allowed(f.get("source_refs", [])):
+            return _excerpt(f["text"], 220), f.get("source_refs", [])
     if complete_basis or not visible_refs:
         for gap in bundle.get("gaps", ()):
             if isinstance(gap, str) and gap.strip():
@@ -1963,113 +1820,30 @@ def _finding_excerpt(
 
 def _compact_commitment(item: Any) -> Any:
     if isinstance(item, dict):
-        out = {}
-        for key in ("id", "quantity", "minimum", "count", "unit", "status", "source", "text", "clause"):
-            if key in item and item[key] is not None:
-                out[key] = _excerpt(item[key], 140) if isinstance(item[key], str) else item[key]
-        if out:
-            return out
-        return _compact_value(item, max_list=6, max_str=120)
+        out = {k: (_excerpt(item[k], 140) if isinstance(item[k], str) else item[k])
+               for k in ("id", "quantity", "minimum", "count", "unit", "status", "source", "text", "clause")
+               if item.get(k) is not None}
+        return out or _compact_value(item, max_list=6, max_str=120)
     return _excerpt(str(item), 140)
 
 
-def _compact_hypotheses(brief: dict[str, Any]) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    for route in brief.get("research_intents", ())[:8]:
-        if not isinstance(route, dict):
-            continue
-        rid = str(route.get("intent") or route.get("route_intent") or "")
-        if rid:
-            seen_ids.add(rid)
-        items.append(
-            {
-                "id": rid,
-                "status": route.get("binding_state") or route.get("phase") or "open",
-                "excerpt": _excerpt(route.get("question") or "", 140),
-            }
-        )
-    if len(items) < 8:
-        for claim in brief.get("claims", ()):
-            if len(items) >= 8:
-                break
-            if not isinstance(claim, dict):
-                continue
-            maturity = claim.get("maturity") if isinstance(claim.get("maturity"), dict) else {}
-            cid = str(claim.get("claim_revision_id") or claim.get("claim_ref") or claim.get("hypothesis_id") or "")
-            if cid and cid in seen_ids:
-                continue
-            if cid:
-                seen_ids.add(cid)
-            items.append(
-                {
-                    "id": cid,
-                    "status": maturity.get("stage") or claim.get("level") or "active",
-                    "excerpt": _excerpt(claim.get("statement") or "", 140),
-                }
-            )
-    if len(items) < 8:
-        for branch in brief.get("branches", ()):
-            if len(items) >= 8:
-                break
-            if not isinstance(branch, dict):
-                continue
-            hyp = branch.get("hypothesis")
-            if not isinstance(hyp, str) or not hyp.strip():
-                continue
-            bid = str(branch.get("branch_id") or branch.get("branch") or "")
-            if bid and bid in seen_ids:
-                continue
-            if bid:
-                seen_ids.add(bid)
-            items.append(
-                {
-                    "id": bid,
-                    "status": str(branch.get("status") or "OPEN"),
-                    "excerpt": _excerpt(hyp, 140),
-                }
-            )
-    return items
-
-
-def _compact_topics(
-    brief: Mapping[str, Any],
-    *,
-    visible_refs: set[str] | None = None,
-) -> list[dict[str, Any]]:
-    topic_findings = brief.get("research_topic_findings") or ()
-    peer_hints = brief.get("peer_hints") or ()
-    raw = [*peer_hints, *topic_findings] if (peer_hints and topic_findings) else (topic_findings or peer_hints)
+def _compact_topics(brief: Mapping[str, Any], *, visible_refs: set[str] | None = None) -> list[dict[str, Any]]:
+    tf, ph = brief.get("research_topic_findings") or (), brief.get("peer_hints") or ()
+    raw = [*ph, *tf] if (ph and tf) else (tf or ph)
     items: list[dict[str, Any]] = []
     for entry in list(raw)[-6:]:
         if not isinstance(entry, dict):
             continue
-        text = (
-            entry.get("text")
-            or entry.get("interpretation")
-            or entry.get("question")
-            or entry.get("summary")
-            or entry.get("message")
-            or entry.get("finding")
-            or ""
-        )
+        text = next((entry[k] for k in ("text", "interpretation", "question", "summary", "message", "finding") if entry.get(k)), "")
         if isinstance(text, dict):
             text = text.get("text") or ""
-        compact = {
+        s_refs = [r for r in (entry.get("source_refs") or ())[:2] if isinstance(r, str) and (not visible_refs or r in visible_refs)]
+        items.append({
             "topic": _excerpt(entry.get("topic") or entry.get("hint_id") or "", 64),
             "excerpt": _excerpt(text, 140),
-        }
-        if entry.get("event_id") is not None:
-            compact["event_id"] = entry["event_id"]
-        if entry.get("source_refs"):
-            s_refs = [
-                r
-                for r in entry["source_refs"][:2]
-                if isinstance(r, str) and (not visible_refs or r in visible_refs)
-            ]
-            if s_refs:
-                compact["source_refs"] = s_refs
-        items.append(compact)
+            **({"event_id": entry["event_id"]} if entry.get("event_id") is not None else {}),
+            **({"source_refs": s_refs} if s_refs else {}),
+        })
     return items
 
 
@@ -2078,295 +1852,174 @@ def fit_pinned_handoff_header(header: dict[str, Any], max_bytes: int) -> dict[st
     data = json.loads(ids.canonical_json(header))
     if _json_bytes(data) <= max_bytes:
         return data
-
-    # 1. Trim older tail of signed_module_handoffs while keeping at least the newest entry.
+    # 1. Trim ordinary intents first so low-priority housekeeping NEVER evicts competing hypotheses or handoffs.
+    if isinstance(intents := data.get("active_intents"), list):
+        while intents and _json_bytes(data) > max_bytes:
+            intents.pop()
+        if not intents:
+            data.pop("active_intents", None)
     handoffs = data.get("signed_module_handoffs", [])
     while len(handoffs) > 1 and _json_bytes(data) > max_bytes:
         handoffs.pop()
-
-    # 2. Trim topics, hypotheses, commitments from tail.
-    for key in ("high_water_topics", "active_hypotheses", "quantitative_commitments"):
+    for key in ("high_water_topics", "quantitative_commitments"):
         lst = data.get(key, [])
         while lst and _json_bytes(data) > max_bytes:
             lst.pop()
-
-    # 3. Compact excerpts and constraints inside remaining signed_module_handoffs.
-    if _json_bytes(data) > max_bytes:
-        for item in handoffs:
-            if item.get("finding_excerpt"):
-                item["finding_excerpt"] = _excerpt(item["finding_excerpt"], 80)
-            if _json_bytes(data) <= max_bytes:
-                break
-    if _json_bytes(data) > max_bytes:
-        for item in handoffs:
-            constraints = item.get("structured_constraints")
-            if isinstance(constraints, dict) and "artifact_shas" in constraints:
-                constraints.pop("artifact_shas", None)
-            if _json_bytes(data) <= max_bytes:
-                break
-    if _json_bytes(data) > max_bytes:
-        for item in handoffs:
-            if item.get("structured_constraints"):
-                item["structured_constraints"] = {
-                    k: v
-                    for k, v in item["structured_constraints"].items()
-                    if k in (
-                        "target_spec_ref",
-                        "candidate_cohort_ref",
-                        "residue_offset",
-                        "closure_type",
-                        "forbidden_residues_count",
-                        "hotspot_residues_count",
-                        "forbidden_clearance_angstrom",
-                    )
-                }
-            if _json_bytes(data) <= max_bytes:
-                break
-
-    # 4. Shorten goal excerpt if still above budget.
-    if _json_bytes(data) > max_bytes and data.get("goal_excerpt"):
-        data["goal_excerpt"] = _excerpt(data["goal_excerpt"], 120)
-    if _json_bytes(data) > max_bytes and data.get("goal_excerpt"):
-        data["goal_excerpt"] = _excerpt(data["goal_excerpt"], 48)
-
-    # 5. Trim non-first pinned_evidence_refs only as last resort.
+    for step in (
+        lambda it: it.update(finding_excerpt=_excerpt(it["finding_excerpt"], 80)) if it.get("finding_excerpt") else None,
+        lambda it: it["structured_constraints"].pop("artifact_shas", None) if isinstance(it.get("structured_constraints"), dict) else None,
+    ):
+        if _json_bytes(data) > max_bytes:
+            for item in handoffs:
+                step(item)
+                if _json_bytes(data) <= max_bytes:
+                    break
+    for lim in (120, 48):
+        if _json_bytes(data) > max_bytes and data.get("goal_excerpt"):
+            data["goal_excerpt"] = _excerpt(data["goal_excerpt"], lim)
     refs = data.get("pinned_evidence_refs", [])
     while len(refs) > 1 and _json_bytes(data) > max_bytes:
         refs.pop()
+    hyps = data.get("active_hypotheses", [])
+    for lim in (80, 40):
+        if _json_bytes(data) > max_bytes:
+            for item in hyps:
+                if isinstance(item, dict) and item.get("excerpt"):
+                    item["excerpt"] = _excerpt(item["excerpt"], lim)
+    while hyps and _json_bytes(data) > max_bytes:
+        hyps.pop()
     if _json_bytes(data) > max_bytes:
         for item in handoffs:
-            item["finding_excerpt"] = ""
+            item.update(finding_excerpt="", structured_constraints={})
             item.pop("finding_source_refs", None)
-            item["structured_constraints"] = {}
             if _json_bytes(data) <= max_bytes:
                 break
-
     return data
 
 
 def build_pinned_handoff_header(
-    conn: sqlite3.Connection,
-    run_id: str,
-    scope: str,
-    brief: dict[str, Any],
-    *,
-    through_cursor: int | None = None,
-    upstream_report_refs: Iterable[str] = (),
-    extra_context: Mapping[str, Any] | None = None,
+    conn: sqlite3.Connection, run_id: str, scope: str, brief: dict[str, Any], *,
+    through_cursor: int | None = None, upstream_report_refs: Iterable[str] = (), extra_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a compact, bounded (<= 6 KB) pinned handoff header for Lead or Module briefs."""
     visible_refs = {r for r in brief.get("evidence_refs", ()) if isinstance(r, str) and r}
     upstream_refs = {r for r in (upstream_report_refs or ()) if isinstance(r, str) and r}
-    pinned_refs: list[str] = []
-    signed_handoffs: list[dict[str, Any]] = []
-    assets = ArtifactService(conn)
-    bundle_cache: dict[str, dict[str, Any]] = {}
+    pinned_refs, signed_handoffs, assets, bundle_cache = [], [], ArtifactService(conn), {}
 
     def _load_bundle(ref: str) -> dict[str, Any]:
-        if ref in bundle_cache:
-            return bundle_cache[ref]
-        loaded_bundle: dict[str, Any] = {}
-        try:
-            loaded = assets.read_json(ref)
-            if isinstance(loaded, dict):
-                loaded_bundle = loaded
-        except Exception:
-            loaded_bundle = {}
-        bundle_cache[ref] = loaded_bundle
-        return loaded_bundle
+        if ref not in bundle_cache:
+            try:
+                loaded = assets.read_json(ref)
+                bundle_cache[ref] = loaded if isinstance(loaded, dict) else {}
+            except Exception:
+                bundle_cache[ref] = {}
+        return bundle_cache[ref]
 
-    # Identify reports authorized for this scope.
-    report_rows: list[tuple[str, str, set[str], bool]] = []  # (module_instance_id, report_ref, basis_refs, explicit)
+    own_isolated = False
+    report_rows: list[tuple[str, str, set[str], bool]] = []
     if _has_table(conn, "v62_module_reports") and _has_table(conn, "v62_modules"):
         if scope == "run":
             from . import v62_reports
-
             for row in v62_reports._released_rows(conn, run_id, through_cursor):
-                rcpt = {}
-                if row["receipt_json"]:
-                    try:
-                        rcpt = json.loads(row["receipt_json"])
-                    except ValueError:
-                        rcpt = {}
-                basis = {s for s in (rcpt.get("source_refs") or ()) if isinstance(s, str) and s}
+                basis = {s for s in (_load_dict(row["receipt_json"]).get("source_refs") or ()) if isinstance(s, str) and s}
                 report_rows.append((row["module_instance_id"], row["report_ref"], basis, True))
         elif scope.startswith("module:"):
             own_mid = scope.removeprefix("module:")
-            own_mod = conn.execute(
-                "SELECT module_instance_id,goal_version,grant_json FROM v62_modules "
-                "WHERE run_id=? AND module_instance_id=?",
-                (run_id, own_mid),
-            ).fetchone()
-            own_grant = {}
-            if own_mod and own_mod["grant_json"]:
-                try:
-                    own_grant = json.loads(own_mod["grant_json"])
-                except ValueError:
-                    own_grant = {}
-            own_isolated = own_grant.get("communication") == "isolated"
-            own_goal_version = own_mod["goal_version"] if own_mod else brief.get("goal_version")
-            # Separate true whole-report grants (in visible_refs) from single-artifact provenance
-            # pointers (upstream_report_refs from publication.report_ref). A provenance pointer is
-            # NEVER a whole-report grant and MUST pass both-sides isolation, goal_version, cursor,
-            # and per-section complete-basis checks.
-            seen_reports: set[str] = set()
-            if visible_refs or upstream_refs:
-                for row in conn.execute(
-                    "SELECT r.module_instance_id,r.report_ref,r.receipt_json,m.goal_version,m.grant_json "
+            own_mod = conn.execute("SELECT module_instance_id,goal_version,grant_json FROM v62_modules WHERE run_id=? AND module_instance_id=?", (run_id, own_mid)).fetchone()
+            own_isolated = _load_dict(own_mod["grant_json"] if own_mod else None).get("communication") == "isolated"
+            own_gv = own_mod["goal_version"] if own_mod else brief.get("goal_version")
+            cand_refs, raw_rows = sorted(visible_refs | upstream_refs), []
+            if cand_refs:
+                raw_rows.extend(conn.execute(
+                    "SELECT r.rowid AS _rid,r.module_instance_id,r.report_ref,r.receipt_json,m.goal_version,m.grant_json "
+                    f"FROM v62_module_reports r JOIN v62_modules m USING(module_instance_id,run_id) WHERE r.run_id=? AND r.report_ref IN ({','.join('?' for _ in cand_refs)}) ORDER BY r.rowid",
+                    (run_id, *cand_refs)))
+            if not own_isolated and visible_refs:
+                raw_rows.extend(conn.execute(
+                    "SELECT r.rowid AS _rid,r.module_instance_id,r.report_ref,r.receipt_json,m.goal_version,m.grant_json "
                     "FROM v62_module_reports r JOIN v62_modules m USING(module_instance_id,run_id) "
-                    "WHERE r.run_id=? ORDER BY r.rowid",
-                    (run_id,),
-                ):
-                    r_mid = row["module_instance_id"]
-                    r_ref = row["report_ref"]
-                    if not r_ref or r_ref in seen_reports:
-                        continue
-                    rcpt = {}
-                    if row["receipt_json"]:
-                        try:
-                            rcpt = json.loads(row["receipt_json"])
-                        except ValueError:
-                            rcpt = {}
-                    ev_id = rcpt.get("event_id")
-                    if ev_id is None and through_cursor is not None and _has_table(conn, "events"):
-                        ev_row = conn.execute(
-                            "SELECT MAX(event_id) FROM events WHERE run_id=? AND subject_id=? "
-                            "AND json_extract(payload_json,'$.report_ref')=?",
-                            (run_id, r_mid, r_ref),
-                        ).fetchone()
-                        if ev_row and ev_row[0] is not None:
-                            ev_id = int(ev_row[0])
-                    explicitly_granted = r_ref in visible_refs
-                    provenance_hint = r_ref in upstream_refs
-                    if through_cursor is not None and type(ev_id) is int and ev_id > through_cursor:
-                        continue
-                    rcpt_sources = {
-                        s for s in (rcpt.get("source_refs") or ()) if isinstance(s, str) and s
-                    }
-                    b_doc = _load_bundle(r_ref)
-                    all_sources = rcpt_sources | (_bundle_source_refs(b_doc) if b_doc else set())
-                    matched = explicitly_granted
-                    if not matched and (visible_refs or provenance_hint) and r_mid != own_mid:
-                        # Both sibling discovery AND single-artifact provenance hints MUST satisfy:
-                        # both sides non-isolated, matching goal_version, and at least one authorized
-                        # section/artifact (per-section complete-basis trimming below drops any
-                        # section citing an ungranted artifact and omits the entry if empty).
-                        author_grant = {}
-                        if row["grant_json"]:
-                            try:
-                                author_grant = json.loads(row["grant_json"])
-                            except ValueError:
-                                author_grant = {}
-                        author_isolated = author_grant.get("communication") == "isolated"
-                        if (
-                            not own_isolated
-                            and not author_isolated
-                            and (own_goal_version is None or row["goal_version"] == own_goal_version)
-                            and (provenance_hint or all_sources.intersection(visible_refs))
-                        ):
-                            matched = True
-                    if matched:
-                        seen_reports.add(r_ref)
-                        report_rows.append((r_mid, r_ref, all_sources, explicitly_granted))
+                    "WHERE r.run_id=? AND r.module_instance_id!=? AND (? IS NULL OR m.goal_version=?) "
+                    "AND COALESCE(json_extract(m.grant_json,'$.communication'),'')!='isolated' ORDER BY r.rowid",
+                    (run_id, own_mid, own_gv, own_gv)))
+            raw_rows.sort(key=lambda r: r["_rid"])
+            seen_reports: set[str] = set()
+            for row in raw_rows:
+                r_mid, r_ref = row["module_instance_id"], row["report_ref"]
+                if not r_ref or r_ref in seen_reports:
+                    continue
+                rcpt = _load_dict(row["receipt_json"])
+                ev_id = rcpt.get("event_id")
+                if ev_id is None and through_cursor is not None and _has_table(conn, "events"):
+                    ev_row = conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=? AND subject_id=? AND json_extract(payload_json,'$.report_ref')=?", (run_id, r_mid, r_ref)).fetchone()
+                    ev_id = int(ev_row[0]) if (ev_row and ev_row[0] is not None) else None
+                if through_cursor is not None and type(ev_id) is int and ev_id > through_cursor:
+                    continue
+                explicit, prov_hint = r_ref in visible_refs, r_ref in upstream_refs
+                all_sources = {s for s in (rcpt.get("source_refs") or ()) if isinstance(s, str) and s} | _bundle_source_refs(_load_bundle(r_ref))
+                if explicit or (r_mid != own_mid and not own_isolated and _load_dict(row["grant_json"]).get("communication") != "isolated"
+                                and (own_gv is None or row["goal_version"] == own_gv) and (prov_hint or bool(all_sources & visible_refs))):
+                    seen_reports.add(r_ref)
+                    report_rows.append((r_mid, r_ref, all_sources, explicit))
 
     handoff_index = {h["report_ref"]: h for h in report_handoffs(conn, run_id)}
-
-    # Order newest reports first so tail-trimming keeps the freshest handoffs.
-    for mid, report_ref, row_basis, explicitly_granted in reversed(report_rows):
-        mod = conn.execute(
-            "SELECT module_instance_id,module_id,scope,status FROM v62_modules "
-            "WHERE run_id=? AND module_instance_id=?",
-            (run_id, mid),
-        ).fetchone()
+    for mid, report_ref, row_basis, explicit in reversed(report_rows):
+        mod = conn.execute("SELECT module_instance_id,module_id,scope,status FROM v62_modules WHERE run_id=? AND module_instance_id=?", (run_id, mid)).fetchone()
         if mod is None:
             continue
-        persisted = handoff_index.get(report_ref)
-        if persisted:
-            pool_id = persisted.get("pool_id")
-            seat_category = persisted.get("seat_category")
-            provider = persisted.get("provider")
-            model = persisted.get("model")
-            handoff_state = persisted.get("handoff_state") or "REPORT_DELIVERED"
-            report_status = persisted.get("report_status") or mod["status"]
+        p = handoff_index.get(report_ref)
+        if p:
+            pool_id, seat_cat, provider, model = p.get("pool_id"), p.get("seat_category"), p.get("provider"), p.get("model")
+            hstate, rstatus = p.get("handoff_state") or "REPORT_DELIVERED", p.get("report_status") or mod["status"]
         else:
-            pool_id, seat_category, provider, model = _module_seat_meta(conn, run_id, mod["scope"])
-            handoff_state = "REPORT_DELIVERED"
-            report_status = mod["status"]
-
+            pool_id, seat_cat, provider, model = _module_seat_meta(conn, run_id, mod["scope"])
+            hstate, rstatus = "REPORT_DELIVERED", mod["status"]
         bundle = _load_bundle(report_ref)
-        report_basis = row_basis | (_bundle_source_refs(bundle) if bundle else set())
+        report_basis = row_basis | _bundle_source_refs(bundle)
         complete_basis = (not visible_refs) or (not report_basis) or (report_basis <= visible_refs)
-        constraints, critical = _extract_constraints(
-            conn, run_id, bundle, visible_refs, assets, complete_basis=complete_basis
-        )
-        excerpt, finding_refs = _finding_excerpt(
-            bundle, visible_refs=visible_refs, complete_basis=complete_basis
-        )
-        # If a non-explicit sibling report has zero complete-basis authorized findings, constraints,
-        # or delivered artifacts for this seat, omit it completely rather than leaking an empty shell.
-        if not explicitly_granted and not complete_basis and not (excerpt or constraints or critical):
+        excerpt, finding_refs = _finding_excerpt(bundle, visible_refs=visible_refs, complete_basis=complete_basis)
+        if not explicit and not complete_basis and not excerpt:
             continue
-        entry = {
-            "module_instance_id": mid,
-            "module_id": mod["module_id"],
-            "report_ref": report_ref,
-            "report_status": bundle.get("status") or report_status,
-            "handoff_state": handoff_state,
-            "pool_id": pool_id,
-            "seat_category": seat_category,
-            "provider": provider,
-            "model": model,
-            "finding_excerpt": excerpt,
-            "structured_constraints": constraints,
-        }
-        cited = [ref for ref in finding_refs if not visible_refs or ref in visible_refs]
-        if cited:
-            entry["finding_source_refs"] = cited
-        signed_handoffs.append(entry)
+        constraints, critical = _extract_handoff_evidence(conn, run_id, bundle, visible_refs, complete_basis=complete_basis)
+        cited = [r for r in finding_refs if not visible_refs or r in visible_refs]
+        signed_handoffs.append({
+            "module_instance_id": mid, "module_id": mod["module_id"], "report_ref": report_ref,
+            "report_status": bundle.get("status") or rstatus, "handoff_state": hstate,
+            "pool_id": pool_id, "seat_category": seat_cat, "provider": provider, "model": model,
+            "finding_excerpt": excerpt, "structured_constraints": constraints,
+            **({"finding_source_refs": cited} if cited else {}),
+        })
         if not visible_refs or report_ref in visible_refs:
             pinned_refs.append(report_ref)
         pinned_refs.extend(critical)
 
-    # Also pin any directly granted TargetSpec / CandidateCohort material in this brief.
     for material in brief.get("materials", ()):
-        if not isinstance(material, dict):
-            continue
-        ref = material.get("artifact_ref")
-        if not isinstance(ref, str) or (visible_refs and ref not in visible_refs):
-            continue
-        tag = _classify_named_artifact(material.get("role") or material.get("kind"), material.get("name"))
-        if tag:
+        if isinstance(material, dict) and isinstance(ref := material.get("artifact_ref"), str) and (not visible_refs or ref in visible_refs):
             pinned_refs.append(ref)
 
     context_view: dict[str, Any] = dict(brief)
     if isinstance(extra_context, Mapping):
-        for ctx_key in (
-            "quantitative_commitments",
-            "research_intents",
-            "claims",
-            "branches",
-            "research_topic_findings",
-            "peer_hints",
-        ):
+        for ctx_key in ("quantitative_commitments", "research_intents", "claims", "branches", "research_topic_findings", "peer_hints"):
             if extra_context.get(ctx_key):
                 if ctx_key == "branches":
-                    existing_branches = list(context_view.get("branches") or ())
-                    has_hyp = any(isinstance(b, dict) and b.get("hypothesis") for b in existing_branches)
-                    if not has_hyp:
-                        context_view["branches"] = [*existing_branches, *list(extra_context["branches"])]
+                    cur = list(context_view.get("branches") or ())
+                    if not any(isinstance(b, dict) and b.get("hypothesis") for b in cur):
+                        context_view["branches"] = [*cur, *list(extra_context["branches"])]
                 elif not context_view.get(ctx_key):
                     context_view[ctx_key] = extra_context[ctx_key]
 
-    header = {
+    from . import object_envelope
+    hyp_section = object_envelope.project_hypothesis_brief_section(
+        conn, run_id, as_of_seq=through_cursor, visible_refs=(visible_refs if scope != "run" else None),
+        brief=context_view, include_shared_branches=bool(scope.startswith("module:") and brief.get("researcher_handoff") and not own_isolated),
+    )
+    return fit_pinned_handoff_header({
         "goal_version": brief.get("goal_version"),
         **({"snapshot_head_seq": brief["snapshot_head_seq"]} if type(brief.get("snapshot_head_seq")) is int else {}),
         "goal_excerpt": _excerpt(brief.get("goal") or "", 360),
-        "quantitative_commitments": [
-            _compact_commitment(c) for c in (context_view.get("quantitative_commitments") or ())[:6]
-        ],
-        "active_hypotheses": _compact_hypotheses(context_view),
+        "quantitative_commitments": [_compact_commitment(c) for c in (context_view.get("quantitative_commitments") or ())[:6]],
+        "active_hypotheses": hyp_section["active_hypotheses"],
+        **({"active_intents": hyp_section["active_intents"]} if hyp_section["active_intents"] else {}),
         "high_water_topics": _compact_topics(context_view, visible_refs=visible_refs),
         "signed_module_handoffs": signed_handoffs,
         "pinned_evidence_refs": list(dict.fromkeys(pinned_refs)),
-    }
-    return fit_pinned_handoff_header(header, HEADER_MAX_BYTES)
+    }, HEADER_MAX_BYTES)

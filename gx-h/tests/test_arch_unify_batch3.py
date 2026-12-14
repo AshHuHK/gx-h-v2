@@ -1048,7 +1048,8 @@ class Wave4OrchestrationTests(unittest.TestCase):
         self.assertEqual(latest_second["reused_by_nodes"], [re_second_id])
         latest_hyp = object_envelope.project_hypotheses(conn, run_id)
         self.assertEqual(latest_hyp["branches"][0]["status"], "STOPPED")
-        self.assertEqual(latest_hyp["structured_hypotheses"][0]["head_revision"], 2)
+        hyp_s1 = next(h for h in latest_hyp["structured_hypotheses"] if h["hypothesis_id"] == "hyp_s1")
+        self.assertEqual(hyp_s1["head_revision"], 2)
 
         # Confirm ZERO new tables created by object_envelope / project_evidence_layers.
         tables_after = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}

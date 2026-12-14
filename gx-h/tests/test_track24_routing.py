@@ -3,25 +3,34 @@ from gx_core.p0 import pools
 
 
 class CommissionRouting(unittest.TestCase):
-    def test_requested_action_in_its_own_domain(self):
-        for question, expected in (
-                ("综述论文里的热力学计算", "science_analysis"),
-                ("请概述报道中的结构预测方法", "science_analysis"),
-                ("对矩阵做自举并输出 CSV", "compute_design"),
-                ("请用自助法重采样矩阵并导出区间", "compute_design"),
-                ("对 10 个变体进行结构预测", "compute_design"),
-                ("为这组样品预测结构", "compute_design"),
-                ("Summarize a structure prediction paper", "science_analysis"),
-                ("Bootstrap the matrix and export intervals", "compute_design")):
-            with self.subTest(question=question):
-                self.assertEqual(pools.classify_seat_category(
-                    scope="module:test", module_id="ad_hoc", capabilities_inherited=True,
-                    capabilities=["fixture-grid@1"], focus=question), expected)
+    def test_neutral_method_names_classify_identically_without_substring_guessing(self):
+        """Method-name substrings like 'refold' MUST NOT alter seat classification."""
+        plain = pools.classify_seat_category(
+            scope="module:test", module_id="ad_hoc", capabilities=["table-index@1"],
+            capability_cards=[{"capability_version": "table-index@1", "resources": {"cpu": 1}}],
+        )
+        with_refold = pools.classify_seat_category(
+            scope="module:test", module_id="ad_hoc", capabilities=["table-refold-index@1"],
+            capability_cards=[{"capability_version": "table-refold-index@1", "resources": {"cpu": 1}}],
+        )
+        self.assertEqual(plain, "science_analysis")
+        self.assertEqual(with_refold, plain)
+        # Explicit GPU resource declaration routes cleanly to compute_design regardless of method name.
+        with_gpu = pools.classify_seat_category(
+            scope="module:test", module_id="ad_hoc", capabilities=["table-index@1"],
+            capability_cards=[{"capability_version": "table-index@1", "resources": {"gpu": 1}}],
+        )
+        self.assertEqual(with_gpu, "compute_design")
 
     def test_explicit_seat_and_stage_override_the_allowed_methods(self):
         kw = dict(scope="module:test", module_id="ad_hoc", capabilities=["mpnn-sequence-design@1"],
-                  focus="对 10 个变体进行结构预测")
+                  capability_cards=[{"capability_version": "mpnn-sequence-design@1", "resources": {"gpu": 1}}])
         self.assertEqual(pools.classify_seat_category(**kw, requested_seat_category="science_analysis"), "science_analysis")
         self.assertEqual(pools.classify_seat_category(**kw, deliverable_stage="review"), "science_analysis")
-        kw["focus"] = "综述 mpnn-sequence-design@1 论文里的热力学计算"
-        self.assertEqual(pools.classify_seat_category(**kw), "science_analysis")
+        self.assertEqual(
+            pools.classify_seat_category(
+                scope="module:test", module_id="ad_hoc", capabilities_inherited=True,
+                capabilities=["mpnn-sequence-design@1"], focus="综述 mpnn-sequence-design@1 论文里的热力学计算",
+            ),
+            "science_analysis",
+        )

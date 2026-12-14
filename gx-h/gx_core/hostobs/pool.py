@@ -75,7 +75,7 @@ class NativeInventory:
 
 
 def read_native_inventory(*, session_ref: str, call_id: str,
-                          config_root: str | Path | None = None) -> NativeInventory:
+                          config_root: str | Path | None = None, client: Any = None) -> NativeInventory:
     """Read a complete root-owned native tool result, retaining no answer text.
 
     A persistent thread's completed status is an inactive execution lane, never
@@ -141,66 +141,57 @@ def read_native_inventory(*, session_ref: str, call_id: str,
     if not 1 <= len(agents) <= 256:
         raise ResourceDenied("the native inventory is empty or exceeds its bounded reader limit")
     home = (Path(config_root) if config_root is not None else Path.home() / ".codex").resolve()
-    conn = sqlite3.connect((home / "state_5.sqlite").as_uri() + "?mode=ro", uri=True, timeout=5)
-    conn.row_factory = sqlite3.Row
     members: list[dict[str, Any]] = []
-    try:
-        conn.execute("PRAGMA query_only=ON")
-        conn.execute("BEGIN")
-        root_row = conn.execute("SELECT cwd FROM threads WHERE id=?", (session_ref,)).fetchone()
-        if root_row is None or not isinstance(root_row["cwd"], str):
-            raise ResourceDenied("the native inventory has no independently attributed project")
-        project = root_row["cwd"]
-        used_paths: set[str] = set()
-        used_ids: set[str] = set()
-        for agent in agents:
-            if not isinstance(agent, dict):
-                raise ContentHashMismatch("a native inventory member has an unsupported field schema")
-            path = agent.get("agent_name")
-            if not isinstance(path, str) or path in used_paths or not (path == "/root" or path.startswith("/root/")):
-                raise ContentHashMismatch("native inventory canonical identities are missing or duplicated")
-            used_paths.add(path)
-            if path == "/root":
-                candidates = conn.execute("SELECT id,source,cli_version,agent_path FROM threads WHERE id=? AND cwd=?",
-                                          (session_ref, project)).fetchall()
-            else:
-                candidates = conn.execute("SELECT id,source,cli_version,agent_path FROM threads WHERE agent_path=? AND cwd=?",
-                                          (path, project)).fetchall()
-            matches = []
-            for candidate in candidates:
-                if candidate["cli_version"] not in codex.VERIFIED_VERSIONS:
-                    continue
-                identity = codex._identity({"id": candidate["id"], "source": codex._source(candidate["source"]),
-                                            "cli_version": candidate["cli_version"], "agent_path": candidate["agent_path"]})
-                if identity is None:
-                    continue
-                cursor, lineage = candidate["id"], set()
-                while cursor != session_ref:
-                    if cursor in lineage or len(lineage) >= 64:
-                        break
-                    lineage.add(cursor)
-                    parent = conn.execute("SELECT source FROM threads WHERE id=? AND cwd=?", (cursor, project)).fetchone()
-                    source = codex._source(parent["source"]) if parent else None
-                    cursor = codex._object(codex._object(codex._object(source).get("subagent")).get("thread_spawn")).get("parent_thread_id")
-                    if not codex.valid_thread_ref(cursor):
-                        break
-                if cursor == session_ref:
-                    matches.append(identity)
-            if len(matches) != 1 or matches[0]["native_agent_ref"] in used_ids:
-                raise ContentHashMismatch("the native inventory cannot uniquely map a canonical identity inside this root/project")
-            identity = matches[0]
-            used_ids.add(identity["native_agent_ref"])
-            raw_status = agent.get("agent_status")
-            status = ("ACTIVE" if raw_status == "running" else "INACTIVE" if isinstance(raw_status, dict)
-                      and set(raw_status) == {"completed"} else "UNKNOWN")
-            members.append({"native_agent_ref": identity["native_agent_ref"], "agent_path": path,
-                            "native_parent_ref": identity["native_parent_ref"], "native_depth": identity["native_depth"],
-                            "runtime_status": status})
-        if session_ref not in used_ids:
-            raise ContentHashMismatch("a complete native inventory must include its root")
-        conn.execute("COMMIT")
-    finally:
-        conn.close()
+    req_paths = {a.get("agent_name") for a in agents if isinstance(a, dict) and isinstance(a.get("agent_name"), str)}
+    project, rows = codex.list_project_threads(home, session_ref, client=client, timeout=5, required_paths=req_paths)
+    if not isinstance(project, str):
+        raise ResourceDenied("the native inventory has no independently attributed project")
+    by_id = {r["id"]: r for r in rows}
+    by_path: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        if r.get("agent_path"):
+            by_path.setdefault(r["agent_path"], []).append(r)
+    used_paths, used_ids = set(), set()
+    for agent in agents:
+        if not isinstance(agent, dict):
+            raise ContentHashMismatch("a native inventory member has an unsupported field schema")
+        path = agent.get("agent_name")
+        if not isinstance(path, str) or path in used_paths or not (path == "/root" or path.startswith("/root/")):
+            raise ContentHashMismatch("native inventory canonical identities are missing or duplicated")
+        used_paths.add(path)
+        candidates = ([by_id[session_ref]] if session_ref in by_id else []) if path == "/root" else by_path.get(path, [])
+        matches = []
+        for candidate in candidates:
+            if candidate["cli_version"] not in codex.VERIFIED_VERSIONS:
+                continue
+            identity = codex._identity({"id": candidate["id"], "source": codex._source(candidate["source"]),
+                                        "cli_version": candidate["cli_version"], "agent_path": candidate["agent_path"]})
+            if identity is None:
+                continue
+            cursor, lineage = candidate["id"], set()
+            while cursor != session_ref:
+                if cursor in lineage or len(lineage) >= 64:
+                    break
+                lineage.add(cursor)
+                parent = by_id.get(cursor)
+                source = codex._source(parent["source"]) if parent else None
+                cursor = codex._object(codex._object(codex._object(source).get("subagent")).get("thread_spawn")).get("parent_thread_id")
+                if not codex.valid_thread_ref(cursor):
+                    break
+            if cursor == session_ref:
+                matches.append(identity)
+        if len(matches) != 1 or matches[0]["native_agent_ref"] in used_ids:
+            raise ContentHashMismatch("the native inventory cannot uniquely map a canonical identity inside this root/project")
+        identity = matches[0]
+        used_ids.add(identity["native_agent_ref"])
+        raw_status = agent.get("agent_status")
+        status = ("ACTIVE" if raw_status == "running" else "INACTIVE" if isinstance(raw_status, dict)
+                  and set(raw_status) == {"completed"} else "UNKNOWN")
+        members.append({"native_agent_ref": identity["native_agent_ref"], "agent_path": path,
+                        "native_parent_ref": identity["native_parent_ref"], "native_depth": identity["native_depth"],
+                        "runtime_status": status})
+    if session_ref not in used_ids:
+        raise ContentHashMismatch("a complete native inventory must include its root")
     evidence = {**call, **observed, "call_id": call_id, "namespace": "collaboration", "tool": "list_agents",
                 "source_native_ref": session_ref, "host_version": record.host_version,
                 "turn_id": packet["turn_id"], "context_line": packet["context_line"],

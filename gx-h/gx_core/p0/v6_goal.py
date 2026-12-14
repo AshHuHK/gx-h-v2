@@ -24,39 +24,24 @@ _EFFORT_COMMON_GUIDANCE = (
     "All efforts share PI-granted permissions and budget, with no fixed tool count, channel count, or required order."
 )
 
-EFFORT_PROTEIN_DESIGN_TARGETS = {
+EFFORT_TARGETS = {
     "quick": {
-        "min_structures": None,
-        "min_methods_per_stage": None,
-        "min_total_distinct_methods": None,
         "multi_seed": False,
         "beyond_top1": True,
-        "retain_multi_model_structures": True,
-        "min_retained_structures_per_model_run": None,
         "evaluate_before_filtering": True,
         "route_coverage": "focused_primary",
         "sampling_scale": "lean",
     },
     "medium": {
-        "min_structures": None,
-        "min_methods_per_stage": None,
-        "min_total_distinct_methods": None,
         "multi_seed": True,
         "beyond_top1": True,
-        "retain_multi_model_structures": True,
-        "min_retained_structures_per_model_run": None,
         "evaluate_before_filtering": True,
         "route_coverage": "representative_routes",
         "sampling_scale": "representative_diverse",
     },
     "deep": {
-        "min_structures": None,
-        "min_methods_per_stage": None,
-        "min_total_distinct_methods": None,
         "multi_seed": True,
         "beyond_top1": True,
-        "retain_multi_model_structures": True,
-        "min_retained_structures_per_model_run": None,
         "evaluate_before_filtering": True,
         "route_coverage": "broad_routes_and_disagreement",
         "sampling_scale": "broad_until_stable",
@@ -67,45 +52,29 @@ EFFORT_GUIDANCE = {
     "quick": (
         "PI effort=quick: prioritize obtaining the first usable direct evidence on a focused primary route; "
         "keep branching and sampling lean unless an error or key ambiguity prevents a usable answer. "
-        "For protein design or structure prediction/refolding tasks, avoid keeping only a model's top-1 output "
-        "structure: retain multiple model output structures/samples where supported (e.g., full structures/ or "
-        "cohort outputs) and screen them via downstream evaluation rather than pre-truncating to top-1. "
-        "Leave receptor MSA choices to applicable multi-chain methods and task needs, and apply concrete "
-        "numeric sample counts only when an explicit single-run task asks for a specific scale. "
+        "Retain multiple candidate outputs where supported and evaluate before filtering rather than pre-truncating to top-1. "
+        "Apply concrete numeric sample counts only when an explicit run asks for a specific scale. "
         + _EFFORT_COMMON_GUIDANCE
     ),
     "medium": (
         "PI effort=medium: at key choice points that affect outcomes, compare representative complementary "
         "methods, models, or routes and retain diverse candidates rather than narrowing to top-1 only. "
         "For strongly stochastic steps, check result stability across multiple distinct seeds. "
-        "For candidate-generating tasks, explore a representative batch of candidates, screen them with "
-        "task-appropriate metrics, and retain top-performing and representatively diverse candidates for "
-        "re-evaluation. "
-        "For protein-design or refolding tasks (protein, binder, peptide, macrocycle, or enzyme design/refolding): "
-        "compare representative routes where compatible methods exist, do not retain only each model's top-1 "
-        "output structure (retain multiple output structures from structures/ or cohort batches and evaluate "
-        "before filtering), and carry multiple top and diverse candidates forward across distinct seeds. "
-        "Leave receptor MSA decisions to applicable multi-chain methods and task requirements; apply explicit "
-        "sample-count targets only when a specific run explicitly requests scale. "
+        "Explore a representative batch of candidates, evaluate before filtering with task-appropriate metrics, "
+        "and carry top-performing and representatively diverse candidates forward. "
         "When independent methods diverge in ways that affect selection, run targeted controls or ablations. "
+        "Apply explicit numeric sample-count targets only when a run explicitly requests scale. "
         + _EFFORT_COMMON_GUIDANCE
     ),
     "deep": (
         "PI effort=deep: across key choice points, achieve broader coverage of substantively distinct routes, "
         "stochasticity, and model disagreements, and converge once accumulated evidence stabilizes. "
-        "For stochastic steps that affect conclusions, use multiple distinct seeds and broader sampling during "
-        "candidate generation where informative. "
-        "In re-evaluation, cover high-scoring candidates, representatives from distinct routes, and candidates "
-        "where models clearly disagree (do not narrow to top-1 only). "
-        "For protein-design or refolding tasks (protein, binder, peptide, macrocycle, or enzyme design/refolding): "
-        "cover broader complementary generation and refolding routes where compatible methods exist, do not "
-        "retain only each model's top-1 output structure (retain multiple output structures from structures/ "
-        "or cohort batches and evaluate before filtering), and carry top, diverse, and model-disagreement "
-        "candidates forward across distinct seeds until conclusions stabilize. "
-        "Leave receptor MSA decisions to applicable multi-chain methods and task requirements; apply concrete "
-        "numeric sample-count floors only when an explicit single-run task requests specific scale. "
+        "For stochastic steps that affect conclusions, use multiple distinct seeds and broader sampling where informative. "
+        "Evaluate before filtering and carry high-scoring candidates, representatives from distinct routes, and "
+        "candidates where models clearly disagree forward rather than narrowing to top-1 only. "
         "Combine task-appropriate metrics, consensus across independent methods, cross-seed stability, and "
-        "necessary ablations to determine under which conditions conclusions hold. "
+        "necessary ablations to determine under which conditions conclusions hold; apply explicit numeric floors "
+        "only when a run requests specific scale. "
         + _EFFORT_COMMON_GUIDANCE
     ),
 }
@@ -116,7 +85,42 @@ def effort_guidance_for(effort_level: str | None) -> str:
 
 
 def effort_targets_for(effort_level: str | None) -> dict[str, int | bool | str | None]:
-    return dict(EFFORT_PROTEIN_DESIGN_TARGETS.get(str(effort_level or "quick"), EFFORT_PROTEIN_DESIGN_TARGETS["quick"]))
+    return dict(EFFORT_TARGETS.get(str(effort_level or "quick"), EFFORT_TARGETS["quick"]))
+
+
+def short_consultation_guidance(*, use_native_subagent: bool, can_open_module: bool, role: str = "lead") -> str:
+    """Shared commitment-based delegation guidance for Lead and L1 module seats."""
+    if use_native_subagent:
+        reserve = (
+            "Reserve gx_open_module for stage Leads (L1), independent compute/parallel routes, "
+            "cross-pool specialists, or context-independent blind review."
+            if role == "lead"
+            else "You may execute familiar methods and simple checks directly without any waiver reason; "
+                 "reserve gx_open_module for cross-pool specialists, context-independent blind review, "
+                 "or when native subagents are unavailable."
+        )
+        return (
+            "For routine same-pool short checks of original records, method cards, formats, or adapters "
+            "without independent deliverables or context-isolation needs, give a Codex native subagent the "
+            "authorized refs and ask once for plain-text 'answer + citation' with zero formal GX module and "
+            "zero six-field report (invoke gx_flag_counterevidence ONLY if inspecting originals or calibration "
+            "tables reveals substantive counterevidence such as a sample/label swap or measurement error). "
+            + reserve
+        )
+    if can_open_module:
+        prefix = (
+            "Read authorized originals directly or continue an appropriate authorized stage Lead. "
+            if role == "lead"
+            else "You may execute familiar authorized methods and simple checks directly without any waiver reason, "
+                 "or wait only for answers that change your current decision. "
+        )
+        return (
+            prefix
+            + "For quick short lookups needing GX method cards or artifact reads without opening a stage Lead "
+            "or shell L1, call gx_open_module directly with consultation_kind='consultation' (zero GPU quota, "
+            "inline 'answer + citation', zero six-field report, zero closeout block)."
+        )
+    return ""
 
 
 MATERIAL_INPUT_FIELDS = frozenset({"path", "role", "sha256", "acquisition", "media_type"})

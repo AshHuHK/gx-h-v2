@@ -81,7 +81,7 @@ def _linked(conn, definition, child, points, evaluations):
             raise SchemaInvalid("Preserve the nested module slots, questions and join when composing the parent")
     for s in doc["steps"]:
         action = existing[mapping[s["slot"]]]
-        ports = [{"input":inputs[p["input"]]} if "input" in p else {"step":mapping[p["step"]],"output":p["output"]}
+        ports = [{"input": inputs[p["input"]]} if "input" in p else ({"authorized_lookup": p["authorized_lookup"]} if "authorized_lookup" in p else {"step": mapping[p["step"]], "output": p["output"]})
                  for p in s["inputs"]]
         outputs = {o["name"]:o for o in action["outputs"]}
         if (any(action[k] != s[k] for k in ("capability","method_digest","parameters"))
@@ -189,15 +189,22 @@ def step_input_match(step, spec, *, conn=None, parents=None, bindings=None, node
 
     edges = capability_contract.spec_input_edges(spec)
     saved_inputs = step["inputs"]
+    actual_roles = [e.role for e in edges] if (spec.get("input_edges") or spec.get("input_role_order")) else None
+    saved_roles = step.get("input_role_order")
+    saved_origins = step.get("input_edge_origins")
+    # Pre-bind named requests omit only saved authorized_lookup slots (re-resolved by validate_node).
+    if len(edges) != len(saved_inputs) and saved_roles is not None and actual_roles is not None:
+        keep = [
+            i for i, p in enumerate(saved_inputs)
+            if not ("authorized_lookup" in p and (saved_origins is None or (i < len(saved_origins) and saved_origins[i] == "authorized_lookup")))
+        ]
+        if len(keep) == len(edges) and len(keep) < len(saved_inputs):
+            saved_inputs = [saved_inputs[i] for i in keep]
+            saved_roles = [saved_roles[i] for i in keep]
+            if saved_origins is not None:
+                saved_origins = [saved_origins[i] for i in keep]
     if len(edges) != len(saved_inputs):
         return False, "The adopted stage must use the saved dependency and input slots", {}
-
-    actual_roles = (
-        [e.role for e in edges]
-        if (spec.get("input_edges") or spec.get("input_role_order"))
-        else None
-    )
-    saved_roles = step.get("input_role_order")
     if saved_roles is not None:
         if actual_roles != list(saved_roles):
             return (
@@ -210,7 +217,6 @@ def step_input_match(step, spec, *, conn=None, parents=None, bindings=None, node
                     "actual_roles": actual_roles,
                 },
             )
-        saved_origins = step.get("input_edge_origins")
         if saved_origins is not None:
             actual_origins = [e.origin for e in edges]
             if actual_origins != list(saved_origins):
@@ -268,6 +274,11 @@ def step_input_match(step, spec, *, conn=None, parents=None, bindings=None, node
         ref = edges[i].ref
         if "step" in p:
             if parents is not None and ref != parents.get(p["step"]):
+                return False, "Bind the stage's named materials and data ports to this Goal", {}
+        elif "authorized_lookup" in p:
+            if edges[i].origin != "authorized_lookup" or edges[i].role != p["authorized_lookup"]:
+                return False, "Bind the stage's authorized_lookup slot from this Goal's authorized evidence", {}
+            if not ref or (nodes is not None and ref in nodes):
                 return False, "Bind the stage's named materials and data ports to this Goal", {}
         elif "input" in p:
             if bindings is not None:

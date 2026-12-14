@@ -742,6 +742,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             watch_citations=watch_citations,
             node_role_orders=node_role_orders,
             node_input_edges=node_input_edges,
+            event_cursor=task["event_cursor"],
         )
     except SchemaInvalid as exc:
         if scope_info is not None:
@@ -1013,6 +1014,24 @@ def _apply_ops(conn, plan, decision_ref, module, decision_facts):
         if spec["op"] == "open_branch":
             conn.execute("INSERT INTO v6_branches(branch_id,run_id,decision_ref,spec_json) VALUES(?,?,?,?)",
                          (spec["branch"], run_id, decision_ref, ids.canonical_json(spec)))
+            hyp_text, href = spec.get("hypothesis"), spec.get("hypothesis_ref")
+            if isinstance(hyp_text, str) and hyp_text.strip() and isinstance(href, str):
+                auto_hid = v6_graph.auto_branch_hypothesis_id(run_id, spec["branch"])
+                if href == f"{auto_hid}@1" and not conn.execute("SELECT 1 FROM hypotheses WHERE hypothesis_id=?", (auto_hid,)).fetchone():
+                    now = clock.now_iso()
+                    doc = {"schema": "gx.v6.branch_hypothesis/1", "hypothesis_id": auto_hid, "revision": 1,
+                           "statement": hyp_text.strip(), "branch_id": spec["branch"], "decision_id": decision_ref,
+                           "decision_ref": decision_ref, "status": "PROPOSED"}
+                    conn.execute("INSERT OR IGNORE INTO hypotheses(hypothesis_id,run_id,head_revision,created_by,created_at) VALUES(?,?,1,?,?)",
+                                 (auto_hid, run_id, plan.thread_id, now))
+                    conn.execute("INSERT OR IGNORE INTO hypothesis_revisions(hypothesis_id,revision,parent_revision,document_json,sha256,"
+                                 "author_principal,author_task_id,proposal_id,created_at) VALUES(?,1,NULL,?,?,?,?,?,?)",
+                                 (auto_hid, ids.canonical_json(doc), ids.sha256_of_obj(doc), plan.thread_id,
+                                  plan.request["decision_task_id"], decision_ref, now))
+                    store.append_event(conn, run_id=run_id, kind="v6.branch.hypothesis_registered", actor=plan.thread_id,
+                                       subject_kind="hypothesis", subject_id=auto_hid, new_revision=1,
+                                       payload={"hypothesis_id": auto_hid, "revision": 1, "branch_id": spec["branch"],
+                                                "decision_id": decision_ref, "schema": "gx.v6.branch_hypothesis/1"})
     for item in plan.resolved_ops:
         spec, digest = item["spec"], item["op_digest"]
         op = spec["op"]

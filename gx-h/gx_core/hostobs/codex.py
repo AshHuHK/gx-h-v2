@@ -10,13 +10,14 @@ has been destroyed. This reader deliberately supplies no native termination proo
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import re
 import sqlite3
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from ..domain import clock, ids
 from .record import Record, Turn
@@ -462,6 +463,92 @@ def _state_path(config_root: Path) -> Path:
     return config_root / "state_5.sqlite"
 
 
+@contextmanager
+def open_host_state(config_root: str | Path | None = None, *, timeout: float = 1) -> Iterator[sqlite3.Connection]:
+    """Single read-only reader for the pinned Codex host state store."""
+    root = (Path(config_root) if config_root is not None else Path.home() / ".codex").resolve()
+    conn = sqlite3.connect(_state_path(root).as_uri() + "?mode=ro", uri=True, timeout=timeout)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        yield conn
+    finally:
+        conn.close()
+
+
+def resolve_rollout_paths(
+    config_root: str | Path | None, thread_ids: Iterable[str], *, client: Any = None, timeout: float = 1, strict: bool = False,
+) -> dict[str, Path]:
+    """Resolve rollout paths protocol-first (App Server thread/read), falling back to pinned host state."""
+    root = (Path(config_root) if config_root is not None else Path.home() / ".codex").resolve()
+    sessions = root / "sessions"
+    wanted = [tid for tid in dict.fromkeys(thread_ids) if isinstance(tid, str) and tid]
+    resolved: dict[str, Path] = {}
+    if client is not None and hasattr(client, "request"):
+        for tid in wanted:
+            try:
+                raw = ((client.request("thread/read", {"threadId": tid, "includeTurns": False}) or {}).get("thread") or {}).get("path")
+                if isinstance(raw, str) and raw and (p := Path(raw).resolve(strict=strict)).is_relative_to(sessions):
+                    resolved[tid] = p
+            except Exception:
+                continue
+    if missing := [tid for tid in wanted if tid not in resolved]:
+        with open_host_state(root, timeout=timeout) as host:
+            for tid, raw in host.execute(f"SELECT id, rollout_path FROM threads WHERE id IN ({','.join('?' for _ in missing)})", tuple(missing)):
+                if isinstance(raw, str) and raw and (p := Path(raw).resolve(strict=strict)).is_relative_to(sessions):
+                    resolved[tid] = p
+    return resolved
+
+
+_ALL_THREAD_SOURCE_KINDS = (
+    "cli", "vscode", "exec", "appServer",
+    "subAgent", "subAgentReview", "subAgentCompact", "subAgentThreadSpawn", "subAgentOther",
+)
+
+
+def list_project_threads(
+    config_root: str | Path | None, session_ref: str, *, client: Any = None, timeout: float = 5,
+    required_paths: Iterable[str] | None = None,
+) -> tuple[str | None, list[dict[str, Any]]]:
+    """Read root project cwd and threads protocol-first (thread/read + thread/list), falling back to host state."""
+    root = (Path(config_root) if config_root is not None else Path.home() / ".codex").resolve()
+    needed_paths = {p for p in (required_paths or ()) if isinstance(p, str) and p and p != "/root"}
+    if client is not None and hasattr(client, "request"):
+        try:
+            rth = (client.request("thread/read", {"threadId": session_ref, "includeTurns": False}) or {}).get("thread") or {}
+            project = rth.get("cwd")
+            if isinstance(project, str) and project:
+                items, cursor = [], None
+                while True:
+                    params = {"cwd": project, "limit": 256, "sourceKinds": list(_ALL_THREAD_SOURCE_KINDS),
+                              **({"cursor": cursor} if cursor else {})}
+                    page = client.request("thread/list", params) or {}
+                    data = page.get("data") or ()
+                    items.extend(data)
+                    cursor = page.get("nextCursor")
+                    if not cursor or not data:
+                        break
+                rows = [{"id": t.get("id"), "source": t.get("source"), "cli_version": t.get("cliVersion") or t.get("cli_version"),
+                         "agent_path": t.get("agentPath") or t.get("agent_path")} for t in items if isinstance(t, dict)]
+                observed_paths = {r["agent_path"] for r in rows if isinstance(r.get("agent_path"), str)}
+                if (any(r["id"] == session_ref for r in rows)
+                        and all(r["id"] == session_ref or r["agent_path"] for r in rows)
+                        and needed_paths <= observed_paths):
+                    return project, rows
+        except Exception:
+            pass
+    with open_host_state(root, timeout=timeout) as conn:
+        conn.execute("BEGIN")
+        root_row = conn.execute("SELECT cwd FROM threads WHERE id=?", (session_ref,)).fetchone()
+        if root_row is None or not isinstance(root_row["cwd"], str):
+            conn.execute("COMMIT")
+            return None, []
+        project = root_row["cwd"]
+        rows = [dict(r) for r in conn.execute("SELECT id,source,cli_version,agent_path FROM threads WHERE cwd=?", (project,))]
+        conn.execute("COMMIT")
+        return project, rows
+
+
 def read_worker(
     session_ref: str, agent_ref: str | None = None, *, config_root: str | Path | None = None,
 ) -> Record:
@@ -482,42 +569,39 @@ def read_worker(
     if not valid_thread_ref(session_ref) or not valid_thread_ref(target):
         return refuse("no valid native Codex session/worker ids were supplied")
     root = (Path(config_root) if config_root is not None else Path.home() / ".codex").resolve()
-    connection: sqlite3.Connection | None = None
     try:
-        connection = sqlite3.connect(_state_path(root).as_uri() + "?mode=ro", uri=True, timeout=5)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA query_only=ON")
-        connection.execute("BEGIN")
-        columns = {row["name"] for row in connection.execute("PRAGMA table_info(threads)")}
-        cwd_column = "cwd" if "cwd" in columns else "NULL AS cwd"
-        query = "SELECT id,rollout_path,source,cli_version,agent_path," + cwd_column + " FROM threads WHERE id=?"
-        row = connection.execute(query, (target,)).fetchone()
-        root_row = connection.execute(query, (session_ref,)).fetchone()
-        if row is None or root_row is None:
-            return refuse("the Host holds no matching root/worker record")
-        row, root_row = dict(row), dict(root_row)
-        if row["cli_version"] not in VERIFIED_VERSIONS or root_row["cli_version"] not in VERIFIED_VERSIONS:
-            return refuse("this Codex Host database version is not verified by the reader")
-        project, worker_project = _text(root_row["cwd"], 4096), _text(row["cwd"], 4096)
-        project_verified = project is not None and worker_project is not None
-        if not project_verified:
-            return refuse("the Host database has no readable project attribution; no rollout was opened")
-        if not Path(worker_project).resolve().is_relative_to(Path(project).resolve()):
-            # Refuse before opening a worker record of a different project.
-            return refuse("the worker's Host project is outside this native root's project")
-        lineage: set[str] = set()
-        cursor = target
-        while cursor != session_ref:
-            if cursor in lineage or len(lineage) >= 64:
-                return refuse("the native parent chain is cyclic or too deep")
-            lineage.add(cursor)
-            entry = connection.execute("SELECT source FROM threads WHERE id=?", (cursor,)).fetchone()
-            source = _source(entry["source"]) if entry else None
-            cursor = _object(_object(_object(source).get("subagent")).get("thread_spawn")).get("parent_thread_id")
-            if not valid_thread_ref(cursor):
-                return refuse("the worker does not belong to this native session tree")
-        edge = connection.execute("SELECT parent_thread_id,status FROM thread_spawn_edges WHERE child_thread_id=?", (target,)).fetchone()
-        connection.execute("COMMIT")
+        with open_host_state(root, timeout=5) as connection:
+            connection.execute("BEGIN")
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(threads)")}
+            cwd_column = "cwd" if "cwd" in columns else "NULL AS cwd"
+            query = "SELECT id,rollout_path,source,cli_version,agent_path," + cwd_column + " FROM threads WHERE id=?"
+            row = connection.execute(query, (target,)).fetchone()
+            root_row = connection.execute(query, (session_ref,)).fetchone()
+            if row is None or root_row is None:
+                return refuse("the Host holds no matching root/worker record")
+            row, root_row = dict(row), dict(root_row)
+            if row["cli_version"] not in VERIFIED_VERSIONS or root_row["cli_version"] not in VERIFIED_VERSIONS:
+                return refuse("this Codex Host database version is not verified by the reader")
+            project, worker_project = _text(root_row["cwd"], 4096), _text(row["cwd"], 4096)
+            project_verified = project is not None and worker_project is not None
+            if not project_verified:
+                return refuse("the Host database has no readable project attribution; no rollout was opened")
+            if not Path(worker_project).resolve().is_relative_to(Path(project).resolve()):
+                # Refuse before opening a worker record of a different project.
+                return refuse("the worker's Host project is outside this native root's project")
+            lineage: set[str] = set()
+            cursor = target
+            while cursor != session_ref:
+                if cursor in lineage or len(lineage) >= 64:
+                    return refuse("the native parent chain is cyclic or too deep")
+                lineage.add(cursor)
+                entry = connection.execute("SELECT source FROM threads WHERE id=?", (cursor,)).fetchone()
+                source = _source(entry["source"]) if entry else None
+                cursor = _object(_object(_object(source).get("subagent")).get("thread_spawn")).get("parent_thread_id")
+                if not valid_thread_ref(cursor):
+                    return refuse("the worker does not belong to this native session tree")
+            edge = connection.execute("SELECT parent_thread_id,status FROM thread_spawn_edges WHERE child_thread_id=?", (target,)).fetchone()
+            connection.execute("COMMIT")
         path = Path(row["rollout_path"]).resolve()
         if not path.is_relative_to(root / "sessions"):
             return refuse("the Host record points outside its sessions directory")
@@ -549,9 +633,6 @@ def read_worker(
         return record
     except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
         return refuse(f"the Host record could not be verified ({type(exc).__name__})")
-    finally:
-        if connection is not None:
-            connection.close()
 
 
 def observe_native(

@@ -96,7 +96,7 @@ class Overview(unittest.TestCase):
         self.assertNotIn("claim_overview", self.packet([], 4096, extra_data="x"*10000))
         self.assertNotIn("claim_overview", self.packet([check("a")]))
         self.assertNotIn("claim_overview", self.packet([check("a")], 4096,
-                                                       harness_policy=harness_policy.LEGACY_VERSION))
+                                                       harness_policy="gx.harness/2"))
         self.assertNotIn("claim_overview", self.packet([{"proof": "x"*20000}]))
 
     def test_historical_measurement_guides_retrieval_without_granting_a_receipt(self):

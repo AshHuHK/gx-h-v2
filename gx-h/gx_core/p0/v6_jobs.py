@@ -155,6 +155,85 @@ def _roles(method, count, named_roles=None):
     return roles
 
 
+def _validate_contract_inputs(mc, method, spec, *, has_custom_bind: bool) -> None:
+    """Validate declared input roles against the compiled MethodContract without truncating by count."""
+    inputs, spec_edges, role_order = spec["inputs"], spec.get("input_edges"), spec.get("input_role_order")
+    if isinstance(spec_edges, list) and len(spec_edges) == len(inputs):
+        roles = [str(e.get("role") or "") for e in spec_edges]
+    elif isinstance(role_order, list) and len(role_order) == len(inputs):
+        roles = [str(r) for r in role_order]
+    else:
+        if has_custom_bind and any(not s.required for s in mc.fixed_slots):
+            min_req = sum(1 for s in mc.fixed_slots if s.required)
+            if (mc.grouped_inputs is None and min_req <= len(inputs) <= len(mc.fixed_slots)) or (
+                mc.grouped_inputs is not None and len(inputs) >= min_req + mc.grouped_inputs.min_count
+            ):
+                return
+        _roles(method, len(inputs), role_order)
+        return
+    fixed_order = list(mc.ordered_fixed_roles)
+    if len(set(roles)) != len(roles):
+        raise SchemaInvalid(f"Duplicate input role in {mc.capability_version}: {roles}",
+                            details={"reason": "duplicate_input_role", "capability": mc.capability_version, "declared_input_roles": fixed_order})
+    grouped = [r for r in roles if r not in set(fixed_order)]
+    if grouped:
+        if mc.grouped_inputs is None or any(not manifest.GROUPED_ROLE.fullmatch(r) for r in grouped):
+            raise SchemaInvalid(f"Unknown input role(s) {grouped} for {mc.capability_version}; expected roles {fixed_order}",
+                                details={"reason": "unknown_input_role", "capability": mc.capability_version, "declared_input_roles": fixed_order, "unknown_roles": grouped})
+        if not (mc.grouped_inputs.min_count <= len(grouped) <= mc.grouped_inputs.max_count):
+            raise SchemaInvalid(f"{mc.capability_version} requires {mc.grouped_inputs.min_count}–{mc.grouped_inputs.max_count} grouped inputs; got {len(grouped)}",
+                                details={"reason": "grouped_inputs_out_of_range", "capability": mc.capability_version})
+    elif mc.grouped_inputs is not None and mc.grouped_inputs.min_count > 0:
+        raise SchemaInvalid(f"{mc.capability_version} requires {mc.grouped_inputs.min_count}–{mc.grouped_inputs.max_count} grouped inputs",
+                            details={"reason": "grouped_inputs_out_of_range", "capability": mc.capability_version})
+    if missing := [s.role for s in mc.fixed_slots if s.required and s.role not in set(roles)]:
+        raise SchemaInvalid(f"Capability requires missing input role(s) {missing} (ordered input roles: {fixed_order})",
+                            details={"reason": "missing_input_role", "role": missing[0], "missing_roles": missing, "declared_input_roles": fixed_order, "input_count": len(inputs)})
+
+
+def _sync_authorized_lookup_spec(spec, method, actual_bindings, edge_origins) -> None:
+    """Atomically synchronize (inputs, input_role_order, input_edges, input_ports) after authorized_lookup binding."""
+    lookup_roles = [r for r in _ordered_roles(method, actual_bindings) if edge_origins.get(r) == "authorized_lookup"]
+    if not lookup_roles:
+        return
+    old_inputs = list(spec.get("inputs") or ())
+    old_ports = {int(p["index"]): str(p["output"]) for p in (spec.get("input_ports") or ())
+                 if isinstance(p, dict) and type(p.get("index")) is int and isinstance(p.get("output"), str)}
+    raw_edges, role_order = spec.get("input_edges"), spec.get("input_role_order")
+    if (isinstance(raw_edges, list) and len(raw_edges) == len(old_inputs)) or (isinstance(role_order, list) and len(role_order) == len(old_inputs)):
+        existing = (
+            {e["role"]: (i, dict(e)) for i, e in enumerate(raw_edges) if isinstance(e, dict) and isinstance(e.get("role"), str)}
+            if isinstance(raw_edges, list) and len(raw_edges) == len(old_inputs)
+            else {str(r): (i, {"role": str(r), "ref": str(old_inputs[i]), "seq": i, "origin": "explicit", **({"output": old_ports[i]} if i in old_ports else {})})
+                  for i, r in enumerate(role_order)}
+        )
+        synced, new_ports = [], []
+        for new_idx, role in enumerate(_ordered_roles(method, {**existing, **{r: actual_bindings[r] for r in lookup_roles}})):
+            if role in existing:
+                old_idx, edge = existing[role]
+                synced.append(edge)
+                if (out_name := edge.get("output") or old_ports.get(old_idx)) is not None:
+                    new_ports.append({"index": new_idx, "output": out_name})
+            elif role in actual_bindings:
+                synced.append({"role": role, "ref": str(actual_bindings[role]), "seq": -1, "origin": "authorized_lookup"})
+        spec["inputs"], spec["input_role_order"], spec["input_edges"] = [e["ref"] for e in synced], [e["role"] for e in synced], synced
+        if "input_ports" in spec or new_ports:
+            spec["input_ports"] = new_ports
+        return
+    ordered = [r for r in _ordered_roles(method, actual_bindings) if r in actual_bindings]
+    new_inputs = [str(actual_bindings[r]) for r in ordered]
+    if new_inputs != old_inputs:
+        spec["inputs"] = new_inputs
+        if "input_ports" in spec:
+            exp_idx, remapped = 0, []
+            for i, role in enumerate(ordered):
+                if (edge_origins or {}).get(role, "explicit") == "explicit":
+                    if exp_idx in old_ports:
+                        remapped.append({"index": i, "output": old_ports[exp_idx]})
+                    exp_idx += 1
+            spec["input_ports"] = remapped
+
+
 def _ordered_roles(method, bound):
     """Fixed slots in contract order, followed by grouped/extra roles in exact call order (never alphabetical)."""
     declared = [role for role in manifest.ordered_input_roles(method) if role in bound]
@@ -252,6 +331,22 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
             raise SchemaInvalid("Input is not an intact artifact in this Run")
     parameters = manifest.effective_parameters(method, spec["parameters"])
     provider = goal_plugins.method(conn, run_id, capability, module_binding=local)
+    portable_sha = shipped.portable_digest(view["bundle"]) if isinstance(view, dict) and view.get("bundle") else None
+    mc = compiled_contract(
+        conn, run_id, capability, method,
+        portable_sha256=portable_sha, module_binding=local, provider=provider,
+    )
+    if not mc.fixed_slots and mc.grouped_inputs is None and spec["inputs"]:
+        raise SchemaInvalid(
+            f"{capability} takes no input artifacts; supply inputs=[]",
+            details={
+                "reason": "unexpected_inputs",
+                "capability": capability,
+                "declared_input_roles": [],
+                "input_count": len(spec["inputs"]),
+                "correction": "Set inputs=[] for this capability.",
+            },
+        )
     if provider and provider.validate:
         ctx = v6_method_context.MethodContext(conn, run_id, spec["inputs"])
         try:
@@ -262,7 +357,7 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
             v6_method_context.annotate_parameters(exc, method, parameters)
             raise
     else:
-        _roles(method, len(spec["inputs"]), spec.get("input_role_order"))
+        _validate_contract_inputs(mc, method, spec, has_custom_bind=bool(provider and provider.bind))
         names = manifest.parameter_names(method)
         try:
             if set(parameters) != set(names):
@@ -296,6 +391,7 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
                 input_role_order=spec.get("input_role_order"), input_edges=spec.get("input_edges"),
             )
             edge_origins = {r: (e.origin or "explicit") for r, e in preflight_edges.items()}
+            _sync_authorized_lookup_spec(spec, method, actual_bindings, edge_origins)
             bound_roles, bound_refs = _explicit_bound_ports(method, actual_bindings, edge_origins)
         except SchemaInvalid as error:
             # Only an omitted material with no current matches may still be
@@ -903,12 +999,8 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
         if condition_inputs is not None:
             condition_inputs.update({role: ctx.condition_inputs[ref] for role, ref in bound.items()
                                      if ref in ctx.condition_inputs})
-        # Freeze a uniquely selected visible material as an ordinary explicit node input.
-        # Formal dispatch rechecks it with the original plugin and artifact identity.
-        if ctx.matched_refs:
-            for ref in bound.values():
-                if ref in ctx.matched_refs and ref not in refs:
-                    refs.append(ref)
+        # Do NOT mutate caller's refs in place (which would desync input_role_order/input_edges).
+        # validate_node atomically synchronizes (inputs, input_role_order, input_edges) via edge_origins.
     else:
         if caller_edges is not None:
             bound = {

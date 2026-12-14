@@ -150,41 +150,8 @@ def describe_refresh(conn, brief, events):
 
 
 def _prediction_overview(brief):
-    """Index frozen registrations without deriving a joint verdict or new citations."""
-    from . import harness_policy
-    if brief.get("scope") != "run" or brief.get("harness_policy") != harness_policy.VERSION:
-        return None, []
-    rows = []
-    for claim in brief.get("claims", ()):
-        maturity = claim.get("maturity") or {}
-        prediction = (maturity.get("registration") or {}).get("prediction")
-        if not prediction:
-            continue
-        metric = (prediction.get("method") or {}).get("metric_id") or prediction["observable"]
-        row = {"claim_revision_id": claim["claim_revision_id"], "metric_id": metric,
-               "direction": maturity["direction"], "stage": maturity["stage"]}
-        if prediction.get("external_endpoint"):
-            from .report_view import external_qualifiers
-            row["external_endpoint"] = external_qualifiers(prediction)
-            if prediction.get("measurement_schema"):
-                row["measurement_schema"] = prediction["measurement_schema"]
-        if maturity.get("preexisting_result"):
-            row["preexisting_result"] = True
-        if maturity.get("disputed_extractions"):
-            row["disputed"] = True
-        if claim.get("decision_scope"):
-            row["decision_scope"] = claim["decision_scope"]
-        rows.append((row, claim))
-    if not rows:
-        return None, []
-    priority = {"opposed": 0, "mixed": 1, "undetermined": 2, "supported": 3}
-    rows.sort(key=lambda pair: (priority.get(pair[0]["direction"], 2),
-                                pair[0]["metric_id"], pair[0]["claim_revision_id"]))
-    return {"total": len(brief["claims"]), "registered": len(rows), "shown": 0,
-            "directions": Counter(row["direction"] for row, _ in rows),
-            "with_gaps": sum(bool(c["maturity"].get("gaps")) for _, c in rows),
-            "without_result": sum(not c["maturity"].get("results") for _, c in rows),
-            "checks": []}, rows
+    from . import object_envelope
+    return object_envelope.project_claim_overview(brief)
 
 
 def _prediction_detail(row, claim):

@@ -58,16 +58,15 @@ def _root_path(config_root: Path | None) -> Path:
     return (config_root if config_root is not None else Path.home() / ".codex").resolve()
 
 
-def _path(config_root: Path | None, native: str) -> Path:
+def _path(config_root: Path | None, native: str, *, client: Any = None) -> Path:
     root = _root_path(config_root)
-    with sqlite3.connect((root / "state_5.sqlite").as_uri() + "?mode=ro", uri=True, timeout=1) as conn:
-        row = conn.execute("SELECT rollout_path FROM threads WHERE id=?", (native,)).fetchone()
-    if row is None:
+    try:
+        resolved = codex.resolve_rollout_paths(root, (native,), client=client, timeout=1, strict=True).get(native)
+    except OSError:
+        resolved = None
+    if resolved is None:
         _deny("native thread has no Host-owned record")
-    path = Path(row[0]).resolve(strict=True)
-    if not path.is_relative_to(root / "sessions"):
-        _deny("native thread record is outside the Host session root")
-    return path
+    return resolved
 
 
 def _literal_event(ctx: Ctx, command: str, args: dict[str, Any]) -> bool:

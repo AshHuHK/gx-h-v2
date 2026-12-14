@@ -101,9 +101,29 @@ class GoalMethod:
     science_contract: Callable | None = None
 
 
+def _freeze_subagent_access(raw: Any) -> Mapping[str, Any] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        raw = {"access": raw}
+    if not isinstance(raw, Mapping) or (set(raw) - {"access", "denied_args", "denied_reason"}):
+        raise ValueError("subagent_access must be an access string or mapping of access/denied_args/denied_reason")
+    access = raw.get("access")
+    if access not in ("read_only", "append_under_parent", "seat_only"):
+        raise ValueError("subagent_access.access must be 'read_only', 'append_under_parent', or 'seat_only'")
+    denied = raw.get("denied_args", ())
+    if not isinstance(denied, (list, tuple, set, frozenset)) or not all(isinstance(k, str) and k for k in denied):
+        raise ValueError("subagent_access.denied_args must be a list of non-empty argument names")
+    reason = raw.get("denied_reason", "subagent_argument_not_allowed")
+    if not isinstance(reason, str) or not reason:
+        raise ValueError("subagent_access.denied_reason must be a non-empty string")
+    return MappingProxyType({"access": access, "denied_args": tuple(sorted(set(denied))), "denied_reason": reason})
+
+
 @dataclass(frozen=True, slots=True)
 class GoalToolContribution(ToolContribution):
     capability: str
+    subagent_access: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,12 +257,13 @@ class _GoalMethods(_Registrar[str, GoalMethod]):
 
 
 class _GoalTools(_Registrar[str, GoalToolContribution]):
-    def register(self, *, name, capability, schema, handler, description=""):
+    def register(self, *, name, capability, schema, handler, description="", subagent_access=None):
         _parse_capability_version(capability)
         _name(name, "Goal tool name")
         if not callable(handler) or not isinstance(description, str) or not isinstance(schema, Mapping) or schema.get("type") != "object":
             raise ValueError("A Goal tool needs a handler, description and object input schema")
-        self._add(name, GoalToolContribution(name, _copy_schema(schema, freeze=True), handler, description, capability))
+        policy = _freeze_subagent_access(subagent_access)
+        self._add(name, GoalToolContribution(name, _copy_schema(schema, freeze=True), handler, description, capability, policy))
 
 
 class _ResearchModules(_Registrar):

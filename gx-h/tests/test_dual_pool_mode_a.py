@@ -718,25 +718,24 @@ class DualPoolAndModeATests(unittest.TestCase):
                 self.assertEqual(handoff_entry["handoff_state"], "LEAD_ADOPTED")
                 self.assertIn("27-aa signal-peptide offset", handoff_entry["finding_excerpt"])
 
+                # Domain-agnostic handoff evidence preserves authorized artifact SHAs without
+                # recursive biology key-guessing inside gx_core/p0/seat_routing.py.
                 constraints = handoff_entry["structured_constraints"]
-                self.assertEqual(constraints["target_spec_ref"], "gxa_target_spec_1")
-                self.assertEqual(constraints["hotspot_residues"], ["A:88", "A:92", "A:115"])
-                self.assertEqual(constraints["forbidden_residues"], ["A:160", "A:206", "A:237"])
-                self.assertEqual(constraints["numbering"], {"signal_peptide_offset": 27, "chain": "A"})
-                self.assertEqual(constraints["residue_offset"], 27)
-                self.assertEqual(constraints["closure_type"], "head_to_tail_amide")
                 self.assertEqual(constraints["artifact_shas"], {"gxa_target_spec_1": spec_sha})
                 self.assertNotIn("gxa_ungranted_secret", constraints["artifact_shas"])
+                for legacy_bio_key in ("hotspot_residues", "forbidden_residues", "signal_peptide_offset", "closure_type"):
+                    self.assertNotIn(legacy_bio_key, constraints)
 
                 # Holdout safety: gxa_target_spec_1 is pinned, while ungranted gxa_rep_1 & gxa_ungranted_secret are NOT
                 self.assertIn("gxa_target_spec_1", header["pinned_evidence_refs"])
                 self.assertNotIn("gxa_rep_1", header["pinned_evidence_refs"])
                 self.assertNotIn("gxa_ungranted_secret", header["pinned_evidence_refs"])
 
-                # Extra context merged cleanly without mutating downstream_brief keys
+                # Extra context merged cleanly without mutating downstream_brief keys; intents separated from hypotheses
                 self.assertNotIn("research_intents", downstream_brief)
                 self.assertNotIn("research_topic_findings", downstream_brief)
-                self.assertEqual(header["active_hypotheses"][0]["id"], "route_distal_groove")
+                self.assertEqual(header["active_intents"][0]["id"], "route_distal_groove")
+                self.assertEqual(header["active_hypotheses"], [])
                 self.assertEqual(header["high_water_topics"][0]["topic"], "numbering_crosswalk")
                 self.assertIn("-27 residues", header["high_water_topics"][0]["excerpt"])
                 self.assertEqual(header["high_water_topics"][0]["source_refs"], ["gxa_target_spec_1"])
@@ -785,8 +784,8 @@ class DualPoolAndModeATests(unittest.TestCase):
                 self.assertEqual(len(mod_hdr["signed_module_handoffs"]), 1)
                 self.assertEqual(mod_hdr["signed_module_handoffs"][0]["pool_id"], "oauth")
                 self.assertEqual(
-                    mod_hdr["signed_module_handoffs"][0]["structured_constraints"]["target_spec_ref"],
-                    "gxa_target_spec_1",
+                    mod_hdr["signed_module_handoffs"][0]["structured_constraints"]["artifact_shas"].get("gxa_target_spec_1"),
+                    spec_sha,
                 )
                 self.assertIn("gxa_target_spec_1", mod_hdr["pinned_evidence_refs"])
                 self.assertNotIn("gxa_rep_1", mod_hdr["pinned_evidence_refs"])
@@ -937,14 +936,11 @@ class DualPoolAndModeATests(unittest.TestCase):
                     "materials": [{"artifact_ref": "gxa_ts_final", "role": "gx_target_spec", "name": "target-spec.json"}],
                     "evidence_refs": ["gxa_ts_draft", "gxa_ts_final"],
                 }
-                header = seat_routing.build_pinned_handoff_header(conn, rid, "module:mod_design_lg", brief)
+                header = seat_routing.build_pinned_handoff_header(
+                    conn, rid, "module:mod_design_lg", brief
+                )
                 self.assertEqual(len(header["signed_module_handoffs"]), 1)
                 c = header["signed_module_handoffs"][0]["structured_constraints"]
-                self.assertEqual(c["target_spec_ref"], "gxa_ts_final")
-                self.assertEqual(c["forbidden_residues_count"], 387)
-                self.assertEqual(c["hotspot_residues_count"], 4)
-                self.assertEqual(c["forbidden_clearance_angstrom"], 4.0)
-                self.assertTrue(c["forbidden_residues"])
                 self.assertEqual(c["artifact_shas"].get("gxa_ts_final"), final_sha)
                 self.assertEqual(len(header["active_hypotheses"]), 1)
                 self.assertEqual(header["active_hypotheses"][0]["id"], "br_hyp_1")

@@ -299,7 +299,7 @@ def _pending_claim(path: Path, native_ref: str, invocation: Invocation,
 
 
 def verified_pending_invocation(actual: Invocation, packet: codex.NativeObservation, *,
-                                config_root: Path | None = None) -> dict[str, Any] | None:
+                                config_root: Path | None = None, client: Any = None) -> dict[str, Any] | None:
     """The current Host exec call and the actual applied packet must name one turn.
 
     Called only with backend reader products. The command is matched in memory, never
@@ -319,12 +319,8 @@ def verified_pending_invocation(actual: Invocation, packet: codex.NativeObservat
         return None
     root = (config_root if config_root is not None else Path.home() / ".codex").resolve()
     try:
-        with sqlite3.connect((root / "state_5.sqlite").as_uri() + "?mode=ro", uri=True, timeout=1) as host:
-            found = host.execute("SELECT rollout_path FROM threads WHERE id=?", (actual.native_agent_ref,)).fetchone()
-        if found is None:
-            return None
-        path = Path(found[0]).resolve()
-        if not path.is_relative_to(root / "sessions"):
+        path = codex.resolve_rollout_paths(root, (actual.native_agent_ref,), client=client, timeout=1).get(actual.native_agent_ref)
+        if path is None:
             return None
         pending = {}
         current_context = None
@@ -415,7 +411,7 @@ def _root_session(conn: sqlite3.Connection, run_id: str) -> str | None:
 
 def _read_binding(conn: sqlite3.Connection, *, run_id: str, task_id: str, subject: str,
                   native_ref: str, config_root: Path | None = None,
-                  issued_attempt: int | None = None) -> dict[str, Any] | None:
+                  issued_attempt: int | None = None, client: Any = None) -> dict[str, Any] | None:
     expected, session = _contract(conn, run_id, task_id, subject), _root_session(conn, run_id)
     if expected is None or session is None or not codex.valid_thread_ref(native_ref) or native_ref == session:
         return None
@@ -429,12 +425,10 @@ def _read_binding(conn: sqlite3.Connection, *, run_id: str, task_id: str, subjec
                                    native_agent_ref=observed.native_parent_ref, config_root=root)
     if not creator.readable:
         return None
-    with sqlite3.connect((root / "state_5.sqlite").as_uri() + "?mode=ro", uri=True, timeout=1) as host:
-        paths = dict(host.execute("SELECT id,rollout_path FROM threads WHERE id IN (?,?)",
-                                 (observed.native_parent_ref, native_ref)))
-    parent_path, child_path = Path(paths[observed.native_parent_ref]).resolve(), Path(paths[native_ref]).resolve()
-    if not all(path.is_relative_to(root / "sessions") for path in (parent_path, child_path)):
+    paths = codex.resolve_rollout_paths(root, (observed.native_parent_ref, native_ref), client=client, timeout=1)
+    if observed.native_parent_ref not in paths or native_ref not in paths:
         return None
+    parent_path, child_path = paths[observed.native_parent_ref], paths[native_ref]
     cause = _dispatch(parent_path, observed.native_parent_ref, native_ref, observed.agent_path, expected)
     if cause is None:
         from .codex_opaque_dispatch import read_authorized_binding

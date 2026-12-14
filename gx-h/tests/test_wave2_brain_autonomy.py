@@ -3842,11 +3842,11 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         autonomous convergence without rigid counts, and survive brief pagination."""
         from gx_core.p0 import v62_lead
 
-        # 1) Developer instructions direct Lead to effort_guidance and multi-structure retention before screening
+        # 1) Developer instructions direct Lead to effort_guidance and domain-neutral candidate pool retention before screening
         self.assertIn("effort_guidance", v6_native.RESEARCH_INSTRUCTIONS)
         self.assertIn("effort_guidance", v6_native.RUN_CLOSE_INSTRUCTIONS)
-        self.assertIn("do not keep only a model's top-1 output structure", v6_native.RESEARCH_INSTRUCTIONS)
-        self.assertIn("retain multiple output structures from each model run", v6_native.RUN_CLOSE_INSTRUCTIONS)
+        self.assertIn("do not keep only a single top-1 candidate output", v6_native.RESEARCH_INSTRUCTIONS)
+        self.assertIn("retain the full candidate pool", v6_native.RUN_CLOSE_INSTRUCTIONS)
 
         # 2) Live working-plan briefs populate tier-specific effort_guidance for quick, medium, deep
         briefs = {}
@@ -3864,56 +3864,50 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
             self.assertIn("no fixed tool count, channel count, or required order", guidance)
             briefs[effort] = (study, brief)
 
-        # quick: focused primary route, lean sampling, still retains multiple model structures before filtering
+        # quick: focused primary route, lean sampling, domain-agnostic (zero hardcoded biology prose)
         quick_text = briefs["quick"][1]["effort_guidance"]
         self.assertIn("focused primary route", quick_text)
-        self.assertIn("avoid keeping only a model's top-1 output structure", quick_text)
-        self.assertIn("receptor MSA", quick_text)
+        self.assertIn("evaluate before filtering", quick_text)
+        for domain_term in ("protein", "macrocycle", "enzyme", "receptor MSA"):
+            self.assertNotIn(domain_term, quick_text.lower())
         quick_targets = v6_goal.effort_targets_for("quick")
-        self.assertTrue(quick_targets["retain_multi_model_structures"])
         self.assertTrue(quick_targets["evaluate_before_filtering"])
-        self.assertIsNone(quick_targets["min_structures"])
+        self.assertTrue(quick_targets["beyond_top1"])
 
-        # medium: qualitative representative routes, diverse candidates, multi-seed stability, no rigid 50/3 counts
+        # medium: qualitative representative routes, diverse candidates, multi-seed stability, domain-agnostic
         med = briefs["medium"][1]["effort_guidance"]
         self.assertIn("representative complementary methods, models, or routes", med)
         self.assertIn("multiple distinct seeds", med)
         self.assertIn("representative batch of candidates", med)
         self.assertIn("top-performing and representatively diverse candidates", med)
         self.assertIn("targeted controls or ablations", med)
-        self.assertIn("do not retain only each model's top-1 output structure", med)
         self.assertIn("evaluate before filtering", med)
-        self.assertIn("receptor MSA", med)
         self.assertIn("explicitly requests scale", med)
         self.assertNotIn(">=50", med)
         self.assertNotIn(">=3 distinct", med)
+        for domain_term in ("protein", "macrocycle", "enzyme", "receptor MSA"):
+            self.assertNotIn(domain_term, med.lower())
         med_targets = v6_goal.effort_targets_for("medium")
-        self.assertIsNone(med_targets["min_structures"])
-        self.assertIsNone(med_targets["min_methods_per_stage"])
         self.assertTrue(med_targets["multi_seed"])
         self.assertTrue(med_targets["beyond_top1"])
-        self.assertTrue(med_targets["retain_multi_model_structures"])
         self.assertTrue(med_targets["evaluate_before_filtering"])
 
-        # deep: qualitative broad coverage of routes/stochasticity/disagreement + convergence, no rigid 100/7 counts
+        # deep: qualitative broad coverage of routes/stochasticity/disagreement + convergence, domain-agnostic
         deep = briefs["deep"][1]["effort_guidance"]
         self.assertIn("broader coverage of substantively distinct routes, stochasticity, and model disagreements", deep)
         self.assertIn("converge once accumulated evidence stabilizes", deep)
         self.assertIn("high-scoring candidates, representatives from distinct routes, and candidates where models clearly disagree", deep)
         self.assertIn("consensus across independent methods, cross-seed stability, and necessary ablations", deep)
         self.assertIn("under which conditions conclusions hold", deep)
-        self.assertIn("do not retain only each model's top-1 output structure", deep)
-        self.assertIn("evaluate before filtering", deep)
-        self.assertIn("receptor MSA", deep)
+        self.assertIn("Evaluate before filtering", deep)
         self.assertIn("requests specific scale", deep)
         self.assertNotIn(">=100", deep)
         self.assertNotIn(">6 distinct", deep)
+        for domain_term in ("protein", "macrocycle", "enzyme", "receptor MSA"):
+            self.assertNotIn(domain_term, deep.lower())
         deep_targets = v6_goal.effort_targets_for("deep")
-        self.assertIsNone(deep_targets["min_structures"])
-        self.assertIsNone(deep_targets["min_total_distinct_methods"])
         self.assertTrue(deep_targets["multi_seed"])
         self.assertTrue(deep_targets["beyond_top1"])
-        self.assertTrue(deep_targets["retain_multi_model_structures"])
         self.assertTrue(deep_targets["evaluate_before_filtering"])
 
         # 3) Compact paginated delivery preserves effort_guidance intact while staying within brief_bytes

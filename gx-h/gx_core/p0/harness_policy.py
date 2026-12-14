@@ -1,10 +1,9 @@
 """Freeze the research control contract independently of scientific evidence grading."""
-LEGACY_VERSION = "gx.harness/2"
 VERSION = "gx.harness/3"
 
 
 def enabled(snapshot):
-    return (snapshot or {}).get("harness_policy") in (LEGACY_VERSION, VERSION)
+    return (snapshot or {}).get("harness_policy") == VERSION
 
 
 def version(conn, run_id):
@@ -14,12 +13,11 @@ def version(conn, run_id):
     return row[0] if row is not None else None
 
 
-def active(conn, run_id):
-    return version(conn, run_id) in (LEGACY_VERSION, VERSION)
-
-
 def current(conn, run_id):
     return version(conn, run_id) == VERSION
+
+
+active = current
 
 
 def named_method_inputs(snapshot):
@@ -36,8 +34,26 @@ def allow_equivalence(decision_body):
             variant["properties"]["equivalent_to"] = {"type": "string", "minLength": 1}
 
 
+_HYPOTHESIS_REF_SCHEMA = {"type": ["string", "object"], "minLength": 1}
+
+
+def allow_branch_hypothesis_refs(decision_body):
+    """Allow explicit hypothesis_ref / hypothesis_refs bindings on open_branch (private copy)."""
+    for variant in decision_body["properties"]["ops"]["items"]["oneOf"]:
+        if variant["properties"]["op"]["const"] == "open_branch":
+            variant["properties"]["hypothesis_ref"] = _HYPOTHESIS_REF_SCHEMA
+            variant["properties"]["hypothesis_refs"] = {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": True,
+                "items": _HYPOTHESIS_REF_SCHEMA,
+            }
+    return decision_body
+
+
 def inferable_fields(decision_body):
     """Project the caller-owned draft schema; selected inputs are checked before Job admission."""
+    allow_branch_hypothesis_refs(decision_body)
     for variant in decision_body["properties"]["ops"]["items"]["oneOf"]:
         kind = variant["properties"]["op"]["const"]
         field = {"add_node": "inputs", "close_run": "reason", "open_intent": "intent"}.get(kind)

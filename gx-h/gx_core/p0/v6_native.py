@@ -93,15 +93,13 @@ COMPACT_INSTRUCTIONS = (
 
 
 _DELEGATION_EXAMPLES = (
-    " This delegation principle applies across protein/macrocycle design, refolding, evaluation, enzyme research, "
-    "literature, and data analysis; simple tasks handled directly require no waiver reason. "
+    " This delegation principle applies across computational design, verification, literature, and data analysis; "
+    "simple tasks handled directly require no waiver reason. "
 )
 _STRUCTURE_GUIDANCE = (
-    "For protein design and structure prediction/refolding tasks, do not keep only a model's top-1 output structure "
-    "(e.g., ranked_0, top-candidate, best-design, or single-sample output): configure multi-model, multi-sample, or "
-    "multi-seed generation where supported, retain multiple output structures from each model run (such as full "
-    "structures/ or cohort batches), and pass that multi-structure pool into downstream evaluation and QC before "
-    "screening and final selection. "
+    "For generative and predictive modeling tasks, do not keep only a single top-1 candidate output: "
+    "configure multi-model, multi-sample, or multi-seed generation where supported, retain the full candidate pool "
+    "from each run, and pass that pool into downstream evaluation and QC before screening and final selection. "
 )
 _RESEARCH_INSTRUCTIONS = (
     "You lead this research. The PI sets the question, constraints and explicit commitments. "
@@ -447,22 +445,13 @@ def decision_instructions(packet, *, granted_tools, tools, use_v2, pool_id, seat
                     and bool(packet.get("effort_guidance"))
                     and packet["effort_guidance"] == v6_goal.effort_guidance_for(packet.get("research_effort")))
         instructions = _lead_instructions(CLOSE in granted_tools, full_guidance_delivered=complete)
-        if use_v2:
-            instructions += (
-                " For short checks of original records, method cards, formats or adapters, give a same-pool "
-                "Codex native subagent the authorized refs and ask once for plain-text 'answer + citation' with "
-                "zero formal GX module and zero six-field report (invoke gx_flag_counterevidence ONLY if inspecting "
-                "originals/calibration tables reveals substantive counterevidence such as sample/label swap or "
-                "coordinate error). Reserve gx_open_module for stage Leads (L1), independent compute/parallel routes, "
-                "cross-pool specialists, or isolated blind review."
-            )
-        elif pool_id == pools.KIMI_POOL and v62_native.OPEN in granted_tools:
-            instructions += (
-                " Read authorized originals directly or continue an appropriate authorized stage Lead. "
-                "For quick short lookups needing GX method cards or artifact reads without opening a stage Lead "
-                "or shell L1, call gx_open_module directly with consultation_kind='consultation' (zero GPU quota, "
-                "inline answer + citation, zero six-field report, zero closeout block)."
-            )
+        consult = v6_goal.short_consultation_guidance(
+            use_native_subagent=bool(use_v2),
+            can_open_module=(pool_id == pools.KIMI_POOL and v62_native.OPEN in granted_tools),
+            role="lead",
+        )
+        if consult:
+            instructions += " " + consult
         if packet.get("pi_quantity_scope", {}).get("status") == "pending":
             instructions += (
                 " For explicit PI minima, declare each exact quote and count in pi_quantities in the first "

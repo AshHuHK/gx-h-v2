@@ -100,6 +100,7 @@ def validate_body(decision, *, measurement_branch=None, lead_routes=False, reint
     body = with_governing_adoption(decision_schema())
     if lead_routes:
         body = v6_routes.with_operations(body, reinterpretation=reinterpretation)
+        harness_policy.allow_branch_hypothesis_refs(body)
     if equivalence:
         harness_policy.allow_equivalence(body)
     _shape(decision, body, measurement_branch=measurement_branch)
@@ -143,8 +144,52 @@ def _aliases(operations, request_key):
     return aliases
 
 
+def parse_hypothesis_ref(raw, *, field="hypothesis_ref"):
+    from . import object_envelope
+    return object_envelope.parse_hypothesis_ref(raw, field=field)
+
+
+def auto_branch_hypothesis_id(run_id, branch_id):
+    return "hyp_" + ids.sha256_of_obj(["gx.v6.branch_hypothesis/1", run_id, branch_id])[:24]
+
+
+def _resolve_branch_hypotheses(conn, run_id, spec, *, branch_id, op_index, event_cursor=None, visible_refs=None, scope=None):
+    """Validate explicit hypothesis_ref/hypothesis_refs via shared visibility helper or plan auto-registration."""
+    from . import object_envelope
+    raw_items = ([(f"ops[{op_index}].hypothesis_ref", spec["hypothesis_ref"])] if "hypothesis_ref" in spec else []) + [
+        (f"ops[{op_index}].hypothesis_refs[{i}]", item) for i, item in enumerate(spec.get("hypothesis_refs", ()))
+    ]
+    if raw_items:
+        parsed, seen = [], set()
+        for field, raw in raw_items:
+            hid, rev = parse_hypothesis_ref(raw, field=field)
+            if (hid, rev) in seen:
+                continue
+            status, _doc = object_envelope.check_hypothesis_revision_visibility(
+                conn, run_id, hid, rev, as_of_seq=event_cursor, visible_refs=visible_refs, scope=scope
+            )
+            if status == "unknown":
+                raise SchemaInvalid(f"Unknown hypothesis reference {hid}@{rev} in this Run",
+                                    details={"field": field, "reason": "unknown_hypothesis_ref", "hypothesis_ref": f"{hid}@{rev}"})
+            if status == "not_visible_at_cursor":
+                raise ScopeDenied(f"Hypothesis revision {hid}@{rev} is not yet visible at this decision cursor",
+                                  details={"field": field, "reason": "hypothesis_revision_not_visible", "hypothesis_ref": f"{hid}@{rev}"})
+            if status == "scope_denied":
+                raise ScopeDenied(f"Hypothesis revision {hid}@{rev} is outside this seat's authorized evidence scope",
+                                  details={"field": field, "reason": "hypothesis_revision_not_authorized", "hypothesis_ref": f"{hid}@{rev}"})
+            seen.add((hid, rev))
+            parsed.append({"hypothesis_id": hid, "revision": rev})
+        spec["hypothesis_refs"] = parsed
+        spec["hypothesis_ref"] = f"{parsed[0]['hypothesis_id']}@{parsed[0]['revision']}"
+        return
+    if isinstance(spec.get("hypothesis"), str) and spec["hypothesis"].strip() and harness_policy.current(conn, run_id):
+        hid = auto_branch_hypothesis_id(run_id, branch_id)
+        spec["hypothesis_ref"], spec["hypothesis_refs"] = f"{hid}@1", [{"hypothesis_id": hid, "revision": 1}]
+
+
 def compile_graph(conn, request, previous, visible_refs, capabilities, *, module=None, module_jobs=None,
-                  pending_bindings=None, watch_citations=(), node_role_orders=None, node_input_edges=None):
+                  pending_bindings=None, watch_citations=(), node_role_orders=None, node_input_edges=None,
+                  event_cursor=None):
     from . import v6_jobs
 
     scope, run_id = request["scope"], request["run_id"]
@@ -202,6 +247,10 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
             raise SchemaInvalid("Conflicting operations target the same subject")
         changed.add(target)
         if op == "open_branch":
+            _resolve_branch_hypotheses(
+                conn, run_id, spec, branch_id=branch, op_index=index,
+                event_cursor=event_cursor, visible_refs=visible_refs, scope=scope,
+            )
             branches[branch] = dict(spec, state="OPEN")
         elif op == "add_node":
             if spec["capability"] not in capabilities:
@@ -264,9 +313,6 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
                 raise ScopeDenied("Node input was not granted in this decision context", details={
                     "node": spec["node"], "input_index": index,
                     "correction": "Use a visible artifact reference or a declared upstream node."})
-        if spec["node"] in staged_definitions:
-            from . import recipe_stages
-            recipe_stages.verify_commission(conn, run_id, staged_definitions[spec["node"]], spec, nodes)
         try:
             minimum = v6_jobs.validate_node(
                 conn,
@@ -285,6 +331,10 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
             exc.details.setdefault("node", decision["ops"][item["source_index"]]["node"])
             exc.details.setdefault("capability", spec["capability"])
             raise
+        if spec["node"] in staged_definitions:
+            from . import recipe_stages
+            recipe_stages.verify_commission(conn, run_id, staged_definitions[spec["node"]], spec, nodes)
+        nodes[spec["node"]] = dict(spec, state="ACTIVE")
         if module_jobs is not None:
             module_jobs.append((spec, minimum))
     for node, spec in nodes.items():

@@ -160,6 +160,9 @@ def prepare(conn, run_id, arguments):
         dependencies = {node_slots[dep] for dep in spec["depends_on"]}
         for edge in spec_edges:
             ref = edge.ref
+            if edge.origin == "authorized_lookup" and ref not in external:
+                selected.append({"authorized_lookup": edge.role})
+                continue
             if ref in node_slots:
                 _, producer, _, inventory = proofs[ref]
                 name = edge.output
@@ -336,6 +339,8 @@ def _calibration_match(conn, run_id, step, bindings, source):
     v6_jobs.confirmed_result_identity(conn, source["node_id"], proof)
     if method["manifest"].get("weights"):
         return False  # A model Job is a new measurement unless its full calibration environment can be compared.
+    if any("authorized_lookup" in port or "input" not in port for port in step["inputs"]):
+        return False  # Symbolic authorized_lookup slots must re-resolve on target (run_on_target).
     original = json.loads(conn.execute("SELECT identity_json FROM v6_job_attempts WHERE node_id=?",
                                        (source["node_id"],)).fetchone()[0])
     original.pop("independent_node", None)
@@ -464,11 +469,17 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
             raise ScopeDenied(f"The target Goal needs the saved method {cap} at its exact release digest")
         inputs, ports = [], []
         for index, src in enumerate(step["inputs"]):
-            if "input" in src:
+            if "authorized_lookup" in src:
+                inputs.append(None)
+            elif "input" in src:
                 inputs.append(bindings[src["input"]])
             else:
                 inputs.append(alias[src["step"]])
                 ports.append({"index": index, "output": src["output"]})
+        if any(x is None for x in inputs) and not step.get("input_role_order"):
+            keep = {old: new for new, old in enumerate(i for i, v in enumerate(inputs) if v is not None)}
+            inputs = [inputs[i] for i in keep]
+            ports = [{"index": keep[p["index"]], "output": p["output"]} for p in ports if p["index"] in keep]
         ops.append({"op": "add_node", "node": alias[step["slot"]], "branch": branch,
                     "capability": cap, "parameters": step["parameters"], "inputs": inputs,
                     "depends_on": [alias[d] for d in step["depends_on"] if d != skipped], "question": step["question"],
@@ -533,7 +544,11 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
             }
             ordered_items = []
             for idx, (role, ref) in enumerate(zip(roles, op["inputs"], strict=True)):
-                if isinstance(origins, list) and idx < len(origins) and str(origins[idx]).startswith("default_from:"):
+                if isinstance(origins, list) and idx < len(origins) and (
+                    str(origins[idx]).startswith("default_from:") or origins[idx] == "authorized_lookup"
+                ):
+                    continue
+                if ref is None:
                     continue
                 item = {"role": role, "ref": ref}
                 if idx in port_map:

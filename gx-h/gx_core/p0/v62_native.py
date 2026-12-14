@@ -187,24 +187,15 @@ def module_instructions(brief, *, native_v2_available=None, pool_id=None, seat_c
     if (OPEN in tools and mod_depth == 1 and not is_consultation and not is_readonly_diag
             and mod_meta.get("communication") != "isolated" and seat_category != "evidence_audit"
             and brief.get("module_id") != "evidence_audit"):
+        from . import v6_goal
         use_native_short = (native_v2_available is True) or (native_v2_available is None and pool_id != "kimi")
-        if use_native_short:
-            instructions.append(
-                "For routine same-pool short lookups (checking method cards, repos, adapters, field formats, or pitfalls), "
-                "prefer a Codex native subagent: ask once and receive plain-text 'answer + citation' directly with zero "
-                "formal GX module and zero six-field report (invoke gx_flag_counterevidence ONLY if inspecting originals or "
-                "calibration tables reveals substantive counterevidence such as a sample/label swap or coordinate error). "
-                "You may execute familiar methods and simple checks directly without any waiver reason; reserve "
-                "gx_open_module for cross-pool specialists, isolated blind review, or when native subagents are unavailable."
-            )
-        else:
-            instructions.append(
-                "You may execute familiar authorized methods and simple checks directly without any waiver reason, or use "
-                "gx_open_module ({question, expected_output, input_refs}, consultation_kind='consultation', zero GPU quota) "
-                "for lightweight short-answer lookups that return inline 'answer + citation' without a six-field report. "
-                "Wait only for answers that change your current decision; if slots are full, inspect materials directly "
-                "or advance independent jobs."
-            )
+        consult = v6_goal.short_consultation_guidance(
+            use_native_subagent=use_native_short,
+            can_open_module=True,
+            role="module",
+        )
+        if consult:
+            instructions.append(consult)
     if brief.get("predecessor_handoff"):
         instructions.append("Your brief carries predecessor_handoff summarizing the prior finalized module's report "
                             "and guidance history; build directly on its findings and cited report_ref.")
@@ -281,7 +272,7 @@ def query_tool(brief):
         },
         "object_tag": {
             "type": "string",
-            "description": "Optional cross-activity biological object tag filter (e.g. cyclic_peptide, 环肽, enzyme, 酶).",
+            "description": "Optional cross-activity domain object tag filter declared by installed plugins.",
         },
     })
     if brief.get("scope") == "run" and brief.get("pi_method_scope"):
@@ -453,7 +444,7 @@ def open_tool(brief):
             "Installed module identity, or ad_hoc for a researcher with this focus and delivery (version 1)."}
     fields.update(
         researcher={"type": "string", "minLength": 1, "description": "Responsible researcher or role for this assignment."},
-        deliverable_stage={"type": "string", "minLength": 1, "description": "Deliverable stage owned by this sub-Lead (e.g. macrocycle_design, refolding, evaluation, or another domain stage)."},
+        deliverable_stage={"type": "string", "minLength": 1, "description": "Deliverable stage owned by this sub-Lead (e.g. design, compute, evaluation, review, or another declared stage)."},
         consultation_kind={"enum": ["consultation", "critical_dependency"], "description": "Set 'consultation' from Run Lead (L0, zero-nesting without a shell L1) or Stage Lead (L1 -> L2) for a zero-GPU lightweight short-answer lookup whose ordinary completion delivers inline and does not block Run closeout."},
         method_choices={"type": "array", "uniqueItems": True, "items": {"type":"string", "minLength":1},
                         "description":"Optional ceiling on the methods this instance may select. Inherits its eligible choices when omitted."},

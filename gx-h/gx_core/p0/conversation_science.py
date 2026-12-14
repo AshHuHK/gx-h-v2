@@ -40,36 +40,29 @@ def _goal_version_at(conn, rid, cursor, fallback_version):
     return fallback_version
 
 
-def _module_status_at(conn, rid, module_id, cursor):
-    row = conn.execute(
-        """SELECT kind, new_state, json_extract(payload_json, '$.status') AS reported_status
-           FROM events WHERE run_id=? AND subject_id=? AND event_id<=?
+def _module_statuses_at(conn, rid, cursor):
+    statuses = {}
+    for row in conn.execute(
+        """SELECT subject_id, kind, new_state, json_extract(payload_json, '$.status') AS reported_status
+           FROM events WHERE run_id=? AND event_id<=?
              AND kind IN ('v62.module.reported', 'v62.module.invalidated', 'v62.module.cancelled')
-           ORDER BY event_id DESC LIMIT 1""",
-        (rid, module_id, cursor),
-    ).fetchone()
-    if not row:
-        return "OPEN"
-    if row["kind"] == "v62.module.reported":
-        return row["reported_status"] or "REPORTED"
-    return row["new_state"] or ("STALE" if row["kind"] == "v62.module.invalidated" else "CANCELLED")
-
-
-def _branch_status_at(conn, rid, branch_id, cursor):
-    row = conn.execute(
-        """SELECT kind, new_state FROM events
-           WHERE run_id=? AND subject_id=? AND event_id<=?
-             AND kind IN ('v6.branch.stop_requested', 'v6.branch.stopped')
-           ORDER BY event_id DESC LIMIT 1""",
-        (rid, branch_id, cursor),
-    ).fetchone()
-    if not row:
-        return "OPEN"
-    return row["new_state"] or ("STOPPING" if row["kind"] == "v6.branch.stop_requested" else "STOPPED")
+           ORDER BY event_id ASC""",
+        (rid, cursor),
+    ):
+        mid = row["subject_id"]
+        if mid:
+            statuses[mid] = (
+                (row["reported_status"] or "REPORTED") if row["kind"] == "v62.module.reported"
+                else (row["new_state"] or ("STALE" if row["kind"] == "v62.module.invalidated" else "CANCELLED"))
+            )
+    return statuses
 
 
 def _routes(conn, rid, version, cursor, *, current):
+    from . import object_envelope
     result = {}
+    mod_statuses = {} if current else _module_statuses_at(conn, rid, cursor)
+    branch_statuses = {} if current else object_envelope.branch_statuses_at(conn, rid, cursor)
     for row in conn.execute("""SELECT m.branch_id,m.scope,m.module_instance_id,m.focus,m.expected_delivery,
                m.round,m.status,e.event_id,e.actor FROM v62_modules m JOIN events e ON e.run_id=m.run_id
                AND e.kind='v62.module.opened' AND e.subject_id=m.module_instance_id
@@ -77,7 +70,7 @@ def _routes(conn, rid, version, cursor, *, current):
                             (rid, version, cursor)):
         item = dict(row)
         if not current:
-            item["status"] = _module_status_at(conn, rid, row["module_instance_id"], cursor)
+            item["status"] = mod_statuses.get(row["module_instance_id"], "OPEN")
         result[row["branch_id"]] = item
     for row in conn.execute("""SELECT b.branch_id,b.spec_json,b.decision_ref,b.status,
                 json_extract(d.receipt_json,'$.event_id') AS event_id FROM v6_branches b
@@ -86,7 +79,7 @@ def _routes(conn, rid, version, cursor, *, current):
                 WHERE b.run_id=? AND t.scope='run' AND t.goal_version=?
                 AND json_extract(d.receipt_json,'$.event_id')<=? ORDER BY d.rowid""", (rid, version, cursor)):
         spec = json.loads(row["spec_json"])
-        status = row["status"] if current else _branch_status_at(conn, rid, row["branch_id"], cursor)
+        status = row["status"] if current else branch_statuses.get(row["branch_id"], "OPEN")
         result[row["branch_id"]] = {"branch_id": row["branch_id"], "scope": "run", "event_id": row["event_id"],
                                     "decision_ref": row["decision_ref"], "hypothesis": spec.get("hypothesis"),
                                     "alternative": spec.get("alternative"), "method_family": spec.get("method_family"),

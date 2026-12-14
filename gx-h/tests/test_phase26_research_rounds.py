@@ -140,7 +140,7 @@ class ResearchRounds(unittest.TestCase):
     def test_policy_only_for_new_medium_and_deep_research(self):
         spec = dict(harness_policy=harness_policy.VERSION, research_effort="deep")
         for change in ({"research_effort": "quick"}, {"historical_replay": True},
-                       {"harness_policy": harness_policy.LEGACY_VERSION}, {"harness_policy": None}):
+                       {"harness_policy": "gx.harness/2"}, {"harness_policy": None}):
             self.assertNotIn("round_policy", v62_catalog._policy({**spec, **change}))
         self.assertTrue(v62_rounds._formal_member({}))
         self.assertTrue(v62_rounds._formal_member({"module_role": "unknown", "consultation_kind": "consultation"}))

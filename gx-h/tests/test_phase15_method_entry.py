@@ -35,7 +35,7 @@ class MethodEntry(unittest.TestCase):
                     self.assertFalse(any("equivalent_to" in v["properties"] for v in variants if v is not node))
                     self.assertNotIn("equivalent_to", node["required"])
                     self.assertIn("add_node.equivalent_to", decision["description"])
-                    for previous in (dict(current, harness_policy=harness_policy.LEGACY_VERSION),
+                    for previous in (dict(current, harness_policy="gx.harness/2"),
                                      dict(current, evidence_policy=v621_policy.V623)):
                         self.assertNotIn("equivalent_to", json.dumps(decision_tool(previous, pool)))
         self.assertNotIn("equivalent_to", json.dumps(v6_graph.decision_schema()))
@@ -74,7 +74,7 @@ class MethodEntry(unittest.TestCase):
                 with self.subTest(scope=scope, pool=pool):
                     current = dict(scope=scope, allowed_tools=[v6_native.DECIDE],
                                    harness_policy=harness_policy.VERSION, evidence_policy=v621_policy.VERSION)
-                    old = dict(current, harness_policy=harness_policy.LEGACY_VERSION)
+                    old = dict(current, harness_policy="gx.harness/2")
                     before = deepcopy(advertised(old, pool))
                     fields = advertised(current, pool)
                     item = fields["inputs"]["items"]

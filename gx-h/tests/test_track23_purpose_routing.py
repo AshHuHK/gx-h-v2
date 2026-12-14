@@ -12,7 +12,7 @@ class PurposeRoutingTests(unittest.TestCase):
         _set_run_mode_a(study.conn, study.run_id, Path(study.roots.cwd))
         cases = [
             ("综述结构预测论文", "综述报告", {}, pools.OAUTH_POOL),
-            ("对矩阵做自举计算", "区间估计", {}, pools.KIMI_POOL),
+            ("对矩阵做自举计算", "区间估计", {"deliverable_stage": "compute"}, pools.KIMI_POOL),
             ("综述结构预测论文", "综述报告", {"seat_category": "compute_design"}, pools.KIMI_POOL),
             ("对矩阵做自举计算", "区间估计", {"deliverable_stage": "review"}, pools.OAUTH_POOL),
         ]

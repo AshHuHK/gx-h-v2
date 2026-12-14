@@ -216,13 +216,24 @@ def dependencies(conn, run, capability, executable, *, module_binding=None):
     if not method or not method.dependencies:
         return {}
 
-    def probe(interpreter, requirements, *, source_digest_key=None):
-        result = environments.probe({"env_id": "goal-method", "kind": "SYSTEM_BINARY",
-                                     "python_executable": interpreter, "requirements": requirements})
+    def probe(interpreter, requirements, *, source_digest_key=None, content_digest_packages=()):
+        digest_pkgs = sorted(requirements) if content_digest_packages is True else sorted(content_digest_packages or ())
+        result = environments.probe(
+            {"env_id": "goal-method", "kind": "SYSTEM_BINARY",
+             "python_executable": interpreter, "requirements": requirements},
+            content_digest_packages=digest_pkgs,
+        )
         if result["status"] != "HEALTHY":
             raise EnvNotReady("The Job interpreter does not meet the method's release requirements",
                               details={"python_executable": interpreter, "reasons": result["reasons"]})
         values = {key: value["installed"] for key, value in result["requirements"].items()}
+        for pkg, digest in sorted((result.get("package_content_sha256") or {}).items()):
+            if not digest:
+                raise EnvNotReady(
+                    f"Cannot compute file content digest for installed package {pkg!r}",
+                    details={"python_executable": interpreter, "package": pkg},
+                )
+            values[f"package_content_sha256:{pkg}"] = digest
         if source_digest_key:
             source = registry.candidate(conn, capability)["manifest"]["source"]
             actual = ids.sha256_of_file(capabilities.resolve_path(source["path"]))
@@ -234,13 +245,16 @@ def dependencies(conn, run, capability, executable, *, module_binding=None):
     return invoke(method.dependencies, capability, executable, probe=probe, _gx_stage="dependencies")
 
 
-def call_tool(conn, name, arguments, *, run_id, task_id, lease_id, context_ref, thread_id, turn_id, call_id):
+def call_tool(conn, name, arguments, *, run_id, task_id, lease_id, context_ref, thread_id, turn_id, call_id,
+              writable=True, actor_thread_id=None, actor_turn_id=None):
     tool = goal.tools(conn, run_id).get(name)
     if not tool:
         raise ScopeDenied(f"Goal has no granted provider for {name}")
+    actor = actor_thread_id or thread_id
     identity = dict(run_id=run_id, task_id=task_id, lease_id=lease_id, context_ref=context_ref,
-                    thread_id=thread_id, turn_id=turn_id, call_id=call_id)
-    key = "v6-goal-tool:" + ids.sha256_of_obj([thread_id, call_id])
+                    thread_id=thread_id, turn_id=turn_id, call_id=call_id,
+                    **({"actor_thread_id": actor_thread_id, "actor_turn_id": actor_turn_id} if actor_thread_id else {}))
+    key = "v6-goal-tool:" + ids.sha256_of_obj([actor, call_id])
     request = {**identity, "tool": name, "arguments": arguments}
     replay = v6_claims.lookup_replay(conn, key, request)
     if replay is not None:
@@ -255,9 +269,11 @@ def call_tool(conn, name, arguments, *, run_id, task_id, lease_id, context_ref, 
     problems = schema.validate(arguments, tool.as_spec()["inputSchema"])
     if problems:
         raise SchemaInvalid(f"Invalid arguments to {name}: " + ", ".join(problems))
-    ctx = MethodContext(conn, run_id, visible, writable=True, tool_capability=tool.capability, authority=authority)
+    ctx = MethodContext(conn, run_id, visible, writable=writable, tool_capability=tool.capability, authority=authority)
     result = invoke(tool.handler, ctx, arguments, _gx_stage="tool")
     if isinstance(result, Evaluation):
+        if not writable:
+            raise ScopeDenied(f"Read-only subagent tool {name} cannot publish Evaluation artifacts")
         if not result.sources or not set(result.sources) <= visible:
             raise ScopeDenied("A retrospective evaluation requires evidence visible in the frozen decision")
         ref = ctx.publish_json(result.folder, result.kind, result.value, source_refs=result.sources,
@@ -271,7 +287,7 @@ def call_tool(conn, name, arguments, *, run_id, task_id, lease_id, context_ref, 
             return idem.response
         authority()
         if isinstance(result, Evaluation):
-            store.append_event(conn, run_id=run_id, kind="v6.evaluation.recorded", actor=thread_id,
+            store.append_event(conn, run_id=run_id, kind="v6.evaluation.recorded", actor=actor,
                                subject_kind="task", subject_id=task_id, evidence_level="EXECUTION_OBSERVED",
                                payload={**identity, "tool": name, "evaluation_ref": ref,
                                         "source_refs": list(result.sources)})

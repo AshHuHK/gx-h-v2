@@ -16,12 +16,13 @@ Design invariants:
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 import json
 import sqlite3
-from typing import Any
+from typing import Any, Mapping
 
-from ..errors import ArtifactNotFound
+from ..errors import ArtifactNotFound, SchemaInvalid
 
 OBJECT_ENVELOPE_SCHEMA = "gx.object_envelope/1"
 HYPOTHESIS_PROJECTION_SCHEMA = "gx.hypothesis_projection/1"
@@ -671,154 +672,286 @@ def project_object(
     raise ArtifactNotFound(f"Artifact {artifact_ref!r} not found in run {run_id!r}")
 
 
+def branch_statuses_at(conn: sqlite3.Connection, run_id: str, as_of_seq: int | None) -> dict[str, str]:
+    """Single O(1)-SQL batch reader for branch lifecycle state at inclusive cursor as_of_seq."""
+    if as_of_seq is None:
+        return {}
+    return {
+        ev["subject_id"]: str(ev["new_state"] or ("STOPPED" if ev["kind"] == "v6.branch.stopped" else "STOPPING"))
+        for ev in conn.execute(
+            "SELECT subject_id, kind, new_state FROM events WHERE run_id=? AND event_id<=? "
+            "AND kind IN ('v6.branch.stop_requested','v6.branch.stopping','v6.branch.stopped') ORDER BY event_id ASC",
+            (run_id, int(as_of_seq)))
+        if ev["subject_id"]
+    }
+
+
+def _hypothesis_doc_authorized(
+    conn: sqlite3.Connection, run_id: str, doc: Any, proposal_id: str | None,
+    visible_refs: set[str] | frozenset[str] | None, *, scope: str | None = None,
+) -> bool:
+    if visible_refs is None:
+        return True
+    if isinstance(proposal_id, str) and proposal_id in visible_refs:
+        return True
+    if not isinstance(doc, Mapping):
+        return False
+    if any(isinstance(doc.get(k), str) and doc[k] in visible_refs for k in ("claim_revision_id", "claim_ref", "decision_ref", "decision_id")):
+        return True
+    ev_refs = doc.get("evidence_refs") or doc.get("source_refs")
+    if isinstance(ev_refs, (list, tuple)) and ev_refs and all(isinstance(r, str) and r in visible_refs for r in ev_refs):
+        return True
+    if scope == "run" and doc.get("schema") == "gx.v6.branch_hypothesis/1" and isinstance(proposal_id, str):
+        row = conn.execute("SELECT t.scope FROM v6_decisions d JOIN v6_decision_tasks t USING(run_id,task_id) WHERE d.run_id=? AND d.decision_ref=?", (run_id, proposal_id)).fetchone()
+        return bool(row and row["scope"] == "run")
+    return False
+
+
+def _summary_only_hypothesis_doc(doc: Any) -> dict[str, Any]:
+    out = {k: doc[k] for k in ("schema", "hypothesis_id", "revision", "statement", "hypothesis", "status", "stage", "scope") if isinstance(doc, Mapping) and k in doc}
+    out["summary_only"] = True
+    return out
+
+
+def check_hypothesis_revision_visibility(
+    conn: sqlite3.Connection, run_id: str, hid: str, rev: int, *,
+    as_of_seq: int | None = None, visible_refs: set[str] | frozenset[str] | None = None, scope: str | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Single canonical cursor + seat visibility predicate shared by adoption and projection."""
+    row = conn.execute(
+        "SELECT r.document_json, r.proposal_id, MIN(e.event_id) AS first_ev "
+        "FROM hypotheses h JOIN hypothesis_revisions r ON r.hypothesis_id=h.hypothesis_id "
+        "LEFT JOIN events e ON e.run_id=h.run_id AND e.subject_id=h.hypothesis_id AND e.new_revision=r.revision "
+        "WHERE h.run_id=? AND h.hypothesis_id=? AND r.revision=? GROUP BY h.hypothesis_id, r.revision",
+        (run_id, hid, int(rev))).fetchone()
+    if row is None:
+        return "unknown", None
+    doc = _loads(row["document_json"], {})
+    if as_of_seq is not None:
+        first_ev = row["first_ev"]
+        if first_ev is None and row["proposal_id"] and _has_table(conn, "v6_decisions"):
+            drow = conn.execute("SELECT json_extract(receipt_json,'$.event_id') FROM v6_decisions WHERE run_id=? AND decision_ref=?", (run_id, row["proposal_id"])).fetchone()
+            first_ev = drow[0] if drow and drow[0] is not None else None
+        if first_ev is None or int(first_ev) > int(as_of_seq):
+            return "not_visible_at_cursor", None
+    return ("ok" if _hypothesis_doc_authorized(conn, run_id, doc, row["proposal_id"], visible_refs, scope=scope) else "scope_denied"), (doc if isinstance(doc, dict) else {})
+
+
+def project_claim_overview(brief: Mapping[str, Any]) -> tuple[dict[str, Any] | None, list[tuple[dict[str, Any], Mapping[str, Any]]]]:
+    """Index frozen claim registrations without deriving a joint verdict or new citations."""
+    from . import harness_policy
+    if brief.get("scope") != "run" or brief.get("harness_policy") != harness_policy.VERSION:
+        return None, []
+    rows: list[tuple[dict[str, Any], Mapping[str, Any]]] = []
+    for claim in brief.get("claims", ()):
+        mat = claim.get("maturity") or {}
+        pred = (mat.get("registration") or {}).get("prediction")
+        if not pred:
+            continue
+        row = {"claim_revision_id": claim["claim_revision_id"], "metric_id": (pred.get("method") or {}).get("metric_id") or pred["observable"],
+               "direction": mat["direction"], "stage": mat["stage"],
+               **({"preexisting_result": True} if mat.get("preexisting_result") else {}),
+               **({"disputed": True} if mat.get("disputed_extractions") else {}),
+               **({"decision_scope": claim["decision_scope"]} if claim.get("decision_scope") else {})}
+        if pred.get("external_endpoint"):
+            from .report_view import external_qualifiers
+            row["external_endpoint"] = external_qualifiers(pred)
+            if pred.get("measurement_schema"):
+                row["measurement_schema"] = pred["measurement_schema"]
+        rows.append((row, claim))
+    if not rows:
+        return None, []
+    prio = {"opposed": 0, "mixed": 1, "undetermined": 2, "supported": 3}
+    rows.sort(key=lambda pair: (prio.get(pair[0]["direction"], 2), pair[0]["metric_id"], pair[0]["claim_revision_id"]))
+    return {"total": len(brief["claims"]), "registered": len(rows), "shown": 0, "directions": Counter(r["direction"] for r, _ in rows),
+            "with_gaps": sum(bool(c["maturity"].get("gaps")) for _, c in rows),
+            "without_result": sum(not c["maturity"].get("results") for _, c in rows), "checks": []}, rows
+
+
 def project_hypotheses(
-    conn: sqlite3.Connection,
-    run_id: str,
-    *,
-    as_of_seq: int | None = None,
+    conn: sqlite3.Connection, run_id: str, *, as_of_seq: int | None = None,
+    visible_refs: set[str] | frozenset[str] | None = None, include_shared_branches: bool = False,
 ) -> dict[str, Any]:
-    """Single canonical cursor-exact read-only hypothesis view over existing tables.
-
-    ZERO new tables: replays `v6_branches`, `v6_nodes`, `events(v6.claim.adopted)`, and
-    `hypotheses` / `hypothesis_revisions` strictly at `as_of_seq`.
-    """
-    from . import conversation_science
-
+    """Single canonical O(1)-SQL cursor-exact hypothesis view over existing tables (zero new tables)."""
     allowed_decisions = _allowed_decisions_at(conn, run_id, as_of_seq) if as_of_seq is not None else None
-    _jobs, _verifs, nodes_by_id = run_jobs_and_receipts_at(conn, run_id, as_of_seq=as_of_seq)
-
+    _, _, nodes_by_id = run_jobs_and_receipts_at(conn, run_id, as_of_seq=as_of_seq)
     nodes_by_branch: dict[str, list[dict[str, Any]]] = {}
     for nid, ninfo in nodes_by_id.items():
         spec = ninfo.get("spec") or {}
         nodes_by_branch.setdefault(ninfo["branch_id"], []).append({
-            "node_id": nid,
-            "capability": ninfo.get("capability"),
-            "status": ninfo["status"],
-            "job_id": ninfo.get("job_id"),
-            "result_ref": ninfo.get("result_ref"),
+            "node_id": nid, "capability": ninfo.get("capability"), "status": ninfo["status"],
+            "job_id": ninfo.get("job_id"), "result_ref": ninfo.get("result_ref"),
             **({"reused_from": ninfo["reused_from"]} if ninfo.get("reused_from") else {}),
-            "question": spec.get("question"),
-            "depends_on": list(spec.get("depends_on") or ()),
+            "question": spec.get("question"), "depends_on": list(spec.get("depends_on") or ()),
             **({"evidence_gate": spec["evidence_gate"]} if isinstance(spec.get("evidence_gate"), dict) else {}),
         })
-
+    bstatus_map = branch_statuses_at(conn, run_id, as_of_seq)
+    _vis = lambda ref: True if visible_refs is None else (isinstance(ref, str) and ref in visible_refs)
+    pinned_hyp_revs: set[tuple[str, int]] = set()
     branches: list[dict[str, Any]] = []
     if _has_table(conn, "v6_branches"):
-        for brow in conn.execute(
-            """SELECT branch_id, decision_ref, spec_json, status, stop_decision_ref
-               FROM v6_branches WHERE run_id=? ORDER BY rowid ASC""",
-            (run_id,),
-        ):
+        for brow in conn.execute("SELECT branch_id, decision_ref, spec_json, status, stop_decision_ref FROM v6_branches WHERE run_id=? ORDER BY rowid ASC", (run_id,)):
             if allowed_decisions is not None and brow["decision_ref"] not in allowed_decisions:
                 continue
-            spec = _loads(brow["spec_json"], {})
-            bnodes = nodes_by_branch.get(brow["branch_id"], [])
-            gates = [
-                {"node_id": n["node_id"], **n["evidence_gate"]}
-                for n in bnodes
-                if isinstance(n.get("evidence_gate"), dict)
-            ]
-            if as_of_seq is not None:
-                bstatus = conversation_science._branch_status_at(conn, run_id, brow["branch_id"], int(as_of_seq))
-                stop_ref = brow["stop_decision_ref"] if brow["stop_decision_ref"] in (allowed_decisions or ()) else None
-            else:
-                bstatus = brow["status"]
-                stop_ref = brow["stop_decision_ref"]
+            spec, bnodes = _loads(brow["spec_json"], {}), nodes_by_branch.get(brow["branch_id"], [])
+            bstatus = bstatus_map.get(brow["branch_id"], "OPEN") if as_of_seq is not None else brow["status"]
+            shared_open = include_shared_branches and not spec.get("module_instance_id") and bstatus == "OPEN"
+            if visible_refs is not None and not (_vis(brow["decision_ref"]) or any(_vis(n.get("result_ref")) for n in bnodes) or shared_open):
+                continue
+            hrefs = _extract_branch_hypothesis_refs(spec)
+            pinned_hyp_revs.update((h["hypothesis_id"], h["revision"]) for h in hrefs)
+            stop_ref = (brow["stop_decision_ref"] if brow["stop_decision_ref"] in (allowed_decisions or ()) else None) if as_of_seq is not None else brow["stop_decision_ref"]
+            hide_nodes = shared_open and not _vis(brow["decision_ref"])
             branches.append({
-                "branch_id": brow["branch_id"],
-                "status": bstatus,
-                "decision_ref": brow["decision_ref"],
-                "stop_decision_ref": stop_ref,
+                "branch_id": brow["branch_id"], "status": bstatus, "decision_ref": brow["decision_ref"], "stop_decision_ref": stop_ref,
                 "hypothesis": spec.get("hypothesis") or spec.get("question") or spec.get("rationale") or "",
-                "module_instance_id": spec.get("module_instance_id"),
-                "node_count": len(bnodes),
-                "nodes": bnodes,
-                "evidence_gates": gates,
+                **({"hypothesis_refs": hrefs} if hrefs else {}), "module_instance_id": spec.get("module_instance_id"),
+                "node_count": 0 if hide_nodes else len(bnodes), "nodes": [] if hide_nodes else bnodes,
+                "evidence_gates": [] if hide_nodes else [{"node_id": n["node_id"], **n["evidence_gate"]} for n in bnodes if isinstance(n.get("evidence_gate"), dict)],
             })
-
     claims: list[dict[str, Any]] = []
-    for erow in conn.execute(
-        """SELECT event_id, subject_id, payload_json
-           FROM events
-           WHERE run_id=? AND kind='v6.claim.adopted' AND (? IS NULL OR event_id<=?)
-           ORDER BY event_id ASC""",
-        (run_id, as_of_seq, as_of_seq),
-    ):
+    for erow in conn.execute("SELECT event_id, subject_id, payload_json FROM events WHERE run_id=? AND kind='v6.claim.adopted' AND (? IS NULL OR event_id<=?) ORDER BY event_id ASC", (run_id, as_of_seq, as_of_seq)):
         payload = _loads(erow["payload_json"], {})
-        if isinstance(payload, dict):
-            claims.append({
-                "event_id": erow["event_id"],
-                "claim_ref": payload.get("claim_ref") or payload.get("claim_revision_id") or erow["subject_id"],
-                "claim_id": payload.get("claim_id") or erow["subject_id"],
-                "level": payload.get("level"),
-                "statement": payload.get("statement") or payload.get("claim"),
-                "evidence_refs": list(payload.get("evidence_refs") or ()),
-                "decision_ref": payload.get("decision_ref"),
-            })
-
-    structured: list[dict[str, Any]] = []
+        if not isinstance(payload, dict):
+            continue
+        ev_refs, cref = list(payload.get("evidence_refs") or ()), payload.get("claim_ref") or payload.get("claim_revision_id")
+        if visible_refs is not None and not (_vis(cref) or _vis(payload.get("decision_ref")) or (ev_refs and all(_vis(r) for r in ev_refs))):
+            continue
+        claims.append({"event_id": erow["event_id"], "claim_ref": cref or erow["subject_id"], "claim_id": payload.get("claim_id") or erow["subject_id"],
+                       "level": payload.get("level"), "statement": payload.get("statement") or payload.get("claim"), "evidence_refs": ev_refs, "decision_ref": payload.get("decision_ref")})
+    structured, pinned_revisions = [], []
     if _has_table(conn, "hypotheses") and _has_table(conn, "hypothesis_revisions"):
-        if as_of_seq is None:
-            for hrow in conn.execute(
-                """SELECT h.hypothesis_id, h.head_revision, h.created_by, h.created_at,
-                          r.revision, r.parent_revision, r.document_json, r.sha256
-                   FROM hypotheses h
-                   JOIN hypothesis_revisions r
-                     ON r.hypothesis_id=h.hypothesis_id AND r.revision=h.head_revision
-                   WHERE h.run_id=? ORDER BY h.rowid ASC""",
-                (run_id,),
-            ):
-                structured.append({
-                    "hypothesis_id": hrow["hypothesis_id"],
-                    "head_revision": int(hrow["revision"]),
-                    "parent_revision": hrow["parent_revision"],
-                    "sha256": hrow["sha256"],
-                    "created_by": hrow["created_by"],
-                    "created_at": hrow["created_at"],
-                    "document": _loads(hrow["document_json"], {}),
-                })
-        else:
-            # Reconstruct the latest revision of each hypothesis recorded in events <= as_of_seq.
-            rev_rows = conn.execute(
-                """SELECT h.hypothesis_id, h.created_by, h.created_at,
-                          r.revision, r.parent_revision, r.document_json, r.sha256,
-                          MAX(e.event_id) AS rev_event_id
-                   FROM hypotheses h
-                   JOIN hypothesis_revisions r ON r.hypothesis_id=h.hypothesis_id
-                   JOIN events e ON e.run_id=h.run_id
-                     AND e.subject_id=h.hypothesis_id
-                     AND e.new_revision=r.revision
-                     AND e.event_id<=?
-                   WHERE h.run_id=?
-                   GROUP BY h.hypothesis_id, r.revision
-                   ORDER BY h.rowid ASC, r.revision DESC""",
-                (int(as_of_seq), run_id),
-            ).fetchall()
-            seen_h: set[str] = set()
-            for hrow in rev_rows:
-                hid = hrow["hypothesis_id"]
-                if hid in seen_h:
-                    continue
+        rev_rows = conn.execute(
+            ("SELECT h.hypothesis_id, h.head_revision, h.created_by, h.created_at, r.revision, r.parent_revision, r.document_json, r.sha256, r.proposal_id, NULL AS rev_event_id "
+             "FROM hypotheses h JOIN hypothesis_revisions r ON r.hypothesis_id=h.hypothesis_id WHERE h.run_id=? ORDER BY h.rowid ASC, r.revision DESC")
+            if as_of_seq is None else
+            ("SELECT h.hypothesis_id, h.head_revision, h.created_by, h.created_at, r.revision, r.parent_revision, r.document_json, r.sha256, r.proposal_id, MAX(e.event_id) AS rev_event_id "
+             "FROM hypotheses h JOIN hypothesis_revisions r ON r.hypothesis_id=h.hypothesis_id "
+             "JOIN events e ON e.run_id=h.run_id AND e.subject_id=h.hypothesis_id AND e.new_revision=r.revision AND e.event_id<=? "
+             "WHERE h.run_id=? GROUP BY h.hypothesis_id, r.revision ORDER BY h.rowid ASC, r.revision DESC"),
+            (run_id,) if as_of_seq is None else (int(as_of_seq), run_id)).fetchall()
+        seen_h, seen_pinned = set(), set()
+        for hrow in rev_rows:
+            hid, rev, doc = hrow["hypothesis_id"], int(hrow["revision"]), _loads(hrow["document_json"], {})
+            authorized = _hypothesis_doc_authorized(conn, run_id, doc, hrow["proposal_id"], visible_refs)
+            if not authorized and (hid, rev) not in pinned_hyp_revs:
+                continue
+            base = {"hypothesis_id": hid, "head_revision": rev, "parent_revision": hrow["parent_revision"], "sha256": hrow["sha256"],
+                    "created_by": hrow["created_by"], "created_at": hrow["created_at"],
+                    **({"event_id": hrow["rev_event_id"]} if hrow["rev_event_id"] is not None else {})}
+            if (hid, rev) in pinned_hyp_revs and (hid, rev) not in seen_pinned:
+                seen_pinned.add((hid, rev))
+                pinned_revisions.append({**base, **({"summary_only": True, "document": _summary_only_hypothesis_doc(doc)} if not authorized else {"document": doc})})
+            if authorized and hid not in seen_h:
                 seen_h.add(hid)
-                structured.append({
-                    "hypothesis_id": hid,
-                    "head_revision": int(hrow["revision"]),
-                    "parent_revision": hrow["parent_revision"],
-                    "sha256": hrow["sha256"],
-                    "created_by": hrow["created_by"],
-                    "created_at": hrow["created_at"],
-                    "event_id": hrow["rev_event_id"],
-                    "document": _loads(hrow["document_json"], {}),
-                })
+                structured.append({**base, "document": doc})
+    return {"schema": HYPOTHESIS_PROJECTION_SCHEMA, "run_id": run_id, "as_of_seq": as_of_seq, "branches": branches,
+            "adopted_claims": claims, "structured_hypotheses": structured, **({"pinned_revisions": pinned_revisions} if pinned_revisions else {})}
 
-    return {
-        "schema": HYPOTHESIS_PROJECTION_SCHEMA,
-        "run_id": run_id,
-        "as_of_seq": as_of_seq,
-        "branches": branches,
-        "adopted_claims": claims,
-        "structured_hypotheses": structured,
-    }
+
+def parse_hypothesis_ref(raw: Any, *, field: str = "hypothesis_ref") -> tuple[str, int]:
+    """Parse 'hid@rev' or {'hypothesis_id': str, 'revision': int} into (hid, rev)."""
+    if isinstance(raw, str):
+        hid, sep, rev_s = raw.strip().rpartition("@")
+        if sep and hid.strip() and rev_s.isdigit() and int(rev_s) >= 1:
+            return hid.strip(), int(rev_s)
+    elif isinstance(raw, dict):
+        hid, rev = raw.get("hypothesis_id"), raw.get("revision")
+        if not (set(raw) - {"hypothesis_id", "revision"}) and isinstance(hid, str) and hid.strip() and type(rev) is int and rev >= 1:
+            return hid.strip(), rev
+    raise SchemaInvalid(
+        "Hypothesis reference must be '<hypothesis_id>@<revision>' or {'hypothesis_id', 'revision'}",
+        details={"field": field, "reason": "invalid_hypothesis_ref"},
+    )
+
+
+def _extract_branch_hypothesis_refs(spec: Mapping[str, Any]) -> list[dict[str, Any]]:
+    refs, seen = [], set()
+    for item in ([spec["hypothesis_ref"]] if spec.get("hypothesis_ref") is not None else []) + list(spec.get("hypothesis_refs") or ()):
+        try:
+            hid, rev = parse_hypothesis_ref(item)
+        except Exception:
+            continue
+        if (hid, rev) not in seen:
+            seen.add((hid, rev))
+            refs.append({"hypothesis_id": hid, "revision": rev})
+    return refs
+
+
+def _excerpt_text(text: Any, limit: int = 140) -> str:
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= limit else s[: max(0, limit - 1)].rstrip() + "…"
+
+
+def project_hypothesis_brief_section(
+    conn: sqlite3.Connection | None, run_id: str | None, *, as_of_seq: int | None = None,
+    visible_refs: set[str] | frozenset[str] | None = None, brief: Mapping[str, Any] | None = None,
+    include_shared_branches: bool = False, max_hypotheses: int = 8, max_intents: int = 8,
+) -> dict[str, list[dict[str, Any]]]:
+    """Single canonical projection separating competing hypotheses from ordinary research_intents."""
+    hypotheses, seen_hyp, seen_rev, covered_branches = [], set(), set(), set()
+    brief_map = brief if isinstance(brief, Mapping) else {}
+
+    def _add(hid: str, status: str, excerpt: str, *, rk: tuple[str, int] | None = None, **extra: Any) -> None:
+        if len(hypotheses) >= max_hypotheses or not excerpt or (hid and hid in seen_hyp) or (rk and rk in seen_rev):
+            return
+        if hid:
+            seen_hyp.add(hid)
+        if rk:
+            seen_rev.add(rk)
+        hypotheses.append({"id": hid, "status": status, "excerpt": _excerpt_text(excerpt, 140),
+                           **{k: v for k, v in extra.items() if v not in (None, [], {})}})
+
+    for claim in brief_map.get("claims", ()):
+        if not isinstance(claim, Mapping):
+            continue
+        mat = claim.get("maturity") if isinstance(claim.get("maturity"), Mapping) else {}
+        pred = (mat.get("registration") or {}).get("prediction") if isinstance(mat.get("registration"), Mapping) else None
+        cid, crev = claim.get("hypothesis_id"), claim.get("revision")
+        _add(str(claim.get("claim_revision_id") or claim.get("claim_ref") or cid or ""),
+             str(mat.get("stage") or claim.get("level") or "active"), str(claim.get("statement") or ""),
+             rk=((str(cid), int(crev)) if isinstance(cid, str) and type(crev) is int else None),
+             kind="claim", direction=mat.get("direction"), observable=(pred.get("observable") if isinstance(pred, Mapping) else None))
+
+    if conn is not None and run_id:
+        proj = project_hypotheses(conn, run_id, as_of_seq=as_of_seq, visible_refs=visible_refs, include_shared_branches=include_shared_branches)
+        by_rev: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        for br in proj.get("branches", ()):
+            for href in br.get("hypothesis_refs") or ():
+                by_rev.setdefault((href["hypothesis_id"], int(href["revision"])), []).append(br)
+        for sh in [*proj.get("structured_hypotheses", ()), *proj.get("pinned_revisions", ())]:
+            rk = (str(sh["hypothesis_id"]), int(sh["head_revision"]))
+            doc = sh.get("document") if isinstance(sh.get("document"), Mapping) else {}
+            stmt = doc.get("statement") or doc.get("hypothesis") or ""
+            if rk in seen_rev or not (isinstance(stmt, str) and stmt.strip()):
+                continue
+            pinned_by = by_rev.get(rk, ())
+            covered_branches.update(str(b["branch_id"]) for b in pinned_by if b.get("branch_id"))
+            bstat = pinned_by[0].get("status") if pinned_by else None
+            is_br = doc.get("schema") == "gx.v6.branch_hypothesis/1"
+            _add(f"{rk[0]}@{rk[1]}", str(bstat) if (is_br and bstat) else str(doc.get("stage") or doc.get("status") or bstat or "open"),
+                 stmt, rk=rk, kind="branch_hypothesis" if is_br else "hypothesis",
+                 branch_id=(pinned_by[0].get("branch_id") if len(pinned_by) == 1 else None),
+                 branch_ids=([b["branch_id"] for b in pinned_by if b.get("branch_id")] if len(pinned_by) > 1 else None),
+                 branch_status=(bstat if not is_br else None))
+        for br in proj.get("branches", ()):
+            if (bid := str(br.get("branch_id") or "")) not in covered_branches and isinstance(br.get("hypothesis"), str) and br["hypothesis"].strip():
+                _add(bid, str(br.get("status") or "OPEN"), br["hypothesis"], kind="branch_hypothesis", hypothesis_refs=br.get("hypothesis_refs"))
+
+    for br in brief_map.get("branches", ()):
+        if not isinstance(br, Mapping) or (bid := str(br.get("branch_id") or br.get("branch") or "")) in covered_branches:
+            continue
+        hrefs = _extract_branch_hypothesis_refs(br)
+        if (not hrefs or not all((h["hypothesis_id"], int(h["revision"])) in seen_rev for h in hrefs)) and isinstance(br.get("hypothesis"), str) and br["hypothesis"].strip():
+            _add(bid, str(br.get("status") or "OPEN"), br["hypothesis"], kind="branch_hypothesis", hypothesis_refs=hrefs)
+
+    intents, seen_intents = [], set()
+    for route in brief_map.get("research_intents", ())[:max_intents]:
+        if isinstance(route, Mapping) and not ((rid_i := str(route.get("intent") or route.get("route_intent") or "")) and rid_i in seen_intents):
+            if rid_i:
+                seen_intents.add(rid_i)
+            intents.append({"id": rid_i, "status": route.get("binding_state") or route.get("phase") or "open", "excerpt": _excerpt_text(route.get("question") or "", 140)})
+    return {"active_hypotheses": hypotheses, "active_intents": intents}
 
 
 def project_evidence_layers(

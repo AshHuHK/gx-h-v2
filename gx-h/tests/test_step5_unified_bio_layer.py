@@ -2524,6 +2524,158 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
             probs = catalog_invariants.release_catalog_problems(config_dir=cfg)
             self.assertTrue(any("rna_aptamer_design" in p for p in probs), probs)
 
+    # ------------------------------------------------------------------
+    # 17. Phase 5C.0c: Active-snapshot cold-start package count & read-only scoped dispatch_preview
+    # ------------------------------------------------------------------
+    def test_17_phase5c0c_active_snapshot_cold_start_and_scoped_preview(self):
+        from gx_core.p0 import catalog_index, upgrade_flags, v62_catalog, version_routing
+        from tests.test_wave2_brain_autonomy import _open_wave25_study
+
+        # 17a. Cold-process measurement from native prewarm + ordinary catalog query:
+        #      loads ONLY active packages (0 archived), while explicit retired ref loads archived on demand.
+        probe_script = (
+            "import json, sys, tempfile\n"
+            "from pathlib import Path\n"
+            "from gx_core import config\n"
+            "from gx_core.plugins import loader\n"
+            "from gx_core.p0 import catalog_index, v62_catalog\n"
+            "from tests.test_wave2_brain_autonomy import _open_wave25_study\n"
+            "wp = json.loads((config.CONFIG_DIR / 'workflow_packages.json').read_text(encoding='utf-8'))\n"
+            "active_n = len(wp['plugins'])\n"
+            "total_n = active_n + len(wp.get('archived_plugins', []))\n"
+            "boot_calls = []\n"
+            "orig_boot = loader.bootstrap\n"
+            "def _counting_boot(*a, **kw):\n"
+            "    reg = orig_boot(*a, **kw)\n"
+            "    boot_calls.append(len(reg.plugins))\n"
+            "    return reg\n"
+            "loader.bootstrap = _counting_boot\n"
+            "import unittest\n"
+            "tc = unittest.TestCase()\n"
+            "with tempfile.TemporaryDirectory() as td:\n"
+            "    study = _open_wave25_study(tc, extra_spec={'capability_collections': ['public_sources', 'macrocycle_design']})\n"
+            "    try:\n"
+            "        conn, rid = study.conn, study.run_id\n"
+            "        catalog_index._installed.cache_clear()\n"
+            "        boot_calls.clear()\n"
+            "        catalog_index.prewarm_for_query(conn, rid, {'kind': 'method', 'query': 'macrocycle'})\n"
+            "        brief = {'run_id': rid, 'scope': 'run', 'goal': 'macrocycle', 'materials': []}\n"
+            "        q_ord = v62_catalog.query(conn, rid, brief, {'kind': 'method', 'query': 'macrocycle', 'limit': 10})\n"
+            "        ord_calls = list(boot_calls)\n"
+            "        # Explicit retired card lookup loads archived on demand and returns exact catalog_only detail\n"
+            "        q_ret = v62_catalog.query(conn, rid, brief, {'kind': 'method', 'reference': 'glycosidase-activity-review@4'})\n"
+            "        ret_calls = list(boot_calls)\n"
+            "        print(json.dumps({\n"
+            "            'active_n': active_n, 'total_n': total_n,\n"
+            "            'ord_calls': ord_calls, 'ret_calls': ret_calls,\n"
+            "            'ord_total': q_ord['total'],\n"
+            "            'ret_status': q_ret['status'], 'ret_ver_status': q_ret.get('version_status'),\n"
+            "        }))\n"
+            "    finally:\n"
+            "        tc.doCleanups()\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", probe_script],
+            cwd=str(HARNESS_ROOT),
+            env={**os.environ, "GX_CODEX_OFFLINE": "1", "PYTHONDONTWRITEBYTECODE": "1",
+                 "PYTHONPATH": f"{HARNESS_ROOT}:{HARNESS_ROOT.parent}"},
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        measured = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertGreater(measured["total_n"], measured["active_n"])
+        # Ordinary prewarm + query loaded ONLY the active snapshot (exact active_n, zero archived)
+        self.assertEqual(measured["ord_calls"], [measured["active_n"]], measured)
+        self.assertGreater(measured["ord_total"], 0)
+        # Explicit retired card loaded archived on demand cleanly
+        self.assertEqual(measured["ret_calls"], [measured["active_n"], measured["total_n"]], measured)
+        self.assertEqual(measured["ret_status"], "catalog_only")
+        self.assertEqual(measured["ret_ver_status"], "superseded")
+
+        # 17b. Scoped read-only dispatch_preview on detail card: distinguishes catalog recommendation vs
+        #      actual caller-scope bare-name resolution (formal OFF vs ON), writes 0 routing receipts,
+        #      and honors Module explicit_method_choices.
+        study = _open_wave25_study(self, extra_spec={"capability_collections": ["public_sources", "macrocycle_design"]})
+        conn, rid = study.conn, study.run_id
+        brief = {"run_id": rid, "scope": "run", "goal": "macrocycle", "materials": []}
+        # Read detail for an active governed method
+        detail = v62_catalog.query(conn, rid, brief, {"kind": "method", "reference": "macrocycle-stage1-filter@9"})
+        preview = detail.get("dispatch_preview")
+        self.assertIsInstance(preview, dict)
+        self.assertTrue(preview["advisory_only"])
+        self.assertEqual(preview["scope"], "run")
+        self.assertEqual(preview["bare_name"], "macrocycle-stage1-filter")
+        self.assertEqual(preview["explicit_pin"], "macrocycle-stage1-filter@9")
+        self.assertEqual(preview["explicit_resolved_capability"], "macrocycle-stage1-filter@9")
+        self.assertIsNone(preview["explicit_refusal_reason"])
+        # Strictly read-only: zero rows written to p0_node_routing_receipts
+        rc_cnt = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p0_node_routing_receipts'"
+        ).fetchone()[0]
+        if rc_cnt:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM p0_node_routing_receipts").fetchone()[0], 0)
+
+        # Neutral divergence counterexample (Codex G-274/G-277): catalog recommends @2, named group has only @1.
+        # Formal OFF -> bare resolves @1 (differs_from_catalog_default=True), explicit resolves @2.
+        # Formal ON  -> bare resolves @2 (differs_from_catalog_default=False).
+        fake_scope = {
+            "enabled": set(),
+            "selectable": {"sig@1", "sig@2"},
+            "disabled": set(),
+            "is_banned": lambda _c: False,
+            "unavailable": set(),
+            "pi_method_groups": {"grp": ["sig@1"], "*": ["sig@1", "sig@2"]},
+        }
+        fake_routing = {
+            "sig": {
+                "compatibility_confirmed": True,
+                "verified_versions": ["sig@2", "sig@1"],
+                "default_when_flag_off": False,
+            }
+        }
+        orig_resolve = version_routing.resolve_with_receipt
+        with mock.patch("gx_core.p0.atomic_select.authorized_scope", return_value=fake_scope):
+            for formal_on, exp_bare, exp_diff in ((False, "sig@1", True), (True, "sig@2", False)):
+                with mock.patch.object(
+                    version_routing, "resolve_with_receipt",
+                    side_effect=lambda cap, sc, conn=None, run_id=None, _on=formal_on: orig_resolve(
+                        cap, sc, conn=conn, run_id=run_id,
+                        routing_overrides=fake_routing,
+                        flag_overrides={upgrade_flags.FLAG_FORMAL_VERSION_ROUTING: _on},
+                    ),
+                ):
+                    prev = catalog_index._detail_dispatch_preview(
+                        conn, rid, "run",
+                        {"kind": "method", "reference": "sig@2"},
+                        {"verified_default_version": "sig@2"},
+                    )
+                    self.assertEqual(prev["bare_resolved_capability"], exp_bare)
+                    self.assertEqual(prev["explicit_resolved_capability"], "sig@2")
+                    self.assertEqual(prev["differs_from_catalog_default"], exp_diff)
+                    self.assertTrue(prev["advisory_only"])
+
+        # Module explicit_method_choices=True: preview must NOT claim unselected options are selectable
+        fake_mod = {
+            "module_instance_id": "mod_explicit_1",
+            "grant_json": json.dumps({
+                "tools": ["gx_query_catalog", "gx_select_capability"],
+                "capabilities": [],
+                "explicit_method_choices": True,
+                "local_binding_revision": 0,
+            }),
+        }
+        with mock.patch("gx_core.p0.v62_modules.require_active", return_value=fake_mod), \
+             mock.patch("gx_core.p0.module_methods.options", return_value={"macrocycle-stage1-filter@9": {"method": "macrocycle-stage1-filter@9", "digest": "a" * 64}}), \
+             mock.patch("gx_core.p0.module_methods.catalog", return_value=[]):
+            mod_prev = catalog_index._detail_dispatch_preview(
+                conn, rid, "module:mod_explicit_1",
+                {"kind": "method", "reference": "macrocycle-stage1-filter@9"},
+                {"verified_default_version": "macrocycle-stage1-filter@9"},
+            )
+            self.assertEqual(mod_prev["scope"], "module:mod_explicit_1")
+            self.assertIsNone(mod_prev["explicit_resolved_capability"])
+            self.assertEqual(mod_prev["explicit_refusal_reason"], "outside_scope")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1004,7 +1004,7 @@ def _call(roots, p, original=None):
         opted_in = roots.conn.execute("SELECT json_extract(inputs_json,'$.inputs.discovery_policy') "
                                       "FROM runs WHERE run_id=?", (roots.run_id,)).fetchone()
         if opted_in and opted_in[0] == catalog_survey.POLICY:
-            catalog_index.installed_methods()
+            catalog_index.prewarm_for_query(roots.conn, roots.run_id, args)
             from . import catalog_resources
             for name in catalog_resources.REFERENCE_FILES:
                 catalog_resources.reference_index(name)

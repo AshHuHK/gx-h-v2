@@ -2799,7 +2799,7 @@ class Roots:
             raise SchemaInvalid("Invalid arguments to gx_query_catalog: " + ", ".join(failures))
         opted_in = self.conn.execute("SELECT json_extract(inputs_json,'$.inputs.discovery_policy') FROM runs WHERE run_id=?", (self.run_id,)).fetchone()
         if opted_in and opted_in[0] == catalog_survey.POLICY:
-            catalog_index.installed_methods()
+            catalog_index.prewarm_for_query(self.conn, self.run_id, args)
             for name in catalog_resources.REFERENCE_FILES:
                 catalog_resources.reference_index(name)
         with store.transaction(self.conn, transaction_owner="NativeRoot", operation="child_catalog_query", run_id=self.run_id):

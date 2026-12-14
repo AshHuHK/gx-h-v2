@@ -888,6 +888,87 @@ def _match_score(row, fields, words, query_text, hits):
     return score
 
 
+def _active_cards_cover_option(cards, cap, opt):
+    if "digest" not in opt:
+        return True
+    # Providerless pins require the full installed set for multi-provider disambiguation.
+    if not opt.get("provider"):
+        return False
+    digest = opt["digest"]
+    prov = opt["provider"]
+    return (cap, digest, prov) in cards
+
+
+def prewarm_for_query(conn, run_id, args=None):
+    """Warm the active snapshot outside SQLite transactions; load archived cards only on demand."""
+    active_rows = installed_methods(registered_only=True)
+    cards = {(row["capability_version"], row["portable_sha256"], row["provider"]): row for row in active_rows}
+    req_ref = (args or {}).get("reference") or (args or {}).get("query")
+    if isinstance(req_ref, str) and "@" in req_ref and not any(k[0] == req_ref for k in cards):
+        installed_methods(registered_only=False)
+        return
+    row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    if not row:
+        return
+    inputs = (json.loads(row[0]) or {}).get("inputs") or {}
+    for entry in inputs.get("capability_catalog") or ():
+        owner = entry.get("plugin") or {}
+        prov = f"{owner['id']}@{owner['version']}" if owner.get("id") and owner.get("version") else None
+        key = (entry.get("capability_version"), entry.get("portable_sha256"), prov)
+        if key not in cards:
+            installed_methods(registered_only=False)
+            return
+    for cap, opt in capability_views.bound_options(conn, run_id, inputs).items():
+        if not _active_cards_cover_option(cards, cap, opt):
+            installed_methods(registered_only=False)
+            return
+
+
+def _detail_dispatch_preview(conn, run_id, scope, row, version_facts):
+    """Read-only advisory preview of how bare-name vs explicit-pin dispatch resolves in this caller's scope.
+
+    Reuses `atomic_select.authorized_scope` and `version_routing.resolve_with_receipt` directly;
+    never writes routing receipts, mutates state, or promises admission.
+    """
+    if row.get("kind") != "method":
+        return None
+    goal_row = conn.execute("SELECT * FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
+    if goal_row is None:
+        return None
+    module_row = None
+    if scope != "run":
+        from . import v62_modules
+        try:
+            module_row = v62_modules.require_active(conn, run_id, scope)
+        except GxError:
+            return None
+    from . import atomic_select, version_routing
+    scope_info = atomic_select.authorized_scope(conn, run_id, goal_row, scope=scope, module=module_row)
+    ref = str(row["reference"])
+    family_id = _family_id(ref)
+    bare_res, bare_choices, bare_err, bare_rec = version_routing.resolve_with_receipt(
+        family_id, scope_info, conn=conn, run_id=run_id,
+    )
+    pin_res, _, pin_err, pin_rec = version_routing.resolve_with_receipt(
+        ref, scope_info, conn=conn, run_id=run_id,
+    )
+    cat_default = version_facts.get("verified_default_version")
+    return {
+        "scope": scope,
+        "bare_name": family_id,
+        "bare_resolved_capability": bare_res,
+        "bare_resolution_source": (bare_rec or {}).get("resolution_source"),
+        "bare_refusal_reason": bare_err,
+        **({"bare_choices": bare_choices} if bare_choices else {}),
+        "explicit_pin": ref,
+        "explicit_resolved_capability": pin_res,
+        "explicit_resolution_source": (pin_rec or {}).get("resolution_source"),
+        "explicit_refusal_reason": pin_err,
+        "differs_from_catalog_default": bool(cat_default and bare_res != cat_default),
+        "advisory_only": True,
+    }
+
+
 def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None):
     scope = brief["scope"]
     survey = False
@@ -914,7 +995,16 @@ def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None):
     active = {(row["capability_version"], row["portable_sha256"], owner(row)): row for row in active_rows}
     opening = {(row["capability_version"], row["portable_sha256"], owner(row)): row
                for row in inputs.get("capability_catalog", ())}
-    cards = {(row["capability_version"], row["portable_sha256"], row["provider"]): row for row in installed_methods()}
+    cards = {(row["capability_version"], row["portable_sha256"], row["provider"]): row
+             for row in installed_methods(registered_only=True)}
+    needs_archived = (
+        any(key not in cards for key in active)
+        or any(not _active_cards_cover_option(cards, cap, opt) for cap, opt in options.items())
+        or (isinstance(reference, str) and "@" in reference and not any(k[0] == reference for k in cards))
+    )
+    if needs_archived:
+        cards = {(row["capability_version"], row["portable_sha256"], row["provider"]): row
+                 for row in installed_methods(registered_only=False)}
     installed = set(cards)
     for key, row in active.items():
         if key not in cards:
@@ -1319,6 +1409,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False):
             if k in row and row[k] is not None:
                 extra_meta[k] = row[k]
         version_facts = _family_version_facts(row, scope_rows_by_family, routing_families)
+        dispatch_preview = _detail_dispatch_preview(conn, run_id, scope, row, version_facts)
         rsi_hints = []
         if row["kind"] == "method" and not conn.in_transaction:
             try:
@@ -1351,6 +1442,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False):
                     "input_coverage": _input_status(row, materials, facts)}
                    if row["kind"] == "method" else {}),
                 **({"dispatch_example": dispatch_example} if dispatch_example is not None else {}),
+                **({"dispatch_preview": dispatch_preview} if dispatch_preview is not None else {}),
                 **({"rsi_hints": rsi_hints} if rsi_hints else {}),
                 **({"execution_health": observations.get(row["reference"], {"status": "unobserved"})}
                    if row["kind"] == "method" and scope == "run" and row["execution_granted"] else {})}

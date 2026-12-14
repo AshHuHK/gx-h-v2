@@ -548,16 +548,17 @@ class TestModule1FormalVersionRouting(unittest.TestCase):
         self.assertIn("routing_receipts", receipt)
         self.assertEqual(len(receipt["routing_receipts"]), 1)
         rr = receipt["routing_receipts"][0]
+        expected_s1 = version_routing.family_declaration("macrocycle-stage1-filter")["verified_default"]
         self.assertEqual(rr["requested_capability"], "macrocycle-stage1-filter")
-        self.assertEqual(rr["resolved_capability"], "macrocycle-stage1-filter@8")
+        self.assertEqual(rr["resolved_capability"], expected_s1)
         self.assertIn(rr["resolution_source"], ("verified_default_route", "fallback_verified_binding", "single_authorized_version"))
         # Dispatch item carries the exact same routing receipt
-        self.assertEqual(receipt["dispatches"][0]["routing_receipt"]["resolved_capability"], "macrocycle-stage1-filter@8")
+        self.assertEqual(receipt["dispatches"][0]["routing_receipt"]["resolved_capability"], expected_s1)
         # Durable SQLite table persisted it cleanly
         db_rr = version_routing.routing_receipt_for_node(study.conn, rr["node_id"])
         self.assertIsNotNone(db_rr)
         self.assertEqual(db_rr["requested_capability"], "macrocycle-stage1-filter")
-        self.assertEqual(db_rr["resolved_capability"], "macrocycle-stage1-filter@8")
+        self.assertEqual(db_rr["resolved_capability"], expected_s1)
 
 
 # ===========================================================================

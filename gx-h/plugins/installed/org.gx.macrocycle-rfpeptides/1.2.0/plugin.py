@@ -76,14 +76,6 @@ def describe(capability):
     return {"required_governed_roles": list(REQUIRED_GOVERNED_ROLES)}
 
 
-def dependencies(capability, executable, *, probe):
-    return probe(
-        executable,
-        {"gx-bio-entity": ">=1.0.0", "gemmi": ">=0.6.7", "numpy": ">=1.24"},
-        content_digest_packages=["gx-bio-entity"],
-    )
-
-
 def register(ctx):
     ctx.capabilities.add_manifest("methods/rfpeptides-macrocycle-design.json")
     ctx.goal_methods.register(
@@ -92,5 +84,4 @@ def register(ctx):
         validate=validate,
         bind=bind,
         project=project,
-        dependencies=dependencies,
     )

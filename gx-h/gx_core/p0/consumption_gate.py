@@ -287,7 +287,8 @@ def _belongs_to(row, artifact_ref, job_id):
     return not job_id or row["job_id"] == job_id
 
 
-def _merge_eligibility_group(rows: Sequence[Mapping[str, Any]], *, artifact_ref=None, job_id=None) -> dict[str, Any] | None:
+def _merge_eligibility_group(rows: Sequence[Mapping[str, Any]], *, artifact_ref=None, job_id=None,
+                             requested_purpose: str | None = None) -> dict[str, Any] | None:
     """Monotonically merge append-only eligibility log rows for the same
     `(run_id, member_id, structure_sha256, criteria_sha256, downstream_purpose)`.
 
@@ -358,7 +359,7 @@ def _merge_eligibility_group(rows: Sequence[Mapping[str, Any]], *, artifact_ref=
     for u in unassessed_rows:
         required_missing_dims.update(_parse_dim_list(u.get("missing_dimensions_json")))
 
-    backbone_use = ordered[0].get("downstream_purpose") == PURPOSE_BACKBONE
+    backbone_use = (requested_purpose or ordered[0].get("downstream_purpose")) == PURPOSE_BACKBONE
     if backbone_use:
         required_missing_dims.discard("all_atom_sidechains")
 
@@ -875,12 +876,15 @@ def _query_eligibility_rows(
     criteria_sha256: str | None = None,
     slice_parent: str | None = None,
     selection_purpose: str | None = None,
+    requested_purpose: str | None = None,
 ) -> list[dict[str, Any]]:
+    eff_requested_purpose = requested_purpose or purpose
     if purpose == PURPOSE_RAW_COVALENT:
         general = _query_eligibility_rows(conn, run_id, artifact_ref=artifact_ref, structure_sha256=structure_sha256,
                                           job_id=job_id, purpose=PURPOSE_GENERAL, member_id=member_id,
                                           through_event=through_event, criteria_sha256=criteria_sha256,
-                                          slice_parent=slice_parent, selection_purpose=purpose if slice_parent else None)
+                                          slice_parent=slice_parent, selection_purpose=purpose if slice_parent else None,
+                                          requested_purpose=purpose)
         return [_raw_connectivity_projection(conn, run_id, row) for row in general]
     has_log = _has_table(conn, "p0_consumption_eligibility_log")
     has_entity = has_log and "member_entity_sha256" in {
@@ -958,7 +962,8 @@ def _query_eligibility_rows(
                          and (not r["receipt_artifact_ref"] or
                               evidence.source(r["receipt_artifact_ref"]).reason_code != "SOURCE_RETRACTED")]
                 if valid:
-                    result = _merge_eligibility_group(valid, artifact_ref=slice_parent or artifact_ref, job_id=job_id)
+                    result = _merge_eligibility_group(valid, artifact_ref=slice_parent or artifact_ref, job_id=job_id,
+                                                      requested_purpose=eff_requested_purpose)
                     if result and (not member_id or result["member_id"] == member_id):
                         merged_out.append(result)
             return merged_out
@@ -966,9 +971,25 @@ def _query_eligibility_rows(
     # NEVER fall back to the legacy projection when caller explicitly constrained `through_event`
     # or `criteria_sha256`: the legacy table lacks event-cursor and criteria_sha256 columns!
     if strict_filter:
+        if purpose == PURPOSE_BACKBONE:
+            return _query_eligibility_rows(
+                conn, run_id, artifact_ref=artifact_ref, structure_sha256=structure_sha256,
+                job_id=job_id, purpose=PURPOSE_GENERAL, member_id=member_id,
+                through_event=through_event, criteria_sha256=criteria_sha256,
+                slice_parent=slice_parent, selection_purpose=purpose if slice_parent else None,
+                requested_purpose=PURPOSE_BACKBONE,
+            )
         return []
 
     if not _has_table(conn, "p0_consumption_eligibility"):
+        if purpose == PURPOSE_BACKBONE:
+            return _query_eligibility_rows(
+                conn, run_id, artifact_ref=artifact_ref, structure_sha256=structure_sha256,
+                job_id=job_id, purpose=PURPOSE_GENERAL, member_id=member_id,
+                through_event=through_event, criteria_sha256=criteria_sha256,
+                slice_parent=slice_parent, selection_purpose=purpose if slice_parent else None,
+                requested_purpose=PURPOSE_BACKBONE,
+            )
         return []
     rows: list[sqlite3.Row] = []
     if artifact_ref:
@@ -998,6 +1019,14 @@ def _query_eligibility_rows(
             """,
             (run_id, purpose, job_id),
         ).fetchall()
+    if not rows and purpose == PURPOSE_BACKBONE:
+        return _query_eligibility_rows(
+            conn, run_id, artifact_ref=artifact_ref, structure_sha256=structure_sha256,
+            job_id=job_id, purpose=PURPOSE_GENERAL, member_id=member_id,
+            through_event=through_event, criteria_sha256=criteria_sha256,
+            slice_parent=slice_parent, selection_purpose=purpose if slice_parent else None,
+            requested_purpose=PURPOSE_BACKBONE,
+        )
     evidence = None
     out = []
     for row in rows:

@@ -233,6 +233,16 @@
         "verifier": {
           "id": "org.gx.bio.structure_verifier/2",
           "digest": "5ba25ac6f9f8627b4d348237715987cb2d77d82929eff55420600f2afe6cce42"
+        },
+        "runtime_dependencies": {
+          "requirements": {
+            "gx-bio-entity": ">=1.0.0",
+            "gemmi": ">=0.6.5",
+            "numpy": "*"
+          },
+          "content_digest_packages": [
+            "gx-bio-entity"
+          ]
         }
       }
     }

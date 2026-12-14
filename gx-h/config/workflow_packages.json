@@ -550,19 +550,19 @@
     },
     {
       "path": "org.gx.macrocycle-stage1-filter/1.7.0",
-      "sha256": "aa584191a4bfcd2dcb2c0a2017607ab99a72efe44818f755129cd2dd0e04c434"
+      "sha256": "17ef2bb60867cf5423ee56355a50dbee7b05597d2b31d43a91755a42743aa377"
     },
     {
       "path": "org.gx.model-af3/1.3.0",
-      "sha256": "b755c5fb45349ba465c8d3825d76676e754997558d2e2a0c7dc7bc2bb2aec15b"
+      "sha256": "4670fbf3856776313f277cf7848453c6f19884071e526320f378f95110aa3636"
     },
     {
       "path": "org.gx.model-protenix/1.4.0",
-      "sha256": "41b1aafd456d149dd36f7d8a36525c65f21443b2323e960d91f9d60f89b512d9"
+      "sha256": "db5aff2fa83f583f19b3bf340a3136cc9171e30b133030980e6f5318c4c215d1"
     },
     {
       "path": "org.gx.macrocycle-rfpeptides/1.2.0",
-      "sha256": "0b4c70dd7360d8bc5ec46b114bdf4b07d8d0625a8d09dda2bce28560e44074f7"
+      "sha256": "c5d4a254e6a1d53d15cbf096b595292efa3ac4809d90e719c2c314ec86124b97"
     }
   ],
   "archived_methods": {

@@ -10,7 +10,6 @@ shared upper-level facade:
   2. `assess_complex(...)`                 — unified all-modality assessment (conservation + closure + chirality + interface + Kabsch RMSD + gx.entity_digest/2)
   3. `reconcile_and_handoff(...)`          — unified reconciliation, interface geometry & multi-backend handoff projection
   4. `build_cohort_v4(...)`                — strict frozen `gx.candidate_cohort/4` writer
-  5. `dependencies_probe(...)`             — reusable `ctx.goal_methods` `dependencies` callback pinning `gx-bio-entity` content digest in `exec_key`
 """
 from __future__ import annotations
 
@@ -181,27 +180,6 @@ def extract_chemistry_and_thresholds(
         "require_struct_conn": require_conn,
         "expected_construct_length": int(exp_len) if exp_len is not None else None,
     }
-
-
-def dependencies_probe(
-    extra_requirements: Mapping[str, str] | None = None,
-    *,
-    content_digest_packages: Sequence[str] = ("gx-bio-entity",),
-    source_digest_key: str | None = None,
-) -> Callable[..., dict[str, Any]]:
-    """Return a reusable GX `ctx.goal_methods` `dependencies` callback pinning `gx-bio-entity` content SHA-256."""
-    reqs: dict[str, str] = {"gx-bio-entity": ">=1.0.0", "gemmi": ">=0.6.7", "numpy": ">=1.24"}
-    if extra_requirements:
-        reqs.update({str(k): str(v) for k, v in extra_requirements.items()})
-    cdigs = tuple(str(p) for p in content_digest_packages if str(p))
-
-    def _dependencies(capability: str, executable: str, *, probe: Any) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {"content_digest_packages": list(cdigs)}
-        if source_digest_key:
-            kwargs["source_digest_key"] = source_digest_key
-        return probe(executable, reqs, **kwargs)
-
-    return _dependencies
 
 
 def prepare_target_inputs(

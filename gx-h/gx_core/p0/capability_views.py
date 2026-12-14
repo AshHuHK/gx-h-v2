@@ -152,9 +152,10 @@ def active_options(conn, rid, inputs):
     return {ref: pin for ref, pin in choices.items() if "digest" in pin and (allowed is None or ref in allowed)}
 
 
-def _unified_collections(site: dict, release_collections: dict) -> dict:
-    """Merge site access and release collection tables so switching between default_site and
-    explicit capability_collections never drops cards from the unified base set."""
+def _unified_collections(site: dict, release_collections: dict, *, catalog: Catalog | None = None) -> dict:
+    """Merge site access and release collection tables, automatically excluding any package or
+    method archived in `Catalog` so archived plugins remain cold-replay-only."""
+    cat = catalog or Catalog.current()
     merged: dict = {}
     for source in (site or {}, release_collections or {}):
         for col_name, providers in source.items():
@@ -164,8 +165,13 @@ def _unified_collections(site: dict, release_collections: dict) -> dict:
             for prov, methods in providers.items():
                 if not isinstance(methods, list):
                     continue
-                existing = bucket.setdefault(prov, [])
+                prov_key = tuple(prov.split("@", 1)) if isinstance(prov, str) and "@" in prov else None
+                if prov_key and f"{prov_key[0]}/{prov_key[1]}" in cat._archived_packages:
+                    continue
                 for ref in methods:
+                    if prov_key and cat.method_archived(prov_key, ref):
+                        continue
+                    existing = bucket.setdefault(prov, [])
                     if ref not in existing:
                         existing.append(ref)
     return merged

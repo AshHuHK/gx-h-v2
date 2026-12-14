@@ -195,6 +195,24 @@ def _manifest_slot_rules(method_manifest: Mapping[str, Any]) -> dict[str, SlotDe
     return rules
 
 
+def manifest_runtime_dependencies_decl(method_manifest: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Read optional signed runtime_dependencies declaration under applicable_domain['gx.method_contract/1']."""
+    decl = manifest_contract_decl(method_manifest)
+    raw = decl.get("runtime_dependencies")
+    if not isinstance(raw, Mapping):
+        return None
+    reqs = raw.get("requirements")
+    cdigs = raw.get("content_digest_packages")
+    src_key = raw.get("source_digest_key")
+    out: dict[str, Any] = {
+        "requirements": {str(k): str(v) for k, v in reqs.items()} if isinstance(reqs, Mapping) else {},
+        "content_digest_packages": [str(x) for x in cdigs if isinstance(x, str) and x] if isinstance(cdigs, list) else [],
+    }
+    if isinstance(src_key, str) and src_key.strip():
+        out["source_digest_key"] = src_key.strip()
+    return out if (out["requirements"] or out["content_digest_packages"] or out.get("source_digest_key")) else None
+
+
 def manifest_verifier_decl(method_manifest: Mapping[str, Any]) -> dict[str, str | None] | None:
     """Read optional signed verifier declaration under applicable_domain['gx.method_contract/1']['verifier']."""
     decl = manifest_contract_decl(method_manifest)
@@ -241,7 +259,7 @@ def method_contract_problems(
     if not isinstance(argv, list) or not all(isinstance(token, str) for token in argv):
         return [*found, f"applicable_domain.{METHOD_CONTRACT_KEY}: resolving input roles requires manifest.entry.argv_template (array of strings)"]
     roles = set(manifest_mod.ordered_input_roles(document))
-    allowed_keys = {"input_slots", "inputs_json_format", "verifier"}
+    allowed_keys = {"input_slots", "inputs_json_format", "verifier", "runtime_dependencies"}
     for path, block in locations:
         if not isinstance(block, Mapping):
             found.append(f"{path}: expected an object")
@@ -293,6 +311,28 @@ def method_contract_problems(
                         found.append(f"{path}.verifier.digest: must be a 64-hex sha256 digest")
             else:
                 found.append(f"{path}.verifier: expected a string or object with 'id'")
+        if "runtime_dependencies" in block:
+            raw_d = block["runtime_dependencies"]
+            if not isinstance(raw_d, Mapping):
+                found.append(f"{path}.runtime_dependencies: expected an object")
+            else:
+                for extra in sorted(set(raw_d) - {"requirements", "content_digest_packages", "source_digest_key"}):
+                    found.append(f"{path}.runtime_dependencies.{extra}: unknown field")
+                if "requirements" in raw_d:
+                    reqs = raw_d["requirements"]
+                    if not isinstance(reqs, Mapping) or not all(
+                        isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+                        for k, v in reqs.items()
+                    ):
+                        found.append(f"{path}.runtime_dependencies.requirements: expected mapping of non-empty strings")
+                if "content_digest_packages" in raw_d:
+                    cdigs = raw_d["content_digest_packages"]
+                    if not isinstance(cdigs, list) or not all(isinstance(x, str) and x.strip() for x in cdigs):
+                        found.append(f"{path}.runtime_dependencies.content_digest_packages: expected list of non-empty strings")
+                if "source_digest_key" in raw_d:
+                    skey = raw_d["source_digest_key"]
+                    if not isinstance(skey, str) or not skey.strip():
+                        found.append(f"{path}.runtime_dependencies.source_digest_key: expected non-empty string")
     return found
 
 

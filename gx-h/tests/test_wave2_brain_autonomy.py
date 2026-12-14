@@ -307,9 +307,9 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         self.assertIsNotNone(xform_entry, conv)
         self.assertEqual(xform_entry["tool"], python_transform.TOOL_NAME)
         self.assertIn(cif_ref, xform_entry["minimal_call"]["arguments"]["inputs"])
-        # Because af3-msa-template-search@2 accepts mmCIF directly, it appears as an alternative direct route!
+        # Because af3-msa-template-search@3 accepts mmCIF directly, it appears as an alternative direct route!
         alt_caps = [r["capability"] for r in conv["alternative_direct_routes"]]
-        self.assertIn("af3-msa-template-search@2", alt_caps)
+        self.assertIn("af3-msa-template-search@3", alt_caps)
 
         # Verify dual notification: Lead event + Lead brief receive the same structured receipt!
         lead_events = study.conn.execute(
@@ -510,18 +510,18 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         self.assertEqual(e_still.exception.details["reason"], "prerequisite_blocked")
         self.assertTrue(e_still.exception.details["prerequisite_block"]["blocked"])
 
-        # Independent ready branch/method (af3-msa-template-search@2 on cif_ref) STILL dispatches unimpeded!
+        # Independent ready branch/method (af3-msa-template-search@3 on cif_ref) STILL dispatches unimpeded!
         independent = study.call(
             w2,
             v6_native.DECIDE,
             {
                 "decision": {
-                    "rationale": "Take alternative direct route af3-msa-template-search@2 on mmCIF.",
+                    "rationale": "Take alternative direct route af3-msa-template-search@3 on mmCIF.",
                     "ops": [
                         {
                             "op": "add_node",
                             "node": "local:msa-v2",
-                            "capability": "af3-msa-template-search@2",
+                            "capability": "af3-msa-template-search@3",
                             "inputs": [cif_ref],
                             "question": "Run normalized MSA directly from structure.",
                         }
@@ -564,7 +564,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
             "ops": [
                 {
                     "op": "run_job",
-                    "capability_id": "af3-msa-template-search@2",
+                    "capability_id": "af3-msa-template-search@3",
                     "input_refs": [cif_ref],
                     "params": {"threads": 4},
                     "scientific_question": "Search MSA for receptor.",
@@ -574,7 +574,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         ok = study.call(w, v6_native.DECIDE, {"decision": misspelled}, "typo-1")
         self.assertEqual(ok["task_status"], "ACCEPTED")
         self.assertEqual(ok["resolved_ops"][0]["spec"]["op"], "add_node")
-        self.assertEqual(ok["resolved_ops"][0]["spec"]["capability"], "af3-msa-template-search@2")
+        self.assertEqual(ok["resolved_ops"][0]["spec"]["capability"], "af3-msa-template-search@3")
         self.assertEqual(ok["resolved_ops"][0]["spec"]["inputs"], [cif_ref])
         # Exact replay preserves idempotency cleanly!
         replay = study.call(w, v6_native.DECIDE, {"decision": misspelled}, "typo-1")
@@ -588,7 +588,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
             "ops": [
                 {
                     "op": "add_node",
-                    "capability": "af3-msa-template-search@2",
+                    "capability": "af3-msa-template-search@3",
                     "capability_id": "af3-msa-template-search@1",
                     "inputs": [cif_ref],
                     "question": "Conflict check.",
@@ -631,14 +631,14 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                             {
                                 "op": "add_node",
                                 "node": "local:good",
-                                "capability": "af3-msa-template-search@2",
+                                "capability": "af3-msa-template-search@3",
                                 "inputs": [cif_ref],
                                 "question": "Valid node.",
                             },
                             {
                                 "op": "add_node",
                                 "node": "local:bad-ref",
-                                "capability": "af3-msa-template-search@2",
+                                "capability": "af3-msa-template-search@3",
                                 "inputs": ["gxa_nonexistent_secret"],
                                 "question": "Invalid invisible input.",
                             },
@@ -651,7 +651,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         self.assertEqual(study.conn.execute("SELECT count(*) FROM v6_nodes").fetchone()[0], 0)
 
         # 4) Explicit disable ALWAYS takes precedence over atomic select+dispatch
-        cap_to_disable = "af3-msa-template-search@2"
+        cap_to_disable = "af3-msa-template-search@3"
         inputs_doc = json.loads(
             study.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (study.run_id,)).fetchone()[0]
         )["inputs"]
@@ -1009,7 +1009,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
             self.assertEqual(q1["working_plan"]["plan_version"], 1)
             allowed_after_unclear = pi_method_scope.ceiling(s.conn, s.run_id)
             self.assertIn("rfd4-macrocycle-design@1", allowed_after_unclear)
-            self.assertIn("af3-msa-template-search@2", allowed_after_unclear)
+            self.assertIn("af3-msa-template-search@3", allowed_after_unclear)
             self.assertIn("literature-query@2", allowed_after_unclear)
             # Only the explicitly PI-disabled source is excluded!
             self.assertNotIn("xiaohongshu-search@1", allowed_after_unclear)
@@ -1021,7 +1021,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                     "kind": "all",
                     "query": "MSA",
                     "working_plan": [
-                        {"kind": "defer", "targets": ["af3-msa-template-search@2"], "note": "Initially deferred"},
+                        {"kind": "defer", "targets": ["af3-msa-template-search@3"], "note": "Initially deferred"},
                     ],
                 },
                 "wp-2",
@@ -1047,16 +1047,16 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                     "blocked-xhs",
                 )
 
-            # 4) Lead changes its mind and directly dispatches previously deferred af3-msa-template-search@2
+            # 4) Lead changes its mind and directly dispatches previously deferred af3-msa-template-search@3
             #    in a single step WITHOUT requesting permission recovery — receives non-blocking advisory!
             admitted = s.call(
                 lead, v6_native.DECIDE,
                 {
                     "decision": {
-                        "rationale": "Proceed directly with af3-msa-template-search@2 after checking inputs.",
+                        "rationale": "Proceed directly with af3-msa-template-search@3 after checking inputs.",
                         "ops": [{
                             "op": "add_node",
-                            "capability": "af3-msa-template-search@2",
+                            "capability": "af3-msa-template-search@3",
                             "inputs": [s.materials[0]],
                             "question": "Generate MSA from structure directly.",
                         }],
@@ -1065,11 +1065,11 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                 "direct-after-defer",
             )
             self.assertEqual(admitted["task_status"], "ACCEPTED")
-            self.assertIn("af3-msa-template-search@2", admitted.get("atomic_selections", []))
+            self.assertIn("af3-msa-template-search@3", admitted.get("atomic_selections", []))
             advisories = admitted.get("working_plan_advisory", [])
             self.assertTrue(advisories)
             self.assertFalse(advisories[0]["blocking"])
-            self.assertEqual(advisories[0]["capability"], "af3-msa-template-search@2")
+            self.assertEqual(advisories[0]["capability"], "af3-msa-template-search@3")
 
         # Part B: Turn 1 direct dispatch WITHOUT ANY prior gx_query_catalog call (zero opening gate!)
         work_direct = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -1115,7 +1115,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                         "rationale": "Direct Turn 1 dispatch without opening survey gate.",
                         "ops": [{
                             "op": "add_node",
-                            "capability": "af3-msa-template-search@2",
+                            "capability": "af3-msa-template-search@3",
                             "inputs": [s2.materials[0]],
                             "question": "Direct Turn 1 MSA.",
                         }],
@@ -2843,7 +2843,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                                 "op": "add_node",
                                 "node": "local:rfpep_broken",
                                 "branch_id": "local:b_combo",
-                                "capability": "rfpeptides-macrocycle-design@1",
+                                "capability": "rfpeptides-macrocycle-design@3",
                                 "inputs": [
                                     {"role": "target_spec", "artifact_ref": ts_v1},
                                     {"role": "structure", "artifact_ref": study.materials[0]},
@@ -2862,7 +2862,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
             self.assertEqual(environments.readiness_view(conn, "gx-rfpeptides")["status"], "BROKEN")
             # Same-turn receipt carries 3-part environment_missing_notices for the broken downstream node!
             notices = rec.get("environment_missing_notices") or []
-            rfpep_notice = next((n for n in notices if n["capability"] == "rfpeptides-macrocycle-design@1"), None)
+            rfpep_notice = next((n for n in notices if n["capability"] == "rfpeptides-macrocycle-design@3"), None)
             self.assertIsNotNone(rfpep_notice)
             self.assertEqual(rfpep_notice["missing"]["env_id"], "gx-rfpeptides")
             self.assertIn("ready_envs", rfpep_notice["available_now"])
@@ -3075,7 +3075,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
             v6_goal.record_observation(conn, rid, ref, source=tag)
 
         # Register offline test stubs for GPU co-fold / MSA environments used in this slot-binding test
-        for eid in ("boltz2_latest", "af3", "protenix", "protenix_latest", "gx-af3", "af3_latest", "gx-boltzgen"):
+        for eid in ("boltz2_latest", "af3", "protenix", "protenix_latest", "gx-protenix", "gx-af3", "af3_latest", "gx-boltzgen"):
             environments.register(
                 conn,
                 {"env_id": eid, "kind": "SYSTEM_BINARY", "python_executable": sys.executable, "requirements": {}},
@@ -3083,11 +3083,11 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
             )
         # Enable all 6 target capabilities in this Run via official capability_views.change()
         caps_to_select = [
-            "macrocycle-stage1-filter@4",
-            "macrocycle-boltz2-cofold-eval@4",
-            "protenix-macrocycle-cofold-eval@1",
-            "af3-macrocycle-cofold-eval@1",
-            "af3-msa-template-search@2",
+            "macrocycle-stage1-filter@9",
+            "macrocycle-boltz2-cofold-eval@7",
+            "protenix-20250630-macrocycle-cofold-eval@6",
+            "af3-macrocycle-cofold-eval@3",
+            "af3-msa-template-search@3",
             "protenix-v2-fold-msa@1",
         ]
         for cap in caps_to_select:
@@ -3139,7 +3139,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
             )
             return bound, ledger, mismatches
 
-        # 1a) macrocycle-stage1-filter@4: 3-input named, 2-input trailing omitted, AND arbitrary-order named list
+        # 1a) macrocycle-stage1-filter@9: 3-input named, 2-input trailing omitted, AND arbitrary-order named list
         # (silent alphabetical positional guessing via biology artifact-kind heuristics was deleted in Batch 2)
         for raw_in, expected in (
             ({"structure": struct_ref, "target_spec": ts_ref, "parent_cohort": pc_ref}, {"structure": struct_ref, "target_spec": ts_ref, "parent_cohort": pc_ref}),
@@ -3149,13 +3149,13 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                 {"structure": struct_ref, "target_spec": ts_ref, "parent_cohort": pc_ref},
             ),
         ):
-            bound, ledger, mm = _bind_named("macrocycle-stage1-filter@4", raw_in)
+            bound, ledger, mm = _bind_named("macrocycle-stage1-filter@9", raw_in)
             self.assertEqual(mm, [])
             self.assertEqual(ledger["reconciliation_status"], "MATCHED")
             for role, ref in expected.items():
                 self.assertEqual(bound[role], ref)
 
-        # 1b) macrocycle-boltz2-cofold-eval@4: 4-input, 2-input, trailing omitted, AND MIDDLE-OMITTED evaluation_criteria!
+        # 1b) macrocycle-boltz2-cofold-eval@7: 4-input, 2-input, trailing omitted, AND MIDDLE-OMITTED evaluation_criteria!
         for raw_in, expected in (
             (
                 {"structure": struct_ref, "target_spec": ts_ref, "evaluation_criteria": ec_ref, "parent_cohort": pc_ref},
@@ -3171,13 +3171,13 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                 {"structure": struct_ref, "target_spec": ts_ref, "parent_cohort": pc_ref},
             ),
         ):
-            bound, ledger, mm = _bind_named("macrocycle-boltz2-cofold-eval@4", raw_in)
+            bound, ledger, mm = _bind_named("macrocycle-boltz2-cofold-eval@7", raw_in)
             self.assertEqual(mm, [])
             self.assertEqual(ledger["reconciliation_status"], "MATCHED")
             for role, ref in expected.items():
                 self.assertEqual(bound[role], ref)
 
-        # 1c) protenix-macrocycle-cofold-eval@1: 4-input, trailing target_msa omitted, AND middle evaluation_criteria omitted!
+        # 1c) protenix-20250630-macrocycle-cofold-eval@6: 4-input, trailing target_msa omitted, AND middle evaluation_criteria omitted!
         for raw_in, expected in (
             (
                 {"structure": struct_ref, "target_spec": ts_ref, "evaluation_criteria": ec_ref, "target_msa": msa_ref},
@@ -3192,13 +3192,13 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                 {"structure": struct_ref, "target_spec": ts_ref, "target_msa": msa_ref},
             ),
         ):
-            bound, ledger, mm = _bind_named("protenix-macrocycle-cofold-eval@1", raw_in)
+            bound, ledger, mm = _bind_named("protenix-20250630-macrocycle-cofold-eval@6", raw_in)
             self.assertEqual(mm, [])
             self.assertEqual(ledger["reconciliation_status"], "MATCHED")
             for role, ref in expected.items():
                 self.assertEqual(bound[role], ref)
 
-        # 1d) af3-macrocycle-cofold-eval@1: 4-input, trailing target_msa_data omitted, AND middle evaluation_criteria omitted!
+        # 1d) af3-macrocycle-cofold-eval@3: 4-input, trailing target_msa_data omitted, AND middle evaluation_criteria omitted!
         for raw_in, expected in (
             (
                 {"structure": struct_ref, "target_spec": ts_ref, "evaluation_criteria": ec_ref, "target_msa_data": msa_ref},
@@ -3213,27 +3213,27 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                 {"structure": struct_ref, "target_spec": ts_ref, "target_msa_data": msa_ref},
             ),
         ):
-            bound, ledger, mm = _bind_named("af3-macrocycle-cofold-eval@1", raw_in)
+            bound, ledger, mm = _bind_named("af3-macrocycle-cofold-eval@3", raw_in)
             self.assertEqual(mm, [])
             self.assertEqual(ledger["reconciliation_status"], "MATCHED")
             for role, ref in expected.items():
                 self.assertEqual(bound[role], ref)
 
-        # 1e) af3-msa-template-search@2 (1-input & 2-input) + governed-role convergence (NO evaluation_criteria bleed!)
+        # 1e) af3-msa-template-search@3 (1-input & 2-input) + governed-role convergence (NO evaluation_criteria bleed!)
         for raw_in, expected in (
             ({"input": msa_ref}, {"input": msa_ref}),
             ({"input": msa_ref, "target_spec": ts_ref}, {"input": msa_ref, "target_spec": ts_ref}),
         ):
-            bound, ledger, mm = _bind_named("af3-msa-template-search@2", raw_in)
+            bound, ledger, mm = _bind_named("af3-msa-template-search@3", raw_in)
             self.assertEqual(mm, [])
             self.assertEqual(ledger["reconciliation_status"], "MATCHED")
             for role, ref in expected.items():
                 self.assertEqual(bound[role], ref)
-        self.assertIsNone(p0_manifest._resolve_required_governed_roles(conn, rid, "af3-msa-template-search@2"))
+        self.assertIsNone(p0_manifest._resolve_required_governed_roles(conn, rid, "af3-msa-template-search@3"))
         self.assertIsNone(p0_manifest._resolve_required_governed_roles(conn, rid, "protenix-v2-fold-msa@1"))
         # While co-fold evaluators STILL require target_spec + evaluation_criteria!
         self.assertEqual(
-            set(p0_manifest._resolve_required_governed_roles(conn, rid, "af3-macrocycle-cofold-eval@1") or ()),
+            set(p0_manifest._resolve_required_governed_roles(conn, rid, "af3-macrocycle-cofold-eval@3") or ()),
             {"target_spec", "evaluation_criteria"},
         )
 
@@ -3249,7 +3249,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                         {
                             "op": "add_node",
                             "node": "local:s1_check",
-                            "capability": "macrocycle-stage1-filter@4",
+                            "capability": "macrocycle-stage1-filter@9",
                             "inputs": {"structure": struct_ref, "target_spec": ts_ref, "parent_cohort": pc_ref},
                             "parameters": {},
                             "question": "Check Stage-1 three-way slot enforcement.",
@@ -3437,7 +3437,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                         {
                             "op": "add_node",
                             "node": "local:s1_fail",
-                            "capability": "macrocycle-stage1-filter@4",
+                            "capability": "macrocycle-stage1-filter@9",
                             "inputs": {"structure": struct_ref, "target_spec": ts_ref, "parent_cohort": pc_ref},
                             "parameters": {},
                             "question": "Stage-1 screening (initial attempt).",
@@ -3445,7 +3445,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                         {
                             "op": "add_node",
                             "node": "local:s1_descendant",
-                            "capability": "macrocycle-stage1-filter@4",
+                            "capability": "macrocycle-stage1-filter@9",
                             "depends_on": ["local:s1_fail"],
                             "inputs": {"structure": alt_struct_ref, "target_spec": ts_ref},
                             "parameters": {},
@@ -3454,7 +3454,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                         {
                             "op": "add_node",
                             "node": "local:s1_shared_consumer",
-                            "capability": "macrocycle-stage1-filter@4",
+                            "capability": "macrocycle-stage1-filter@9",
                             "inputs": {"structure": struct_ref, "target_spec": ts_ref},
                             "parameters": {},
                             "question": "Pending sibling sharing damaged struct_ref.",
@@ -3462,7 +3462,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                         {
                             "op": "add_node",
                             "node": "local:s1_healthy_sibling",
-                            "capability": "macrocycle-stage1-filter@4",
+                            "capability": "macrocycle-stage1-filter@9",
                             "inputs": {"structure": alt_struct_ref, "target_spec": ts_ref},
                             "parameters": {},
                             "question": "Unaffected sibling using alt_struct_ref MUST remain PENDING.",
@@ -3525,7 +3525,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                         {
                             "op": "add_node",
                             "node": "local:s1_after_fix",
-                            "capability": "macrocycle-stage1-filter@4",
+                            "capability": "macrocycle-stage1-filter@9",
                             "inputs": {"structure": alt_struct_ref, "target_spec": ts_ref, "parent_cohort": pc_ref},
                             "parameters": {},
                             "question": "Stage-1 screening after substantive input fix.",

@@ -34,7 +34,7 @@ WAVE3_METHODS = {
 }
 
 EXPECTED_EVAL_CARDS = {
-    "macrocycle-stage1-filter@8",
+    "macrocycle-stage1-filter@9",
     "eval-macrocycle-profile-freeze@2",
     "eval-macrocycle-af2-cyclic-refold@1",
     "eval-macrocycle-orthogonal-consensus@5",
@@ -171,12 +171,12 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
         )
         self.assertLess(snap_by_cap["af3-msa-template-search@3"]["selection_weight"], 50)
         self.assertLess(snap_by_cap["af3-fold@2"]["selection_weight"], 50)
-        self.assertLess(snap_by_cap["af3-macrocycle-cofold-eval@2"]["selection_weight"], 50)
+        self.assertLess(snap_by_cap["af3-macrocycle-cofold-eval@3"]["selection_weight"], 50)
 
         # Exact model queries must STILL preserve exact-model ranking #1
         for q, expected_first in (
-            ("AF3 環肽復折疊", "af3-macrocycle-cofold-eval@2"),
-            ("Protenix 20250630 环肽复折叠", "protenix-20250630-macrocycle-cofold-eval@5"),
+            ("AF3 環肽復折疊", "af3-macrocycle-cofold-eval@3"),
+            ("Protenix 20250630 环肽复折叠", "protenix-20250630-macrocycle-cofold-eval@6"),
             ("Boltz2 环肽复折叠", "macrocycle-boltz2-cofold-eval@7"),
         ):
             r = catalog_index.query(conn, run_id, brief, {"kind": "method", "query": q, "limit": 10}, inputs)

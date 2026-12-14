@@ -2,7 +2,7 @@
 import math
 
 METHOD = "protenix-20250630-macrocycle-cofold-eval@6"
-REQUIRED_GOVERNED_ROLES = ("target_spec",)
+REQUIRED_GOVERNED_ROLES = ("target_spec", "evaluation_criteria")
 MODES = ("auto", "monomer", "complex")
 CYCLIC_OPTS = ("inherit", "true", "false")
 ALLOWED_PARAMS = frozenset({
@@ -66,38 +66,46 @@ def validate(ctx, capability, inputs, parameters, *, producers):
     _parameters(parameters)
 
 
+def _classify_optional_port(ctx, ref):
+    if ctx is None:
+        return None
+    meta = ctx.describe(ref)
+    kind = str(meta.get("kind") or "").removeprefix("file:").lower()
+    rel = str(meta.get("rel_path") or "").lower()
+    if kind in ("gx_evaluation_criteria", "evaluation_criteria") or "criteria" in rel:
+        return "evaluation_criteria"
+    if kind in ("gx_candidate_cohort", "candidate_cohort") or "cohort" in rel:
+        return "parent_cohort"
+    if kind in ("af3_input_json", "msa_features", "target_msa", "a3m") or "msa" in rel:
+        return "target_msa"
+    if rel.endswith(".json"):
+        try:
+            doc = ctx.read_json(ref)
+        except ValueError:
+            doc = None
+        if isinstance(doc, dict):
+            sch = str(doc.get("schema") or "")
+            if sch.startswith("gx.evaluation_criteria/"):
+                return "evaluation_criteria"
+            if sch.startswith("gx.candidate_cohort/"):
+                return "parent_cohort"
+            if doc.get("dialect") == "alphafold3" or "sequences" in doc:
+                return "target_msa"
+    return None
+
+
 def bind(ctx, capability, refs, parameters):
     clean = _parameters(parameters)
-    if len(refs) == 2:
-        return {"structure": refs[0], "target_spec": refs[1]}, clean
-    if len(refs) == 3:
-        return {"structure": refs[0], "target_spec": refs[1], "evaluation_criteria": refs[2]}, clean
-    if len(refs) == 4:
-        optional = "target_msa"
-        if ctx is not None:
-            meta = ctx.describe(refs[3])
-            kind = str(meta.get("kind") or "").removeprefix("file:")
-            if kind in ("gx_candidate_cohort", "candidate_cohort"):
-                optional = "parent_cohort"
-            elif str(meta.get("rel_path") or "").lower().endswith(".json"):
-                try:
-                    doc = ctx.read_json(refs[3])
-                except ValueError:
-                    doc = None
-                if isinstance(doc, dict) and str(doc.get("schema") or "").startswith("gx.candidate_cohort/"):
-                    optional = "parent_cohort"
-        ports = {"structure": refs[0], "target_spec": refs[1], "evaluation_criteria": refs[2]}
-        ports[optional] = refs[3]
-        return ports, clean
-    if len(refs) == 5:
-        return {
-            "structure": refs[0],
-            "target_spec": refs[1],
-            "evaluation_criteria": refs[2],
-            "target_msa": refs[3],
-            "parent_cohort": refs[4],
-        }, clean
-    raise ValueError("Supply 2..5 inputs")
+    if len(refs) < 2 or len(refs) > 5:
+        raise ValueError("Supply 2..5 inputs")
+    ports = {"structure": refs[0], "target_spec": refs[1]}
+    default_order = ("evaluation_criteria", "target_msa", "parent_cohort")
+    for idx, ref in enumerate(refs[2:]):
+        role = _classify_optional_port(ctx, ref)
+        if role is None or role in ports:
+            role = next(r for r in default_order if r not in ports)
+        ports[role] = ref
+    return ports, clean
 
 
 def project(content):
@@ -124,14 +132,6 @@ def describe(capability):
     return {"required_governed_roles": list(REQUIRED_GOVERNED_ROLES)}
 
 
-def dependencies(capability, executable, *, probe):
-    return probe(
-        executable,
-        {"gx-bio-entity": ">=1.0.0", "gemmi": ">=0.6.7", "numpy": ">=1.24"},
-        content_digest_packages=["gx-bio-entity"],
-    )
-
-
 def register(ctx):
     ctx.capabilities.add_manifest("methods/protenix-20250630-macrocycle-cofold-eval.json")
     ctx.goal_methods.register(
@@ -140,5 +140,4 @@ def register(ctx):
         validate=validate,
         bind=bind,
         project=project,
-        dependencies=dependencies,
     )

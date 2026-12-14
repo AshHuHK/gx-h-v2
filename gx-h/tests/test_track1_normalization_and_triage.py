@@ -29,7 +29,7 @@ class TestTrack1NormalizationAndTriage(unittest.TestCase):
             "operations": [
                 {
                     "op": "submit_job",
-                    "method_id": "af3-msa-template-search@2",
+                    "method_id": "af3-msa-template-search@3",
                     "input_refs": ["gxa_nonexistent_secret_ref"],
                     "purpose": "Should fail scope/visibility check.",
                 }
@@ -38,7 +38,7 @@ class TestTrack1NormalizationAndTriage(unittest.TestCase):
         with self.assertRaises((ScopeDenied, SchemaInvalid)):
             study.call(w, v6_native.DECIDE, {"decision": bad_mat}, "norm-bad-mat")
 
-        # 2) Missing independent required input B ('target_spec') on macrocycle-stage1-filter@4
+        # 2) Missing independent required input B ('target_spec') on active macrocycle-stage1-filter@9
         #    MUST explicitly name 'target_spec' (B), NOT 'structure' (A)!
         missing_b = {
             "rationale": "Supply structure A only, omitting required target_spec B.",
@@ -46,7 +46,7 @@ class TestTrack1NormalizationAndTriage(unittest.TestCase):
                 {
                     "op": "add_node",
                     "node": "local:s1_missing_b",
-                    "capability": "macrocycle-stage1-filter@4",
+                    "capability": "macrocycle-stage1-filter@9",
                     "inputs": {"structure": cif_ref},
                     "question": "Test missing independent input B.",
                 }
@@ -95,7 +95,7 @@ class TestTrack1NormalizationAndTriage(unittest.TestCase):
                         {
                             "op": "add_node",
                             "node": "local:seed_1",
-                            "capability": "macrocycle-stage1-filter@4",
+                            "capability": "macrocycle-stage1-filter@9",
                             "inputs": {"structure": struct_a, "target_spec": ts_ref},
                             "parameters": {},
                             "question": "Seed 1.",
@@ -103,7 +103,7 @@ class TestTrack1NormalizationAndTriage(unittest.TestCase):
                         {
                             "op": "add_node",
                             "node": "local:seed_2",
-                            "capability": "macrocycle-stage1-filter@4",
+                            "capability": "macrocycle-stage1-filter@9",
                             "inputs": {"structure": struct_b, "target_spec": ts_ref},
                             "parameters": {},
                             "question": "Pre-queued sibling seed 2 (different input/seed!).",
@@ -124,7 +124,7 @@ class TestTrack1NormalizationAndTriage(unittest.TestCase):
                         reason="RUNTIME_ERROR: mysterious residue mismatch on cyclic closure")
 
         inc = conn.execute(
-            "SELECT * FROM p0_fault_incidents WHERE run_id=? AND capability_id='macrocycle-stage1-filter@4'",
+            "SELECT * FROM p0_fault_incidents WHERE run_id=? AND capability_id='macrocycle-stage1-filter@9'",
             (rid,),
         ).fetchone()
         self.assertIsNotNone(inc)
@@ -157,7 +157,7 @@ class TestTrack1NormalizationAndTriage(unittest.TestCase):
                         {
                             "op": "add_node",
                             "node": "local:seed_fix",
-                            "capability": "macrocycle-stage1-filter@4",
+                            "capability": "macrocycle-stage1-filter@9",
                             "inputs": {"structure": struct_fix, "target_spec": ts_ref},
                             "parameters": {},
                             "question": "Corrective retry after feedback.",
@@ -197,7 +197,7 @@ class TestTrack1NormalizationAndTriage(unittest.TestCase):
                         {
                             "op": "add_node",
                             "node": "local:seed_ok",
-                            "capability": "macrocycle-stage1-filter@4",
+                            "capability": "macrocycle-stage1-filter@9",
                             "inputs": {"structure": struct_fix, "target_spec": ts_ref},
                             "parameters": {},
                             "question": "Working attempt.",

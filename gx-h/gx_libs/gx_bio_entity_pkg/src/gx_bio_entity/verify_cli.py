@@ -30,7 +30,6 @@ import gx_bio_entity as gbe
 
 VERIFIER_ID_V1 = "org.gx.bio.structure_verifier/1"
 VERIFIER_ID_V2 = "org.gx.bio.structure_verifier/2"
-_PURPOSES = ("general_downstream", "backbone_downstream")
 _ALLOWED_V4_STAGES = frozenset({"generation", "sequence_design", "stage1", "stage2", "evaluation", "refolding"})
 
 
@@ -561,63 +560,53 @@ def verify_staged_job(
                 and bool(final_reasons)
                 and all(r.startswith("closure_fail:") for r in final_reasons)
             )
-            if final_status == "INELIGIBLE_CONTRADICTED":
-                if is_pre_closure_backbone:
-                    any_eligible = True
-                else:
-                    any_contradicted = True
+            if is_pre_closure_backbone:
+                # Single canonical monotonic row using GX core's native BACKBONE_ONLY_ELIGIBLE status:
+                # eligible for backbone_downstream (MPNN/bridge), blocked for general_downstream,
+                # and strictly monotonic under any subsequent refutation on this same tuple.
+                row_status = "BACKBONE_ONLY_ELIGIBLE"
+                row_reason_str = "eligible_for_backbone_downstream_pre_closure"
+                any_eligible = True
+            elif final_status == "INELIGIBLE_CONTRADICTED":
+                row_status = "INELIGIBLE_CONTRADICTED"
+                row_reason_str = "; ".join(final_reasons) if final_reasons else "contradicted_by_bio_verifier"
+                any_contradicted = True
             elif final_status == "ELIGIBLE":
+                row_status = "ELIGIBLE"
+                row_reason_str = "verified_by_bio_verifier"
                 any_eligible = True
             else:
+                row_status = "INELIGIBLE_UNASSESSED"
+                row_reason_str = "; ".join(final_reasons) if final_reasons else "unassessed_by_bio_verifier"
                 any_unassessed = True
 
-            reason_str = "; ".join(final_reasons) if final_reasons else "verified_by_bio_verifier"
-            verified_dims = ["schema", "coordinates", "entities"] if final_status == "ELIGIBLE" else []
-            if final_status == "ELIGIBLE" and closure_rep and closure_rep.get("verdict") == "PASS":
+            verified_dims = ["schema", "coordinates", "entities"] if row_status in ("ELIGIBLE", "BACKBONE_ONLY_ELIGIBLE") else []
+            if row_status == "ELIGIBLE" and closure_rep and closure_rep.get("verdict") == "PASS":
                 verified_dims.append("covalent_closure")
-            if final_status == "ELIGIBLE" and chirality_rep and chirality_rep.get("verdict") == "PASS":
+            if row_status in ("ELIGIBLE", "BACKBONE_ONLY_ELIGIBLE") and chirality_rep and chirality_rep.get("verdict") == "PASS":
                 verified_dims.append("stereochemistry")
-            missing_dims = list(final_reasons) if final_status == "INELIGIBLE_UNASSESSED" else []
-            for purpose in _PURPOSES:
-                # Raw de novo backbone generators (stage == "generation", e.g. RFpeptides/RFD4 poly-Gly backbones)
-                # precede sequence design & PyRosetta covalent closure: unclosed C-N geometry blocks
-                # `general_downstream` (refolding/promotion), while `backbone_downstream` (MPNN/bridge) remains
-                # ELIGIBLE when coordinate integrity, receptor conservation, chirality, and schema all pass.
-                p_status = final_status
-                p_reasons = list(final_reasons)
-                if purpose == "backbone_downstream" and is_pre_closure_backbone:
-                    p_status = "ELIGIBLE"
-                    p_missing = list(p_reasons)
-                    p_reason_str = "eligible_for_backbone_downstream_pre_closure"
-                else:
-                    p_missing = list(missing_dims)
-                    p_reason_str = reason_str
-                p_verified_dims = ["schema", "coordinates", "entities"] if p_status == "ELIGIBLE" else []
-                if p_status == "ELIGIBLE" and closure_rep and closure_rep.get("verdict") == "PASS":
-                    p_verified_dims.append("covalent_closure")
-                if p_status == "ELIGIBLE" and chirality_rep and chirality_rep.get("verdict") == "PASS":
-                    p_verified_dims.append("stereochemistry")
-                row_doc: dict[str, Any] = {
-                    "member_id": mid,
-                    "evaluation_id": mrec["evaluation_id"],
-                    "output_name": out_name or rel,
-                    "sha256": eff_sha,
-                    "output_sha256": eff_sha,
-                    # CRITICAL INVARIANT (Claude G-261): structure_sha256 is ALWAYS pure file byte SHA-256!
-                    "structure_sha256": eff_sha,
-                    "criteria_sha256": str(criteria_sha256 or ""),
-                    "downstream_purpose": purpose,
-                    "eligibility_status": p_status,
-                    "status": p_status,
-                    "reason": p_reason_str,
-                    "reasons": list(p_reasons),
-                    "verified_dimensions": p_verified_dims,
-                    "missing_dimensions": p_missing,
-                }
-                if member_entity_sha:
-                    row_doc["member_entity_sha256"] = member_entity_sha
-                    row_doc["member_entity_digest_version"] = member_entity_ver
-                eligibility_rows.append(row_doc)
+            missing_dims = list(final_reasons) if row_status == "INELIGIBLE_UNASSESSED" else []
+            row_doc: dict[str, Any] = {
+                "member_id": mid,
+                "evaluation_id": mrec["evaluation_id"],
+                "output_name": out_name or rel,
+                "sha256": eff_sha,
+                "output_sha256": eff_sha,
+                # CRITICAL INVARIANT (Claude G-261): structure_sha256 is ALWAYS pure file byte SHA-256!
+                "structure_sha256": eff_sha,
+                "criteria_sha256": str(criteria_sha256 or ""),
+                "downstream_purpose": "general_downstream",
+                "eligibility_status": row_status,
+                "status": row_status,
+                "reason": row_reason_str,
+                "reasons": list(final_reasons),
+                "verified_dimensions": verified_dims,
+                "missing_dimensions": missing_dims,
+            }
+            if member_entity_sha:
+                row_doc["member_entity_sha256"] = member_entity_sha
+                row_doc["member_entity_digest_version"] = member_entity_ver
+            eligibility_rows.append(row_doc)
 
     # Strictly use GX OutputVerifier's valid verdict vocabulary in v2 (preserve legacy v1 label for v1 callers)
     if schema_errors:

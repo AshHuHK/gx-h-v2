@@ -170,23 +170,9 @@ def _undeclared_ports(loaded):
 def _declared_verifiers(loaded, registry):
     """Validate every capability's declared gx.method_contract/1.verifier inside this plugin's own closure."""
     from ..capabilities.contract import manifest_verifier_decl
-    from .goal import resolve_verifier_in_plugins
+    from .goal import dependency_closure, resolve_verifier_in_plugins
 
-    seen = {}
-    def visit(pkg):
-        if pkg.pin in seen:
-            return
-        seen[pkg.pin] = pkg
-        for dep in pkg.manifest.dependencies:
-            dep_pkg = next(
-                (p for p in registry.plugins.values()
-                 if p.pin.id == dep.id and p.pin.version == dep.version),
-                None,
-            )
-            if dep_pkg is not None:
-                visit(dep_pkg)
-    visit(loaded)
-    closure_plugins = list(seen.values())
+    closure_plugins = dependency_closure(registry.plugins.values(), loaded)
 
     resolved = []
     problems = []

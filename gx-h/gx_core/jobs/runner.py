@@ -720,10 +720,13 @@ class Runner:
             except OverflowError as exc:
                 return {"result": RESULT_REFUSED, "started": False, "gpu": gpu_record,
                         "reason": f"the read-only check cannot cover its tree, so the tool is not started: {exc}"}
+        stdout = None
         try:
             stdout = open(spec["stdout_path"], "wb")
             stderr = open(spec["stderr_path"], "wb")
         except OSError as exc:
+            if stdout is not None:
+                stdout.close()
             return {"result": RESULT_SPAWN_FAILED, "reason": f"log files: {exc}", "gpu": gpu_record}
         if guard_policy and gpu_record is not None:
             write_json_atomic(self.path("gpu_launch_identity.json"), {
@@ -742,11 +745,6 @@ class Runner:
                 stderr.close()
                 return {"result": stop[0], "reason": stop[1], "started": False, "gpu": gpu_record}
             rt_at_launch = self._observe_runtime_dependencies(runtime_probe)
-        stop = self.stop_reason()
-        if stop:
-            stdout.close()
-            stderr.close()
-            return {"result": stop[0], "reason": stop[1], "started": False, "gpu": gpu_record}
         started_at = now_iso()
         t0 = time.monotonic()
         child_env = dict(spec["env"])
@@ -760,6 +758,11 @@ class Runner:
                 selected = set(assigned) & allowed
                 selected.update(sorted(allowed - selected)[:len(assigned) - len(selected)])
                 os.sched_setaffinity(0, selected)
+            stop = self.stop_reason()
+            if stop:
+                stdout.close()
+                stderr.close()
+                return {"result": stop[0], "reason": stop[1], "started": False, "gpu": gpu_record}
             process = subprocess.Popen(  # noqa: S603 - an argv array from the manifest, no shell
                 list(spec["argv"]), cwd=spec["cwd"], env=child_env,
                 stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, shell=False,

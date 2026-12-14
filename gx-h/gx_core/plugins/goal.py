@@ -160,21 +160,31 @@ def _provider(row):
     return _restore(config.HARNESS_ROOT, config.CONFIG_DIR, owner, closure or None, adapter)[0]
 
 
+def dependency_closure(loaded_plugins, root_plugin):
+    """Return the transitive closure of `root_plugin` within `loaded_plugins` (single source for runtime & publish verify)."""
+    seen = {}
+    def visit(plugin):
+        if plugin.pin in seen:
+            return
+        seen[plugin.pin] = plugin
+        for dep in plugin.manifest.dependencies:
+            candidate = next(
+                (p for p in loaded_plugins
+                 if p.pin.id == dep.id and p.pin.version == dep.version),
+                None,
+            )
+            if candidate is not None:
+                visit(candidate)
+    visit(root_plugin)
+    return list(seen.values())
+
+
 @lru_cache(maxsize=128)
 def _effective_provider(install_root, catalog_path, owner, frozen, adapter):
     # Include only packages used by this provider. A seat may have unrelated plugins installed.
     package, loaded = _restore(install_root, catalog_path, owner, frozen or None, adapter)
-    seen = set()
-    def visit(plugin):
-        if plugin.pin in seen:
-            return
-        seen.add(plugin.pin)
-        for dep in plugin.manifest.dependencies:
-            candidate = next((p for p in loaded.plugins.values()
-                              if p.pin.id == dep.id and p.pin.version == dep.version), None)
-            if candidate:
-                visit(candidate)
-    visit(package)
+    closure = dependency_closure(loaded.plugins.values(), package)
+    seen = {p.pin for p in closure}
     return {"provider": _document(package.pin), "dependencies":
             [_document(pin) for pin in sorted(seen - {package.pin}, key=lambda p: (p.id, p.version, p.digest))]}
 

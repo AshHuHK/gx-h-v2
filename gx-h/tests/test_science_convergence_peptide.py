@@ -13,6 +13,7 @@ from gx_core.artifacts import ArtifactService
 from gx_core.native_release import native_state
 from gx_core.persistence import store
 from gx_core.p0 import consumption_gate, evidence_audit_closeout, manifest, sci_verification, v6_goal, v6_jobs, v62_outputs
+from tests.frozen_method_fixture import frozen_options
 from tests.test_enzyme_pipeline_v3 import _admit_study, lead
 from tests.test_property_deposited_placements import COLUMNS
 from tests.test_recorded_conformer_digests import MODEL
@@ -56,7 +57,8 @@ class PeptideConvergence(unittest.TestCase):
     def run_graph(self, files, nodes, adopted, *, after=None):
         state, run = _admit_study(self.work, run_key="peptide-geometry", goal="Compare deposited coordinates.",
                                   input_files=[{"role": role, "path": str(path)} for role, path in files.items()],
-                                  extra_spec={"capability_collections": ["macrocycle_design"]})
+                                  extra_spec={"capability_collections": ["macrocycle_design"],
+                                              "capability_options": frozen_options(STAGE)})
         self.enterContext(native_state(state))
         db = self.enterContext(closing(store.open_store(state / "gx.db")))
         frozen = json.loads(db.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run,)).fetchone()[0])

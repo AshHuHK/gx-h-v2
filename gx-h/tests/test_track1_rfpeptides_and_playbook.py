@@ -338,6 +338,10 @@ class TestTrack1RfpeptidesAndPlaybook(unittest.TestCase):
             cfg.write_text(
                 json.dumps(
                     {
+                        "capability_options": frozen_options(
+                            "rfpeptides-macrocycle-design@1",
+                            "rfpeptides-macrocycle-design@2",
+                        ),
                         "research_effort": "deep",
                         "input_files": [
                             {"path": str(cif), "role": "structure"},
@@ -549,12 +553,17 @@ class TestTrack1RfpeptidesAndPlaybook(unittest.TestCase):
         pyc_files = list((GX_H / "plugins" / "installed").rglob("*.pyc"))
         self.assertEqual(pyc_files, [], f"Found stray .pyc in plugins/installed/: {pyc_files}")
 
-        # CLI `bin/gx-p0 plugin verify` passes on 2.2.0, 2.1.0, rfpeptides 1.0.0 & 1.1.0
+        # Archived RFpeptides packages remain byte-immutable on disk via include_archived=True
+        arch_cat = Catalog(install_root, catalog_path, include_archived=True)
+        for arch_key in (("org.gx.macrocycle-rfpeptides", "1.0.0"), ("org.gx.macrocycle-rfpeptides", "1.1.0")):
+            arch_pkg = arch_cat.verified(arch_key)
+            self.assertEqual(arch_pkg.pin.digest, package_digest(install_root / arch_key[0] / arch_key[1]))
+
+        # CLI `bin/gx-p0 plugin verify` passes on active published playbooks and active rfpeptides@1.2.0
         for pkg_ref in (
             "org.gx.knowledge.macrocycle-design-playbook@2.1.0",
             "org.gx.knowledge.macrocycle-design-playbook@2.2.0",
-            "org.gx.macrocycle-rfpeptides@1.0.0",
-            "org.gx.macrocycle-rfpeptides@1.1.0",
+            "org.gx.macrocycle-rfpeptides@1.2.0",
         ):
             proc = subprocess.run(
                 [sys.executable, "-B", str(ROOT / "bin/gx-p0"), "plugin", "verify", pkg_ref],

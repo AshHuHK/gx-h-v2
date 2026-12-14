@@ -2,7 +2,7 @@
 import math
 
 METHOD = "af3-macrocycle-cofold-eval@3"
-REQUIRED_GOVERNED_ROLES = ("target_spec",)
+REQUIRED_GOVERNED_ROLES = ("target_spec", "evaluation_criteria")
 MODES = ("auto", "monomer", "complex")
 CYCLIC_OPTS = ("inherit", "true", "false")
 ALLOWED_PARAMS = frozenset({
@@ -64,20 +64,41 @@ def validate(ctx, capability, inputs, parameters, *, producers):
     _parameters(parameters)
 
 
+def _classify_optional_port(ctx, ref):
+    if ctx is None:
+        return None
+    meta = ctx.describe(ref)
+    kind = str(meta.get("kind") or "").removeprefix("file:").lower()
+    rel = str(meta.get("rel_path") or "").lower()
+    if kind in ("gx_evaluation_criteria", "evaluation_criteria") or "criteria" in rel:
+        return "evaluation_criteria"
+    if kind in ("af3_input_json", "msa_features", "target_msa", "a3m") or "msa" in rel:
+        return "target_msa_data"
+    if rel.endswith(".json"):
+        try:
+            doc = ctx.read_json(ref)
+        except ValueError:
+            doc = None
+        if isinstance(doc, dict):
+            if str(doc.get("schema") or "").startswith("gx.evaluation_criteria/"):
+                return "evaluation_criteria"
+            if doc.get("dialect") == "alphafold3" or "sequences" in doc:
+                return "target_msa_data"
+    return None
+
+
 def bind(ctx, capability, refs, parameters):
     clean = _parameters(parameters)
-    if len(refs) == 2:
-        return {"structure": refs[0], "target_spec": refs[1]}, clean
-    if len(refs) == 3:
-        return {"structure": refs[0], "target_spec": refs[1], "evaluation_criteria": refs[2]}, clean
-    if len(refs) == 4:
-        return {
-            "structure": refs[0],
-            "target_spec": refs[1],
-            "evaluation_criteria": refs[2],
-            "target_msa_data": refs[3],
-        }, clean
-    raise ValueError("Supply 2, 3, or 4 inputs")
+    if len(refs) < 2 or len(refs) > 4:
+        raise ValueError("Supply 2, 3, or 4 inputs")
+    ports = {"structure": refs[0], "target_spec": refs[1]}
+    default_order = ("evaluation_criteria", "target_msa_data")
+    for ref in refs[2:]:
+        role = _classify_optional_port(ctx, ref)
+        if role is None or role in ports:
+            role = next(r for r in default_order if r not in ports)
+        ports[role] = ref
+    return ports, clean
 
 
 def project(content):
@@ -104,14 +125,6 @@ def describe(capability):
     return {"required_governed_roles": list(REQUIRED_GOVERNED_ROLES)}
 
 
-def dependencies(capability, executable, *, probe):
-    return probe(
-        executable,
-        {"gx-bio-entity": ">=1.0.0", "gemmi": ">=0.6.7", "numpy": ">=1.24"},
-        content_digest_packages=["gx-bio-entity"],
-    )
-
-
 def register(ctx):
     ctx.capabilities.add_manifest("methods/af3-macrocycle-cofold-eval.json")
     ctx.goal_methods.register(
@@ -120,5 +133,4 @@ def register(ctx):
         validate=validate,
         bind=bind,
         project=project,
-        dependencies=dependencies,
     )

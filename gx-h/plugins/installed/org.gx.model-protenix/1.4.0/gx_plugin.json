@@ -23,5 +23,13 @@
       "version": "6.0"
     }
   ],
-  "description": "Unified Protenix 20250630 orthogonal macrocycle co-folding and evaluation backed by PEP 660 gx_bio_entity and verified by org.gx.bio-verifier@2.0.0."
+  "description": "Unified Protenix 20250630 orthogonal macrocycle co-folding and evaluation backed by PEP 660 gx_bio_entity and verified by org.gx.bio-verifier@2.0.0.",
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,fold_orthogonal",
+    "gx_catalog_aliases": "Protenix,Protenix 20250630,protenix_base_20250630_v1.0.0,Protenix 20250630环肽复折叠,Protenix环肽复折叠,Protenix環肽復折疊,正交复折叠,正交復折疊",
+    "gx_capability_tags": "protenix,protenix_20250630,macrocycle_refold_evaluation,orthogonal_structure_validation,topological_refold,co_folding,structure_prediction,macrocycle_design,chemical_identity_verification",
+    "gx_capability_tags_zh": "Protenix 20250630环肽复折叠,环肽复折叠评估,正交复折叠,共折叠,结构预测",
+    "gx_required_governed_roles": "target_spec,evaluation_criteria",
+    "gx_science_io": "structure + gx.target_spec/1|2 (+ gx.evaluation_criteria/2 + target_msa? + parent_cohort?) -> gx.candidate_cohort/4 + refolded-complex.cif + interface-metrics.json"
+  }
 }

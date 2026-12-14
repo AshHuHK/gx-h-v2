@@ -234,9 +234,17 @@ def annotate_parameters(error, method, parameters):
             details["parameter"] = mismatch.pop()
 
 
-def dependencies(conn, run, capability, executable, *, module_binding=None):
+def dependencies(conn, run, capability, executable, *, module_binding=None, manifest=None):
+    from ..capabilities.contract import manifest_runtime_dependencies_decl
     method = goal.method(conn, run, capability, module_binding=module_binding)
-    if not method or not method.dependencies:
+    m_doc = manifest
+    if m_doc is None:
+        try:
+            m_doc = registry.candidate(conn, capability)["manifest"]
+        except Exception:
+            m_doc = None
+    contract_deps = manifest_runtime_dependencies_decl(m_doc) if isinstance(m_doc, dict) else None
+    if not contract_deps and (not method or not method.dependencies):
         return {}
 
     def probe(interpreter, requirements, *, source_digest_key=None, content_digest_packages=()):
@@ -266,7 +274,20 @@ def dependencies(conn, run, capability, executable, *, module_binding=None):
             values[source_digest_key] = actual
         return values
 
-    return invoke(method.dependencies, capability, executable, probe=probe, _gx_stage="dependencies")
+    merged: dict = {}
+    if contract_deps:
+        reqs = contract_deps.get("requirements") or {}
+        cdigs = contract_deps.get("content_digest_packages") or ()
+        src_key = contract_deps.get("source_digest_key")
+        if reqs or cdigs or src_key:
+            merged.update(
+                probe(executable, dict(reqs), source_digest_key=src_key, content_digest_packages=cdigs)
+            )
+    if method and method.dependencies:
+        cb_vals = invoke(method.dependencies, capability, executable, probe=probe, _gx_stage="dependencies")
+        if isinstance(cb_vals, dict):
+            merged.update(cb_vals)
+    return merged
 
 
 def call_tool(conn, name, arguments, *, run_id, task_id, lease_id, context_ref, thread_id, turn_id, call_id,

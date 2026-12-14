@@ -60,7 +60,6 @@ from .handoff import (
 from .cohort import build_cohort_v4, publish_top_candidate_bundle
 from .facade import (
     assess_complex,
-    dependencies_probe,
     extract_chemistry_and_thresholds,
     prepare_target_inputs,
     reconcile_and_handoff,
@@ -116,7 +115,6 @@ __all__ = [
     "build_cohort_v4",
     "publish_top_candidate_bundle",
     "assess_complex",
-    "dependencies_probe",
     "extract_chemistry_and_thresholds",
     "prepare_target_inputs",
     "reconcile_and_handoff",

@@ -1424,6 +1424,18 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
     # 11. Phase 5B: Real GX JobService E2E for macrocycle-stage1-filter@9 via org.gx.bio-verifier@2.0.0
     # ------------------------------------------------------------------
     def test_11_stage1_filter_v9_real_jobservice_e2e_positive_and_negative(self):
+        controls_dir = HARNESS_ROOT / "var/science-data/cyclic-closure-controls"
+        if not controls_dir.is_dir():
+            self.skipTest(f"Requires mounted site control data at {controls_dir}")
+        probe_iso = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", "import gx_bio_entity, gemmi, numpy"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if probe_iso.returncode != 0:
+            self.skipTest(
+                f"Requires PEP 660 gx-bio-entity installed in sys.executable ({sys.executable}) for isolated -I launch: "
+                f"{probe_iso.stderr.strip()}"
+            )
         from contextlib import closing
         from gx_core.jobs.workflow import submit_workflow_job
         from gx_core.p0.operator import local_context
@@ -1515,11 +1527,22 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
                 self.assertEqual(pos_qc["verdicts"]["overall_verdict"], "PROMOTABLE")
                 self.assertEqual(pos_qc["chirality"]["d_aa_count"], 4)
                 pos_man = execution_manifest.read_manifest(conn, pos["job_id"])
+                # Uniform JobService provenance (Claude G-267 §4.2): BOTH admission method_dependencies
+                # AND completion runtime_dependencies record exact gx-bio-entity gx.pkg_digest/1 SHA-256!
+                adm_deps = pos_man["admission"].get("method_dependencies") or {}
+                self.assertIn("package_content_sha256:gx-bio-entity", adm_deps, adm_deps)
+                rt_deps = pos_man["completion"].get("runtime_dependencies") or {}
+                self.assertEqual(
+                    (rt_deps.get("package_content_sha256") or {}).get("gx-bio-entity"),
+                    adm_deps["package_content_sha256:gx-bio-entity"],
+                    rt_deps,
+                )
                 pos_ver = pos_man["completion"]["sci_verification_receipt"]
                 self.assertEqual(pos_ver["verifier_id"], "org.gx.bio.structure_verifier/2")
                 self.assertEqual(pos_ver["overall_scientific_verdict"], "VERIFIED", pos_ver)
                 pos_rec = arts.read_json(pos_ver["artifact_ref"])
                 self.assertTrue(pos_rec["schema_validation"]["valid"])
+                self.assertEqual(len(pos_rec["consumption_eligibility"]), 1)
                 self.assertEqual(pos_rec["consumption_eligibility"][0]["eligibility_status"], "ELIGIBLE")
 
                 # Negative control: broken closure 6BEN -> REJECTED, NO passing-candidate.cif, CONTRADICTED by bio-verifier@2!
@@ -1577,6 +1600,142 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
             self.assertEqual(assessed["chirality"]["d_aa_count"], 4)
             self.assertEqual(assessed["chirality"]["inverted_centers"], 0)
             self.assertEqual(assessed["chirality"]["proxy_residue_substitution_count"], 0)
+
+    # ------------------------------------------------------------------
+    # 13. Phase 5B.1: Single-row BACKBONE_ONLY_ELIGIBLE monotonic gate, ordered verified_versions chain,
+    #     and declarative gx.method_contract/1.runtime_dependencies on v6 graph-node execution
+    # ------------------------------------------------------------------
+    def test_13_single_row_backbone_monotonic_and_ordered_chain_and_v6_graph_node_deps(self):
+        from contextlib import closing
+        from gx_core.p0 import consumption_gate, schema as db_schema, version_routing
+        from gx_core.persistence import records, store as db_store
+        from gx_core import budgets
+
+        # (A) Single ordered verified_versions chain never drops previous default on upgrade
+        decl_ptx = version_routing.family_declaration("protenix-20250630-macrocycle-cofold-eval")
+        self.assertEqual(decl_ptx["verified_default"], "protenix-20250630-macrocycle-cofold-eval@6")
+        self.assertIn("protenix-20250630-macrocycle-cofold-eval@5", decl_ptx["ordered_fallbacks"])
+        scope_old = {
+            "enabled": {"protenix-20250630-macrocycle-cofold-eval@5", "protenix-20250630-macrocycle-cofold-eval@4"},
+            "selectable": set(), "disabled": set(), "is_banned": lambda _c: False,
+        }
+        res_old, _, ref_old, _ = version_routing.resolve_with_receipt("protenix-20250630-macrocycle-cofold-eval", scope_old)
+        self.assertEqual((res_old, ref_old), ("protenix-20250630-macrocycle-cofold-eval@5", None))
+
+        # (B) Single-row BACKBONE_ONLY_ELIGIBLE allows PURPOSE_BACKBONE, blocks PURPOSE_GENERAL,
+        #     and a subsequent INELIGIBLE_CONTRADICTED on PURPOSE_GENERAL monotonically poisons BOTH!
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with closing(db_store.open_store(work / "state" / "gx.db")) as conn:
+                db_schema.install(conn)
+                consumption_gate.ensure_tables(conn)
+                budget = budgets.create_root(conn, run_id=None, actor="ut", profile_name="p0")
+                with db_store.transaction(conn):
+                    rid = records.create_run(
+                        conn, objective="single-row monotonic gate check", project_ref="p5b1",
+                        actor="ut", budget_ref=budget, inputs={"inputs": {}},
+                    )
+                arts = ArtifactService(conn)
+                struct_bytes = b"data_bb\n#\n"
+                struct_art = arts.publish_bytes(
+                    namespace=f"{rid}/out", rel_path="bb.cif", run_id=rid,
+                    kind="mmcif_structure", media_type="chemical/x-mmcif", data=struct_bytes, origin="JOB_OUTPUT",
+                )
+                rec1_doc = {
+                    "schema": "gx.sci_verification_receipt/1",
+                    "overall_scientific_verdict": "VERIFIED",
+                    "layer1_frozen_intent": {"evaluation_criteria_sha256": ""},
+                    "consumption_eligibility": [{
+                        "member_id": "m0",
+                        "output_name": "bb.cif",
+                        "structure_sha256": struct_art.sha256,
+                        "downstream_purpose": "general_downstream",
+                        "eligibility_status": "BACKBONE_ONLY_ELIGIBLE",
+                        "reason": "eligible_for_backbone_downstream_pre_closure",
+                        "verified_dimensions": ["schema", "coordinates", "entities"],
+                        "missing_dimensions": [],
+                    }],
+                }
+                r1_art = arts.publish_bytes(
+                    namespace=f"{rid}/rec", rel_path="r1.json", run_id=rid,
+                    kind="sci_verification_receipt", media_type="application/json",
+                    data=ids.canonical_json(rec1_doc).encode("utf-8"), origin="INGEST",
+                )
+                with db_store.transaction(conn):
+                    consumption_gate.record_receipt_and_eligibility(
+                        conn, run_id=rid, job_id="job_gen_1", capability="rfpeptides-macrocycle-design@3",
+                        receipt_artifact_ref=r1_art.artifact_ref, receipt_sha256=r1_art.sha256,
+                        receipt_doc=rec1_doc,
+                        published_by_name={"bb.cif": {"artifact_ref": struct_art.artifact_ref, "sha256": struct_art.sha256, "run_id": rid}},
+                        settlement_event_id=10,
+                    )
+                # Backbone consumer ALLOWED via single-row BACKBONE_ONLY_ELIGIBLE
+                bb_res = consumption_gate.check_artifact_consumable(
+                    conn, rid, struct_art.artifact_ref,
+                    consumer_capability="mpnn-sequence-design@3",
+                    consumption_path="direct_artifact_ref",
+                    explicit_purpose=consumption_gate.PURPOSE_BACKBONE,
+                )
+                self.assertTrue(bb_res["eligible"], bb_res)
+                # General consumer BLOCKED
+                with self.assertRaises(consumption_gate.ConsumptionEligibilityBlocked):
+                    consumption_gate.check_artifact_consumable(
+                        conn, rid, struct_art.artifact_ref,
+                        consumer_capability="af3-macrocycle-cofold-eval@3",
+                        consumption_path="direct_artifact_ref",
+                        explicit_purpose=consumption_gate.PURPOSE_GENERAL,
+                    )
+                # Later contradiction on the SAME single chain poisons BOTH general AND backbone!
+                rec2_doc = {
+                    "schema": "gx.sci_verification_receipt/1",
+                    "overall_scientific_verdict": "CONTRADICTED",
+                    "layer1_frozen_intent": {"evaluation_criteria_sha256": ""},
+                    "consumption_eligibility": [{
+                        "member_id": "m0",
+                        "output_name": "bb.cif",
+                        "structure_sha256": struct_art.sha256,
+                        "downstream_purpose": "general_downstream",
+                        "eligibility_status": "INELIGIBLE_CONTRADICTED",
+                        "reason": "later_chiral_refutation",
+                        "verified_dimensions": [],
+                        "missing_dimensions": [],
+                    }],
+                }
+                r2_art = arts.publish_bytes(
+                    namespace=f"{rid}/rec", rel_path="r2.json", run_id=rid,
+                    kind="sci_verification_receipt", media_type="application/json",
+                    data=ids.canonical_json(rec2_doc).encode("utf-8"), origin="INGEST",
+                )
+                with db_store.transaction(conn):
+                    consumption_gate.record_receipt_and_eligibility(
+                        conn, run_id=rid, job_id="job_rev_2", capability="macrocycle-stage1-filter@9",
+                        receipt_artifact_ref=r2_art.artifact_ref, receipt_sha256=r2_art.sha256,
+                        receipt_doc=rec2_doc,
+                        published_by_name={"bb.cif": {"artifact_ref": struct_art.artifact_ref, "sha256": struct_art.sha256, "run_id": rid}},
+                        settlement_event_id=20,
+                    )
+                for p_use in (consumption_gate.PURPOSE_GENERAL, consumption_gate.PURPOSE_BACKBONE):
+                    with self.assertRaises(consumption_gate.ConsumptionEligibilityBlocked) as err:
+                        consumption_gate.check_artifact_consumable(
+                            conn, rid, struct_art.artifact_ref,
+                            consumer_capability="mpnn-sequence-design@3",
+                            consumption_path="direct_artifact_ref",
+                            explicit_purpose=p_use,
+                        )
+                    self.assertEqual(err.exception.details["eligibility_status"], "INELIGIBLE_CONTRADICTED")
+
+        # (C) Declarative gx.method_contract/1.runtime_dependencies verified on all 4 Phase 5B manifests
+        from gx_core.capabilities.contract import manifest_runtime_dependencies_decl
+        for rel in (
+            "org.gx.macrocycle-stage1-filter/1.7.0",
+            "org.gx.model-af3/1.3.0",
+            "org.gx.model-protenix/1.4.0",
+            "org.gx.macrocycle-rfpeptides/1.2.0",
+        ):
+            for mf in (HARNESS_ROOT / "plugins/installed" / rel / "methods").glob("*.json"):
+                decl = manifest_runtime_dependencies_decl(json.loads(mf.read_text(encoding="utf-8"))["manifest"])
+                self.assertIsNotNone(decl, mf)
+                self.assertIn("gx-bio-entity", decl["content_digest_packages"])
 
 
 if __name__ == "__main__":

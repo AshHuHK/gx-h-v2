@@ -108,24 +108,11 @@
     "org.gx.model-rfd4@1.2.0": [
       "rfd4-macrocycle-design@1"
     ],
-    "org.gx.macrocycle-rfpeptides@1.0.0": [
-      "rfpeptides-macrocycle-design@1"
-    ],
-    "org.gx.macrocycle-rfpeptides@1.1.0": [
-      "rfpeptides-macrocycle-design@2"
-    ],
     "org.gx.seq-mpnn@1.1.0": [
       "mpnn-sequence-design@2"
     ],
     "org.gx.macrocycle-rosetta-bridge@1.0.0": [
       "rosetta-macrocycle-bridge@1"
-    ],
-    "org.gx.model-protenix@1.1.0": [
-      "protenix-macrocycle-cofold-eval@1"
-    ],
-    "org.gx.model-af3@1.1.0": [
-      "af3-macrocycle-cofold-eval@1",
-      "af3-msa-template-search@2"
     ],
     "org.gx.macrocycle-boltzgen@1.2.1": [
       "macrocycle-boltzgen-generate@4"
@@ -133,20 +120,11 @@
     "org.gx.macrocycle-boltzgen@1.2.0": [
       "macrocycle-boltzgen-generate@3"
     ],
-    "org.gx.macrocycle-stage1-filter@1.2.1": [
-      "macrocycle-stage1-filter@4"
-    ],
-    "org.gx.macrocycle-stage1-filter@1.2.0": [
-      "macrocycle-stage1-filter@3"
-    ],
     "org.gx.macrocycle-target-prep@1.1.0": [
       "macrocycle-target-prep@2"
     ],
     "org.gx.macrocycle-boltzgen@1.1.0": [
       "macrocycle-boltzgen-generate@2"
-    ],
-    "org.gx.macrocycle-stage1-filter@1.1.0": [
-      "macrocycle-stage1-filter@2"
     ],
     "org.gx.macrocycle-cofold-eval@1.1.0": [
       "macrocycle-boltz2-cofold-eval@2"
@@ -164,23 +142,13 @@
       "macrocycle-boltz2-cofold-eval@6"
     ],
     "org.gx.model-af3@1.2.0": [
-      "af3-macrocycle-cofold-eval@2",
       "af3-msa-template-search@3"
-    ],
-    "org.gx.model-protenix@1.3.0": [
-      "protenix-20250630-macrocycle-cofold-eval@1"
     ],
     "org.gx.model-af2-macrocycle@1.0.1": [
       "af2-macrocycle-cofold-eval@2"
     ],
     "org.gx.model-af2-macrocycle@1.0.0": [
       "af2-macrocycle-cofold-eval@1"
-    ],
-    "org.gx.model-protenix@1.3.2": [
-      "protenix-20250630-macrocycle-cofold-eval@3"
-    ],
-    "org.gx.model-protenix@1.3.1": [
-      "protenix-20250630-macrocycle-cofold-eval@2"
     ],
     "org.gx.model-colabdesign@2.0.0": [
       "colabdesign-macrocycle-design@1"
@@ -214,26 +182,29 @@
     "org.gx.model-af2-macrocycle@1.0.2": [
       "af2-macrocycle-cofold-eval@3"
     ],
-    "org.gx.model-protenix@1.3.3": [
-      "protenix-20250630-macrocycle-cofold-eval@4"
-    ],
     "org.gx.macrocycle-closure@1.0.3": [
       "macrocycle-closure-check@4"
     ],
     "org.gx.model-af2-macrocycle@1.0.3": [
       "af2-macrocycle-cofold-eval@4"
     ],
-    "org.gx.model-protenix@1.3.4": [
-      "protenix-20250630-macrocycle-cofold-eval@5"
-    ],
-    "org.gx.macrocycle-stage1-filter@1.6.0": [
-      "macrocycle-stage1-filter@8"
-    ],
     "org.gx.eval-cards.macrocycle@1.5.1": [
       "eval-macrocycle-orthogonal-consensus@5"
     ],
     "org.gx.eval-cards.macrocycle@1.3.1": [
       "eval-protein-binder-standard@5"
+    ],
+    "org.gx.macrocycle-stage1-filter@1.7.0": [
+      "macrocycle-stage1-filter@9"
+    ],
+    "org.gx.model-af3@1.3.0": [
+      "af3-macrocycle-cofold-eval@3"
+    ],
+    "org.gx.model-protenix@1.4.0": [
+      "protenix-20250630-macrocycle-cofold-eval@6"
+    ],
+    "org.gx.macrocycle-rfpeptides@1.2.0": [
+      "rfpeptides-macrocycle-design@3"
     ]
   },
   "enzyme_mining": {
@@ -268,16 +239,9 @@
     ]
   },
   "fold_orthogonal": {
-    "org.gx.model-af3@1.1.0": [
-      "af3-macrocycle-cofold-eval@1",
-      "af3-msa-template-search@2"
-    ],
     "org.gx.model-af3@1.0.0": [
       "af3-msa-template-search@1",
       "af3-fold@1"
-    ],
-    "org.gx.model-protenix@1.1.0": [
-      "protenix-macrocycle-cofold-eval@1"
     ],
     "org.gx.model-protenix@1.0.0": [
       "protenix-v2-fold@1",
@@ -290,14 +254,10 @@
     ],
     "org.gx.model-af3@1.2.0": [
       "af3-fold@2",
-      "af3-macrocycle-cofold-eval@2",
       "af3-msa-template-search@3"
     ],
     "org.gx.model-protenix@1.2.0": [
       "protenix-20250630-fold-msa@1"
-    ],
-    "org.gx.model-protenix@1.3.0": [
-      "protenix-20250630-macrocycle-cofold-eval@1"
     ],
     "org.gx.model-colabfold@1.0.0": [
       "colabfold-af2-fold@1"
@@ -317,29 +277,23 @@
     "org.gx.model-protenix@1.2.1": [
       "protenix-20250630-fold-msa@2"
     ],
-    "org.gx.model-protenix@1.3.2": [
-      "protenix-20250630-macrocycle-cofold-eval@3"
-    ],
-    "org.gx.model-protenix@1.3.1": [
-      "protenix-20250630-macrocycle-cofold-eval@2"
-    ],
     "org.gx.model-colabfold@1.2.0": [
       "colabfold-af2-fold@3"
     ],
     "org.gx.model-af2-macrocycle@1.0.2": [
       "af2-macrocycle-cofold-eval@3"
     ],
-    "org.gx.model-protenix@1.3.3": [
-      "protenix-20250630-macrocycle-cofold-eval@4"
-    ],
     "org.gx.model-af2-macrocycle@1.0.3": [
       "af2-macrocycle-cofold-eval@4"
     ],
-    "org.gx.model-protenix@1.3.4": [
-      "protenix-20250630-macrocycle-cofold-eval@5"
-    ],
     "org.gx.model-colabfold@1.0.1": [
       "colabfold-mmseqs-search@2"
+    ],
+    "org.gx.model-af3@1.3.0": [
+      "af3-macrocycle-cofold-eval@3"
+    ],
+    "org.gx.model-protenix@1.4.0": [
+      "protenix-20250630-macrocycle-cofold-eval@6"
     ]
   },
   "enzyme_stability": {
@@ -441,12 +395,6 @@
     "org.gx.model-rfd4@1.2.0": [
       "rfd4-macrocycle-design@1"
     ],
-    "org.gx.macrocycle-rfpeptides@1.0.0": [
-      "rfpeptides-macrocycle-design@1"
-    ],
-    "org.gx.macrocycle-rfpeptides@1.1.0": [
-      "rfpeptides-macrocycle-design@2"
-    ],
     "org.gx.model-apnovo@1.1.0": [
       "apnovo-motif-scaffold@2"
     ],
@@ -505,6 +453,9 @@
     ],
     "org.gx.model-nacraft@1.0.0": [
       "nacraft-protein-design@1"
+    ],
+    "org.gx.macrocycle-rfpeptides@1.2.0": [
+      "rfpeptides-macrocycle-design@3"
     ]
   },
   "rna_aptamer_design": {

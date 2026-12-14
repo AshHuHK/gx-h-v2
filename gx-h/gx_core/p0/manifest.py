@@ -877,11 +877,11 @@ def admit(conn, job_id, *, launch, bundle, inputs, resources, prepared):
             doc["program_sha256"] = prepared["program_sha256"]
             if "external_data_sha256" in prepared:
                 doc["external_data_sha256"] = prepared["external_data_sha256"]
-        if prepared.get("method_dependencies"):
-            doc["method_dependencies"] = dict(prepared["method_dependencies"])
         if context := prepared.get("deployment_environment"):
             doc["execution_observation"] = {"deployment_environment": context,
                                             "provider_sha256": (entry.get("plugin") or {}).get("sha256")}
+    if prepared.get("method_dependencies"):
+        doc["method_dependencies"] = dict(prepared["method_dependencies"])
     conn.execute("INSERT INTO p0_execution_manifests(job_id,admission_json,admission_sha256) VALUES(?,?,?)",
                  (job_id, ids.canonical_json(doc), ids.sha256_of_obj(doc)))
     _record_job_admitted_action(conn, run_id, job_id, cap, owner, frozen_inputs, branch_verification)

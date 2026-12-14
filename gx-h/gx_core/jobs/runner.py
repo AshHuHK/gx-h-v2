@@ -878,20 +878,22 @@ class Runner:
             "stdout_bytes": _size(spec["stdout_path"]), "stderr_bytes": _size(spec["stderr_path"]),
             "network": network_record,
         }
+        rt_doc: dict = {}
         if isinstance(runtime_probe, dict):
-            rt_doc: dict = {}
             if rt_at_launch is not None:
                 rt_doc["at_launch"] = rt_at_launch
             if rt_at_finish is not None:
                 rt_doc["at_finish"] = rt_at_finish
             chosen = next(
                 (snap for snap in (rt_at_finish, rt_at_launch)
-                 if isinstance(snap, dict) and snap.get("digest_spec") and isinstance(snap.get("package_content_sha256"), dict)),
+                 if isinstance(snap, dict) and not snap.get("unobserved_reason")),
                 None,
             )
             if chosen is not None:
-                rt_doc["digest_spec"] = chosen["digest_spec"]
-                rt_doc["package_content_sha256"] = chosen["package_content_sha256"]
+                for key in ("python", "executable", "prefix", "dists", "digest_spec", "package_content_sha256"):
+                    val = chosen.get(key)
+                    if val is not None and (key not in ("dists", "package_content_sha256") or val):
+                        rt_doc[key] = val
             else:
                 reasons = [
                     snap["unobserved_reason"]
@@ -899,20 +901,36 @@ class Runner:
                     if isinstance(snap, dict) and snap.get("unobserved_reason")
                 ]
                 rt_doc["unobserved_reason"] = "; ".join(reasons) if reasons else "probe_unavailable"
-            # Flag mutation ONLY when both snapshots actually observed non-empty differing digests for a package.
-            launch_shas = (rt_at_launch or {}).get("package_content_sha256")
-            finish_shas = (rt_at_finish or {}).get("package_content_sha256")
-            if isinstance(launch_shas, dict) and isinstance(finish_shas, dict):
-                mutated = any(
-                    isinstance(launch_shas.get(p), str) and launch_shas[p]
-                    and isinstance(finish_shas.get(p), str) and finish_shas[p]
-                    and launch_shas[p] != finish_shas[p]
-                    for p in set(launch_shas) & set(finish_shas)
-                )
-                if mutated:
-                    rt_doc["mutated_during_execution"] = True
-            if rt_doc:
-                outcome["runtime_dependencies"] = rt_doc
+            # Flag mutation when both snapshots observed differing digests, package versions, or interpreter identity.
+            mutated = False
+            if isinstance(rt_at_launch, dict) and isinstance(rt_at_finish, dict):
+                launch_shas = rt_at_launch.get("package_content_sha256")
+                finish_shas = rt_at_finish.get("package_content_sha256")
+                if isinstance(launch_shas, dict) and isinstance(finish_shas, dict):
+                    mutated = mutated or any(
+                        isinstance(launch_shas.get(p), str) and launch_shas[p]
+                        and isinstance(finish_shas.get(p), str) and finish_shas[p]
+                        and launch_shas[p] != finish_shas[p]
+                        for p in set(launch_shas) & set(finish_shas)
+                    )
+                launch_dists = rt_at_launch.get("dists")
+                finish_dists = rt_at_finish.get("dists")
+                if isinstance(launch_dists, dict) and isinstance(finish_dists, dict):
+                    mutated = mutated or any(
+                        launch_dists.get(p) != finish_dists.get(p)
+                        for p in set(launch_dists) & set(finish_dists)
+                    )
+                for id_key in ("python", "prefix"):
+                    lv, fv = rt_at_launch.get(id_key), rt_at_finish.get(id_key)
+                    if isinstance(lv, str) and lv and isinstance(fv, str) and fv and lv != fv:
+                        mutated = True
+            if mutated:
+                rt_doc["mutated_during_execution"] = True
+        worker_obs = self._read_worker_runtime_observation(spec["out_dir"])
+        if worker_obs is not None:
+            rt_doc["worker_observation"] = worker_obs
+        if rt_doc:
+            outcome["runtime_dependencies"] = rt_doc
         if guard_record is not None:
             outcome["resource_guard"] = guard_record
         if guard_state is not None:
@@ -927,15 +945,34 @@ class Runner:
         return outcome
 
     @staticmethod
+    def _read_worker_runtime_observation(out_dir: str) -> dict | None:
+        """Read optional worker self-reported runtime observation (`gx-runtime-observation.json`) without overriding host probes."""
+        obs_path = os.path.join(out_dir, "gx-runtime-observation.json")
+        if not os.path.isfile(obs_path) or os.path.islink(obs_path):
+            return None
+        try:
+            with open(obs_path, "rb") as fh:
+                raw = fh.read(256 * 1024 + 1)
+            if len(raw) > 256 * 1024:
+                return {"unobserved_reason": "worker_observation_too_large"}
+            parsed = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            return {"unobserved_reason": f"worker_observation_invalid:{type(exc).__name__}"}
+        if not isinstance(parsed, dict):
+            return {"unobserved_reason": "worker_observation_not_object"}
+        return parsed
+
+    @staticmethod
     def _observe_runtime_dependencies(probe: dict) -> dict:
         python_exe = probe.get("python_executable")
         digest_module = probe.get("digest_module")
         packages = probe.get("packages") or []
-        if not python_exe or not digest_module or not packages:
+        requirements = probe.get("requirements") or []
+        if not python_exe or not digest_module:
             return {"observed_at": now_iso(), "unobserved_reason": "incomplete_probe_spec"}
         try:
             proc = subprocess.run(
-                [str(python_exe), "-I", "-B", str(digest_module), "[]", json.dumps(list(packages))],
+                [str(python_exe), "-I", "-B", str(digest_module), json.dumps(list(requirements)), json.dumps(list(packages))],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -950,11 +987,16 @@ class Runner:
             parsed = json.loads(proc.stdout.strip().splitlines()[-1])
             if not isinstance(parsed, dict) or parsed.get("ok") is not True:
                 return {"observed_at": now_iso(), "unobserved_reason": "invalid_probe_payload"}
-            return {
+            snap: dict = {
                 "observed_at": now_iso(),
+                "python": parsed.get("python"),
+                "executable": parsed.get("executable"),
+                "prefix": parsed.get("prefix"),
+                "dists": dict(parsed.get("dists") or {}),
                 "digest_spec": parsed.get("digest_spec"),
                 "package_content_sha256": dict(parsed.get("dist_sha256") or {}),
             }
+            return snap
         except subprocess.TimeoutExpired:
             return {"observed_at": now_iso(), "unobserved_reason": "probe_timeout"}
         except Exception as exc:

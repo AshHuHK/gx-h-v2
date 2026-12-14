@@ -92,20 +92,41 @@ def validate(ctx, capability, inputs, parameters, *, producers):
     _parameters(parameters)
 
 
+def _classify_optional_port(ctx, ref):
+    try:
+        doc = ctx.json(ref)
+        if isinstance(doc, dict):
+            sch = str(doc.get("schema") or "")
+            if sch.startswith("gx.candidate_cohort/"):
+                return "parent_cohort"
+            if sch.startswith("gx.evaluation_criteria/"):
+                return "evaluation_criteria"
+    except Exception:
+        pass
+    try:
+        desc = ctx.describe(ref) or {}
+        kind = str(desc.get("kind") or "")
+        if "cohort" in kind:
+            return "parent_cohort"
+        if "criteria" in kind:
+            return "evaluation_criteria"
+    except Exception:
+        pass
+    return None
+
+
 def bind(ctx, capability, refs, parameters):
     clean = _parameters(parameters)
-    if len(refs) == 2:
-        return {"structure": refs[0], "target_spec": refs[1]}, clean
-    if len(refs) == 3:
-        return {"structure": refs[0], "target_spec": refs[1], "evaluation_criteria": refs[2]}, clean
-    if len(refs) == 4:
-        return {
-            "structure": refs[0],
-            "target_spec": refs[1],
-            "evaluation_criteria": refs[2],
-            "parent_cohort": refs[3],
-        }, clean
-    raise ValueError("Supply 2, 3, or 4 inputs")
+    if len(refs) < 2 or len(refs) > 4:
+        raise ValueError("Supply 2, 3, or 4 inputs")
+    ports = {"structure": refs[0], "target_spec": refs[1]}
+    default_order = ("evaluation_criteria", "parent_cohort")
+    for ref in refs[2:]:
+        role = _classify_optional_port(ctx, ref)
+        if role is None or role in ports:
+            role = next(r for r in default_order if r not in ports)
+        ports[role] = ref
+    return ports, clean
 
 
 def project(content):

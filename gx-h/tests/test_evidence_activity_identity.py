@@ -78,9 +78,10 @@ class EvidenceActivityIdentity(unittest.TestCase):
                     "structure": {"format": "mmcif", "artifact_ref": structure.name, "sha256": sha256(structure.read_bytes()).hexdigest()},
                     "design_constraints": {"chemistry": "head_to_tail_amide"}}))
             inputs.append({"role": "target_spec", "path": str(p)})
+        from tests.frozen_method_fixture import frozen_options
         capability = closure.HostClosureChainIdentity.capability
         study = _open_wave25_study(self, extra_spec={"research_effort": "quick",
-            "plugins": ["org.gx.macrocycle-closure@1.0.3"], "capabilities": [capability],
+            "capability_options": frozen_options(capability),
             "feature_flags": {upgrade_flags.FLAG_EVIDENCE_TABLE_AND_ASYNC_AUDIT: True}}, input_files=inputs)
         original_resolver = methods.resolve_path
         def resolve(template, **kwargs):

@@ -35,10 +35,9 @@ WAVE3_METHODS = {
 
 EXPECTED_EVAL_CARDS = {
     "macrocycle-stage1-filter@9",
-    "eval-macrocycle-profile-freeze@2",
-    "eval-macrocycle-af2-cyclic-refold@1",
-    "eval-macrocycle-orthogonal-consensus@5",
-    "eval-macrocycle-interface-developability@6",
+    "eval-macrocycle-profile-freeze@3",
+    "eval-macrocycle-orthogonal-consensus@6",
+    "eval-macrocycle-interface-developability@7",
     "eval-protein-binder-standard@5",
 }
 
@@ -117,19 +116,19 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
             refs = [item["reference"] for item in res.get("items", [])]
             self.assertTrue(refs, f"No results for {q!r}")
             self.assertEqual(
-                refs[0], "af2-macrocycle-cofold-eval@4",
-                f"Expected af2-macrocycle-cofold-eval@4 ranked #1 for {q!r}, got top5={refs[:5]}",
+                refs[0], "af2-macrocycle-cofold-eval@5",
+                f"Expected af2-macrocycle-cofold-eval@5 ranked #1 for {q!r}, got top5={refs[:5]}",
             )
             # Check relative order among refolders that appear
             for competitor in (
-                "protenix-20250630-macrocycle-cofold-eval@5",
-                "macrocycle-boltz2-cofold-eval@7",
-                "af3-macrocycle-cofold-eval@2",
+                "protenix-20250630-macrocycle-cofold-eval@6",
+                "macrocycle-boltz2-cofold-eval@8",
+                "af3-macrocycle-cofold-eval@3",
                 "protenix-macrocycle-cofold-eval@1",
             ):
                 if competitor in refs:
                     self.assertLess(
-                        refs.index("af2-macrocycle-cofold-eval@4"),
+                        refs.index("af2-macrocycle-cofold-eval@5"),
                         refs.index(competitor),
                         f"AF2 should outrank {competitor} for {q!r}: {refs[:10]}",
                     )
@@ -177,7 +176,7 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
         for q, expected_first in (
             ("AF3 環肽復折疊", "af3-macrocycle-cofold-eval@3"),
             ("Protenix 20250630 环肽复折叠", "protenix-20250630-macrocycle-cofold-eval@6"),
-            ("Boltz2 环肽复折叠", "macrocycle-boltz2-cofold-eval@7"),
+            ("Boltz2 环肽复折叠", "macrocycle-boltz2-cofold-eval@8"),
         ):
             r = catalog_index.query(conn, run_id, brief, {"kind": "method", "query": q, "limit": 10}, inputs)
             refs = [item["reference"] for item in r.get("items", [])]
@@ -199,7 +198,7 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
     def test_03_colabdesign_v2_discovered_in_macrocycle_and_protein_design(self):
         snap = catalog_index._snapshot()
         by_cap = {m["capability_version"]: m for m in snap.methods}
-        cd_mc = by_cap["colabdesign-macrocycle-design@1"]
+        cd_mc = by_cap["colabdesign-macrocycle-design@2"]
         self.assertIn("macrocycle_design", cd_mc["collections"])
         self.assertIn("protein_design", cd_mc["collections"])
         cd_prot = by_cap["colabdesign-protein-design@2"]
@@ -210,7 +209,7 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
         for q in ("ColabDesign 环肽", "AfCycDesign"):
             r = catalog_index.query(conn, run_id, brief, {"kind": "method", "query": q, "limit": 10}, inputs)
             refs = [item["reference"] for item in r.get("items", [])]
-            self.assertTrue(refs and refs[0] == "colabdesign-macrocycle-design@1", f"Query {q!r} top5={refs[:5]}")
+            self.assertTrue(refs and refs[0] == "colabdesign-macrocycle-design@2", f"Query {q!r} top5={refs[:5]}")
 
     def test_04_eval_cards_and_workflow_cards_views(self):
         conn, run_id, brief, inputs = self._open_macrocycle_run()
@@ -221,7 +220,7 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
             EXPECTED_EVAL_CARDS.issubset(eval_refs),
             f"Missing eval cards in view=evaluation: {sorted(EXPECTED_EVAL_CARDS - eval_refs)}",
         )
-        # Detail inspection returns structured eval_card payload
+        # Detail inspection returns structured eval_card payload (archived @1 still inspectable by exact pin)
         ec2 = catalog_index.query(conn, run_id, brief, {"reference": "eval-macrocycle-af2-cyclic-refold@1"}, inputs)
         self.assertIsInstance(ec2.get("eval_card"), dict)
         self.assertEqual(ec2["eval_card"].get("id"), "eval-macrocycle-af2-cyclic-refold@1")
@@ -229,11 +228,11 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
 
         wf_res = catalog_index.query(conn, run_id, brief, {"kind": "all", "view": "workflow", "limit": 100}, inputs)
         wf_refs = {item["reference"] for item in wf_res.get("items", [])}
-        self.assertIn("macrocycle-design-playbook@2.2.0", wf_refs)
-        pb_detail = catalog_index.query(conn, run_id, brief, {"reference": "macrocycle-design-playbook@2.0.0"}, inputs)
+        self.assertIn("macrocycle-design-playbook@2.3.0", wf_refs)
+        pb_detail = catalog_index.query(conn, run_id, brief, {"reference": "macrocycle-design-playbook@2.3.0"}, inputs)
         self.assertIsInstance(pb_detail.get("workflow_card"), dict)
         self.assertEqual(len(pb_detail["workflow_card"].get("workflows", [])), 5)
-        self.assertEqual(pb_detail.get("verified_default_version"), "macrocycle-design-playbook@2.2.0")
+        self.assertEqual(pb_detail.get("version_status"), "verified_default")
 
     def test_05_adjudication_cross_target_stage1_conflict_and_anti_circular(self):
         schema_path = config.HARNESS_ROOT / "contracts" / "science_io.schema.json"

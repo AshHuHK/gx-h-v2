@@ -11,6 +11,7 @@ from acceptance.v62a.interleavings_fixture import branch, draft
 from gx_core.artifacts import ArtifactService
 from gx_core.capabilities import manifest as method_manifest
 from gx_core.p0 import manifest, research_report, sci_verification, upgrade_flags, v6_native, v621_metrics
+from tests.frozen_method_fixture import frozen_options
 from tests.test_declared_consumer_preflight import FIXTURES
 from tests.test_wave2_brain_autonomy import _open_wave25_study
 
@@ -29,8 +30,9 @@ class HostClosureChainIdentity(unittest.TestCase):
         target.write_text(json.dumps(spec))
         self.assertTrue(sci_verification.validate_science_io_document(spec)["valid"])
         study = _open_wave25_study(self, extra_spec={
-            "research_effort": "quick", "plugins": ["org.gx.macrocycle-closure@1.0.3"],
-            "capabilities": [self.capability], "feature_flags": {upgrade_flags.FLAG_EVIDENCE_TABLE_AND_ASYNC_AUDIT: True}},
+            "research_effort": "quick",
+            "capability_options": frozen_options(self.capability),
+            "feature_flags": {upgrade_flags.FLAG_EVIDENCE_TABLE_AND_ASYNC_AUDIT: True}},
             input_files=[{"role": "structure", "path": str(structure)}, {"role": "target_spec", "path": str(target)}])
 
         # Mount the deposited self-calibration controls shipped with the CPU test suite.

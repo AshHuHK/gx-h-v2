@@ -607,15 +607,17 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
 
         # 1) Unique default published version binds directly when @version omitted
         resolved, choices, reason = atomic_select.resolve_capability_ref("rfd4-macrocycle-design", scope_info)
-        self.assertEqual((resolved, choices, reason), ("rfd4-macrocycle-design@1", [], None))
+        self.assertEqual((resolved, choices, reason), ("rfd4-macrocycle-design@2", [], None))
 
-        # 2) Verified default-routed family binds directly to @5 while co-equal unrouted families return choices list
+        # 2) Verified default-routed families bind directly while co-equal unrouted families return choices list
         resolved_tp, choices_tp, reason_tp = atomic_select.resolve_capability_ref("macrocycle-target-prep", scope_info)
-        self.assertEqual((resolved_tp, choices_tp, reason_tp), ("macrocycle-target-prep@5", [], None))
-        resolved2, choices2, reason2 = atomic_select.resolve_capability_ref("macrocycle-boltzgen-generate", scope_info)
+        self.assertEqual((resolved_tp, choices_tp, reason_tp), ("macrocycle-target-prep@6", [], None))
+        resolved_bg, choices_bg, reason_bg = atomic_select.resolve_capability_ref("macrocycle-boltzgen-generate", scope_info)
+        self.assertEqual((resolved_bg, choices_bg, reason_bg), ("macrocycle-boltzgen-generate@5", [], None))
+        resolved2, choices2, reason2 = atomic_select.resolve_capability_ref("catapro-activity", scope_info)
         self.assertIsNone(resolved2)
         self.assertEqual(reason2, "selection_required")
-        self.assertTrue({"macrocycle-boltzgen-generate@2", "macrocycle-boltzgen-generate@3", "macrocycle-boltzgen-generate@4"}.issubset(set(choices2)))
+        self.assertTrue({"catapro-activity@1", "catapro-activity@2"}.issubset(set(choices2)))
 
         # 3) Rollback atomicity: invalid op alongside an unselected method leaves method NOT enabled
         m = _open_adhoc_module(study, "rollback-seat", inputs=study.materials)
@@ -1001,14 +1003,14 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                     "kind": "all",
                     "working_plan": [
                         {"kind": "unclear", "targets": ["macrocycle_design"], "note": "Check literature first"},
-                        {"kind": "defer", "targets": ["rfd4-macrocycle-design@1"], "note": "Wait for structure QC"},
+                        {"kind": "defer", "targets": ["rfd4-macrocycle-design@2"], "note": "Wait for structure QC"},
                     ],
                 },
                 "wp-1",
             )
             self.assertEqual(q1["working_plan"]["plan_version"], 1)
             allowed_after_unclear = pi_method_scope.ceiling(s.conn, s.run_id)
-            self.assertIn("rfd4-macrocycle-design@1", allowed_after_unclear)
+            self.assertIn("rfd4-macrocycle-design@2", allowed_after_unclear)
             self.assertIn("af3-msa-template-search@3", allowed_after_unclear)
             self.assertIn("literature-query@2", allowed_after_unclear)
             # Only the explicitly PI-disabled source is excluded!
@@ -1276,7 +1278,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                         "rationale": "Attempt single-step GPU job on zero-GPU budget.",
                         "ops": [{
                             "op": "add_node",
-                            "capability": "rfd4-macrocycle-design@1",
+                            "capability": "rfd4-macrocycle-design@2",
                             "inputs": [study_nogpu.materials[0]],
                             "question": "Design macrocycle.",
                         }],
@@ -2704,7 +2706,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
 
         # Query catalog & inspect brief summary: unprobed authorized GPU methods MUST be visible with auto_probe_on_use
         q_rfd4 = study.call(
-            study.lead, v62_native.QUERY, {"kind": "method", "reference": "rfd4-macrocycle-design@1"}, "q-rfd4-unprobed"
+            study.lead, v62_native.QUERY, {"kind": "method", "reference": "rfd4-macrocycle-design@2"}, "q-rfd4-unprobed"
         )
         self.assertIsNone(q_rfd4["capability_facts"]["dependency_ready"])
         self.assertEqual(q_rfd4["capability_facts"]["env_probe_policy"], "auto_probe_on_use")
@@ -2938,7 +2940,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                         "ops": [
                             {
                                 "op": "add_node",
-                                "capability": "rfd4-macrocycle-design@1",
+                                "capability": "rfd4-macrocycle-design@2",
                                 "inputs": {"structure": study_zero.materials[0], "target_spec": ts_z},
                                 "parameters": {"num_designs": 2},
                                 "question": "Should refuse cleanly under gpu_jobs=0.",
@@ -3084,7 +3086,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         # Enable all 6 target capabilities in this Run via official capability_views.change()
         caps_to_select = [
             "macrocycle-stage1-filter@9",
-            "macrocycle-boltz2-cofold-eval@7",
+            "macrocycle-boltz2-cofold-eval@8",
             "protenix-20250630-macrocycle-cofold-eval@6",
             "af3-macrocycle-cofold-eval@3",
             "af3-msa-template-search@3",
@@ -3155,7 +3157,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
             for role, ref in expected.items():
                 self.assertEqual(bound[role], ref)
 
-        # 1b) macrocycle-boltz2-cofold-eval@7: 4-input, 2-input, trailing omitted, AND MIDDLE-OMITTED evaluation_criteria!
+        # 1b) macrocycle-boltz2-cofold-eval@8: 4-input, 2-input, trailing omitted, AND MIDDLE-OMITTED evaluation_criteria!
         for raw_in, expected in (
             (
                 {"structure": struct_ref, "target_spec": ts_ref, "evaluation_criteria": ec_ref, "parent_cohort": pc_ref},
@@ -3171,7 +3173,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                 {"structure": struct_ref, "target_spec": ts_ref, "parent_cohort": pc_ref},
             ),
         ):
-            bound, ledger, mm = _bind_named("macrocycle-boltz2-cofold-eval@7", raw_in)
+            bound, ledger, mm = _bind_named("macrocycle-boltz2-cofold-eval@8", raw_in)
             self.assertEqual(mm, [])
             self.assertEqual(ledger["reconciliation_status"], "MATCHED")
             for role, ref in expected.items():

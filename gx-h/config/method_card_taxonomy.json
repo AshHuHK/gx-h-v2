@@ -7839,7 +7839,7 @@
             "default_refolders": [
               "af2-macrocycle-cofold-eval"
             ],
-            "note": "Single primary route autonomously selected by Lead; bare capability names resolved via formal version routing."
+            "note": "Single primary route autonomously selected by the Brain; defaults to wf-macrocycle-rfd4 with AF2-cyclic primary refolding and verified defaults (verified defaults)."
           },
           "medium": {
             "generator_routes": 2,
@@ -7857,7 +7857,7 @@
               "af2-macrocycle-cofold-eval",
               "protenix-20250630-macrocycle-cofold-eval"
             ],
-            "note": "Primary generator + 1 complementary generator route + AF2-cyclic primary + >=1 cross-architecture orthogonal refolder + eval-macrocycle-orthogonal-consensus."
+            "note": "Primary RFD4 workflow + 1 complementary generator route autonomously chosen by the Brain (with rfpeptides-macrocycle-design default), validated by AF2-cyclic primary + 1 non-AF2 orthogonal refolder + EC3 (eval-macrocycle-orthogonal-consensus)."
           },
           "deep": {
             "generator_routes": 4,
@@ -7873,9 +7873,109 @@
               "protenix-20250630-macrocycle-cofold-eval",
               "macrocycle-boltz2-cofold-eval"
             ],
-            "note": "Full multi-model portfolio with AF2-cyclic + >=2 cross-architecture orthogonal refolders and multi-round redesign."
+            "note": "Full multi-model portfolio (RFD4 primary + RFpeptides + ColabDesign + BoltzGen, plus noncanonical branch if needed) with AF2-cyclic + >=2 orthogonal refolders and multi-round redesign."
           }
-        }
+        },
+        "workflows": [
+          {
+            "id": "wf-macrocycle-rfd4",
+            "is_primary_default": true,
+            "generator": "rfd4-macrocycle-design",
+            "sequence_designer": "mpnn-sequence-design",
+            "bridge": "rosetta-macrocycle-bridge",
+            "stage1_filter": "macrocycle-stage1-filter",
+            "primary_refolder": "af2-macrocycle-cofold-eval",
+            "orthogonal_refolders": [
+              "protenix-20250630-macrocycle-cofold-eval",
+              "macrocycle-boltz2-cofold-eval"
+            ],
+            "criteria_profile": "macrocycle_strict_rfpeptides",
+            "selected_eval_cards": [
+              "eval-macrocycle-topology-chem",
+              "eval-macrocycle-af2-cyclic-refold",
+              "eval-macrocycle-orthogonal-consensus",
+              "eval-macrocycle-interface-developability"
+            ]
+          },
+          {
+            "id": "wf-macrocycle-rfpeptides",
+            "generator": "rfpeptides-macrocycle-design",
+            "sequence_designer": "mpnn-sequence-design",
+            "bridge": "rosetta-macrocycle-bridge",
+            "stage1_filter": "macrocycle-stage1-filter",
+            "primary_refolder": "af2-macrocycle-cofold-eval",
+            "orthogonal_refolders": [
+              "protenix-20250630-macrocycle-cofold-eval",
+              "macrocycle-boltz2-cofold-eval"
+            ],
+            "criteria_profile": "macrocycle_strict_rfpeptides",
+            "selected_eval_cards": [
+              "eval-macrocycle-topology-chem",
+              "eval-macrocycle-af2-cyclic-refold",
+              "eval-macrocycle-orthogonal-consensus",
+              "eval-macrocycle-interface-developability"
+            ]
+          },
+          {
+            "id": "wf-macrocycle-boltzgen",
+            "generator": "macrocycle-boltzgen-generate",
+            "sequence_designer": null,
+            "bridge": null,
+            "stage1_filter": "macrocycle-stage1-filter",
+            "primary_refolder": "af2-macrocycle-cofold-eval",
+            "orthogonal_refolders": [
+              "protenix-20250630-macrocycle-cofold-eval",
+              "macrocycle-boltz2-cofold-eval"
+            ],
+            "criteria_profile": "macrocycle_strict_rfpeptides",
+            "selected_eval_cards": [
+              "eval-macrocycle-topology-chem",
+              "eval-macrocycle-af2-cyclic-refold",
+              "eval-macrocycle-orthogonal-consensus",
+              "eval-macrocycle-interface-developability"
+            ]
+          },
+          {
+            "id": "wf-macrocycle-colabdesign",
+            "generator": "colabdesign-macrocycle-design",
+            "sequence_designer": null,
+            "bridge": "rosetta-macrocycle-bridge",
+            "stage1_filter": "macrocycle-stage1-filter",
+            "primary_refolder": "af2-macrocycle-cofold-eval",
+            "primary_refolder_holdout_required": true,
+            "non_af2_orthogonal_mandatory": true,
+            "orthogonal_refolders": [
+              "protenix-20250630-macrocycle-cofold-eval",
+              "macrocycle-boltz2-cofold-eval",
+              "af3-macrocycle-cofold-eval"
+            ],
+            "criteria_profile": "macrocycle_colabdesign_antigaming",
+            "selected_eval_cards": [
+              "eval-macrocycle-topology-chem",
+              "eval-macrocycle-af2-cyclic-refold",
+              "eval-macrocycle-orthogonal-consensus",
+              "eval-macrocycle-interface-developability"
+            ]
+          },
+          {
+            "id": "wf-macrocycle-noncanonical",
+            "generator": "noncanonical_cyclic_generator",
+            "stage1_filter": "macrocycle-stage1-filter",
+            "af2_promotion_ineligible": true,
+            "primary_refolder": "macrocycle-boltz2-cofold-eval",
+            "orthogonal_refolders": [
+              "protenix-20250630-macrocycle-cofold-eval",
+              "af3-macrocycle-cofold-eval"
+            ],
+            "criteria_profile": "macrocycle_noncanonical_boltz2_protenix",
+            "selected_eval_cards": [
+              "eval-macrocycle-topology-chem",
+              "eval-macrocycle-orthogonal-consensus",
+              "eval-macrocycle-interface-developability"
+            ]
+          }
+        ],
+        "id": "macrocycle-design-playbook@2.3.0"
       }
     }
   ]

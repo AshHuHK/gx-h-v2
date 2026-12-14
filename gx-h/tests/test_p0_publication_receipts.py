@@ -99,7 +99,7 @@ class PublicationReceipts(unittest.TestCase):
             "artifact_ref":"prior-page" if ref == "old-manifest" else "new-page",
             "sha256":"old-hash" if ref == "old-manifest" else "new-page-hash"}]}
         with ExitStack() as mocks:
-            for owner,name,result in ((v6_jobs.registry,"candidate",{}),(v6_jobs.module_methods,"for_spec",None),
+            for owner,name,result in ((v6_jobs.registry,"candidate",{"manifest":{}}),(v6_jobs.module_methods,"for_spec",None),
                     (v6_jobs,"bind_inputs",({"candidates":"new-page"}, spec["parameters"])),
                     (v6_jobs,"method_identity",dict(self.identity)),(v6_jobs,"_reuse_scope",{"independent_node":"second"}),
                     (v6_jobs,"_node",node),(v6_jobs,"_tx",nullcontext(self.db)),

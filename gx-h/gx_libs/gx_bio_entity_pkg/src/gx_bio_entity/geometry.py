@@ -41,34 +41,61 @@ def kabsch_align(mobile: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np
     return r, t, rmsd
 
 
+def _residue_ca_map(instance) -> dict[int, np.ndarray]:
+    """Map residue 1-based position -> CA (3,) float64 coordinates for an instance."""
+    ca_map: dict[int, np.ndarray] = {}
+    for idx, rd in enumerate(getattr(instance, "residue_details", ()), start=1):
+        seq_key = int(rd.label_seq_id) if getattr(rd, "label_seq_id", None) is not None else idx
+        pos = rd.primary_atom("CA") if hasattr(rd, "primary_atom") else None
+        if pos is not None:
+            ca_map[seq_key] = np.asarray(pos, dtype=np.float64)
+    return ca_map
+
+
 def compute_receptor_aligned_rmsd(
     pred_selection: BoundSelection,
     ref_selection: BoundSelection,
 ) -> dict[str, Any]:
     """Compute receptor-CA RMSD, receptor-aligned binder-CA RMSD, and self-aligned binder-CA RMSD.
 
-    Returns `None` for any metric whose CA coordinates are absent or mismatched in length.
+    Returns `None` for any formal whole-ligand metric whose CA coordinates are partial or absent,
+    while still reporting diagnostic `paired_ligand_atom_count`, `expected_ligand_atom_count`, and
+    `observed_ligand_rmsd_angstrom` so partial-coordinate models remain strictly unassessed.
     """
     pred_recs = [e for e in pred_selection.receptors() if e.entity_kind == "polymer" and e.instance is not None and e.instance.ca_coords is not None]
     ref_recs = [e for e in ref_selection.receptors() if e.entity_kind == "polymer" and e.instance is not None and e.instance.ca_coords is not None]
-    pred_binders = [e for e in pred_selection.binders() if e.entity_kind == "polymer" and e.instance is not None and e.instance.ca_coords is not None]
-    ref_binders = [e for e in ref_selection.binders() if e.entity_kind == "polymer" and e.instance is not None and e.instance.ca_coords is not None]
+    pred_binders = [e for e in pred_selection.binders() if e.entity_kind == "polymer" and e.instance is not None]
+    ref_binders = [e for e in ref_selection.binders() if e.entity_kind == "polymer" and e.instance is not None]
+
+    pred_b_inst = pred_binders[0].instance if pred_binders else None
+    ref_b_inst = ref_binders[0].instance if ref_binders else None
+    pred_b_ca_map = _residue_ca_map(pred_b_inst) if pred_b_inst is not None else {}
+    ref_b_ca_map = _residue_ca_map(ref_b_inst) if ref_b_inst is not None else {}
+    expected_lig = max(
+        len(getattr(pred_b_inst, "residue_details", ())) if pred_b_inst is not None else 0,
+        len(getattr(ref_b_inst, "residue_details", ())) if ref_b_inst is not None else 0,
+    )
+    common_lig_keys = sorted(set(pred_b_ca_map) & set(ref_b_ca_map))
+    paired_lig = len(common_lig_keys)
+    whole_lig_complete = expected_lig > 0 and paired_lig == expected_lig
 
     out: dict[str, Any] = {
         "receptor_ca_rmsd_A": None,
         "ligand_ca_rmsd_receptor_aligned_A": None,
         "ligand_ca_rmsd_self_aligned_A": None,
+        "observed_ligand_rmsd_angstrom": None,
         "receptor_ca_count": 0,
-        "ligand_ca_count": 0,
+        "ligand_ca_count": paired_lig if whole_lig_complete else 0,
+        "paired_ligand_atom_count": paired_lig,
+        "expected_ligand_atom_count": expected_lig,
     }
 
     # Self-aligned binder CA RMSD (works for monomer and complex alike)
-    pred_b = pred_binders[0].instance.ca_coords if pred_binders else None
-    ref_b = ref_binders[0].instance.ca_coords if ref_binders else None
-    if pred_b is not None and ref_b is not None and pred_b.shape == ref_b.shape and pred_b.shape[0] >= 3:
+    pred_b = np.vstack([pred_b_ca_map[k] for k in common_lig_keys]) if common_lig_keys else None
+    ref_b = np.vstack([ref_b_ca_map[k] for k in common_lig_keys]) if common_lig_keys else None
+    if whole_lig_complete and pred_b is not None and ref_b is not None and pred_b.shape[0] >= 3:
         _, _, b_self_rmsd = kabsch_align(pred_b, ref_b)
         out["ligand_ca_rmsd_self_aligned_A"] = round(b_self_rmsd, 4)
-        out["ligand_ca_count"] = int(pred_b.shape[0])
 
     # Receptor-aligned complex RMSD (pair receptor chains by order when counts & lengths match)
     if pred_recs and ref_recs and len(pred_recs) == len(ref_recs):
@@ -81,11 +108,14 @@ def compute_receptor_aligned_rmsd(
                 rot, trans, rec_rmsd = kabsch_align(p_rec, r_rec)
                 out["receptor_ca_rmsd_A"] = round(rec_rmsd, 4)
                 out["receptor_ca_count"] = int(p_rec.shape[0])
-                if pred_b is not None and ref_b is not None and pred_b.shape == ref_b.shape and pred_b.shape[0] >= 1:
+                if pred_b is not None and ref_b is not None and pred_b.shape[0] >= 1:
                     aligned_b = pred_b @ rot + trans
                     diff = aligned_b - ref_b
-                    out["ligand_ca_rmsd_receptor_aligned_A"] = round(float(np.sqrt(np.mean(np.sum(diff * diff, axis=1)))), 4)
-                    out["ligand_ca_count"] = int(pred_b.shape[0])
+                    obs_rmsd = float(np.sqrt(np.mean(np.sum(diff * diff, axis=1))))
+                    out["observed_ligand_rmsd_angstrom"] = obs_rmsd
+                    if whole_lig_complete:
+                        out["ligand_ca_rmsd_receptor_aligned_A"] = obs_rmsd
+                        out["ligand_ca_count"] = paired_lig
 
     return out
 

@@ -160,7 +160,7 @@ def prepare(conn, run_id, arguments):
         dependencies = {node_slots[dep] for dep in spec["depends_on"]}
         for edge in spec_edges:
             ref = edge.ref
-            if edge.origin == "authorized_lookup" and ref not in external:
+            if edge.origin in ("authorized_lookup", "sibling_job_output") and ref not in external:
                 selected.append({"authorized_lookup": edge.role})
                 continue
             if ref in node_slots:
@@ -549,7 +549,7 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
             ordered_items = []
             for idx, (role, ref) in enumerate(zip(roles, op["inputs"], strict=True)):
                 if isinstance(origins, list) and idx < len(origins) and (
-                    str(origins[idx]).startswith("default_from:") or origins[idx] == "authorized_lookup"
+                    str(origins[idx]).startswith("default_from:") or origins[idx] in ("authorized_lookup", "sibling_job_output")
                 ):
                     continue
                 if ref is None:

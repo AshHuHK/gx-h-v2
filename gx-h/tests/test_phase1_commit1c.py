@@ -629,18 +629,18 @@ class TestPhase1Commit1CProductionMatrix(unittest.TestCase):
                 st_neg, _ = _open_fresh_study(
                     self, run_key="p1c-g1-neg", goal="Design binder sequences without designable chain mapping.",
                     input_files=[{"path": str(cif_2c), "role": "structure"}, {"path": str(ts_no_design), "role": "target_spec"}],
-                    extra_spec={"capabilities": ["mpnn-sequence-design@3"]},
+                    extra_spec={"capabilities": ["mpnn-sequence-design@4"]},
                 )
                 mats_neg = {m["role"]: m["artifact_ref"] for m in st_neg.brief(st_neg.lead)["materials"]}
                 with self.assertRaises(SchemaInvalid) as e_prod_neg:
                     st_neg.call(st_neg.lead, "gx_decide_revision", {
                         "decision": {
                             "mode": "amend",
-                            "rationale": "Attempt MPNN@3 with missing designable chain.",
+                            "rationale": "Attempt MPNN@4 with missing designable chain.",
                             "evidence_refs": list(mats_neg.values()),
                             "ops": [
                                 {"op": "open_branch", "branch": "local:bn", "hypothesis": "Missing designable chain"},
-                                {"op": "add_node", "branch": "local:bn", "node": "local:nn", "question": "MPNN without binder chain", "capability": "mpnn-sequence-design@3", "inputs": [mats_neg["structure"], mats_neg["target_spec"]], "parameters": mpnn_params},
+                                {"op": "add_node", "branch": "local:bn", "node": "local:nn", "question": "MPNN without binder chain", "capability": "mpnn-sequence-design@4", "inputs": [mats_neg["structure"], mats_neg["target_spec"]], "parameters": mpnn_params},
                             ],
                         }
                     }, "g1-neg-dec")
@@ -667,17 +667,17 @@ class TestPhase1Commit1CProductionMatrix(unittest.TestCase):
                 st_pos, _ = _open_fresh_study(
                     self, run_key="p1c-g1-pos-1c", goal="Single-chain enzyme redesign conserving catalytic site A:3.",
                     input_files=[{"path": str(cif_1c), "role": "structure"}, {"path": str(ts_1c), "role": "target_spec"}],
-                    extra_spec={"capabilities": ["mpnn-sequence-design@3"]},
+                    extra_spec={"capabilities": ["mpnn-sequence-design@4"]},
                 )
                 mats_pos = {m["role"]: m["artifact_ref"] for m in st_pos.brief(st_pos.lead)["materials"]}
                 dec_pos = st_pos.call(st_pos.lead, "gx_decide_revision", {
                     "decision": {
                         "mode": "amend",
-                        "rationale": "Dispatch legal single-chain MPNN@3 preserving A:3 without demanding a receptor.",
+                        "rationale": "Dispatch legal single-chain MPNN@4 preserving A:3 without demanding a receptor.",
                         "evidence_refs": list(mats_pos.values()),
                         "ops": [
                             {"op": "open_branch", "branch": "local:bp", "hypothesis": "Single-chain catalytic conservation"},
-                            {"op": "add_node", "branch": "local:bp", "node": "local:np", "question": "Single-chain MPNN@3", "capability": "mpnn-sequence-design@3", "inputs": [mats_pos["structure"], mats_pos["target_spec"]], "parameters": mpnn_params},
+                            {"op": "add_node", "branch": "local:bp", "node": "local:np", "question": "Single-chain MPNN@4", "capability": "mpnn-sequence-design@4", "inputs": [mats_pos["structure"], mats_pos["target_spec"]], "parameters": mpnn_params},
                         ],
                     }
                 }, "g1-pos-dec")
@@ -2326,13 +2326,13 @@ ATOM 10 C CB SER A 2 A 20 10.0 -0.8 1.2 1.0
         """)
         now = clock.now_iso()
         lconn.execute(
-            "INSERT INTO rsi_experiences VALUES('tp_g12', 1, 'ToolPrior', 'active', 'mpnn-sequence-design', 'mpnn-sequence-design@3', "
+            "INSERT INTO rsi_experiences VALUES('tp_g12', 1, 'ToolPrior', 'active', 'mpnn-sequence-design', 'mpnn-sequence-design@4', "
             "NULL, '{}', 'Specify designable chain', 'Supply explicit binder_chain on multi-chain structures.', NULL, "
             "'gxr_src', 'gxj_f', 'gxj_r', 1, 1, 2, 2, 0, 'ok', '{}', NULL, ?, ?)",
             (now, now),
         )
         lconn.execute(
-            "INSERT INTO rsi_exposures VALUES('exp_leg_1', 'tp_g12', 1, 'gxr_leg', 'task_leg', 'run', 'mpnn-sequence-design@3', 'shadow', 0, '{}', ?)",
+            "INSERT INTO rsi_exposures VALUES('exp_leg_1', 'tp_g12', 1, 'gxr_leg', 'task_leg', 'run', 'mpnn-sequence-design@4', 'shadow', 0, '{}', ?)",
             (now,),
         )
         lconn.commit()
@@ -2370,7 +2370,7 @@ ATOM 10 C CB SER A 2 A 20 10.0 -0.8 1.2 1.0
             st, _ = _open_fresh_study(
                 self, run_key=run_key, goal="Design binder sequences on chain B.",
                 input_files=[{"path": str(cif_2c), "role": "structure"}, {"path": str(ts_2c), "role": "target_spec"}],
-                extra_spec={"capabilities": ["mpnn-sequence-design@3"]},
+                extra_spec={"capabilities": ["mpnn-sequence-design@4"]},
                 feature_flags={
                     upgrade_flags.FLAG_FORMAL_VERSION_ROUTING: True,
                     upgrade_flags.FLAG_EVIDENCE_TABLE_AND_ASYNC_AUDIT: True,
@@ -2379,19 +2379,19 @@ ATOM 10 C CB SER A 2 A 20 10.0 -0.8 1.2 1.0
                     "site_rsi_db_path": str(legacy_rsi_db),
                 },
             )
-            q_res = st.call(st.lead, "gx_query_catalog", {"kind": "method", "reference": "mpnn-sequence-design@3"}, f"{run_key}-q")
+            q_res = st.call(st.lead, "gx_query_catalog", {"kind": "method", "reference": "mpnn-sequence-design@4"}, f"{run_key}-q")
             br = st.brief(st.lead)
             mats = {m["role"]: m["artifact_ref"] for m in br["materials"]}
             dec = st.call(st.lead, "gx_decide_revision", {
                 "decision": {
                     "mode": "amend",
-                    "rationale": "Dispatch 3 sibling MPNN@3 nodes.",
+                    "rationale": "Dispatch 3 sibling MPNN@4 nodes.",
                     "evidence_refs": list(mats.values()),
                     "ops": [
                         {"op": "open_branch", "branch": "local:b1", "hypothesis": "3 siblings"},
-                        {"op": "add_node", "branch": "local:b1", "node": "local:n1", "question": "MPNN sibling 1", "capability": "mpnn-sequence-design@3", "inputs": [mats["structure"], mats["target_spec"]], "parameters": {"num_sequences": 2, "sampling_temp": 0.1, "weights": "vanilla", "seed": 1}},
-                        {"op": "add_node", "branch": "local:b1", "node": "local:n2", "question": "MPNN sibling 2", "capability": "mpnn-sequence-design@3", "inputs": [mats["structure"], mats["target_spec"]], "parameters": {"num_sequences": 2, "sampling_temp": 0.1, "weights": "vanilla", "seed": 2}},
-                        {"op": "add_node", "branch": "local:b1", "node": "local:n3", "question": "MPNN sibling 3", "capability": "mpnn-sequence-design@3", "inputs": [mats["structure"], mats["target_spec"]], "parameters": {"num_sequences": 2, "sampling_temp": 0.1, "weights": "vanilla", "seed": 3}},
+                        {"op": "add_node", "branch": "local:b1", "node": "local:n1", "question": "MPNN sibling 1", "capability": "mpnn-sequence-design@4", "inputs": [mats["structure"], mats["target_spec"]], "parameters": {"num_sequences": 2, "sampling_temp": 0.1, "weights": "vanilla", "seed": 1}},
+                        {"op": "add_node", "branch": "local:b1", "node": "local:n2", "question": "MPNN sibling 2", "capability": "mpnn-sequence-design@4", "inputs": [mats["structure"], mats["target_spec"]], "parameters": {"num_sequences": 2, "sampling_temp": 0.1, "weights": "vanilla", "seed": 2}},
+                        {"op": "add_node", "branch": "local:b1", "node": "local:n3", "question": "MPNN sibling 3", "capability": "mpnn-sequence-design@4", "inputs": [mats["structure"], mats["target_spec"]], "parameters": {"num_sequences": 2, "sampling_temp": 0.1, "weights": "vanilla", "seed": 3}},
                     ],
                 },
             }, f"{run_key}-dec")

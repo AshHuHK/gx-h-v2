@@ -720,15 +720,21 @@ class JobService:
                     for k, v in adm_deps.items()
                     if isinstance(k, str) and k.startswith("package_content_sha256:") and isinstance(v, str) and v
                 )
+                req_pkgs = sorted(
+                    k[len("python_pkg:"):]
+                    for k, v in adm_deps.items()
+                    if isinstance(k, str) and k.startswith("python_pkg:") and isinstance(v, str) and v
+                )
                 if digest_pkgs:
                     # Host exclusively owns digest_spec in admission manifest ONLY (never in exec_key identity!).
                     adm_deps["package_content_digest_spec"] = pkg_digest.DIGEST_SPEC
                 prepared["method_dependencies"] = adm_deps
-                if digest_pkgs and env.get("python_executable"):
+                if (digest_pkgs or req_pkgs or adm_deps.get("python")) and env.get("python_executable"):
                     spec["runtime_dependency_probe"] = {
                         "python_executable": env["python_executable"],
                         "digest_module": str(Path(pkg_digest.__file__).resolve()),
                         "packages": digest_pkgs,
+                        "requirements": req_pkgs,
                     }
             # Pre-check ONLY this method's declared verifier_id within its effective dependency closure.
             goal_plugins.check_method_verifier_closure(

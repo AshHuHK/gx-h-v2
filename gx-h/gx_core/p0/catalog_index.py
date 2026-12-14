@@ -899,12 +899,28 @@ def _active_cards_cover_option(cards, cap, opt):
     return (cap, digest, prov) in cards
 
 
+def _exact_ref_needs_archived(cards, reference, *, provider=None) -> bool:
+    """Return True when an exact `cap@ver` lookup may need archived provider cards.
+
+    Broad queries (no `@` in reference/query) stay strictly on the active snapshot. Exact
+    `cap@ver` queries consult archived cards when the specified provider is absent from the
+    active snapshot, or when no provider is pinned so active+archived multi-provider
+    disambiguation stays lossless.
+    """
+    if not (isinstance(reference, str) and "@" in reference):
+        return False
+    if isinstance(provider, str) and provider:
+        return not any(k[0] == reference and k[2] == provider for k in cards)
+    return True
+
+
 def prewarm_for_query(conn, run_id, args=None):
     """Warm the active snapshot outside SQLite transactions; load archived cards only on demand."""
     active_rows = installed_methods(registered_only=True)
     cards = {(row["capability_version"], row["portable_sha256"], row["provider"]): row for row in active_rows}
     req_ref = (args or {}).get("reference") or (args or {}).get("query")
-    if isinstance(req_ref, str) and "@" in req_ref and not any(k[0] == req_ref for k in cards):
+    req_provider = (args or {}).get("provider")
+    if _exact_ref_needs_archived(cards, req_ref, provider=req_provider):
         installed_methods(registered_only=False)
         return
     row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
@@ -952,7 +968,13 @@ def _detail_dispatch_preview(conn, run_id, scope, row, version_facts):
     pin_res, _, pin_err, pin_rec = version_routing.resolve_with_receipt(
         ref, scope_info, conn=conn, run_id=run_id,
     )
-    cat_default = version_facts.get("verified_default_version")
+    fam_decl = version_routing.family_declaration(family_id)
+    cat_default = (fam_decl or {}).get("verified_default")
+    if not cat_default:
+        cat_default = (
+            ref if version_facts.get("version_status") == "verified_default"
+            else version_facts.get("verified_default_version")
+        )
     return {
         "scope": scope,
         "bare_name": family_id,
@@ -969,7 +991,7 @@ def _detail_dispatch_preview(conn, run_id, scope, row, version_facts):
     }
 
 
-def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None):
+def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None, provider=None):
     scope = brief["scope"]
     survey = False
     allowed = None
@@ -1000,7 +1022,7 @@ def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None):
     needs_archived = (
         any(key not in cards for key in active)
         or any(not _active_cards_cover_option(cards, cap, opt) for cap, opt in options.items())
-        or (isinstance(reference, str) and "@" in reference and not any(k[0] == reference for k in cards))
+        or _exact_ref_needs_archived(cards, reference, provider=provider)
     )
     if needs_archived:
         cards = {(row["capability_version"], row["portable_sha256"], row["provider"]): row
@@ -1273,7 +1295,8 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False):
     # Build ONE unified visible base set for this (scope, inputs), then narrow by kind/view/taxonomy.
     base_rows = []
     base_rows.extend(_method_rows(conn, run_id, brief, inputs, active,
-                                  reference=args.get("reference") or args.get("query")))
+                                  reference=args.get("reference") or args.get("query"),
+                                  provider=args.get("provider")))
     if inputs.get("harness_policy") == harness_policy.VERSION:
         from . import knowledge_skills
         installed = _snapshot().skills

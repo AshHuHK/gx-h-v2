@@ -2634,7 +2634,9 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
             }
         }
         orig_resolve = version_routing.resolve_with_receipt
-        with mock.patch("gx_core.p0.atomic_select.authorized_scope", return_value=fake_scope):
+        orig_fam = version_routing.family_declaration
+        with mock.patch("gx_core.p0.atomic_select.authorized_scope", return_value=fake_scope), \
+             mock.patch.object(version_routing, "family_declaration", side_effect=lambda f, **kw: orig_fam(f, **{**kw, "routing_overrides": fake_routing})):
             for formal_on, exp_bare, exp_diff in ((False, "sig@1", True), (True, "sig@2", False)):
                 with mock.patch.object(
                     version_routing, "resolve_with_receipt",
@@ -2647,7 +2649,7 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
                     prev = catalog_index._detail_dispatch_preview(
                         conn, rid, "run",
                         {"kind": "method", "reference": "sig@2"},
-                        {"verified_default_version": "sig@2"},
+                        {"version_status": "verified_default"},
                     )
                     self.assertEqual(prev["bare_resolved_capability"], exp_bare)
                     self.assertEqual(prev["explicit_resolved_capability"], "sig@2")
@@ -2670,7 +2672,7 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
             mod_prev = catalog_index._detail_dispatch_preview(
                 conn, rid, "module:mod_explicit_1",
                 {"kind": "method", "reference": "macrocycle-stage1-filter@9"},
-                {"verified_default_version": "macrocycle-stage1-filter@9"},
+                {"version_status": "verified_default"},
             )
             self.assertEqual(mod_prev["scope"], "module:mod_explicit_1")
             self.assertIsNone(mod_prev["explicit_resolved_capability"])
@@ -3378,6 +3380,524 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
             self.assertEqual(bound_edges["secondary_structure"].origin, "sibling_job_output")
             self.assertEqual(bound_edges["primary_structure"].upstream_output_name, "refolded-complex.cif")
             self.assertEqual(bound_edges["secondary_structure"].upstream_output_name, "passing-candidate.cif")
+
+    # ------------------------------------------------------------------
+    # 20. Codex G-278 P0 & P1 Contract Fixes (Single-Source Groups, Role-Scoped Sibling, Exact Lookup, Admission Budget)
+    # ------------------------------------------------------------------
+    def test_20_codex_g278_p0_p1_contract_fixes(self):
+        from types import SimpleNamespace
+        from gx_core import budgets as gx_budgets
+        from gx_core.artifacts import ArtifactService
+        from gx_core.capabilities import contract as capability_contract, registry, shipped
+        from gx_core.errors import BudgetExceeded, SchemaInvalid, ScopeDenied
+        from gx_core.jobs.service import JobService
+        from gx_core.p0 import (
+            atomic_select,
+            capability_views,
+            catalog_index,
+            fault_triage,
+            harness_policy,
+            pi_method_scope,
+            v6_goal,
+            v6_jobs,
+            v6_method_context,
+            v62_catalog,
+            version_routing,
+        )
+        from gx_core.plugins import catalog, catalog_invariants, loader
+        from tests.test_wave2_brain_autonomy import _open_wave25_study
+
+        # 20a. P0 #1a: Explicit collection selection expanding plugin label tags shares the exact
+        #      resolved group membership with pi_method_scope.freeze_groups & freeze_disabled,
+        #      while independent capability_options stay outside the named collection.
+        fake_installed = (
+            {
+                "capability_version": "signal@1",
+                "provider": "org.sig@1.0.0",
+                "portable_sha256": "1" * 64,
+                "provider_sha256": "a" * 64,
+                "collections": [],
+                "cost_class": "local_cpu",
+            },
+            {
+                "capability_version": "signal@2",
+                "provider": "org.sig@2.0.0",
+                "portable_sha256": "2" * 64,
+                "provider_sha256": "b" * 64,
+                "collections": ["alpha"],  # matched ONLY via package label!
+                "cost_class": "local_cpu",
+            },
+            {
+                "capability_version": "other@1",
+                "provider": "org.other@1.0.0",
+                "portable_sha256": "3" * 64,
+                "provider_sha256": "c" * 64,
+                "collections": [],
+                "cost_class": "local_cpu",
+            },
+        )
+        resolved_site = (["alpha"], {"alpha": {"org.sig@1.0.0": ["signal@1"]}}, {})
+        spec_alpha = {
+            "discovery_policy": capability_views.DISCOVERY_POLICY,
+            "capability_collections": ["alpha"],
+            "capability_options": [{
+                "method": "other@1",
+                "provider": "org.other@1.0.0",
+                "digest": "3" * 64,
+                "provider_digest": "c" * 64,
+            }],
+        }
+        with mock.patch.object(catalog_index, "installed_methods", return_value=fake_installed):
+            scope_dict, expanded_groups = capability_views._expand_scope_with_groups(spec_alpha, resolved_site=resolved_site)
+        opt_methods = {row["method"] for row in scope_dict["capability_options"]}
+        self.assertEqual(opt_methods, {"signal@1", "signal@2", "other@1"})
+        groups = pi_method_scope.freeze_groups(scope_dict["capability_options"], [], collections=expanded_groups)
+        self.assertEqual(groups["alpha"], ["signal@1", "signal@2"])
+        self.assertNotIn("other@1", groups["alpha"])
+        self.assertEqual(groups["*"], ["other@1", "signal@1", "signal@2"])
+        disabled = pi_method_scope.freeze_disabled(["alpha"], None, groups)
+        self.assertEqual(disabled, ["signal@1", "signal@2"])
+        # Verify in real SQLite that active_options & pi_method_scope.require exclude BOTH @1 and @2 while keeping other@1
+        study = _open_wave25_study(self, extra_spec={"capability_collections": ["public_sources"]})
+        conn, rid = study.conn, study.run_id
+        orig_row = json.loads(conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (rid,)).fetchone()[0])
+        sim_inputs = dict(orig_row["inputs"])
+        sim_inputs.update({
+            "harness_policy": harness_policy.VERSION,
+            "method_scope": scope_dict,
+            "pi_method_groups": groups,
+            "pi_disabled_capabilities": disabled,
+        })
+        orig_row["inputs"] = sim_inputs
+        conn.execute("UPDATE runs SET inputs_json=? WHERE run_id=?", (json.dumps(orig_row), rid))
+        conn.commit()
+        active_opts = capability_views.active_options(conn, rid, sim_inputs)
+        self.assertEqual(set(active_opts), {"other@1"})
+        with self.assertRaises(ScopeDenied):
+            pi_method_scope.require(conn, rid, "signal@1")
+        with self.assertRaises(ScopeDenied):
+            pi_method_scope.require(conn, rid, "signal@2")
+        pi_method_scope.require(conn, rid, "other@1")
+
+        # 20b. P0 #1b: Legacy v1 site fallback stays faithful (does NOT union with release_collections),
+        #      preserving `@2 / site_unique_default` instead of regressing to `selection_required`,
+        #      and `{}` never triggers fallback.
+        v1_site = {"alpha": {"org.sig@2.0.0": ["signal@2"]}}
+        rel_cols = {"alpha": {"org.sig@1.0.0": ["signal@1"]}}
+        v1_defs, v1_eff, _ = capability_views.resolve_site_collections(site=v1_site, release_collections=rel_cols)
+        self.assertEqual(v1_defs, ["alpha"])
+        self.assertEqual(v1_eff["alpha"], {"org.sig@2.0.0": ["signal@2"]})
+        with mock.patch.object(capability_views, "resolve_site_collections", return_value=(v1_defs, v1_eff, {})):
+            by_id = atomic_select._site_access_default_versions()
+        self.assertEqual(by_id, {"signal": {"signal@2"}})
+        legacy_scope = {
+            "enabled": set(),
+            "selectable": {"signal@1", "signal@2"},
+            "disabled": set(),
+            "is_banned": lambda _c: False,
+            "pi_method_groups": None,
+        }
+        with mock.patch.object(capability_views, "resolve_site_collections", return_value=(v1_defs, v1_eff, {})):
+            sel_v1, _, ref_v1, rec_v1 = version_routing.resolve_with_receipt("signal", legacy_scope)
+        self.assertEqual(sel_v1, "signal@2")
+        self.assertIsNone(ref_v1)
+        self.assertEqual(rec_v1["resolution_source"], "site_unique_default")
+        empty_defs, _, _ = capability_views.resolve_site_collections(site={}, release_collections=rel_cols)
+        self.assertEqual(empty_defs, [])
+
+        # 20c. P0 #2a & #2b: Role-scoped sibling_job_output precedence (explicit supplied=B not clobbered by
+        #      sibling inferred=B), requested_deliveries 0 conflicts, dual-anchor non-interference, and
+        #      unique-by-name-first digest verification.
+        arts = ArtifactService(conn)
+        in_man = arts.make_input_manifest(namespace=f"{rid}/g278_in", run_id=rid, entries=[])
+        art_a = arts.publish_bytes(
+            namespace=f"{rid}/g278_src", rel_path="anchor_a.json", run_id=rid,
+            kind="json_artifact", media_type="application/json", data=b'{"a":1}',
+            origin="JOB_OUTPUT", job_id="gxj_g278_src",
+        )
+        art_b = arts.publish_bytes(
+            namespace=f"{rid}/g278_src", rel_path="out_b.json", run_id=rid,
+            kind="json_artifact", media_type="application/json", data=b'{"b":2}',
+            origin="JOB_OUTPUT", job_id="gxj_g278_src",
+        )
+        art_a_alt = arts.publish_bytes(
+            namespace=f"{rid}/g278_src", rel_path="anchor_a_alt.json", run_id=rid,
+            kind="json_artifact", media_type="application/json", data=b'{"a":"alt"}',
+            origin="JOB_OUTPUT", job_id="gxj_g278_src",
+        )
+        art_a2 = arts.publish_bytes(
+            namespace=f"{rid}/g278_src2", rel_path="anchor_a2.json", run_id=rid,
+            kind="json_artifact", media_type="application/json", data=b'{"a":2}',
+            origin="JOB_OUTPUT", job_id="gxj_g278_src2",
+        )
+        art_b2 = arts.publish_bytes(
+            namespace=f"{rid}/g278_src2", rel_path="dup_b2.json", run_id=rid,
+            kind="json_artifact", media_type="application/json", data=b'{"b":22}',
+            origin="JOB_OUTPUT", job_id="gxj_g278_src2",
+        )
+
+        def _seed_job(jid: str, outputs_list: list[dict]):
+            adm = {
+                "schema": "gx.execution-manifest.admission/1", "job_id": jid, "run_id": rid,
+                "capability": {"id": "src-neutral", "version": "1", "sha256": "0" * 64},
+                "inputs": [], "input_manifest": {"artifact_ref": in_man.artifact_ref, "sha256": in_man.sha256},
+                "parameters": {},
+                "output_declarations": [{"name": o["output_name"], "kind": o["kind"], "nature": "model_prediction"} for o in outputs_list],
+            }
+            adm_sha = ids.sha256_of_obj(adm)
+            comp = {
+                "schema": "gx.execution-manifest.completion/1", "job_id": jid, "run_id": rid,
+                "status": "SUCCEEDED", "admission_sha256": adm_sha, "logs": [], "outputs": outputs_list,
+            }
+            conn.execute(
+                "INSERT INTO jobs(job_id,run_id,capability_id,capability_version,env_id,status,idempotency_key,"
+                "submit_intent_json,scheduler_kind,input_manifest_ref,resources_json,preflight_json,"
+                "side_effect_status,timeout_seconds,staging_ref,reservation_ref,created_at,finished_at,outcome_json) "
+                "VALUES(?,?,?,'1','env','SUCCEEDED',?,'{}','LOCAL',?,'{}','{}','APPLIED',30,'st','res','2026-12-14T00:00:00Z','2026-12-14T00:00:01Z',?)",
+                (jid, rid, "src-neutral", f"idem_{jid}", in_man.artifact_ref, ids.canonical_json({"outputs": outputs_list})),
+            )
+            conn.execute(
+                "INSERT INTO p0_execution_manifests(job_id,admission_json,admission_sha256,completion_json,completion_sha256) VALUES(?,?,?,?,?)",
+                (jid, ids.canonical_json(adm), adm_sha, ids.canonical_json(comp), ids.sha256_of_obj(comp)),
+            )
+
+        _seed_job("gxj_g278_src", [
+            {"output_name": "anchor_a.json", "declaration_name": "anchor_a.json", "nature": "model_prediction", "source_inputs": [],
+             "artifact_ref": art_a.artifact_ref, "kind": "json_artifact", "sha256": art_a.sha256, "runner_sha256": art_a.sha256, "bytes": art_a.bytes},
+            {"output_name": "anchor_a_alt.json", "declaration_name": "anchor_a_alt.json", "nature": "model_prediction", "source_inputs": [],
+             "artifact_ref": art_a_alt.artifact_ref, "kind": "json_artifact", "sha256": art_a_alt.sha256, "runner_sha256": art_a_alt.sha256, "bytes": art_a_alt.bytes},
+            {"output_name": "out_b.json", "declaration_name": "out_b.json", "nature": "model_prediction", "source_inputs": [],
+             "artifact_ref": art_b.artifact_ref, "kind": "json_artifact", "sha256": art_b.sha256, "runner_sha256": art_b.sha256, "bytes": art_b.bytes},
+        ])
+        # Second job with duplicate-name one-good-one-corrupt output for unique-first digest verification
+        _seed_job("gxj_g278_src2", [
+            {"output_name": "anchor_a2.json", "declaration_name": "anchor_a2.json", "nature": "model_prediction", "source_inputs": [],
+             "artifact_ref": art_a2.artifact_ref, "kind": "json_artifact", "sha256": art_a2.sha256, "runner_sha256": art_a2.sha256, "bytes": art_a2.bytes},
+            {"output_name": "dup.json", "declaration_name": "dup.json", "nature": "model_prediction", "source_inputs": [],
+             "artifact_ref": art_b2.artifact_ref, "kind": "json_artifact", "sha256": art_b2.sha256, "runner_sha256": "0" * 64, "bytes": art_b2.bytes},
+            {"output_name": "dup.json", "declaration_name": "dup.json", "nature": "model_prediction", "source_inputs": [],
+             "artifact_ref": art_b2.artifact_ref, "kind": "json_artifact", "sha256": art_b2.sha256, "runner_sha256": art_b2.sha256, "bytes": art_b2.bytes},
+        ])
+        conn.commit()
+
+        # Unique-by-name-first check: duplicate output_name (one corrupted, one valid) MUST fail as ambiguous!
+        ctx_dup = v6_method_context.MethodContext(
+            conn, rid, [art_a2.artifact_ref],
+            visible_refs={art_a2.artifact_ref, art_b2.artifact_ref},
+        )
+        with self.assertRaises(SchemaInvalid) as err_dup:
+            ctx_dup.sibling_job_output(art_a2.artifact_ref, "dup.json", role="dup_slot")
+        self.assertEqual(err_dup.exception.details["reason"], "missing_or_ambiguous_sibling_output")
+
+        # Neutral 3-role method: anchor=A, supplied=B (explicit!), inferred=B (derived via sibling_job_output from A)
+        neutral_manifest = {
+            "capability_id": "neutral",
+            "version": "1",
+            "entry": {"argv_template": ["{env.python}", "run.py", "--a", "{in.anchor}", "--s", "{in.supplied}", "--i", "{in.inferred}"]},
+            "input_roles": {
+                "anchor": {"media_type": "application/json", "accepts": "JSON anchor"},
+                "supplied": {"media_type": "application/json", "accepts": "JSON supplied"},
+                "inferred": {"media_type": "application/json", "accepts": "JSON inferred"},
+            },
+            "outputs": [{"name": "out.json", "kind": "json_artifact"}],
+            "method_card": {"method": {"summary": "neutral"}, "limitations": []},
+            "applicable_domain": {
+                "gx.method_contract/1": {
+                    "input_slots": {"inferred": {"authorized_lookup": True}},
+                }
+            },
+        }
+        neutral_method = {"manifest": neutral_manifest, "bundle": {"manifest": neutral_manifest}}
+        def _bind_neutral(c, cap, refs, params):
+            if len(refs) == 3:
+                return {"anchor": refs[0], "supplied": refs[1], "inferred": refs[2]}, params
+            inf = c.sibling_job_output(refs[0], "out_b.json", role="inferred")
+            return {"anchor": refs[0], "supplied": refs[1], "inferred": inf}, params
+
+        g_in_short = [
+            {"input_index": 0, "source_artifact_ref": art_a.artifact_ref, "upstream_node_id": None, "consumption_path": "direct_artifact_ref", "upstream_output_name": None},
+            {"input_index": 1, "source_artifact_ref": art_b.artifact_ref, "upstream_node_id": None, "consumption_path": "direct_artifact_ref", "upstream_output_name": None},
+        ]
+        short_edges: dict = {}
+        with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=SimpleNamespace(bind=_bind_neutral, validate=None, science_contract=None)), \
+             mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
+            b_short, _ = v6_jobs.bind_inputs(
+                conn, rid, "neutral@1", neutral_method,
+                [art_a.artifact_ref, art_b.artifact_ref], {}, writable=False,
+                visible_refs={art_a.artifact_ref, art_b.artifact_ref},
+                graph_inputs=g_in_short, bound_edges=short_edges,
+                input_edges=[
+                    {"role": "anchor", "ref": art_a.artifact_ref, "seq": 0, "origin": "explicit"},
+                    {"role": "supplied", "ref": art_b.artifact_ref, "seq": 1, "origin": "explicit"},
+                ],
+            )
+        self.assertEqual(b_short, {"anchor": art_a.artifact_ref, "supplied": art_b.artifact_ref, "inferred": art_b.artifact_ref})
+        # Explicit supplied keeps input_index=1 & explicit origin (NOT clobbered!)
+        self.assertEqual(short_edges["supplied"].input_index, 1)
+        self.assertIsNone(short_edges["supplied"].origin)
+        self.assertEqual(short_edges["supplied"].consumption_path, "direct_artifact_ref")
+        # Inferred carries full sibling_job_output provenance including anchor_ref & job_id!
+        self.assertEqual(short_edges["inferred"].origin, "sibling_job_output")
+        self.assertEqual(short_edges["inferred"].consumption_path, "sibling_job_output")
+        self.assertEqual(short_edges["inferred"].upstream_output_name, "out_b.json")
+        self.assertEqual(short_edges["inferred"].sibling_anchor_ref, art_a.artifact_ref)
+        self.assertEqual(short_edges["inferred"].sibling_job_id, "gxj_g278_src")
+        # requested_deliveries returns ZERO conflicts on the shorthand form!
+        req_resolved, req_conflicts = fault_triage.requested_deliveries(
+            {"inputs": [art_a.artifact_ref, art_b.artifact_ref], "input_role_order": ["anchor", "supplied"]},
+            {"anchor": art_a.artifact_ref, "supplied": art_b.artifact_ref},
+            [art_a.artifact_ref, art_b.artifact_ref],
+            b_short,
+            g_in_short,
+            short_edges,
+        )
+        self.assertEqual(req_conflicts, [], f"Expected zero requested_deliveries conflicts, got {req_conflicts}")
+        self.assertEqual(req_resolved, {"anchor": art_a.artifact_ref, "supplied": art_b.artifact_ref})
+
+        # Two distinct anchors resolving the SAME target artifact B onto two distinct roles preserve both!
+        ctx_dual = v6_method_context.MethodContext(
+            conn, rid, [art_a.artifact_ref, art_a_alt.artifact_ref],
+            visible_refs={art_a.artifact_ref, art_a_alt.artifact_ref, art_b.artifact_ref},
+        )
+        r1 = ctx_dual.sibling_job_output(art_a.artifact_ref, "out_b.json", role="inf1")
+        r2 = ctx_dual.sibling_job_output(art_a_alt.artifact_ref, "out_b.json", role="inf2")
+        self.assertEqual((r1, r2), (art_b.artifact_ref, art_b.artifact_ref))
+        self.assertEqual(ctx_dual.sibling_lookups_by_role["inf1"]["anchor_ref"], art_a.artifact_ref)
+        self.assertEqual(ctx_dual.sibling_lookups_by_role["inf1"]["job_id"], "gxj_g278_src")
+        self.assertEqual(ctx_dual.sibling_lookups_by_role["inf2"]["anchor_ref"], art_a_alt.artifact_ref)
+        self.assertEqual(ctx_dual.sibling_lookups_by_role["inf2"]["job_id"], "gxj_g278_src")
+
+        # 20d. P1 #3a & #3b: Default card real version_facts (`version_status="verified_default"`, NO
+        #      `verified_default_version` field) computes consistent `differs_from_catalog_default`,
+        #      and exact `(reference, provider)` lookup loads archived providers cleanly.
+        scope_v1_only = {
+            "enabled": set(), "selectable": {"sig@1"}, "disabled": set(),
+            "is_banned": lambda _c: False, "unavailable": set(),
+        }
+        routing_v2 = {
+            "sig": {
+                "compatibility_confirmed": True,
+                "verified_versions": ["sig@2", "sig@1"],
+                "default_when_flag_off": "sig@2",
+            }
+        }
+        orig_res = version_routing.resolve_with_receipt
+        orig_fam = version_routing.family_declaration
+        with mock.patch("gx_core.p0.atomic_select.authorized_scope", return_value=scope_v1_only), \
+             mock.patch.object(version_routing, "family_declaration", side_effect=lambda f, **kw: orig_fam(f, **{**kw, "routing_overrides": routing_v2})), \
+             mock.patch.object(version_routing, "resolve_with_receipt", side_effect=lambda cap, sc, **kw: orig_res(cap, sc, **{**kw, "routing_overrides": routing_v2})):
+            prev_default_card = catalog_index._detail_dispatch_preview(
+                conn, rid, "run",
+                {"kind": "method", "reference": "sig@2"},
+                {"version_status": "verified_default"},  # real default card omits verified_default_version!
+            )
+            prev_v1_card = catalog_index._detail_dispatch_preview(
+                conn, rid, "run",
+                {"kind": "method", "reference": "sig@1"},
+                {"version_status": "verified_fallback", "verified_default_version": "sig@2"},
+            )
+        self.assertEqual(prev_default_card["bare_resolved_capability"], "sig@1")
+        self.assertEqual(prev_v1_card["bare_resolved_capability"], "sig@1")
+        self.assertTrue(prev_default_card["differs_from_catalog_default"])
+        self.assertTrue(prev_v1_card["differs_from_catalog_default"])
+
+        # Exact-ref archived lookup check: active + archived providers sharing exact capability & digest
+        active_cards = {("sig@1", "1" * 64, "org.active@1.0.0"): {}}
+        self.assertFalse(catalog_index._exact_ref_needs_archived(active_cards, "sig", provider=None))
+        self.assertFalse(catalog_index._exact_ref_needs_archived(active_cards, "sig@1", provider="org.active@1.0.0"))
+        self.assertTrue(catalog_index._exact_ref_needs_archived(active_cards, "sig@1", provider="org.archived@1.0.0"))
+        self.assertTrue(catalog_index._exact_ref_needs_archived(active_cards, "sig@1", provider=None))
+
+        # 20e. P1 #4a, #4b, #4c:
+        #   - All 12/12 new capabilities EXPLICITLY declare `gx.method_contract/1` AND pass validation
+        #   - Dangling `candidate_newer_version` fails loud in `catalog_invariants.release_catalog_problems`
+        #   - Real `JobService.submit` admission rejects over-budget job cleanly with `BudgetExceeded` and 0 started jobs
+        install_root = config.HARNESS_ROOT / "plugins" / "installed"
+        wp_path = config.CONFIG_DIR / "workflow_packages.json"
+        wp = json.loads(wp_path.read_text(encoding="utf-8"))
+        pins = [catalog.Pin(*r["path"].split("/", 1), r["sha256"]) for r in wp["plugins"]]
+        reg = loader.bootstrap(install_root=install_root, catalog_path=wp_path, selected=pins)
+        new_exec_11 = [
+            "org.gx.macrocycle-target-prep/1.3.0", "org.gx.seq-mpnn/1.3.0",
+            "org.gx.macrocycle-rosetta-bridge/1.1.0", "org.gx.biophys-filter/1.4.0",
+            "org.gx.model-rfd4/1.4.0", "org.gx.macrocycle-boltzgen/1.3.0",
+            "org.gx.model-colabdesign/2.1.0", "org.gx.macrocycle-cofold-eval/1.4.0",
+            "org.gx.model-af2-macrocycle/1.1.0", "org.gx.eval-cards.macrocycle/1.7.0",
+            "org.gx.eval-cards.macrocycle-rosetta/1.0.0",
+        ]
+        cap_count = 0
+        for rel_p in new_exec_11:
+            pid, pver = rel_p.split("/", 1)
+            pkg = reg.get(pid, pver)
+            for cap_ref in pkg.contributions.capabilities:
+                m = shipped._package_bundle(pkg, cap_ref)["manifest"]
+                cap_id = f"{m['capability_id']}@{m['version']}"
+                self.assertIn("gx.method_contract/1", m.get("applicable_domain") or {}, f"{cap_id} missing explicit gx.method_contract/1")
+                has_bind = bool(pkg.contributions.goal_methods.get(cap_id) and pkg.contributions.goal_methods[cap_id].bind)
+                self.assertEqual(capability_contract.method_contract_problems(m, has_custom_bind=has_bind), [])
+                cap_count += 1
+        self.assertEqual(cap_count, 12)
+
+        # Dangling candidate_newer_version in version_routing.json fails catalog_invariants loud!
+        with tempfile.TemporaryDirectory() as cfg_td:
+            cfg_p = Path(cfg_td)
+            for fname in ("workflow_packages.json", "version_routing.json", "science_site_access.json"):
+                (cfg_p / fname).write_text((config.CONFIG_DIR / fname).read_text(encoding="utf-8"), encoding="utf-8")
+            vr_bad = json.loads((cfg_p / "version_routing.json").read_text(encoding="utf-8"))
+            vr_bad["families"]["signal"] = {"candidate_newer_version": "signal@9", "compatibility_confirmed": False}
+            (cfg_p / "version_routing.json").write_text(json.dumps(vr_bad, indent=2), encoding="utf-8")
+            dangling_probs = catalog_invariants.release_catalog_problems(config_dir=cfg_p, install_root=install_root)
+            self.assertTrue(
+                any("signal@9" in p and "candidate_newer_version" in p for p in dangling_probs),
+                f"Expected dangling candidate_newer_version error, got {dangling_probs}",
+            )
+
+        # Real JobService.submit admission rejects over-budget job cleanly with BudgetExceeded & 0 started jobs!
+        study_b = _open_wave25_study(self, extra_spec={"capability_collections": ["public_sources"]})
+        conn_b, rid_b = study_b.conn, study_b.run_id
+        b_row = conn_b.execute("SELECT budget_ref, limits_json FROM budgets WHERE run_id=? LIMIT 1", (rid_b,)).fetchone()
+        self.assertIsNotNone(b_row)
+        # Prohibit cpu_seconds (limit=0) on this run's budget and register a neutral compute capability
+        lim = json.loads(b_row["limits_json"] or "{}")
+        lim["cpu_seconds"] = 0
+        conn_b.execute("UPDATE budgets SET limits_json=? WHERE budget_ref=?", (json.dumps(lim), b_row["budget_ref"]))
+        conn_b.commit()
+        from gx_core.capabilities import environments
+        environments.register(conn_b, {
+            "env_id": "neutral-budget-env", "kind": "SYSTEM_BINARY",
+            "python_executable": sys.executable, "requirements": {},
+        }, actor="test_20")
+        from gx_core.p0.driver import context as driver_context
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        src_probe = config.HARNESS_ROOT / "gx_core" / "__init__.py"
+        budget_bundle = {
+            "manifest": {
+                "capability_id": "neutral-budget-op",
+                "version": "1",
+                "kind": "SCIENTIFIC_TOOL",
+                "env_id": "neutral-budget-env",
+                "entry": {"argv_template": ["{env.python}", "-c", "print('ok')"]},
+                "parameter_defaults": {},
+                "resources": {"cpu_threads": 1, "wall_seconds": 60, "memory_mib": 1024},
+                "outputs": [{"name": "out.json", "kind": "file:json_report", "required": True}],
+                "method_card": {
+                    "family": "neutral", "objective": "test", "mechanism": "test", "estimator": "test",
+                    "training_data_lineage": "none",
+                    "applicable_domain": {"default": {"accepts": "none", "randomness": {"mode": "deterministic"}}},
+                },
+                "source": {"path": "{harness}/gx_core/__init__.py", "sha256": hashlib.sha256(src_probe.read_bytes()).hexdigest()},
+                "licence": "GX test",
+                "licence_basis": "GX test",
+                "limitations": "test",
+                "weights": [],
+                "required_data": [],
+                "applicable_domain": {"gx.method_contract/1": {}},
+            }
+        }
+        from gx_core.capabilities import shipped
+        from gx_core.domain import ids as domain_ids
+        from gx_core.persistence import store
+        registry.register_candidate(driver_context(conn_b), budget_bundle)
+        with store.transaction(conn_b, transaction_owner="test_20", operation="activate_budget_op", run_id=rid_b):
+            conn_b.execute(
+                "UPDATE assets SET status='ACTIVE' WHERE kind='TOOL_ADAPTER' AND asset_id='neutral-budget-op' AND version='1'"
+            )
+            view_b = registry.candidate(conn_b, "neutral-budget-op@1")
+            dig_b = shipped.portable_digest(view_b["bundle"])
+            arow_b = registry.asset_row(conn_b, "neutral-budget-op", "1")
+            caps_b = json.loads(conn_b.execute("SELECT capabilities_json FROM v6_goals WHERE run_id=?", (rid_b,)).fetchone()[0])
+            caps_b["neutral-budget-op@1"] = dig_b
+            conn_b.execute("UPDATE v6_goals SET capabilities_json=? WHERE run_id=?", (domain_ids.canonical_json(caps_b), rid_b))
+            rinp_b = json.loads(conn_b.execute("SELECT inputs_json FROM runs WHERE run_id=?", (rid_b,)).fetchone()[0])
+            rinp_b.setdefault("inputs", {}).setdefault("pi_method_groups", {}).setdefault("*", []).append("neutral-budget-op@1")
+            grant_b = {
+                "capability_version": "neutral-budget-op@1", "capability_id": "neutral-budget-op", "version": "1",
+                "portable_sha256": dig_b, "manifest_sha256": arow_b["content_sha256"],
+                "content_artifact_ref": arow_b["content_artifact_ref"],
+            }
+            rinp_b["inputs"].setdefault("capability_catalog", []).append(grant_b)
+            if isinstance(rinp_b["inputs"].get("capabilities"), list):
+                rinp_b["inputs"]["capabilities"].append("neutral-budget-op@1")
+            pb_b = rinp_b.get("plugin_binding") or rinp_b["inputs"].get("plugin_binding")
+            if isinstance(pb_b, dict) and isinstance(pb_b.get("capabilities"), list):
+                pb_b["capabilities"].append({
+                    k: grant_b[k] for k in ("capability_version", "portable_sha256", "manifest_sha256", "content_artifact_ref")
+                })
+            conn_b.execute("UPDATE runs SET inputs_json=? WHERE run_id=?", (domain_ids.canonical_json(rinp_b), rid_b))
+        arts_b = ArtifactService(conn_b)
+        man_b = arts_b.make_input_manifest(namespace=f"{rid_b}/in", run_id=rid_b, entries=[])
+        jobs_before = conn_b.execute("SELECT COUNT(*) FROM jobs WHERE run_id=?", (rid_b,)).fetchone()[0]
+        svc = JobService(conn_b, actor="test_20")
+        with self.assertRaises(BudgetExceeded):
+            svc.submit(
+                run_id=rid_b,
+                capability_version="neutral-budget-op@1",
+                input_manifest_ref=man_b.artifact_ref,
+                idempotency_key="idem_overbudget_admission",
+                parameters={},
+                purpose="workflow_step",
+            )
+        jobs_after = conn_b.execute("SELECT COUNT(*) FROM jobs WHERE run_id=?", (rid_b,)).fetchone()[0]
+        self.assertEqual(jobs_after, jobs_before)
+
+        # 20f. Claude G-279 P1-1 & P1-2:
+        #   - Catalog-derived `release_catalog_report()` (no manual tuples!) passes with 0 problems
+        #     and automatically covers strict taxonomy packages + multi-version knowledge playbooks.
+        #   - Host-side Runner._observe_runtime_dependencies observes requirements (`dists`), python,
+        #     prefix, AND optional `gx-runtime-observation.json`, and `runtime_dependency_conflict()`
+        #     detects requirement drift, python drift, worker_observation contradiction, and
+        #     `mutated_during_execution`.
+        rep = catalog_invariants.release_catalog_report()
+        self.assertTrue(rep["ok"], f"Catalog-derived verify-catalog failed: {rep['problems']}")
+        self.assertEqual(rep["problems"], [])
+        self.assertIn("macrocycle-design-playbook@2.3.0", rep["checked"]["checked_knowledge_skills"])
+        self.assertIn("org.gx.model-af2-macrocycle/1.1.0", rep["checked"]["strict_taxonomy_packages"])
+
+        from gx_core.capabilities import pkg_digest
+        from gx_core.jobs.runner import Runner
+        obs = Runner._observe_runtime_dependencies({
+            "python_executable": sys.executable,
+            "digest_module": str(Path(pkg_digest.__file__).resolve()),
+            "packages": [],
+            "requirements": ["jsonschema"],
+        })
+        self.assertNotIn("unobserved_reason", obs)
+        self.assertTrue(obs.get("python"))
+        self.assertIn("jsonschema", obs.get("dists", {}))
+        self.assertIsNotNone(obs["dists"]["jsonschema"])
+        # Matching admission -> None conflict
+        adm_req = {
+            "method_dependencies": {
+                "python": obs["python"],
+                "python_pkg:jsonschema": obs["dists"]["jsonschema"],
+            }
+        }
+        self.assertIsNone(pkg_digest.runtime_dependency_conflict(adm_req, {"runtime_dependencies": {"at_launch": obs, "at_finish": obs}}))
+        # Drifted requirement version -> explicit conflict
+        drifted_obs = {**obs, "dists": {"jsonschema": "0.0.0-drifted"}}
+        conf_req = pkg_digest.runtime_dependency_conflict(adm_req, {"runtime_dependencies": {"at_launch": obs, "at_finish": drifted_obs}})
+        self.assertIsNotNone(conf_req)
+        self.assertTrue(any(m.get("key") == "python_pkg:jsonschema" for m in conf_req["mismatches"]))
+        # Worker self-observation (`gx-runtime-observation.json`) ingested & compared against admission
+        obs_dir = work / "worker_obs_out"
+        obs_dir.mkdir(parents=True, exist_ok=True)
+        (obs_dir / "gx-runtime-observation.json").write_text(
+            json.dumps({"python": "3.99.0-mismatch", "dists": {"jsonschema": obs["dists"]["jsonschema"]}}),
+            encoding="utf-8",
+        )
+        w_obs = Runner._read_worker_runtime_observation(str(obs_dir))
+        self.assertEqual(w_obs["python"], "3.99.0-mismatch")
+        conf_worker = pkg_digest.runtime_dependency_conflict(
+            adm_req, {"runtime_dependencies": {"at_launch": obs, "worker_observation": w_obs}}
+        )
+        self.assertIsNotNone(conf_worker)
+        self.assertTrue(any(m.get("phase") == "worker_observation" and m.get("key") == "python" for m in conf_worker["mismatches"]))
+        # Mid-execution mutation flag always produces explicit conflict
+        conf_mut = pkg_digest.runtime_dependency_conflict(
+            adm_req, {"runtime_dependencies": {"at_launch": obs, "at_finish": obs, "mutated_during_execution": True}}
+        )
+        self.assertIsNotNone(conf_mut)
+        self.assertTrue(conf_mut.get("mutated_during_execution"))
 
 
 if __name__ == "__main__":

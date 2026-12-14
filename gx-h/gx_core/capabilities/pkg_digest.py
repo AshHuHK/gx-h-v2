@@ -191,17 +191,29 @@ def _extract_runtime_snapshots(
     top_spec = runtime_deps.get("digest_spec") or runtime_deps.get("package_content_digest_spec")
     top_spec_str = str(top_spec) if isinstance(top_spec, str) and top_spec else None
     _collect_one("runtime", runtime_deps, top_spec_str)
-    for phase in ("at_launch", "at_finish"):
+    for phase in ("at_launch", "at_finish", "worker_observation"):
         if phase in runtime_deps:
             _collect_one(phase, runtime_deps.get(phase), top_spec_str)
     return snapshots
+
+
+def _extract_admitted_deps(admission: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    if not isinstance(admission, Mapping):
+        return {}
+    deps = admission.get("method_dependencies")
+    return deps if isinstance(deps, Mapping) else {}
 
 
 def runtime_dependency_conflict(
     admission: Mapping[str, Any] | None,
     completion: Mapping[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """Return explicit conflict record iff worker runtime digests contradict admission under same spec.
+    """Return explicit conflict record iff worker runtime observations contradict admission or mutated mid-run.
+
+    Compares host launch/finish probes and optional worker self-observations (`worker_observation`)
+    against admitted `method_dependencies` across package content digests (under matching `digest_spec`),
+    declared Python package versions (`python_pkg:*`), Python interpreter version (`python`), and
+    overlapping worker-reported dependency keys, as well as `mutated_during_execution`.
 
     Missing or incomparable observations (absent `method_dependencies`, absent `runtime_dependencies`,
     or mismatched `digest_spec`) stay unknown and return `None` — never blocking ordinary tasks.
@@ -209,38 +221,120 @@ def runtime_dependency_conflict(
     if not isinstance(completion, Mapping):
         return None
     existing = completion.get("runtime_dependency_conflict")
-    if isinstance(existing, Mapping) and existing.get("mismatches"):
+    if isinstance(existing, Mapping) and (existing.get("mismatches") or existing.get("mutated_during_execution")):
         return dict(existing)
     rt = completion.get("runtime_dependencies")
     if not isinstance(rt, Mapping):
         return None
-    adm_spec, adm_pkgs = _extract_admitted_pkg_digests(admission)
-    if not adm_spec or not adm_pkgs:
-        return None
+
     mismatches: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str, str]] = set()
-    for phase, rt_spec, rt_pkgs in _extract_runtime_snapshots(rt):
-        if rt_spec != adm_spec:
-            continue
-        for pkg, expected_sha in sorted(adm_pkgs.items()):
-            observed_sha = rt_pkgs.get(pkg)
-            if observed_sha and observed_sha != expected_sha:
-                dedup = (phase, pkg, observed_sha)
+    adm_spec, adm_pkgs = _extract_admitted_pkg_digests(admission)
+    adm_deps = _extract_admitted_deps(admission)
+
+    # 1. Content-digest comparison (requires matching digest_spec)
+    if adm_spec and adm_pkgs:
+        for phase, rt_spec, rt_pkgs in _extract_runtime_snapshots(rt):
+            if rt_spec != adm_spec:
+                continue
+            for pkg, expected_sha in sorted(adm_pkgs.items()):
+                observed_sha = rt_pkgs.get(pkg)
+                if observed_sha and observed_sha != expected_sha:
+                    dedup = (phase, f"digest:{pkg}", observed_sha)
+                    if dedup not in seen_keys:
+                        seen_keys.add(dedup)
+                        mismatches.append({
+                            "phase": phase,
+                            "package": pkg,
+                            "digest_spec": adm_spec,
+                            "admitted_sha256": expected_sha,
+                            "observed_sha256": observed_sha,
+                        })
+
+    # 2. Declared Python version, requirement versions (`python_pkg:*`), and worker-reported declared keys
+    if adm_deps:
+        adm_python = adm_deps.get("python") if isinstance(adm_deps.get("python"), str) and adm_deps.get("python") else None
+        adm_req_versions = {
+            k[len("python_pkg:"):]: v
+            for k, v in adm_deps.items()
+            if isinstance(k, str) and k.startswith("python_pkg:") and isinstance(v, str) and v
+        }
+        phase_blocks: list[tuple[str, Mapping[str, Any]]] = [("runtime", rt)]
+        for phase in ("at_launch", "at_finish", "worker_observation"):
+            blk = rt.get(phase)
+            if isinstance(blk, Mapping):
+                phase_blocks.append((phase, blk))
+        for phase, blk in phase_blocks:
+            obs_py = blk.get("python")
+            if adm_python and isinstance(obs_py, str) and obs_py and obs_py != adm_python:
+                dedup = (phase, "python", obs_py)
                 if dedup not in seen_keys:
                     seen_keys.add(dedup)
                     mismatches.append({
                         "phase": phase,
-                        "package": pkg,
-                        "digest_spec": adm_spec,
-                        "admitted_sha256": expected_sha,
-                        "observed_sha256": observed_sha,
+                        "key": "python",
+                        "admitted_value": adm_python,
+                        "observed_value": obs_py,
                     })
+            obs_dists = blk.get("dists")
+            if adm_req_versions and isinstance(obs_dists, Mapping):
+                for pkg, expected_ver in sorted(adm_req_versions.items()):
+                    if pkg not in obs_dists:
+                        continue
+                    obs_ver = obs_dists.get(pkg)
+                    if obs_ver != expected_ver:
+                        obs_repr = str(obs_ver) if obs_ver is not None else "<missing>"
+                        dedup = (phase, f"python_pkg:{pkg}", obs_repr)
+                        if dedup not in seen_keys:
+                            seen_keys.add(dedup)
+                            mismatches.append({
+                                "phase": phase,
+                                "package": pkg,
+                                "key": f"python_pkg:{pkg}",
+                                "admitted_version": expected_ver,
+                                "observed_version": obs_ver,
+                            })
+            if phase == "worker_observation":
+                extra_map = blk.get("method_dependencies") or blk.get("declared_keys")
+                if isinstance(extra_map, Mapping):
+                    for k, obs_val in sorted(extra_map.items()):
+                        if (
+                            not isinstance(k, str)
+                            or k == "package_content_digest_spec"
+                            or k not in adm_deps
+                        ):
+                            continue
+                        exp_val = adm_deps.get(k)
+                        if isinstance(exp_val, str) and isinstance(obs_val, str) and obs_val != exp_val:
+                            dedup = (phase, f"declared:{k}", obs_val)
+                            if dedup not in seen_keys:
+                                seen_keys.add(dedup)
+                                mismatches.append({
+                                    "phase": phase,
+                                    "key": k,
+                                    "admitted_value": exp_val,
+                                    "observed_value": obs_val,
+                                })
+
+    mutated = bool(rt.get("mutated_during_execution"))
+    if mutated:
+        mismatches.append({
+            "phase": "execution",
+            "key": "mutated_during_execution",
+            "admitted_value": False,
+            "observed_value": True,
+        })
+
     if not mismatches:
         return None
-    return {
-        "digest_spec": adm_spec,
+    out: dict[str, Any] = {
         "mismatches": mismatches,
     }
+    if adm_spec:
+        out["digest_spec"] = adm_spec
+    if mutated:
+        out["mutated_during_execution"] = True
+    return out
 
 
 def _cli_main(argv: list[str]) -> int:

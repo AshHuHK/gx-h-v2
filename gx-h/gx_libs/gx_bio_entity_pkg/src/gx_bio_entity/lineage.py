@@ -12,25 +12,34 @@ from __future__ import annotations
 from typing import Any, Mapping, Sequence
 
 _HISTORICAL_METHODS: dict[str, tuple[str, str]] = {
-    "af2-macrocycle": ("alphafold2", "stage2"),
-    "af2_macrocycle": ("alphafold2", "stage2"),
-    "colabdesign-af2": ("alphafold2", "generation"),
-    "colabdesign_af2": ("alphafold2", "generation"),
-    "colabdesign-macrocycle": ("alphafold2", "generation"),
-    "af3-fold": ("alphafold3", "stage2"),
-    "af3-macrocycle-cofold-eval": ("alphafold3", "stage2"),
-    "protenix-v2-fold": ("protenix", "stage2"),
-    "protenix-v2-fold-msa": ("protenix", "stage2"),
-    "protenix-20250630-fold": ("protenix", "stage2"),
-    "protenix-20250630-fold-msa": ("protenix", "stage2"),
-    "protenix-20250630-macrocycle-cofold-eval": ("protenix", "stage2"),
-    "boltz2-cofold": ("boltz2", "stage2"),
-    "macrocycle-boltzgen": ("boltzgen", "generation"),
-    "rfd4-macrocycle": ("rfdiffusion", "generation"),
-    "rfdpoly-rna-aptamer-design": ("rfdpoly", "generation"),
-    "rfpeptides": ("rfdiffusion", "generation"),
-    "nacraft-aptamer-design": ("boltz1", "generation"),
-    "nacraft-protein-design": ("boltz1", "generation"),
+    name: (family, role) for family, role, names in (
+        ("alphafold2", "generation", (
+            "colabdesign", "colabdesign-af2", "colabdesign_af2", "colabdesign-af2-design",
+            "colabdesign-macrocycle", "colabdesign-macrocycle-design", "colabdesign-protein-design",
+            "bindcraft", "bindcraft-binder-campaign",
+        )),
+        ("alphafold2", "stage2", (
+            "alphafold2", "af2-macrocycle", "af2_macrocycle", "af2-macrocycle-cofold-eval",
+            "macrocycle-af2-cofold-eval", "colabfold-af2-fold", "eval-macrocycle-af2-cyclic-refold",
+        )),
+        ("alphafold3", "stage2", ("alphafold3", "af3-fold", "af3-macrocycle-cofold-eval")),
+        ("boltz2", "stage2", ("boltz2", "boltz-2", "boltz2-fold", "boltz2-cofold", "macrocycle-boltz2-cofold-eval")),
+        ("boltzgen", "generation", ("boltzgen", "macrocycle-boltzgen", "macrocycle-boltzgen-generate")),
+        ("protenix", "stage2", (
+            "protenix", "protenix-fold", "protenix-20250630-fold", "protenix-20250630-fold-msa",
+            "protenix-v2-fold", "protenix-v2-fold-msa", "protenix-macrocycle-cofold-eval",
+            "protenix-20250630-macrocycle-cofold-eval",
+        )),
+        ("rfd4", "generation", ("rfd4", "rfd4-binder-design", "rfd4-macrocycle", "rfd4-macrocycle-design")),
+        ("rfpeptides", "generation", ("rfpeptides", "rfpeptides-macrocycle-design")),
+        ("apnovo", "generation", ("apnovo", "apnovo-motif-scaffold")),
+        ("rfdpoly", "generation", ("rfdpoly", "rfdpoly-rna-aptamer-design")),
+        ("boltz1", "generation", ("nacraft-aptamer-design", "nacraft-protein-design")),
+        ("proteinmpnn", "sequence_design", ("mpnn", "mpnn-sequence-design", "macrocycle-mpnn-design")),
+        ("rosetta", "bridge", ("rosetta-macrocycle-bridge",)),
+        ("rosetta", "biophysics", ("rosetta-interface-filter",)),
+        ("gx_stage1", "stage1", ("macrocycle-stage1-filter",)),
+    ) for name in names
 }
 
 _FAMILY_ALIASES: dict[str, str] = {

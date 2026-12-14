@@ -23,7 +23,7 @@ from tests.test_track25_consensus_families import criteria
 ROOT = Path(__file__).resolve().parents[1]
 PLUGINS = ROOT / "plugins" / "installed"
 STAGE = "macrocycle-stage1-filter@8"
-CONSENSUS = "eval-macrocycle-orthogonal-consensus@5"
+CONSENSUS = "eval-macrocycle-orthogonal-consensus@6"
 STAGE_WORKER = PLUGINS / "org.gx.macrocycle-stage1-filter/1.6.0/job-scripts/stage1_filter_v8.py"
 
 
@@ -58,7 +58,7 @@ class PeptideConvergence(unittest.TestCase):
         state, run = _admit_study(self.work, run_key="peptide-geometry", goal="Compare deposited coordinates.",
                                   input_files=[{"role": role, "path": str(path)} for role, path in files.items()],
                                   extra_spec={"capability_collections": ["macrocycle_design"],
-                                              "capability_options": frozen_options(STAGE)})
+                                              "capability_options": frozen_options(STAGE, "macrocycle-closure-check@4")})
         self.enterContext(native_state(state))
         db = self.enterContext(closing(store.open_store(state / "gx.db")))
         frozen = json.loads(db.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run,)).fetchone()[0])
@@ -181,8 +181,8 @@ class PeptideConvergence(unittest.TestCase):
         files["evaluation_criteria"] = write_json(self.work / "criteria.json", rule)
         c_sha = sha256(files["evaluation_criteria"].read_bytes()).hexdigest()
         for side, cap, text in (
-            ("primary", "af2-macrocycle-cofold-eval@4", complex_cif(extra_receptor=extra_receptor)),
-            ("secondary", "macrocycle-boltz2-cofold-eval@7", complex_cif(displacement=displacement,
+            ("primary", "af2-macrocycle-cofold-eval@5", complex_cif(extra_receptor=extra_receptor)),
+            ("secondary", "macrocycle-boltz2-cofold-eval@8", complex_cif(displacement=displacement,
                                                      missing_ca=missing_ca, extra_receptor=extra_receptor)),
         ):
             model = self.work / (side + ".cif")

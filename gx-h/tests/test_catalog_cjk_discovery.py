@@ -22,12 +22,25 @@ class CatalogCjkDiscoveryTests(unittest.TestCase):
             "workflow_packages.json": "5525e614f8cd35ec0bcec5bf23d45bb01c1ccf97baeff501f874d730e8549c92",
             "method_card_taxonomy.json": "4c45643b4665378c187e29e3ff86c294516b8e32eeb5e9065a288c3e4f3692b2",
         }
+        import json
         for path in config.CONFIG_DIR.iterdir():
             dest = directory / path.name
             if path.name in hashes:
                 content = gzip.decompress((release / (path.name + ".gz")).read_bytes())
                 self.assertEqual(hashlib.sha256(content).hexdigest(), hashes[path.name])
                 dest.write_bytes(content)
+            elif path.name == "science_site_access.json":
+                wp_fixture = json.loads(gzip.decompress((release / "workflow_packages.json.gz").read_bytes()))
+                wave2_cols = list(dict.fromkeys([
+                    "public_sources", "public_databases", "archived_structure", "cpu_analysis",
+                    *list((wp_fixture.get("research_method_collections") or {}).keys()),
+                ]))
+                dest.write_text(json.dumps({
+                    "schema": "gx.site_access/2",
+                    "default_collections": wave2_cols,
+                    "extra_grants": {},
+                    "deny": {},
+                }), encoding="utf-8")
             else:
                 dest.symlink_to(path)
         self.enterContext(patch.object(config, "CONFIG_DIR", directory))

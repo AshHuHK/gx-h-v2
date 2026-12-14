@@ -156,21 +156,39 @@ def package_taxonomy_problems(loaded_pkg: Any, *, strict_method_keys: bool = Fal
     return problems
 
 
-def release_catalog_problems(
+def _declares_strict_taxonomy(loaded_pkg: Any) -> bool:
+    """Return True iff `loaded_pkg` ships a `catalog_taxonomy.json` declaring `plugin_category`."""
+    try:
+        raw = json.loads(loaded_pkg.read_file("catalog_taxonomy.json").decode("utf-8"))
+        methods = raw.get("methods")
+        return isinstance(methods, Mapping) and any(
+            isinstance(v, Mapping) and "plugin_category" in v for v in methods.values()
+        )
+    except Exception:
+        return False
+
+
+def release_catalog_report(
     *,
     config_dir: Path | None = None,
     install_root: Path | None = None,
-    check_new_knowledge_pins: Iterable[str] = (),
-    strict_taxonomy_packages: Iterable[str] = (),
-) -> list[str]:
-    """Check all release-level catalog, routing, site-policy, and taxonomy invariants.
+    check_new_knowledge_pins: Iterable[str] | None = None,
+    strict_taxonomy_packages: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Run all release-level catalog, routing, site-policy, and taxonomy invariants.
 
-    Returns an empty list when clean; otherwise returns human-readable problem descriptions.
+    When `strict_taxonomy_packages` is omitted (`None`), strict taxonomy method-key validation is
+    derived automatically from the catalog for every active package explicitly declaring
+    `gx.method_contract/1` (older pre-contract packages emit non-blocking advisories).
+    When `check_new_knowledge_pins` is omitted (`None`), bare-name governance is derived
+    automatically for every active knowledge skill in a multi-version routed family in
+    `version_routing.json` (other active skills emit non-blocking advisories).
     Never mutates disk or runtime state.
     """
     cfg = config_dir or config.CONFIG_DIR
     root = install_root or (config.HARNESS_ROOT / "plugins" / "installed")
     problems: list[str] = []
+    advisories: list[str] = []
 
     wp_path = cfg / "workflow_packages.json"
     vr_path = cfg / "version_routing.json"
@@ -181,7 +199,12 @@ def release_catalog_problems(
         vr = json.loads(vr_path.read_text(encoding="utf-8"))
         ssa = json.loads(ssa_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        return [f"failed to load release configs: {exc}"]
+        return {
+            "ok": False,
+            "problems": [f"failed to load release configs: {exc}"],
+            "advisories": [],
+            "checked": {},
+        }
 
     # --- 1. Raw pre-filter workflow_packages.json registration integrity ---
     active_rows = wp.get("plugins") or []
@@ -224,7 +247,8 @@ def release_catalog_problems(
     all_caps: set[str] = set()
     all_skills: set[str] = set()
     active_skill_docs: dict[str, dict[str, Any]] = {}
-    strict_pkg_set = set(strict_taxonomy_packages)
+    explicit_strict_pkgs = set(strict_taxonomy_packages) if strict_taxonomy_packages is not None else None
+    checked_strict_pkgs: list[str] = []
 
     for ident in reg_all.order:
         loaded = reg_all.get(*ident)
@@ -243,10 +267,17 @@ def release_catalog_problems(
                 ref = loaded.knowledge_skill["reference"]
                 active_skills.add(ref)
                 active_skill_docs[ref] = loaded.knowledge_skill
-            # Validate raw taxonomy + kind invariants for every active package
-            problems.extend(
-                package_taxonomy_problems(loaded, strict_method_keys=(prov in strict_pkg_set or rel_path in strict_pkg_set))
+            is_strict = (
+                (prov in explicit_strict_pkgs or rel_path in explicit_strict_pkgs)
+                if explicit_strict_pkgs is not None
+                else _declares_strict_taxonomy(loaded)
             )
+            if is_strict:
+                checked_strict_pkgs.append(rel_path)
+            # Validate raw taxonomy + kind invariants for every active package
+            problems.extend(package_taxonomy_problems(loaded, strict_method_keys=is_strict))
+            if not is_strict:
+                advisories.extend(package_taxonomy_warnings(loaded))
 
     # Raw pre-filter collection checks (providers must be active, methods declared & not archived, unique per collection)
     raw_collections = wp.get("research_method_collections") or {}
@@ -325,6 +356,17 @@ def release_catalog_problems(
         if cand is not None:
             if not isinstance(cand, str) or cand.rpartition("@")[0] != fam:
                 problems.append(f"version_routing.json[{fam!r}]: invalid candidate_newer_version {cand!r}")
+            else:
+                head_kind = (
+                    ("method" if chain[0] in active_caps else ("skill" if chain[0] in active_skills else None))
+                    if chain else None
+                )
+                if head_kind == "method" and cand not in active_caps:
+                    problems.append(f"version_routing.json[{fam!r}]: candidate_newer_version {cand!r} is not an active method")
+                elif head_kind == "skill" and cand not in active_skills:
+                    problems.append(f"version_routing.json[{fam!r}]: candidate_newer_version {cand!r} is not an active knowledge skill")
+                elif head_kind is None and cand not in active_caps and cand not in active_skills and cand not in all_caps and cand not in all_skills:
+                    problems.append(f"version_routing.json[{fam!r}]: candidate_newer_version {cand!r} is not a declared capability or skill")
         quarantined = spec.get("quarantined_versions") or []
         if not isinstance(quarantined, list):
             problems.append(f"version_routing.json[{fam!r}]: quarantined_versions must be a list")
@@ -368,19 +410,34 @@ def release_catalog_problems(
                 problems.append(f"science_site_access.json: deny references unknown collections: {unknown_deny}")
             del default_names, effective_cols
 
-    # --- 4. New knowledge cards: forbid governed `@<digits>` execution pins ---
+    # --- 4. Knowledge cards: forbid governed `@<digits>` execution pins ---
     governed_method_families = sorted(
         fam for fam, spec in families.items()
         if isinstance(spec, dict) and spec.get("verified_versions")
         and spec["verified_versions"][0] not in all_skills
     )
-    if governed_method_families and check_new_knowledge_pins:
+    if check_new_knowledge_pins is None:
+        routed_multi_skills = {
+            spec["verified_versions"][0]
+            for spec in families.values()
+            if isinstance(spec, dict)
+            and isinstance(spec.get("verified_versions"), list)
+            and len(spec["verified_versions"]) >= 2
+            and spec["verified_versions"][0] in active_skill_docs
+        }
+        enforced_skills = sorted(routed_multi_skills)
+        advisory_skills = sorted(set(active_skill_docs) - routed_multi_skills)
+    else:
+        enforced_skills = list(check_new_knowledge_pins)
+        advisory_skills = []
+
+    if governed_method_families and (enforced_skills or advisory_skills):
         pat = re.compile(
             r"(?<![A-Za-z0-9_.-])("
             + "|".join(re.escape(f) for f in governed_method_families)
             + r")@([0-9]+)(?![A-Za-z0-9_.-])"
         )
-        for skill_ref in check_new_knowledge_pins:
+        for skill_ref in enforced_skills:
             skill_doc = active_skill_docs.get(skill_ref)
             if skill_doc is None:
                 problems.append(f"knowledge pin check: active knowledge skill {skill_ref!r} not found")
@@ -392,5 +449,46 @@ def release_catalog_problems(
                     f"knowledge skill {skill_ref!r}: instructions must use bare capability names, "
                     f"found governed version pins {hits}"
                 )
+        for skill_ref in advisory_skills:
+            skill_doc = active_skill_docs.get(skill_ref)
+            if skill_doc is None:
+                continue
+            instr = str(skill_doc.get("instructions") or "")
+            hits = sorted({f"{m.group(1)}@{m.group(2)}" for m in pat.finditer(instr)})
+            if hits:
+                advisories.append(
+                    f"knowledge skill {skill_ref!r} (pre-5C single-version): contains governed version pins {hits}"
+                )
 
-    return problems
+    return {
+        "ok": not problems,
+        "problems": problems,
+        "advisories": advisories,
+        "checked": {
+            "active_packages": len(active_paths),
+            "archived_packages": len(archived_paths),
+            "active_skills": len(active_skill_docs),
+            "strict_taxonomy_packages": sorted(checked_strict_pkgs),
+            "checked_knowledge_skills": enforced_skills,
+        },
+    }
+
+
+def release_catalog_problems(
+    *,
+    config_dir: Path | None = None,
+    install_root: Path | None = None,
+    check_new_knowledge_pins: Iterable[str] | None = None,
+    strict_taxonomy_packages: Iterable[str] | None = None,
+) -> list[str]:
+    """Check all release-level catalog, routing, site-policy, and taxonomy invariants.
+
+    Returns an empty list when clean; otherwise returns human-readable problem descriptions.
+    Never mutates disk or runtime state.
+    """
+    return release_catalog_report(
+        config_dir=config_dir,
+        install_root=install_root,
+        check_new_knowledge_pins=check_new_knowledge_pins,
+        strict_taxonomy_packages=strict_taxonomy_packages,
+    )["problems"]

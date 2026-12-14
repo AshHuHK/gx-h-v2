@@ -81,6 +81,7 @@
     "weights": [],
     "required_data": [],
     "applicable_domain": {
+      "gx.method_contract/1": {},
       "gx.science_handoff/1": {
         "port_purposes": {
           "target_spec": "audit_readonly",

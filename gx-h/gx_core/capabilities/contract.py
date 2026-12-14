@@ -966,11 +966,16 @@ def wrap_legacy_hooks(contract: MethodContract, hooks: Any) -> Callable[..., tup
             if not isinstance(condition_inputs, Mapping):
                 condition_inputs = {}
 
+            sibling_lookups_by_role = getattr(ctx, "sibling_lookups_by_role", None)
+            if not isinstance(sibling_lookups_by_role, Mapping):
+                sibling_lookups_by_role = {}
             sibling_lookups = getattr(ctx, "sibling_lookups", None)
             if not isinstance(sibling_lookups, Mapping):
                 sibling_lookups = {}
             def _authorized_edge(role_name: str, r_str: str) -> NamedInputEdge:
-                sib = sibling_lookups.get(r_str)
+                sib = sibling_lookups_by_role.get(role_name)
+                if not (isinstance(sib, Mapping) and sib.get("target_ref") == r_str):
+                    sib = sibling_lookups.get(r_str) if not sibling_lookups_by_role else None
                 if isinstance(sib, Mapping):
                     return NamedInputEdge(
                         role=role_name,

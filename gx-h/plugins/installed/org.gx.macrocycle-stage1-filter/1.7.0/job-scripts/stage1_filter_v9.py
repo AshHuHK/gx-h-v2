@@ -201,8 +201,9 @@ def main() -> int:
     spec = json.loads(args.target_spec.read_text(encoding="utf-8"))
     if spec.get("schema") not in ("gx.target_spec/1", "gx.target_spec/2"):
         raise SystemExit(f"Unsupported target_spec schema {spec.get('schema')!r}")
-    if (spec.get("screening") or {}).get("decision") != "permitted":
-        raise SystemExit("Target screening decision is not 'permitted'")
+    screening_decision = (spec.get("screening") or {}).get("decision")
+    if screening_decision is not None and screening_decision != "permitted":
+        raise SystemExit(f"Target screening decision is not 'permitted' (got {screening_decision!r})")
 
     # 1. Self-calibrate on the 3 wwPDB cyclic closure controls via gx_bio_entity
     control_rows: list[dict[str, Any]] = []

@@ -196,7 +196,7 @@ def step_input_match(step, spec, *, conn=None, parents=None, bindings=None, node
     if len(edges) != len(saved_inputs) and saved_roles is not None and actual_roles is not None:
         keep = [
             i for i, p in enumerate(saved_inputs)
-            if not ("authorized_lookup" in p and (saved_origins is None or (i < len(saved_origins) and saved_origins[i] == "authorized_lookup")))
+            if not ("authorized_lookup" in p and (saved_origins is None or (i < len(saved_origins) and saved_origins[i] in ("authorized_lookup", "sibling_job_output"))))
         ]
         if len(keep) == len(edges) and len(keep) < len(saved_inputs):
             saved_inputs = [saved_inputs[i] for i in keep]
@@ -276,7 +276,7 @@ def step_input_match(step, spec, *, conn=None, parents=None, bindings=None, node
             if parents is not None and ref != parents.get(p["step"]):
                 return False, "Bind the stage's named materials and data ports to this Goal", {}
         elif "authorized_lookup" in p:
-            if edges[i].origin != "authorized_lookup" or edges[i].role != p["authorized_lookup"]:
+            if edges[i].origin not in ("authorized_lookup", "sibling_job_output") or edges[i].role != p["authorized_lookup"]:
                 return False, "Bind the stage's authorized_lookup slot from this Goal's authorized evidence", {}
             if not ref or (nodes is not None and ref in nodes):
                 return False, "Bind the stage's named materials and data ports to this Goal", {}

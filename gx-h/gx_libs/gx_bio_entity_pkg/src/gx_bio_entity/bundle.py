@@ -573,40 +573,48 @@ def _detect_nmr_representative_model(path: Path, fmt: str) -> str | None:
     return None
 
 
+def _make_structure_from_cif_block(blk: gemmi.cif.Block) -> gemmi.Structure:
+    """Build gemmi.Structure from a CIF block, filling Gemmi-required default `_atom_site` columns if omitted."""
+    st = gemmi.make_structure_from_block(blk)
+    if len(st) > 0:
+        return st
+    loop_col = blk.find_loop("_atom_site.id") or blk.find_loop("_atom_site.Cartn_x")
+    if not loop_col:
+        return st
+    loop = loop_col.get_loop()
+    n, w = loop.length(), loop.width()
+    if n <= 0 or w <= 0:
+        return st
+    vals = list(loop.values)
+    tags = [t.split(".", 1)[1] for t in loop.tags]
+    cols = [[vals[i * w + j] for i in range(n)] for j in range(w)]
+    changed = False
+    for name, default in (("label_alt_id", "."), ("occupancy", "1.00"), ("B_iso_or_equiv", "0.00")):
+        if name not in tags:
+            tags.append(name)
+            cols.append([default] * n)
+            changed = True
+    if not changed:
+        return st
+    blk.init_loop("_atom_site.", tags).set_all_values(cols)
+    return gemmi.make_structure_from_block(blk)
+
+
 def _read_gemmi_structure(p: Path) -> gemmi.Structure:
     """Read PDB/mmCIF (including .gz) with gemmi 0.6.x/0.7.x parity on minimal mmCIF atom tables."""
+    low_name = p.name.lower()
+    is_cif = low_name.endswith((".cif", ".mmcif", ".cif.gz", ".mmcif.gz"))
     try:
-        return gemmi.read_structure(str(p))
+        st = gemmi.read_structure(str(p))
+        if len(st) > 0 or not is_cif:
+            return st
     except RuntimeError as exc:
-        low_name = p.name.lower()
-        if "no structural models" not in str(exc).lower() or not low_name.endswith(
-            (".cif", ".mmcif", ".cif.gz", ".mmcif.gz")
-        ):
+        if "no structural models" not in str(exc).lower() or not is_cif:
             raise
-        # Gemmi 0.6.x (e.g. Protenix env's gemmi==0.6.7) rejects valid mmCIFs omitting optional
-        # occupancy/B_iso_or_equiv columns; populate defaults purely via Gemmi's CIF AST.
-        doc = gemmi.cif.read(str(p))
-        if len(doc) == 0:
-            raise
-        blk = doc[0]
-        loop_col = blk.find_loop("_atom_site.id") or blk.find_loop("_atom_site.Cartn_x")
-        if not loop_col:
-            raise
-        loop = loop_col.get_loop()
-        n, w = loop.length(), loop.width()
-        vals = list(loop.values)
-        tags = [t.split(".", 1)[1] for t in loop.tags]
-        cols = [[vals[i * w + j] for i in range(n)] for j in range(w)]
-        changed = False
-        for name, default in (("occupancy", "1.00"), ("B_iso_or_equiv", "0.00")):
-            if name not in tags:
-                tags.append(name)
-                cols.append([default] * n)
-                changed = True
-        if not changed:
-            raise
-        blk.init_loop("_atom_site.", tags).set_all_values(cols)
-        return gemmi.make_structure_from_block(blk)
+    doc = gemmi.cif.read(str(p))
+    if len(doc) == 0:
+        raise RuntimeError(f"No CIF blocks found in {p}")
+    return _make_structure_from_cif_block(doc[0])
 
 
 def _build_entity_bundle(
@@ -713,7 +721,7 @@ def parse_structure_bytes(
     norm_fmt = "cif" if is_cif else "pdb"
     if is_cif:
         doc = gemmi.cif.read_string(text)
-        st = gemmi.make_structure_from_block(doc.sole_block())
+        st = _make_structure_from_cif_block(doc.sole_block())
     else:
         st = gemmi.read_pdb_string(text)
     digest = hashlib.sha256(data).hexdigest()

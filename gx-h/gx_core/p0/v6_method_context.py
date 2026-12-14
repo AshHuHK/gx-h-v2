@@ -52,6 +52,7 @@ class MethodContext:
         self._visible_refs = visible_refs
         self.matched_refs = set()
         self.sibling_lookups: dict[str, dict] = {}
+        self.sibling_lookups_by_role: dict[str, dict] = {}
         self.published_refs = set()
         self.condition_inputs = {}
         self._assets = ArtifactService(conn)
@@ -228,11 +229,8 @@ class MethodContext:
                 f"Anchor artifact does not match the immutable Job completion record; supply explicit artifact for role {missing_role!r}",
                 details={"reason": "anchor_digest_mismatch", "missing_role": missing_role, "anchor_ref": anchor_ref},
             )
-        matches = [
-            item for item in recorded
-            if item.get("output_name") == output_name
-            and item.get("runner_sha256", item.get("sha256")) == item.get("sha256")
-        ]
+        # Check output-name uniqueness FIRST, then verify runner/published digest on that unique record.
+        matches = [item for item in recorded if item.get("output_name") == output_name]
         if len(matches) != 1:
             raise SchemaInvalid(
                 f"Required sibling output {output_name!r} is missing or ambiguous; supply explicit artifact for role {missing_role!r}",
@@ -244,6 +242,16 @@ class MethodContext:
                 },
             )
         target = matches[0]
+        if target.get("runner_sha256", target.get("sha256")) != target.get("sha256"):
+            raise SchemaInvalid(
+                f"Required sibling output {output_name!r} failed runner digest integrity check; supply explicit artifact for role {missing_role!r}",
+                details={
+                    "reason": "sibling_output_integrity_mismatch",
+                    "missing_role": missing_role,
+                    "output_name": output_name,
+                    "anchor_ref": anchor_ref,
+                },
+            )
         target_ref = target["artifact_ref"]
         if target_ref not in visible:
             raise SchemaInvalid(
@@ -272,13 +280,17 @@ class MethodContext:
             )
         self._refs.add(target_ref)
         self.matched_refs.add(target_ref)
-        self.sibling_lookups[target_ref] = {
+        rec = {
+            "role": missing_role,
             "anchor_ref": anchor_ref,
             "job_id": job_id,
             "output_name": output_name,
+            "target_ref": target_ref,
             "target_sha256": target["sha256"],
             "resolution_source": "sibling_job_output",
         }
+        self.sibling_lookups_by_role[missing_role] = rec
+        self.sibling_lookups.setdefault(target_ref, rec)
         return target_ref
 
     def publish_json(self, folder, kind, value, *, source_refs=None, source_role="method_input"):

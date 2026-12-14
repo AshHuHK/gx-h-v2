@@ -261,20 +261,23 @@ def resolve_site_collections(
         return default_names, effective, deny_map
 
     # Legacy v1 site file (read-only compatibility for synthetic/external v1 fixtures).
+    # Keep v1 site declarations authoritative for collections named in the v1 file (no unioning
+    # with release_collections, preserving legacy site_unique_default behavior).
     legacy_cols = _clean_members(site)
     for col_name, providers in legacy_cols.items():
-        bucket = effective.setdefault(col_name, {})
-        for prov, methods in providers.items():
-            existing = bucket.setdefault(prov, [])
-            for ref in methods:
-                if ref not in existing:
-                    existing.append(ref)
+        effective[col_name] = {prov: list(methods) for prov, methods in providers.items()}
     default_names = list(site.keys())
     return default_names, effective, deny_map
 
 
-def freeze_scope(spec, *, resolved_site: tuple[list[str], dict, dict] | None = None):
-    """Expand authorized collections once, without attaching or enabling a method."""
+def _expand_scope_with_groups(spec, *, resolved_site: tuple[list[str], dict, dict] | None = None):
+    """Expand authorized collections once and return `(scope_dict, expanded_group_collections)`.
+
+    Both `freeze_scope` and `pi_method_scope.freeze_groups` consume the exact same resolved
+    `(collection -> provider -> [methods])` membership so package-label hits on explicitly
+    selected collections are always governed by PI group disable/pause controls while independent
+    explicit `capability_options` are never misassigned to a collection.
+    """
     explicit = options(spec)
     policy = spec.get("discovery_policy")
     if policy not in (None, DISCOVERY_POLICY):
@@ -284,9 +287,9 @@ def freeze_scope(spec, *, resolved_site: tuple[list[str], dict, dict] | None = N
     if spec.get("historical_replay"):
         if policy or "capability_collections" in spec:
             raise SchemaInvalid("Historical replay uses the original method scope")
-        return None
+        return None, None
     if policy is None and "capability_collections" not in spec:
-        return None
+        return None, None
     names = spec.get("capability_collections")
     default_site = (harness_policy.enabled(spec) and names is None and
                     not any(k in spec for k in ("capability_collections", "capabilities", "capability_options")))
@@ -326,6 +329,10 @@ def freeze_scope(spec, *, resolved_site: tuple[list[str], dict, dict] | None = N
             choices[ref] = {"provider": provider, "provider_digest": digest, **choice}
         else:
             choices[ref] = dict(choice)
+    expanded_groups: dict[str, dict[str, list[str]]] = {
+        col: {prov: list(ms) for prov, ms in provs.items()}
+        for col, provs in collections.items()
+    }
     if names:
         known = {"public_sources", "public_databases", "cpu_analysis", "archived_structure"} | collections.keys()
         if len(set(names)) != len(names) or set(names) - known:
@@ -335,7 +342,7 @@ def freeze_scope(spec, *, resolved_site: tuple[list[str], dict, dict] | None = N
             if ref in explicit:
                 continue
             labels = () if default_site else row.get("collections", ())
-            matched = False
+            matched_cols: list[str] = []
             for name in names:
                 denied = deny_map.get(name, ())
                 if "*" in denied or ref in denied or (provider and f"{provider}:{ref}" in denied):
@@ -343,16 +350,26 @@ def freeze_scope(spec, *, resolved_site: tuple[list[str], dict, dict] | None = N
                 if (name in labels or ref in collections.get(name, {}).get(provider, ())) and (
                     name != "cpu_analysis" or row.get("cost_class") == "local_cpu"
                 ):
-                    matched = True
-                    break
-            if not matched:
+                    matched_cols.append(name)
+            if not matched_cols:
                 continue
             pin = catalog_pin(row)
             if ref in choices and choices[ref] != pin:
                 raise SchemaInvalid(f"Multiple providers offer {ref} in this scope; pin one in capability_options")
             choices[ref] = pin
-    return {"capability_collections": names, "capability_options": [choices[ref] for ref in sorted(choices)],
-            **({"unavailable_options": unresolved} if unresolved else {})}
+            for col_name in matched_cols:
+                prov_bucket = expanded_groups.setdefault(col_name, {}).setdefault(provider, [])
+                if ref not in prov_bucket:
+                    prov_bucket.append(ref)
+    scope = {"capability_collections": names, "capability_options": [choices[ref] for ref in sorted(choices)],
+             **({"unavailable_options": unresolved} if unresolved else {})}
+    return scope, expanded_groups
+
+
+def freeze_scope(spec, *, resolved_site: tuple[list[str], dict, dict] | None = None):
+    """Expand authorized collections once, without attaching or enabling a method."""
+    scope, _ = _expand_scope_with_groups(spec, resolved_site=resolved_site)
+    return scope
 
 
 def _future_selection(conn, rid, ref, provider):

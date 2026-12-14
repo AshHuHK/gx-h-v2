@@ -72,7 +72,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.macrocycle-stage1-filter/1.7.0/job-scripts/stage1_filter_v9.py",
-      "sha256": "333ef23df26f7c406892f64e674dc755f7aca8178a04a78477ae223cccef5555"
+      "sha256": "7908b513a61fa8c3dc6f55d45202e7c0a919ffc8bbe322d92ec6aaa89343ac3f"
     },
     "licence": "GX release source. Control structures are public wwPDB coordinates.",
     "licence_basis": "Deterministic structural geometry backed by PEP 660 gx_bio_entity.",

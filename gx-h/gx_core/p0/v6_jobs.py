@@ -193,7 +193,10 @@ def _validate_contract_inputs(mc, method, spec, *, has_custom_bind: bool) -> Non
 
 def _sync_authorized_lookup_spec(spec, method, actual_bindings, edge_origins) -> None:
     """Atomically synchronize (inputs, input_role_order, input_edges, input_ports) after authorized_lookup binding."""
-    lookup_roles = [r for r in _ordered_roles(method, actual_bindings) if edge_origins.get(r) == "authorized_lookup"]
+    lookup_roles = [
+        r for r in _ordered_roles(method, actual_bindings)
+        if edge_origins.get(r) in ("authorized_lookup", "sibling_job_output")
+    ]
     if not lookup_roles:
         return
     old_inputs = list(spec.get("inputs") or ())
@@ -215,7 +218,7 @@ def _sync_authorized_lookup_spec(spec, method, actual_bindings, edge_origins) ->
                 if (out_name := edge.get("output") or old_ports.get(old_idx)) is not None:
                     new_ports.append({"index": new_idx, "output": out_name})
             elif role in actual_bindings:
-                synced.append({"role": role, "ref": str(actual_bindings[role]), "seq": -1, "origin": "authorized_lookup"})
+                synced.append({"role": role, "ref": str(actual_bindings[role]), "seq": -1, "origin": edge_origins.get(role, "authorized_lookup")})
         spec["inputs"], spec["input_role_order"], spec["input_edges"] = [e["ref"] for e in synced], [e["role"] for e in synced], synced
         if "input_ports" in spec or new_ports:
             spec["input_ports"] = new_ports
@@ -858,36 +861,56 @@ class InputEdge:
     candidate_input_edges: list | None = None
     projections: list | None = None
     origin: str | None = None
+    sibling_anchor_ref: str | None = None
+    sibling_job_id: str | None = None
 
     def record(self):
         """The edge as a request records it: the fields it states."""
         return {field: value for field, value in vars(self).items() if value is not None}
 
 
-def _selection_edges(bound, occurrences, projections, selected, sibling_lookups=None):
+def _selection_edges(
+    bound,
+    occurrences,
+    projections,
+    selected,
+    sibling_lookups=None,
+    *,
+    sibling_lookups_by_role=None,
+    edge_origins=None,
+):
     """Where each bound input came from among the inputs of its node.
 
-    A method that states the position of an input has its edge from that position. An input that is named by its
-    artifact alone is read as bindings were before they stated positions (upcasters.edge_by_value).
-    A sibling_job_output lookup records its real upstream job/output provenance rather than direct_artifact_ref.
+    Explicit inputs always retain their caller occurrence (`input_index`, `upstream_node_id`,
+    `upstream_output_name`). Only roles whose bound origin is `sibling_job_output` attach
+    sibling lookup provenance (`sibling_anchor_ref`, `sibling_job_id`, `upstream_output_name`),
+    so supplying the same artifact both explicitly and via sibling lookup never clobbers the
+    explicit role or confuses two distinct anchors resolving the same artifact.
     """
     by_index = {edge["input_index"]: edge for edge in occurrences or ()}
-    sib_map = sibling_lookups if isinstance(sibling_lookups, dict) else {}
+    sib_by_role = sibling_lookups_by_role if isinstance(sibling_lookups_by_role, dict) else {}
+    sib_by_ref = sibling_lookups if isinstance(sibling_lookups, dict) else {}
+    origins_map = edge_origins if isinstance(edge_origins, dict) else {}
     edges = {}
     for role, artifact in bound.items():
         source = projections.get(role, {}).get("source_ref", artifact)
-        sib = sib_map.get(str(source))
-        if isinstance(sib, dict):
-            anchor_edge = upcasters.edge_by_value(sib["anchor_ref"], by_index.values())
-            edge = {
-                "source_artifact_ref": str(source),
-                "consumption_path": "sibling_job_output",
-                "upstream_output_name": sib.get("output_name"),
-            }
-            if anchor_edge.get("upstream_node_id"):
-                edge["upstream_node_id"] = anchor_edge["upstream_node_id"]
-            edges[role] = dict(edge, role=role)
-            continue
+        if origins_map.get(role) == "sibling_job_output":
+            sib = sib_by_role.get(role)
+            if not (isinstance(sib, dict) and sib.get("target_ref") == str(source)):
+                sib = sib_by_ref.get(str(source)) if not sib_by_role else None
+            if isinstance(sib, dict):
+                anchor_edge = upcasters.edge_by_value(sib["anchor_ref"], by_index.values())
+                edge = {
+                    "source_artifact_ref": str(source),
+                    "consumption_path": "sibling_job_output",
+                    "upstream_output_name": sib.get("output_name"),
+                    "sibling_anchor_ref": sib.get("anchor_ref"),
+                    "sibling_job_id": sib.get("job_id"),
+                }
+                if anchor_edge.get("upstream_node_id"):
+                    edge["upstream_node_id"] = anchor_edge["upstream_node_id"]
+                edges[role] = dict(edge, role=role)
+                continue
         selection = selected.get(role, source)
         index = getattr(selection, "input_index", None)
         if index in by_index and by_index[index]["source_artifact_ref"] == source and selection == source:
@@ -999,12 +1022,33 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
             bound, params = v6_method_context.invoke(provider.bind, ctx, cap, list(ctx.inputs), params, _gx_stage="bind")
             bound = {role: bound[role] for role in _ordered_roles(declared, bound)}
             orig_refs = {str(r) for r in refs}
+            pos_role_list = (
+                list(input_role_order)
+                if isinstance(input_role_order, list) and len(input_role_order) == len(refs)
+                else manifest.ordered_input_roles(declared)[:len(refs)]
+            )
+            pos_index_by_role = {r: idx for idx, r in enumerate(pos_role_list)}
             for role, ref_val in bound.items():
                 ref_str = str(ref_val)
                 slot = mc.slot(role)
-                if ref_str in ctx.sibling_lookups and ref_str not in orig_refs:
+                pos_idx = pos_index_by_role.get(role)
+                is_positional_explicit = (
+                    pos_idx is not None
+                    and (
+                        getattr(ref_val, "input_index", None) == pos_idx
+                        or (
+                            getattr(ref_val, "input_index", None) is None
+                            and pos_idx < len(refs)
+                            and ref_str == str(refs[pos_idx])
+                        )
+                    )
+                )
+                sib_rec = ctx.sibling_lookups_by_role.get(role)
+                if not is_positional_explicit and isinstance(sib_rec, dict) and sib_rec.get("target_ref") == ref_str:
                     edge_origins[role] = "sibling_job_output"
-                elif (ref_str in ctx.matched_refs or ref_str in ctx.published_refs) and ref_str not in orig_refs:
+                elif not is_positional_explicit and not ctx.sibling_lookups_by_role and ref_str in ctx.sibling_lookups and ref_str not in orig_refs:
+                    edge_origins[role] = "sibling_job_output"
+                elif not is_positional_explicit and (ref_str in ctx.matched_refs or ref_str in ctx.published_refs) and ref_str not in orig_refs:
                     edge_origins[role] = "authorized_lookup"
                 elif (
                     len(bound) > len(refs)
@@ -1041,7 +1085,13 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
         prerequisites.validate_port_contracts(conn, run_id, cap, declared, eff_roles, eff_refs, {})
     from . import consumption_gate
     sibling_lookups = ctx.sibling_lookups if (provider and provider.bind) else {}
-    origins = _selection_edges(bound, graph_inputs, condition_inputs or {}, selected, sibling_lookups=sibling_lookups)
+    sibling_lookups_by_role = ctx.sibling_lookups_by_role if (provider and provider.bind) else {}
+    origins = _selection_edges(
+        bound, graph_inputs, condition_inputs or {}, selected,
+        sibling_lookups=sibling_lookups,
+        sibling_lookups_by_role=sibling_lookups_by_role,
+        edge_origins=edge_origins,
+    )
     bound = {role: str(ref) for role, ref in bound.items()}
     edges = {
         role: replace(
@@ -1335,7 +1385,7 @@ def _compile(conn, node, refs, *, graph_inputs=None):
     subscribed = (subscription or {}).get("subscribed", {})
     identity = method_identity(conn, node["run_id"], cap, method, entries, params, module_binding=local,
                                science_contract=binding.get("science_contract"))
-    method_manifest = method.get("manifest") if isinstance(method, dict) else None
+    method_manifest = method["manifest"]
     goal_plugins.check_method_verifier_closure(
         conn, node["run_id"], cap, method_manifest, module_binding=local,
     )

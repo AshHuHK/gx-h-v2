@@ -28,7 +28,9 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     admit.add_argument("--fixtures", type=Path, required=True, help="Public numerical controls (gx.plugin-fixtures/1)")
     actions.add_parser("list", help="List operator-approved install records")
     verify = actions.add_parser("verify", help="Load the exact versions and their dependencies")
-    verify.add_argument("plugins", nargs="+", metavar="ID@VERSION")
+    verify.add_argument("plugins", nargs="*", metavar="ID@VERSION")
+    verify.add_argument("--catalog", action="store_true", help="Also run full release catalog invariants")
+    actions.add_parser("verify-catalog", help="Verify full release catalog, routing, site policy, and package invariants")
     group.set_defaults(deployment_handler=run)
 
 
@@ -219,52 +221,65 @@ def run(args):
         failed = not result["passed"]
     elif args.action == "list":
         result = {"plugins": json.loads(catalog.read_bytes()).get("plugins", [])}
+    elif args.action == "verify-catalog":
+        from . import catalog_invariants
+        result = catalog_invariants.release_catalog_report(config_dir=config.CONFIG_DIR, install_root=root)
+        failed = not result["ok"]
     else:
         from .loader import bootstrap
+        from . import catalog_invariants
+        if not args.plugins and not getattr(args, "catalog", False):
+            raise ValueError("Specify one or more ID@VERSION plugins, or pass --catalog")
         selected = []
         for ref in args.plugins:
             identity = ref.split("@")
             if len(identity) != 2 or not all(identity):
                 raise ValueError(f"expected an exact plugin ID@VERSION, got {ref!r}")
             selected.append(tuple(identity))
-        registry = bootstrap(root, catalog, selected)
         plugins = []
-        failures = {"@".join(ref): reason for ref, reason in registry.failures.items()}
-        from . import catalog_invariants
-        for identity in registry.order:
-            loaded = registry.get(*identity)
-            pin = loaded.pin
-            contributions = loaded.contributions
-            units = _declared_units(loaded)
-            ports = _undeclared_ports(loaded)
-            declared_verifiers, verifier_problems = _declared_verifiers(loaded, registry)
-            taxonomy_problems = catalog_invariants.package_taxonomy_problems(loaded)
-            taxonomy_warnings = catalog_invariants.package_taxonomy_warnings(loaded)
-            all_problems = [*verifier_problems, *taxonomy_problems]
-            if all_problems:
-                failures[f"{pin.id}@{pin.version}"] = "; ".join(all_problems)
-            plugins.append({
-                "id": pin.id, "version": pin.version, "sha256": pin.digest,
-                "namespace": loaded.namespace,
-                **({"metric_units": units} if units else {}),
-                **({"undeclared_ports": ports} if ports else {}),
-                **({"declared_verifiers": declared_verifiers} if declared_verifiers else {}),
-                **({"taxonomy_warnings": taxonomy_warnings} if taxonomy_warnings else {}),
-                "contributions": {
-                    **({"knowledge_skills": [loaded.knowledge_skill["reference"]]} if loaded.knowledge_skill else {}),
-                    "workflows": sorted("@".join(ref) for ref in contributions.workflows),
-                    "tools": sorted(contributions.tools),
-                    "capabilities": sorted(contributions.capabilities),
-                    **({"research_modules": sorted("@".join(ref) for ref in contributions.research_modules)}
-                       if contributions.research_modules else {}),
-                    **({"verifiers": sorted(contributions.verifiers)}
-                       if contributions.verifiers else {}),
-                },
-            })
+        failures = {}
+        if selected:
+            registry = bootstrap(root, catalog, selected)
+            failures = {"@".join(ref): reason for ref, reason in registry.failures.items()}
+            for identity in registry.order:
+                loaded = registry.get(*identity)
+                pin = loaded.pin
+                contributions = loaded.contributions
+                units = _declared_units(loaded)
+                ports = _undeclared_ports(loaded)
+                declared_verifiers, verifier_problems = _declared_verifiers(loaded, registry)
+                taxonomy_problems = catalog_invariants.package_taxonomy_problems(loaded)
+                taxonomy_warnings = catalog_invariants.package_taxonomy_warnings(loaded)
+                all_problems = [*verifier_problems, *taxonomy_problems]
+                if all_problems:
+                    failures[f"{pin.id}@{pin.version}"] = "; ".join(all_problems)
+                plugins.append({
+                    "id": pin.id, "version": pin.version, "sha256": pin.digest,
+                    "namespace": loaded.namespace,
+                    **({"metric_units": units} if units else {}),
+                    **({"undeclared_ports": ports} if ports else {}),
+                    **({"declared_verifiers": declared_verifiers} if declared_verifiers else {}),
+                    **({"taxonomy_warnings": taxonomy_warnings} if taxonomy_warnings else {}),
+                    "contributions": {
+                        **({"knowledge_skills": [loaded.knowledge_skill["reference"]]} if loaded.knowledge_skill else {}),
+                        "workflows": sorted("@".join(ref) for ref in contributions.workflows),
+                        "tools": sorted(contributions.tools),
+                        "capabilities": sorted(contributions.capabilities),
+                        **({"research_modules": sorted("@".join(ref) for ref in contributions.research_modules)}
+                           if contributions.research_modules else {}),
+                        **({"verifiers": sorted(contributions.verifiers)}
+                           if contributions.verifiers else {}),
+                    },
+                })
         result = {
             "plugins": plugins,
             "failures": failures,
         }
+        if getattr(args, "catalog", False):
+            cat_rep = catalog_invariants.release_catalog_report(config_dir=config.CONFIG_DIR, install_root=root)
+            result["catalog"] = cat_rep
+            if not cat_rep["ok"]:
+                failures["__catalog__"] = "; ".join(cat_rep["problems"])
         failed = bool(failures)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return int(failed)

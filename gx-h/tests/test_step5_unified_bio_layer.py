@@ -971,6 +971,235 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
                     self.assertNotIn("gx_struct_math", str(node.module or ""), f"{py.name} imports from legacy gx_struct_math")
             self.assertNotIn("D_AA3", txt, f"{py.name} must use Gemmi ResidueKind.AAD, never hardcoded D_AA3")
 
+    # ------------------------------------------------------------------
+    # 7. Codex G-262 + Claude G-263 closure: late-subscriber race, fixed-sig verifier,
+    #    registration-time shape check, sibling N declaring unique w, exec_key stability
+    # ------------------------------------------------------------------
+    def test_07_g262_g263_late_subscriber_race_fixed_sig_verifier_and_exec_key_stability(self):
+        # 7a. Codex P1-3 + Claude F3: fixed-signature sandboxed callback WITHOUT **kwargs MUST succeed!
+        def _legacy_fixed_sig_eval(
+            *,
+            job_id,
+            run_id,
+            capability,
+            staged_files,
+            ctx=None,
+            admission=None,
+            manifest_doc=None,
+            raw_outputs=None,
+            documents_out=None,
+            staged_docs=None,
+            bound_outputs=None,
+        ):
+            return job_verification.NotApplicable("neutral")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with ResearchStudy(Path(tmp) / "fixed_sig") as study:
+                ov = job_verification.OutputVerifier(
+                    operator_version="legacy-fixed/1",
+                    evaluate=_legacy_fixed_sig_eval,
+                    verifier_id="org.test.legacy_fixed/1",
+                    verifier_digest="f" * 64,
+                    verifier_scope="independent_package",
+                    sandboxed=True,
+                )
+                out = ov.assess(
+                    conn=study.conn,
+                    run_id=study.run_id,
+                    job_id="gxj_fixed",
+                    capability="legacy-cap@1",
+                    staged_files={},
+                    admission={"inputs": []},
+                    manifest_doc={},
+                    raw_outputs=[],
+                    documents_out={},
+                    staged_docs={},
+                    bound_outputs={},
+                )
+                self.assertIsInstance(out, job_verification.NotApplicable)
+                self.assertEqual(out.reason, "neutral")
+
+        # Registration-time verifier callback shape validation (Claude F3)
+        from gx_core.plugins.author_api import RegistrationContext
+        reg_ctx = RegistrationContext()
+        reg_ctx.verifiers.register("org.test.fixed/1", operator_version="v1", evaluate=_legacy_fixed_sig_eval)
+        with self.assertRaises(TypeError):
+            reg_ctx.verifiers.register("org.test.bad/1", operator_version="v1", evaluate=lambda only_one: {})
+
+        # 7b. Claude F1: v6_method_context.dependencies() MUST NOT add package_content_digest_spec into exec_key!
+        from gx_core.p0 import v6_method_context
+        with tempfile.TemporaryDirectory() as tmp:
+            with ResearchStudy(Path(tmp) / "exec_key_stab") as study:
+                fake_method = mock.Mock()
+                fake_method.dependencies = lambda cap, exe, *, probe: probe(
+                    exe, {"gx-bio-entity": ">=1.0.0"}, content_digest_packages=["gx-bio-entity"]
+                )
+                with mock.patch("gx_core.p0.v6_method_context.goal.method", return_value=fake_method):
+                    dep_vals = v6_method_context.dependencies(study.conn, study.run_id, "cap@1", sys.executable)
+                self.assertIn("package_content_sha256:gx-bio-entity", dep_vals)
+                self.assertNotIn("package_content_digest_spec", dep_vals)
+
+        # 7c. Codex P1-1 + Claude B1: sibling N declaring unique w succeeds alongside ambiguous v in same closure;
+        #     missing / wrong_digest do NOT raise at admission (fall through to settlement UNASSESSED receipt).
+        from gx_core.plugins.author_api import Contributions, VerifierContribution
+        from gx_core.plugins.loader import LoadedPlugin, Registry as PluginRegistry
+        from gx_core.plugins.manifest import Manifest
+
+        pin_p = Pin("org.test.pkg_p2", "1.0.0", "a" * 64)
+        pin_v1 = Pin("org.test.v1", "1.0.0", "1" * 64)
+        pin_v2 = Pin("org.test.v2", "1.0.0", "2" * 64)
+        pin_w = Pin("org.test.w", "1.0.0", "3" * 64)
+        empty_c = dict(workflows={}, tools={}, capabilities={}, goal_methods={}, goal_tools={}, research_modules={})
+        reg_mix = PluginRegistry(
+            plugins={
+                pin_p: LoadedPlugin(pin_p, mock.Mock(spec=Manifest), None, Contributions(**empty_c, verifiers={}), {}),
+                pin_v1: LoadedPlugin(pin_v1, mock.Mock(spec=Manifest), None, Contributions(**empty_c, verifiers={"org.test.dup/1": VerifierContribution("org.test.dup/1", "v1", _legacy_fixed_sig_eval)}), {}),
+                pin_v2: LoadedPlugin(pin_v2, mock.Mock(spec=Manifest), None, Contributions(**empty_c, verifiers={"org.test.dup/1": VerifierContribution("org.test.dup/1", "v2", _legacy_fixed_sig_eval)}), {}),
+                pin_w: LoadedPlugin(pin_w, mock.Mock(spec=Manifest), None, Contributions(**empty_c, verifiers={"org.test.uniq_w/1": VerifierContribution("org.test.uniq_w/1", "w1", _legacy_fixed_sig_eval)}), {}),
+            },
+            order=(("org.test.pkg_p2", "1.0.0"), ("org.test.v1", "1.0.0"), ("org.test.v2", "1.0.0"), ("org.test.w", "1.0.0")),
+            failures={},
+        )
+        ep_mix = {
+            "provider": {"id": pin_p.id, "version": pin_p.version, "sha256": pin_p.digest},
+            "dependencies": [
+                {"id": p.id, "version": p.version, "sha256": p.digest} for p in (pin_v1, pin_v2, pin_w)
+            ],
+        }
+        mb = {"descriptor": {"capability_version": "cap-m@1", "plugin": ep_mix["provider"], "provider_closure": [ep_mix["provider"], *ep_mix["dependencies"]]}}
+        with mock.patch("gx_core.plugins.goal.effective_provider", return_value=ep_mix), \
+             mock.patch("gx_core.plugins.goal._load", return_value=reg_mix):
+            # M declares ambiguous org.test.dup/1 -> fails loud before launch!
+            with self.assertRaises(SchemaInvalid) as err_m:
+                goal_plugins.check_method_verifier_closure(
+                    None, None, "cap-m@1", {"applicable_domain": {"gx.method_contract/1": {"verifier": {"id": "org.test.dup/1"}}}}, module_binding=mb,
+                )
+            self.assertEqual(err_m.exception.details["reason"], "ambiguous_verifier_registration")
+            # Sibling N declares unique org.test.uniq_w/1 in the SAME closure -> succeeds!
+            res_n = goal_plugins.check_method_verifier_closure(
+                None, None, "cap-n@1", {"applicable_domain": {"gx.method_contract/1": {"verifier": {"id": "org.test.uniq_w/1", "digest": pin_w.digest}}}}, module_binding=mb,
+            )
+            self.assertEqual(res_n["verifier_id"], "org.test.uniq_w/1")
+            # Missing ID and wrong digest MUST NOT block admission (fall through to settlement UNASSESSED)!
+            self.assertIsNone(
+                goal_plugins.check_method_verifier_closure(
+                    None, None, "cap-miss@1", {"applicable_domain": {"gx.method_contract/1": {"verifier": {"id": "org.test.missing/1"}}}}, module_binding=mb,
+                )
+            )
+            self.assertIsNone(
+                goal_plugins.check_method_verifier_closure(
+                    None, None, "cap-wrong@1", {"applicable_domain": {"gx.method_contract/1": {"verifier": {"id": "org.test.uniq_w/1", "digest": "0" * 64}}}}, module_binding=mb,
+                )
+            )
+
+        # 7d. Codex P1-2: late-subscriber race when owner graph node B is STILL RUNNING
+        #     after physical Job B already settled SUCCEEDED with runtime_dependency_conflict!
+        with tempfile.TemporaryDirectory() as tmp:
+            with ResearchStudy(Path(tmp) / "late_sub_race") as study:
+                conn, rid = study.conn, study.run_id
+                arts = ArtifactService(conn)
+                in_man = arts.make_input_manifest(namespace=f"{rid}/in", run_id=rid, entries=[])
+                out_art = arts.publish_bytes(
+                    namespace=f"{rid}/outB", rel_path="out.json", run_id=rid,
+                    kind="json_artifact", media_type="application/json", data=b'{"v":1}',
+                    origin="JOB_OUTPUT", job_id="gxj_race_B",
+                )
+                dec_art = arts.publish_bytes(
+                    namespace=f"{rid}/dec", rel_path="dec.json", run_id=rid,
+                    kind="decision", media_type="application/json", data=b"{}", origin="BACKEND",
+                )
+                br_row = conn.execute("SELECT branch_id FROM v6_branches WHERE run_id=? LIMIT 1", (rid,)).fetchone()
+                if br_row is None:
+                    br_id = "br_race"
+                    conn.execute(
+                        "INSERT INTO v6_branches(branch_id,run_id,decision_ref,spec_json,status) VALUES(?,?,?,'{\"budget_limits\":{}}','OPEN')",
+                        (br_id, rid, dec_art.artifact_ref),
+                    )
+                else:
+                    br_id = br_row["branch_id"]
+                gv_row = conn.execute("SELECT MAX(version) FROM v6_graph_versions WHERE run_id=?", (rid,)).fetchone()
+                if gv_row is None or gv_row[0] is None:
+                    graph_ver = 1
+                    conn.execute(
+                        "INSERT INTO v6_graph_versions(run_id,version,sha256,graph_json,decision_ref) VALUES(?,1,'0','{}',?)",
+                        (rid, dec_art.artifact_ref),
+                    )
+                else:
+                    graph_ver = int(gv_row[0])
+
+                sha_x, sha_y = "x" * 64, "y" * 64
+                ek = "e" * 64
+                # Physical Job B already settled SUCCEEDED with conflict X != Y!
+                conn.execute(
+                    "INSERT INTO jobs(job_id,run_id,capability_id,capability_version,env_id,status,idempotency_key,"
+                    "submit_intent_json,scheduler_kind,input_manifest_ref,resources_json,preflight_json,"
+                    "side_effect_status,timeout_seconds,staging_ref,reservation_ref,created_at,finished_at,outcome_json) "
+                    "VALUES('gxj_race_B',?,'grid','1','env','SUCCEEDED','idem_B','{}','LOCAL',?,'{}','{}','APPLIED',30,'st','res','2026-12-14T00:00:00Z','2026-12-14T00:00:01Z',?)",
+                    (rid, in_man.artifact_ref, ids.canonical_json({
+                        "outputs": [{"output_name": "out.json", "artifact_ref": out_art.artifact_ref, "kind": "json_artifact", "sha256": out_art.sha256}],
+                        "runtime_dependencies": {"digest_spec": pkg_digest.DIGEST_SPEC, "package_content_sha256": {"gx-pkg": sha_y}},
+                    })),
+                )
+                adm_b = {
+                    "schema": "gx.execution-manifest.admission/1",
+                    "job_id": "gxj_race_B", "run_id": rid,
+                    "owner": {"kind": "graph_node", "node_id": "node_B", "exec_key": ek},
+                    "capability": {"id": "grid", "version": "1", "sha256": "0" * 64},
+                    "inputs": [], "input_manifest": {"artifact_ref": in_man.artifact_ref, "sha256": in_man.sha256},
+                    "parameters": {}, "runtime": {"python_executable": sys.executable},
+                    "method_dependencies": {"package_content_digest_spec": pkg_digest.DIGEST_SPEC, "package_content_sha256:gx-pkg": sha_x},
+                }
+                conn.execute(
+                    "INSERT INTO p0_execution_manifests(job_id,admission_json,admission_sha256) VALUES('gxj_race_B',?,?)",
+                    (ids.canonical_json(adm_b), ids.sha256_of_obj(adm_b)),
+                )
+                execution_manifest.complete(conn, "gxj_race_B")
+
+                # Owner node_B is STILL RUNNING on graph (projection lagged one tick!); node_B4 is PENDING latecomer!
+                spec_obj = {"capability": "grid@1", "inputs": []}
+                req_b4 = {"run_id": rid, "capability_version": "grid@1", "parameters": {}, "input_manifest_ref": in_man.artifact_ref, "binding": {"v6_node_id": "node_B4"}}
+                ident_b4 = {"version": 1, "capability": "grid@1", "manifest_sha256": "0" * 64, "roles": [], "parameters": {}, "runtime": {"python_executable": sys.executable}, "method_dependencies": {"package_content_sha256:gx-pkg": sha_x}}
+                plan_b4 = ids.sha256_of_obj({"run": rid, "graph": graph_ver, "node": "node_B4", "spec": spec_obj})
+                for nid, st, jid in (("node_B", "RUNNING", "gxj_race_B"), ("node_B4", "PENDING", None)):
+                    conn.execute(
+                        "INSERT INTO v6_nodes(node_id,run_id,branch_id,version,decision_ref,operation_key,status,spec_json,exec_key,job_id) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (nid, rid, br_id, graph_ver, dec_art.artifact_ref, f"op_{nid}", st, json.dumps(spec_obj), ek, jid),
+                    )
+                    conn.execute(
+                        "INSERT INTO v6_job_attempts(node_id,run_id,operation_key,plan_key,exec_key,identity_json,request_json,request_sha256) "
+                        "VALUES(?,?,?,?,?,?,?,?)",
+                        (nid, rid, f"op_{nid}", plan_b4, ek, ids.canonical_json(ident_b4), ids.canonical_json(req_b4), ids.sha256_of_obj(req_b4)),
+                    )
+                conn.commit()
+
+                # 1) _subscribe MUST REFUSE to bind latecomer node_B4 to already-conflicted physical Job B!
+                node_b = v6_jobs._node(conn, rid, "node_B")
+                node_b4 = v6_jobs._node(conn, rid, "node_B4")
+                sub_res = v6_jobs._subscribe(conn, node_b4, {"node_id": "node_B", "job_id": "gxj_race_B", "reused_from": None}, spec_obj, req_b4, None)
+                self.assertEqual(sub_res, "waiting")
+                row_b4_after_sub = conn.execute("SELECT status, job_id FROM v6_nodes WHERE node_id='node_B4'").fetchone()
+                self.assertEqual(row_b4_after_sub["status"], "PENDING")
+                self.assertIsNone(row_b4_after_sub["job_id"])
+
+                # 2) fence_admission MUST allow node_B4 to launch a brand-new physical Job B4 even while node_B is still RUNNING!
+                conn.execute(
+                    "INSERT INTO jobs(job_id,run_id,capability_id,capability_version,env_id,status,idempotency_key,"
+                    "submit_intent_json,scheduler_kind,input_manifest_ref,resources_json,preflight_json,"
+                    "side_effect_status,timeout_seconds,staging_ref,reservation_ref,created_at) "
+                    "VALUES('gxj_race_B4',?,'grid','1','env','CREATED','idem_B4','{}','LOCAL',?,'{}','{}','NONE',30,'st4','res4','2026-12-14T00:00:02Z')",
+                    (rid, in_man.artifact_ref),
+                )
+                conn.commit()
+                v6_jobs.fence_admission(
+                    conn, req_b4, ids.sha256_of_obj(req_b4), f"job:{rid}:op_node_B4", "gxj_race_B4",
+                    {}, {"python_executable": sys.executable}, {"package_content_sha256:gx-pkg": sha_x}, {},
+                )
+                row_b4_final = conn.execute("SELECT status, job_id FROM v6_nodes WHERE node_id='node_B4'").fetchone()
+                self.assertEqual(row_b4_final["status"], "RUNNING")
+                self.assertEqual(row_b4_final["job_id"], "gxj_race_B4")
+                self.assertNotEqual(row_b4_final["job_id"], "gxj_race_B")
+
 
 if __name__ == "__main__":
     unittest.main()

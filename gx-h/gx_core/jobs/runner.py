@@ -734,7 +734,11 @@ class Runner:
                 "observed_at": now_iso(), "source": "runner_locked_observation",
                 "pid_attribution": "not used; whole shared device metadata only"})
         runtime_probe = spec.get("runtime_dependency_probe")
-        rt_at_launch = self._observe_runtime_dependencies(runtime_probe) if isinstance(runtime_probe, dict) else None
+        rt_at_launch = None
+        if isinstance(runtime_probe, dict):
+            if self.stop_reason():
+                return {"result": RESULT_CANCELLED, "reason": "cancelled before tool launch", "gpu": gpu_record}
+            rt_at_launch = self._observe_runtime_dependencies(runtime_probe)
         started_at = now_iso()
         t0 = time.monotonic()
         child_env = dict(spec["env"])
@@ -869,12 +873,33 @@ class Runner:
                 rt_doc["at_launch"] = rt_at_launch
             if rt_at_finish is not None:
                 rt_doc["at_finish"] = rt_at_finish
-            chosen = rt_at_finish or rt_at_launch
+            chosen = next(
+                (snap for snap in (rt_at_finish, rt_at_launch)
+                 if isinstance(snap, dict) and snap.get("digest_spec") and isinstance(snap.get("package_content_sha256"), dict)),
+                None,
+            )
             if chosen is not None:
-                rt_doc["digest_spec"] = chosen.get("digest_spec")
-                rt_doc["package_content_sha256"] = chosen.get("package_content_sha256")
-            if rt_at_launch and rt_at_finish and rt_at_launch.get("package_content_sha256") != rt_at_finish.get("package_content_sha256"):
-                rt_doc["mutated_during_execution"] = True
+                rt_doc["digest_spec"] = chosen["digest_spec"]
+                rt_doc["package_content_sha256"] = chosen["package_content_sha256"]
+            else:
+                reasons = [
+                    snap["unobserved_reason"]
+                    for snap in (rt_at_launch, rt_at_finish)
+                    if isinstance(snap, dict) and snap.get("unobserved_reason")
+                ]
+                rt_doc["unobserved_reason"] = "; ".join(reasons) if reasons else "probe_unavailable"
+            # Flag mutation ONLY when both snapshots actually observed non-empty differing digests for a package.
+            launch_shas = (rt_at_launch or {}).get("package_content_sha256")
+            finish_shas = (rt_at_finish or {}).get("package_content_sha256")
+            if isinstance(launch_shas, dict) and isinstance(finish_shas, dict):
+                mutated = any(
+                    isinstance(launch_shas.get(p), str) and launch_shas[p]
+                    and isinstance(finish_shas.get(p), str) and finish_shas[p]
+                    and launch_shas[p] != finish_shas[p]
+                    for p in set(launch_shas) & set(finish_shas)
+                )
+                if mutated:
+                    rt_doc["mutated_during_execution"] = True
             if rt_doc:
                 outcome["runtime_dependencies"] = rt_doc
         if guard_record is not None:
@@ -891,12 +916,12 @@ class Runner:
         return outcome
 
     @staticmethod
-    def _observe_runtime_dependencies(probe: dict) -> dict | None:
+    def _observe_runtime_dependencies(probe: dict) -> dict:
         python_exe = probe.get("python_executable")
         digest_module = probe.get("digest_module")
         packages = probe.get("packages") or []
         if not python_exe or not digest_module or not packages:
-            return None
+            return {"observed_at": now_iso(), "unobserved_reason": "incomplete_probe_spec"}
         try:
             proc = subprocess.run(
                 [str(python_exe), "-I", "-B", str(digest_module), "[]", json.dumps(list(packages))],
@@ -907,18 +932,22 @@ class Runner:
                 timeout=10,
                 check=False,
             )
-            if proc.returncode != 0 or not proc.stdout:
-                return None
+            if proc.returncode != 0:
+                return {"observed_at": now_iso(), "unobserved_reason": f"probe_exit_{proc.returncode}"}
+            if not proc.stdout:
+                return {"observed_at": now_iso(), "unobserved_reason": "empty_probe_stdout"}
             parsed = json.loads(proc.stdout.strip().splitlines()[-1])
             if not isinstance(parsed, dict) or parsed.get("ok") is not True:
-                return None
+                return {"observed_at": now_iso(), "unobserved_reason": "invalid_probe_payload"}
             return {
                 "observed_at": now_iso(),
                 "digest_spec": parsed.get("digest_spec"),
                 "package_content_sha256": dict(parsed.get("dist_sha256") or {}),
             }
-        except Exception:
-            return None
+        except subprocess.TimeoutExpired:
+            return {"observed_at": now_iso(), "unobserved_reason": "probe_timeout"}
+        except Exception as exc:
+            return {"observed_at": now_iso(), "unobserved_reason": f"probe_error:{type(exc).__name__}"}
 
     def end_group(self, pid: int) -> tuple[int | None, object]:
         """SIGTERM the tool's group, give it the grace period, then SIGKILL. Returns its status."""

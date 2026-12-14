@@ -180,24 +180,6 @@ class OutputVerifier:
                         writable=False,
                         method_reference=capability,
                     )
-                # Supply authoritative frozen contract schema & single-source package digest helper
-                # so sandboxed verifiers never ship permanent duplicate schema or hashing copies.
-                from pathlib import Path
-                from .. import contracts
-                from ..capabilities import pkg_digest
-                sci_schema_path = contracts.CONTRACTS_DIR / "science_io.schema.json"
-                pkg_digest_path = Path(pkg_digest.__file__).resolve()
-                eval_context["contract_schemas"] = {
-                    "science_io": {
-                        "path": str(sci_schema_path),
-                        "sha256": ids.sha256_of_file(sci_schema_path),
-                    },
-                }
-                eval_context["pkg_digest_helper"] = {
-                    "digest_spec": pkg_digest.DIGEST_SPEC,
-                    "module_path": str(pkg_digest_path),
-                    "sha256": ids.sha256_of_file(pkg_digest_path),
-                }
                 result = self.evaluate(**identity, staged_files=dict(staged_files), **eval_context)
             else:
                 result = self.evaluate(**identity, staged_files=dict(staged_files), **eval_context)

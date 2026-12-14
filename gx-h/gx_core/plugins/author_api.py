@@ -350,6 +350,21 @@ class _ResearchModules(_Registrar):
         }, freeze=True))
 
 
+_VERIFIER_EVAL_KWARGS: dict[str, Any] = {
+    "job_id": _SIG_SENTINEL,
+    "run_id": _SIG_SENTINEL,
+    "capability": _SIG_SENTINEL,
+    "staged_files": _SIG_SENTINEL,
+    "ctx": _SIG_SENTINEL,
+    "admission": _SIG_SENTINEL,
+    "manifest_doc": _SIG_SENTINEL,
+    "raw_outputs": _SIG_SENTINEL,
+    "documents_out": _SIG_SENTINEL,
+    "staged_docs": _SIG_SENTINEL,
+    "bound_outputs": _SIG_SENTINEL,
+}
+
+
 class _VerifierRegistrar(_Registrar[str, VerifierContribution]):
     """Register a digest-pinned OutputVerifier callable for one or more capabilities."""
 
@@ -358,6 +373,7 @@ class _VerifierRegistrar(_Registrar[str, VerifierContribution]):
         _name(operator_version, "operator_version")
         if not callable(evaluate):
             raise TypeError(f"verifier {verifier_id!r} requires a callable evaluate")
+        _validate_callback_shape(f"verifier callback {verifier_id!r}", evaluate, (), _VERIFIER_EVAL_KWARGS)
         self._add(verifier_id, VerifierContribution(verifier_id, operator_version, evaluate))
 
 

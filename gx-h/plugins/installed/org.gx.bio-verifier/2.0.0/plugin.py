@@ -90,18 +90,23 @@ def _evaluate(
     admission: Mapping[str, Any] | None = None,
     manifest_doc: Mapping[str, Any] | None = None,
     ctx: Any = None,
-    contract_schemas: Mapping[str, Any] | None = None,
-    pkg_digest_helper: Mapping[str, Any] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     declared_slots = _declared_slot_names(manifest_doc)
     target_spec_doc: dict[str, Any] | None = None
     criteria_doc: dict[str, Any] | None = None
     criteria_sha256 = ""
+    contract_schemas: dict[str, Any] | None = None
+    pkg_digest_helper: dict[str, Any] | None = None
 
     with tempfile.TemporaryDirectory(prefix="gx-bio-verifier-v2-") as tmpdir:
         ref_struct_path: str | None = None
         if ctx is not None:
+            if hasattr(ctx, "contract_schema"):
+                contract_schemas = {"science_io": dict(ctx.contract_schema("science_io"))}
+            if hasattr(ctx, "pkg_digest_helper"):
+                pkg_digest_helper = dict(ctx.pkg_digest_helper())
+
             ts_inp = _exact_admission_input(admission, _TARGET_SPEC_SLOTS, declared_slots)
             if ts_inp is not None:
                 doc = ctx.read_json(ts_inp["artifact_ref"])
@@ -139,8 +144,8 @@ def _evaluate(
             "evaluation_criteria": criteria_doc,
             "criteria_sha256": criteria_sha256,
             "reference_structure_path": ref_struct_path,
-            "contract_schemas": dict(contract_schemas) if isinstance(contract_schemas, Mapping) else None,
-            "pkg_digest_helper": dict(pkg_digest_helper) if isinstance(pkg_digest_helper, Mapping) else None,
+            "contract_schemas": contract_schemas,
+            "pkg_digest_helper": pkg_digest_helper,
         }
         proc = subprocess.run(
             [sys.executable, "-I", "-B", "-m", "gx_bio_entity.verify_cli"],

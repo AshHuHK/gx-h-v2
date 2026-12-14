@@ -710,12 +710,16 @@ class JobService:
                     conn, run_id, request["capability_version"], env["python_executable"],
                     module_binding=local)
                 if method_dependencies:
-                    prepared["method_dependencies"] = dict(method_dependencies)
+                    adm_deps = dict(method_dependencies)
                     digest_pkgs = sorted(
                         k[len("package_content_sha256:"):]
-                        for k, v in method_dependencies.items()
+                        for k, v in adm_deps.items()
                         if isinstance(k, str) and k.startswith("package_content_sha256:") and isinstance(v, str) and v
                     )
+                    if digest_pkgs:
+                        # Record digest_spec in admission manifest ONLY (never in exec_key identity!).
+                        adm_deps.setdefault("package_content_digest_spec", pkg_digest.DIGEST_SPEC)
+                    prepared["method_dependencies"] = adm_deps
                     if digest_pkgs and env.get("python_executable"):
                         spec["runtime_dependency_probe"] = {
                             "python_executable": env["python_executable"],

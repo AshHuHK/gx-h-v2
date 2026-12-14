@@ -1,6 +1,7 @@
 """Bind exact installed capability providers to one Goal's explicit method grants."""
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from functools import lru_cache
 import json
 
@@ -279,7 +280,16 @@ def _frozen_admission_binding(admission):
     return None
 
 
-def resolve_verifier(
+@dataclass(frozen=True)
+class VerifierResolution:
+    """Structured result of resolving one capability's declared OutputVerifier inside its closure."""
+
+    verifier: object | None
+    error_code: str | None = None
+    error_message: str | None = None
+
+
+def resolve_verifier_structured(
     conn,
     run_id: str | None,
     capability: str,
@@ -288,7 +298,7 @@ def resolve_verifier(
     expected_digest: str | None = None,
     admission: Mapping | None = None,
     module_binding: Mapping | None = None,
-):
+) -> VerifierResolution:
     """Resolve a declared OutputVerifier strictly from the capability's frozen plugin closure.
 
     Resolution order:
@@ -339,7 +349,7 @@ def resolve_verifier(
                     owner = _pin(inst)
                     loaded_registries.append(_load([owner]))
     except (ValueError, VersionImmutable, SchemaInvalid, KeyError, OSError) as exc:
-        return None, f"verifier_load_failed: {exc}"
+        return VerifierResolution(None, "verifier_load_failed", f"verifier_load_failed: {exc}")
 
     matches = {}
     for reg in loaded_registries:
@@ -349,18 +359,26 @@ def resolve_verifier(
                 matches[pkg.pin.digest] = (pkg, contrib)
 
     if not matches:
-        return None, f"declared_verifier_missing: {verifier_id}"
+        return VerifierResolution(None, "declared_verifier_missing", f"declared_verifier_missing: {verifier_id}")
     if len(matches) > 1:
         providers = ", ".join(
             f"{pkg.pin.id}@{pkg.pin.version}#{dig[:12]}"
             for dig, (pkg, _) in sorted(matches.items())
         )
-        return None, f"ambiguous_verifier_registration: {verifier_id} ({providers})"
+        return VerifierResolution(
+            None,
+            "ambiguous_verifier_registration",
+            f"ambiguous_verifier_registration: {verifier_id} ({providers})",
+        )
     actual_digest, (pkg, contrib) = next(iter(matches.items()))
     if expected_digest is not None and actual_digest != expected_digest:
-        return None, f"verifier_digest_mismatch: expected {expected_digest}, got {actual_digest}"
+        return VerifierResolution(
+            None,
+            "verifier_digest_mismatch",
+            f"verifier_digest_mismatch: expected {expected_digest}, got {actual_digest}",
+        )
     scope = "same_package" if (owner is not None and pkg.pin == owner) else "independent_package"
-    return (
+    return VerifierResolution(
         OutputVerifier(
             operator_version=contrib.operator_version,
             evaluate=contrib.evaluate,
@@ -370,7 +388,31 @@ def resolve_verifier(
             sandboxed=True,
         ),
         None,
+        None,
     )
+
+
+def resolve_verifier(
+    conn,
+    run_id: str | None,
+    capability: str,
+    *,
+    verifier_id: str,
+    expected_digest: str | None = None,
+    admission: Mapping | None = None,
+    module_binding: Mapping | None = None,
+):
+    """Compatibility wrapper returning `(OutputVerifier | None, error_message | None)`."""
+    res = resolve_verifier_structured(
+        conn,
+        run_id,
+        capability,
+        verifier_id=verifier_id,
+        expected_digest=expected_digest,
+        admission=admission,
+        module_binding=module_binding,
+    )
+    return res.verifier, res.error_message
 
 
 def check_method_verifier_closure(
@@ -381,17 +423,21 @@ def check_method_verifier_closure(
     *,
     module_binding: Mapping | None = None,
 ) -> dict | None:
-    """Fail-loud admission pre-check scoped strictly to this method's declared verifier_id.
+    """Fail-loud admission pre-check ONLY for ambiguous duplicate verifier_id in this method's closure.
 
-    Checks ONLY the method's own explicitly declared `verifier_id` within its effective dependency
-    closure (deduped by package digest). Methods that do not declare a verifier — including sibling
-    methods in the same plugin package — are never affected. Historical replay does not invoke this.
+    - Checks ONLY the method's own explicitly declared `verifier_id` within its effective dependency
+      closure (deduped by package digest), reusing `resolve_verifier_structured` directly.
+    - Fails loud before job launch ONLY on `ambiguous_verifier_registration` (>1 distinct provider).
+    - Missing / digest-mismatched verifiers continue to run and settle with a sealed `UNASSESSED`
+      + `VerifierUnavailable` receipt per `jobs/verification.py` (preserving Wave-3 contract).
+    - Sibling methods in the same package without that conflict are unaffected; cold replay never
+      invokes admission.
     """
     from ..capabilities.contract import manifest_verifier_decl
     decl = manifest_verifier_decl(manifest_doc) if isinstance(manifest_doc, Mapping) else None
     if decl is None:
         return None
-    verifier, error = resolve_verifier(
+    res = resolve_verifier_structured(
         conn,
         run_id,
         capability,
@@ -399,20 +445,20 @@ def check_method_verifier_closure(
         expected_digest=decl.get("digest"),
         module_binding=module_binding,
     )
-    if verifier is None:
-        reason = (error or "declared_verifier_unavailable").split(":", 1)[0].strip()
+    if res.error_code == "ambiguous_verifier_registration":
         raise SchemaInvalid(
-            f"Declared verifier preflight failed for {capability}: {error}",
+            f"Declared verifier preflight failed for {capability}: {res.error_message}",
             details={
-                "reason": reason,
+                "reason": res.error_code,
                 "capability": capability,
                 "verifier_id": decl["id"],
-                **({"expected_digest": decl["digest"]} if decl.get("digest") else {}),
-                "error": error,
+                "error": res.error_message,
             },
         )
+    if res.verifier is None:
+        return None
     return {
-        "verifier_id": verifier.verifier_id,
-        "verifier_digest": verifier.verifier_digest,
-        "verifier_scope": verifier.verifier_scope,
+        "verifier_id": res.verifier.verifier_id,
+        "verifier_digest": res.verifier.verifier_digest,
+        "verifier_scope": res.verifier.verifier_scope,
     }

@@ -1314,7 +1314,9 @@ def _compile(conn, node, refs, *, graph_inputs=None):
     subscribed = (subscription or {}).get("subscribed", {})
     identity = method_identity(conn, node["run_id"], cap, method, entries, params, module_binding=local,
                                science_contract=binding.get("science_contract"))
-    goal_plugins.check_method_verifier_closure(conn, node["run_id"], cap, method["manifest"], module_binding=local)
+    goal_plugins.check_method_verifier_closure(
+        conn, node["run_id"], cap, method.get("manifest") if isinstance(method, dict) else None, module_binding=local,
+    )
     if identity["version"] == 2:
         identity.update(_reuse_scope(conn, node, refs, identity))
         # A branch-local digest alone can alias two distinct observation objects.
@@ -1569,8 +1571,7 @@ def fence_admission(conn, request, request_sha, key, job_id, amounts, runtime, m
     equivalent = next(
         (
             r for r in eq_candidates
-            if r["status"] in ("RUNNING", "CANCEL_REQUESTED")
-            or not (r["job_id"] and execution.has_runtime_dependency_conflict(conn, r["job_id"]))
+            if not (r["job_id"] and execution.has_runtime_dependency_conflict(conn, r["job_id"]))
         ),
         None,
     )
@@ -1934,6 +1935,10 @@ def _subscribe(conn, node, source, spec, request, evidence):
         if spec.get("evidence_gate"):
             v62_evidence.fence(tx, receiver, evidence)
         execution.require_current(tx, sender["job_id"])
+        if execution.has_runtime_dependency_conflict(tx, sender["job_id"]):
+            # The physical Job already completed with a runtime dependency conflict before this
+            # latecomer subscribed; refuse subscription so it can obtain a fresh physical Job.
+            return "waiting"
         physical_owner = source["reused_from"] or sender["node_id"]
         tx.execute("UPDATE v6_nodes SET status='RUNNING',job_id=? WHERE node_id=?",
                    (sender["job_id"], receiver["node_id"]))
@@ -2099,7 +2104,7 @@ def _run_node(conn, node, service, window):
     source = next(
         (
             cand for cand in source_candidates
-            if cand["status"] == "RUNNING" or not execution.has_runtime_dependency_conflict(conn, cand["job_id"])
+            if not (cand["job_id"] and execution.has_runtime_dependency_conflict(conn, cand["job_id"]))
         ),
         None,
     )

@@ -103,6 +103,26 @@ class MethodContext:
     def read_json(self, ref):
         return json.loads(self.read_bytes(ref))
 
+    def contract_schema(self, name: str = "science_io") -> dict[str, str]:
+        """Return authoritative frozen contract schema path and current SHA-256 (read-only host metadata)."""
+        from .. import contracts
+        known = {"science_io": "science_io.schema.json"}
+        if name not in known:
+            raise SchemaInvalid(f"Unknown contract schema {name!r}")
+        path = contracts.CONTRACTS_DIR / known[name]
+        return {"path": str(path), "sha256": ids.sha256_of_file(path)}
+
+    def pkg_digest_helper(self) -> dict[str, str]:
+        """Return single-source pure-stdlib package digest module path, spec, and SHA-256."""
+        from pathlib import Path
+        from ..capabilities import pkg_digest
+        path = Path(pkg_digest.__file__).resolve()
+        return {
+            "digest_spec": pkg_digest.DIGEST_SPEC,
+            "module_path": str(path),
+            "sha256": ids.sha256_of_file(path),
+        }
+
     def condition_input(self, ref, fields):
         """Bind a consumer-declared set of fields from a versioned condition document."""
         from .design_charter import declared_conditions
@@ -235,8 +255,6 @@ def dependencies(conn, run, capability, executable, *, module_binding=None):
                     details={"python_executable": interpreter, "package": pkg},
                 )
             values[f"package_content_sha256:{pkg}"] = digest
-        if pkg_digests:
-            values["package_content_digest_spec"] = str(result.get("package_content_digest_spec") or "gx.pkg_digest/1")
         if source_digest_key:
             source = registry.candidate(conn, capability)["manifest"]["source"]
             actual = ids.sha256_of_file(capabilities.resolve_path(source["path"]))

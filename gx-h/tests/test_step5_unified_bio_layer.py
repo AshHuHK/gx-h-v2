@@ -2676,6 +2676,256 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
             self.assertIsNone(mod_prev["explicit_resolved_capability"])
             self.assertEqual(mod_prev["explicit_refusal_reason"], "outside_scope")
 
+    # ------------------------------------------------------------------
+    # 18. Phase 5C.1: Pure gx_bio_entity parts, sanctioned sibling_job_output, & host disable_cross_node_reuse
+    # ------------------------------------------------------------------
+    def test_18_phase5c1_pure_parts_sibling_output_and_reuse_isolation(self):
+        from types import SimpleNamespace
+        import gx_bio_entity as gbe
+        from gx_core.artifacts import ArtifactService
+        from gx_core.capabilities import contract as capability_contract
+        from gx_core.errors import SchemaInvalid
+        from gx_core.p0 import v6_jobs, v6_method_context
+        from tests.test_wave2_brain_autonomy import _open_wave25_study
+
+        # 18a. Pure stateless prepare_design_target: preserves insertion code, detects CA-CA > 4.5 A break,
+        #      builds bidirectional residue & hotspot crosswalk with zero disk I/O.
+        pdb_with_icode_and_break = (
+            "ATOM      1  N   ALA A  45       0.000   0.000   0.000  1.00 20.00           N\n"
+            "ATOM      2  CA  ALA A  45       1.458   0.000   0.000  1.00 20.00           C\n"
+            "ATOM      3  C   ALA A  45       2.009   1.420   0.000  1.00 20.00           C\n"
+            "ATOM      4  O   ALA A  45       1.251   2.390   0.000  1.00 20.00           O\n"
+            "ATOM      5  N   GLY A  45A      3.330   1.520   0.000  1.00 20.00           N\n"
+            "ATOM      6  CA  GLY A  45A      4.000   2.800   0.000  1.00 20.00           C\n"
+            "ATOM      7  C   GLY A  45A      5.500   2.700   0.000  1.00 20.00           C\n"
+            "ATOM      8  O   GLY A  45A      6.100   1.650   0.000  1.00 20.00           O\n"
+            "ATOM      9  N   VAL A  60      15.000   0.000   0.000  1.00 20.00           N\n"
+            "ATOM     10  CA  VAL A  60      16.450   0.000   0.000  1.00 20.00           C\n"
+            "ATOM     11  C   VAL A  60      17.000   1.420   0.000  1.00 20.00           C\n"
+            "ATOM     12  O   VAL A  60      16.250   2.390   0.000  1.00 20.00           O\n"
+            "HETATM   13  O   HOH A 201      25.000  25.000  25.000  1.00 30.00           O\n"
+            "END\n"
+        ).encode("utf-8")
+        prep = gbe.prepare_design_target(
+            pdb_with_icode_and_break, "pdb",
+            target_chains=["A"],
+            hotspots=["A45", "A45A", "A999"],
+        )
+        self.assertEqual(prep["target_chains"], ["A"])
+        self.assertEqual(prep["sequences"], {"A": "AGV"})
+        self.assertEqual(prep["remapped_hotspots"], ["A1", "A2"])
+        self.assertEqual(prep["unresolved_hotspots"], ["A999"])
+        self.assertEqual(len(prep["chain_breaks"]), 1)
+        self.assertGreater(prep["chain_breaks"][0]["ca_distance_angstrom"], 4.5)
+        self.assertEqual(prep["chain_breaks"][0]["after_orig_icode"], "A")
+        self.assertEqual(prep["chain_breaks"][0]["before_orig_resseq"], 60)
+        self.assertEqual(len(prep["residue_crosswalk"]), 3)
+        self.assertEqual(prep["residue_crosswalk"][1]["orig_icode"], "A")
+        self.assertEqual(prep["residue_crosswalk"][1]["new_resseq"], 2)
+
+        # 18b. Pure 3-stage assessment building blocks + format-copy raw_measurements hygiene
+        resolved_in = gbe.resolve_assessment_inputs(
+            {
+                "target_id": "T_SYN",
+                "candidates": [{"candidate_id": "c1", "sequence": "AGV", "binder_chain": "B"}],
+            },
+            {"target_id": "T_SYN", "target_chains": ["A"]},
+        )
+        self.assertEqual(resolved_in["target_id"], "T_SYN")
+        self.assertEqual(resolved_in["candidates"][0]["binder_chain"], "B")
+        norm = gbe.normalize_cohort_candidates(
+            [
+                {"candidate_id": "c1", "member_id": "c1_cif", "evaluation_id": "eval_1", "sequence": "ACDEF",
+                 "raw_measurements": {"score": 0.9}, "verdict": "PASS"},
+                {"candidate_id": "c1", "member_id": "c1_pdb", "evaluation_id": "eval_1", "sequence": "ACDEF",
+                 "raw_measurements": {"score": 0.9}, "verdict": "PASS"},
+            ],
+            capability="test-eval@1",
+            chemistry="head_to_tail_amide",
+        )
+        self.assertIn("raw_measurements", norm[0])
+        self.assertNotIn("raw_measurements", norm[1])  # format copy MUST omit raw_measurements completely
+
+        # 18c. Sanctioned MethodContext.sibling_job_output:
+        #      (i) positive parity + real sibling_job_output edge provenance (not direct_artifact_ref)
+        #      (ii) negative counterexample #1: visible anchor + invisible target -> SchemaInvalid without leaking names
+        #      (iii) negative counterexample #2: visible target with malformed non-JSON bytes on JSON port -> input_contract_mismatch
+        study = _open_wave25_study(self, extra_spec={"capability_collections": ["public_sources"]})
+        conn, rid = study.conn, study.run_id
+        arts = ArtifactService(conn)
+        in_man = arts.make_input_manifest(namespace=f"{rid}/sib_in", run_id=rid, entries=[])
+        anchor_art = arts.publish_bytes(
+            namespace=f"{rid}/sib_out", rel_path="cohort.json", run_id=rid,
+            kind="candidate_cohort", media_type="application/json", data=b'{"schema":"gx.candidate_cohort/4"}',
+            origin="JOB_OUTPUT", job_id="gxj_sib_src",
+        )
+        good_sib = arts.publish_bytes(
+            namespace=f"{rid}/sib_out", rel_path="metrics.json", run_id=rid,
+            kind="json_artifact", media_type="application/json", data=b'{"ok":true}',
+            origin="JOB_OUTPUT", job_id="gxj_sib_src",
+        )
+        bad_json_sib = arts.publish_bytes(
+            namespace=f"{rid}/sib_out", rel_path="corrupt.json", run_id=rid,
+            kind="json_artifact", media_type="application/json", data=b"<<<NOT VALID JSON>>>",
+            origin="JOB_OUTPUT", job_id="gxj_sib_src",
+        )
+        secret_sib = arts.publish_bytes(
+            namespace=f"{rid}/sib_out", rel_path="secret.json", run_id=rid,
+            kind="json_artifact", media_type="application/json", data=b'{"secret":1}',
+            origin="JOB_OUTPUT", job_id="gxj_sib_src",
+        )
+        from gx_core.p0 import manifest as p0_manifest
+        adm_doc = {
+            "schema": "gx.execution-manifest.admission/1",
+            "job_id": "gxj_sib_src", "run_id": rid,
+            "capability": {"id": "src-cap", "version": "1", "sha256": "0" * 64},
+            "inputs": [], "input_manifest": {"artifact_ref": in_man.artifact_ref, "sha256": in_man.sha256},
+            "parameters": {},
+            "output_declarations": [
+                {"name": "cohort.json", "kind": "candidate_cohort", "nature": "model_prediction"},
+                {"name": "metrics.json", "kind": "json_artifact", "nature": "model_prediction"},
+                {"name": "corrupt.json", "kind": "json_artifact", "nature": "model_prediction"},
+                {"name": "secret.json", "kind": "json_artifact", "nature": "model_prediction"},
+            ],
+        }
+        adm_sha = ids.sha256_of_obj(adm_doc)
+        comp_doc = {
+            "schema": "gx.execution-manifest.completion/1",
+            "job_id": "gxj_sib_src", "run_id": rid, "status": "SUCCEEDED",
+            "admission_sha256": adm_sha, "logs": [],
+            "outputs": [
+                {"output_name": "cohort.json", "declaration_name": "cohort.json", "nature": "model_prediction", "source_inputs": [],
+                 "artifact_ref": anchor_art.artifact_ref, "kind": "candidate_cohort",
+                 "sha256": anchor_art.sha256, "runner_sha256": anchor_art.sha256, "bytes": anchor_art.bytes},
+                {"output_name": "metrics.json", "declaration_name": "metrics.json", "nature": "model_prediction", "source_inputs": [],
+                 "artifact_ref": good_sib.artifact_ref, "kind": "json_artifact",
+                 "sha256": good_sib.sha256, "runner_sha256": good_sib.sha256, "bytes": good_sib.bytes},
+                {"output_name": "corrupt.json", "declaration_name": "corrupt.json", "nature": "model_prediction", "source_inputs": [],
+                 "artifact_ref": bad_json_sib.artifact_ref, "kind": "json_artifact",
+                 "sha256": bad_json_sib.sha256, "runner_sha256": bad_json_sib.sha256, "bytes": bad_json_sib.bytes},
+                {"output_name": "secret.json", "declaration_name": "secret.json", "nature": "model_prediction", "source_inputs": [],
+                 "artifact_ref": secret_sib.artifact_ref, "kind": "json_artifact",
+                 "sha256": secret_sib.sha256, "runner_sha256": secret_sib.sha256, "bytes": secret_sib.bytes},
+            ],
+        }
+        adm_json = ids.canonical_json(adm_doc)
+        comp_json = ids.canonical_json(comp_doc)
+        conn.execute(
+            "INSERT INTO jobs(job_id,run_id,capability_id,capability_version,env_id,status,idempotency_key,"
+            "submit_intent_json,scheduler_kind,input_manifest_ref,resources_json,preflight_json,"
+            "side_effect_status,timeout_seconds,staging_ref,reservation_ref,created_at,finished_at,outcome_json) "
+            "VALUES('gxj_sib_src',?,'src-cap','1','env','SUCCEEDED','idem_sib','{}','LOCAL',?,'{}','{}','APPLIED',30,'st','res','2026-12-14T00:00:00Z','2026-12-14T00:00:01Z',?)",
+            (rid, in_man.artifact_ref, ids.canonical_json({"outputs": comp_doc["outputs"]})),
+        )
+        conn.execute(
+            "INSERT INTO p0_execution_manifests(job_id,admission_json,admission_sha256,completion_json,completion_sha256) VALUES(?,?,?,?,?)",
+            ("gxj_sib_src", adm_json, adm_sha, comp_json, ids.sha256_of_obj(comp_doc)),
+        )
+        conn.commit()
+
+        # Negative #1: visible anchor, invisible secret target -> blocked & zero sibling leakage
+        ctx_invis = v6_method_context.MethodContext(
+            conn, rid, [anchor_art.artifact_ref],
+            visible_refs={anchor_art.artifact_ref, good_sib.artifact_ref},
+        )
+        with self.assertRaises(SchemaInvalid) as err_invis:
+            ctx_invis.sibling_job_output(anchor_art.artifact_ref, "secret.json", role="metrics")
+        self.assertEqual(err_invis.exception.details["reason"], "sibling_output_not_visible")
+        self.assertEqual(err_invis.exception.details["missing_role"], "metrics")
+        self.assertNotIn(secret_sib.artifact_ref, str(err_invis.exception))
+        self.assertNotIn("metrics.json", str(err_invis.exception))
+
+        # Bind through real v6_jobs.bind_inputs with a synthetic method declaring authorized_lookup on metrics
+        syn_manifest = {
+            "capability_id": "syn-sib-consumer",
+            "version": "1",
+            "entry": {"argv_template": ["{env.python}", "run.py", "--anchor", "{in.anchor}", "--metrics", "{in.metrics}"]},
+            "input_roles": {
+                "anchor": {"media_type": "application/json", "accepts": "JSON cohort"},
+                "metrics": {"media_type": "application/json", "accepts": "JSON metrics report"},
+            },
+            "outputs": [{"name": "out.json", "kind": "json_artifact"}],
+            "method_card": {"method": {"summary": "syn"}, "limitations": []},
+            "applicable_domain": {
+                "gx.method_contract/1": {
+                    "input_slots": {"metrics": {"authorized_lookup": True}},
+                }
+            },
+        }
+        syn_method = {"manifest": syn_manifest, "bundle": {"manifest": syn_manifest}}
+        def _bind_good(c, cap, refs, params):
+            m_ref = c.sibling_job_output(refs[0], "metrics.json", role="metrics")
+            return {"anchor": refs[0], "metrics": m_ref}, params
+        def _bind_corrupt(c, cap, refs, params):
+            m_ref = c.sibling_job_output(refs[0], "corrupt.json", role="metrics")
+            return {"anchor": refs[0], "metrics": m_ref}, params
+
+        g_in = [{"input_index": 0, "source_artifact_ref": anchor_art.artifact_ref,
+                 "upstream_node_id": "node_src", "consumption_path": "named_port", "upstream_output_name": "cohort.json"}]
+        bound_edges: dict = {}
+        with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=SimpleNamespace(bind=_bind_good, validate=None, science_contract=None)), \
+             mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
+            bound_map, _ = v6_jobs.bind_inputs(
+                conn, rid, "syn-sib-consumer@1", syn_method,
+                [anchor_art.artifact_ref], {}, writable=False,
+                visible_refs={anchor_art.artifact_ref, good_sib.artifact_ref, bad_json_sib.artifact_ref},
+                graph_inputs=g_in, bound_edges=bound_edges,
+                input_edges=[{"role": "anchor", "ref": anchor_art.artifact_ref, "seq": 0, "origin": "explicit"}],
+            )
+        self.assertEqual(bound_map["metrics"], good_sib.artifact_ref)
+        self.assertEqual(bound_edges["metrics"].origin, "sibling_job_output")
+        self.assertEqual(bound_edges["metrics"].consumption_path, "sibling_job_output")
+        self.assertEqual(bound_edges["metrics"].upstream_output_name, "metrics.json")
+        self.assertEqual(bound_edges["metrics"].upstream_node_id, "node_src")
+
+        # Negative #2: visible target with malformed non-JSON bytes on JSON port -> input_contract_mismatch!
+        with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=SimpleNamespace(bind=_bind_corrupt, validate=None, science_contract=None)), \
+             mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
+            with self.assertRaises(SchemaInvalid) as err_corrupt:
+                v6_jobs.bind_inputs(
+                    conn, rid, "syn-sib-consumer@1", syn_method,
+                    [anchor_art.artifact_ref], {}, writable=False,
+                    visible_refs={anchor_art.artifact_ref, good_sib.artifact_ref, bad_json_sib.artifact_ref},
+                    graph_inputs=g_in,
+                    input_edges=[{"role": "anchor", "ref": anchor_art.artifact_ref, "seq": 0, "origin": "explicit"}],
+                )
+        self.assertEqual(err_corrupt.exception.details.get("reason"), "input_contract_mismatch")
+
+        # 18d. Host-enforced disable_cross_node_reuse: validates bool in schema & isolates distinct graph nodes
+        #      even when caller omits independent_repeat OR explicitly passes independent_repeat=False.
+        no_reuse_manifest = {
+            **syn_manifest,
+            "applicable_domain": {"gx.method_contract/1": {"disable_cross_node_reuse": True}},
+        }
+        self.assertEqual(capability_contract.method_contract_problems(no_reuse_manifest), [])
+        bad_reuse_manifest = {
+            **syn_manifest,
+            "applicable_domain": {"gx.method_contract/1": {"disable_cross_node_reuse": "yes"}},
+        }
+        self.assertTrue(capability_contract.method_contract_problems(bad_reuse_manifest))
+
+        base_id = {"version": 2, "randomness": [{"mode": "deterministic"}], "program_sha256": "a" * 64}
+        node_a_omit = {"node_id": "node_a", "run_id": rid, "branch_id": "br_1", "spec_json": json.dumps({})}
+        node_b_omit = {"node_id": "node_b", "run_id": rid, "branch_id": "br_1", "spec_json": json.dumps({})}
+        node_a_false = {"node_id": "node_a", "run_id": rid, "branch_id": "br_1", "spec_json": json.dumps({"independent_repeat": False})}
+        node_b_false = {"node_id": "node_b", "run_id": rid, "branch_id": "br_1", "spec_json": json.dumps({"independent_repeat": False})}
+
+        # Without disable_cross_node_reuse -> identical scope across nodes (allows reuse)
+        self.assertEqual(
+            v6_jobs._reuse_scope(conn, node_a_omit, [], base_id, method_manifest=syn_manifest),
+            v6_jobs._reuse_scope(conn, node_b_omit, [], base_id, method_manifest=syn_manifest),
+        )
+        # With disable_cross_node_reuse=True -> distinct independent_node even when independent_repeat omitted or False!
+        sc_a1 = v6_jobs._reuse_scope(conn, node_a_omit, [], base_id, method_manifest=no_reuse_manifest)
+        sc_b1 = v6_jobs._reuse_scope(conn, node_b_omit, [], base_id, method_manifest=no_reuse_manifest)
+        self.assertEqual(sc_a1, {"independent_node": "node_a"})
+        self.assertEqual(sc_b1, {"independent_node": "node_b"})
+        self.assertNotEqual(sc_a1, sc_b1)
+        sc_a2 = v6_jobs._reuse_scope(conn, node_a_false, [], base_id, method_manifest=no_reuse_manifest)
+        sc_b2 = v6_jobs._reuse_scope(conn, node_b_false, [], base_id, method_manifest=no_reuse_manifest)
+        self.assertEqual(sc_a2, {"independent_node": "node_a"})
+        self.assertEqual(sc_b2, {"independent_node": "node_b"})
+
 
 if __name__ == "__main__":
     unittest.main()

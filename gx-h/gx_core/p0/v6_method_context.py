@@ -51,6 +51,7 @@ class MethodContext:
         self._refs = set(refs)
         self._visible_refs = visible_refs
         self.matched_refs = set()
+        self.sibling_lookups: dict[str, dict] = {}
         self.published_refs = set()
         self.condition_inputs = {}
         self._assets = ArtifactService(conn)
@@ -170,6 +171,115 @@ class MethodContext:
         self._refs.update(item["artifact_ref"] for item in frozen.values())
         self._verified_outputs.add((ref, capability))
         return row, frozen
+
+    def sibling_job_output(self, anchor_ref: str, output_name: str, *, role: str | None = None) -> str:
+        """Sanctioned read-only lookup of one exact named sibling output from the same SUCCEEDED Job.
+
+        Verifies:
+          1. `anchor_ref` is assigned to this invocation (`self._refs`) and visible in this decision.
+          2. `anchor_ref` belongs to a single immutable `SUCCEEDED` Job in the current run whose
+             published record and runner digest match `anchor_ref`.
+          3. `output_name` resolves uniquely on that same Job with matching runner/published digests.
+          4. The target artifact itself is visible to this caller and passes content integrity check.
+
+        Never enumerates sibling outputs on failure; raises a structured missing-role SchemaInvalid
+        so the caller supplies the missing role explicitly.
+        """
+        from . import v62_outputs
+        missing_role = role or output_name
+        if not isinstance(anchor_ref, str) or not anchor_ref.strip() or not isinstance(output_name, str) or not output_name.strip():
+            raise SchemaInvalid(
+                f"Supply explicit artifact for role {missing_role!r}",
+                details={"reason": "missing_sibling_output", "missing_role": missing_role, "output_name": output_name},
+            )
+        anchor_row = self.describe(anchor_ref)
+        if callable(self._visible_refs):
+            self._visible_refs = self._visible_refs()
+        visible = set(self._visible_refs or ())
+        if anchor_ref not in visible:
+            raise SchemaInvalid(
+                f"Anchor artifact is outside caller visibility; supply explicit artifact for role {missing_role!r}",
+                details={"reason": "anchor_not_visible", "missing_role": missing_role, "anchor_ref": anchor_ref},
+            )
+        if anchor_row["origin"] != "JOB_OUTPUT" or not anchor_row["job_id"]:
+            raise SchemaInvalid(
+                f"Anchor artifact is not a Job output; supply explicit artifact for role {missing_role!r}",
+                details={"reason": "anchor_not_job_output", "missing_role": missing_role, "anchor_ref": anchor_ref},
+            )
+        job_id = anchor_row["job_id"]
+        receipt = manifest.read_manifest(self._conn, job_id)
+        admitted, completed = receipt.get("admission"), receipt.get("completion")
+        if not admitted or admitted.get("run_id") != self._run or not completed or completed.get("status") != "SUCCEEDED":
+            raise SchemaInvalid(
+                f"Anchor Job is not a completed successful Job in this run; supply explicit artifact for role {missing_role!r}",
+                details={"reason": "anchor_job_not_succeeded", "missing_role": missing_role, "anchor_ref": anchor_ref},
+            )
+        recorded, _ = v62_outputs.recorded_outputs(
+            self._conn, self._run, job_id, record=receipt, check_publications=True,
+        )
+        anchor_ok = any(
+            item.get("artifact_ref") == anchor_ref
+            and item.get("sha256") == anchor_row["sha256"]
+            and item.get("runner_sha256", item.get("sha256")) == anchor_row["sha256"]
+            for item in recorded
+        )
+        if not anchor_ok:
+            raise SchemaInvalid(
+                f"Anchor artifact does not match the immutable Job completion record; supply explicit artifact for role {missing_role!r}",
+                details={"reason": "anchor_digest_mismatch", "missing_role": missing_role, "anchor_ref": anchor_ref},
+            )
+        matches = [
+            item for item in recorded
+            if item.get("output_name") == output_name
+            and item.get("runner_sha256", item.get("sha256")) == item.get("sha256")
+        ]
+        if len(matches) != 1:
+            raise SchemaInvalid(
+                f"Required sibling output {output_name!r} is missing or ambiguous; supply explicit artifact for role {missing_role!r}",
+                details={
+                    "reason": "missing_or_ambiguous_sibling_output",
+                    "missing_role": missing_role,
+                    "output_name": output_name,
+                    "anchor_ref": anchor_ref,
+                },
+            )
+        target = matches[0]
+        target_ref = target["artifact_ref"]
+        if target_ref not in visible:
+            raise SchemaInvalid(
+                f"Required sibling output {output_name!r} is not visible in this scope; supply explicit artifact for role {missing_role!r}",
+                details={
+                    "reason": "sibling_output_not_visible",
+                    "missing_role": missing_role,
+                    "output_name": output_name,
+                    "anchor_ref": anchor_ref,
+                },
+            )
+        target_row = self._assets.describe(target_ref)
+        if (
+            target_row["run_id"] != self._run
+            or target_row["sha256"] != target["sha256"]
+            or not self._assets.verify(target_ref)["ok"]
+        ):
+            raise SchemaInvalid(
+                f"Required sibling output {output_name!r} failed publication integrity check; supply explicit artifact for role {missing_role!r}",
+                details={
+                    "reason": "sibling_output_integrity_mismatch",
+                    "missing_role": missing_role,
+                    "output_name": output_name,
+                    "anchor_ref": anchor_ref,
+                },
+            )
+        self._refs.add(target_ref)
+        self.matched_refs.add(target_ref)
+        self.sibling_lookups[target_ref] = {
+            "anchor_ref": anchor_ref,
+            "job_id": job_id,
+            "output_name": output_name,
+            "target_sha256": target["sha256"],
+            "resolution_source": "sibling_job_output",
+        }
+        return target_ref
 
     def publish_json(self, folder, kind, value, *, source_refs=None, source_role="method_input"):
         if not self._writable:

@@ -1786,7 +1786,7 @@ def check_artifact_consumable(
             upstream_node_id
             and sibling_eligible_count == 0
             and all_siblings_confirmed_refuted
-            and consumption_path in ("named_port", "default_result_ref")
+            and consumption_path in ("named_port", "default_result_ref", "sibling_job_output")
         ):
             details["reason"] = "upstream_zero_eligible"
             raise UpstreamEmptySkip(msg, details=details)

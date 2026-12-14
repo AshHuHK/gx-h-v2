@@ -480,10 +480,14 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
             keep = {old: new for new, old in enumerate(i for i, v in enumerate(inputs) if v is not None)}
             inputs = [inputs[i] for i in keep]
             ports = [{"index": keep[p["index"]], "output": p["output"]} for p in ports if p["index"] in keep]
+        from ..capabilities import contract as capability_contract
+        step_disable_reuse = capability_contract.manifest_disable_cross_node_reuse(
+            (registry.candidate(conn, cap) or {}).get("manifest")
+        )
         ops.append({"op": "add_node", "node": alias[step["slot"]], "branch": branch,
                     "capability": cap, "parameters": step["parameters"], "inputs": inputs,
                     "depends_on": [alias[d] for d in step["depends_on"] if d != skipped], "question": step["question"],
-                    **({"independent_repeat": True} if repeat or definition.get("evaluation",{}).get("step") == step["slot"] or (calibration and step["slot"] == calibration["step"]) else {}),
+                    **({"independent_repeat": True} if repeat or step_disable_reuse or definition.get("evaluation",{}).get("step") == step["slot"] or (calibration and step["slot"] == calibration["step"]) else {}),
                     **({"recipe_decision": {"recipe": reference, "digest": row["digest"], "step": step["slot"]}}
                        if staged or definition.get("macro") or (point and point["step"] == step["slot"]) else {}),
                     **({"input_ports": ports} if ports else {})})

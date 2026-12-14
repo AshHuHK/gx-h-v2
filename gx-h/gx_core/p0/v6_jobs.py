@@ -8,7 +8,7 @@ from functools import cache, lru_cache
 import json
 import stat
 
-from ..capabilities import environments, input_domain, manifest, registry, shipped, storage
+from ..capabilities import contract as capability_contract, environments, input_domain, manifest, registry, shipped, storage
 from ..domain import clock, ids, machines
 from ..errors import (
     ApprovalRequired,
@@ -242,14 +242,14 @@ def _ordered_roles(method, bound):
 
 
 def _explicit_bound_ports(method, actual_bindings, edge_origins):
-    """Select explicitly caller-supplied bound ports by edge provenance (no artifact value counting)."""
+    """Select explicitly caller-supplied AND sibling_job_output bound ports for full port-contract validation."""
     if not isinstance(actual_bindings, dict) or not actual_bindings:
         return [], []
     bound_roles: list[str] = []
     bound_refs: list[str] = []
     for role in _ordered_roles(method, actual_bindings):
         origin = (edge_origins or {}).get(role, "explicit")
-        if origin != "explicit":
+        if origin not in ("explicit", "sibling_job_output"):
             continue
         bound_roles.append(role)
         bound_refs.append(actual_bindings[role])
@@ -819,10 +819,11 @@ def method_identity(conn, run_id, cap, method, entries, params, *, science_contr
     return identity
 
 
-def _reuse_scope(conn, node, refs, identity):
+def _reuse_scope(conn, node, refs, identity, *, method_manifest=None):
     """Public Run originals can move between seats. A derived or private input stays within its branch."""
     spec = json.loads(node["spec_json"])
-    if (spec.get("independent_repeat") or any(rule["mode"] == "unknown" for rule in identity["randomness"])
+    disable_reuse = capability_contract.manifest_disable_cross_node_reuse(method_manifest)
+    if (spec.get("independent_repeat") or disable_reuse or any(rule["mode"] == "unknown" for rule in identity["randomness"])
             or identity.get("required_data_sha256", {}) is None or identity["program_sha256"] is None):
         return {"independent_node": node["node_id"]}
     module = conn.execute("SELECT grant_json FROM v62_modules WHERE run_id=? AND branch_id=?",
@@ -863,16 +864,30 @@ class InputEdge:
         return {field: value for field, value in vars(self).items() if value is not None}
 
 
-def _selection_edges(bound, occurrences, projections, selected):
+def _selection_edges(bound, occurrences, projections, selected, sibling_lookups=None):
     """Where each bound input came from among the inputs of its node.
 
     A method that states the position of an input has its edge from that position. An input that is named by its
     artifact alone is read as bindings were before they stated positions (upcasters.edge_by_value).
+    A sibling_job_output lookup records its real upstream job/output provenance rather than direct_artifact_ref.
     """
     by_index = {edge["input_index"]: edge for edge in occurrences or ()}
+    sib_map = sibling_lookups if isinstance(sibling_lookups, dict) else {}
     edges = {}
     for role, artifact in bound.items():
         source = projections.get(role, {}).get("source_ref", artifact)
+        sib = sib_map.get(str(source))
+        if isinstance(sib, dict):
+            anchor_edge = upcasters.edge_by_value(sib["anchor_ref"], by_index.values())
+            edge = {
+                "source_artifact_ref": str(source),
+                "consumption_path": "sibling_job_output",
+                "upstream_output_name": sib.get("output_name"),
+            }
+            if anchor_edge.get("upstream_node_id"):
+                edge["upstream_node_id"] = anchor_edge["upstream_node_id"]
+            edges[role] = dict(edge, role=role)
+            continue
         selection = selected.get(role, source)
         index = getattr(selection, "input_index", None)
         if index in by_index and by_index[index]["source_artifact_ref"] == source and selection == source:
@@ -987,7 +1002,9 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
             for role, ref_val in bound.items():
                 ref_str = str(ref_val)
                 slot = mc.slot(role)
-                if (ref_str in ctx.matched_refs or ref_str in ctx.published_refs) and ref_str not in orig_refs:
+                if ref_str in ctx.sibling_lookups and ref_str not in orig_refs:
+                    edge_origins[role] = "sibling_job_output"
+                elif (ref_str in ctx.matched_refs or ref_str in ctx.published_refs) and ref_str not in orig_refs:
                     edge_origins[role] = "authorized_lookup"
                 elif (
                     len(bound) > len(refs)
@@ -1023,7 +1040,8 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
         from . import prerequisites
         prerequisites.validate_port_contracts(conn, run_id, cap, declared, eff_roles, eff_refs, {})
     from . import consumption_gate
-    origins = _selection_edges(bound, graph_inputs, condition_inputs or {}, selected)
+    sibling_lookups = ctx.sibling_lookups if (provider and provider.bind) else {}
+    origins = _selection_edges(bound, graph_inputs, condition_inputs or {}, selected, sibling_lookups=sibling_lookups)
     bound = {role: str(ref) for role, ref in bound.items()}
     edges = {
         role: replace(
@@ -1320,15 +1338,16 @@ def _compile(conn, node, refs, *, graph_inputs=None):
     goal_plugins.check_method_verifier_closure(
         conn, node["run_id"], cap, method.get("manifest") if isinstance(method, dict) else None, module_binding=local,
     )
+    disable_reuse = capability_contract.manifest_disable_cross_node_reuse(method["manifest"])
     if identity["version"] == 2:
-        identity.update(_reuse_scope(conn, node, refs, identity))
+        identity.update(_reuse_scope(conn, node, refs, identity, method_manifest=method["manifest"]))
         # A branch-local digest alone can alias two distinct observation objects.
         # Pin both previews and replacements, so the same publication still reuses.
         if "private_branch" in identity and any(
                 "observable" in metric and "conditions" in metric
                 for out in method["manifest"]["outputs"] for metric in out.get("metric_specs", {}).values()):
             identity["observation_inputs"] = inputs
-    elif spec.get("independent_repeat"):
+    elif spec.get("independent_repeat") or disable_reuse:
         identity["independent_node"] = node["node_id"]
     if condition_inputs and "public_inputs" in identity:
         slices = {pin["source_ref"]: pin["slice_sha256"] for pin in condition_inputs.values()}
@@ -1339,7 +1358,7 @@ def _compile(conn, node, refs, *, graph_inputs=None):
             identity["independent_node"] = node["node_id"]
     requested_manifest_ref = inputs_ref
     original = None
-    if cap in PUBLICATION_ORIGINAL_METHODS and identity["version"] == 2 and not spec.get("independent_repeat"):
+    if cap in PUBLICATION_ORIGINAL_METHODS and identity["version"] == 2 and not spec.get("independent_repeat") and not disable_reuse:
         original = _original_receipt(conn, node, inputs["candidates"], identity)
         if original:
             # The physical execution used the prior search page. Preserve both selections

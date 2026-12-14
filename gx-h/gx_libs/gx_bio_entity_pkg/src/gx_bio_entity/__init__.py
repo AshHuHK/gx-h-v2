@@ -19,7 +19,7 @@ VERSION = "1.0.0"
 OPERATOR_VERSION = "gx.bio_entity/1.0.0"
 UNIFIED_API_VERSION = "2.0.0"
 
-from .bundle import CovalentConnection, EntityBundle, MolecularInstance, ResidueDetail, parse_structure
+from .bundle import CovalentConnection, EntityBundle, MolecularInstance, ResidueDetail, parse_structure, parse_structure_bytes
 from .ccd_chem import build_dehydrated_ccd_block
 from .select import (
     BoundEntity,
@@ -64,6 +64,13 @@ from .facade import (
     prepare_target_inputs,
     reconcile_and_handoff,
 )
+from .parts import (
+    assess_refolded_complex,
+    format_assessment_payloads,
+    normalize_cohort_candidates,
+    prepare_design_target,
+    resolve_assessment_inputs,
+)
 from .lineage import (
     append_lineage_chain,
     architecture_ecosystem,
@@ -84,6 +91,7 @@ __all__ = [
     "MolecularInstance",
     "EntityBundle",
     "parse_structure",
+    "parse_structure_bytes",
     "build_dehydrated_ccd_block",
     "BoundEntity",
     "BoundSelection",
@@ -118,6 +126,11 @@ __all__ = [
     "extract_chemistry_and_thresholds",
     "prepare_target_inputs",
     "reconcile_and_handoff",
+    "prepare_design_target",
+    "resolve_assessment_inputs",
+    "assess_refolded_complex",
+    "format_assessment_payloads",
+    "normalize_cohort_candidates",
     "append_lineage_chain",
     "architecture_ecosystem",
     "infer_architecture_family",

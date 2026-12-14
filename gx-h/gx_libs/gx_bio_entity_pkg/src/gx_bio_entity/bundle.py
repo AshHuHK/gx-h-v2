@@ -609,10 +609,16 @@ def _read_gemmi_structure(p: Path) -> gemmi.Structure:
         return gemmi.make_structure_from_block(blk)
 
 
-def parse_structure(path: str | Path, *, model_name: str | None = None) -> EntityBundle:
-    """Parse PDB or mmCIF (including .gz) into an immutable EntityBundle via Gemmi."""
-    p = Path(path)
-    st = _read_gemmi_structure(p)
+def _build_entity_bundle(
+    st: gemmi.Structure,
+    *,
+    path_label: str,
+    fmt: str,
+    digest: str,
+    model_name: str | None = None,
+    nmr_rep: str | None = None,
+    parent_comp_map: dict[str, str] | None = None,
+) -> EntityBundle:
     if len(st) > 0:
         has_subchains = any(
             bool((res.subchain or "").strip())
@@ -622,14 +628,11 @@ def parse_structure(path: str | Path, *, model_name: str | None = None) -> Entit
         if not has_subchains:
             st.setup_entities()
             st.assign_subchains(force=False)
-    low_name = p.name.lower()
-    fmt = "cif" if (low_name.endswith((".cif", ".mmcif", ".cif.gz", ".mmcif.gz"))) else "pdb"
-    digest = _sha256_file(p)
     connections = _extract_connections(st)
     n_models = len(st)
     if n_models == 0:
         return EntityBundle(
-            path=str(p),
+            path=path_label,
             format=fmt,
             sha256=digest,
             instances=(),
@@ -653,19 +656,18 @@ def parse_structure(path: str | Path, *, model_name: str | None = None) -> Entit
             else:
                 sel_source = "ensemble_no_representative"
         else:
-            rep = _detect_nmr_representative_model(p, fmt)
-            matched = next((st[i] for i in range(n_models) if str(getattr(st[i], "num", i + 1)) == rep), None) if rep else None
+            matched = next((st[i] for i in range(n_models) if str(getattr(st[i], "num", i + 1)) == nmr_rep), None) if nmr_rep else None
             if matched is not None:
                 chosen_model = matched
                 sel_source = "_pdbx_nmr_representative.conformer_id"
             else:
                 sel_source = "ensemble_no_representative"
 
-    parent_comp_map = _extract_parent_comp_map(p, fmt)
+    pcm = parent_comp_map or {}
     instances, water_count, total_non_finite = _extract_model_instances(
         chosen_model,
         connections=connections,
-        parent_comp_map=parent_comp_map,
+        parent_comp_map=pcm,
     )
     ensemble_models: list[tuple[str, tuple[MolecularInstance, ...]]] = []
     if sel_source == "ensemble_no_representative":
@@ -674,12 +676,12 @@ def parse_structure(path: str | Path, *, model_name: str | None = None) -> Entit
             m_insts, _, _ = _extract_model_instances(
                 m,
                 connections=connections,
-                parent_comp_map=parent_comp_map,
+                parent_comp_map=pcm,
             )
             ensemble_models.append((str(getattr(m, "num", i + 1)), m_insts))
 
     return EntityBundle(
-        path=str(p),
+        path=path_label,
         format=fmt,
         sha256=digest,
         instances=instances,
@@ -690,4 +692,51 @@ def parse_structure(path: str | Path, *, model_name: str | None = None) -> Entit
         selected_model_name=str(getattr(chosen_model, "num", 1)),
         model_selection_source=sel_source,
         ensemble_models=tuple(ensemble_models),
+    )
+
+
+def parse_structure_bytes(
+    data: bytes,
+    *,
+    fmt: str = "mmcif",
+    model_name: str | None = None,
+    source_label: str = "<memory>",
+) -> EntityBundle:
+    """Parse PDB or mmCIF bytes (including .gz) strictly in memory via Gemmi (zero disk I/O)."""
+    f = str(fmt or "mmcif").strip().lower()
+    raw = data
+    if f.endswith("gz"):
+        import gzip
+        raw = gzip.decompress(data)
+    text = raw.decode("utf-8", errors="replace")
+    is_cif = f in ("mmcif", "cif", "mmcif_gz", "cif.gz")
+    norm_fmt = "cif" if is_cif else "pdb"
+    if is_cif:
+        doc = gemmi.cif.read_string(text)
+        st = gemmi.make_structure_from_block(doc.sole_block())
+    else:
+        st = gemmi.read_pdb_string(text)
+    digest = hashlib.sha256(data).hexdigest()
+    return _build_entity_bundle(
+        st, path_label=source_label, fmt=norm_fmt, digest=digest, model_name=model_name,
+    )
+
+
+def parse_structure(path: str | Path, *, model_name: str | None = None) -> EntityBundle:
+    """Parse PDB or mmCIF (including .gz) into an immutable EntityBundle via Gemmi."""
+    p = Path(path)
+    st = _read_gemmi_structure(p)
+    low_name = p.name.lower()
+    fmt = "cif" if (low_name.endswith((".cif", ".mmcif", ".cif.gz", ".mmcif.gz"))) else "pdb"
+    digest = _sha256_file(p)
+    nmr_rep = _detect_nmr_representative_model(p, fmt) if len(st) > 1 and model_name is None else None
+    parent_comp_map = _extract_parent_comp_map(p, fmt) if len(st) > 0 else {}
+    return _build_entity_bundle(
+        st,
+        path_label=str(p),
+        fmt=fmt,
+        digest=digest,
+        model_name=model_name,
+        nmr_rep=nmr_rep,
+        parent_comp_map=parent_comp_map,
     )

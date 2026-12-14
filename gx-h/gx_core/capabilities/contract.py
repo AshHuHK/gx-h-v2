@@ -224,6 +224,13 @@ def manifest_runtime_dependencies_decl(method_manifest: Mapping[str, Any]) -> di
     return out if (out["requirements"] or out["content_digest_packages"] or out.get("source_digest_key")) else None
 
 
+def manifest_disable_cross_node_reuse(method_manifest: Mapping[str, Any] | None) -> bool:
+    """Return True when signed `gx.method_contract/1.disable_cross_node_reuse` forbids cross-node reuse."""
+    if not isinstance(method_manifest, Mapping):
+        return False
+    return manifest_contract_decl(method_manifest).get("disable_cross_node_reuse") is True
+
+
 def manifest_verifier_decl(method_manifest: Mapping[str, Any]) -> dict[str, str | None] | None:
     """Read optional signed verifier declaration under applicable_domain['gx.method_contract/1']['verifier']."""
     decl = manifest_contract_decl(method_manifest)
@@ -270,13 +277,15 @@ def method_contract_problems(
     if not isinstance(argv, list) or not all(isinstance(token, str) for token in argv):
         return [*found, f"applicable_domain.{METHOD_CONTRACT_KEY}: resolving input roles requires manifest.entry.argv_template (array of strings)"]
     roles = set(manifest_mod.ordered_input_roles(document))
-    allowed_keys = {"input_slots", "inputs_json_format", "verifier", "runtime_dependencies"}
+    allowed_keys = {"input_slots", "inputs_json_format", "verifier", "runtime_dependencies", "disable_cross_node_reuse"}
     for path, block in locations:
         if not isinstance(block, Mapping):
             found.append(f"{path}: expected an object")
             continue
         for unknown in sorted(set(block) - allowed_keys):
             found.append(f"{path}.{unknown}: unknown field")
+        if "disable_cross_node_reuse" in block and type(block["disable_cross_node_reuse"]) is not bool:
+            found.append(f"{path}.disable_cross_node_reuse: expected a boolean")
         if "inputs_json_format" in block:
             fmt = block["inputs_json_format"]
             if fmt not in ("object", "ordered_array"):
@@ -957,6 +966,22 @@ def wrap_legacy_hooks(contract: MethodContract, hooks: Any) -> Callable[..., tup
             if not isinstance(condition_inputs, Mapping):
                 condition_inputs = {}
 
+            sibling_lookups = getattr(ctx, "sibling_lookups", None)
+            if not isinstance(sibling_lookups, Mapping):
+                sibling_lookups = {}
+            def _authorized_edge(role_name: str, r_str: str) -> NamedInputEdge:
+                sib = sibling_lookups.get(r_str)
+                if isinstance(sib, Mapping):
+                    return NamedInputEdge(
+                        role=role_name,
+                        ref=r_str,
+                        output=sib.get("output_name"),
+                        seq=-1,
+                        origin="sibling_job_output",
+                        source_ref=sib.get("anchor_ref"),
+                    )
+                return NamedInputEdge(role=role_name, ref=r_str, output=None, seq=-1, origin="authorized_lookup")
+
             result: dict[str, NamedInputEdge] = {}
             for role, ref in bound_map.items():
                 ref_str = str(ref)
@@ -1017,7 +1042,7 @@ def wrap_legacy_hooks(contract: MethodContract, hooks: Any) -> Callable[..., tup
                                 "bound_ref": ref_str,
                             },
                         )
-                    result[role] = NamedInputEdge(role=role, ref=ref_str, output=None, seq=-1, origin="authorized_lookup")
+                    result[role] = _authorized_edge(role, ref_str)
                 else:
                     if (
                         slot is not None
@@ -1054,7 +1079,7 @@ def wrap_legacy_hooks(contract: MethodContract, hooks: Any) -> Callable[..., tup
                                 "bound_ref": ref_str,
                             },
                         )
-                    result[role] = NamedInputEdge(role=role, ref=ref_str, output=None, seq=-1, origin="authorized_lookup")
+                    result[role] = _authorized_edge(role, ref_str)
 
             dropped = [role for role, edge in by_role.items() if edge.origin == "explicit" and role not in result]
             if dropped:

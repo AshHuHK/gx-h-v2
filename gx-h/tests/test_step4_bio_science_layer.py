@@ -271,6 +271,25 @@ class Step4BioScienceLayerTests(unittest.TestCase):
             self.assertEqual(vdecl["id"], "org.gx.bio.structure_verifier/1")
             self.assertEqual(vdecl["digest"], expected_dig)
 
+        # 4. Exercise real v6_method_context dependencies callback signature (capability, executable, *, probe=...)
+        nac_pkg = by_id_ver[("org.gx.model-nacraft", "1.0.0")]
+        for cap_id in ("nacraft-aptamer-design@1", "nacraft-protein-design@1"):
+            gm = nac_pkg.contributions.goal_methods[cap_id]
+            self.assertIsNotNone(gm.dependencies)
+            captured = {}
+
+            def _fake_probe(interp, reqs, *, source_digest_key=None, content_digest_packages=()):
+                captured["interp"] = interp
+                captured["reqs"] = dict(reqs)
+                captured["cdigs"] = list(content_digest_packages)
+                return {"gx-bio-entity": "1.0.0", "package_content_sha256:gx-bio-entity": sha_venv}
+
+            dep_vals = gm.dependencies(cap_id, venv_py, probe=_fake_probe)
+            self.assertEqual(captured["interp"], venv_py)
+            self.assertIn("gx-bio-entity", captured["reqs"])
+            self.assertIn("gx-bio-entity", captured["cdigs"])
+            self.assertEqual(dep_vals["package_content_sha256:gx-bio-entity"], sha_venv)
+
     def test_02_subchains_pq_distinct_in_input_geometry_and_handoff(self):
         with tempfile.TemporaryDirectory() as tmp:
             cif = Path(tmp) / "subchains_pq.cif"
@@ -362,6 +381,27 @@ class Step4BioScienceLayerTests(unittest.TestCase):
             iface = gbe.compute_interface_metrics(sel)
             self.assertEqual(iface["cross_interface_severe_clashes"], 0)
             self.assertGreater(iface["min_heavy_atom_dist_A"], 14.0)
+
+            # Pure ligand-only coordinate file (zero polymers, e.g. intact ATP reference PDB)
+            # binds its ligand target naturally when no TargetSpec/target_chain is supplied.
+            import gemmi
+            atp_only = Path(tmp) / "atp_only.pdb"
+            st = gemmi.Structure()
+            mdl = gemmi.Model(1)
+            ch = gemmi.Chain("A")
+            res = gemmi.Residue()
+            res.name, res.het_flag, res.seqid, res.subchain = "ATP", "H", gemmi.SeqId(1, " "), "A"
+            for i, (el, nm) in enumerate((("P", "PA"), ("O", "O1A"), ("C", "C1'"), ("N", "N9"))):
+                a = gemmi.Atom()
+                a.name, a.element, a.pos, a.occ, a.b_iso = nm, gemmi.Element(el), gemmi.Position(i * 1.4, 0.0, 0.0), 1.0, 20.0
+                res.add_atom(a)
+            ch.add_residue(res)
+            mdl.add_chain(ch)
+            st.add_model(mdl)
+            st.setup_entities()
+            st.write_pdb(str(atp_only))
+            prep_lig = gbe.prepare_target_inputs(structure_path=atp_only)
+            self.assertEqual(prep_lig["target_entities"], [("ccd", "ATP")])
 
             # Also verify RFDpoly 1.1.0 build_fold_requests_bio_entity with chain-only B + C keeps ATP & GOL distinct and drops X!
             sys.path.insert(0, str(RFDPOLY11_DIR / "job-scripts"))

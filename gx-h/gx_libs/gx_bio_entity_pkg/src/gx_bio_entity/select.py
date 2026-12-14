@@ -629,16 +629,32 @@ def select_bound_entities(
                                 "res_seq": inst.seq_num,
                             })
         else:
-            # Default: all polymer subchains only (NEVER drag in unbound bystander ligands!)
-            for inst in bundle.polymers():
-                specs.append({
-                    "role": "receptor",
-                    "entity_kind": "polymer",
-                    "polymer_type": inst.polymer_type,
-                    "chain_id": inst.auth_asym_id,
-                    "source_chain_id": inst.auth_asym_id,
-                    "label_asym_id": inst.label_asym_id,
-                })
+            # Default: all polymer subchains only (NEVER drag in unbound bystander ligands!).
+            # Only when the structure contains NO polymers at all (pure ligand coordinate file,
+            # e.g., an authentic ATP reference PDB/mmCIF), bind its non-water ligands as targets.
+            polys = bundle.polymers()
+            if polys:
+                for inst in polys:
+                    specs.append({
+                        "role": "receptor",
+                        "entity_kind": "polymer",
+                        "polymer_type": inst.polymer_type,
+                        "chain_id": inst.auth_asym_id,
+                        "source_chain_id": inst.auth_asym_id,
+                        "label_asym_id": inst.label_asym_id,
+                    })
+            else:
+                for inst in bundle.ligands():
+                    specs.append({
+                        "role": "receptor",
+                        "entity_kind": "ligand",
+                        "polymer_type": None,
+                        "chain_id": inst.auth_asym_id,
+                        "source_chain_id": inst.auth_asym_id,
+                        "label_asym_id": inst.label_asym_id,
+                        "ccd_codes": [inst.comp_id],
+                        "res_seq": inst.seq_num,
+                    })
 
     used_keys: set[str] = set()
     matched_rows: list[tuple[dict[str, Any], MolecularInstance | None, str | None]] = []

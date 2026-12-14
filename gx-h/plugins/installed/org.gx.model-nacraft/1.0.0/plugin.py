@@ -284,7 +284,7 @@ def _project_summary(content):
     }
 
 
-def _nacraft_dependencies(executable, probe):
+def _nacraft_dependencies(capability, executable, *, probe):
     return probe(
         executable,
         {"gx-bio-entity": ">=1.0.0", "gemmi": ">=0.7.0", "numpy": ">=1.24"},

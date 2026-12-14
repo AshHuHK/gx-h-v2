@@ -1,0 +1,165 @@
+"""Unified all-modality structural-biology OutputVerifier (`org.gx.bio.structure_verifier/2`).
+
+Strict GX in-process sandbox compliance:
+  - Imports ONLY Python standard library.
+  - Reads ONLY exact declared admission input slots (`target_spec`, `evaluation_criteria`,
+    `reference_structure` / `structure`) via read-only `MethodContext(writable=False)` (`describe`,
+    `read_bytes(..., expected_sha256=...)`, `read_json`) — ZERO role substring scanning!
+  - Passes host-supplied authoritative frozen `contracts/science_io.schema.json` + single-source
+    `pkg_digest_helper` directly to isolated `python -I -B -m gx_bio_entity.verify_cli`.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Mapping
+
+VERIFIER_ID = "org.gx.bio.structure_verifier/2"
+OPERATOR_VERSION = "org.gx.bio-verifier/2.0.0"
+
+_TARGET_SPEC_SLOTS = frozenset({"target_spec"})
+_CRITERIA_SLOTS = frozenset({"evaluation_criteria", "criteria"})
+_REF_STRUCTURE_SLOTS = frozenset({
+    "reference_structure",
+    "input_structure",
+    "target_structure",
+    "parent_structure",
+    "candidate_structure",
+    "structure",
+})
+
+
+def _declared_slot_names(manifest_doc: Mapping[str, Any] | None) -> set[str] | None:
+    if not isinstance(manifest_doc, Mapping):
+        return None
+    raw = manifest_doc.get("inputs")
+    if isinstance(raw, list):
+        names = {
+            str(item.get("role") or item.get("name") or "").strip()
+            for item in raw
+            if isinstance(item, Mapping)
+        }
+        names.discard("")
+        return names or None
+    if isinstance(raw, Mapping):
+        names = {str(k).strip() for k in raw.keys() if str(k).strip()}
+        return names or None
+    return None
+
+
+def _exact_admission_input(
+    admission: Mapping[str, Any] | None,
+    allowed_roles: frozenset[str],
+    declared_slots: set[str] | None,
+) -> Mapping[str, Any] | None:
+    if not isinstance(admission, Mapping):
+        return None
+    for inp in admission.get("inputs") or ():
+        if not isinstance(inp, Mapping):
+            continue
+        role = str(inp.get("role") or "").strip()
+        if not role or role not in allowed_roles:
+            continue
+        if declared_slots is not None and role not in declared_slots:
+            continue
+        if inp.get("artifact_ref"):
+            return inp
+    return None
+
+
+def _suffix_for_structure(info: Mapping[str, Any]) -> str:
+    rel = str(info.get("rel_path") or "").lower()
+    for ext in (".cif.gz", ".mmcif.gz", ".cif", ".mmcif", ".pdb.gz", ".pdb"):
+        if rel.endswith(ext):
+            return ext
+    mt = str(info.get("media_type") or "").lower()
+    if "cif" in mt:
+        return ".cif"
+    return ".pdb"
+
+
+def _evaluate(
+    *,
+    job_id: str,
+    run_id: str,
+    capability: str,
+    staged_files: Mapping[str, tuple[Path, str]],
+    admission: Mapping[str, Any] | None = None,
+    manifest_doc: Mapping[str, Any] | None = None,
+    ctx: Any = None,
+    contract_schemas: Mapping[str, Any] | None = None,
+    pkg_digest_helper: Mapping[str, Any] | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    declared_slots = _declared_slot_names(manifest_doc)
+    target_spec_doc: dict[str, Any] | None = None
+    criteria_doc: dict[str, Any] | None = None
+    criteria_sha256 = ""
+
+    with tempfile.TemporaryDirectory(prefix="gx-bio-verifier-v2-") as tmpdir:
+        ref_struct_path: str | None = None
+        if ctx is not None:
+            ts_inp = _exact_admission_input(admission, _TARGET_SPEC_SLOTS, declared_slots)
+            if ts_inp is not None:
+                doc = ctx.read_json(ts_inp["artifact_ref"])
+                if isinstance(doc, dict):
+                    target_spec_doc = doc
+
+            cr_inp = _exact_admission_input(admission, _CRITERIA_SLOTS, declared_slots)
+            if cr_inp is not None:
+                doc = ctx.read_json(cr_inp["artifact_ref"])
+                if isinstance(doc, dict):
+                    criteria_doc = doc
+                    criteria_sha256 = str(cr_inp.get("sha256") or "")
+
+            rs_inp = _exact_admission_input(admission, _REF_STRUCTURE_SLOTS, declared_slots)
+            if rs_inp is not None:
+                ref = rs_inp["artifact_ref"]
+                info = ctx.describe(ref)
+                raw = ctx.read_bytes(ref, expected_sha256=rs_inp.get("sha256") or info.get("sha256"))
+                dst = Path(tmpdir) / ("reference" + _suffix_for_structure(info))
+                dst.write_bytes(raw)
+                ref_struct_path = str(dst)
+
+        payload = {
+            "verifier_mode": "v2",
+            "verifier_id": VERIFIER_ID,
+            "operator_version": OPERATOR_VERSION,
+            "job_id": job_id,
+            "run_id": run_id,
+            "capability": capability,
+            "staged_files": {
+                str(k): [str(Path(v[0])), str(v[1])]
+                for k, v in staged_files.items()
+            },
+            "target_spec": target_spec_doc,
+            "evaluation_criteria": criteria_doc,
+            "criteria_sha256": criteria_sha256,
+            "reference_structure_path": ref_struct_path,
+            "contract_schemas": dict(contract_schemas) if isinstance(contract_schemas, Mapping) else None,
+            "pkg_digest_helper": dict(pkg_digest_helper) if isinstance(pkg_digest_helper, Mapping) else None,
+        }
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-m", "gx_bio_entity.verify_cli"],
+            input=json.dumps(payload, ensure_ascii=False),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"gx_bio_entity.verify_cli failed (rc={proc.returncode}): {proc.stderr.strip()[:400]}"
+            )
+        return json.loads(proc.stdout)
+
+
+def register(ctx) -> None:
+    ctx.verifiers.register(
+        VERIFIER_ID,
+        operator_version=OPERATOR_VERSION,
+        evaluate=_evaluate,
+    )

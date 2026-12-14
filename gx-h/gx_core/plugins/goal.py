@@ -287,14 +287,16 @@ def resolve_verifier(
     verifier_id: str,
     expected_digest: str | None = None,
     admission: Mapping | None = None,
+    module_binding: Mapping | None = None,
 ):
     """Resolve a declared OutputVerifier strictly from the capability's frozen plugin closure.
 
     Resolution order:
-    1. Frozen job admission binding (`module_capability`, `goal_capability`, or `execution_provider`).
+    1. Frozen job admission binding (`execution_provider`, `module_capability`, or `goal_capability`).
        When present, ONLY the frozen closure is consulted — never patched from the live catalog.
-    2. Fallback to Run catalog / historical method / installed asset pin only when no admission
-       binding was recorded (e.g. non-graph jobs).
+    2. Fallback to the capability's own effective dependency closure (via `module_binding` or
+       Run catalog / historical method / installed asset pin) — never merging unrelated plugins
+       from the rest of the catalog into one method's verifier closure.
     Never loads untrusted paths or job-produced files. Distinguishes `same_package` vs
     `independent_package` verifier provenance.
     """
@@ -310,18 +312,22 @@ def resolve_verifier(
             # live `_compatibility()` or substitute an unpinned adapter after job admission.
             loaded_registries.append(_load([owner], closure))
         else:
-            rows = catalog(conn, run_id) if run_id else ()
-            matched_row = next((row for row in rows if row.get("capability_version") == capability), None)
+            matched_row = (
+                module_binding.get("descriptor")
+                if isinstance(module_binding, Mapping) and isinstance(module_binding.get("descriptor"), Mapping)
+                else None
+            )
             if matched_row is None and run_id:
-                from ..p0.capability_views import historical_method
-                matched_row = historical_method(conn, run_id, capability)
+                rows = catalog(conn, run_id)
+                matched_row = next((row for row in rows if row.get("capability_version") == capability), None)
+                if matched_row is None:
+                    from ..p0.capability_views import historical_method
+                    matched_row = historical_method(conn, run_id, capability)
             if matched_row and matched_row.get("plugin"):
-                owner = _pin(matched_row["plugin"])
-                raw_closure = matched_row.get("provider_closure")
-                closure = tuple(_pin(p) for p in raw_closure) if raw_closure else (owner,)
-                adapter = _compatibility().get(owner)
-                _, held = _restore(config.HARNESS_ROOT, config.CONFIG_DIR, owner, closure, adapter)
-                loaded_registries.append(held)
+                ep = effective_provider(matched_row)
+                owner = _pin(ep["provider"])
+                closure = (owner, *(_pin(p) for p in ep.get("dependencies") or ()))
+                loaded_registries.append(_load([owner], closure))
             elif conn is not None:
                 cap_name, cap_ver = manifest.parse_capability_version(capability)
                 try:
@@ -345,7 +351,11 @@ def resolve_verifier(
     if not matches:
         return None, f"declared_verifier_missing: {verifier_id}"
     if len(matches) > 1:
-        return None, f"ambiguous_verifier_registration: {verifier_id}"
+        providers = ", ".join(
+            f"{pkg.pin.id}@{pkg.pin.version}#{dig[:12]}"
+            for dig, (pkg, _) in sorted(matches.items())
+        )
+        return None, f"ambiguous_verifier_registration: {verifier_id} ({providers})"
     actual_digest, (pkg, contrib) = next(iter(matches.items()))
     if expected_digest is not None and actual_digest != expected_digest:
         return None, f"verifier_digest_mismatch: expected {expected_digest}, got {actual_digest}"
@@ -361,3 +371,48 @@ def resolve_verifier(
         ),
         None,
     )
+
+
+def check_method_verifier_closure(
+    conn,
+    run_id: str | None,
+    capability: str,
+    manifest_doc: Mapping | None,
+    *,
+    module_binding: Mapping | None = None,
+) -> dict | None:
+    """Fail-loud admission pre-check scoped strictly to this method's declared verifier_id.
+
+    Checks ONLY the method's own explicitly declared `verifier_id` within its effective dependency
+    closure (deduped by package digest). Methods that do not declare a verifier — including sibling
+    methods in the same plugin package — are never affected. Historical replay does not invoke this.
+    """
+    from ..capabilities.contract import manifest_verifier_decl
+    decl = manifest_verifier_decl(manifest_doc) if isinstance(manifest_doc, Mapping) else None
+    if decl is None:
+        return None
+    verifier, error = resolve_verifier(
+        conn,
+        run_id,
+        capability,
+        verifier_id=decl["id"],
+        expected_digest=decl.get("digest"),
+        module_binding=module_binding,
+    )
+    if verifier is None:
+        reason = (error or "declared_verifier_unavailable").split(":", 1)[0].strip()
+        raise SchemaInvalid(
+            f"Declared verifier preflight failed for {capability}: {error}",
+            details={
+                "reason": reason,
+                "capability": capability,
+                "verifier_id": decl["id"],
+                **({"expected_digest": decl["digest"]} if decl.get("digest") else {}),
+                "error": error,
+            },
+        )
+    return {
+        "verifier_id": verifier.verifier_id,
+        "verifier_digest": verifier.verifier_digest,
+        "verifier_scope": verifier.verifier_scope,
+    }

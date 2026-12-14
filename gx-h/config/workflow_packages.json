@@ -589,6 +589,10 @@
       "sha256": "ae595a7fe3bcdc7f1d0b2a3fb7d9a64396d7238cf69aa7fd6bfea001c634b607"
     },
     {
+      "path": "org.gx.bio-verifier/2.0.0",
+      "sha256": "93f2198a72d0371f2b51b2115f81d87bc88f8b2b41cba749143715dbf98bbc55"
+    },
+    {
       "path": "org.gx.model-nacraft/1.0.0",
       "sha256": "55e8d84403e23ca95f6ba977a2d005751c00ec9e9491b193df2973a96257890e"
     },

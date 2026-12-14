@@ -1,0 +1,17 @@
+{
+  "id": "org.gx.bio-verifier",
+  "version": "2.0.0",
+  "api_version": "1.0",
+  "kind": "evaluator",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [
+    {
+      "id": "org.gx.bio.structure_verifier/2",
+      "contract": "verifier",
+      "version": "2.0"
+    }
+  ],
+  "description": "Unified all-modality structural-biology OutputVerifier (proteins, RNA/DNA, small molecules, cyclic macrocycles, D-AA/non-canonical monomers) powered by PEP 660 gx_bio_entity + Gemmi 0.7.5 + official frozen Draft 2020-12 science_io.schema.json."
+}

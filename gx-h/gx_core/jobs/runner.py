@@ -733,6 +733,8 @@ class Runner:
                 "resource_guard_sha256": resource_guard_mod.canonical_sha(guard_policy),
                 "observed_at": now_iso(), "source": "runner_locked_observation",
                 "pid_attribution": "not used; whole shared device metadata only"})
+        runtime_probe = spec.get("runtime_dependency_probe")
+        rt_at_launch = self._observe_runtime_dependencies(runtime_probe) if isinstance(runtime_probe, dict) else None
         started_at = now_iso()
         t0 = time.monotonic()
         child_env = dict(spec["env"])
@@ -844,6 +846,7 @@ class Runner:
             handle.close()
 
         code = os.waitstatus_to_exitcode(wait_status) if wait_status is not None else None
+        rt_at_finish = self._observe_runtime_dependencies(runtime_probe) if isinstance(runtime_probe, dict) else None
         files, truncated = list_files(spec["out_dir"])
         outcome = {
             "result": result, "reason": kill_reason,
@@ -860,6 +863,20 @@ class Runner:
             "stdout_bytes": _size(spec["stdout_path"]), "stderr_bytes": _size(spec["stderr_path"]),
             "network": network_record,
         }
+        if isinstance(runtime_probe, dict):
+            rt_doc: dict = {}
+            if rt_at_launch is not None:
+                rt_doc["at_launch"] = rt_at_launch
+            if rt_at_finish is not None:
+                rt_doc["at_finish"] = rt_at_finish
+            chosen = rt_at_finish or rt_at_launch
+            if chosen is not None:
+                rt_doc["digest_spec"] = chosen.get("digest_spec")
+                rt_doc["package_content_sha256"] = chosen.get("package_content_sha256")
+            if rt_at_launch and rt_at_finish and rt_at_launch.get("package_content_sha256") != rt_at_finish.get("package_content_sha256"):
+                rt_doc["mutated_during_execution"] = True
+            if rt_doc:
+                outcome["runtime_dependencies"] = rt_doc
         if guard_record is not None:
             outcome["resource_guard"] = guard_record
         if guard_state is not None:
@@ -872,6 +889,36 @@ class Runner:
                 outcome["reason"] = (f"{report['changed_count']} path(s) under the read-only root(s) changed "
                                      f"while the tool ran: {', '.join(report['changed'][:5])}")
         return outcome
+
+    @staticmethod
+    def _observe_runtime_dependencies(probe: dict) -> dict | None:
+        python_exe = probe.get("python_executable")
+        digest_module = probe.get("digest_module")
+        packages = probe.get("packages") or []
+        if not python_exe or not digest_module or not packages:
+            return None
+        try:
+            proc = subprocess.run(
+                [str(python_exe), "-I", "-B", str(digest_module), "[]", json.dumps(list(packages))],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode != 0 or not proc.stdout:
+                return None
+            parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+            if not isinstance(parsed, dict) or parsed.get("ok") is not True:
+                return None
+            return {
+                "observed_at": now_iso(),
+                "digest_spec": parsed.get("digest_spec"),
+                "package_content_sha256": dict(parsed.get("dist_sha256") or {}),
+            }
+        except Exception:
+            return None
 
     def end_group(self, pid: int) -> tuple[int | None, object]:
         """SIGTERM the tool's group, give it the grace period, then SIGKILL. Returns its status."""

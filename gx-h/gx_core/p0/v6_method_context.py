@@ -227,13 +227,16 @@ def dependencies(conn, run, capability, executable, *, module_binding=None):
             raise EnvNotReady("The Job interpreter does not meet the method's release requirements",
                               details={"python_executable": interpreter, "reasons": result["reasons"]})
         values = {key: value["installed"] for key, value in result["requirements"].items()}
-        for pkg, digest in sorted((result.get("package_content_sha256") or {}).items()):
+        pkg_digests = result.get("package_content_sha256") or {}
+        for pkg, digest in sorted(pkg_digests.items()):
             if not digest:
                 raise EnvNotReady(
                     f"Cannot compute file content digest for installed package {pkg!r}",
                     details={"python_executable": interpreter, "package": pkg},
                 )
             values[f"package_content_sha256:{pkg}"] = digest
+        if pkg_digests:
+            values["package_content_digest_spec"] = str(result.get("package_content_digest_spec") or "gx.pkg_digest/1")
         if source_digest_key:
             source = registry.candidate(conn, capability)["manifest"]["source"]
             actual = ids.sha256_of_file(capabilities.resolve_path(source["path"]))

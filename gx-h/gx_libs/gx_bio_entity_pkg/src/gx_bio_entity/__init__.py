@@ -1,18 +1,26 @@
-"""gx_bio_entity — Standalone Gemmi 0.7.5 + NumPy structural-biology entity foundation.
+"""gx_bio_entity — Standalone Gemmi 0.7.5 + NumPy unified structural-biology foundation.
 
-Single source of truth for molecular instances (polymer subchains, individual ligands,
-solvent separation), TargetSpec bound-entity selection, tri-state chemical identity
-reconciliation, water-clean interface geometry, AF3/Protenix handoff serialization,
-MSA/template SHA-256 disambiguation, cohort v4 emission, and tri-state lineage orthogonality.
+Single upper-level source of truth for ALL biological modalities in GX (proteins, RNA/DNA,
+small-molecule ligands, macrocycles with covalent closure, D-AA / non-canonical monomers):
+  - Gemmi-native molecular instances, subchains, covalent connections, and ResidueKind chemistry
+  - TargetSpec bound-entity selection and tri-state chemical identity reconciliation
+  - Covalent closure (head-to-tail amide / disulfide / lactam / isopeptide / thioether) & L/D chirality
+  - Duval cyclic canonicalization & `gx.entity_digest/2` (strictly distinct from file-byte `structure_sha256`)
+  - Structured `gemmi.cif` dehydrated `userCCD` generation (zero regex CIF hacks)
+  - Water-clean interface geometry & proper Kabsch receptor-aligned RMSD
+  - Multi-backend handoff serialization (AF3 / Protenix / Boltz-2 / AF2) & MSA SHA-256 disambiguation
+  - Strict `gx.candidate_cohort/4` emission & tri-state lineage orthogonality
 
-Legacy `gx_libs/gx_struct_math` remains 100% byte-frozen for archived historical runs.
+Legacy `gx_libs/gx_struct_math` remains 100% byte-frozen for archived historical runs ONLY.
 """
 from __future__ import annotations
 
 VERSION = "1.0.0"
 OPERATOR_VERSION = "gx.bio_entity/1.0.0"
+UNIFIED_API_VERSION = "2.0.0"
 
-from .bundle import EntityBundle, MolecularInstance, parse_structure
+from .bundle import CovalentConnection, EntityBundle, MolecularInstance, ResidueDetail, parse_structure
+from .ccd_chem import build_dehydrated_ccd_block
 from .select import (
     BoundEntity,
     BoundSelection,
@@ -20,15 +28,43 @@ from .select import (
     reconcile_entity_identity,
     select_bound_entities,
 )
-from .geometry import check_receptor_conservation, compute_interface_metrics
+from .topology import (
+    CovalentLinkSpec,
+    DEFAULT_AMIDE_ANGLE_RANGE_DEG,
+    DEFAULT_BOND_RANGES_ANGSTROM,
+    DEFAULT_MIN_ABS_CHIRAL_VOLUME,
+    ENTITY_DIGEST_VERSION,
+    KNOWN_CYCLIC_CHEMISTRIES,
+    canonical_cyclic_key,
+    canonical_cyclic_tokens,
+    check_chirality,
+    check_closure,
+    compute_member_entity_digest,
+    duval_least_rotation,
+)
+from .geometry import (
+    check_receptor_conservation,
+    compute_interface_metrics,
+    compute_receptor_aligned_rmsd,
+    kabsch_align,
+)
 from .handoff import (
     index_af3_search,
     lookup_msa_template,
+    serialize_af2_request,
     serialize_af3_request,
+    serialize_boltz2_request,
+    serialize_handoff,
     serialize_protenix_request,
 )
 from .cohort import build_cohort_v4, publish_top_candidate_bundle
-from .facade import prepare_target_inputs, reconcile_and_handoff
+from .facade import (
+    assess_complex,
+    dependencies_probe,
+    extract_chemistry_and_thresholds,
+    prepare_target_inputs,
+    reconcile_and_handoff,
+)
 from .lineage import (
     append_lineage_chain,
     architecture_ecosystem,
@@ -42,22 +78,46 @@ from .lineage import (
 __all__ = [
     "VERSION",
     "OPERATOR_VERSION",
+    "UNIFIED_API_VERSION",
+    "ENTITY_DIGEST_VERSION",
+    "CovalentConnection",
+    "ResidueDetail",
     "MolecularInstance",
     "EntityBundle",
     "parse_structure",
+    "build_dehydrated_ccd_block",
     "BoundEntity",
     "BoundSelection",
     "LocalCCDLookup",
     "reconcile_entity_identity",
     "select_bound_entities",
+    "CovalentLinkSpec",
+    "DEFAULT_BOND_RANGES_ANGSTROM",
+    "DEFAULT_AMIDE_ANGLE_RANGE_DEG",
+    "DEFAULT_MIN_ABS_CHIRAL_VOLUME",
+    "KNOWN_CYCLIC_CHEMISTRIES",
+    "check_closure",
+    "check_chirality",
+    "duval_least_rotation",
+    "canonical_cyclic_tokens",
+    "canonical_cyclic_key",
+    "compute_member_entity_digest",
+    "kabsch_align",
+    "compute_receptor_aligned_rmsd",
     "compute_interface_metrics",
     "check_receptor_conservation",
     "index_af3_search",
     "lookup_msa_template",
     "serialize_af3_request",
     "serialize_protenix_request",
+    "serialize_boltz2_request",
+    "serialize_af2_request",
+    "serialize_handoff",
     "build_cohort_v4",
     "publish_top_candidate_bundle",
+    "assess_complex",
+    "dependencies_probe",
+    "extract_chemistry_and_thresholds",
     "prepare_target_inputs",
     "reconcile_and_handoff",
     "append_lineage_chain",

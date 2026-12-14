@@ -1,15 +1,16 @@
-"""Unified single entry point for ALL structural-biology plugins in GX.
+"""Unified single high-level entry point for ALL structural-biology plugins in GX.
 
-Instead of each plugin (NACraft, RFDpoly, NA-MPNN, AF3, Protenix, Boltz-2, future models)
-re-implementing TargetSpec loading, molecular-instance extraction, reconciliation, interface
-physics, and downstream request projection, every plugin calls two uniform functions:
+Instead of each plugin (NACraft, RFDpoly, RFpeptides, Protenix, AF3, Boltz-2, AF2,
+Stage-1 Filter, Eval Cards, future models) re-implementing TargetSpec loading, molecular-
+instance extraction, reconciliation, covalent closure/chirality, interface physics, Kabsch
+RMSD, multi-backend request projection, and dependency probing, every plugin calls ONE
+shared upper-level facade:
 
-  1. `prepare_target_inputs(...)`  — unified input object binding (structure + TargetSpec -> BoundSelection)
-  2. `reconcile_and_handoff(...)`  — unified post-model reconciliation, interface metrics & AF3/Protenix projection
-
-Combined with `build_cohort_v4(...)`, `publish_top_candidate_bundle(...)`, and the single
-independent verifier plugin `org.gx.bio-verifier@1.0.0`, adding any new structural biology
-model requires zero `gx_core/` changes and zero duplicated structural plumbing.
+  1. `prepare_target_inputs(...)`          — unified input object binding (structure + TargetSpec -> BoundSelection)
+  2. `assess_complex(...)`                 — unified all-modality assessment (conservation + closure + chirality + interface + Kabsch RMSD + gx.entity_digest/2)
+  3. `reconcile_and_handoff(...)`          — unified reconciliation, interface geometry & multi-backend handoff projection
+  4. `build_cohort_v4(...)`                — strict frozen `gx.candidate_cohort/4` writer
+  5. `dependencies_probe(...)`             — reusable `ctx.goal_methods` `dependencies` callback pinning `gx-bio-entity` content digest in `exec_key`
 """
 from __future__ import annotations
 
@@ -17,12 +18,30 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
-from .bundle import parse_structure
-from .geometry import check_receptor_conservation, compute_interface_metrics
-from .handoff import serialize_af3_request, serialize_protenix_request
+from .bundle import EntityBundle, parse_structure
+from .geometry import (
+    check_receptor_conservation,
+    compute_interface_metrics,
+    compute_receptor_aligned_rmsd,
+)
+from .handoff import (
+    serialize_af3_request,
+    serialize_handoff,
+    serialize_protenix_request,
+)
 from .select import BoundEntity, BoundSelection, LocalCCDLookup, select_bound_entities
+from .topology import (
+    CovalentLinkSpec,
+    DEFAULT_AMIDE_ANGLE_RANGE_DEG,
+    DEFAULT_BOND_RANGES_ANGSTROM,
+    DEFAULT_MIN_ABS_CHIRAL_VOLUME,
+    canonical_cyclic_key,
+    check_chirality,
+    check_closure,
+    compute_member_entity_digest,
+)
 
 
 def _sha256_file(path: Path) -> str:
@@ -89,6 +108,102 @@ def _load_target_spec_doc(path: str | Path | None) -> tuple[dict[str, Any] | Non
     return doc, chains, hs, target_id
 
 
+def extract_chemistry_and_thresholds(
+    target_spec: Mapping[str, Any] | None = None,
+    evaluation_criteria: Mapping[str, Any] | None = None,
+    *,
+    chemistry_override: str | None = None,
+) -> dict[str, Any]:
+    """Read covalent chemistry and externalized numeric cutoffs from TargetSpec + evaluation_criteria."""
+    dc = (target_spec.get("design_constraints") or {}) if isinstance(target_spec, Mapping) else {}
+    crit = evaluation_criteria if isinstance(evaluation_criteria, Mapping) else {}
+    gates = crit.get("gates") if isinstance(crit.get("gates"), Mapping) else {}
+    topo_cfg = crit.get("topology") if isinstance(crit.get("topology"), Mapping) else {}
+    geom_cfg = crit.get("geometry") if isinstance(crit.get("geometry"), Mapping) else {}
+
+    chem = (
+        chemistry_override
+        or topo_cfg.get("chemistry")
+        or crit.get("chemistry")
+        or dc.get("chemistry")
+    )
+    if not chem and isinstance(target_spec, Mapping):
+        for ent in target_spec.get("entities") or ():
+            if isinstance(ent, Mapping) and str(ent.get("molecule") or "").strip().lower() == "cyclic_peptide":
+                chem = "head_to_tail_amide"
+                break
+    chem_str = str(chem or "linear").strip().lower()
+
+    raw_br = (
+        topo_cfg.get("bond_range_angstrom")
+        or gates.get("bond_range_angstrom")
+        or crit.get("bond_range_angstrom")
+        or dc.get("bond_range_angstrom")
+    )
+    if isinstance(raw_br, (list, tuple)) and len(raw_br) == 2:
+        bond_range = (float(raw_br[0]), float(raw_br[1]))
+    else:
+        bond_range = DEFAULT_BOND_RANGES_ANGSTROM.get(chem_str, (1.20, 1.50))
+
+    raw_ar = topo_cfg.get("amide_angle_range_deg") or crit.get("amide_angle_range_deg")
+    angle_range = (
+        (float(raw_ar[0]), float(raw_ar[1]))
+        if isinstance(raw_ar, (list, tuple)) and len(raw_ar) == 2
+        else DEFAULT_AMIDE_ANGLE_RANGE_DEG
+    )
+
+    min_vol = topo_cfg.get("min_abs_volume", crit.get("min_abs_volume", DEFAULT_MIN_ABS_CHIRAL_VOLUME))
+    clash_cut = geom_cfg.get("clash_cutoff_angstrom", crit.get("clash_cutoff_angstrom", 2.0))
+    contact_cut = geom_cfg.get("contact_cutoff_angstrom", crit.get("contact_cutoff_angstrom", 5.0))
+    require_conn = bool(topo_cfg.get("require_struct_conn", crit.get("require_struct_conn", False)))
+    exp_len = topo_cfg.get("expected_construct_length", crit.get("expected_construct_length", dc.get("expected_construct_length")))
+
+    link_spec: CovalentLinkSpec | None = None
+    if chem_str != "linear":
+        ep1 = topo_cfg.get("endpoint1") or dc.get("endpoint1")
+        ep2 = topo_cfg.get("endpoint2") or dc.get("endpoint2")
+        link_spec = CovalentLinkSpec(
+            chemistry=chem_str,
+            endpoint1=(int(ep1[0]), str(ep1[1])) if isinstance(ep1, (list, tuple)) and len(ep1) == 2 else None,
+            endpoint2=(int(ep2[0]), str(ep2[1])) if isinstance(ep2, (list, tuple)) and len(ep2) == 2 else None,
+            endpoint_indexing=str(topo_cfg.get("endpoint_indexing") or dc.get("endpoint_indexing") or "1based"),
+            expected_construct_length=int(exp_len) if exp_len is not None else None,
+        )
+
+    return {
+        "chemistry": chem_str,
+        "link_spec": link_spec,
+        "bond_range_angstrom": bond_range,
+        "amide_angle_range_deg": angle_range,
+        "min_abs_volume": float(min_vol),
+        "clash_cutoff_angstrom": float(clash_cut),
+        "contact_cutoff_angstrom": float(contact_cut),
+        "require_struct_conn": require_conn,
+        "expected_construct_length": int(exp_len) if exp_len is not None else None,
+    }
+
+
+def dependencies_probe(
+    extra_requirements: Mapping[str, str] | None = None,
+    *,
+    content_digest_packages: Sequence[str] = ("gx-bio-entity",),
+    source_digest_key: str | None = None,
+) -> Callable[..., dict[str, Any]]:
+    """Return a reusable GX `ctx.goal_methods` `dependencies` callback pinning `gx-bio-entity` content SHA-256."""
+    reqs: dict[str, str] = {"gx-bio-entity": ">=1.0.0", "gemmi": ">=0.7.0", "numpy": ">=1.24"}
+    if extra_requirements:
+        reqs.update({str(k): str(v) for k, v in extra_requirements.items()})
+    cdigs = tuple(str(p) for p in content_digest_packages if str(p))
+
+    def _dependencies(capability: str, executable: str, *, probe: Any) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {"content_digest_packages": list(cdigs)}
+        if source_digest_key:
+            kwargs["source_digest_key"] = source_digest_key
+        return probe(executable, reqs, **kwargs)
+
+    return _dependencies
+
+
 def prepare_target_inputs(
     *,
     structure_path: str | Path | None = None,
@@ -118,6 +233,7 @@ def prepare_target_inputs(
         "target_entities": [],
         "source_chain_map": {},
         "resolved_instances": [],
+        "topology_config": extract_chemistry_and_thresholds(spec_doc),
     }
     if structure_path is None or not Path(structure_path).is_file():
         return result
@@ -175,6 +291,121 @@ def prepare_target_inputs(
     return result
 
 
+def assess_complex(
+    structure_path: str | Path,
+    *,
+    target_spec: Mapping[str, Any] | None = None,
+    evaluation_criteria: Mapping[str, Any] | None = None,
+    reference_structure_path: str | Path | None = None,
+    binder_chains: Sequence[str] = (),
+    receptor_chains: Sequence[str] = (),
+    required_entities: Sequence[Mapping[str, Any]] | None = None,
+    chemistry: str | None = None,
+    link_spec: CovalentLinkSpec | None = None,
+    ccd_lookup: LocalCCDLookup | None = None,
+    model_name: str | None = None,
+) -> dict[str, Any]:
+    """Single all-modality structural assessment facade (protein, RNA/DNA, small molecule, macrocycle, D-AA).
+
+    Computes EntityBundle, BoundSelection, receptor conservation, covalent closure, L/D-AA
+    stereochemistry (with reference D->L proxy check), water-clean interface metrics, receptor-aligned
+    Kabsch RMSD (when reference supplied), and `gx.entity_digest/2` (strictly distinct from `structure_sha256`).
+    """
+    cfg = extract_chemistry_and_thresholds(target_spec, evaluation_criteria, chemistry_override=chemistry)
+    eff_link = link_spec if link_spec is not None else cfg["link_spec"]
+    eff_chem = eff_link.chemistry if eff_link is not None else cfg["chemistry"]
+
+    bundle = parse_structure(structure_path, model_name=model_name)
+    selection = select_bound_entities(
+        bundle,
+        required_entities=required_entities,
+        target_spec=target_spec if not (binder_chains or receptor_chains or required_entities) else None,
+        binder_chains=binder_chains,
+        target_chains=receptor_chains,
+        ccd_lookup=ccd_lookup or LocalCCDLookup(None),
+    )
+
+    ref_selection: BoundSelection | None = None
+    ref_binder_inst = None
+    if reference_structure_path is not None and Path(reference_structure_path).is_file():
+        ref_bundle = parse_structure(reference_structure_path)
+        ref_selection = select_bound_entities(
+            ref_bundle,
+            target_spec=target_spec if not (binder_chains or receptor_chains) else None,
+            binder_chains=binder_chains,
+            target_chains=receptor_chains,
+            ccd_lookup=ccd_lookup or LocalCCDLookup(None),
+        )
+        ref_binders = ref_selection.binders()
+        if ref_binders and ref_binders[0].instance is not None:
+            ref_binder_inst = ref_binders[0].instance
+
+    binders = selection.binders()
+    binder_inst = binders[0].instance if binders else None
+
+    rec_cons = check_receptor_conservation(selection)
+    iface = compute_interface_metrics(
+        selection,
+        clash_cutoff_angstrom=cfg["clash_cutoff_angstrom"],
+        contact_cutoff_angstrom=cfg["contact_cutoff_angstrom"],
+    )
+    rmsd = compute_receptor_aligned_rmsd(selection, ref_selection) if ref_selection is not None else None
+
+    if binder_inst is not None and binder_inst.entity_kind == "polymer":
+        closure = check_closure(
+            bundle,
+            binder_inst,
+            chemistry=eff_chem,
+            link_spec=eff_link,
+            bond_range_angstrom=cfg["bond_range_angstrom"],
+            amide_angle_range_deg=cfg["amide_angle_range_deg"],
+            require_struct_conn=cfg["require_struct_conn"],
+            expected_construct_length=cfg["expected_construct_length"],
+        )
+        chirality = check_chirality(
+            bundle,
+            binder_inst,
+            reference_instance=ref_binder_inst,
+            min_abs_volume=cfg["min_abs_volume"],
+        )
+        canon_key = canonical_cyclic_key(binder_inst.sequence, eff_chem, comp_ids=binder_inst.comp_ids)
+    else:
+        closure = {"chemistry": eff_chem, "cyclic_required": eff_chem != "linear", "verdict": "NOT_APPLICABLE"}
+        chirality = {"verdict": "NOT_APPLICABLE", "inverted_centers": 0, "proxy_residue_substitution_count": 0}
+        canon_key = None
+
+    entity_sha, entity_ver = compute_member_entity_digest(
+        binder_inst,
+        chemistry=eff_chem,
+        covalent_links=([closure["endpoints"]] if isinstance(closure.get("endpoints"), Mapping) else ()),
+    )
+
+    return {
+        "bundle": bundle,
+        "selection": selection,
+        "structure_sha256": bundle.sha256,
+        "member_entity_sha256": entity_sha,
+        "member_entity_digest_version": entity_ver,
+        "canonical_key": canon_key,
+        "chemistry": eff_chem,
+        "thresholds_applied": {
+            "bond_range_angstrom": list(cfg["bond_range_angstrom"]),
+            "amide_angle_range_deg": list(cfg["amide_angle_range_deg"]),
+            "min_abs_volume": cfg["min_abs_volume"],
+            "clash_cutoff_angstrom": cfg["clash_cutoff_angstrom"],
+            "contact_cutoff_angstrom": cfg["contact_cutoff_angstrom"],
+            "require_struct_conn": cfg["require_struct_conn"],
+            "expected_construct_length": cfg["expected_construct_length"],
+        },
+        "closure": closure,
+        "chirality": chirality,
+        "receptor_conservation": rec_cons,
+        "interface": iface,
+        "rmsd": rmsd,
+        "non_finite_atoms": bundle.non_finite_atom_count,
+    }
+
+
 def reconcile_and_handoff(
     structure_path: str | Path,
     *,
@@ -189,6 +420,8 @@ def reconcile_and_handoff(
     seeds: Sequence[int] | None = None,
     ccd_pkl_path: str | Path | None = None,
     ccd_lookup: LocalCCDLookup | None = None,
+    ccd_mirror: str | Path | None = None,
+    covalent_links: Mapping[str, CovalentLinkSpec] | CovalentLinkSpec | None = None,
     out_dir: str | Path | None = None,
     handoff_dir: str | Path | None = None,
     state_index: int = 0,
@@ -257,9 +490,19 @@ def reconcile_and_handoff(
         entity_mismatches.append(f"non_finite_atoms:{bundle.non_finite_atom_count}")
 
     af3_req, af3_skip, af3_msa_acc = serialize_af3_request(
-        selection, name=name, seed=seed, seeds=seeds, msa_index=msa_index
+        selection,
+        name=name,
+        seed=seed,
+        seeds=seeds,
+        msa_index=msa_index,
+        covalent_links=covalent_links,
+        ccd_mirror=ccd_mirror,
     )
-    ptx_req, ptx_skip = serialize_protenix_request(selection, name=name)
+    ptx_req, ptx_skip = serialize_protenix_request(
+        selection,
+        name=name,
+        covalent_links=covalent_links,
+    )
 
     af3_rel = af3_sha = ptx_rel = ptx_sha = None
     if handoff_dir is not None:

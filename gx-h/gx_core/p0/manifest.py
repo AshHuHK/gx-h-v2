@@ -877,6 +877,8 @@ def admit(conn, job_id, *, launch, bundle, inputs, resources, prepared):
             doc["program_sha256"] = prepared["program_sha256"]
             if "external_data_sha256" in prepared:
                 doc["external_data_sha256"] = prepared["external_data_sha256"]
+        if prepared.get("method_dependencies"):
+            doc["method_dependencies"] = dict(prepared["method_dependencies"])
         if context := prepared.get("deployment_environment"):
             doc["execution_observation"] = {"deployment_environment": context,
                                             "provider_sha256": (entry.get("plugin") or {}).get("sha256")}
@@ -937,6 +939,7 @@ def complete(conn, job_id):
     runner = out.get("runner") or {}
     outputs = out.get("outputs") or []
     logs = [entry for entry in outputs if entry["kind"] in ("job_stdout", "job_stderr")]
+    admission_doc = store.loads(head, "admission_json")
     doc = {"schema": "gx.execution-manifest.completion/1", "admission_sha256": head["admission_sha256"],
            "job_id": job_id, "status": row["status"], "backend": row["scheduler_kind"],
            "backend_job_id": row["scheduler_ref"], "submitted_at": row["submitted_at"],
@@ -945,14 +948,42 @@ def complete(conn, job_id):
            "measured": store.loads(row, "measured_json", {}), "gpu": out.get("gpu"),
            "outputs": [e for e in outputs if e["kind"] not in ("job_stdout", "job_stderr")],
            "logs": logs, "failure": out.get("failure"), "recovery_artifact": out.get("kept"),
-           **{key: out[key] for key in ("sci_verification_receipt", "reading_assessments") if out.get(key)},
+           **{key: out[key] for key in ("sci_verification_receipt", "reading_assessments", "runtime_dependencies") if out.get(key)},
            "lineage_reading": upcasters.LINEAGE_READING,
            "current_at_completion": intent.job_current(conn, job_id)}
-    if "output_declarations" in store.loads(head, "admission_json"):
+    conflict = runtime_dependency_conflict(admission_doc, doc)
+    if conflict is not None:
+        doc["runtime_dependency_conflict"] = conflict
+    if "output_declarations" in admission_doc:
         doc["schema"] = "gx.execution-manifest.completion/2"
     conn.execute("UPDATE p0_execution_manifests SET completion_json=?,completion_sha256=?"
                  " WHERE job_id=? AND completion_json IS NULL",
                  (ids.canonical_json(doc), ids.sha256_of_obj(doc), job_id))
+
+
+def runtime_dependency_conflict(admission, completion):
+    """Compare worker runtime dependency digests against admission under the same digest spec."""
+    from ..capabilities import pkg_digest
+    return pkg_digest.runtime_dependency_conflict(admission, completion)
+
+
+def has_runtime_dependency_conflict(conn, job_id) -> bool:
+    """True iff the settled physical Job recorded an explicit runtime dependency conflict."""
+    if not job_id:
+        return False
+    row = conn.execute(
+        "SELECT admission_json, completion_json FROM p0_execution_manifests WHERE job_id=?",
+        (job_id,),
+    ).fetchone()
+    if row is None or not row["completion_json"]:
+        return False
+    completion = store.loads(row, "completion_json")
+    if isinstance(completion, dict) and completion.get("runtime_dependency_conflict"):
+        return True
+    if not isinstance(completion, dict) or not completion.get("runtime_dependencies"):
+        return False
+    admission = store.loads(row, "admission_json")
+    return runtime_dependency_conflict(admission, completion) is not None
 
 
 def read_manifest(conn, job_id, *, missing_ok=False):

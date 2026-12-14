@@ -32,7 +32,7 @@ def revcomp_dna(seq: str) -> str:
 
 def _norm_mol_type(raw: Any) -> str:
     val = str(raw or "").strip().lower()
-    if val in ("protein", "polypeptide", "peptide"):
+    if val in ("protein", "polypeptide", "peptide", "cyclic_peptide", "macrocycle", "peptide_l", "peptide_d"):
         return "protein"
     if val in ("rna", "polyribonucleotide"):
         return "rna"
@@ -629,10 +629,12 @@ def select_bound_entities(
                                 "res_seq": inst.seq_num,
                             })
         else:
-            # Default: all polymer subchains only (NEVER drag in unbound bystander ligands!).
-            # Only when the structure contains NO polymers at all (pure ligand coordinate file,
-            # e.g., an authentic ATP reference PDB/mmCIF), bind its non-water ligands as targets.
-            polys = bundle.polymers()
+            # Default: all non-binder polymer subchains only (NEVER drag in unbound bystander ligands
+            # or double-bind an explicitly declared binder chain on a monomer!).
+            # Only when the structure contains NO polymers at all and no binder_chains were passed
+            # (pure ligand coordinate file, e.g. an authentic ATP reference), bind its non-water ligands.
+            binder_set = {str(bc).strip() for bc in binder_chains if str(bc).strip()}
+            polys = [p for p in bundle.polymers() if p.auth_asym_id not in binder_set]
             if polys:
                 for inst in polys:
                     specs.append({
@@ -643,7 +645,7 @@ def select_bound_entities(
                         "source_chain_id": inst.auth_asym_id,
                         "label_asym_id": inst.label_asym_id,
                     })
-            else:
+            elif not binder_set:
                 for inst in bundle.ligands():
                     specs.append({
                         "role": "receptor",

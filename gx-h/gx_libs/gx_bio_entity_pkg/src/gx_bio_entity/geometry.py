@@ -1,9 +1,10 @@
-"""Water-clean, instance-scoped interface geometry and receptor conservation on BoundSelection.
+"""Water-clean, instance-scoped interface geometry, Kabsch receptor-aligned RMSD, and receptor conservation.
 
-Consumes the exact heavy-atom coordinate arrays already selected in BoundSelection:
+Consumes the exact heavy-atom / CA coordinate arrays already selected in BoundSelection:
   - Waters and unselected bystander ligands/subchains never enter distance calculations.
   - Missing measurements remain `None` (never cast to `0` for ranking).
   - Receptor conservation evaluates ONLY locked receptor entities (never tainted by binder mismatch).
+  - Kabsch alignment enforces proper rotations (`det(R) = +1`, handling reflections cleanly).
 """
 from __future__ import annotations
 
@@ -12,6 +13,81 @@ from typing import Any
 import numpy as np
 
 from .select import BoundSelection
+
+
+def kabsch_align(mobile: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    """Compute proper Kabsch rotation R (det=+1) & translation t minimizing ||(mobile @ R + t) - target||.
+
+    Returns `(R, t, rmsd)` where `aligned = mobile @ R + t`.
+    """
+    p = np.asarray(mobile, dtype=np.float64).reshape((-1, 3))
+    q = np.asarray(target, dtype=np.float64).reshape((-1, 3))
+    if p.shape[0] != q.shape[0] or p.shape[0] == 0:
+        raise ValueError(f"Kabsch requires matching non-empty (N, 3) arrays, got {p.shape} vs {q.shape}")
+    cp = p.mean(axis=0)
+    cq = q.mean(axis=0)
+    p0 = p - cp
+    q0 = q - cq
+    h = p0.T @ q0
+    u, _, vt = np.linalg.svd(h)
+    r = u @ vt
+    if np.linalg.det(r) < 0.0:
+        vt[-1, :] *= -1.0
+        r = u @ vt
+    t = cq - cp @ r
+    aligned = p @ r + t
+    diff = aligned - q
+    rmsd = float(np.sqrt(np.mean(np.sum(diff * diff, axis=1))))
+    return r, t, rmsd
+
+
+def compute_receptor_aligned_rmsd(
+    pred_selection: BoundSelection,
+    ref_selection: BoundSelection,
+) -> dict[str, Any]:
+    """Compute receptor-CA RMSD, receptor-aligned binder-CA RMSD, and self-aligned binder-CA RMSD.
+
+    Returns `None` for any metric whose CA coordinates are absent or mismatched in length.
+    """
+    pred_recs = [e for e in pred_selection.receptors() if e.entity_kind == "polymer" and e.instance is not None and e.instance.ca_coords is not None]
+    ref_recs = [e for e in ref_selection.receptors() if e.entity_kind == "polymer" and e.instance is not None and e.instance.ca_coords is not None]
+    pred_binders = [e for e in pred_selection.binders() if e.entity_kind == "polymer" and e.instance is not None and e.instance.ca_coords is not None]
+    ref_binders = [e for e in ref_selection.binders() if e.entity_kind == "polymer" and e.instance is not None and e.instance.ca_coords is not None]
+
+    out: dict[str, Any] = {
+        "receptor_ca_rmsd_A": None,
+        "ligand_ca_rmsd_receptor_aligned_A": None,
+        "ligand_ca_rmsd_self_aligned_A": None,
+        "receptor_ca_count": 0,
+        "ligand_ca_count": 0,
+    }
+
+    # Self-aligned binder CA RMSD (works for monomer and complex alike)
+    pred_b = pred_binders[0].instance.ca_coords if pred_binders else None
+    ref_b = ref_binders[0].instance.ca_coords if ref_binders else None
+    if pred_b is not None and ref_b is not None and pred_b.shape == ref_b.shape and pred_b.shape[0] >= 3:
+        _, _, b_self_rmsd = kabsch_align(pred_b, ref_b)
+        out["ligand_ca_rmsd_self_aligned_A"] = round(b_self_rmsd, 4)
+        out["ligand_ca_count"] = int(pred_b.shape[0])
+
+    # Receptor-aligned complex RMSD (pair receptor chains by order when counts & lengths match)
+    if pred_recs and ref_recs and len(pred_recs) == len(ref_recs):
+        p_parts = [e.instance.ca_coords for e in pred_recs]
+        r_parts = [e.instance.ca_coords for e in ref_recs]
+        if all(a.shape == b.shape for a, b in zip(p_parts, r_parts)):
+            p_rec = np.concatenate(p_parts, axis=0)
+            r_rec = np.concatenate(r_parts, axis=0)
+            if p_rec.shape[0] >= 3:
+                rot, trans, rec_rmsd = kabsch_align(p_rec, r_rec)
+                out["receptor_ca_rmsd_A"] = round(rec_rmsd, 4)
+                out["receptor_ca_count"] = int(p_rec.shape[0])
+                if pred_b is not None and ref_b is not None and pred_b.shape == ref_b.shape and pred_b.shape[0] >= 1:
+                    aligned_b = pred_b @ rot + trans
+                    diff = aligned_b - ref_b
+                    out["ligand_ca_rmsd_receptor_aligned_A"] = round(float(np.sqrt(np.mean(np.sum(diff * diff, axis=1)))), 4)
+                    out["ligand_ca_count"] = int(pred_b.shape[0])
+
+    return out
 
 
 def compute_interface_metrics(
@@ -50,7 +126,6 @@ def compute_interface_metrics(
     b_pts = np.concatenate(binder_arrays, axis=0)
     r_pts = np.concatenate(receptor_arrays, axis=0)
 
-    # Chunked exact squared Euclidean distances to stay memory-bounded on large complexes
     c_cut2 = float(clash_cutoff_angstrom) ** 2
     t_cut2 = float(contact_cutoff_angstrom) ** 2
     min_d2 = float("inf")

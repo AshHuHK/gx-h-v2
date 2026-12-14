@@ -1,11 +1,16 @@
 """Gemmi 0.7.5-native molecular instance parsing into immutable EntityBundle objects.
 
 Every polymer subchain and every individual non-polymer ligand residue gets its own
-canonical MolecularInstance with exact heavy-atom coordinates:
+canonical MolecularInstance with exact heavy-atom coordinates, per-residue Gemmi
+tabulated chemistry (`ResidueKind.AA` / `AAD` / `RNA` / `DNA` — zero hardcoded D-AA
+dictionaries), altloc-aware topological/chiral key atoms, and structure-level
+covalent connections (`gemmi.Structure.connections`: mmCIF `_struct_conn` & PDB `LINK`/`SSBOND`):
   - Polymer subchains under the same author chain (e.g. auth B -> subchains P and Q)
     are NEVER concatenated.
   - Multiple ligands on the same author chain (e.g. ATP + GOL on auth B) are NEVER merged.
   - Solvent / waters (HOH/WAT/DOD) are separated and NEVER enter polymer or ligand coords.
+  - Multi-model ensembles honor `_pdbx_nmr_representative.conformer_id`; ensembles without
+    an explicit representative expose all models instead of silently assuming model 1.
   - Polymer chemistry (protein / rna / dna) is measured from residue chemistry, never
     overwritten by external declarations.
 """
@@ -36,6 +41,12 @@ _DNA_ONE_LETTER = {
 }
 _PROTEIN_BACKBONE_ATOMS = frozenset({"N", "CA", "C", "O"})
 _NA_BACKBONE_ATOMS = frozenset({"P", "O5'", "C5'", "C4'", "C3'", "O3'", "C1'"})
+_KEY_TOPOLOGY_ATOMS = frozenset({
+    "N", "CA", "C", "O", "CB", "OXT",
+    "SG", "SD", "NZ", "CG", "CD", "CE",
+    "OD1", "OD2", "OE1", "OE2", "ND2", "NE2",
+    "OG", "OG1", "OH", "NH1", "NH2", "NE",
+})
 
 
 def _sha256_file(path: Path) -> str:
@@ -57,16 +68,11 @@ def _atom_is_finite(atom: gemmi.Atom) -> bool:
 
 
 def _classify_residue(res: gemmi.Residue) -> tuple[str, str]:
-    """Return `(polymer_type, one_letter)` from actual residue chemistry."""
+    """Return `(polymer_type, one_letter)` from actual residue chemistry via Gemmi tabulated data."""
     name = res.name.strip().upper()
     if name in _DNA_BASE_COMPS:
         return "dna", _DNA_ONE_LETTER.get(name, "N")
     if name in _RNA_BASE_COMPS:
-        has_o2 = any(a.name.strip() in ("O2'", "O2*") for a in res)
-        has_c2 = any(a.name.strip() in ("C2'", "C2*") for a in res)
-        # Standard A/C/G/U (without 'D' prefix) is RNA unless explicitly deoxyribose with C2' and no O2' and name not U
-        if name == "U" or name.startswith("R") or has_o2 or not has_c2:
-            return "rna", _RNA_ONE_LETTER.get(name, "N")
         return "rna", _RNA_ONE_LETTER.get(name, "N")
     info = gemmi.find_tabulated_residue(name)
     if info.is_amino_acid():
@@ -78,7 +84,6 @@ def _classify_residue(res: gemmi.Residue) -> tuple[str, str]:
         if info.kind == gemmi.ResidueKind.DNA or (not has_o2 and name.startswith("D")):
             return "dna", (code if code in ("A", "C", "G", "T", "U") else "N")
         return "rna", (code if code in ("A", "C", "G", "U") else "N")
-    # Fallback by backbone atom signature (handles modified amino acids / nucleotides)
     atom_names = {a.name.strip() for a in res}
     if "CA" in atom_names and ("N" in atom_names or "C" in atom_names):
         return "protein", "X"
@@ -104,6 +109,60 @@ def _element_formula(res: gemmi.Residue) -> dict[str, int]:
 
 
 @dataclass(frozen=True)
+class CovalentConnection:
+    """Single covalent/structural connection extracted natively from `gemmi.Structure.connections`."""
+
+    name: str
+    conn_type: str  # "Covale" | "Disulf" | "MetalC" | "Hydrog" | "Unknown"
+    chain1: str
+    seq1: int
+    ins1: str
+    comp1: str
+    atom1: str
+    chain2: str
+    seq2: int
+    ins2: str
+    comp2: str
+    atom2: str
+
+
+@dataclass(frozen=True)
+class ResidueDetail:
+    """Per-residue chemical & altloc-aware topological atom record."""
+
+    auth_seq_id: int
+    ins_code: str
+    label_seq_id: int | None
+    comp_id: str
+    residue_kind: str  # Gemmi ResidueKind.name: "AA", "AAD", "RNA", "DNA", "ELS", "UNKNOWN", ...
+    one_letter: str
+    is_d_amino_acid: bool
+    is_non_canonical: bool
+    # Sorted tuple of (atom_name, tuple_of_(altloc, (x, y, z))) for finite heavy key atoms.
+    key_atoms: tuple[tuple[str, tuple[tuple[str, tuple[float, float, float]], ...]], ...]
+
+    def atom_altlocs(self, atom_name: str) -> dict[str, tuple[float, float, float]]:
+        target = atom_name.strip().upper()
+        for name, entries in self.key_atoms:
+            if name == target:
+                return {alt: xyz for alt, xyz in entries}
+        return {}
+
+    def has_atom(self, atom_name: str) -> bool:
+        target = atom_name.strip().upper()
+        return any(name == target and len(entries) > 0 for name, entries in self.key_atoms)
+
+    def primary_atom(self, atom_name: str) -> tuple[float, float, float] | None:
+        alts = self.atom_altlocs(atom_name)
+        if not alts:
+            return None
+        for pref in ("", "A", "1"):
+            if pref in alts:
+                return alts[pref]
+        return next(iter(alts.values()))
+
+
+@dataclass(frozen=True)
 class MolecularInstance:
     """Single immutable molecular instance (one polymer subchain OR one ligand residue)."""
 
@@ -124,10 +183,24 @@ class MolecularInstance:
     element_counts: tuple[tuple[str, int], ...]  # sorted (ELEMENT, count) for heavy atoms
     valid_backbone_fraction: float | None = None
     valid_sidechain_atom_fraction: float | None = None
+    residue_details: tuple[ResidueDetail, ...] = ()
+    ca_coords: np.ndarray | None = None
 
     @property
     def length(self) -> int:
         return len(self.residue_ids)
+
+    @property
+    def comp_ids(self) -> tuple[str, ...]:
+        return tuple(r[2] for r in self.residue_ids)
+
+    @property
+    def has_d_amino_acids(self) -> bool:
+        return any(rd.is_d_amino_acid for rd in self.residue_details)
+
+    @property
+    def has_non_canonical_residues(self) -> bool:
+        return any(rd.is_non_canonical for rd in self.residue_details)
 
     def element_formula_dict(self) -> dict[str, int]:
         return dict(self.element_counts)
@@ -135,7 +208,7 @@ class MolecularInstance:
 
 @dataclass(frozen=True)
 class EntityBundle:
-    """Parsed structural file exposing every polymer subchain and ligand instance distinctly."""
+    """Parsed structural file exposing every polymer subchain, ligand instance, and covalent link."""
 
     path: str
     format: str  # "cif" | "pdb"
@@ -143,6 +216,13 @@ class EntityBundle:
     instances: tuple[MolecularInstance, ...]
     water_count: int
     non_finite_atom_count: int
+    connections: tuple[CovalentConnection, ...] = ()
+    model_count: int = 1
+    selected_model_name: str = "1"
+    model_selection_source: str = "single_model"
+    # Populated ONLY when model_count > 1 and no representative model was declared/selected,
+    # so topology/chirality checks remain honest across ensembles rather than assuming model 1.
+    ensemble_models: tuple[tuple[str, tuple[MolecularInstance, ...]], ...] = ()
 
     def polymers(self) -> list[MolecularInstance]:
         return [inst for inst in self.instances if inst.entity_kind == "polymer"]
@@ -159,6 +239,50 @@ class EntityBundle:
         return [inst for inst in self.instances if inst.auth_asym_id == cid]
 
 
+def _build_residue_detail(res: gemmi.Residue, ptype: str, one_letter: str) -> ResidueDetail:
+    comp_id = res.name.strip().upper()
+    info = gemmi.find_tabulated_residue(comp_id)
+    rkind = info.kind.name
+    is_d_aa = info.kind == gemmi.ResidueKind.AAD
+    if ptype == "protein":
+        is_non_canon = is_d_aa or (not info.is_standard())
+    elif ptype in ("rna", "dna"):
+        is_non_canon = not info.is_standard()
+    else:
+        is_non_canon = False
+
+    key_map: dict[str, dict[str, tuple[float, float, float]]] = {}
+    for atom in res:
+        if not _atom_is_finite(atom) or _atom_is_hydrogen(atom):
+            continue
+        aname = atom.name.strip().upper()
+        if aname in _KEY_TOPOLOGY_ATOMS:
+            alt = (atom.altloc or "").strip()
+            if alt == "\x00":
+                alt = ""
+            # Keep first coordinate per (atom_name, altloc) deterministically
+            bucket = key_map.setdefault(aname, {})
+            if alt not in bucket:
+                bucket[alt] = (float(atom.pos.x), float(atom.pos.y), float(atom.pos.z))
+
+    key_atoms = tuple(
+        (aname, tuple(sorted(alts.items(), key=lambda kv: kv[0])))
+        for aname, alts in sorted(key_map.items())
+    )
+    lbl_seq = int(res.label_seq) if isinstance(res.label_seq, int) and res.label_seq > 0 else None
+    return ResidueDetail(
+        auth_seq_id=int(res.seqid.num),
+        ins_code=(res.seqid.icode or "").strip(),
+        label_seq_id=lbl_seq,
+        comp_id=comp_id,
+        residue_kind=rkind,
+        one_letter=one_letter,
+        is_d_amino_acid=is_d_aa,
+        is_non_canonical=is_non_canon,
+        key_atoms=key_atoms,
+    )
+
+
 def _extract_polymer_instance(
     model_name: str,
     auth_asym_id: str,
@@ -168,6 +292,9 @@ def _extract_polymer_instance(
     type_votes: dict[str, int] = {}
     seq_chars: list[str] = []
     res_ids: list[tuple[int, str, str]] = []
+    res_details: list[ResidueDetail] = []
+    ca_list: list[tuple[float, float, float]] = []
+    all_ca_present = True
     coords: list[tuple[float, float, float]] = []
     non_finite = 0
     el_counts: dict[str, int] = {}
@@ -180,7 +307,15 @@ def _extract_polymer_instance(
             type_votes[ptype] = type_votes.get(ptype, 0) + 1
         seq_chars.append(ch)
         icode = (res.seqid.icode or "").strip()
-        res_ids.append((int(res.seqid.num), icode, res.name.strip().upper()))
+        comp_id = res.name.strip().upper()
+        res_ids.append((int(res.seqid.num), icode, comp_id))
+        rdet = _build_residue_detail(res, ptype, ch)
+        res_details.append(rdet)
+        ca_pt = rdet.primary_atom("CA")
+        if ca_pt is not None:
+            ca_list.append(ca_pt)
+        else:
+            all_ca_present = False
         atom_names_finite: set[str] = set()
         for atom in res:
             if not _atom_is_finite(atom):
@@ -196,7 +331,7 @@ def _extract_polymer_instance(
         if ptype == "protein":
             if _PROTEIN_BACKBONE_ATOMS <= atom_names_finite:
                 bb_ok += 1
-            if (atom_names_finite - _PROTEIN_BACKBONE_ATOMS) or res.name.strip().upper() == "GLY":
+            if (atom_names_finite - _PROTEIN_BACKBONE_ATOMS) or comp_id == "GLY":
                 sc_ok += 1
         elif ptype in ("rna", "dna"):
             if {"C4'", "C3'", "C1'"} <= atom_names_finite or "C4'" in atom_names_finite:
@@ -207,6 +342,10 @@ def _extract_polymer_instance(
     polymer_type = max(type_votes.items(), key=lambda kv: (kv[1], kv[0]))[0] if type_votes else "unknown"
     arr = np.asarray(coords, dtype=np.float64).reshape((-1, 3)) if coords else np.empty((0, 3), dtype=np.float64)
     arr.setflags(write=False)
+    ca_arr: np.ndarray | None = None
+    if polymer_type == "protein" and all_ca_present and len(ca_list) == len(residues) and ca_list:
+        ca_arr = np.asarray(ca_list, dtype=np.float64).reshape((-1, 3))
+        ca_arr.setflags(write=False)
     n_res = len(residues)
     inst_key = f"polymer:{model_name}:{auth_asym_id}:{label_asym_id}"
     return MolecularInstance(
@@ -227,6 +366,8 @@ def _extract_polymer_instance(
         element_counts=tuple(sorted(el_counts.items())),
         valid_backbone_fraction=(round(bb_ok / n_res, 6) if n_res else None),
         valid_sidechain_atom_fraction=(round(sc_ok / n_res, 6) if n_res else None),
+        residue_details=tuple(res_details),
+        ca_coords=ca_arr,
     )
 
 
@@ -271,26 +412,7 @@ def _extract_ligand_instance(
     )
 
 
-def parse_structure(path: str | Path) -> EntityBundle:
-    """Parse PDB or mmCIF into an immutable EntityBundle via Gemmi 0.7.5."""
-    p = Path(path)
-    st = gemmi.read_structure(str(p))
-    # Preserve any existing mmCIF subchains; assign subchains cleanly for PDB files lacking them.
-    if len(st) > 0:
-        has_subchains = any(
-            bool((res.subchain or "").strip())
-            for chain in st[0]
-            for res in chain
-        )
-        if not has_subchains:
-            st.setup_entities()
-            st.assign_subchains(force=False)
-    fmt = "cif" if p.suffix.lower() in (".cif", ".mmcif") else "pdb"
-    digest = _sha256_file(p)
-    if len(st) == 0:
-        return EntityBundle(path=str(p), format=fmt, sha256=digest, instances=(), water_count=0, non_finite_atom_count=0)
-
-    model = st[0]
+def _extract_model_instances(model: gemmi.Model) -> tuple[tuple[MolecularInstance, ...], int, int]:
     model_name = str(getattr(model, "num", 1))
     instances: list[MolecularInstance] = []
     water_count = 0
@@ -298,7 +420,6 @@ def parse_structure(path: str | Path) -> EntityBundle:
 
     for chain in model:
         auth_id = chain.name.strip()
-        # Separate polymer residues (grouped strictly by subchain / label_asym_id!), ligands, and waters.
         poly_by_subchain: dict[str, list[gemmi.Residue]] = {}
         poly_order: list[str] = []
         ligand_residues: list[gemmi.Residue] = []
@@ -309,7 +430,6 @@ def parse_structure(path: str | Path) -> EntityBundle:
                 water_count += 1
                 total_non_finite += sum(1 for a in res if not _atom_is_finite(a))
                 continue
-            # Explicit HETATM flag in PDB or non-polymer entity_type in mmCIF distinguishes ligands from polymers.
             is_het = (res.het_flag == "H") or (res.entity_type == gemmi.EntityType.NonPolymer)
             ptype, _ = _classify_residue(res)
             if not is_het and ptype in ("protein", "rna", "dna"):
@@ -337,11 +457,119 @@ def parse_structure(path: str | Path) -> EntityBundle:
             total_non_finite += inst.non_finite_atom_count
             instances.append(inst)
 
+    return tuple(instances), water_count, total_non_finite
+
+
+def _extract_connections(st: gemmi.Structure) -> tuple[CovalentConnection, ...]:
+    out: list[CovalentConnection] = []
+    for cn in st.connections:
+        p1, p2 = cn.partner1, cn.partner2
+        out.append(
+            CovalentConnection(
+                name=str(cn.name or ""),
+                conn_type=cn.type.name if hasattr(cn.type, "name") else str(cn.type),
+                chain1=str(p1.chain_name or "").strip(),
+                seq1=int(p1.res_id.seqid.num) if p1.res_id.seqid.num is not None else 0,
+                ins1=(p1.res_id.seqid.icode or "").strip(),
+                comp1=str(p1.res_id.name or "").strip().upper(),
+                atom1=str(p1.atom_name or "").strip().upper(),
+                chain2=str(p2.chain_name or "").strip(),
+                seq2=int(p2.res_id.seqid.num) if p2.res_id.seqid.num is not None else 0,
+                ins2=(p2.res_id.seqid.icode or "").strip(),
+                comp2=str(p2.res_id.name or "").strip().upper(),
+                atom2=str(p2.atom_name or "").strip().upper(),
+            )
+        )
+    return tuple(out)
+
+
+def _detect_nmr_representative_model(path: Path, fmt: str) -> str | None:
+    if fmt != "cif":
+        return None
+    try:
+        doc = gemmi.cif.read(str(path))
+        if len(doc) == 0:
+            return None
+        val = doc[0].find_value("_pdbx_nmr_representative.conformer_id")
+        if val is not None:
+            cleaned = gemmi.cif.as_string(val).strip()
+            if cleaned and cleaned not in (".", "?"):
+                return cleaned
+    except Exception:
+        return None
+    return None
+
+
+def parse_structure(path: str | Path, *, model_name: str | None = None) -> EntityBundle:
+    """Parse PDB or mmCIF (including .gz) into an immutable EntityBundle via Gemmi 0.7.5."""
+    p = Path(path)
+    st = gemmi.read_structure(str(p))
+    if len(st) > 0:
+        has_subchains = any(
+            bool((res.subchain or "").strip())
+            for chain in st[0]
+            for res in chain
+        )
+        if not has_subchains:
+            st.setup_entities()
+            st.assign_subchains(force=False)
+    low_name = p.name.lower()
+    fmt = "cif" if (low_name.endswith((".cif", ".mmcif", ".cif.gz", ".mmcif.gz"))) else "pdb"
+    digest = _sha256_file(p)
+    connections = _extract_connections(st)
+    n_models = len(st)
+    if n_models == 0:
+        return EntityBundle(
+            path=str(p),
+            format=fmt,
+            sha256=digest,
+            instances=(),
+            water_count=0,
+            non_finite_atom_count=0,
+            connections=connections,
+            model_count=0,
+            selected_model_name="",
+            model_selection_source="empty",
+        )
+
+    chosen_model = st[0]
+    sel_source = "single_model"
+    if n_models > 1:
+        if model_name is not None:
+            want = str(model_name).strip()
+            matched = next((st[i] for i in range(n_models) if str(getattr(st[i], "num", i + 1)) == want), None)
+            if matched is not None:
+                chosen_model = matched
+                sel_source = "explicit_model"
+            else:
+                sel_source = "ensemble_no_representative"
+        else:
+            rep = _detect_nmr_representative_model(p, fmt)
+            matched = next((st[i] for i in range(n_models) if str(getattr(st[i], "num", i + 1)) == rep), None) if rep else None
+            if matched is not None:
+                chosen_model = matched
+                sel_source = "_pdbx_nmr_representative.conformer_id"
+            else:
+                sel_source = "ensemble_no_representative"
+
+    instances, water_count, total_non_finite = _extract_model_instances(chosen_model)
+    ensemble_models: list[tuple[str, tuple[MolecularInstance, ...]]] = []
+    if sel_source == "ensemble_no_representative":
+        for i in range(n_models):
+            m = st[i]
+            m_insts, _, _ = _extract_model_instances(m)
+            ensemble_models.append((str(getattr(m, "num", i + 1)), m_insts))
+
     return EntityBundle(
         path=str(p),
         format=fmt,
         sha256=digest,
-        instances=tuple(instances),
+        instances=instances,
         water_count=water_count,
         non_finite_atom_count=total_non_finite,
+        connections=connections,
+        model_count=n_models,
+        selected_model_name=str(getattr(chosen_model, "num", 1)),
+        model_selection_source=sel_source,
+        ensemble_models=tuple(ensemble_models),
     )

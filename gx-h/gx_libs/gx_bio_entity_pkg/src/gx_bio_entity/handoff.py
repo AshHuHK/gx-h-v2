@@ -1,22 +1,29 @@
-"""Projection-only AF3/Protenix request serializers and MSA/template SHA-256 disambiguation.
+"""Projection-only AF3 / Protenix / Boltz-2 / AF2 request serializers & MSA/template SHA-256 disambiguation.
 
-Design boundary (per G-248):
+Design boundary (per G-248 / G-258 / G-261):
   - Serializers ONLY project an already-resolved BoundSelection into native backend payloads.
-  - They NEVER guess chains, merge instances, or silently drop a required bound entity.
-  - If any required bound entity is missing, contradicted, unverified (except legacy UNL+SMILES
-    when explicitly bound), or unsupported by that backend, return `(None, skip_reason)`.
-  - MSA/template lookup matches exact `(chain_id, sequence)` or `(source_chain_id, sequence)`
-    first (preserving chain rename A -> B), and requires identical template content SHA-256 on
-    sequence-only fallback so two same-sequence chains with different templates never cross-wire.
+  - Linear canonical selections produce 100% byte-identical AF3 and Protenix payloads to Step 4B.
+  - Cyclic / D-AA / non-canonical selections share the SAME unified `serialize_handoff(...)`:
+      * AF3: HighFold4-compatible `userCCD` (`gemmi.cif` OXT/HXT-stripped) + multi-CCD `ccdCodes` + `bondedAtomPairs`.
+      * Protenix: `proteinChain` + explicit `covalent_bonds` (+ `modifications` when non-canonical/D-AA present,
+        or explicit `skip_reason` when `allow_non_canonical=False`).
+      * Boltz-2: native schema v1 (`cyclic: true/false`, `modifications`, `constraints.bond`), plus explicit
+        same-sequence entity-merge collision refusal.
+      * AF2 (stock): explicit `skip_reason` on D-AA/non-canonical or unsupported covalent chemistry — NEVER silent proxy!
+  - If any required bound entity is missing, contradicted, unverified (except legacy UNL+SMILES when explicitly bound),
+    or unsupported by a backend, return `(None, skip_reason, ...)`.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import re
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .ccd_chem import build_dehydrated_ccd_block
 from .select import BoundEntity, BoundSelection
+from .topology import CovalentLinkSpec, KNOWN_CYCLIC_CHEMISTRIES
 
 _GENERIC_LIGAND_COMPS = frozenset({"UNL", "LIG", "UNK", "DRG", "MOL", "INH", "SUB", "HET"})
 _PROTENIX_ION_CODES = frozenset({"MG", "ZN", "CA", "NA", "K", "FE", "FE2", "MN", "CU", "CO", "NI", "CL", "BR", "IOD"})
@@ -133,7 +140,6 @@ def lookup_msa_template(
     by_chain = msa_index.get("by_chain") or {}
     by_sequence = msa_index.get("by_sequence") or {}
 
-    # 1. Exact chain_id or source_chain_id match (preserving chain rename A -> B!)
     for mode, key in (("exact_chain_id", chain_id), ("source_chain_id", source_chain_id or "")):
         if key and key in by_chain:
             cand = by_chain[key]
@@ -154,7 +160,6 @@ def lookup_msa_template(
             )
             return cand, accounting
 
-    # 2. Sequence-only fallback ONLY if ALL matching entries share identical MSA + template content SHA-256!
     seq_cands = [c for c in (by_sequence.get(seq) or ()) if c.get("query_matches_sequence")]
     if not seq_cands:
         raw_cands = by_sequence.get(seq) or ()
@@ -194,6 +199,76 @@ def _allow_unverified_ligand_for_serialization(ent: BoundEntity) -> bool:
     )
 
 
+def _resolve_closure_bond_1based(
+    ent: BoundEntity,
+    link_spec: CovalentLinkSpec,
+) -> tuple[tuple[int, str, int, str] | None, str | None]:
+    """Resolve 1-based `(pos1, atom1, pos2, atom2)` for a covalent closure on a polymer BoundEntity."""
+    chem = str(link_spec.chemistry or "linear").strip().lower()
+    if chem in ("linear", "none", ""):
+        return None, None
+    if chem not in KNOWN_CYCLIC_CHEMISTRIES:
+        return None, f"unsupported_closure_chemistry:{chem}"
+    inst = ent.instance
+    if inst is None or inst.length < 2:
+        return None, f"insufficient_residues_for_closure:{ent.output_chain_id}"
+    n = inst.length
+    if chem == "head_to_tail_amide":
+        return (n, "C", 1, "N"), None
+    if link_spec.endpoint1 is not None and link_spec.endpoint2 is not None:
+        if link_spec.endpoint_indexing == "auth_seq_id":
+            idx_map = {r.auth_seq_id: i + 1 for i, r in enumerate(inst.residue_details)}
+            p1 = idx_map.get(link_spec.endpoint1[0])
+            p2 = idx_map.get(link_spec.endpoint2[0])
+            if p1 is None or p2 is None:
+                return None, f"unresolved_closure_auth_seq_endpoints:{ent.output_chain_id}"
+        else:
+            p1, p2 = int(link_spec.endpoint1[0]), int(link_spec.endpoint2[0])
+            if not (1 <= p1 <= n and 1 <= p2 <= n):
+                return None, f"out_of_range_closure_endpoints:{ent.output_chain_id}"
+        return (p1, link_spec.endpoint1[1].strip().upper(), p2, link_spec.endpoint2[1].strip().upper()), None
+    if chem == "disulfide":
+        cys = [i + 1 for i, r in enumerate(inst.residue_details) if r.comp_id in ("CYS", "DCY")]
+        if len(cys) == 2:
+            return (cys[0], "SG", cys[1], "SG"), None
+        return None, f"disulfide_requires_explicit_or_unique_cys_pair:{ent.output_chain_id}:cys={len(cys)}"
+    return None, f"{chem}_requires_explicit_endpoints:{ent.output_chain_id}"
+
+
+def _entity_has_non_canonical(ent: BoundEntity) -> bool:
+    return bool(ent.instance is not None and ent.entity_kind == "polymer" and ent.instance.has_non_canonical_residues)
+
+
+def _entity_non_canonical_mods(ent: BoundEntity) -> list[dict[str, Any]]:
+    if ent.instance is None or ent.entity_kind != "polymer":
+        return []
+    return [
+        {"position": idx + 1, "ccd": rd.comp_id}
+        for idx, rd in enumerate(ent.instance.residue_details)
+        if rd.is_non_canonical
+    ]
+
+
+def _normalize_links_map(
+    selection: BoundSelection,
+    covalent_links: Mapping[str, CovalentLinkSpec] | CovalentLinkSpec | None,
+) -> dict[str, CovalentLinkSpec]:
+    if covalent_links is None:
+        return {}
+    if isinstance(covalent_links, CovalentLinkSpec):
+        if covalent_links.chemistry in ("linear", "none", ""):
+            return {}
+        binders = selection.binders()
+        if not binders:
+            return {}
+        return {binders[0].output_chain_id: covalent_links}
+    return {
+        str(k).strip(): v
+        for k, v in covalent_links.items()
+        if isinstance(v, CovalentLinkSpec) and v.chemistry not in ("linear", "none", "")
+    }
+
+
 def serialize_af3_request(
     selection: BoundSelection,
     *,
@@ -201,8 +276,14 @@ def serialize_af3_request(
     seed: int = 1,
     seeds: Sequence[int] | None = None,
     msa_index: Mapping[str, Any] | None = None,
+    covalent_links: Mapping[str, CovalentLinkSpec] | CovalentLinkSpec | None = None,
+    ccd_mirror: str | Path | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, list[dict[str, Any]]]:
-    """Project BoundSelection into an AlphaFold 3 dialect v1 request + per-chain MSA accounting."""
+    """Project BoundSelection into an AlphaFold 3 dialect v1 request + per-chain MSA accounting.
+
+    Linear canonical selections preserve exact Step 4B byte output; cyclic or D-AA/non-canonical
+    peptides use structured `gemmi.cif` dehydrated `userCCD` + multi-CCD `bondedAtomPairs`.
+    """
     if not selection.entities:
         return None, "empty_selection", []
     if selection.bundle.non_finite_atom_count > 0:
@@ -214,8 +295,11 @@ def serialize_af3_request(
     else:
         model_seeds = [int(seed)]
 
+    links_map = _normalize_links_map(selection, covalent_links)
     af3_sequences: list[dict[str, Any]] = []
     msa_accounting: list[dict[str, Any]] = []
+    bonded_atom_pairs: list[list[list[Any]]] = []
+    dehydrated_blocks: dict[str, tuple[str, str]] = {}
     seen_ids: set[str] = set()
 
     for ent in selection.entities:
@@ -251,6 +335,40 @@ def serialize_af3_request(
         if ptype not in ("protein", "rna", "dna") or not ent.sequence:
             return None, f"af3_unsupported_polymer:{cid}:{ptype}", msa_accounting
 
+        link_spec = links_map.get(cid)
+        needs_multi_ccd = ptype == "protein" and (link_spec is not None or _entity_has_non_canonical(ent))
+        if needs_multi_ccd:
+            if ccd_mirror is None or not Path(ccd_mirror).is_dir():
+                return None, f"af3_missing_ccd_mirror_for_cyclic_or_non_canonical:{cid}", msa_accounting
+            if ent.instance is None or not ent.instance.comp_ids:
+                return None, f"af3_missing_residue_comp_ids:{cid}", msa_accounting
+            base_ccds = list(ent.instance.comp_ids)
+            L = len(base_ccds)
+            chem = link_spec.chemistry if link_spec else "linear"
+            head_tail_closed = chem == "head_to_tail_amide"
+            ccd_codes: list[str] = []
+            for pos, comp in enumerate(base_ccds, start=1):
+                if head_tail_closed or pos < L:
+                    if comp not in dehydrated_blocks:
+                        try:
+                            dehydrated_blocks[comp] = build_dehydrated_ccd_block(ccd_mirror, comp)
+                        except (FileNotFoundError, ValueError) as exc:
+                            return None, f"af3_ccd_dehydration_failed:{comp}:{exc}", msa_accounting
+                    ccd_codes.append(dehydrated_blocks[comp][0])
+                else:
+                    ccd_codes.append(comp)
+            for i in range(1, L):
+                bonded_atom_pairs.append([[cid, i, "C"], [cid, i + 1, "N"]])
+            if link_spec is not None:
+                bond, err = _resolve_closure_bond_1based(ent, link_spec)
+                if err:
+                    return None, f"af3_{err}", msa_accounting
+                if bond is not None:
+                    p1, a1, p2, a2 = bond
+                    bonded_atom_pairs.append([[cid, p1, a1], [cid, p2, a2]])
+            af3_sequences.append({"ligand": {"id": cid, "ccdCodes": ccd_codes}})
+            continue
+
         feat, acc = lookup_msa_template(
             msa_index,
             chain_id=cid,
@@ -267,31 +385,40 @@ def serialize_af3_request(
             entry_body["unpairedMsa"] = feat["unpairedMsa"] if feat else ""
         af3_sequences.append({ptype: entry_body})
 
-    return (
-        {
-            "name": _safe_name(name),
-            "modelSeeds": model_seeds,
-            "sequences": af3_sequences,
-            "dialect": "alphafold3",
-            "version": 1,
-        },
-        None,
-        msa_accounting,
-    )
+    req: dict[str, Any] = {
+        "name": _safe_name(name),
+        "modelSeeds": model_seeds,
+        "sequences": af3_sequences,
+        "dialect": "alphafold3",
+        "version": 1,
+    }
+    if bonded_atom_pairs:
+        req["bondedAtomPairs"] = bonded_atom_pairs
+    if dehydrated_blocks:
+        req["userCCD"] = "\n".join(blk for _, blk in dehydrated_blocks.values())
+    return req, None, msa_accounting
 
 
 def serialize_protenix_request(
     selection: BoundSelection,
     *,
     name: str,
+    covalent_links: Mapping[str, CovalentLinkSpec] | CovalentLinkSpec | None = None,
+    allow_non_canonical_modifications: bool = True,
 ) -> tuple[list[dict[str, Any]] | None, str | None]:
-    """Project BoundSelection into a Protenix native request list."""
+    """Project BoundSelection into a Protenix native request list.
+
+    Linear canonical selections produce exact Step 4B byte output; cyclic peptides emit
+    `covalent_bonds` (1-based entity/copy/position/atom) and optional `modifications`.
+    """
     if not selection.entities:
         return None, "empty_selection"
     if selection.bundle.non_finite_atom_count > 0:
         return None, f"protenix_non_finite_atoms:{selection.bundle.non_finite_atom_count}"
 
+    links_map = _normalize_links_map(selection, covalent_links)
     ptx_sequences: list[dict[str, Any]] = []
+    covalent_bonds: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
 
     for ent in selection.entities:
@@ -339,6 +466,216 @@ def serialize_protenix_request(
             return None, f"protenix_unsupported_polymer:{cid}:{ptype}"
         if not seq_out:
             return None, f"protenix_empty_sequence:{cid}"
-        ptx_sequences.append({key: {"id": [cid], "sequence": seq_out, "count": 1}})
 
-    return [{"name": _safe_name(name), "sequences": ptx_sequences}], None
+        body: dict[str, Any] = {"id": [cid], "sequence": seq_out, "count": 1}
+        if ptype == "protein" and _entity_has_non_canonical(ent):
+            mods = _entity_non_canonical_mods(ent)
+            if not allow_non_canonical_modifications:
+                bad = ",".join(sorted({m["ccd"] for m in mods}))
+                return None, f"protenix_unsupported_d_aa_or_non_canonical:{cid}:{bad}"
+            body["modifications"] = [
+                {"ptmPosition": m["position"], "ptmType": f"CCD_{m['ccd']}"}
+                for m in mods
+            ]
+        entity_idx_1based = len(ptx_sequences) + 1
+        ptx_sequences.append({key: body})
+
+        link_spec = links_map.get(cid)
+        if link_spec is not None:
+            bond, err = _resolve_closure_bond_1based(ent, link_spec)
+            if err:
+                return None, f"protenix_{err}"
+            if bond is not None:
+                p1, a1, p2, a2 = bond
+                covalent_bonds.append({
+                    "entity1": entity_idx_1based,
+                    "copy1": 1,
+                    "position1": p1,
+                    "atom1": a1,
+                    "entity2": entity_idx_1based,
+                    "copy2": 1,
+                    "position2": p2,
+                    "atom2": a2,
+                })
+
+    req_obj: dict[str, Any] = {"name": _safe_name(name), "sequences": ptx_sequences}
+    if covalent_bonds:
+        req_obj["covalent_bonds"] = covalent_bonds
+    return [req_obj], None
+
+
+def serialize_boltz2_request(
+    selection: BoundSelection,
+    *,
+    name: str,
+    covalent_links: Mapping[str, CovalentLinkSpec] | CovalentLinkSpec | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Project BoundSelection into a Boltz-2 schema v1 request dict (cyclic, modifications, constraints)."""
+    if not selection.entities:
+        return None, "empty_selection"
+    if selection.bundle.non_finite_atom_count > 0:
+        return None, f"boltz2_non_finite_atoms:{selection.bundle.non_finite_atom_count}"
+
+    links_map = _normalize_links_map(selection, covalent_links)
+    sequences: list[dict[str, Any]] = []
+    constraints: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seq_sigs: dict[tuple[str, str], list[tuple[str, tuple[tuple[int, str], ...], bool]]] = {}
+
+    for ent in selection.entities:
+        cid = ent.output_chain_id
+        if not cid:
+            return None, "missing_chain_id"
+        if cid in seen_ids:
+            return None, f"duplicate_chain_id:{cid}"
+        seen_ids.add(cid)
+
+        if ent.entity_kind == "missing" or (ent.instance is None and not ent.auto_generated_complement):
+            return None, f"boltz2_missing_required_entity:{cid}:{ent.identity_detail or 'missing'}"
+        if ent.identity_status == "contradicted":
+            return None, f"boltz2_coordinate_mismatch:{cid}:{ent.identity_detail or 'contradicted'}"
+        if ent.identity_status == "unverified" and not _allow_unverified_ligand_for_serialization(ent):
+            return None, f"boltz2_identity_unverified:{cid}:{ent.identity_detail or 'unverified'}"
+
+        if ent.entity_kind == "ligand":
+            if ent.ccd_codes and ent.smiles:
+                return None, f"boltz2_ligand_both_ccd_and_smiles:{cid}"
+            if ent.smiles:
+                sequences.append({"ligand": {"id": cid, "smiles": ent.smiles}})
+            elif ent.ccd_codes:
+                if len(ent.ccd_codes) != 1 or ent.ccd_codes[0] in _GENERIC_LIGAND_COMPS:
+                    return None, f"boltz2_unsupported_ligand_ccd:{cid}:{ent.ccd_codes}"
+                sequences.append({"ligand": {"id": cid, "ccd": ent.ccd_codes[0]}})
+            else:
+                return None, f"boltz2_missing_ligand_identity:{cid}"
+            continue
+
+        ptype = ent.polymer_type
+        if ptype not in ("protein", "rna", "dna") or not ent.sequence:
+            return None, f"boltz2_unsupported_polymer:{cid}:{ptype}"
+
+        link_spec = links_map.get(cid)
+        is_ht_cyclic = bool(link_spec is not None and link_spec.chemistry == "head_to_tail_amide")
+        mods = _entity_non_canonical_mods(ent) if ptype == "protein" else []
+        mod_sig = tuple((m["position"], m["ccd"]) for m in mods)
+        seq_sigs.setdefault((ptype, ent.sequence), []).append((cid, mod_sig, is_ht_cyclic))
+
+        entry: dict[str, Any] = {"id": cid, "sequence": ent.sequence}
+        if ptype == "protein":
+            entry["msa"] = "empty"
+            if is_ht_cyclic:
+                entry["cyclic"] = True
+            if mods:
+                entry["modifications"] = mods
+        sequences.append({ptype: entry})
+
+        if link_spec is not None and not is_ht_cyclic:
+            bond, err = _resolve_closure_bond_1based(ent, link_spec)
+            if err:
+                return None, f"boltz2_{err}"
+            if bond is not None:
+                p1, a1, p2, a2 = bond
+                constraints.append({"bond": {"atom1": [cid, p1, a1], "atom2": [cid, p2, a2]}})
+
+    # Guard Boltz-2 upstream parse_boltz_schema entity-merge collision: same (type, seq) with differing mods/cyclic
+    for (ptype, seq), items in seq_sigs.items():
+        distinct_props = {(m, c) for _, m, c in items}
+        if len(distinct_props) > 1:
+            cids = ",".join(ch for ch, _, _ in items)
+            return None, f"boltz2_same_sequence_entity_merge_collision:{cids}"
+
+    doc: dict[str, Any] = {"version": 1, "name": _safe_name(name), "sequences": sequences}
+    if constraints:
+        doc["constraints"] = constraints
+    return doc, None
+
+
+def serialize_af2_request(
+    selection: BoundSelection,
+    *,
+    name: str,
+    covalent_links: Mapping[str, CovalentLinkSpec] | CovalentLinkSpec | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Project BoundSelection into stock AlphaFold2 / ColabDesign request (canonical L-AA ONLY).
+
+    Explicitly refuses D-AA / non-canonical residues, non-protein targets, and non-head-to-tail
+    covalent chemistries with a clear `skip_reason` — NEVER silently proxies D-AA to L-AA!
+    """
+    if not selection.entities:
+        return None, "empty_selection"
+    if selection.bundle.non_finite_atom_count > 0:
+        return None, f"af2_non_finite_atoms:{selection.bundle.non_finite_atom_count}"
+
+    links_map = _normalize_links_map(selection, covalent_links)
+    chains: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for ent in selection.entities:
+        cid = ent.output_chain_id
+        if not cid:
+            return None, "missing_chain_id"
+        if cid in seen_ids:
+            return None, f"duplicate_chain_id:{cid}"
+        seen_ids.add(cid)
+
+        if ent.entity_kind == "missing" or (ent.instance is None and not ent.auto_generated_complement):
+            return None, f"af2_missing_required_entity:{cid}:{ent.identity_detail or 'missing'}"
+        if ent.identity_status == "contradicted":
+            return None, f"af2_coordinate_mismatch:{cid}:{ent.identity_detail or 'contradicted'}"
+        if ent.entity_kind != "polymer" or ent.polymer_type != "protein":
+            return None, f"af2_unsupported_non_protein_entity:{cid}:{ent.entity_kind}:{ent.polymer_type}"
+        if _entity_has_non_canonical(ent):
+            bad = ",".join(sorted({m["ccd"] for m in _entity_non_canonical_mods(ent)}))
+            return None, f"af2_unsupported_d_aa_or_non_canonical:{cid}:{bad}"
+        link_spec = links_map.get(cid)
+        if link_spec is not None and link_spec.chemistry != "head_to_tail_amide":
+            return None, f"af2_unsupported_covalent_chemistry:{cid}:{link_spec.chemistry}"
+        chains.append({
+            "chain_id": cid,
+            "role": ent.role,
+            "sequence": ent.sequence,
+            "cyclic_offset": bool(link_spec is not None and link_spec.chemistry == "head_to_tail_amide"),
+        })
+
+    return {"name": _safe_name(name), "backend": "af2", "chains": chains}, None
+
+
+def serialize_handoff(
+    selection: BoundSelection,
+    *,
+    backend: str,
+    name: str,
+    seed: int = 1,
+    seeds: Sequence[int] | None = None,
+    msa_index: Mapping[str, Any] | None = None,
+    covalent_links: Mapping[str, CovalentLinkSpec] | CovalentLinkSpec | None = None,
+    ccd_mirror: str | Path | None = None,
+    allow_non_canonical_modifications: bool = True,
+) -> tuple[Any | None, str | None, list[dict[str, Any]]]:
+    """Single unified multi-backend request projection facade (`af3`, `protenix`, `boltz2`, `af2`)."""
+    b = str(backend or "").strip().lower()
+    if b == "af3":
+        return serialize_af3_request(
+            selection,
+            name=name,
+            seed=seed,
+            seeds=seeds,
+            msa_index=msa_index,
+            covalent_links=covalent_links,
+            ccd_mirror=ccd_mirror,
+        )
+    if b == "protenix":
+        req, skip = serialize_protenix_request(
+            selection,
+            name=name,
+            covalent_links=covalent_links,
+            allow_non_canonical_modifications=allow_non_canonical_modifications,
+        )
+        return req, skip, []
+    if b in ("boltz2", "boltz-2", "boltz"):
+        req, skip = serialize_boltz2_request(selection, name=name, covalent_links=covalent_links)
+        return req, skip, []
+    if b in ("af2", "alphafold2"):
+        req, skip = serialize_af2_request(selection, name=name, covalent_links=covalent_links)
+        return req, skip, []
+    return None, f"unsupported_handoff_backend:{b}", []

@@ -543,10 +543,10 @@ class Step4BioScienceLayerTests(unittest.TestCase):
             # Single raw_measurements per evaluation_id: format copy s0.pdb MUST OMIT raw_measurements (not {})!
             c0 = cohort["candidates"][0]
             self.assertIn("raw_measurements", c0)
-            s0_pdb_mem = [m for m in c0["conformer_members"] if m["structure"]["path"].endswith("c0_s0.pdb")][0]
+            s0_pdb_mem = [m for m in c0["conformer_members"] if (m["structure"].get("artifact_ref") or m["structure"].get("path", "")).endswith("c0_s0.pdb")][0]
             self.assertNotIn("raw_measurements", s0_pdb_mem)
-            s1_cif_mem = [m for m in c0["conformer_members"] if m["structure"]["path"].endswith("c0_s1.cif")][0]
-            s1_pdb_mem = [m for m in c0["conformer_members"] if m["structure"]["path"].endswith("c0_s1.pdb")][0]
+            s1_cif_mem = [m for m in c0["conformer_members"] if (m["structure"].get("artifact_ref") or m["structure"].get("path", "")).endswith("c0_s1.cif")][0]
+            s1_pdb_mem = [m for m in c0["conformer_members"] if (m["structure"].get("artifact_ref") or m["structure"].get("path", "")).endswith("c0_s1.pdb")][0]
             self.assertIn("raw_measurements", s1_cif_mem)
             self.assertNotIn("raw_measurements", s1_pdb_mem)
 

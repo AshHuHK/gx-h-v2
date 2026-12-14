@@ -542,6 +542,8 @@ def confirmed_result_identity(conn, node_id, proof, *, verify_inputs=False):
             or identity["parameters"] != admission["parameters"]
             or _runtime_identity(identity["runtime"]) != environment):
         raise SchemaInvalid("Graph execution identity differs from the Job's admitted inputs or runtime")
+    if attempt["reused_from"] and execution.runtime_dependency_conflict(admission, completion):
+        raise SchemaInvalid("Reused Job observed conflicting runtime dependencies")
     if verify_inputs:
         if conn.in_transaction:
             raise RuntimeError("Verify original input files outside the graph writer")
@@ -1312,6 +1314,7 @@ def _compile(conn, node, refs, *, graph_inputs=None):
     subscribed = (subscription or {}).get("subscribed", {})
     identity = method_identity(conn, node["run_id"], cap, method, entries, params, module_binding=local,
                                science_contract=binding.get("science_contract"))
+    goal_plugins.check_method_verifier_closure(conn, node["run_id"], cap, method["manifest"], module_binding=local)
     if identity["version"] == 2:
         identity.update(_reuse_scope(conn, node, refs, identity))
         # A branch-local digest alone can alias two distinct observation objects.
@@ -1557,12 +1560,20 @@ def fence_admission(conn, request, request_sha, key, job_id, amounts, runtime, m
     # In-flight equivalents still serialize. A completed node owns no future
     # measurement when the effective scientific side data could not be pinned.
     may_reuse = required_data == {} or identity.get("required_data_sha256") is not None
-    equivalent = conn.execute(
-        "SELECT node_id FROM v6_nodes WHERE run_id=? AND exec_key=? AND node_id<>? "
+    eq_candidates = conn.execute(
+        "SELECT node_id, job_id, status FROM v6_nodes WHERE run_id=? AND exec_key=? AND node_id<>? "
         "AND (status='RUNNING' OR (? AND status IN ('SUCCEEDED','REUSED')) "
-        "OR (status='CANCEL_REQUESTED' AND job_id IS NOT NULL)) LIMIT 1",
+        "OR (status='CANCEL_REQUESTED' AND job_id IS NOT NULL)) ORDER BY rowid",
         (node["run_id"], attempt["exec_key"], node["node_id"], may_reuse),
-    ).fetchone()
+    ).fetchall()
+    equivalent = next(
+        (
+            r for r in eq_candidates
+            if r["status"] in ("RUNNING", "CANCEL_REQUESTED")
+            or not (r["job_id"] and execution.has_runtime_dependency_conflict(conn, r["job_id"]))
+        ),
+        None,
+    )
     if equivalent:
         raise ResourceDenied(
             "Equivalent workload already has an owner", details={"equivalent": equivalent[0]}
@@ -1984,14 +1995,23 @@ def _active(conn, node, service):
                     or not verified["ok"] or verified["observed_sha256"] != output["sha256"]):
                 raise SchemaInvalid("Subscribed Job result differs from its frozen execution")
             execution.require_current(conn, view["job_id"])
-            source = {"node_id": subscribed, "job_id": view["job_id"], "result_ref": result}
-            try:
-                receipt_fence = _reuse_fence(conn, node, source, json.loads(accepted[1]))
-                status = "REUSED"
-            except (consumption_gate.ConsumptionEligibilityBlocked, consumption_gate.UpstreamEmptySkip) as exc:
-                # This subscriber has a physical job. The outer exception handler would park it forever.
-                status = "SKIPPED_UPSTREAM_EMPTY" if isinstance(exc, consumption_gate.UpstreamEmptySkip) else "BLOCKED"
-                result, failure, dependency = None, f"{exc.code}: {exc.message}", exc.details
+            rt_conflict = execution.runtime_dependency_conflict(proof["admission"], completion)
+            if rt_conflict:
+                status = "BLOCKED"
+                result, failure, dependency = (
+                    None,
+                    "runtime_dependency_conflict: subscribed physical Job observed conflicting runtime dependencies",
+                    rt_conflict,
+                )
+            else:
+                source = {"node_id": subscribed, "job_id": view["job_id"], "result_ref": result}
+                try:
+                    receipt_fence = _reuse_fence(conn, node, source, json.loads(accepted[1]))
+                    status = "REUSED"
+                except (consumption_gate.ConsumptionEligibilityBlocked, consumption_gate.UpstreamEmptySkip) as exc:
+                    # This subscriber has a physical job. The outer exception handler would park it forever.
+                    status = "SKIPPED_UPSTREAM_EMPTY" if isinstance(exc, consumption_gate.UpstreamEmptySkip) else "BLOCKED"
+                    result, failure, dependency = None, f"{exc.code}: {exc.message}", exc.details
         finished = _finish(
             conn,
             node,
@@ -2068,14 +2088,21 @@ def _run_node(conn, node, service, window):
     _prospective(conn, request)
     identity = json.loads(attempt["identity_json"])
     current_contract = identity["version"] == 2
-    source = conn.execute(
+    source_candidates = conn.execute(
         "SELECT n.*,a.reused_from FROM v6_nodes n JOIN v6_job_attempts a USING(node_id) "
         "WHERE n.run_id=? AND n.node_id<>? AND n.exec_key=? AND n.job_id IS NOT NULL AND "
         "(((n.status='SUCCEEDED' OR (? AND n.status='REUSED')) AND n.result_ref IS NOT NULL) OR "
         "(? AND n.status='RUNNING' AND EXISTS (SELECT 1 FROM jobs j WHERE j.job_id=n.job_id "
-        "AND j.status <> 'CREATED'))) ORDER BY (n.result_ref IS NULL),n.rowid LIMIT 1",
+        "AND j.status <> 'CREATED'))) ORDER BY (n.result_ref IS NULL),n.rowid",
         (node["run_id"], node["node_id"], attempt["exec_key"], current_contract, current_contract),
-    ).fetchone()
+    ).fetchall()
+    source = next(
+        (
+            cand for cand in source_candidates
+            if cand["status"] == "RUNNING" or not execution.has_runtime_dependency_conflict(conn, cand["job_id"])
+        ),
+        None,
+    )
     if paper := request["binding"].get("publication_receipt"):
         source = conn.execute("""SELECT n.*,a.reused_from FROM v6_nodes n JOIN v6_job_attempts a USING(node_id)
             WHERE n.run_id=? AND n.node_id=? AND n.status='SUCCEEDED' AND n.result_ref=? AND n.exec_key=?""",

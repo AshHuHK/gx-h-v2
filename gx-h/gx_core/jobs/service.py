@@ -687,12 +687,14 @@ class JobService:
                 raise ResourceDenied("job resource policy refused",
                                      details={"reason": str(exc)}) from exc
             self._attach_resource_guard(spec, intent, policy)
-            executor.write_spec(job, spec)
             staging_ref = str(Path(out_dir).relative_to(storage.store_dir(conn)))
 
             from . import capacity, cpu_queue
+            from ..capabilities import pkg_digest
+            from ..plugins import goal as goal_plugins
             prepared = execution_manifest.prepare_runtime(intent, capability["bundle"], env, resources, preflight)
             v6_node = (request.get("binding") or {}).get("v6_node_id")
+            local = None
             if v6_node:
                 from ..p0 import harness_policy, module_methods, v6_jobs, v6_method_context, v62_evidence
                 local = module_methods.for_request(conn, request)
@@ -707,6 +709,24 @@ class JobService:
                 method_dependencies = v6_method_context.dependencies(
                     conn, run_id, request["capability_version"], env["python_executable"],
                     module_binding=local)
+                if method_dependencies:
+                    prepared["method_dependencies"] = dict(method_dependencies)
+                    digest_pkgs = sorted(
+                        k[len("package_content_sha256:"):]
+                        for k, v in method_dependencies.items()
+                        if isinstance(k, str) and k.startswith("package_content_sha256:") and isinstance(v, str) and v
+                    )
+                    if digest_pkgs and env.get("python_executable"):
+                        spec["runtime_dependency_probe"] = {
+                            "python_executable": env["python_executable"],
+                            "digest_module": str(Path(pkg_digest.__file__).resolve()),
+                            "packages": digest_pkgs,
+                        }
+            # Pre-check ONLY this method's declared verifier_id within its effective dependency closure.
+            goal_plugins.check_method_verifier_closure(
+                conn, run_id, capability["capability_version"], manifest, module_binding=local,
+            )
+            executor.write_spec(job, spec)
             sample = capacity.sample_admission(conn)
             with store.transaction(conn, transaction_owner="JobService", operation="admit", run_id=run_id) as txn:
                 if reserved_job_id is not None:
@@ -2206,6 +2226,8 @@ class JobService:
                 }
                 if verification_skip is not None:
                     record["verification_skip"] = verification_skip
+                if outcome.get("runtime_dependencies"):
+                    record["runtime_dependencies"] = outcome["runtime_dependencies"]
                 if reading_assessments:
                     record["reading_assessments"] = reading_assessments
                 if sci_receipt_meta is not None:

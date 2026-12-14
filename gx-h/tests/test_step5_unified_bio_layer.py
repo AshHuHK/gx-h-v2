@@ -1,0 +1,976 @@
+"""Phase 5.0 + 5A comprehensive acceptance test suite for the unified biological science layer.
+
+Covers ALL converged architectural contracts from Codex (G-257/G-259/G-260) and Claude (G-258/G-261):
+  1. Codex A4 Suite 1: compact `gx.pkg_digest/1` probe (60-file editable package < 500B stdout,
+     truncation & empty fail-closed), real `X -> Y -> X` runtime dependency conflict invalidating
+     in-flight subscriber `REUSED`, cache hit, and reservation (while keeping original outputs and
+     leaving missing/incomparable observations unblocked).
+  2. Codex A4 Suite 1 + Claude G-261: method-scoped duplicate `verifier_id` preflight fails loud
+     before launch for method M declaring conflicting ID, while sibling method N in the SAME
+     package P succeeds cleanly, and unrelated catalog plugins never pollute a method's closure.
+  3. Codex A4 Suite 2 + Claude G-261: `org.gx.bio-verifier@2.0.0` via real `OutputVerifier.assess`
+     + read-only `MethodContext(writable=False)` + single-owner official `science_io.schema.json`
+     (full root Draft202012Validator, fail-closed SHA-256 check, rejects `/3` & extra keys) +
+     monotonic cross-generation refutation (v1 refuted member re-published as ELIGIBLE under v2
+     is STILL blocked by `(member_id, structure_sha256)`).
+  4. Real biological controls (`4DJS`, `7BOB`, `6RLV`, `6BEN`) + negative controls (D->L proxy
+     substitution against reference structure, chiral inversion mirror, non-head-to-tail never
+     falling back to C_last-N_first, multi-model ensemble without representative -> UNASSESSED,
+     externalized criteria thresholds, Duval stereochemistry preservation).
+  5. Multi-backend unified handoff (`af3`, `protenix`, `boltz2`, `af2`): linear golden byte-parity
+     with Step 4B, cyclic + D-AA AF3 `gemmi.cif` `userCCD` + `bondedAtomPairs`, Protenix
+     `covalent_bonds` + `modifications`, Boltz-2 `cyclic`/`constraints`/entity-merge guard,
+     stock AF2 explicit `skip_reason` on D-AA (never silent proxy), and proper Kabsch RMSD.
+  6. Static architectural gates: frozen `gx_struct_math` 0 bytes changed, zero domain names in
+     Step 5 `gx_core/` modules, zero duplicate schema in `org.gx.bio-verifier@2.0.0`, zero
+     hardcoded `D_AA3` table in `gx_bio_entity`.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import venv as _venv
+from pathlib import Path
+from unittest import mock
+
+import gemmi
+import numpy as np
+
+import gx_bio_entity as gbe
+from gx_core import config, contracts
+from gx_core.artifacts import ArtifactService
+from gx_core.capabilities import environments, pkg_digest, registry, shipped
+from gx_core.domain import ids
+from gx_core.errors import SchemaInvalid
+from gx_core.governance import assets
+from gx_core.context import Ctx, Principal
+from gx_core.jobs import verification as job_verification
+from gx_core.jobs.service import JobService
+from gx_core.p0 import consumption_gate, manifest as execution_manifest, v6_jobs
+from gx_core.plugins import goal as goal_plugins, loader as plugin_loader
+from gx_core.plugins.catalog import Catalog, Pin, package_digest
+from acceptance.harness_refactor.modules.research_study import ResearchStudy
+
+HARNESS_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = HARNESS_ROOT.parent
+FIXTURES_DIR = HARNESS_ROOT / "tests" / "fixtures" / "phase1_portable"
+CCD_MIRROR_DIR = HARNESS_ROOT / "var" / "science-data" / "ccd-mirror"
+BIO_VERIFIER_V2_DIR = HARNESS_ROOT / "plugins" / "installed" / "org.gx.bio-verifier" / "2.0.0"
+SCI_SCHEMA_PATH = HARNESS_ROOT / "contracts" / "science_io.schema.json"
+EXPECTED_SCI_SCHEMA_SHA = "69d3d96a965e4c63e434914b36ce802b5dc2f27e54b2ffc23ba6f6404d4965b3"
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_minimal_cyclic_cif(
+    path: Path,
+    *,
+    models: list[tuple[int, float]],
+    representative_id: str | None = None,
+) -> None:
+    """Write a minimal valid 4-residue protein mmCIF with controlled C_last - N_first distances."""
+    lines = ["data_test_ensemble", "#"]
+    if representative_id is not None:
+        lines.append(f"_pdbx_nmr_representative.conformer_id {representative_id}")
+        lines.append("#")
+    lines.extend([
+        "loop_",
+        "_atom_site.group_PDB",
+        "_atom_site.id",
+        "_atom_site.type_symbol",
+        "_atom_site.label_atom_id",
+        "_atom_site.label_alt_id",
+        "_atom_site.label_comp_id",
+        "_atom_site.label_asym_id",
+        "_atom_site.label_entity_id",
+        "_atom_site.label_seq_id",
+        "_atom_site.Cartn_x",
+        "_atom_site.Cartn_y",
+        "_atom_site.Cartn_z",
+        "_atom_site.occupancy",
+        "_atom_site.B_iso_or_equiv",
+        "_atom_site.auth_seq_id",
+        "_atom_site.auth_asym_id",
+        "_atom_site.pdbx_PDB_model_num",
+    ])
+    aid = 0
+    for mnum, c_n_dist in models:
+        # 4 GLY residues arranged so residue 4 C is at (c_n_dist, 0, 0) from residue 1 N at (0, 0, 0)
+        # with reasonable CA-C-N / C-N-CA angles (~116 deg).
+        res_coords = [
+            # (seq, [(atom, elem, x, y, z), ...])
+            (1, [("N", "N", 0.0, 0.0, 0.0), ("CA", "C", -0.7, 1.25, 0.0), ("C", "C", -2.2, 1.25, 0.0), ("O", "O", -2.8, 2.3, 0.0)]),
+            (2, [("N", "N", -2.8, 0.1, 0.0), ("CA", "C", -2.8, -1.35, 0.0), ("C", "C", -1.4, -1.9, 0.0), ("O", "O", -1.2, -3.1, 0.0)]),
+            (3, [("N", "N", -0.4, -1.0, 0.0), ("CA", "C", 1.0, -1.4, 0.0), ("C", "C", 2.0, -0.3, 0.0), ("O", "O", 3.1, -0.5, 0.0)]),
+            (4, [("N", "N", 2.0, 1.0, 0.0), ("CA", "C", c_n_dist + 0.7, 1.25, 0.0), ("C", "C", c_n_dist, 0.0, 0.0), ("O", "O", c_n_dist + 0.6, -1.05, 0.0)]),
+        ]
+        for seq, atoms in res_coords:
+            for aname, elem, x, y, z in atoms:
+                aid += 1
+                lines.append(
+                    f"ATOM {aid} {elem} {aname} . GLY A 1 {seq} {x:.3f} {y:.3f} {z:.3f} 1.00 20.00 {seq} A {mnum}"
+                )
+    lines.append("#")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _build_valid_cohort_v4(
+    *,
+    job_id: str,
+    capability: str,
+    cif_path: Path,
+    cif_rel: str,
+    member_id: str,
+    sequence: str,
+    polymer_type: str = "protein",
+    binder_chain: str = "A",
+    receptor_chains: list[str] | None = None,
+    comp_ids: list[str] | None = None,
+) -> dict:
+    sha = _sha256_file(cif_path)
+    chem: dict = {"confirmed": True, "polymer_type": polymer_type}
+    if comp_ids:
+        chem["comp_ids"] = list(comp_ids)
+    return gbe.build_cohort_v4(
+        job_id=job_id,
+        capability=capability,
+        stage="evaluation",
+        architecture_family="boltz2",
+        stage_role="evaluation",
+        candidates=[
+            {
+                "candidate_id": member_id,
+                "sequence": sequence,
+                "polymer_type": polymer_type,
+                "rank": 1,
+                "states": [
+                    {
+                        "state_index": 0,
+                        "evaluation_id": f"{member_id}:s0",
+                        "member_id": member_id,
+                        "files": [{"format": "cif", "path": cif_rel, "sha256": sha}],
+                        "scores": [{"metric": "iptm", "value": 0.85, "unit": "probability", "scope": {"self_assessment": False}}],
+                        "raw_measurements": {"iptm": 0.85},
+                        "chain_mapping": {
+                            "binder_chain": binder_chain,
+                            "receptor_chains": list(receptor_chains or ()),
+                        },
+                        "chemical_identity": chem,
+                    }
+                ],
+            }
+        ],
+    )
+
+
+class Step5UnifiedBioLayerTests(unittest.TestCase):
+    # ------------------------------------------------------------------
+    # 1. Codex A4 Suite 1: compact gx.pkg_digest/1 + truncation + X->Y->X runtime conflict
+    # ------------------------------------------------------------------
+    def test_01_codex_a4_suite1_compact_pkg_digest_and_xyx_runtime_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            vdir = work / "venv"
+            _venv.EnvBuilder(with_pip=False, symlinks=True).create(vdir)
+            vpy = vdir / "bin" / "python"
+            site = next((vdir / "lib").glob("python*/site-packages"))
+            src_root = work / "src"
+            pkg = src_root / "gx_bigpkg"
+            pkg.mkdir(parents=True)
+            (pkg / "__init__.py").write_text("VAL = 'X'\n", encoding="utf-8")
+            # 60 source files (old dist_files format would exceed 4,000-char stdout cap!)
+            for i in range(60):
+                (pkg / f"submod_long_name_{i:03d}.py").write_text(f"K = {i}\n", encoding="utf-8")
+            (site / "gx_bigpkg.pth").write_text(str(src_root) + "\n", encoding="utf-8")
+            dinfo = site / "gx_bigpkg-1.0.0.dist-info"
+            dinfo.mkdir()
+            (dinfo / "METADATA").write_text("Metadata-Version: 2.1\nName: gx-bigpkg\nVersion: 1.0.0\n", encoding="utf-8")
+            (dinfo / "RECORD").write_text("gx_bigpkg.pth,,\ngx_bigpkg-1.0.0.dist-info/METADATA,,\n", encoding="utf-8")
+
+            env_spec = {
+                "env_id": "ut-bigpkg",
+                "kind": "VENV",
+                "python_executable": str(vpy),
+                "requirements": {"gx-bigpkg": "==1.0.0"},
+            }
+            p_big = environments.probe(env_spec, content_digest_packages=["gx-bigpkg"])
+            self.assertEqual(p_big["status"], "HEALTHY")
+            self.assertEqual(p_big["package_content_digest_spec"], pkg_digest.DIGEST_SPEC)
+            sha_x = p_big["package_content_sha256"]["gx-bigpkg"]
+            self.assertIsNotNone(sha_x)
+            self.assertEqual(len(sha_x), 64)
+            # Stdout stayed compact (< 500 chars despite 61 files!)
+            self.assertLess(len(p_big["interpreter"]["run"]["stdout"]), 500)
+
+            # Empty file pairs -> fail closed (None)
+            self.assertIsNone(pkg_digest.hash_file_pairs([]))
+
+            # Truncated stdout (>= 4000 chars) -> fail closed (NOT HEALTHY, digest None)
+            with mock.patch("gx_core.capabilities.environments.procs.run_bounded") as m_run:
+                m_run.return_value = {"ran": True, "exit_code": 0, "stdout": "x" * 4000, "stderr": ""}
+                p_trunc = environments.probe(env_spec, content_digest_packages=["gx-bigpkg"])
+            self.assertNotEqual(p_trunc["status"], "HEALTHY")
+            self.assertIsNone(p_trunc["package_content_sha256"]["gx-bigpkg"])
+
+            # Runtime conflict semantics: missing / incomparable stays None (never blocks ordinary jobs)
+            adm_x = {
+                "method_dependencies": {
+                    "package_content_digest_spec": pkg_digest.DIGEST_SPEC,
+                    "package_content_sha256:gx-bigpkg": sha_x,
+                }
+            }
+            self.assertIsNone(pkg_digest.runtime_dependency_conflict(adm_x, {"status": "SUCCEEDED"}))
+            self.assertIsNone(
+                pkg_digest.runtime_dependency_conflict(
+                    adm_x,
+                    {"runtime_dependencies": {"digest_spec": "other.spec/99", "package_content_sha256": {"gx-bigpkg": "0" * 64}}},
+                )
+            )
+
+            # Real X -> Y -> X test on GX v6_jobs + JobService!
+            (pkg / "__init__.py").write_text("VAL = 'Y'\n", encoding="utf-8")
+            sha_y = environments.probe(env_spec, content_digest_packages=["gx-bigpkg"])["package_content_sha256"]["gx-bigpkg"]
+            self.assertNotEqual(sha_x, sha_y)
+            (pkg / "__init__.py").write_text("VAL = 'X'\n", encoding="utf-8")
+
+            with ResearchStudy(work / "study_xyx") as study:
+                conn, rid = study.conn, study.run_id
+                # Register synthetic method + environment
+                ctx_adm = Ctx(conn=conn, principal=Principal(subject="test", scope="operator"))
+                shipped.ensure(ctx_adm, shipped.GRID)
+                environments.register(conn, env_spec, actor="test")
+                script = work / "worker_xyx.py"
+                script.write_text(
+                    "import json, os, sys, gx_bigpkg\n"
+                    "os.makedirs(sys.argv[1], exist_ok=True)\n"
+                    "open(os.path.join(sys.argv[1], 'out.json'), 'w').write(json.dumps({'val': gx_bigpkg.VAL}))\n",
+                    encoding="utf-8",
+                )
+                bundle = json.loads(ids.canonical_json(registry.candidate(conn, shipped.GRID)["bundle"]))
+                bundle.pop("parser", None)
+                bundle["manifest"]["capability_id"] = "xyx-probe"
+                bundle["manifest"]["version"] = "1"
+                bundle["manifest"]["env_id"] = "ut-bigpkg"
+                bundle["manifest"]["outputs"] = [{"kind": "file:analysis", "name": "out.json", "required": True, "nature": "analysis"}]
+                bundle["manifest"]["entry"] = {
+                    "argv_template": ["{env.python}", "-B", str(script), "{out.dir}"],
+                }
+                bundle["manifest"]["method_card"]["applicable_domain"] = {"randomness": {"mode": "deterministic"}}
+                registry.register_candidate(ctx_adm, bundle)
+
+                # Directly test all 3 v6_jobs conflict gates on a real DB row with runtime_dependency_conflict:
+                # 1) Create an admitted + completed Job A with admission method_dependencies=X and completion runtime_dependencies=Y
+                art_svc = ArtifactService(conn)
+                in_man = art_svc.make_input_manifest(namespace=f"{rid}/in", run_id=rid, entries=[])
+                out_art = art_svc.publish_bytes(
+                    namespace=f"{rid}/outA",
+                    rel_path="out.json",
+                    run_id=rid,
+                    kind="json_artifact",
+                    media_type="application/json",
+                    data=b'{"val":"Y"}',
+                    origin="JOB_OUTPUT",
+                    job_id="gxj_xyx_A",
+                )
+                exec_key_k = "k" * 64
+                job_a_id = "gxj_xyx_A"
+                conn.execute(
+                    "UPDATE v6_goals SET status='OPEN' WHERE run_id=?",
+                    (rid,),
+                )
+                br_row = conn.execute("SELECT branch_id FROM v6_branches WHERE run_id=? LIMIT 1", (rid,)).fetchone()
+                if br_row is None:
+                    dec_art = art_svc.publish_bytes(
+                        namespace=f"{rid}/dec", rel_path="dec.json", run_id=rid,
+                        kind="decision", media_type="application/json", data=b"{}", origin="BACKEND",
+                    )
+                    br_id = "br1"
+                    conn.execute(
+                        "INSERT INTO v6_branches(branch_id,run_id,decision_ref,spec_json,status) "
+                        "VALUES(?,?,?,'{\"budget_limits\":{}}','OPEN')",
+                        (br_id, rid, dec_art.artifact_ref),
+                    )
+                else:
+                    br_id = br_row["branch_id"]
+                    dec_art = None
+                conn.execute(
+                    "INSERT INTO jobs(job_id,run_id,capability_id,capability_version,env_id,status,idempotency_key,"
+                    "submit_intent_json,scheduler_kind,input_manifest_ref,resources_json,preflight_json,"
+                    "side_effect_status,timeout_seconds,staging_ref,reservation_ref,created_at,finished_at,outcome_json) "
+                    "VALUES(?,?,'xyx-probe','1','ut-bigpkg','SUCCEEDED','idem_A','{}','LOCAL',?,'{}','{}','APPLIED',30,'st','res','2026-12-14T00:00:00Z','2026-12-14T00:00:01Z',?)",
+                    (
+                        job_a_id,
+                        rid,
+                        in_man.artifact_ref,
+                        ids.canonical_json({
+                            "outputs": [{"output_name": "out.json", "artifact_ref": out_art.artifact_ref, "kind": "json_artifact", "sha256": out_art.sha256}],
+                            "runtime_dependencies": {"digest_spec": pkg_digest.DIGEST_SPEC, "package_content_sha256": {"gx-bigpkg": sha_y}},
+                        }),
+                    ),
+                )
+                adm_doc = {
+                    "schema": "gx.execution-manifest.admission/1",
+                    "job_id": job_a_id,
+                    "run_id": rid,
+                    "owner": {"kind": "graph_node", "node_id": "node_A", "exec_key": exec_key_k},
+                    "capability": {"id": "xyx-probe", "version": "1", "sha256": "0" * 64},
+                    "inputs": [],
+                    "input_manifest": {"artifact_ref": in_man.artifact_ref, "sha256": in_man.sha256},
+                    "parameters": {},
+                    "runtime": {"python_executable": str(vpy)},
+                    "method_dependencies": {
+                        "package_content_digest_spec": pkg_digest.DIGEST_SPEC,
+                        "package_content_sha256:gx-bigpkg": sha_x,
+                    },
+                }
+                conn.execute(
+                    "INSERT INTO p0_execution_manifests(job_id,admission_json,admission_sha256) VALUES(?,?,?)",
+                    (job_a_id, ids.canonical_json(adm_doc), ids.sha256_of_obj(adm_doc)),
+                )
+                execution_manifest.complete(conn, job_a_id)
+                conn.commit()
+
+                # Verify physical completion preserved outputs AND recorded explicit runtime_dependency_conflict!
+                proof_a = execution_manifest.read_manifest(conn, job_a_id)
+                self.assertEqual(proof_a["completion"]["status"], "SUCCEEDED")
+                self.assertEqual(proof_a["completion"]["outputs"][0]["artifact_ref"], out_art.artifact_ref)
+                self.assertIsNotNone(proof_a["completion"].get("runtime_dependency_conflict"))
+                self.assertEqual(proof_a["completion"]["runtime_dependency_conflict"]["mismatches"][0]["admitted_sha256"], sha_x)
+                self.assertEqual(proof_a["completion"]["runtime_dependency_conflict"]["mismatches"][0]["observed_sha256"], sha_y)
+                self.assertTrue(execution_manifest.has_runtime_dependency_conflict(conn, job_a_id))
+
+                # Insert Node A (SUCCEEDED owner) + Node B (in-flight subscriber to Job A) + Node C (fresh node with same exec_key K)
+                req_stub = {"run_id": rid, "capability_version": "xyx-probe@1", "parameters": {}, "input_manifest_ref": in_man.artifact_ref, "binding": {}}
+                ident_stub = {"version": 1, "capability": "xyx-probe@1", "manifest_sha256": "0" * 64, "roles": [], "parameters": {}, "runtime": {"python_executable": str(vpy)}, "method_dependencies": adm_doc["method_dependencies"]}
+                dec_ref_val = dec_art.artifact_ref if dec_art is not None else conn.execute(
+                    "SELECT decision_ref FROM v6_branches WHERE branch_id=?", (br_id,)
+                ).fetchone()[0]
+                gv_row = conn.execute("SELECT MAX(version) FROM v6_graph_versions WHERE run_id=?", (rid,)).fetchone()
+                if gv_row is None or gv_row[0] is None:
+                    graph_ver = 1
+                    conn.execute(
+                        "INSERT INTO v6_graph_versions(run_id,version,sha256,graph_json,decision_ref) VALUES(?,1,'0','{}',?)",
+                        (rid, dec_ref_val),
+                    )
+                else:
+                    graph_ver = int(gv_row[0])
+                for nid, st, jid, res_ref, rfrom in (
+                    ("node_A", "SUCCEEDED", job_a_id, out_art.artifact_ref, None),
+                    ("node_B", "RUNNING", job_a_id, None, "node_A"),
+                    ("node_C", "PENDING", None, None, None),
+                ):
+                    conn.execute(
+                        "INSERT INTO v6_nodes(node_id,run_id,branch_id,version,decision_ref,operation_key,status,spec_json,exec_key,job_id,result_ref) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (nid, rid, br_id, graph_ver, dec_ref_val, f"op_{nid}", st, json.dumps({"capability": "xyx-probe@1", "inputs": []}), exec_key_k, jid, res_ref),
+                    )
+                    conn.execute(
+                        "INSERT INTO v6_job_attempts(node_id,run_id,operation_key,plan_key,exec_key,identity_json,request_json,request_sha256,reused_from) "
+                        "VALUES(?,?,?,?,?,?,?,?,?)",
+                        (nid, rid, f"op_{nid}", "p" * 64, exec_key_k, ids.canonical_json(ident_stub), ids.canonical_json(req_stub), ids.sha256_of_obj(req_stub), rfrom),
+                    )
+                conn.commit()
+
+                # Gate A: In-flight subscriber Node B MUST NOT settle as REUSED!
+                node_b = v6_jobs._node(conn, rid, "node_B")
+                fake_svc = mock.Mock()
+                fake_svc.status.return_value = {"job_id": job_a_id, "terminal": True, "status": "SUCCEEDED"}
+                res_b = v6_jobs._active(conn, node_b, fake_svc)
+                self.assertEqual(res_b, "settled")
+                row_b = conn.execute("SELECT status, result_ref FROM v6_nodes WHERE node_id='node_B'").fetchone()
+                self.assertEqual(row_b["status"], "BLOCKED")
+                self.assertIsNone(row_b["result_ref"])
+
+                # Gate B: Subsequent Node C (same exec_key K) MUST NOT see Node A as a cache source!
+                cands = conn.execute(
+                    "SELECT n.*,a.reused_from FROM v6_nodes n JOIN v6_job_attempts a USING(node_id) "
+                    "WHERE n.run_id=? AND n.node_id<>'node_C' AND n.exec_key=? AND n.job_id IS NOT NULL "
+                    "AND n.status IN ('SUCCEEDED','REUSED') AND n.result_ref IS NOT NULL",
+                    (rid, exec_key_k),
+                ).fetchall()
+                non_conflicted = [c for c in cands if not execution_manifest.has_runtime_dependency_conflict(conn, c["job_id"])]
+                self.assertEqual(non_conflicted, [])
+
+                # Gate C: fence_admission MUST NOT raise ResourceDenied("Equivalent workload already has an owner")
+                # because conflicted Job A releases same-key ownership!
+                node_c = v6_jobs._node(conn, rid, "node_C")
+                plan_c = ids.sha256_of_obj({"run": rid, "graph": graph_ver, "node": "node_C", "spec": json.loads(node_c["spec_json"])})
+                conn.execute("UPDATE v6_job_attempts SET plan_key=? WHERE node_id='node_C'", (plan_c,))
+                conn.commit()
+                req_c = {**req_stub, "binding": {"v6_node_id": "node_C"}}
+                req_c_sha = ids.sha256_of_obj(req_c)
+                conn.execute("UPDATE v6_job_attempts SET request_json=?, request_sha256=? WHERE node_id='node_C'", (ids.canonical_json(req_c), req_c_sha))
+                conn.execute(
+                    "INSERT INTO jobs(job_id,run_id,capability_id,capability_version,env_id,status,idempotency_key,"
+                    "submit_intent_json,scheduler_kind,input_manifest_ref,resources_json,preflight_json,"
+                    "side_effect_status,timeout_seconds,staging_ref,reservation_ref,created_at) "
+                    "VALUES('gxj_xyx_C',?,'xyx-probe','1','ut-bigpkg','CREATED','idem_C','{}','LOCAL',?,'{}','{}','NONE',30,'stC','resC','2026-12-14T00:00:02Z')",
+                    (rid, in_man.artifact_ref),
+                )
+                conn.commit()
+                v6_jobs.fence_admission(
+                    conn, req_c, req_c_sha, f"job:{rid}:op_node_C", "gxj_xyx_C",
+                    {}, {"python_executable": str(vpy)}, adm_doc["method_dependencies"], {},
+                )
+                row_c = conn.execute("SELECT status, job_id FROM v6_nodes WHERE node_id='node_C'").fetchone()
+                self.assertEqual(row_c["status"], "RUNNING")
+                self.assertEqual(row_c["job_id"], "gxj_xyx_C")
+
+    # ------------------------------------------------------------------
+    # 2. Codex A4 Suite 1 + Claude G-261: method-scoped duplicate verifier_id vs sibling method N
+    # ------------------------------------------------------------------
+    def test_02_method_scoped_duplicate_verifier_id_blocks_m_allows_sibling_n(self):
+        # Construct an in-memory synthetic closure with 2 distinct verifier packages registering
+        # the same verifier_id "org.test.dup/1" inside package P's effective closure.
+        from gx_core.plugins.author_api import Contributions, VerifierContribution
+        from gx_core.plugins.loader import LoadedPlugin, Registry as PluginRegistry
+        from gx_core.plugins.manifest import Manifest
+
+        pin_v1 = Pin("org.test.v1", "1.0.0", "1" * 64)
+        pin_v2 = Pin("org.test.v2", "1.0.0", "2" * 64)
+        pin_p = Pin("org.test.pkg_p", "1.0.0", "a" * 64)
+
+        def _dummy_eval(**kw):
+            return {}
+
+        c_v1 = Contributions(workflows={}, tools={}, capabilities={}, goal_methods={}, goal_tools={}, research_modules={},
+                             verifiers={"org.test.dup/1": VerifierContribution("org.test.dup/1", "v1/1.0", _dummy_eval)})
+        c_v2 = Contributions(workflows={}, tools={}, capabilities={}, goal_methods={}, goal_tools={}, research_modules={},
+                             verifiers={"org.test.dup/1": VerifierContribution("org.test.dup/1", "v2/1.0", _dummy_eval)})
+        c_p = Contributions(workflows={}, tools={}, capabilities={}, goal_methods={}, goal_tools={}, research_modules={}, verifiers={})
+        fake_reg = PluginRegistry(
+            plugins={
+                pin_p: LoadedPlugin(pin_p, mock.Mock(spec=Manifest), None, c_p, {}),
+                pin_v1: LoadedPlugin(pin_v1, mock.Mock(spec=Manifest), None, c_v1, {}),
+                pin_v2: LoadedPlugin(pin_v2, mock.Mock(spec=Manifest), None, c_v2, {}),
+            },
+            order=(("org.test.pkg_p", "1.0.0"), ("org.test.v1", "1.0.0"), ("org.test.v2", "1.0.0")),
+            failures={},
+        )
+
+        # Method M explicitly declares conflicting verifier_id; sibling Method N does NOT declare it.
+        manifest_m = {
+            "capability_id": "cap-m",
+            "version": "1",
+            "applicable_domain": {"gx.method_contract/1": {"verifier": {"id": "org.test.dup/1"}}},
+        }
+        manifest_n = {
+            "capability_id": "cap-n",
+            "version": "1",
+            "applicable_domain": {},
+        }
+        mod_binding = {
+            "descriptor": {
+                "capability_version": "cap-m@1",
+                "plugin": {"id": pin_p.id, "version": pin_p.version, "sha256": pin_p.digest},
+                "provider_closure": [
+                    {"id": pin_p.id, "version": pin_p.version, "sha256": pin_p.digest},
+                    {"id": pin_v1.id, "version": pin_v1.version, "sha256": pin_v1.digest},
+                    {"id": pin_v2.id, "version": pin_v2.version, "sha256": pin_v2.digest},
+                ],
+            }
+        }
+        ep_p = {
+            "provider": {"id": pin_p.id, "version": pin_p.version, "sha256": pin_p.digest},
+            "dependencies": [
+                {"id": pin_v1.id, "version": pin_v1.version, "sha256": pin_v1.digest},
+                {"id": pin_v2.id, "version": pin_v2.version, "sha256": pin_v2.digest},
+            ],
+        }
+
+        with mock.patch("gx_core.plugins.goal.effective_provider", return_value=ep_p), \
+             mock.patch("gx_core.plugins.goal._load", return_value=fake_reg):
+            # Method M MUST fail loud before launch listing conflicting providers!
+            with self.assertRaises(SchemaInvalid) as ctx_err:
+                goal_plugins.check_method_verifier_closure(None, None, "cap-m@1", manifest_m, module_binding=mod_binding)
+            self.assertEqual(ctx_err.exception.details.get("reason"), "ambiguous_verifier_registration")
+            self.assertIn("org.test.v1@1.0.0", str(ctx_err.exception))
+            self.assertIn("org.test.v2@1.0.0", str(ctx_err.exception))
+
+            # Sibling Method N in the SAME package P MUST succeed cleanly!
+            self.assertIsNone(
+                goal_plugins.check_method_verifier_closure(None, None, "cap-n@1", manifest_n, module_binding=mod_binding)
+            )
+
+        # Clean method whose effective_provider has ONLY V1 succeeds even if unrelated V2 exists in catalog!
+        clean_reg = PluginRegistry(
+            plugins={
+                pin_p: LoadedPlugin(pin_p, mock.Mock(spec=Manifest), None, c_p, {}),
+                pin_v1: LoadedPlugin(pin_v1, mock.Mock(spec=Manifest), None, c_v1, {}),
+            },
+            order=(("org.test.pkg_p", "1.0.0"), ("org.test.v1", "1.0.0")),
+            failures={},
+        )
+        ep_clean = {
+            "provider": {"id": pin_p.id, "version": pin_p.version, "sha256": pin_p.digest},
+            "dependencies": [{"id": pin_v1.id, "version": pin_v1.version, "sha256": pin_v1.digest}],
+        }
+        with mock.patch("gx_core.plugins.goal.effective_provider", return_value=ep_clean), \
+             mock.patch("gx_core.plugins.goal._load", return_value=clean_reg):
+            checked = goal_plugins.check_method_verifier_closure(None, None, "cap-m@1", manifest_m, module_binding=mod_binding)
+            self.assertEqual(checked["verifier_id"], "org.test.dup/1")
+            self.assertEqual(checked["verifier_digest"], pin_v1.digest)
+
+    # ------------------------------------------------------------------
+    # 3. Codex A4 Suite 2 + Claude G-261: bio-verifier@2.0.0 + full-root /4 + monotonic v1->v2 refutation
+    # ------------------------------------------------------------------
+    def test_03_bio_verifier_v2_official_schema_and_monotonic_v1_to_v2_refutation(self):
+        # Verify org.gx.bio-verifier@2.0.0 bootstraps cleanly and matches its digest
+        bv2_dig = package_digest(BIO_VERIFIER_V2_DIR)
+        reg = plugin_loader.bootstrap(selected=[("org.gx.bio-verifier", "2.0.0")])
+        self.assertEqual(reg.failures, {})
+        lp = reg.get("org.gx.bio-verifier", "2.0.0", bv2_dig)
+        contrib = lp.contributions.verifiers["org.gx.bio.structure_verifier/2"]
+        verifier = job_verification.OutputVerifier(
+            operator_version=contrib.operator_version,
+            evaluate=contrib.evaluate,
+            verifier_id=contrib.verifier_id,
+            verifier_digest=bv2_dig,
+            verifier_scope="independent_package",
+            sandboxed=True,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            cif_6ben = FIXTURES_DIR / "6ben" / "6BEN.cif"
+            ts_6ben = json.loads((FIXTURES_DIR / "6ben" / "target-6ben.json").read_text(encoding="utf-8"))
+
+            with ResearchStudy(work / "study_v2") as study:
+                conn, rid = study.conn, study.run_id
+                arts = ArtifactService(conn)
+                ts_art = arts.publish_bytes(
+                    namespace=f"{rid}/inputs",
+                    rel_path="target_spec.json",
+                    run_id=rid,
+                    kind="target_spec",
+                    media_type="application/json",
+                    data=ids.canonical_json(ts_6ben).encode("utf-8"),
+                    origin="INGEST",
+                )
+                ref_art = arts.publish_bytes(
+                    namespace=f"{rid}/inputs",
+                    rel_path="6BEN.cif",
+                    run_id=rid,
+                    kind="structure_cif",
+                    media_type="chemical/x-mmcif",
+                    data=cif_6ben.read_bytes(),
+                    origin="INGEST",
+                )
+                admission = {
+                    "inputs": [
+                        {"role": "target_spec", "artifact_ref": ts_art.artifact_ref, "sha256": ts_art.sha256},
+                        {"role": "reference_structure", "artifact_ref": ref_art.artifact_ref, "sha256": ref_art.sha256},
+                    ]
+                }
+                manifest_doc = {"inputs": [{"role": "target_spec"}, {"role": "reference_structure"}]}
+
+                # 3a. Valid /4 cohort on 6BEN passes official Draft 2020-12 root schema + closure + D-AA chirality!
+                cohort = _build_valid_cohort_v4(
+                    job_id="gxj_6ben_ok",
+                    capability="macrocycle-test@1",
+                    cif_path=cif_6ben,
+                    cif_rel="6BEN.cif",
+                    member_id="m_6ben",
+                    sequence="RQPQREPQ",
+                    polymer_type="peptide_l",
+                    binder_chain="A",
+                    comp_ids=["DAR", "GLN", "DPR", "DGN", "ARG", "DGL", "PRO", "GLN"],
+                )
+                coh_path = work / "candidate-cohort.json"
+                coh_path.write_text(json.dumps(cohort), encoding="utf-8")
+                staged = {
+                    "candidate-cohort.json": (coh_path, _sha256_file(coh_path)),
+                    "6BEN.cif": (cif_6ben, _sha256_file(cif_6ben)),
+                }
+                rec = verifier.assess(
+                    conn=conn,
+                    run_id=rid,
+                    job_id="gxj_6ben_ok",
+                    capability="macrocycle-test@1",
+                    staged_files=staged,
+                    admission=admission,
+                    manifest_doc=manifest_doc,
+                )
+                doc = rec.document
+                self.assertEqual(doc["overall_scientific_verdict"], "VERIFIED", doc)
+                self.assertTrue(doc["schema_validation"]["valid"])
+                self.assertTrue(doc["schema_validation"]["checked"])
+                self.assertEqual(doc["schema_validation"]["schema_sha256"], EXPECTED_SCI_SCHEMA_SHA)
+                self.assertEqual(doc["verifier_digest_spec"], pkg_digest.DIGEST_SPEC)
+                # Matches environments.probe single-source digest!
+                probe_res = environments.probe(
+                    {"env_id": "self", "kind": "VENV", "python_executable": sys.executable, "requirements": {"gx-bio-entity": ">=1.0.0"}},
+                    content_digest_packages=["gx-bio-entity"],
+                )
+                self.assertEqual(doc["verifier_library_sha256"], probe_res["package_content_sha256"]["gx-bio-entity"])
+                # Pure file-byte structure_sha256 preserved separately from gx.entity_digest/2!
+                row0 = doc["consumption_eligibility"][0]
+                self.assertEqual(row0["eligibility_status"], "ELIGIBLE")
+                self.assertEqual(row0["structure_sha256"], _sha256_file(cif_6ben))
+                self.assertEqual(row0["member_entity_digest_version"], "gx.entity_digest/2")
+                self.assertNotEqual(row0["member_entity_sha256"], row0["structure_sha256"])
+
+                # 3b. Legacy /3 cohort and /4 with extra private keys MUST fail full-root Draft202012Validator!
+                bad_v3 = dict(cohort, schema="gx.candidate_cohort/3")
+                bad_v3_path = work / "bad_v3.json"
+                bad_v3_path.write_text(json.dumps(bad_v3), encoding="utf-8")
+                rec_v3 = verifier.assess(
+                    conn=conn, run_id=rid, job_id="gxj_v3", capability="macrocycle-test@1",
+                    staged_files={"candidate-cohort.json": (bad_v3_path, _sha256_file(bad_v3_path)), "6BEN.cif": (cif_6ben, _sha256_file(cif_6ben))},
+                    admission=admission, manifest_doc=manifest_doc,
+                )
+                self.assertFalse(rec_v3.document["schema_validation"]["valid"])
+                self.assertEqual(rec_v3.document["overall_scientific_verdict"], "UNASSESSED")
+                self.assertEqual(rec_v3.document["consumption_eligibility"][0]["eligibility_status"], "INELIGIBLE_UNASSESSED")
+
+                bad_extra = json.loads(json.dumps(cohort))
+                bad_extra["candidates"][0]["illegal_extra_field"] = 123
+                bad_ex_path = work / "bad_extra.json"
+                bad_ex_path.write_text(json.dumps(bad_extra), encoding="utf-8")
+                rec_ex = verifier.assess(
+                    conn=conn, run_id=rid, job_id="gxj_ex", capability="macrocycle-test@1",
+                    staged_files={"candidate-cohort.json": (bad_ex_path, _sha256_file(bad_ex_path)), "6BEN.cif": (cif_6ben, _sha256_file(cif_6ben))},
+                    admission=admission, manifest_doc=manifest_doc,
+                )
+                self.assertFalse(rec_ex.document["schema_validation"]["valid"])
+                self.assertEqual(rec_ex.document["overall_scientific_verdict"], "UNASSESSED")
+
+                # 3c. Claude G-261 Constraint 1: Monotonic cross-generation refutation (v1 refuted -> v2 ELIGIBLE STILL BLOCKED!)
+                # Record a v1 receipt refuting (m_6ben, file_sha)
+                file_sha = _sha256_file(cif_6ben)
+                coh_art = arts.publish_bytes(
+                    namespace=f"{rid}/coh", rel_path="candidate-cohort.json", run_id=rid,
+                    kind="candidate_cohort", media_type="application/json",
+                    data=coh_path.read_bytes(), origin="JOB_OUTPUT", job_id="gxj_v2_repub",
+                )
+                cif_art = arts.publish_bytes(
+                    namespace=f"{rid}/coh", rel_path="6BEN.cif", run_id=rid,
+                    kind="structure_cif", media_type="chemical/x-mmcif",
+                    data=cif_6ben.read_bytes(), origin="JOB_OUTPUT", job_id="gxj_v2_repub",
+                )
+                v1_refute_receipt = {
+                    "schema": "gx.sci_verification_receipt/1",
+                    "job_id": "gxj_v1_refute",
+                    "run_id": rid,
+                    "capability": "macrocycle-test@1",
+                    "operator_version": "org.gx.bio-verifier/1.0.0+gx.bio_entity/1.0.0",
+                    "verifier_id": "org.gx.bio.structure_verifier/1",
+                    "overall_scientific_verdict": "CONTRADICTED",
+                    "published_outputs": [{"output_name": "6BEN.cif", "sha256": file_sha}],
+                    "consumption_eligibility": [
+                        {
+                            "member_id": "m_6ben",
+                            "structure_sha256": file_sha,
+                            "criteria_sha256": "",
+                            "downstream_purpose": p,
+                            "eligibility_status": "INELIGIBLE_CONTRADICTED",
+                            "reason": "v1_chirality_refuted",
+                        }
+                        for p in ("general_downstream", "backbone_downstream")
+                    ],
+                }
+                v1_rec_art = arts.publish_bytes(
+                    namespace=f"{rid}/rec1", rel_path="rec1.json", run_id=rid,
+                    kind="sci_verification_receipt", media_type="application/json",
+                    data=ids.canonical_json(v1_refute_receipt).encode("utf-8"), origin="BACKEND", job_id="gxj_v1_refute",
+                )
+                consumption_gate.record_receipt_and_eligibility(
+                    conn,
+                    run_id=rid,
+                    job_id="gxj_v1_refute",
+                    capability="macrocycle-test@1",
+                    receipt_artifact_ref=v1_rec_art.artifact_ref,
+                    receipt_sha256=v1_rec_art.sha256,
+                    receipt_doc=v1_refute_receipt,
+                    published_by_name={
+                        "6BEN.cif": {"artifact_ref": cif_art.artifact_ref, "sha256": file_sha},
+                        "candidate-cohort.json": {"artifact_ref": coh_art.artifact_ref, "sha256": coh_art.sha256},
+                    },
+                    settlement_event_id=10,
+                )
+                # Now record v2 receipt claiming (m_6ben, file_sha) is ELIGIBLE with gx.entity_digest/2!
+                v2_rec_art = arts.publish_bytes(
+                    namespace=f"{rid}/rec2", rel_path="rec2.json", run_id=rid,
+                    kind="sci_verification_receipt", media_type="application/json",
+                    data=ids.canonical_json(doc).encode("utf-8"), origin="BACKEND", job_id="gxj_v2_repub",
+                )
+                consumption_gate.record_receipt_and_eligibility(
+                    conn,
+                    run_id=rid,
+                    job_id="gxj_v2_repub",
+                    capability="macrocycle-test@1",
+                    receipt_artifact_ref=v2_rec_art.artifact_ref,
+                    receipt_sha256=v2_rec_art.sha256,
+                    receipt_doc=doc,
+                    published_by_name={
+                        "6BEN.cif": {"artifact_ref": cif_art.artifact_ref, "sha256": file_sha},
+                        "candidate-cohort.json": {"artifact_ref": coh_art.artifact_ref, "sha256": coh_art.sha256},
+                    },
+                    settlement_event_id=20,
+                )
+                conn.commit()
+                # Downstream consumption gate MUST STILL BLOCK m_6ben on BOTH cohort and direct structure paths!
+                for target_ref in (coh_art.artifact_ref, cif_art.artifact_ref):
+                    with self.assertRaises(consumption_gate.ConsumptionEligibilityBlocked):
+                        consumption_gate.check_artifact_consumable(
+                            conn,
+                            rid,
+                            target_ref,
+                            consumer_capability="protenix-v2-fold@1",
+                            consumption_path="direct_artifact_ref",
+                            explicit_purpose=consumption_gate.PURPOSE_GENERAL,
+                        )
+
+    # ------------------------------------------------------------------
+    # 4. Real cyclic controls (4DJS, 7BOB, 6RLV, 6BEN) + negative controls
+    # ------------------------------------------------------------------
+    def test_04_real_cyclic_controls_and_negative_controls(self):
+        controls = [
+            ("4DJS", FIXTURES_DIR / "cyclic_closure_controls" / "cpsea_head_tail_4djs.cif.gz", "head_to_tail_amide", "L"),
+            ("7BOB", FIXTURES_DIR / "cyclic_closure_controls" / "cpsea_disulfide_7bob.cif.gz", "disulfide", "L"),
+            ("6RLV", FIXTURES_DIR / "cyclic_closure_controls" / "cpsea_isopeptide_6rlv.cif.gz", "isopeptide", "L"),
+            ("6BEN", FIXTURES_DIR / "6ben" / "6BEN.cif", "head_to_tail_amide", "A"),
+        ]
+        for tag, path, chem, chain_id in controls:
+            res = gbe.assess_complex(path, binder_chains=[chain_id], chemistry=chem)
+            self.assertEqual(res["closure"]["verdict"], "PASS", f"{tag}: {res['closure']}")
+            self.assertEqual(res["chirality"]["verdict"], "PASS", f"{tag}: {res['chirality']}")
+            self.assertEqual(res["member_entity_digest_version"], "gx.entity_digest/2")
+            self.assertNotEqual(res["member_entity_sha256"], res["structure_sha256"])
+
+        # Non-head-to-tail chemistry NEVER falls back to C_last - N_first!
+        eb_4djs = gbe.parse_structure(FIXTURES_DIR / "cyclic_closure_controls" / "cpsea_head_tail_4djs.cif.gz")
+        cl_lactam = gbe.check_closure(eb_4djs, eb_4djs.polymers()[0], chemistry="lactam")
+        self.assertEqual(cl_lactam["verdict"], "UNASSESSED", cl_lactam)
+
+        # Externalized tighter threshold flips 4DJS (1.3465 A) to FAIL and echoes threshold!
+        res_tight = gbe.assess_complex(
+            FIXTURES_DIR / "cyclic_closure_controls" / "cpsea_head_tail_4djs.cif.gz",
+            binder_chains=["L"],
+            chemistry="head_to_tail_amide",
+            evaluation_criteria={"topology": {"bond_range_angstrom": [1.28, 1.32]}},
+        )
+        self.assertEqual(res_tight["closure"]["verdict"], "FAIL")
+        self.assertEqual(res_tight["closure"]["accepted_range_angstrom"], [1.28, 1.32])
+
+        # Duval stereochemistry preservation (D-AA != L-AA; cyclic rotations equal!)
+        k1 = gbe.canonical_cyclic_key("RQPQREPQ", "head_to_tail_amide", comp_ids=["DAR", "GLN", "DPR", "DGN", "ARG", "DGL", "PRO", "GLN"])
+        k2 = gbe.canonical_cyclic_key("QPQREPQR", "head_to_tail_amide", comp_ids=["GLN", "DPR", "DGN", "ARG", "DGL", "PRO", "GLN", "DAR"])
+        k_l = gbe.canonical_cyclic_key("RQPQREPQ", "head_to_tail_amide", comp_ids=["ARG", "GLN", "PRO", "GLN", "ARG", "GLU", "PRO", "GLN"])
+        self.assertEqual(k1, k2)
+        self.assertNotEqual(k1, k_l)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            # Negative control A: Multi-model ensemble WITHOUT representative whose models diverge -> UNASSESSED!
+            div_cif = work / "divergent_ensemble.cif"
+            _write_minimal_cyclic_cif(div_cif, models=[(1, 1.33), (2, 4.50)], representative_id=None)
+            res_div = gbe.assess_complex(div_cif, binder_chains=["A"], chemistry="head_to_tail_amide")
+            self.assertEqual(res_div["closure"]["verdict"], "UNASSESSED", res_div["closure"])
+            # Same file WITH explicit _pdbx_nmr_representative.conformer_id = 1 -> PASS!
+            rep_cif = work / "rep_ensemble.cif"
+            _write_minimal_cyclic_cif(rep_cif, models=[(1, 1.33), (2, 4.50)], representative_id="1")
+            res_rep = gbe.assess_complex(rep_cif, binder_chains=["A"], chemistry="head_to_tail_amide")
+            self.assertEqual(res_rep["closure"]["verdict"], "PASS", res_rep["closure"])
+
+            # Negative control B: Chiral mirror reflection (z -> -z) on 6BEN -> FAIL (8/8 inverted)!
+            st_inv = gemmi.read_structure(str(FIXTURES_DIR / "6ben" / "6BEN.cif"))
+            for m in st_inv:
+                for ch in m:
+                    for r in ch:
+                        for a in r:
+                            a.pos.z = -a.pos.z
+            inv_cif = work / "6ben_inverted.cif"
+            st_inv.make_mmcif_document().write_file(str(inv_cif))
+            res_inv = gbe.assess_complex(inv_cif, binder_chains=["A"], chemistry="head_to_tail_amide", model_name="1")
+            self.assertEqual(res_inv["chirality"]["verdict"], "FAIL")
+            self.assertEqual(res_inv["chirality"]["inverted_centers"], 8)
+
+            # Negative control C: D->L comp_id proxy substitution on 6BEN against reference 6BEN -> FAIL (4 proxies)!
+            st_proxy = gemmi.read_structure(str(FIXTURES_DIR / "6ben" / "6BEN.cif"))
+            d_to_l = {"DAR": "ARG", "DPR": "PRO", "DGN": "GLN", "DGL": "GLU"}
+            for m in st_proxy:
+                for ch in m:
+                    for r in ch:
+                        if r.name in d_to_l:
+                            r.name = d_to_l[r.name]
+            proxy_cif = work / "6ben_proxy.cif"
+            st_proxy.make_mmcif_document().write_file(str(proxy_cif))
+            res_proxy = gbe.assess_complex(
+                proxy_cif,
+                reference_structure_path=FIXTURES_DIR / "6ben" / "6BEN.cif",
+                binder_chains=["A"],
+                chemistry="head_to_tail_amide",
+                model_name="1",
+            )
+            self.assertEqual(res_proxy["chirality"]["verdict"], "FAIL")
+            self.assertEqual(res_proxy["chirality"]["proxy_residue_substitution_count"], 4)
+
+    # ------------------------------------------------------------------
+    # 5. Multi-backend handoff: linear golden parity + cyclic/D-AA AF3/Protenix/Boltz2 + AF2 skip + Kabsch RMSD
+    # ------------------------------------------------------------------
+    def test_05_multi_backend_handoff_and_kabsch_rmsd(self):
+        # 5a. Linear RNA aptamer + ATP ligand golden byte-parity vs Step 4B
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "rna_atp.pdb"
+            p.write_text(
+                "ATOM      1  P     A A   1       0.000   0.000   0.000  1.00 20.00           P\n"
+                "ATOM      2  C4'   A A   1       1.500   0.000   0.000  1.00 20.00           C\n"
+                "ATOM      3  C3'   A A   1       2.000   1.200   0.000  1.00 20.00           C\n"
+                "ATOM      4  C1'   A A   1       2.800   0.000   0.000  1.00 20.00           C\n"
+                "ATOM      5  O2'   A A   1       3.100   1.200   0.000  1.00 20.00           O\n"
+                "ATOM      6  N9    A A   1       3.800   0.000   0.000  1.00 20.00           N\n"
+                "HETATM    7  PG  ATP B   1      10.000   0.000   0.000  1.00 20.00           P\n"
+                "HETATM    8  O1G ATP B   1      11.200   0.000   0.000  1.00 20.00           O\n"
+                "END\n",
+                encoding="utf-8",
+            )
+            eb = gbe.parse_structure(p)
+            sel = gbe.select_bound_entities(
+                eb,
+                binder_chains=["A"],
+                target_spec={"schema": "gx.target_spec/2", "entities": [{"role": "receptor", "molecule": "ligand", "chain": "B", "ccd_codes": ["ATP"]}]},
+            )
+            af3_old, sk1, _ = gbe.serialize_af3_request(sel, name="apt1", seed=42)
+            af3_new, sk2, _ = gbe.serialize_handoff(sel, backend="af3", name="apt1", seed=42)
+            self.assertIsNone(sk1)
+            self.assertEqual(ids.canonical_json(af3_old), ids.canonical_json(af3_new))
+            ptx_old, sk3 = gbe.serialize_protenix_request(sel, name="apt1")
+            ptx_new, sk4, _ = gbe.serialize_handoff(sel, backend="protenix", name="apt1")
+            self.assertIsNone(sk3)
+            self.assertEqual(ids.canonical_json(ptx_old), ids.canonical_json(ptx_new))
+
+        # 5b. Cyclic D-AA 6BEN across AF3, Protenix, Boltz-2, and AF2
+        eb_6ben = gbe.parse_structure(FIXTURES_DIR / "6ben" / "6BEN.cif")
+        sel_6ben = gbe.select_bound_entities(eb_6ben, binder_chains=["A"])
+        link_ht = gbe.CovalentLinkSpec(chemistry="head_to_tail_amide")
+
+        # AF3 cyclic + D-AA: gemmi.cif userCCD + bondedAtomPairs
+        if CCD_MIRROR_DIR.is_dir():
+            af3_c, af3_sk, _ = gbe.serialize_handoff(
+                sel_6ben, backend="af3", name="mc_6ben", seed=7, covalent_links=link_ht, ccd_mirror=CCD_MIRROR_DIR,
+            )
+            self.assertIsNone(af3_sk, af3_sk)
+            self.assertIn("userCCD", af3_c)
+            self.assertIn("bondedAtomPairs", af3_c)
+            self.assertIn([["A", 8, "C"], ["A", 1, "N"]], af3_c["bondedAtomPairs"])
+            self.assertEqual(af3_c["sequences"][0]["ligand"]["ccdCodes"][0], "GX_DAR")
+            # Round-trip userCCD cleanly via gemmi.cif
+            ccd_doc = gemmi.cif.read_string(af3_c["userCCD"])
+            self.assertGreaterEqual(len(ccd_doc), 1)
+            for blk in ccd_doc:
+                atoms = [gemmi.cif.as_string(v) for v in blk.find_values("_chem_comp_atom.atom_id")]
+                self.assertNotIn("OXT", atoms)
+                self.assertNotIn("HXT", atoms)
+
+        # Protenix cyclic + D-AA
+        ptx_c, ptx_sk, _ = gbe.serialize_handoff(sel_6ben, backend="protenix", name="mc_6ben", covalent_links=link_ht)
+        self.assertIsNone(ptx_sk)
+        self.assertEqual(ptx_c[0]["covalent_bonds"][0]["position1"], 8)
+        self.assertEqual(ptx_c[0]["covalent_bonds"][0]["atom1"], "C")
+        self.assertEqual(ptx_c[0]["covalent_bonds"][0]["position2"], 1)
+        self.assertEqual(ptx_c[0]["covalent_bonds"][0]["atom2"], "N")
+        self.assertEqual(len(ptx_c[0]["sequences"][0]["proteinChain"]["modifications"]), 4)
+        # Protenix explicit skip when non-canonical disabled
+        ptx_no, ptx_no_sk, _ = gbe.serialize_handoff(
+            sel_6ben, backend="protenix", name="mc_6ben", covalent_links=link_ht, allow_non_canonical_modifications=False,
+        )
+        self.assertIsNone(ptx_no)
+        self.assertIn("protenix_unsupported_d_aa", ptx_no_sk)
+
+        # Boltz-2 cyclic + D-AA + disulfide constraints
+        b2_c, b2_sk, _ = gbe.serialize_handoff(sel_6ben, backend="boltz2", name="mc_6ben", covalent_links=link_ht)
+        self.assertIsNone(b2_sk)
+        self.assertTrue(b2_c["sequences"][0]["protein"]["cyclic"])
+        self.assertEqual(len(b2_c["sequences"][0]["protein"]["modifications"]), 4)
+
+        eb_7bob = gbe.parse_structure(FIXTURES_DIR / "cyclic_closure_controls" / "cpsea_disulfide_7bob.cif.gz")
+        sel_7bob = gbe.select_bound_entities(eb_7bob, binder_chains=["L"])
+        b2_ss, b2_ss_sk, _ = gbe.serialize_handoff(
+            sel_7bob, backend="boltz2", name="mc_7bob", covalent_links=gbe.CovalentLinkSpec(chemistry="disulfide"),
+        )
+        self.assertIsNone(b2_ss_sk)
+        self.assertEqual(b2_ss["constraints"][0]["bond"], {"atom1": ["L", 1, "SG"], "atom2": ["L", 6, "SG"]})
+
+        # Stock AF2 on D-AA -> explicit skip_reason (NEVER silent D->L proxy!)
+        af2_c, af2_sk, _ = gbe.serialize_handoff(sel_6ben, backend="af2", name="mc_6ben", covalent_links=link_ht)
+        self.assertIsNone(af2_c)
+        self.assertIn("af2_unsupported_d_aa", af2_sk)
+
+        # Stock AF2 on L-AA head-to-tail 4DJS -> allowed with cyclic_offset=True
+        eb_4djs = gbe.parse_structure(FIXTURES_DIR / "cyclic_closure_controls" / "cpsea_head_tail_4djs.cif.gz")
+        sel_4djs = gbe.select_bound_entities(eb_4djs, binder_chains=["L"])
+        af2_l, af2_l_sk, _ = gbe.serialize_handoff(sel_4djs, backend="af2", name="mc_4djs", covalent_links=link_ht)
+        self.assertIsNone(af2_l_sk)
+        self.assertTrue(af2_l["chains"][0]["cyclic_offset"])
+
+        # 5c. Kabsch receptor-aligned RMSD (exact rigid motion + shifted ligand)
+        rng = np.random.default_rng(12345)
+        rec_ref = rng.normal(size=(12, 3)) * 5.0
+        lig_ref = rng.normal(size=(6, 3)) * 3.0 + np.array([15.0, 0.0, 0.0])
+        # Build proper rotation matrix via QR
+        q_mat, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        if np.linalg.det(q_mat) < 0:
+            q_mat[:, -1] *= -1
+        shift = np.array([7.5, -3.2, 11.1])
+        rec_rot = rec_ref @ q_mat + shift
+        lig_rot_shifted = (lig_ref + np.array([3.0, 0.0, 0.0])) @ q_mat + shift
+
+        r_est, t_est, rec_rmsd = gbe.kabsch_align(rec_rot, rec_ref)
+        self.assertAlmostEqual(rec_rmsd, 0.0, places=6)
+        self.assertAlmostEqual(float(np.linalg.det(r_est)), 1.0, places=6)
+        lig_in_ref = lig_rot_shifted @ r_est + t_est
+        lig_iface_rmsd = float(np.sqrt(np.mean(np.sum((lig_in_ref - lig_ref) ** 2, axis=1))))
+        self.assertAlmostEqual(lig_iface_rmsd, 3.0, places=6)
+
+    # ------------------------------------------------------------------
+    # 6. Static architectural gates
+    # ------------------------------------------------------------------
+    def test_06_static_gates_frozen_struct_math_and_zero_core_domain_leakage(self):
+        # 6a. Frozen gx_struct_math MUST have 0 bytes changed vs b4fa0133!
+        diff_out = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "diff", "b4fa0133", "--", "gx-h/gx_libs/gx_struct_math"],
+            text=True,
+        )
+        self.assertEqual(diff_out, "", "Frozen gx_struct_math MUST remain 0 bytes changed!")
+
+        # 6b. Step 5 gx_core modules MUST have ZERO domain-specific terms!
+        forbidden_core_terms = ("gx_bio_entity", "macrocycle", "rfpeptides", "nacraft", "D_AA3", "head_to_tail_amide")
+        for rel in (
+            "gx_core/capabilities/pkg_digest.py",
+            "gx_core/capabilities/environments.py",
+            "gx_core/jobs/verification.py",
+            "gx_core/plugins/goal.py",
+        ):
+            src = (HARNESS_ROOT / rel).read_text(encoding="utf-8")
+            for term in forbidden_core_terms:
+                self.assertNotIn(term, src, f"Domain term {term!r} leaked into {rel}")
+
+        # 6c. org.gx.bio-verifier@2.0.0 MUST NOT carry any duplicate schema copy & imports only stdlib!
+        bv2_files = sorted(p.name for p in BIO_VERIFIER_V2_DIR.iterdir())
+        self.assertEqual(bv2_files, ["gx_plugin.json", "plugin.py"])
+
+        # 6d. gx_bio_entity package MUST NOT import gx_struct_math or hardcode a D_AA3 dict!
+        import ast
+        pkg_src_dir = HARNESS_ROOT / "gx_libs" / "gx_bio_entity_pkg" / "src" / "gx_bio_entity"
+        for py in sorted(pkg_src_dir.glob("*.py")):
+            txt = py.read_text(encoding="utf-8")
+            tree = ast.parse(txt, filename=str(py))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertNotIn("gx_struct_math", alias.name, f"{py.name} imports legacy gx_struct_math")
+                elif isinstance(node, ast.ImportFrom):
+                    self.assertNotIn("gx_struct_math", str(node.module or ""), f"{py.name} imports from legacy gx_struct_math")
+            self.assertNotIn("D_AA3", txt, f"{py.name} must use Gemmi ResidueKind.AAD, never hardcoded D_AA3")
+
+
+if __name__ == "__main__":
+    unittest.main()

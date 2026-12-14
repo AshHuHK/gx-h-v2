@@ -48,9 +48,8 @@ class EnzymeTargetPairs(unittest.TestCase):
         db = self.enterContext(closing(store.open_store(state / "gx.db")))
         raw = json.loads(db.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run,)).fetchone()[0])
         refs = {r["role"]: r["artifact_ref"] for r in raw["files"]}
-        config = Path(__file__).resolve().parents[1] / "config/version_routing.json"
-        cap = next(t["glycosidase-activity-review"]["verified_default_version"]
-                   for t in json.loads(config.read_text()).values() if "glycosidase-activity-review" in t)
+        from gx_core.p0 import version_routing as _vr
+        cap = _vr.routing_config()["families"]["glycosidase-activity-review"]["verified_default_version"]
         results = {}
         for label, wt, observation, unit, reference, counts in cases:
             inputs = [refs[label if k == "measurements" else k] for k in fixture.ReviewClaimDependencies.order]

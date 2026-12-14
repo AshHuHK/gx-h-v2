@@ -2309,6 +2309,86 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
                     with self.assertRaises(SchemaInvalid):
                         _submit_direct(bad_cb, f"bad_{idx_bad}")
 
+    # ------------------------------------------------------------------
+    # 15. Phase 5C.0a: Shipped version_routing.json single-chain format invariant & reverse counterexample
+    # ------------------------------------------------------------------
+    def test_15_phase5c0a_version_routing_single_chain_format_and_equivalence(self):
+        from gx_core.p0 import upgrade_flags, version_routing
+
+        raw_doc = json.loads((HARNESS_ROOT / "config/version_routing.json").read_text(encoding="utf-8"))
+        families = raw_doc.get("families") or {}
+        self.assertGreaterEqual(len(families), 35)
+
+        quarantine_only = 0
+        chain_count = 0
+        for fam_id, entry in families.items():
+            # Shipped config MUST NOT carry legacy split keys
+            self.assertNotIn("verified_default_version", entry, fam_id)
+            self.assertNotIn("verified_fallback_versions", entry, fam_id)
+            if "verified_versions" in entry:
+                chain = entry["verified_versions"]
+                self.assertIsInstance(chain, list, fam_id)
+                self.assertGreater(len(chain), 0, f"Empty verified_versions chain on {fam_id}")
+                self.assertEqual(len(chain), len(set(chain)), f"Duplicate version in {fam_id}: {chain}")
+                for item in chain:
+                    self.assertIsInstance(item, str, fam_id)
+                    self.assertIn("@", item, f"Unversioned item in {fam_id}: {item}")
+                    self.assertEqual(item.rpartition("@")[0], fam_id, f"Cross-family ref in {fam_id}: {item}")
+                chain_count += 1
+            else:
+                # Quarantine-only family must explicitly be compatibility_confirmed=False with quarantined_versions
+                self.assertIs(entry.get("compatibility_confirmed"), False, fam_id)
+                self.assertTrue(entry.get("quarantined_versions"), fam_id)
+                quarantine_only += 1
+        self.assertGreaterEqual(chain_count, 35)
+        self.assertGreaterEqual(quarantine_only, 1)
+
+        # Reverse counterexample (Codex G-275/G-277): folding legacy_verified_version into explicit
+        # verified_versions changes resolution_source from fallback_verified_binding to verified_default_route
+        # and drops gap_report — proving legacy_verified_version must stay separate unless explicitly declared.
+        scope_leg_only = {
+            "enabled": {"sig@1", "sig@4"},
+            "selectable": set(),
+            "disabled": set(),
+            "is_banned": lambda _c: False,
+            "unavailable": set(),
+            "pi_method_groups": {"*": {"sig@1", "sig@4"}},
+        }
+        fam_clean = {
+            "sig": {
+                "compatibility_confirmed": True,
+                "verified_versions": ["sig@3", "sig@2"],
+                "legacy_verified_version": "sig@1",
+                "quarantined_versions": ["sig@4"],
+                "gaps": ["historical_gap"],
+            }
+        }
+        fam_folded = {
+            "sig": {
+                "compatibility_confirmed": True,
+                "verified_versions": ["sig@3", "sig@2", "sig@1"],
+                "legacy_verified_version": "sig@1",
+                "quarantined_versions": ["sig@4"],
+                "gaps": ["historical_gap"],
+            }
+        }
+        res_clean, _, err_clean, rec_clean = version_routing.resolve_with_receipt(
+            "sig", scope_leg_only, routing_overrides=fam_clean,
+            flag_overrides={upgrade_flags.FLAG_FORMAL_VERSION_ROUTING: True},
+        )
+        res_fold, _, err_fold, rec_fold = version_routing.resolve_with_receipt(
+            "sig", scope_leg_only, routing_overrides=fam_folded,
+            flag_overrides={upgrade_flags.FLAG_FORMAL_VERSION_ROUTING: True},
+        )
+        self.assertIsNone(err_clean)
+        self.assertIsNone(err_fold)
+        self.assertEqual(res_clean, "sig@1")
+        self.assertEqual(res_fold, "sig@1")
+        self.assertEqual(rec_clean["resolution_source"], "fallback_verified_binding")
+        self.assertIn("gap_report", rec_clean)
+        self.assertEqual(rec_fold["resolution_source"], "verified_default_route")
+        self.assertNotIn("gap_report", rec_fold)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -224,9 +224,8 @@ class StructuredStage(unittest.TestCase):
             role = "observed_" + (stage or "unspecified")
             inputs.append(role)
             files[role] = path
-        routed = json.loads((Path(series.__file__).resolve().parents[1]/"config/version_routing.json").read_bytes())
-        capability = next(t["glycosidase-activity-review"]["verified_default_version"] for t in routed.values()
-                          if isinstance(t, dict) and "glycosidase-activity-review" in t)
+        from gx_core.p0 import version_routing as _vr
+        capability = _vr.routing_config()["families"]["glycosidase-activity-review"]["verified_default_version"]
         state, run = _admit_study(directory, run_key="stage", goal="Review the archived enzyme observations.",
                                   input_files=[{"role": k, "path": str(v)} for k, v in files.items()],
                                   extra_spec={"capability_collections": ["enzyme_activity"]})

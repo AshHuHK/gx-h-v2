@@ -37,15 +37,15 @@
     "af2-macrocycle-cofold-eval": {
       "default_when_flag_off": "af2-macrocycle-cofold-eval@4",
       "candidate_newer_version": "af2-macrocycle-cofold-eval@4",
-      "verified_default_version": "af2-macrocycle-cofold-eval@4",
-      "verified_fallback_versions": [
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Checks the final binder request against its bound parent before AF2 prediction.",
+      "verified_versions": [
+        "af2-macrocycle-cofold-eval@4",
         "af2-macrocycle-cofold-eval@3",
         "af2-macrocycle-cofold-eval@2",
         "af2-macrocycle-cofold-eval@1"
-      ],
-      "compatibility_confirmed": true,
-      "historical_bindings_preserved": true,
-      "verification_summary": "Checks the final binder request against its bound parent before AF2 prediction."
+      ]
     },
     "protenix-20250630-macrocycle-cofold-eval": {
       "default_when_flag_off": "protenix-20250630-macrocycle-cofold-eval@5",
@@ -63,62 +63,63 @@
     },
     "macrocycle-closure-check": {
       "candidate_newer_version": "macrocycle-closure-check@4",
-      "verified_default_version": "macrocycle-closure-check@4",
-      "verified_fallback_versions": [
-        "macrocycle-closure-check@3",
-        "macrocycle-closure-check@2",
-        "macrocycle-closure-check@1"
-      ],
       "compatibility_confirmed": true,
       "verification_summary": "Resolves explicit target chains before measuring the closure and reports missing chains as unassessed.",
       "historical_bindings_preserved": true,
-      "default_when_flag_off": "macrocycle-closure-check@4"
+      "default_when_flag_off": "macrocycle-closure-check@4",
+      "verified_versions": [
+        "macrocycle-closure-check@4",
+        "macrocycle-closure-check@3",
+        "macrocycle-closure-check@2",
+        "macrocycle-closure-check@1"
+      ]
     },
     "macrocycle-boltz2-cofold-eval": {
       "default_when_flag_off": "macrocycle-boltz2-cofold-eval@7",
       "candidate_newer_version": "macrocycle-boltz2-cofold-eval@7",
-      "verified_default_version": "macrocycle-boltz2-cofold-eval@7",
-      "verified_fallback_versions": [
-        "macrocycle-boltz2-cofold-eval@6",
-        "macrocycle-boltz2-cofold-eval@5"
-      ],
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "Checks a committed parent against the serialized model request before prediction."
+      "verification_summary": "Checks a committed parent against the serialized model request before prediction.",
+      "verified_versions": [
+        "macrocycle-boltz2-cofold-eval@7",
+        "macrocycle-boltz2-cofold-eval@6",
+        "macrocycle-boltz2-cofold-eval@5"
+      ]
     },
     "ligandmpnn-enzyme-design": {
       "default_when_flag_off": "ligandmpnn-enzyme-design@2",
       "candidate_newer_version": "ligandmpnn-enzyme-design@2",
-      "verified_default_version": "ligandmpnn-enzyme-design@2",
-      "verified_fallback_versions": [
-        "ligandmpnn-enzyme-design@1"
-      ],
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "Checks protected chain and fixed-site identity in returned samples and binds the actual input backbone."
+      "verification_summary": "Checks protected chain and fixed-site identity in returned samples and binds the actual input backbone.",
+      "verified_versions": [
+        "ligandmpnn-enzyme-design@2",
+        "ligandmpnn-enzyme-design@1"
+      ]
     },
     "eval-enzyme-holo": {
       "default_when_flag_off": "eval-enzyme-holo@3",
       "candidate_newer_version": "eval-enzyme-holo@3",
-      "verified_default_version": "eval-enzyme-holo@3",
       "compatibility_confirmed": true,
       "verification_summary": "Near-attack geometry is measured within the bound substrate instance. Experimental confirmation retains its supporting measurement source.",
       "historical_bindings_preserved": true,
-      "verified_fallback_versions": [
+      "verified_versions": [
+        "eval-enzyme-holo@3",
         "eval-enzyme-holo@2"
       ]
     },
     "eval-macrocycle-profile-freeze": {
       "default_when_flag_off": true,
       "candidate_newer_version": "eval-macrocycle-profile-freeze@2",
-      "verified_default_version": "eval-macrocycle-profile-freeze@2",
       "compatibility_confirmed": true,
       "verification_summary": "Registers and binds the existing profiles with explicit empty weights and required_data.",
-      "historical_bindings_preserved": true
+      "historical_bindings_preserved": true,
+      "verified_versions": [
+        "eval-macrocycle-profile-freeze@2"
+      ]
     },
     "eval-macrocycle-orthogonal-consensus": {
       "candidate_newer_version": "eval-macrocycle-orthogonal-consensus@5",
-      "verified_default_version": "eval-macrocycle-orthogonal-consensus@5",
       "compatibility_confirmed": true,
       "quarantined_versions": [
         "eval-macrocycle-orthogonal-consensus@1"
@@ -131,35 +132,36 @@
       },
       "verification_summary": "Whole-ligand consensus uses declared chain roles and complete receptor-aligned ligand coverage. Partial coordinates remain a diagnostic reading. The computed summary declares derived analysis.",
       "historical_bindings_preserved": true,
-      "verified_fallback_versions": [
+      "default_when_flag_off": "eval-macrocycle-orthogonal-consensus@5",
+      "verified_versions": [
+        "eval-macrocycle-orthogonal-consensus@5",
         "eval-macrocycle-orthogonal-consensus@4",
         "eval-macrocycle-orthogonal-consensus@3",
         "eval-macrocycle-orthogonal-consensus@2"
-      ],
-      "default_when_flag_off": "eval-macrocycle-orthogonal-consensus@5"
+      ]
     },
     "eval-macrocycle-interface-developability": {
       "candidate_newer_version": "eval-macrocycle-interface-developability@6",
-      "verified_default_version": "eval-macrocycle-interface-developability@6",
       "compatibility_confirmed": true,
       "verification_summary": "Applies cyclic topology before fixed-backbone sidechain FastRelax (0.0 A backbone drift), symmetric InterfaceAnalyzerMover packing (pack_input + pack_separated) under pure ref2015, and DAlphaBall BuriedUnsatHbonds; declares outputs[].nature='analysis' (derived_analysis, not experimental_measurement) and signed gx.science_handoff/1 port purposes.",
       "historical_bindings_preserved": true,
-      "verified_fallback_versions": [
+      "default_when_flag_off": "eval-macrocycle-interface-developability@6",
+      "verified_versions": [
+        "eval-macrocycle-interface-developability@6",
         "eval-macrocycle-interface-developability@5",
         "eval-macrocycle-interface-developability@4",
         "eval-macrocycle-interface-developability@3",
         "eval-macrocycle-interface-developability@2"
-      ],
-      "default_when_flag_off": "eval-macrocycle-interface-developability@6"
+      ]
     },
     "eval-protein-binder-standard": {
       "default_when_flag_off": true,
       "candidate_newer_version": "eval-protein-binder-standard@5",
-      "verified_default_version": "eval-protein-binder-standard@5",
       "compatibility_confirmed": true,
       "verification_summary": "Counts distinct reported member evaluations; preserves per-conformer readings, original locators and representative selection. The computed summary declares derived analysis.",
       "historical_bindings_preserved": true,
-      "verified_fallback_versions": [
+      "verified_versions": [
+        "eval-protein-binder-standard@5",
         "eval-protein-binder-standard@4",
         "eval-protein-binder-standard@3",
         "eval-protein-binder-standard@2"
@@ -167,10 +169,12 @@
     },
     "apnovo-motif-scaffold": {
       "candidate_newer_version": "apnovo-motif-scaffold@4",
-      "verified_default_version": "apnovo-motif-scaffold@4",
       "compatibility_confirmed": true,
       "verification_summary": "apnovo-motif-scaffold@4 (org.gx.model-apnovo@1.3.0) verifies residue mapping, layout_ok, and 3D motif RMSD directly on predicted *.cif and marks geometry_ok=None (UNASSESSED, passed=0) whenever independent motif reference coords are absent.",
-      "historical_bindings_preserved": true
+      "historical_bindings_preserved": true,
+      "verified_versions": [
+        "apnovo-motif-scaffold@4"
+      ]
     },
     "protenix-macrocycle-cofold-eval": {
       "compatibility_confirmed": false,
@@ -187,7 +191,6 @@
     },
     "mpnn-sequence-design": {
       "candidate_newer_version": "mpnn-sequence-design@3",
-      "verified_default_version": "mpnn-sequence-design@3",
       "legacy_verified_version": "mpnn-sequence-design@2",
       "compatibility_confirmed": true,
       "quarantined_versions": [
@@ -200,47 +203,50 @@
       },
       "verification_summary": "mpnn-sequence-design@3 (org.gx.seq-mpnn@1.2.0) aligns TargetSpec fixed_residues[].number + scheme=author crosswalk, blocks missing designable chain mapping pre-dispatch (0 jobs), and supports single-chain design; @1 is quarantined for unpinned new tasks while explicit @1/@2 pins remain replayable.",
       "historical_bindings_preserved": true,
-      "default_when_flag_off": "mpnn-sequence-design@3"
+      "default_when_flag_off": "mpnn-sequence-design@3",
+      "verified_versions": [
+        "mpnn-sequence-design@3"
+      ]
     },
     "rosetta-interface-filter": {
       "candidate_newer_version": "rosetta-interface-filter@4",
-      "verified_default_version": "rosetta-interface-filter@4",
       "legacy_verified_version": "rosetta-interface-filter@2",
       "compatibility_confirmed": true,
       "verification_summary": "The installed PyRosetta reader preserves the declared binder chain coordinates and the unchanged scientific scoring rules.",
       "historical_bindings_preserved": true,
       "default_when_flag_off": "rosetta-interface-filter@4",
-      "verified_fallback_versions": [
+      "verified_versions": [
+        "rosetta-interface-filter@4",
         "rosetta-interface-filter@3"
       ]
     },
     "macrocycle-design-playbook": {
       "candidate_newer_version": "macrocycle-design-playbook@2.2.0",
-      "verified_default_version": "macrocycle-design-playbook@2.2.0",
-      "verified_fallback_versions": [
-        "macrocycle-design-playbook@2.1.0"
-      ],
       "legacy_verified_version": "macrocycle-design-playbook@2.0.0",
       "compatibility_confirmed": true,
       "verification_summary": "macrocycle-design-playbook@2.2.0 (org.gx.knowledge.macrocycle-design-playbook@2.2.0) updates RFpeptides workflow card signposts from @1 to verified default rfpeptides-macrocycle-design@2 alongside verified defaults (mpnn-sequence-design@3, macrocycle-stage1-filter@7, eval-macrocycle-orthogonal-consensus@3, eval-macrocycle-interface-developability@3, eval-protein-binder-standard@3), excludes quarantined versions from active recommendations, and keeps 2.1.0/2.0.0 immutable.",
-      "historical_bindings_preserved": true
+      "historical_bindings_preserved": true,
+      "verified_versions": [
+        "macrocycle-design-playbook@2.2.0",
+        "macrocycle-design-playbook@2.1.0"
+      ]
     },
     "glycosidase-activity-review": {
       "candidate_newer_version": "glycosidase-activity-review@8",
-      "verified_default_version": "glycosidase-activity-review@8",
-      "verified_fallback_versions": [
+      "legacy_verified_version": "glycosidase-activity-review@1",
+      "compatibility_confirmed": true,
+      "verification_summary": "Assay conditions, endpoint and stage are interpreted once for both model comparisons and reported observations.",
+      "historical_bindings_preserved": true,
+      "default_when_flag_off": "glycosidase-activity-review@8",
+      "verified_versions": [
+        "glycosidase-activity-review@8",
         "glycosidase-activity-review@7",
         "glycosidase-activity-review@6",
         "glycosidase-activity-review@5",
         "glycosidase-activity-review@4",
         "glycosidase-activity-review@3",
         "glycosidase-activity-review@2"
-      ],
-      "legacy_verified_version": "glycosidase-activity-review@1",
-      "compatibility_confirmed": true,
-      "verification_summary": "Assay conditions, endpoint and stage are interpreted once for both model comparisons and reported observations.",
-      "historical_bindings_preserved": true,
-      "default_when_flag_off": "glycosidase-activity-review@8"
+      ]
     },
     "rfpeptides-macrocycle-design": {
       "candidate_newer_version": "rfpeptides-macrocycle-design@3",
@@ -256,22 +262,24 @@
     },
     "macrocycle-target-prep": {
       "candidate_newer_version": "macrocycle-target-prep@5",
-      "verified_default_version": "macrocycle-target-prep@5",
       "legacy_verified_version": "macrocycle-target-prep@4",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
       "verification_summary": "macrocycle-target-prep@5 (org.gx.macrocycle-target-prep@1.2.2) preserves PDB insertion codes (e.g., 52 vs 52A) end-to-end in target-spec.json explicit_map, hotspot_residues, forbidden_residues, prepared-target.cif, and residue-crosswalk.json without flattening insertion codes to duplicate integers or collapsing insertion-code chains onto scalar offsets; auto-selected for bare new runs even under default flags when @5 is authorized and available, while explicit @4 pins and historical replays preserve @4 verbatim.",
-      "historical_bindings_preserved": true
+      "historical_bindings_preserved": true,
+      "verified_versions": [
+        "macrocycle-target-prep@5"
+      ]
     },
     "enzyme-epistasis-review": {
       "candidate_newer_version": "enzyme-epistasis-review@6",
-      "verified_default_version": "enzyme-epistasis-review@6",
       "legacy_verified_version": "enzyme-epistasis-review@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
       "verification_summary": "Uses an independently bound assay endpoint for target-stage experiments and adjudication.",
       "historical_bindings_preserved": true,
-      "verified_fallback_versions": [
+      "verified_versions": [
+        "enzyme-epistasis-review@6",
         "enzyme-epistasis-review@5",
         "enzyme-epistasis-review@4",
         "enzyme-epistasis-review@3",
@@ -280,144 +288,165 @@
     },
     "enzyme-catapro": {
       "candidate_newer_version": "enzyme-catapro@5",
-      "verified_default_version": "enzyme-catapro@5",
       "legacy_verified_version": "enzyme-catapro@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
       "verification_summary": "Binds the molecular input and consumes temperature only for the temperature-conditioned worker.",
       "historical_bindings_preserved": true,
-      "verified_fallback_versions": [
+      "verified_versions": [
+        "enzyme-catapro@5",
         "enzyme-catapro@4",
         "enzyme-catapro@3"
       ]
     },
     "enzyme-catpred": {
       "candidate_newer_version": "enzyme-catpred@5",
-      "verified_default_version": "enzyme-catpred@5",
       "legacy_verified_version": "enzyme-catpred@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
       "verification_summary": "Binds the molecular input and consumes temperature only for the temperature-conditioned worker.",
       "historical_bindings_preserved": true,
-      "verified_fallback_versions": [
+      "verified_versions": [
+        "enzyme-catpred@5",
         "enzyme-catpred@4",
         "enzyme-catpred@3"
       ]
     },
     "enzyme-dltkcat": {
       "candidate_newer_version": "enzyme-dltkcat@5",
-      "verified_default_version": "enzyme-dltkcat@5",
       "legacy_verified_version": "enzyme-dltkcat@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
       "verification_summary": "Binds the molecular input and consumes temperature only for the temperature-conditioned worker.",
       "historical_bindings_preserved": true,
-      "verified_fallback_versions": [
+      "verified_versions": [
+        "enzyme-dltkcat@5",
         "enzyme-dltkcat@4",
         "enzyme-dltkcat@3"
       ]
     },
     "horizyn1-author-search": {
       "candidate_newer_version": "horizyn1-author-search@3",
-      "verified_default_version": "horizyn1-author-search@3",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
       "verification_summary": "The diagnostic release records native stage timing and requires an actual ranking.",
-      "historical_bindings_preserved": true
+      "historical_bindings_preserved": true,
+      "verified_versions": [
+        "horizyn1-author-search@3"
+      ]
     },
     "colabfold-af2-fold": {
       "candidate_newer_version": "colabfold-af2-fold@3",
-      "verified_default_version": "colabfold-af2-fold@3",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
       "verification_summary": "The diagnostic release retains checked unrelaxed coordinates when requested relaxation fails.",
-      "historical_bindings_preserved": true
+      "historical_bindings_preserved": true,
+      "verified_versions": [
+        "colabfold-af2-fold@3"
+      ]
     },
     "enzyme-sa-mpnn": {
       "candidate_newer_version": "enzyme-sa-mpnn@3",
-      "verified_default_version": "enzyme-sa-mpnn@3",
       "legacy_verified_version": "enzyme-sa-mpnn@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
       "verification_summary": "The new binding checks input materials before dispatch; explicitly versioned historical jobs retain their original binding.",
-      "historical_bindings_preserved": true
+      "historical_bindings_preserved": true,
+      "verified_versions": [
+        "enzyme-sa-mpnn@3"
+      ]
     },
     "enzyme-thermompnn": {
       "candidate_newer_version": "enzyme-thermompnn@3",
-      "verified_default_version": "enzyme-thermompnn@3",
       "legacy_verified_version": "enzyme-thermompnn@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
       "verification_summary": "The new binding checks input materials before dispatch; explicitly versioned historical jobs retain their original binding.",
-      "historical_bindings_preserved": true
+      "historical_bindings_preserved": true,
+      "verified_versions": [
+        "enzyme-thermompnn@3"
+      ]
     },
     "rfd4-binder-design": {
       "default_when_flag_off": "rfd4-binder-design@3",
       "candidate_newer_version": "rfd4-binder-design@3",
-      "verified_default_version": "rfd4-binder-design@3",
-      "verified_fallback_versions": [],
       "compatibility_confirmed": true,
       "verification_summary": "The registered linear Top7 case completed under the original resource declaration and published a cohort and coordinate artifact.",
-      "historical_bindings_preserved": true
+      "historical_bindings_preserved": true,
+      "verified_versions": [
+        "rfd4-binder-design@3"
+      ]
     },
     "colabfold-mmseqs-search": {
       "candidate_newer_version": "colabfold-mmseqs-search@2",
-      "verified_default_version": "colabfold-mmseqs-search@2",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verified_fallback_versions": [
+      "verification_summary": "The computed summary declares derived analysis.",
+      "verified_versions": [
+        "colabfold-mmseqs-search@2",
         "colabfold-mmseqs-search@1"
-      ],
-      "verification_summary": "The computed summary declares derived analysis."
+      ]
     },
     "enzyme-panel-build": {
       "legacy_verified_version": "enzyme-panel-build@1",
       "historical_bindings_preserved": true,
       "candidate_newer_version": "enzyme-panel-build@2",
-      "verified_default_version": "enzyme-panel-build@2",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
-      "verification_summary": "Panel identity, counts and geometry depend on the molecular inputs. The assay carries its parent identity separately."
+      "verification_summary": "Panel identity, counts and geometry depend on the molecular inputs. The assay carries its parent identity separately.",
+      "verified_versions": [
+        "enzyme-panel-build@2"
+      ]
     },
     "rfdpoly-rna-aptamer-design": {
       "candidate_newer_version": "rfdpoly-rna-aptamer-design@1",
-      "verified_default_version": "rfdpoly-rna-aptamer-design@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "RFDpoly RNA aptamer backbone and sequence co-design using shared Gemmi polymer parsing, native optional structure/target_spec inputs, strict gx.candidate_cohort/4, and deterministic AF3/Protenix handoff requests."
+      "verification_summary": "RFDpoly RNA aptamer backbone and sequence co-design using shared Gemmi polymer parsing, native optional structure/target_spec inputs, strict gx.candidate_cohort/4, and deterministic AF3/Protenix handoff requests.",
+      "verified_versions": [
+        "rfdpoly-rna-aptamer-design@1"
+      ]
     },
     "nampnn-rna-sequence-design": {
       "candidate_newer_version": "nampnn-rna-sequence-design@1",
-      "verified_default_version": "nampnn-rna-sequence-design@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "NA-MPNN RNA inverse folding and ViennaRNA 2D QC with shared Gemmi polymer parsing, per-member backbone coordinate SHA-256 binding in gx.candidate_cohort/4, and deterministic AF3/Protenix handoff requests."
+      "verification_summary": "NA-MPNN RNA inverse folding and ViennaRNA 2D QC with shared Gemmi polymer parsing, per-member backbone coordinate SHA-256 binding in gx.candidate_cohort/4, and deterministic AF3/Protenix handoff requests.",
+      "verified_versions": [
+        "nampnn-rna-sequence-design@1"
+      ]
     },
     "nacraft-aptamer-design": {
       "candidate_newer_version": "nacraft-aptamer-design@1",
-      "verified_default_version": "nacraft-aptamer-design@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "NACraft all-atom RNA/DNA aptamer design powered by PEP 660 gx_bio_entity (Gemmi 0.7.5) and verified by independent plugin org.gx.bio-verifier@1.0.0."
+      "verification_summary": "NACraft all-atom RNA/DNA aptamer design powered by PEP 660 gx_bio_entity (Gemmi 0.7.5) and verified by independent plugin org.gx.bio-verifier@1.0.0.",
+      "verified_versions": [
+        "nacraft-aptamer-design@1"
+      ]
     },
     "nacraft-protein-design": {
       "candidate_newer_version": "nacraft-protein-design@1",
-      "verified_default_version": "nacraft-protein-design@1",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "NACraft all-atom protein binder/scaffold/switch design powered by PEP 660 gx_bio_entity and verified by independent plugin org.gx.bio-verifier@1.0.0."
+      "verification_summary": "NACraft all-atom protein binder/scaffold/switch design powered by PEP 660 gx_bio_entity and verified by independent plugin org.gx.bio-verifier@1.0.0.",
+      "verified_versions": [
+        "nacraft-protein-design@1"
+      ]
     },
     "rna-aptamer-design-playbook": {
       "candidate_newer_version": "rna-aptamer-design-playbook@1.0.0",
-      "verified_default_version": "rna-aptamer-design-playbook@1.0.0",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "Optional advisory playbook covering NACraft vs RFDpoly+NA-MPNN route selection, MSA accounting, complete-entity handoff, and cross-architecture AF3/Protenix validation."
+      "verification_summary": "Optional advisory playbook covering NACraft vs RFDpoly+NA-MPNN route selection, MSA accounting, complete-entity handoff, and cross-architecture AF3/Protenix validation.",
+      "verified_versions": [
+        "rna-aptamer-design-playbook@1.0.0"
+      ]
     },
     "af3-macrocycle-cofold-eval": {
       "verified_versions": [

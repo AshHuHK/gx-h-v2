@@ -235,12 +235,8 @@ class AuditBatch2EnzymeReviewV7(unittest.TestCase):
             return {label: (docs[label], projected[outputs[label]]) for label, _, _ in measurement_cases}
 
     def test_km_cohorts_and_stage_cohorts_are_identical_and_exclude_invalid_km(self):
-        routed = json.loads((Path(__file__).resolve().parents[1] / "config/version_routing.json").read_text())
-        default_cap = next(
-            t["glycosidase-activity-review"]["verified_default_version"]
-            for t in routed.values()
-            if isinstance(t, dict) and "glycosidase-activity-review" in t
-        )
+        from gx_core.p0 import version_routing as _vr
+        default_cap = _vr.routing_config()["families"]["glycosidase-activity-review"]["verified_default_version"]
         self.assertEqual(default_cap, "glycosidase-activity-review@8")
 
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))

@@ -1,0 +1,16 @@
+{
+  "id": "org.gx.knowledge.rna-aptamer-design-playbook",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "knowledge",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [],
+  "labels": {
+    "gx_capability_collections": "rna_aptamer_design,nucleic_acid_design",
+    "gx_catalog_aliases": "rna-aptamer-workflow,nacraft-playbook,rna-aptamer-playbook,RNA适体设计流程,RNA适配体工作流,NACraft适体工作流",
+    "gx_capability_tags": "rna_aptamer_design,dna_aptamer_design,nacraft,rfdpoly,nampnn,af3,protenix,playbook,anti_circular_validation,target_selective,msa_accounting",
+    "gx_capability_tags_zh": "RNA适体设计,RNA适配体设计,NACraft,RFDpoly,NA-MPNN,AF3,Protenix,工作流指南,正交复折叠,靶标反选"
+  },
+  "description": "Optional GX RNA Aptamer Design Workflow Playbook (1.0.0): advisory guidance covering NACraft all-atom design vs RFDpoly+NA-MPNN route selection, optional Stage 0 MSA reuse with per-stage accounting, complete entity handoff (including small-molecule ligands and multi-state tasks), and cross-architecture AF3/Protenix validation."
+}

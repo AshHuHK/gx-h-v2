@@ -389,6 +389,30 @@
       "default_when_flag_off": true,
       "historical_bindings_preserved": true,
       "verification_summary": "NA-MPNN RNA inverse folding and ViennaRNA 2D QC with shared Gemmi polymer parsing, per-member backbone coordinate SHA-256 binding in gx.candidate_cohort/4, and deterministic AF3/Protenix handoff requests."
+    },
+    "nacraft-aptamer-design": {
+      "candidate_newer_version": "nacraft-aptamer-design@1",
+      "verified_default_version": "nacraft-aptamer-design@1",
+      "compatibility_confirmed": true,
+      "default_when_flag_off": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "NACraft all-atom RNA/DNA aptamer design powered by PEP 660 gx_bio_entity (Gemmi 0.7.5) and verified by independent plugin org.gx.bio-verifier@1.0.0."
+    },
+    "nacraft-protein-design": {
+      "candidate_newer_version": "nacraft-protein-design@1",
+      "verified_default_version": "nacraft-protein-design@1",
+      "compatibility_confirmed": true,
+      "default_when_flag_off": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "NACraft all-atom protein binder/scaffold/switch design powered by PEP 660 gx_bio_entity and verified by independent plugin org.gx.bio-verifier@1.0.0."
+    },
+    "rna-aptamer-design-playbook": {
+      "candidate_newer_version": "rna-aptamer-design-playbook@1.0.0",
+      "verified_default_version": "rna-aptamer-design-playbook@1.0.0",
+      "compatibility_confirmed": true,
+      "default_when_flag_off": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Optional advisory playbook covering NACraft vs RFDpoly+NA-MPNN route selection, MSA accounting, complete-entity handoff, and cross-architecture AF3/Protenix validation."
     }
   }
 }

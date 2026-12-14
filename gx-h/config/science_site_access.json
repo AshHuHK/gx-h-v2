@@ -502,6 +502,9 @@
     ],
     "org.gx.eval-cards.macrocycle@1.3.1": [
       "eval-protein-binder-standard@5"
+    ],
+    "org.gx.model-nacraft@1.0.0": [
+      "nacraft-protein-design@1"
     ]
   },
   "rna_aptamer_design": {
@@ -515,7 +518,14 @@
     ],
     "org.gx.model-protenix@1.0.0": [
       "protenix-v2-fold@1",
+      "protenix-v2-fold-msa@1",
       "protenix-20250630-fold@1"
+    ],
+    "org.gx.model-nacraft@1.0.0": [
+      "nacraft-aptamer-design@1"
+    ],
+    "org.gx.model-protenix@1.2.1": [
+      "protenix-20250630-fold-msa@2"
     ]
   }
 }

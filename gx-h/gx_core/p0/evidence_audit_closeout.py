@@ -42,7 +42,7 @@ from .v62_outputs import (ASSESSOR, CONSENSUS_REPORTS, POSE_METRIC as _POSE_METR
                           _is_coordinate_item, consensus_assessment, frozen_rules, pose_reading, reading_assessment,
                           reassessed_readings, recorded_readings, recorded_roles, score_scale, stated_assessment,
                           valid_nonnegative_number)
-from . import (consumption_gate, evaluation_roles, handoff_adapters, manifest, molecule_adjudication, scientific_units,
+from . import (consumption_gate, evaluation_roles, handoff_adapters, lineage_orthogonality as _lo, manifest, molecule_adjudication, scientific_units,
                upcasters, upgrade_flags)
 
 try:
@@ -2119,9 +2119,10 @@ def build_evidence_table(
         consensus_required = group_criteria.get("consensus_required", True)
         qualified_families = set()
         # Full append-only lineage_chain orthogonality across candidate_eval records!
-        if _sm is not None and cand_evals:
+        if cand_evals:
             eval_fams: list[str] = []
             gen_fams_all: list[str] = []
+            independent_eval_fams: list[str] = []
             circular = False
             per_eval_ortho: list[dict[str, Any]] = []
             seen_source_checks = set()
@@ -2130,17 +2131,17 @@ def build_evidence_table(
                 ef = str(r.get("architecture_family") or "unknown")
                 if ef not in _NON_FOLDING_EVAL_FAMILIES and ef not in eval_fams:
                     eval_fams.append(ef)
-                for gf in _sm.generator_families_in_lineage(lchain):
+                gen_fams_r = _lo.generator_families_in_lineage(lchain)
+                has_gen_step_r = bool(gen_fams_r) or _lo.has_unknown_generator_in_lineage(lchain)
+                for gf in gen_fams_r:
                     if gf not in gen_fams_all:
                         gen_fams_all.append(gf)
-                o = _sm.check_orthogonality(lchain, evaluator_capability=r.get("capability"), evaluator_family=ef)
-                if formal_consensus:
-                    stage = r.get("stage_role")
-                    if stage == "stage2" and r.get("observed_model_output", bool(r.get("metrics"))):
-                        qualified_families.add(ef)
-                    if stage != "stage2" or ef == "unknown":
-                        o.update(orthogonality_status="unconfirmed_evaluator_family",
-                                 is_cross_architecture_orthogonal=None, requires_additional_independent_family=True)
+                o = _lo.check_orthogonality(lchain, evaluator_capability=r.get("capability"), evaluator_family=ef)
+                stage = r.get("stage_role")
+                observed = bool(r.get("observed_model_output", bool(r.get("metrics"))))
+                if formal_consensus and (stage != "stage2" or ef == "unknown"):
+                    o.update(orthogonality_status="unconfirmed_evaluator_family",
+                             is_cross_architecture_orthogonal=None, requires_additional_independent_family=True)
                 source_id = r.get("evaluation_source_id")
                 if source_id:
                     source_check = (source_id, ids.sha256_of_obj(o))
@@ -2149,13 +2150,24 @@ def build_evidence_table(
                         seen_source_checks.add(source_check)
                 else:
                     per_eval_ortho.append(o)
-                if o.get("orthogonality_status") == "same_architecture_heldout_weights":
+                if _lo.is_non_orthogonal_status(o):
                     circular = True
-            independent_eval_fams = [f for f in eval_fams if f not in gen_fams_all]
-            if min_indep <= 1:
-                is_ortho = len(eval_fams) >= 1 and not (circular and not independent_eval_fams)
-            else:
-                is_ortho = (len(eval_fams) >= min_indep and not (circular and not independent_eval_fams))
+                if ef not in _NON_FOLDING_EVAL_FAMILIES:
+                    is_indep_eval = (
+                        o.get("is_cross_architecture_orthogonal") is True
+                        if has_gen_step_r
+                        else (
+                            o.get("is_cross_architecture_orthogonal") is not False
+                            and o.get("orthogonality_status") not in ("unknown_evaluator_lineage", "unconfirmed_evaluator_family")
+                            and ef not in ("", "unknown")
+                        )
+                    )
+                    if is_indep_eval:
+                        if ef not in independent_eval_fams:
+                            independent_eval_fams.append(ef)
+                        if formal_consensus and stage == "stage2" and observed:
+                            qualified_families.add(ef)
+            is_ortho = len(independent_eval_fams) >= max(1, min_indep) and not (circular and not independent_eval_fams)
             ortho = {
                 "unique_model_families": eval_fams,
                 "generator_families": gen_fams_all,
@@ -2177,7 +2189,6 @@ def build_evidence_table(
             }
         if formal_consensus:
             # Repeated publications, conformers and seeds do not establish new families.
-            qualified_families.intersection_update(ortho["independent_evaluator_families"])
             enough_families = len(qualified_families) >= min_indep
             ortho.update(required=consensus_required, min_independent_families=min_indep,
                          qualified_families=sorted(qualified_families),
@@ -2263,8 +2274,7 @@ def build_evidence_table(
                                or any(raw.get(key) == 0 for key in ("chemical_identity_confirmed_flag",
                                           "required_endpoints_present_flag", "receptor_present_flag"))
                                or bool(raw.get("proxy_substitution_count") or raw.get("same_sequence_entity_collision_flag")))
-                    if (raw.get("orthogonality_non_af2_required_flag") or
-                            model.get("orthogonality_status") == "same_architecture_heldout_weights"):
+                    if raw.get("orthogonality_non_af2_required_flag") or _lo.is_non_orthogonal_status(model):
                         non_orthogonal.add(rec["evaluation_id"])
                     reported = rec.get("reported_verdict")
                     disposition = ("REJECTED" if reported == "REJECTED" else "PROMOTABLE"

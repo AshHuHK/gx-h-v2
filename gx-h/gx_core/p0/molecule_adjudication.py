@@ -8,6 +8,7 @@ from adapters.scientific.cohort_identity import _least_rotation
 from ..artifacts import ArtifactService
 from ..errors import SchemaInvalid
 from . import manifest
+from .lineage_orthogonality import is_non_orthogonal_status as _is_non_orthogonal_status
 
 BUCKETS = ("promotable", "divergent", "rejected", "insufficient_evidence", "unselected", "unexecuted")
 STAGES = {
@@ -334,7 +335,7 @@ def report(conn, run_id, *, include_members=True):
                 model_id = (doc.get("produced_by") or {}).get("model_identity") or {}
                 if stage == "stage2" and (
                     float(raw_m.get("orthogonality_non_af2_required_flag") or 0) > 0
-                    or model_id.get("orthogonality_status") == "same_architecture_heldout_weights"
+                    or _is_non_orthogonal_status(model_id)
                 ):
                     non_orthogonal_eval_ids.add(evaluation_id)
                 rows.append({"canonical_entity_key": key, "evaluation_id": evaluation_id,

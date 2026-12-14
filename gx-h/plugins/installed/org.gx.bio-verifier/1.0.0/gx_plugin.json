@@ -1,0 +1,17 @@
+{
+  "id": "org.gx.bio-verifier",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "evaluator",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [
+    {
+      "id": "org.gx.bio.structure_verifier/1",
+      "contract": "verifier",
+      "version": "1.0"
+    }
+  ],
+  "description": "Pluggable Gemmi 0.7.5 + gx_bio_entity structural biology OutputVerifier validating gx.candidate_cohort/4 manifests, per-file CIF/PDB coordinate integrity, polymer chemistry, and bound receptor/ligand identity."
+}

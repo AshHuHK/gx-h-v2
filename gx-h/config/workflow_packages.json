@@ -583,6 +583,22 @@
     {
       "path": "org.gx.model-rfdpoly/1.0.0",
       "sha256": "32bb68587ea1d6f4e1d0806a5813820735fa6cfd241f3667afee8f9446dd27db"
+    },
+    {
+      "path": "org.gx.bio-verifier/1.0.0",
+      "sha256": "ae595a7fe3bcdc7f1d0b2a3fb7d9a64396d7238cf69aa7fd6bfea001c634b607"
+    },
+    {
+      "path": "org.gx.model-nacraft/1.0.0",
+      "sha256": "ec805ecf862baee31561d27c6d94fc90a95485d9c14fced61315bd0af0854a24"
+    },
+    {
+      "path": "org.gx.knowledge.rna-aptamer-design-playbook/1.0.0",
+      "sha256": "00abe9f16d11b69a3d5954ec623115eb416354f21cb4161ce0734f4ca57c8adf"
+    },
+    {
+      "path": "org.gx.model-rfdpoly/1.1.0",
+      "sha256": "de21261f1d091b11ebb56f6bc5c1c31def79528bd0120b4b16975df7875c2d98"
     }
   ],
   "archived_methods": {
@@ -1301,6 +1317,9 @@
       ],
       "org.gx.eval-cards.macrocycle@1.3.1": [
         "eval-protein-binder-standard@5"
+      ],
+      "org.gx.model-nacraft@1.0.0": [
+        "nacraft-protein-design@1"
       ]
     },
     "rna_aptamer_design": {
@@ -1314,7 +1333,14 @@
       ],
       "org.gx.model-protenix@1.0.0": [
         "protenix-v2-fold@1",
+        "protenix-v2-fold-msa@1",
         "protenix-20250630-fold@1"
+      ],
+      "org.gx.model-nacraft@1.0.0": [
+        "nacraft-aptamer-design@1"
+      ],
+      "org.gx.model-protenix@1.2.1": [
+        "protenix-20250630-fold-msa@2"
       ]
     }
   },

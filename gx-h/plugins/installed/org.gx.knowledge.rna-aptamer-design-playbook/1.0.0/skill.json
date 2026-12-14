@@ -1,0 +1,37 @@
+{
+  "schema": "gx.knowledge-skill/1",
+  "reference": "rna-aptamer-design-playbook@1.0.0",
+  "category": "rna_aptamer_design",
+  "title": "RNA & DNA Aptamer Design Workflow Playbook: NACraft All-Atom Design, RFDpoly+NA-MPNN, Optional MSA Accounting & Cross-Architecture AF3/Protenix Validation (1.0.0)",
+  "purpose": "Provide optional, Lead-controlled workflow guidance for RNA and DNA aptamer design in GX: choosing between NACraft all-atom gradient design (nacraft-aptamer-design@1) and RFDpoly+NA-MPNN backbone/sequence design (rfdpoly-rna-aptamer-design@1 + nampnn-rna-sequence-design@1), reusing optional Stage 0 target MSAs with honest per-stage accounting, preserving complete target entities (including non-polymer ligands and multi-state tasks), and validating candidates orthogonally with AF3 and Protenix without treating Boltz-1 self-scores or Boltz-2 as independent cross-architecture proof.",
+  "inputs": [
+    "Target protein/nucleic-acid/small-molecule specification (PDB/mmCIF structure, optional gx.target_spec/1|2, or explicit target_entities / negative_target_entities)",
+    "Optional pre-searched target MSA/template artifacts from af3-msa-template-search@3 (data.json and unpaired_msa.a3m)"
+  ],
+  "outputs": [
+    "Generator candidate cohorts (gx.candidate_cohort/4), Boltz-1 or RFDpoly coordinates, ViennaRNA 2D & interface observations, and complete AF3/Protenix handoff request JSONs",
+    "Independent cross-architecture validation receipts from af3-fold@2 and protenix-v2-fold@1 / protenix-v2-fold-msa@1 / protenix-20250630-fold-msa@2 reconciled on candidate ID, state index, target entities, and actual MSA depth"
+  ],
+  "instructions": [
+    "Step 0 (Optional Target MSA Pre-Search): Optionally run af3-msa-template-search@3 on the target protein chain before generation. Record per-stage MSA usage explicitly: NACraft optimization is always single-sequence; NACraft Boltz-1 post-refolding reads matched protein MSAs when msa_data is supplied; af3-fold@2 uses inline MSAs embedded in af3-request.json; Protenix requires protenix-v2-fold-msa@1 or protenix-20250630-fold-msa@2 with unpaired_msa.a3m and use_msa='true' (verified by n_msa_reported > 1).",
+    "Step 1 (Choose Generator Route): Use nacraft-aptamer-design@1 for all-atom RNA/DNA aptamer design against protein, nucleic-acid, or small-molecule (CCD/SMILES) targets, similarity-guided optimization (init_seq), or 2-state positive/negative counter-selection (target_selective). Remember upstream LigandContactLoss operates at chain (asym_id) granularity. Use rfdpoly-rna-aptamer-design@1 (+ nampnn-rna-sequence-design@1) when explicit RNA secondary-structure/pseudoknot conditioning or residue-level backbone hotspots are required.",
+    "Step 2 (Sequence Redesign Reuse): For single-state sequence redesign, prefer the standalone nampnn-rna-sequence-design@1 capability. Use NACraft built-in redesign_seqs > 0 when multistate tied redesign (sharing one sequence across positive/negative states) is required, verifying positive seed >= 1 and recorded parent_state_structures.",
+    "Step 3 (Observation-Driven Triage Without Silent Drop Gates): Inspect Boltz-1 self-assessment metrics, ViennaRNA 2D observations (MFE, stem count, 5'/3' unpaired tails), and heavy-atom interface observations (contacts <5A, clashes <2A) to choose candidates for orthogonal refolding. Treat quick/medium/deep effort profiles as advisory recommendations rather than fixed drop filters.",
+    "Step 4 (Complete Entity Handoff & Cross-Architecture Validation): Hand selected candidate/state request JSONs (af3-request.json and protenix-request.json) to af3-fold@2 and protenix-v2-fold@1 / protenix-v2-fold-msa@1 / protenix-20250630-fold-msa@2. Verify that every required target entity (including CCD/SMILES ligands) is preserved and never silently dropped, and keep Boltz-1 self-scores and same-ecosystem Boltz-2 references strictly separated from cross-architecture AF3 and Protenix evidence."
+  ],
+  "limitations": "Knowledge-only advisory playbook; grants no execution authority and enforces no automatic pre-filtering gates. Computational predictions (Boltz-1 self-refold, ViennaRNA 2D MFE, AF3, and Protenix) do not establish experimental binding affinity, selectivity, or nuclease stability without wet-lab validation.",
+  "aliases": [
+    "rna-aptamer-workflow",
+    "nacraft-playbook",
+    "rna-aptamer-playbook",
+    "RNA适体设计流程",
+    "NACraft适体工作流"
+  ],
+  "source": {
+    "origin": "GX Station RNA Aptamer Design Workflow Playbook 1.0.0",
+    "locator": "source.txt, sections 1-5",
+    "sha256": "2139f0d66708d28ea6c46ec5fb1c6a6181fb49dc56ea5e815e2413296c249248",
+    "char_start": 0,
+    "quote": "GX RNA Aptamer Design Workflow Playbook (1.0.0): optional guidance for all-atom NACraft and RFDpoly+NA-MPNN generation, optional MSA reuse, complete entity handoff, and cross-architecture AF3/Protenix verification."
+  }
+}

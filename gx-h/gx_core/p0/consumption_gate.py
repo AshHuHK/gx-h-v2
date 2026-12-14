@@ -18,6 +18,7 @@ Key invariants:
 """
 from __future__ import annotations
 
+import copy
 import errno
 import hashlib
 import json
@@ -1006,6 +1007,7 @@ def _candidate_effective_structure_sha(cand: Mapping[str, Any]) -> str:
     el = cand.get("evaluation_lineage") if isinstance(cand.get("evaluation_lineage"), Mapping) else {}
     for raw in (
         s_obj.get("sha256"),
+        cand.get("conformer_structure_sha256"),
         cand.get("structure_sha256"),
         s_obj.get("post_relax_structure_sha256"),
         el.get("conformer_structure_sha256"),
@@ -1015,6 +1017,46 @@ def _candidate_effective_structure_sha(cand: Mapping[str, Any]) -> str:
         if isinstance(raw, str) and raw.strip():
             return raw.strip().lower()
     return ""
+
+
+def iter_cohort_coordinate_members(candidate: Mapping[str, Any]) -> list[tuple[int | None, dict[str, Any]]]:
+    """Single source of truth enumerating `(conformer_member_index_or_None, member_record)` for a
+    cohort candidate across verification, consumption, slicing, and archived slice-origin lookup.
+
+    - Candidates without `conformer_members` yield `[(None, dict(candidate))]`.
+    - Candidates with `conformer_members` preserve an independent top-level primary coordinate
+      (`member_index=None`) whenever its primary structure SHA-256 is not present in
+      `conformer_members`, followed by each conformer member merged with shared candidate fields.
+    """
+    members = [
+        (m_idx, m)
+        for m_idx, m in enumerate(candidate.get("conformer_members") or ())
+        if isinstance(m, Mapping)
+    ]
+    if not members:
+        return [(None, dict(candidate))]
+    parent = dict(candidate)
+    parent.pop("conformer_members", None)
+    parent_sha = _candidate_effective_structure_sha(parent)
+    member_shas: set[str] = set()
+    for _, m in members:
+        for raw in (m.get("conformer_structure_sha256"), _candidate_effective_structure_sha(m)):
+            if isinstance(raw, str) and raw.strip():
+                member_shas.add(raw.strip().lower())
+    out: list[tuple[int | None, dict[str, Any]]] = []
+    if parent_sha and parent_sha not in member_shas:
+        out.append((None, parent))
+    shared = {
+        k: parent[k]
+        for k in ("candidate_id", "chemistry", "closure_endpoints", "chain_mapping")
+        if k in parent
+    }
+    for m_idx, member in members:
+        if member.get("evaluation_id") == parent.get("evaluation_id"):
+            out.append((m_idx, {**parent, **member}))
+        else:
+            out.append((m_idx, {**shared, **member}))
+    return out
 
 
 def _read_cohort_doc_safe(conn: sqlite3.Connection, art_row: sqlite3.Row) -> dict[str, Any] | None:
@@ -1340,58 +1382,73 @@ def check_artifact_consumable(
                          str(r.get("output_name") or "").lower().endswith("candidate-cohort.json")))
             }
 
+            total_declared_members = 0
             for idx, cand in enumerate(cohort_candidates):
                 if not isinstance(cand, Mapping):
                     continue
-                mid = str(cand.get("member_id") or cand.get("candidate_id") or f"cand-{idx:03d}")
-                c_sha = _candidate_effective_structure_sha(cand)
-                c_lin = cand.get("evaluation_lineage") if isinstance(cand.get("evaluation_lineage"), Mapping) else {}
-                c_in_sha = str(c_lin.get("input_structure_sha256") or "").strip().lower()
-                c_verdict = str(((cand.get("verdicts") or {}).get("overall_verdict")) or "").upper()
-                matched_sha: str | None = None
-                if c_verdict not in ("REJECTED", "CONTRADICTED"):
-                    if c_sha:
-                        if (mid, c_sha) in eligible_by_pair and (mid, c_sha) not in blocked_pair_set:
-                            matched_sha = c_sha
-                    elif not is_structural_cohort:
-                        if (
-                            cohort_sha_low
-                            and mid in seq_cohort_eligible_mids
-                            and (mid, cohort_sha_low) in eligible_by_pair
-                            and (mid, cohort_sha_low) not in blocked_pair_set
-                        ):
-                            matched_sha = cohort_sha_low
-                        elif (
-                            c_in_sha
-                            and mid in seq_cohort_eligible_mids
-                            and (mid, c_in_sha) in eligible_by_pair
-                            and (mid, c_in_sha) not in blocked_pair_set
-                        ):
-                            matched_sha = c_in_sha
-                if matched_sha is not None:
-                    selected.append(_selected_member(idx, mid, matched_sha, cand, cohort_doc, eligible_by_pair))
-                else:
-                    if mid not in blocked_mids and (mid, c_sha) not in blocked_pair_set:
-                        if c_verdict in ("REJECTED", "CONTRADICTED"):
-                            miss_reason = f"cohort_member_verdict={c_verdict}_missing_verified_eligibility"
-                        elif is_structural_cohort and not c_sha:
-                            miss_reason = "cohort_member_missing_structure_coordinates"
-                        else:
-                            miss_reason = "cohort_member_missing_verified_eligibility_or_coordinates"
-                        unverified_missing_members.append({
-                            "member_id": mid,
-                            "structure_sha256": c_sha,
-                            "eligibility_status": (
-                                "INELIGIBLE_CONTRADICTED" if c_verdict == "CONTRADICTED"
-                                else ("INELIGIBLE_REJECTED" if c_verdict == "REJECTED" else "INELIGIBLE_UNASSESSED")
-                            ),
-                            "reason": miss_reason,
-                            "receipt_artifact_ref": None,
-                        })
+                coord_members = iter_cohort_coordinate_members(cand)
+                is_multi_member = len(coord_members) > 1 or any(mi is not None for mi, _ in coord_members)
+                total_declared_members += len(coord_members)
+                for m_idx, member in coord_members:
+                    mid = str(
+                        member.get("member_id")
+                        or cand.get("member_id")
+                        or cand.get("candidate_id")
+                        or f"cand-{idx:03d}"
+                    )
+                    m_sha = _candidate_effective_structure_sha(member)
+                    if not m_sha and m_idx is not None:
+                        m_sha = _candidate_effective_structure_sha(cand)
+                    m_lin = member.get("evaluation_lineage") if isinstance(member.get("evaluation_lineage"), Mapping) else {}
+                    m_in_sha = str(m_lin.get("input_structure_sha256") or "").strip().lower()
+                    m_verdict = str(((member.get("verdicts") or {}).get("overall_verdict")) or "").upper()
+                    matched_sha: str | None = None
+                    if m_verdict not in ("REJECTED", "CONTRADICTED"):
+                        if m_sha:
+                            if (mid, m_sha) in eligible_by_pair and (mid, m_sha) not in blocked_pair_set:
+                                matched_sha = m_sha
+                        elif not is_structural_cohort and m_idx is None:
+                            if (
+                                cohort_sha_low
+                                and mid in seq_cohort_eligible_mids
+                                and (mid, cohort_sha_low) in eligible_by_pair
+                                and (mid, cohort_sha_low) not in blocked_pair_set
+                            ):
+                                matched_sha = cohort_sha_low
+                            elif (
+                                m_in_sha
+                                and mid in seq_cohort_eligible_mids
+                                and (mid, m_in_sha) in eligible_by_pair
+                                and (mid, m_in_sha) not in blocked_pair_set
+                            ):
+                                matched_sha = m_in_sha
+                    if matched_sha is not None:
+                        sel = _selected_member(idx, mid, matched_sha, member, cohort_doc, eligible_by_pair)
+                        if is_multi_member:
+                            sel["member_index"] = m_idx
+                        selected.append(sel)
+                    else:
+                        if mid not in blocked_mids and (mid, m_sha) not in blocked_pair_set:
+                            if m_verdict in ("REJECTED", "CONTRADICTED"):
+                                miss_reason = f"cohort_member_verdict={m_verdict}_missing_verified_eligibility"
+                            elif is_structural_cohort and not m_sha:
+                                miss_reason = "cohort_member_missing_structure_coordinates"
+                            else:
+                                miss_reason = "cohort_member_missing_verified_eligibility_or_coordinates"
+                            unverified_missing_members.append({
+                                "member_id": mid,
+                                "structure_sha256": m_sha,
+                                "eligibility_status": (
+                                    "INELIGIBLE_CONTRADICTED" if m_verdict == "CONTRADICTED"
+                                    else ("INELIGIBLE_REJECTED" if m_verdict == "REJECTED" else "INELIGIBLE_UNASSESSED")
+                                ),
+                                "reason": miss_reason,
+                                "receipt_artifact_ref": None,
+                            })
             all_excluded = blocked_entries + unverified_missing_members
             if selected:
                 kept_pairs = [(m["member_id"], m["structure_sha256"]) for m in selected]
-                needs_slicing = (len(kept_pairs) < len(cohort_candidates)) or bool(all_excluded)
+                needs_slicing = (len(kept_pairs) < total_declared_members) or bool(all_excluded)
                 snap_digest = ids.sha256_of_obj({
                     "rows": [
                         (r["member_id"], r["structure_sha256"], r["eligibility_status"], r.get("receipt_sha256"))
@@ -1660,9 +1717,14 @@ def archived_slice_origin(conn, run_id, ref, sha, provenance, created, *, prepar
         for index, candidate in enumerate(doc.get("candidates", ())):
             if not isinstance(candidate, Mapping):
                 return origin
-            mid = candidate.get("member_id") or candidate.get("candidate_id") or f"cand-{index:03d}"
-            member_sha = _candidate_effective_structure_sha(candidate) or provenance["parent_cohort_sha256"]
-            selected.append(_selected_member(index, mid, member_sha, candidate, doc, eligible))
+            for m_idx, member in iter_cohort_coordinate_members(candidate):
+                mid = member.get("member_id") or candidate.get("member_id") or candidate.get("candidate_id") or f"cand-{index:03d}"
+                member_sha = (
+                    _candidate_effective_structure_sha(member)
+                    or (_candidate_effective_structure_sha(candidate) if m_idx is not None else "")
+                    or provenance["parent_cohort_sha256"]
+                )
+                selected.append(_selected_member(index, mid, member_sha, member, doc, eligible))
         origin = _slice_origin(_slice_member_groups(conn, run_id, parent, selected, created))
         if prepare and (origin["member_artifact_refs"] or any(origin["member_source_groups"])):
             cache.parent.mkdir(parents=True, exist_ok=True)
@@ -1744,6 +1806,25 @@ def _checked_slice(conn, run_id, art, decision, document, through_event):
     return decision
 
 
+_CANDIDATE_SHARED_KEYS = (
+    "candidate_id",
+    "chemistry",
+    "eval_role",
+    "sequence",
+    "length",
+    "canonical_entity_key",
+    "binder_chain",
+    "designed_chains",
+    "fixed_positions_in_designed_chain",
+    "chain_mapping",
+    "closure_endpoints",
+    "source_sequence_id",
+    "origin_kind",
+    "lineage_chain",
+    "provenance_routes",
+)
+
+
 def _prepare_slice(conn, assets, run_id, artifact_ref, gate_result, eff_purpose, meta, doc, folder):
     from ..artifacts.service import sync_directory_chain
     from ..jobs.runner import write_json_atomic
@@ -1751,10 +1832,108 @@ def _prepare_slice(conn, assets, run_id, artifact_ref, gate_result, eff_purpose,
         return False
     parent_sha = meta["sha256"]
     selected = gate_result.get("selected_members") or []
-    kept = [doc["candidates"][m["index"]] for m in selected]
-    kept_indices = {m["index"] for m in selected}
-    removed_ids = [str(c.get("member_id") or c.get("candidate_id") or f"cand-{i:03d}")
-                   for i, c in enumerate(doc["candidates"]) if i not in kept_indices and isinstance(c, Mapping)]
+    by_cand_idx: dict[int, list[dict[str, Any]]] = {}
+    for m in selected:
+        by_cand_idx.setdefault(m["index"], []).append(m)
+    kept: list[Any] = []
+    removed_ids: list[str] = []
+    kept_member_keys: set[tuple[int, int | None]] = set()
+    for c_idx, sels in by_cand_idx.items():
+        orig_cand = doc["candidates"][c_idx]
+        if isinstance(orig_cand, Mapping) and isinstance(orig_cand.get("conformer_members"), list) and orig_cand["conformer_members"]:
+            kept_parent = any("member_index" not in s or s["member_index"] is None for s in sels)
+            kept_m_indices = sorted({s["member_index"] for s in sels if isinstance(s.get("member_index"), int)})
+            if kept_parent:
+                kept_member_keys.add((c_idx, None))
+            for mi in kept_m_indices:
+                kept_member_keys.add((c_idx, mi))
+
+            # Collect each evaluation_id's single reading payload once across the original candidate
+            # so every surviving evaluation preserves its own unique reading (even if only a format
+            # alias survives) and never inherits readings from an eliminated evaluation.
+            eval_readings: dict[str, dict[str, Any]] = {}
+            orig_eval_id = orig_cand.get("evaluation_id")
+            if isinstance(orig_eval_id, str) and orig_eval_id:
+                top_read: dict[str, Any] = {}
+                if isinstance(orig_cand.get("scores"), list):
+                    top_read["scores"] = copy.deepcopy(orig_cand["scores"])
+                if isinstance(orig_cand.get("raw_measurements"), Mapping):
+                    top_read["raw_measurements"] = copy.deepcopy(dict(orig_cand["raw_measurements"]))
+                if top_read:
+                    eval_readings[orig_eval_id] = top_read
+            for m in orig_cand["conformer_members"]:
+                if not isinstance(m, Mapping):
+                    continue
+                mev = m.get("evaluation_id")
+                if not (isinstance(mev, str) and mev):
+                    continue
+                bucket = eval_readings.setdefault(mev, {})
+                if "scores" not in bucket and isinstance(m.get("scores"), list):
+                    bucket["scores"] = copy.deepcopy(m["scores"])
+                if "raw_measurements" not in bucket and isinstance(m.get("raw_measurements"), Mapping):
+                    bucket["raw_measurements"] = copy.deepcopy(dict(m["raw_measurements"]))
+            eval_readings = {k: v for k, v in eval_readings.items() if v}
+
+            if kept_parent and not kept_m_indices:
+                new_cand = copy.deepcopy(dict(orig_cand))
+                new_cand.pop("conformer_members", None)
+            else:
+                kept_members = [copy.deepcopy(dict(orig_cand["conformer_members"][mi])) for mi in kept_m_indices]
+                orig_mid = str(orig_cand.get("member_id") or orig_cand.get("candidate_id") or f"cand-{c_idx:03d}")
+                orig_sha = _candidate_effective_structure_sha(orig_cand)
+                orig_still_present = kept_parent or any(
+                    str(m.get("member_id") or orig_cand.get("member_id") or orig_cand.get("candidate_id") or f"cand-{c_idx:03d}") == orig_mid
+                    and (_candidate_effective_structure_sha(m) or orig_sha) == orig_sha
+                    for m in kept_members
+                )
+                if orig_still_present:
+                    new_cand = copy.deepcopy(dict(orig_cand))
+                else:
+                    # Original representative was eliminated: select the first surviving member in
+                    # original manifest order and rebuild top-level strictly from candidate-level
+                    # shared fields + rep's own file/verdict fields + rep's evaluation_id readings.
+                    rep = kept_members[0]
+                    new_cand = {k: copy.deepcopy(orig_cand[k]) for k in _CANDIDATE_SHARED_KEYS if k in orig_cand}
+                    for k, v in rep.items():
+                        if k != "conformer_structure_sha256":
+                            new_cand[k] = copy.deepcopy(v)
+                    rep_ev = rep.get("evaluation_id")
+                    if isinstance(rep_ev, str) and rep_ev in eval_readings:
+                        for rk, rv in eval_readings[rep_ev].items():
+                            if rk not in new_cand:
+                                new_cand[rk] = copy.deepcopy(rv)
+
+                # Enforce single reading per surviving evaluation_id across top-level + conformer_members:
+                # prevents double-counting format aliases AND rescues readings when only an alias survives.
+                top_eval_id = new_cand.get("evaluation_id")
+                placed_evals: set[str] = {top_eval_id} if (isinstance(top_eval_id, str) and top_eval_id) else set()
+                for m in kept_members:
+                    mev = m.get("evaluation_id")
+                    if not (isinstance(mev, str) and mev):
+                        continue
+                    if mev in placed_evals:
+                        m.pop("raw_measurements", None)
+                        m.pop("scores", None)
+                    else:
+                        placed_evals.add(mev)
+                        if mev in eval_readings:
+                            for rk, rv in eval_readings[mev].items():
+                                if rk not in m:
+                                    m[rk] = copy.deepcopy(rv)
+                new_cand["conformer_members"] = kept_members
+            kept.append(new_cand)
+        else:
+            kept_member_keys.add((c_idx, None))
+            kept.append(orig_cand)
+
+    for i, c in enumerate(doc["candidates"]):
+        if not isinstance(c, Mapping):
+            continue
+        for mi, member in iter_cohort_coordinate_members(c):
+            if (i, mi) not in kept_member_keys:
+                removed_ids.append(
+                    str(member.get("member_id") or c.get("member_id") or c.get("candidate_id") or f"cand-{i:03d}")
+                )
     if not kept:
         raise ConsumptionEligibilityBlocked(
             f"Physical cohort slicing of {artifact_ref} left 0 eligible members after excluding {removed_ids}",
@@ -1802,7 +1981,8 @@ def _prepare_slice(conn, assets, run_id, artifact_ref, gate_result, eff_purpose,
         has_log_entity = _has_table(conn, "p0_consumption_eligibility_log") and "member_entity_sha256" in {
             r[1] for r in conn.execute("PRAGMA table_info(p0_consumption_eligibility_log)")
         }
-        for sel, cand in zip(selected, kept):
+        for sel in selected:
+            cand = doc["candidates"][sel["index"]]
             resolved_entity = None
             found_row = False
             if has_log_entity:

@@ -525,22 +525,8 @@ def _coordinate_members(candidates):
     for candidate in candidates:
         if not isinstance(candidate, Mapping):
             continue
-        members = [m for m in candidate.get("conformer_members", ()) if isinstance(m, Mapping)]
-        if not members:
-            yield candidate
-            continue
-        parent = dict(candidate)
-        parent.pop("conformer_members", None)
-        parent_sha, _ = _candidate_declared_shas(parent)
-        if parent_sha and not any(m.get("conformer_structure_sha256") == parent_sha for m in members):
-            yield parent
-        for member in members:
-            if member.get("evaluation_id") == parent.get("evaluation_id"):
-                yield {**parent, **member}
-            else:
-                shared = {k: parent[k] for k in ("candidate_id", "chemistry", "closure_endpoints", "chain_mapping")
-                          if k in parent}
-                yield {**shared, **member}
+        for _, member in consumption_gate.iter_cohort_coordinate_members(candidate):
+            yield member
 
 
 def _resolve_closure_requirement(

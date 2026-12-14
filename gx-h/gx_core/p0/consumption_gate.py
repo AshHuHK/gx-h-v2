@@ -988,15 +988,80 @@ def _query_eligibility_rows(
                          evidence.source(r["receipt_artifact_ref"]).reason_code != "SOURCE_RETRACTED")
                 ]
 
+            has_legacy_table = (not strict_filter) and _has_table(conn, "p0_consumption_eligibility")
+
+            def _legacy_uncovered_for_key(
+                target_purpose: str,
+                mid: str,
+                ssha: str,
+                log_rows: Sequence[Mapping[str, Any]],
+            ) -> list[dict[str, Any]]:
+                """Return non-retracted, uncorrected pre-log rows in `p0_consumption_eligibility`
+                for `(run_id, target_purpose, mid, ssha)` not already mirrored in `log_rows`.
+                Never invoked when caller constrained `through_event` or `criteria_sha256`."""
+                if not has_legacy_table:
+                    return []
+                corrected_sigs: set[tuple[Any, ...]] = set()
+                log_sigs: set[tuple[Any, ...]] = set()
+                for lr in log_rows:
+                    log_sigs.add((lr["job_id"], lr["receipt_sha256"], lr["receipt_artifact_ref"], lr["eligibility_status"]))
+                    sc_raw = lr["scope_correction_json"] if "scope_correction_json" in lr.keys() else None
+                    if sc_raw:
+                        prior = json.loads(sc_raw)
+                        corrected_sigs.add((
+                            lr["job_id"], prior["prior_receipt_sha256"], prior["prior_receipt_ref"], prior["prior_reason"],
+                        ))
+                lrows = conn.execute(
+                    """
+                    SELECT * FROM p0_consumption_eligibility
+                    WHERE run_id=? AND downstream_purpose=? AND member_id=? AND structure_sha256=?
+                    ORDER BY recorded_at ASC
+                    """,
+                    (run_id, target_purpose, mid, ssha),
+                ).fetchall()
+                kept: list[dict[str, Any]] = []
+                for row in lrows:
+                    if (row["job_id"], row["receipt_sha256"], row["receipt_artifact_ref"], row["eligibility_status"]) in log_sigs:
+                        continue
+                    if row["receipt_artifact_ref"] and evidence.source(row["receipt_artifact_ref"]).reason_code == "SOURCE_RETRACTED":
+                        continue
+                    if (
+                        row["eligibility_status"] == "INELIGIBLE_REJECTED"
+                        and (row["job_id"], row["receipt_sha256"], row["receipt_artifact_ref"], row["reason"]) in corrected_sigs
+                    ):
+                        continue
+                    if row["eligibility_status"] not in REFUTATION_STATUSES:
+                        if not _belongs_to(row, slice_parent or artifact_ref, job_id) or not _legacy_publication_matches(
+                            conn, run_id, row, slice_parent or artifact_ref
+                        ):
+                            continue
+                    kept.append(dict(row))
+                return kept
+
+            def _best_legacy_ref(rows_list: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+                refs = [r for r in rows_list if r["eligibility_status"] in REFUTATION_STATUSES]
+                if not refs:
+                    return None
+                return dict(min(
+                    refs,
+                    key=lambda r: (0 if r["eligibility_status"] == "INELIGIBLE_CONTRADICTED" else 1, str(r.get("recorded_at") or "")),
+                ))
+
             merged_out = []
             for mid, ssha, csha, entity in keys:
                 if not is_backbone:
                     valid = _valid_for_key(purpose, mid, ssha, csha, entity)
-                    if valid:
-                        result = _merge_eligibility_group(valid, artifact_ref=slice_parent or artifact_ref, job_id=job_id,
-                                                          requested_purpose=eff_requested_purpose)
-                        if result and (not member_id or result["member_id"] == member_id):
-                            merged_out.append(result)
+                    result = (
+                        _merge_eligibility_group(valid, artifact_ref=slice_parent or artifact_ref, job_id=job_id,
+                                                 requested_purpose=eff_requested_purpose)
+                        if valid else None
+                    )
+                    if result and result["eligibility_status"] not in REFUTATION_STATUSES and has_legacy_table:
+                        leg_ref = _best_legacy_ref(_legacy_uncovered_for_key(purpose, mid, ssha, valid))
+                        if leg_ref is not None:
+                            result = leg_ref
+                    if result and (not member_id or result["member_id"] == member_id):
+                        merged_out.append(result)
                 else:
                     g_valid = _valid_for_key(PURPOSE_GENERAL, mid, ssha, csha, entity)
                     b_valid = _valid_for_key(PURPOSE_BACKBONE, mid, ssha, csha, entity)
@@ -1010,16 +1075,30 @@ def _query_eligibility_rows(
                                                  requested_purpose=PURPOSE_BACKBONE)
                         if b_valid else None
                     )
+                    leg_b = _legacy_uncovered_for_key(PURPOSE_BACKBONE, mid, ssha, b_valid) if has_legacy_table else []
+                    leg_g = _legacy_uncovered_for_key(PURPOSE_GENERAL, mid, ssha, g_valid) if has_legacy_table else []
                     g_ref = g_merged if (g_merged and g_merged["eligibility_status"] in REFUTATION_STATUSES) else None
                     b_ref = b_merged if (b_merged and b_merged["eligibility_status"] in REFUTATION_STATUSES) else None
+                    leg_b_ref = _best_legacy_ref(leg_b)
+                    leg_g_ref = _best_legacy_ref(leg_g)
+                    if leg_b_ref is not None:
+                        b_ref = _earlier_refutation(b_ref, leg_b_ref) if b_ref is not None else leg_b_ref
+                    if leg_g_ref is not None:
+                        g_ref = _earlier_refutation(g_ref, leg_g_ref) if g_ref is not None else leg_g_ref
                     if g_ref and b_ref:
                         result = _earlier_refutation(b_ref, _project_for_backbone(g_ref))
                     elif g_ref:
                         result = _project_for_backbone(g_ref)
+                    elif b_ref:
+                        result = b_ref
                     elif b_merged is not None:
                         # Explicit backbone history exists and no general refutation contradicts it:
                         # never let a positive general grant override explicit backbone rows.
                         result = b_merged
+                    elif leg_b:
+                        # Pre-log legacy backbone row exists while log has only general rows:
+                        # preserve legacy backbone status instead of projecting a general grant over it.
+                        result = leg_b[-1]
                     elif g_merged is not None:
                         result = _project_for_backbone(g_merged)
                     else:

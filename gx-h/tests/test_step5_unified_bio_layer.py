@@ -1889,6 +1889,126 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
                 "m_nopos": "INELIGIBLE_UNASSESSED",
             })
 
+            # Mixed legacy-table + new-log monotonicity (Codex G-270 §1):
+            # (1) Pre-log legacy B=INELIGIBLE_CONTRADICTED + new log G=ELIGIBLE -> latest B MUST stay BLOCKED!
+            # (2) Reverse: pre-log legacy G=INELIGIBLE_CONTRADICTED + new log B=ELIGIBLE -> latest B & G MUST stay BLOCKED!
+            # (3) Clean new log G=ELIGIBLE (no legacy refutation) -> latest B ALLOWED!
+            # (4) Strict historical cursor (`through_event=1`) never reads legacy table & is unchanged by later writes!
+            arts_g = ArtifactService(conn)
+            for tag, leg_purpose, log_purpose, should_block in (
+                ("leg_b_log_g", consumption_gate.PURPOSE_BACKBONE, consumption_gate.PURPOSE_GENERAL, True),
+                ("leg_g_log_b", consumption_gate.PURPOSE_GENERAL, consumption_gate.PURPOSE_BACKBONE, True),
+                ("clean_log_g", None, consumption_gate.PURPOSE_GENERAL, False),
+            ):
+                ex_art = arts_g.publish_bytes(
+                    namespace=f"{rid}/{tag}", rel_path="example.json", run_id=rid,
+                    kind="mmcif_structure", media_type="application/json",
+                    data=f'{{"case": "{tag}"}}\n'.encode("utf-8"), origin="JOB_OUTPUT",
+                )
+                if leg_purpose is not None:
+                    with store.transaction(conn, transaction_owner="test", operation=f"leg_{tag}", run_id=rid):
+                        conn.execute(
+                            """
+                            INSERT INTO p0_consumption_eligibility
+                            (run_id, member_id, structure_sha256, downstream_purpose, job_id, artifact_ref,
+                             cohort_artifact_ref, output_name, eligibility_status, reason, receipt_artifact_ref,
+                             receipt_sha256, recorded_at)
+                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                            """,
+                            (
+                                rid, "m", ex_art.sha256, leg_purpose, f"legacy_{tag}", ex_art.artifact_ref,
+                                ex_art.artifact_ref, "example.json", "INELIGIBLE_CONTRADICTED", "legacy_refutation",
+                                None, "9" * 64, "2026-01-01T00:00:00Z",
+                            ),
+                        )
+                    # Before new log write, legacy refutation blocks backbone consumption
+                    with self.assertRaises(consumption_gate.ConsumptionEligibilityBlocked) as pre_err:
+                        consumption_gate.check_artifact_consumable(
+                            conn, rid, ex_art.artifact_ref,
+                            consumer_capability="neutral@1",
+                            consumption_path="named_port",
+                            explicit_purpose=consumption_gate.PURPOSE_BACKBONE,
+                        )
+                    self.assertEqual(pre_err.exception.details["eligibility_status"], "INELIGIBLE_CONTRADICTED")
+
+                rec_doc = {
+                    "schema": "gx.sci_verification_receipt/1",
+                    "overall_scientific_verdict": "VERIFIED",
+                    "layer1_frozen_intent": {"evaluation_criteria_sha256": ""},
+                    "consumption_eligibility": [{
+                        "member_id": "m",
+                        "output_name": "example.json",
+                        "structure_sha256": ex_art.sha256,
+                        "downstream_purpose": log_purpose,
+                        "eligibility_status": "ELIGIBLE",
+                        "reason": "later_grant",
+                        "verified_dimensions": ["schema"],
+                        "missing_dimensions": [],
+                    }],
+                }
+                rec_art = arts_g.publish_bytes(
+                    namespace=f"{rid}/{tag}", rel_path="rec.json", run_id=rid,
+                    kind="sci_verification_receipt", media_type="application/json",
+                    data=ids.canonical_json(rec_doc).encode("utf-8"), origin="INGEST",
+                )
+                with store.transaction(conn, transaction_owner="test", operation=f"log_{tag}", run_id=rid):
+                    consumption_gate.record_receipt_and_eligibility(
+                        conn, run_id=rid, job_id=f"job_{tag}_ev2", capability="neutral@1",
+                        receipt_artifact_ref=rec_art.artifact_ref, receipt_sha256=rec_art.sha256,
+                        receipt_doc=rec_doc,
+                        published_by_name={"example.json": {"artifact_ref": ex_art.artifact_ref, "sha256": ex_art.sha256, "run_id": rid}},
+                        settlement_event_id=2,
+                    )
+                if should_block:
+                    with self.assertRaises(consumption_gate.ConsumptionEligibilityBlocked) as post_err:
+                        consumption_gate.check_artifact_consumable(
+                            conn, rid, ex_art.artifact_ref,
+                            consumer_capability="neutral@1",
+                            consumption_path="named_port",
+                            explicit_purpose=consumption_gate.PURPOSE_BACKBONE,
+                        )
+                    self.assertEqual(post_err.exception.details["eligibility_status"], "INELIGIBLE_CONTRADICTED")
+                else:
+                    ok_res = consumption_gate.check_artifact_consumable(
+                        conn, rid, ex_art.artifact_ref,
+                        consumer_capability="neutral@1",
+                        consumption_path="named_port",
+                        explicit_purpose=consumption_gate.PURPOSE_BACKBONE,
+                    )
+                    self.assertTrue(ok_res["eligible"] and ok_res["checked"])
+
+            # Strict historical cursor (`through_event=1`) unchanged by event 2 write and ignores legacy table
+            cur_art = arts_g.publish_bytes(
+                namespace=f"{rid}/cur", rel_path="cur.json", run_id=rid,
+                kind="mmcif_structure", media_type="application/json", data=b'{"case":"cur"}\n', origin="JOB_OUTPUT",
+            )
+            with store.transaction(conn, transaction_owner="test", operation="cur_ev1", run_id=rid):
+                conn.execute(
+                    """
+                    INSERT INTO p0_consumption_eligibility
+                    (run_id, member_id, structure_sha256, downstream_purpose, job_id, artifact_ref,
+                     cohort_artifact_ref, output_name, eligibility_status, reason, receipt_artifact_ref,
+                     receipt_sha256, recorded_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        rid, "m", cur_art.sha256, consumption_gate.PURPOSE_BACKBONE, "legacy_cur",
+                        cur_art.artifact_ref, cur_art.artifact_ref, "cur.json", "INELIGIBLE_CONTRADICTED",
+                        "legacy_ref", None, "8" * 64, "2026-01-01T00:00:00Z",
+                    ),
+                )
+                _ins("m", cur_art.sha256, consumption_gate.PURPOSE_BACKBONE, "ELIGIBLE", 1, cur_art.artifact_ref)
+            cur_before = consumption_gate._query_eligibility_rows(
+                conn, rid, artifact_ref=cur_art.artifact_ref, purpose=consumption_gate.PURPOSE_BACKBONE, through_event=1,
+            )
+            with store.transaction(conn, transaction_owner="test", operation="cur_ev2", run_id=rid):
+                _ins("m", cur_art.sha256, consumption_gate.PURPOSE_GENERAL, "INELIGIBLE_CONTRADICTED", 2, cur_art.artifact_ref)
+            cur_after = consumption_gate._query_eligibility_rows(
+                conn, rid, artifact_ref=cur_art.artifact_ref, purpose=consumption_gate.PURPOSE_BACKBONE, through_event=1,
+            )
+            self.assertEqual([r["eligibility_status"] for r in cur_before], ["ELIGIBLE"])
+            self.assertEqual(cur_before, cur_after)
+
         # (C) Host-owned dependency digest namespace: reserved key rejection, same-value dedupe, conflict error
         bad_manifest = {
             "entry": {"argv_template": ["{python}", "{entry_script}"]},
@@ -1961,6 +2081,17 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
                 with patch.object(goal_mod, "method", return_value=_FakeMethod(bad_cb)):
                     with self.assertRaises(SchemaInvalid):
                         v6_method_context.dependencies(conn, rid, "fake@1", sys.executable, manifest=ok_manifest)
+
+            # 3b) Foreign-interpreter probe in legacy callback cannot smuggle another env's digest into job identity,
+            #     and binary-only env (`executable=None`) with Python runtime_dependencies raises SchemaInvalid!
+            if Path("/usr/bin/python3").is_file() and os.path.realpath("/usr/bin/python3") != os.path.realpath(sys.executable):
+                def _foreign_probe_cb(cap, exe, probe):
+                    return probe(sys.executable, {"typing_extensions": "*"}, content_digest_packages=["typing_extensions"])
+                with patch.object(goal_mod, "method", return_value=_FakeMethod(_foreign_probe_cb)):
+                    with self.assertRaises(SchemaInvalid):
+                        v6_method_context.dependencies(conn, rid, "fake@1", "/usr/bin/python3", manifest={})
+            with self.assertRaises(SchemaInvalid):
+                v6_method_context.dependencies(conn, rid, "fake@1", None, manifest=ok_manifest)
 
             # 4) Verify BOTH graph-node (`v6_jobs.method_identity`) AND direct `JobService` (`submit_workflow_job`)
             #    enforce all 4 cases (normal, reserved key conflict, same-value dedupe, conflicting value)

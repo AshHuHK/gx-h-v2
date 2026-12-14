@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 
 from .. import schema
 from ..artifacts import ArtifactService
@@ -250,6 +251,7 @@ def dependencies(conn, run, capability, executable, *, module_binding=None, mani
         return {}
 
     host_probed_digests: dict[str, str] = {}
+    job_exe_norm = os.path.realpath(str(executable)) if executable else None
 
     def probe(interpreter, requirements, *, source_digest_key=None, content_digest_packages=()):
         if source_digest_key and is_host_reserved_dependency_key(source_digest_key):
@@ -258,30 +260,39 @@ def dependencies(conn, run, capability, executable, *, module_binding=None, mani
                 details={"source_digest_key": source_digest_key},
             )
         digest_pkgs = sorted(requirements) if content_digest_packages is True else sorted(content_digest_packages or ())
-        result = environments.probe(
-            {"env_id": "goal-method", "kind": "SYSTEM_BINARY",
-             "python_executable": interpreter, "requirements": requirements},
-            content_digest_packages=digest_pkgs,
-        )
-        if result["status"] != "HEALTHY":
-            raise EnvNotReady("The Job interpreter does not meet the method's release requirements",
-                              details={"python_executable": interpreter, "reasons": result["reasons"]})
-        values = {key: value["installed"] for key, value in result["requirements"].items()}
-        pkg_digests = result.get("package_content_sha256") or {}
-        for pkg, digest in sorted(pkg_digests.items()):
-            if not digest:
-                raise EnvNotReady(
-                    f"Cannot compute file content digest for installed package {pkg!r}",
-                    details={"python_executable": interpreter, "package": pkg},
-                )
-            dkey = f"package_content_sha256:{pkg}"
-            if dkey in host_probed_digests and host_probed_digests[dkey] != digest:
-                raise SchemaInvalid(
-                    f"Conflicting host-probed digest for {dkey!r}",
-                    details={"key": dkey, "first": host_probed_digests[dkey], "second": digest},
-                )
-            host_probed_digests[dkey] = digest
-            values[dkey] = digest
+        if (requirements or digest_pkgs) and not interpreter:
+            raise SchemaInvalid(
+                "Method declares Python runtime_dependencies but its environment has no python_executable",
+                details={"capability": capability},
+            )
+        is_job_interpreter = bool(job_exe_norm and interpreter and os.path.realpath(str(interpreter)) == job_exe_norm)
+        values: dict[str, str] = {}
+        if requirements or digest_pkgs:
+            result = environments.probe(
+                {"env_id": "goal-method", "kind": "SYSTEM_BINARY",
+                 "python_executable": interpreter, "requirements": requirements},
+                content_digest_packages=digest_pkgs,
+            )
+            if result["status"] != "HEALTHY":
+                raise EnvNotReady("The Job interpreter does not meet the method's release requirements",
+                                  details={"python_executable": interpreter, "reasons": result["reasons"]})
+            values.update({key: value["installed"] for key, value in result["requirements"].items()})
+            pkg_digests = result.get("package_content_sha256") or {}
+            for pkg, digest in sorted(pkg_digests.items()):
+                if not digest:
+                    raise EnvNotReady(
+                        f"Cannot compute file content digest for installed package {pkg!r}",
+                        details={"python_executable": interpreter, "package": pkg},
+                    )
+                dkey = f"package_content_sha256:{pkg}"
+                if is_job_interpreter:
+                    if dkey in host_probed_digests and host_probed_digests[dkey] != digest:
+                        raise SchemaInvalid(
+                            f"Conflicting host-probed digest for {dkey!r}",
+                            details={"key": dkey, "first": host_probed_digests[dkey], "second": digest},
+                        )
+                    host_probed_digests[dkey] = digest
+                values[dkey] = digest
         if source_digest_key:
             source = registry.candidate(conn, capability)["manifest"]["source"]
             actual = ids.sha256_of_file(capabilities.resolve_path(source["path"]))

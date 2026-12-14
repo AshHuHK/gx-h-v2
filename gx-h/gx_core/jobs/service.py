@@ -708,14 +708,10 @@ class JobService:
                 if current_contract and required_data:
                     prepared["external_data_sha256"] = required_data
             # Uniformly observe method & runtime dependency digests across BOTH v6 graph-node
-            # and direct JobService submissions (no provenance split between execution paths).
-            method_dependencies = (
-                v6_method_context.dependencies(
-                    conn, run_id, request["capability_version"], env["python_executable"],
-                    module_binding=local, manifest=manifest,
-                )
-                if env.get("python_executable")
-                else {}
+            # and direct JobService submissions (including binary-only env validation parity).
+            method_dependencies = v6_method_context.dependencies(
+                conn, run_id, request["capability_version"], env.get("python_executable"),
+                module_binding=local, manifest=manifest,
             )
             if method_dependencies:
                 adm_deps = dict(method_dependencies)

@@ -1858,28 +1858,32 @@ def fit_pinned_handoff_header(header: dict[str, Any], max_bytes: int) -> dict[st
             intents.pop()
         if not intents:
             data.pop("active_intents", None)
+    # 2. Strip duplicate metadata (artifact_shas and extra pinned_evidence_refs) BEFORE ever dropping a signed handoff.
     handoffs = data.get("signed_module_handoffs", [])
+    if _json_bytes(data) > max_bytes:
+        for item in handoffs:
+            if isinstance(item.get("structured_constraints"), dict):
+                item["structured_constraints"].pop("artifact_shas", None)
+            if _json_bytes(data) <= max_bytes:
+                break
+    refs = data.get("pinned_evidence_refs", [])
+    while len(refs) > 1 and _json_bytes(data) > max_bytes:
+        refs.pop()
     while len(handoffs) > 1 and _json_bytes(data) > max_bytes:
         handoffs.pop()
     for key in ("high_water_topics", "quantitative_commitments"):
         lst = data.get(key, [])
         while lst and _json_bytes(data) > max_bytes:
             lst.pop()
-    for step in (
-        lambda it: it.update(finding_excerpt=_excerpt(it["finding_excerpt"], 80)) if it.get("finding_excerpt") else None,
-        lambda it: it["structured_constraints"].pop("artifact_shas", None) if isinstance(it.get("structured_constraints"), dict) else None,
-    ):
-        if _json_bytes(data) > max_bytes:
-            for item in handoffs:
-                step(item)
-                if _json_bytes(data) <= max_bytes:
-                    break
+    if _json_bytes(data) > max_bytes:
+        for item in handoffs:
+            if item.get("finding_excerpt"):
+                item["finding_excerpt"] = _excerpt(item["finding_excerpt"], 80)
+            if _json_bytes(data) <= max_bytes:
+                break
     for lim in (120, 48):
         if _json_bytes(data) > max_bytes and data.get("goal_excerpt"):
             data["goal_excerpt"] = _excerpt(data["goal_excerpt"], lim)
-    refs = data.get("pinned_evidence_refs", [])
-    while len(refs) > 1 and _json_bytes(data) > max_bytes:
-        refs.pop()
     hyps = data.get("active_hypotheses", [])
     for lim in (80, 40):
         if _json_bytes(data) > max_bytes:

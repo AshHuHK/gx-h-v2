@@ -1,0 +1,201 @@
+{
+  "entry_script": "job-scripts/rfpeptides_macrocycle_design_v3.py",
+  "manifest": {
+    "capability_id": "rfpeptides-macrocycle-design",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-rfpeptides",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--rfpeptides-repo",
+        "{data.0}",
+        "--weights-dir",
+        "{data.1}",
+        "--num-designs",
+        "{param.num_designs}",
+        "--length-min",
+        "{param.length_min}",
+        "--length-max",
+        "{param.length_max}",
+        "--diffuser-t",
+        "{param.diffuser_t}",
+        "--seed",
+        "{param.seed}",
+        "--forbidden-clearance-angstrom={param.forbidden_clearance_angstrom}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "num_designs": 4,
+      "length_min": 0,
+      "length_max": 0,
+      "diffuser_t": 50,
+      "seed": 42,
+      "forbidden_clearance_angstrom": -1.0
+    },
+    "method_card": {
+      "family": "macrocycle_backbone_generation",
+      "objective": "Generate cyclic macrocycle binder backbones against a protein target using RosettaCommons/RFdiffusion@rfpeptides backed by unified gx_bio_entity, Gemmi chain-break-preserving numbering, exact .trb target restoration, atomic rank-1 handoff publication, and org.gx.bio-verifier@2.0.0 verification.",
+      "mechanism": "Binds target inputs via gx_bio_entity.prepare_target_inputs, constructs a chain-break-preserving positive-integer temp PDB via Gemmi, runs RFdiffusion-rfpeptides inference.cyclic=True, restores original target chain/auth_seq_id/icode/comp_id from each design .trb, verifies 0 receptor mutations via gx_bio_entity.assess_complex, publishes atomic top-candidate bundle, and emits strict Draft 2020-12 CandidateCohortV4 verified by org.gx.bio-verifier@2.0.0.",
+      "estimator": "designs_generated counts remapped RFpeptides backbones written to disk; hotspots_conditioned counts target hotspots supplied to ppi.hotspot_res.",
+      "training_data_lineage": "Upstream RFdiffusion1 Complex_base_ckpt.pt held locally under science-weights/rfpeptides; no local retraining.",
+      "applicable_domain": {
+        "target": {
+          "accepts": "Single-chain protein target structure in mmCIF or PDB format paired with a permitted gx.target_spec/1 or gx.target_spec/2.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seed"
+          }
+        },
+        "gx.science_handoff/1": {
+          "port_purposes": {
+            "structure": "backbone_downstream",
+            "target_spec": "audit_readonly",
+            "default": "backbone_downstream"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.macrocycle-rfpeptides/1.2.0/job-scripts/rfpeptides_macrocycle_design_v3.py",
+      "sha256": "59de20a31b241f7a5d2c9804ddd5449cbf42001e7879374b7a8ad118aa3f38b9"
+    },
+    "licence": "GX release source. RFdiffusion@rfpeptides is invoked offline under upstream BSD licence.",
+    "licence_basis": "RosettaCommons RFdiffusion (rfpeptides branch) used offline with local station checkpoints.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 1200,
+      "memory_mib": 16384,
+      "gpu": {
+        "scope": "generative_protein_design",
+        "memory_mib": 8192
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-weights/rfpeptides/Complex_base_ckpt.pt",
+        "sha256": "76e4e260aefee3b582bd76b77ab95d2592e64f00c51bf344968ab9239f3250bc",
+        "bytes": 483619179,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observation of local RFdiffusion1 Complex_base_ckpt.pt bytes on this station."
+      }
+    ],
+    "required_data": [
+      "{harness}/var/science-code/rfpeptides",
+      "{harness}/var/science-weights/rfpeptides"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "top-candidate.cif",
+        "kind": "file:mmcif_structure",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "structures",
+        "kind": "dir:mmcif_structure",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "handoff-requests",
+        "kind": "dir:feature_bundle",
+        "required": false,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "protenix-request.json",
+        "kind": "file:json_report",
+        "required": false,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "trb-remapping-summary.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "designs_generated": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/generated",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "target": "/target_id",
+              "capability": "/capability"
+            }
+          },
+          "hotspots_conditioned": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/hotspots_conditioned",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "target": "/target_id",
+              "capability": "/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure"
+        ]
+      }
+    ],
+    "limitations": "Needs an NVIDIA GPU under generative_protein_design. Outputs poly-Gly cyclic backbones requiring downstream ProteinMPNN and cyclic closure relaxation before general_downstream co-folding or promotion.",
+    "applicable_domain": {
+      "gx.method_contract/1": {
+        "verifier": {
+          "id": "org.gx.bio.structure_verifier/2",
+          "digest": "5ba25ac6f9f8627b4d348237715987cb2d77d82929eff55420600f2afe6cce42"
+        }
+      }
+    }
+  }
+}

@@ -243,6 +243,7 @@ class Step4BioScienceLayerTests(unittest.TestCase):
             nac_loc = _sp.check_output(
                 [str(nac_py), "-I", "-B", "-c", "import gx_bio_entity, pathlib; print(pathlib.Path(gx_bio_entity.__file__).resolve())"],
                 text=True,
+                timeout=15,
             ).strip()
             if str(REPO_ROOT.resolve()) in nac_loc:
                 self.assertEqual(sha_nac, sha_venv)

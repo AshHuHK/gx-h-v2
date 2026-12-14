@@ -1200,6 +1200,384 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
                 self.assertEqual(row_b4_final["job_id"], "gxj_race_B4")
                 self.assertNotEqual(row_b4_final["job_id"], "gxj_race_B")
 
+    # ------------------------------------------------------------------
+    # 8. Phase 5B.0: Runner cancel-before-probe & cancel-during-probe (0 Popen calls) + dynamic contract_schema
+    # ------------------------------------------------------------------
+    def test_08_runner_cancel_before_and_during_probe_prevents_popen_and_dynamic_contract_schema(self):
+        from gx_core.jobs import runner as runner_mod
+        from gx_core.p0.v6_method_context import MethodContext
+        from gx_core.errors import SchemaInvalid
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            # Dynamic contract_schema discovery from contracts/*.schema.json
+            with ResearchStudy(work / "study_schema") as study:
+                ctx = MethodContext(study.conn, study.run_id, (), writable=False)
+                s1 = ctx.contract_schema("science_io")
+                self.assertEqual(s1["sha256"], EXPECTED_SCI_SCHEMA_SHA)
+                s2 = ctx.contract_schema("v6_revision")
+                self.assertTrue(Path(s2["path"]).is_file() and len(s2["sha256"]) == 64)
+                for bad in ("../science_io", "science_io.schema", "nonexistent_contract", ""):
+                    with self.assertRaises(SchemaInvalid):
+                        ctx.contract_schema(bad)
+
+            # Runner cancel-before-probe AND cancel-during-probe: 0 Popen calls, handles closed
+            for scenario in ("before_probe", "during_probe"):
+                jdir = work / f"job_{scenario}"
+                out_dir = jdir / "out"
+                out_dir.mkdir(parents=True)
+                spec = {
+                    "job_id": f"gxj_{scenario}",
+                    "argv": [sys.executable, "-c", "print('should never run')"],
+                    "cwd": str(jdir),
+                    "env": {},
+                    "out_dir": str(out_dir),
+                    "stdout_path": str(jdir / "stdout.log"),
+                    "stderr_path": str(jdir / "stderr.log"),
+                    "timeout_seconds": 30,
+                    "runtime_dependency_probe": {
+                        "python_executable": sys.executable,
+                        "packages": ["gx-bio-entity"],
+                        "script_path": str(Path(pkg_digest.__file__).resolve()),
+                        "digest_spec": pkg_digest.DIGEST_SPEC,
+                    },
+                }
+                (jdir / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+                r = runner_mod.Runner(str(jdir))
+                popen_calls = 0
+
+                def _fake_popen(*a, **kw):
+                    nonlocal popen_calls
+                    popen_calls += 1
+                    raise AssertionError("Popen must NEVER be invoked when cancelled before or during launch probe")
+
+                stop_seq = (
+                    [(runner_mod.RESULT_CANCELLED, "cancelled before probe")]
+                    if scenario == "before_probe"
+                    else [None, (runner_mod.RESULT_CANCELLED, "cancelled during probe")]
+                )
+                stop_iter = iter(stop_seq)
+                probe_calls = 0
+
+                def _fake_probe(_cfg):
+                    nonlocal probe_calls
+                    probe_calls += 1
+                    return {"digest_spec": pkg_digest.DIGEST_SPEC, "package_content_sha256": {"gx-bio-entity": "a" * 64}}
+
+                with mock.patch.object(r, "stop_reason", side_effect=lambda: next(stop_iter, None)), \
+                     mock.patch.object(r, "_observe_runtime_dependencies", side_effect=_fake_probe), \
+                     mock.patch("subprocess.Popen", side_effect=_fake_popen):
+                    res = r.run_tool(None)
+
+                self.assertEqual(popen_calls, 0, scenario)
+                self.assertEqual(res["result"], runner_mod.RESULT_CANCELLED, scenario)
+                self.assertFalse(res.get("started", True), scenario)
+                self.assertEqual(probe_calls, 0 if scenario == "before_probe" else 1, scenario)
+
+    # ------------------------------------------------------------------
+    # 9. Phase 5B.0: Publish-time `gx plugin verify` verifier closure gate (missing / mismatched / ambiguous)
+    # ------------------------------------------------------------------
+    def test_09_publish_time_plugin_verify_checks_declared_verifier_closure(self):
+        from gx_core.plugins import cli as plugin_cli
+
+        # Direct single-source check on all 4 new Phase 5B unified plugins + NACraft + RFDpoly
+        all_new = [
+            ("org.gx.macrocycle-stage1-filter", "1.7.0"),
+            ("org.gx.model-af3", "1.3.0"),
+            ("org.gx.model-protenix", "1.4.0"),
+            ("org.gx.macrocycle-rfpeptides", "1.2.0"),
+            ("org.gx.model-nacraft", "1.0.0"),
+            ("org.gx.model-rfdpoly", "1.1.0"),
+        ]
+        reg = plugin_loader.bootstrap(selected=all_new)
+        self.assertEqual(reg.failures, {})
+        for key in all_new:
+            loaded = reg.get(*key)
+            resolved, problems = plugin_cli._declared_verifiers(loaded, reg)
+            self.assertEqual(problems, [], f"{key}: {problems}")
+            self.assertTrue(len(resolved) >= 1, key)
+
+        # Negative cases: missing verifier, digest mismatch, ambiguous registration
+        from types import SimpleNamespace
+        from gx_core.plugins.author_api import Contributions, VerifierContribution
+        from gx_core.plugins.catalog import Pin
+
+        def _dummy_eval(**kw):
+            return {}
+
+        good_pin = Pin("org.t.ver", "1.0.0", "1" * 64)
+        dup_pin = Pin("org.t.ver2", "1.0.0", "2" * 64)
+        own_pin = Pin("org.t.tool", "1.0.0", "3" * 64)
+
+        def _mk_contrib(**kw):
+            base = dict(workflows={}, tools={}, capabilities=(), goal_methods={}, goal_tools={}, research_modules={}, verifiers={})
+            base.update(kw)
+            return Contributions(**base)
+
+        def _fake_loaded(declared_verifier, deps):
+            bundle_bytes = json.dumps({
+                "manifest": {
+                    "capability_id": "t-cap",
+                    "version": "1",
+                    "applicable_domain": {"gx.method_contract/1": {"verifier": declared_verifier}},
+                }
+            }).encode("utf-8")
+            return SimpleNamespace(
+                pin=own_pin,
+                manifest=SimpleNamespace(dependencies=[SimpleNamespace(id=p.id, version=p.version) for p in deps]),
+                contributions=_mk_contrib(capabilities=("methods/t-cap.json",)),
+                read_file=lambda _ref: bundle_bytes,
+            )
+
+        ver_pkg_1 = SimpleNamespace(
+            pin=good_pin,
+            manifest=SimpleNamespace(dependencies=()),
+            contributions=_mk_contrib(verifiers={"org.t.v/1": VerifierContribution("org.t.v/1", "1", _dummy_eval)}),
+        )
+        ver_pkg_2 = SimpleNamespace(
+            pin=dup_pin,
+            manifest=SimpleNamespace(dependencies=()),
+            contributions=_mk_contrib(verifiers={"org.t.v/1": VerifierContribution("org.t.v/1", "1", _dummy_eval)}),
+        )
+
+        # Missing
+        lp_miss = _fake_loaded({"id": "org.t.missing/1"}, [good_pin])
+        fake_reg = SimpleNamespace(plugins={own_pin: lp_miss, good_pin: ver_pkg_1})
+        _, probs = plugin_cli._declared_verifiers(lp_miss, fake_reg)
+        self.assertTrue(any("declared_verifier_missing" in p for p in probs), probs)
+
+        # Digest mismatch
+        lp_mis = _fake_loaded({"id": "org.t.v/1", "digest": "f" * 64}, [good_pin])
+        fake_reg_mis = SimpleNamespace(plugins={own_pin: lp_mis, good_pin: ver_pkg_1})
+        _, probs = plugin_cli._declared_verifiers(lp_mis, fake_reg_mis)
+        self.assertTrue(any("verifier_digest_mismatch" in p for p in probs), probs)
+
+        # Ambiguous
+        lp_amb = _fake_loaded({"id": "org.t.v/1"}, [good_pin, dup_pin])
+        fake_reg_amb = SimpleNamespace(plugins={own_pin: lp_amb, good_pin: ver_pkg_1, dup_pin: ver_pkg_2})
+        _, probs = plugin_cli._declared_verifiers(lp_amb, fake_reg_amb)
+        self.assertTrue(any("ambiguous_verifier_registration" in p for p in probs), probs)
+
+    # ------------------------------------------------------------------
+    # 10. Phase 5B: Static boundary gate (zero gx_struct_math, all pin bio-verifier@2.0.0, 14 legacy retired)
+    # ------------------------------------------------------------------
+    def test_10_phase5b_static_gate_zero_gx_struct_math_and_retirement_manifest(self):
+        import ast
+
+        phase5b_pkgs = [
+            HARNESS_ROOT / "plugins/installed/org.gx.macrocycle-stage1-filter/1.7.0",
+            HARNESS_ROOT / "plugins/installed/org.gx.model-af3/1.3.0",
+            HARNESS_ROOT / "plugins/installed/org.gx.model-protenix/1.4.0",
+            HARNESS_ROOT / "plugins/installed/org.gx.macrocycle-rfpeptides/1.2.0",
+        ]
+        bv2_sha = package_digest(BIO_VERIFIER_V2_DIR)
+        for pkg in phase5b_pkgs:
+            self.assertTrue(pkg.is_dir(), pkg)
+            # Zero .pyc in plugin tree
+            self.assertEqual(list(pkg.rglob("*.pyc")), [], f".pyc found in {pkg}")
+            # Zero gx_struct_math imports anywhere in plugin
+            for py in pkg.rglob("*.py"):
+                tree = ast.parse(py.read_text(encoding="utf-8"))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for al in node.names:
+                            self.assertFalse(al.name.startswith("gx_struct_math"), f"{py}: imports {al.name}")
+                    elif isinstance(node, ast.ImportFrom):
+                        self.assertFalse((node.module or "").startswith("gx_struct_math"), f"{py}: imports {node.module}")
+            # Manifest pins org.gx.bio-verifier@2.0.0 exact SHA
+            gxp = json.loads((pkg / "gx_plugin.json").read_text(encoding="utf-8"))
+            self.assertIn({"id": "org.gx.bio-verifier", "version": "2.0.0"}, gxp.get("dependencies", []))
+            for mf in (pkg / "methods").glob("*.json"):
+                doc = json.loads(mf.read_text(encoding="utf-8"))["manifest"]
+                vdecl = doc["applicable_domain"]["gx.method_contract/1"]["verifier"]
+                self.assertEqual(vdecl["id"], "org.gx.bio.structure_verifier/2")
+                self.assertEqual(vdecl["digest"], bv2_sha)
+
+        # Verify retired duplicate legacy versions live in archived_plugins (not active plugins)
+        wp = json.loads((HARNESS_ROOT / "config/workflow_packages.json").read_text(encoding="utf-8"))
+        active_paths = {row["path"] for row in wp["plugins"]}
+        archived_paths = {row["path"] for row in wp["archived_plugins"]}
+        retired = {
+            "org.gx.macrocycle-stage1-filter/1.0.0",
+            "org.gx.macrocycle-stage1-filter/1.1.0",
+            "org.gx.macrocycle-stage1-filter/1.2.0",
+            "org.gx.macrocycle-stage1-filter/1.2.1",
+            "org.gx.macrocycle-stage1-filter/1.6.0",
+            "org.gx.model-af3/1.1.0",
+            "org.gx.model-protenix/1.1.0",
+            "org.gx.model-protenix/1.3.0",
+            "org.gx.model-protenix/1.3.1",
+            "org.gx.model-protenix/1.3.2",
+            "org.gx.model-protenix/1.3.3",
+            "org.gx.model-protenix/1.3.4",
+            "org.gx.macrocycle-rfpeptides/1.0.0",
+            "org.gx.macrocycle-rfpeptides/1.1.0",
+        }
+        self.assertEqual(active_paths & retired, set())
+        self.assertTrue(retired <= archived_paths)
+        # Active plugins bootstrap cleanly with zero failures!
+        all_active_keys = [tuple(row["path"].split("/", 1)) for row in wp["plugins"]]
+        reg_all = plugin_loader.bootstrap(selected=all_active_keys)
+        self.assertEqual(reg_all.failures, {})
+
+    # ------------------------------------------------------------------
+    # 11. Phase 5B: Real GX JobService E2E for macrocycle-stage1-filter@9 via org.gx.bio-verifier@2.0.0
+    # ------------------------------------------------------------------
+    def test_11_stage1_filter_v9_real_jobservice_e2e_positive_and_negative(self):
+        from contextlib import closing
+        from gx_core.jobs.workflow import submit_workflow_job
+        from gx_core.p0.operator import local_context
+        from gx_core import budgets
+        from gx_core.p0 import schema as db_schema
+        from gx_core.persistence import records, store as db_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            cif_6ben = FIXTURES_DIR / "6ben" / "6BEN.cif"
+            ts_6ben = json.loads((FIXTURES_DIR / "6ben" / "target-6ben.json").read_text(encoding="utf-8"))
+
+            with closing(db_store.open_store(work / "state" / "gx.db")) as conn:
+                db_schema.install(conn)
+                ctx = local_context(conn)
+                cap = "macrocycle-stage1-filter@9"
+                provider = "org.gx.macrocycle-stage1-filter@1.7.0"
+                catalog, binding = goal_plugins.for_start(ctx, [cap], [provider])
+                budget = budgets.create_root(conn, run_id=None, actor=ctx.actor, profile_name="p0")
+                with db_store.transaction(conn):
+                    rid = records.create_run(
+                        conn,
+                        objective="Phase 5B Stage-1 E2E verification",
+                        project_ref="phase5b-test",
+                        actor=ctx.actor,
+                        budget_ref=budget,
+                        inputs={
+                            "plugin_binding": {**binding, "kind": "plugin_fixture"},
+                            "inputs": {"capability_catalog": catalog},
+                        },
+                    )
+                    for st_name in ("AUDITING", "PLANNING", "ACTIVE"):
+                        db_store.transition(conn, machine="run", subject_id=rid, to_state=st_name, actor=ctx.actor)
+
+                arts = ArtifactService(conn)
+                ts_art = arts.publish_bytes(
+                    namespace=f"{rid}/inputs", rel_path="target-6ben.json", run_id=rid,
+                    kind="target_spec", media_type="application/json",
+                    data=ids.canonical_json(ts_6ben).encode("utf-8"), origin="INGEST",
+                )
+                ben_art = arts.publish_bytes(
+                    namespace=f"{rid}/inputs", rel_path="6BEN.cif", run_id=rid,
+                    kind="structure_cif", media_type="chemical/x-mmcif",
+                    data=cif_6ben.read_bytes(), origin="INGEST",
+                )
+
+                # Build a negative broken-closure 6BEN mutant (pull last residue C away by 5A & drop connections)
+                st_bad = gemmi.read_structure(str(cif_6ben))
+                while len(st_bad) > 1:
+                    del st_bad[1]
+                st_bad.connections.clear()
+                last_res = st_bad[0][0][-1]
+                for atom in last_res:
+                    if atom.name.strip() == "C":
+                        atom.pos = gemmi.Position(atom.pos.x + 5.0, atom.pos.y + 5.0, atom.pos.z + 5.0)
+                bad_cif = work / "6BEN_open.cif"
+                st_bad.make_mmcif_document().write_file(str(bad_cif))
+                bad_art = arts.publish_bytes(
+                    namespace=f"{rid}/inputs", rel_path="6BEN_open.cif", run_id=rid,
+                    kind="structure_cif", media_type="chemical/x-mmcif",
+                    data=bad_cif.read_bytes(), origin="INGEST",
+                )
+
+                svc = JobService(conn)
+
+                def _run_s1(struct_art, op_id):
+                    j = submit_workflow_job(
+                        conn,
+                        run_id=rid,
+                        operation_id=op_id,
+                        family="phase5b-stage1",
+                        capability=cap,
+                        inputs={"structure": struct_art.artifact_ref, "target_spec": ts_art.artifact_ref},
+                        parameters={"require_struct_conn": "false"},
+                    )
+                    done = svc.wait(j["job_id"])
+                    while not done["terminal"]:
+                        done = svc.wait(j["job_id"])
+                    return done
+
+                # Positive control: 6BEN (4 D-AA, closed head-to-tail 1.335 A)
+                pos = _run_s1(ben_art, "pos_6ben")
+                self.assertEqual(pos["status"], "SUCCEEDED", pos)
+                pos_out_names = {o["output_name"]: o for o in pos["outputs"]}
+                self.assertIn("passing-candidate.cif", pos_out_names)
+                self.assertIn("assessed-candidate.cif", pos_out_names)
+                pos_qc = arts.read_json(pos_out_names["stage1-qc.json"]["artifact_ref"])
+                self.assertEqual(pos_qc["controls_passed"], 3)
+                self.assertEqual(pos_qc["verdicts"]["overall_verdict"], "PROMOTABLE")
+                self.assertEqual(pos_qc["chirality"]["d_aa_count"], 4)
+                pos_man = execution_manifest.read_manifest(conn, pos["job_id"])
+                pos_ver = pos_man["completion"]["sci_verification_receipt"]
+                self.assertEqual(pos_ver["verifier_id"], "org.gx.bio.structure_verifier/2")
+                self.assertEqual(pos_ver["overall_scientific_verdict"], "VERIFIED", pos_ver)
+                pos_rec = arts.read_json(pos_ver["artifact_ref"])
+                self.assertTrue(pos_rec["schema_validation"]["valid"])
+                self.assertEqual(pos_rec["consumption_eligibility"][0]["eligibility_status"], "ELIGIBLE")
+
+                # Negative control: broken closure 6BEN -> REJECTED, NO passing-candidate.cif, CONTRADICTED by bio-verifier@2!
+                neg = _run_s1(bad_art, "neg_open")
+                self.assertEqual(neg["status"], "SUCCEEDED", neg)
+                neg_out_names = {o["output_name"]: o for o in neg["outputs"]}
+                self.assertNotIn("passing-candidate.cif", neg_out_names)
+                self.assertIn("assessed-candidate.cif", neg_out_names)
+                neg_qc = arts.read_json(neg_out_names["stage1-qc.json"]["artifact_ref"])
+                self.assertEqual(neg_qc["verdicts"]["overall_verdict"], "REJECTED")
+                neg_man = execution_manifest.read_manifest(conn, neg["job_id"])
+                neg_ver = neg_man["completion"]["sci_verification_receipt"]
+                self.assertEqual(neg_ver["overall_scientific_verdict"], "CONTRADICTED", neg_ver)
+                neg_rec = arts.read_json(neg_ver["artifact_ref"])
+                self.assertEqual(neg_rec["consumption_eligibility"][0]["eligibility_status"], "INELIGIBLE_CONTRADICTED")
+
+    # ------------------------------------------------------------------
+    # 12. Phase 5B: AF3 multi-CCD GX_<COMP> HETATM polymer + _chem_comp parent resolution
+    # ------------------------------------------------------------------
+    def test_12_af3_multi_ccd_hetatm_userccd_parsed_as_polymer_preserving_d_aa(self):
+        import gemmi
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            # Rewrite 6BEN model 1 as AF3-style multi-CCD HETATM (GX_DAR, GX_ALA, ...) with _chem_comp parent map + _struct_conn
+            st = gemmi.read_structure(str(FIXTURES_DIR / "6ben" / "6BEN.cif"))
+            while len(st) > 1:
+                del st[1]
+            orig_comps = [r.name.strip().upper() for r in st[0][0]]
+            for res in st[0][0]:
+                res.het_flag = "H"
+                res.name = f"GX_{res.name.strip().upper()}"
+            doc = st.make_mmcif_document()
+            blk = doc.sole_block()
+            # Append _chem_comp with mon_nstd_parent_comp_id just like AF3 userCCD output
+            cc_loop = blk.init_loop("_chem_comp.", ["id", "mon_nstd_parent_comp_id"])
+            for c in sorted(set(orig_comps)):
+                cc_loop.add_row([f"GX_{c}", c])
+            af3_like = work / "af3_6ben_like.cif"
+            doc.write_file(str(af3_like))
+
+            b = gbe.parse_structure(af3_like)
+            polys = b.polymers()
+            self.assertEqual(len(polys), 1)
+            self.assertEqual(polys[0].polymer_type, "protein")
+            self.assertEqual(list(polys[0].comp_ids), orig_comps)
+            assessed = gbe.assess_complex(
+                af3_like,
+                reference_structure_path=FIXTURES_DIR / "6ben" / "6BEN.cif",
+                binder_chains=[polys[0].auth_asym_id],
+                chemistry="head_to_tail_amide",
+            )
+            self.assertEqual(assessed["closure"]["verdict"], "PASS", assessed["closure"])
+            self.assertEqual(assessed["chirality"]["verdict"], "PASS", assessed["chirality"])
+            self.assertEqual(assessed["chirality"]["d_aa_count"], 4)
+            self.assertEqual(assessed["chirality"]["inverted_centers"], 0)
+            self.assertEqual(assessed["chirality"]["proxy_residue_substitution_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

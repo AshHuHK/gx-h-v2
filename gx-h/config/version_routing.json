@@ -2,8 +2,8 @@
   "schema": "gx.version_routing/1",
   "families": {
     "macrocycle-stage1-filter": {
-      "candidate_newer_version": "macrocycle-stage1-filter@8",
-      "verified_default_version": "macrocycle-stage1-filter@8",
+      "candidate_newer_version": "macrocycle-stage1-filter@9",
+      "verified_default_version": "macrocycle-stage1-filter@9",
       "verified_fallback_versions": [
         "macrocycle-stage1-filter@7",
         "macrocycle-stage1-filter@6"
@@ -22,7 +22,7 @@
           "occupancy_zero_backbone_truncation: @5 drops occupancy<=0 atoms, truncating RFD4 Gly residues (6EQE 14-mer -> 10-mer)."
         ]
       },
-      "verification_summary": "Stage-1 reports deposited chirality and atom coverage at the evaluated scope; material handoff retains its signed purpose.",
+      "verification_summary": "Unified Stage-1 macrocycle structural QC over PEP 660 gx_bio_entity, verified by org.gx.bio-verifier@2.0.0.",
       "gaps": [
         "receptor_rewrite_not_blocked_by_upstream_or_plugin_body: neither formal dispatch entry nor @5 plugin body rejects complexes whose locked receptor chain sequence was mutated relative to TargetSpec (when mutations fall outside declared forbidden_residues).",
         "require_struct_conn_default_weakened: @5 defaults require_struct_conn='false' whereas @4/@6 default require_struct_conn='true'.",
@@ -31,7 +31,7 @@
         "acts_on_semantic_narrowing: @5 declares acts_on={evaluated_entity:'cyclic_peptide_structure'} without fixed_receptor:true."
       ],
       "historical_bindings_preserved": true,
-      "default_when_flag_off": "macrocycle-stage1-filter@8"
+      "default_when_flag_off": "macrocycle-stage1-filter@9"
     },
     "af2-macrocycle-cofold-eval": {
       "default_when_flag_off": "af2-macrocycle-cofold-eval@4",
@@ -47,9 +47,9 @@
       "verification_summary": "Checks the final binder request against its bound parent before AF2 prediction."
     },
     "protenix-20250630-macrocycle-cofold-eval": {
-      "default_when_flag_off": "protenix-20250630-macrocycle-cofold-eval@5",
-      "candidate_newer_version": "protenix-20250630-macrocycle-cofold-eval@5",
-      "verified_default_version": "protenix-20250630-macrocycle-cofold-eval@5",
+      "default_when_flag_off": "protenix-20250630-macrocycle-cofold-eval@6",
+      "candidate_newer_version": "protenix-20250630-macrocycle-cofold-eval@6",
+      "verified_default_version": "protenix-20250630-macrocycle-cofold-eval@6",
       "verified_fallback_versions": [
         "protenix-20250630-macrocycle-cofold-eval@4",
         "protenix-20250630-macrocycle-cofold-eval@3",
@@ -57,7 +57,7 @@
       ],
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "Checks the serialized model request against its bound parent before Protenix prediction."
+      "verification_summary": "Unified Protenix 20250630 orthogonal macrocycle co-folding over PEP 660 gx_bio_entity (covalent_bonds + CCD modifications), verified by org.gx.bio-verifier@2.0.0."
     },
     "macrocycle-closure-check": {
       "candidate_newer_version": "macrocycle-closure-check@4",
@@ -241,12 +241,12 @@
       "default_when_flag_off": "glycosidase-activity-review@8"
     },
     "rfpeptides-macrocycle-design": {
-      "candidate_newer_version": "rfpeptides-macrocycle-design@2",
-      "verified_default_version": "rfpeptides-macrocycle-design@2",
+      "candidate_newer_version": "rfpeptides-macrocycle-design@3",
+      "verified_default_version": "rfpeptides-macrocycle-design@3",
       "legacy_verified_version": "rfpeptides-macrocycle-design@1",
       "compatibility_confirmed": true,
-      "default_when_flag_off": true,
-      "verification_summary": "rfpeptides-macrocycle-design@2 (org.gx.macrocycle-rfpeptides@1.1.0) reuses gx_struct_math's unified target residue map, builds chain-break-preserving positive-integer temporary PDB copies for targets with negative/zero author numbers, insertion codes, or internal chain breaks (emitting intra-chain jump contigs), maps hotspots synchronously, and restores exact original residue identities and author numbers via .trb; auto-selected for bare new runs even under default flags when @1/@2 are authorized and @2 is available, while explicit @1 pins, historical replays, missing authorization, and other families preserve existing rules.",
+      "default_when_flag_off": "rfpeptides-macrocycle-design@3",
+      "verification_summary": "Unified RFpeptides cyclic macrocycle backbone generator over PEP 660 gx_bio_entity + Gemmi .trb restoration, verified by org.gx.bio-verifier@2.0.0.",
       "historical_bindings_preserved": true
     },
     "macrocycle-target-prep": {
@@ -413,6 +413,13 @@
       "default_when_flag_off": true,
       "historical_bindings_preserved": true,
       "verification_summary": "Optional advisory playbook covering NACraft vs RFDpoly+NA-MPNN route selection, MSA accounting, complete-entity handoff, and cross-architecture AF3/Protenix validation."
+    },
+    "af3-macrocycle-cofold-eval": {
+      "candidate_newer_version": "af3-macrocycle-cofold-eval@3",
+      "verified_default_version": "af3-macrocycle-cofold-eval@3",
+      "default_when_flag_off": "af3-macrocycle-cofold-eval@3",
+      "compatibility_confirmed": true,
+      "verification_summary": "Unified AF3 orthogonal macrocycle co-folding over PEP 660 gx_bio_entity (structured gemmi.cif userCCD + bondedAtomPairs), verified by org.gx.bio-verifier@2.0.0."
     }
   }
 }

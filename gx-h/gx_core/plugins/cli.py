@@ -167,6 +167,55 @@ def _undeclared_ports(loaded):
     return listed
 
 
+def _declared_verifiers(loaded, registry):
+    """Validate every capability's declared gx.method_contract/1.verifier inside this plugin's own closure."""
+    from ..capabilities.contract import manifest_verifier_decl
+    from .goal import resolve_verifier_in_plugins
+
+    seen = {}
+    def visit(pkg):
+        if pkg.pin in seen:
+            return
+        seen[pkg.pin] = pkg
+        for dep in pkg.manifest.dependencies:
+            dep_pkg = next(
+                (p for p in registry.plugins.values()
+                 if p.pin.id == dep.id and p.pin.version == dep.version),
+                None,
+            )
+            if dep_pkg is not None:
+                visit(dep_pkg)
+    visit(loaded)
+    closure_plugins = list(seen.values())
+
+    resolved = []
+    problems = []
+    for ref in loaded.contributions.capabilities:
+        if "@" in ref and "/" not in ref:
+            continue
+        method = json.loads(loaded.read_file(ref))["manifest"]
+        decl = manifest_verifier_decl(method)
+        if decl is None:
+            continue
+        capability = f"{method['capability_id']}@{method['version']}"
+        res = resolve_verifier_in_plugins(
+            closure_plugins,
+            owner=loaded.pin,
+            verifier_id=decl["id"],
+            expected_digest=decl.get("digest"),
+        )
+        if res.error_code is not None:
+            problems.append(f"{capability}: {res.error_message}")
+        elif res.verifier is not None:
+            resolved.append({
+                "capability": capability,
+                "verifier_id": res.verifier.verifier_id,
+                "verifier_digest": res.verifier.verifier_digest,
+                "verifier_scope": res.verifier.verifier_scope,
+            })
+    return resolved, problems
+
+
 def run(args):
     from ..p0.operator import authorize_project, local_context
     authorize_project(local_context(None), None)
@@ -194,17 +243,22 @@ def run(args):
             selected.append(tuple(identity))
         registry = bootstrap(root, catalog, selected)
         plugins = []
+        failures = {"@".join(ref): reason for ref, reason in registry.failures.items()}
         for identity in registry.order:
             loaded = registry.get(*identity)
             pin = loaded.pin
             contributions = loaded.contributions
             units = _declared_units(loaded)
             ports = _undeclared_ports(loaded)
+            declared_verifiers, verifier_problems = _declared_verifiers(loaded, registry)
+            if verifier_problems:
+                failures[f"{pin.id}@{pin.version}"] = "; ".join(verifier_problems)
             plugins.append({
                 "id": pin.id, "version": pin.version, "sha256": pin.digest,
                 "namespace": loaded.namespace,
                 **({"metric_units": units} if units else {}),
                 **({"undeclared_ports": ports} if ports else {}),
+                **({"declared_verifiers": declared_verifiers} if declared_verifiers else {}),
                 "contributions": {
                     **({"knowledge_skills": [loaded.knowledge_skill["reference"]]} if loaded.knowledge_skill else {}),
                     "workflows": sorted("@".join(ref) for ref in contributions.workflows),
@@ -218,8 +272,8 @@ def run(args):
             })
         result = {
             "plugins": plugins,
-            "failures": {"@".join(ref): reason for ref, reason in registry.failures.items()},
+            "failures": failures,
         }
-        failed = bool(registry.failures)
+        failed = bool(failures)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return int(failed)

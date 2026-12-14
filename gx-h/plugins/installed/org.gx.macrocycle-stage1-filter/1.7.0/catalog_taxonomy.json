@@ -1,0 +1,11 @@
+{
+  "entries": [
+    {
+      "capability_version": "macrocycle-stage1-filter@9",
+      "plugin_category": "evaluation",
+      "views": [
+        "evaluation"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "entries": [
+    {
+      "capability_version": "protenix-20250630-macrocycle-cofold-eval@6",
+      "plugin_category": "evaluation",
+      "views": [
+        "evaluation",
+        "model"
+      ]
+    }
+  ]
+}

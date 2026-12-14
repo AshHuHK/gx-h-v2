@@ -736,9 +736,17 @@ class Runner:
         runtime_probe = spec.get("runtime_dependency_probe")
         rt_at_launch = None
         if isinstance(runtime_probe, dict):
-            if self.stop_reason():
-                return {"result": RESULT_CANCELLED, "reason": "cancelled before tool launch", "gpu": gpu_record}
+            stop = self.stop_reason()
+            if stop:
+                stdout.close()
+                stderr.close()
+                return {"result": stop[0], "reason": stop[1], "started": False, "gpu": gpu_record}
             rt_at_launch = self._observe_runtime_dependencies(runtime_probe)
+        stop = self.stop_reason()
+        if stop:
+            stdout.close()
+            stderr.close()
+            return {"result": stop[0], "reason": stop[1], "started": False, "gpu": gpu_record}
         started_at = now_iso()
         t0 = time.monotonic()
         child_env = dict(spec["env"])

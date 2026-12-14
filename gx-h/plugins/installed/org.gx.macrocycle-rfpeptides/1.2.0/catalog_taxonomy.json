@@ -1,0 +1,11 @@
+{
+  "entries": [
+    {
+      "capability_version": "rfpeptides-macrocycle-design@3",
+      "plugin_category": "method_model",
+      "views": [
+        "model"
+      ]
+    }
+  ]
+}

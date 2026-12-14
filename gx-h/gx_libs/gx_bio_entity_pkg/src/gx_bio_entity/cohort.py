@@ -292,7 +292,11 @@ def build_cohort_v4(
                     "scores": _norm_scores(state.get("scores") or (), capability),
                 }
                 if is_first_for_eval and isinstance(state.get("raw_measurements"), Mapping):
-                    member_entry["raw_measurements"] = dict(state["raw_measurements"])
+                    member_entry["raw_measurements"] = {
+                        str(k): (float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None)
+                        for k, v in state["raw_measurements"].items()
+                        if v is None or (isinstance(v, (int, float)) and not isinstance(v, bool))
+                    }
                 if state.get("status_verdict"):
                     member_entry["verdict"] = state["status_verdict"]
                 conformer_members.append(member_entry)
@@ -319,7 +323,11 @@ def build_cohort_v4(
             "scores": _norm_scores(primary_state.get("scores") or (), capability),
         }
         if isinstance(primary_state.get("raw_measurements"), Mapping):
-            entry["raw_measurements"] = dict(primary_state["raw_measurements"])
+            entry["raw_measurements"] = {
+                str(k): (float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None)
+                for k, v in primary_state["raw_measurements"].items()
+                if v is None or (isinstance(v, (int, float)) and not isinstance(v, bool))
+            }
         if conformer_members:
             entry["conformer_members"] = conformer_members
         if cand.get("provenance_routes"):

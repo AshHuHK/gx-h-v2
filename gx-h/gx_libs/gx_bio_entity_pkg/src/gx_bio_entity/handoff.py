@@ -473,6 +473,14 @@ def serialize_protenix_request(
             if not allow_non_canonical_modifications:
                 bad = ",".join(sorted({m["ccd"] for m in mods}))
                 return None, f"protenix_unsupported_d_aa_or_non_canonical:{cid}:{bad}"
+            # Protenix's json_parser maps sequence letters via PROTEIN_1to3 before applying CCD modifications;
+            # substitute any non-20-letter placeholder (e.g. 'X') at modified positions with 'A' so CCD override succeeds.
+            seq_chars = list(seq_out)
+            for m in mods:
+                idx0 = int(m["position"]) - 1
+                if 0 <= idx0 < len(seq_chars) and seq_chars[idx0] not in "ACDEFGHIKLMNPQRSTVWY":
+                    seq_chars[idx0] = "A"
+            body["sequence"] = "".join(seq_chars)
             body["modifications"] = [
                 {"ptmPosition": m["position"], "ptmType": f"CCD_{m['ccd']}"}
                 for m in mods

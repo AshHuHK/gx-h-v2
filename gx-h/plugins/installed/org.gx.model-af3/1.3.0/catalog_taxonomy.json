@@ -1,0 +1,12 @@
+{
+  "entries": [
+    {
+      "capability_version": "af3-macrocycle-cofold-eval@3",
+      "plugin_category": "evaluation",
+      "views": [
+        "evaluation",
+        "model"
+      ]
+    }
+  ]
+}

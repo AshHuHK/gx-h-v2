@@ -1,0 +1,27 @@
+{
+  "id": "org.gx.model-protenix",
+  "version": "1.4.0",
+  "api_version": "1.0",
+  "kind": "tool_provider",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0.0",
+  "dependencies": [
+    {
+      "id": "org.gx.bio-verifier",
+      "version": "2.0.0"
+    }
+  ],
+  "extensions": [
+    {
+      "id": "protenix-20250630-macrocycle-cofold-eval",
+      "contract": "capability",
+      "version": "6.0"
+    },
+    {
+      "id": "protenix-20250630-macrocycle-cofold-eval@6",
+      "contract": "goal_method",
+      "version": "6.0"
+    }
+  ],
+  "description": "Unified Protenix 20250630 orthogonal macrocycle co-folding and evaluation backed by PEP 660 gx_bio_entity and verified by org.gx.bio-verifier@2.0.0."
+}

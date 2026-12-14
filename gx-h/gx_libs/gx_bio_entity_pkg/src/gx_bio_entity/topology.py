@@ -31,6 +31,7 @@ DEFAULT_BOND_RANGES_ANGSTROM: dict[str, tuple[float, float]] = {
     "head_to_tail_amide": (1.20, 1.50),
     "disulfide": (1.85, 2.25),
     "lactam": (1.20, 1.50),
+    "sidechain_lactam": (1.20, 1.50),
     "isopeptide": (1.20, 1.50),
     "thioether": (1.65, 2.00),
 }
@@ -284,7 +285,7 @@ def _check_closure_single_instance(
                 continue
             if chem == "thioether" and not (cn.atom1 == "SG" or cn.atom2 == "SG"):
                 continue
-            if chem in ("lactam", "isopeptide") and ("SG" in atoms_pair):
+            if chem in ("lactam", "sidechain_lactam", "isopeptide") and ("SG" in atoms_pair):
                 continue
             non_bb_conns.append((r1, cn.atom1, r2, cn.atom2))
         if len(non_bb_conns) == 1:

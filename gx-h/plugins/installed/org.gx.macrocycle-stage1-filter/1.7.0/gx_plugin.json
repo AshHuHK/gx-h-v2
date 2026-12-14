@@ -1,0 +1,27 @@
+{
+  "id": "org.gx.macrocycle-stage1-filter",
+  "version": "1.7.0",
+  "api_version": "1.0",
+  "kind": "tool_provider",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0.0",
+  "dependencies": [
+    {
+      "id": "org.gx.bio-verifier",
+      "version": "2.0.0"
+    }
+  ],
+  "extensions": [
+    {
+      "id": "macrocycle-stage1-filter",
+      "contract": "capability",
+      "version": "9.0"
+    },
+    {
+      "id": "macrocycle-stage1-filter@9",
+      "contract": "goal_method",
+      "version": "9.0"
+    }
+  ],
+  "description": "Unified Stage-1 macrocycle structural QC filter backed by PEP 660 gx_bio_entity and verified by org.gx.bio-verifier@2.0.0."
+}

@@ -190,7 +190,7 @@ def dependencies_probe(
     source_digest_key: str | None = None,
 ) -> Callable[..., dict[str, Any]]:
     """Return a reusable GX `ctx.goal_methods` `dependencies` callback pinning `gx-bio-entity` content SHA-256."""
-    reqs: dict[str, str] = {"gx-bio-entity": ">=1.0.0", "gemmi": ">=0.7.0", "numpy": ">=1.24"}
+    reqs: dict[str, str] = {"gx-bio-entity": ">=1.0.0", "gemmi": ">=0.6.7", "numpy": ">=1.24"}
     if extra_requirements:
         reqs.update({str(k): str(v) for k, v in extra_requirements.items()})
     cdigs = tuple(str(p) for p in content_digest_packages if str(p))
@@ -299,6 +299,8 @@ def assess_complex(
     reference_structure_path: str | Path | None = None,
     binder_chains: Sequence[str] = (),
     receptor_chains: Sequence[str] = (),
+    reference_binder_chains: Sequence[str] | None = None,
+    reference_receptor_chains: Sequence[str] | None = None,
     required_entities: Sequence[Mapping[str, Any]] | None = None,
     chemistry: str | None = None,
     link_spec: CovalentLinkSpec | None = None,
@@ -329,11 +331,18 @@ def assess_complex(
     ref_binder_inst = None
     if reference_structure_path is not None and Path(reference_structure_path).is_file():
         ref_bundle = parse_structure(reference_structure_path)
+        ref_b_chains = list(reference_binder_chains) if reference_binder_chains is not None else list(binder_chains)
+        ref_r_chains = list(reference_receptor_chains) if reference_receptor_chains is not None else list(receptor_chains)
+        # If output renamed a monomer chain (e.g. input 'L' -> AF3/Protenix 'A'), fall back to sole polymer.
+        if ref_b_chains and not any(i.auth_asym_id in ref_b_chains for i in ref_bundle.polymers()):
+            ref_polys = ref_bundle.polymers()
+            if len(ref_polys) == 1 and not ref_r_chains:
+                ref_b_chains = [ref_polys[0].auth_asym_id]
         ref_selection = select_bound_entities(
             ref_bundle,
-            target_spec=target_spec if not (binder_chains or receptor_chains) else None,
-            binder_chains=binder_chains,
-            target_chains=receptor_chains,
+            target_spec=target_spec if not (ref_b_chains or ref_r_chains) else None,
+            binder_chains=ref_b_chains,
+            target_chains=ref_r_chains,
             ccd_lookup=ccd_lookup or LocalCCDLookup(None),
         )
         ref_binders = ref_selection.binders()

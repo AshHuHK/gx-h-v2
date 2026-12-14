@@ -350,6 +350,7 @@ class _ResearchModules(_Registrar):
         }, freeze=True))
 
 
+# Applies to sandboxed=True plugin verifiers registered via _VerifierRegistrar (matches verification.py dispatch).
 _VERIFIER_EVAL_KWARGS: dict[str, Any] = {
     "job_id": _SIG_SENTINEL,
     "run_id": _SIG_SENTINEL,

@@ -67,9 +67,47 @@ def _atom_is_finite(atom: gemmi.Atom) -> bool:
     return math.isfinite(p.x) and math.isfinite(p.y) and math.isfinite(p.z)
 
 
-def _classify_residue(res: gemmi.Residue) -> tuple[str, str]:
+def _resolve_parent_comp_id(comp_id: str, parent_comp_map: Mapping[str, str] | None = None) -> str:
+    """Resolve custom dehydrated userCCD codes (e.g. `GX_DAR` via `_chem_comp.mon_nstd_parent_comp_id`)
+    to their canonical wwPDB parent CCD code when that parent is a tabulated Gemmi residue."""
+    name = comp_id.strip().upper()
+    if parent_comp_map and name in parent_comp_map:
+        parent = str(parent_comp_map[name]).strip().upper()
+        if parent and parent not in (".", "?") and gemmi.find_tabulated_residue(parent).found():
+            return parent
+    if name.startswith("GX_") and len(name) > 3:
+        cand = name[3:]
+        if gemmi.find_tabulated_residue(cand).found():
+            return cand
+    return name
+
+
+def _extract_parent_comp_map(path: Path, fmt: str) -> dict[str, str]:
+    """Read `_chem_comp.mon_nstd_parent_comp_id` mappings from an mmCIF document via Gemmi."""
+    if fmt != "cif":
+        return {}
+    out: dict[str, str] = {}
+    try:
+        doc = gemmi.cif.read(str(path))
+        if len(doc) == 0:
+            return out
+        tbl = doc[0].find("_chem_comp.", ["id", "mon_nstd_parent_comp_id"])
+        for row in tbl:
+            cid = gemmi.cif.as_string(row[0]).strip().upper()
+            pid = gemmi.cif.as_string(row[1]).strip().upper()
+            if cid and pid and pid not in (".", "?") and cid != pid:
+                out[cid] = pid
+    except Exception:
+        return out
+    return out
+
+
+def _classify_residue(
+    res: gemmi.Residue,
+    parent_comp_map: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
     """Return `(polymer_type, one_letter)` from actual residue chemistry via Gemmi tabulated data."""
-    name = res.name.strip().upper()
+    name = _resolve_parent_comp_id(res.name, parent_comp_map)
     if name in _DNA_BASE_COMPS:
         return "dna", _DNA_ONE_LETTER.get(name, "N")
     if name in _RNA_BASE_COMPS:
@@ -239,8 +277,13 @@ class EntityBundle:
         return [inst for inst in self.instances if inst.auth_asym_id == cid]
 
 
-def _build_residue_detail(res: gemmi.Residue, ptype: str, one_letter: str) -> ResidueDetail:
-    comp_id = res.name.strip().upper()
+def _build_residue_detail(
+    res: gemmi.Residue,
+    ptype: str,
+    one_letter: str,
+    parent_comp_map: Mapping[str, str] | None = None,
+) -> ResidueDetail:
+    comp_id = _resolve_parent_comp_id(res.name, parent_comp_map)
     info = gemmi.find_tabulated_residue(comp_id)
     rkind = info.kind.name
     is_d_aa = info.kind == gemmi.ResidueKind.AAD
@@ -288,6 +331,7 @@ def _extract_polymer_instance(
     auth_asym_id: str,
     label_asym_id: str,
     residues: list[gemmi.Residue],
+    parent_comp_map: Mapping[str, str] | None = None,
 ) -> MolecularInstance:
     type_votes: dict[str, int] = {}
     seq_chars: list[str] = []
@@ -302,14 +346,14 @@ def _extract_polymer_instance(
     sc_ok = 0
 
     for res in residues:
-        ptype, ch = _classify_residue(res)
+        ptype, ch = _classify_residue(res, parent_comp_map)
         if ptype != "unknown":
             type_votes[ptype] = type_votes.get(ptype, 0) + 1
         seq_chars.append(ch)
         icode = (res.seqid.icode or "").strip()
-        comp_id = res.name.strip().upper()
+        comp_id = _resolve_parent_comp_id(res.name, parent_comp_map)
         res_ids.append((int(res.seqid.num), icode, comp_id))
-        rdet = _build_residue_detail(res, ptype, ch)
+        rdet = _build_residue_detail(res, ptype, ch, parent_comp_map)
         res_details.append(rdet)
         ca_pt = rdet.primary_atom("CA")
         if ca_pt is not None:
@@ -412,16 +456,29 @@ def _extract_ligand_instance(
     )
 
 
-def _extract_model_instances(model: gemmi.Model) -> tuple[tuple[MolecularInstance, ...], int, int]:
+def _extract_model_instances(
+    model: gemmi.Model,
+    *,
+    connections: tuple[CovalentConnection, ...] = (),
+    parent_comp_map: Mapping[str, str] | None = None,
+) -> tuple[tuple[MolecularInstance, ...], int, int]:
     model_name = str(getattr(model, "num", 1))
     instances: list[MolecularInstance] = []
     water_count = 0
     total_non_finite = 0
 
+    # Pre-index intra-chain covalent peptide C-N connections (e.g. AF3 multi-CCD bondedAtomPairs)
+    peptide_linked_res: set[tuple[str, int, str]] = set()
+    for cn in connections:
+        if cn.conn_type in ("Covale", "Disulf") and cn.chain1 == cn.chain2 and {cn.atom1, cn.atom2} == {"C", "N"}:
+            peptide_linked_res.add((cn.chain1, cn.seq1, cn.ins1))
+            peptide_linked_res.add((cn.chain2, cn.seq2, cn.ins2))
+
     for chain in model:
         auth_id = chain.name.strip()
         poly_by_subchain: dict[str, list[gemmi.Residue]] = {}
         poly_order: list[str] = []
+        het_aa_by_subchain: dict[str, list[gemmi.Residue]] = {}
         ligand_residues: list[gemmi.Residue] = []
 
         for res in chain:
@@ -431,7 +488,7 @@ def _extract_model_instances(model: gemmi.Model) -> tuple[tuple[MolecularInstanc
                 total_non_finite += sum(1 for a in res if not _atom_is_finite(a))
                 continue
             is_het = (res.het_flag == "H") or (res.entity_type == gemmi.EntityType.NonPolymer)
-            ptype, _ = _classify_residue(res)
+            ptype, _ = _classify_residue(res, parent_comp_map)
             if not is_het and ptype in ("protein", "rna", "dna"):
                 sub_id = (res.subchain or "").strip() or auth_id
                 if sub_id not in poly_by_subchain:
@@ -444,11 +501,27 @@ def _extract_model_instances(model: gemmi.Model) -> tuple[tuple[MolecularInstanc
                     poly_by_subchain[sub_id] = []
                     poly_order.append(sub_id)
                 poly_by_subchain[sub_id].append(res)
+            elif ptype == "protein" and (
+                (auth_id, int(res.seqid.num), (res.seqid.icode or "").strip()) in peptide_linked_res
+                or cname.startswith("GX_")
+            ):
+                # Multi-CCD covalently linked peptide chain (e.g. AF3 HighFold4 userCCD output)
+                sub_id = (res.subchain or "").strip() or auth_id
+                het_aa_by_subchain.setdefault(sub_id, []).append(res)
             else:
                 ligand_residues.append(res)
 
+        for sub_id, hres in het_aa_by_subchain.items():
+            if len(hres) >= 2:
+                if sub_id not in poly_by_subchain:
+                    poly_by_subchain[sub_id] = []
+                    poly_order.append(sub_id)
+                poly_by_subchain[sub_id].extend(hres)
+            else:
+                ligand_residues.extend(hres)
+
         for sub_id in poly_order:
-            inst = _extract_polymer_instance(model_name, auth_id, sub_id, poly_by_subchain[sub_id])
+            inst = _extract_polymer_instance(model_name, auth_id, sub_id, poly_by_subchain[sub_id], parent_comp_map)
             total_non_finite += inst.non_finite_atom_count
             instances.append(inst)
 
@@ -500,10 +573,46 @@ def _detect_nmr_representative_model(path: Path, fmt: str) -> str | None:
     return None
 
 
+def _read_gemmi_structure(p: Path) -> gemmi.Structure:
+    """Read PDB/mmCIF (including .gz) with gemmi 0.6.x/0.7.x parity on minimal mmCIF atom tables."""
+    try:
+        return gemmi.read_structure(str(p))
+    except RuntimeError as exc:
+        low_name = p.name.lower()
+        if "no structural models" not in str(exc).lower() or not low_name.endswith(
+            (".cif", ".mmcif", ".cif.gz", ".mmcif.gz")
+        ):
+            raise
+        # Gemmi 0.6.x (e.g. Protenix env's gemmi==0.6.7) rejects valid mmCIFs omitting optional
+        # occupancy/B_iso_or_equiv columns; populate defaults purely via Gemmi's CIF AST.
+        doc = gemmi.cif.read(str(p))
+        if len(doc) == 0:
+            raise
+        blk = doc[0]
+        loop_col = blk.find_loop("_atom_site.id") or blk.find_loop("_atom_site.Cartn_x")
+        if not loop_col:
+            raise
+        loop = loop_col.get_loop()
+        n, w = loop.length(), loop.width()
+        vals = list(loop.values)
+        tags = [t.split(".", 1)[1] for t in loop.tags]
+        cols = [[vals[i * w + j] for i in range(n)] for j in range(w)]
+        changed = False
+        for name, default in (("occupancy", "1.00"), ("B_iso_or_equiv", "0.00")):
+            if name not in tags:
+                tags.append(name)
+                cols.append([default] * n)
+                changed = True
+        if not changed:
+            raise
+        blk.init_loop("_atom_site.", tags).set_all_values(cols)
+        return gemmi.make_structure_from_block(blk)
+
+
 def parse_structure(path: str | Path, *, model_name: str | None = None) -> EntityBundle:
-    """Parse PDB or mmCIF (including .gz) into an immutable EntityBundle via Gemmi 0.7.5."""
+    """Parse PDB or mmCIF (including .gz) into an immutable EntityBundle via Gemmi."""
     p = Path(path)
-    st = gemmi.read_structure(str(p))
+    st = _read_gemmi_structure(p)
     if len(st) > 0:
         has_subchains = any(
             bool((res.subchain or "").strip())
@@ -552,12 +661,21 @@ def parse_structure(path: str | Path, *, model_name: str | None = None) -> Entit
             else:
                 sel_source = "ensemble_no_representative"
 
-    instances, water_count, total_non_finite = _extract_model_instances(chosen_model)
+    parent_comp_map = _extract_parent_comp_map(p, fmt)
+    instances, water_count, total_non_finite = _extract_model_instances(
+        chosen_model,
+        connections=connections,
+        parent_comp_map=parent_comp_map,
+    )
     ensemble_models: list[tuple[str, tuple[MolecularInstance, ...]]] = []
     if sel_source == "ensemble_no_representative":
         for i in range(n_models):
             m = st[i]
-            m_insts, _, _ = _extract_model_instances(m)
+            m_insts, _, _ = _extract_model_instances(
+                m,
+                connections=connections,
+                parent_comp_map=parent_comp_map,
+            )
             ensemble_models.append((str(getattr(m, "num", i + 1)), m_insts))
 
     return EntityBundle(

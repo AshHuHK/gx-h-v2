@@ -554,8 +554,18 @@ def verify_staged_job(
                 final_status = "INELIGIBLE_UNASSESSED"
                 final_reasons = [*final_reasons, *[f"schema:{e}" for e in schema_errors]]
 
+            is_pre_closure_backbone = (
+                stage == "generation"
+                and not schema_errors
+                and final_status == "INELIGIBLE_CONTRADICTED"
+                and bool(final_reasons)
+                and all(r.startswith("closure_fail:") for r in final_reasons)
+            )
             if final_status == "INELIGIBLE_CONTRADICTED":
-                any_contradicted = True
+                if is_pre_closure_backbone:
+                    any_eligible = True
+                else:
+                    any_contradicted = True
             elif final_status == "ELIGIBLE":
                 any_eligible = True
             else:
@@ -569,6 +579,24 @@ def verify_staged_job(
                 verified_dims.append("stereochemistry")
             missing_dims = list(final_reasons) if final_status == "INELIGIBLE_UNASSESSED" else []
             for purpose in _PURPOSES:
+                # Raw de novo backbone generators (stage == "generation", e.g. RFpeptides/RFD4 poly-Gly backbones)
+                # precede sequence design & PyRosetta covalent closure: unclosed C-N geometry blocks
+                # `general_downstream` (refolding/promotion), while `backbone_downstream` (MPNN/bridge) remains
+                # ELIGIBLE when coordinate integrity, receptor conservation, chirality, and schema all pass.
+                p_status = final_status
+                p_reasons = list(final_reasons)
+                if purpose == "backbone_downstream" and is_pre_closure_backbone:
+                    p_status = "ELIGIBLE"
+                    p_missing = list(p_reasons)
+                    p_reason_str = "eligible_for_backbone_downstream_pre_closure"
+                else:
+                    p_missing = list(missing_dims)
+                    p_reason_str = reason_str
+                p_verified_dims = ["schema", "coordinates", "entities"] if p_status == "ELIGIBLE" else []
+                if p_status == "ELIGIBLE" and closure_rep and closure_rep.get("verdict") == "PASS":
+                    p_verified_dims.append("covalent_closure")
+                if p_status == "ELIGIBLE" and chirality_rep and chirality_rep.get("verdict") == "PASS":
+                    p_verified_dims.append("stereochemistry")
                 row_doc: dict[str, Any] = {
                     "member_id": mid,
                     "evaluation_id": mrec["evaluation_id"],
@@ -579,12 +607,12 @@ def verify_staged_job(
                     "structure_sha256": eff_sha,
                     "criteria_sha256": str(criteria_sha256 or ""),
                     "downstream_purpose": purpose,
-                    "eligibility_status": final_status,
-                    "status": final_status,
-                    "reason": reason_str,
-                    "reasons": list(final_reasons),
-                    "verified_dimensions": verified_dims,
-                    "missing_dimensions": missing_dims,
+                    "eligibility_status": p_status,
+                    "status": p_status,
+                    "reason": p_reason_str,
+                    "reasons": list(p_reasons),
+                    "verified_dimensions": p_verified_dims,
+                    "missing_dimensions": p_missing,
                 }
                 if member_entity_sha:
                     row_doc["member_entity_sha256"] = member_entity_sha

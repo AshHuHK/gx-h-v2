@@ -289,6 +289,56 @@ class VerifierResolution:
     error_message: str | None = None
 
 
+def resolve_verifier_in_plugins(
+    plugins,
+    *,
+    owner: Pin | None,
+    verifier_id: str,
+    expected_digest: str | None = None,
+) -> VerifierResolution:
+    """Single-source verifier lookup over a method's exact effective plugin closure."""
+    from ..jobs.verification import OutputVerifier
+
+    matches = {}
+    for pkg in plugins:
+        contrib = pkg.contributions.verifiers.get(verifier_id)
+        if contrib is not None:
+            matches[pkg.pin.digest] = (pkg, contrib)
+
+    if not matches:
+        return VerifierResolution(None, "declared_verifier_missing", f"declared_verifier_missing: {verifier_id}")
+    if len(matches) > 1:
+        providers = ", ".join(
+            f"{pkg.pin.id}@{pkg.pin.version}#{dig[:12]}"
+            for dig, (pkg, _) in sorted(matches.items())
+        )
+        return VerifierResolution(
+            None,
+            "ambiguous_verifier_registration",
+            f"ambiguous_verifier_registration: {verifier_id} ({providers})",
+        )
+    actual_digest, (pkg, contrib) = next(iter(matches.items()))
+    if expected_digest is not None and actual_digest != expected_digest:
+        return VerifierResolution(
+            None,
+            "verifier_digest_mismatch",
+            f"verifier_digest_mismatch: expected {expected_digest}, got {actual_digest}",
+        )
+    scope = "same_package" if (owner is not None and pkg.pin == owner) else "independent_package"
+    return VerifierResolution(
+        OutputVerifier(
+            operator_version=contrib.operator_version,
+            evaluate=contrib.evaluate,
+            verifier_id=contrib.verifier_id,
+            verifier_digest=actual_digest,
+            verifier_scope=scope,
+            sandboxed=True,
+        ),
+        None,
+        None,
+    )
+
+
 def resolve_verifier_structured(
     conn,
     run_id: str | None,
@@ -310,8 +360,6 @@ def resolve_verifier_structured(
     Never loads untrusted paths or job-produced files. Distinguishes `same_package` vs
     `independent_package` verifier provenance.
     """
-    from ..jobs.verification import OutputVerifier
-
     owner: Pin | None = None
     loaded_registries = []
     frozen_binding = _frozen_admission_binding(admission)
@@ -351,44 +399,12 @@ def resolve_verifier_structured(
     except (ValueError, VersionImmutable, SchemaInvalid, KeyError, OSError) as exc:
         return VerifierResolution(None, "verifier_load_failed", f"verifier_load_failed: {exc}")
 
-    matches = {}
-    for reg in loaded_registries:
-        for pkg in reg.plugins.values():
-            contrib = pkg.contributions.verifiers.get(verifier_id)
-            if contrib is not None:
-                matches[pkg.pin.digest] = (pkg, contrib)
-
-    if not matches:
-        return VerifierResolution(None, "declared_verifier_missing", f"declared_verifier_missing: {verifier_id}")
-    if len(matches) > 1:
-        providers = ", ".join(
-            f"{pkg.pin.id}@{pkg.pin.version}#{dig[:12]}"
-            for dig, (pkg, _) in sorted(matches.items())
-        )
-        return VerifierResolution(
-            None,
-            "ambiguous_verifier_registration",
-            f"ambiguous_verifier_registration: {verifier_id} ({providers})",
-        )
-    actual_digest, (pkg, contrib) = next(iter(matches.items()))
-    if expected_digest is not None and actual_digest != expected_digest:
-        return VerifierResolution(
-            None,
-            "verifier_digest_mismatch",
-            f"verifier_digest_mismatch: expected {expected_digest}, got {actual_digest}",
-        )
-    scope = "same_package" if (owner is not None and pkg.pin == owner) else "independent_package"
-    return VerifierResolution(
-        OutputVerifier(
-            operator_version=contrib.operator_version,
-            evaluate=contrib.evaluate,
-            verifier_id=contrib.verifier_id,
-            verifier_digest=actual_digest,
-            verifier_scope=scope,
-            sandboxed=True,
-        ),
-        None,
-        None,
+    plugins = [pkg for reg in loaded_registries for pkg in reg.plugins.values()]
+    return resolve_verifier_in_plugins(
+        plugins,
+        owner=owner,
+        verifier_id=verifier_id,
+        expected_digest=expected_digest,
     )
 
 

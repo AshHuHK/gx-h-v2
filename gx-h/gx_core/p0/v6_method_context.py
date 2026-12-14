@@ -105,11 +105,14 @@ class MethodContext:
 
     def contract_schema(self, name: str = "science_io") -> dict[str, str]:
         """Return authoritative frozen contract schema path and current SHA-256 (read-only host metadata)."""
+        import re
         from .. import contracts
-        known = {"science_io": "science_io.schema.json"}
-        if name not in known:
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9_]+", name):
+            raise SchemaInvalid(f"Invalid contract schema name {name!r}")
+        contracts_root = contracts.CONTRACTS_DIR.resolve()
+        path = (contracts_root / f"{name}.schema.json").resolve()
+        if path.parent != contracts_root or not path.is_file():
             raise SchemaInvalid(f"Unknown contract schema {name!r}")
-        path = contracts.CONTRACTS_DIR / known[name]
         return {"path": str(path), "sha256": ids.sha256_of_file(path)}
 
     def pkg_digest_helper(self) -> dict[str, str]:

@@ -1124,8 +1124,23 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
                     and 0 <= actual_idx < len(refs)
                     and str(refs[actual_idx]) == ref_str
                 )
+                is_inherited_default = False
+                if (
+                    len(bound) > len(refs)
+                    and slot is not None
+                    and slot.default_from
+                    and slot.default_from in bound
+                    and ref_str == str(bound[slot.default_from])
+                ):
+                    src_idx = getattr(bound[slot.default_from], "input_index", None)
+                    if has_real_index and src_idx is not None:
+                        is_inherited_default = actual_idx == src_idx
+                    else:
+                        is_inherited_default = slot.order >= len(refs)
                 sib_rec = ctx.sibling_lookups_by_role.get(role)
-                if has_real_index:
+                if is_inherited_default:
+                    edge_origins[role] = f"default_from:{slot.default_from}"
+                elif has_real_index:
                     edge_origins[role] = "explicit"
                 elif isinstance(sib_rec, dict) and sib_rec.get("target_ref") == ref_str:
                     edge_origins[role] = "sibling_job_output"
@@ -1141,15 +1156,6 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
                         edge_origins[role] = "sibling_job_output"
                     elif not is_positional_explicit and (ref_str in ctx.matched_refs or ref_str in ctx.published_refs) and ref_str not in orig_refs:
                         edge_origins[role] = "authorized_lookup"
-                    elif (
-                        len(bound) > len(refs)
-                        and slot is not None
-                        and slot.default_from
-                        and slot.order >= len(refs)
-                        and slot.default_from in bound
-                        and ref_str == str(bound[slot.default_from])
-                    ):
-                        edge_origins[role] = f"default_from:{slot.default_from}"
                     else:
                         edge_origins[role] = "explicit"
         selected = ctx.selected_slots

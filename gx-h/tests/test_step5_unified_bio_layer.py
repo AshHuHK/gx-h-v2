@@ -3949,6 +3949,132 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
             mid_records[mode_name] = (spec_mid, {r: e.record() for r, e in comp_mid.items()})
         self.assertEqual(mid_records["named"], mid_records["positional"])
 
+        # 20c-def (Codex G-283): Positional omitted `default_from` slot inheriting refs[0] MUST retain
+        # `default_from:<source_role>` (never fabricate a second explicit seq=1!), across:
+        #   (1) default_from-only [A], (2) default_from + sibling_job_output [A] across sync->compile re-bind,
+        #   and (3) full explicit [A, B, C] & [A, B, A] preserving explicit copy.
+        copy_manifest = {
+            "capability_id": "neutral-copy",
+            "version": "1",
+            "entry": {"argv_template": [
+                "{env.python}", "run.py", "--a", "{in.anchor}", "--i", "{in.inferred}", "--c", "{in.copy}",
+            ]},
+            "input_roles": {
+                "anchor": {"media_type": "application/json", "accepts": "a"},
+                "inferred": {"media_type": "application/json", "accepts": "i"},
+                "copy": {"media_type": "application/json", "accepts": "c"},
+            },
+            "outputs": [{"name": "out.json", "kind": "json_artifact"}],
+            "method_card": {"method": {"summary": "copy"}, "limitations": []},
+            "applicable_domain": {
+                "gx.method_contract/1": {
+                    "input_slots": {
+                        "inferred": {"authorized_lookup": True},
+                        "copy": {"default_from": "anchor"},
+                    }
+                }
+            },
+        }
+        copy_method = {"manifest": copy_manifest, "bundle": {"manifest": copy_manifest}}
+        def _bind_copy(c, cap, refs, params):
+            inf = refs[1] if len(refs) >= 2 else c.sibling_job_output(refs[0], "out_b.json", role="inferred")
+            cpy = refs[2] if len(refs) == 3 else refs[0]
+            return {"anchor": refs[0], "inferred": inf, "copy": cpy}, params
+
+        # (a) Short call [A] with default_from + sibling_job_output -> sync keeps explicit seq={0}, inputs=[A, B]
+        spec_cp = {"inputs": [art_a.artifact_ref]}
+        pf_cp: dict = {}
+        with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=SimpleNamespace(bind=_bind_copy, validate=None, science_contract=None)), \
+             mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
+            b_cpf, _ = v6_jobs.bind_inputs(
+                conn, rid, "neutral-copy@1", copy_method,
+                spec_cp["inputs"], {}, writable=False,
+                visible_refs={art_a.artifact_ref, art_b.artifact_ref},
+                bound_edges=pf_cp,
+            )
+        self.assertEqual(pf_cp["copy"].origin, "default_from:anchor")
+        self.assertEqual(pf_cp["inferred"].origin, "sibling_job_output")
+        v6_jobs._sync_authorized_lookup_spec(
+            spec_cp, copy_manifest, b_cpf,
+            {r: (e.origin or "explicit") for r, e in pf_cp.items()},
+            bound_edges=pf_cp,
+        )
+        self.assertEqual(spec_cp["inputs"], [art_a.artifact_ref, art_b.artifact_ref])
+        self.assertEqual(spec_cp["input_role_order"], ["anchor", "inferred"])
+        self.assertEqual({e["seq"] for e in spec_cp["input_edges"] if e.get("origin", "explicit") == "explicit"}, {0})
+        g_cp = [
+            {"input_index": i, "source_artifact_ref": r, "upstream_node_id": None, "consumption_path": "direct_artifact_ref", "upstream_output_name": None}
+            for i, r in enumerate(spec_cp["inputs"])
+        ]
+        comp_cp: dict = {}
+        with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=SimpleNamespace(bind=_bind_copy, validate=None, science_contract=None)), \
+             mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
+            v6_jobs.bind_inputs(
+                conn, rid, "neutral-copy@1", copy_method,
+                spec_cp["inputs"], {}, writable=True,
+                visible_refs={art_a.artifact_ref, art_b.artifact_ref},
+                graph_inputs=g_cp, bound_edges=comp_cp,
+                input_role_order=spec_cp["input_role_order"],
+                input_edges=spec_cp["input_edges"],
+            )
+        self.assertEqual(comp_cp["copy"].origin, "default_from:anchor")
+        self.assertEqual(comp_cp["copy"].input_index, 0)
+        self.assertEqual(comp_cp["inferred"].origin, "sibling_job_output")
+        self.assertEqual(comp_cp["inferred"].consumption_path, "sibling_job_output")
+        self.assertIsNone(comp_cp["inferred"].input_index)
+        self.assertEqual(comp_cp["inferred"].sibling_anchor_ref, art_a.artifact_ref)
+
+        # (b) default_from-only [A] (no sibling lookup)
+        defonly_manifest = {
+            "capability_id": "neutral-defonly",
+            "version": "1",
+            "entry": {"argv_template": ["{env.python}", "run.py", "--a", "{in.anchor}", "--c", "{in.copy}"]},
+            "input_roles": {
+                "anchor": {"media_type": "application/json", "accepts": "a"},
+                "copy": {"media_type": "application/json", "accepts": "c"},
+            },
+            "outputs": [{"name": "out.json", "kind": "json_artifact"}],
+            "method_card": {"method": {"summary": "defonly"}, "limitations": []},
+            "applicable_domain": {"gx.method_contract/1": {"input_slots": {"copy": {"default_from": "anchor"}}}},
+        }
+        defonly_method = {"manifest": defonly_manifest, "bundle": {"manifest": defonly_manifest}}
+        def _bind_defonly(c, cap, refs, params):
+            return {"anchor": refs[0], "copy": refs[1] if len(refs) == 2 else refs[0]}, params
+        do_edges: dict = {}
+        g_do = [{"input_index": 0, "source_artifact_ref": art_a.artifact_ref, "upstream_node_id": None, "consumption_path": "direct_artifact_ref", "upstream_output_name": None}]
+        with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=SimpleNamespace(bind=_bind_defonly, validate=None, science_contract=None)), \
+             mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
+            v6_jobs.bind_inputs(
+                conn, rid, "neutral-defonly@1", defonly_method,
+                [art_a.artifact_ref], {}, writable=False,
+                visible_refs={art_a.artifact_ref},
+                graph_inputs=g_do, bound_edges=do_edges,
+            )
+        self.assertIsNone(do_edges["anchor"].origin)
+        self.assertEqual(do_edges["anchor"].input_index, 0)
+        self.assertEqual(do_edges["copy"].origin, "default_from:anchor")
+        self.assertEqual(do_edges["copy"].input_index, 0)
+
+        # (c) Full explicit [A, B, C] and [A, B, A] keep copy explicit at input_index=2!
+        for third_ref in (art_a_alt.artifact_ref, art_a.artifact_ref):
+            full_refs = [art_a.artifact_ref, art_b.artifact_ref, third_ref]
+            g_full = [
+                {"input_index": i, "source_artifact_ref": r, "upstream_node_id": None, "consumption_path": "direct_artifact_ref", "upstream_output_name": None}
+                for i, r in enumerate(full_refs)
+            ]
+            full_edges: dict = {}
+            with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=SimpleNamespace(bind=_bind_copy, validate=None, science_contract=None)), \
+                 mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
+                v6_jobs.bind_inputs(
+                    conn, rid, "neutral-copy@1", copy_method,
+                    full_refs, {}, writable=False,
+                    visible_refs={art_a.artifact_ref, art_b.artifact_ref, art_a_alt.artifact_ref},
+                    graph_inputs=g_full, bound_edges=full_edges,
+                )
+            self.assertIsNone(full_edges["copy"].origin)
+            self.assertEqual(full_edges["copy"].input_index, 2)
+            self.assertEqual(full_edges["copy"].artifact_ref, third_ref)
+
         # 20d. P1 #3a & #3b: Default card real version_facts (`version_status="verified_default"`, NO
         #      `verified_default_version` field) computes consistent `differs_from_catalog_default`,
         #      and exact `(reference, provider)` lookup loads archived providers cleanly.

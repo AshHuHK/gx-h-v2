@@ -1,0 +1,57 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "macrocycle-target-prep@6": {
+      "plugin_category": "small_module",
+      "views": [
+        "data_processing"
+      ],
+      "resource_form": "data_processing",
+      "implementation_mode": "deterministic_geometry",
+      "step_purposes": [
+        "target_preparation",
+        "residue_crosswalk",
+        "hotspot_validation",
+        "evaluation_criteria_freezing"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "target_preparation",
+          "activity_zh": "靶点准备",
+          "task": "macrocycle_target_preparation_and_criteria_freezing",
+          "task_zh": "环肽靶点清洗、编号映射与预观察准则冻结"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "環肽",
+        "protein_target",
+        "target_spec",
+        "hotspot",
+        "热点残基"
+      ],
+      "produces": {
+        "entity_type": "prepared_target_and_frozen_criteria",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_or_peptide_target_structure",
+        "fixed_receptor": true
+      },
+      "selection_weight": 80,
+      "selection_tier": "primary_target_prep",
+      "extra_aliases": [
+        "環肽靶點",
+        "环肽靶点",
+        "靶点准备"
+      ],
+      "extra_tags": [
+        "protein_complex"
+      ]
+    }
+  }
+}

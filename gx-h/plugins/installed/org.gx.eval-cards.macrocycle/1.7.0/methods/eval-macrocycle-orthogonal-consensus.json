@@ -1,0 +1,136 @@
+{
+  "entry_script": "job-scripts/eval_macrocycle_orthogonal_consensus_v6.py",
+  "manifest": {
+    "capability_id": "eval-macrocycle-orthogonal-consensus",
+    "version": "6",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--primary-cohort",
+        "{in.primary_cohort}",
+        "--secondary-cohort",
+        "{in.secondary_cohort}",
+        "--primary-structure={in.primary_structure?}",
+        "--secondary-structure={in.secondary_structure?}",
+        "--target-spec={in.target_spec?}",
+        "--evaluation-criteria={in.evaluation_criteria?}",
+        "--min-independent-architectures",
+        "{param.min_independent_architectures}",
+        "--candidate-mapping={param.candidate_mapping}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "min_independent_architectures": 2,
+      "candidate_mapping": ""
+    },
+    "method_card": {
+      "family": "structure_qc",
+      "objective": "Measure direct receptor-aligned inter-model ligand RMSD and tri-state cross-architecture lineage orthogonality across independent refolders using unified gx_bio_entity + Gemmi.",
+      "mechanism": "Resolves sibling predicted complex structures via sanctioned MethodContext.sibling_job_output when omitted, aligns receptor C-alpha frames via gx_bio_entity.compute_receptor_aligned_rmsd, evaluates tri-state orthogonality via gx_bio_entity.check_orthogonality, and emits row-order-invariant consensus-verdict.json.",
+      "estimator": "Emits consensus-verdict.json (gx.eval_card_consensus/3) with direct_inter_model_ligand_rmsd_angstrom, inter_model_rmsd_status, consensus_disposition, promotable (0/1), per-molecule records, and missing_requirements.",
+      "training_data_lineage": "Deterministic Gemmi/NumPy geometry and tri-state lineage engine via PEP 660 gx_bio_entity.",
+      "applicable_domain": {
+        "primary_cohort": {
+          "accepts": "Primary refolder gx.candidate_cohort/4.",
+          "randomness": {
+            "mode": "deterministic"
+          }
+        },
+        "secondary_cohort": {
+          "accepts": "Secondary orthogonal refolder gx.candidate_cohort/4."
+        },
+        "primary_structure": {
+          "accepts": "Optional primary predicted complex mmCIF/PDB (auto-resolved via sanctioned sibling_job_output when omitted)."
+        },
+        "secondary_structure": {
+          "accepts": "Optional secondary predicted complex mmCIF/PDB (auto-resolved via sanctioned sibling_job_output when omitted)."
+        },
+        "target_spec": {
+          "accepts": "Optional frozen gx.target_spec/1|2."
+        },
+        "evaluation_criteria": {
+          "accepts": "Optional frozen gx.evaluation_criteria/*."
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.eval-cards.macrocycle/1.7.0/job-scripts/eval_macrocycle_orthogonal_consensus_v6.py",
+      "sha256": "2bf405f018b0abce8556ac3d3817c347266160f92d1f495a9024a627c4bb21ea"
+    },
+    "licence": "GX release source.",
+    "licence_basis": "Pure Python stdlib + PEP 660 gx_bio_entity + Gemmi.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 60,
+      "memory_mib": 1024
+    },
+    "outputs": [
+      {
+        "name": "consensus-verdict.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "primary_cohort",
+          "secondary_cohort"
+        ],
+        "metric_specs": {
+          "promotable": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/promotable",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "eval_card": "/eval_card",
+              "entity": "/canonical_entity_key"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Measures direct receptor-aligned inter-model ligand RMSD(A,B) and tri-state cross-architecture orthogonality; marks OBSERVED_NO_THRESHOLD when no explicit inter-model RMSD cutoff is frozen and UNASSESSED whenever required coordinates, identity, or lineage evidence is missing.",
+    "weights": [],
+    "required_data": [],
+    "applicable_domain": {
+      "gx.science_handoff/1": {
+        "port_purposes": {
+          "primary_cohort": "general_downstream",
+          "secondary_cohort": "general_downstream",
+          "primary_structure": "general_downstream",
+          "secondary_structure": "general_downstream",
+          "target_spec": "audit_readonly",
+          "evaluation_criteria": "audit_readonly",
+          "default": "general_downstream"
+        }
+      },
+      "gx.method_contract/1": {
+        "input_slots": {
+          "primary_structure": {
+            "authorized_lookup": true
+          },
+          "secondary_structure": {
+            "authorized_lookup": true
+          }
+        },
+        "runtime_dependencies": {
+          "requirements": {
+            "gemmi": ">=0.6.5",
+            "gx-bio-entity": ">=1.0.0",
+            "numpy": "*"
+          },
+          "content_digest_packages": [
+            "gx-bio-entity"
+          ]
+        }
+      }
+    }
+  }
+}

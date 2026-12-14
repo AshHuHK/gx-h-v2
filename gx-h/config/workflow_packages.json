@@ -145,64 +145,12 @@
       "sha256": "7f58c3cb5bbd572a7d0072098136f3ae5d57b1d4aab88aec69c893f7cc202dde"
     },
     {
-      "path": "org.gx.macrocycle-closure/1.0.1",
-      "sha256": "b8d8df4d20703a278ef1313240bd2e5fe5706f89fdcb5c709e9f73ff7706d692"
-    },
-    {
-      "path": "org.gx.macrocycle-closure/1.0.0",
-      "sha256": "b2fe7bd4ed4ee43e335faeb3d070b66a710a5b5e419b687167bf1c07488a56a5"
-    },
-    {
       "path": "org.gx.model-bindcraft/1.0.0",
       "sha256": "1e8ec3778ac0ee90481069c42392c450666c3741288fde74b430024618f6fd1b"
     },
     {
       "path": "org.gx.model-apnovo/1.0.0",
       "sha256": "9879bb457ab506e55a0711f537a78f12147b9c83e1318b573a789fabce0a1f8d"
-    },
-    {
-      "path": "org.gx.knowledge.macrocycle-design-playbook/1.0.0",
-      "sha256": "7cdd29734ccc5459780af327fce7559fb12f15a9395132952c89c0a8da0a2d7c"
-    },
-    {
-      "path": "org.gx.macrocycle-boltzgen/1.0.0",
-      "sha256": "a6f531b809c6376d6f34a6e257775978ff430fe1e7a7e3854cd2eb30d303a94f"
-    },
-    {
-      "path": "org.gx.macrocycle-target-prep/1.0.0",
-      "sha256": "8fb31cbc48b43602140d5d61553930ea21a3e6d42ccacb082c53a364e5855c93"
-    },
-    {
-      "path": "org.gx.macrocycle-cofold-eval/1.0.0",
-      "sha256": "cb751ba107fcaafdc8748f6f46ae6203b41f991d8ffb3b9abe9c8aa3b7f46321"
-    },
-    {
-      "path": "org.gx.knowledge.macrocycle-design-playbook/1.1.0",
-      "sha256": "f87e5144ab60b39307f2805714f01242f98835b5a2216c63de4a785b7648fbe0"
-    },
-    {
-      "path": "org.gx.macrocycle-boltzgen/1.1.0",
-      "sha256": "8813eadba25636f7465a847c05efeb11c2cc53522d42e97e7cc663b82df1d3dc"
-    },
-    {
-      "path": "org.gx.macrocycle-target-prep/1.1.0",
-      "sha256": "06c759dc678d4c4f3cee3ceb603c2e9591821e71211aa3fbc7baa0d3226484a0"
-    },
-    {
-      "path": "org.gx.macrocycle-cofold-eval/1.1.0",
-      "sha256": "9e1e30a1d83b4740d9a6439649a8dec4bf6517861166ec20b833abddb18ee7dd"
-    },
-    {
-      "path": "org.gx.knowledge.macrocycle-design-playbook/1.2.0",
-      "sha256": "b2fb58856405aa5526874817bdf34b62f0e34b567fa1c692433d04e144f63225"
-    },
-    {
-      "path": "org.gx.macrocycle-boltzgen/1.2.0",
-      "sha256": "5598385eb03585d76dc67aa170b13a928b20cb33fcfabbe940df4bcb044cf19b"
-    },
-    {
-      "path": "org.gx.macrocycle-target-prep/1.2.0",
-      "sha256": "14327b13c7c6d9c6f1f90fd4ebba344d6257244aa9a427ebf903ff68a102ead7"
     },
     {
       "path": "org.gx.enzyme-ezhit/1.0.0",
@@ -215,22 +163,6 @@
     {
       "path": "org.gx.enzyme-thermal/1.0.0",
       "sha256": "771b9b4b6105772e7d7139138b2ab718a8b40d17074059db8ee3dd224dbf9460"
-    },
-    {
-      "path": "org.gx.macrocycle-target-prep/1.2.1",
-      "sha256": "42c62e6b0e16d3d7e4aba96cd9b004b7d99a0a480f44845216635af6464a2bef"
-    },
-    {
-      "path": "org.gx.macrocycle-target-prep/1.2.2",
-      "sha256": "f233ce6cc7479997666e666fbd3b783320bc769cdc6fa7823f0824a9d9e65197"
-    },
-    {
-      "path": "org.gx.knowledge.macrocycle-design-playbook/1.2.1",
-      "sha256": "81af818f0c82d44bb01151a1aa60ed6c29a5df789c1ed849ca0e91fa357f32aa"
-    },
-    {
-      "path": "org.gx.macrocycle-boltzgen/1.2.1",
-      "sha256": "503d362f346198f2f374d3d28eabeaa6ad61457eda34664a267cf9bf339ab3f9"
     },
     {
       "path": "org.gx.model-af3/1.0.0",
@@ -285,28 +217,8 @@
       "sha256": "07c5bea3395e88864b3c46e937737ec57dc9fbd77667d267170d030aa81b34df"
     },
     {
-      "path": "org.gx.model-rfd4/1.2.0",
-      "sha256": "bc16810a29974ebd632b5f309f78c15a218d6ea3d178e59048d25cfb13cf1d94"
-    },
-    {
       "path": "org.gx.model-rfd4/1.3.0",
       "sha256": "9863bf3c36a0cedb921734aefbea5139b3ab7b07cc4f1386d7ed843c2b3b333f"
-    },
-    {
-      "path": "org.gx.seq-mpnn/1.1.0",
-      "sha256": "bd6d7efae3e27eb45b18577361122be76f8a2e238cdb28688243b62ce733b5a0"
-    },
-    {
-      "path": "org.gx.macrocycle-rosetta-bridge/1.0.0",
-      "sha256": "e1b697d4427a42e5f52127f4a9612fae8f1e89053dddd398470505922481f549"
-    },
-    {
-      "path": "org.gx.biophys-filter/1.2.0",
-      "sha256": "20954c387377bf6c15f75308f97720fe884ac40d5d351374fba87b87bb898b87"
-    },
-    {
-      "path": "org.gx.macrocycle-cofold-eval/1.3.1",
-      "sha256": "863e3dcba1ff76b23c5757528969f283ce3f312cf94654fd869c844cfabf3b29"
     },
     {
       "path": "org.gx.model-af3/1.2.0",
@@ -369,14 +281,6 @@
       "sha256": "a8688e7e4bc068d1fc3ec2180334223f7333e55636db98f81b639c56fca9a07a"
     },
     {
-      "path": "org.gx.model-af2-macrocycle/1.0.1",
-      "sha256": "47ebcc539b5b184e100be690e0ebc31c99e9bda1070acc44d83c7b683a8f3650"
-    },
-    {
-      "path": "org.gx.model-af2-macrocycle/1.0.0",
-      "sha256": "dc09dcec864a6c592f83f564fd556eed48586475d89b9850ff65286ba84214c8"
-    },
-    {
       "path": "org.gx.model-colabfold/1.1.0",
       "sha256": "73241e180a95528c24e533cba6665736a9ef867293d1cc898897ece493750f4d"
     },
@@ -393,60 +297,16 @@
       "sha256": "dd9b1d4afe3bf78b0ce57088d2d930dba5984ccddac1bb79872412cece3f0b1e"
     },
     {
-      "path": "org.gx.eval-cards.macrocycle/1.0.0",
-      "sha256": "0994cdd3752b11e9b759211c02f9996c2378e6b9bd2571cdb720f2cecd5e7a05"
-    },
-    {
-      "path": "org.gx.knowledge.macrocycle-design-playbook/2.0.0",
-      "sha256": "3c1eaf4712a57dbd82af81c5347b26c05bc87f7900abae2deaf3933f4bccb259"
-    },
-    {
       "path": "org.gx.model-apnovo/1.2.0",
       "sha256": "c86ff9834466a57bfaf2b3e67cfa9b1a8d778cb62348ce3cd1f270b9ab62d7b6"
-    },
-    {
-      "path": "org.gx.eval-cards.macrocycle/1.1.0",
-      "sha256": "d68272566a4d4b4f5a3a56379120acd11de057a19b1cbcfa5a1f3206641fa1c2"
-    },
-    {
-      "path": "org.gx.seq-mpnn/1.2.0",
-      "sha256": "9bc1efff2e933fc4f6b010caff9a7a613b6f6fd81617edcd2d2fcb32c9553b64"
-    },
-    {
-      "path": "org.gx.biophys-filter/1.3.1",
-      "sha256": "70aee5ab9c433c4c97d62ac83db7d240493cd6fe92202cb08075dfaf9fa91c92"
-    },
-    {
-      "path": "org.gx.biophys-filter/1.3.0",
-      "sha256": "92817160a86d79144aa1408e82be9e188c01e056b56e0a847a5279b755037f7e"
     },
     {
       "path": "org.gx.model-apnovo/1.3.0",
       "sha256": "4b753dd87ffc59b9bc1bc791627a431da78aa3165ae7321099aacda8f48b405c"
     },
     {
-      "path": "org.gx.eval-cards.macrocycle/1.5.1",
-      "sha256": "f563374922ad3b9484ce249684d325cb8c858596e9625a4dffc383a4d80a35bb"
-    },
-    {
-      "path": "org.gx.eval-cards.macrocycle/1.6.1",
-      "sha256": "a3feb0f1523ec82f39f1563858c618a11c7dceb72feeffbe0cf43ad4e084dd19"
-    },
-    {
-      "path": "org.gx.eval-cards.macrocycle/1.4.0",
-      "sha256": "6ce43908877e029a98d4aea0bc0c5ef49bf3c6b45423cda7c7dbc55274f4dc40"
-    },
-    {
       "path": "org.gx.eval-cards.macrocycle/1.3.1",
       "sha256": "41276090193bc12207f922995fbc8addddb6825fb095e5f25709edc3cc1cfa56"
-    },
-    {
-      "path": "org.gx.knowledge.macrocycle-design-playbook/2.1.0",
-      "sha256": "f7dcc07abf17b98b6ddb7bf178531cb21c4fde68c33ccadcc0f659c37490960b"
-    },
-    {
-      "path": "org.gx.knowledge.macrocycle-design-playbook/2.2.0",
-      "sha256": "498442507d79b7a467968a97b24d873c8ee5714ee6ab2c3612d26b0fa48a6855"
     },
     {
       "path": "org.gx.enzyme-panel/1.2.0",
@@ -505,26 +365,6 @@
       "sha256": "bd6c007cfe848ce0e1434f307472899ff1b9542794dc2c26d49d36c380c9430c"
     },
     {
-      "path": "org.gx.macrocycle-cofold-eval/1.3.2",
-      "sha256": "9c75dbae3712b4b7470de0121316cdea4656a6f439d93c5d36611e3736f9c8fa"
-    },
-    {
-      "path": "org.gx.macrocycle-closure/1.0.2",
-      "sha256": "2c89cb064c830afc2330b995a1a454a25f3ad425d332a730e3d875ca16e067fc"
-    },
-    {
-      "path": "org.gx.model-af2-macrocycle/1.0.2",
-      "sha256": "993b1ea9396709cdd45099c62441fa6b905d3421e4630e0bf7cd7dc8edfcd029"
-    },
-    {
-      "path": "org.gx.macrocycle-closure/1.0.3",
-      "sha256": "79a0446e804e3d542fc09f7c143aa38cfc0e0bc80e614a1108b186d2a2307c0b"
-    },
-    {
-      "path": "org.gx.model-af2-macrocycle/1.0.3",
-      "sha256": "18b9b23042e57cb37bfef7b00118e64f3d77113e3cfc09d41e43a12d249a63fb"
-    },
-    {
       "path": "org.gx.model-rfdpoly/1.0.0",
       "sha256": "32bb68587ea1d6f4e1d0806a5813820735fa6cfd241f3667afee8f9446dd27db"
     },
@@ -563,6 +403,54 @@
     {
       "path": "org.gx.macrocycle-rfpeptides/1.2.0",
       "sha256": "c5d4a254e6a1d53d15cbf096b595292efa3ac4809d90e719c2c314ec86124b97"
+    },
+    {
+      "path": "org.gx.macrocycle-target-prep/1.3.0",
+      "sha256": "aece78f8de2311614568b3f9e38c0b4fdf0839d28e0557c130cd81b3e8595a1f"
+    },
+    {
+      "path": "org.gx.seq-mpnn/1.3.0",
+      "sha256": "70a0a1712c18428088fb488e2b48a806412962f2b05314e31632ad6197e0981d"
+    },
+    {
+      "path": "org.gx.macrocycle-rosetta-bridge/1.1.0",
+      "sha256": "569377e19b1a6bcef0b4ac063b4ae8ca6380179d8b039a8907e0434bbb8cc4b6"
+    },
+    {
+      "path": "org.gx.biophys-filter/1.4.0",
+      "sha256": "e2ac2756ea4cc8f13088c48d294bf36f7c889045b4b3edec3e6a3588fb690dd0"
+    },
+    {
+      "path": "org.gx.model-rfd4/1.4.0",
+      "sha256": "8f91a13ec374c6c4ed5a7967029e1cb9737a3110155cf9479297d311f8826e3c"
+    },
+    {
+      "path": "org.gx.macrocycle-boltzgen/1.3.0",
+      "sha256": "dd05af6936eabb94939a09c54e3db112c518757b475dab50a3a881516d2f8168"
+    },
+    {
+      "path": "org.gx.model-colabdesign/2.1.0",
+      "sha256": "5a489f9570ac5bdee70a64dcbf913750f55e396eb0c1dcdb64b1e2acb7dc4826"
+    },
+    {
+      "path": "org.gx.macrocycle-cofold-eval/1.4.0",
+      "sha256": "5e9b4b370cc4b50ed130581e76cc95b2d4609d3ae93152358db08d201de43484"
+    },
+    {
+      "path": "org.gx.model-af2-macrocycle/1.1.0",
+      "sha256": "f81b8874c30c6e01affbbd70c996af99b2375f3fcb7d834ba5981f9866b41381"
+    },
+    {
+      "path": "org.gx.eval-cards.macrocycle/1.7.0",
+      "sha256": "389acb2ec9fce85ae99c921df07382d7582b2ef71fa3852a7de8fa8ad56aac6f"
+    },
+    {
+      "path": "org.gx.eval-cards.macrocycle-rosetta/1.0.0",
+      "sha256": "a4fc9174054cb19961c8035008cb512d314030489ad03bb4f5e511c9556954ec"
+    },
+    {
+      "path": "org.gx.knowledge.macrocycle-design-playbook/2.3.0",
+      "sha256": "ea549a01a3edb6995b03f3dc0904a72cfbe07550177924d94c0cdb7faf8c52f7"
     }
   ],
   "archived_methods": {
@@ -592,6 +480,9 @@
       "yeast-enzyme-mcp@2",
       "yeast-reaction-index@2",
       "yeast-uniprot-record@2"
+    ],
+    "org.gx.model-colabdesign/2.0.0": [
+      "colabdesign-macrocycle-design@1"
     ]
   },
   "archived_plugins": [
@@ -750,6 +641,166 @@
     {
       "path": "org.gx.model-protenix/1.3.4",
       "sha256": "8e414502cecb164e806516b6aca2b2fce6c637ccb8f66181a2d9f23e77c4acda"
+    },
+    {
+      "path": "org.gx.macrocycle-closure/1.0.1",
+      "sha256": "b8d8df4d20703a278ef1313240bd2e5fe5706f89fdcb5c709e9f73ff7706d692"
+    },
+    {
+      "path": "org.gx.macrocycle-closure/1.0.0",
+      "sha256": "b2fe7bd4ed4ee43e335faeb3d070b66a710a5b5e419b687167bf1c07488a56a5"
+    },
+    {
+      "path": "org.gx.knowledge.macrocycle-design-playbook/1.0.0",
+      "sha256": "7cdd29734ccc5459780af327fce7559fb12f15a9395132952c89c0a8da0a2d7c"
+    },
+    {
+      "path": "org.gx.macrocycle-boltzgen/1.0.0",
+      "sha256": "a6f531b809c6376d6f34a6e257775978ff430fe1e7a7e3854cd2eb30d303a94f"
+    },
+    {
+      "path": "org.gx.macrocycle-target-prep/1.0.0",
+      "sha256": "8fb31cbc48b43602140d5d61553930ea21a3e6d42ccacb082c53a364e5855c93"
+    },
+    {
+      "path": "org.gx.macrocycle-cofold-eval/1.0.0",
+      "sha256": "cb751ba107fcaafdc8748f6f46ae6203b41f991d8ffb3b9abe9c8aa3b7f46321"
+    },
+    {
+      "path": "org.gx.knowledge.macrocycle-design-playbook/1.1.0",
+      "sha256": "f87e5144ab60b39307f2805714f01242f98835b5a2216c63de4a785b7648fbe0"
+    },
+    {
+      "path": "org.gx.macrocycle-boltzgen/1.1.0",
+      "sha256": "8813eadba25636f7465a847c05efeb11c2cc53522d42e97e7cc663b82df1d3dc"
+    },
+    {
+      "path": "org.gx.macrocycle-target-prep/1.1.0",
+      "sha256": "06c759dc678d4c4f3cee3ceb603c2e9591821e71211aa3fbc7baa0d3226484a0"
+    },
+    {
+      "path": "org.gx.macrocycle-cofold-eval/1.1.0",
+      "sha256": "9e1e30a1d83b4740d9a6439649a8dec4bf6517861166ec20b833abddb18ee7dd"
+    },
+    {
+      "path": "org.gx.knowledge.macrocycle-design-playbook/1.2.0",
+      "sha256": "b2fb58856405aa5526874817bdf34b62f0e34b567fa1c692433d04e144f63225"
+    },
+    {
+      "path": "org.gx.macrocycle-boltzgen/1.2.0",
+      "sha256": "5598385eb03585d76dc67aa170b13a928b20cb33fcfabbe940df4bcb044cf19b"
+    },
+    {
+      "path": "org.gx.macrocycle-target-prep/1.2.0",
+      "sha256": "14327b13c7c6d9c6f1f90fd4ebba344d6257244aa9a427ebf903ff68a102ead7"
+    },
+    {
+      "path": "org.gx.macrocycle-target-prep/1.2.1",
+      "sha256": "42c62e6b0e16d3d7e4aba96cd9b004b7d99a0a480f44845216635af6464a2bef"
+    },
+    {
+      "path": "org.gx.macrocycle-target-prep/1.2.2",
+      "sha256": "f233ce6cc7479997666e666fbd3b783320bc769cdc6fa7823f0824a9d9e65197"
+    },
+    {
+      "path": "org.gx.knowledge.macrocycle-design-playbook/1.2.1",
+      "sha256": "81af818f0c82d44bb01151a1aa60ed6c29a5df789c1ed849ca0e91fa357f32aa"
+    },
+    {
+      "path": "org.gx.macrocycle-boltzgen/1.2.1",
+      "sha256": "503d362f346198f2f374d3d28eabeaa6ad61457eda34664a267cf9bf339ab3f9"
+    },
+    {
+      "path": "org.gx.model-rfd4/1.2.0",
+      "sha256": "bc16810a29974ebd632b5f309f78c15a218d6ea3d178e59048d25cfb13cf1d94"
+    },
+    {
+      "path": "org.gx.seq-mpnn/1.1.0",
+      "sha256": "bd6d7efae3e27eb45b18577361122be76f8a2e238cdb28688243b62ce733b5a0"
+    },
+    {
+      "path": "org.gx.macrocycle-rosetta-bridge/1.0.0",
+      "sha256": "e1b697d4427a42e5f52127f4a9612fae8f1e89053dddd398470505922481f549"
+    },
+    {
+      "path": "org.gx.biophys-filter/1.2.0",
+      "sha256": "20954c387377bf6c15f75308f97720fe884ac40d5d351374fba87b87bb898b87"
+    },
+    {
+      "path": "org.gx.macrocycle-cofold-eval/1.3.1",
+      "sha256": "863e3dcba1ff76b23c5757528969f283ce3f312cf94654fd869c844cfabf3b29"
+    },
+    {
+      "path": "org.gx.model-af2-macrocycle/1.0.1",
+      "sha256": "47ebcc539b5b184e100be690e0ebc31c99e9bda1070acc44d83c7b683a8f3650"
+    },
+    {
+      "path": "org.gx.model-af2-macrocycle/1.0.0",
+      "sha256": "dc09dcec864a6c592f83f564fd556eed48586475d89b9850ff65286ba84214c8"
+    },
+    {
+      "path": "org.gx.eval-cards.macrocycle/1.0.0",
+      "sha256": "0994cdd3752b11e9b759211c02f9996c2378e6b9bd2571cdb720f2cecd5e7a05"
+    },
+    {
+      "path": "org.gx.knowledge.macrocycle-design-playbook/2.0.0",
+      "sha256": "3c1eaf4712a57dbd82af81c5347b26c05bc87f7900abae2deaf3933f4bccb259"
+    },
+    {
+      "path": "org.gx.eval-cards.macrocycle/1.1.0",
+      "sha256": "d68272566a4d4b4f5a3a56379120acd11de057a19b1cbcfa5a1f3206641fa1c2"
+    },
+    {
+      "path": "org.gx.seq-mpnn/1.2.0",
+      "sha256": "9bc1efff2e933fc4f6b010caff9a7a613b6f6fd81617edcd2d2fcb32c9553b64"
+    },
+    {
+      "path": "org.gx.biophys-filter/1.3.1",
+      "sha256": "70aee5ab9c433c4c97d62ac83db7d240493cd6fe92202cb08075dfaf9fa91c92"
+    },
+    {
+      "path": "org.gx.biophys-filter/1.3.0",
+      "sha256": "92817160a86d79144aa1408e82be9e188c01e056b56e0a847a5279b755037f7e"
+    },
+    {
+      "path": "org.gx.eval-cards.macrocycle/1.5.1",
+      "sha256": "f563374922ad3b9484ce249684d325cb8c858596e9625a4dffc383a4d80a35bb"
+    },
+    {
+      "path": "org.gx.eval-cards.macrocycle/1.6.1",
+      "sha256": "a3feb0f1523ec82f39f1563858c618a11c7dceb72feeffbe0cf43ad4e084dd19"
+    },
+    {
+      "path": "org.gx.eval-cards.macrocycle/1.4.0",
+      "sha256": "6ce43908877e029a98d4aea0bc0c5ef49bf3c6b45423cda7c7dbc55274f4dc40"
+    },
+    {
+      "path": "org.gx.knowledge.macrocycle-design-playbook/2.1.0",
+      "sha256": "f7dcc07abf17b98b6ddb7bf178531cb21c4fde68c33ccadcc0f659c37490960b"
+    },
+    {
+      "path": "org.gx.knowledge.macrocycle-design-playbook/2.2.0",
+      "sha256": "498442507d79b7a467968a97b24d873c8ee5714ee6ab2c3612d26b0fa48a6855"
+    },
+    {
+      "path": "org.gx.macrocycle-cofold-eval/1.3.2",
+      "sha256": "9c75dbae3712b4b7470de0121316cdea4656a6f439d93c5d36611e3736f9c8fa"
+    },
+    {
+      "path": "org.gx.macrocycle-closure/1.0.2",
+      "sha256": "2c89cb064c830afc2330b995a1a454a25f3ad425d332a730e3d875ca16e067fc"
+    },
+    {
+      "path": "org.gx.model-af2-macrocycle/1.0.2",
+      "sha256": "993b1ea9396709cdd45099c62441fa6b905d3421e4630e0bf7cd7dc8edfcd029"
+    },
+    {
+      "path": "org.gx.macrocycle-closure/1.0.3",
+      "sha256": "79a0446e804e3d542fc09f7c143aa38cfc0e0bc80e614a1108b186d2a2307c0b"
+    },
+    {
+      "path": "org.gx.model-af2-macrocycle/1.0.3",
+      "sha256": "18b9b23042e57cb37bfef7b00118e64f3d77113e3cfc09d41e43a12d249a63fb"
     }
   ],
   "packages": [
@@ -934,100 +985,8 @@
       ]
     },
     "macrocycle_design": {
-      "org.gx.macrocycle-target-prep@1.2.2": [
-        "macrocycle-target-prep@5"
-      ],
-      "org.gx.macrocycle-target-prep@1.2.1": [
-        "macrocycle-target-prep@4"
-      ],
-      "org.gx.macrocycle-target-prep@1.2.0": [
-        "macrocycle-target-prep@3"
-      ],
-      "org.gx.model-rfd4@1.2.0": [
-        "rfd4-macrocycle-design@1"
-      ],
-      "org.gx.seq-mpnn@1.1.0": [
-        "mpnn-sequence-design@2"
-      ],
-      "org.gx.macrocycle-rosetta-bridge@1.0.0": [
-        "rosetta-macrocycle-bridge@1"
-      ],
-      "org.gx.macrocycle-boltzgen@1.2.1": [
-        "macrocycle-boltzgen-generate@4"
-      ],
-      "org.gx.macrocycle-boltzgen@1.2.0": [
-        "macrocycle-boltzgen-generate@3"
-      ],
-      "org.gx.macrocycle-target-prep@1.1.0": [
-        "macrocycle-target-prep@2"
-      ],
-      "org.gx.macrocycle-boltzgen@1.1.0": [
-        "macrocycle-boltzgen-generate@2"
-      ],
-      "org.gx.macrocycle-cofold-eval@1.1.0": [
-        "macrocycle-boltz2-cofold-eval@2"
-      ],
-      "org.gx.macrocycle-closure@1.0.1": [
-        "macrocycle-closure-check@2"
-      ],
-      "org.gx.macrocycle-closure@1.0.0": [
-        "macrocycle-closure-check@1"
-      ],
-      "org.gx.biophys-filter@1.2.0": [
-        "rosetta-interface-filter@2"
-      ],
-      "org.gx.macrocycle-cofold-eval@1.3.1": [
-        "macrocycle-boltz2-cofold-eval@6"
-      ],
       "org.gx.model-af3@1.2.0": [
         "af3-msa-template-search@3"
-      ],
-      "org.gx.model-af2-macrocycle@1.0.1": [
-        "af2-macrocycle-cofold-eval@2"
-      ],
-      "org.gx.model-af2-macrocycle@1.0.0": [
-        "af2-macrocycle-cofold-eval@1"
-      ],
-      "org.gx.model-colabdesign@2.0.0": [
-        "colabdesign-macrocycle-design@1"
-      ],
-      "org.gx.eval-cards.macrocycle@1.4.0": [
-        "eval-macrocycle-profile-freeze@2"
-      ],
-      "org.gx.eval-cards.macrocycle@1.0.0": [
-        "eval-macrocycle-profile-freeze@1",
-        "eval-macrocycle-af2-cyclic-refold@1",
-        "eval-macrocycle-orthogonal-consensus@1"
-      ],
-      "org.gx.seq-mpnn@1.2.0": [
-        "mpnn-sequence-design@3"
-      ],
-      "org.gx.biophys-filter@1.3.1": [
-        "rosetta-interface-filter@4"
-      ],
-      "org.gx.biophys-filter@1.3.0": [
-        "rosetta-interface-filter@3"
-      ],
-      "org.gx.eval-cards.macrocycle@1.6.1": [
-        "eval-macrocycle-interface-developability@6"
-      ],
-      "org.gx.macrocycle-cofold-eval@1.3.2": [
-        "macrocycle-boltz2-cofold-eval@7"
-      ],
-      "org.gx.macrocycle-closure@1.0.2": [
-        "macrocycle-closure-check@3"
-      ],
-      "org.gx.model-af2-macrocycle@1.0.2": [
-        "af2-macrocycle-cofold-eval@3"
-      ],
-      "org.gx.macrocycle-closure@1.0.3": [
-        "macrocycle-closure-check@4"
-      ],
-      "org.gx.model-af2-macrocycle@1.0.3": [
-        "af2-macrocycle-cofold-eval@4"
-      ],
-      "org.gx.eval-cards.macrocycle@1.5.1": [
-        "eval-macrocycle-orthogonal-consensus@5"
       ],
       "org.gx.eval-cards.macrocycle@1.3.1": [
         "eval-protein-binder-standard@5"
@@ -1043,6 +1002,40 @@
       ],
       "org.gx.macrocycle-rfpeptides@1.2.0": [
         "rfpeptides-macrocycle-design@3"
+      ],
+      "org.gx.macrocycle-target-prep@1.3.0": [
+        "macrocycle-target-prep@6"
+      ],
+      "org.gx.seq-mpnn@1.3.0": [
+        "mpnn-sequence-design@4"
+      ],
+      "org.gx.macrocycle-rosetta-bridge@1.1.0": [
+        "rosetta-macrocycle-bridge@2"
+      ],
+      "org.gx.biophys-filter@1.4.0": [
+        "rosetta-interface-filter@5"
+      ],
+      "org.gx.model-rfd4@1.4.0": [
+        "rfd4-macrocycle-design@2"
+      ],
+      "org.gx.macrocycle-boltzgen@1.3.0": [
+        "macrocycle-boltzgen-generate@5"
+      ],
+      "org.gx.model-colabdesign@2.1.0": [
+        "colabdesign-macrocycle-design@2"
+      ],
+      "org.gx.macrocycle-cofold-eval@1.4.0": [
+        "macrocycle-boltz2-cofold-eval@8"
+      ],
+      "org.gx.model-af2-macrocycle@1.1.0": [
+        "af2-macrocycle-cofold-eval@5"
+      ],
+      "org.gx.eval-cards.macrocycle@1.7.0": [
+        "eval-macrocycle-profile-freeze@3",
+        "eval-macrocycle-orthogonal-consensus@6"
+      ],
+      "org.gx.eval-cards.macrocycle-rosetta@1.0.0": [
+        "eval-macrocycle-interface-developability@7"
       ]
     },
     "enzyme_mining": {
@@ -1103,12 +1096,6 @@
       "org.gx.archival-fold-calibration@1.1.0": [
         "archived-fold-calibration@2"
       ],
-      "org.gx.model-af2-macrocycle@1.0.1": [
-        "af2-macrocycle-cofold-eval@2"
-      ],
-      "org.gx.model-af2-macrocycle@1.0.0": [
-        "af2-macrocycle-cofold-eval@1"
-      ],
       "org.gx.model-colabfold@1.1.0": [
         "colabfold-af2-fold@2"
       ],
@@ -1118,12 +1105,6 @@
       "org.gx.model-colabfold@1.2.0": [
         "colabfold-af2-fold@3"
       ],
-      "org.gx.model-af2-macrocycle@1.0.2": [
-        "af2-macrocycle-cofold-eval@3"
-      ],
-      "org.gx.model-af2-macrocycle@1.0.3": [
-        "af2-macrocycle-cofold-eval@4"
-      ],
       "org.gx.model-colabfold@1.0.1": [
         "colabfold-mmseqs-search@2"
       ],
@@ -1132,6 +1113,12 @@
       ],
       "org.gx.model-protenix@1.4.0": [
         "protenix-20250630-macrocycle-cofold-eval@6"
+      ],
+      "org.gx.model-af2-macrocycle@1.1.0": [
+        "af2-macrocycle-cofold-eval@5"
+      ],
+      "org.gx.macrocycle-cofold-eval@1.4.0": [
+        "macrocycle-boltz2-cofold-eval@8"
       ]
     },
     "enzyme_stability": {
@@ -1230,9 +1217,6 @@
       ]
     },
     "protein_design": {
-      "org.gx.model-rfd4@1.2.0": [
-        "rfd4-macrocycle-design@1"
-      ],
       "org.gx.model-apnovo@1.1.0": [
         "apnovo-motif-scaffold@2"
       ],
@@ -1242,43 +1226,14 @@
       "org.gx.model-bindcraft@1.1.0": [
         "bindcraft-binder-campaign@2"
       ],
-      "org.gx.seq-mpnn@1.1.0": [
-        "mpnn-sequence-design@2"
-      ],
-      "org.gx.macrocycle-rosetta-bridge@1.0.0": [
-        "rosetta-macrocycle-bridge@1"
-      ],
       "org.gx.biophys-filter@1.0.0": [
         "rosetta-interface-filter@1"
-      ],
-      "org.gx.biophys-filter@1.2.0": [
-        "rosetta-interface-filter@2"
       ],
       "org.gx.model-colabdesign@1.0.0": [
         "colabdesign-af2-design@1"
       ],
       "org.gx.model-colabdesign@2.0.0": [
-        "colabdesign-protein-design@2",
-        "colabdesign-macrocycle-design@1"
-      ],
-      "org.gx.eval-cards.macrocycle@1.4.0": [
-        "eval-macrocycle-profile-freeze@2"
-      ],
-      "org.gx.eval-cards.macrocycle@1.0.0": [
-        "eval-macrocycle-profile-freeze@1",
-        "eval-protein-binder-standard@1"
-      ],
-      "org.gx.eval-cards.macrocycle@1.1.0": [
-        "eval-protein-binder-standard@2"
-      ],
-      "org.gx.seq-mpnn@1.2.0": [
-        "mpnn-sequence-design@3"
-      ],
-      "org.gx.biophys-filter@1.3.1": [
-        "rosetta-interface-filter@4"
-      ],
-      "org.gx.biophys-filter@1.3.0": [
-        "rosetta-interface-filter@3"
+        "colabdesign-protein-design@2"
       ],
       "org.gx.model-apnovo@1.3.0": [
         "apnovo-motif-scaffold@4"
@@ -1294,6 +1249,25 @@
       ],
       "org.gx.macrocycle-rfpeptides@1.2.0": [
         "rfpeptides-macrocycle-design@3"
+      ],
+      "org.gx.seq-mpnn@1.3.0": [
+        "mpnn-sequence-design@4"
+      ],
+      "org.gx.macrocycle-rosetta-bridge@1.1.0": [
+        "rosetta-macrocycle-bridge@2"
+      ],
+      "org.gx.biophys-filter@1.4.0": [
+        "rosetta-interface-filter@5"
+      ],
+      "org.gx.model-rfd4@1.4.0": [
+        "rfd4-macrocycle-design@2"
+      ],
+      "org.gx.eval-cards.macrocycle@1.7.0": [
+        "eval-macrocycle-profile-freeze@3",
+        "eval-macrocycle-orthogonal-consensus@6"
+      ],
+      "org.gx.eval-cards.macrocycle-rosetta@1.0.0": [
+        "eval-macrocycle-interface-developability@7"
       ]
     },
     "rna_aptamer_design": {

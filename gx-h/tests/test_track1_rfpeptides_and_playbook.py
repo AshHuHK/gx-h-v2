@@ -393,7 +393,7 @@ class TestTrack1RfpeptidesAndPlaybook(unittest.TestCase):
                 _register_test_envs(study.conn)
                 self.assertFalse(upgrade_flags.formal_version_routing(study.conn, study.run_id))
 
-                # 2a. Query formal catalog via Lead tool: playbook 2.2.0 ranks #1 and text points to rfpeptides@2
+                # 2a. Query formal catalog via Lead tool: playbook 2.3.0 ranks #1 and uses bare capability names (zero @1 pin)
                 wf_list = study.call(
                     study.lead,
                     "gx_query_catalog",
@@ -402,7 +402,7 @@ class TestTrack1RfpeptidesAndPlaybook(unittest.TestCase):
                 )
                 items = wf_list["items"]
                 self.assertTrue(items, "Expected macrocycle-design-playbook results")
-                self.assertEqual(items[0]["reference"], "macrocycle-design-playbook@2.2.0")
+                self.assertEqual(items[0]["reference"], "macrocycle-design-playbook@2.3.0")
                 self.assertEqual(items[0]["selection_weight"], 98)
 
                 all_list = study.call(
@@ -411,19 +411,18 @@ class TestTrack1RfpeptidesAndPlaybook(unittest.TestCase):
                     {"kind": "all", "query": "macrocycle-design-playbook"},
                     "t1-7b-cat-all",
                 )
-                self.assertEqual(all_list["items"][0]["reference"], "macrocycle-design-playbook@2.2.0")
+                self.assertEqual(all_list["items"][0]["reference"], "macrocycle-design-playbook@2.3.0")
 
                 pb_detail = study.call(
                     study.lead,
                     "gx_query_catalog",
-                    {"kind": "skill", "reference": "macrocycle-design-playbook@2.2.0"},
+                    {"kind": "skill", "reference": "macrocycle-design-playbook@2.3.0"},
                     "t1-7b-cat-detail",
                 )
                 spec_blob = json.dumps(pb_detail, ensure_ascii=False)
-                self.assertIn("rfpeptides-macrocycle-design@2", spec_blob)
+                self.assertIn("rfpeptides-macrocycle-design", spec_blob)
                 self.assertNotIn("rfpeptides-macrocycle-design@1", spec_blob)
-                wf_by_id = {w["id"]: w for w in pb_detail["workflow_card"]["workflows"]}
-                self.assertEqual(wf_by_id["wf-macrocycle-rfpeptides"]["generator"], "rfpeptides-macrocycle-design@2")
+                self.assertIn("rfpeptides-macrocycle-design", pb_detail["workflow_card"]["generator_priority_order"])
 
                 # 2b. Verify formal dispatch via gx_decide_revision under DEFAULT flags!
                 brief = study.brief(study.lead)
@@ -525,44 +524,40 @@ class TestTrack1RfpeptidesAndPlaybook(unittest.TestCase):
             self.assertEqual(pkg.pin.digest, row["sha256"])
             verified_by_path[row["path"]] = pkg.pin.digest
 
-        # Confirm key historical packages byte-identical + 2.2.0 registered
+        # Confirm key historical playbooks stay byte-immutable in archived_plugins + active 2.3.0 registered
+        arch_cat = Catalog(install_root, catalog_path, include_archived=True)
         self.assertEqual(
-            verified_by_path["org.gx.knowledge.macrocycle-design-playbook/2.0.0"],
+            arch_cat.verified(("org.gx.knowledge.macrocycle-design-playbook", "2.0.0")).pin.digest,
             "3c1eaf4712a57dbd82af81c5347b26c05bc87f7900abae2deaf3933f4bccb259",
         )
         self.assertEqual(
-            verified_by_path["org.gx.knowledge.macrocycle-design-playbook/2.1.0"],
+            arch_cat.verified(("org.gx.knowledge.macrocycle-design-playbook", "2.1.0")).pin.digest,
             "f7dcc07abf17b98b6ddb7bf178531cb21c4fde68c33ccadcc0f659c37490960b",
         )
         self.assertEqual(
-            verified_by_path["org.gx.knowledge.macrocycle-design-playbook/2.2.0"],
-            package_digest(install_root / "org.gx.knowledge.macrocycle-design-playbook/2.2.0"),
+            verified_by_path["org.gx.knowledge.macrocycle-design-playbook/2.3.0"],
+            package_digest(install_root / "org.gx.knowledge.macrocycle-design-playbook/2.3.0"),
         )
 
         # Catalog snapshot has zero unavailable plugins
         snap = catalog_index._snapshot()
         self.assertEqual(snap.unavailable, (), f"Unavailable plugins: {snap.unavailable}")
         skills = {s["reference"]: s for s in snap.skills}
-        self.assertIn("macrocycle-design-playbook@2.2.0", skills)
-        self.assertGreater(
-            skills["macrocycle-design-playbook@2.2.0"]["selection_weight"],
-            skills["macrocycle-design-playbook@2.1.0"]["selection_weight"],
-        )
+        self.assertIn("macrocycle-design-playbook@2.3.0", skills)
+        self.assertGreaterEqual(skills["macrocycle-design-playbook@2.3.0"]["selection_weight"], 98)
 
         # Zero .pyc files anywhere under plugins/installed/
         pyc_files = list((GX_H / "plugins" / "installed").rglob("*.pyc"))
         self.assertEqual(pyc_files, [], f"Found stray .pyc in plugins/installed/: {pyc_files}")
 
         # Archived RFpeptides packages remain byte-immutable on disk via include_archived=True
-        arch_cat = Catalog(install_root, catalog_path, include_archived=True)
         for arch_key in (("org.gx.macrocycle-rfpeptides", "1.0.0"), ("org.gx.macrocycle-rfpeptides", "1.1.0")):
             arch_pkg = arch_cat.verified(arch_key)
             self.assertEqual(arch_pkg.pin.digest, package_digest(install_root / arch_key[0] / arch_key[1]))
 
-        # CLI `bin/gx-p0 plugin verify` passes on active published playbooks and active rfpeptides@1.2.0
+        # CLI `bin/gx-p0 plugin verify` passes on active published playbook 2.3.0 and active rfpeptides@1.2.0
         for pkg_ref in (
-            "org.gx.knowledge.macrocycle-design-playbook@2.1.0",
-            "org.gx.knowledge.macrocycle-design-playbook@2.2.0",
+            "org.gx.knowledge.macrocycle-design-playbook@2.3.0",
             "org.gx.macrocycle-rfpeptides@1.2.0",
         ):
             proc = subprocess.run(

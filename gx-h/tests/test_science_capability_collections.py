@@ -23,8 +23,8 @@ class GoalMethodCollections(unittest.TestCase):
         from gx_core.plugins import goal
         from tests.frozen_method_fixture import frozen_options
 
-        retired = "eval-macrocycle-orthogonal-consensus@2"
-        sibling = "eval-protein-binder-standard@2"
+        retired = "colabdesign-macrocycle-design@1"
+        sibling = "colabdesign-protein-design@2"
         saved, = frozen_options(retired)
         provider = saved["provider"]
         prospective = {"method": retired, "provider": provider}

@@ -1,0 +1,48 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "colabdesign-macrocycle-design@2": {
+      "plugin_category": "method_model",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "gradient_backpropagation",
+      "step_purposes": [
+        "macrocycle_backbone_generation",
+        "cyclic_binder_hallucination",
+        "cyclic_sequence_redesign"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "macrocycle_backbone_generation",
+          "task_zh": "AF2环化偏移环肽设计"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "環肽",
+        "colabdesign",
+        "afcycdesign",
+        "alphafold2"
+      ],
+      "produces": {
+        "entity_type": "cyclic_peptide_complex",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "protein_target_structure",
+        "supports_covalent_closure": true
+      },
+      "selection_weight": 78,
+      "selection_tier": "complementary_macrocycle_generator"
+    }
+  }
+}

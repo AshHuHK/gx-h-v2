@@ -1276,16 +1276,12 @@ class TestHotfix1C1(unittest.TestCase):
             finally:
                 conn.close()
 
-        # 9B. Playbook 2.1.0 loaded, routed, higher weight than 2.0.0, free of stale @2/@5/@1
+        # 9B. Active playbook 2.3.0 loaded, routed, higher weight than archived 2.0.0, and archived 2.1.0 remains intact
         snap = catalog_index._snapshot()
         self.assertEqual(snap.unavailable, (), f"Unavailable plugins: {snap.unavailable}")
         skills = {s["reference"]: s for s in snap.skills}
-        self.assertIn("macrocycle-design-playbook@2.0.0", skills)
-        self.assertIn("macrocycle-design-playbook@2.1.0", skills)
-        self.assertGreater(
-            skills["macrocycle-design-playbook@2.1.0"]["selection_weight"],
-            skills["macrocycle-design-playbook@2.0.0"]["selection_weight"],
-        )
+        self.assertIn("macrocycle-design-playbook@2.3.0", skills)
+        self.assertGreaterEqual(skills["macrocycle-design-playbook@2.3.0"]["selection_weight"], 98)
         pb21_dir = GX_H / "plugins/installed/org.gx.knowledge.macrocycle-design-playbook/2.1.0"
         pb21_text = (pb21_dir / "source.txt").read_text(encoding="utf-8") + "\n" + (pb21_dir / "skill.json").read_text(encoding="utf-8")
         for stale in (
@@ -1302,10 +1298,10 @@ class TestHotfix1C1(unittest.TestCase):
             "eval-protein-binder-standard@3",
         ):
             self.assertIn(fresh, pb21_text)
-        vr_cfg = version_routing.routing_config().get("families", {}).get("macrocycle-design-playbook", {})
-        self.assertEqual(vr_cfg.get("verified_default_version"), "macrocycle-design-playbook@2.2.0")
-        self.assertIn("macrocycle-design-playbook@2.1.0", vr_cfg.get("verified_fallback_versions", []))
-        self.assertTrue(vr_cfg.get("compatibility_confirmed"))
+        vr_decl = version_routing.family_declaration("macrocycle-design-playbook")
+        self.assertEqual(vr_decl.get("verified_default"), "macrocycle-design-playbook@2.3.0")
+        self.assertIn("macrocycle-design-playbook@2.1.0", vr_decl.get("ordered_fallbacks", ()))
+        self.assertTrue(vr_decl.get("compatibility_confirmed"))
 
     def test_10_failed_job_with_empty_staging_settles_cleanly_without_none_recovery_crash(self) -> None:
         """A non-zero exit job that writes 0 output files MUST settle cleanly as FAILED (returning stderr

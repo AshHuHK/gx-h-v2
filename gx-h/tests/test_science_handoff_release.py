@@ -59,15 +59,15 @@ class ScienceHandoffRelease(unittest.TestCase):
         self.assertTrue(any("oxt_absent_at_c_terminus: expected no additional property; actual 'unknown'" in e for e in errors))
 
     def test_verified_default_attaches_and_binds_an_archived_target_spec(self):
-        scope = {"enabled": {FREEZE + "@1", FREEZE + "@2"}, "selectable": set(),
+        scope = {"enabled": {FREEZE + "@2", FREEZE + "@3"}, "selectable": set(),
                  "disabled": set(), "is_banned": lambda _: False}
         capability = version_routing.resolve_with_receipt(FREEZE, scope)[0]
-        self.assertEqual(capability, FREEZE + "@2")
-        self.assertEqual(version_routing.resolve_with_receipt(FREEZE + "@1", scope)[0], FREEZE + "@1")
+        self.assertEqual(capability, FREEZE + "@3")
+        self.assertEqual(version_routing.resolve_with_receipt(FREEZE + "@2", scope)[0], FREEZE + "@2")
         src = FIXTURE / "target-spec.json"
         with tempfile.TemporaryDirectory() as directory, closing(store.open_store(Path(directory) / "gx.db")) as conn:
             spec = {"project": "handoff", "mode": "goal", "objective": "Check the profile against the archived material.",
-                    "plugins": ["org.gx.eval-cards.macrocycle@1.4.0"], "capabilities": [capability],
+                    "plugins": ["org.gx.eval-cards.macrocycle@1.7.0"], "capabilities": [capability],
                     "input_files": [{"role": "target_spec", "path": str(src.resolve())}]}
             run = v6_goal.start(conn, spec, run_key="profile-attachment", current=None)["run_id"]
             data = json.loads(conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run,)).fetchone()[0])

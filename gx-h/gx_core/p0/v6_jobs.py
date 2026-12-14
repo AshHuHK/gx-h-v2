@@ -1335,12 +1335,13 @@ def _compile(conn, node, refs, *, graph_inputs=None):
     subscribed = (subscription or {}).get("subscribed", {})
     identity = method_identity(conn, node["run_id"], cap, method, entries, params, module_binding=local,
                                science_contract=binding.get("science_contract"))
+    method_manifest = method.get("manifest") if isinstance(method, dict) else None
     goal_plugins.check_method_verifier_closure(
-        conn, node["run_id"], cap, method.get("manifest") if isinstance(method, dict) else None, module_binding=local,
+        conn, node["run_id"], cap, method_manifest, module_binding=local,
     )
-    disable_reuse = capability_contract.manifest_disable_cross_node_reuse(method["manifest"])
+    disable_reuse = capability_contract.manifest_disable_cross_node_reuse(method_manifest)
     if identity["version"] == 2:
-        identity.update(_reuse_scope(conn, node, refs, identity, method_manifest=method["manifest"]))
+        identity.update(_reuse_scope(conn, node, refs, identity, method_manifest=method_manifest))
         # A branch-local digest alone can alias two distinct observation objects.
         # Pin both previews and replacements, so the same publication still reuses.
         if "private_branch" in identity and any(

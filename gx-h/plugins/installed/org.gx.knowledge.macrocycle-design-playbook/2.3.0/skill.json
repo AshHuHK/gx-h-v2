@@ -1,0 +1,41 @@
+{
+  "schema": "gx.knowledge-skill/1",
+  "reference": "macrocycle-design-playbook@2.3.0",
+  "category": "macrocycle_design",
+  "title": "GX Unified Macrocycle Hypothesis-Driven Design & Verification Playbook (2.3.0)",
+  "purpose": "Guide the autonomous Lead to explore competing macrocycle design hypotheses using bare capability names across unified gx_bio_entity generators, sequence designers, covalent bridges, Stage-1 QC, orthogonal cross-architecture refolders, consensus adjudication, and PyRosetta cyclic-aware interface physics.",
+  "inputs": [
+    "Prepared target structure and permitted TargetSpec from macrocycle-target-prep",
+    "Pre-registered evaluation criteria from eval-macrocycle-profile-freeze",
+    "Candidate cohorts from one or more complementary generators (rfd4-macrocycle-design, rfpeptides-macrocycle-design, macrocycle-boltzgen-generate, colabdesign-macrocycle-design)"
+  ],
+  "outputs": [
+    "Evidence-backed hypothesis comparison and iterative design trajectory using bare capability names",
+    "Cross-architecture adjudicated macrocycle candidates verified through macrocycle-stage1-filter, orthogonal refolding, eval-macrocycle-orthogonal-consensus, and eval-macrocycle-interface-developability"
+  ],
+  "instructions": [
+    "Formulate at least two competing structural hypotheses (e.g., distinct epitope sub-pockets, ring sizes, or independent generator architectures) and freeze criteria via eval-macrocycle-profile-freeze before generation; always call capabilities by bare names so version_routing resolves active verified releases.",
+    "Prepare target inputs with macrocycle-target-prep without mutating receptor coordinates or stripping binding-site context.",
+    "Compose generators and bridges freely according to hypothesis and chemistry: rfd4-macrocycle-design or rfpeptides-macrocycle-design paired with mpnn-sequence-design and rosetta-macrocycle-bridge; macrocycle-boltzgen-generate for end-to-end cyclic generation; or colabdesign-macrocycle-design for AF2-gradient cyclic design.",
+    "Screen every generated or bridged complex through macrocycle-stage1-filter to verify covalent closure geometry, receptor immutability, chirality, and forbidden-site clearance.",
+    "Validate surviving candidates across independent folding architectures: af2-macrocycle-cofold-eval for canonical L-AA head-to-tail macrocycles plus at least one non-AF2 / non-same-ecosystem orthogonal engine (protenix-20250630-macrocycle-cofold-eval, macrocycle-boltz2-cofold-eval, or af3-macrocycle-cofold-eval), adjudicating agreement with eval-macrocycle-orthogonal-consensus.",
+    "Score surviving complexes with eval-macrocycle-interface-developability (and optionally rosetta-interface-filter), pivot or run redesign cycles when evidence refutes a branch, and report honest verdicts separating computational evidence from experimental proof."
+  ],
+  "limitations": "Knowledge-only guidance granting no execution authority. Computational structure prediction and PyRosetta scoring never establish experimental binding affinity, permeability, stability, or synthesis yield.",
+  "aliases": [
+    "macrocycle-workflow-cards",
+    "wf-macrocycle-rfpeptides",
+    "wf-macrocycle-boltzgen",
+    "wf-macrocycle-rfd4",
+    "wf-macrocycle-colabdesign",
+    "wf-macrocycle-noncanonical",
+    "macrocycle-sop-v2.3"
+  ],
+  "source": {
+    "origin": "GX Unified Macrocycle Hypothesis-Driven Design & Verification Playbook 2.3.0",
+    "locator": "source.txt, sections 1-5",
+    "sha256": "e38d4f50f9222023b1ba8bf4002beb9970dcdfe62b1ba693b361a836ca78779d",
+    "char_start": 0,
+    "quote": "GX Unified Macrocycle Hypothesis-Driven Design & Verification Playbook (2.3.0)."
+  }
+}

@@ -1,0 +1,239 @@
+{
+  "entry_script": "job-scripts/rfd4_macrocycle_design_v2.py",
+  "manifest": {
+    "capability_id": "rfd4-macrocycle-design",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-rfd4-proteina",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--generate",
+        "{data.0}",
+        "--ccd-mirror",
+        "{data.1}",
+        "--weights",
+        "{weights.0}",
+        "--num-designs",
+        "{param.num_designs}",
+        "--length-min",
+        "{param.length_min}",
+        "--length-max",
+        "{param.length_max}",
+        "--nsteps",
+        "{param.nsteps}",
+        "--seed",
+        "{param.seed}",
+        "--recycle-strategy",
+        "{param.recycle_strategy}",
+        "--forbidden-clearance-angstrom={param.forbidden_clearance_angstrom}",
+        "--out",
+        "{out.dir}"
+      ],
+      "launch_env": {
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "HF_HUB_DISABLE_TELEMETRY": "1"
+      }
+    },
+    "parameter_defaults": {
+      "num_designs": 4,
+      "length_min": 0,
+      "length_max": 0,
+      "nsteps": 60,
+      "seed": 37,
+      "recycle_strategy": "medium/front_loaded",
+      "forbidden_clearance_angstrom": -1.0
+    },
+    "method_card": {
+      "family": "macrocycle_backbone_generation",
+      "objective": "Generate covalent cyclic macrocycle binders against any compliant protein target with RFdiffusion4 / RFD4-Proteina (PR #82 protocol), backed by unified gx_bio_entity + Gemmi and verified by org.gx.bio-verifier@2.0.0.",
+      "mechanism": "Binds target inputs via gx_bio_entity.prepare_target_inputs, constructs PR #82 annotated mmCIF inputs via AtomWorks, invokes offline rfd4-generate under a short (<70 char) TMPDIR, restores target numbering via Gemmi, verifies 0 receptor mutations and closure/chirality via gx_bio_entity.assess_complex, deduplicates cyclic shifts via canonical_cyclic_key, and emits strict gx.candidate_cohort/4 + top-candidate.cif + structures/.",
+      "estimator": "designs_generated counts RFD4 generated mmCIF files; distinct_entities counts Duval-canonical cyclic entities; closed_count counts distinct entities passing closing bond length and forbidden clearance checks; hotspots_conditioned counts matched target hotspots; best_closure_bond_angstrom reports top candidate raw closing bond length.",
+      "training_data_lineage": "Reuses the station's local RFD4-Proteina checkpoint bundle (weights_sha256 5b549dd61adb2f6c6b5cb95bda13f40f5e31556b4e6c755edc0ca6f011c68fb0) strictly offline. No local retraining.",
+      "applicable_domain": {
+        "target": {
+          "accepts": "Any compliant protein target structure in mmCIF or PDB format paired with a permitted gx.target_spec/1 or gx.target_spec/2.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seed"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-rfd4/1.4.0/job-scripts/rfd4_macrocycle_design_v2.py",
+      "sha256": "6b7e7acea347a4def23ef1363d5712d1c702f4cc9594bb0b5382de124af850a5"
+    },
+    "licence": "GX release source. RFdiffusion4 / RFD4-Proteina is a runtime dependency used offline via rfd4-generate.",
+    "licence_basis": "RFdiffusion4 / RFD4-Proteina is distributed by the Institute for Protein Design; its local checkpoint bundle and CCD mirror are used strictly offline.",
+    "resources": {
+      "cpu_threads": 2,
+      "wall_seconds": 1200,
+      "memory_mib": 16384,
+      "gpu": {
+        "scope": "generative_protein_design",
+        "memory_mib": 8192
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-weights/rfd4/model.safetensors",
+        "sha256": "5b549dd61adb2f6c6b5cb95bda13f40f5e31556b4e6c755edc0ca6f011c68fb0",
+        "bytes": 1742660596,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "weights_sha256 recorded inside the upstream RFD4-Proteina config.json."
+      }
+    ],
+    "required_data": [
+      "{env.prefix}/bin/rfd4-generate",
+      "{harness}/var/science-data/ccd-mirror"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "designs_generated": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/generated",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "distinct_entities": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/distinct_entities",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "closed_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "hotspots_conditioned": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/hotspots_conditioned",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "best_closure_bond_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/closure/bond_length_angstrom",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "top-candidate.cif",
+        "kind": "file:mmcif_structure",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "structures",
+        "kind": "dir:mmcif_structure",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "cohort-batch.json",
+        "kind": "file:generated_cohort",
+        "required": false,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure"
+        ]
+      }
+    ],
+    "limitations": "Needs an NVIDIA CUDA GPU under generative_protein_design and the local CCD mirror. Runs strictly offline with compile_lengths=null and short (<70 char) TMPDIR. Outputs require Stage-1 QC and orthogonal multi-engine refolding before promotion.",
+    "applicable_domain": {
+      "gx.method_contract/1": {
+        "verifier": {
+          "id": "org.gx.bio.structure_verifier/2",
+          "digest": "5ba25ac6f9f8627b4d348237715987cb2d77d82929eff55420600f2afe6cce42"
+        },
+        "runtime_dependencies": {
+          "requirements": {
+            "gemmi": ">=0.6.5",
+            "gx-bio-entity": ">=1.0.0",
+            "numpy": "*"
+          },
+          "content_digest_packages": [
+            "gx-bio-entity"
+          ]
+        }
+      },
+      "gx.science_handoff/1": {
+        "port_purposes": {
+          "structure": "general_downstream",
+          "target_spec": "audit_readonly",
+          "default": "general_downstream"
+        }
+      }
+    }
+  }
+}

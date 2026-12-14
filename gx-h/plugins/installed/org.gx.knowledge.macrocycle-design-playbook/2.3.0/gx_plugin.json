@@ -1,0 +1,16 @@
+{
+  "id": "org.gx.knowledge.macrocycle-design-playbook",
+  "version": "2.3.0",
+  "api_version": "1.0",
+  "kind": "knowledge",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "macrocycle-workflow-cards,wf-macrocycle-rfpeptides,wf-macrocycle-boltzgen,wf-macrocycle-rfd4,wf-macrocycle-colabdesign,wf-macrocycle-noncanonical,大环肽设计指南,环肽自主科研指南",
+    "gx_capability_tags": "macrocycle_design,hypothesis_driven_research,workflow_composition,eval_card,af2_cyclic,colabdesign,rfpeptides,boltzgen,rfd4,protenix,anti_circular_validation,playbook",
+    "gx_capability_tags_zh": "大环肽设计,环肽设计,假设驱动科研,工作流自由组装,评测卡,正交复折叠,防循环验证"
+  },
+  "description": "GX Unified Macrocycle Hypothesis-Driven Design & Verification Playbook (2.3.0): uses bare capability names resolved via single-chain version_routing.json so the autonomous Lead composes competing hypotheses, freely selects generators/bridges/refolders, adapts when evidence refutes a branch, and verifies candidates through the unified gx_bio_entity science layer."
+}

@@ -1,0 +1,32 @@
+GX Unified Macrocycle Hypothesis-Driven Design & Verification Playbook (2.3.0).
+
+1. Hypothesis-Driven Autonomous Exploration (No Rigid Preset Pipeline).
+Treat macrocycle design as an open scientific investigation rather than a fixed script. Always invoke tools by their BARE capability names (GX version_routing automatically resolves each bare name to the active verified version and records an immutable receipt):
+- Propose at least two distinct, falsifiable structural hypotheses before launching design jobs (e.g., different target epitope sub-pockets, ring size regimes, or generative model families such as RFD4-Proteina, RFpeptides, BoltzGen, and ColabDesign / AfCycDesign).
+- Use GX research_effort (quick | medium | deep) as a resource-proportional planning hint, while remaining free to pivot, prune failing branches, or recycle winning scaffolds based on real observed measurements.
+- Whenever a measurement contradicts a hypothesis (poor closure geometry, forbidden-site clash, low ipTM, high receptor-aligned pose RMSD, or poor PyRosetta interface energetics), update the research plan explicitly and pivot rather than forcing a weak candidate forward.
+
+2. Unified Target Preparation & Pre-Registration.
+- Prepare the receptor structure and permitted TargetSpec via macrocycle-target-prep (preserving original author numbering, insertion codes, and chain roles without altering receptor coordinates).
+- Freeze acceptance criteria before generation using eval-macrocycle-profile-freeze (selecting the chemistry-appropriate profile: macrocycle_strict_rfpeptides, macrocycle_colabdesign_antigaming, macrocycle_monomer_afcycdesign, or macrocycle_noncanonical_boltz2_protenix).
+
+3. Composable Generation & Sequence/Bridge Building Blocks (Bare Capability Names).
+- rfd4-macrocycle-design: RFdiffusion4 / RFD4-Proteina covalent cyclic binder generation with hotspot conditioning (pair with mpnn-sequence-design + rosetta-macrocycle-bridge for sequence optimization and covalent closure relaxation).
+- rfpeptides-macrocycle-design: RFdiffusion cyclic backbone diffusion preserving physical chain breaks and exact target residue numbering (pair with mpnn-sequence-design + rosetta-macrocycle-bridge).
+- macrocycle-boltzgen-generate: BoltzGen end-to-end cyclic peptide generation and inverse folding (shares the Boltz ecosystem with Boltz-2; orthogonal validation requires non-Boltz refolders).
+- colabdesign-macrocycle-design: ColabDesign / AfCycDesign AF2 cyclic-offset backpropagation (supports cyclic_binder_hallucination, cyclic_monomer_hallucination, and cyclic_fixbb_redesign; requires cross-weight AF2 holdout AND at least one non-AF2 orthogonal refolder).
+- mpnn-sequence-design: Receptor-locked ProteinMPNN sequence redesign onto macrocycle backbones.
+- rosetta-macrocycle-bridge: PyRosetta covalent head-to-tail PeptideCyclizeMover relaxation with immutable receptor chains.
+
+4. Unified Stage-1 QC, Cross-Architecture Refolding & Physics Verification.
+- Stage-1 Structural & Chemical QC: macrocycle-stage1-filter audits covalent closure bond lengths, OXT absence, L/D stereochemistry, receptor conservation, and forbidden-site clearance via unified gx_bio_entity + Gemmi.
+- Primary Canonical L-AA Refolder: af2-macrocycle-cofold-eval (cyclic relative-position offset, empty peptide MSA, automatic cross-weight holdout for AF2-family parents; refuses D-AA / non-canonical inputs cleanly so they route to explicit-bond engines).
+- Independent Non-AF2 Orthogonal Refolders: protenix-20250630-macrocycle-cofold-eval (explicit covalent_bonds closure), macrocycle-boltz2-cofold-eval (explicit Boltz-2 cyclic/modification schema), and af3-macrocycle-cofold-eval (AlphaFold 3 covalent bond closure).
+- Cross-Architecture Consensus Adjudication: eval-macrocycle-orthogonal-consensus measures direct receptor-aligned inter-model ligand RMSD and enforces tri-state lineage orthogonality (BoltzGen + Boltz-2 share the Boltz ecosystem and do not count as cross-architecture independent).
+- Cyclic-Aware Interface Physics & Developability: eval-macrocycle-interface-developability (fixed-backbone sidechain FastRelax + symmetric ref2015 InterfaceAnalyzerMover + ShapeComplementarity + SAP + DAlphaBall BuriedUnsatHbonds) and rosetta-interface-filter (BindCraft interface physics). Keep globular protein binders isolated on eval-protein-binder-standard.
+
+5. Scientific Integrity Guardrails.
+- Never supply MSA for de novo cyclic peptide chains; use receptor templates or verified receptor MSA only.
+- Never claim cross-architecture orthogonality from same-ecosystem pairs (e.g., BoltzGen/NACraft with Boltz-2, or ColabDesign with AF2 alone).
+- Never proxy D-amino acids or non-canonical linkers to L-amino acids silently; preserve honest INSUFFICIENT_EVIDENCE verdicts when an engine cannot natively represent the chemistry.
+- Always distinguish computational metrics (closure geometry, ipTM, pLDDT, pose RMSD, Rosetta ddG) from experimental binding affinity or developability.

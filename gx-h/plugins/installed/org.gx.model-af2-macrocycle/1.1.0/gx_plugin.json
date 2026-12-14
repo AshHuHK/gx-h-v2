@@ -1,0 +1,35 @@
+{
+  "id": "org.gx.model-af2-macrocycle",
+  "version": "1.1.0",
+  "api_version": "1.0",
+  "kind": "tool_provider",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0.0",
+  "dependencies": [
+    {
+      "id": "org.gx.bio-verifier",
+      "version": "2.0.0"
+    }
+  ],
+  "extensions": [
+    {
+      "id": "af2-macrocycle-cofold-eval",
+      "contract": "capability",
+      "version": "5.0"
+    },
+    {
+      "id": "af2-macrocycle-cofold-eval@5",
+      "contract": "goal_method",
+      "version": "5.0"
+    }
+  ],
+  "description": "Unified AlphaFold 2.3.2 cyclic-offset macrocycle refolder & interface evaluator backed by PEP 660 gx_bio_entity + Gemmi (zero gx_struct_math) and verified by org.gx.bio-verifier@2.0.0.",
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "AF2 cyclic refold,AlphaFold2 macrocycle,AF2环肽复折叠,AF2大环肽共折叠评估,环化偏移复折叠",
+    "gx_capability_tags": "alphafold2,af2_cyclic,macrocycle_cofold_eval,orthogonal_structure_validation,macrocycle_design,cyclic_peptide",
+    "gx_capability_tags_zh": "AF2环肽复折叠,AlphaFold2环化共折叠,大环肽正交验证",
+    "gx_required_governed_roles": "target_spec,evaluation_criteria",
+    "gx_science_io": "structure + gx.target_spec/1|2 + optional evaluation_criteria + optional parent_cohort -> gx.candidate_cohort/4 + refolded-complex.cif + interface-metrics.json"
+  }
+}

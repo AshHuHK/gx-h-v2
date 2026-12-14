@@ -48,23 +48,23 @@ def _load_module(name: str, path: Path):
 class TestEC4V6InterfaceDevelopability(unittest.TestCase):
     def test_01_plugin_registered_verified_signed_handoff_and_old_versions_retired(self) -> None:
         cat = Catalog.current(include_archived=True)
-        pkg_v6 = cat.verified(("org.gx.eval-cards.macrocycle", "1.6.1"))
-        self.assertEqual(pkg_v6.manifest.version, "1.6.1")
-        self.assertFalse(cat.method_archived(("org.gx.eval-cards.macrocycle", "1.6.1"), "eval-macrocycle-interface-developability@6"))
+        pkg_v7 = cat.verified(("org.gx.eval-cards.macrocycle-rosetta", "1.0.0"))
+        self.assertEqual(pkg_v7.manifest.version, "1.0.0")
+        self.assertFalse(cat.method_archived(("org.gx.eval-cards.macrocycle-rosetta", "1.0.0"), "eval-macrocycle-interface-developability@7"))
         # Prior releases remain archived and restorable by frozen digest, never granted to fresh scopes.
-        for pkg_ver, cap_ver in (("1.6.0", "@5"), ("1.4.1", "@4"), ("1.1.0", "@2"), ("1.0.0", "@1")):
+        for pkg_ver, cap_ver in (("1.6.1", "@6"), ("1.6.0", "@5"), ("1.4.1", "@4"), ("1.1.0", "@2"), ("1.0.0", "@1")):
             self.assertTrue(
                 cat.method_archived(("org.gx.eval-cards.macrocycle", pkg_ver), f"eval-macrocycle-interface-developability{cap_ver}")
             )
 
         scope = capability_views.freeze_scope({"capability_collections": ["macrocycle_design"]})
         granted = {row["method"] for row in scope["capability_options"]}
-        self.assertIn("eval-macrocycle-interface-developability@6", granted)
-        for old in ("@1", "@2", "@3", "@4", "@5"):
+        self.assertIn("eval-macrocycle-interface-developability@7", granted)
+        for old in ("@1", "@2", "@3", "@4", "@5", "@6"):
             self.assertNotIn(f"eval-macrocycle-interface-developability{old}", granted)
 
-        # Frozen historical runs still restore @5 and @4 cleanly via their exact saved digests.
-        for archived_ref in ("eval-macrocycle-interface-developability@5", "eval-macrocycle-interface-developability@4"):
+        # Frozen historical runs still restore @6, @5 and @4 cleanly via their exact saved digests.
+        for archived_ref in ("eval-macrocycle-interface-developability@6", "eval-macrocycle-interface-developability@5", "eval-macrocycle-interface-developability@4"):
             saved, = frozen_options(archived_ref)
             restored = goal._discover(
                 [archived_ref],
@@ -73,12 +73,13 @@ class TestEC4V6InterfaceDevelopability(unittest.TestCase):
             )
             self.assertEqual(restored[archived_ref][0].pin.digest, saved["provider_digest"])
 
-        # Version routing points to @6 under both default (flag OFF) and formal routing.
+        # Version routing points to @7 under both default (flag OFF) and formal routing.
         decl = version_routing.family_declaration("eval-macrocycle-interface-developability")
-        self.assertEqual(decl["verified_default"], "eval-macrocycle-interface-developability@6")
+        self.assertEqual(decl["verified_default"], "eval-macrocycle-interface-developability@7")
         self.assertEqual(
             decl["ordered_fallbacks"],
             (
+                "eval-macrocycle-interface-developability@6",
                 "eval-macrocycle-interface-developability@5",
                 "eval-macrocycle-interface-developability@4",
                 "eval-macrocycle-interface-developability@3",
@@ -92,7 +93,7 @@ class TestEC4V6InterfaceDevelopability(unittest.TestCase):
                 fresh_scope,
                 flag_overrides={"enable_formal_version_routing": formal},
             )
-            self.assertEqual(resolved, "eval-macrocycle-interface-developability@6")
+            self.assertEqual(resolved, "eval-macrocycle-interface-developability@7")
             self.assertIsNone(refusal)
 
         # @6 uses signed gx.science_handoff/1 port_purposes — NO hardcoded row needed in VERSIONED_PORT_METADATA!
@@ -133,7 +134,7 @@ class TestEC4V6InterfaceDevelopability(unittest.TestCase):
         granted = {row["method"] for row in fresh["capability_options"]}
         self.assertIn("colabfold-af2-fold@1", granted)
         for name, prior, current in (
-            ("eval-macrocycle-orthogonal-consensus", "4", "5"),
+            ("eval-macrocycle-orthogonal-consensus", "5", "6"),
             ("eval-protein-binder-standard", "4", "5"),
             ("colabfold-mmseqs-search", "1", "2"),
         ):
@@ -158,13 +159,13 @@ class TestEC4V6InterfaceDevelopability(unittest.TestCase):
 
     def test_02_catalog_taxonomy_and_goal_binding_parameters(self) -> None:
         by_cap = {m["capability_version"]: m for m in catalog_index.installed_methods(registered_only=True)}
-        card = by_cap["eval-macrocycle-interface-developability@6"]
-        self.assertEqual(card["provider"], "org.gx.eval-cards.macrocycle@1.6.1")
+        card = by_cap["eval-macrocycle-interface-developability@7"]
+        self.assertEqual(card["provider"], "org.gx.eval-cards.macrocycle-rosetta@1.0.0")
         self.assertIn("evaluation", card["views"])
-        self.assertEqual(card["selection_weight"], 93)
+        self.assertEqual(card["selection_weight"], 88)
         self.assertEqual(card["selection_tier"], "primary_eval_card")
         self.assertIn("cyclic_peptide", card["object_tags"])
-        self.assertEqual(card["eval_card"]["id"], "eval-macrocycle-interface-developability@6")
+        self.assertTrue(card["eval_card"]["cannot_override_pose_rmsd_failure"])
 
         plugin_mod = _load_module("ec4_v6_plugin_ut", EC4_V6_DIR / "plugin.py")
         bound_inputs, bound_params = plugin_mod.bind(None, "eval-macrocycle-interface-developability@6", ["s1", "t1"], {})
@@ -256,7 +257,7 @@ class TestEC4V6InterfaceDevelopability(unittest.TestCase):
 
     def test_04_cli_plugin_verify_passes_for_1_6_1_with_zero_undeclared_ports(self) -> None:
         proc = subprocess.run(
-            [sys.executable, "-B", str(ROOT / "bin/gx-p0"), "plugin", "verify", "org.gx.eval-cards.macrocycle@1.6.1"],
+            [sys.executable, "-B", str(ROOT / "bin/gx-p0"), "plugin", "verify", "org.gx.eval-cards.macrocycle-rosetta@1.0.0"],
             capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

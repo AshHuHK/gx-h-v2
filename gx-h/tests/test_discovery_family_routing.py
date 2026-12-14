@@ -73,8 +73,8 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
 
         skill_refs = [item["ref"] for item in summary["top_skills"]]
         pb_refs = [ref for ref in skill_refs if ref.startswith("macrocycle-design-playbook@")]
-        self.assertEqual(pb_refs, ["macrocycle-design-playbook@2.2.0"], f"Unexpected top_skills={skill_refs}")
-        self.assertEqual(skill_refs[0], "macrocycle-design-playbook@2.2.0")
+        self.assertEqual(pb_refs, ["macrocycle-design-playbook@2.3.0"], f"Unexpected top_skills={skill_refs}")
+        self.assertEqual(skill_refs[0], "macrocycle-design-playbook@2.3.0")
 
         method_refs = [item["ref"] for item in summary["top_ready_methods"]]
         method_families = [ref.rpartition("@")[0] if "@" in ref else ref for ref in method_refs]
@@ -111,10 +111,10 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
     def test_03_broad_queries_return_compact_family_representatives_and_complete_pagination(self):
         conn, run_id, brief, _ = self._open_gabarap_run()
         expected_four = {
-            "macrocycle-boltz2-cofold-eval@7",
+            "macrocycle-boltz2-cofold-eval@8",
             version_routing.family_declaration("macrocycle-stage1-filter")["verified_default"],
-            "macrocycle-target-prep@5",
-            "macrocycle-design-playbook@2.2.0",
+            "macrocycle-target-prep@6",
+            "macrocycle-design-playbook@2.3.0",
         }
 
         q_obj = v62_catalog.query(
@@ -161,8 +161,8 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         self.assertEqual(len(all_paged_refs), q_broad["total"])
 
         # Exact single-card lookup retains full detail fields.
-        detail = v62_catalog.query(conn, run_id, brief, {"reference": "macrocycle-boltz2-cofold-eval@7"})
-        self.assertEqual(detail["reference"], "macrocycle-boltz2-cofold-eval@7")
+        detail = v62_catalog.query(conn, run_id, brief, {"reference": "macrocycle-boltz2-cofold-eval@8"})
+        self.assertEqual(detail["reference"], "macrocycle-boltz2-cofold-eval@8")
         self.assertEqual(detail["version_status"], "verified_default")
         self.assertIn("input_coverage", detail)
         self.assertIn("input_slot_specs", detail)
@@ -173,7 +173,7 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
     def test_new_run_can_read_a_retired_card_and_select_its_registered_successor(self):
         conn, run_id, brief, inputs = self._open_gabarap_run()
         retired = "macrocycle-boltz2-cofold-eval@4"
-        current = "macrocycle-boltz2-cofold-eval@7"
+        current = "macrocycle-boltz2-cofold-eval@8"
         grants = capability_views.goal_options(inputs)
         self.assertNotIn(retired, grants)
         self.assertIn(current, grants)
@@ -201,7 +201,7 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
                 conn, run_id, brief, _ = self._open_gabarap_run(past=saved)
                 card = v62_catalog.query(conn, run_id, brief, {"reference": ref})
                 self.assertEqual((card["status"], card["version_status"]), (scope_status, version_status))
-                self.assertEqual(card["verified_default_version"], "macrocycle-boltz2-cofold-eval@7")
+                self.assertEqual(card["verified_default_version"], "macrocycle-boltz2-cofold-eval@8")
 
     def test_missing_default_does_not_reintroduce_retired_fallbacks(self):
         cases = {
@@ -241,7 +241,7 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
     def test_registered_cofold_cards_show_the_input_forms_their_workers_accept(self):
         from gx_core.capabilities import shipped
         from gx_core.plugins import goal
-        for ref in ("macrocycle-boltz2-cofold-eval@6", "macrocycle-boltz2-cofold-eval@7"):
+        for ref in ("macrocycle-boltz2-cofold-eval@8", "af2-macrocycle-cofold-eval@5"):
             with self.subTest(ref=ref):
                 card = next(row for row in catalog_index.installed_methods(registered_only=True)
                             if row["capability_version"] == ref)
@@ -256,7 +256,8 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
                     values = roles[:count]
                     method.validate(None, ref, values, defaults, producers=[])
                     bound, _ = method.bind(None, ref, values, defaults)
-                    self.assertEqual([bound[name] for name in roles], values + ["target_spec"] * (4 - count))
+                    self.assertEqual([bound[name] for name in values], values)
+                    self.assertEqual(set(bound), set(values))
 
     def test_04_exact_legacy_lookup_reports_verified_default_and_preserves_explicit_pin(self):
         conn, run_id, brief, _ = self._open_gabarap_run(
@@ -267,13 +268,13 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         self.assertEqual(detail_v4["provider"], "org.gx.macrocycle-cofold-eval@1.2.1")
         self.assertEqual(detail_v4["status"], "selectable")
         self.assertEqual(detail_v4["version_status"], "superseded")
-        self.assertEqual(detail_v4["verified_default_version"], "macrocycle-boltz2-cofold-eval@7")
+        self.assertEqual(detail_v4["verified_default_version"], "macrocycle-boltz2-cofold-eval@8")
         self.assertEqual(detail_v4["verified_default_status"], "selectable")
 
         # Exact version string passed via `query=` is preserved verbatim, not collapsed away.
         exact_q = v62_catalog.query(conn, run_id, brief, {"query": "macrocycle-boltz2-cofold-eval@4", "limit": 5})
         self.assertEqual(exact_q["items"][0]["reference"], "macrocycle-boltz2-cofold-eval@4")
-        self.assertEqual(exact_q["items"][0]["verified_default_version"], "macrocycle-boltz2-cofold-eval@7")
+        self.assertEqual(exact_q["items"][0]["verified_default_version"], "macrocycle-boltz2-cofold-eval@8")
 
         # Quarantined version lookup exposes quarantined status + verified default.
         detail_s1_v5 = v62_catalog.query(conn, run_id, brief, {"reference": "macrocycle-stage1-filter@5"})
@@ -353,18 +354,18 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         self.assertEqual(b2["reference"], "macrocycle-boltz2-cofold-eval@4")
         self.assertEqual(b2["status"], "selectable")
         self.assertEqual(b2["version_status"], "superseded")
-        self.assertEqual(b2["verified_default_version"], "macrocycle-boltz2-cofold-eval@7")
+        self.assertEqual(b2["verified_default_version"], "macrocycle-boltz2-cofold-eval@8")
         self.assertEqual(b2["verified_default_status"], "catalog_only")
 
-        # Exact lookup of @7 in R1 scope still shows status=catalog_only.
-        exact_v7 = study.call(
+        # Exact lookup of @8 in R1 scope still shows status=catalog_only.
+        exact_v8 = study.call(
             sub_actor,
             v62_native.QUERY,
-            {"kind": "method", "reference": "macrocycle-boltz2-cofold-eval@7"},
-            "r1-v7-detail",
+            {"kind": "method", "reference": "macrocycle-boltz2-cofold-eval@8"},
+            "r1-v8-detail",
         )
-        self.assertEqual(exact_v7["status"], "catalog_only")
-        self.assertEqual(exact_v7["version_status"], "verified_default")
+        self.assertEqual(exact_v8["status"], "catalog_only")
+        self.assertEqual(exact_v8["version_status"], "verified_default")
 
         # Formal gx_query_catalog tool call with object_tag works end-to-end through native dispatch!
         native_tag = study.call(
@@ -374,21 +375,21 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
             "lead-native-objtag",
         )
         refs = {it["reference"] for it in native_tag["items"]}
-        self.assertIn("macrocycle-boltz2-cofold-eval@7", refs)
-        self.assertIn("macrocycle-design-playbook@2.2.0", refs)
+        self.assertIn("macrocycle-boltz2-cofold-eval@8", refs)
+        self.assertIn("macrocycle-design-playbook@2.3.0", refs)
 
     def test_06_fallback_selected_when_verified_default_unavailable_in_scope(self):
-        conn, run_id, brief, inputs = self._open_gabarap_run()
-        # Simulate @7 missing from installed snapshot (e.g. unavailable/uninstalled): @6 fallback wins,
+        conn, run_id, brief, inputs = self._open_gabarap_run(past=("macrocycle-boltz2-cofold-eval@7",))
+        # Simulate @8 missing from installed snapshot: @7 fallback wins,
         # and verified_default_status truthfully reports "unavailable".
-        orig_methods = catalog_index._snapshot().methods
-        without_v7 = tuple(m for m in orig_methods if m.get("capability_version") != "macrocycle-boltz2-cofold-eval@7")
-        with patch.object(catalog_index, "installed_methods", return_value=without_v7):
+        orig_methods = catalog_index.installed_methods(registered_only=False)
+        without_v8 = tuple(m for m in orig_methods if m.get("capability_version") != "macrocycle-boltz2-cofold-eval@8")
+        with patch.object(catalog_index, "installed_methods", return_value=without_v8):
             res = v62_catalog.query(conn, run_id, brief, {"kind": "method", "query": "boltz2 macrocycle cofold", "limit": 10})
         b2 = next(it for it in res["items"] if it["reference"].startswith("macrocycle-boltz2-cofold-eval@"))
-        self.assertEqual(b2["reference"], "macrocycle-boltz2-cofold-eval@6")
+        self.assertEqual(b2["reference"], "macrocycle-boltz2-cofold-eval@7")
         self.assertEqual(b2["version_status"], "verified_fallback")
-        self.assertEqual(b2["verified_default_version"], "macrocycle-boltz2-cofold-eval@7")
+        self.assertEqual(b2["verified_default_version"], "macrocycle-boltz2-cofold-eval@8")
         self.assertEqual(b2["verified_default_status"], "unavailable")
 
     def _open_enzyme_run(self):
@@ -610,7 +611,7 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         self.assertEqual(len(walked), total)
         # AF2 takes at most 1 slot in the opening page instead of 4 duplicate versions.
         af2_first15 = [ref for ref in first15 if ref.startswith("af2-macrocycle-cofold-eval@")]
-        self.assertEqual(af2_first15, ["af2-macrocycle-cofold-eval@4"])
+        self.assertEqual(af2_first15, ["af2-macrocycle-cofold-eval@5"])
 
         # No versioned (kind, family, proposal_ref) appears with >1 distinct version across all pages.
         versions_by_family: dict[tuple[str, str, str], set[str]] = {}
@@ -631,7 +632,7 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         # Formal entry checks for CJK compound phrase and cross-lingual full-text recall.
         tp_res = v62_catalog.query(conn, run_id, brief, {"kind": "all", "query": "環肽靶點的設計", "limit": 15})
         tp_refs = [it["reference"] for it in tp_res["items"] if it["reference"].startswith("macrocycle-target-prep@")]
-        self.assertEqual(tp_refs, ["macrocycle-target-prep@5"])
+        self.assertEqual(tp_refs, ["macrocycle-target-prep@6"])
 
         ft_res = v62_catalog.query(conn, run_id, brief, {"kind": "all", "query": "全文", "limit": 15})
         self.assertGreaterEqual(ft_res["total"], 7)

@@ -1,0 +1,35 @@
+{
+  "id": "org.gx.macrocycle-cofold-eval",
+  "version": "1.4.0",
+  "api_version": "1.0",
+  "kind": "tool_provider",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0.0",
+  "dependencies": [
+    {
+      "id": "org.gx.bio-verifier",
+      "version": "2.0.0"
+    }
+  ],
+  "extensions": [
+    {
+      "id": "macrocycle-boltz2-cofold-eval",
+      "contract": "capability",
+      "version": "8.0"
+    },
+    {
+      "id": "macrocycle-boltz2-cofold-eval@8",
+      "contract": "goal_method",
+      "version": "8.0"
+    }
+  ],
+  "description": "Unified Boltz-2 topology-preserving cyclic macrocycle co-folding and interface evaluator backed by PEP 660 gx_bio_entity + Gemmi (zero gx_struct_math) and verified by org.gx.bio-verifier@2.0.0.",
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "Boltz-2 macrocycle cofold,Boltz2 cyclic refold,Boltz-2环肽复折叠,Boltz2共折叠评估,大环肽正交复折叠",
+    "gx_capability_tags": "boltz2,macrocycle_cofold_eval,orthogonal_structure_validation,macrocycle_design,cyclic_peptide,structure_prediction",
+    "gx_capability_tags_zh": "Boltz2环肽复折叠,大环肽共折叠评估,正交结构验证,拓扑保持复折叠",
+    "gx_required_governed_roles": "target_spec,evaluation_criteria",
+    "gx_science_io": "structure + gx.target_spec/1|2 + optional evaluation_criteria + optional parent_cohort -> gx.candidate_cohort/4 + refolded-complex.cif + interface-metrics.json"
+  }
+}

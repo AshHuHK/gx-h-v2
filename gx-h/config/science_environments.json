@@ -262,6 +262,15 @@
       ]
     },
     {
+      "mount": "science-envs/ligandmpnn",
+      "source": "${GX_CONDA_ROOT}/ligandmpnn",
+      "kind": "environment",
+      "purpose": "Foreign torch/ProteinMPNN/LigandMPNN worker interpreter invoked by the control-plane-python gx_bio_entity wrapper (mpnn-sequence-design@4) with host-enforced disable_cross_node_reuse and worker self-observation.",
+      "expect": [
+        "bin/python"
+      ]
+    },
+    {
       "mount": "archival-af3/weights",
       "source": "${GX_DATA_ROOT}/code/alphafold3_weights",
       "kind": "weights",

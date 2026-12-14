@@ -1,0 +1,64 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "af2-macrocycle-cofold-eval@5": {
+      "plugin_category": "method_model",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_structure_prediction",
+      "step_purposes": [
+        "orthogonal_structure_validation",
+        "macrocycle_cofold_evaluation",
+        "cross_weight_holdout_verification"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "orthogonal_macrocycle_refolding",
+          "task_zh": "AF2环化偏移环肽共折叠评估"
+        },
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_cofold_validation",
+          "task_zh": "环肽共折叠结构验证"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "環肽",
+        "alphafold2",
+        "af2_cyclic",
+        "orthogonal_validation"
+      ],
+      "produces": {
+        "entity_type": "refolded_cyclic_peptide_complex",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_complex",
+        "supports_covalent_closure": true
+      },
+      "selection_weight": 100,
+      "selection_tier": "primary_default",
+      "extra_aliases": [
+        "复折叠",
+        "復折疊"
+      ],
+      "optional_input_roles": [
+        "evaluation_criteria",
+        "parent_cohort"
+      ]
+    }
+  }
+}

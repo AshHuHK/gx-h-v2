@@ -35,12 +35,13 @@
       ]
     },
     "af2-macrocycle-cofold-eval": {
-      "default_when_flag_off": "af2-macrocycle-cofold-eval@4",
-      "candidate_newer_version": "af2-macrocycle-cofold-eval@4",
+      "default_when_flag_off": "af2-macrocycle-cofold-eval@5",
+      "candidate_newer_version": "af2-macrocycle-cofold-eval@5",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "Checks the final binder request against its bound parent before AF2 prediction.",
+      "verification_summary": "Unified AF2 cyclic-offset macrocycle refolder over PEP 660 gx_bio_entity + Gemmi, verified by org.gx.bio-verifier@2.0.0.",
       "verified_versions": [
+        "af2-macrocycle-cofold-eval@5",
         "af2-macrocycle-cofold-eval@4",
         "af2-macrocycle-cofold-eval@3",
         "af2-macrocycle-cofold-eval@2",
@@ -62,25 +63,19 @@
       ]
     },
     "macrocycle-closure-check": {
-      "candidate_newer_version": "macrocycle-closure-check@4",
-      "compatibility_confirmed": true,
-      "verification_summary": "Resolves explicit target chains before measuring the closure and reports missing chains as unassessed.",
+      "compatibility_confirmed": false,
       "historical_bindings_preserved": true,
-      "default_when_flag_off": "macrocycle-closure-check@4",
-      "verified_versions": [
-        "macrocycle-closure-check@4",
-        "macrocycle-closure-check@3",
-        "macrocycle-closure-check@2",
-        "macrocycle-closure-check@1"
-      ]
+      "superseded_by": "macrocycle-stage1-filter",
+      "verification_summary": "Retired legacy macrocycle-closure-check@1..@4 superseded by unified macrocycle-stage1-filter@9 backed by PEP 660 gx_bio_entity; historical explicit pins remain replayable via archived_plugins."
     },
     "macrocycle-boltz2-cofold-eval": {
-      "default_when_flag_off": "macrocycle-boltz2-cofold-eval@7",
-      "candidate_newer_version": "macrocycle-boltz2-cofold-eval@7",
+      "default_when_flag_off": "macrocycle-boltz2-cofold-eval@8",
+      "candidate_newer_version": "macrocycle-boltz2-cofold-eval@8",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "Checks a committed parent against the serialized model request before prediction.",
+      "verification_summary": "Unified Boltz-2 cyclic macrocycle co-folding evaluator over PEP 660 gx_bio_entity + Gemmi, verified by org.gx.bio-verifier@2.0.0.",
       "verified_versions": [
+        "macrocycle-boltz2-cofold-eval@8",
         "macrocycle-boltz2-cofold-eval@7",
         "macrocycle-boltz2-cofold-eval@6",
         "macrocycle-boltz2-cofold-eval@5"
@@ -109,17 +104,18 @@
       ]
     },
     "eval-macrocycle-profile-freeze": {
-      "default_when_flag_off": true,
-      "candidate_newer_version": "eval-macrocycle-profile-freeze@2",
+      "default_when_flag_off": "eval-macrocycle-profile-freeze@3",
+      "candidate_newer_version": "eval-macrocycle-profile-freeze@3",
       "compatibility_confirmed": true,
-      "verification_summary": "Registers and binds the existing profiles with explicit empty weights and required_data.",
+      "verification_summary": "Unified pure-CPU macrocycle evaluation criteria freezer citing bare capability names.",
       "historical_bindings_preserved": true,
       "verified_versions": [
+        "eval-macrocycle-profile-freeze@3",
         "eval-macrocycle-profile-freeze@2"
       ]
     },
     "eval-macrocycle-orthogonal-consensus": {
-      "candidate_newer_version": "eval-macrocycle-orthogonal-consensus@5",
+      "candidate_newer_version": "eval-macrocycle-orthogonal-consensus@6",
       "compatibility_confirmed": true,
       "quarantined_versions": [
         "eval-macrocycle-orthogonal-consensus@1"
@@ -130,10 +126,11 @@
           "reference_spread_proxy_not_direct_rmsd: @1 compares scalar pose_rmsd spread instead of direct receptor-aligned inter-model ligand RMSD(A,B)."
         ]
       },
-      "verification_summary": "Whole-ligand consensus uses declared chain roles and complete receptor-aligned ligand coverage. Partial coordinates remain a diagnostic reading. The computed summary declares derived analysis.",
+      "verification_summary": "Unified pure-CPU orthogonal pose consensus card backed by gx_bio_entity + sanctioned sibling_job_output (zero ctx._conn, zero gx_struct_math).",
       "historical_bindings_preserved": true,
-      "default_when_flag_off": "eval-macrocycle-orthogonal-consensus@5",
+      "default_when_flag_off": "eval-macrocycle-orthogonal-consensus@6",
       "verified_versions": [
+        "eval-macrocycle-orthogonal-consensus@6",
         "eval-macrocycle-orthogonal-consensus@5",
         "eval-macrocycle-orthogonal-consensus@4",
         "eval-macrocycle-orthogonal-consensus@3",
@@ -141,12 +138,13 @@
       ]
     },
     "eval-macrocycle-interface-developability": {
-      "candidate_newer_version": "eval-macrocycle-interface-developability@6",
+      "candidate_newer_version": "eval-macrocycle-interface-developability@7",
       "compatibility_confirmed": true,
-      "verification_summary": "Applies cyclic topology before fixed-backbone sidechain FastRelax (0.0 A backbone drift), symmetric InterfaceAnalyzerMover packing (pack_input + pack_separated) under pure ref2015, and DAlphaBall BuriedUnsatHbonds; declares outputs[].nature='analysis' (derived_analysis, not experimental_measurement) and signed gx.science_handoff/1 port purposes.",
+      "verification_summary": "Dedicated PyRosetta cyclic-aware macrocycle interface & developability card backed by gx_bio_entity + Gemmi.",
       "historical_bindings_preserved": true,
-      "default_when_flag_off": "eval-macrocycle-interface-developability@6",
+      "default_when_flag_off": "eval-macrocycle-interface-developability@7",
       "verified_versions": [
+        "eval-macrocycle-interface-developability@7",
         "eval-macrocycle-interface-developability@6",
         "eval-macrocycle-interface-developability@5",
         "eval-macrocycle-interface-developability@4",
@@ -190,7 +188,7 @@
       "historical_bindings_preserved": true
     },
     "mpnn-sequence-design": {
-      "candidate_newer_version": "mpnn-sequence-design@3",
+      "candidate_newer_version": "mpnn-sequence-design@4",
       "legacy_verified_version": "mpnn-sequence-design@2",
       "compatibility_confirmed": true,
       "quarantined_versions": [
@@ -201,35 +199,40 @@
           "receptor_chain_unmasked_rewrite: @1 defaulted to redesigning all chains when binder role omitted (1QYS 49/92 and 50/92 receptor mutations) and emitted slash-delimited seqA/seqB without receptor immutability checks."
         ]
       },
-      "verification_summary": "mpnn-sequence-design@3 (org.gx.seq-mpnn@1.2.0) aligns TargetSpec fixed_residues[].number + scheme=author crosswalk, blocks missing designable chain mapping pre-dispatch (0 jobs), and supports single-chain design; @1 is quarantined for unpinned new tasks while explicit @1/@2 pins remain replayable.",
+      "verification_summary": "Unified control-plane Gemmi + gx_bio_entity ProteinMPNN wrapper with worker self-observation and host disable_cross_node_reuse.",
       "historical_bindings_preserved": true,
-      "default_when_flag_off": "mpnn-sequence-design@3",
+      "default_when_flag_off": "mpnn-sequence-design@4",
       "verified_versions": [
+        "mpnn-sequence-design@4",
         "mpnn-sequence-design@3"
       ]
     },
     "rosetta-interface-filter": {
-      "candidate_newer_version": "rosetta-interface-filter@4",
+      "candidate_newer_version": "rosetta-interface-filter@5",
       "legacy_verified_version": "rosetta-interface-filter@2",
       "compatibility_confirmed": true,
-      "verification_summary": "The installed PyRosetta reader preserves the declared binder chain coordinates and the unchanged scientific scoring rules.",
+      "verification_summary": "Unified BindCraft/PyRosetta interface physics scorer over PEP 660 gx_bio_entity + Gemmi, verified by org.gx.bio-verifier@2.0.0.",
       "historical_bindings_preserved": true,
-      "default_when_flag_off": "rosetta-interface-filter@4",
+      "default_when_flag_off": "rosetta-interface-filter@5",
       "verified_versions": [
+        "rosetta-interface-filter@5",
         "rosetta-interface-filter@4",
         "rosetta-interface-filter@3"
       ]
     },
     "macrocycle-design-playbook": {
-      "candidate_newer_version": "macrocycle-design-playbook@2.2.0",
+      "candidate_newer_version": "macrocycle-design-playbook@2.3.0",
       "legacy_verified_version": "macrocycle-design-playbook@2.0.0",
       "compatibility_confirmed": true,
-      "verification_summary": "macrocycle-design-playbook@2.2.0 (org.gx.knowledge.macrocycle-design-playbook@2.2.0) updates RFpeptides workflow card signposts from @1 to verified default rfpeptides-macrocycle-design@2 alongside verified defaults (mpnn-sequence-design@3, macrocycle-stage1-filter@7, eval-macrocycle-orthogonal-consensus@3, eval-macrocycle-interface-developability@3, eval-protein-binder-standard@3), excludes quarantined versions from active recommendations, and keeps 2.1.0/2.0.0 immutable.",
+      "verification_summary": "Unified hypothesis-driven macrocycle design playbook using bare capability names exclusively.",
       "historical_bindings_preserved": true,
       "verified_versions": [
+        "macrocycle-design-playbook@2.3.0",
         "macrocycle-design-playbook@2.2.0",
-        "macrocycle-design-playbook@2.1.0"
-      ]
+        "macrocycle-design-playbook@2.1.0",
+        "macrocycle-design-playbook@2.0.0"
+      ],
+      "default_when_flag_off": "macrocycle-design-playbook@2.3.0"
     },
     "glycosidase-activity-review": {
       "candidate_newer_version": "glycosidase-activity-review@8",
@@ -261,14 +264,16 @@
       ]
     },
     "macrocycle-target-prep": {
-      "candidate_newer_version": "macrocycle-target-prep@5",
+      "candidate_newer_version": "macrocycle-target-prep@6",
       "legacy_verified_version": "macrocycle-target-prep@4",
       "compatibility_confirmed": true,
-      "default_when_flag_off": true,
-      "verification_summary": "macrocycle-target-prep@5 (org.gx.macrocycle-target-prep@1.2.2) preserves PDB insertion codes (e.g., 52 vs 52A) end-to-end in target-spec.json explicit_map, hotspot_residues, forbidden_residues, prepared-target.cif, and residue-crosswalk.json without flattening insertion codes to duplicate integers or collapsing insertion-code chains onto scalar offsets; auto-selected for bare new runs even under default flags when @5 is authorized and available, while explicit @4 pins and historical replays preserve @4 verbatim.",
+      "default_when_flag_off": "macrocycle-target-prep@6",
+      "verification_summary": "Unified Gemmi + gx_bio_entity macrocycle target preparation preserving insertion codes and author numbering.",
       "historical_bindings_preserved": true,
       "verified_versions": [
-        "macrocycle-target-prep@5"
+        "macrocycle-target-prep@6",
+        "macrocycle-target-prep@5",
+        "macrocycle-target-prep@4"
       ]
     },
     "enzyme-epistasis-review": {
@@ -459,6 +464,51 @@
       "historical_bindings_preserved": true,
       "default_when_flag_off": "af3-macrocycle-cofold-eval@3",
       "verification_summary": "Unified AlphaFold 3 orthogonal macrocycle co-folding over PEP 660 gx_bio_entity (userCCD + bondedAtomPairs), verified by org.gx.bio-verifier@2.0.0."
+    },
+    "rosetta-macrocycle-bridge": {
+      "verified_versions": [
+        "rosetta-macrocycle-bridge@2",
+        "rosetta-macrocycle-bridge@1"
+      ],
+      "candidate_newer_version": "rosetta-macrocycle-bridge@2",
+      "default_when_flag_off": "rosetta-macrocycle-bridge@2",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Unified PyRosetta cyclic macrocycle bridge over PEP 660 gx_bio_entity + Gemmi, verified by org.gx.bio-verifier@2.0.0."
+    },
+    "rfd4-macrocycle-design": {
+      "verified_versions": [
+        "rfd4-macrocycle-design@2",
+        "rfd4-macrocycle-design@1"
+      ],
+      "candidate_newer_version": "rfd4-macrocycle-design@2",
+      "default_when_flag_off": "rfd4-macrocycle-design@2",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Unified RFdiffusion4 / RFD4-Proteina cyclic macrocycle generator over PEP 660 gx_bio_entity + Gemmi, verified by org.gx.bio-verifier@2.0.0."
+    },
+    "macrocycle-boltzgen-generate": {
+      "verified_versions": [
+        "macrocycle-boltzgen-generate@5",
+        "macrocycle-boltzgen-generate@4",
+        "macrocycle-boltzgen-generate@3"
+      ],
+      "candidate_newer_version": "macrocycle-boltzgen-generate@5",
+      "default_when_flag_off": "macrocycle-boltzgen-generate@5",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Unified BoltzGen cyclic macrocycle generator over PEP 660 gx_bio_entity + Gemmi, verified by org.gx.bio-verifier@2.0.0."
+    },
+    "colabdesign-macrocycle-design": {
+      "verified_versions": [
+        "colabdesign-macrocycle-design@2",
+        "colabdesign-macrocycle-design@1"
+      ],
+      "candidate_newer_version": "colabdesign-macrocycle-design@2",
+      "default_when_flag_off": "colabdesign-macrocycle-design@2",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Unified ColabDesign / AfCycDesign cyclic macrocycle generator over PEP 660 gx_bio_entity + Gemmi (co-loaded cleanly alongside protein design)."
     }
   }
 }

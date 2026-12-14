@@ -1,0 +1,49 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "rfd4-macrocycle-design@2": {
+      "plugin_category": "method_model",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_diffusion",
+      "step_purposes": [
+        "macrocycle_backbone_generation",
+        "cyclic_binder_design",
+        "hotspot_conditioned_generation"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "macrocycle_backbone_generation",
+          "task_zh": "共价环肽主链生成"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "環肽",
+        "rfd4",
+        "rfdiffusion4",
+        "backbone_generation"
+      ],
+      "produces": {
+        "entity_type": "cyclic_peptide_complex",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "protein_target_structure",
+        "supports_covalent_closure": true
+      },
+      "selection_weight": 85,
+      "selection_tier": "primary_macrocycle_generator",
+      "default_route": "wf-macrocycle-rfd4"
+    }
+  }
+}

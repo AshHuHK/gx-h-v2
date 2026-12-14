@@ -2336,9 +2336,9 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
                     self.assertEqual(item.rpartition("@")[0], fam_id, f"Cross-family ref in {fam_id}: {item}")
                 chain_count += 1
             else:
-                # Quarantine-only family must explicitly be compatibility_confirmed=False with quarantined_versions
+                # Quarantine-only or retired/superseded family must explicitly be compatibility_confirmed=False
                 self.assertIs(entry.get("compatibility_confirmed"), False, fam_id)
-                self.assertTrue(entry.get("quarantined_versions"), fam_id)
+                self.assertTrue(entry.get("quarantined_versions") or entry.get("superseded_by"), fam_id)
                 quarantine_only += 1
         self.assertGreaterEqual(chain_count, 35)
         self.assertGreaterEqual(quarantine_only, 1)
@@ -2925,6 +2925,459 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
         sc_b2 = v6_jobs._reuse_scope(conn, node_b_false, [], base_id, method_manifest=no_reuse_manifest)
         self.assertEqual(sc_a2, {"independent_node": "node_a"})
         self.assertEqual(sc_b2, {"independent_node": "node_b"})
+
+    # ------------------------------------------------------------------
+    # 19. Phase 5C.2: Unified Macrocycle Fleet, Co-Loading, Neutral 3-Way Cap/Budget, & Real CPU Smoke
+    # ------------------------------------------------------------------
+    def test_19_phase5c2_unified_macrocycle_fleet_coload_and_neutral_budget(self):
+        import ast
+        import re
+        from gx_core import budgets as gx_budgets
+        from gx_core.artifacts import ArtifactService
+        from gx_core.capabilities import contract as capability_contract, shipped
+        from gx_core.errors import BudgetExceeded, SchemaInvalid
+        from gx_core.p0 import v6_jobs
+        from gx_core.plugins import catalog, catalog_invariants, loader
+        from tests.test_wave2_brain_autonomy import _open_wave25_study
+
+        install_root = config.HARNESS_ROOT / "plugins" / "installed"
+        wp_path = config.CONFIG_DIR / "workflow_packages.json"
+        vr_path = config.CONFIG_DIR / "version_routing.json"
+        mct_path = config.CONFIG_DIR / "method_card_taxonomy.json"
+        wp = json.loads(wp_path.read_text(encoding="utf-8"))
+        vr = json.loads(vr_path.read_text(encoding="utf-8"))
+        mct = json.loads(mct_path.read_text(encoding="utf-8"))
+
+        new_12 = [
+            "org.gx.macrocycle-target-prep/1.3.0",
+            "org.gx.seq-mpnn/1.3.0",
+            "org.gx.macrocycle-rosetta-bridge/1.1.0",
+            "org.gx.biophys-filter/1.4.0",
+            "org.gx.model-rfd4/1.4.0",
+            "org.gx.macrocycle-boltzgen/1.3.0",
+            "org.gx.model-colabdesign/2.1.0",
+            "org.gx.macrocycle-cofold-eval/1.4.0",
+            "org.gx.model-af2-macrocycle/1.1.0",
+            "org.gx.eval-cards.macrocycle/1.7.0",
+            "org.gx.eval-cards.macrocycle-rosetta/1.0.0",
+            "org.gx.knowledge.macrocycle-design-playbook/2.3.0",
+        ]
+        retired_40 = [
+            "org.gx.macrocycle-closure/1.0.0", "org.gx.macrocycle-closure/1.0.1",
+            "org.gx.macrocycle-closure/1.0.2", "org.gx.macrocycle-closure/1.0.3",
+            "org.gx.macrocycle-target-prep/1.0.0", "org.gx.macrocycle-target-prep/1.1.0",
+            "org.gx.macrocycle-target-prep/1.2.0", "org.gx.macrocycle-target-prep/1.2.1",
+            "org.gx.macrocycle-target-prep/1.2.2",
+            "org.gx.model-rfd4/1.2.0",
+            "org.gx.macrocycle-boltzgen/1.0.0", "org.gx.macrocycle-boltzgen/1.1.0",
+            "org.gx.macrocycle-boltzgen/1.2.0", "org.gx.macrocycle-boltzgen/1.2.1",
+            "org.gx.seq-mpnn/1.1.0", "org.gx.seq-mpnn/1.2.0",
+            "org.gx.macrocycle-rosetta-bridge/1.0.0",
+            "org.gx.biophys-filter/1.2.0", "org.gx.biophys-filter/1.3.0", "org.gx.biophys-filter/1.3.1",
+            "org.gx.macrocycle-cofold-eval/1.0.0", "org.gx.macrocycle-cofold-eval/1.1.0",
+            "org.gx.macrocycle-cofold-eval/1.3.1", "org.gx.macrocycle-cofold-eval/1.3.2",
+            "org.gx.model-af2-macrocycle/1.0.0", "org.gx.model-af2-macrocycle/1.0.1",
+            "org.gx.model-af2-macrocycle/1.0.2", "org.gx.model-af2-macrocycle/1.0.3",
+            "org.gx.eval-cards.macrocycle/1.0.0", "org.gx.eval-cards.macrocycle/1.1.0",
+            "org.gx.eval-cards.macrocycle/1.4.0", "org.gx.eval-cards.macrocycle/1.5.1",
+            "org.gx.eval-cards.macrocycle/1.6.1",
+            "org.gx.knowledge.macrocycle-design-playbook/1.0.0",
+            "org.gx.knowledge.macrocycle-design-playbook/1.1.0",
+            "org.gx.knowledge.macrocycle-design-playbook/1.2.0",
+            "org.gx.knowledge.macrocycle-design-playbook/1.2.1",
+            "org.gx.knowledge.macrocycle-design-playbook/2.0.0",
+            "org.gx.knowledge.macrocycle-design-playbook/2.1.0",
+            "org.gx.knowledge.macrocycle-design-playbook/2.2.0",
+        ]
+        self.assertEqual(len(retired_40), 40)
+
+        # 19a. Release catalog invariants, AST purity (0 gx_struct_math, 0 ._conn), 0 .pyc, co-loading & retirement
+        probs = catalog_invariants.release_catalog_problems(
+            check_new_knowledge_pins=("macrocycle-design-playbook@2.3.0",),
+            strict_taxonomy_packages=new_12,
+        )
+        self.assertEqual(probs, [], f"Catalog invariant problems: {probs}")
+
+        active_paths = {r["path"] for r in wp["plugins"]}
+        archived_paths = {r["path"] for r in wp["archived_plugins"]}
+        for rel in new_12:
+            self.assertIn(rel, active_paths)
+        for rel in retired_40:
+            self.assertNotIn(rel, active_paths)
+            self.assertIn(rel, archived_paths)
+
+        # Co-loading: colabdesign 2.0.0 (protein) + 2.1.0 (macrocycle) + eval-cards 1.3.1 (protein) + 1.7.0 (CPU) + rosetta 1.0.0
+        self.assertIn("org.gx.model-colabdesign/2.0.0", active_paths)
+        self.assertIn("org.gx.model-colabdesign/2.1.0", active_paths)
+        self.assertIn("colabdesign-macrocycle-design@1", wp["archived_methods"].get("org.gx.model-colabdesign/2.0.0", []))
+        self.assertIn("org.gx.eval-cards.macrocycle/1.3.1", active_paths)
+        self.assertIn("org.gx.model-rfd4/1.3.0", active_paths)
+        self.assertIn("org.gx.biophys-filter/1.0.0", active_paths)
+
+        # Zero .pyc anywhere inside installed plugins
+        pyc_files = list(install_root.rglob("*.pyc"))
+        self.assertEqual(pyc_files, [], f"Found stray .pyc inside installed plugins: {pyc_files[:5]}")
+
+        # AST audit: 0 gx_struct_math imports, 0 ._conn attribute accesses across all 12 new packages
+        for rel in new_12:
+            pkg_dir = install_root / rel
+            for py_file in pkg_dir.rglob("*.py"):
+                tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            self.assertFalse(alias.name.startswith("gx_struct_math"), f"{py_file}: imports {alias.name}")
+                    elif isinstance(node, ast.ImportFrom):
+                        self.assertFalse((node.module or "").startswith("gx_struct_math"), f"{py_file}: from {node.module}")
+                    elif isinstance(node, ast.Attribute):
+                        self.assertNotEqual(node.attr, "_conn", f"{py_file}: accesses ._conn")
+
+        # Playbook @2.3.0 companion taxonomy ALSO contains zero governed @<digits> execution pins
+        pb_entry = next(e for e in mct["entries"] if e.get("capability_version") == "macrocycle-design-playbook@2.3.0")
+        pb_wc_text = json.dumps(pb_entry.get("workflow_card", {}), ensure_ascii=False)
+        governed_fams = sorted(
+            fam for fam, spec in vr["families"].items()
+            if isinstance(spec, dict) and spec.get("verified_versions") and not fam.endswith("-playbook")
+        )
+        pin_re = re.compile(r"(?<![A-Za-z0-9_.-])(" + "|".join(re.escape(f) for f in governed_fams) + r")@[0-9]+(?![A-Za-z0-9_.-])")
+        self.assertEqual(pin_re.findall(pb_wc_text), [], f"Playbook workflow_card must use bare names: {pb_wc_text}")
+
+        # Load all active packages via loader.bootstrap (verifying co-loading & env split)
+        pins = [catalog.Pin(*r["path"].split("/", 1), r["sha256"]) for r in wp["plugins"]]
+        reg = loader.bootstrap(install_root=install_root, catalog_path=wp_path, selected=pins)
+        self.assertEqual(reg.failures, {})
+
+        # Verify pure-CPU vs PyRosetta eval card split & mpnn disable_cross_node_reuse
+        def _load_cap(rel_pkg: str, cap_id: str):
+            pid, pver = rel_pkg.split("/", 1)
+            pkg = reg.get(pid, pver)
+            for ref in pkg.contributions.capabilities:
+                b = shipped._package_bundle(pkg, ref)
+                m = b["manifest"]
+                if f"{m['capability_id']}@{m['version']}" == cap_id:
+                    return pkg, m, pkg.contributions.goal_methods[cap_id]
+            raise AssertionError(f"{cap_id} not found in {rel_pkg}")
+
+        _, m_freeze, _ = _load_cap("org.gx.eval-cards.macrocycle/1.7.0", "eval-macrocycle-profile-freeze@3")
+        _, m_cons, _ = _load_cap("org.gx.eval-cards.macrocycle/1.7.0", "eval-macrocycle-orthogonal-consensus@6")
+        _, m_dev, _ = _load_cap("org.gx.eval-cards.macrocycle-rosetta/1.0.0", "eval-macrocycle-interface-developability@7")
+        _, m_mpnn, gm_mpnn = _load_cap("org.gx.seq-mpnn/1.3.0", "mpnn-sequence-design@4")
+        self.assertEqual(m_freeze["env_id"], "control-plane-python")
+        self.assertEqual(m_cons["env_id"], "control-plane-python")
+        self.assertEqual(m_dev["env_id"], "gx-rosetta-mcp")
+        self.assertTrue((m_mpnn["applicable_domain"]["gx.method_contract/1"]).get("disable_cross_node_reuse"))
+
+        # 19b. Neutral 3-way cap/budget contract:
+        #   (i) above-old-cap valid parameters accepted cleanly
+        #   (ii) genuine invalid / impossible parameters rejected
+        #   (iii) over-budget request caught by GX BudgetService.reserve -> BudgetExceeded
+        _, m_rfd4, gm_rfd4 = _load_cap("org.gx.model-rfd4/1.4.0", "rfd4-macrocycle-design@2")
+        _, m_bg, gm_bg = _load_cap("org.gx.macrocycle-boltzgen/1.3.0", "macrocycle-boltzgen-generate@5")
+        _, m_cd, gm_cd = _load_cap("org.gx.model-colabdesign/2.1.0", "colabdesign-macrocycle-design@2")
+        _, m_b2, gm_b2 = _load_cap("org.gx.macrocycle-cofold-eval/1.4.0", "macrocycle-boltz2-cofold-eval@8")
+        _, m_af2, gm_af2 = _load_cap("org.gx.model-af2-macrocycle/1.1.0", "af2-macrocycle-cofold-eval@5")
+
+        # (i) Above-old-cap valid params accepted (Red Line #2: zero artificial upper caps)
+        gm_rfd4.validate(None, "rfd4-macrocycle-design@2", ["s", "t"], {**m_rfd4["parameter_defaults"], "num_designs": 100, "nsteps": 200, "length_max": 40}, producers=[])
+        gm_mpnn.validate(None, "mpnn-sequence-design@4", ["s", "t"], {**m_mpnn["parameter_defaults"], "num_sequences": 128}, producers=[])
+        gm_bg.validate(None, "macrocycle-boltzgen-generate@5", ["s", "t"], {**m_bg["parameter_defaults"], "num_designs": 100, "length_max": 40}, producers=[])
+        gm_cd.validate(None, "colabdesign-macrocycle-design@2", ["s", "t"], {**m_cd["parameter_defaults"], "ring_length": 32, "soft_iters": 300, "num_recycles": 12}, producers=[])
+        gm_b2.validate(None, "macrocycle-boltz2-cofold-eval@8", ["s", "t"], {**m_b2["parameter_defaults"], "diffusion_samples": 20, "recycling_steps": 12, "sampling_steps": 200}, producers=[])
+        gm_af2.validate(None, "af2-macrocycle-cofold-eval@5", ["s", "t"], {**m_af2["parameter_defaults"], "num_recycles": 12, "num_models": 5}, producers=[])
+
+        # (ii) Genuine invalid / impossible params rejected
+        with self.assertRaises((ValueError, SchemaInvalid)):
+            gm_rfd4.validate(None, "rfd4-macrocycle-design@2", ["s", "t"], {**m_rfd4["parameter_defaults"], "num_designs": 0}, producers=[])
+        with self.assertRaises((ValueError, SchemaInvalid)):
+            gm_mpnn.validate(None, "mpnn-sequence-design@4", ["s", "t"], {**m_mpnn["parameter_defaults"], "num_sequences": 0}, producers=[])
+        with self.assertRaises((ValueError, SchemaInvalid)):
+            gm_af2.validate(None, "af2-macrocycle-cofold-eval@5", ["s", "t"], {**m_af2["parameter_defaults"], "num_models": 99}, producers=[])
+        with self.assertRaises((ValueError, SchemaInvalid)):
+            gm_cd.validate(None, "colabdesign-macrocycle-design@2", ["s", "t"], {**m_cd["parameter_defaults"], "ring_length": 2}, producers=[])
+
+        # (iii) Over-budget request rejected by GX's existing gx_budgets.reserve (not by a plugin cap!)
+        study = _open_wave25_study(self, extra_spec={"capability_collections": ["macrocycle_design", "fold_orthogonal"]})
+        conn, rid = study.conn, study.run_id
+        b_row = conn.execute("SELECT budget_ref FROM budgets WHERE run_id=? LIMIT 1", (rid,)).fetchone()
+        self.assertIsNotNone(b_row)
+        with self.assertRaises(BudgetExceeded):
+            gx_budgets.reserve(
+                conn,
+                budget_ref=b_row["budget_ref"],
+                subject_kind="job",
+                subject_id="gxj_neutral_overbudget_test",
+                amounts={"gpu_seconds": 10**9},
+                actor="test_19",
+            )
+
+        # 19c. Real CPU worker smoke: target-prep@6 -> profile-freeze@3 -> orthogonal-consensus@6 + sanctioned sibling_job_output bind
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            pdb_path = td_path / "rec.pdb"
+            pdb_path.write_text(
+                "ATOM      1  N   ALA A  45       0.000   0.000   0.000  1.00 20.00           N\n"
+                "ATOM      2  CA  ALA A  45       1.458   0.000   0.000  1.00 20.00           C\n"
+                "ATOM      3  C   ALA A  45       2.009   1.420   0.000  1.00 20.00           C\n"
+                "ATOM      4  O   ALA A  45       1.251   2.390   0.000  1.00 20.00           O\n"
+                "ATOM      5  N   GLY A  45A      3.330   1.520   0.000  1.00 20.00           N\n"
+                "ATOM      6  CA  GLY A  45A      4.000   2.800   0.000  1.00 20.00           C\n"
+                "ATOM      7  C   GLY A  45A      5.500   2.700   0.000  1.00 20.00           C\n"
+                "ATOM      8  O   GLY A  45A      6.100   1.650   0.000  1.00 20.00           O\n"
+                "ATOM      9  N   VAL A  60      15.000   0.000   0.000  1.00 20.00           N\n"
+                "ATOM     10  CA  VAL A  60      16.450   0.000   0.000  1.00 20.00           C\n"
+                "ATOM     11  C   VAL A  60      17.000   1.420   0.000  1.00 20.00           C\n"
+                "ATOM     12  O   VAL A  60      16.250   2.390   0.000  1.00 20.00           O\n"
+                "END\n",
+                encoding="utf-8",
+            )
+            tp_out = td_path / "tp_out"
+            tp_script = install_root / "org.gx.macrocycle-target-prep/1.3.0/job-scripts/target_prep_v6.py"
+            res_tp = subprocess.run(
+                [sys.executable, "-I", "-B", str(tp_script),
+                 "--structure", str(pdb_path), "--target-id", "SYN_REC", "--target-chains", "A",
+                 "--hotspots", "A45,A45A", "--chemistry", "head_to_tail_amide",
+                 "--length-min", "8", "--length-max", "12", "--out", str(tp_out)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_tp.returncode, 0, f"target-prep@6 failed: {res_tp.stderr}\n{res_tp.stdout}")
+            ts_doc = json.loads((tp_out / "target-spec.json").read_text(encoding="utf-8"))
+            self.assertEqual(ts_doc["target_id"], "SYN_REC")
+            self.assertEqual([e["chain"] for e in ts_doc["entities"]], ["A"])
+            self.assertTrue((tp_out / "prepared-target.cif").is_file())
+            self.assertTrue((tp_out / "evaluation-criteria.json").is_file())
+
+            # Run eval-macrocycle-profile-freeze@3 on target-spec.json -> verify bare names only!
+            pf_out = td_path / "pf_out"
+            pf_script = install_root / "org.gx.eval-cards.macrocycle/1.7.0/job-scripts/eval_macrocycle_profile_freeze_v3.py"
+            res_pf = subprocess.run(
+                [sys.executable, "-I", "-B", str(pf_script),
+                 "--target-spec", str(tp_out / "target-spec.json"),
+                 "--profile", "macrocycle_strict_rfpeptides",
+                 "--goal-version", "1", "--branch-revision", "r0", "--divergence-policy", "inherit",
+                 "--out", str(pf_out)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_pf.returncode, 0, f"profile-freeze@3 failed: {res_pf.stderr}\n{res_pf.stdout}")
+            ec_text = (pf_out / "evaluation-criteria.json").read_text(encoding="utf-8")
+            self.assertEqual(pin_re.findall(ec_text), [], f"Frozen criteria must use bare capability names: {ec_text}")
+
+            # Run eval-macrocycle-orthogonal-consensus@6 worker script on two orthogonal refolder cohorts (AF2 vs Boltz2)
+            # sharing identical receptor + cyclic ligand coordinates -> promotable=1, direct RMSD ~ 0.0 A!
+            st_cons = gemmi.read_structure(str(tp_out / "prepared-target.cif"))
+            b_ch = gemmi.Chain("B")
+            for idx, (rname, x_off) in enumerate([("ALA", 0.0), ("GLY", 3.8), ("VAL", 7.6), ("LEU", 3.8)], start=1):
+                res_b = gemmi.Residue()
+                res_b.name = rname
+                res_b.seqid = gemmi.SeqId(idx, " ")
+                y_off = 5.0 if idx != 4 else 8.8
+                for aname, dx, dy in [("N", -0.6, 0.0), ("CA", 0.0, 0.0), ("C", 0.6, 0.2), ("O", 0.9, 0.8)]:
+                    at = gemmi.Atom()
+                    at.name = aname
+                    at.element = gemmi.Element(aname[0])
+                    at.pos = gemmi.Position(x_off + dx, y_off + dy, 4.0)
+                    res_b.add_atom(at)
+                b_ch.add_residue(res_b)
+            st_cons[0].add_chain(b_ch)
+            st_cons.setup_entities()
+            st_cons.assign_subchains(force=True)
+            c_cif = td_path / "complex_pose.cif"
+            c_cif.write_text(st_cons.make_mmcif_document().as_string(), encoding="utf-8")
+            c_sha = hashlib.sha256(c_cif.read_bytes()).hexdigest()
+
+            ts_sha = hashlib.sha256((tp_out / "target-spec.json").read_bytes()).hexdigest()
+            ec_sha = hashlib.sha256((pf_out / "evaluation-criteria.json").read_bytes()).hexdigest()
+
+            def _make_refold_coh(path: Path, cap: str, fam: str):
+                doc = gbe.build_cohort_v4(
+                    job_id=f"gxj_{fam}",
+                    capability=cap,
+                    stage="validation",
+                    architecture_family=fam,
+                    stage_role="evaluation",
+                    target_id="SYN_REC",
+                    chemistry="head_to_tail_amide",
+                    parent_lineage_chain=[{
+                        "stage": "generation",
+                        "stage_role": "generation",
+                        "capability": "rfd4-macrocycle-design@2",
+                        "architecture_family": "rfdiffusion",
+                    }],
+                    candidates=[{
+                        "candidate_id": "mc_01",
+                        "sequence": "AGVL",
+                        "binder_chain": "B",
+                        "target_chains": ["A"],
+                        "states": [{
+                            "member_id": "mc_01",
+                            "state_id": "state_0",
+                            "evaluation_id": f"eval_{fam}",
+                            "files": [{
+                                "artifact_ref": str(c_cif.name),
+                                "sha256": c_sha,
+                                "format": "mmcif",
+                            }],
+                            "chemical_identity": {
+                                "confirmed": True,
+                                "observed_sequence": "AGVL",
+                                "target_spec_sha256": ts_sha,
+                            },
+                            "evaluation_lineage": {
+                                "target_spec_sha256": ts_sha,
+                                "evaluation_criteria_sha256": ec_sha,
+                                "conformer_structure_sha256": c_sha,
+                            },
+                            "verdicts": {
+                                "overall_verdict": "PROMOTABLE",
+                                "passed_all": True,
+                                "chemical_identity_verdict": "PASS",
+                            },
+                            "scores": [
+                                {"metric": "complex_binder_pose_rmsd_angstrom", "value": 0.45, "unit": "angstrom"},
+                            ],
+                            "raw_measurements": {
+                                "complex_binder_pose_rmsd_angstrom": 0.45,
+                            },
+                        }],
+                    }],
+                )
+                path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+            p_coh = td_path / "af2_cohort.json"
+            s_coh = td_path / "boltz2_cohort.json"
+            _make_refold_coh(p_coh, "af2-macrocycle-cofold-eval@5", "alphafold2")
+            _make_refold_coh(s_coh, "macrocycle-boltz2-cofold-eval@8", "boltz2")
+            cons_out = td_path / "cons_out"
+            cons_script = install_root / "org.gx.eval-cards.macrocycle/1.7.0/job-scripts/eval_macrocycle_orthogonal_consensus_v6.py"
+            res_cons = subprocess.run(
+                [sys.executable, "-I", "-B", str(cons_script),
+                 "--primary-cohort", str(p_coh), "--secondary-cohort", str(s_coh),
+                 "--primary-structure", str(c_cif), "--secondary-structure", str(c_cif),
+                 "--target-spec", str(tp_out / "target-spec.json"),
+                 "--evaluation-criteria", str(pf_out / "evaluation-criteria.json"),
+                 "--out", str(cons_out)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_cons.returncode, 0, f"orthogonal-consensus@6 failed: {res_cons.stderr}\n{res_cons.stdout}")
+            cv_doc = json.loads((cons_out / "consensus-verdict.json").read_text(encoding="utf-8"))
+            self.assertEqual(cv_doc["consensus_disposition"], "OBSERVED_NO_THRESHOLD", f"Unexpected consensus verdict: {cv_doc}")
+            self.assertEqual(cv_doc["missing_requirements"], [])
+            self.assertEqual(cv_doc["molecules"][0]["architectures_passing_orthogonal"], ["alphafold2", "boltz2"])
+            self.assertAlmostEqual(float(cv_doc["direct_inter_model_ligand_rmsd_angstrom"]), 0.0, places=3)
+
+            # Now freeze an explicit inter_model_consensus threshold (2.0 A) -> PROMOTABLE (promotable=1)!
+            ec_with_thr = json.loads(ec_text)
+            ec_with_thr.setdefault("dimensions", {})["inter_model_consensus"] = {"max_inter_model_rmsd_angstrom": 2.0}
+            ec_thr_path = td_path / "criteria_with_inter_model_thr.json"
+            ec_thr_path.write_text(json.dumps(ec_with_thr, indent=2) + "\n", encoding="utf-8")
+            cons_out_2 = td_path / "cons_out_thr"
+            res_cons_2 = subprocess.run(
+                [sys.executable, "-I", "-B", str(cons_script),
+                 "--primary-cohort", str(p_coh), "--secondary-cohort", str(s_coh),
+                 "--primary-structure", str(c_cif), "--secondary-structure", str(c_cif),
+                 "--target-spec", str(tp_out / "target-spec.json"),
+                 "--evaluation-criteria", str(ec_thr_path),
+                 "--out", str(cons_out_2)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_cons_2.returncode, 0, f"orthogonal-consensus@6 (with threshold) failed: {res_cons_2.stderr}")
+            cv_doc_2 = json.loads((cons_out_2 / "consensus-verdict.json").read_text(encoding="utf-8"))
+            self.assertEqual(cv_doc_2["promotable"], 1, f"Expected PROMOTABLE with frozen threshold: {cv_doc_2}")
+            self.assertEqual(cv_doc_2["consensus_disposition"], "CONSENSUS_PROMOTABLE")
+            self.assertEqual(cv_doc_2["inter_model_rmsd_status"], "MET")
+
+            # Verify eval-macrocycle-orthogonal-consensus@6 sanctioned sibling_job_output binding through real v6_jobs.bind_inputs
+            arts = ArtifactService(conn)
+            in_man = arts.make_input_manifest(namespace=f"{rid}/cons_in", run_id=rid, entries=[])
+            def _seed_refold_job(job_id: str, cap_id: str, struct_name: str):
+                coh_art = arts.publish_bytes(
+                    namespace=f"{rid}/{job_id}", rel_path="cohort.json", run_id=rid,
+                    kind="candidate_cohort", media_type="application/json",
+                    data=b'{"schema":"gx.candidate_cohort/4","candidates":[]}',
+                    origin="JOB_OUTPUT", job_id=job_id,
+                )
+                st_art = arts.publish_bytes(
+                    namespace=f"{rid}/{job_id}", rel_path=struct_name, run_id=rid,
+                    kind="structure_mmcif", media_type="chemical/x-mmcif",
+                    data=f"data_{job_id}\n#\n".encode("utf-8"), origin="JOB_OUTPUT", job_id=job_id,
+                )
+                adm = {
+                    "schema": "gx.execution-manifest.admission/1", "job_id": job_id, "run_id": rid,
+                    "capability": {"id": cap_id, "version": "1", "sha256": "0" * 64},
+                    "inputs": [], "input_manifest": {"artifact_ref": in_man.artifact_ref, "sha256": in_man.sha256},
+                    "parameters": {},
+                    "output_declarations": [
+                        {"name": "cohort.json", "kind": "candidate_cohort", "nature": "model_prediction"},
+                        {"name": struct_name, "kind": "structure_mmcif", "nature": "model_prediction"},
+                    ],
+                }
+                adm_sha = ids.sha256_of_obj(adm)
+                comp = {
+                    "schema": "gx.execution-manifest.completion/1", "job_id": job_id, "run_id": rid, "status": "SUCCEEDED",
+                    "admission_sha256": adm_sha, "logs": [],
+                    "outputs": [
+                        {"output_name": "cohort.json", "declaration_name": "cohort.json", "nature": "model_prediction",
+                         "source_inputs": [], "artifact_ref": coh_art.artifact_ref, "kind": "candidate_cohort",
+                         "sha256": coh_art.sha256, "runner_sha256": coh_art.sha256, "bytes": coh_art.bytes},
+                        {"output_name": struct_name, "declaration_name": struct_name, "nature": "model_prediction",
+                         "source_inputs": [], "artifact_ref": st_art.artifact_ref, "kind": "structure_mmcif",
+                         "sha256": st_art.sha256, "runner_sha256": st_art.sha256, "bytes": st_art.bytes},
+                    ],
+                }
+                conn.execute(
+                    "INSERT INTO jobs(job_id,run_id,capability_id,capability_version,env_id,status,idempotency_key,"
+                    "submit_intent_json,scheduler_kind,input_manifest_ref,resources_json,preflight_json,"
+                    "side_effect_status,timeout_seconds,staging_ref,reservation_ref,created_at,finished_at,outcome_json) "
+                    "VALUES(?,?,?,'1','env','SUCCEEDED',?,'{}','LOCAL',?,'{}','{}','APPLIED',30,'st','res','2026-12-14T00:00:00Z','2026-12-14T00:00:01Z',?)",
+                    (job_id, rid, cap_id, f"idem_{job_id}", in_man.artifact_ref, ids.canonical_json({"outputs": comp["outputs"]})),
+                )
+                conn.execute(
+                    "INSERT INTO p0_execution_manifests(job_id,admission_json,admission_sha256,completion_json,completion_sha256) VALUES(?,?,?,?,?)",
+                    (job_id, ids.canonical_json(adm), adm_sha, ids.canonical_json(comp), ids.sha256_of_obj(comp)),
+                )
+                for art_obj, oname, mid in ((coh_art, "cohort.json", f"{job_id}_coh"), (st_art, struct_name, f"{job_id}_st")):
+                    conn.execute(
+                        "INSERT INTO p0_consumption_eligibility "
+                        "(run_id, member_id, structure_sha256, downstream_purpose, job_id, artifact_ref, "
+                        " cohort_artifact_ref, output_name, eligibility_status, reason, receipt_artifact_ref, "
+                        " receipt_sha256, recorded_at) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (rid, mid, art_obj.sha256, "general_downstream", job_id, art_obj.artifact_ref,
+                         coh_art.artifact_ref, oname, "ELIGIBLE", "verified_test_seed", None, "1" * 64, "2026-12-14T00:00:02Z"),
+                    )
+                return coh_art, st_art
+
+            c1, s1 = _seed_refold_job("gxj_cons_af2", "af2-macrocycle-cofold-eval", "refolded-complex.cif")
+            c2, s2 = _seed_refold_job("gxj_cons_b2", "macrocycle-boltz2-cofold-eval", "passing-candidate.cif")
+            conn.commit()
+
+            cons_pkg, cons_manifest, cons_gm = _load_cap("org.gx.eval-cards.macrocycle/1.7.0", "eval-macrocycle-orthogonal-consensus@6")
+            cons_method = {"manifest": cons_manifest, "bundle": {"manifest": cons_manifest}}
+            bound_edges: dict = {}
+            with mock.patch("gx_core.p0.v6_jobs.goal_plugins.method", return_value=cons_gm), \
+                 mock.patch("gx_core.p0.v6_jobs.goal_plugins.catalog", return_value=[]):
+                bound_map, _ = v6_jobs.bind_inputs(
+                    conn, rid, "eval-macrocycle-orthogonal-consensus@6", cons_method,
+                    [c1.artifact_ref, c2.artifact_ref], dict(cons_manifest["parameter_defaults"]),
+                    writable=False,
+                    visible_refs={c1.artifact_ref, s1.artifact_ref, c2.artifact_ref, s2.artifact_ref},
+                    graph_inputs=[
+                        {"input_index": 0, "source_artifact_ref": c1.artifact_ref, "upstream_node_id": "n_af2",
+                         "consumption_path": "named_port", "upstream_output_name": "cohort.json"},
+                        {"input_index": 1, "source_artifact_ref": c2.artifact_ref, "upstream_node_id": "n_b2",
+                         "consumption_path": "named_port", "upstream_output_name": "cohort.json"},
+                    ],
+                    bound_edges=bound_edges,
+                    input_edges=[
+                        {"role": "primary_cohort", "ref": c1.artifact_ref, "seq": 0, "origin": "explicit"},
+                        {"role": "secondary_cohort", "ref": c2.artifact_ref, "seq": 1, "origin": "explicit"},
+                    ],
+                )
+            self.assertEqual(bound_map["primary_structure"], s1.artifact_ref)
+            self.assertEqual(bound_map["secondary_structure"], s2.artifact_ref)
+            self.assertEqual(bound_edges["primary_structure"].origin, "sibling_job_output")
+            self.assertEqual(bound_edges["secondary_structure"].origin, "sibling_job_output")
+            self.assertEqual(bound_edges["primary_structure"].upstream_output_name, "refolded-complex.cif")
+            self.assertEqual(bound_edges["secondary_structure"].upstream_output_name, "passing-candidate.cif")
 
 
 if __name__ == "__main__":

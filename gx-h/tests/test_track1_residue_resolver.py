@@ -698,17 +698,17 @@ class Track1ResidueResolverTests(unittest.TestCase):
             self.assertEqual(v4_map[5], {"from": 6, "to": 52})  # Legacy @4 bug preserved untouched in @4
 
     def test_06_target_prep_v5_default_routing_preserves_explicit_v4_and_historical_replay(self):
-        """Bare macrocycle-target-prep routes to @5 under default flags while preserving explicit @4 and historical replays."""
-        all_vers = {"macrocycle-target-prep@2", "macrocycle-target-prep@3", "macrocycle-target-prep@4", "macrocycle-target-prep@5"}
+        """Bare macrocycle-target-prep routes to @6 under default flags while preserving explicit @4 and historical replays."""
+        all_vers = {"macrocycle-target-prep@2", "macrocycle-target-prep@3", "macrocycle-target-prep@4", "macrocycle-target-prep@5", "macrocycle-target-prep@6"}
         scope = {
             "enabled": set(all_vers),
             "selectable": {},
             "disabled": set(),
             "is_banned": lambda c: False,
         }
-        # 1) Bare new run under default flags -> @5 (verified_default_route)
+        # 1) Bare new run under default flags -> @6 (verified_default_route)
         res, choices, refusal, receipt = version_routing.resolve_with_receipt("macrocycle-target-prep", scope)
-        self.assertEqual(res, "macrocycle-target-prep@5")
+        self.assertEqual(res, "macrocycle-target-prep@6")
         self.assertEqual(choices, [])
         self.assertIsNone(refusal)
         self.assertEqual(receipt["resolution_source"], "verified_default_route")

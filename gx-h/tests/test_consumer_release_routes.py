@@ -6,10 +6,10 @@ from gx_core.p0 import version_routing
 
 # Latest patched providers and the versions already used by archived runs.
 RELEASES = (
-    ("macrocycle-boltz2-cofold-eval", "org.gx.macrocycle-cofold-eval", 7, "1.3.2", 6, "1.3.1"),
-    ("protenix-20250630-macrocycle-cofold-eval", "org.gx.model-protenix", 5, "1.3.4", 4, "1.3.3"),
-    ("af2-macrocycle-cofold-eval", "org.gx.model-af2-macrocycle", 4, "1.0.3", 3, "1.0.2"),
-    ("macrocycle-closure-check", "org.gx.macrocycle-closure", 4, "1.0.3", 3, "1.0.2"),
+    ("macrocycle-boltz2-cofold-eval", "org.gx.macrocycle-cofold-eval", 8, "1.4.0", 7, "1.3.2"),
+    ("protenix-20250630-macrocycle-cofold-eval", "org.gx.model-protenix", 6, "1.4.0", 5, "1.3.4"),
+    ("af2-macrocycle-cofold-eval", "org.gx.model-af2-macrocycle", 5, "1.1.0", 4, "1.0.3"),
+    ("macrocycle-stage1-filter", "org.gx.macrocycle-stage1-filter", 9, "1.7.0", 8, "1.6.0"),
 )
 
 

@@ -1,0 +1,92 @@
+{
+  "entry_script": "job-scripts/eval_macrocycle_profile_freeze_v3.py",
+  "manifest": {
+    "capability_id": "eval-macrocycle-profile-freeze",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--profile",
+        "{param.profile}",
+        "--goal-version",
+        "{param.goal_version}",
+        "--branch-revision",
+        "{param.branch_revision}",
+        "--divergence-policy",
+        "{param.divergence_policy}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "profile": "macrocycle_strict_rfpeptides",
+      "goal_version": 1,
+      "branch_revision": "r0",
+      "divergence_policy": "inherit"
+    },
+    "method_card": {
+      "family": "structure_qc",
+      "objective": "Freeze a schema-valid gx.evaluation_criteria/2 document bound to target_spec_sha256 and named GX Eval Card profiles using bare capability names.",
+      "mechanism": "Reads a permitted gx.target_spec/1|2 and deterministically writes evaluation-criteria.json (gx.evaluation_criteria/2) and profile-binding.json citing bare evaluation capability names.",
+      "estimator": "Deterministic criteria document generator.",
+      "training_data_lineage": "Rule-based criteria profiles grounded in RFpeptides, AfCycDesign, and BindCraft criteria.",
+      "applicable_domain": {
+        "target_spec": {
+          "accepts": "Governed gx.target_spec/1|2 with screening.decision='permitted'.",
+          "randomness": {
+            "mode": "deterministic"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.eval-cards.macrocycle/1.7.0/job-scripts/eval_macrocycle_profile_freeze_v3.py",
+      "sha256": "39773d754c5c78a6a05d235b872c7db4d1fc6f4f3d78b675e8f096579f03b8aa"
+    },
+    "licence": "GX release source.",
+    "licence_basis": "Pure Python stdlib.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 60,
+      "memory_mib": 1024
+    },
+    "outputs": [
+      {
+        "name": "evaluation-criteria.json",
+        "kind": "file:gx_evaluation_criteria",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "target_spec"
+        ]
+      },
+      {
+        "name": "profile-binding.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "target_spec"
+        ]
+      }
+    ],
+    "limitations": "Freezes computational acceptance thresholds before generation; adopt the emitted gx.evaluation_criteria/2 via adopt_governing_versions before dispatching generators.",
+    "weights": [],
+    "required_data": [],
+    "applicable_domain": {
+      "gx.science_handoff/1": {
+        "port_purposes": {
+          "target_spec": "audit_readonly",
+          "default": "audit_readonly"
+        }
+      }
+    }
+  }
+}

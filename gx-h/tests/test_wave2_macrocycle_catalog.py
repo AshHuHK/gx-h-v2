@@ -15,10 +15,10 @@ from gx_core.persistence import store
 
 
 NEW_METHODS = {
-    "rfd4-macrocycle-design@1": "org.gx.model-rfd4@1.2.0",
+    "rfd4-macrocycle-design@2": "org.gx.model-rfd4@1.4.0",
     "rfpeptides-macrocycle-design@3": "org.gx.macrocycle-rfpeptides@1.2.0",
-    "mpnn-sequence-design@2": "org.gx.seq-mpnn@1.1.0",
-    "rosetta-macrocycle-bridge@1": "org.gx.macrocycle-rosetta-bridge@1.0.0",
+    "mpnn-sequence-design@4": "org.gx.seq-mpnn@1.3.0",
+    "rosetta-macrocycle-bridge@2": "org.gx.macrocycle-rosetta-bridge@1.1.0",
     "protenix-20250630-macrocycle-cofold-eval@6": "org.gx.model-protenix@1.4.0",
     "af3-macrocycle-cofold-eval@3": "org.gx.model-af3@1.3.0",
 }
@@ -60,15 +60,15 @@ class Wave2MacrocycleCatalogTests(unittest.TestCase):
 
             brief = {"scope": "run", "question": goal_text, "catalog_discovery": {"question": goal_text}}
             queries = [
-                ("環肽設計", {"rfd4-macrocycle-design@1", "rfpeptides-macrocycle-design@3", "rosetta-macrocycle-bridge@1"}),
-                ("RFD4 環肽", {"rfd4-macrocycle-design@1"}),
+                ("環肽設計", {"rfd4-macrocycle-design@2", "rfpeptides-macrocycle-design@3", "rosetta-macrocycle-bridge@2"}),
+                ("RFD4 環肽", {"rfd4-macrocycle-design@2"}),
                 ("RFpeptides 環肽", {"rfpeptides-macrocycle-design@3"}),
-                ("鎖受體鏈 序列設計 MPNN", {"mpnn-sequence-design@3"}),
-                ("PyRosetta 閉環鬆弛", {"rosetta-macrocycle-bridge@1"}),
+                ("鎖受體鏈 序列設計 MPNN", {"mpnn-sequence-design@4"}),
+                ("PyRosetta 閉環鬆弛", {"rosetta-macrocycle-bridge@2"}),
                 ("Protenix 環肽復折疊", {"protenix-20250630-macrocycle-cofold-eval@6"}),
                 ("AF3 環肽復折疊", {"af3-macrocycle-cofold-eval@3"}),
                 ("正交復折疊 環肽", {
-                    "macrocycle-boltz2-cofold-eval@7",
+                    "macrocycle-boltz2-cofold-eval@8",
                     "protenix-20250630-macrocycle-cofold-eval@6",
                     "af3-macrocycle-cofold-eval@3",
                 }),
@@ -80,13 +80,13 @@ class Wave2MacrocycleCatalogTests(unittest.TestCase):
                     expected_refs.issubset(refs),
                     f"Query {q!r} missed {sorted(expected_refs - refs)} in page1={sorted(refs)}",
                 )
-            # Active older non-retired pins remain discoverable and selectable by exact reference lookup.
+            # Retired older pins remain discoverable as catalog_only by exact reference lookup.
             for legacy_ref in (
                 "mpnn-sequence-design@2",
             ):
                 exact = catalog_index.query(conn, run_id, brief, {"kind": "method", "reference": legacy_ref}, inputs)
                 self.assertEqual(exact["reference"], legacy_ref)
-                self.assertEqual(exact["status"], "selectable")
+                self.assertEqual(exact["status"], "catalog_only")
 
             pi_method_scope.record(
                 conn,

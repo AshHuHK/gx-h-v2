@@ -7776,6 +7776,107 @@
         "evaluation_criteria",
         "parent_cohort"
       ]
+    },
+    {
+      "capability_version": "macrocycle-design-playbook@2.3.0",
+      "provider": "org.gx.knowledge.macrocycle-design-playbook@2.3.0",
+      "provider_sha256": "ea549a01a3edb6995b03f3dc0904a72cfbe07550177924d94c0cdb7faf8c52f7",
+      "selection_weight": 98,
+      "selection_tier": "primary_workflow_playbook",
+      "views": [
+        "workflow"
+      ],
+      "resource_form": "knowledge_playbook",
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "workflow_orchestration",
+          "activity_zh": "工作流编排",
+          "task": "macrocycle_design_workflows",
+          "task_zh": "环肽统一科学层工作流与评测卡编排"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "環肽",
+        "workflow_card",
+        "eval_card",
+        "af2",
+        "colabdesign",
+        "rfpeptides",
+        "rfd4",
+        "boltzgen",
+        "boltz2",
+        "version_routing"
+      ],
+      "workflow_card": {
+        "default_primary_workflow": "wf-macrocycle-rfd4",
+        "primary_generator": "rfd4-macrocycle-design",
+        "generator_priority_order": [
+          "rfd4-macrocycle-design",
+          "rfpeptides-macrocycle-design",
+          "colabdesign-macrocycle-design",
+          "macrocycle-boltzgen-generate"
+        ],
+        "primary_refolder": "af2-macrocycle-cofold-eval",
+        "refolder_priority_order": [
+          "af2-macrocycle-cofold-eval",
+          "protenix-20250630-macrocycle-cofold-eval",
+          "macrocycle-boltz2-cofold-eval",
+          "af3-macrocycle-cofold-eval"
+        ],
+        "effort_scaling_policy": {
+          "quick": {
+            "generator_routes": 1,
+            "default_workflows": [
+              "wf-macrocycle-rfd4"
+            ],
+            "autonomous_override_allowed": true,
+            "refolders": 1,
+            "default_refolders": [
+              "af2-macrocycle-cofold-eval"
+            ],
+            "note": "Single primary route autonomously selected by Lead; bare capability names resolved via formal version routing."
+          },
+          "medium": {
+            "generator_routes": 2,
+            "default_workflows": [
+              "wf-macrocycle-rfd4",
+              "wf-macrocycle-colabdesign"
+            ],
+            "complementary_choices": [
+              "wf-macrocycle-colabdesign",
+              "wf-macrocycle-rfpeptides",
+              "wf-macrocycle-boltzgen"
+            ],
+            "refolders": 2,
+            "default_refolders": [
+              "af2-macrocycle-cofold-eval",
+              "protenix-20250630-macrocycle-cofold-eval"
+            ],
+            "note": "Primary generator + 1 complementary generator route + AF2-cyclic primary + >=1 cross-architecture orthogonal refolder + eval-macrocycle-orthogonal-consensus."
+          },
+          "deep": {
+            "generator_routes": 4,
+            "default_workflows": [
+              "wf-macrocycle-rfd4",
+              "wf-macrocycle-rfpeptides",
+              "wf-macrocycle-colabdesign",
+              "wf-macrocycle-boltzgen"
+            ],
+            "refolders": 3,
+            "default_refolders": [
+              "af2-macrocycle-cofold-eval",
+              "protenix-20250630-macrocycle-cofold-eval",
+              "macrocycle-boltz2-cofold-eval"
+            ],
+            "note": "Full multi-model portfolio with AF2-cyclic + >=2 cross-architecture orthogonal refolders and multi-round redesign."
+          }
+        }
+      }
     }
   ]
 }

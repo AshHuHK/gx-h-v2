@@ -545,34 +545,18 @@ def query(conn, run_id, brief, args, *, can_instantiate_recipe=False):
     if brief.get("run_id") != run_id or not isinstance(args, dict):
         raise ScopeDenied("Catalog request is outside the current Run or tool contract")
     inputs = _inputs(conn, run_id)
+    from . import catalog_taxonomy
+
     discovery = inputs.get("discovery_policy") == capability_views.DISCOVERY_POLICY
     keys = {"kind", "reference", "category", "query", "offset", "limit"}
     if discovery:
-        keys.update((
-            "provider",
-            "required_outputs",
-            "view",
-            "taxonomy_domain",
-            "taxonomy_activity",
-            "taxonomy_task",
-            "object_tag",
-        ))
+        keys.update(("required_outputs", *catalog_taxonomy.DISCOVERY_TEXT_FILTER_KEYS))
     if args.keys() - keys:
         raise ScopeDenied("Catalog request is outside the current Run or tool contract")
     kind = args.get("kind")
     if not discovery and kind not in ("module", "method", "database", "research", "skill", "recipe"):
         raise SchemaInvalid("Unknown research catalogue kind")
-    for key in (
-        "reference",
-        "query",
-        "category",
-        "provider",
-        "view",
-        "taxonomy_domain",
-        "taxonomy_activity",
-        "taxonomy_task",
-        "object_tag",
-    ):
+    for key in ("reference", "query", "category", *catalog_taxonomy.DISCOVERY_TEXT_FILTER_KEYS):
         if key in args and not isinstance(args[key], str):
             raise SchemaInvalid(f"Catalog {key} must be text")
     offset, limit = args.get("offset", 0), args.get("limit", 15)

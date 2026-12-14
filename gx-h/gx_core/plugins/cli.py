@@ -212,6 +212,8 @@ def run(args):
                     "capabilities": sorted(contributions.capabilities),
                     **({"research_modules": sorted("@".join(ref) for ref in contributions.research_modules)}
                        if contributions.research_modules else {}),
+                    **({"verifiers": sorted(contributions.verifiers)}
+                       if contributions.verifiers else {}),
                 },
             })
         result = {

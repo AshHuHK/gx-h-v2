@@ -1,0 +1,921 @@
+"""Read-only Unified Object Envelope, shared cursor-exact historical facts, and Hypothesis Projection.
+
+Design invariants:
+- ZERO new SQLite tables: projects strictly over existing immutable GX tables and event logs
+  (`events`, `artifacts`, `jobs`, `v6_nodes`, `v6_job_attempts`, `v6_decisions`, `v6_branches`,
+  `p0_execution_manifests`, `p0_sci_verification_receipts`, `hypotheses`, `hypothesis_revisions`).
+- Cursor exactness: `as_of_seq=None` means latest; any integer (including `0`) is an inclusive
+  event watermark (`event_id <= as_of_seq`). Re-reading any historical cursor `H` after later
+  settlement, branch stop, recipe reuse, or hypothesis revision yields the exact same projection.
+- Content digest (`sha256`) is NEVER conflated with object identity (`object_id = artifact_ref`):
+  two distinct artifacts holding identical bytes remain two distinct `ObjectEnvelope` instances,
+  with `same_content_siblings` surfacing their shared digest explicitly.
+- Physical producer vs reuse: `producer.node_id` always identifies the physical producing node
+  (never overwritten by later recipe-reuse nodes sharing the same `job_id`), while reuse nodes
+  appear separately under `reused_by_nodes`.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import sqlite3
+from typing import Any
+
+from ..errors import ArtifactNotFound
+
+OBJECT_ENVELOPE_SCHEMA = "gx.object_envelope/1"
+HYPOTHESIS_PROJECTION_SCHEMA = "gx.hypothesis_projection/1"
+_TERMINAL_JOB_STATES = frozenset({"SUCCEEDED", "FAILED", "CANCELLED"})
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (name,),
+    ).fetchone() is not None
+
+
+def _loads(raw: Any, default: Any):
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, (dict, list)):
+        return raw
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _published_refs_at(conn: sqlite3.Connection, run_id: str, as_of_seq: int) -> set[str]:
+    rows = conn.execute(
+        """SELECT subject_id FROM events
+           WHERE run_id=? AND kind='artifact.published' AND event_id<=?""",
+        (run_id, int(as_of_seq)),
+    ).fetchall()
+    return {r[0] for r in rows if r[0]}
+
+
+def _allowed_decisions_at(conn: sqlite3.Connection, run_id: str, as_of_seq: int) -> set[str]:
+    if not _has_table(conn, "v6_decisions"):
+        return set()
+    return {
+        r[0]
+        for r in conn.execute(
+            """SELECT decision_ref FROM v6_decisions
+               WHERE run_id=? AND CAST(json_extract(receipt_json, '$.event_id') AS INTEGER)<=?""",
+            (run_id, int(as_of_seq)),
+        )
+    }
+
+
+def _node_states_at(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    as_of_seq: int | None = None,
+    job_first_event: dict[str, int] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Reconstruct each v6_node's exact state at `as_of_seq` from immutable events.
+
+    Returns `{node_id: {status, job_id, result_ref, reused_from, active_attempt, branch_id,
+    decision_ref, capability, spec}}`.
+    """
+    if not _has_table(conn, "v6_nodes"):
+        return {}
+    allowed_decisions = _allowed_decisions_at(conn, run_id, as_of_seq) if as_of_seq is not None else None
+
+    # Physical owner mapping from immutable admission manifests (`owner.node_id` -> `job_id`).
+    admitted_job_by_node: dict[str, str] = {}
+    if _has_table(conn, "p0_execution_manifests"):
+        for mrow in conn.execute(
+            """SELECT m.job_id, m.admission_json
+               FROM p0_execution_manifests m JOIN jobs j ON j.job_id=m.job_id
+               WHERE j.run_id=?""",
+            (run_id,),
+        ):
+            adm = _loads(mrow["admission_json"], {})
+            owner = adm.get("owner") if isinstance(adm, dict) else None
+            if isinstance(owner, dict) and owner.get("kind") == "graph_node" and owner.get("node_id"):
+                admitted_job_by_node[str(owner["node_id"])] = str(mrow["job_id"])
+
+    attempt_reused: dict[str, str | None] = {}
+    if _has_table(conn, "v6_job_attempts"):
+        for arow in conn.execute("SELECT node_id, reused_from FROM v6_job_attempts WHERE run_id=?", (run_id,)):
+            attempt_reused[arow["node_id"]] = arow["reused_from"]
+
+    # Replay node events strictly <= as_of_seq.
+    events_by_node: dict[str, list[dict[str, Any]]] = {}
+    if as_of_seq is not None:
+        for erow in conn.execute(
+            """SELECT event_id, kind, subject_id, new_state, payload_json
+               FROM events
+               WHERE run_id=? AND event_id<=?
+                 AND kind IN ('v6.node.settled', 'v6.node.subscribed', 'v6.node.waiting', 'v6.node.cancel_requested')
+               ORDER BY event_id ASC""",
+            (run_id, int(as_of_seq)),
+        ):
+            events_by_node.setdefault(erow["subject_id"], []).append({
+                "event_id": erow["event_id"],
+                "kind": erow["kind"],
+                "new_state": erow["new_state"],
+                "payload": _loads(erow["payload_json"], {}),
+            })
+
+    nodes: dict[str, dict[str, Any]] = {}
+    for nrow in conn.execute(
+        """SELECT node_id, branch_id, decision_ref, status, job_id, result_ref, spec_json
+           FROM v6_nodes WHERE run_id=? ORDER BY rowid ASC""",
+        (run_id,),
+    ):
+        nid = nrow["node_id"]
+        if allowed_decisions is not None and nrow["decision_ref"] not in allowed_decisions:
+            continue
+        spec = _loads(nrow["spec_json"], {})
+        if as_of_seq is None:
+            reused_from = attempt_reused.get(nid)
+            active_attempt = bool(nrow["job_id"] or nrow["status"] != "PENDING")
+            nodes[nid] = {
+                "node_id": nid,
+                "branch_id": nrow["branch_id"],
+                "decision_ref": nrow["decision_ref"],
+                "status": nrow["status"],
+                "job_id": nrow["job_id"],
+                "result_ref": nrow["result_ref"],
+                "reused_from": reused_from,
+                "active_attempt": active_attempt,
+                "capability": spec.get("capability"),
+                "spec": spec,
+            }
+            continue
+
+        # Historical replay at cursor H = as_of_seq.
+        status = "PENDING"
+        job_id: str | None = None
+        result_ref: str | None = None
+        reused_from: str | None = None
+        active_attempt = False
+
+        # If this node's own physical job had an event <= H, the node launched by H.
+        phys_jid = admitted_job_by_node.get(nid)
+        if phys_jid and job_first_event is not None and phys_jid in job_first_event:
+            status = "RUNNING"
+            job_id = phys_jid
+            active_attempt = True
+
+        for ev in events_by_node.get(nid, ()):
+            kind = ev["kind"]
+            payload = ev["payload"] if isinstance(ev["payload"], dict) else {}
+            if kind == "v6.node.subscribed":
+                status = "RUNNING"
+                job_id = payload.get("job_id") or job_id
+                reused_from = payload.get("physical_owner") or payload.get("reused_from")
+                active_attempt = True
+            elif kind == "v6.node.cancel_requested":
+                if status not in ("SUCCEEDED", "REUSED", "FAILED", "CANCELLED"):
+                    status = "CANCEL_REQUESTED"
+            elif kind == "v6.node.settled":
+                status = str(ev["new_state"] or payload.get("status") or status)
+                job_id = payload.get("job_id") or job_id
+                result_ref = payload.get("result_ref")
+                reused_from = payload.get("reused_from")
+                active_attempt = True
+
+        nodes[nid] = {
+            "node_id": nid,
+            "branch_id": nrow["branch_id"],
+            "decision_ref": nrow["decision_ref"],
+            "status": status,
+            "job_id": job_id,
+            "result_ref": result_ref,
+            "reused_from": reused_from,
+            "active_attempt": active_attempt,
+            "capability": spec.get("capability"),
+            "spec": spec,
+        }
+    return nodes
+
+
+def run_jobs_and_receipts_at(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    as_of_seq: int | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Single shared cursor-exact facts reader used by both ReportView and ObjectEnvelope.
+
+    Returns ``(jobs_by_id, receipts_by_job, nodes_by_id)`` strictly valid at ``as_of_seq``.
+    When ``as_of_seq`` is an integer (including ``0``), never leaks future job states, future
+    outputs, future receipts, or future skips from ``jobs.status`` / ``jobs.outcome_json``.
+    """
+    from . import consumption_gate, evidence_audit_closeout
+
+    published_refs = _published_refs_at(conn, run_id, as_of_seq) if as_of_seq is not None else None
+
+    # 1. Replay job presence and exact state from immutable job events when as_of_seq is set.
+    job_first_event: dict[str, int] = {}
+    job_state_at_cursor: dict[str, str] = {}
+    job_terminal_at_cursor: dict[str, bool] = {}
+
+    if as_of_seq is not None:
+        for erow in conn.execute(
+            """SELECT event_id, kind, subject_id, new_state
+               FROM events
+               WHERE run_id=? AND subject_kind='job' AND event_id<=?
+               ORDER BY event_id ASC""",
+            (run_id, int(as_of_seq)),
+        ):
+            jid = erow["subject_id"]
+            if not jid:
+                continue
+            if jid not in job_first_event:
+                job_first_event[jid] = int(erow["event_id"])
+                job_state_at_cursor[jid] = "CREATED"
+                job_terminal_at_cursor[jid] = False
+            if erow["kind"] == "job.transition" and erow["new_state"]:
+                st = str(erow["new_state"])
+                job_state_at_cursor[jid] = st
+                if st in _TERMINAL_JOB_STATES:
+                    job_terminal_at_cursor[jid] = True
+
+    nodes_by_id = _node_states_at(
+        conn,
+        run_id,
+        as_of_seq=as_of_seq,
+        job_first_event=job_first_event if as_of_seq is not None else None,
+    )
+
+    # Physical producer mapping: ONLY non-reuse nodes own a physical job_id.
+    physical_node_by_job: dict[str, str] = {}
+    reused_nodes_by_job: dict[str, list[str]] = {}
+    for nid, ninfo in nodes_by_id.items():
+        jid = ninfo.get("job_id")
+        if not jid:
+            continue
+        if ninfo.get("reused_from"):
+            reused_nodes_by_job.setdefault(jid, []).append(nid)
+        elif jid not in physical_node_by_job:
+            physical_node_by_job[jid] = nid
+
+    # Also consult immutable admission manifest owner.node_id so a reused node never claims physical ownership.
+    if _has_table(conn, "p0_execution_manifests"):
+        for mrow in conn.execute(
+            """SELECT m.job_id, m.admission_json
+               FROM p0_execution_manifests m JOIN jobs j ON j.job_id=m.job_id
+               WHERE j.run_id=?""",
+            (run_id,),
+        ):
+            adm = _loads(mrow["admission_json"], {})
+            owner = adm.get("owner") if isinstance(adm, dict) else None
+            if isinstance(owner, dict) and owner.get("kind") == "graph_node" and owner.get("node_id"):
+                owner_nid = str(owner["node_id"])
+                if owner_nid in nodes_by_id:
+                    physical_node_by_job[str(mrow["job_id"])] = owner_nid
+
+    jobs_by_id: dict[str, dict[str, Any]] = {}
+    receipts_by_job: dict[str, dict[str, Any]] = {}
+
+    for jrow in conn.execute(
+        "SELECT job_id, capability_id, capability_version, status, outcome_json FROM jobs WHERE run_id=? ORDER BY rowid ASC",
+        (run_id,),
+    ):
+        jid = jrow["job_id"]
+        if as_of_seq is not None and jid not in job_first_event:
+            continue
+        cap = f"{jrow['capability_id']}@{jrow['capability_version']}"
+        if as_of_seq is not None:
+            status = job_state_at_cursor.get(jid, "CREATED")
+            settled = job_terminal_at_cursor.get(jid, False)
+        else:
+            status = str(jrow["status"])
+            settled = status in _TERMINAL_JOB_STATES
+        outcome = _loads(jrow["outcome_json"], {}) if settled else {}
+        if not isinstance(outcome, dict):
+            outcome = {}
+        out_refs = [
+            str(o["artifact_ref"])
+            for o in (outcome.get("outputs") or ())
+            if isinstance(o, dict)
+            and o.get("artifact_ref")
+            and (published_refs is None or str(o["artifact_ref"]) in published_refs)
+        ]
+        jobs_by_id[jid] = {
+            "job_id": jid,
+            "capability": cap,
+            "status": status,
+            "settled": settled,
+            "node_id": physical_node_by_job.get(jid),
+            "reused_by_nodes": list(reused_nodes_by_job.get(jid, ())),
+            "output_refs": out_refs,
+        }
+        if settled:
+            receipt = outcome.get("sci_verification_receipt")
+            skip = outcome.get("verification_skip")
+            if isinstance(receipt, dict) and receipt.get("overall_scientific_verdict"):
+                rref = receipt.get("artifact_ref")
+                if published_refs is None or not rref or rref in published_refs:
+                    receipts_by_job[jid] = {
+                        "job_id": jid,
+                        "capability": cap,
+                        "overall_scientific_verdict": str(receipt["overall_scientific_verdict"]),
+                        "verifier_id": receipt.get("verifier_id"),
+                        "verifier_digest": receipt.get("verifier_digest"),
+                        "verifier_scope": receipt.get("verifier_scope"),
+                        "operator_version": receipt.get("operator_version"),
+                        "receipt_artifact_ref": rref,
+                        "receipt_sha256": receipt.get("sha256"),
+                        "schema_valid": receipt.get("schema_valid") if type(receipt.get("schema_valid")) is bool else None,
+                        "evaluation_error": receipt.get("evaluation_error") if isinstance(receipt.get("evaluation_error"), dict) else None,
+                        "eligible_member_count": int(receipt.get("eligible_member_count") or 0),
+                        "blocked_member_count": int(receipt.get("blocked_member_count") or 0),
+                    }
+            elif isinstance(skip, dict) and skip.get("applicable") is False:
+                receipts_by_job[jid] = {
+                    "job_id": jid,
+                    "capability": cap,
+                    "overall_scientific_verdict": "NOT_APPLICABLE",
+                    "verifier_id": skip.get("verifier_id"),
+                    "verifier_digest": skip.get("verifier_digest"),
+                    "verifier_scope": skip.get("verifier_scope"),
+                    "operator_version": skip.get("operator_version"),
+                    "receipt_artifact_ref": None,
+                    "receipt_sha256": None,
+                    "schema_valid": None,
+                    "evaluation_error": None,
+                    "eligible_member_count": 0,
+                    "blocked_member_count": 0,
+                }
+
+    # 2. Authoritative scientific receipts at cursor H via consumption_gate.receipts_at + settlement check.
+    if _has_table(conn, "p0_sci_verification_receipts"):
+        relation, params = consumption_gate.receipts_at(conn, as_of_seq)
+        for rrow in conn.execute(
+            f"""SELECT job_id, capability, receipt_artifact_ref, receipt_sha256,
+                       overall_scientific_verdict, operator_version, summary_json
+                FROM {relation} WHERE run_id=? ORDER BY job_id ASC""",
+            (*params, run_id),
+        ):
+            jid = str(rrow["job_id"])
+            if as_of_seq is not None:
+                if rrow["receipt_artifact_ref"] and rrow["receipt_artifact_ref"] not in (published_refs or ()):
+                    continue
+                if jid not in jobs_by_id or not jobs_by_id[jid]["settled"]:
+                    if not evidence_audit_closeout._job_settled_through_event(conn, run_id, jid, as_of_seq):
+                        continue
+            summary = consumption_gate.read_receipt_summary(rrow["summary_json"]) or {}
+            verdict = str(summary.get("overall_scientific_verdict") or rrow["overall_scientific_verdict"])
+            sv = summary.get("schema_valid")
+            err = summary.get("evaluation_error_detail")
+            receipts_by_job[jid] = {
+                "job_id": jid,
+                "capability": rrow["capability"],
+                "overall_scientific_verdict": verdict,
+                "verifier_id": summary.get("verifier_id"),
+                "verifier_digest": summary.get("verifier_digest"),
+                "verifier_scope": summary.get("verifier_scope"),
+                "operator_version": rrow["operator_version"],
+                "receipt_artifact_ref": rrow["receipt_artifact_ref"],
+                "receipt_sha256": rrow["receipt_sha256"],
+                "schema_valid": sv if type(sv) is bool else None,
+                "evaluation_error": err if isinstance(err, dict) else None,
+                "eligible_member_count": int(summary.get("eligible_member_count") or 0),
+                "blocked_member_count": int(summary.get("blocked_member_count") or 0),
+            }
+
+    return jobs_by_id, receipts_by_job, nodes_by_id
+
+
+@dataclass(frozen=True)
+class ObjectEnvelope:
+    """Unified read-only object envelope preserving exact instance identity and domain provenance."""
+
+    object_id: str
+    run_id: str | None
+    kind: str
+    sha256: str
+    bytes: int
+    media_type: str | None
+    namespace: str
+    rel_path: str
+    origin: str | None
+    put_by: str | None
+    published: bool
+    created_at: str
+    same_content_siblings: tuple[str, ...]
+    producer: dict[str, Any] | None
+    reused_by_nodes: tuple[str, ...]
+    input_edges: tuple[dict[str, Any], ...]
+    consumers: tuple[dict[str, Any], ...]
+    verification: dict[str, Any] | None
+    provenance: dict[str, Any]
+    schema: str = OBJECT_ENVELOPE_SCHEMA
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "object_id": self.object_id,
+            "run_id": self.run_id,
+            "kind": self.kind,
+            "sha256": self.sha256,
+            "bytes": self.bytes,
+            "media_type": self.media_type,
+            "namespace": self.namespace,
+            "rel_path": self.rel_path,
+            "origin": self.origin,
+            "put_by": self.put_by,
+            "published": self.published,
+            "created_at": self.created_at,
+            "same_content_siblings": list(self.same_content_siblings),
+            "producer": self.producer,
+            "reused_by_nodes": list(self.reused_by_nodes),
+            "input_edges": list(self.input_edges),
+            "consumers": list(self.consumers),
+            "verification": self.verification,
+            "provenance": self.provenance,
+        }
+
+
+def _normalize_input_edge(edge: dict[str, Any], idx: int) -> dict[str, Any] | None:
+    ref = edge.get("artifact_ref") or edge.get("ref")
+    if not ref:
+        return None
+    src_ref = edge.get("source_artifact_ref") or edge.get("source_ref")
+    out_name = edge.get("upstream_output_name") if edge.get("upstream_output_name") is not None else edge.get("output")
+    purpose = edge.get("port_purpose") or edge.get("downstream_purpose")
+    item: dict[str, Any] = {
+        "role": edge.get("role"),
+        "ref": ref,
+        "seq": edge.get("seq", edge.get("input_index", idx)),
+        "origin": edge.get("origin") or "explicit",
+    }
+    if src_ref and src_ref != ref:
+        item["source_ref"] = src_ref
+    if edge.get("upstream_node_id") is not None:
+        item["upstream_node_id"] = edge["upstream_node_id"]
+    if out_name is not None:
+        item["upstream_output_name"] = out_name
+        item["output"] = out_name
+    if purpose is not None:
+        item["port_purpose"] = purpose
+    if edge.get("consumption_path") is not None:
+        item["consumption_path"] = edge["consumption_path"]
+    if "governed_port" in edge and edge["governed_port"] is not None:
+        item["governed_port"] = bool(edge["governed_port"])
+    return item
+
+
+def _run_lineage_index(conn: sqlite3.Connection, run_id: str, *, as_of_seq: int | None = None):
+    """Build cursor-exact producer/consumer/edge/verification maps from existing tables."""
+    jobs_by_id, verif_by_job, nodes_by_id = run_jobs_and_receipts_at(conn, run_id, as_of_seq=as_of_seq)
+    node_edges_by_node: dict[str, list[dict[str, Any]]] = {}
+    consumers_by_ref: dict[str, list[dict[str, Any]]] = {}
+
+    if _has_table(conn, "v6_job_attempts"):
+        for row in conn.execute(
+            """SELECT a.node_id, a.request_json, a.reused_from
+               FROM v6_job_attempts a
+               WHERE a.run_id=? ORDER BY a.rowid ASC""",
+            (run_id,),
+        ):
+            nid = row["node_id"]
+            ninfo = nodes_by_id.get(nid)
+            # Only include attempts for nodes that actually launched/subscribed/settled by as_of_seq!
+            if ninfo is None or not ninfo.get("active_attempt"):
+                continue
+            req = _loads(row["request_json"], {})
+            binding = req.get("binding") if isinstance(req, dict) else None
+            raw_edges = (binding or {}).get("input_edges") if isinstance(binding, dict) else None
+            if not isinstance(raw_edges, list) or not raw_edges:
+                raw_edges = (ninfo.get("spec") or {}).get("input_edges")
+            if not isinstance(raw_edges, list):
+                raw_edges = []
+            normalized: list[dict[str, Any]] = []
+            cap = (
+                req.get("capability_version")
+                or ninfo.get("capability")
+                or (req.get("capability_id", "") + "@" + str(req.get("version", ""))).strip("@")
+            )
+            for idx, edge in enumerate(raw_edges):
+                if not isinstance(edge, dict):
+                    continue
+                item = _normalize_input_edge(edge, idx)
+                if item is None:
+                    continue
+                normalized.append(item)
+                consumer_entry = {
+                    "node_id": nid,
+                    "job_id": ninfo.get("job_id"),
+                    "capability": cap or None,
+                    "role": item["role"],
+                    "origin": item["origin"],
+                    **({"reused_from": ninfo["reused_from"]} if ninfo.get("reused_from") else {}),
+                    **({"upstream_output_name": item["upstream_output_name"]} if "upstream_output_name" in item else {}),
+                    **({"port_purpose": item["port_purpose"]} if "port_purpose" in item else {}),
+                }
+                consumers_by_ref.setdefault(item["ref"], []).append(consumer_entry)
+                if "source_ref" in item:
+                    consumers_by_ref.setdefault(item["source_ref"], []).append(
+                        {**consumer_entry, "delivered_ref": item["ref"]}
+                    )
+            if normalized:
+                node_edges_by_node[nid] = normalized
+
+    manifests_by_job: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    if _has_table(conn, "p0_execution_manifests"):
+        for row in conn.execute(
+            """SELECT m.job_id, m.admission_json, m.completion_json
+               FROM p0_execution_manifests m
+               JOIN jobs j ON j.job_id=m.job_id
+               WHERE j.run_id=?""",
+            (run_id,),
+        ):
+            jid = row["job_id"]
+            if jid not in jobs_by_id:
+                continue
+            adm = _loads(row["admission_json"], {})
+            comp = _loads(row["completion_json"], {}) if jobs_by_id[jid]["settled"] else {}
+            manifests_by_job[jid] = (adm, comp)
+            if jobs_by_id[jid].get("node_id") is None:
+                for inp in adm.get("inputs") or ():
+                    if isinstance(inp, dict) and inp.get("artifact_ref"):
+                        consumers_by_ref.setdefault(inp["artifact_ref"], []).append({
+                            "node_id": None,
+                            "job_id": jid,
+                            "capability": adm.get("capability_version"),
+                            "role": inp.get("role"),
+                            "origin": "explicit",
+                        })
+
+    return jobs_by_id, verif_by_job, node_edges_by_node, consumers_by_ref, manifests_by_job
+
+
+def _build_envelope(
+    row: sqlite3.Row,
+    siblings_by_sha: dict[str, list[str]],
+    lineage: tuple[Any, ...],
+) -> ObjectEnvelope:
+    jobs_by_id, verif_by_job, node_edges_by_node, consumers_by_ref, manifests_by_job = lineage
+    ref = row["artifact_ref"]
+    sha = row["sha256"]
+    siblings = tuple(sorted(r for r in siblings_by_sha.get(sha, ()) if r != ref))
+    provenance = _loads(row["provenance_json"], {})
+    if not isinstance(provenance, dict):
+        provenance = {}
+
+    job_id = row["job_id"]
+    producer: dict[str, Any] | None = None
+    reused_by: tuple[str, ...] = ()
+    input_edges: list[dict[str, Any]] = []
+    verification: dict[str, Any] | None = None
+
+    if job_id and job_id in jobs_by_id:
+        jinfo = jobs_by_id[job_id]
+        adm, _comp = manifests_by_job.get(job_id, ({}, {}))
+        output_name = provenance.get("output_name")
+        nature = None
+        if output_name and isinstance(adm.get("output_declarations"), list):
+            for decl in adm["output_declarations"]:
+                if isinstance(decl, dict) and (
+                    decl.get("name") == output_name
+                    or (isinstance(output_name, str) and output_name.startswith(str(decl.get("name") or "") + "/"))
+                ):
+                    nature = decl.get("nature")
+                    break
+        phys_node_id = jinfo.get("node_id")
+        producer = {
+            "job_id": job_id,
+            "node_id": phys_node_id,
+            "capability": jinfo.get("capability") or provenance.get("capability_version"),
+            "job_status": jinfo.get("status"),
+            "output_name": output_name,
+            **({"nature": nature} if nature is not None else {}),
+        }
+        reused_by = tuple(jinfo.get("reused_by_nodes") or ())
+        if phys_node_id and phys_node_id in node_edges_by_node:
+            input_edges = list(node_edges_by_node[phys_node_id])
+        elif isinstance(adm.get("inputs"), list):
+            input_edges = [
+                {
+                    "role": inp.get("role"),
+                    "ref": inp["artifact_ref"],
+                    "seq": idx,
+                    "origin": "explicit",
+                }
+                for idx, inp in enumerate(adm["inputs"])
+                if isinstance(inp, dict) and inp.get("artifact_ref")
+            ]
+        verification = verif_by_job.get(job_id)
+
+    return ObjectEnvelope(
+        object_id=ref,
+        run_id=row["run_id"],
+        kind=row["kind"],
+        sha256=sha,
+        bytes=int(row["bytes"]),
+        media_type=row["media_type"],
+        namespace=row["namespace"],
+        rel_path=row["rel_path"],
+        origin=row["origin"],
+        put_by=row["put_by"],
+        published=bool(row["published"]),
+        created_at=row["created_at"],
+        same_content_siblings=siblings,
+        producer=producer,
+        reused_by_nodes=reused_by,
+        input_edges=tuple(input_edges),
+        consumers=tuple(consumers_by_ref.get(ref, ())),
+        verification=verification,
+        provenance=provenance,
+    )
+
+
+def project_run_objects(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    kind: str | None = None,
+    as_of_seq: int | None = None,
+) -> list[ObjectEnvelope]:
+    """Project all artifacts of a Run at `as_of_seq` as distinct ObjectEnvelopes (same sha256 != same instance)."""
+    allowed = _published_refs_at(conn, run_id, as_of_seq) if as_of_seq is not None else None
+    rows = conn.execute(
+        "SELECT * FROM artifacts WHERE run_id=? ORDER BY rowid ASC",
+        (run_id,),
+    ).fetchall()
+    visible_rows = [
+        r for r in rows
+        if (allowed is None or r["artifact_ref"] in allowed)
+    ]
+    siblings_by_sha: dict[str, list[str]] = {}
+    for r in visible_rows:
+        siblings_by_sha.setdefault(r["sha256"], []).append(r["artifact_ref"])
+    lineage = _run_lineage_index(conn, run_id, as_of_seq=as_of_seq)
+    result = []
+    for r in visible_rows:
+        if kind is not None and r["kind"] != kind:
+            continue
+        result.append(_build_envelope(r, siblings_by_sha, lineage))
+    return result
+
+
+def project_object(
+    conn: sqlite3.Connection,
+    run_id: str,
+    artifact_ref: str,
+    *,
+    as_of_seq: int | None = None,
+) -> ObjectEnvelope:
+    """Project one exact artifact instance as an ObjectEnvelope at `as_of_seq`."""
+    for env in project_run_objects(conn, run_id, as_of_seq=as_of_seq):
+        if env.object_id == artifact_ref:
+            return env
+    raise ArtifactNotFound(f"Artifact {artifact_ref!r} not found in run {run_id!r}")
+
+
+def project_hypotheses(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    as_of_seq: int | None = None,
+) -> dict[str, Any]:
+    """Single canonical cursor-exact read-only hypothesis view over existing tables.
+
+    ZERO new tables: replays `v6_branches`, `v6_nodes`, `events(v6.claim.adopted)`, and
+    `hypotheses` / `hypothesis_revisions` strictly at `as_of_seq`.
+    """
+    from . import conversation_science
+
+    allowed_decisions = _allowed_decisions_at(conn, run_id, as_of_seq) if as_of_seq is not None else None
+    _jobs, _verifs, nodes_by_id = run_jobs_and_receipts_at(conn, run_id, as_of_seq=as_of_seq)
+
+    nodes_by_branch: dict[str, list[dict[str, Any]]] = {}
+    for nid, ninfo in nodes_by_id.items():
+        spec = ninfo.get("spec") or {}
+        nodes_by_branch.setdefault(ninfo["branch_id"], []).append({
+            "node_id": nid,
+            "capability": ninfo.get("capability"),
+            "status": ninfo["status"],
+            "job_id": ninfo.get("job_id"),
+            "result_ref": ninfo.get("result_ref"),
+            **({"reused_from": ninfo["reused_from"]} if ninfo.get("reused_from") else {}),
+            "question": spec.get("question"),
+            "depends_on": list(spec.get("depends_on") or ()),
+            **({"evidence_gate": spec["evidence_gate"]} if isinstance(spec.get("evidence_gate"), dict) else {}),
+        })
+
+    branches: list[dict[str, Any]] = []
+    if _has_table(conn, "v6_branches"):
+        for brow in conn.execute(
+            """SELECT branch_id, decision_ref, spec_json, status, stop_decision_ref
+               FROM v6_branches WHERE run_id=? ORDER BY rowid ASC""",
+            (run_id,),
+        ):
+            if allowed_decisions is not None and brow["decision_ref"] not in allowed_decisions:
+                continue
+            spec = _loads(brow["spec_json"], {})
+            bnodes = nodes_by_branch.get(brow["branch_id"], [])
+            gates = [
+                {"node_id": n["node_id"], **n["evidence_gate"]}
+                for n in bnodes
+                if isinstance(n.get("evidence_gate"), dict)
+            ]
+            if as_of_seq is not None:
+                bstatus = conversation_science._branch_status_at(conn, run_id, brow["branch_id"], int(as_of_seq))
+                stop_ref = brow["stop_decision_ref"] if brow["stop_decision_ref"] in (allowed_decisions or ()) else None
+            else:
+                bstatus = brow["status"]
+                stop_ref = brow["stop_decision_ref"]
+            branches.append({
+                "branch_id": brow["branch_id"],
+                "status": bstatus,
+                "decision_ref": brow["decision_ref"],
+                "stop_decision_ref": stop_ref,
+                "hypothesis": spec.get("hypothesis") or spec.get("question") or spec.get("rationale") or "",
+                "module_instance_id": spec.get("module_instance_id"),
+                "node_count": len(bnodes),
+                "nodes": bnodes,
+                "evidence_gates": gates,
+            })
+
+    claims: list[dict[str, Any]] = []
+    for erow in conn.execute(
+        """SELECT event_id, subject_id, payload_json
+           FROM events
+           WHERE run_id=? AND kind='v6.claim.adopted' AND (? IS NULL OR event_id<=?)
+           ORDER BY event_id ASC""",
+        (run_id, as_of_seq, as_of_seq),
+    ):
+        payload = _loads(erow["payload_json"], {})
+        if isinstance(payload, dict):
+            claims.append({
+                "event_id": erow["event_id"],
+                "claim_ref": payload.get("claim_ref") or payload.get("claim_revision_id") or erow["subject_id"],
+                "claim_id": payload.get("claim_id") or erow["subject_id"],
+                "level": payload.get("level"),
+                "statement": payload.get("statement") or payload.get("claim"),
+                "evidence_refs": list(payload.get("evidence_refs") or ()),
+                "decision_ref": payload.get("decision_ref"),
+            })
+
+    structured: list[dict[str, Any]] = []
+    if _has_table(conn, "hypotheses") and _has_table(conn, "hypothesis_revisions"):
+        if as_of_seq is None:
+            for hrow in conn.execute(
+                """SELECT h.hypothesis_id, h.head_revision, h.created_by, h.created_at,
+                          r.revision, r.parent_revision, r.document_json, r.sha256
+                   FROM hypotheses h
+                   JOIN hypothesis_revisions r
+                     ON r.hypothesis_id=h.hypothesis_id AND r.revision=h.head_revision
+                   WHERE h.run_id=? ORDER BY h.rowid ASC""",
+                (run_id,),
+            ):
+                structured.append({
+                    "hypothesis_id": hrow["hypothesis_id"],
+                    "head_revision": int(hrow["revision"]),
+                    "parent_revision": hrow["parent_revision"],
+                    "sha256": hrow["sha256"],
+                    "created_by": hrow["created_by"],
+                    "created_at": hrow["created_at"],
+                    "document": _loads(hrow["document_json"], {}),
+                })
+        else:
+            # Reconstruct the latest revision of each hypothesis recorded in events <= as_of_seq.
+            rev_rows = conn.execute(
+                """SELECT h.hypothesis_id, h.created_by, h.created_at,
+                          r.revision, r.parent_revision, r.document_json, r.sha256,
+                          MAX(e.event_id) AS rev_event_id
+                   FROM hypotheses h
+                   JOIN hypothesis_revisions r ON r.hypothesis_id=h.hypothesis_id
+                   JOIN events e ON e.run_id=h.run_id
+                     AND e.subject_id=h.hypothesis_id
+                     AND e.new_revision=r.revision
+                     AND e.event_id<=?
+                   WHERE h.run_id=?
+                   GROUP BY h.hypothesis_id, r.revision
+                   ORDER BY h.rowid ASC, r.revision DESC""",
+                (int(as_of_seq), run_id),
+            ).fetchall()
+            seen_h: set[str] = set()
+            for hrow in rev_rows:
+                hid = hrow["hypothesis_id"]
+                if hid in seen_h:
+                    continue
+                seen_h.add(hid)
+                structured.append({
+                    "hypothesis_id": hid,
+                    "head_revision": int(hrow["revision"]),
+                    "parent_revision": hrow["parent_revision"],
+                    "sha256": hrow["sha256"],
+                    "created_by": hrow["created_by"],
+                    "created_at": hrow["created_at"],
+                    "event_id": hrow["rev_event_id"],
+                    "document": _loads(hrow["document_json"], {}),
+                })
+
+    return {
+        "schema": HYPOTHESIS_PROJECTION_SCHEMA,
+        "run_id": run_id,
+        "as_of_seq": as_of_seq,
+        "branches": branches,
+        "adopted_claims": claims,
+        "structured_hypotheses": structured,
+    }
+
+
+def project_evidence_layers(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    as_of_seq: int | None = None,
+    view: Any = None,
+    renderer_version: str | None = None,
+):
+    """Custody-side cursor-exact four-way EvidenceLayers projection (Execution/Verification/Observation/Judgment).
+
+    Strictly replays immutable custody events ``<= as_of_seq`` (including ``as_of_seq=0``)
+    via ``run_jobs_and_receipts_at()``. Keeps ``report_view`` a pure offline renderer with
+    zero custody queries.
+    """
+    from . import report_view
+
+    cursor = (
+        int(as_of_seq)
+        if as_of_seq is not None
+        else (
+            int(view.sections.as_of_seq)
+            if view is not None
+            else int(conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events WHERE run_id=?", (run_id,)).fetchone()[0])
+        )
+    )
+    if view is not None:
+        sec = view.sections
+        if sec.scope_id != run_id or int(sec.as_of_seq) != cursor:
+            raise ValueError(
+                f"ReportView snapshot ({sec.scope_id!r}, {sec.as_of_seq}) does not match "
+                f"requested custody snapshot ({run_id!r}, {cursor})"
+            )
+    jobs_at, receipts_at, _nodes_at = run_jobs_and_receipts_at(conn, run_id, as_of_seq=cursor)
+    exec_by_job = {
+        jid: report_view.ExecutionRecord(
+            job_id=jid,
+            capability=jinfo["capability"],
+            status=jinfo["status"],
+            node_id=jinfo.get("node_id"),
+            output_refs=list(jinfo.get("output_refs") or ()),
+        )
+        for jid, jinfo in jobs_at.items()
+    }
+    verif_by_job = {
+        jid: report_view.VerificationRecord(
+            job_id=jid,
+            capability=rinfo["capability"],
+            overall_verdict=rinfo["overall_scientific_verdict"],
+            verifier_id=rinfo.get("verifier_id"),
+            verifier_digest=rinfo.get("verifier_digest"),
+            verifier_scope=rinfo.get("verifier_scope"),
+            operator_version=rinfo.get("operator_version"),
+            receipt_ref=rinfo.get("receipt_artifact_ref"),
+            receipt_sha256=rinfo.get("receipt_sha256"),
+            schema_valid=rinfo.get("schema_valid"),
+            evaluation_error=rinfo.get("evaluation_error"),
+            eligible_member_count=int(rinfo.get("eligible_member_count") or 0),
+            blocked_member_count=int(rinfo.get("blocked_member_count") or 0),
+        )
+        for jid, rinfo in receipts_at.items()
+    }
+    if view is not None:
+        # Reuse ReportView.evidence_layers() directly for Observation, Judgment, and sealed corrections.
+        view_layers = view.evidence_layers(renderer_version=renderer_version or report_view.RENDERER_VERSION)
+        execution, verification = report_view.build_execution_and_verification_layers(
+            exec_by_job,
+            verif_by_job,
+            scope_corrections=list(view_layers.verification.scope_corrections),
+            sealed_in_document=False,
+        )
+        observation = view_layers.observation
+        judgment = view_layers.judgment
+        rule_version = view.sections.rule_version
+    else:
+        execution, verification = report_view.build_execution_and_verification_layers(
+            exec_by_job, verif_by_job, sealed_in_document=False
+        )
+        observation = report_view.ObservationLayer()
+        judgment = report_view.JudgmentLayer(
+            interpretation=report_view.Interpretation(
+                decision_ref="", conclusion="", rationale="", limitations=[]
+            ),
+            claims=[],
+            quarantined=False,
+            overclaim_detected=False,
+            decision_ref="",
+        )
+        rule_version = "custody_cursor"
+    return report_view.EvidenceLayers(
+        renderer_version=renderer_version or report_view.RENDERER_VERSION,
+        scope_id=run_id,
+        as_of_seq=cursor,
+        rule_version=rule_version,
+        execution=execution,
+        verification=verification,
+        observation=observation,
+        judgment=judgment,
+    )

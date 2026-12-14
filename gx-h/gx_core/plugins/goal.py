@@ -251,3 +251,113 @@ def tools_for_catalog(rows):
 
 def tools(conn, run_id):
     return tools_for_catalog(catalog(conn, run_id))
+
+
+def _frozen_admission_binding(admission):
+    """Extract exact frozen (owner Pin, closure tuple[Pin, ...]) from an execution admission manifest.
+
+    Prefers ``execution_provider`` (the actual executed provider + frozen dependency closure recorded
+    at admission in ``manifest.py``), falling back to ``module_capability`` / ``goal_capability``.
+    """
+    if not isinstance(admission, Mapping):
+        return None
+    ep = admission.get("execution_provider")
+    if isinstance(ep, Mapping) and isinstance(ep.get("provider"), Mapping):
+        owner = _pin(ep["provider"])
+        deps = tuple(_pin(p) for p in (ep.get("dependencies") or ()) if isinstance(p, Mapping))
+        return owner, (owner, *deps)
+    for key in ("module_capability", "goal_capability"):
+        block = admission.get(key)
+        if isinstance(block, Mapping) and isinstance(block.get("plugin"), Mapping):
+            owner = _pin(block["plugin"])
+            raw_closure = block.get("provider_closure")
+            if isinstance(raw_closure, (list, tuple)) and raw_closure:
+                closure = tuple(_pin(p) for p in raw_closure)
+            else:
+                closure = (owner,)
+            return owner, closure
+    return None
+
+
+def resolve_verifier(
+    conn,
+    run_id: str | None,
+    capability: str,
+    *,
+    verifier_id: str,
+    expected_digest: str | None = None,
+    admission: Mapping | None = None,
+):
+    """Resolve a declared OutputVerifier strictly from the capability's frozen plugin closure.
+
+    Resolution order:
+    1. Frozen job admission binding (`module_capability`, `goal_capability`, or `execution_provider`).
+       When present, ONLY the frozen closure is consulted — never patched from the live catalog.
+    2. Fallback to Run catalog / historical method / installed asset pin only when no admission
+       binding was recorded (e.g. non-graph jobs).
+    Never loads untrusted paths or job-produced files. Distinguishes `same_package` vs
+    `independent_package` verifier provenance.
+    """
+    from ..jobs.verification import OutputVerifier
+
+    owner: Pin | None = None
+    loaded_registries = []
+    frozen_binding = _frozen_admission_binding(admission)
+    try:
+        if frozen_binding is not None:
+            owner, closure = frozen_binding
+            # Strict frozen replay: load ONLY the exact admission-pinned closure — never consult
+            # live `_compatibility()` or substitute an unpinned adapter after job admission.
+            loaded_registries.append(_load([owner], closure))
+        else:
+            rows = catalog(conn, run_id) if run_id else ()
+            matched_row = next((row for row in rows if row.get("capability_version") == capability), None)
+            if matched_row is None and run_id:
+                from ..p0.capability_views import historical_method
+                matched_row = historical_method(conn, run_id, capability)
+            if matched_row and matched_row.get("plugin"):
+                owner = _pin(matched_row["plugin"])
+                raw_closure = matched_row.get("provider_closure")
+                closure = tuple(_pin(p) for p in raw_closure) if raw_closure else (owner,)
+                adapter = _compatibility().get(owner)
+                _, held = _restore(config.HARNESS_ROOT, config.CONFIG_DIR, owner, closure, adapter)
+                loaded_registries.append(held)
+            elif conn is not None:
+                cap_name, cap_ver = manifest.parse_capability_version(capability)
+                try:
+                    asset_row = assets.get(conn, cap_name, cap_ver, kind=registry.ASSET_KIND)
+                except Exception:
+                    asset_row = None
+                inst = (asset_row or {}).get("source", {}).get("installed_package") if isinstance(asset_row, Mapping) else None
+                if isinstance(inst, Mapping) and all(isinstance(inst.get(k), str) and inst.get(k) for k in ("id", "version", "sha256")):
+                    owner = _pin(inst)
+                    loaded_registries.append(_load([owner]))
+    except (ValueError, VersionImmutable, SchemaInvalid, KeyError, OSError) as exc:
+        return None, f"verifier_load_failed: {exc}"
+
+    matches = {}
+    for reg in loaded_registries:
+        for pkg in reg.plugins.values():
+            contrib = pkg.contributions.verifiers.get(verifier_id)
+            if contrib is not None:
+                matches[pkg.pin.digest] = (pkg, contrib)
+
+    if not matches:
+        return None, f"declared_verifier_missing: {verifier_id}"
+    if len(matches) > 1:
+        return None, f"ambiguous_verifier_registration: {verifier_id}"
+    actual_digest, (pkg, contrib) = next(iter(matches.items()))
+    if expected_digest is not None and actual_digest != expected_digest:
+        return None, f"verifier_digest_mismatch: expected {expected_digest}, got {actual_digest}"
+    scope = "same_package" if (owner is not None and pkg.pin == owner) else "independent_package"
+    return (
+        OutputVerifier(
+            operator_version=contrib.operator_version,
+            evaluate=contrib.evaluate,
+            verifier_id=contrib.verifier_id,
+            verifier_digest=actual_digest,
+            verifier_scope=scope,
+            sandboxed=True,
+        ),
+        None,
+    )

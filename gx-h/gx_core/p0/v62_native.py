@@ -259,6 +259,14 @@ def query_tool(brief):
                 "data_processing (数据处理), feature (特征), data_retrieval (数据检索)."
             ),
         },
+        "plugin_category": {
+            "type": "string",
+            "description": (
+                "Optional per-contribution plugin category filter: "
+                "large_module (大模块), small_module (小模块), method_model (方法模型), "
+                "workflow (工作流), database (数据库)."
+            ),
+        },
         "taxonomy_domain": {
             "type": "string",
             "description": "Optional domain (大类) filter matched along a single declared taxonomy path.",
@@ -293,10 +301,13 @@ def query_tool(brief):
         spec["inputSchema"]["properties"]["pi_quantities"] = pi_quantities.FIELD
         spec["description"] += " In your opening overview declare each explicit PI count from the Goal; omission records no count declared by the Lead."
     if not (brief.get("catalog_discovery") or brief.get("researcher_handoff")):
+        from . import catalog_taxonomy
         fields = spec["inputSchema"]["properties"]
         fields["kind"]["enum"].remove("all")
         fields.pop("required_outputs")
         fields.pop("provider")
+        for key in catalog_taxonomy.DISCOVERY_TEXT_FILTER_KEYS:
+            fields.pop(key, None)
         spec["inputSchema"]["required"] = ["kind"]
     return spec
 

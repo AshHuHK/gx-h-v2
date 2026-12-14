@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
+
+EVIDENCE_LAYERS_SCHEMA = "gx.evidence_layers/1"
+RENDERER_VERSION = "gx.report_renderer/1"
+_DIVERGENT_VERDICTS = frozenset({"CONTRADICTED", "REJECTED"})
 
 
 def external_qualifiers(prediction):
@@ -91,6 +95,268 @@ class EvidenceSections(ViewRecord):
     material_counts: dict[str, int] = Field(default_factory=dict)
 
 
+class ExecutionRecord(ViewRecord):
+    """Layer 1 — Process execution facts (separate from scientific verification)."""
+    job_id: str
+    capability: str
+    status: str
+    node_id: str | None = None
+    output_refs: list[str] = Field(default_factory=list)
+
+
+class VerificationRecord(ViewRecord):
+    """Layer 2 — Independent backend / plugin verification verdict (separate from execution)."""
+    job_id: str
+    capability: str
+    overall_verdict: str
+    verifier_id: str | None = None
+    verifier_digest: str | None = None
+    verifier_scope: str | None = None
+    operator_version: str | None = None
+    receipt_ref: str | None = None
+    receipt_sha256: str | None = None
+    schema_valid: bool | None = None
+    evaluation_error: dict[str, JsonValue] | None = None
+    eligible_member_count: int = 0
+    blocked_member_count: int = 0
+
+
+class ExecutionLayer(ViewRecord):
+    jobs: list[ExecutionRecord] = Field(default_factory=list)
+    succeeded_count: int = 0
+    failed_count: int = 0
+
+
+class ScopeCorrectionRecord(ViewRecord):
+    """Member-level review/scope correction preserved separately from job-level verdicts."""
+    job_id: str
+    member_id: str | None = None
+    structure_sha256: str | None = None
+    criteria_sha256: str | None = None
+    downstream_purpose: str | None = None
+    review_receipt_ref: str | None = None
+    review_receipt_sha256: str | None = None
+    effective_status: str | None = None
+    effective_reason: str | None = None
+
+
+class VerificationLayer(ViewRecord):
+    receipts: list[VerificationRecord] = Field(default_factory=list)
+    scope_corrections: list[ScopeCorrectionRecord] = Field(default_factory=list)
+    verified_count: int = 0
+    contradicted_count: int = 0
+    unassessed_count: int = 0
+    not_applicable_count: int = 0
+    has_execution_verification_divergence: bool = False
+    sealed_in_document: bool = True
+
+
+class ObservationLayer(ViewRecord):
+    """Layer 3 — Measured readings, formal measurements, and delivered original references."""
+    readings: list[Reading] = Field(default_factory=list)
+    measurements: list[Measurement] = Field(default_factory=list)
+    eligible_references: list[Reference] = Field(default_factory=list)
+    diagnostic_references: list[Reference] = Field(default_factory=list)
+    material_counts: dict[str, int] = Field(default_factory=dict)
+    formal_summary: str = ""
+    inventory_summary: str = ""
+
+
+class JudgmentLayer(ViewRecord):
+    """Layer 4 — Authorial Lead interpretation, claims, and quarantine status."""
+    interpretation: Interpretation
+    claims: list[ClaimLink] = Field(default_factory=list)
+    quarantined: bool = False
+    overclaim_detected: bool = False
+    decision_ref: str = ""
+
+
+class EvidenceLayers(ViewRecord):
+    """Read-only four-way semantic projection over existing immutable GX records.
+
+    Strictly separates Execution, Verification, Observation, and Judgment without
+    altering any archived report bytes or introducing parallel storage tables.
+    """
+    schema_version: Literal["gx.evidence_layers/1"] = EVIDENCE_LAYERS_SCHEMA
+    renderer_version: str = RENDERER_VERSION
+    scope_id: str | None = None
+    as_of_seq: int
+    rule_version: str
+    execution: ExecutionLayer
+    verification: VerificationLayer
+    observation: ObservationLayer
+    judgment: JudgmentLayer
+
+
+def _job_capability_label(entry: dict[str, Any]) -> str:
+    cap = entry.get("capability")
+    if isinstance(cap, str) and cap:
+        return cap
+    method = entry.get("method")
+    if isinstance(method, dict) and method.get("id") and method.get("version"):
+        return f"{method['id']}@{method['version']}"
+    cid = entry.get("capability_id") or ""
+    cver = entry.get("capability_version") or ""
+    return f"{cid}@{cver}" if cid and cver else str(cid or "")
+
+
+def build_execution_and_verification_layers(
+    exec_by_job: dict[str, ExecutionRecord],
+    verif_by_job: dict[str, VerificationRecord],
+    *,
+    scope_corrections: list[ScopeCorrectionRecord] | None = None,
+    sealed_in_document: bool = True,
+) -> tuple[ExecutionLayer, VerificationLayer]:
+    jobs_list = list(exec_by_job.values())
+    receipts_list = list(verif_by_job.values())
+    corrections_list = list(scope_corrections or ())
+    exec_layer = ExecutionLayer(
+        jobs=jobs_list,
+        succeeded_count=sum(1 for j in jobs_list if j.status in ("SUCCEEDED", "REUSED")),
+        failed_count=sum(1 for j in jobs_list if j.status in ("FAILED", "CANCELLED")),
+    )
+    divergent = any(
+        (j := exec_by_job.get(r.job_id)) is not None
+        and j.status in ("SUCCEEDED", "REUSED")
+        and r.overall_verdict in _DIVERGENT_VERDICTS
+        for r in receipts_list
+    )
+    verif_layer = VerificationLayer(
+        receipts=receipts_list,
+        scope_corrections=corrections_list,
+        verified_count=sum(1 for r in receipts_list if r.overall_verdict in ("VERIFIED", "BACKBONE_ONLY_VERIFIED")),
+        contradicted_count=sum(1 for r in receipts_list if r.overall_verdict in ("CONTRADICTED", "REJECTED")),
+        unassessed_count=sum(1 for r in receipts_list if r.overall_verdict == "UNASSESSED"),
+        not_applicable_count=sum(1 for r in receipts_list if r.overall_verdict == "NOT_APPLICABLE"),
+        has_execution_verification_divergence=divergent,
+        sealed_in_document=sealed_in_document,
+    )
+    return exec_layer, verif_layer
+
+
+def _project_execution_and_verification(
+    record: dict[str, Any],
+) -> tuple[ExecutionLayer, VerificationLayer]:
+    """Pure sealed-document projection of Execution and Verification (never queries custody)."""
+    exec_by_job: dict[str, ExecutionRecord] = {}
+    verif_by_job: dict[str, VerificationRecord] = {}
+    has_sealed_verification_field = False
+
+    # 1. Sealed jobs list.
+    for item in record.get("jobs") or ():
+        if not isinstance(item, dict) or not item.get("job_id"):
+            continue
+        jid = str(item["job_id"])
+        cap = _job_capability_label(item)
+        status = str(item.get("status") or "UNKNOWN")
+        out_refs = [
+            str(o["artifact_ref"])
+            for o in (item.get("outputs") or ())
+            if isinstance(o, dict) and o.get("artifact_ref")
+        ]
+        exec_by_job[jid] = ExecutionRecord(
+            job_id=jid,
+            capability=cap,
+            status=status,
+            node_id=item.get("node_id"),
+            output_refs=out_refs,
+        )
+        receipt = item.get("sci_verification_receipt")
+        skip = item.get("verification_skip")
+        if isinstance(receipt, dict) and receipt.get("overall_scientific_verdict"):
+            has_sealed_verification_field = True
+            verif_by_job[jid] = VerificationRecord(
+                job_id=jid,
+                capability=cap,
+                overall_verdict=str(receipt["overall_scientific_verdict"]),
+                verifier_id=receipt.get("verifier_id"),
+                verifier_digest=receipt.get("verifier_digest"),
+                verifier_scope=receipt.get("verifier_scope"),
+                operator_version=receipt.get("operator_version"),
+                receipt_ref=receipt.get("artifact_ref"),
+                receipt_sha256=receipt.get("sha256"),
+                schema_valid=receipt.get("schema_valid") if type(receipt.get("schema_valid")) is bool else None,
+                evaluation_error=receipt.get("evaluation_error") if isinstance(receipt.get("evaluation_error"), dict) else None,
+                eligible_member_count=int(receipt.get("eligible_member_count") or 0),
+                blocked_member_count=int(receipt.get("blocked_member_count") or 0),
+            )
+        elif isinstance(skip, dict) and skip.get("applicable") is False:
+            has_sealed_verification_field = True
+            verif_by_job[jid] = VerificationRecord(
+                job_id=jid,
+                capability=cap,
+                overall_verdict="NOT_APPLICABLE",
+                verifier_id=skip.get("verifier_id"),
+                verifier_digest=skip.get("verifier_digest"),
+                verifier_scope=skip.get("verifier_scope"),
+                operator_version=skip.get("operator_version"),
+            )
+
+    # 1b. Sealed evidence_table.evaluation_records per-job scientific_receipt.
+    ev_table = record.get("evidence_table")
+    if isinstance(ev_table, dict):
+        for rec in ev_table.get("evaluation_records") or ():
+            if not isinstance(rec, dict) or not rec.get("job_id"):
+                continue
+            jid = str(rec["job_id"])
+            if jid in verif_by_job:
+                continue
+            srec = rec.get("scientific_receipt")
+            if not isinstance(srec, dict):
+                continue
+            summary = srec.get("summary") if isinstance(srec.get("summary"), dict) else {}
+            verdict = summary.get("overall_scientific_verdict") or srec.get("overall_verdict")
+            if not verdict:
+                continue
+            has_sealed_verification_field = True
+            cap = str(rec.get("capability") or (exec_by_job[jid].capability if jid in exec_by_job else ""))
+            sv = summary.get("schema_valid")
+            err = summary.get("evaluation_error_detail")
+            verif_by_job[jid] = VerificationRecord(
+                job_id=jid,
+                capability=cap,
+                overall_verdict=str(verdict),
+                verifier_id=summary.get("verifier_id") or srec.get("verifier_id"),
+                verifier_digest=summary.get("verifier_digest") or srec.get("verifier_digest"),
+                verifier_scope=summary.get("verifier_scope") or srec.get("verifier_scope"),
+                operator_version=summary.get("operator_version") or srec.get("operator_version"),
+                receipt_ref=srec.get("receipt_artifact_ref"),
+                receipt_sha256=srec.get("receipt_sha256"),
+                schema_valid=sv if type(sv) is bool else None,
+                evaluation_error=err if isinstance(err, dict) else None,
+                eligible_member_count=int(summary.get("eligible_member_count") or 0),
+                blocked_member_count=int(summary.get("blocked_member_count") or 0),
+            )
+
+    # 1c. Sealed member-level structure_scope_corrections: keep at member granularity,
+    # NEVER promote or collapse member corrections into a job-level overall_verdict!
+    scope_corrections: list[ScopeCorrectionRecord] = []
+    for corr in record.get("structure_scope_corrections") or ():
+        if not isinstance(corr, dict) or not corr.get("job_id"):
+            continue
+        scope_corrections.append(
+            ScopeCorrectionRecord(
+                job_id=str(corr["job_id"]),
+                member_id=str(corr["member_id"]) if corr.get("member_id") is not None else None,
+                structure_sha256=str(corr["structure_sha256"]) if corr.get("structure_sha256") is not None else None,
+                criteria_sha256=str(corr["criteria_sha256"]) if corr.get("criteria_sha256") is not None else None,
+                downstream_purpose=str(corr["downstream_purpose"]) if corr.get("downstream_purpose") is not None else None,
+                review_receipt_ref=str(corr["review_receipt_ref"]) if corr.get("review_receipt_ref") is not None else None,
+                review_receipt_sha256=str(corr["review_receipt_sha256"]) if corr.get("review_receipt_sha256") is not None else None,
+                effective_status=str(corr["effective_status"]) if corr.get("effective_status") is not None else None,
+                effective_reason=str(corr["effective_reason"]) if corr.get("effective_reason") is not None else None,
+            )
+        )
+
+    sealed = has_sealed_verification_field or bool(scope_corrections) or not exec_by_job
+    return build_execution_and_verification_layers(
+        exec_by_job,
+        verif_by_job,
+        scope_corrections=scope_corrections,
+        sealed_in_document=sealed,
+    )
+
+
 class ReportView(ViewRecord):
     """One snapshot. The legacy envelope retains jobs, decisions and domain appendices."""
     sections: EvidenceSections
@@ -125,6 +391,57 @@ class ReportView(ViewRecord):
     @property
     def quarantined_interpretation(self) -> bool:
         return bool((self.record.get("grounded_presentation") or {}).get("overclaim_detected"))
+
+    def evidence_layers(
+        self,
+        *,
+        renderer_version: str = RENDERER_VERSION,
+    ) -> EvidenceLayers:
+        """Project Execution, Verification, Observation, and Judgment strictly from this sealed document.
+
+        Pure read-only renderer view: never queries the custody ledger and never mutates bytes.
+        For cursor-exact live custody projections, use ``object_envelope.project_evidence_layers(conn, ...)``.
+        """
+        sec = self.sections
+        execution, verification = _project_execution_and_verification(self.record)
+        observation = ObservationLayer(
+            readings=list(sec.metrics),
+            measurements=list(sec.measurements),
+            eligible_references=[r for r in sec.references if r.status == "ELIGIBLE"],
+            diagnostic_references=[r for r in sec.references if r.status != "ELIGIBLE"],
+            material_counts=dict(sec.material_counts),
+            formal_summary=sec.formal_summary,
+            inventory_summary=sec.inventory_summary,
+        )
+        overclaim = self.quarantined_interpretation
+        judgment = JudgmentLayer(
+            interpretation=sec.interpretation,
+            claims=list(sec.claims),
+            quarantined=overclaim,
+            overclaim_detected=overclaim,
+            decision_ref=sec.interpretation.decision_ref,
+        )
+        return EvidenceLayers(
+            renderer_version=renderer_version,
+            scope_id=sec.scope_id,
+            as_of_seq=sec.as_of_seq,
+            rule_version=sec.rule_version,
+            execution=execution,
+            verification=verification,
+            observation=observation,
+            judgment=judgment,
+        )
+
+
+def cold_read_report(
+    result_file: Path,
+    *,
+    renderer_version: str = RENDERER_VERSION,
+) -> tuple[ReportView, EvidenceLayers]:
+    """Read a sealed exported result.json offline without querying custody or mutating any bytes."""
+    document = json.loads(Path(result_file).read_bytes())
+    view = ReportView.from_document(document)
+    return view, view.evidence_layers(renderer_version=renderer_version)
 
 
 def verify_export(view: ReportView, result_file: Path, report_file: Path, *, regions=None, files=None):

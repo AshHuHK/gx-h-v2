@@ -509,8 +509,13 @@ def record_receipt_and_eligibility(
         **({"unassessed_measurements": receipt_doc["unassessed_measurements"]}
            if receipt_doc.get("unassessed_measurements") else {}),
         "overall_scientific_verdict": verdict,
+        **({"verifier_id": receipt_doc["verifier_id"]} if receipt_doc.get("verifier_id") else {}),
+        **({"verifier_digest": receipt_doc["verifier_digest"]} if receipt_doc.get("verifier_digest") else {}),
+        **({"verifier_scope": receipt_doc["verifier_scope"]} if receipt_doc.get("verifier_scope") else {}),
         **schema_coverage(receipt_doc),
         **({"evaluation_error": True} if failed else {}),
+        **({"evaluation_error_detail": receipt_doc["evaluation_error"]}
+           if failed and isinstance(receipt_doc.get("evaluation_error"), dict) else {}),
         "chiral_inversion_count": measured_count(layer3.get("total_chiral_inversions")),
         "receptor_mutation_count": measured_count(layer3.get("total_receptor_mutations")),
         "origin_unplaced_sidechain_atoms": measured_count(layer3.get("total_origin_unplaced_sidechain_atoms")),

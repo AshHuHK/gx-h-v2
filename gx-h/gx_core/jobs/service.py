@@ -57,7 +57,7 @@ import sqlite3
 import time
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .. import config, contracts, metrics
 from ..capabilities import environments, probe, registry, storage
@@ -88,7 +88,7 @@ from . import diagnostics
 from . import documents, executor, leases, resource_guard, retained
 from . import limits as limits_mod
 from . import runner as runner_mod
-from .verification import NotApplicable, schema_coverage
+from .verification import NotApplicable, resolve_for_job, schema_coverage
 from .limits import limit_problems  # published here too: planning reads it as service.limit_problems
 
 MACHINE = "job"
@@ -253,7 +253,13 @@ class _StepTaken(Exception):
 class JobService:
     """Submit, observe and settle jobs against one store."""
 
-    def __init__(self, conn: sqlite3.Connection, *, actor: str = "backend", ctx: Ctx | None = None) -> None:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        actor: str = "backend",
+        ctx: Ctx | None = None,
+    ) -> None:
         self.conn = conn
         self.actor = ctx.actor if ctx is not None else actor
         self.ctx = ctx if ctx is not None else _backend_ctx(conn, actor)
@@ -1997,22 +2003,36 @@ class JobService:
                     science.update(branch_id=subscription["branch_id"], slice_sha256=subscription["slice_sha256"],
                                    versions=subscription["versions"], subscribed_roles=sorted(roles),
                                    condition_dependencies=condition_keys, conditions=readings, condition_evidence=attestations)
-                # Classify and verify outside the write lock. Only the trusted backend
-                # can issue a receipt, independently of any plugin's own verdict.
+                # Classify and verify outside the write lock. Only a trusted, digest-pinned
+                # backend/plugin verifier can issue a receipt, independently of any job's own outputs.
                 if row["run_id"] and (staged_files_map or staged_docs_map):
-                    from ..p0.sci_verification import settlement_verifier
                     cap_ver = f"{row['capability_id']}@{row['capability_version']}"
-                    verifier = settlement_verifier()
-                    verification = verifier.assess(
-                        conn=self.conn, run_id=row["run_id"], job_id=job_id, capability=cap_ver,
-                        admission=admission, manifest_doc=bundle["manifest"],
-                        raw_outputs=raw_outputs, documents_out=documents_out,
-                        staged_files=staged_files_map, staged_docs=staged_docs_map, bound_outputs=staged_bindings,
+                    verifier, verification = resolve_for_job(
+                        self.conn,
+                        run_id=row["run_id"],
+                        job_id=job_id,
+                        capability=cap_ver,
+                        manifest_doc=bundle["manifest"],
+                        staged_files=staged_files_map,
+                        admission=admission,
                     )
+                    if verification is None and verifier is not None:
+                        verification = verifier.assess(
+                            conn=self.conn, run_id=row["run_id"], job_id=job_id, capability=cap_ver,
+                            admission=admission, manifest_doc=bundle["manifest"],
+                            raw_outputs=raw_outputs, documents_out=documents_out,
+                            staged_files=staged_files_map, staged_docs=staged_docs_map, bound_outputs=staged_bindings,
+                        )
                     if isinstance(verification, NotApplicable):
-                        verification_skip = {"applicable": False, "reason": verification.reason,
-                                             "operator_version": verifier.operator_version}
-                    else:
+                        verification_skip = {
+                            "applicable": False,
+                            "reason": verification.reason,
+                            "operator_version": verifier.operator_version if verifier is not None else None,
+                            **({"verifier_id": verifier.verifier_id} if verifier and verifier.verifier_id else {}),
+                            **({"verifier_digest": verifier.verifier_digest} if verifier and verifier.verifier_digest else {}),
+                            **({"verifier_scope": verifier.verifier_scope} if verifier and verifier.verifier_scope else {}),
+                        }
+                    elif verification is not None:
                         sci_receipt_doc = verification.document
                         prepared_sci_receipt = self.artifacts.stage_bytes(
                             namespace=namespace,
@@ -2025,6 +2045,12 @@ class JobService:
                                 "capability_version": cap_ver,
                                 "operator_version": sci_receipt_doc.get("operator_version"),
                                 "overall_scientific_verdict": sci_receipt_doc.get("overall_scientific_verdict"),
+                                **({"verifier_id": sci_receipt_doc["verifier_id"]}
+                                   if sci_receipt_doc.get("verifier_id") else {}),
+                                **({"verifier_digest": sci_receipt_doc["verifier_digest"]}
+                                   if sci_receipt_doc.get("verifier_digest") else {}),
+                                **({"verifier_scope": sci_receipt_doc["verifier_scope"]}
+                                   if sci_receipt_doc.get("verifier_scope") else {}),
                             },
                             run_id=row["run_id"],
                             path_id=row["path_id"],
@@ -2143,6 +2169,12 @@ class JobService:
                         "sha256": sci_art.sha256,
                         "bytes": sci_art.bytes,
                         "overall_scientific_verdict": sci_receipt_doc.get("overall_scientific_verdict"),
+                        **({"verifier_id": sci_receipt_doc["verifier_id"]}
+                           if sci_receipt_doc.get("verifier_id") else {}),
+                        **({"verifier_digest": sci_receipt_doc["verifier_digest"]}
+                           if sci_receipt_doc.get("verifier_digest") else {}),
+                        **({"verifier_scope": sci_receipt_doc["verifier_scope"]}
+                           if sci_receipt_doc.get("verifier_scope") else {}),
                         **schema_coverage(sci_receipt_doc),
                     }
                 if to_state == SUCCEEDED:

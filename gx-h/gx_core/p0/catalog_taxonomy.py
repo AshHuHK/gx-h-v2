@@ -43,6 +43,72 @@ QUICK_VIEW_LABELS_ZH = {
     "data_retrieval": "数据检索",
 }
 
+PLUGIN_CATEGORIES = (
+    "large_module",
+    "small_module",
+    "method_model",
+    "workflow",
+    "database",
+)
+
+PLUGIN_CATEGORY_LABELS_ZH = {
+    "large_module": "大模块",
+    "small_module": "小模块",
+    "method_model": "方法模型",
+    "workflow": "工作流",
+    "database": "数据库",
+}
+
+DISCOVERY_TEXT_FILTER_KEYS = (
+    "provider",
+    "view",
+    "plugin_category",
+    "taxonomy_domain",
+    "taxonomy_activity",
+    "taxonomy_task",
+    "object_tag",
+)
+
+_PLUGIN_CATEGORY_ALIASES = {
+    "large_module": "large_module",
+    "large-module": "large_module",
+    "largemodule": "large_module",
+    "module": "large_module",
+    "modules": "large_module",
+    "大模块": "large_module",
+    "大模塊": "large_module",
+    "研究模块": "large_module",
+    "small_module": "small_module",
+    "small-module": "small_module",
+    "smallmodule": "small_module",
+    "utility": "small_module",
+    "tool": "small_module",
+    "小模块": "small_module",
+    "小模塊": "small_module",
+    "method_model": "method_model",
+    "method-model": "method_model",
+    "methodmodel": "method_model",
+    "model": "method_model",
+    "models": "method_model",
+    "方法模型": "method_model",
+    "模型方法": "method_model",
+    "模型": "method_model",
+    "workflow": "workflow",
+    "workflows": "workflow",
+    "pipeline": "workflow",
+    "recipe": "workflow",
+    "工作流": "workflow",
+    "流程": "workflow",
+    "database": "database",
+    "databases": "database",
+    "db": "database",
+    "retrieval": "database",
+    "data_retrieval": "database",
+    "数据库": "database",
+    "數據庫": "database",
+    "检索库": "database",
+}
+
 _VIEW_ALIASES = {
     "all": "all",
     "全部": "all",
@@ -108,6 +174,15 @@ def normalize_view(raw: str | None) -> str | None:
     if not norm:
         return None
     return _VIEW_ALIASES.get(norm)
+
+
+def normalize_plugin_category(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    norm = fold_term(raw)
+    if not norm:
+        return None
+    return _PLUGIN_CATEGORY_ALIASES.get(norm)
 
 
 def _config_path() -> Path:
@@ -246,13 +321,18 @@ def _clean_taxonomy_record(entry: dict[str, Any], *, source: str) -> dict[str, A
         "object_tags": list(dict.fromkeys(str(t) for t in entry.get("object_tags", ()) if isinstance(t, str) and t.strip())),
     }
     for key in (
-        "resource_form", "implementation_mode", "step_purposes", "produces", "acts_on",
+        "plugin_category", "resource_form", "implementation_mode", "step_purposes", "produces", "acts_on",
         "default_route", "selection_tier", "eval_card", "workflow_card",
         "errata_version", "independent_dimension", "cannot_override_pose_rmsd_failure",
         "compatibility_status",
     ):
         if key in entry and entry[key] is not None:
-            out[key] = entry[key]
+            if key == "plugin_category":
+                cat = normalize_plugin_category(str(entry[key]))
+                if cat in PLUGIN_CATEGORIES:
+                    out["plugin_category"] = cat
+            else:
+                out[key] = entry[key]
     if "selection_weight" in entry and entry["selection_weight"] is not None:
         raw_w = entry["selection_weight"]
         if not isinstance(raw_w, bool) and isinstance(raw_w, (int, float)):
@@ -317,6 +397,35 @@ def infer_fallback_views(row: dict[str, Any]) -> list[str]:
     if not views:
         views.append("data_processing")
     return list(dict.fromkeys(views))
+
+
+def infer_plugin_category(row: dict[str, Any]) -> str:
+    """Derive one of the five canonical per-contribution plugin categories.
+
+    Classification is strictly per contribution so a single plugin package can export
+    multiple categories (e.g. a method_model, a small_module, a workflow, and a database)
+    simultaneously. Explicit valid `plugin_category` declarations always take precedence.
+    """
+    declared = normalize_plugin_category(row.get("plugin_category"))
+    if declared in PLUGIN_CATEGORIES:
+        return declared
+    kind = row.get("kind", "method")
+    if kind == "module":
+        return "large_module"
+    if kind in ("recipe", "skill"):
+        return "workflow"
+    if kind in ("database", "research"):
+        return "database"
+    views = row.get("views")
+    if not isinstance(views, list) or not views:
+        views = infer_fallback_views(row)
+    if "model" in views:
+        return "method_model"
+    if "workflow" in views:
+        return "workflow"
+    if "data_retrieval" in views:
+        return "database"
+    return "small_module"
 
 
 def matches_taxonomy_paths(

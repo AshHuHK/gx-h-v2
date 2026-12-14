@@ -131,11 +131,26 @@ class LegacyAssessment:
 class OutputVerifier:
     operator_version: str
     evaluate: Callable[..., Mapping[str, Any] | LegacyAssessment | NotApplicable]
+    verifier_id: str | None = None
+    verifier_digest: str | None = None
+    verifier_scope: str | None = None
+    sandboxed: bool = False
+
+    def _provenance_fields(self) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
+        if self.verifier_id is not None:
+            fields["verifier_id"] = self.verifier_id
+        if self.verifier_digest is not None:
+            fields["verifier_digest"] = self.verifier_digest
+        if self.verifier_scope is not None:
+            fields["verifier_scope"] = self.verifier_scope
+        return fields
 
     def assess(self, *, run_id, job_id, capability, staged_files, **context) -> Receipt | NotApplicable:
         """Check the full output inventory, including repeated content under distinct names."""
         identity = dict(job_id=job_id, run_id=run_id, capability=capability)
         pin = dict(identity, operator_version=self.operator_version, schema=RECEIPT_SCHEMA)
+        prov = self._provenance_fields()
         try:
             # Copy the map before handing it over. Keep the original staged names
             # and digests authoritative even if the verifier filters or reorders it.
@@ -143,7 +158,31 @@ class OutputVerifier:
             staged_refs = {name: item["artifact_ref"] for name, item in bindings.items()
                            if item.get("artifact_ref") and name in staged_files
                            and item.get("sha256") == staged_files[name][1] and item.get("run_id", run_id) == run_id}
-            result = self.evaluate(**identity, staged_files=dict(staged_files), **context)
+            eval_context = dict(context)
+            raw_conn = eval_context.get("conn")
+            if self.sandboxed:
+                # Plugin verifiers never receive raw `conn`; reuse GX's standard read-only
+                # MethodContext(writable=False), matching the trust boundary of validate/bind hooks
+                # without touching caller SQLite transactions or connection PRAGMAs.
+                eval_context.pop("conn", None)
+                admission = eval_context.get("admission")
+                input_refs = tuple(
+                    str(item["artifact_ref"])
+                    for item in ((admission.get("inputs") or ()) if isinstance(admission, Mapping) else ())
+                    if isinstance(item, Mapping) and item.get("artifact_ref")
+                )
+                if raw_conn is not None:
+                    from ..p0.v6_method_context import MethodContext
+                    eval_context["ctx"] = MethodContext(
+                        raw_conn,
+                        run_id,
+                        input_refs,
+                        writable=False,
+                        method_reference=capability,
+                    )
+                result = self.evaluate(**identity, staged_files=dict(staged_files), **eval_context)
+            else:
+                result = self.evaluate(**identity, staged_files=dict(staged_files), **eval_context)
             if isinstance(result, NotApplicable):
                 if not result.reason:
                     raise ValueError("missing reason for skipping verification")
@@ -155,6 +194,7 @@ class OutputVerifier:
                         set(pin) | {"published_outputs"}).intersection(result.document):
                     raise ValueError("invalid legacy member assessment")
                 doc = dict(result.document, **identity, operator_version=self.operator_version,
+                           **prov,
                            published_outputs=[{"output_name": name, "sha256": sha}
                                               for name, (_, sha) in sorted(staged_files.items())])
             else:
@@ -162,6 +202,10 @@ class OutputVerifier:
                 for field, value in pin.items():
                     if doc.get(field) != value:
                         raise ValueError(f"verification receipt does not match {field}")
+                for field, value in prov.items():
+                    if field in doc and doc[field] != value:
+                        raise ValueError(f"verification receipt does not match {field}")
+                    doc[field] = value
             outputs = [(item["output_name"], item["sha256"]) for item in doc["published_outputs"]]
             if sorted(outputs) != sorted((name, sha) for name, (_, sha) in staged_files.items()):
                 raise ValueError("verification receipt does not match staged output names and digests")
@@ -208,10 +252,95 @@ class OutputVerifier:
         except Exception as exc:
             # A defective response must never release members, fail the tool, or
             # pass through a mismatched body as measured evidence.
-            doc = dict(pin, overall_scientific_verdict="UNASSESSED",
+            doc = dict(pin, **prov, overall_scientific_verdict="UNASSESSED",
                        published_outputs=[{"output_name": name, "sha256": sha}
                                           for name, (_, sha) in sorted(staged_files.items())],
                        layer1_frozen_intent={}, layer2_model_actual_read={}, layer3_coordinate_recomputation={},
                        consumption_eligibility=[], schema_validation={"valid": None, "checked_count": 0},
                        evaluation_error={"type": type(exc).__name__, "message": str(exc)})
             return Receipt(doc, ids.canonical_json(doc))
+
+
+def unassessed_verifier_receipt(
+    *,
+    run_id: str,
+    job_id: str,
+    capability: str,
+    staged_files: Mapping[str, tuple[Any, str]],
+    verifier_id: str,
+    expected_digest: str | None,
+    reason: str,
+    operator_version: str = "verifier-unavailable/1",
+) -> Receipt:
+    """Issue a fail-closed UNASSESSED receipt when a manifest-declared verifier is missing or mismatched.
+
+    A missing or digest-mismatched declared verifier MUST NEVER degrade into NotApplicable/skip.
+    """
+    doc: dict[str, Any] = {
+        "schema": RECEIPT_SCHEMA,
+        "job_id": job_id,
+        "run_id": run_id,
+        "capability": capability,
+        "operator_version": operator_version,
+        "verifier_id": verifier_id,
+        **({"expected_verifier_digest": expected_digest} if expected_digest is not None else {}),
+        "overall_scientific_verdict": "UNASSESSED",
+        "published_outputs": [
+            {"output_name": name, "sha256": sha} for name, (_, sha) in sorted(staged_files.items())
+        ],
+        "layer1_frozen_intent": {},
+        "layer2_model_actual_read": {},
+        "layer3_coordinate_recomputation": {},
+        "consumption_eligibility": [],
+        "schema_validation": {"valid": None, "checked_count": 0},
+        "evaluation_error": {"type": "VerifierUnavailable", "message": reason},
+    }
+    return Receipt(doc, ids.canonical_json(doc))
+
+
+def resolve_for_job(
+    conn: Any,
+    *,
+    run_id: str,
+    job_id: str,
+    capability: str,
+    manifest_doc: Mapping[str, Any] | None,
+    staged_files: Mapping[str, tuple[Any, str]],
+    admission: Mapping[str, Any] | None = None,
+) -> tuple[OutputVerifier | None, Receipt | None]:
+    """Single unified resolver for one settled or reassessed job's trusted OutputVerifier.
+
+    1. Signed manifest declaration ``applicable_domain['gx.method_contract/1']['verifier']``
+       resolved strictly from the job's frozen admission plugin closure (never patched from
+       the live catalog) and executed inside a read-only ``MethodContext(writable=False)``
+       sandbox. If missing or digest-mismatched, returns ``(None, unassessed_verifier_receipt)``
+       — NEVER skips!
+    2. Legacy undeclared methods fall back cleanly to the host's built-in settlement verifier.
+    """
+    import importlib
+    from ..capabilities.contract import manifest_verifier_decl
+    from ..plugins import goal as goal_plugins
+
+    decl = manifest_verifier_decl(manifest_doc) if isinstance(manifest_doc, Mapping) else None
+    if decl is not None:
+        verifier, error = goal_plugins.resolve_verifier(
+            conn,
+            run_id,
+            capability,
+            verifier_id=decl["id"],
+            expected_digest=decl.get("digest"),
+            admission=admission,
+        )
+        if verifier is not None:
+            return verifier, None
+        return None, unassessed_verifier_receipt(
+            run_id=run_id,
+            job_id=job_id,
+            capability=capability,
+            staged_files=staged_files,
+            verifier_id=decl["id"],
+            expected_digest=decl.get("digest"),
+            reason=error or f"declared_verifier_unavailable: {decl['id']}",
+        )
+    host_mod = importlib.import_module("gx_core.p0.sci_verification")
+    return host_mod.settlement_verifier(), None

@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import Any, Generic, TypeVar
@@ -17,7 +17,10 @@ from typing import Any, Generic, TypeVar
 from ..capabilities.manifest import parse_capability_version as _parse_capability_version
 from ..orchestration.hooks import WorkflowHooks as _WorkflowHooks
 
-__all__ = ["RegistrationContext", "RunContext", "Contributions", "ToolContribution", "WorkflowContribution"]
+__all__ = [
+    "RegistrationContext", "RunContext", "Contributions",
+    "ToolContribution", "WorkflowContribution", "VerifierContribution",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +107,14 @@ class GoalToolContribution(ToolContribution):
 
 
 @dataclass(frozen=True, slots=True)
+class VerifierContribution:
+    """Trusted, digest-pinned scientific OutputVerifier supplied by an installed plugin."""
+    verifier_id: str
+    operator_version: str
+    evaluate: Callable
+
+
+@dataclass(frozen=True, slots=True)
 class Contributions:
     workflows: Mapping[tuple[str, str], WorkflowContribution]
     tools: Mapping[str, ToolContribution]
@@ -111,6 +122,7 @@ class Contributions:
     goal_methods: Mapping[str, GoalMethod]
     goal_tools: Mapping[str, GoalToolContribution]
     research_modules: Mapping[tuple[str, str], Mapping[str, Any]]
+    verifiers: Mapping[str, VerifierContribution] = field(default_factory=lambda: MappingProxyType({}))
 
 
 _Key = TypeVar("_Key")
@@ -284,10 +296,21 @@ class _ResearchModules(_Registrar):
         }, freeze=True))
 
 
+class _VerifierRegistrar(_Registrar[str, VerifierContribution]):
+    """Register a digest-pinned OutputVerifier callable for one or more capabilities."""
+
+    def register(self, verifier_id: str, *, operator_version: str, evaluate: Callable) -> None:
+        _name(verifier_id, "verifier_id")
+        _name(operator_version, "operator_version")
+        if not callable(evaluate):
+            raise TypeError(f"verifier {verifier_id!r} requires a callable evaluate")
+        self._add(verifier_id, VerifierContribution(verifier_id, operator_version, evaluate))
+
+
 class RegistrationContext:
     """The declarations for one call to a package entrypoint."""
 
-    __slots__ = ("workflows", "tools", "capabilities", "goal_methods", "goal_tools", "research_modules", "_snapshot", "_files")
+    __slots__ = ("workflows", "tools", "capabilities", "goal_methods", "goal_tools", "research_modules", "verifiers", "_snapshot", "_files")
 
     def __init__(self, files=None):
         self._files = files if files is not None else {}
@@ -297,6 +320,7 @@ class RegistrationContext:
         self.goal_methods = _GoalMethods()
         self.goal_tools = _GoalTools()
         self.research_modules = _ResearchModules()
+        self.verifiers = _VerifierRegistrar()
         self._snapshot: Contributions | None = None
 
     def read_file(self, path: str) -> bytes:
@@ -312,5 +336,6 @@ class RegistrationContext:
                 goal_methods=self.goal_methods._seal(),
                 goal_tools=self.goal_tools._seal(),
                 research_modules=self.research_modules._seal(),
+                verifiers=self.verifiers._seal(),
             )
         return self._snapshot

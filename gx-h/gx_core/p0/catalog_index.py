@@ -316,7 +316,7 @@ def _installed(root, directory, revisions, include_archived=False):
                 provider_sha256=package.pin.digest,
                 native_entry=pkg_native_tax.get(skill_ref) if skill_ref else None,
             )
-            skill_row = dict(card, provider=provider, digest=package.pin.digest, kind="skill",
+            skill_row = dict(card, provider=provider, provider_sha256=package.pin.digest, digest=package.pin.digest, kind="skill",
                              status="available", use="knowledge_only", execution_granted=False,
                              views=["workflow"], resource_form="knowledge_playbook",
                              executable_workflow=False, linked_knowledge=True,
@@ -962,7 +962,7 @@ def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None):
         if granted and scope == "run":
             detail = {k: v for k, v in active[key].items() if k not in ("content_artifact_ref", "provider_closure")}
             for tax_key in (
-                "views", "taxonomy_paths", "object_tags", "resource_form",
+                "views", "plugin_category", "taxonomy_paths", "object_tags", "resource_form",
                 "implementation_mode", "step_purposes", "produces", "acts_on",
                 "taxonomy_source", "input_slot_specs", "grouped_inputs", "default_route",
                 "selection_weight", "selection_tier", "optional_input_roles",
@@ -1114,10 +1114,13 @@ def _dedup_rows(rows):
 
 
 def _annotate_row_views_and_workflow(row, scope, *, can_instantiate_recipe=False):
-    """Attach canonical quick views and distinguish executable workflows from linked knowledge."""
+    """Attach canonical quick views, per-contribution 5-category taxonomy, and workflow flags."""
     kind = row.get("kind")
     if not row.get("views"):
         row["views"] = catalog_taxonomy.infer_fallback_views(row)
+    plugin_cat = catalog_taxonomy.infer_plugin_category(row)
+    row["plugin_category"] = plugin_cat
+    row["plugin_category_zh"] = catalog_taxonomy.PLUGIN_CATEGORY_LABELS_ZH[plugin_cat]
     if kind == "recipe":
         from . import v6_recipes
         # A compatible recipe can appear after this thread's tools were frozen.
@@ -1141,6 +1144,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False):
         raise ScopeDenied("This task has no discovery grant")
     raw_kind = args.get("kind", "all")
     raw_view = args.get("view")
+    raw_plugin_cat = args.get("plugin_category")
     kinds = {"all", "module", "method", "research", "database", "skill", "recipe"}
     view_filter = None
     if raw_view is not None:
@@ -1149,6 +1153,16 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False):
             raise SchemaInvalid(
                 "Unknown catalogue view; choose from all, " + ", ".join(catalog_taxonomy.QUICK_VIEWS)
             )
+    plugin_cat_filter = None
+    if raw_plugin_cat is not None:
+        if catalog_taxonomy.fold_term(raw_plugin_cat) in ("all", "全部"):
+            plugin_cat_filter = "all"
+        else:
+            plugin_cat_filter = catalog_taxonomy.normalize_plugin_category(raw_plugin_cat)
+            if plugin_cat_filter is None:
+                raise SchemaInvalid(
+                    "Unknown plugin_category; choose from " + ", ".join(catalog_taxonomy.PLUGIN_CATEGORIES)
+                )
     if raw_kind in kinds:
         kind = raw_kind
     else:
@@ -1297,7 +1311,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False):
             }
         extra_meta = {"entry": row["entry"]} if row["kind"] == "recipe" and "entry" in row else {}
         for k in (
-            "views", "taxonomy_paths", "object_tags", "produces", "acts_on",
+            "views", "plugin_category", "plugin_category_zh", "taxonomy_paths", "object_tags", "produces", "acts_on",
             "input_slot_specs", "grouped_inputs", "resource_form", "implementation_mode", "step_purposes",
             "executable_workflow", "linked_knowledge", "runnable_entry",
             "selection_weight", "selection_tier", "default_route", "eval_card", "workflow_card",
@@ -1373,6 +1387,8 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False):
         matched_before_view.append(row)
         if view_filter and view_filter != "all" and view_filter not in row.get("views", ()):
             continue
+        if plugin_cat_filter and plugin_cat_filter != "all" and row.get("plugin_category") != plugin_cat_filter:
+            continue
         outputs = _outputs(row)
         matched_outputs = {}
         for name, (aliases, evidence) in outputs.items():
@@ -1384,7 +1400,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False):
         input_cov = _input_status(row, materials, facts) if row["kind"] == "method" else {}
         domain_fit = input_cov.get("domain", {}).get("status")
         summary = {key: row[key] for key in (
-            "reference", "kind", "category", "status", "digest", "provider",
+            "reference", "kind", "category", "plugin_category", "plugin_category_zh", "status", "digest", "provider",
             "cost_class", "module_id", "version", "canonical_method_id",
             "domain", "use", "proposal_ref", "views",
             "executable_workflow", "linked_knowledge", "runnable_entry",
@@ -1513,11 +1529,15 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False):
                 "next_offset": end if end < len(results) else None}
     if view_filter:
         response["view"] = view_filter
+    if plugin_cat_filter:
+        response["plugin_category"] = plugin_cat_filter
     if kind == "all" and inputs.get("harness_policy") == harness_policy.VERSION:
         counts = Counter(name for _, _, row in results for name in row.get("_kinds", (row["kind"],)))
         response["matched_by_kind"] = {name: counts[name] for name in sorted(kinds - {"all"})}
         view_counts = Counter(v for row in matched_before_view for v in row.get("views", ()))
         response["matched_by_view"] = {v: view_counts[v] for v in catalog_taxonomy.QUICK_VIEWS}
+        cat_counts = Counter(row.get("plugin_category") for row in matched_before_view if row.get("plugin_category"))
+        response["matched_by_plugin_category"] = {c: cat_counts[c] for c in catalog_taxonomy.PLUGIN_CATEGORIES}
     if unavailable_assets:
         response["unavailable_asset_metadata"] = unavailable_assets
     if scope == "run" and kind in ("all", "method", "research", "database", "skill"):

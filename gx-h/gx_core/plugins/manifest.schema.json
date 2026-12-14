@@ -27,7 +27,7 @@
         "type": "object", "additionalProperties": false, "required": ["id", "contract", "version"],
         "properties": {
           "id": {"type": "string", "minLength": 1},
-          "contract": {"type": "string", "enum": ["workflow", "tool", "capability", "evaluator", "goal_method", "goal_tool", "research_module"]},
+          "contract": {"type": "string", "enum": ["workflow", "tool", "capability", "evaluator", "goal_method", "goal_tool", "research_module", "verifier"]},
           "version": {"type": "string", "minLength": 1}
         }
       }

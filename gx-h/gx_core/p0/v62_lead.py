@@ -390,7 +390,7 @@ def _trim_decision_delta(packet, room):
     def _dd_ce_ref(item, *, require_priority=True):
         if not isinstance(item, dict) or (require_priority and item.get("priority") != 0):
             return None
-        for k in ("flag_ref", "report_ref", "fingerprint", "subject_ref", "affected_object", "node_id"):
+        for k in ("flag_ref", "fingerprint", "report_ref", "subject_ref", "affected_object", "node_id"):
             if isinstance(item.get(k), str) and item[k]:
                 return item[k]
         refs = item.get("evidence_refs") or ()

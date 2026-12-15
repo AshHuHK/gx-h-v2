@@ -451,6 +451,64 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
         })
         self.assertNotIn("open_comparison_or_hypothesis_module_via_gx_open_module", d_ban["generative_offers"][0]["options"])
 
+        # 9) Codex R03 Order-Independence: observation_equivalences pairs are judged independently of order!
+        eq_new = {"node_id": "new", "equivalent_to": "b", "current_status": "rejected", "reason": "mismatch"}
+        eq_old = {"node_id": "old", "equivalent_to": "a", "current_status": "rejected", "reason": "older"}
+        for eq_order in ([eq_new, eq_old], [eq_old, eq_new]):
+            d_eq = v62_rounds.decision_delta({
+                "evidence_refs": ["A"],
+                "nodes": [{"node_id": "new", "status": "SUCCEEDED", "result_ref": "A"}],
+                "observation_equivalences": eq_order,
+                "trigger": {"since_cursor": 5, "through_cursor": 8, "changes": [{"event": "v6.node.settled", "event_id": 8, "subject_ref": "new"}]},
+            })
+            refuts = [it["node_id"] for it in d_eq["changed_items"] if it["kind"] == "observation_refutation"]
+            self.assertEqual(refuts, ["new"])
+
+        # 10) Codex R03 Blocker: TWO distinct counterevidence findings inside ONE single module report
+        # MUST BOTH survive in decision_delta regardless of submission/projection order, AND both distinct
+        # fingerprints survive tight _trim_decision_delta!
+        from acceptance.v62a.interleavings_fixture import Scenario
+        from gx_core.errors import StaleRevision
+
+        finding_a = "Missing calibration reading on station A baseline."
+        finding_b = "Contradicts baseline propagation delay by 4.2 seconds."
+        order_results = []
+        for ordered_texts in ([finding_a, finding_b], [finding_b, finding_a]):
+            with tempfile.TemporaryDirectory() as tmp_ce, Scenario(Path(tmp_ce)) as sc:
+                src = sc.materials[0]
+                writer = sc.bind(sc.open("reader", inputs=[src], wake_on=["counterevidence"])["task_id"])
+                sc.call(writer, "gx_read_artifact", {"ref": src}, "read")
+                sc.report(
+                    writer,
+                    src,
+                    findings=[{"kind": "counterevidence", "text": txt, "source_refs": [src]} for txt in ordered_texts],
+                )
+                close_op = {"op": "close_run", "reason": "Attempt close before seeing report.", "claim_refs": [], "unresolved": ["open"]}
+                with self.assertRaises(StaleRevision):
+                    sc.call(sc.lead, v6_native.DECIDE, {"decision": draft(close_op)}, "stale-close")
+                next_lead = sc.next_actor("run")
+                ack_packet, _ = v6_native.acknowledged_brief(sc.conn, sc.roots._binding(next_lead.thread), next_lead.turn)
+                dd_ack = ack_packet["decision_delta"]
+                ce_items = [it for it in dd_ack["changed_items"] if it.get("kind") == "counterevidence"]
+                fps = {it["fingerprint"] for it in ce_items}
+                self.assertEqual(dd_ack["summary"]["counterevidence_count"], 2, dd_ack)
+                self.assertEqual(len(fps), 2, dd_ack)
+                order_results.append(fps)
+                # Reversing substantive_counterevidence on the same frozen brief yields the exact same 2 fingerprints!
+                rev_brief = {**ack_packet, "substantive_counterevidence": list(reversed(ack_packet["substantive_counterevidence"]))}
+                dd_rev = v62_rounds.decision_delta(rev_brief)
+                self.assertEqual(dd_rev["summary"]["counterevidence_count"], 2)
+                self.assertEqual({it["fingerprint"] for it in dd_rev["changed_items"] if it.get("kind") == "counterevidence"}, fps)
+                # Tight compact trimming preserves BOTH distinct finding fingerprints (not collapsed by shared report_ref)!
+                pkt_2ce = {"run_id": sc.run_id, "full_brief_ref": "gxa_full_2ce", "decision_delta": dd_ack}
+                v62_lead._trim_decision_delta(pkt_2ce, 420)
+                dd_trimmed = pkt_2ce["decision_delta"]
+                self.assertTrue(dd_trimmed.get("truncated"))
+                kept_fps = {it.get("fingerprint") for it in (dd_trimmed.get("changed_items") or ()) if isinstance(it, dict)}
+                traced_fps = set(dd_trimmed.get("dropped_counterevidence_refs") or ())
+                self.assertTrue(fps <= (kept_fps | traced_fps), (fps, dd_trimmed))
+        self.assertEqual(order_results[0], order_results[1])
+
         # 7) Archived Phase 5D DB replay (17 adopted Run snapshots -> 7/7 settled SUCCEEDED matched!).
         phase5d = Path(
             "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx-phase1/"

@@ -810,8 +810,11 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             if isinstance(hit, dict):
                 _note(affected_hids, hit.get("branch_id"))
 
-    # Tier 0: Counterevidence flags, critical reassessments, withdrawals, refuted observation equivalences.
-    seen_ce_aliases, new_counterevidence, critical_reassessment = set(), False, False
+    # Tier 0: Counterevidence findings/flags, critical reassessments, withdrawals, refuted observation equivalences.
+    # Deduplicate substantive_counterevidence by upstream finding identity (fingerprint), keeping multiple
+    # distinct findings that share the same report_ref; deduplicate v62.counterevidence.flagged events strictly
+    # by explicit flag identity (flag_ref / fingerprint).
+    seen_ce_ids, seen_flag_ids, new_counterevidence, critical_reassessment = set(), set(), False, False
     for ce in snap.get("substantive_counterevidence") or ():
         if not isinstance(ce, dict):
             continue
@@ -822,10 +825,19 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
         vis_ce_refs = _vis_refs(raw_refs)
         if has_vis_field and any(isinstance(r, str) and r for r in raw_refs) and not vis_ce_refs:
             continue
-        aliases = {ce.get(k) for k in ("fingerprint", "flag_ref", "report_ref") if isinstance(ce.get(k), str) and ce[k]}
-        if aliases and (aliases & seen_ce_aliases):
+        finding_key = (
+            ce["fingerprint"] if isinstance(ce.get("fingerprint"), str) and ce["fingerprint"]
+            else (
+                ce["flag_ref"] if isinstance(ce.get("flag_ref"), str) and ce["flag_ref"]
+                else (ce.get("report_ref"), ce.get("affected_object"), ce.get("summary"))
+            )
+        )
+        if finding_key in seen_ce_ids:
             continue
-        seen_ce_aliases.update(aliases)
+        seen_ce_ids.add(finding_key)
+        for fk in ("flag_ref", "fingerprint"):
+            if isinstance(ce.get(fk), str) and ce[fk]:
+                seen_flag_ids.add(ce[fk])
         new_counterevidence = True
         _note(affected_hids, ce.get("affected_object"))
         changed_items.append({
@@ -845,10 +857,10 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
         ev = ch.get("event")
         ev_id = ch.get("event_id")
         if ev == "v62.counterevidence.flagged":
-            aliases = {ch.get(k) for k in ("fingerprint", "flag_ref", "subject_ref") if isinstance(ch.get(k), str) and ch[k]}
-            if aliases and (aliases & seen_ce_aliases):
+            flag_aliases = {ch.get(k) for k in ("fingerprint", "flag_ref", "subject_ref") if isinstance(ch.get(k), str) and ch[k]}
+            if flag_aliases and (flag_aliases & seen_flag_ids):
                 continue
-            seen_ce_aliases.update(aliases)
+            seen_flag_ids.update(flag_aliases)
             new_counterevidence = True
             _note(affected_hids, ch.get("affected_object") or ch.get("subject_ref"))
             changed_items.append({
@@ -935,12 +947,16 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
                 changed_mids.add(ch["module_instance_id"])
 
     if through_cursor > base_cursor:
+        # Evaluate each observation equivalence pair independently of loop order, then aggregate global flag.
+        eq_refutations = []
         for eq in snap.get("observation_equivalences") or ():
             if not isinstance(eq, dict) or eq.get("current_status") == "confirmed":
                 continue
             eq_nodes = {eq.get("node_id"), eq.get("equivalent_to")} - {None}
-            if base_cursor and eq_nodes and not (eq_nodes & changed_node_ids) and not new_counterevidence:
+            if base_cursor and eq_nodes and not (eq_nodes & changed_node_ids):
                 continue
+            eq_refutations.append(eq)
+        for eq in eq_refutations:
             new_counterevidence = True
             _note(affected_hids, eq.get("affected_object") or eq.get("node_id"))
             changed_items.append({

@@ -236,7 +236,7 @@ def prepare(conn, rid, version, args, *, module_inputs=()):
         conn, rid, goal or {"goal_version": version, "goal": ""}, None
     )
     qb = research_questions.resolve_join_question_binding(
-        target_snap, key=key, label=macro["decision_point"]["question"]
+        target_snap, key=key, label=macro["decision_point"]["question"], match_unique_title=False,
     )
     instance = {key:args[key] for key in ("recipe","digest","prefix","branch","inputs")}
     instance.update(dependencies=dependencies,modules={

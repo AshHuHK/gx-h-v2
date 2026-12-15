@@ -1252,7 +1252,7 @@ def _module_instances_index(conn, run_id, goal_version, *, scope="run", through_
         return out
 
     # Run Lead visibility: direct top-level delegations only (depth < 2, no parent_module_instance_id),
-    # and finalized reported modules must already be released to Run Lead via v62_reports._released_rows().
+    # and finalized reported modules must already be released to Run Lead via v62_reports.released_rows().
     hier_filter = (
         " AND NOT EXISTS (SELECT 1 FROM p0_module_hierarchy h "
         "WHERE h.module_instance_id=m.module_instance_id AND h.depth>=2)"
@@ -1271,7 +1271,7 @@ def _module_instances_index(conn, run_id, goal_version, *, scope="run", through_
     ).fetchall()
     released_mids = {
         r["module_instance_id"]
-        for r in v62_reports._released_rows(conn, run_id, through_cursor)
+        for r in v62_reports.released_rows(conn, run_id, through_cursor)
     }
     for r in rows:
         grant = json.loads(r["grant_json"] or "{}")
@@ -1362,8 +1362,14 @@ def _project_entry_action(
                     action_doc["continuation"] = "open_instance_exists"
                     action_doc["open_instance_ids"] = list(inst["open"])
                 elif inst.get("finalized"):
-                    action_doc["continuation"] = "open_successor_with_predecessor"
-                    action_doc["predecessor_instance_ids"] = list(inst["finalized"])
+                    if scope == "run":
+                        action_doc["continuation"] = "open_successor_with_predecessor"
+                        action_doc["predecessor_instance_ids"] = list(inst["finalized"])
+                    else:
+                        # L1->L2 opens skip automatic predecessor_handoff; expose completed child consultations
+                        # without promising automated cross-authorization context inheritance.
+                        action_doc["continuation"] = "prior_completed_instances"
+                        action_doc["completed_instance_ids"] = list(inst["finalized"])
         else:
             action_doc["reason"] = "tool_not_bound" if status == "available" else str(status or "unavailable")
         return action_doc

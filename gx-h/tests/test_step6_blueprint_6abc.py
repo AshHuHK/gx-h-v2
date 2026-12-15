@@ -596,8 +596,8 @@ class TestStep6BHonestyAndDiagnostics(unittest.TestCase):
                 self.assertNotIn("job_id", kept_open[2])
                 self.assertEqual(kept_open[2].get("status"), "PENDING")
 
-                # Claude R01 M1: when counterevidence items cannot all fit, dropped items leave bounded
-                # dropped_counterevidence_refs fingerprints in both partial step-4 trimming and step-5 stub fallback!
+                # Claude R01 M1 + R02 nit #1: when counterevidence items cannot all fit (including fingerprint-only entries),
+                # dropped items leave bounded dropped_counterevidence_refs fingerprints in both step-4 and step-5 fallback!
                 ce_items = [
                     {
                         "kind": "substantive_counterevidence",
@@ -606,8 +606,16 @@ class TestStep6BHonestyAndDiagnostics(unittest.TestCase):
                         "report_ref": s.materials[0],
                         "source_refs": [s.materials[0]],
                     }
-                    for idx in range(1, 6)
+                    for idx in range(1, 5)
+                ] + [
+                    {
+                        "kind": "substantive_counterevidence",
+                        "summary": "Fingerprint-only counterevidence finding contradicting prior claim. " * 10,
+                        "fingerprint": "fp_only_drop_5",
+                        "source_refs": [s.materials[0]],
+                    }
                 ]
+                expected_ce_refs = [f"gxa_flag_drop_{i}" for i in range(1, 5)] + ["fp_only_drop_5"]
                 partial_ce_packet = {
                     "run_id": s.run_id,
                     "full_brief_ref": s_packet["full_brief_ref"],
@@ -620,11 +628,14 @@ class TestStep6BHonestyAndDiagnostics(unittest.TestCase):
                 v62_lead._trim_continuity_context(partial_ce_packet, 540)
                 self.assertLessEqual(v62_lead._size(partial_ce_packet), 540)
                 pcc = partial_ce_packet["continuity_context"]
-                kept_flags = [item["flag_ref"] for item in pcc.get("newly_arrived_answers", [])]
-                dropped_flags = pcc.get("dropped_counterevidence_refs") or []
-                self.assertTrue(kept_flags, f"expected at least one kept counterevidence item: {pcc}")
-                self.assertTrue(dropped_flags, f"expected dropped_counterevidence_refs fingerprint trace: {pcc}")
-                self.assertEqual(kept_flags + dropped_flags, [f"gxa_flag_drop_{i}" for i in range(1, 6)])
+                kept_refs = [
+                    item.get("flag_ref") or item.get("report_ref") or item.get("fingerprint")
+                    for item in pcc.get("newly_arrived_answers", [])
+                ]
+                dropped_refs = pcc.get("dropped_counterevidence_refs") or []
+                self.assertTrue(kept_refs, f"expected at least one kept counterevidence item: {pcc}")
+                self.assertIn("fp_only_drop_5", dropped_refs, f"fingerprint-only CE must be traced when popped: {pcc}")
+                self.assertEqual(kept_refs + dropped_refs, expected_ce_refs)
 
                 stub_ce_packet = {
                     "run_id": s.run_id,
@@ -644,7 +655,7 @@ class TestStep6BHonestyAndDiagnostics(unittest.TestCase):
                 self.assertTrue(scc.get("truncated"))
                 self.assertTrue(scc.get("full_brief_available"))
                 self.assertTrue(scc.get("dropped_counterevidence_refs"), scc)
-                self.assertTrue(set(scc["dropped_counterevidence_refs"]).issubset({f"gxa_flag_drop_{i}" for i in range(1, 6)}))
+                self.assertTrue(set(scc["dropped_counterevidence_refs"]).issubset(set(expected_ce_refs)))
 
     def test_06_non_op_auto_filled_open_branch_provenance_no_string_matching(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -880,6 +891,197 @@ class TestStep6CRecipeSaveAndAdoption(unittest.TestCase):
                 with store.transaction(s.conn):
                     lease_t4 = store.issue_lease(s.conn, task_id=t4["task_id"], owner="gx:p0-dispatch", worker_role="planner", seconds=300, attempt=1)["lease_id"]
                 self.assertIsNone(roots._rebind_for_lead(t4, lease_t4, 1, lc))
+
+        # Codex R02 P1 real ResearchStudy lifecycle: OPEN -> OPEN reuses enriched thread,
+        # OPEN -> STOPPED (last open branch stopped, gx_delegate_branch leaves tool menu) hands off cleanly
+        # so gx_task_context & gx_save_recipe succeed and settled work is not re-run, and STOPPED -> STOPPED reuses!
+        with tempfile.TemporaryDirectory() as tmp2:
+            work2 = Path(tmp2) / "lead_menu_shrink"
+            grid_path = Path(tmp2) / "grid.json"
+            grid_path.write_text(
+                json.dumps({
+                    "fixture_version": "1",
+                    "synthetic": True,
+                    "method_id": "fixture-grid",
+                    "method_version": "1",
+                    "candidates": [{"candidate_id": "c1", "x": 1}],
+                }),
+                encoding="utf-8",
+            )
+            with ResearchStudy(
+                work2,
+                spec_updates={
+                    "capabilities": ["fixture-grid@1"],
+                    "input_files": [{"path": str(grid_path), "role": "material"}],
+                },
+            ) as s2:
+                def _settle_turn(actor):
+                    s2.roots.delivery.observe(
+                        "thread/tokenUsage/updated",
+                        {"threadId": actor.thread, "turnId": actor.turn, "tokenUsage": {"total": {"totalTokens": 80}}},
+                    )
+                    with store.transaction(s2.conn, transaction_owner="Step6Test", operation="settle_turn", run_id=s2.run_id):
+                        s2.roots.delivery._terminal(actor.thread, {"id": actor.turn, "status": "completed"}, measured=80, children_known=1)
+                        s2.conn.execute(
+                            "UPDATE p0_root_terminals SET interrupt_ack_at='2026-12-15T00:00:00Z' WHERE thread_id=?",
+                            (actor.thread,),
+                        )
+                        s2.conn.execute(
+                            "UPDATE budget_reservations SET status='COMMITTED' "
+                            "WHERE reservation_ref IN (SELECT reservation_ref FROM p0_root_deliveries WHERE thread_id=?)",
+                            (actor.thread,),
+                        )
+                    s2.roots.active_turns.pop(actor.thread, None)
+                    if s2.roots.terminal_products is not None:
+                        s2.roots.terminal_products.due.clear()
+                        s2.roots.terminal_products.fresh.clear()
+
+                tid1 = s2.lead.thread
+                d1 = s2.call(
+                    s2.lead,
+                    v6_native.DECIDE,
+                    {
+                        "decision": {
+                            "rationale": "Open sole branch and submit fixture-grid baseline.",
+                            "evidence_refs": [s2.materials[0]],
+                            "ops": [
+                                {
+                                    "op": "open_branch",
+                                    "branch": "local:main",
+                                    "hypothesis": "Baseline grid evaluation.",
+                                    "alternative": "Stop if complete.",
+                                    "method_family": "fixture-grid",
+                                    "discriminating_observation": "Grid score.",
+                                    "stop_condition": "Baseline settles.",
+                                    "budget_limits": {"job_submissions": 2, "cpu_seconds": 120},
+                                },
+                                {
+                                    "op": "add_node",
+                                    "node": "local:grid1",
+                                    "branch": "local:main",
+                                    "capability": "fixture-grid@1",
+                                    "inputs": [s2.materials[0]],
+                                    "parameters": {"operation": "baseline"},
+                                    "question": "Compute grid baseline.",
+                                },
+                            ],
+                        }
+                    },
+                    "r02-t1",
+                )
+                main_branch = d1["aliases"]["local:main"]
+                grid_node = d1["aliases"]["local:grid1"]
+                _settle_turn(s2.lead)
+                settled = s2.settle(grid_node)
+                self.assertEqual(settled["status"], "SUCCEEDED")
+                jobs_after_t1 = s2.conn.execute("SELECT COUNT(*) FROM jobs WHERE run_id=?", (s2.run_id,)).fetchone()[0]
+
+                # T2: first settled result + OPEN branch -> handoff to thread with gx_save_recipe + gx_delegate_branch
+                lead2 = s2.next_actor("run")
+                tid2 = lead2.thread
+                self.assertNotEqual(tid2, tid1)
+                t2_tools = json.loads(s2.roots._binding(tid2)["tool_names_json"])
+                self.assertIn(v6_recipes.SAVE, t2_tools)
+                self.assertIn("gx_delegate_branch", t2_tools)
+                s2.call(
+                    lead2,
+                    v6_native.DECIDE,
+                    {"decision": {"rationale": "Keep branch open for one more reading.", "evidence_refs": [s2.materials[0]], "ops": []}},
+                    "r02-t2-keep-open",
+                )
+                _settle_turn(lead2)
+                obs_open = ArtifactService(s2.conn).put(
+                    run_id=s2.run_id, content='{"reading":1}', kind="observation",
+                    media_type="application/json", put_by="test", origin="INGEST",
+                ).artifact_ref
+                v6_goal.record_observation(s2.conn, s2.run_id, obs_open, source="new-reading-open")
+                s2.advance()
+
+                # T2b (OPEN -> OPEN): reuses tid2 cleanly!
+                lead2b = s2.next_actor("run")
+                self.assertEqual(lead2b.thread, tid2)
+                ctx2b = s2.call(lead2b, "gx_task_context", {}, "r02-t2b-ctx")
+                self.assertEqual(ctx2b["run_id"], s2.run_id)
+                # Now stop the sole open branch!
+                s2.call(
+                    lead2b,
+                    v6_native.DECIDE,
+                    {
+                        "decision": {
+                            "rationale": "Stop sole branch after completing baseline.",
+                            "evidence_refs": [obs_open],
+                            "ops": [{"op": "stop_branch", "branch": main_branch, "reason": "Baseline complete."}],
+                        }
+                    },
+                    "r02-t2b-stop",
+                )
+                _settle_turn(lead2b)
+                obs_stopped = ArtifactService(s2.conn).put(
+                    run_id=s2.run_id, content='{"reading":2}', kind="observation",
+                    media_type="application/json", put_by="test", origin="INGEST",
+                ).artifact_ref
+                v6_goal.record_observation(s2.conn, s2.run_id, obs_stopped, source="new-reading-stopped")
+                s2.advance()
+
+                # T3 (OPEN -> STOPPED): gx_delegate_branch left menu -> MUST hand off cleanly;
+                # gx_task_context and gx_save_recipe both work, gx_delegate_branch is gone, no job re-run!
+                lead3 = s2.next_actor("run")
+                tid3 = lead3.thread
+                self.assertNotEqual(tid3, tid2)
+                t3_tools = json.loads(s2.roots._binding(tid3)["tool_names_json"])
+                self.assertNotIn("gx_delegate_branch", t3_tools)
+                self.assertIn(v6_recipes.SAVE, t3_tools)
+                ctx3 = s2.call(lead3, "gx_task_context", {}, "r02-t3-ctx")
+                self.assertEqual(ctx3["run_id"], s2.run_id)
+                # Invoke real gx_save_recipe on the post-handoff thread: reaches v6_recipes.prepare()
+                # cleanly (zero stale-tool ValueError / ScopeDenied; fixture-grid@1 is synthetic so
+                # prepare() returns its domain SchemaInvalid).
+                with self.assertRaises(SchemaInvalid) as save_err:
+                    s2.call(
+                        lead3,
+                        v6_recipes.SAVE,
+                        {
+                            "recipe_id": "grid-baseline-after-stop",
+                            "version": "1",
+                            "title": "Grid baseline saved after branch stop",
+                            "nodes": [{"slot": "baseline", "node_id": grid_node}],
+                            "inputs": [{"name": "grid", "artifact_ref": s2.materials[0]}],
+                            "units": "score",
+                            "id_alignment": "candidate_id",
+                            "missing_values": "none",
+                        },
+                        "r02-t3-save",
+                    )
+                self.assertIn("analysis, observed or model_prediction", str(save_err.exception))
+                self.assertEqual(
+                    s2.conn.execute("SELECT COUNT(*) FROM jobs WHERE run_id=?", (s2.run_id,)).fetchone()[0],
+                    jobs_after_t1,
+                )
+                s2.call(
+                    lead3,
+                    v6_native.DECIDE,
+                    {"decision": {"rationale": "Wait while branch stays stopped.", "evidence_refs": [obs_stopped], "ops": []}},
+                    "r02-t3-noop",
+                )
+                _settle_turn(lead3)
+                obs_s2 = ArtifactService(s2.conn).put(
+                    run_id=s2.run_id, content='{"reading":3}', kind="observation",
+                    media_type="application/json", put_by="test", origin="INGEST",
+                ).artifact_ref
+                v6_goal.record_observation(s2.conn, s2.run_id, obs_s2, source="new-reading-stopped-2")
+                s2.advance()
+
+                # T4 (STOPPED -> STOPPED): stable post-stop menu reuses tid3 cleanly!
+                lead4 = s2.next_actor("run")
+                self.assertEqual(lead4.thread, tid3)
+                t4_tools = json.loads(s2.roots._binding(lead4.thread)["tool_names_json"])
+                self.assertNotIn("gx_delegate_branch", t4_tools)
+                self.assertIn(v6_recipes.SAVE, t4_tools)
+                self.assertEqual(s2.call(lead4, "gx_task_context", {}, "r02-t4-ctx")["run_id"], s2.run_id)
+                self.assertEqual(
+                    s2.conn.execute("SELECT COUNT(*) FROM jobs WHERE run_id=?", (s2.run_id,)).fetchone()[0],
+                    jobs_after_t1,
+                )
 
     def test_10_macro_recipe_with_authorized_lookup_prepares_without_keyerror(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1334,8 +1536,8 @@ class TestStep6CRecipeSaveAndAdoption(unittest.TestCase):
                 s.call(l2, "gx_read_source", {"source_ref": s.materials[0], "segment_id": "p1"}, "l2-read")
                 s.report(l2, s.materials[0], key="l2-rep")
 
-                # Confirm v62_reports._released_rows() is still empty for Run Lead!
-                self.assertEqual(v62_reports._released_rows(s.conn, s.run_id, None), [])
+                # Confirm v62_reports.released_rows() is still empty for Run Lead!
+                self.assertEqual(v62_reports.released_rows(s.conn, s.run_id, None), [])
 
                 # Run Lead's catalog MUST see L1 as open, and MUST NOT leak L2 in open or predecessor IDs!
                 lead_mod = s.call(s.lead, v62_native.QUERY, {"kind": "module", "reference": "ad_hoc@1"}, "lead-q-adhoc")
@@ -1343,9 +1545,12 @@ class TestStep6CRecipeSaveAndAdoption(unittest.TestCase):
                 self.assertNotIn("predecessor_instance_ids", lead_mod["entry_action"])
                 self.assertNotIn(l2_mid, json.dumps(lead_mod["entry_action"]))
 
-                # Direct L1 parent CAN see its own finalized L2 consultation child!
+                # Direct L1 parent sees its own finalized L2 consultation child as prior_completed_instances
+                # (NOT open_successor_with_predecessor, since L1->L2 skips automated predecessor_handoff)!
                 l1_mod = s.call(l1, v62_native.QUERY, {"kind": "module", "reference": "ad_hoc@1"}, "l1-q-adhoc")
-                self.assertEqual(l1_mod["entry_action"].get("predecessor_instance_ids"), [l2_mid])
+                self.assertEqual(l1_mod["entry_action"].get("continuation"), "prior_completed_instances")
+                self.assertEqual(l1_mod["entry_action"].get("completed_instance_ids"), [l2_mid])
+                self.assertNotIn("predecessor_instance_ids", l1_mod["entry_action"])
                 self.assertNotIn(l1_mid, l1_mod["entry_action"].get("open_instance_ids", []))
 
                 # Positive control: complete L1, advance Run Lead to Turn 2 (report released to Run Lead) ->

@@ -1421,6 +1421,11 @@ class Roots:
         if set(new_tool_names) - set(orig_tool_names) - optional_dynamic:
             # A genuinely required new tool appeared that was not registered on the original Codex thread.
             return None
+        if set(orig_tool_names) - set(new_tool_names):
+            # A tool frozen on the original Codex thread (e.g. gx_delegate_branch after stopping
+            # the last open branch) is no longer available under the new brief; hand off cleanly
+            # to a fresh thread with continuity_context so _tools_for() never fails on stale names.
+            return None
         ok_term, prev_term = self._clear_settled_terminal_for_resume(orig_tid)
         if not ok_term:
             return None

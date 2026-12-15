@@ -1440,6 +1440,11 @@ def _released_rows(conn, rid, through_cursor):
     return out
 
 
+def released_rows(conn, run_id, through_cursor=None):
+    """Return module report rows released to Run Lead at or before through_cursor."""
+    return _released_rows(conn, run_id, through_cursor)
+
+
 def consultation_short_answers(conn, run_id, *, through_cursor=None, after_event_id=None):
     """Return inline `{question, answer, source_refs, report_ref}` summaries for L0 consultation workers."""
     from . import module_hierarchy

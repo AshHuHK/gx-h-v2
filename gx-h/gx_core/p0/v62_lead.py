@@ -282,7 +282,7 @@ def _trim_continuity_context(packet, room):
                 ce_items.append({
                     "kind": kind,
                     **({"summary": _excerpt(str(item["summary"]), 120)} if item.get("summary") else {}),
-                    **{k: item[k] for k in ("flag_ref", "report_ref", "source_refs") if k in item},
+                    **{k: item[k] for k in ("flag_ref", "report_ref", "fingerprint", "source_refs") if k in item},
                 })
             elif kind == "settled_job":
                 other_items.append({k: item[k] for k in ("kind", "node_id", "job_id", "status", "result_ref") if k in item})
@@ -338,7 +338,7 @@ def _trim_continuity_context(packet, room):
     #    preserving bounded dropped_counterevidence_refs fingerprints when items cannot fit.
     if isinstance(cc.get("newly_arrived_answers"), list):
         minimal_ce = [
-            {k: item[k] for k in ("kind", "flag_ref", "report_ref") if k in item}
+            {k: item[k] for k in ("kind", "flag_ref", "report_ref", "fingerprint") if k in item}
             for item in cc["newly_arrived_answers"]
             if isinstance(item, dict) and item.get("kind") == "substantive_counterevidence"
         ]

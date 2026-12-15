@@ -2533,12 +2533,14 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
         from tests.test_wave2_brain_autonomy import _open_wave25_study
 
         # 17a. Cold-process measurement from native prewarm + ordinary catalog query:
-        #      loads ONLY active packages (0 archived), while explicit retired ref loads archived on demand.
+        #      - With valid static_catalog_index.json (Step 7B): 0 plugin bootstraps for both active & retired detail.
+        #      - On live fallback (index absent/bypassed, Phase 5C.0c invariant): loads ONLY active packages
+        #        (0 archived) for ordinary query, and loads archived on demand for explicit retired ref.
         probe_script = (
             "import json, sys, tempfile\n"
             "from pathlib import Path\n"
             "from gx_core import config\n"
-            "from gx_core.plugins import loader\n"
+            "from gx_core.plugins import loader, static_catalog_index\n"
             "from gx_core.p0 import catalog_index, v62_catalog\n"
             "from tests.test_wave2_brain_autonomy import _open_wave25_study\n"
             "wp = json.loads((config.CONFIG_DIR / 'workflow_packages.json').read_text(encoding='utf-8'))\n"
@@ -2562,15 +2564,30 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
             "        catalog_index.prewarm_for_query(conn, rid, {'kind': 'method', 'query': 'macrocycle'})\n"
             "        brief = {'run_id': rid, 'scope': 'run', 'goal': 'macrocycle', 'materials': []}\n"
             "        q_ord = v62_catalog.query(conn, rid, brief, {'kind': 'method', 'query': 'macrocycle', 'limit': 10})\n"
-            "        ord_calls = list(boot_calls)\n"
-            "        # Explicit retired card lookup loads archived on demand and returns exact catalog_only detail\n"
+            "        idx_ord_calls = list(boot_calls)\n"
             "        q_ret = v62_catalog.query(conn, rid, brief, {'kind': 'method', 'reference': 'glycosidase-activity-review@4'})\n"
-            "        ret_calls = list(boot_calls)\n"
+            "        idx_ret_calls = list(boot_calls)\n"
+            "        # Live fallback path: bypassing static index preserves active-only then archived-on-demand loading\n"
+            "        orig_load = static_catalog_index.load_valid\n"
+            "        try:\n"
+            "            static_catalog_index.load_valid = lambda *a, **kw: None\n"
+            "            catalog_index._installed.cache_clear()\n"
+            "            boot_calls.clear()\n"
+            "            catalog_index.prewarm_for_query(conn, rid, {'kind': 'method', 'query': 'macrocycle'})\n"
+            "            q_ord_live = v62_catalog.query(conn, rid, brief, {'kind': 'method', 'query': 'macrocycle', 'limit': 10})\n"
+            "            ord_calls = list(boot_calls)\n"
+            "            q_ret_live = v62_catalog.query(conn, rid, brief, {'kind': 'method', 'reference': 'glycosidase-activity-review@4'})\n"
+            "            ret_calls = list(boot_calls)\n"
+            "        finally:\n"
+            "            static_catalog_index.load_valid = orig_load\n"
+            "            catalog_index._installed.cache_clear()\n"
             "        print(json.dumps({\n"
             "            'active_n': active_n, 'total_n': total_n,\n"
+            "            'idx_ord_calls': idx_ord_calls, 'idx_ret_calls': idx_ret_calls,\n"
             "            'ord_calls': ord_calls, 'ret_calls': ret_calls,\n"
-            "            'ord_total': q_ord['total'],\n"
+            "            'ord_total': q_ord['total'], 'ord_total_live': q_ord_live['total'],\n"
             "            'ret_status': q_ret['status'], 'ret_ver_status': q_ret.get('version_status'),\n"
+            "            'ret_status_live': q_ret_live['status'], 'ret_ver_status_live': q_ret_live.get('version_status'),\n"
             "        }))\n"
             "    finally:\n"
             "        tc.doCleanups()\n"
@@ -2585,13 +2602,19 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         measured = json.loads(proc.stdout.strip().splitlines()[-1])
         self.assertGreater(measured["total_n"], measured["active_n"])
-        # Ordinary prewarm + query loaded ONLY the active snapshot (exact active_n, zero archived)
+        # Valid static index: 0 plugin bootstraps on both active and explicit retired detail
+        self.assertEqual(measured["idx_ord_calls"], [], measured)
+        self.assertEqual(measured["idx_ret_calls"], [], measured)
+        # Live fallback: ordinary prewarm + query loaded ONLY the active snapshot (exact active_n, zero archived)
         self.assertEqual(measured["ord_calls"], [measured["active_n"]], measured)
         self.assertGreater(measured["ord_total"], 0)
-        # Explicit retired card loaded archived on demand cleanly
+        self.assertEqual(measured["ord_total"], measured["ord_total_live"])
+        # Live fallback: explicit retired card loaded archived on demand cleanly
         self.assertEqual(measured["ret_calls"], [measured["active_n"], measured["total_n"]], measured)
         self.assertEqual(measured["ret_status"], "catalog_only")
         self.assertEqual(measured["ret_ver_status"], "superseded")
+        self.assertEqual(measured["ret_status_live"], "catalog_only")
+        self.assertEqual(measured["ret_ver_status_live"], "superseded")
 
         # 17b. Scoped read-only dispatch_preview on detail card: distinguishes catalog recommendation vs
         #      actual caller-scope bare-name resolution (formal OFF vs ON), writes 0 routing receipts,

@@ -4,10 +4,16 @@ Design invariants:
 - Pure JSON data only — NEVER serializes Python callbacks, hooks, or runtime handles.
 - Stored outside all signed plugin packages (`config/static_catalog_index.json`), safely deletable
   and regenerable from verified release inputs (`gx-p0 plugin verify-catalog --write-index`).
-- Composite `invalidation_key` hashes release manifest & retirement scope, dependency manifests,
-  builtin shipped packages & scripts, taxonomy errata & package-local taxonomy files, version
-  routing, site access policy, provider compatibility, legacy slot contracts, and projection version.
-- Cache miss / stale / corrupt index falls back transparently to the exact same compilation path.
+- Content SHA-256 and `invalidation_key` of `static_catalog_index.json` are pinned in the trusted
+  release record (`config/workflow_packages.json#static_catalog_index`). An unpinned or modified
+  index file is rejected immediately and falls back transparently to live verified loading.
+- Composite `invalidation_key` hashes release manifest & retirement scope (excluding the index
+  pin itself), builtin shipped packages & scripts, taxonomy errata, version routing, site access
+  policy, provider compatibility, legacy slot contracts, and projection version.
+- Actual installed package directories are verified against `workflow_packages.json` package
+  digests (`package_digest`, zero Python imports) on first load and whenever any file stat in a
+  package tree changes — catching in-place package tampering without re-hashing unchanged trees or
+  importing plugins.
 """
 from __future__ import annotations
 
@@ -15,25 +21,43 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import stat
 from tempfile import NamedTemporaryFile
-from typing import Any
+import threading
+from typing import Any, Iterable
 
 from .. import config
 from ..capabilities import shipped
 from ..domain import ids
+from .catalog import package_digest
 
 SCHEMA_VERSION = "gx.static_catalog_index/1"
 PROJECTION_VERSION = 1
 INDEX_FILENAME = "static_catalog_index.json"
+RELEASE_PIN_KEY = "static_catalog_index"
+_HEX64 = re.compile(r"[a-f0-9]{64}")
 
 _CONFIG_KEY_FILES = (
-    "workflow_packages.json",
     "goal_provider_compatibility.json",
     "shipped.json",
     "method_card_taxonomy.json",
     "version_routing.json",
     "science_site_access.json",
 )
+
+_CACHE_LOCK = threading.RLock()
+# (str(pkg_root), rel_path) -> (verified_package_sha256, stat_tree_signature)
+_VERIFIED_PACKAGES: dict[tuple[str, str], tuple[str, tuple[Any, ...]]] = {}
+# (str(harness_root), str(config_dir)) -> (idx_bytes_sha256, invalidation_key, parsed_doc)
+_LOADED_INDEX_DOCS: dict[tuple[str, str], tuple[str, str, dict[str, Any]]] = {}
+
+
+def clear_caches() -> None:
+    """Clear in-process verified package and parsed index caches."""
+    with _CACHE_LOCK:
+        _VERIFIED_PACKAGES.clear()
+        _LOADED_INDEX_DOCS.clear()
 
 
 def _file_sha256(path: Path) -> str | None:
@@ -43,6 +67,25 @@ def _file_sha256(path: Path) -> str | None:
         return hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError:
         return None
+
+
+def _read_wp_doc(cfg: Path) -> dict[str, Any] | None:
+    wp_path = cfg / "workflow_packages.json"
+    if not wp_path.is_file():
+        return None
+    try:
+        doc = json.loads(wp_path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _wp_release_sha256(wp: dict[str, Any] | None) -> str | None:
+    """Hash all release fields of workflow_packages.json excluding the self-referential index pin."""
+    if wp is None:
+        return None
+    release_body = {k: v for k, v in wp.items() if k != RELEASE_PIN_KEY}
+    return ids.sha256_of_obj(release_body)
 
 
 def index_path(config_dir: Path | None = None) -> Path:
@@ -58,17 +101,143 @@ def index_stat_key(config_dir: Path | None = None) -> tuple[int, int, int]:
         return (0, 0, 0)
 
 
+def _stat_package_tree(pkg_dir: Path, *, root: Path | None = None) -> tuple[Any, ...] | None:
+    """Return a deterministic lstat signature of a physical package tree, or None on missing/symlink."""
+    try:
+        if root is not None:
+            cur = Path(os.path.abspath(root))
+            st_root = os.lstat(cur)
+            if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
+                return None
+            rel_parts = Path(os.path.abspath(pkg_dir)).relative_to(cur).parts
+            for part in rel_parts[:-1]:
+                cur = cur / part
+                st_mid = os.lstat(cur)
+                if stat.S_ISLNK(st_mid.st_mode) or not stat.S_ISDIR(st_mid.st_mode):
+                    return None
+        root_str = os.path.abspath(pkg_dir)
+        st0 = os.lstat(root_str)
+        if stat.S_ISLNK(st0.st_mode) or not stat.S_ISDIR(st0.st_mode):
+            return None
+        out: list[tuple[Any, ...]] = [("", st0.st_mode, st0.st_ino, st0.st_mtime_ns, st0.st_ctime_ns)]
+        stack: list[tuple[str, str]] = [(root_str, "")]
+        while stack:
+            cur_dir, prefix = stack.pop()
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+            for entry in entries:
+                est = entry.stat(follow_symlinks=False)
+                rel = prefix + entry.name
+                if stat.S_ISLNK(est.st_mode):
+                    return None
+                if stat.S_ISDIR(est.st_mode):
+                    out.append((rel + "/", est.st_mode, est.st_ino, est.st_mtime_ns, est.st_ctime_ns))
+                    stack.append((entry.path, rel + "/"))
+                elif stat.S_ISREG(est.st_mode):
+                    out.append((rel, est.st_mode, est.st_ino, est.st_size, est.st_mtime_ns, est.st_ctime_ns))
+                else:
+                    return None
+        return tuple(out)
+    except OSError:
+        return None
+
+
+def _packages_integrity_ok(
+    pkg_root: Path,
+    wp: dict[str, Any],
+    *,
+    include_archived: bool = True,
+    scope_packages: Iterable[str] | None = None,
+) -> bool:
+    """Verify actual on-disk package bytes against workflow_packages.json pins (zero Python imports).
+
+    Runs `package_digest` on first check in this process and whenever any file/directory stat in a
+    package tree changes; unchanged trees hit the in-process verified cache without re-hashing.
+    """
+    expected: dict[str, str] = {}
+    groups = ("plugins", "archived_plugins") if include_archived or scope_packages is not None else ("plugins",)
+    for group in groups:
+        for row in wp.get(group) or ():
+            if isinstance(row, dict) and isinstance(row.get("path"), str) and isinstance(row.get("sha256"), str):
+                expected[row["path"]] = row["sha256"]
+
+    if scope_packages is not None:
+        targets = list(dict.fromkeys(scope_packages))
+        if any(rel not in expected for rel in targets):
+            return False
+    else:
+        targets = sorted(expected)
+
+    root_key = os.path.abspath(pkg_root)
+    for rel in targets:
+        want_sha = expected[rel]
+        if not _HEX64.fullmatch(want_sha):
+            return False
+        pkg_dir = pkg_root / rel
+        sig = _stat_package_tree(pkg_dir, root=pkg_root)
+        if sig is None:
+            with _CACHE_LOCK:
+                _VERIFIED_PACKAGES.pop((root_key, rel), None)
+            return False
+        cache_key = (root_key, rel)
+        with _CACHE_LOCK:
+            cached = _VERIFIED_PACKAGES.get(cache_key)
+        if cached is not None and cached[0] == want_sha and cached[1] == sig:
+            continue
+        try:
+            actual = package_digest(pkg_dir)
+        except (ValueError, OSError):
+            with _CACHE_LOCK:
+                _VERIFIED_PACKAGES.pop(cache_key, None)
+            return False
+        if actual != want_sha:
+            with _CACHE_LOCK:
+                _VERIFIED_PACKAGES.pop(cache_key, None)
+            return False
+        with _CACHE_LOCK:
+            _VERIFIED_PACKAGES[cache_key] = (want_sha, sig)
+    return True
+
+
+def package_tree_signature(
+    harness_root: Path | None = None,
+    config_dir: Path | None = None,
+    *,
+    install_root: Path | None = None,
+    include_archived: bool = False,
+) -> str:
+    """Lightweight stat fingerprint over registered package trees for live-fallback cache invalidation."""
+    root = harness_root or config.HARNESS_ROOT
+    cfg = config_dir or config.CONFIG_DIR
+    pkg_root = install_root or (root / "plugins" / "installed")
+    wp = _read_wp_doc(cfg)
+    if wp is None:
+        return "no_wp"
+    groups = ("plugins", "archived_plugins") if include_archived else ("plugins",)
+    items = []
+    for group in groups:
+        for row in wp.get(group) or ():
+            if isinstance(row, dict) and isinstance(row.get("path"), str):
+                rel = row["path"]
+                items.append((rel, _stat_package_tree(pkg_root / rel, root=pkg_root)))
+    items.sort(key=lambda x: x[0])
+    return ids.sha256_of_obj(items)
+
+
 def compute_invalidation_key(
     harness_root: Path | None = None,
     config_dir: Path | None = None,
     install_root: Path | None = None,
 ) -> str:
-    """Compute a deterministic content digest over all inputs that determine catalog projections."""
+    """Compute a deterministic content digest over all release inputs that determine catalog projections."""
+    del install_root
     root = harness_root or config.HARNESS_ROOT
     cfg = config_dir or config.CONFIG_DIR
-    pkg_root = install_root or (root / "plugins" / "installed")
 
-    config_digests = {name: _file_sha256(cfg / name) for name in _CONFIG_KEY_FILES}
+    wp = _read_wp_doc(cfg)
+    config_digests: dict[str, str | None] = {"workflow_packages.json": _wp_release_sha256(wp)}
+    for name in _CONFIG_KEY_FILES:
+        config_digests[name] = _file_sha256(cfg / name)
 
     # Builtin shipped manifests and their referenced entry_script / parser files.
     shipped_files: dict[str, Any] = {}
@@ -88,33 +257,6 @@ def compute_invalidation_key(
                 entry["parse_error"] = True
         shipped_files[cap] = entry
 
-    # Package-level metadata files (gx_plugin.json for dependency edges/labels and optional
-    # catalog_taxonomy.json) read purely as bytes — zero Python imports.
-    package_meta: list[list[Any]] = []
-    wp_path = cfg / "workflow_packages.json"
-    if wp_path.is_file():
-        try:
-            wp = json.loads(wp_path.read_bytes())
-        except (ValueError, OSError):
-            wp = {}
-        seen_paths: set[str] = set()
-        for group in ("plugins", "archived_plugins"):
-            for row in wp.get(group) or ():
-                if not isinstance(row, dict) or not isinstance(row.get("path"), str):
-                    continue
-                rel_path = row["path"]
-                if rel_path in seen_paths:
-                    continue
-                seen_paths.add(rel_path)
-                pdir = pkg_root / rel_path
-                package_meta.append([
-                    rel_path,
-                    row.get("sha256"),
-                    _file_sha256(pdir / "gx_plugin.json"),
-                    _file_sha256(pdir / "catalog_taxonomy.json"),
-                ])
-        package_meta.sort(key=lambda item: item[0])
-
     legacy_slots_sha = _file_sha256(root / "adapters" / "scientific" / "legacy_slot_contracts.py")
 
     basis = {
@@ -122,7 +264,6 @@ def compute_invalidation_key(
         "projection_version": PROJECTION_VERSION,
         "configs": config_digests,
         "shipped": shipped_files,
-        "package_meta": package_meta,
         "legacy_slot_contracts_sha256": legacy_slots_sha,
     }
     return ids.sha256_of_obj(basis)
@@ -134,23 +275,65 @@ def load_valid(
     *,
     install_root: Path | None = None,
     expected_key: str | None = None,
+    include_archived: bool = True,
+    scope_packages: Iterable[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Return the verified pure-data index dict when present and matching `invalidation_key`."""
+    """Return the verified pure-data index dict only when pinned, intact, and matching on-disk packages."""
     root = harness_root or config.HARNESS_ROOT
     cfg = config_dir or config.CONFIG_DIR
+    pkg_root = install_root or (root / "plugins" / "installed")
     path = index_path(cfg)
     if not path.is_file():
         return None
+    wp = _read_wp_doc(cfg)
+    if wp is None:
+        return None
+    pin_rec = wp.get(RELEASE_PIN_KEY)
+    if (
+        not isinstance(pin_rec, dict)
+        or pin_rec.get("schema") != SCHEMA_VERSION
+        or pin_rec.get("projection_version") != PROJECTION_VERSION
+        or not isinstance(pin_rec.get("sha256"), str)
+        or not _HEX64.fullmatch(pin_rec["sha256"])
+        or not isinstance(pin_rec.get("invalidation_key"), str)
+        or not _HEX64.fullmatch(pin_rec["invalidation_key"])
+    ):
+        return None
+
+    want_key = expected_key or compute_invalidation_key(root, cfg, install_root=pkg_root)
+    if pin_rec["invalidation_key"] != want_key:
+        return None
+
     try:
-        doc = json.loads(path.read_bytes())
-    except (OSError, ValueError):
+        raw_bytes = path.read_bytes()
+    except OSError:
+        return None
+    actual_idx_sha = hashlib.sha256(raw_bytes).hexdigest()
+    if actual_idx_sha != pin_rec["sha256"]:
+        return None
+
+    if not _packages_integrity_ok(
+        pkg_root, wp, include_archived=include_archived, scope_packages=scope_packages,
+    ):
+        return None
+
+    doc_key = (os.path.abspath(root), os.path.abspath(cfg))
+    with _CACHE_LOCK:
+        cached = _LOADED_INDEX_DOCS.get(doc_key)
+    if cached is not None and cached[0] == actual_idx_sha and cached[1] == want_key:
+        return cached[2]
+
+    try:
+        doc = json.loads(raw_bytes)
+    except ValueError:
         return None
     if not isinstance(doc, dict):
         return None
-    if doc.get("schema") != SCHEMA_VERSION or doc.get("projection_version") != PROJECTION_VERSION:
-        return None
-    want_key = expected_key or compute_invalidation_key(root, cfg, install_root=install_root)
-    if doc.get("invalidation_key") != want_key:
+    if (
+        doc.get("schema") != SCHEMA_VERSION
+        or doc.get("projection_version") != PROJECTION_VERSION
+        or doc.get("invalidation_key") != want_key
+    ):
         return None
     required_keys = (
         "active_methods",
@@ -166,6 +349,8 @@ def load_valid(
     )
     if not all(k in doc for k in required_keys):
         return None
+    with _CACHE_LOCK:
+        _LOADED_INDEX_DOCS[doc_key] = (actual_idx_sha, want_key, doc)
     return doc
 
 
@@ -333,22 +518,47 @@ def build_index(
     return json.loads(json.dumps(doc, ensure_ascii=False, sort_keys=True))
 
 
+def _atomic_write_bytes(target: Path, payload: bytes, *, mode: int | None = None) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="wb", dir=target.parent, delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+        try:
+            tmp.write(payload)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            if mode is not None:
+                os.chmod(tmp_path, mode)
+            elif target.is_file():
+                os.chmod(tmp_path, target.stat().st_mode & 0o777)
+            else:
+                os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, target)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+
 def write_index(
     doc: dict[str, Any],
     config_dir: Path | None = None,
 ) -> Path:
-    """Atomically write the regenerable pure-data index outside all signed plugin packages."""
-    target = index_path(config_dir)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as tmp:
-        tmp_path = Path(tmp.name)
-        try:
-            json.dump(doc, tmp, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            tmp.write("\n")
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, target)
-        finally:
-            tmp_path.unlink(missing_ok=True)
+    """Atomically write the regenerable pure-data index and bind its SHA-256 in workflow_packages.json."""
+    cfg = config_dir or config.CONFIG_DIR
+    target = index_path(cfg)
+    raw = (json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    idx_sha = hashlib.sha256(raw).hexdigest()
+    _atomic_write_bytes(target, raw, mode=0o600)
+
+    wp_path = cfg / "workflow_packages.json"
+    if wp_path.is_file():
+        wp = json.loads(wp_path.read_text(encoding="utf-8"))
+        if isinstance(wp, dict):
+            wp[RELEASE_PIN_KEY] = {
+                "schema": SCHEMA_VERSION,
+                "projection_version": PROJECTION_VERSION,
+                "invalidation_key": doc["invalidation_key"],
+                "sha256": idx_sha,
+            }
+            wp_bytes = (json.dumps(wp, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            _atomic_write_bytes(wp_path, wp_bytes)
+    clear_caches()
     return target

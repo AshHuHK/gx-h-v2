@@ -100,12 +100,17 @@ def select_providers_from_index(
         if set(explicit) - set(module_providers):
             raise SchemaInvalid("Selecting a Goal provider also requires a capability grant")
         return {}
-    doc = indexed if indexed is not None else static_catalog_index.load_valid(config.HARNESS_ROOT, config.CONFIG_DIR)
-    if doc is None:
-        return None
     saved = required_providers or {}
     saved_digests = {digest for digest in saved.values() if digest}
     catalog = Catalog.current(saved_digests=saved_digests)
+    need_archived = bool(saved_digests) or any(f"{k[0]}/{k[1]}" in catalog._archived_packages for k in explicit)
+    doc = (
+        indexed
+        if indexed is not None
+        else static_catalog_index.load_valid(config.HARNESS_ROOT, config.CONFIG_DIR, include_archived=need_archived)
+    )
+    if doc is None:
+        return None
     roots = explicit or catalog.keys()
     by_key = {(p["pin"]["id"], p["pin"]["version"]): p for p in doc["providers"]}
     by_pin = {_pin(p["pin"]): p for p in doc["providers"]}

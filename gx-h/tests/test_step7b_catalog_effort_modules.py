@@ -158,6 +158,17 @@ with tempfile.TemporaryDirectory() as tmp:
         grid_detail = catalog_index.query(
             conn, run_id, brief, {"kind": "method", "reference": shipped.GRID}, data["inputs"]
         )
+        # Detail on TWO installed research modules via catalog_index AND v62_catalog (Codex R01 Blocker 1:
+        # MUST stay 0 bootstrap, 0 register, 0 gx_ext_*)!
+        mod_de_detail = catalog_index.query(
+            conn, run_id, brief, {"kind": "module", "reference": "discriminating_experiment@1"}, data["inputs"]
+        )
+        mod_inv_detail = catalog_index.query(
+            conn, run_id, brief, {"kind": "module", "reference": "investigation@1"}, data["inputs"]
+        )
+        mod_de_v62 = v62_catalog.query(
+            conn, run_id, brief, {"kind": "module", "reference": "discriminating_experiment@1"}
+        )
 
         phase1_plugin_mods = sorted(m for m in (set(sys.modules) - before_mods) if m.startswith("gx_ext_"))
         phase1 = {
@@ -173,7 +184,20 @@ with tempfile.TemporaryDirectory() as tmp:
             "deep_modules": [m["module_id"] for m in deep["modules"]],
             "sel_enzyme_keys": sorted(sel_enzyme.keys()) if sel_enzyme else [],
             "sel_builtin_keys": sorted(sel_builtin.keys()) if sel_builtin is not None else None,
+            "mod_de_caps": mod_de_detail["spec"]["capabilities"],
+            "mod_de_tools": mod_de_detail["spec"]["tools"],
+            "mod_inv_caps": mod_inv_detail["spec"]["capabilities"],
+            "mod_de_v62_eq": mod_de_v62["spec"] == mod_de_detail["spec"],
         }
+
+        # Verify static module detail matches live resolve(..., allow_static=False) identically!
+        live_de = v62_catalog.resolve(conn, run_id, "discriminating_experiment", "1", allow_static=False)
+        live_inv = v62_catalog.resolve(conn, run_id, "investigation", "1", allow_static=False)
+        assert mod_de_detail["spec"] == live_de, (mod_de_detail["spec"], live_de)
+        assert mod_inv_detail["spec"] == live_inv, (mod_inv_detail["spec"], live_inv)
+        # Reset sys.modules / spy baseline after live module resolution check so Phase 2/3 measure their own delta
+        after_mod_live_mods = set(sys.modules)
+        after_mod_live_regs = counts["register"]
 
         # Phase 2: Explicit dynamic validation loads ONLY the target pinned provider closure (not 114)!
         dyn_ok = catalog_index.query(
@@ -186,7 +210,7 @@ with tempfile.TemporaryDirectory() as tmp:
             validate_domain=True,
         )
         phase2_root_namespaces = sorted({
-            m.split(".", 1)[0] for m in (set(sys.modules) - before_mods) if m.startswith("gx_ext_")
+            m.split(".", 1)[0] for m in (set(sys.modules) - after_mod_live_mods) if m.startswith("gx_ext_")
         })
 
         # Phase 3: goal._discover on a 2-plugin closure (scholarly-pages@1.1.0 -> scholarly-sources@1.0.0)
@@ -201,7 +225,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 "dyn_ok_status": dyn_ok["input_coverage"]["domain"]["status"],
                 "dyn_bad_status": dyn_bad["input_coverage"]["domain"]["status"],
                 "loaded_plugin_namespaces": len(phase2_root_namespaces),
-                "register_calls_after_p2": counts["register"],
+                "register_calls_after_p2": counts["register"] - after_mod_live_regs,
             },
             "phase3": {
                 "discovered_caps": sorted(disc.keys()),
@@ -236,6 +260,8 @@ with tempfile.TemporaryDirectory() as tmp:
         self.assertIn("discriminating_experiment", p1["deep_modules"])
         self.assertEqual(p1["sel_enzyme_keys"], ["catapro-activity@1"])
         self.assertEqual(p1["sel_builtin_keys"], [])
+        self.assertIn("gx_submit_module_report", p1["mod_de_tools"])
+        self.assertTrue(p1["mod_de_v62_eq"])
 
         # Phase 2: Explicit dynamic validation checks supported vs unsupported while loading ONLY its 2-pkg closure
         # (org.gx.glycosidase-activity@1.0.0 -> org.gx.glycosidase-stability@1.0.0, NOT all 114 plugins)!
@@ -301,12 +327,19 @@ with tempfile.TemporaryDirectory() as tmp:
             self.assertTrue(rep_ok["ok"], rep_ok)
             self.assertEqual(rep_ok["checked"]["static_catalog_index"], "valid")
 
-            # Index hit uses 0 loader.bootstrap calls
+            # Index hit uses 0 loader.bootstrap calls; repeated loads hit stat cache with 0 re-hashing!
             with patch.object(loader, "bootstrap", side_effect=AssertionError("must hit static index")):
                 snap = catalog_index._snapshot(include_archived=False)
                 self.assertEqual(len(snap.methods), 2)
                 for_start = v62_catalog.for_start({"research_effort": "medium", "harness_policy": harness_policy.VERSION})
                 self.assertEqual([m["module_id"] for m in for_start["modules"]], ["discriminating_experiment"])
+                with patch.object(static_catalog_index, "package_digest", side_effect=AssertionError("must not re-hash unchanged trees")):
+                    self.assertIsNotNone(static_catalog_index.load_valid(base, cfg, install_root=install_root))
+                    snap2 = catalog_index._snapshot(include_archived=False)
+                    self.assertEqual(len(snap2.methods), 2)
+
+            # Save the post-write_index workflow_packages.json (which now pins static_catalog_index)
+            orig_wp_pinned = (cfg / "workflow_packages.json").read_bytes()
 
             def _assert_invalidates_and_restores(mutate_fn, restore_fn, label):
                 mutate_fn()
@@ -324,6 +357,61 @@ with tempfile.TemporaryDirectory() as tmp:
                     static_catalog_index.load_valid(base, cfg, install_root=install_root),
                     f"{label} restore did not re-validate static index",
                 )
+
+            # Codex R01 Counterexample 2a: editing package-internal module_declaration.json (efforts -> deep only)
+            # without touching workflow_packages.json MUST invalidate load_valid() and match no-index behavior!
+            decl_path = install_root / "org.gx.discriminating-experiment/1.0.0/module_declaration.json"
+            orig_decl = decl_path.read_bytes()
+            mut_decl = json.loads(orig_decl)
+            mut_decl["efforts"] = ["deep"]
+            decl_path.write_text(json.dumps(mut_decl, indent=2), encoding="utf-8")
+            try:
+                self.assertIsNone(
+                    static_catalog_index.load_valid(base, cfg, install_root=install_root),
+                    "Tampering module_declaration.json must invalidate static index",
+                )
+                with self.assertRaisesRegex(SchemaInvalid, "Unavailable research module grants for medium"):
+                    v62_catalog.for_start({
+                        "research_effort": "medium",
+                        "research_modules": ["discriminating_experiment@1"],
+                    })
+                rep_tamper = catalog_invariants.release_catalog_report(config_dir=cfg, install_root=install_root)
+                self.assertFalse(rep_tamper["ok"])
+            finally:
+                decl_path.write_bytes(orig_decl)
+            self.assertIsNotNone(static_catalog_index.load_valid(base, cfg, install_root=install_root))
+
+            # Codex R01 Counterexample 2b: editing static_catalog_index.json (research_modules -> []) while keeping
+            # invalidation_key intact MUST invalidate load_valid() and fall back identically to no-index behavior!
+            idx_p = static_catalog_index.index_path(cfg)
+            orig_idx_bytes = idx_p.read_bytes()
+            tampered_idx = json.loads(orig_idx_bytes)
+            tampered_idx["research_modules"] = []
+            idx_p.write_text(json.dumps(tampered_idx), encoding="utf-8")
+            try:
+                self.assertIsNone(
+                    static_catalog_index.load_valid(base, cfg, install_root=install_root),
+                    "Tampering static_catalog_index.json content must fail trusted release SHA-256 pin",
+                )
+                fallback_start = v62_catalog.for_start({
+                    "research_effort": "medium",
+                    "research_modules": ["discriminating_experiment@1"],
+                })
+                self.assertEqual([m["module_id"] for m in fallback_start["modules"]], ["discriminating_experiment"])
+                rep_idx_tamper = catalog_invariants.release_catalog_report(config_dir=cfg, install_root=install_root)
+                self.assertFalse(rep_idx_tamper["ok"])
+            finally:
+                idx_p.write_bytes(orig_idx_bytes)
+            self.assertIsNotNone(static_catalog_index.load_valid(base, cfg, install_root=install_root))
+
+            # Unpinned static_catalog_index.json (pin removed from workflow_packages.json) must NOT be trusted!
+            unpinned_wp = json.loads(orig_wp_pinned)
+            unpinned_wp.pop("static_catalog_index", None)
+            _assert_invalidates_and_restores(
+                lambda: (cfg / "workflow_packages.json").write_text(json.dumps(unpinned_wp), encoding="utf-8"),
+                lambda: (cfg / "workflow_packages.json").write_bytes(orig_wp_pinned),
+                "unpinned_index",
+            )
 
             # 1) Taxonomy errata mutation -> invalidates + transparent fallback picks up errata!
             orig_tax = (cfg / "method_card_taxonomy.json").read_bytes()
@@ -348,17 +436,16 @@ with tempfile.TemporaryDirectory() as tmp:
             (cfg / "method_card_taxonomy.json").write_bytes(orig_tax)
 
             # 2) Retirement status mutation (`archived_methods`) -> invalidates + live fallback hides retired method
-            orig_wp = (cfg / "workflow_packages.json").read_bytes()
-            retired_wp = dict(wp_doc, archived_methods={"org.gx.pcna-archive/1.0.0": ["pcna-archive-fetch@1"]})
+            retired_wp = dict(json.loads(orig_wp_pinned), archived_methods={"org.gx.pcna-archive/1.0.0": ["pcna-archive-fetch@1"]})
             _assert_invalidates_and_restores(
                 lambda: (cfg / "workflow_packages.json").write_text(json.dumps(retired_wp), encoding="utf-8"),
-                lambda: (cfg / "workflow_packages.json").write_bytes(orig_wp),
+                lambda: (cfg / "workflow_packages.json").write_bytes(orig_wp_pinned),
                 "archived_methods",
             )
             (cfg / "workflow_packages.json").write_text(json.dumps(retired_wp), encoding="utf-8")
             active_caps = {m["capability_version"] for m in catalog_index._snapshot(include_archived=False).methods}
             self.assertEqual(active_caps, {"pcna-archive-search@1"})
-            (cfg / "workflow_packages.json").write_bytes(orig_wp)
+            (cfg / "workflow_packages.json").write_bytes(orig_wp_pinned)
 
             # 3) Dependency manifest mutation (`gx_plugin.json` edited) -> invalidates
             mpath = install_root / "org.gx.discriminating-experiment/1.0.0/gx_plugin.json"

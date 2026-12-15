@@ -95,7 +95,7 @@ def for_start(spec):
     release = json.loads(path.read_text())
     version = v621_policy.for_start(spec)
     defaults = release.get("default_research_module_versions", {}).get(version, {})
-    indexed = static_catalog_index.load_valid(config.HARNESS_ROOT, config.CONFIG_DIR)
+    indexed = static_catalog_index.load_valid(config.HARNESS_ROOT, config.CONFIG_DIR, include_archived=False)
     loaded = None
     if indexed is not None:
         raw_modules = [
@@ -520,7 +520,62 @@ def module_choices(catalog):
     return modules
 
 
-def resolve(conn, run_id, module_id, version):
+def _project_resolved_module(conn, run_id, inputs, row, declaration):
+    """Single shared effective-method intersection for both static detail queries and live module opens."""
+    methods = _methods(conn, run_id, inputs)
+    if declaration.get("method_profiles"):
+        allowed = [method["capability_version"] for method in methods
+                   if _fits_profile(method, declaration["method_profiles"])]
+    else:
+        granted = {method["capability_version"] for method in methods}
+        allowed = [c for c in declaration["capabilities"] if c in granted]
+    return {**row, **declaration, "capabilities": allowed,
+            **({"declared_capabilities": declaration["capabilities"]} if "harness_policy" in inputs else {})}
+
+
+def _static_module_declaration(row, module_id, version):
+    """Return a verified static module declaration matching the frozen Run pin & closure (zero imports)."""
+    closure = row.get("provider_closure") or ()
+    scope_pkgs = [
+        f"{p['id']}/{p['version']}"
+        for p in closure
+        if isinstance(p, dict) and p.get("id") and p.get("version")
+    ]
+    if not scope_pkgs:
+        return None
+    indexed = static_catalog_index.load_valid(
+        config.HARNESS_ROOT, config.CONFIG_DIR, scope_packages=scope_pkgs,
+    )
+    if indexed is None:
+        return None
+    want_closure = sorted(
+        (p["id"], p["version"], p["sha256"])
+        for p in closure
+        if isinstance(p, dict) and all(k in p for k in ("id", "version", "sha256"))
+    )
+    want_sha = row.get("declaration_sha256")
+    for entry in indexed.get("research_modules") or ():
+        if (entry.get("module_id"), entry.get("version")) != (module_id, version):
+            continue
+        if entry.get("plugin") != row.get("plugin"):
+            continue
+        entry_closure = sorted(
+            (p["id"], p["version"], p["sha256"])
+            for p in (entry.get("provider_closure") or ())
+            if isinstance(p, dict) and all(k in p for k in ("id", "version", "sha256"))
+        )
+        if entry_closure != want_closure:
+            continue
+        if entry.get("declaration_sha256") != want_sha:
+            continue
+        declaration = _copy_schema(entry["declaration"], freeze=False)
+        if ids.sha256_of_obj(declaration) != want_sha:
+            continue
+        return declaration
+    return None
+
+
+def resolve(conn, run_id, module_id, version, *, allow_static=False):
     """A module's effective methods are intersected again with the individual delegation by its owner."""
     inputs = _inputs(conn, run_id)
     catalog = inputs.get("research_catalog") or {}
@@ -529,6 +584,10 @@ def resolve(conn, run_id, module_id, version):
     for row in catalog.get("modules", []):
         if (row["module_id"], row["version"]) != (module_id, version):
             continue
+        if allow_static:
+            declaration = _static_module_declaration(row, module_id, version)
+            if declaration is not None:
+                return _project_resolved_module(conn, run_id, inputs, row, declaration)
         owner = goal._pin(row["plugin"])
         plugin = _restore(config.HARNESS_ROOT, config.CONFIG_DIR, owner, tuple(map(goal._pin, row["provider_closure"])))
         if (module_id, version) not in plugin.contributions.research_modules:
@@ -536,15 +595,7 @@ def resolve(conn, run_id, module_id, version):
         declaration = _declaration(plugin, (module_id, version))
         if ids.sha256_of_obj(declaration) != row["declaration_sha256"]:
             raise VersionImmutable("The granted research declaration changed")
-        methods = _methods(conn, run_id, inputs)
-        if declaration.get("method_profiles"):
-            allowed = [method["capability_version"] for method in methods
-                       if _fits_profile(method, declaration["method_profiles"])]
-        else:
-            granted = {method["capability_version"] for method in methods}
-            allowed = [c for c in declaration["capabilities"] if c in granted]
-        return {**row, **declaration, "capabilities": allowed,
-                **({"declared_capabilities": declaration["capabilities"]} if "harness_policy" in inputs else {})}
+        return _project_resolved_module(conn, run_id, inputs, row, declaration)
     raise ScopeDenied(
         f"Research module {module_id}@{version} is outside this Run's effort or grant",
         details={"field": "module_id", "reason": "module_not_granted", "module_id": module_id, "module_version": version},
@@ -723,7 +774,7 @@ def query(conn, run_id, brief, args, *, can_instantiate_recipe=False, available_
         if reference is not None:
             for row in rows:
                 if row["module_id"] + "@" + row["version"] == reference:
-                    spec = resolve(conn, run_id, row["module_id"], row["version"])
+                    spec = resolve(conn, run_id, row["module_id"], row["version"], allow_static=True)
                     if module_scope:
                         spec["capabilities"] = [c for c in spec["capabilities"] if c in brief.get("allowed_method_ids", [])]
                         spec["tools"] = [t for t in spec["tools"] if t in brief.get("allowed_tools", [])]

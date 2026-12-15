@@ -467,7 +467,9 @@ def release_catalog_report(
     static_index_status = "absent"
     if idx_file.is_file():
         expected_key = static_catalog_index.compute_invalidation_key(harness_root, cfg, install_root=root)
-        loaded_idx = static_catalog_index.load_valid(harness_root, cfg, install_root=root, expected_key=expected_key)
+        loaded_idx = static_catalog_index.load_valid(
+            harness_root, cfg, install_root=root, expected_key=expected_key, include_archived=True,
+        )
         if loaded_idx is None:
             static_index_status = "stale_or_invalid"
             problems.append(

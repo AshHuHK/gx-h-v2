@@ -244,8 +244,17 @@ def _compact_env_readiness(readiness: dict | None) -> dict | None:
 
 def _snapshot(*, include_archived=False):
     inv_key = static_catalog_index.compute_invalidation_key(config.HARNESS_ROOT, config.CONFIG_DIR)
-    idx_stat = static_catalog_index.index_stat_key(config.CONFIG_DIR)
-    return _installed(config.HARNESS_ROOT, config.CONFIG_DIR, (inv_key, idx_stat), include_archived)
+    indexed = static_catalog_index.load_valid(
+        config.HARNESS_ROOT, config.CONFIG_DIR,
+        expected_key=inv_key, include_archived=include_archived,
+    )
+    if indexed is not None:
+        idx_stat = static_catalog_index.index_stat_key(config.CONFIG_DIR)
+        return _installed(config.HARNESS_ROOT, config.CONFIG_DIR, ("static", inv_key, idx_stat), include_archived)
+    tree_sig = static_catalog_index.package_tree_signature(
+        config.HARNESS_ROOT, config.CONFIG_DIR, include_archived=include_archived,
+    )
+    return _installed(config.HARNESS_ROOT, config.CONFIG_DIR, ("live", inv_key, tree_sig), include_archived)
 
 
 def _split_tags(value):
@@ -499,10 +508,14 @@ def _from_static_index(indexed, *, include_archived=False):
 
 @lru_cache(maxsize=8)
 def _installed(root, directory, cache_key, include_archived=False):
-    inv_key = cache_key[0] if isinstance(cache_key, tuple) and cache_key else None
-    indexed = static_catalog_index.load_valid(root, directory, expected_key=inv_key)
-    if indexed is not None:
-        return _from_static_index(indexed, include_archived=include_archived)
+    mode = cache_key[0] if isinstance(cache_key, tuple) and cache_key else None
+    inv_key = cache_key[1] if isinstance(cache_key, tuple) and len(cache_key) > 1 else None
+    if mode == "static":
+        indexed = static_catalog_index.load_valid(
+            root, directory, expected_key=inv_key, include_archived=include_archived,
+        )
+        if indexed is not None:
+            return _from_static_index(indexed, include_archived=include_archived)
     path = directory / "workflow_packages.json"
     catalog = Catalog(root / "plugins" / "installed", path, include_archived=include_archived)
     packages = loader.bootstrap(catalog.root, path, catalog.keys(), saved_digests=catalog.archived_digests)
@@ -1813,7 +1826,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 for r in matches]})
         row = matches[0]
         if row["kind"] == "module":
-            spec = v62_catalog.resolve(conn, run_id, row["module_id"], row["version"])
+            spec = v62_catalog.resolve(conn, run_id, row["module_id"], row["version"], allow_static=True)
             if scope != "run":
                 spec["capabilities"] = [c for c in spec["capabilities"] if c in brief.get("allowed_method_ids", [])]
                 spec["tools"] = [t for t in spec["tools"] if t in brief.get("allowed_tools", [])]

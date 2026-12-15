@@ -1319,5 +1319,11 @@
     "gx.evidence/6.2.3": {
       "data_inventory": "3"
     }
+  },
+  "static_catalog_index": {
+    "schema": "gx.static_catalog_index/1",
+    "projection_version": 1,
+    "invalidation_key": "e74a8ec197868a7df15be42a409f1d3bfbf61b5d4b7c06a0525b7f2f2acb149e",
+    "sha256": "0a42bb2a7f92163246a2578faefa8a9e76e5fa736b32264833fa54bd2640f324"
   }
 }

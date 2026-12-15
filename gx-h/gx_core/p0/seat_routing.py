@@ -1895,10 +1895,30 @@ def fit_pinned_handoff_header(header: dict[str, Any], max_bytes: int) -> dict[st
                 if isinstance(item, dict) and item.get("excerpt"):
                     item["excerpt"] = _excerpt(item["excerpt"], lim)
     if _json_bytes(data) > max_bytes:
+        for item in handoffs:
+            item.update(finding_excerpt="", structured_constraints={})
+            item.pop("finding_source_refs", None)
+            if _json_bytes(data) <= max_bytes:
+                break
+    if _json_bytes(data) > max_bytes:
+        for item in handoffs:
+            for opt_key in ("finding_excerpt", "structured_constraints", "pool_id", "seat_category", "provider", "model", "module_id", "report_status"):
+                item.pop(opt_key, None)
+            if _json_bytes(data) <= max_bytes:
+                break
+    if _json_bytes(data) > max_bytes:
         for item in hyps:
             if isinstance(item, dict):
                 item.pop("excerpt", None)
                 item.pop("observable", None)
+    if _json_bytes(data) > max_bytes and data.get("goal_excerpt"):
+        data.pop("goal_excerpt", None)
+    if _json_bytes(data) > max_bytes and data.get("pinned_evidence_refs"):
+        data.pop("pinned_evidence_refs", None)
+    if _json_bytes(data) > max_bytes:
+        for item in hyps:
+            if isinstance(item, dict):
+                item.pop("kind", None)
     dropped_adverse_hids: list[str] = list(data.get("omitted_counterevidence_hypothesis_ids") or ())
     omitted_hyp_count = int(data.get("omitted_hypotheses_count") or 0)
     while hyps and _json_bytes(data) > max_bytes:
@@ -1925,12 +1945,6 @@ def fit_pinned_handoff_header(header: dict[str, Any], max_bytes: int) -> dict[st
                     data["omitted_counterevidence_hypothesis_ids"] = kept_adv
                 else:
                     data.pop("omitted_counterevidence_hypothesis_ids", None)
-                break
-    if _json_bytes(data) > max_bytes:
-        for item in handoffs:
-            item.update(finding_excerpt="", structured_constraints={})
-            item.pop("finding_source_refs", None)
-            if _json_bytes(data) <= max_bytes:
                 break
     return data
 

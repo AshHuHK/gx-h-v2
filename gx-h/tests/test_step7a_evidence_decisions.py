@@ -142,7 +142,7 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
             "signed_module_handoffs": [],
             "pinned_evidence_refs": [],
         }
-        fitted = seat_routing.fit_pinned_handoff_header(header, 650)
+        fitted = seat_routing.fit_pinned_handoff_header(header, 360)
         fitted_ids = [h["id"] for h in fitted["active_hypotheses"]]
         self.assertIn("crev_refuted_0", fitted_ids)
         self.assertIn("branch_h1", fitted_ids)
@@ -508,6 +508,124 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
                 traced_fps = set(dd_trimmed.get("dropped_counterevidence_refs") or ())
                 self.assertTrue(fps <= (kept_fps | traced_fps), (fps, dd_trimmed))
         self.assertEqual(order_results[0], order_results[1])
+
+        # 11) Codex R04 Blocker: TWO standalone counterevidence flags ONLY (no ordinary changes, no module report),
+        # each with a ~1.4KB CJK summary, forward & reverse order -> 4096B AND 8192B compact packets MUST retain
+        # traceable identities for BOTH flags inside decision_delta (NEVER drop to changed_items=[] with no refs)!
+        from gx_core.p0 import v62_reports
+        cjk_pad = "两站校时结果出现显著偏差，暂不能排除同步漂移。" * 20
+        msg_a = "First reading is missing. " + cjk_pad
+        msg_b = "Second reading contradicts the baseline. " + cjk_pad
+        for flag_order in ([msg_a, msg_b], [msg_b, msg_a]):
+            with tempfile.TemporaryDirectory() as tmp_2f, Scenario(Path(tmp_2f)) as sc2:
+                src2 = sc2.materials[0]
+                sc2.call(sc2.lead, v6_native.DECIDE, {"decision": draft(evidence=[src2])}, "adopt-base")
+                root_row = sc2.roots._binding(sc2.lead.thread)
+                flagged = []
+                with store.transaction(sc2.conn):
+                    for idx, summary_txt in enumerate(flag_order, start=1):
+                        flagged.append(
+                            v62_reports.flag_counterevidence(
+                                sc2.conn,
+                                run_id=sc2.run_id,
+                                actor_thread_id=sc2.lead.thread,
+                                actor_kind="root",
+                                parent_root=root_row,
+                                parent_turn_id=sc2.lead.turn,
+                                call_id=f"flag-only-{idx}",
+                                args={"summary": summary_txt, "source_refs": [src2]},
+                            )
+                        )
+                next_tid = v6_goal.ensure_task(sc2.conn, sc2.run_id)
+                self.assertIsNotNone(next_tid)
+                ctx_ref = sc2.conn.execute(
+                    "SELECT context_ref FROM v6_decision_tasks WHERE task_id=?", (next_tid,)
+                ).fetchone()[0]
+                raw_brief = json.loads(
+                    sc2.conn.execute("SELECT snapshot_json FROM research_contexts WHERE context_ref=?", (ctx_ref,)).fetchone()[0]
+                )
+                self.assertEqual(raw_brief["decision_delta"]["summary"]["counterevidence_count"], 2)
+                for lim in (4096, 8192):
+                    _, pkt = v62_lead.deliver(sc2.conn, raw_brief, lim)
+                    self.assertLessEqual(v62_lead._size(pkt) + len(v6_native.PREFIX.encode("utf-8")), lim)
+                    dd_p = pkt.get("decision_delta") or {}
+                    dd_raw = json.dumps(dd_p)
+                    for fl in flagged:
+                        self.assertTrue(
+                            fl["flag_ref"] in dd_raw or fl["fingerprint"] in dd_raw,
+                            (lim, fl["flag_ref"], dd_p),
+                        )
+                # Reversing substantive_counterevidence on the frozen brief ALSO preserves both flags at 4096B!
+                rev_raw = {**raw_brief, "substantive_counterevidence": list(reversed(raw_brief["substantive_counterevidence"]))}
+                _, pkt_rev = v62_lead.deliver(sc2.conn, rev_raw, 4096)
+                dd_rev_raw = json.dumps(pkt_rev.get("decision_delta") or {})
+                for fl in flagged:
+                    self.assertTrue(fl["flag_ref"] in dd_rev_raw or fl["fingerprint"] in dd_rev_raw, pkt_rev.get("decision_delta"))
+
+        # 12) Codex R04 Note: Real signed module handoff + 2 OPEN branches + long CE at 4096 / 8192 / 16384B
+        # MUST keep BOTH OPEN branch identities (2/2/2) alongside signed handoff identity!
+        with tempfile.TemporaryDirectory() as tmp_h:
+            w_h = Path(tmp_h) / "handoff_and_branches"
+            n_h = Path(tmp_h) / "log.md"
+            n_h.write_text("# Station Log\nPeak lag 12.4 s.\n", encoding="utf-8")
+            with ResearchStudy(
+                w_h, spec_updates={"research_effort": "medium", "input_files": [{"path": str(n_h), "role": "material"}]}
+            ) as sh:
+                rec_h = sh.call(
+                    sh.lead,
+                    v6_native.DECIDE,
+                    {
+                        "decision": {
+                            "rationale": "Open two competing hypotheses.",
+                            "evidence_refs": [sh.materials[0]],
+                            "ops": [
+                                {
+                                    "op": "open_branch", "branch": "local:ha", "hypothesis": "H1 clock drift.",
+                                    "alternative": "H2 delay.", "method_family": "timing",
+                                    "discriminating_observation": "Pulse.", "stop_condition": "Done.",
+                                    "budget_limits": {"job_submissions": 2, "cpu_seconds": 60},
+                                },
+                                {
+                                    "op": "open_branch", "branch": "local:hb", "hypothesis": "H2 physical delay.",
+                                    "alternative": "H1 drift.", "method_family": "flow",
+                                    "discriminating_observation": "Flow.", "stop_condition": "Done.",
+                                    "budget_limits": {"job_submissions": 2, "cpu_seconds": 60},
+                                },
+                            ],
+                        }
+                    },
+                    "open-2b",
+                )
+                ba, bb = rec_h["aliases"]["local:ha"], rec_h["aliases"]["local:hb"]
+                obs_h = ArtifactService(sh.conn).put(
+                    run_id=sh.run_id, content='{"ok": 1}', kind="observation",
+                    media_type="application/json", put_by="test", origin="INGEST",
+                ).artifact_ref
+                v6_goal.record_observation(sh.conn, sh.run_id, obs_h, source="wake-h")
+                lh2 = sh.next_actor("run")
+                mh = sh.call(
+                    lh2, "gx_open_module",
+                    {
+                        "module_id": "data_inventory", "question": "Inventory station log.",
+                        "expected_output": "Summary.", "input_refs": [sh.materials[0]], "operation_key": "inv-h",
+                    },
+                    "open-inv-h",
+                )
+                sh.call(lh2, v6_native.DECIDE, {"decision": draft(evidence=[obs_h])}, "wait-inv-h")
+                wh = sh.bind(mh["task_id"])
+                sh.call(wh, "gx_read_source", {"source_ref": sh.materials[0], "segment_id": "p1"}, "wh-read")
+                sh.report(wh, sh.materials[0], findings=[{"kind": "counterevidence", "text": msg_a, "source_refs": [sh.materials[0]]}], key="wh-rep")
+                lh3 = sh.next_actor("run")
+                bh3 = sh.brief(lh3)
+                for lim in (4096, 8192, 16384):
+                    _, ph_pkt = v62_lead.deliver(sh.conn, bh3, lim)
+                    self.assertLessEqual(v62_lead._size(ph_pkt) + len(v6_native.PREFIX.encode("utf-8")), lim)
+                    ph = ph_pkt.get("pinned_handoff_header") or {}
+                    self.assertEqual(len(ph.get("active_hypotheses") or ()), 2, (lim, ph))
+                    raw_ph = json.dumps(ph)
+                    self.assertIn(ba, raw_ph)
+                    self.assertIn(bb, raw_ph)
+                    self.assertTrue(ph.get("signed_module_handoffs"), (lim, ph))
 
         # 7) Archived Phase 5D DB replay (17 adopted Run snapshots -> 7/7 settled SUCCEEDED matched!).
         phase5d = Path(

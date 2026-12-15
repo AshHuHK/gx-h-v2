@@ -487,10 +487,12 @@ def _trim_decision_delta(packet, room):
         return
     if dropped_ce_rev:
         _attach_dropped_ce(packet, dd, list(reversed(dropped_ce_rev)), room)
-        if _size(packet) <= room:
+        kept_ce_refs = len(minimal_ce) + len(dd.get("dropped_counterevidence_refs") or ())
+        if _size(packet) <= room and kept_ce_refs >= len(all_ce_refs):
             return
 
-    # 4. Last resort: compact summary stub with bounded dropped_counterevidence_refs & total changed_count.
+    # 4. Last resort: compact summary stub preserving ALL bounded counterevidence identity refs
+    #    ahead of verbose summary statistics so counterevidence identities are never dropped to [].
     stub = {
         "since_cursor": orig.get("since_cursor"),
         "through_cursor": orig.get("through_cursor"),

@@ -3148,6 +3148,10 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
             self.assertEqual([e["chain"] for e in ts_doc["entities"]], ["A"])
             self.assertTrue((tp_out / "prepared-target.cif").is_file())
             self.assertTrue((tp_out / "evaluation-criteria.json").is_file())
+            import jsonschema as _js
+            _sci_validator = _js.Draft202012Validator(json.loads(SCI_SCHEMA_PATH.read_text(encoding="utf-8")))
+            self.assertEqual(list(_sci_validator.iter_errors(ts_doc)), [])
+            self.assertEqual(list(_sci_validator.iter_errors(json.loads((tp_out / "evaluation-criteria.json").read_text(encoding="utf-8")))), [])
 
             # Run eval-macrocycle-profile-freeze@3 on target-spec.json -> verify bare names only!
             pf_out = td_path / "pf_out"
@@ -4471,6 +4475,145 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
         self.assertIsNotNone(conf_both_drifted)
         self.assertEqual(len(conf_both_drifted["mismatches"]), 2)
         self.assertEqual({m["phase"] for m in conf_both_drifted["mismatches"]}, {"at_launch", "at_finish"})
+
+    def test_21_phase5d_field_bug_regressions(self) -> None:
+        """Targeted regressions for the 3 Phase 5D field defects (zero gx_core edits)."""
+        import jsonschema as _js
+        from gx_core.p0 import sci_verification
+
+        sci_schema_bytes = SCI_SCHEMA_PATH.read_bytes()
+        sci_schema_sha = hashlib.sha256(sci_schema_bytes).hexdigest()
+        sci_validator = _js.Draft202012Validator(json.loads(sci_schema_bytes.decode("utf-8")))
+
+        with tempfile.TemporaryDirectory(prefix="gx-p5d-reg-") as td:
+            td_path = Path(td)
+
+            # 1. target_prep_v6 constant-offset TargetSpec passes Draft 2020-12 & sci_verification VERIFIED/ELIGIBLE
+            pdb_path = td_path / "rec.pdb"
+            pdb_path.write_text(
+                "ATOM      1  N   ALA A  25       0.000   0.000   0.000  1.00 20.00           N\n"
+                "ATOM      2  CA  ALA A  25       1.450   0.000   0.000  1.00 20.00           C\n"
+                "ATOM      3  C   ALA A  25       2.000   1.420   0.000  1.00 20.00           C\n"
+                "ATOM      4  O   ALA A  25       1.250   2.390   0.000  1.00 20.00           O\n"
+                "ATOM      5  CB  ALA A  25       1.960  -0.760  -1.220  1.00 20.00           C\n"
+                "ATOM      6  N   GLY A  26       3.320   1.550   0.000  1.00 20.00           N\n"
+                "ATOM      7  CA  GLY A  26       3.950   2.860   0.000  1.00 20.00           C\n"
+                "ATOM      8  C   GLY A  26       5.460   2.780   0.000  1.00 20.00           C\n"
+                "ATOM      9  O   GLY A  26       6.050   1.700   0.000  1.00 20.00           O\n"
+                "END\n",
+                encoding="utf-8",
+            )
+            tp_out = td_path / "tp_out"
+            tp_script = HARNESS_ROOT / "plugins/installed/org.gx.macrocycle-target-prep/1.3.0/job-scripts/target_prep_v6.py"
+            res_tp = subprocess.run(
+                [sys.executable, "-I", "-B", str(tp_script),
+                 "--structure", str(pdb_path), "--target-id", "MDM2_TEST", "--target-chains", "A",
+                 "--chemistry", "head_to_tail_amide", "--length-min", "8", "--length-max", "14",
+                 "--out", str(tp_out)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_tp.returncode, 0, res_tp.stderr)
+            ts_doc = json.loads((tp_out / "target-spec.json").read_text(encoding="utf-8"))
+            self.assertEqual(list(sci_validator.iter_errors(ts_doc)), [])
+            self.assertEqual(ts_doc["numbering"][0]["from_scheme"], "label")
+            self.assertEqual(ts_doc["numbering"][0]["to_scheme"], "author")
+            self.assertEqual(ts_doc["numbering"][0]["offset"], 24)
+            staged_tp = {f.name: (f, _sha256_file(f)) for f in tp_out.iterdir() if f.is_file()}
+            staged_docs_tp = {f.name: json.loads(f.read_text(encoding="utf-8")) for f in tp_out.iterdir() if f.suffix == ".json"}
+            rcpt_tp = sci_verification.verify_staged_job_outputs(
+                conn=None, run_id="gxr_p5d_reg", job_id="gxj_p5d_tp",
+                capability="macrocycle-target-prep@6", admission={},
+                staged_files=staged_tp, staged_docs=staged_docs_tp,
+            )
+            self.assertEqual(rcpt_tp["overall_scientific_verdict"], "VERIFIED")
+            self.assertTrue(rcpt_tp["schema_validation"]["valid"])
+            self.assertTrue(all(r["eligibility_status"] == "ELIGIBLE" for r in rcpt_tp["consumption_eligibility"]))
+
+            # 2. bio-verifier/2.0.0 emits original_covalent_connectivity iff matching _struct_conn exists
+            cif_no_conn = td_path / "cyc_noconn.cif"
+            _write_minimal_cyclic_cif(cif_no_conn, models=[(1, 1.33)])
+            cif_with_conn = td_path / "cyc_conn.cif"
+            cif_with_conn.write_text(
+                cif_no_conn.read_text(encoding="utf-8")
+                + "\nloop_\n"
+                "_struct_conn.id\n_struct_conn.conn_type_id\n"
+                "_struct_conn.ptnr1_label_asym_id\n_struct_conn.ptnr1_label_comp_id\n"
+                "_struct_conn.ptnr1_label_seq_id\n_struct_conn.ptnr1_label_atom_id\n"
+                "_struct_conn.ptnr1_auth_asym_id\n_struct_conn.ptnr1_auth_seq_id\n"
+                "_struct_conn.ptnr2_label_asym_id\n_struct_conn.ptnr2_label_comp_id\n"
+                "_struct_conn.ptnr2_label_seq_id\n_struct_conn.ptnr2_label_atom_id\n"
+                "_struct_conn.ptnr2_auth_asym_id\n_struct_conn.ptnr2_auth_seq_id\n"
+                "covale1 covale A GLY 4 C A 4 A GLY 1 N A 1\n",
+                encoding="utf-8",
+            )
+            cif_derived_conn = td_path / "cyc_derived_conn.cif"
+            cif_derived_conn.write_text(
+                cif_with_conn.read_text(encoding="utf-8").replace("covale1 covale", "covale_gx1 covale"),
+                encoding="utf-8",
+            )
+            for label, cif_p, expect_raw_conn in (
+                ("with_conn", cif_with_conn, True),
+                ("derived_gx_conn", cif_derived_conn, False),
+                ("no_conn", cif_no_conn, False),
+            ):
+                csha = _sha256_file(cif_p)
+                coh_p = td_path / f"cohort_{label}.json"
+                coh_doc = _build_valid_cohort_v4(
+                    job_id=f"gxj_{label}",
+                    capability="macrocycle-stage1-filter@9",
+                    cif_path=cif_p,
+                    cif_rel=cif_p.name,
+                    member_id="cand-0",
+                    sequence="GGGG",
+                    polymer_type="peptide_l",
+                    binder_chain="A",
+                )
+                coh_p.write_text(json.dumps(coh_doc), encoding="utf-8")
+                payload = {
+                    "verifier_mode": "v2",
+                    "verifier_id": "org.gx.bio.structure_verifier/2",
+                    "operator_version": "org.gx.bio-verifier/2.0.0",
+                    "job_id": f"gxj_{label}",
+                    "run_id": "gxr_p5d_reg",
+                    "capability": "macrocycle-stage1-filter@9",
+                    "staged_files": {
+                        cif_p.name: [str(cif_p), csha],
+                        "candidate-cohort.json": [str(coh_p), _sha256_file(coh_p)],
+                    },
+                    "target_spec": {"entities": [], "design_constraints": {"chemistry": "head_to_tail_amide"}},
+                    "evaluation_criteria": None,
+                    "criteria_sha256": "",
+                    "reference_structure_path": None,
+                    "contract_schemas": {"science_io": {"path": str(SCI_SCHEMA_PATH), "sha256": sci_schema_sha}},
+                    "pkg_digest_helper": None,
+                }
+                res_v = subprocess.run(
+                    [sys.executable, "-I", "-B", "-m", "gx_bio_entity.verify_cli"],
+                    input=json.dumps(payload), capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(res_v.returncode, 0, res_v.stderr)
+                rcpt_v = json.loads(res_v.stdout)
+                row_v = rcpt_v["consumption_eligibility"][0]
+                self.assertEqual(row_v["eligibility_status"], "ELIGIBLE")
+                self.assertIn("covalent_closure", row_v["verified_dimensions"])
+                if expect_raw_conn:
+                    self.assertIn("original_covalent_connectivity", row_v["verified_dimensions"])
+                    proj = consumption_gate._raw_connectivity_projection(None, "gxr_p5d_reg", {
+                        "downstream_purpose": "general_downstream",
+                        "eligibility_status": row_v["eligibility_status"],
+                        "verified_dimensions_json": json.dumps(row_v["verified_dimensions"]),
+                    })
+                    self.assertEqual(proj["eligibility_status"], "ELIGIBLE")
+                else:
+                    self.assertNotIn("original_covalent_connectivity", row_v["verified_dimensions"])
+
+            # 3. eval_macrocycle_interface_developability_v7 resolves FoldTree jump without calling get_jump_id_from_chain
+            ros_src = (
+                HARNESS_ROOT / "plugins/installed/org.gx.eval-cards.macrocycle-rosetta/1.0.0"
+                / "job-scripts/eval_macrocycle_interface_developability_v7.py"
+            ).read_text(encoding="utf-8")
+            self.assertNotIn("get_jump_id_from_chain(", ros_src)
+            self.assertIn("downstream_jump_residue", ros_src)
 
 
 if __name__ == "__main__":

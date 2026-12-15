@@ -342,16 +342,14 @@ def _write_prepared_mmcif(
 def _make_residue_ref(r: dict[str, Any]) -> dict[str, Any]:
     ref: dict[str, Any] = {
         "chain": r["chain"],
-        "number": _format_auth_token(r["auth_seq_id"], r["ins_code"]),
+        "number": int(r["auth_seq_id"]),
         "scheme": "author",
-        "comp_id": r["comp_id"],
-        "aa1": r["aa1"],
-        "seq_idx": r["seq_idx"],
     }
     if r["ins_code"]:
-        ref["ins_code"] = r["ins_code"]
-    if r.get("uniprot_pos") is not None:
-        ref["uniprot_pos"] = r["uniprot_pos"]
+        ref["insertion_code"] = str(r["ins_code"])
+    comp = str(r.get("comp_id") or "")
+    if re.fullmatch(r"[A-Z]{1,3}", comp):
+        ref["expected_residue"] = comp
     return ref
 
 
@@ -421,14 +419,19 @@ def main() -> int:
         for i in range(1, len(rlist)):
             if rlist[i]["auth_seq_id"] - rlist[i - 1]["auth_seq_id"] > 1:
                 offset_gap_count += 1
+        num_entry: dict[str, Any] = {
+            "chain": ch,
+            "from_scheme": "label",
+            "to_scheme": "author",
+            "valid_over": [{"start": 1, "end": len(rlist)}],
+        }
         if has_icode or len(diffs) > 1:
-            num_entry: dict[str, Any] = {
-                "chain": ch,
-                "scheme": "author",
-                "explicit_map": {str(r["seq_idx"]): _format_auth_token(r["auth_seq_id"], r["ins_code"]) for r in rlist},
-            }
+            num_entry["explicit_map"] = [
+                {"from": int(r["seq_idx"]), "to": int(r["auth_seq_id"])}
+                for r in rlist
+            ]
         else:
-            num_entry = {"chain": ch, "scheme": "author", "offset": next(iter(diffs), 0)}
+            num_entry["offset"] = int(next(iter(diffs), 0))
         numbering_entries.append(num_entry)
         crosswalk_chains[ch] = {
             "length": len(rlist),

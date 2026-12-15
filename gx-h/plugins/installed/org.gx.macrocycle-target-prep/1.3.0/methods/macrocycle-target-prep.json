@@ -97,7 +97,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.macrocycle-target-prep/1.3.0/job-scripts/target_prep_v6.py",
-      "sha256": "2c7a9a63c2c4a098a23f628de4cdbfee8bfb0cfcc6ced94b43a48ca334187cab"
+      "sha256": "42170d53084f17ac4de929fb80b5593733406a83f00b9c6d134677f488c6e1bb"
     },
     "licence": "GX release source.",
     "licence_basis": "Original stdlib-only GX plugin implementation. Public wwPDB archival coordinates are CC0.",

@@ -71,7 +71,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.eval-cards.macrocycle-rosetta/1.0.0/job-scripts/eval_macrocycle_interface_developability_v7.py",
-      "sha256": "999ac47ec213bbd1dce5495c8dd3c6857c2e27a63f3fdcc6985ffe274270c242"
+      "sha256": "85a80b2fff3910a1a956f0eb3b8003c492f6b1998ed4c9e821d8f0e35c56257d"
     },
     "licence": "GX release source. PyRosetta and BindCraft DAlphaBall.gcc are used locally offline.",
     "licence_basis": "Local PyRosetta academic runtime and MIT-licensed BindCraft DAlphaBall helper.",

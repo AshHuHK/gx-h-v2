@@ -583,6 +583,8 @@ def verify_staged_job(
             verified_dims = ["schema", "coordinates", "entities"] if row_status in ("ELIGIBLE", "BACKBONE_ONLY_ELIGIBLE") else []
             if row_status == "ELIGIBLE" and closure_rep and closure_rep.get("verdict") == "PASS":
                 verified_dims.append("covalent_closure")
+                if int(closure_rep.get("matching_original_struct_conn_count") or 0) > 0:
+                    verified_dims.append("original_covalent_connectivity")
             if row_status in ("ELIGIBLE", "BACKBONE_ONLY_ELIGIBLE") and chirality_rep and chirality_rep.get("verdict") == "PASS":
                 verified_dims.append("stereochemistry")
             missing_dims = list(final_reasons) if row_status == "INELIGIBLE_UNASSESSED" else []

@@ -406,7 +406,7 @@
     },
     {
       "path": "org.gx.macrocycle-target-prep/1.3.0",
-      "sha256": "aece78f8de2311614568b3f9e38c0b4fdf0839d28e0557c130cd81b3e8595a1f"
+      "sha256": "99d3344d4e379a26527ea9a1b4e05f029bc5e6cb8307edb93ba6985e56ed589e"
     },
     {
       "path": "org.gx.seq-mpnn/1.3.0",
@@ -446,7 +446,7 @@
     },
     {
       "path": "org.gx.eval-cards.macrocycle-rosetta/1.0.0",
-      "sha256": "a4fc9174054cb19961c8035008cb512d314030489ad03bb4f5e511c9556954ec"
+      "sha256": "694b1a890aaa05cd88e03f7563cbdf8ffe003c332674fb353edf2880d055d957"
     },
     {
       "path": "org.gx.knowledge.macrocycle-design-playbook/2.3.0",

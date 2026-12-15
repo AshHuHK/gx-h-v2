@@ -216,7 +216,12 @@ def _score_pose_symmetric(
     sc_filter.selector2(b_sel)
     sc_val = float(sc_filter.score(work))
 
-    binder_jump = int(rosetta.core.pose.get_jump_id_from_chain(binder_chain, work))
+    ft = work.fold_tree()
+    binder_cid = int(rosetta.core.pose.get_chain_id_from_chain(binder_chain, work))
+    binder_jump = next(
+        (j for j in range(1, ft.num_jump() + 1) if work.chain(ft.downstream_jump_residue(j)) == binder_cid),
+        0,
+    )
     if binder_jump >= 1 or work.num_chains() == 2:
         jump_num = binder_jump if binder_jump >= 1 else 1
         buns_filter = XmlObjects.static_get_filter(

@@ -401,6 +401,9 @@ def _check_closure_single_instance(
         "angle_c_n_ca_deg": round(angle_c_n_ca, 2) if angle_c_n_ca is not None else None,
         "residual_oxt_present": residual_oxt,
         "matching_struct_conn_count": len(matched_conns),
+        "matching_original_struct_conn_count": sum(
+            1 for cn in matched_conns if not cn.name.strip().lower().startswith("covale_gx")
+        ),
         "require_struct_conn": bool(require_struct_conn),
         "issues": issues,
     }

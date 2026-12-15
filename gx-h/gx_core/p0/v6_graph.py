@@ -153,7 +153,18 @@ def auto_branch_hypothesis_id(run_id, branch_id):
     return "hyp_" + ids.sha256_of_obj(["gx.v6.branch_hypothesis/1", run_id, branch_id])[:24]
 
 
-def _resolve_branch_hypotheses(conn, run_id, spec, *, branch_id, op_index, event_cursor=None, visible_refs=None, scope=None):
+def _resolve_branch_hypotheses(
+    conn,
+    run_id,
+    spec,
+    *,
+    branch_id,
+    op_index,
+    event_cursor=None,
+    visible_refs=None,
+    scope=None,
+    auto_filled_fields=(),
+):
     """Validate explicit hypothesis_ref/hypothesis_refs via shared visibility helper or plan auto-registration."""
     from . import object_envelope
     raw_items = ([(f"ops[{op_index}].hypothesis_ref", spec["hypothesis_ref"])] if "hypothesis_ref" in spec else []) + [
@@ -182,6 +193,8 @@ def _resolve_branch_hypotheses(conn, run_id, spec, *, branch_id, op_index, event
         spec["hypothesis_refs"] = parsed
         spec["hypothesis_ref"] = f"{parsed[0]['hypothesis_id']}@{parsed[0]['revision']}"
         return
+    if "hypothesis" in (auto_filled_fields or ()):
+        return
     if isinstance(spec.get("hypothesis"), str) and spec["hypothesis"].strip() and harness_policy.current(conn, run_id):
         hid = auto_branch_hypothesis_id(run_id, branch_id)
         spec["hypothesis_ref"], spec["hypothesis_refs"] = f"{hid}@1", [{"hypothesis_id": hid, "revision": 1}]
@@ -189,7 +202,7 @@ def _resolve_branch_hypotheses(conn, run_id, spec, *, branch_id, op_index, event
 
 def compile_graph(conn, request, previous, visible_refs, capabilities, *, module=None, module_jobs=None,
                   pending_bindings=None, watch_citations=(), node_role_orders=None, node_input_edges=None,
-                  event_cursor=None):
+                  event_cursor=None, auto_filled_branches=None):
     from . import v6_jobs
 
     scope, run_id = request["scope"], request["run_id"]
@@ -224,7 +237,9 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
             from . import v6_recipes
             if scope != "run":
                 raise ScopeDenied("Only the Run Lead may commission a reusable Lead decision point")
-            _, definition = v6_recipes.decision_for(conn, spec, run_id=run_id, with_definition=True)
+            _, definition = v6_recipes.decision_for(
+                conn, spec, run_id=run_id, with_definition=True, pending_bindings=pending_bindings
+            )
             if definition["schema"] == v6_recipes.recipe_stages.SCHEMA:
                 staged_definitions[spec["node"]] = definition
         if op == "add_node" and "evidence_gate" in spec:
@@ -247,9 +262,13 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
             raise SchemaInvalid("Conflicting operations target the same subject")
         changed.add(target)
         if op == "open_branch":
+            auto_fields = ()
+            if isinstance(auto_filled_branches, dict):
+                auto_fields = auto_filled_branches.get(source.get("branch")) or auto_filled_branches.get(branch) or ()
             _resolve_branch_hypotheses(
                 conn, run_id, spec, branch_id=branch, op_index=index,
                 event_cursor=event_cursor, visible_refs=visible_refs, scope=scope,
+                auto_filled_fields=auto_fields,
             )
             branches[branch] = dict(spec, state="OPEN")
         elif op == "add_node":
@@ -293,10 +312,16 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
         if spec["op"] != "add_node":
             continue
         if branches.get(spec["branch"], {}).get("state") != "OPEN":
-            raise SchemaInvalid("A new node requires an open branch")
+            raise SchemaInvalid(
+                "A new node requires an open branch",
+                details={"node": decision["ops"][item["source_index"]]["node"], "capability": spec["capability"]},
+            )
         for ref in spec["depends_on"]:
             if ref not in nodes:
-                raise SchemaInvalid("New dependency references an absent node")
+                raise SchemaInvalid(
+                    "New dependency references an absent node",
+                    details={"node": decision["ops"][item["source_index"]]["node"], "capability": spec["capability"]},
+                )
             if scope == "run" and branches[nodes[ref]["branch"]].get("module_instance_id") and (
                     ref in spec["inputs"] or ref == spec.get("evidence_gate", {}).get("producer_node")):
                 if harness_policy.active(conn, run_id):

@@ -1272,7 +1272,8 @@ def _call(roots, p, original=None):
                 from . import catalog_survey, v62_catalog
                 binding = require_binding(roots.conn, roots.run_id, thread)
                 packet = brief(binding)
-                can_instantiate = v6_recipes.INSTANTIATE in json.loads(binding["tool_names_json"])
+                bound_tools = frozenset(json.loads(binding["tool_names_json"] or "[]"))
+                can_instantiate = v6_recipes.INSTANTIATE in bound_tools
                 if packet.get("catalog_discovery") and packet.get("full_brief_ref"):
                     snapshot, = roots.conn.execute("SELECT c.snapshot_json FROM research_contexts c "
                         "JOIN v6_decision_tasks t USING(context_ref) WHERE t.task_id=?", (row["task_id"],)).fetchone()
@@ -1310,7 +1311,8 @@ def _call(roots, p, original=None):
                     args = {k:v for k,v in args.items() if k != "pi_quantities"}
                 def query(arguments):
                     result = v62_catalog.query(roots.conn, roots.run_id, packet, arguments,
-                                               can_instantiate_recipe=can_instantiate)
+                                               can_instantiate_recipe=can_instantiate,
+                                               available_tools=bound_tools)
                     if pre_rsi_hints and isinstance(result, dict) and result.get("kind") == "method":
                         # Always attach the full condition-matched verified hints (dedicated + general)
                         # instead of keeping a generic-only or partial list.

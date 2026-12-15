@@ -212,8 +212,11 @@ def prepare(conn, rid, version, args, *, module_inputs=()):
     steps = {s["slot"]:s for s in definition["steps"]}
     dependencies = {}
     for slot, producer in {**steps,**modules}.items():
-        ports = [{"slot":p.get("module",p.get("step")), "output_name":p["output"]}
-                 for p in producer["inputs"] if "input" not in p]
+        ports = [
+            {"slot": p.get("module", p.get("step")), "output_name": p["output"]}
+            for p in producer["inputs"]
+            if isinstance(p, dict) and ("module" in p or "step" in p)
+        ]
         named = {p["slot"] for p in ports}
         dependencies[slot] = ports + [{"slot":dep} for dep in producer.get("depends_on",[]) if dep not in named]
     ports = []

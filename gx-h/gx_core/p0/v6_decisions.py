@@ -92,6 +92,7 @@ class Prepared:
     claim_lineage_snapshot: dict | None = None
     precomputed_read_process_refs: frozenset | None = None
     diagnostic_help_request: dict | None = None
+    auto_filled_branch_fields: dict | None = None
 
 
 def authority(conn, *, run_id, task_id, lease_id, thread_id, turn_id):
@@ -471,6 +472,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     node_role_orders = {}
     node_input_edges: dict[str, list[dict]] = {}
     routing_receipts_map: dict[str, dict] = {}
+    auto_filled_open_indices: dict[int, list[str]] = {}
     diagnostic_help_request = None
     equivalence = False
     if execution:
@@ -508,14 +510,21 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                     node_input_edges=node_input_edges,
                     source_indices_out=source_indices,
                     caller_positions=caller_positions,
+                    auto_filled_out=auto_filled_open_indices,
                 )
             except SchemaInvalid as exc:
-                if scope_info is not None and prerequisites.is_prerequisite_error(exc):
-                    exc = prerequisites.enrich_and_record_miss(
-                        conn, run_id=run_id, task=task, goal_row=goal, module=module,
-                        decision=decision, error=exc, visible_refs=early_visible,
-                        scope_info=scope_info, has_python_transform=has_xform, actor=thread_id,
-                    )
+                if scope_info is not None:
+                    if prerequisites.is_prerequisite_error(exc):
+                        exc = prerequisites.enrich_and_record_miss(
+                            conn, run_id=run_id, task=task, goal_row=goal, module=module,
+                            decision=decision, error=exc, visible_refs=early_visible,
+                            scope_info=scope_info, has_python_transform=has_xform, actor=thread_id,
+                            source_indices=source_indices,
+                        )
+                    else:
+                        exc = prerequisites.pinpoint_op_field(
+                            decision, exc, scope_info, source_indices=source_indices,
+                        )
                 raise exc
             from copy import deepcopy
             wire_body = (v6_routes.with_operations(wire_body, reinterpretation=reinterpretation)
@@ -559,17 +568,25 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                     raise exc
                 # Inline payload attempts on an add_node with missing artifact inputs -> prerequisite receipt
                 if isinstance(decision, dict) and isinstance(decision.get("ops"), list):
-                    for op in decision["ops"]:
+                    inline_ops = [
+                        op for op in decision["ops"]
                         if isinstance(op, dict) and op.get("op") == "add_node" and (
                             set(op) & prerequisites._INLINE_DATA_FIELDS
-                        ):
-                            exc.details.setdefault("reason", "input_contract_mismatch")
-                            exc = prerequisites.enrich_and_record_miss(
-                                conn, run_id=run_id, task=task, goal_row=goal, module=module,
-                                decision=decision, error=exc, visible_refs=early_visible,
-                                scope_info=scope_info, has_python_transform=has_xform, actor=thread_id,
-                            )
-                            break
+                        )
+                    ]
+                    if inline_ops:
+                        if len(inline_ops) == 1 and isinstance(inline_ops[0].get("node"), str):
+                            exc.details.setdefault("node", inline_ops[0]["node"])
+                        exc.details.setdefault("reason", "input_contract_mismatch")
+                        exc = prerequisites.enrich_and_record_miss(
+                            conn, run_id=run_id, task=task, goal_row=goal, module=module,
+                            decision=decision, error=exc, visible_refs=early_visible,
+                            scope_info=scope_info, has_python_transform=has_xform, actor=thread_id,
+                            source_indices=source_indices,
+                        )
+                exc = prerequisites.pinpoint_op_field(
+                    decision, exc, scope_info, source_indices=source_indices,
+                )
             raise
         if updated and scope_info is not None and isinstance(decision, dict):
             prerequisites.check_existing_block(
@@ -600,6 +617,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                         conn, run_id=run_id, task=task, goal_row=goal, module=module,
                         decision=decision, error=exc, visible_refs=early_visible,
                         scope_info=scope_info, has_python_transform=has_xform, actor=thread_id,
+                        source_indices=source_indices,
                     )
                     raise exc
             if issues is None or exc.details.get("reason") not in {"selection_required", "branch_selection_required"}:
@@ -729,6 +747,15 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     watch_refs = {w["subject_ref"] for w in decision.get("reconsider_when", ())
                   if w["subject_ref"].startswith("gxa_")} - refs
     watch_citations = v62_sources.decision_citations(conn, task, lease_id, thread_id, turn_id, watch_refs)
+    auto_filled_by_local: dict[str, list[str]] = {}
+    auto_filled_idx_by_local: dict[str, int] = {}
+    if auto_filled_open_indices and isinstance(decision.get("ops"), list):
+        for orig_idx, filled_fields in auto_filled_open_indices.items():
+            if 0 <= orig_idx < len(decision["ops"]):
+                cand_op = decision["ops"][orig_idx]
+                if isinstance(cand_op, dict) and cand_op.get("op") == "open_branch" and isinstance(cand_op.get("branch"), str):
+                    auto_filled_by_local[cand_op["branch"]] = list(filled_fields)
+                    auto_filled_idx_by_local[cand_op["branch"]] = orig_idx
     try:
         graph, ops, aliases, watches = v6_graph.compile_graph(
             conn,
@@ -743,6 +770,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             node_role_orders=node_role_orders,
             node_input_edges=node_input_edges,
             event_cursor=task["event_cursor"],
+            auto_filled_branches=auto_filled_by_local or None,
         )
     except SchemaInvalid as exc:
         if scope_info is not None:
@@ -875,13 +903,22 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             # The immutable task contains the base grant. Freeze only additional
             # same-seat grants available at adoption, before any later transforms.
             request = dict(request, binding_extra_refs=extra)
+    auto_filled_branch_fields = None
+    if auto_filled_by_local:
+        auto_filled_branch_fields = {
+            aliases.get(local_b, local_b): {
+                "source_index": auto_filled_idx_by_local[local_b],
+                "fields": list(filled_fields),
+            }
+            for local_b, filled_fields in auto_filled_by_local.items()
+        }
     return Prepared(request, thread_id, turn_id, call_id, manifest, ids.canonical_json(graph), result, ops,
                     aliases, watches, funding, terms, config_pin, cap_pins, costs, dependencies, inventory,
                     comparison, selected, observed_prompt, quantity_progress, governing_adoptions,
                     pending_selections, env_notices, tuple(requested_named_slots),
                     tuple(resolved_routing_receipts), closeout_evidence_table, closeout_presentation_zh,
                     formal_readings, formal_reading_audit, claim_lineage, claim_lineage_snapshot,
-                    precomputed_read_process_refs, diagnostic_help_request)
+                    precomputed_read_process_refs, diagnostic_help_request, auto_filled_branch_fields)
 
 
 def _probe_node_environments(conn, run_id, ops, *, pending_bindings=None, visible_refs=()):
@@ -2043,10 +2080,14 @@ def commit(conn, plan):
         if "module_instance_id" in request:
             receipt.update(module_instance_id=request["module_instance_id"],
                            original_base=request["original_base"], adopted_base=base)
+        if plan.auto_filled_branch_fields:
+            receipt["auto_filled_branch_fields"] = plan.auto_filled_branch_fields
         receipt["event_id"] = store.append_event(conn, run_id=run_id, kind="v6.decision.committed",
             actor=plan.thread_id, subject_kind="decision", subject_id=decision_ref,
             payload=dict(decision_id=decision_ref, result_head=plan.result_head, task_id=task_id,
                          turn_id=plan.turn_id, call_id=plan.call_id, draft_sha256=request["draft_sha256"],
+                         **({"auto_filled_branch_fields": plan.auto_filled_branch_fields}
+                            if plan.auto_filled_branch_fields else {}),
                          **decision_facts))
         from . import fault_triage
         fault_triage.resolve_incidents_on_success(

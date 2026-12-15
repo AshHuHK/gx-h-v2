@@ -49,6 +49,7 @@ def hint_spec(brief):
                   "parent_hint_ids":{"type":"array","maxItems":8,"uniqueItems":True,"items":{"type":"string"}},
                   "source_refs":{"type":"array","maxItems":8,"uniqueItems":True,"items":{"type":"string"}}}
     return {**HINT_SPEC, "description":"Share a direct peer hint, or exchange research on a topic within this Goal. "
+            "Direct peer hints (without action) require 1-4 shared source_refs; topic actions accept up to 8. "
             "Subscribe to see past and new findings. Publish a question, interpretation and/or original source refs. "
             "Synthesize parent_hint_ids from any topics of this Goal; recipients must be able to read every parent. "
             "Forward, correct, retract or read revision history by parent_hint_ids. "

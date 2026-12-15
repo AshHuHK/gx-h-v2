@@ -1306,7 +1306,10 @@
       "data_inventory": "2"
     },
     "gx.evidence/6.2.4": {
-      "data_inventory": "3"
+      "data_inventory": "3",
+      "method_workflow_survey": "2",
+      "scholarly_page_investigation": "2",
+      "publication_discovery": "2"
     },
     "gx.evidence/6.2.3": {
       "data_inventory": "3"

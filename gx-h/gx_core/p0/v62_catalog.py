@@ -466,7 +466,10 @@ def resolve(conn, run_id, module_id, version):
             allowed = [c for c in declaration["capabilities"] if c in granted]
         return {**row, **declaration, "capabilities": allowed,
                 **({"declared_capabilities": declaration["capabilities"]} if "harness_policy" in inputs else {})}
-    raise ScopeDenied(f"Research module {module_id}@{version} is outside this Run's effort or grant")
+    raise ScopeDenied(
+        f"Research module {module_id}@{version} is outside this Run's effort or grant",
+        details={"field": "module_id", "reason": "module_not_granted", "module_id": module_id, "module_version": version},
+    )
 
 
 def effective_methods(conn, run_id, grant, *, methods=None):
@@ -540,7 +543,7 @@ def project(conn, run_id, brief):
             **({"source_tools": catalog["source_tools"]} if catalog.get("source_tools") else {})}
 
 
-def query(conn, run_id, brief, args, *, can_instantiate_recipe=False):
+def query(conn, run_id, brief, args, *, can_instantiate_recipe=False, available_tools=None):
     """Read exact or paginated catalogue records within a GX-authenticated, frozen task scope."""
     if brief.get("run_id") != run_id or not isinstance(args, dict):
         raise ScopeDenied("Catalog request is outside the current Run or tool contract")
@@ -565,7 +568,8 @@ def query(conn, run_id, brief, args, *, can_instantiate_recipe=False):
     if discovery:
         from . import catalog_index
         return catalog_index.query(conn, run_id, brief, args, inputs,
-                                   can_instantiate_recipe=can_instantiate_recipe)
+                                   can_instantiate_recipe=can_instantiate_recipe,
+                                   available_tools=available_tools)
     catalog = inputs.get("research_catalog")
     if not catalog:
         from . import recipe_archive

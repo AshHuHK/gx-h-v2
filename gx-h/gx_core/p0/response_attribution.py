@@ -52,10 +52,15 @@ _REASONS = frozenset({
     "selection_required", "branch_selection_required", "invalid_output_selector", "conflicting_input_output",
     "DECISION_OBJECT_REQUIRED", "module_call_budget_missing", "subagent_readonly_catalog",
     "module_report_structure", "product_structure", "uncited_own_reviews", "endpoint_use_unspecified",
+    "ambiguous_module_version", "module_id_required_with_version", "ambiguous_research_module",
+    "module_not_granted", "invalid_module_id", "minimal_open_fields_missing",
 })
-_FIELD = re.compile(r"(?:decision|mode|reconsider_when|ops\[\d{1,5}\]\."
-                    r"(?:inputs|input_ports|parameters|capability|node|branch)"
-                    r"(?:\[\d{1,5}\])?(?:\.[a-zA-Z_][a-zA-Z0-9_-]{0,63})?)")
+_FIELD = re.compile(
+    r"(?:decision(?:\.evidence_refs)?|mode|reconsider_when(?:\[\d{1,5}\]\.subject_ref)?"
+    r"|module_id|module_version|question|expected_output|input_refs|operation_key|branch"
+    r"|ops\[\d{1,5}\](?:\.(?:inputs|input_ports|parameters|capability|node|branch|hypothesis_ref|hypothesis_refs|intent)"
+    r"(?:\[\d{1,5}\])?(?:\.[a-zA-Z_][a-zA-Z0-9_-]{0,63})?)?)"
+)
 
 
 def _diagnostic(observed, disposition, arguments):

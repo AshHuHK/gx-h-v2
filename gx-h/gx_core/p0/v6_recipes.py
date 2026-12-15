@@ -271,7 +271,8 @@ def save(conn, run_id, arguments):
     return publish(conn, run_id, *prepare(conn, run_id, arguments))
 
 
-def decision_for(conn, spec, *, run_id=None, with_material_history=False, with_definition=False):
+def decision_for(conn, spec, *, run_id=None, with_material_history=False, with_definition=False,
+                 pending_bindings=None):
     marker = spec["recipe_decision"]
     row = conn.execute(f"SELECT definition_json FROM {recipe_archive.RECORDS} WHERE reference=? AND digest=?",
                        (marker["recipe"], marker["digest"])).fetchone()
@@ -292,7 +293,12 @@ def decision_for(conn, spec, *, run_id=None, with_material_history=False, with_d
         if macro and not harness_policy.active(conn, run_id):
             raise ScopeDenied("This archived Goal has no macro research policy")
         cap = spec["capability"]
-        grant = next((g for g in goal_plugins.catalog(conn, run_id) if g["capability_version"] == cap), {})
+        grant = next((g for g in goal_plugins.catalog(conn, run_id) if g["capability_version"] == cap), None)
+        if grant is None and isinstance(pending_bindings, dict) and isinstance(pending_bindings.get(cap), dict):
+            desc = pending_bindings[cap].get("descriptor")
+            if isinstance(desc, dict) and desc.get("capability_version") == cap:
+                grant = desc
+        grant = grant or {}
         if grant.get("portable_sha256") != step["method_digest"] or (
                 cap in definition.get("provider_pins", {}) and provider_pin(grant) != definition["provider_pins"][cap]):
             raise ScopeDenied("The recipe decision's method or provider differs from the saved procedure")
@@ -413,14 +419,17 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
         recipe_stages.validate_target(conn, run_id, definition, bindings)
     grants = json.loads(conn.execute("SELECT capabilities_json FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()[0])
     target_providers = {g["capability_version"]: provider_pin(g) for g in goal_plugins.catalog(conn, run_id)}
-    from . import capability_views, harness_policy
+    from . import capability_views, harness_policy, v624_operations
+    active_opts = {}
     if harness_policy.active(conn, run_id):
         run_row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
         run_inputs = json.loads(run_row[0])["inputs"] if run_row else {}
-        for ref, opt in capability_views.active_options(conn, run_id, run_inputs).items():
+        active_opts = capability_views.active_options(conn, run_id, run_inputs)
+        for ref, opt in active_opts.items():
             grants.setdefault(ref, opt["digest"])
             if ref not in target_providers and opt.get("provider"):
                 target_providers[ref] = {"provider": opt["provider"], "provider_digest": opt.get("provider_digest")}
+    selectable_scope = {"selectable": active_opts} if active_opts else None
     for cap, pin in definition.get("provider_pins", {}).items():
         if cap not in target_providers or not provider_pin_matches(target_providers[cap], pin):
             raise ScopeDenied(f"The target Goal needs the saved provider and dependencies for {cap}")
@@ -481,9 +490,11 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
             inputs = [inputs[i] for i in keep]
             ports = [{"index": keep[p["index"]], "output": p["output"]} for p in ports if p["index"] in keep]
         from ..capabilities import contract as capability_contract
-        step_disable_reuse = capability_contract.manifest_disable_cross_node_reuse(
-            (registry.candidate(conn, cap) or {}).get("manifest")
-        )
+        try:
+            step_manifest = v624_operations._manifest_for_cap(conn, cap, scope_info=selectable_scope)
+        except Exception:
+            step_manifest = None
+        step_disable_reuse = capability_contract.manifest_disable_cross_node_reuse(step_manifest)
         ops.append({"op": "add_node", "node": alias[step["slot"]], "branch": branch,
                     "capability": cap, "parameters": step["parameters"], "inputs": inputs,
                     "depends_on": [alias[d] for d in step["depends_on"] if d != skipped], "question": step["question"],
@@ -502,7 +513,7 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
         opening = next(kind for kind in contracts if kind["properties"]["op"]["const"] == "open_branch")
         minimum = Counter()
         for op in ops:
-            method = registry.candidate(conn, op["capability"])["manifest"]
+            method = v624_operations._manifest_for_cap(conn, op["capability"], scope_info=selectable_scope)
             minimum.update(JobService._budget_amounts(capabilities.effective_resources(method, {})))
         answer["submission"] = {
             "tool": "gx_decide_revision", "branch": branch,

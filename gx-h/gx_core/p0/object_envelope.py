@@ -768,6 +768,32 @@ def project_claim_overview(brief: Mapping[str, Any]) -> tuple[dict[str, Any] | N
             "without_result": sum(not c["maturity"].get("results") for _, c in rows), "checks": []}, rows
 
 
+def _auto_filled_branch_fields_map(
+    conn: sqlite3.Connection,
+    run_id: str,
+    decision_refs: set[str],
+) -> dict[str, list[str]]:
+    """Read non-op system auto-filled open_branch field provenance from v6_decisions receipts (O(1) SQL)."""
+    out: dict[str, list[str]] = {}
+    if not decision_refs or not _has_table(conn, "v6_decisions"):
+        return out
+    rows = conn.execute(
+        "SELECT json_extract(receipt_json, '$.auto_filled_branch_fields') AS af "
+        "FROM v6_decisions WHERE run_id=? AND decision_ref IN (SELECT value FROM json_each(?))",
+        (run_id, json.dumps(sorted(decision_refs))),
+    ).fetchall()
+    for row in rows:
+        af = _loads(row["af"], None)
+        if not isinstance(af, dict):
+            continue
+        for bid, meta in af.items():
+            if isinstance(meta, dict) and isinstance(meta.get("fields"), list):
+                out[str(bid)] = [str(f) for f in meta["fields"] if isinstance(f, str)]
+            elif isinstance(meta, list):
+                out[str(bid)] = [str(f) for f in meta if isinstance(f, str)]
+    return out
+
+
 def project_hypotheses(
     conn: sqlite3.Connection, run_id: str, *, as_of_seq: int | None = None,
     visible_refs: set[str] | frozenset[str] | None = None, include_shared_branches: bool = False,
@@ -790,7 +816,13 @@ def project_hypotheses(
     pinned_hyp_revs: set[tuple[str, int]] = set()
     branches: list[dict[str, Any]] = []
     if _has_table(conn, "v6_branches"):
-        for brow in conn.execute("SELECT branch_id, decision_ref, spec_json, status, stop_decision_ref FROM v6_branches WHERE run_id=? ORDER BY rowid ASC", (run_id,)):
+        brows = conn.execute(
+            "SELECT branch_id, decision_ref, spec_json, status, stop_decision_ref FROM v6_branches WHERE run_id=? ORDER BY rowid ASC",
+            (run_id,),
+        ).fetchall()
+        dec_refs = {str(r["decision_ref"]) for r in brows if r["decision_ref"] and (allowed_decisions is None or r["decision_ref"] in allowed_decisions)}
+        auto_filled_by_branch = _auto_filled_branch_fields_map(conn, run_id, dec_refs)
+        for brow in brows:
             if allowed_decisions is not None and brow["decision_ref"] not in allowed_decisions:
                 continue
             spec, bnodes = _loads(brow["spec_json"], {}), nodes_by_branch.get(brow["branch_id"], [])
@@ -802,9 +834,13 @@ def project_hypotheses(
             pinned_hyp_revs.update((h["hypothesis_id"], h["revision"]) for h in hrefs)
             stop_ref = (brow["stop_decision_ref"] if brow["stop_decision_ref"] in (allowed_decisions or ()) else None) if as_of_seq is not None else brow["stop_decision_ref"]
             hide_nodes = shared_open and not _vis(brow["decision_ref"])
+            auto_fields = auto_filled_by_branch.get(brow["branch_id"], [])
+            hyp_origin = "system_default" if ("hypothesis" in auto_fields and not hrefs) else None
             branches.append({
                 "branch_id": brow["branch_id"], "status": bstatus, "decision_ref": brow["decision_ref"], "stop_decision_ref": stop_ref,
                 "hypothesis": spec.get("hypothesis") or spec.get("question") or spec.get("rationale") or "",
+                **({"hypothesis_origin": hyp_origin} if hyp_origin else {}),
+                **({"auto_filled_fields": auto_fields} if auto_fields else {}),
                 **({"hypothesis_refs": hrefs} if hrefs else {}), "module_instance_id": spec.get("module_instance_id"),
                 "node_count": 0 if hide_nodes else len(bnodes), "nodes": [] if hide_nodes else bnodes,
                 "evidence_gates": [] if hide_nodes else [{"node_id": n["node_id"], **n["evidence_gate"]} for n in bnodes if isinstance(n.get("evidence_gate"), dict)],
@@ -935,13 +971,20 @@ def project_hypothesis_brief_section(
                  branch_ids=([b["branch_id"] for b in pinned_by if b.get("branch_id")] if len(pinned_by) > 1 else None),
                  branch_status=(bstat if not is_br else None))
         for br in proj.get("branches", ()):
-            if (bid := str(br.get("branch_id") or "")) not in covered_branches and isinstance(br.get("hypothesis"), str) and br["hypothesis"].strip():
+            bid = str(br.get("branch_id") or "")
+            if br.get("hypothesis_origin") == "system_default" and not br.get("hypothesis_refs"):
+                if bid:
+                    covered_branches.add(bid)
+                continue
+            if bid not in covered_branches and isinstance(br.get("hypothesis"), str) and br["hypothesis"].strip():
                 _add(bid, str(br.get("status") or "OPEN"), br["hypothesis"], kind="branch_hypothesis", hypothesis_refs=br.get("hypothesis_refs"))
 
     for br in brief_map.get("branches", ()):
         if not isinstance(br, Mapping) or (bid := str(br.get("branch_id") or br.get("branch") or "")) in covered_branches:
             continue
         hrefs = _extract_branch_hypothesis_refs(br)
+        if br.get("hypothesis_origin") == "system_default" and not hrefs:
+            continue
         if (not hrefs or not all((h["hypothesis_id"], int(h["revision"])) in seen_rev for h in hrefs)) and isinstance(br.get("hypothesis"), str) and br["hypothesis"].strip():
             _add(bid, str(br.get("status") or "OPEN"), br["hypothesis"], kind="branch_hypothesis", hypothesis_refs=hrefs)
 

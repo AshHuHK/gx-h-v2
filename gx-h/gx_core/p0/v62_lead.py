@@ -211,6 +211,119 @@ def _fit_predictions(overview, rows, room):
         overview["checks"].append(row)
 
 
+def _trim_continuity_context(packet, room):
+    """Progressively trim duplicate rationale from continuity_context before dropping pending IDs or counterevidence.
+
+    References top-level ``full_brief_ref`` via ``full_brief_available=True`` rather than duplicating the
+    placeholder string, so staged ``install_refresh()`` never leaves an unbound placeholder inside nested sections.
+    """
+    orig = packet.get("continuity_context")
+    if not isinstance(orig, dict):
+        packet.pop("continuity_context", None)
+        return
+    cc = dict(orig)
+    cc["truncated"] = True
+    cc["full_brief_available"] = True
+    packet["continuity_context"] = cc
+
+    # 1. Drop verbose/duplicate rationale prose first (full rationale lives at full_brief_ref).
+    cc.pop("decision_rationale_and_evidence", None)
+    if _size(packet) <= room:
+        return
+    if isinstance(cc.get("prior_decisions"), list):
+        cc["prior_decisions"] = [
+            {k: d[k] for k in ("decision_ref", "mode", "outcome") if k in d}
+            for d in cc["prior_decisions"][-2:]
+            if isinstance(d, dict)
+        ]
+        if _size(packet) <= room:
+            return
+        cc.pop("prior_decisions", None)
+        if _size(packet) <= room:
+            return
+
+    # 2. Compact newly_arrived_answers, preserving substantive_counterevidence first, then pending/settled IDs.
+    if isinstance(cc.get("newly_arrived_answers"), list):
+        ce_items = []
+        other_items = []
+        for item in cc["newly_arrived_answers"]:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("kind")
+            if kind == "substantive_counterevidence":
+                ce_items.append({
+                    "kind": kind,
+                    **({"summary": _excerpt(str(item["summary"]), 120)} if item.get("summary") else {}),
+                    **{k: item[k] for k in ("flag_ref", "report_ref", "source_refs") if k in item},
+                })
+            elif kind == "settled_job":
+                other_items.append({k: item[k] for k in ("kind", "node_id", "job_id", "status", "result_ref") if k in item})
+            elif kind == "consultation_answer":
+                other_items.append({k: item[k] for k in ("kind", "module_instance_id", "report_ref", "has_counterevidence") if k in item})
+            elif kind == "guidance_reply":
+                other_items.append({k: item[k] for k in ("kind", "guidance_id") if k in item})
+            else:
+                other_items.append({k: item[k] for k in ("kind", "node_id", "module_instance_id", "report_ref") if k in item})
+        cc["newly_arrived_answers"] = ce_items + other_items
+        if _size(packet) <= room:
+            return
+        while other_items and _size(packet) > room:
+            other_items.pop()
+            cc["newly_arrived_answers"] = ce_items + other_items
+        if _size(packet) <= room:
+            return
+
+    # 3. Compact open_questions_to_verify to preserve pending IDs and concise question excerpts.
+    if isinstance(cc.get("open_questions_to_verify"), list):
+        compact_open = []
+        for item in cc["open_questions_to_verify"]:
+            if not isinstance(item, dict):
+                continue
+            row = {k: item[k] for k in ("kind", "module_instance_id", "gap_ref", "status", "communication") if k in item}
+            if item.get("question"):
+                row["question"] = _excerpt(str(item["question"]), 96)
+            elif item.get("description"):
+                row["description"] = _excerpt(str(item["description"]), 96)
+            compact_open.append(row)
+        cc["open_questions_to_verify"] = compact_open
+        if _size(packet) <= room:
+            return
+        id_only = [
+            {k: item[k] for k in ("kind", "module_instance_id", "gap_ref", "status") if k in item}
+            for item in compact_open
+        ]
+        cc["open_questions_to_verify"] = id_only
+        if _size(packet) <= room:
+            return
+        while id_only and _size(packet) > room:
+            id_only.pop()
+            cc["open_questions_to_verify"] = id_only
+        if _size(packet) <= room:
+            return
+
+    # 4. Trim counterevidence summaries/source_refs to minimal IDs before dropping items.
+    if isinstance(cc.get("newly_arrived_answers"), list):
+        minimal_ce = [
+            {k: item[k] for k in ("kind", "flag_ref", "report_ref") if k in item}
+            for item in cc["newly_arrived_answers"]
+            if isinstance(item, dict) and item.get("kind") == "substantive_counterevidence"
+        ]
+        cc["newly_arrived_answers"] = minimal_ce
+        if _size(packet) <= room:
+            return
+        while minimal_ce and _size(packet) > room:
+            minimal_ce.pop()
+            cc["newly_arrived_answers"] = minimal_ce
+        if _size(packet) <= room:
+            return
+
+    # 5. Last resort: keep minimal pointer stub if it fits, else pop.
+    stub = {"scope": orig.get("scope"), "truncated": True, "full_brief_available": True}
+    packet["continuity_context"] = stub
+    if _size(packet) > room:
+        packet.pop("continuity_context", None)
+
+
 def deliver(conn, brief, limit, *, staged=None):
     """Keep the authoritative scope intact when a large frozen packet needs pagination.
 
@@ -262,8 +375,6 @@ def deliver(conn, brief, limit, *, staged=None):
         packet["substantive_counterevidence"] = brief["substantive_counterevidence"]
     if brief.get("consultation_answers"):
         packet["consultation_answers"] = brief["consultation_answers"]
-    if brief.get("continuity_context"):
-        packet["continuity_context"] = brief["continuity_context"]
     if brief.get("recycle_option"):
         packet["recycle_option"] = brief["recycle_option"]
     if "capability_view" in brief:
@@ -372,9 +483,15 @@ def deliver(conn, brief, limit, *, staged=None):
     # JSON escaping can expand the goal beyond its UTF-8 excerpt size.
     if _size(packet) > room:
         packet["goal"] = _excerpt(brief["goal"], 96)
-    for shrink_key in ("continuity_context", "consultation_answers"):
-        if _size(packet) > room and shrink_key in packet:
-            packet.pop(shrink_key, None)
+    if _size(packet) > room and "consultation_answers" in packet:
+        compact_answers = [
+            {k: item[k] for k in ("module_instance_id", "report_ref", "has_counterevidence") if k in item}
+            for item in packet["consultation_answers"]
+            if isinstance(item, dict)
+        ]
+        packet["consultation_answers"] = compact_answers
+        if _size(packet) > room:
+            packet.pop("consultation_answers", None)
     if _size(packet) > room and packet.get("pending_guidance_requests"):
         # Keep actionable request ids on this page. Never shorten the archived full brief.
         packet["pending_guidance_requests"] = [
@@ -665,6 +782,10 @@ def deliver(conn, brief, limit, *, staged=None):
         packet["effort_guidance"] = brief["effort_guidance"]
         if _size(packet) > room:
             packet.pop("effort_guidance", None)
+    if brief.get("continuity_context"):
+        packet["continuity_context"] = brief["continuity_context"]
+        if _size(packet) > room:
+            _trim_continuity_context(packet, room)
     for report in [*adverse, *ordinary]:
         if report["report_ref"] in placed:
             continue

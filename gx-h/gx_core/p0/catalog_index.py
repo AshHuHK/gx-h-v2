@@ -1225,8 +1225,199 @@ def _dedup_rows(rows):
     return deduped
 
 
-def _annotate_row_views_and_workflow(row, scope, *, can_instantiate_recipe=False):
-    """Attach canonical quick views, per-contribution 5-category taxonomy, and workflow flags."""
+def _module_instances_index(conn, run_id, goal_version):
+    """Index existing module instances by (module_id, version) for Run Lead continuation projection."""
+    out = {}
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v62_modules'").fetchone():
+        return out
+    rows = conn.execute(
+        "SELECT module_instance_id, module_id, module_version, status FROM v62_modules "
+        "WHERE run_id=? AND (? IS NULL OR goal_version=?) ORDER BY rowid ASC",
+        (run_id, goal_version, goal_version),
+    ).fetchall()
+    for r in rows:
+        bucket = out.setdefault((r["module_id"], r["module_version"]), {"open": [], "finalized": []})
+        if r["status"] == "OPEN":
+            bucket["open"].append(r["module_instance_id"])
+        else:
+            bucket["finalized"].append(r["module_instance_id"])
+    return out
+
+
+def _project_entry_action(
+    row,
+    scope,
+    *,
+    can_instantiate_recipe=False,
+    available_tools=None,
+    modern=False,
+    module_instances=None,
+):
+    """Single canonical invocation projection shared across list and detail views for all 5 blueprint classes."""
+    kind = row.get("kind")
+    status = row.get("status")
+    plugin_cat = row.get("plugin_category")
+    tools = frozenset(available_tools) if available_tools is not None else None
+
+    def _has_tool(name):
+        return True if tools is None else (name in tools)
+
+    if kind == "skill" or row.get("resource_form") == "knowledge_guide":
+        return {
+            "plugin_category": plugin_cat,
+            "callable": False,
+            "action": "read_only",
+            "reason": "knowledge_guide" if row.get("resource_form") == "knowledge_guide" else "knowledge_skill",
+        }
+
+    if kind == "recipe":
+        from . import v6_recipes
+        if scope == "run" and can_instantiate_recipe and status == "available" and _has_tool(v6_recipes.INSTANTIATE):
+            return {
+                "plugin_category": plugin_cat,
+                "callable": True,
+                "action": "preview_then_adopt",
+                "entry_tool": v6_recipes.INSTANTIATE,
+                "preview_only": True,
+                "note": "Preview returns ops/module_calls; submit via gx_decide_revision/gx_open_module (or adopt=true for macro join) to execute.",
+            }
+        if status == "shareable_suggest_lead":
+            return {
+                "plugin_category": plugin_cat,
+                "callable": False,
+                "action": "suggest_to_lead",
+                "entry": "suggest_to_lead_for_gx_instantiate_recipe",
+                "reason": "module_cannot_instantiate_recipe",
+            }
+        reason = "tool_not_bound" if (scope == "run" and status == "available") else str(status or "unavailable")
+        return {
+            "plugin_category": plugin_cat,
+            "callable": False,
+            "action": "read_only" if status == "reference_only" else "unavailable",
+            "reason": reason,
+        }
+
+    if kind == "module":
+        mid = row.get("module_id")
+        mver = row.get("version")
+        can_open = _has_tool("gx_open_module") and (scope == "run" or tools is not None)
+        callable_now = bool(can_open and status == "available")
+        action_doc = {
+            "plugin_category": plugin_cat,
+            "callable": callable_now,
+            "action": "open_module" if callable_now else "read_only",
+            "exact_target": {"module_id": mid, "module_version": mver},
+        }
+        if callable_now:
+            action_doc["entry_tool"] = "gx_open_module"
+        else:
+            action_doc["reason"] = "tool_not_bound" if status == "available" else str(status or "unavailable")
+        if scope == "run" and isinstance(module_instances, dict) and (mid, mver) in module_instances:
+            inst = module_instances[(mid, mver)]
+            if inst.get("open"):
+                action_doc["continuation"] = "open_instance_exists"
+                action_doc["open_instance_ids"] = list(inst["open"])
+            elif inst.get("finalized"):
+                action_doc["continuation"] = "open_successor_with_predecessor"
+                action_doc["predecessor_instance_ids"] = list(inst["finalized"])
+        return action_doc
+
+    if kind == "research" and isinstance(row.get("handler"), str):
+        handler = row["handler"]
+        callable_now = status == "available" and _has_tool(handler)
+        return {
+            "plugin_category": plugin_cat,
+            "callable": callable_now,
+            "action": "invoke_tool" if callable_now else "unavailable",
+            **({"entry_tool": handler} if callable_now else {
+                "reason": "tool_not_bound" if status == "available" else str(status or "unavailable")
+            }),
+        }
+
+    if status == "pinned_deployment_missing":
+        return {
+            "plugin_category": plugin_cat,
+            "callable": False,
+            "action": "unavailable",
+            "reason": "pinned_deployment_missing",
+        }
+    if status == "needs_exact_provider":
+        return {
+            "plugin_category": plugin_cat,
+            "callable": False,
+            "action": "select_exact_provider",
+            "reason": "needs_exact_provider",
+            **({"selection_tool": "gx_select_capability"} if _has_tool("gx_select_capability") else {}),
+        }
+    if status in ("catalog_only", "reference_only"):
+        return {
+            "plugin_category": plugin_cat,
+            "callable": False,
+            "action": "read_only",
+            "reason": status,
+        }
+    if status == "selectable":
+        can_decide = _has_tool("gx_decide_revision")
+        can_select = _has_tool("gx_select_capability")
+        if modern and can_decide:
+            return {
+                "plugin_category": plugin_cat,
+                "callable": True,
+                "action": "select_then_execute",
+                "requires_selection": True,
+                "atomic_select_via": "gx_decide_revision",
+                **({"selection_tool": "gx_select_capability"} if can_select else {}),
+                "entry_tool": "gx_decide_revision",
+                "exact_target": {"op": "add_node", "capability": row["reference"]},
+            }
+        if can_select:
+            return {
+                "plugin_category": plugin_cat,
+                "callable": False,
+                "action": "select_capability_first",
+                "requires_selection": True,
+                "selection_tool": "gx_select_capability",
+                "exact_target": {"capability": row["reference"]},
+            }
+        return {
+            "plugin_category": plugin_cat,
+            "callable": False,
+            "action": "read_only",
+            "reason": "tool_not_bound",
+        }
+    if status == "available" and row.get("execution_granted") and row.get("installation_status", "installed") == "installed":
+        if _has_tool("gx_decide_revision"):
+            return {
+                "plugin_category": plugin_cat,
+                "callable": True,
+                "action": "execute",
+                "entry_tool": "gx_decide_revision",
+                "exact_target": {"op": "add_node", "capability": row["reference"]},
+            }
+        return {
+            "plugin_category": plugin_cat,
+            "callable": False,
+            "action": "read_only",
+            "reason": "tool_not_bound",
+        }
+    return {
+        "plugin_category": plugin_cat,
+        "callable": False,
+        "action": "unavailable",
+        "reason": str(status or "not_granted"),
+    }
+
+
+def _annotate_row_views_and_workflow(
+    row,
+    scope,
+    *,
+    can_instantiate_recipe=False,
+    available_tools=None,
+    modern=False,
+    module_instances=None,
+):
+    """Attach canonical quick views, per-contribution 5-category taxonomy, workflow flags, and unified entry_action."""
     kind = row.get("kind")
     if not row.get("views"):
         row["views"] = catalog_taxonomy.infer_fallback_views(row)
@@ -1236,7 +1427,8 @@ def _annotate_row_views_and_workflow(row, scope, *, can_instantiate_recipe=False
     if kind == "recipe":
         from . import v6_recipes
         # A compatible recipe can appear after this thread's tools were frozen.
-        allowed = scope == "run" and can_instantiate_recipe and row["status"] == "available"
+        tools_allow = available_tools is None or v6_recipes.INSTANTIATE in available_tools
+        allowed = scope == "run" and can_instantiate_recipe and tools_allow and row["status"] == "available"
         row.update(executable_workflow=allowed, execution_granted=allowed, linked_knowledge=False)
         if allowed:
             row["runnable_entry"] = v6_recipes.INSTANTIATE
@@ -1247,10 +1439,20 @@ def _annotate_row_views_and_workflow(row, scope, *, can_instantiate_recipe=False
     elif kind == "skill" or row.get("resource_form") == "knowledge_guide":
         row["executable_workflow"] = False
         row["linked_knowledge"] = True
+        if row.get("resource_form") == "knowledge_guide":
+            row["execution_granted"] = False
+    row["entry_action"] = _project_entry_action(
+        row,
+        scope,
+        can_instantiate_recipe=can_instantiate_recipe,
+        available_tools=available_tools,
+        modern=modern,
+        module_instances=module_instances,
+    )
     return row
 
 
-def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False):
+def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, available_tools=None):
     scope = brief.get("scope", "")
     if scope != "run" and not scope.startswith("module:"):
         raise ScopeDenied("This task has no discovery grant")
@@ -1324,8 +1526,19 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False):
         references, unavailable_assets = catalog_resources.reference_rows("all" if scope == "run" else "method", occupied)
         base_rows.extend(references)
 
-    base_rows = [_annotate_row_views_and_workflow(r, scope, can_instantiate_recipe=can_instantiate_recipe)
-                 for r in _dedup_rows(base_rows)]
+    module_instances = _module_instances_index(conn, run_id, brief.get("goal_version")) if scope == "run" else {}
+    modern_policy = harness_policy.enabled(inputs)
+    base_rows = [
+        _annotate_row_views_and_workflow(
+            r,
+            scope,
+            can_instantiate_recipe=can_instantiate_recipe,
+            available_tools=available_tools,
+            modern=modern_policy,
+            module_instances=module_instances,
+        )
+        for r in _dedup_rows(base_rows)
+    ]
 
     # Narrow from unified base set by `kind`
     if kind == "all":
@@ -1426,7 +1639,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False):
         for k in (
             "views", "plugin_category", "plugin_category_zh", "taxonomy_paths", "object_tags", "produces", "acts_on",
             "input_slot_specs", "grouped_inputs", "resource_form", "implementation_mode", "step_purposes",
-            "executable_workflow", "linked_knowledge", "runnable_entry",
+            "executable_workflow", "linked_knowledge", "runnable_entry", "entry_action",
             "selection_weight", "selection_tier", "default_route", "eval_card", "workflow_card",
         ):
             if k in row and row[k] is not None:
@@ -1518,7 +1731,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False):
             "reference", "kind", "category", "plugin_category", "plugin_category_zh", "status", "digest", "provider",
             "cost_class", "module_id", "version", "canonical_method_id",
             "domain", "use", "proposal_ref", "views",
-            "executable_workflow", "linked_knowledge", "runnable_entry",
+            "executable_workflow", "linked_knowledge", "runnable_entry", "entry_action",
             "selection_weight", "selection_tier", "default_route",
         ) if key in row}
         if row["kind"] == "recipe" and "entry" in row:

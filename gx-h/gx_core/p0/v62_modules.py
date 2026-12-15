@@ -1163,19 +1163,7 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
     # and even after the parent's decision turn ends.
     inputs_doc = v62_catalog._inputs(conn, run_id)
     catalog = inputs_doc.get("research_catalog") or {}
-    if "module_id" not in payload or "module_version" not in payload:
-        if catalog.get("ad_hoc_delegation"):
-            payload.setdefault("module_id", "ad_hoc")
-            payload.setdefault("module_version", "1")
-        elif catalog.get("modules"):
-            chosen_mod = next(
-                (m for m in catalog["modules"] if "*" in (m.get("input_roles") or ())),
-                catalog["modules"][0],
-            )
-            payload.setdefault("module_id", chosen_mod["module_id"])
-            payload.setdefault("module_version", chosen_mod["version"])
-        else:
-            raise ScopeDenied("No delegated research module is enabled in this Run's grant")
+    granted_modules = v62_catalog.module_choices(catalog)
 
     capabilities_omitted = "capabilities" not in payload
     if capabilities_omitted:
@@ -1185,60 +1173,166 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
     explicit_operation_key = "operation_key" in payload
     explicit_round = payload.get("round")
     explicit_sub_budget = payload.get("sub_budget")
-    caller_static = {
-        "module_id": payload["module_id"],
-        "module_version": payload["module_version"],
-        "focus": payload["focus"],
-        "expected_delivery": payload["expected_delivery"],
-        "input_refs": sorted(refs),
-        **({"capabilities_omitted": True} if capabilities_omitted else {"capabilities": sorted(caps)}),
-        **({"explicit_round": explicit_round} if explicit_round is not None else {}),
-        **({k: payload[k] for k in ("seat_category", "researcher", "communication", "route_intent",
-                                    "predecessor_module_instance_id", "method_choices", "tools",
-                                    "wake_on", "target_claim_refs", "budget_estimates",
-                                    "deliverable_stage", "consultation_kind") if k in payload}),
-        **({"explicit_sub_budget": explicit_sub_budget} if explicit_sub_budget is not None else {}),
-    }
-    caller_sha = ids.sha256_of_obj(caller_static)
-    accepted_caller_shas = [caller_sha]
-    legacy_caller_sha = None
-    if capabilities_omitted:
-        # Minimal two-generation fallback: pre-Track-2.1 minimal opens hashed `"capabilities": []`.
-        legacy_static = dict(caller_static)
-        legacy_static.pop("capabilities_omitted", None)
-        legacy_static["capabilities"] = []
-        legacy_caller_sha = ids.sha256_of_obj(legacy_static)
-        if legacy_caller_sha != caller_sha:
-            accepted_caller_shas.append(legacy_caller_sha)
-    accepted_caller_sha_tuple = tuple(accepted_caller_shas)
-    accepted_caller_sha_set = set(accepted_caller_sha_tuple)
+
+    def _caller_hashes(mid_val, mver_val):
+        c_static = {
+            "module_id": mid_val,
+            "module_version": mver_val,
+            "focus": payload["focus"],
+            "expected_delivery": payload["expected_delivery"],
+            "input_refs": sorted(refs),
+            **({"capabilities_omitted": True} if capabilities_omitted else {"capabilities": sorted(caps)}),
+            **({"explicit_round": explicit_round} if explicit_round is not None else {}),
+            **({k: payload[k] for k in ("seat_category", "researcher", "communication", "route_intent",
+                                        "predecessor_module_instance_id", "method_choices", "tools",
+                                        "wake_on", "target_claim_refs", "budget_estimates",
+                                        "deliverable_stage", "consultation_kind") if k in payload}),
+            **({"explicit_sub_budget": explicit_sub_budget} if explicit_sub_budget is not None else {}),
+        }
+        c_sha = ids.sha256_of_obj(c_static)
+        shas = [c_sha]
+        leg_sha = None
+        if capabilities_omitted:
+            # Minimal two-generation fallback: pre-Track-2.1 minimal opens hashed `"capabilities": []`.
+            legacy_static = dict(c_static)
+            legacy_static.pop("capabilities_omitted", None)
+            legacy_static["capabilities"] = []
+            leg_sha = ids.sha256_of_obj(legacy_static)
+            if leg_sha != c_sha:
+                shas.append(leg_sha)
+        return c_sha, leg_sha, tuple(shas)
+
+    # Preserve historical retry lookup ONLY for already-committed shorthand opens (never as a new default).
+    legacy_pair = None
+    if "module_id" not in payload or "module_version" not in payload:
+        if catalog.get("ad_hoc_delegation"):
+            legacy_pair = (payload.get("module_id", "ad_hoc"), payload.get("module_version", "1"))
+        elif catalog.get("modules"):
+            chosen_legacy = next(
+                (m for m in catalog["modules"] if "*" in (m.get("input_roles") or ())),
+                catalog["modules"][0],
+            )
+            legacy_pair = (
+                payload.get("module_id", chosen_legacy["module_id"]),
+                payload.get("module_version", chosen_legacy["version"]),
+            )
+
+    resolved_pair = None
+    resolution_error = None
+    has_mid = "module_id" in payload
+    has_mver = "module_version" in payload
+    if has_mid and has_mver:
+        resolved_pair = (payload["module_id"], payload["module_version"])
+    elif has_mver and not has_mid:
+        resolution_error = SchemaInvalid(
+            "Specify module_id alongside module_version, or omit both to use the Run's default research module",
+            details={
+                "field": "module_id",
+                "reason": "module_id_required_with_version",
+                "options": sorted(f"{m['module_id']}@{m['version']}" for m in granted_modules),
+            },
+        )
+    elif has_mid and not has_mver:
+        req_mid = payload["module_id"]
+        if not isinstance(req_mid, str) or not req_mid.strip():
+            resolution_error = SchemaInvalid(
+                "module_id must be a nonempty string",
+                details={"field": "module_id", "reason": "invalid_module_id"},
+            )
+        else:
+            matches = [m for m in granted_modules if m.get("module_id") == req_mid]
+            if len(matches) == 1:
+                resolved_pair = (matches[0]["module_id"], matches[0]["version"])
+            elif len(matches) > 1:
+                resolution_error = SchemaInvalid(
+                    f"Multiple authorized versions exist for research module {req_mid!r}; specify exact module_version",
+                    details={
+                        "field": "module_version",
+                        "reason": "ambiguous_module_version",
+                        "module_id": req_mid,
+                        "versions": sorted(m["version"] for m in matches),
+                        "options": sorted(f"{m['module_id']}@{m['version']}" for m in matches),
+                    },
+                )
+            else:
+                resolution_error = ScopeDenied(
+                    f"Research module {req_mid!r} is outside this Run's effort or grant",
+                    details={
+                        "field": "module_id",
+                        "reason": "module_not_granted",
+                        "module_id": req_mid,
+                        "options": sorted(f"{m['module_id']}@{m['version']}" for m in granted_modules),
+                    },
+                )
+    else:
+        if catalog.get("ad_hoc_delegation"):
+            resolved_pair = ("ad_hoc", "1")
+        elif len(catalog.get("modules") or ()) == 1:
+            only = catalog["modules"][0]
+            resolved_pair = (only["module_id"], only["version"])
+        elif len(catalog.get("modules") or ()) > 1:
+            resolution_error = SchemaInvalid(
+                "Multiple research modules are granted; specify exact module_id and module_version",
+                details={
+                    "field": "module_id",
+                    "reason": "ambiguous_research_module",
+                    "options": sorted(f"{m['module_id']}@{m['version']}" for m in granted_modules),
+                },
+            )
+        else:
+            resolution_error = ScopeDenied(
+                "No delegated research module is enabled in this Run's grant",
+                details={"field": "module_id", "reason": "module_not_granted"},
+            )
 
     task_meta = conn.execute(
         "SELECT goal_version, scope, context_ref FROM v6_decision_tasks WHERE run_id=? AND task_id=?",
         (run_id, ident["task_id"]),
     ).fetchone()
-    legacy_operation_key = None
-    if not explicit_operation_key:
-        gv = task_meta["goal_version"] if task_meta is not None else 0
-        payload["operation_key"] = "auto-mod-" + ids.sha256_of_obj(
-            [run_id, gv, ident["task_id"], caller_sha]
-        )[:24]
-        if legacy_caller_sha is not None:
-            legacy_operation_key = "auto-mod-" + ids.sha256_of_obj(
-                [run_id, gv, ident["task_id"], legacy_caller_sha]
-            )[:24]
+    gv = task_meta["goal_version"] if task_meta is not None else 0
 
-    # Check idempotent replay BEFORE live authority, mutable slots, or budget checks!
-    existing = _prior_open(conn, run_id, payload["operation_key"])
-    if existing is None and legacy_operation_key is not None:
-        existing = _prior_open(conn, run_id, legacy_operation_key)
+    def _auto_key(c_sha):
+        return "auto-mod-" + ids.sha256_of_obj([run_id, gv, ident["task_id"], c_sha])[:24]
+
+    candidate_pairs = []
+    if resolved_pair is not None:
+        candidate_pairs.append(resolved_pair)
+    if legacy_pair is not None and legacy_pair not in candidate_pairs:
+        candidate_pairs.append(legacy_pair)
+
+    # Check idempotent replay BEFORE raising shorthand ambiguity/scope errors or mutable budget checks!
+    if explicit_operation_key:
+        existing = _prior_open(conn, run_id, payload["operation_key"])
         if existing is not None:
-            payload["operation_key"] = existing["open_key"]
-    if existing is not None:
-        prior_receipt = _replay_receipt(conn, ident, existing)
-        if prior_receipt.get("auto_minimal_caller_sha256") in accepted_caller_sha_set:
-            return payload, prior_receipt, caller_sha, accepted_caller_sha_tuple, False, False
-        raise IdempotencyConflict(_KEY_CONFLICT)
+            prior_receipt = _replay_receipt(conn, ident, existing)
+            for pair in candidate_pairs:
+                c_sha, _, sha_tuple = _caller_hashes(*pair)
+                if prior_receipt.get("auto_minimal_caller_sha256") in set(sha_tuple):
+                    payload["module_id"], payload["module_version"] = pair
+                    return payload, prior_receipt, c_sha, sha_tuple, False, False
+            raise IdempotencyConflict(_KEY_CONFLICT)
+    else:
+        for pair in candidate_pairs:
+            c_sha, leg_sha, sha_tuple = _caller_hashes(*pair)
+            key_shas = [c_sha] + ([leg_sha] if leg_sha is not None and leg_sha != c_sha else [])
+            for key_sha in key_shas:
+                existing = _prior_open(conn, run_id, _auto_key(key_sha))
+                if existing is None:
+                    continue
+                prior_receipt = _replay_receipt(conn, ident, existing)
+                if prior_receipt.get("auto_minimal_caller_sha256") in set(sha_tuple):
+                    payload["module_id"], payload["module_version"] = pair
+                    payload["operation_key"] = existing["open_key"]
+                    return payload, prior_receipt, c_sha, sha_tuple, False, False
+                raise IdempotencyConflict(_KEY_CONFLICT)
+
+    if resolution_error is not None:
+        raise resolution_error
+
+    payload["module_id"], payload["module_version"] = resolved_pair
+    caller_sha, _, accepted_caller_sha_tuple = _caller_hashes(*resolved_pair)
+    if not explicit_operation_key:
+        payload["operation_key"] = _auto_key(caller_sha)
 
     # Brand new open: verify live parent authority (L0 or L1; rejects consultation workers / depth >= 2!).
     task, goal, parent_mod, parent_depth = _delegation_parent(conn, ident)

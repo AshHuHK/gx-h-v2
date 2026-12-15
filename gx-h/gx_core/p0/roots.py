@@ -1414,7 +1414,10 @@ class Roots:
         frozen = t_input["brief"]
         new_tool_names = [tool["name"] for tool in v6_native.tool_specs(WORKER_TOOLS, frozen, conn=self.conn, run_id=self.run_id)]
         orig_tool_names = json.loads(orig["tool_names_json"] or "[]")
-        optional_dynamic = {"gx_save_recipe", "gx_delegate_branch", "gx_instantiate_recipe"}
+        # Never swallow newly eligible recipe tools (`gx_save_recipe` / `gx_instantiate_recipe`)
+        # onto an old thread that lacks them in Codex's frozen dynamicTools menu; let the Lead
+        # hand off cleanly once (with continuity_context) so subsequent turns reuse the enriched thread.
+        optional_dynamic = {"gx_delegate_branch"}
         if set(new_tool_names) - set(orig_tool_names) - optional_dynamic:
             # A genuinely required new tool appeared that was not registered on the original Codex thread.
             return None
@@ -2804,7 +2807,13 @@ class Roots:
                 catalog_resources.reference_index(name)
         with store.transaction(self.conn, transaction_owner="NativeRoot", operation="child_catalog_query", run_id=self.run_id):
             _, parent = self._verify_native_child_parent(tid, turn, "gx_query_catalog", pool_id=pool_id)
-            answer = v62_catalog.query(self.conn, self.run_id, v6_native.brief(parent), args)
+            answer = v62_catalog.query(
+                self.conn,
+                self.run_id,
+                v6_native.brief(parent),
+                args,
+                available_tools=frozenset(self._SUBAGENT_TOOL_POLICIES),
+            )
             self._record_child_tool_read(tid, turn, call_id, "gx_query_catalog", parent)
             return answer
 

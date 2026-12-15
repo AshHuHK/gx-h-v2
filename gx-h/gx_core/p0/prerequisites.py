@@ -756,15 +756,19 @@ def _extract_failing_add_node(
         if 0 <= idx < len(ops) and isinstance(ops[idx], dict) and ops[idx].get("op") == "add_node":
             target_idx = idx
     if target_idx is None and details.get("node"):
-        for idx, op in enumerate(ops):
-            if isinstance(op, dict) and op.get("op") == "add_node" and op.get("node") == details["node"]:
-                target_idx = idx
-                break
+        node_matches = [
+            idx for idx, op in enumerate(ops)
+            if isinstance(op, dict) and op.get("op") == "add_node" and op.get("node") == details["node"]
+        ]
+        if len(node_matches) == 1:
+            target_idx = node_matches[0]
     if target_idx is None and details.get("capability"):
-        for idx, op in enumerate(ops):
-            if isinstance(op, dict) and op.get("op") == "add_node" and op.get("capability") == details["capability"]:
-                target_idx = idx
-                break
+        cap_matches = [
+            idx for idx, op in enumerate(ops)
+            if isinstance(op, dict) and op.get("op") == "add_node" and op.get("capability") == details["capability"]
+        ]
+        if len(cap_matches) == 1:
+            target_idx = cap_matches[0]
     if target_idx is None:
         add_indices = [idx for idx, op in enumerate(ops) if isinstance(op, dict) and op.get("op") == "add_node"]
         if len(add_indices) == 1:
@@ -819,6 +823,69 @@ def is_prerequisite_error(error: SchemaInvalid) -> bool:
     return reason in ("input_contract_mismatch", "prerequisite_blocked", "missing_input_role")
 
 
+def pinpoint_op_field(
+    decision: dict[str, Any],
+    error: SchemaInvalid,
+    scope_info: dict[str, Any] | None = None,
+    *,
+    source_indices: dict[str, int] | None = None,
+) -> SchemaInvalid:
+    """Narrow unambiguously attributable op errors to caller's ops[i] without fabricating unknown slots."""
+    ops = decision.get("ops") if isinstance(decision, dict) else None
+    if not isinstance(ops, list) or not ops:
+        return error
+    details = error.details if isinstance(error.details, dict) else None
+    if details is None:
+        return error
+    raw_field = str(details.get("field") or "")
+    src_map = source_indices or {}
+
+    orig_idx = None
+    norm_idx = None
+    m = re.match(r"^ops\[(\d+)\](.*)$", raw_field)
+    if m:
+        norm_idx = int(m.group(1))
+        if 0 <= norm_idx < len(ops) and isinstance(ops[norm_idx], dict):
+            node_name = ops[norm_idx].get("node")
+            orig_idx = src_map.get(node_name) if isinstance(node_name, str) else None
+            if orig_idx is None:
+                orig_idx = norm_idx
+    if orig_idx is None and isinstance(details.get("node"), str):
+        node_name = details["node"]
+        if node_name in src_map:
+            orig_idx = src_map[node_name]
+        else:
+            node_matches = [
+                idx for idx, op in enumerate(ops)
+                if isinstance(op, dict) and op.get("node") == node_name
+            ]
+            if len(node_matches) == 1:
+                orig_idx = node_matches[0]
+    if orig_idx is None and isinstance(details.get("capability"), str):
+        cap_matches = [
+            idx for idx, op in enumerate(ops)
+            if isinstance(op, dict) and op.get("op") == "add_node" and op.get("capability") == details["capability"]
+        ]
+        if len(cap_matches) == 1:
+            node_name = ops[cap_matches[0]].get("node")
+            orig_idx = src_map.get(node_name, cap_matches[0]) if isinstance(node_name, str) else cap_matches[0]
+    if orig_idx is None:
+        return error
+
+    if m:
+        suffix = m.group(2)
+        if orig_idx != norm_idx:
+            details["field"] = f"ops[{orig_idx}]{suffix}"
+    elif not raw_field:
+        details["field"] = f"ops[{orig_idx}]"
+    elif (
+        raw_field in ("inputs", "input_ports", "parameters", "capability", "node", "branch")
+        or raw_field.startswith(("parameters.", "inputs[", "input_ports["))
+    ):
+        details["field"] = f"ops[{orig_idx}].{raw_field}"
+    return error
+
+
 def attach_non_prerequisite_syntax(
     decision: dict[str, Any],
     error: SchemaInvalid,
@@ -831,7 +898,7 @@ def attach_non_prerequisite_syntax(
     details = error.details
     reason = details.get("reason")
     if reason not in ("unexpected_inputs", "invalid_parameter"):
-        return error
+        return pinpoint_op_field(decision, error, scope_info, source_indices=source_indices)
     extracted = _extract_failing_add_node(decision, error, scope_info)
     if extracted is None:
         return error

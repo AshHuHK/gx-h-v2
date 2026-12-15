@@ -368,6 +368,7 @@ def prepare_shorthand(
     node_input_edges=None,
     source_indices_out=None,
     caller_positions=None,
+    auto_filled_out=None,
 ):
     """Resolve unambiguous mechanical shorthands before wire shape validation.
 
@@ -486,6 +487,8 @@ def prepare_shorthand(
                 target = _mut()["ops"][index]
                 for k in missing:
                     target[k] = defaults[k]
+                if auto_filled_out is not None:
+                    auto_filled_out[index] = sorted(missing)
 
     # 4) Normalize reconsider_when unambiguous event synonyms
     watches = body.get("reconsider_when")

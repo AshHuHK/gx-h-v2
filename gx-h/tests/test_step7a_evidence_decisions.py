@@ -384,14 +384,72 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
             self.assertEqual(d_br["summary"]["open_competing_hypotheses"], 2)
             self.assertEqual(len(d_br["generative_offers"]), 1)
 
-        # 6) Ready Join with single explanation and NO gaps does NOT spuriously nag to expand!
-        d_ready_single = v62_rounds.decision_delta({
+        # 6) Real Join terminal states SATISFIED / UNREACHABLE / DEADLINE (Codex R02 Blocker 1!):
+        # SATISFIED single explanation stays quiet; UNREACHABLE/DEADLINE surface missing_reasons + offer!
+        for st in ("SATISFIED", "UNREACHABLE", "DEADLINE"):
+            ports = (
+                [{"slot": "p1", "required": True, "state": "SATISFIED", "counted_artifact_ref": "A"}]
+                if st == "SATISFIED"
+                else [{"slot": "p1", "required": True, "state": "MISSING"}]
+            )
+            d_join = v62_rounds.decision_delta({
+                "run_id": "r", "goal_version": 1, "goal": "signal", "evidence_refs": ["A"],
+                "trigger": {"since_cursor": 6, "through_cursor": 10, "changes": [{"event_id": 10, "event": "research.join.ready", "subject_ref": "r"}]},
+                "research_joins": [{
+                    "key": "j1", "question": "Single check", "registration_event": 5, "outcome_event": 10,
+                    "state": st, "outcome": {"state": st, "ports": ports},
+                }],
+                "branches": [{"branch_id": "b1", "status": "OPEN", "spec": {"hypothesis": "Single explanation"}}],
+            })
+            self.assertEqual(len(d_join["changed_items"]), 1)
+            self.assertEqual(d_join["changed_items"][0]["kind"], "join_ready")
+            self.assertEqual(d_join["changed_items"][0]["join_state"], st)
+            if st == "SATISFIED":
+                self.assertEqual(d_join["generative_offers"], [])
+            else:
+                self.assertTrue(d_join["changed_items"][0].get("missing_reasons"))
+                self.assertEqual(len(d_join["generative_offers"]), 1)
+
+        # 7) Codex R02 Blocker 2: 0 / 7 / 8 ordinary v62.claim.reassessed(critical_counterevidence=False)
+        # MUST NEVER promote routine claims into Tier 0 and evict the 2 open competing branches (2/2/2)!
+        for n_ord in (0, 7, 8):
+            b_ord = {
+                "branches": [{"branch_id": f"b{i}", "status": "OPEN", "spec": {"hypothesis": f"H{i}"}} for i in range(2)],
+                "claims": [
+                    {
+                        "claim_revision_id": f"c{i}", "hypothesis_id": f"h{i}", "revision": 2,
+                        "statement": "normal", "maturity": {"stage": "tested", "direction": "supported"},
+                    }
+                    for i in range(n_ord)
+                ],
+                "evidence_refs": [f"c{i}" for i in range(n_ord)],
+                "trigger": {
+                    "since_cursor": 0, "through_cursor": 8,
+                    "changes": [
+                        {
+                            "event": "v62.claim.reassessed", "event_id": i + 1, "critical_counterevidence": False,
+                            "claim_revision_id": f"c{i}", "subject_ref": f"h{i}", "direction": "supported",
+                        }
+                        for i in range(n_ord)
+                    ],
+                },
+            }
+            raw_h = object_envelope.project_hypothesis_brief_section(None, None, brief=b_ord, max_hypotheses=None)
+            d_o = v62_rounds.decision_delta(b_ord, hypothesis_section=raw_h)
+            ranked_o = object_envelope.rank_hypothesis_section(raw_h["active_hypotheses"], priority_ids=d_o["affected_hypothesis_ids"])
+            kept_o = [x["id"] for x in ranked_o["active_hypotheses"]]
+            self.assertEqual(d_o["summary"]["counterevidence_count"], 0)
+            self.assertIn("b0", kept_o)
+            self.assertIn("b1", kept_o)
+
+        # 8) Explicit allowed_tools ban MUST NOT be overridden by module_catalog_available=True.
+        d_ban = v62_rounds.decision_delta({
             "run_id": "r", "goal_version": 1, "goal": "signal", "evidence_refs": ["A"],
-            "trigger": {"since_cursor": 9, "through_cursor": 10, "changes": []},
-            "research_joins": [{"key": "j1", "question": "Single check", "state": "READY", "outcome_event": 10, "outcome": {"ports": []}}],
-            "branches": [{"branch_id": "b1", "status": "OPEN", "spec": {"hypothesis": "Single explanation"}}],
+            "module_catalog_available": True, "allowed_tools": ["gx_decide_revision"],
+            "branches": [{"branch_id": f"b{i}", "status": "OPEN", "spec": {"hypothesis": f"H{i}"}} for i in (1, 2)],
+            "trigger": {"since_cursor": 0, "through_cursor": 10, "changes": [{"event": "v6.observation.added", "event_id": 10, "subject_ref": "A"}]},
         })
-        self.assertEqual(d_ready_single["generative_offers"], [])
+        self.assertNotIn("open_comparison_or_hypothesis_module_via_gx_open_module", d_ban["generative_offers"][0]["options"])
 
         # 7) Archived Phase 5D DB replay (17 adopted Run snapshots -> 7/7 settled SUCCEEDED matched!).
         phase5d = Path(
@@ -623,8 +681,9 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
                 )
                 from gx_core.p0 import v62_reports
                 parent_root = s.roots._binding(lead3.thread)
+                long_cjk_summary = "两站校时结果出现显著偏差，暂不能排除同步漂移。" * 20
                 with store.transaction(s.conn):
-                    v62_reports.flag_counterevidence(
+                    flag_res = v62_reports.flag_counterevidence(
                         s.conn,
                         run_id=s.run_id,
                         actor_thread_id=lead3.thread,
@@ -633,7 +692,7 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
                         parent_turn_id=lead3.turn,
                         call_id="flag-ce-1",
                         args={
-                            "summary": "Real flagged contradiction against H2 flow model.",
+                            "summary": long_cjk_summary,
                             "source_refs": [obs_ord],
                             "affected_object": b_h2,
                         },
@@ -641,17 +700,48 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
                 lead4 = s.next_actor("run")
                 brief4 = s.brief(lead4)
                 self.assertEqual(brief4["decision_delta"]["summary"]["counterevidence_count"], 1)
+                # Codex R02 Blocker 2 long-summary 4096B probe: even with a ~1.38KB CJK counterevidence summary,
+                # compact 4096B delivery MUST preserve decision_delta (with counterevidence identity + change count),
+                # pinned_handoff_header (with BOTH H1 & H2), and full_brief_ref!
+                full4_4k, compact4_4k = v62_lead.deliver(s.conn, brief4, limit=4096)
+                self.assertLessEqual(
+                    v62_lead._size(compact4_4k) + len(v6_native.PREFIX.encode("utf-8")), 4096
+                )
+                self.assertIn("full_brief_ref", compact4_4k)
+                self.assertIn("decision_delta", compact4_4k)
+                self.assertIn("pinned_handoff_header", compact4_4k)
+                raw_dd4 = json.dumps(compact4_4k["decision_delta"])
+                self.assertTrue(
+                    flag_res["flag_ref"] in raw_dd4 or flag_res["fingerprint"] in raw_dd4,
+                    compact4_4k["decision_delta"],
+                )
+                raw_ph4 = json.dumps(compact4_4k["pinned_handoff_header"])
+                self.assertIn(b_h1, raw_ph4)
+                self.assertIn(b_h2, raw_ph4)
+                # And when the long correction is UNDELIVERED, deliver(4096) ALSO either delivers it verbatim
+                # or records its fingerprint in full["oversized_corrections"] for automatic turn/steer delivery!
+                brief4_undeliv = dict(
+                    brief4,
+                    substantive_counterevidence=[
+                        {**brief4["substantive_counterevidence"][0], "fingerprint": "fp_undeliv_long_ce", "version": 999999}
+                    ],
+                )
+                full4_u, compact4_u = v62_lead.deliver(s.conn, brief4_undeliv, limit=4096)
+                self.assertTrue(
+                    compact4_u.get("substantive_counterevidence")
+                    or "fp_undeliv_long_ce" in (full4_u.get("oversized_corrections") or ()),
+                    (compact4_u.keys(), full4_u.get("oversized_corrections")),
+                )
 
-                # Goal reopen boundary (goal_version=2): old goal_version=1 events do NOT leak into v2 delta!
-                v2_start = s.conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=?", (s.run_id,)).fetchone()[0] + 1
-                v2_snap = {
-                    **brief4,
-                    "goal_version": 2,
-                    "trigger": {"since_cursor": v2_start - 1, "through_cursor": v2_start, "changes": []},
-                }
-                d_v2 = v62_rounds.decision_delta(v2_snap, since_cursor=v2_start - 1)
-                self.assertEqual(d_v2["changed_items"], [])
-                self.assertEqual(d_v2["summary"]["counterevidence_count"], 0)
+                # Real Goal reopen (goal_version=2) via GoalVersions().change_goal: old v1 counterevidence
+                # MUST NOT bleed into v2's decision_delta!
+                from acceptance.v621.test_goal_versions import GoalVersions
+                GoalVersions().change_goal(s)
+                lead_v2 = s.next_actor("run")
+                brief_v2 = s.brief(lead_v2)
+                self.assertEqual(brief_v2["goal_version"], 2)
+                dd_v2 = brief_v2.get("decision_delta") or {}
+                self.assertEqual((dd_v2.get("summary") or {}).get("counterevidence_count", 0), 0)
 
     def test_05_join_question_id_stability_cjk_safe_recipe_save_and_auto_adopt_closeout(self):
         """Codex R02/R03 + Claude R02/R03: Join stable question_id survives intent rename & duplicate title,
@@ -793,7 +883,7 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
                     "t2-wait",
                 )
 
-                # Complete module so Join settles READY.
+                # Complete module so Joins settle SATISFIED via real tick -> attach -> decision_delta!
                 worker = s.bind(mod["task_id"])
                 s.call(worker, "gx_read_source", {"source_ref": s.materials[0], "segment_id": "p1"}, "w-read")
                 rep = s.report(worker, s.materials[0], key="w-rep")
@@ -801,6 +891,11 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
 
                 lead2 = s.next_actor("run")
                 brief2 = s.brief(lead2)
+                # Codex R02 Blocker 1 real-path assertion: all 3 SATISFIED joins in brief2 MUST appear as
+                # join_ready (state='SATISFIED'), NEVER downgraded to join_registered!
+                dd_b2_joins = [it for it in brief2["decision_delta"]["changed_items"] if it.get("kind") == "join_ready"]
+                self.assertEqual({it["join_key"] for it in dd_b2_joins}, {"lag-join", "base-time", "derived-time"})
+                self.assertTrue(all(it["join_state"] == "SATISFIED" for it in dd_b2_joins), dd_b2_joins)
                 # Even if a second duplicate-title intent is added OR the intent wording is renamed,
                 # Questions + research_closeout._collect MUST keep attributing required port to intent_id!
                 mutated_brief = {
@@ -885,105 +980,123 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
                 )
                 self.assertNotIn(intent_id, json.dumps(saved_def))
 
-                # Manual preview & auto-adopt SHARE the exact same target attribution (resolve_join_question_binding):
-                # 1) When target run has 1 unique matching intent -> BOTH bind & pin intent_id (`unique_title`).
-                target_plan_unique = recipe_instances.prepare(
-                    s.conn,
-                    s.run_id,
-                    1,
-                    {
-                        "recipe": saved["reference"],
-                        "digest": saved["digest"],
-                        "prefix": "station2",
-                        "branch": "local:target_b",
-                        "inputs": {"readings": s.materials[0]},
-                    },
-                )
-                goal_row = s.conn.execute("SELECT goal_version,status,goal FROM v6_goals WHERE run_id=?", (s.run_id,)).fetchone()
-                manual_unique = research_questions.resolve_join_question_binding(
-                    research_joins._registration_snapshot(s.conn, s.run_id, goal_row, None),
-                    key=target_plan_unique["key"],
-                    label=saved_def["macro"]["decision_point"]["question"],
-                )
-                self.assertEqual(target_plan_unique["question_binding"], manual_unique)
-                self.assertEqual(target_plan_unique["question_binding"]["binding_mode"], "unique_title")
-                self.assertEqual(target_plan_unique["question_binding"]["question_id"], intent_id)
+                # Codex R02 Blocker 3: Cross-run target attribution under 0, 1, AND 2 same-title intents!
+                # Ported recipe prose MUST NEVER silently hijack a target-run intent by title coincidence —
+                # BOTH auto-adopt (`recipe_instances.prepare` / `gx_instantiate_recipe(adopt=True)`) and manual
+                # preview (`resolve_join_question_binding` on `recipe-...`) derive deterministic local
+                # `join_question_id(target_run_id, gv, key)` across 0/1/2 same-title intents, while an explicit
+                # target intent ID STILL binds cleanly (`explicit_id`)!
+                from gx_core.p0 import recipe_archive
+                exported_manifest = recipe_archive.export(s.conn, saved["reference"])
 
-                # 2) Open a 2nd duplicate-title intent on target run -> BOTH manual preview and auto-adopt
-                # deterministically derive join_question_id(target_run_id, gv, key) (`join_key`), immune to hijacking!
-                s.call(
-                    lead2,
-                    v6_native.DECIDE,
-                    {
-                        "decision": {
-                            "rationale": "Open second intent with identical title to test ambiguity resolution.",
-                            "evidence_refs": [s.materials[0]],
-                            "ops": [{"op": "open_intent", "intent": "local:lag_cause_dup", "question": "Explain peak lag cause"}],
-                        }
-                    },
-                    "open-dup-intent",
-                )
-                target_plan_dup = recipe_instances.prepare(
-                    s.conn,
-                    s.run_id,
-                    1,
-                    {
-                        "recipe": saved["reference"],
-                        "digest": saved["digest"],
-                        "prefix": "station3",
-                        "branch": "local:target_b",
-                        "inputs": {"readings": s.materials[0]},
-                    },
-                )
-                manual_dup = research_questions.resolve_join_question_binding(
-                    research_joins._registration_snapshot(s.conn, s.run_id, goal_row, None),
-                    key=target_plan_dup["key"],
-                    label=saved_def["macro"]["decision_point"]["question"],
-                )
-                self.assertEqual(target_plan_dup["question_binding"], manual_dup)
-                expected_dup_qid = research_questions.join_question_id(s.run_id, 1, target_plan_dup["key"])
-                self.assertEqual(target_plan_dup["question_binding"]["binding_mode"], "join_key")
-                self.assertEqual(target_plan_dup["question_binding"]["question_id"], expected_dup_qid)
+                for target_same_title_count in (0, 1, 2):
+                    with self.subTest(target_same_title_count=target_same_title_count):
+                        t_work = Path(tmp) / f"target_run_{target_same_title_count}"
+                        with ResearchStudy(
+                            t_work,
+                            spec_updates={
+                                "research_effort": "medium",
+                                "input_files": [{"path": str(note), "role": "material"}],
+                            },
+                        ) as ts:
+                            recipe_archive.install(ts.conn, exported_manifest, exported_manifest["sha256"])
+                            ops = [
+                                {
+                                    "op": "open_intent",
+                                    "intent": f"local:tgt_{i}",
+                                    "question": "Explain peak lag cause",
+                                }
+                                for i in range(target_same_title_count)
+                            ]
+                            d_t = ts.call(
+                                ts.lead,
+                                v6_native.DECIDE,
+                                {"decision": {"rationale": "Prepare target turn after recipe install.", "evidence_refs": [ts.materials[0]], "ops": ops}},
+                                "open-tgt-intents",
+                            )
+                            target_intent_ids = [d_t["aliases"][f"local:tgt_{i}"] for i in range(target_same_title_count)]
+                            obs_t = ArtifactService(ts.conn).put(
+                                run_id=ts.run_id, content='{"ok": true}', kind="observation",
+                                media_type="application/json", put_by="test", origin="INGEST",
+                            ).artifact_ref
+                            v6_goal.record_observation(ts.conn, ts.run_id, obs_t, source="tgt-obs")
+                            t_lead = ts.next_actor("run")
 
-                # Verify research_closeout._collect attributes auto-adopted Join stably to expected_dup_qid
-                # regardless of 1 vs 2 duplicate-title intents in the target run!
-                for dup_intents in (
-                    [{"intent": "intent_" + "d" * 32, "question": "Explain peak lag cause"}],
-                    [
-                        {"intent": "intent_" + "d" * 32, "question": "Explain peak lag cause"},
-                        {"intent": "intent_" + "e" * 32, "question": "Explain peak lag cause"},
-                    ],
-                ):
-                    target_brief = {
-                        "run_id": s.run_id,
-                        "scope": "run",
-                        "goal_version": 1,
-                        "goal": "Target station study.",
-                        "evidence_refs": [s.materials[0], rep["report_ref"]],
-                        "research_intents": dup_intents,
-                        "research_joins": [
-                            {
-                                "key": target_plan_dup["key"],
-                                "question": target_plan_dup["spec"]["question"],
-                                "question_id": target_plan_dup["question_binding"]["question_id"],
-                                "question_display": target_plan_dup["question_binding"]["question"],
-                                "state": "READY",
-                                "outcome": {
-                                    "ports": [
-                                        {"slot": "inv", "required": True, "counted_artifact_ref": rep["report_ref"]}
-                                    ]
-                                },
+                            inst_args = {
+                                "recipe": saved["reference"],
+                                "digest": saved["digest"],
+                                "prefix": "station2",
+                                "branch": "local:target_b",
+                                "inputs": {"readings": ts.materials[0]},
+                                "adopt": True,
                             }
-                        ],
-                    }
-                    _, t_items = research_closeout._collect(
-                        s.conn, target_brief, set(target_brief["evidence_refs"]),
-                        inputs_doc["files"], inputs_doc["inputs"]["p0_spec"],
-                    )
-                    t_join = [it for it in t_items if it.get("linked_by") == "join:" + target_plan_dup["key"]]
-                    self.assertEqual(len(t_join), 1)
-                    self.assertEqual(t_join[0]["question_id"], expected_dup_qid)
-                    self.assertEqual(t_join[0]["question"], "Explain peak lag cause")
+                            adopted_ans = ts.call(t_lead, "gx_instantiate_recipe", inst_args, "adopt-1")
+                            adopted_key = adopted_ans["instance_key"]
+                            expected_local_qid = research_questions.join_question_id(ts.run_id, 1, adopted_key)
+
+                            # 1) Auto-adopted Join registered in target DB has deterministic local q_id (NEVER unique_title hijack!)
+                            reg_row = research_joins.lookup(ts.conn, ts.run_id, adopted_key)
+                            self.assertIsNotNone(reg_row)
+                            self.assertEqual(reg_row["question_binding"]["question_id"], expected_local_qid)
+                            self.assertEqual(reg_row["question_binding"]["binding_mode"], "join_key")
+                            self.assertEqual(reg_row["question_binding"]["question"], "Explain peak lag cause")
+
+                            # 2) Manual preview resolver produces the EXACT SAME binding!
+                            t_goal = ts.conn.execute("SELECT goal_version,status,goal FROM v6_goals WHERE run_id=?", (ts.run_id,)).fetchone()
+                            t_snap = research_joins._registration_snapshot(ts.conn, ts.run_id, t_goal, None)
+                            manual_bind = research_questions.resolve_join_question_binding(
+                                t_snap, key=adopted_key, label="Explain peak lag cause",
+                            )
+                            self.assertEqual(manual_bind, reg_row["question_binding"])
+
+                            # 3) Explicit target-run intent ID STILL binds cleanly when caller explicitly chooses it!
+                            if target_intent_ids:
+                                exp_bind = research_questions.resolve_join_question_binding(
+                                    t_snap, key=adopted_key, label=target_intent_ids[0],
+                                )
+                                self.assertEqual(exp_bind["binding_mode"], "explicit_id")
+                                self.assertEqual(exp_bind["question_id"], target_intent_ids[0])
+
+                            # 4) Idempotent retry reuses exact registration without duplicating events.
+                            c_before = ts.conn.execute(
+                                "SELECT COUNT(*) FROM events WHERE subject_kind='research_join' AND subject_id=? AND kind=?",
+                                (ts.run_id, research_joins.REGISTERED),
+                            ).fetchone()[0]
+                            ts.call(t_lead, "gx_instantiate_recipe", inst_args, "adopt-retry")
+                            c_after = ts.conn.execute(
+                                "SELECT COUNT(*) FROM events WHERE subject_kind='research_join' AND subject_id=? AND kind=?",
+                                (ts.run_id, research_joins.REGISTERED),
+                            ).fetchone()[0]
+                            self.assertEqual(c_after, c_before)
+
+                            # 5) Real target closeout material attribution under real SATISFIED state!
+                            t_inputs_doc = json.loads(ts.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (ts.run_id,)).fetchone()[0])
+                            t_brief = {
+                                **t_snap,
+                                "scope": "run",
+                                "evidence_refs": [ts.materials[0]],
+                                "research_joins": [
+                                    {
+                                        "key": adopted_key,
+                                        "question": reg_row["spec"]["question"],
+                                        "question_id": expected_local_qid,
+                                        "question_display": "Explain peak lag cause",
+                                        "state": "SATISFIED",
+                                        "outcome": {
+                                            "state": "SATISFIED",
+                                            "ports": [{"slot": "inv", "required": True, "counted_artifact_ref": ts.materials[0]}],
+                                        },
+                                    }
+                                ],
+                            }
+                            _, t_items = research_closeout._collect(
+                                ts.conn, t_brief, set(t_brief["evidence_refs"]),
+                                t_inputs_doc["files"], t_inputs_doc["inputs"]["p0_spec"],
+                            )
+                            t_join = [it for it in t_items if it.get("linked_by") == "join:" + adopted_key]
+                            self.assertEqual(len(t_join), 1)
+                            self.assertEqual(t_join[0]["question_id"], expected_local_qid)
+                            self.assertEqual(t_join[0]["question"], "Explain peak lag cause")
 
 
 if __name__ == "__main__":

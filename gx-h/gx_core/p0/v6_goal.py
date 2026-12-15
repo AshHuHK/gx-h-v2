@@ -1486,7 +1486,7 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
     # full brief, and compact brief (computed ONCE at cursor, zero duplicate DB queries).
     from . import object_envelope as _oe, v62_rounds as _rounds
     raw_hyp = _oe.project_hypothesis_brief_section(
-        conn, rid, as_of_seq=cursor, brief=brief, max_hypotheses=64, max_intents=64,
+        conn, rid, as_of_seq=cursor, brief=brief, max_hypotheses=None, max_intents=None,
     )
     delta_since = (
         prior["event_cursor"]

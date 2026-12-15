@@ -1876,6 +1876,10 @@ def fit_pinned_handoff_header(header: dict[str, Any], max_bytes: int) -> dict[st
         while lst and _json_bytes(data) > max_bytes:
             lst.pop()
     if _json_bytes(data) > max_bytes:
+        for empty_key in ("high_water_topics", "quantitative_commitments", "signed_module_handoffs", "active_intents"):
+            if isinstance(data.get(empty_key), list) and not data[empty_key]:
+                data.pop(empty_key, None)
+    if _json_bytes(data) > max_bytes:
         for item in handoffs:
             if item.get("finding_excerpt"):
                 item["finding_excerpt"] = _excerpt(item["finding_excerpt"], 80)

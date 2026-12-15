@@ -945,9 +945,9 @@ def rank_hypothesis_section(
     entries: Iterable[Mapping[str, Any]],
     *,
     priority_ids: Iterable[str] = (),
-    max_hypotheses: int = 8,
+    max_hypotheses: int | None = 8,
     intents: Iterable[Mapping[str, Any]] = (),
-    max_intents: int = 8,
+    max_intents: int | None = 8,
 ) -> dict[str, Any]:
     """Single shared rank + truncate + 2-tier trace step for full brief, delta, and pinned handoff."""
     affected = {str(x) for x in (priority_ids or ()) if isinstance(x, str) and x}
@@ -966,11 +966,11 @@ def rank_hypothesis_section(
     ordered = [item for _, item in sorted(enumerate(items), key=_key)]
     for item in ordered:
         item.pop("has_branch_binding", None)
-    kept_hyp = ordered[:max_hypotheses]
-    omitted_hyp = ordered[max_hypotheses:]
+    kept_hyp = ordered if max_hypotheses is None else ordered[:max_hypotheses]
+    omitted_hyp = [] if max_hypotheses is None else ordered[max_hypotheses:]
 
     intent_list = [dict(it) for it in intents if isinstance(it, Mapping)]
-    kept_intents = intent_list[:max_intents]
+    kept_intents = intent_list if max_intents is None else intent_list[:max_intents]
     omitted_intents_count = max(0, len(intent_list) - len(kept_intents))
     out: dict[str, Any] = {"active_hypotheses": kept_hyp, "active_intents": kept_intents}
     if omitted_hyp:
@@ -991,7 +991,7 @@ def _excerpt_text(text: Any, limit: int = 140) -> str:
 def project_hypothesis_brief_section(
     conn: sqlite3.Connection | None, run_id: str | None, *, as_of_seq: int | None = None,
     visible_refs: set[str] | frozenset[str] | None = None, brief: Mapping[str, Any] | None = None,
-    include_shared_branches: bool = False, max_hypotheses: int = 8, max_intents: int = 8,
+    include_shared_branches: bool = False, max_hypotheses: int | None = 8, max_intents: int | None = 8,
     priority_ids: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Single canonical projection separating competing hypotheses from ordinary research_intents.

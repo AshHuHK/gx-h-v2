@@ -553,8 +553,6 @@ def deliver(conn, brief, limit, *, staged=None):
         packet["working_plan"] = brief["working_plan"]
     if brief.get("pending_guidance_requests"):
         packet["pending_guidance_requests"] = brief["pending_guidance_requests"]
-    if brief.get("substantive_counterevidence"):
-        packet["substantive_counterevidence"] = brief["substantive_counterevidence"]
     if brief.get("consultation_answers"):
         packet["consultation_answers"] = brief["consultation_answers"]
     if "capability_view" in brief:
@@ -674,49 +672,12 @@ def deliver(conn, brief, limit, *, staged=None):
         packet["pending_guidance_requests"] = [
             {**request, "reason": _excerpt(request["reason"], 256)} if request.get("reason") else request
             for request in packet["pending_guidance_requests"]]
-    if _size(packet) > room and "substantive_counterevidence" in packet:
-        from . import v62_reports
-        items = brief["substantive_counterevidence"]
-        missing = v62_reports.undelivered_corrections(conn, brief["run_id"], brief["scope"], brief["goal_version"], items)
-        pending = {r["fingerprint"] for r in missing}
-        packet["substantive_counterevidence"] = []
-        for item in sorted(items, key=lambda r: r["fingerprint"] not in pending):
-            correction = {k: item[k] for k in ("summary", "affected_object", "version", "fingerprint",
-                                                "flag_ref", "report_ref") if k in item}
-            correction["source_refs"] = item["source_refs"]
-            packet["substantive_counterevidence"].append(correction)
-            if _size(packet) > room:
-                packet["substantive_counterevidence"].pop()
-                # Waiting for a quieter brief cannot fix an individually oversized
-                # entry. Freeze its identity for a bounded follow-up on this seat.
-                if (item["fingerprint"] in pending and
-                        _size({**packet,"substantive_counterevidence":[correction]}) > room):
-                    full.setdefault("oversized_corrections", []).append(item["fingerprint"])
-        if not packet["substantive_counterevidence"]:
-            packet.pop("substantive_counterevidence")
-    overview, predictions = _prediction_overview(brief)
-    if overview and _size({**packet, "claim_overview": overview}) <= room:
-        packet["claim_overview"] = overview
-    if brief.get("effort_guidance") and limit >= 16384:
-        packet["effort_guidance"] = brief["effort_guidance"]
-        if _size(packet) > room:
-            packet.pop("effort_guidance", None)
-
     def append(key, value, *, owner=packet):
         owner[key].append(value)
         if _size(packet) <= room:
             return True
         owner[key].pop()
         return False
-
-    if brief.get("specifications"):
-        packet["specifications"] = []
-        for spec in brief["specifications"]:
-            card = {k: spec[k] for k in ("artifact_ref", "name", "item_id", "feedback_id") if k in spec}
-            packet["evidence_refs"].append(spec["artifact_ref"])
-            if not append("specifications", card):
-                packet["evidence_refs"].pop()
-                break
 
     def _pack_pinned_header(*, max_floor):
         from . import seat_routing
@@ -744,7 +705,7 @@ def deliver(conn, brief, limit, *, staged=None):
                 "goal_version": pinned_source.get("goal_version"),
                 "goal_excerpt": _excerpt(pinned_source.get("goal_excerpt") or "", 48),
                 "active_hypotheses": [
-                    {k: h[k] for k in ("id", "status", "kind") if k in h}
+                    {k: h[k] for k in ("id", "status", "kind", "branch_id") if k in h}
                     for h in (pinned_source.get("active_hypotheses") or ())[:4]
                     if isinstance(h, dict)
                 ],
@@ -769,9 +730,9 @@ def deliver(conn, brief, limit, *, staged=None):
                 if _size(packet) > room:
                     packet.pop("pinned_handoff_header", None)
 
-    # Reserve bounded Tier-0 delta (counterevidence / >=2 competing explanations, or >=16KB) and
-    # pinned competing-hypothesis identities BEFORE routine scientific_assessments, while allowing
-    # routine 4KB packets without counterevidence/competing branches to prioritize primary endpoint_rows.
+    # Reserve compact Tier-0 identities FIRST (counterevidence/change counts + competing hypothesis IDs)
+    # BEFORE expanding verbatim substantive_counterevidence summaries or routine scientific_assessments,
+    # so long correction text or routine cards can never erase H1/H2 identities or decision_delta!
     dd_orig = brief.get("decision_delta")
     dd_summary = (dd_orig.get("summary") or {}) if isinstance(dd_orig, dict) else {}
     dd_priority = bool(
@@ -785,7 +746,7 @@ def deliver(conn, brief, limit, *, staged=None):
     dd_packed = False
     if dd_priority:
         base_before_dd = _size(packet)
-        dd_allowance = 480 if limit < 16384 else min(max(room // 4, 1024), 4096)
+        dd_allowance = 380 if limit < 16384 else min(max(room // 4, 1024), 4096)
         dd_cap = min(room, base_before_dd + dd_allowance)
         packet["decision_delta"] = dd_orig
         if _size(packet) > dd_cap:
@@ -800,7 +761,55 @@ def deliver(conn, brief, limit, *, staged=None):
         )
     )
     if pin_priority:
-        _pack_pinned_header(max_floor=680 if limit < 16384 else min(room // 4, 8192))
+        _pack_pinned_header(max_floor=520 if limit < 16384 else min(room // 4, 8192))
+
+    # Pack verbatim substantive_counterevidence immediately after Tier-0 identities (prioritizing undelivered).
+    # Trim verbose budget/goal if needed so verbatim corrections fit on page 1; oversized ones still record
+    # their fingerprint in full["oversized_corrections"] for automatic verbatim turn/steer delivery.
+    if brief.get("substantive_counterevidence"):
+        from . import v62_reports
+        items = brief["substantive_counterevidence"]
+        missing = v62_reports.undelivered_corrections(conn, brief["run_id"], brief["scope"], brief["goal_version"], items)
+        pending = {r["fingerprint"] for r in missing}
+        ordered_ce = sorted(items, key=lambda r: r["fingerprint"] not in pending)
+        compact_ce = [
+            {
+                **{k: item[k] for k in ("summary", "affected_object", "version", "fingerprint", "flag_ref", "report_ref") if k in item},
+                "source_refs": item["source_refs"],
+            }
+            for item in ordered_ce
+        ]
+        if _size({**packet, "substantive_counterevidence": compact_ce[:1]}) > room:
+            packet["budget"] = {"initial_job_limit": brief["budget"]["initial_job_limit"]} if "initial_job_limit" in brief["budget"] else {}
+            if _size({**packet, "substantive_counterevidence": compact_ce[:1]}) > room:
+                packet["goal"] = _excerpt(brief["goal"], 96)
+        packet["substantive_counterevidence"] = []
+        for item, correction in zip(ordered_ce, compact_ce):
+            packet["substantive_counterevidence"].append(correction)
+            if _size(packet) > room:
+                packet["substantive_counterevidence"].pop()
+                if (item["fingerprint"] in pending and
+                        _size({**packet, "substantive_counterevidence": [correction]}) > room):
+                    full.setdefault("oversized_corrections", []).append(item["fingerprint"])
+        if not packet["substantive_counterevidence"]:
+            packet.pop("substantive_counterevidence")
+
+    overview, predictions = _prediction_overview(brief)
+    if overview and _size({**packet, "claim_overview": overview}) <= room:
+        packet["claim_overview"] = overview
+    if brief.get("effort_guidance") and limit >= 16384:
+        packet["effort_guidance"] = brief["effort_guidance"]
+        if _size(packet) > room:
+            packet.pop("effort_guidance", None)
+
+    if brief.get("specifications"):
+        packet["specifications"] = []
+        for spec in brief["specifications"]:
+            card = {k: spec[k] for k in ("artifact_ref", "name", "item_id", "feedback_id") if k in spec}
+            packet["evidence_refs"].append(spec["artifact_ref"])
+            if not append("specifications", card):
+                packet["evidence_refs"].pop()
+                break
 
     if brief.get("scientific_assessments"):
         packet["scientific_assessments"] = []

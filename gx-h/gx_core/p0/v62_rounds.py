@@ -884,7 +884,6 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
                     "reason": str(ch.get("reason") or "Claim reassessed with critical counterevidence")[:180],
                 })
             else:
-                _note(affected_hids, target_hid)
                 changed_items.append({
                     "priority": 2 if crit is False else 1, "kind": "claim_reassessed", "event_id": ev_id,
                     **{k: ch[k] for k in ("claim_ref", "claim_revision_id", "subject_ref", "affected_object", "before", "after") if ch.get(k)},
@@ -951,31 +950,62 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
                 "reason": str(eq.get("reason") or "Observation equivalence no longer confirmed"),
             })
 
-    # Tier 1: Newly ready Joins, newly released module reports (with explicit gaps), peer topic findings.
-    new_ready_joins = []
+    # Tier 1: Newly resolved Joins (real terminal states: SATISFIED / UNREACHABLE / DEADLINE, plus legacy READY),
+    # newly released module reports (with explicit gaps), and peer topic findings.
+    new_resolved_joins, join_unresolved_reasons = [], []
     for join in snap.get("research_joins") or ():
         if not isinstance(join, dict):
             continue
         out_ev, reg_ev = join.get("outcome_event"), join.get("registration_event")
-        is_ready = join.get("state") == "READY" and type(out_ev) is int and base_cursor < out_ev <= through_cursor
+        is_resolved = type(out_ev) is int and base_cursor < out_ev <= through_cursor
         is_reg = type(reg_ev) is int and base_cursor < reg_ev <= through_cursor
-        if not (is_ready or is_reg):
+        if not (is_resolved or is_reg):
             continue
         qid = (q_index.joins.get(join["key"]) if q_index is not None else None) or join.get("question_id")
         _note(affected_qids, qid)
-        port_refs = [
-            ref for port in ((join.get("outcome") or {}).get("ports") or ()) if isinstance(port, dict)
-            for ref in [port.get("counted_artifact_ref"), *(ev_r.get("artifact_ref") for ev_r in (port.get("evidence") or ()) if isinstance(ev_r, dict))]
-        ]
+        outcome = join.get("outcome") if isinstance(join.get("outcome"), dict) else {}
+        join_state = outcome.get("state") or join.get("state") or ("SATISFIED" if is_resolved else "WAITING")
+        port_refs, port_summaries, missing_reasons = [], [], []
+        for port in outcome.get("ports") or ():
+            if not isinstance(port, dict):
+                continue
+            port_refs.append(port.get("counted_artifact_ref"))
+            for ev_r in port.get("evidence") or ():
+                if isinstance(ev_r, dict):
+                    port_refs.append(ev_r.get("artifact_ref"))
+            if port.get("slot"):
+                port_summaries.append({
+                    k: port[k] for k in ("slot", "required", "state", "counted_artifact_ref") if k in port and port[k] is not None
+                })
+            if port.get("state") in {"MISSING", "FAILED", "UNREACHABLE", "DAMAGED"} or (port.get("required") and not port.get("counted_artifact_ref") and not port.get("evidence")):
+                for src in port.get("sources") or ():
+                    if isinstance(src, dict) and src.get("reason"):
+                        missing_reasons.append(f"{port.get('slot', 'port')}: {src['reason']}")
+                if not any(m.startswith(f"{port.get('slot', 'port')}:") for m in missing_reasons):
+                    missing_reasons.append(f"{port.get('slot', 'port')}: {port.get('reason') or port.get('state') or 'missing'}")
+        if is_resolved and join_state in {"UNREACHABLE", "DEADLINE"}:
+            missing_reasons = missing_reasons or [f"join:{join['key']} ended with state {join_state}"]
+            join_unresolved_reasons.extend(missing_reasons)
+        q_label = join.get("question_display") or join.get("question")
         item = {
-            "priority": 1, "kind": "join_ready" if is_ready else "join_registered",
-            "event_id": out_ev if is_ready else reg_ev, "join_key": join["key"],
-            **({"question_id": qid} if qid else {}), "evidence_refs": _vis_refs(port_refs),
-            "reason": "Evidence join resolved" if is_ready else "Evidence join registered",
+            "priority": 1,
+            "kind": "join_ready" if is_resolved else "join_registered",
+            "event_id": out_ev if is_resolved else reg_ev,
+            "join_key": join["key"],
+            "join_state": join_state,
+            **({"question_id": qid} if qid else {}),
+            **({"question": q_label} if isinstance(q_label, str) and q_label else {}),
+            **({"ports": port_summaries} if port_summaries else {}),
+            **({"missing_reasons": missing_reasons[:4]} if missing_reasons else {}),
+            "evidence_refs": _vis_refs(port_refs),
+            "reason": (
+                f"Evidence join ended ({join_state})"
+                if is_resolved else "Evidence join registered"
+            ),
         }
         changed_items.append(item)
-        if is_ready:
-            new_ready_joins.append(item)
+        if is_resolved:
+            new_resolved_joins.append(item)
 
     report_index = {r["report_ref"]: r for r in (snap.get("module_report_index") or ()) if isinstance(r, dict) and r.get("report_ref")}
     explicit_gaps = [
@@ -1030,7 +1060,7 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
 
     hyp_sec = (
         hypothesis_section if isinstance(hypothesis_section, dict)
-        else object_envelope.project_hypothesis_brief_section(None, None, brief=snap, priority_ids=affected_hids, max_hypotheses=64)
+        else object_envelope.project_hypothesis_brief_section(None, None, brief=snap, priority_ids=affected_hids, max_hypotheses=None)
     )
     open_competing = [
         h for h in hyp_sec.get("active_hypotheses") or ()
@@ -1041,16 +1071,19 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
     # Restrained, factual, strictly non-blocking generative offers (never nag on sufficient all-success).
     generative_offers = []
     has_new_evidence = bool(
-        new_counterevidence or new_ready_joins or new_reports or new_topic_findings
+        new_counterevidence or new_resolved_joins or new_reports or new_topic_findings
         or new_failed_nodes or new_succeeded_nodes or new_observations
     )
-    can_open_module = bool(
-        snap.get("module_catalog") or snap.get("module_catalog_available")
-        or "gx_open_module" in (snap.get("allowed_tools") or ())
+    allowed_tools = snap.get("allowed_tools")
+    can_open_module = (
+        "gx_open_module" in allowed_tools
+        if isinstance(allowed_tools, (list, tuple, set))
+        else bool(snap.get("module_catalog") or snap.get("module_catalog_available"))
     )
     succeeded_count = sum(1 for n in settled_nodes if n.get("status") in ("SUCCEEDED", "REUSED"))
     failed_count = sum(1 for n in settled_nodes if n.get("status") == "FAILED")
     failed_only = bool(settled_nodes) and failed_count == len(settled_nodes)
+    explicit_gaps.extend(join_unresolved_reasons)
 
     if new_counterevidence or new_failed_nodes or (failed_only and has_new_evidence):
         offer_refs = _vis_refs([r for item in changed_items for r in item.get("evidence_refs", ())])
@@ -1074,8 +1107,8 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             reasons.append(f"{len(open_competing)} open competing explanations remain distinguishable")
         if explicit_gaps:
             reasons.append(f"{len(explicit_gaps)} explicit open gap(s) recorded")
-        if new_ready_joins:
-            reasons.append(f"{len(new_ready_joins)} evidence join(s) resolved")
+        if new_resolved_joins:
+            reasons.append(f"{len(new_resolved_joins)} evidence join(s) resolved")
         options = ["discriminate_or_refine_via_gx_decide_revision", "close_preserving_uncertainty_via_gx_close_run"]
         if can_open_module:
             options.insert(1, "open_comparison_or_hypothesis_module_via_gx_open_module")
@@ -1128,7 +1161,7 @@ def legacy_advisories_from_delta(brief, delta, *, prev_brief=None):
     unexecuted = summary.get("unexecuted_nodes") or []
     conflicts = summary.get("conflicting_capabilities") or []
     has_counter = bool(summary.get("critical_counterevidence_observed"))
-    if has_compute and not prev_closeout and (unexecuted or conflicts or has_counter):
+    if has_compute and not prev_closeout and (has_delta or prev_brief is None) and (unexecuted or conflicts or has_counter):
         out["closeout_advisory"] = {
             "non_blocking": True, "advisory_only": True,
             "scheduled_unexecuted_nodes": unexecuted[:6], "conflicting_capabilities": conflicts[:6],

@@ -33,23 +33,28 @@ def _route_labels(brief):
     return root, labels
 
 
-def resolve_join_question_binding(brief, *, key, label):
+def resolve_join_question_binding(brief, *, key, label, match_unique_title=None):
     """Resolve one Join's stable question identity once at registration against its authorized snapshot.
 
     Uses the full visible ``Questions(brief)`` table (goal, active intents, module focuses, and
-    existing visible Joins) for exact ID lookup, and matches unique title only against routes so
-    unrelated Joins with the same prose wording never merge silently.
+    existing visible Joins) for exact ID lookup. For ordinary same-run Joins (``match_unique_title=True``),
+    matches goal prose and unique route titles; for instantiated recipe Joins (``key`` prefixed with
+    ``recipe-`` or ``match_unique_title=False``), ported display prose never silently hijacks a target-run
+    intent by title coincidence — only an explicit target-run ID binds to an existing question, otherwise
+    a deterministic local ``join_question_id(run_id, goal_version, key)`` is minted.
     """
     q = Questions(brief)
     _, routes = _route_labels(brief)
     text = str(label or "").strip()
-    if text in ("goal", str(brief.get("goal") or "").strip()):
+    allow_title = (not str(key or "").startswith("recipe-")) if match_unique_title is None else bool(match_unique_title)
+    if text == "goal" or (allow_title and text == str(brief.get("goal") or "").strip()):
         return {"question_id": q.root, "question": brief["goal"], "binding_mode": "goal"}
     if text in q.labels:
         return {"question_id": text, "question": q.labels[text], "binding_mode": "explicit_id"}
-    matches = [oid for oid, title in routes.items() if str(title or "").strip() == text]
-    if len(matches) == 1:
-        return {"question_id": matches[0], "question": routes[matches[0]], "binding_mode": "unique_title"}
+    if allow_title:
+        matches = [oid for oid, title in routes.items() if str(title or "").strip() == text]
+        if len(matches) == 1:
+            return {"question_id": matches[0], "question": routes[matches[0]], "binding_mode": "unique_title"}
     return {
         "question_id": join_question_id(brief["run_id"], brief["goal_version"], key),
         "question": str(label or ""),

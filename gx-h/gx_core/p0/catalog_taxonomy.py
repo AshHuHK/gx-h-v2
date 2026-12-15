@@ -428,6 +428,18 @@ def infer_plugin_category(row: dict[str, Any]) -> str:
     return "small_module"
 
 
+def classify_contribution(row: dict[str, Any]) -> tuple[list[str], str, str]:
+    """Resolve `(views, plugin_category, plugin_category_zh)` once per contribution."""
+    raw_views = row.get("views")
+    if isinstance(raw_views, list) and raw_views:
+        views = [v for v in raw_views if v in QUICK_VIEWS] or infer_fallback_views(row)
+    else:
+        views = infer_fallback_views(row)
+    probe = row if row.get("views") == views else {**row, "views": views}
+    plugin_cat = infer_plugin_category(probe)
+    return views, plugin_cat, PLUGIN_CATEGORY_LABELS_ZH[plugin_cat]
+
+
 def matches_taxonomy_paths(
     paths: list[dict[str, Any]] | tuple[dict[str, Any], ...],
     *,

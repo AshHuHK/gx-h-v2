@@ -10,43 +10,56 @@ from ..capabilities import manifest, shipped
 from ..domain import ids
 from ..errors import GxError, SchemaInvalid, ScopeDenied, VersionImmutable
 from ..persistence import store
-from ..plugins import goal, loader
+from ..plugins import goal, loader, static_catalog_index
 from ..plugins.author_api import _copy_schema
 from ..plugins.selection import _references
-from . import capability_views, intent, v621_policy
+from . import capability_views, harness_policy, intent, v621_policy
 
-_EFFORT = {"quick": (0, 0), "medium": (4, 3), "deep": (6, 5)}
-_DEFAULTS = {"report_bytes": 4096, "brief_bytes": 65536, "catalog_limit": 15, "catalog_bytes": 8192,
-             "no_progress_rounds": 2}
-_MINIMUM = {"report_bytes": 512, "brief_bytes": 4096, "catalog_limit": 1, "catalog_bytes": 256,
-            "max_parallel": 0, "max_rounds": 0, "no_progress_rounds": 1}
 _COMMON = ("module_id", "version", "purpose", "output", "cost_class", "focuses")
-_QUICK = {"effort": "quick", **_DEFAULTS, "max_parallel": 0, "max_rounds": 0}
 METHOD_SPEC = "v62_public_method_spec"
 SKILL_SPEC = "research_knowledge_skill_card"
 
 
 def _policy(spec):
     effort = spec.get("research_effort", "quick")
-    if not isinstance(effort, str) or effort not in _EFFORT:
+    if not isinstance(effort, str) or effort not in harness_policy.EFFORT_PROFILES:
         raise SchemaInvalid("research_effort must be quick, medium or deep")
-    from . import harness_policy, v62_rounds
+    from . import v62_rounds
+    profile = harness_policy.EFFORT_PROFILES[effort]
     autonomous = harness_policy.enabled(spec)
-    parallel, rounds = (1, 1) if effort == "quick" and autonomous else _EFFORT[effort]
+    parallel, rounds = profile.limits(autonomous=autonomous)
     overrides = spec.get("module_policy", {})
-    if not isinstance(overrides, dict) or overrides.keys() - _MINIMUM.keys():
+    minimums = harness_policy.MODULE_POLICY_MINIMUMS
+    if not isinstance(overrides, dict) or overrides.keys() - minimums.keys():
         raise SchemaInvalid("Unknown research module policy")
     for key, value in overrides.items():
-        if type(value) is not int or value < _MINIMUM[key]:
-            raise SchemaInvalid(f"module_policy.{key} needs an integer >= {_MINIMUM[key]}")
+        if type(value) is not int or value < minimums[key]:
+            raise SchemaInvalid(f"module_policy.{key} needs an integer >= {minimums[key]}")
     if effort == "quick" and (overrides or spec.get("research_modules")) and not autonomous:
         raise SchemaInvalid("Select medium or deep effort to delegate research modules")
-    formal = (spec.get("harness_policy") == harness_policy.VERSION and effort in ("medium", "deep")
+    formal = (spec.get("harness_policy") == harness_policy.VERSION and profile.formal_rounds
               and not spec.get("historical_replay"))
-    return {"effort": effort, "max_parallel": parallel, "max_rounds": rounds, **_DEFAULTS, **overrides,
+    return {"effort": effort, "max_parallel": parallel, "max_rounds": rounds,
+            **harness_policy.MODULE_POLICY_DEFAULTS, **overrides,
             **({"round_policy": v62_rounds.FORMAL_ROUNDS} if formal else {}),
             **({"explicit_round_limit": True} if autonomous and "max_rounds" in overrides else {}),
             **({"explicit_module_calls": True} if spec.get("harness_policy") == harness_policy.VERSION else {})}
+
+
+def card_from_bundle(bundle, pin, *, capability_version=None, metric_contract=False):
+    """Single canonical method-card projection from a verified bundle dict and portable digest."""
+    method = bundle["manifest"]
+    cap = capability_version or manifest.capability_version(method)
+    return _public_card({
+        "capability_version": cap,
+        "portable_sha256": pin,
+        "applicable_domain": method.get("applicable_domain"),
+        "method": method["method_card"],
+        "inputs": manifest.ordered_input_roles(method),
+        "outputs": method["outputs"],
+        "limitations": method.get("limitations"),
+        **manifest.cost_card(method["resources"]),
+    }, metric_contract=metric_contract)
 
 
 def _declaration(plugin, key):
@@ -56,7 +69,6 @@ def _declaration(plugin, key):
 
 def for_start(spec):
     """Freeze the discovered declaration and its exact installation closure before opening a Run."""
-    from . import harness_policy
     autonomous = harness_policy.enabled(spec)
     settings = _policy(spec)
     branch_delegation = spec.get("branch_delegation", True)
@@ -81,20 +93,32 @@ def for_start(spec):
     preferred = set(_references(spec.get("plugins", [])))
     path = config.CONFIG_DIR / "workflow_packages.json"
     release = json.loads(path.read_text())
-    roots = [tuple(row["path"].split("/")) for row in release["plugins"]]
     version = v621_policy.for_start(spec)
     defaults = release.get("default_research_module_versions", {}).get(version, {})
-    loaded = loader.bootstrap(selected=roots)
+    indexed = static_catalog_index.load_valid(config.HARNESS_ROOT, config.CONFIG_DIR)
+    loaded = None
+    if indexed is not None:
+        raw_modules = [
+            ((e["module_id"], e["version"]), e["declaration"], e["plugin"], e["provider_closure"], e["declaration_sha256"])
+            for e in indexed["research_modules"]
+        ]
+    else:
+        roots = [tuple(row["path"].split("/")) for row in release["plugins"]]
+        loaded = loader.bootstrap(selected=roots)
+        raw_modules = [
+            (key, definition, goal._document(plugin.pin), plugin.pin, None)
+            for plugin in loaded.plugins.values()
+            for key, definition in plugin.contributions.research_modules.items()
+        ]
     candidates = {}
-    for plugin in loaded.plugins.values():
-        for key, definition in plugin.contributions.research_modules.items():
-            if definition.get("method_profiles") and version not in v621_policy.LIVE_SCIENCE:
-                continue
-            reference = "@".join(key)
-            if requested is None and defaults.get(key[0], key[1]) != key[1]:
-                continue
-            if (requested is None or reference in requested) and settings["effort"] in definition["efforts"]:
-                candidates.setdefault(key, []).append(plugin)
+    for key, definition, plugin_doc, closure_or_pin, decl_sha in raw_modules:
+        if definition.get("method_profiles") and version not in v621_policy.LIVE_SCIENCE:
+            continue
+        reference = "@".join(key)
+        if requested is None and defaults.get(key[0], key[1]) != key[1]:
+            continue
+        if (requested is None or reference in requested) and settings["effort"] in definition["efforts"]:
+            candidates.setdefault(key, []).append((definition, plugin_doc, closure_or_pin, decl_sha))
     ad_hoc = autonomous and settings["max_parallel"] > 0 and (requested is None or "ad_hoc@1" in requested)
     missing = set(requested or ()) - {"@".join(key) for key in candidates}
     if ad_hoc:
@@ -107,32 +131,47 @@ def for_start(spec):
     lead_source_tools = set(TOOL_NAMES) if independent_science_access or autonomous else set()
     survey = False
     for key, owners in sorted(candidates.items()):
-        selected = [p for p in owners if (p.pin.id, p.pin.version) in preferred] or owners
+        selected = [o for o in owners if (o[1]["id"], o[1]["version"]) in preferred] or owners
         if len(selected) != 1:
             raise SchemaInvalid(f"Select an exact provider in plugins for the research module {'@'.join(key)}")
-        plugin = selected[0]
-        declaration = _declaration(plugin, key)
+        definition, plugin_doc, closure_or_pin, decl_sha = selected[0]
+        declaration = _copy_schema(definition, freeze=False)
         if deep and not independent_science_access:
             lead_source_tools.update(set(declaration["tools"]).intersection(TOOL_NAMES))
         survey |= declaration.get("catalog_access") == "public_methods"
-        pins = goal._load([plugin.pin]).plugins
-        modules.append({**{k: declaration[k] for k in _COMMON}, "plugin": goal._document(plugin.pin),
-                        "provider_closure": [goal._document(p) for p in pins],
-                        "declaration_sha256": ids.sha256_of_obj(declaration)})
+        if isinstance(closure_or_pin, list):
+            closure_docs = [dict(p) for p in closure_or_pin]
+        else:
+            pins = sorted(goal._load([closure_or_pin]).plugins, key=lambda p: (p.id, p.version, p.digest))
+            closure_docs = [goal._document(p) for p in pins]
+        modules.append({**{k: declaration[k] for k in _COMMON}, "plugin": dict(plugin_doc),
+                        "provider_closure": closure_docs,
+                        "declaration_sha256": decl_sha or ids.sha256_of_obj(declaration)})
     options = capability_views.options(spec)
     discovery = spec.get("discovery_policy") == capability_views.DISCOVERY_POLICY
-    choices = _choice_cards(loaded, options) if options and not discovery else []
+    if options and not discovery:
+        choices = (_choice_cards_from_index(indexed, options)
+                   if indexed is not None else _choice_cards(loaded, options))
+    else:
+        choices = []
+    public_methods = None
+    if independent_science_access or survey:
+        if indexed is not None and (discovery or not indexed.get("builtin_unavailable")):
+            public_methods = [_copy_schema(card, freeze=False) for card in indexed["builtin_cards"]]
+        else:
+            public_methods = _release_method_cards(unavailable=[] if discovery else None)
     return {"policy": settings, "modules": modules,
             **({"ad_hoc_delegation": True, "ad_hoc_declaration": _ad_hoc_definition()} if ad_hoc else {}),
             **({"choices": choices} if choices else {}),
             **({"branch_delegation": False} if not branch_delegation else {}),
             **({"source_tools": sorted(lead_source_tools)} if lead_source_tools else {}),
             **({"lead_method_cards": True} if independent_science_access else {}),
-            **({"public_methods": _release_method_cards(unavailable=[] if discovery else None)}
-               if independent_science_access or survey else {})}
+            **({"public_methods": public_methods} if public_methods is not None else {})}
 
 
-def _release_method_card(cap, declaration, *, with_dependencies=False, with_manifest=False):
+def _release_method_card(cap, declaration, *, harness_root=None, shipped_pins=None,
+                         with_dependencies=False, with_manifest=False):
+    root = harness_root or config.HARNESS_ROOT
     bundle = json.loads(declaration.read_bytes())
     if not isinstance(bundle, dict) or not isinstance(bundle.get("manifest"), dict):
         raise VersionImmutable("The public method has no declared manifest")
@@ -141,16 +180,15 @@ def _release_method_card(cap, declaration, *, with_dependencies=False, with_mani
         if relative is not None:
             if Path(relative).is_absolute() or ".." in Path(relative).parts or not manifest.allowed_script_path(relative):
                 raise VersionImmutable("The public method references a script outside the release")
-            bundle[slot] = {"path": relative, "sha256": ids.sha256_of_file(config.HARNESS_ROOT / relative)}
+            bundle[slot] = {"path": relative, "sha256": ids.sha256_of_file(root / relative)}
     pin = shipped.portable_digest(bundle)
     method = bundle["manifest"]
     if found := manifest.domain_problems(method):
         raise SchemaInvalid("; ".join(found))
-    if shipped.pin(cap) != pin or manifest.capability_version(method) != cap:
+    expected_pin = shipped_pins.get(cap) if isinstance(shipped_pins, dict) else shipped.pin(cap)
+    if expected_pin != pin or manifest.capability_version(method) != cap:
         raise VersionImmutable("The public method metadata differs from the registered release")
-    card = _public_card({"capability_version": cap, "portable_sha256": pin, "applicable_domain": method.get("applicable_domain"),
-        "method": method["method_card"], "inputs": manifest.ordered_input_roles(method), "outputs": method["outputs"],
-        "limitations": method.get("limitations"), **manifest.cost_card(method["resources"])})
+    card = card_from_bundle(bundle, pin, capability_version=cap, metric_contract=False)
 
     if with_dependencies:
         from . import catalog_facts
@@ -161,22 +199,67 @@ def _release_method_card(cap, declaration, *, with_dependencies=False, with_mani
     return card
 
 
-def _release_method_cards(*, unavailable=None, with_dependencies=False, with_manifest=False):
+def _release_method_cards_live(*, harness_root=None, config_dir=None, unavailable=None,
+                               with_dependencies=False, with_manifest=False):
     """Keep each unverified method out of the public discovery index."""
+    root = harness_root or config.HARNESS_ROOT
+    cfg = config_dir or config.CONFIG_DIR
+    shipped_path = cfg / "shipped.json"
+    shipped_pins = (
+        json.loads(shipped_path.read_text()).get("capabilities", {})
+        if shipped_path.is_file()
+        else {}
+    )
     cards = []
     for cap, path in sorted(shipped.MANIFESTS.items()):
-        declaration = config.HARNESS_ROOT / path
+        declaration = root / path
         if not declaration.is_file():
             if unavailable is not None:
                 unavailable.append(cap)
             continue
         try:
-            cards.append(_release_method_card(cap, declaration, with_dependencies=with_dependencies, with_manifest=with_manifest))
+            cards.append(_release_method_card(
+                cap, declaration, harness_root=root, shipped_pins=shipped_pins,
+                with_dependencies=with_dependencies, with_manifest=with_manifest,
+            ))
         except (GxError, ValueError, OSError, KeyError, TypeError):
             if unavailable is None:
                 raise
             unavailable.append(cap)
     return cards
+
+
+def _release_method_cards(*, unavailable=None, with_dependencies=False, with_manifest=False):
+    return _release_method_cards_live(
+        unavailable=unavailable, with_dependencies=with_dependencies, with_manifest=with_manifest
+    )
+
+
+def _choice_cards_from_index(indexed, options):
+    """Describe PI-listed alternatives purely from the verified static catalog index (zero imports)."""
+    cards = {
+        row["capability_version"]: _copy_schema(row, freeze=False)
+        for row in indexed["builtin_cards"]
+        if row["capability_version"] in options
+    }
+    provider_refs = {
+        f"{p['pin']['id']}@{p['pin']['version']}": p["capability_refs"]
+        for p in indexed["providers"]
+        if p.get("active")
+    }
+    for row in (*indexed["active_methods"], *indexed["archived_extra_methods"]):
+        cap = row.get("capability_version")
+        owner = row.get("provider")
+        choice = options.get(cap)
+        if not choice or not owner or owner not in provider_refs or choice.get("provider", owner) != owner:
+            continue
+        if provider_refs.get(owner, {}).get(cap) == cap:
+            continue
+        if row.get("portable_sha256") != choice["digest"]:
+            continue
+        cards[cap] = _public_card(row, metric_contract=False)
+    return [dict(card, status="selectable") for cap, card in sorted(cards.items())
+            if card["portable_sha256"] == options[cap]["digest"]]
 
 
 def _choice_cards(loaded, options):
@@ -193,11 +276,7 @@ def _choice_cards(loaded, options):
             digest = shipped.portable_digest(bundle)
             if digest != choice["digest"]:
                 continue
-            method = bundle["manifest"]
-            cards[cap] = _public_card({
-                "capability_version":cap, "portable_sha256":digest, "method":method["method_card"], "applicable_domain":method.get("applicable_domain"),
-                "inputs":manifest.ordered_input_roles(method), "outputs":method["outputs"], "limitations":method.get("limitations"),
-                **manifest.cost_card(method["resources"])})
+            cards[cap] = card_from_bundle(bundle, digest, capability_version=cap, metric_contract=False)
     return [dict(card, status="selectable") for cap, card in sorted(cards.items())
             if card["portable_sha256"] == options[cap]["digest"]]
 
@@ -363,7 +442,7 @@ def _inputs(conn, run_id):
 
 def policy(conn, run_id):
     catalog = _inputs(conn, run_id).get("research_catalog")
-    pol = dict(catalog["policy"] if catalog else _QUICK)
+    pol = dict(catalog["policy"]) if catalog else harness_policy.default_module_policy("quick")
     # Honor active PI concurrency overrides (e.g. intent item_id='max_parallel' or resource_limit dict).
     active = intent.active_items(conn, run_id)
     for item_id, item in active.items():

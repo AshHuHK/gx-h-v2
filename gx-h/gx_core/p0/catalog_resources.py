@@ -10,11 +10,24 @@ from . import v62_sources
 
 
 def _method_kinds(row):
+    """Return legacy retrieval sub-kinds ('database'/'research') without keyword-appending declared cards."""
+    explicit_kind = row.get("catalog_kind")
+    if explicit_kind in {"database", "research"}:
+        return {explicit_kind}
+    if "_kinds" in row:
+        return {k for k in (row.get("_kinds") or ()) if k in {"database", "research"}}
+    explicit_cat = row.get("plugin_category")
+    if isinstance(explicit_cat, str) and explicit_cat.strip():
+        from . import catalog_taxonomy
+        norm_cat = catalog_taxonomy.normalize_plugin_category(explicit_cat)
+        if norm_cat is not None:
+            return {"database"} if norm_cat == "database" else set()
+    views = row.get("views")
+    if row.get("taxonomy_source") and isinstance(views, (list, tuple)) and views and "data_retrieval" not in views:
+        return set()
     card = row.get("method")
     family = row.get("family") or (card.get("family") if isinstance(card, dict) else "") or ""
     kind = set()
-    if row.get("catalog_kind") in {"database", "research"}:
-        kind.add(row["catalog_kind"])
     if ("archive" in family or "database" in family or family == "yeast_enzyme_evidence" or any(isinstance(o, dict) and
             o.get("acquired_material") for o in row.get("outputs", []))):
         kind.add("database")

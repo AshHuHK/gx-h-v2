@@ -16,76 +16,12 @@ INSTANCE_ID = "gx.v6.instance"
 ACTOR = "gx-v6"
 ACTIVE_TASKS = ("PENDING", "READY", "CLAIMED", "RUNNING", "BLOCKED", "RETRYABLE", "SUBMITTED", "VALIDATING")
 
-_EFFORT_COMMON_GUIDANCE = (
-    "Lead autonomously adjusts exploration volume based on the task, budget, and accumulated evidence "
-    "(adding, replacing, or stopping routes as intermediate evidence warrants). "
-    "Deterministic steps do not need repetition; converge once conclusions stabilize or additional "
-    "exploration is unlikely to change the choice. "
-    "All efforts share PI-granted permissions and budget, with no fixed tool count, channel count, or required order."
-)
-
-EFFORT_TARGETS = {
-    "quick": {
-        "multi_seed": False,
-        "beyond_top1": True,
-        "evaluate_before_filtering": True,
-        "route_coverage": "focused_primary",
-        "sampling_scale": "lean",
-    },
-    "medium": {
-        "multi_seed": True,
-        "beyond_top1": True,
-        "evaluate_before_filtering": True,
-        "route_coverage": "representative_routes",
-        "sampling_scale": "representative_diverse",
-    },
-    "deep": {
-        "multi_seed": True,
-        "beyond_top1": True,
-        "evaluate_before_filtering": True,
-        "route_coverage": "broad_routes_and_disagreement",
-        "sampling_scale": "broad_until_stable",
-    },
-}
-
-EFFORT_GUIDANCE = {
-    "quick": (
-        "PI effort=quick: prioritize obtaining the first usable direct evidence on a focused primary route; "
-        "keep branching and sampling lean unless an error or key ambiguity prevents a usable answer. "
-        "Retain multiple candidate outputs where supported and evaluate before filtering rather than pre-truncating to top-1. "
-        "Apply concrete numeric sample counts only when an explicit run asks for a specific scale. "
-        + _EFFORT_COMMON_GUIDANCE
-    ),
-    "medium": (
-        "PI effort=medium: at key choice points that affect outcomes, compare representative complementary "
-        "methods, models, or routes and retain diverse candidates rather than narrowing to top-1 only. "
-        "For strongly stochastic steps, check result stability across multiple distinct seeds. "
-        "Explore a representative batch of candidates, evaluate before filtering with task-appropriate metrics, "
-        "and carry top-performing and representatively diverse candidates forward. "
-        "When independent methods diverge in ways that affect selection, run targeted controls or ablations. "
-        "Apply explicit numeric sample-count targets only when a run explicitly requests scale. "
-        + _EFFORT_COMMON_GUIDANCE
-    ),
-    "deep": (
-        "PI effort=deep: across key choice points, achieve broader coverage of substantively distinct routes, "
-        "stochasticity, and model disagreements, and converge once accumulated evidence stabilizes. "
-        "For stochastic steps that affect conclusions, use multiple distinct seeds and broader sampling where informative. "
-        "Evaluate before filtering and carry high-scoring candidates, representatives from distinct routes, and "
-        "candidates where models clearly disagree forward rather than narrowing to top-1 only. "
-        "Combine task-appropriate metrics, consensus across independent methods, cross-seed stability, and "
-        "necessary ablations to determine under which conditions conclusions hold; apply explicit numeric floors "
-        "only when a run requests specific scale. "
-        + _EFFORT_COMMON_GUIDANCE
-    ),
-}
-
-
 def effort_guidance_for(effort_level: str | None) -> str:
-    return EFFORT_GUIDANCE.get(str(effort_level or "quick"), "")
+    return harness_policy.effort_guidance_for(effort_level)
 
 
 def effort_targets_for(effort_level: str | None) -> dict[str, int | bool | str | None]:
-    return dict(EFFORT_TARGETS.get(str(effort_level or "quick"), EFFORT_TARGETS["quick"]))
+    return harness_policy.effort_targets_for(effort_level)
 
 
 def short_consultation_guidance(*, use_native_subagent: bool, can_open_module: bool, role: str = "lead") -> str:

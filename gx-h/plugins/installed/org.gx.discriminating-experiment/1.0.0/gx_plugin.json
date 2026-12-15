@@ -1,0 +1,22 @@
+{
+  "id": "org.gx.discriminating-experiment",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "workflow",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_catalog_aliases": "discriminating experiment,model comparison,判别试验与模型比较,判别试验,模型比较,竞争假设判别",
+    "gx_capability_tags": "discriminating_experiment,model_comparison,competing_hypotheses,control_evidence,uncertainty",
+    "gx_capability_tags_zh": "判别试验,模型比较,竞争假设,对照证据,不确定性"
+  },
+  "extensions": [
+    {
+      "id": "discriminating_experiment",
+      "version": "1",
+      "contract": "research_module"
+    }
+  ],
+  "description": "Domain-neutral research module for discriminating experiments and model comparisons delivering competing predictions, control evidence, and explicit uncertainty."
+}

@@ -9,7 +9,7 @@ from .. import config, contracts
 from ..capabilities import manifest, registry, shipped
 from ..errors import SchemaInvalid, VersionImmutable
 from ..governance import assets
-from . import loader
+from . import loader, static_catalog_index
 from .catalog import Catalog, Pin
 from .selection import _references
 
@@ -40,6 +40,96 @@ def _methods(plugin):
     return loader.capability_references(plugin, plugin.contributions)
 
 
+def _select_matching_providers(
+    requested, explicit, candidate_rows, *, catalog, saved, module_providers
+):
+    """Single canonical provider selection over normalized `(pin, cap_refs, has_workflows, goal_methods)` rows."""
+    legacy = _compatibility()
+    release = json.loads((config.CONFIG_DIR / "shipped.json").read_text())
+    standalone = release.get("standalone_goal_methods", ())
+    provided = {}
+    used = set(module_providers)
+    for cap in requested:
+        matches = []
+        archived_choice = False
+        for pin, cap_refs, has_workflows, goal_methods in candidate_rows:
+            ref = cap_refs.get(cap)
+            if ref is None:
+                continue
+            if catalog.method_archived((pin.id, pin.version), cap) and saved.get(cap) != pin.digest:
+                archived_choice = archived_choice or (pin.id, pin.version) in explicit
+                continue
+            # Static workflow packages may refer to a shipped method without providing its behavior.
+            if not explicit and has_workflows and ref == cap and cap not in goal_methods:
+                continue
+            matches.append((pin, ref))
+        if not explicit:
+            matches = [(pin, ref) for pin, ref in matches if pin not in legacy or
+                       all(cand_pin != legacy[pin] for cand_pin, _ in matches)]
+        if len(matches) > 1:
+            labels = [f"{p.id}@{p.version}" for p, _ in matches]
+            raise SchemaInvalid(f"Multiple installed providers for {cap}: {', '.join(labels)}. Select an exact plugin")
+        if matches:
+            pin, _ = provided[cap] = matches[0]
+            used.add((pin.id, pin.version))
+        elif cap not in standalone and (cap in release["capabilities"] or archived_choice):
+            raise SchemaInvalid(f"No installed Goal provider for {cap}; the method needs a registered provider")
+    if set(explicit) - used:
+        raise SchemaInvalid("Selected Goal plugin supplies none of the requested capabilities: "
+                            + ", ".join("@".join(key) for key in sorted(set(explicit) - used)))
+    return provided
+
+
+def select_providers_from_index(
+    requested,
+    references,
+    *,
+    module_providers=(),
+    required_providers=None,
+    indexed=None,
+):
+    """Pure-data provider selection from the verified static catalog index (zero plugin imports).
+
+    Returns `{cap: (Pin, ref)}` on index hit, or `None` when the static index is unavailable
+    or an explicit reference requires live loader diagnostics.
+    """
+    if not isinstance(references, list):
+        raise SchemaInvalid("plugins must be a list of exact provider id@version references")
+    explicit = _references(references)
+    if not requested:
+        if set(explicit) - set(module_providers):
+            raise SchemaInvalid("Selecting a Goal provider also requires a capability grant")
+        return {}
+    doc = indexed if indexed is not None else static_catalog_index.load_valid(config.HARNESS_ROOT, config.CONFIG_DIR)
+    if doc is None:
+        return None
+    saved = required_providers or {}
+    saved_digests = {digest for digest in saved.values() if digest}
+    catalog = Catalog.current(saved_digests=saved_digests)
+    roots = explicit or catalog.keys()
+    by_key = {(p["pin"]["id"], p["pin"]["version"]): p for p in doc["providers"]}
+    by_pin = {_pin(p["pin"]): p for p in doc["providers"]}
+    failures = doc.get("failures") or {}
+    if explicit and any(key not in by_key or "@".join(key) in failures for key in explicit):
+        return None
+    candidate_pins = {}
+    for key in roots:
+        entry = by_key.get(key)
+        if entry is None:
+            continue
+        for dep in entry.get("dependency_closure") or (entry["pin"],):
+            dep_pin = _pin(dep)
+            if dep_pin in by_pin:
+                candidate_pins[dep_pin] = by_pin[dep_pin]
+    rows = [
+        (pin, entry["capability_refs"], bool(entry["has_workflows"]), entry["goal_methods"])
+        for pin, entry in candidate_pins.items()
+    ]
+    return _select_matching_providers(
+        requested, explicit, rows, catalog=catalog, saved=saved, module_providers=module_providers,
+    )
+
+
 def _discover(requested, references, *, module_providers=(), required_providers=None):
     if not isinstance(references, list):
         raise SchemaInvalid("plugins must be a list of exact provider id@version references")
@@ -50,45 +140,30 @@ def _discover(requested, references, *, module_providers=(), required_providers=
         return {}
     saved = required_providers or {}
     saved_digests = {digest for digest in saved.values() if digest}
+    selected_pins = select_providers_from_index(
+        requested, references, module_providers=module_providers, required_providers=required_providers,
+    )
+    if selected_pins is not None:
+        if not selected_pins:
+            return {}
+        winning_pins = sorted({pin for pin, _ in selected_pins.values()}, key=lambda p: (p.id, p.version))
+        loaded = loader.bootstrap(selected=winning_pins, saved_digests=saved_digests)
+        if loaded.failures:
+            raise SchemaInvalid("Requested Goal provider unavailable: " + "; ".join(loaded.failures.values()))
+        return {cap: (loaded.get(pin.id, pin.version, pin.digest), ref) for cap, (pin, ref) in selected_pins.items()}
     catalog = Catalog.current(saved_digests=saved_digests)
     roots = explicit or catalog.keys()
     available = loader.bootstrap(selected=roots, saved_digests=saved_digests)
     if explicit and available.failures:
         raise SchemaInvalid("Requested Goal provider unavailable: " + "; ".join(available.failures.values()))
-    legacy = _compatibility()
-    release = json.loads((config.CONFIG_DIR / "shipped.json").read_text())
-    standalone = release.get("standalone_goal_methods", ())
-    provided = {}
-    used = set(module_providers)
-    for cap in requested:
-        matches = []
-        archived_choice = False
-        for pkg in available.plugins.values():
-            ref = _methods(pkg).get(cap)
-            if ref is None:
-                continue
-            if catalog.method_archived((pkg.pin.id, pkg.pin.version), cap) and saved.get(cap) != pkg.pin.digest:
-                archived_choice = archived_choice or (pkg.pin.id, pkg.pin.version) in explicit
-                continue
-            # Static workflow packages may refer to a shipped method without providing its behavior.
-            if not explicit and pkg.contributions.workflows and ref == cap and cap not in pkg.contributions.goal_methods:
-                continue
-            matches.append((pkg, ref))
-        if not explicit:
-            matches = [(pkg, ref) for pkg, ref in matches if pkg.pin not in legacy or
-                       all(candidate.pin != legacy[pkg.pin] for candidate, _ in matches)]
-        if len(matches) > 1:
-            labels = [f"{p.pin.id}@{p.pin.version}" for p, _ in matches]
-            raise SchemaInvalid(f"Multiple installed providers for {cap}: {', '.join(labels)}. Select an exact plugin")
-        if matches:
-            pkg, _ = provided[cap] = matches[0]
-            used.add((pkg.pin.id, pkg.pin.version))
-        elif cap not in standalone and (cap in release["capabilities"] or archived_choice):
-            raise SchemaInvalid(f"No installed Goal provider for {cap}; the method needs a registered provider")
-    if set(explicit) - used:
-        raise SchemaInvalid("Selected Goal plugin supplies none of the requested capabilities: "
-                            + ", ".join("@".join(key) for key in sorted(set(explicit) - used)))
-    return provided
+    rows = [
+        (pkg.pin, _methods(pkg), bool(pkg.contributions.workflows), pkg.contributions.goal_methods)
+        for pkg in available.plugins.values()
+    ]
+    selected = _select_matching_providers(
+        requested, explicit, rows, catalog=catalog, saved=saved, module_providers=module_providers,
+    )
+    return {cap: (available.plugins[pin], ref) for cap, (pin, ref) in selected.items()}
 
 
 def for_start(ctx, requested, references, *, module_catalog=None, required_providers=None):

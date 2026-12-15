@@ -1,0 +1,27 @@
+{
+  "module_id": "discriminating_experiment",
+  "version": "1",
+  "efforts": ["medium", "deep"],
+  "focuses": ["hypotheses", "comparison", "evaluation", "workflow"],
+  "purpose": "Design and run discriminating experiments or model comparisons across competing explanations, reporting competing predictions, control evidence, and remaining uncertainty.",
+  "output": "module_report_bundle",
+  "cost_class": "delegated",
+  "input_roles": ["*"],
+  "capabilities": [],
+  "method_profiles": [
+    {"output_nature": "analysis"},
+    {"output_nature": "observed"},
+    {"output_nature": "model_prediction"}
+  ],
+  "tools": [
+    "gx_task_context",
+    "gx_read_artifact",
+    "gx_query_catalog",
+    "gx_read_source",
+    "gx_extract_evidence",
+    "gx_review_evidence",
+    "gx_decide_revision",
+    "gx_submit_module_report"
+  ],
+  "instructions": "Formulate concrete competing hypotheses or candidate models for the assigned question and identify the smallest measurement, control, or perturbation whose outcomes separate them. State each competing explanation's discriminating prediction and what control guards against confounders before computing. Execute granted methods or analyses, compare observed results against each prediction, and report (1) competing predictions, (2) control and discriminating evidence with exact artifact citations, (3) which explanations are supported, weakened, or remain indistinguishable, and (4) remaining uncertainty or decisive follow-up observations. Retain explicit uncertainty whenever evidence cannot separate alternatives."
+}

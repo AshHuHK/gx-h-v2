@@ -451,6 +451,10 @@
     {
       "path": "org.gx.knowledge.macrocycle-design-playbook/2.3.0",
       "sha256": "ea549a01a3edb6995b03f3dc0904a72cfbe07550177924d94c0cdb7faf8c52f7"
+    },
+    {
+      "path": "org.gx.discriminating-experiment/1.0.0",
+      "sha256": "f897ff1f81fff6ed59b4d93ef0282a06352ae237fe9e30eada1150111aa1681a"
     }
   ],
   "archived_methods": {
@@ -1309,7 +1313,8 @@
       "data_inventory": "3",
       "method_workflow_survey": "2",
       "scholarly_page_investigation": "2",
-      "publication_discovery": "2"
+      "publication_discovery": "2",
+      "discriminating_experiment": "1"
     },
     "gx.evidence/6.2.3": {
       "data_inventory": "3"

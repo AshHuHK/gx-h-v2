@@ -10,7 +10,7 @@ from .. import config
 from ..artifacts import ArtifactService
 from ..capabilities import input_domain, manifest, shipped
 from ..errors import GxError, SchemaInvalid, ScopeDenied
-from ..plugins import goal, loader
+from ..plugins import goal, loader, static_catalog_index
 from ..plugins.author_api import _copy_schema
 from ..plugins.catalog import Catalog
 from . import capability_views, catalog_facts, catalog_resources, catalog_taxonomy, catalog_terms, harness_policy, intent, method_health, module_methods, v62_catalog
@@ -243,12 +243,9 @@ def _compact_env_readiness(readiness: dict | None) -> dict | None:
 
 
 def _snapshot(*, include_archived=False):
-    paths = [config.CONFIG_DIR / name for name in ("workflow_packages.json", "shipped.json", "method_card_taxonomy.json")]
-    revisions = tuple(
-        (p.stat().st_ino, p.stat().st_size, p.stat().st_mtime_ns) if p.is_file() else (0, 0, 0)
-        for p in paths
-    )
-    return _installed(config.HARNESS_ROOT, config.CONFIG_DIR, revisions, include_archived)
+    inv_key = static_catalog_index.compute_invalidation_key(config.HARNESS_ROOT, config.CONFIG_DIR)
+    idx_stat = static_catalog_index.index_stat_key(config.CONFIG_DIR)
+    return _installed(config.HARNESS_ROOT, config.CONFIG_DIR, (inv_key, idx_stat), include_archived)
 
 
 def _split_tags(value):
@@ -275,16 +272,14 @@ def _method_tag_values(method, key):
     return list(dict.fromkeys(values))
 
 
-@lru_cache(maxsize=4)
-def _installed(root, directory, revisions, include_archived=False):
+def _compile_from_registry(root, directory, packages, catalog, *, include_archived=False):
+    """Single canonical compilation path for installed catalog cards (shared by static index & live fallback)."""
     from ..capabilities import contract as capability_contract
 
-    path = directory / "workflow_packages.json"
-    catalog = Catalog(root / "plugins" / "installed", path, include_archived=include_archived)
-    packages = loader.bootstrap(catalog.root, path, catalog.keys(), saved_digests=catalog.archived_digests)
     unavailable = ["@".join(key) for key in packages.failures]
-    builtin_cards = v62_catalog._release_method_cards(
-        unavailable=unavailable, with_dependencies=True, with_manifest=True
+    builtin_cards = v62_catalog._release_method_cards_live(
+        harness_root=root, config_dir=directory, unavailable=unavailable,
+        with_dependencies=True, with_manifest=True,
     )
     builtin_manifests = {
         c["capability_version"]: c.pop("_manifest", None) for c in builtin_cards
@@ -319,7 +314,7 @@ def _installed(root, directory, revisions, include_archived=False):
             skill_row = dict(card, provider=provider, provider_sha256=package.pin.digest, digest=package.pin.digest, kind="skill",
                              status="available", use="knowledge_only", execution_granted=False,
                              views=["workflow"], resource_form="knowledge_playbook",
-                             executable_workflow=False, linked_knowledge=True,
+                             linked_knowledge=True,
                              collections=collections, aliases=aliases,
                              gx_capability_tags=skill_tags, gx_capability_tags_zh=skill_tags_zh,
                              capability_tags=list(dict.fromkeys([*skill_tags, *skill_tags_zh])))
@@ -327,6 +322,8 @@ def _installed(root, directory, revisions, include_archived=False):
                 merged_views = list(dict.fromkeys(["workflow", *(skill_tax.get("views") or ())]))
                 skill_row.update(skill_tax)
                 skill_row["views"] = merged_views
+            s_views, s_cat, _ = catalog_taxonomy.classify_contribution(skill_row)
+            skill_row.update(views=s_views, plugin_category=s_cat)
             skills.append(skill_row)
         for cap, ref in goal._methods(package).items():
             archived = catalog.method_archived((package.pin.id, package.pin.version), cap)
@@ -341,7 +338,7 @@ def _installed(root, directory, revisions, include_archived=False):
             if cap == ref:
                 if cap not in builtins or (package.contributions.workflows and cap not in package.contributions.goal_methods):
                     continue
-                card = builtins[cap]
+                card = dict(builtins[cap])
                 method_manifest = builtin_manifests.get(cap)
             else:
                 try:
@@ -349,12 +346,10 @@ def _installed(root, directory, revisions, include_archived=False):
                     method_manifest = bundle["manifest"]
                     method_tags = _method_tag_values(method_manifest, "gx_capability_tags")
                     method_tags_zh = _method_tag_values(method_manifest, "gx_capability_tags_zh")
-                    card = v62_catalog._public_card({
-                        "capability_version": cap, "portable_sha256": shipped.portable_digest(bundle),
-                        "method": method_manifest["method_card"], "inputs": manifest.ordered_input_roles(method_manifest), "outputs": method_manifest["outputs"],
-                        "limitations": method_manifest.get("limitations"), "applicable_domain": method_manifest.get("applicable_domain"),
-                        **manifest.cost_card(method_manifest["resources"]),
-                    }, metric_contract=True)
+                    card = v62_catalog.card_from_bundle(
+                        bundle, shipped.portable_digest(bundle),
+                        capability_version=cap, metric_contract=True,
+                    )
                     # A legacy descriptive domain may have an executable validator in the
                     # same signed release. Retain the pin, never a second table of pairs.
                     legacy = method_manifest["method_card"].get("applicable_domain")
@@ -444,6 +439,13 @@ def _installed(root, directory, revisions, include_archived=False):
                     row_entry["gx_capability_tags_zh"] = list(dict.fromkeys([*row_entry["gx_capability_tags_zh"], *extra_tags_zh]))
                 if extra_tags or extra_tags_zh:
                     row_entry["capability_tags"] = list(dict.fromkeys([*row_entry["gx_capability_tags"], *row_entry["gx_capability_tags_zh"]]))
+            # Single-pass contribution-level classification: compute retrieval sub-kinds BEFORE
+            # attaching inferred plugin_category so declared cards never receive keyword appends.
+            row_entry["_kinds"] = sorted({"method"} | catalog_resources._method_kinds(row_entry))
+            m_views, m_cat, _ = catalog_taxonomy.classify_contribution(
+                {**row_entry, "kind": "method", "reference": cap}
+            )
+            row_entry.update(views=m_views, plugin_category=m_cat)
             rows.append(row_entry)
             provided.add(cap)
     for cap, card in builtins.items():
@@ -457,13 +459,54 @@ def _installed(root, directory, revisions, include_archived=False):
                 bm_slots = [{"role": r, "order": idx, "required": True, "optional": False}
                             for idx, r in enumerate(card.get("inputs", ()))]
                 bm_grouped = None
-            rows.append(dict(card, provider=None, collections=[], aliases=[],
-                             input_slot_specs=bm_slots,
-                             **({"grouped_inputs": bm_grouped} if bm_grouped is not None else {}),
-                             gx_capability_tags=[], gx_capability_tags_zh=[], capability_tags=[]))
+            b_row = dict(card, provider=None, collections=[], aliases=[],
+                         input_slot_specs=bm_slots,
+                         **({"grouped_inputs": bm_grouped} if bm_grouped is not None else {}),
+                         gx_capability_tags=[], gx_capability_tags_zh=[], capability_tags=[])
+            b_row["_kinds"] = sorted({"method"} | catalog_resources._method_kinds(b_row))
+            b_views, b_cat, _ = catalog_taxonomy.classify_contribution(
+                {**b_row, "kind": "method", "reference": cap}
+            )
+            b_row.update(views=b_views, plugin_category=b_cat)
+            rows.append(b_row)
     methods = sorted(rows, key=lambda row: (_version_order(row["capability_version"]), _version_order(row["provider"] or "")))
     skills.sort(key=lambda row: (_version_order(row["reference"]), _version_order(row.get("provider") or "")))
     return _InstalledCatalog(tuple(methods), tuple(unavailable), tuple(skills))
+
+
+def _from_static_index(indexed, *, include_archived=False):
+    if not include_archived:
+        return _InstalledCatalog(
+            tuple(indexed["active_methods"]),
+            tuple(indexed["active_unavailable"]),
+            tuple(indexed["active_skills"]),
+        )
+    excluded = {tuple(item) for item in indexed.get("full_excluded_active_methods") or ()}
+    merged_methods = [
+        m for m in indexed["active_methods"]
+        if not excluded or static_catalog_index._method_row_identity(m) not in excluded
+    ]
+    merged_methods.extend(indexed["archived_extra_methods"])
+    merged_methods.sort(key=lambda row: (_version_order(row["capability_version"]), _version_order(row["provider"] or "")))
+    merged_skills = [*indexed["active_skills"], *indexed["archived_extra_skills"]]
+    merged_skills.sort(key=lambda row: (_version_order(row["reference"]), _version_order(row.get("provider") or "")))
+    return _InstalledCatalog(
+        tuple(merged_methods),
+        tuple(indexed["full_unavailable"]),
+        tuple(merged_skills),
+    )
+
+
+@lru_cache(maxsize=8)
+def _installed(root, directory, cache_key, include_archived=False):
+    inv_key = cache_key[0] if isinstance(cache_key, tuple) and cache_key else None
+    indexed = static_catalog_index.load_valid(root, directory, expected_key=inv_key)
+    if indexed is not None:
+        return _from_static_index(indexed, include_archived=include_archived)
+    path = directory / "workflow_packages.json"
+    catalog = Catalog(root / "plugins" / "installed", path, include_archived=include_archived)
+    packages = loader.bootstrap(catalog.root, path, catalog.keys(), saved_digests=catalog.archived_digests)
+    return _compile_from_registry(root, directory, packages, catalog, include_archived=include_archived)
 
 
 # Bidirectional Simplified/Traditional CJK folding table (Traditional -> canonical Simplified).
@@ -1093,11 +1136,13 @@ def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None, pr
         row["_bound_manifest_digest"] = (active.get(key) or opening.get(key) or {}).get("manifest_sha256")
         row["_bound_provider_digest"] = ((active[key].get("plugin") or {}).get("sha256") if granted
                                          else card.get("provider_sha256"))
-        row["_kinds"] = {"method"} | catalog_resources._method_kinds(card)
-        row["views"] = catalog_taxonomy.infer_fallback_views(row)
-        if row.get("resource_form") == "knowledge_guide":
-            row["executable_workflow"] = False
-            row["linked_knowledge"] = True
+        row["_kinds"] = (
+            set(card["_kinds"])
+            if "_kinds" in card
+            else ({"method"} | catalog_resources._method_kinds(card))
+        )
+        if not row.get("views"):
+            row["views"] = catalog_taxonomy.infer_fallback_views(row)
         row["_spec"] = detail
         yield row
 
@@ -1135,7 +1180,7 @@ def _input_roles(row):
     return result
 
 
-def _input_status(row, materials, facts):
+def _input_status(row, materials, facts, *, allow_dynamic_validator=False):
     roles = _input_roles(row)
     slot_specs = row.get("input_slot_specs") or []
     optional_set = {s["role"] for s in slot_specs if isinstance(s, dict) and s.get("optional")}
@@ -1189,22 +1234,31 @@ def _input_status(row, materials, facts):
     assigned = {role: next(iter(refs)) for role, refs in candidates.items() if len(refs) == 1}
     if not domain:
         absent = [role for role in roles if role not in assigned]
-        matched = {"status":"unknown", "missing":absent, "basis":"signed_provider_validator"}
-        if not absent:
-            from . import v6_method_context
-            cap = row["reference"]
-            refs = [assigned[role] for role in roles]
-            ctx = v6_method_context.MethodContext(facts.artifacts.conn, facts.run_id, refs)
-            try:
-                validator = goal._provider({"plugin":pin}).contributions.goal_methods[cap].validate
-                v6_method_context.invoke(validator, ctx, cap, refs, row.get("parameter_defaults") or {}, producers={})
-            except SchemaInvalid as exc:
-                matched.update(status="unsupported", reason=str(exc))
-            except (GxError, OSError, KeyError) as exc:
-                matched.update(reason=str(exc))
-            else:
-                matched.update(status="supported")
-        return {**result, "domain":matched}
+        if absent:
+            return {**result, "domain": {"status": "unknown", "missing": absent, "basis": "signed_provider_validator"}}
+        if not allow_dynamic_validator:
+            # Static index listing/detail never imports plugin validators; report unverified
+            # rather than assuming support. Dynamic validation runs explicitly or on legacy detail.
+            return {**result, "domain": {
+                "status": "unknown",
+                "reason": "unverified_dynamic_validator",
+                "basis": "static_declaration_only",
+            }}
+        matched = {"status": "unknown", "missing": absent, "basis": "signed_provider_validator"}
+        from . import v6_method_context
+        cap = row["reference"]
+        refs = [assigned[role] for role in roles]
+        ctx = v6_method_context.MethodContext(facts.artifacts.conn, facts.run_id, refs)
+        try:
+            validator = goal._provider({"plugin": pin}).contributions.goal_methods[cap].validate
+            v6_method_context.invoke(validator, ctx, cap, refs, row.get("parameter_defaults") or {}, producers={})
+        except SchemaInvalid as exc:
+            matched.update(status="unsupported", reason=str(exc))
+        except (GxError, OSError, KeyError) as exc:
+            matched.update(reason=str(exc))
+        else:
+            matched.update(status="supported")
+        return {**result, "domain": matched}
     matched = input_domain.assess(domain, assigned, facts)
     return {**result, "domain": {**matched, "basis": "unambiguous_role_candidates"}}
 
@@ -1563,31 +1617,16 @@ def _annotate_row_views_and_workflow(
     module_instances=None,
     scope_info=None,
 ):
-    """Attach canonical quick views, per-contribution 5-category taxonomy, workflow flags, and unified entry_action."""
+    """Attach canonical classification once, compute entry_action, and derive workflow flags strictly from it."""
     kind = row.get("kind")
-    if not row.get("views"):
-        row["views"] = catalog_taxonomy.infer_fallback_views(row)
-    plugin_cat = catalog_taxonomy.infer_plugin_category(row)
-    row["plugin_category"] = plugin_cat
-    row["plugin_category_zh"] = catalog_taxonomy.PLUGIN_CATEGORY_LABELS_ZH[plugin_cat]
-    if kind == "recipe":
-        from . import v6_recipes
-        # A compatible recipe can appear after this thread's tools were frozen.
-        tools_allow = available_tools is None or v6_recipes.INSTANTIATE in available_tools
-        allowed = scope == "run" and can_instantiate_recipe and tools_allow and row["status"] == "available"
-        row.update(executable_workflow=allowed, execution_granted=allowed, linked_knowledge=False)
-        if allowed:
-            row["runnable_entry"] = v6_recipes.INSTANTIATE
-        else:
-            row.pop("runnable_entry", None)
-        if row["status"] != "shareable_suggest_lead":
-            row.pop("entry", None)
-    elif kind == "skill" or row.get("resource_form") == "knowledge_guide":
-        row["executable_workflow"] = False
-        row["linked_knowledge"] = True
-        if row.get("resource_form") == "knowledge_guide":
-            row["execution_granted"] = False
-    row["entry_action"] = _project_entry_action(
+    if not (row.get("views") and row.get("plugin_category")):
+        views, plugin_cat, plugin_cat_zh = catalog_taxonomy.classify_contribution(row)
+        row["views"] = views
+        row["plugin_category"] = plugin_cat
+        row["plugin_category_zh"] = plugin_cat_zh
+    else:
+        row["plugin_category_zh"] = catalog_taxonomy.PLUGIN_CATEGORY_LABELS_ZH[row["plugin_category"]]
+    action = _project_entry_action(
         row,
         scope,
         can_instantiate_recipe=can_instantiate_recipe,
@@ -1596,10 +1635,26 @@ def _annotate_row_views_and_workflow(
         module_instances=module_instances,
         scope_info=scope_info,
     )
+    row["entry_action"] = action
+    if kind == "recipe":
+        allowed = bool(action.get("callable")) and action.get("action") == "preview_then_adopt"
+        row.update(executable_workflow=allowed, execution_granted=allowed, linked_knowledge=False)
+        if allowed and action.get("entry_tool"):
+            row["runnable_entry"] = action["entry_tool"]
+        else:
+            row.pop("runnable_entry", None)
+        if action.get("action") != "suggest_to_lead":
+            row.pop("entry", None)
+    elif kind == "skill" or row.get("resource_form") == "knowledge_guide":
+        row["executable_workflow"] = bool(action.get("callable"))
+        row["linked_knowledge"] = True
+        if row.get("resource_form") == "knowledge_guide":
+            row["execution_granted"] = False
     return row
 
 
-def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, available_tools=None):
+def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, available_tools=None,
+          validate_domain=None):
     scope = brief.get("scope", "")
     if scope != "run" and not scope.startswith("module:"):
         raise ScopeDenied("This task has no discovery grant")
@@ -1843,12 +1898,13 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                     rsi_hints = list(res.get("hints") or ())
             except Exception:
                 rsi_hints = []
+        allow_dyn_detail = (not current) if validate_domain is None else bool(validate_domain)
         return {**revision, **facts_view, **extra_meta, **version_facts,
                 "kind": row["kind"], "reference": row["reference"], "spec": spec, "status": row["status"],
                 "execution_granted": row.get("execution_granted", row["status"] == "available"), "provider": row.get("provider"),
                 **({"installation_status": row["installation_status"],
                     "environment_readiness": env_readiness,
-                    "input_coverage": _input_status(row, materials, facts)}
+                    "input_coverage": _input_status(row, materials, facts, allow_dynamic_validator=allow_dyn_detail)}
                    if row["kind"] == "method" else {}),
                 **({"dispatch_example": dispatch_example} if dispatch_example is not None else {}),
                 **({"dispatch_preview": dispatch_preview} if dispatch_preview is not None else {}),
@@ -1898,7 +1954,11 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 if _fold(requested) in supplied:
                     matched_outputs.setdefault(requested, []).append({"output": name, **evidence})
         missing = [v for v in required if v not in matched_outputs]
-        input_cov = _input_status(row, materials, facts) if row["kind"] == "method" else {}
+        input_cov = (
+            _input_status(row, materials, facts, allow_dynamic_validator=False)
+            if row["kind"] == "method"
+            else {}
+        )
         domain_fit = input_cov.get("domain", {}).get("status")
         summary = {key: row[key] for key in (
             "reference", "kind", "category", "plugin_category", "plugin_category_zh", "status", "digest", "provider",

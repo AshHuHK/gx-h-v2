@@ -30,7 +30,15 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     verify = actions.add_parser("verify", help="Load the exact versions and their dependencies")
     verify.add_argument("plugins", nargs="*", metavar="ID@VERSION")
     verify.add_argument("--catalog", action="store_true", help="Also run full release catalog invariants")
-    actions.add_parser("verify-catalog", help="Verify full release catalog, routing, site policy, and package invariants")
+    verify_cat = actions.add_parser(
+        "verify-catalog",
+        help="Verify full release catalog, routing, site policy, and package invariants",
+    )
+    verify_cat.add_argument(
+        "--write-index",
+        action="store_true",
+        help="Regenerate and atomically write config/static_catalog_index.json after invariants pass",
+    )
     group.set_defaults(deployment_handler=run)
 
 
@@ -222,8 +230,30 @@ def run(args):
     elif args.action == "list":
         result = {"plugins": json.loads(catalog.read_bytes()).get("plugins", [])}
     elif args.action == "verify-catalog":
-        from . import catalog_invariants
-        result = catalog_invariants.release_catalog_report(config_dir=config.CONFIG_DIR, install_root=root)
+        from . import catalog_invariants, static_catalog_index
+        write_idx = bool(getattr(args, "write_index", False))
+        result = catalog_invariants.release_catalog_report(
+            config_dir=config.CONFIG_DIR,
+            install_root=root,
+            return_registry=write_idx,
+        )
+        reg_all = result.pop("_registry", None)
+        if write_idx:
+            # Allow refreshing a stale index as long as all other release invariants passed.
+            other_problems = [
+                p for p in result["problems"]
+                if not p.startswith(f"{static_catalog_index.INDEX_FILENAME}:")
+            ]
+            if not other_problems and reg_all is not None:
+                fresh_doc = static_catalog_index.build_index(
+                    config.HARNESS_ROOT, config.CONFIG_DIR, install_root=root, registry=reg_all,
+                )
+                out_path = static_catalog_index.write_index(fresh_doc, config_dir=config.CONFIG_DIR)
+                result["problems"] = []
+                result["ok"] = True
+                result["checked"]["static_catalog_index"] = "written"
+                result["static_catalog_index_path"] = str(out_path)
+                result["static_catalog_invalidation_key"] = fresh_doc["invalidation_key"]
         failed = not result["ok"]
     else:
         from .loader import bootstrap

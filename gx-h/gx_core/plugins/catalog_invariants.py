@@ -13,7 +13,7 @@ from typing import Any
 
 from .. import config
 from ..p0 import capability_views, catalog_taxonomy
-from . import loader
+from . import loader, static_catalog_index
 from .catalog import Catalog, Pin
 
 PLUGIN_TAXONOMY_SCHEMA = "gx.plugin_catalog_taxonomy/1"
@@ -174,6 +174,7 @@ def release_catalog_report(
     install_root: Path | None = None,
     check_new_knowledge_pins: Iterable[str] | None = None,
     strict_taxonomy_packages: Iterable[str] | None = None,
+    return_registry: bool = False,
 ) -> dict[str, Any]:
     """Run all release-level catalog, routing, site-policy, and taxonomy invariants.
 
@@ -460,7 +461,33 @@ def release_catalog_report(
                     f"knowledge skill {skill_ref!r} (pre-5C single-version): contains governed version pins {hits}"
                 )
 
-    return {
+    # --- 5. Static catalog index verification (read-only; verifies key & content when present) ---
+    idx_file = static_catalog_index.index_path(cfg)
+    harness_root = root.parent.parent if (root.name == "installed" and root.parent.name == "plugins") else config.HARNESS_ROOT
+    static_index_status = "absent"
+    if idx_file.is_file():
+        expected_key = static_catalog_index.compute_invalidation_key(harness_root, cfg, install_root=root)
+        loaded_idx = static_catalog_index.load_valid(harness_root, cfg, install_root=root, expected_key=expected_key)
+        if loaded_idx is None:
+            static_index_status = "stale_or_invalid"
+            problems.append(
+                f"{static_catalog_index.INDEX_FILENAME}: stale or invalid against current release inputs "
+                "(regenerate via `gx-p0 plugin verify-catalog --write-index`)"
+            )
+        else:
+            fresh_idx = static_catalog_index.build_index(
+                harness_root, cfg, install_root=root, registry=reg_all,
+            )
+            if loaded_idx != fresh_idx:
+                static_index_status = "content_drift"
+                problems.append(
+                    f"{static_catalog_index.INDEX_FILENAME}: content differs from verified release packages "
+                    "(regenerate via `gx-p0 plugin verify-catalog --write-index`)"
+                )
+            else:
+                static_index_status = "valid"
+
+    report: dict[str, Any] = {
         "ok": not problems,
         "problems": problems,
         "advisories": advisories,
@@ -470,8 +497,12 @@ def release_catalog_report(
             "active_skills": len(active_skill_docs),
             "strict_taxonomy_packages": sorted(checked_strict_pkgs),
             "checked_knowledge_skills": enforced_skills,
+            "static_catalog_index": static_index_status,
         },
     }
+    if return_registry:
+        report["_registry"] = reg_all
+    return report
 
 
 def release_catalog_problems(

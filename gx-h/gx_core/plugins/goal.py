@@ -112,20 +112,43 @@ def select_providers_from_index(
     if doc is None:
         return None
     roots = explicit or catalog.keys()
+    visible_keys = set(catalog.keys())
+    expected_keys = set(explicit)
     by_key = {(p["pin"]["id"], p["pin"]["version"]): p for p in doc["providers"]}
-    by_pin = {_pin(p["pin"]): p for p in doc["providers"]}
     failures = doc.get("failures") or {}
-    if explicit and any(key not in by_key or "@".join(key) in failures for key in explicit):
+    if explicit and any(key not in by_key or key not in visible_keys or "@".join(key) in failures for key in explicit):
         return None
     candidate_pins = {}
+
+    def _plan_root(root_key):
+        batch = {}
+        seen = set()
+
+        def _visit(key):
+            if key in seen:
+                return True
+            if key not in by_key or key not in visible_keys or "@".join(key) in failures:
+                return False
+            seen.add(key)
+            entry = by_key[key]
+            batch[_pin(entry["pin"])] = entry
+            for dep in entry.get("dependencies") or ():
+                dep_key = (dep["id"], dep["version"])
+                # Exact same visibility rule as loader._Planner (loader.py:191-199).
+                if not dep.get("optional") or dep_key in visible_keys or dep_key in expected_keys:
+                    if not _visit(dep_key):
+                        return False
+            return True
+
+        return batch if _visit(root_key) else None
+
     for key in roots:
-        entry = by_key.get(key)
-        if entry is None:
+        planned = _plan_root(key)
+        if planned is None:
+            if explicit:
+                return None
             continue
-        for dep in entry.get("dependency_closure") or (entry["pin"],):
-            dep_pin = _pin(dep)
-            if dep_pin in by_pin:
-                candidate_pins[dep_pin] = by_pin[dep_pin]
+        candidate_pins.update(planned)
     rows = [
         (pin, entry["capability_refs"], bool(entry["has_workflows"]), entry["goal_methods"])
         for pin, entry in candidate_pins.items()
@@ -240,14 +263,17 @@ def _provider(row):
     return _restore(config.HARNESS_ROOT, config.CONFIG_DIR, owner, closure or None, adapter)[0]
 
 
-def dependency_closure(loaded_plugins, root_plugin):
-    """Return the transitive closure of `root_plugin` within `loaded_plugins` (single source for runtime & publish verify)."""
+def dependency_closure(loaded_plugins, root_plugin, *, visible_keys=None):
+    """Return the transitive closure of `root_plugin` within `loaded_plugins` (obeying loader.py optional visibility)."""
     seen = {}
     def visit(plugin):
         if plugin.pin in seen:
             return
         seen[plugin.pin] = plugin
-        for dep in plugin.manifest.dependencies:
+        for dep in sorted(plugin.manifest.dependencies, key=lambda item: (item.id, item.version)):
+            dep_key = (dep.id, dep.version)
+            if visible_keys is not None and dep.optional and dep_key not in visible_keys:
+                continue
             candidate = next(
                 (p for p in loaded_plugins
                  if p.pin.id == dep.id and p.pin.version == dep.version),

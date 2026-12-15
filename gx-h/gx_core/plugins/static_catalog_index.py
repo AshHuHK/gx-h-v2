@@ -33,7 +33,7 @@ from ..domain import ids
 from .catalog import package_digest
 
 SCHEMA_VERSION = "gx.static_catalog_index/1"
-PROJECTION_VERSION = 1
+PROJECTION_VERSION = 2
 INDEX_FILENAME = "static_catalog_index.json"
 RELEASE_PIN_KEY = "static_catalog_index"
 _HEX64 = re.compile(r"[a-f0-9]{64}")
@@ -47,8 +47,8 @@ _CONFIG_KEY_FILES = (
 )
 
 _CACHE_LOCK = threading.RLock()
-# (str(pkg_root), rel_path) -> (verified_package_sha256, stat_tree_signature)
-_VERIFIED_PACKAGES: dict[tuple[str, str], tuple[str, tuple[Any, ...]]] = {}
+# (str(pkg_root), rel_path) -> (verified_package_sha256, physical_root_sig, stat_tree_signature)
+_VERIFIED_PACKAGES: dict[tuple[str, str], tuple[str, tuple[Any, ...], tuple[Any, ...]]] = {}
 # (str(harness_root), str(config_dir)) -> (idx_bytes_sha256, invalidation_key, parsed_doc)
 _LOADED_INDEX_DOCS: dict[tuple[str, str], tuple[str, str, dict[str, Any]]] = {}
 
@@ -92,13 +92,35 @@ def index_path(config_dir: Path | None = None) -> Path:
     return (config_dir or config.CONFIG_DIR) / INDEX_FILENAME
 
 
-def index_stat_key(config_dir: Path | None = None) -> tuple[int, int, int]:
+def index_stat_key(config_dir: Path | None = None) -> tuple[int, int, int, int]:
     path = index_path(config_dir)
     try:
-        st = path.stat()
-        return (st.st_ino, st.st_size, st.st_mtime_ns)
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return (0, 0, 0, 0)
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
     except OSError:
-        return (0, 0, 0)
+        return (0, 0, 0, 0)
+
+
+def _physical_root_signature(path: Path) -> tuple[Any, ...] | None:
+    """Verify every ancestor component from anchor to `path` is a real directory (matching catalog._physical_directory)."""
+    try:
+        physical = Path(os.path.abspath(path))
+        cur = Path(physical.anchor)
+        st_anchor = os.lstat(cur)
+        if stat.S_ISLNK(st_anchor.st_mode) or not stat.S_ISDIR(st_anchor.st_mode):
+            return None
+        sig: list[tuple[Any, ...]] = [(physical.anchor, st_anchor.st_dev, st_anchor.st_ino, st_anchor.st_mode)]
+        for part in physical.parts[1:]:
+            cur = cur / part
+            st_part = os.lstat(cur)
+            if stat.S_ISLNK(st_part.st_mode) or not stat.S_ISDIR(st_part.st_mode):
+                return None
+            sig.append((part, st_part.st_dev, st_part.st_ino, st_part.st_mode))
+        return tuple(sig)
+    except OSError:
+        return None
 
 
 def _stat_package_tree(pkg_dir: Path, *, root: Path | None = None) -> tuple[Any, ...] | None:
@@ -106,9 +128,6 @@ def _stat_package_tree(pkg_dir: Path, *, root: Path | None = None) -> tuple[Any,
     try:
         if root is not None:
             cur = Path(os.path.abspath(root))
-            st_root = os.lstat(cur)
-            if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
-                return None
             rel_parts = Path(os.path.abspath(pkg_dir)).relative_to(cur).parts
             for part in rel_parts[:-1]:
                 cur = cur / part
@@ -168,6 +187,10 @@ def _packages_integrity_ok(
     else:
         targets = sorted(expected)
 
+    root_sig = _physical_root_signature(pkg_root)
+    if root_sig is None:
+        return False
+
     root_key = os.path.abspath(pkg_root)
     for rel in targets:
         want_sha = expected[rel]
@@ -182,7 +205,7 @@ def _packages_integrity_ok(
         cache_key = (root_key, rel)
         with _CACHE_LOCK:
             cached = _VERIFIED_PACKAGES.get(cache_key)
-        if cached is not None and cached[0] == want_sha and cached[1] == sig:
+        if cached is not None and cached[0] == want_sha and cached[1] == root_sig and cached[2] == sig:
             continue
         try:
             actual = package_digest(pkg_dir)
@@ -195,7 +218,7 @@ def _packages_integrity_ok(
                 _VERIFIED_PACKAGES.pop(cache_key, None)
             return False
         with _CACHE_LOCK:
-            _VERIFIED_PACKAGES[cache_key] = (want_sha, sig)
+            _VERIFIED_PACKAGES[cache_key] = (want_sha, root_sig, sig)
     return True
 
 
@@ -206,10 +229,13 @@ def package_tree_signature(
     install_root: Path | None = None,
     include_archived: bool = False,
 ) -> str:
-    """Lightweight stat fingerprint over registered package trees for live-fallback cache invalidation."""
+    """Lightweight stat fingerprint over physical install root and registered package trees."""
     root = harness_root or config.HARNESS_ROOT
     cfg = config_dir or config.CONFIG_DIR
     pkg_root = install_root or (root / "plugins" / "installed")
+    root_sig = _physical_root_signature(pkg_root)
+    if root_sig is None:
+        return "invalid_root"
     wp = _read_wp_doc(cfg)
     if wp is None:
         return "no_wp"
@@ -221,7 +247,7 @@ def package_tree_signature(
                 rel = row["path"]
                 items.append((rel, _stat_package_tree(pkg_root / rel, root=pkg_root)))
     items.sort(key=lambda x: x[0])
-    return ids.sha256_of_obj(items)
+    return ids.sha256_of_obj([root_sig, items])
 
 
 def compute_invalidation_key(
@@ -283,7 +309,11 @@ def load_valid(
     cfg = config_dir or config.CONFIG_DIR
     pkg_root = install_root or (root / "plugins" / "installed")
     path = index_path(cfg)
-    if not path.is_file():
+    try:
+        ist = os.lstat(path)
+        if stat.S_ISLNK(ist.st_mode) or not stat.S_ISREG(ist.st_mode):
+            return None
+    except OSError:
         return None
     wp = _read_wp_doc(cfg)
     if wp is None:
@@ -383,7 +413,6 @@ def build_index(
     Accepts an optional pre-bootstrapped `registry` (e.g. from `catalog_invariants.release_catalog_report`)
     so release verification and index generation reuse the exact same verified pins and contributions.
     """
-    from types import MappingProxyType
     from ..p0 import catalog_index, v62_catalog
     from . import goal, loader
     from .author_api import _copy_schema
@@ -413,21 +442,13 @@ def build_index(
         ]
         registry = loader.bootstrap(install_root=pkg_root, catalog_path=wp_path, selected=all_pins)
 
-    # Split active-only registry view from full registry without re-bootstrapping any plugin.
+    # Reuse the exact real loader for active-catalog visibility (matching loader.py:191-199
+    # optional-dependency visibility without parallel closure rules; already-verified Pins reuse
+    # loader._registered in memory with zero re-imports).
     active_keys = set(active_catalog.keys())
     all_loaded_plugins = list(registry.plugins.values())
-
-    # Active closure includes active roots AND any dependency they pull in.
-    active_pin_map: dict[Pin, Any] = {}
-    for pin, pkg in registry.plugins.items():
-        if (pin.id, pin.version) in active_keys:
-            for dep_pkg in goal.dependency_closure(all_loaded_plugins, pkg):
-                active_pin_map[dep_pkg.pin] = dep_pkg
-    active_failures = {k: v for k, v in registry.failures.items() if k in active_keys}
-    active_registry = loader.Registry(
-        MappingProxyType(active_pin_map),
-        tuple((p.id, p.version) for p in active_pin_map),
-        MappingProxyType(active_failures),
+    active_registry = loader.bootstrap(
+        install_root=pkg_root, catalog_path=wp_path, selected=active_catalog.keys(),
     )
 
     active_compiled = catalog_index._compile_from_registry(
@@ -456,15 +477,18 @@ def build_index(
         harness_root=root, config_dir=cfg, unavailable=builtin_unavailable
     )
 
-    # Active research module declarations + their dependency closures.
+    # Grantable active research module declarations + their exact active loader closures.
+    # Strictly iterates active_keys roots so archived dependencies can never become grantable modules.
     research_modules: list[dict[str, Any]] = []
-    for pkg in sorted(active_pin_map.values(), key=lambda p: (p.pin.id, p.pin.version, p.pin.digest)):
-        if not pkg.contributions.research_modules:
+    for pkg in sorted(active_registry.plugins.values(), key=lambda p: (p.pin.id, p.pin.version, p.pin.digest)):
+        if (pkg.pin.id, pkg.pin.version) not in active_keys or not pkg.contributions.research_modules:
             continue
-        closure = goal.dependency_closure(all_loaded_plugins, pkg)
+        mod_loaded = loader.bootstrap(install_root=pkg_root, catalog_path=wp_path, selected=[pkg.pin])
+        if mod_loaded.failures:
+            continue
         closure_docs = [
-            goal._document(p.pin)
-            for p in sorted(closure, key=lambda x: (x.pin.id, x.pin.version, x.pin.digest))
+            goal._document(p)
+            for p in sorted(mod_loaded.plugins, key=lambda x: (x.id, x.version, x.digest))
         ]
         for (mod_id, mod_ver), reg_decl in sorted(pkg.contributions.research_modules.items()):
             declaration = _copy_schema(reg_decl, freeze=False)
@@ -477,16 +501,15 @@ def build_index(
                 "declaration_sha256": ids.sha256_of_obj(declaration),
             })
 
-    # Provider capability map + dependency closure for zero-import goal._discover & _choice_cards.
+    # Provider capability map + exact manifest dependencies (with optional flag) for zero-import goal._discover.
     providers: list[dict[str, Any]] = []
     for pkg in sorted(all_loaded_plugins, key=lambda p: (p.pin.id, p.pin.version, p.pin.digest)):
         rel_path = f"{pkg.pin.id}/{pkg.pin.version}"
-        closure = goal.dependency_closure(all_loaded_plugins, pkg)
-        closure_docs = [
-            goal._document(p.pin)
-            for p in sorted(closure, key=lambda x: (x.pin.id, x.pin.version, x.pin.digest))
-        ]
         cap_refs = dict(sorted(goal._methods(pkg).items()))
+        deps = [
+            {"id": dep.id, "version": dep.version, "optional": bool(dep.optional)}
+            for dep in sorted(pkg.manifest.dependencies, key=lambda item: (item.id, item.version))
+        ]
         providers.append({
             "pin": goal._document(pkg.pin),
             "active": rel_path in active_paths,
@@ -494,7 +517,7 @@ def build_index(
             "has_workflows": bool(pkg.contributions.workflows),
             "goal_methods": sorted(pkg.contributions.goal_methods),
             "capability_refs": cap_refs,
-            "dependency_closure": closure_docs,
+            "dependencies": deps,
         })
 
     doc = {

@@ -1322,8 +1322,8 @@
   },
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
-    "projection_version": 1,
-    "invalidation_key": "e74a8ec197868a7df15be42a409f1d3bfbf61b5d4b7c06a0525b7f2f2acb149e",
-    "sha256": "0a42bb2a7f92163246a2578faefa8a9e76e5fa736b32264833fa54bd2640f324"
+    "projection_version": 2,
+    "invalidation_key": "1e18d317228263550b6ae6141c9b70e95352e7b39191f0ead760d19d1d5206bb",
+    "sha256": "5b161eb1065006115aacc1688bfc63b02725ffcc35749a5b67b8c9789d827a5d"
   }
 }

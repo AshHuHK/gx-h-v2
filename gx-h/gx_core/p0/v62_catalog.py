@@ -460,8 +460,8 @@ def policy(conn, run_id):
     return pol
 
 
-@lru_cache(maxsize=128)
 def _restore(root, conf, owner, closure):
+    del root, conf
     return goal._load([owner], closure).get(owner.id, owner.version, owner.digest)
 
 

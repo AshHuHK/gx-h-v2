@@ -1214,6 +1214,277 @@ with tempfile.TemporaryDirectory() as tmp:
             peer.server_close()
             server.join(timeout=5)
 
+    def test_08_codex_r02_optional_archived_dep_hot_tamper_and_parent_symlink(self):
+        """Codex R02 falsification lock:
+        1) Active package with optional=True dependency on an archived-only module package MUST match
+           no-index behavior identically (default modules, provider_closure, explicit grant refusal).
+        2) Hot process after real gx_open_module: tampering module_declaration.json immediately fails
+           both detail query and a second gx_open_module with VersionImmutable (no manual cache clear).
+        3) Parent `plugins` dir swapped to symlink and restored back to physical dir (normal -> symlink
+           -> restore) transitions cleanly for BOTH indexed and no-index paths without manual cache clear.
+        """
+        from gx_core.errors import SchemaInvalid, VersionImmutable
+        from gx_core.p0 import v62_modules
+        from gx_core.plugins import catalog as pkg_catalog, catalog_invariants, goal as goal_plugins
+
+        # --- 1) Optional archived dependency parity (no-index vs build_index -> write_index) ---
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "harness"
+            cfg = base / "config"
+            install_root = base / "plugins" / "installed"
+            cfg.mkdir(parents=True)
+            install_root.mkdir(parents=True)
+            shutil.copytree(
+                config.HARNESS_ROOT / "plugins/installed/org.gx.discriminating-experiment/1.0.0",
+                install_root / "org.gx.discriminating-experiment/1.0.0",
+            )
+            shutil.copytree(
+                config.HARNESS_ROOT / "plugins/installed/org.gx.investigation/1.0.0",
+                install_root / "org.gx.investigation/1.0.0",
+            )
+            shutil.copy2(config.CONFIG_DIR / "shipped.json", cfg / "shipped.json")
+            (cfg / "version_routing.json").write_text(json.dumps({"families": {}}), encoding="utf-8")
+            (cfg / "science_site_access.json").write_text(
+                json.dumps({"schema": "gx.site_access/2", "default_collections": [], "extra_grants": {}, "deny": {}}),
+                encoding="utf-8",
+            )
+            # Declare optional=True dependency from active A to archived B.
+            a_man_p = install_root / "org.gx.discriminating-experiment/1.0.0/gx_plugin.json"
+            a_man = json.loads(a_man_p.read_text(encoding="utf-8"))
+            a_man["dependencies"] = [{"id": "org.gx.investigation", "version": "1.0.0", "optional": True}]
+            a_man_p.write_text(json.dumps(a_man, indent=2), encoding="utf-8")
+
+            sha_a = pkg_catalog.package_digest(install_root / "org.gx.discriminating-experiment/1.0.0")
+            sha_b = pkg_catalog.package_digest(install_root / "org.gx.investigation/1.0.0")
+            (cfg / "workflow_packages.json").write_text(
+                json.dumps(
+                    {
+                        "plugins": [{"path": "org.gx.discriminating-experiment/1.0.0", "sha256": sha_a}],
+                        "archived_plugins": [{"path": "org.gx.investigation/1.0.0", "sha256": sha_b}],
+                        "research_method_collections": {},
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            # Symlink shipped manifests into temp harness so compute_invalidation_key / shipped work.
+            (base / "adapters").symlink_to(config.HARNESS_ROOT / "adapters")
+            (base / "capabilities").symlink_to(config.HARNESS_ROOT / "capabilities")
+
+            spec_default = {"research_effort": "medium", "harness_policy": harness_policy.VERSION}
+            spec_explicit_b = {
+                "research_effort": "medium",
+                "harness_policy": harness_policy.VERSION,
+                "research_modules": ["investigation@1"],
+            }
+            with (
+                patch.object(config, "HARNESS_ROOT", base),
+                patch.object(config, "CONFIG_DIR", cfg),
+            ):
+                rep_no_idx = catalog_invariants.release_catalog_report(config_dir=cfg, install_root=install_root)
+                self.assertTrue(rep_no_idx["ok"], rep_no_idx)
+                self.assertEqual(rep_no_idx["checked"]["static_catalog_index"], "absent")
+                start_no_idx = v62_catalog.for_start(spec_default)
+                self.assertEqual([m["module_id"] for m in start_no_idx["modules"]], ["discriminating_experiment"])
+                self.assertEqual(
+                    [p["id"] for p in start_no_idx["modules"][0]["provider_closure"]],
+                    ["org.gx.discriminating-experiment"],
+                )
+                with self.assertRaises(SchemaInvalid):
+                    v62_catalog.for_start(spec_explicit_b)
+
+                # Now build_index -> write_index and verify 100% identical authorization & closure!
+                doc = static_catalog_index.build_index(base, cfg, install_root=install_root)
+                static_catalog_index.write_index(doc, cfg)
+                rep_idx = catalog_invariants.release_catalog_report(config_dir=cfg, install_root=install_root)
+                self.assertTrue(rep_idx["ok"], rep_idx)
+                self.assertEqual(rep_idx["checked"]["static_catalog_index"], "valid")
+                start_idx = v62_catalog.for_start(spec_default)
+                self.assertEqual(start_idx, start_no_idx)
+                self.assertEqual([m["module_id"] for m in start_idx["modules"]], ["discriminating_experiment"])
+                self.assertEqual(
+                    [p["id"] for p in start_idx["modules"][0]["provider_closure"]],
+                    ["org.gx.discriminating-experiment"],
+                )
+                with self.assertRaises(SchemaInvalid):
+                    v62_catalog.for_start(spec_explicit_b)
+
+        # --- 2) Hot process real gx_open_module -> in-place tamper -> detail & 2nd open both fail ---
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "harness"
+            cfg = base / "config"
+            install_root = base / "plugins" / "installed"
+            shutil.copytree(config.CONFIG_DIR, cfg)
+            static_catalog_index.index_path(cfg).unlink(missing_ok=True)
+            install_root.mkdir(parents=True)
+            shutil.copytree(
+                config.HARNESS_ROOT / "plugins/installed/org.gx.discriminating-experiment/1.0.0",
+                install_root / "org.gx.discriminating-experiment/1.0.0",
+            )
+            (cfg / "version_routing.json").write_text(json.dumps({"families": {}}), encoding="utf-8")
+            (cfg / "science_site_access.json").write_text(
+                json.dumps({"schema": "gx.site_access/2", "default_collections": [], "extra_grants": {}, "deny": {}}),
+                encoding="utf-8",
+            )
+            sha_de = pkg_catalog.package_digest(install_root / "org.gx.discriminating-experiment/1.0.0")
+            (cfg / "workflow_packages.json").write_text(
+                json.dumps(
+                    {
+                        "plugins": [{"path": "org.gx.discriminating-experiment/1.0.0", "sha256": sha_de}],
+                        "archived_plugins": [],
+                        "research_method_collections": {},
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            (base / "adapters").symlink_to(config.HARNESS_ROOT / "adapters")
+            (base / "capabilities").symlink_to(config.HARNESS_ROOT / "capabilities")
+
+            work = Path(tmp) / "work"
+            work.mkdir()
+            note_file = Path(tmp) / "note.md"
+            note_file.write_text("# Competing hypotheses\nH1 vs H2.\n", encoding="utf-8")
+            with (
+                patch.object(config, "HARNESS_ROOT", base),
+                patch.object(config, "CONFIG_DIR", cfg),
+            ):
+                doc = static_catalog_index.build_index(base, cfg, install_root=install_root)
+                static_catalog_index.write_index(doc, cfg)
+                with ResearchStudy(
+                    work,
+                    spec_updates={
+                        "research_effort": "medium",
+                        "capabilities": [shipped.GRID],
+                        "input_files": [{"path": str(note_file), "role": "material"}],
+                    },
+                ) as s:
+                    # First official gx_open_module succeeds and mints task_id
+                    opened1 = s.call(
+                        s.lead,
+                        "gx_open_module",
+                        {
+                            "module_id": "discriminating_experiment",
+                            "module_version": "1",
+                            "question": "Compare H1 vs H2",
+                            "expected_output": "Competing predictions and control evidence.",
+                            "input_refs": [s.materials[0]],
+                            "sub_budget": {"api_calls": 4, "worker_tasks": 2, "tokens": 10000},
+                            "operation_key": "open-de-1",
+                        },
+                        "call-open-de-1",
+                    )
+                    self.assertTrue(opened1.get("task_id"), opened1)
+
+                    # Tamper module_declaration.json in place (trailing space) — ZERO manual cache clears!
+                    decl_p = install_root / "org.gx.discriminating-experiment/1.0.0/module_declaration.json"
+                    decl_p.write_text(decl_p.read_text(encoding="utf-8") + " ", encoding="utf-8")
+
+                    self.assertIsNone(static_catalog_index.load_valid(base, cfg, install_root=install_root))
+                    # Detail query fails with VersionImmutable (does NOT serve stale declaration!)
+                    with self.assertRaises(VersionImmutable):
+                        s.call(
+                            s.lead,
+                            v62_native.QUERY,
+                            {"kind": "module", "reference": "discriminating_experiment@1"},
+                            "call-detail-after-tamper",
+                        )
+
+                    # Second official gx_open_module with new question/op_key/call_id ALSO fails with VersionImmutable!
+                    with self.assertRaises(VersionImmutable):
+                        s.call(
+                            s.lead,
+                            "gx_open_module",
+                            {
+                                "module_id": "discriminating_experiment",
+                                "module_version": "1",
+                                "question": "Compare H3 vs H4 after tamper",
+                                "expected_output": "Competing predictions and control evidence.",
+                                "input_refs": [s.materials[0]],
+                                "sub_budget": {"api_calls": 4, "worker_tasks": 2, "tokens": 10000},
+                                "operation_key": "open-de-2",
+                            },
+                            "call-open-de-2",
+                        )
+
+        # --- 3) Parent `plugins` dir swapped to symlink & restored (normal -> symlink -> restore), ZERO cache clear ---
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "harness"
+            cfg = base / "config"
+            plugins_dir = base / "plugins"
+            install_root = plugins_dir / "installed"
+            cfg.mkdir(parents=True)
+            install_root.mkdir(parents=True)
+            shutil.copytree(
+                config.HARNESS_ROOT / "plugins/installed/org.gx.pcna-archive/1.0.0",
+                install_root / "org.gx.pcna-archive/1.0.0",
+            )
+            shutil.copytree(
+                config.HARNESS_ROOT / "plugins/installed/org.gx.discriminating-experiment/1.0.0",
+                install_root / "org.gx.discriminating-experiment/1.0.0",
+            )
+            (cfg / "shipped.json").write_text(
+                json.dumps({"capabilities": {}, "standalone_goal_methods": []}), encoding="utf-8",
+            )
+            (cfg / "version_routing.json").write_text(json.dumps({"families": {}}), encoding="utf-8")
+            (cfg / "science_site_access.json").write_text(
+                json.dumps({"schema": "gx.site_access/2", "default_collections": [], "extra_grants": {}, "deny": {}}),
+                encoding="utf-8",
+            )
+            wp = {
+                "plugins": [
+                    {
+                        "path": "org.gx.pcna-archive/1.0.0",
+                        "sha256": pkg_catalog.package_digest(install_root / "org.gx.pcna-archive/1.0.0"),
+                    },
+                    {
+                        "path": "org.gx.discriminating-experiment/1.0.0",
+                        "sha256": pkg_catalog.package_digest(install_root / "org.gx.discriminating-experiment/1.0.0"),
+                    },
+                ],
+                "archived_plugins": [],
+            }
+            (cfg / "workflow_packages.json").write_text(json.dumps(wp, indent=2), encoding="utf-8")
+            (base / "adapters").symlink_to(config.HARNESS_ROOT / "adapters")
+            (base / "capabilities").symlink_to(config.HARNESS_ROOT / "capabilities")
+
+            sibling_plugins = Path(tmp) / "plugins_moved"
+            with (
+                patch.object(config, "HARNESS_ROOT", base),
+                patch.object(config, "CONFIG_DIR", cfg),
+            ):
+                # Mode A: with valid static index
+                doc = static_catalog_index.build_index(base, cfg, install_root=install_root)
+                static_catalog_index.write_index(doc, cfg)
+                self.assertIsNotNone(static_catalog_index.load_valid(base, cfg, install_root=install_root))
+                self.assertEqual(len(catalog_index._snapshot(include_archived=False).methods), 2)
+
+                # Swap parent `plugins/` -> symlink to sibling_plugins (bytes unchanged, ZERO cache clears!)
+                plugins_dir.rename(sibling_plugins)
+                plugins_dir.symlink_to(sibling_plugins)
+                try:
+                    self.assertIsNone(static_catalog_index.load_valid(base, cfg, install_root=install_root))
+                    self.assertEqual(len(catalog_index._snapshot(include_archived=False).methods), 0)
+                finally:
+                    plugins_dir.unlink()
+                    sibling_plugins.rename(plugins_dir)
+
+                # Restored physical `plugins/` -> recovers immediately with ZERO cache clears!
+                self.assertIsNotNone(static_catalog_index.load_valid(base, cfg, install_root=install_root))
+                self.assertEqual(len(catalog_index._snapshot(include_archived=False).methods), 2)
+
+                # Mode B: without static index (pure live fallback), normal -> symlink -> restore, ZERO cache clears!
+                static_catalog_index.index_path(cfg).unlink()
+                self.assertEqual(len(catalog_index._snapshot(include_archived=False).methods), 2)
+                plugins_dir.rename(sibling_plugins)
+                plugins_dir.symlink_to(sibling_plugins)
+                try:
+                    self.assertEqual(len(catalog_index._snapshot(include_archived=False).methods), 0)
+                finally:
+                    plugins_dir.unlink()
+                    sibling_plugins.rename(plugins_dir)
+                self.assertEqual(len(catalog_index._snapshot(include_archived=False).methods), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

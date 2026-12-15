@@ -9,10 +9,45 @@ from ..errors import SchemaInvalid, ScopeDenied
 from . import v62_catalog
 
 
-def _question(text, what):
+# Match run-local IDs even when immediately adjacent to CJK or non-ASCII text (avoid ASCII \b blind spot).
+_RUN_LOCAL_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:gxa|gxt|gxr|gxj|module|node|intent|q)_[0-9a-z]{12,}(?![A-Za-z0-9_])"
+)
+
+
+def _source_question_labels(conn, run_id, goal_version, record):
+    """Map authorized run-local question/intent IDs to portable human-readable question text."""
+    from . import research_questions, v6_decisions, v6_routes
+    labels = {}
+    goal = conn.execute("SELECT goal,goal_version FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
+    if goal:
+        g_text = goal["goal"]
+        if isinstance(g_text, str) and g_text.strip():
+            labels["goal"] = g_text
+            labels[research_questions.goal_question_id(run_id, goal_version)] = g_text
+    head = v6_decisions.head(conn, run_id)
+    if head:
+        through = (record or {}).get("outcome_event")
+        for route in v6_routes.projection(conn, run_id, head, version=goal_version, through=through):
+            if route.get("intent") and isinstance(route.get("question"), str) and route["question"].strip():
+                labels[route["intent"]] = route["question"]
+    if isinstance(qb := (record or {}).get("question_binding"), dict):
+        qid = qb.get("question_id")
+        qtext = qb.get("question")
+        if isinstance(qid, str) and qid and isinstance(qtext, str) and qtext.strip():
+            labels.setdefault(qid, qtext)
+    return labels
+
+
+def _question(text, what, *, question_labels=None):
     if not isinstance(text, str) or not text.strip():
         raise SchemaInvalid(f"Give the next Lead a reusable {what}")
-    if re.search(r"\b(?:gxa|gxt|gxr|gxj|module|node)_[0-9a-z]{12,}\b", text):
+    # Resolve authorized run-local question/intent IDs to portable text BEFORE checking for leaks
+    # so valid same-run Join registrations using intent_<id> remain saveable without new restrictions.
+    stripped = text.strip()
+    if question_labels and stripped in question_labels:
+        text = question_labels[stripped]
+    if _RUN_LOCAL_ID_RE.search(text):
         raise SchemaInvalid(f"Refer to materials by their slots in the reusable {what}")
     return text
 
@@ -30,6 +65,7 @@ def capture(conn, run_id, args, node_slots, external, produced, required):
         spec = Producers(conn,run_id,record).physical_spec(spec)
         if not spec:
             raise SchemaInvalid("Select a Join with actual producers when saving performed work")
+    qlabels = _source_question_labels(conn, run_id, record["goal_version"], record)
     material = ArtifactService(conn)
     inputs = v62_catalog._inputs(conn, run_id)
     source_catalog = inputs.get("research_catalog", {})
@@ -91,8 +127,8 @@ def capture(conn, run_id, args, node_slots, external, produced, required):
         module = {"slot": slot, "module_id": row["module_id"], "module_version": row["module_version"],
                   "declaration_sha256": grant["declaration_sha256"], "provider": grant.get("plugin"),
                   "provider_closure": template.get("provider_closure", []),
-                  "question": _question(selection["question"], "research question"),
-                  "expected_delivery": _question(selection["expected_delivery"], "delivery request"),
+                  "question": _question(selection["question"], "research question", question_labels=qlabels),
+                  "expected_delivery": _question(selection["expected_delivery"], "delivery request", question_labels=qlabels),
                   "inputs": ports, "capabilities": sorted(grant["capabilities"]),
                   "method_pins": original["method_pins"], "method_providers": historical_providers,
                   "method_options": grant.get("method_options", {}),
@@ -117,7 +153,11 @@ def capture(conn, run_id, args, node_slots, external, produced, required):
             alternatives.append({which: slot, "output_name": origin["output_name"]})
         join["ports"].append({"slot": port["slot"], "required": port.get("required", False),
                               "alternatives": alternatives})
-    question = _question(macro.get("question", spec["question"]), "join question")
+    raw_join_question = macro.get("question")
+    if raw_join_question is None:
+        qb = record.get("question_binding") if isinstance(record.get("question_binding"), dict) else {}
+        raw_join_question = qb.get("question") or spec["question"]
+    question = _question(raw_join_question, "join question", question_labels=qlabels)
     strategy = {"modules": sorted(modules, key=lambda m: m["slot"]), "join": join,
                 "decision_point": {"event": "join_outcome", "role": "run_lead", "question": question,
                                    "inspect": [p["slot"] for p in join["ports"]]}}

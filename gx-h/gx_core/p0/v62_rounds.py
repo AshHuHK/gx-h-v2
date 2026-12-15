@@ -756,3 +756,470 @@ def refresh(conn, identity, error):
         store.append_event(conn, run_id=rid, kind="v6.decision.superseded", actor=OWNER,
                            subject_kind="task", subject_id=task["task_id"],
                            payload={"scope": "run", **error.details})
+
+
+_COUNTEREVIDENCE_EVENTS = frozenset({
+    "v62.counterevidence.flagged",
+    "v62.claim.reassessed",
+    "evidence.withdrawal.observed",
+    "v62.module.invalidated",
+})
+
+
+def decision_delta(visible_snapshot, since_cursor=None):
+    """Single shared read-only projection of what changed since the last ADOPTED Run decision.
+
+    Pure function of the already-frozen ``visible_snapshot`` (ZERO DB queries -> strictly as-of safe).
+    Order invariant: filter visibility -> sort by priority (counterevidence/refutations -> affected
+    competing explanations / unresolved joins / explicit gaps / failures -> routine settled outputs).
+    Never emits forced round gates or blocks ``gx_close_run``.
+    """
+    from . import object_envelope, research_questions
+
+    snap = visible_snapshot if isinstance(visible_snapshot, dict) else {}
+    trigger = snap.get("trigger") if isinstance(snap.get("trigger"), dict) else {}
+    through_cursor = int(trigger.get("through_cursor") or 0)
+    if since_cursor is None:
+        base_cursor = int(trigger.get("since_cursor") or 0)
+    else:
+        base_cursor = int(since_cursor)
+    if base_cursor < 0 or base_cursor > through_cursor:
+        base_cursor = 0
+    gv = snap.get("goal_version")
+    visible = {r for r in snap.get("evidence_refs", ()) if isinstance(r, str) and r}
+
+    def _vis_refs(raw):
+        out = []
+        for r in raw or ():
+            if isinstance(r, str) and r and (not visible or r in visible) and r not in out:
+                out.append(r)
+        return out
+
+    q_index = None
+    if snap.get("run_id") is not None and gv is not None and "goal" in snap:
+        try:
+            q_index = research_questions.Questions(snap)
+        except Exception:
+            q_index = None
+
+    changes = [
+        c for c in (trigger.get("changes") or ())
+        if isinstance(c, dict)
+        and int(c.get("event_id") or 0) > base_cursor
+        and int(c.get("event_id") or 0) <= through_cursor
+        and c.get("event") != "v6.decision.superseded"
+    ]
+
+    changed_items = []
+    affected_hids = []
+    affected_qids = []
+
+    def _note_hid(val):
+        if isinstance(val, str) and val and val not in affected_hids:
+            affected_hids.append(val)
+
+    def _note_qid(val):
+        if isinstance(val, str) and val and val not in affected_qids:
+            affected_qids.append(val)
+
+    # Track branch_watch hits directly from changes.
+    for ch in changes:
+        for hit in ch.get("branch_watches") or ():
+            if isinstance(hit, dict) and hit.get("branch_id"):
+                _note_hid(hit["branch_id"])
+
+    # Tier 0: Counterevidence, critical reassessments, withdrawals, and refuted observation equivalences.
+    seen_ce_keys = set()
+    new_counterevidence = False
+    for ce in snap.get("substantive_counterevidence") or ():
+        if not isinstance(ce, dict):
+            continue
+        ev_id = ce.get("event_id")
+        is_new = (type(ev_id) is int and base_cursor < ev_id <= through_cursor) or not base_cursor
+        if not is_new:
+            # Also treat as new if a matching change event landed in (base_cursor, through_cursor].
+            ce_refs = {ce.get("flag_ref"), ce.get("report_ref"), ce.get("affected_object")} - {None}
+            is_new = any(
+                ch.get("event") in _COUNTEREVIDENCE_EVENTS
+                and (ch.get("subject_ref") in ce_refs or ch.get("affected_object") in ce_refs or ch.get("flag_ref") in ce_refs)
+                for ch in changes
+            )
+        if not is_new:
+            continue
+        new_counterevidence = True
+        key = ce.get("fingerprint") or ce.get("flag_ref") or ce.get("report_ref")
+        if key in seen_ce_keys:
+            continue
+        if key:
+            seen_ce_keys.add(key)
+        _note_hid(ce.get("affected_object"))
+        changed_items.append({
+            "priority": 0,
+            "kind": "counterevidence",
+            **({"event_id": ev_id} if type(ev_id) is int else {}),
+            **{k: ce[k] for k in ("flag_ref", "report_ref", "fingerprint", "affected_object") if ce.get(k)},
+            "evidence_refs": _vis_refs([*(ce.get("source_refs") or ()), ce.get("report_ref"), ce.get("flag_ref")]),
+            "reason": str(ce.get("summary") or "Substantive counterevidence arrived")[:180],
+        })
+
+    critical_reassessment = False
+    for ch in changes:
+        ev = ch.get("event")
+        if ev not in _COUNTEREVIDENCE_EVENTS:
+            continue
+        if ev == "v62.claim.reassessed" and ch.get("critical_counterevidence"):
+            critical_reassessment = True
+        ref_id = ch.get("flag_ref") or ch.get("subject_ref") or ch.get("affected_object")
+        if ref_id and ref_id in seen_ce_keys:
+            continue
+        if ref_id:
+            seen_ce_keys.add(ref_id)
+        new_counterevidence = True
+        _note_hid(ch.get("affected_object") or ch.get("subject_ref"))
+        changed_items.append({
+            "priority": 0,
+            "kind": "withdrawal" if ev == "evidence.withdrawal.observed" else "counterevidence",
+            "event_id": ch.get("event_id"),
+            **{k: ch[k] for k in ("flag_ref", "subject_ref", "affected_object", "module_instance_id") if ch.get(k)},
+            "evidence_refs": _vis_refs([ch.get("subject_ref"), ch.get("flag_ref")]),
+            "reason": str(ch.get("reason") or ev),
+        })
+
+    changed_node_ids = {
+        ch.get("node_id") or ch.get("subject_id")
+        for ch in changes
+        if ch.get("event") == "v6.node.settled"
+    } - {None}
+    if through_cursor > base_cursor:
+        for eq in snap.get("observation_equivalences") or ():
+            if not isinstance(eq, dict) or eq.get("current_status") == "confirmed":
+                continue
+            eq_nodes = {eq.get("node_id"), eq.get("equivalent_to")} - {None}
+            if base_cursor and eq_nodes and not (eq_nodes & changed_node_ids) and not new_counterevidence:
+                continue
+            new_counterevidence = True
+            _note_hid(eq.get("affected_object") or eq.get("node_id"))
+            changed_items.append({
+                "priority": 0,
+                "kind": "observation_refutation",
+                **{k: eq[k] for k in ("node_id", "equivalent_to", "current_status", "reason") if eq.get(k)},
+                "evidence_refs": _vis_refs(eq.get("evidence_refs") or ()),
+                "reason": str(eq.get("reason") or "Observation equivalence no longer confirmed"),
+            })
+
+    # Tier 1: Newly ready Joins, newly arrived module reports (with explicit gaps only), topic findings, failed nodes.
+    new_ready_joins = []
+    for join in snap.get("research_joins") or ():
+        if not isinstance(join, dict):
+            continue
+        out_ev = join.get("outcome_event")
+        reg_ev = join.get("registration_event")
+        is_ready_new = join.get("state") == "READY" and type(out_ev) is int and base_cursor < out_ev <= through_cursor
+        is_reg_new = type(reg_ev) is int and base_cursor < reg_ev <= through_cursor
+        if not (is_ready_new or is_reg_new):
+            continue
+        qid = (q_index.joins.get(join["key"]) if q_index is not None else None) or join.get("question_id")
+        _note_qid(qid)
+        port_refs = []
+        for port in (join.get("outcome") or {}).get("ports") or ():
+            if isinstance(port, dict):
+                port_refs.append(port.get("counted_artifact_ref"))
+                for ev_row in port.get("evidence") or ():
+                    if isinstance(ev_row, dict):
+                        port_refs.append(ev_row.get("artifact_ref"))
+        item = {
+            "priority": 1,
+            "kind": "join_ready" if is_ready_new else "join_registered",
+            "event_id": out_ev if is_ready_new else reg_ev,
+            "join_key": join["key"],
+            **({"question_id": qid} if qid else {}),
+            "evidence_refs": _vis_refs(port_refs),
+            "reason": "Evidence join resolved" if is_ready_new else "Evidence join registered",
+        }
+        changed_items.append(item)
+        if is_ready_new:
+            new_ready_joins.append(item)
+
+    # Identify reports released in (base_cursor, through_cursor].
+    changed_report_refs = set()
+    changed_mids = set()
+    for ch in changes:
+        if ch.get("event") in {"v62.module.wake", "v62.report.released", "v62.module.report_submitted"}:
+            for r in ch.get("report_refs") or ():
+                if isinstance(r, str):
+                    changed_report_refs.add(r)
+            if isinstance(ch.get("subject_ref"), str):
+                changed_report_refs.add(ch["subject_ref"])
+            for mid in ch.get("module_instance_ids") or ():
+                if isinstance(mid, str):
+                    changed_mids.add(mid)
+            if isinstance(ch.get("module_instance_id"), str):
+                changed_mids.add(ch["module_instance_id"])
+
+    report_index = {
+        r["report_ref"]: r for r in (snap.get("module_report_index") or ())
+        if isinstance(r, dict) and r.get("report_ref")
+    }
+    new_reports = []
+    explicit_gaps = []
+    for gap in (snap.get("research_progress") or {}).get("open_gaps") or ():
+        if isinstance(gap, dict):
+            g_text = gap.get("question") or gap.get("text") or gap.get("gap_ref")
+            if isinstance(g_text, str) and g_text:
+                explicit_gaps.append(g_text)
+    for rep in snap.get("module_reports") or ():
+        if not isinstance(rep, dict):
+            continue
+        rref = rep.get("report_ref")
+        mid = rep.get("module_instance_id")
+        if rref not in changed_report_refs and mid not in changed_mids:
+            continue
+        idx_row = report_index.get(rref, {})
+        comm = (idx_row.get("gx_facts") or {}).get("commission") or {}
+        qid = comm.get("question_id")
+        _note_qid(qid)
+        rep_gaps = []
+        preview = idx_row.get("researcher_message") or rep.get("researcher_message") or {}
+        if isinstance(preview, dict):
+            for g in preview.get("gaps") or ():
+                if isinstance(g, str) and g.strip():
+                    rep_gaps.append(g.strip())
+                    explicit_gaps.append(g.strip())
+        item = {
+            "priority": 1,
+            "kind": "module_report",
+            "module_instance_id": mid,
+            **({"report_ref": rref} if rref else {}),
+            **({"question_id": qid} if qid else {}),
+            "evidence_refs": _vis_refs([rref]),
+            **({"explicit_gaps": rep_gaps[:3]} if rep_gaps else {}),
+            "reason": "Module report delivered with explicit gaps" if rep_gaps else "Module report delivered",
+        }
+        changed_items.append(item)
+        new_reports.append(item)
+
+    new_topic_findings = []
+    for tf in snap.get("research_topic_findings") or ():
+        if not isinstance(tf, dict):
+            continue
+        ev_id = tf.get("event_id")
+        if type(ev_id) is int and base_cursor < ev_id <= through_cursor:
+            t_refs = _vis_refs(tf.get("source_refs") or ())
+            item = {
+                "priority": 1,
+                "kind": "topic_finding",
+                "event_id": ev_id,
+                **{k: tf[k] for k in ("topic", "hint_id") if tf.get(k)},
+                "evidence_refs": t_refs,
+                "reason": "New peer research topic finding",
+            }
+            changed_items.append(item)
+            new_topic_findings.append(item)
+
+    # Settled nodes & observations from changes, plus overall node execution summary.
+    all_nodes = [n for n in (snap.get("nodes") or ()) if isinstance(n, dict)]
+    nodes_by_id = {n["node_id"]: n for n in all_nodes if n.get("node_id")}
+    settled_nodes = [n for n in all_nodes if n.get("status") in ("SUCCEEDED", "FAILED", "REUSED")]
+    unexecuted_nodes = [
+        {
+            "node_id": n.get("node_id"),
+            "capability": (n.get("commission") or {}).get("capability"),
+            "status": n.get("status"),
+        }
+        for n in all_nodes
+        if n.get("status") == "PENDING" or (n.get("status") == "FAILED" and not n.get("job_id"))
+    ]
+    by_cap_outcomes = defaultdict(set)
+    for n in settled_nodes:
+        cap_name = (n.get("commission") or {}).get("capability")
+        if cap_name:
+            by_cap_outcomes[cap_name].add(n.get("status"))
+    conflicting_capabilities = sorted(
+        cap_name for cap_name, statuses in by_cap_outcomes.items()
+        if "SUCCEEDED" in statuses and "FAILED" in statuses
+    )
+
+    new_succeeded_nodes = []
+    new_failed_nodes = []
+    new_observations = []
+    for ch in changes:
+        ev = ch.get("event")
+        if ev == "v6.node.settled":
+            nid = ch.get("node_id") or ch.get("subject_id")
+            node_row = nodes_by_id.get(nid, {})
+            status = ch.get("status") or node_row.get("status")
+            bid = ch.get("branch_id") or node_row.get("branch_id")
+            ref = ch.get("result_ref") or node_row.get("result_ref")
+            if status == "FAILED":
+                _note_hid(bid)
+                item = {
+                    "priority": 1,
+                    "kind": "node_failed",
+                    "event_id": ch.get("event_id"),
+                    **({"node_id": nid} if nid else {}),
+                    **({"branch_id": bid} if bid else {}),
+                    "evidence_refs": _vis_refs([ref]),
+                    "reason": "Computation failed; unrelated succeeded work remains reusable",
+                }
+                changed_items.append(item)
+                new_failed_nodes.append(item)
+            elif status in ("SUCCEEDED", "REUSED"):
+                item = {
+                    "priority": 2,
+                    "kind": "node_succeeded",
+                    "event_id": ch.get("event_id"),
+                    **({"node_id": nid} if nid else {}),
+                    **({"branch_id": bid} if bid else {}),
+                    "evidence_refs": _vis_refs([ref]),
+                    "reason": "Computation succeeded",
+                }
+                changed_items.append(item)
+                new_succeeded_nodes.append(item)
+        elif ev == "v6.observation.added":
+            ref = ch.get("subject_ref") or ch.get("artifact_ref")
+            item = {
+                "priority": 2,
+                "kind": "observation_added",
+                "event_id": ch.get("event_id"),
+                "evidence_refs": _vis_refs([ref]),
+                "reason": "New observation recorded",
+            }
+            changed_items.append(item)
+            new_observations.append(item)
+
+    # Pure snapshot competing-hypothesis projection (ZERO DB queries!).
+    hyp_sec = object_envelope.project_hypothesis_brief_section(
+        None, None, brief=snap, priority_ids=affected_hids,
+    )
+    open_competing = [
+        h for h in hyp_sec.get("active_hypotheses") or ()
+        if h.get("kind") in {"hypothesis", "branch_hypothesis"}
+        and str(h.get("status") or "").upper() not in {"STOPPED", "CLOSED", "CANCELLED", "WITHDRAWN"}
+    ]
+    for h in open_competing:
+        _note_hid(h.get("id"))
+
+    # Stable priority sort (Tier 0 counterevidence -> Tier 1 competing/joins/gaps/failures -> Tier 2 routine).
+    changed_items.sort(key=lambda r: (int(r.get("priority", 2)), int(r.get("event_id") or 0)))
+
+    # Restrained, factual, strictly non-blocking generative offers (NEVER nag on sufficient all-success!).
+    generative_offers = []
+    has_new_evidence = bool(
+        new_counterevidence or new_ready_joins or new_reports or new_topic_findings
+        or new_failed_nodes or new_succeeded_nodes or new_observations
+    )
+    can_open_module = bool(snap.get("module_catalog") or snap.get("module_catalog_available"))
+    succeeded_count = sum(1 for n in settled_nodes if n.get("status") in ("SUCCEEDED", "REUSED"))
+    failed_count = sum(1 for n in settled_nodes if n.get("status") == "FAILED")
+    failed_only = bool(settled_nodes) and failed_count == len(settled_nodes)
+
+    if new_counterevidence or new_failed_nodes or (failed_only and has_new_evidence):
+        offer_refs = _vis_refs([r for item in changed_items for r in item.get("evidence_refs", ())])
+        options = ["revise_branch_or_method_via_gx_decide_revision", "close_with_evidence_backed_conclusion_via_gx_close_run"]
+        if can_open_module:
+            options.insert(1, "delegate_targeted_check_via_gx_open_module")
+        generative_offers.append({
+            "kind": "reassess_after_adverse_or_failure",
+            "non_blocking": True,
+            "affected_hypothesis_ids": affected_hids[:6],
+            "evidence_refs": offer_refs[:6],
+            "still_valid_succeeded_count": succeeded_count,
+            "options": options,
+            "reason": (
+                "Counterevidence or execution failure arrived; unaffected succeeded results remain valid."
+                if succeeded_count else
+                "Settled work failed or counterevidence arrived; revise strategy or close with negative/bounded conclusion."
+            ),
+        })
+    elif has_new_evidence and (explicit_gaps or new_ready_joins or len(open_competing) >= 2):
+        # All-success generative offer ONLY when concrete unresolved gap, ready Join, or >=2 competing explanations exist.
+        offer_refs = _vis_refs([r for item in changed_items for r in item.get("evidence_refs", ())])
+        reasons = []
+        if len(open_competing) >= 2:
+            reasons.append(f"{len(open_competing)} open competing explanations remain distinguishable")
+        if new_ready_joins:
+            reasons.append(f"{len(new_ready_joins)} evidence join(s) resolved")
+        if explicit_gaps:
+            reasons.append(f"{len(explicit_gaps)} explicit open gap(s) recorded")
+        options = ["discriminate_or_refine_via_gx_decide_revision", "close_preserving_uncertainty_via_gx_close_run"]
+        if can_open_module:
+            options.insert(1, "open_comparison_or_hypothesis_module_via_gx_open_module")
+        generative_offers.append({
+            "kind": "discriminate_or_expand",
+            "non_blocking": True,
+            "question_ids": affected_qids[:4],
+            "affected_hypothesis_ids": affected_hids[:6],
+            "evidence_refs": offer_refs[:6],
+            "why_unresolved": "; ".join(reasons),
+            "options": options,
+        })
+
+    return {
+        "since_cursor": base_cursor,
+        "through_cursor": through_cursor,
+        "goal_version": gv,
+        "changed_items": changed_items,
+        "affected_hypothesis_ids": affected_hids,
+        "affected_question_ids": affected_qids,
+        "generative_offers": generative_offers,
+        "summary": {
+            "changed_count": len(changed_items),
+            "counterevidence_count": sum(1 for item in changed_items if item.get("priority") == 0),
+            "critical_counterevidence_observed": bool(critical_reassessment or new_counterevidence),
+            "open_competing_hypotheses": len(open_competing),
+            "settled_succeeded": succeeded_count,
+            "settled_failed": failed_count,
+            "failed_only": failed_only,
+            "unexecuted_nodes": unexecuted_nodes[:6],
+            "unexecuted_node_count": len(unexecuted_nodes),
+            "conflicting_capabilities": conflicting_capabilities[:6],
+            "has_actionable_delta": bool(changed_items or generative_offers),
+        },
+    }
+
+
+def legacy_advisories_from_delta(brief, delta, *, prev_brief=None):
+    """Derive optional backward-compatible non-blocking advisories purely from ``decision_delta``."""
+    summary = (delta or {}).get("summary") or {}
+    budget = brief.get("budget") or {}
+    lim = budget.get("limits") or {}
+    avail = budget.get("available") or {}
+    has_compute_budget = any(
+        isinstance(avail.get(k), (int, float)) and avail[k] > 0
+        for k in ("gpu_jobs", "job_submissions")
+    )
+    ample_budget = any(
+        isinstance(lim.get(k), (int, float)) and lim[k] > 0 and (avail.get(k, 0) / lim[k]) > 0.30
+        for k in ("gpu_jobs", "job_submissions", "cpu_seconds")
+    )
+    out = {}
+    already_reminded = isinstance(prev_brief, dict) and bool(prev_brief.get("recycle_option"))
+    if summary.get("failed_only") and ample_budget and not already_reminded:
+        out["recycle_option"] = {
+            "non_blocking": True,
+            "advisory_only": True,
+            "settled_failed_count": int(summary.get("settled_failed") or 0),
+            "note": (
+                "Factual note (non-blocking): settled jobs produced no passing result while >30% budget remains. "
+                "You may either revise strategy / TargetSpec on a new branch (preserving prior branch results under "
+                "their original TargetSpec) or close directly with an evidence-backed negative conclusion."
+            ),
+        }
+    already_closeout_reminded = isinstance(prev_brief, dict) and bool(prev_brief.get("closeout_advisory"))
+    unexecuted = summary.get("unexecuted_nodes") or []
+    conflicts = summary.get("conflicting_capabilities") or []
+    has_counter = bool(summary.get("critical_counterevidence_observed"))
+    if has_compute_budget and not already_closeout_reminded and (unexecuted or conflicts or has_counter):
+        out["closeout_advisory"] = {
+            "non_blocking": True,
+            "advisory_only": True,
+            "scheduled_unexecuted_nodes": unexecuted[:6],
+            "conflicting_capabilities": conflicts[:6],
+            "critical_counterevidence_observed": has_counter,
+            "note": (
+                "Factual reminder (non-blocking): scheduled compute remained unexecuted or results "
+                "showed execution variance / counterevidence while compute budget remains. Decide scientifically "
+                "whether to inspect further or close directly; GX will not block close_run."
+            ),
+        }
+    return out

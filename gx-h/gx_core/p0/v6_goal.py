@@ -916,6 +916,7 @@ def _ready_task_stale_for_pi(conn, run_id, task):
 def _latest(conn, rid):
     return conn.execute(
         "SELECT d.decision_ref,d.request_json,d.receipt_json,c.context_ref,c.event_cursor,c.version, "
+        "t.goal_version, "
         "json_extract(c.snapshot_json,'$.catalog_discovery.through_event') AS survey_cursor FROM v6_decisions d "
         "JOIN research_contexts c USING(context_ref) JOIN v6_decision_tasks t USING(task_id) "
         "WHERE d.run_id=? AND t.scope='run' ORDER BY d.rowid DESC LIMIT 1",
@@ -923,7 +924,7 @@ def _latest(conn, rid):
     ).fetchone()
 
 
-def _brief(conn, run, goal, head, events, cursor, prior):
+def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
     from ..jobs import diagnostics
     from ..plugins import goal as goal_plugins
     from . import v6_claims, v6_jobs
@@ -1361,9 +1362,13 @@ def _brief(conn, run, goal, head, events, cursor, prior):
         if xform_refs:
             brief["evidence_refs"] = list(dict.fromkeys([*brief["evidence_refs"], *xform_refs]))
             if harness_policy.named_method_inputs(brief):
-                methods = python_transform.analysis_methods(conn, rid, goal["goal_version"], brief["evidence_refs"])
+                methods, omitted_methods = python_transform.analysis_methods_with_omitted(
+                    conn, rid, goal["goal_version"], brief["evidence_refs"]
+                )
                 if methods:
                     brief["analysis_methods"] = methods
+                if omitted_methods:
+                    brief["analysis_methods_omitted_count"] = omitted_methods
         guidance_reqs = module_guidance.open_requests(conn, rid, through_event=cursor)
         if guidance_reqs:
             brief["pending_guidance_requests"] = guidance_reqs
@@ -1376,15 +1381,23 @@ def _brief(conn, run, goal, head, events, cursor, prior):
         if data["inputs"].get("pi_quantity_policy"):
             from . import pi_quantities
             brief["pi_quantity_scope"] = pi_quantities.description(conn, rid)
-    v62_lead.attach_pinned_handoff_header(conn, brief, cursor)
+    if branch_hits:
+        for change in brief["trigger"]["changes"]:
+            hits = branch_hits.get(change["event_id"], [])
+            if hits:
+                change["branch_watches"] = hits
+                brief["evidence_refs"].extend(hit["decision_ref"] for hit in hits)
+        brief["evidence_refs"] = list(dict.fromkeys(brief["evidence_refs"]))
     v62_lead.describe_refresh(conn, brief, events)
+    prev_brief = None
+    wp_active = False
     if data["inputs"].get("discovery_policy") == catalog_survey.POLICY:
         brief.setdefault("research_effort", "quick")
         brief["catalog_discovery"] = catalog_survey.describe(conn, brief, prior, observed_inputs,
                                                             catalog_sources=catalog_sources)
         from . import capability_summary, pi_method_scope
         if pi_method_scope.is_working_plan_policy(conn, rid):
-            prev_brief = None
+            wp_active = True
             prior_ctx = prior["context_ref"] if prior is not None and "context_ref" in prior.keys() else None
             if prior_ctx:
                 prev_row = conn.execute(
@@ -1403,72 +1416,6 @@ def _brief(conn, run, goal, head, events, cursor, prior):
             brief["catalog_discovery"]["shown_in_brief"] = True
             brief["catalog_discovery"]["queried_explicitly"] = ledger["queried_explicitly"]
             brief["effort_guidance"] = effort_guidance_for(brief.get("research_effort"))
-            # Optional, strictly non-blocking factual reminder when all settled jobs failed/empty with >30% budget left
-            all_nodes = brief.get("nodes", ())
-            settled_nodes = [n for n in all_nodes if n.get("status") in ("SUCCEEDED", "FAILED", "REUSED")]
-            failed_only = bool(settled_nodes) and all(n.get("status") == "FAILED" for n in settled_nodes)
-            lim = (brief.get("budget") or {}).get("limits") or {}
-            avail = (brief.get("budget") or {}).get("available") or {}
-            has_compute_budget = any(
-                isinstance(avail.get(k), (int, float)) and avail[k] > 0
-                for k in ("gpu_jobs", "job_submissions")
-            )
-            ample_budget = any(
-                isinstance(lim.get(k), (int, float)) and lim[k] > 0 and (avail.get(k, 0) / lim[k]) > 0.30
-                for k in ("gpu_jobs", "job_submissions", "cpu_seconds")
-            )
-            already_reminded = isinstance(prev_brief, dict) and bool(prev_brief.get("recycle_option"))
-            if failed_only and ample_budget and not already_reminded:
-                brief["recycle_option"] = {
-                    "non_blocking": True,
-                    "advisory_only": True,
-                    "settled_failed_count": len(settled_nodes),
-                    "note": (
-                        "Factual note (non-blocking): settled jobs produced no passing result while >30% budget remains. "
-                        "You may either revise strategy / TargetSpec on a new branch (preserving prior branch results under "
-                        "their original TargetSpec) or close directly with an evidence-backed negative conclusion."
-                    ),
-                }
-            # One-time non-blocking factual reminder in existing brief if scheduled compute has not run yet
-            # or settled results conflict while budget remains (never intercepts close_run for an extra round).
-            already_closeout_reminded = isinstance(prev_brief, dict) and bool(prev_brief.get("closeout_advisory"))
-            if has_compute_budget and not already_closeout_reminded:
-                unexecuted = [
-                    {
-                        "node_id": n.get("node_id"),
-                        "capability": (n.get("commission") or {}).get("capability"),
-                        "status": n.get("status"),
-                    }
-                    for n in all_nodes
-                    if n.get("status") == "PENDING" or (n.get("status") == "FAILED" and not n.get("job_id"))
-                ]
-                by_cap_outcomes: dict[str, set[str]] = {}
-                for n in settled_nodes:
-                    cap_name = (n.get("commission") or {}).get("capability")
-                    if cap_name:
-                        by_cap_outcomes.setdefault(cap_name, set()).add(n.get("status"))
-                conflicts = sorted(
-                    cap_name for cap_name, statuses in by_cap_outcomes.items()
-                    if "SUCCEEDED" in statuses and "FAILED" in statuses
-                )
-                has_counter = conn.execute(
-                    "SELECT 1 FROM events WHERE run_id=? AND event_id<=? AND kind='v62.claim.reassessed' "
-                    "AND json_extract(payload_json,'$.critical_counterevidence')=1 LIMIT 1",
-                    (rid, cursor),
-                ).fetchone() is not None
-                if unexecuted or conflicts or has_counter:
-                    brief["closeout_advisory"] = {
-                        "non_blocking": True,
-                        "advisory_only": True,
-                        "scheduled_unexecuted_nodes": unexecuted[:6],
-                        "conflicting_capabilities": conflicts[:6],
-                        "critical_counterevidence_observed": has_counter,
-                        "note": (
-                            "Factual reminder (non-blocking): scheduled compute remained unexecuted or results "
-                            "showed conflict while compute budget remains. Decide scientifically whether to inspect "
-                            "further or close directly; GX will not block close_run for an extra confirmation round."
-                        ),
-                    }
     try:
         from . import design_charter
         archive_path = design_charter.default_site_archive_path(conn)
@@ -1511,6 +1458,27 @@ def _brief(conn, run, goal, head, events, cursor, prior):
                         for r in entry["required_claim_assessments"]]
             if visible:
                 brief["scientific_assessments"] = visible
+    # Single unified decision_delta computed purely from this frozen brief snapshot against the
+    # last ADOPTED Run decision of this goal_version (superseded/unadopted briefs never consume deltas).
+    from . import v62_rounds as _rounds
+    delta_since = (
+        prior["event_cursor"]
+        if (prior is not None and prior["goal_version"] == goal["goal_version"])
+        else 0
+    )
+    delta = _rounds.decision_delta(brief, since_cursor=delta_since)
+    if (
+        delta["changed_items"]
+        or delta["generative_offers"]
+        or delta["summary"]["unexecuted_node_count"]
+        or delta["summary"]["counterevidence_count"]
+    ):
+        brief["decision_delta"] = delta
+    if wp_active:
+        brief.update(_rounds.legacy_advisories_from_delta(brief, delta, prev_brief=prev_brief))
+    # Build pinned_handoff_header ONCE at the end so full brief, compact brief, and pinned handoff
+    # share identical visible evidence_refs, branch_hits, and affected_hypothesis_ids priority order.
+    v62_lead.attach_pinned_handoff_header(conn, brief, cursor)
     return brief
 
 
@@ -1694,13 +1662,7 @@ def _prepare_brief(conn, run_id, *, replacing=None):
         "SELECT 1 FROM v6_decision_tasks WHERE run_id=? AND scope='run' AND event_key=?", (run_id, key)
     ).fetchone():
         return None
-    brief = _brief(conn, run, goal, head, events, cursor, prior)
-    for change in brief["trigger"]["changes"]:
-        hits = branch_hits.get(change["event_id"], [])
-        if hits:
-            change["branch_watches"] = hits
-            brief["evidence_refs"].extend(hit["decision_ref"] for hit in hits)
-    brief["evidence_refs"] = list(dict.fromkeys(brief["evidence_refs"]))
+    brief = _brief(conn, run, goal, head, events, cursor, prior, branch_hits=branch_hits)
     return run, goal, prior, head, cursor, key, brief
 
 

@@ -228,20 +228,28 @@ def _authored(conn, run_id, goal_version, ref=None):
           AND json_extract(c.result_json,'$.actor_kind')='root'
           AND json_extract(c.result_json,'$.artifact_ref')=t.artifact_ref
           AND json_extract(c.result_json,'$.script_sha256')=t.script_sha256
-        ORDER BY t.rowid DESC LIMIT 4""",
+        ORDER BY t.rowid DESC""",
         dict(run=run_id, version=goal_version, ref=ref, kind=ARTIFACT_KIND, tool=TOOL_NAME))
 
 
-def analysis_methods(conn, run_id, goal_version, visible):
-    """Bounded hints. Do not copy code or extend the recipient's grant."""
+def analysis_methods_with_omitted(conn, run_id, goal_version, visible, *, limit=4):
+    """Filter by visibility FIRST, then truncate to limit and count omitted visible methods."""
     allowed = set(visible)
-    methods = []
+    visible_methods = []
     for row in _authored(conn, run_id, goal_version):
         parents = json.loads(row["parent_refs_json"])
         if parents and row["artifact_ref"] in allowed and allowed.issuperset(parents):
-            methods.append(dict(reuse_code_from=row["artifact_ref"], output_filename=row["output_filename"],
-                                inputs=parents))
-    return methods
+            visible_methods.append(dict(reuse_code_from=row["artifact_ref"], output_filename=row["output_filename"],
+                                        inputs=parents))
+    kept = visible_methods[:limit]
+    omitted = max(0, len(visible_methods) - len(kept))
+    return kept, omitted
+
+
+def analysis_methods(conn, run_id, goal_version, visible, *, limit=4):
+    """Bounded hints. Filter by visibility FIRST; do not copy code or extend the recipient's grant."""
+    kept, _ = analysis_methods_with_omitted(conn, run_id, goal_version, visible, limit=limit)
+    return kept
 
 
 def _reuse_script(conn, task, thread_id, ref, inputs, actor_kind):

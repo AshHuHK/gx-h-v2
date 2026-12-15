@@ -134,13 +134,27 @@ def _emit(conn, rid, kind, payload):
                               kind=kind, evidence_level="EXECUTION_OBSERVED", payload=payload)
 
 
-def register(conn, run_id, spec):
+def _registration_snapshot(conn, run_id, goal, brief_snapshot):
+    if isinstance(brief_snapshot, dict) and brief_snapshot.get("goal_version") == goal["goal_version"]:
+        return brief_snapshot
+    from . import v6_decisions, v6_routes
+    head = v6_decisions.head(conn, run_id)
+    routes = v6_routes.projection(conn, run_id, head, version=goal["goal_version"]) if head else []
+    return {
+        "run_id": run_id,
+        "goal_version": goal["goal_version"],
+        "goal": goal["goal"],
+        "research_intents": routes,
+    }
+
+
+def register(conn, run_id, spec, *, brief_snapshot=None):
     if not harness_policy.active(conn, run_id):
         raise ScopeDenied("Evidence joins require the current harness policy")
     normal = _normalise(spec)
     key = normal["key"]
     with store.transaction(conn, transaction_owner="ScientificLead", operation="register_evidence_join", run_id=run_id):
-        goal = conn.execute("SELECT goal_version,status FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
+        goal = conn.execute("SELECT goal_version,status,goal FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
         if not goal or goal["status"] != "OPEN":
             raise ScopeDenied("An active Goal is required to register an evidence join")
         previous = lookup(conn, run_id, key)
@@ -156,9 +170,13 @@ def register(conn, run_id, spec):
             for port in normal["ports"]:
                 for alt in port["alternatives"]:
                     _check_source(conn, run_id, goal["goal_version"], alt)
+            from . import research_questions
+            snap = _registration_snapshot(conn, run_id, goal, brief_snapshot)
+            qb = research_questions.resolve_join_question_binding(snap, key=key, label=normal["question"])
             delay = normal.get("timeout_seconds")
             _emit(conn, run_id, REGISTERED, {"scope": "run", "key": key, "revision": revision, "spec": normal,
-                  "goal_version": goal["goal_version"], "deadline": clock.now().timestamp() + delay if delay else None})
+                  "goal_version": goal["goal_version"], "question_binding": qb,
+                  "deadline": clock.now().timestamp() + delay if delay else None})
     # Native callbacks may wrap registration in a receipt transaction. The Driver performs
     # artifact I/O and settlement after that commit. Standalone callers can reconcile now.
     if not conn.in_transaction:
@@ -417,6 +435,13 @@ def attach(conn, rid, cursor, brief):
     for row in rows:
         item = {k: row[k] for k in ("key", "revision", "registration_event", "outcome_event", "deadline", "state")}
         item["question"] = row["spec"]["question"]
+        if isinstance(qb := row.get("question_binding"), dict):
+            if qb.get("question_id"):
+                item["question_id"] = qb["question_id"]
+            if qb.get("question"):
+                item["question_display"] = qb["question"]
+            if qb.get("binding_mode"):
+                item["question_binding_mode"] = qb["binding_mode"]
         if outcome := row["outcome"]:
             item["outcome"] = outcome
             for port in outcome["ports"]:

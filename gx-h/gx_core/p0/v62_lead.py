@@ -59,7 +59,6 @@ def attach_reports(conn, brief, cursor, policy):
     escalations = v62_reports.subagent_rejection_escalations(conn, brief["run_id"], through_cursor=cursor)
     if escalations:
         brief["subagent_rejection_escalations"] = escalations
-    attach_pinned_handoff_header(conn, brief, cursor)
     return released
 
 
@@ -211,6 +210,24 @@ def _fit_predictions(overview, rows, room):
         overview["checks"].append(row)
 
 
+def _attach_dropped_ce(packet, target, refs, room):
+    """Attach as many dropped counterevidence identity refs as fit within ``room``."""
+    target.pop("dropped_counterevidence_refs", None)
+    if not refs:
+        return
+    kept = []
+    for ref in refs:
+        kept.append(ref)
+        target["dropped_counterevidence_refs"] = kept
+        if _size(packet) > room:
+            kept.pop()
+            if kept:
+                target["dropped_counterevidence_refs"] = kept
+            else:
+                target.pop("dropped_counterevidence_refs", None)
+            break
+
+
 def _trim_continuity_context(packet, room):
     """Progressively trim duplicate rationale from continuity_context before dropping pending IDs or counterevidence.
 
@@ -232,22 +249,6 @@ def _trim_continuity_context(packet, room):
         ref = _ce_ref(item)
         if ref and ref not in all_ce_refs:
             all_ce_refs.append(ref)
-
-    def _attach_dropped_ce(target_cc, refs_to_record):
-        target_cc.pop("dropped_counterevidence_refs", None)
-        if not refs_to_record:
-            return
-        recorded = []
-        for ref in refs_to_record:
-            recorded.append(ref)
-            target_cc["dropped_counterevidence_refs"] = recorded
-            if _size(packet) > room:
-                recorded.pop()
-                if recorded:
-                    target_cc["dropped_counterevidence_refs"] = recorded
-                else:
-                    target_cc.pop("dropped_counterevidence_refs", None)
-                break
 
     cc = dict(orig)
     cc["truncated"] = True
@@ -357,7 +358,7 @@ def _trim_continuity_context(packet, room):
         if _size(packet) <= room:
             return
         if dropped_ce_rev:
-            _attach_dropped_ce(cc, list(reversed(dropped_ce_rev)))
+            _attach_dropped_ce(packet, cc, list(reversed(dropped_ce_rev)), room)
             if _size(packet) <= room:
                 return
 
@@ -366,9 +367,139 @@ def _trim_continuity_context(packet, room):
     packet["continuity_context"] = stub
     if _size(packet) <= room:
         if all_ce_refs:
-            _attach_dropped_ce(stub, all_ce_refs)
+            _attach_dropped_ce(packet, stub, all_ce_refs, room)
         return
     packet.pop("continuity_context", None)
+
+
+def _trim_decision_delta(packet, room):
+    """Progressively trim decision_delta under tight room with 2-tier eviction trace.
+
+    Counterevidence/withdrawal items ALWAYS retain bounded identity refs (dropped_counterevidence_refs);
+    routine low-priority changed items record omitted_changed_count + full_brief_available=True.
+    """
+    orig = packet.get("decision_delta")
+    if not isinstance(orig, dict):
+        packet.pop("decision_delta", None)
+        return
+
+    def _dd_ce_ref(item, *, require_priority=True):
+        if not isinstance(item, dict) or (require_priority and item.get("priority") != 0):
+            return None
+        for k in ("flag_ref", "report_ref", "fingerprint", "subject_ref", "affected_object", "node_id"):
+            if isinstance(item.get(k), str) and item[k]:
+                return item[k]
+        refs = item.get("evidence_refs") or ()
+        return refs[0] if refs and isinstance(refs[0], str) else None
+
+    all_ce_refs = list(dict.fromkeys(r for item in orig.get("changed_items") or () if (r := _dd_ce_ref(item))))
+
+    dd = {
+        "since_cursor": orig.get("since_cursor"),
+        "through_cursor": orig.get("through_cursor"),
+        "goal_version": orig.get("goal_version"),
+        "affected_hypothesis_ids": list(orig.get("affected_hypothesis_ids") or ())[:6],
+        "affected_question_ids": list(orig.get("affected_question_ids") or ())[:4],
+        "changed_items": [],
+        "generative_offers": [],
+        "summary": {
+            k: (orig.get("summary") or {}).get(k)
+            for k in ("changed_count", "counterevidence_count", "open_competing_hypotheses",
+                      "settled_succeeded", "settled_failed", "unexecuted_node_count", "has_actionable_delta")
+            if k in (orig.get("summary") or {})
+        },
+        "truncated": True,
+        "full_brief_available": True,
+    }
+    # Compact items preserving priority order (0=counterevidence, 1=competing/joins/gaps/failures, 2=routine).
+    ce_items, other_items = [], []
+    for item in orig.get("changed_items") or ():
+        if not isinstance(item, dict):
+            continue
+        compact = {
+            k: item[k]
+            for k in ("priority", "kind", "event_id", "flag_ref", "report_ref", "fingerprint",
+                      "subject_ref", "affected_object", "question_id", "join_key", "node_id", "branch_id")
+            if k in item and item[k] is not None
+        }
+        if item.get("evidence_refs"):
+            compact["evidence_refs"] = list(item["evidence_refs"])[:2]
+        if item.get("priority") == 0:
+            ce_items.append(compact)
+        else:
+            other_items.append(compact)
+    offers = [
+        {
+            k: off[k]
+            for k in ("kind", "non_blocking", "question_ids", "affected_hypothesis_ids", "options")
+            if k in off
+        }
+        for off in (orig.get("generative_offers") or ())[:2]
+        if isinstance(off, dict)
+    ]
+    dd["changed_items"] = ce_items + other_items
+    dd["generative_offers"] = offers
+    packet["decision_delta"] = dd
+    if _size(packet) <= room:
+        return
+
+    # 1. Drop routine items first, recording visible omitted_changed_count.
+    omitted_routine = 0
+    while other_items and _size(packet) > room:
+        other_items.pop()
+        omitted_routine += 1
+        dd["changed_items"] = ce_items + other_items
+        dd["omitted_changed_count"] = omitted_routine
+    if _size(packet) <= room:
+        return
+
+    # 2. Trim generative_offers before touching counterevidence items.
+    while offers and _size(packet) > room:
+        offers.pop()
+        dd["generative_offers"] = offers
+    if not offers:
+        dd.pop("generative_offers", None)
+    if _size(packet) <= room:
+        return
+
+    # 3. Trim counterevidence items down to minimal IDs, leaving bounded dropped_counterevidence_refs trace.
+    minimal_ce = [
+        {k: item[k] for k in ("kind", "flag_ref", "report_ref", "fingerprint", "subject_ref", "affected_object", "node_id") if k in item}
+        for item in ce_items
+    ]
+    dd["changed_items"] = minimal_ce
+    if _size(packet) <= room:
+        return
+    dropped_ce_rev = []
+    while minimal_ce and _size(packet) > room:
+        popped = minimal_ce.pop()
+        r = _dd_ce_ref(popped, require_priority=False)
+        if r and r not in dropped_ce_rev:
+            dropped_ce_rev.append(r)
+        dd["changed_items"] = minimal_ce
+        if dropped_ce_rev:
+            dd["dropped_counterevidence_refs"] = list(reversed(dropped_ce_rev))
+    if _size(packet) <= room:
+        return
+    if dropped_ce_rev:
+        _attach_dropped_ce(packet, dd, list(reversed(dropped_ce_rev)), room)
+        if _size(packet) <= room:
+            return
+
+    # 4. Last resort: compact summary stub with bounded dropped_counterevidence_refs & total changed_count.
+    stub = {
+        "since_cursor": orig.get("since_cursor"),
+        "through_cursor": orig.get("through_cursor"),
+        "changed_count": int((orig.get("summary") or {}).get("changed_count") or len(orig.get("changed_items") or ())),
+        "truncated": True,
+        "full_brief_available": True,
+    }
+    packet["decision_delta"] = stub
+    if _size(packet) <= room:
+        if all_ce_refs:
+            _attach_dropped_ce(packet, stub, all_ce_refs, room)
+        return
+    packet.pop("decision_delta", None)
 
 
 def deliver(conn, brief, limit, *, staged=None):
@@ -422,8 +553,6 @@ def deliver(conn, brief, limit, *, staged=None):
         packet["substantive_counterevidence"] = brief["substantive_counterevidence"]
     if brief.get("consultation_answers"):
         packet["consultation_answers"] = brief["consultation_answers"]
-    if brief.get("recycle_option"):
-        packet["recycle_option"] = brief["recycle_option"]
     if "capability_view" in brief:
         packet["capability_view"] = brief["capability_view"]
     if brief.get("branch_delegation") is False:
@@ -829,6 +958,10 @@ def deliver(conn, brief, limit, *, staged=None):
         packet["effort_guidance"] = brief["effort_guidance"]
         if _size(packet) > room:
             packet.pop("effort_guidance", None)
+    if brief.get("decision_delta"):
+        packet["decision_delta"] = brief["decision_delta"]
+        if _size(packet) > room:
+            _trim_decision_delta(packet, room)
     if brief.get("continuity_context"):
         packet["continuity_context"] = brief["continuity_context"]
         if _size(packet) > room:
@@ -1017,7 +1150,7 @@ def deliver(conn, brief, limit, *, staged=None):
                 continue
             if not append(key, item):
                 break
-    for key in ("analysis_methods", "previous_decision", "catalog_view", "module_catalog_view",
+    for key in ("analysis_methods", "analysis_methods_omitted_count", "previous_decision", "catalog_view", "module_catalog_view",
                 "research_progress", "intent", "trigger"):
         if key not in brief:
             continue

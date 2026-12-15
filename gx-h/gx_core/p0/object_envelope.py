@@ -20,7 +20,7 @@ from collections import Counter
 from dataclasses import dataclass
 import json
 import sqlite3
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from ..errors import ArtifactNotFound, SchemaInvalid
 
@@ -923,20 +923,73 @@ def project_hypothesis_brief_section(
     conn: sqlite3.Connection | None, run_id: str | None, *, as_of_seq: int | None = None,
     visible_refs: set[str] | frozenset[str] | None = None, brief: Mapping[str, Any] | None = None,
     include_shared_branches: bool = False, max_hypotheses: int = 8, max_intents: int = 8,
-) -> dict[str, list[dict[str, Any]]]:
-    """Single canonical projection separating competing hypotheses from ordinary research_intents."""
-    hypotheses, seen_hyp, seen_rev, covered_branches = [], set(), set(), set()
-    brief_map = brief if isinstance(brief, Mapping) else {}
+    priority_ids: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Single canonical projection separating competing hypotheses from ordinary research_intents.
 
-    def _add(hid: str, status: str, excerpt: str, *, rk: tuple[str, int] | None = None, **extra: Any) -> None:
-        if len(hypotheses) >= max_hypotheses or not excerpt or (hid and hid in seen_hyp) or (rk and rk in seen_rev):
+    Enforces the universal bounded-slot order:
+      1) Filter by visibility and merge claim/hypothesis/branch facts by (hypothesis_id, revision);
+      2) Prioritize counterevidence/affected items and open competing explanations ahead of routine claims;
+      3) Truncate to max_hypotheses / max_intents and record visible omitted counts (and bounded IDs for adverse items).
+    """
+    entries: list[dict[str, Any]] = []
+    by_hid: dict[str, int] = {}
+    by_rev: dict[tuple[str, int], int] = {}
+    covered_branches: set[str] = set()
+    brief_map = brief if isinstance(brief, Mapping) else {}
+    affected = {str(x) for x in (priority_ids or ()) if isinstance(x, str) and x}
+    for ce in brief_map.get("substantive_counterevidence") or ():
+        if isinstance(ce, Mapping):
+            for key in ("affected_object", "flag_ref", "report_ref"):
+                if isinstance(ce.get(key), str) and ce[key]:
+                    affected.add(ce[key])
+
+    def _is_adverse(item: Mapping[str, Any]) -> bool:
+        st = str(item.get("status") or "").upper()
+        dr = str(item.get("direction") or "").lower()
+        return (
+            item.get("id") in affected
+            or item.get("branch_id") in affected
+            or any(b in affected for b in (item.get("branch_ids") or ()))
+            or st in {"REFUTED", "CONTRADICTED", "COUNTEREVIDENCE", "DISPROVED"}
+            or dr in {"contradicts", "refutes", "adverse"}
+        )
+
+    def _is_open_competing(item: Mapping[str, Any]) -> bool:
+        st = str(item.get("status") or "").upper()
+        bst = str(item.get("branch_status") or "").upper()
+        if item.get("kind") in {"hypothesis", "branch_hypothesis"}:
+            return st not in {"STOPPED", "CLOSED", "CANCELLED", "WITHDRAWN"} and bst not in {"STOPPED", "CLOSED", "CANCELLED"}
+        return bool(item.get("branch_id") or item.get("branch_ids")) and bst not in {"STOPPED", "CLOSED", "CANCELLED"}
+
+    def _upsert(hid: str, status: str, excerpt: str, *, rk: tuple[str, int] | None = None, **extra: Any) -> None:
+        if not excerpt or not str(excerpt).strip():
             return
+        idx = by_rev.get(rk) if rk is not None else None
+        if idx is None and hid:
+            idx = by_hid.get(hid)
+        clean_extra = {k: v for k, v in extra.items() if v not in (None, [], {})}
+        if idx is not None:
+            existing = entries[idx]
+            for k, v in clean_extra.items():
+                if k == "kind":
+                    # Preserve structured/branch hypothesis link when merging claim + branch revision.
+                    if existing.get("kind") == "claim" and v in {"hypothesis", "branch_hypothesis"}:
+                        existing["has_branch_binding"] = True
+                elif k not in existing:
+                    existing[k] = v
+            if hid and hid not in by_hid:
+                by_hid[hid] = idx
+            if rk is not None and rk not in by_rev:
+                by_rev[rk] = idx
+            return
+        row = {"id": hid, "status": status, "excerpt": _excerpt_text(excerpt, 140), **clean_extra}
+        pos = len(entries)
+        entries.append(row)
         if hid:
-            seen_hyp.add(hid)
-        if rk:
-            seen_rev.add(rk)
-        hypotheses.append({"id": hid, "status": status, "excerpt": _excerpt_text(excerpt, 140),
-                           **{k: v for k, v in extra.items() if v not in (None, [], {})}})
+            by_hid[hid] = pos
+        if rk is not None:
+            by_rev[rk] = pos
 
     for claim in brief_map.get("claims", ()):
         if not isinstance(claim, Mapping):
@@ -944,32 +997,45 @@ def project_hypothesis_brief_section(
         mat = claim.get("maturity") if isinstance(claim.get("maturity"), Mapping) else {}
         pred = (mat.get("registration") or {}).get("prediction") if isinstance(mat.get("registration"), Mapping) else None
         cid, crev = claim.get("hypothesis_id"), claim.get("revision")
-        _add(str(claim.get("claim_revision_id") or claim.get("claim_ref") or cid or ""),
-             str(mat.get("stage") or claim.get("level") or "active"), str(claim.get("statement") or ""),
-             rk=((str(cid), int(crev)) if isinstance(cid, str) and type(crev) is int else None),
-             kind="claim", direction=mat.get("direction"), observable=(pred.get("observable") if isinstance(pred, Mapping) else None))
+        _upsert(
+            str(claim.get("claim_revision_id") or claim.get("claim_ref") or cid or ""),
+            str(mat.get("stage") or claim.get("level") or "active"),
+            str(claim.get("statement") or ""),
+            rk=((str(cid), int(crev)) if isinstance(cid, str) and type(crev) is int else None),
+            kind="claim",
+            direction=mat.get("direction"),
+            observable=(pred.get("observable") if isinstance(pred, Mapping) else None),
+        )
 
     if conn is not None and run_id:
-        proj = project_hypotheses(conn, run_id, as_of_seq=as_of_seq, visible_refs=visible_refs, include_shared_branches=include_shared_branches)
-        by_rev: dict[tuple[str, int], list[dict[str, Any]]] = {}
+        proj = project_hypotheses(
+            conn, run_id, as_of_seq=as_of_seq, visible_refs=visible_refs,
+            include_shared_branches=include_shared_branches,
+        )
+        br_by_rev: dict[tuple[str, int], list[dict[str, Any]]] = {}
         for br in proj.get("branches", ()):
             for href in br.get("hypothesis_refs") or ():
-                by_rev.setdefault((href["hypothesis_id"], int(href["revision"])), []).append(br)
+                br_by_rev.setdefault((href["hypothesis_id"], int(href["revision"])), []).append(br)
         for sh in [*proj.get("structured_hypotheses", ()), *proj.get("pinned_revisions", ())]:
             rk = (str(sh["hypothesis_id"]), int(sh["head_revision"]))
             doc = sh.get("document") if isinstance(sh.get("document"), Mapping) else {}
             stmt = doc.get("statement") or doc.get("hypothesis") or ""
-            if rk in seen_rev or not (isinstance(stmt, str) and stmt.strip()):
+            if not (isinstance(stmt, str) and stmt.strip()):
                 continue
-            pinned_by = by_rev.get(rk, ())
+            pinned_by = br_by_rev.get(rk, ())
             covered_branches.update(str(b["branch_id"]) for b in pinned_by if b.get("branch_id"))
             bstat = pinned_by[0].get("status") if pinned_by else None
             is_br = doc.get("schema") == "gx.v6.branch_hypothesis/1"
-            _add(f"{rk[0]}@{rk[1]}", str(bstat) if (is_br and bstat) else str(doc.get("stage") or doc.get("status") or bstat or "open"),
-                 stmt, rk=rk, kind="branch_hypothesis" if is_br else "hypothesis",
-                 branch_id=(pinned_by[0].get("branch_id") if len(pinned_by) == 1 else None),
-                 branch_ids=([b["branch_id"] for b in pinned_by if b.get("branch_id")] if len(pinned_by) > 1 else None),
-                 branch_status=(bstat if not is_br else None))
+            _upsert(
+                f"{rk[0]}@{rk[1]}",
+                str(bstat) if (is_br and bstat) else str(doc.get("stage") or doc.get("status") or bstat or "open"),
+                stmt,
+                rk=rk,
+                kind="branch_hypothesis" if is_br else "hypothesis",
+                branch_id=(pinned_by[0].get("branch_id") if len(pinned_by) == 1 else None),
+                branch_ids=([b["branch_id"] for b in pinned_by if b.get("branch_id")] if len(pinned_by) > 1 else None),
+                branch_status=(bstat if not is_br else None),
+            )
         for br in proj.get("branches", ()):
             bid = str(br.get("branch_id") or "")
             if br.get("hypothesis_origin") == "system_default" and not br.get("hypothesis_refs"):
@@ -977,7 +1043,13 @@ def project_hypothesis_brief_section(
                     covered_branches.add(bid)
                 continue
             if bid not in covered_branches and isinstance(br.get("hypothesis"), str) and br["hypothesis"].strip():
-                _add(bid, str(br.get("status") or "OPEN"), br["hypothesis"], kind="branch_hypothesis", hypothesis_refs=br.get("hypothesis_refs"))
+                _upsert(
+                    bid,
+                    str(br.get("status") or "OPEN"),
+                    br["hypothesis"],
+                    kind="branch_hypothesis",
+                    hypothesis_refs=br.get("hypothesis_refs"),
+                )
 
     for br in brief_map.get("branches", ()):
         if not isinstance(br, Mapping) or (bid := str(br.get("branch_id") or br.get("branch") or "")) in covered_branches:
@@ -985,16 +1057,54 @@ def project_hypothesis_brief_section(
         hrefs = _extract_branch_hypothesis_refs(br)
         if br.get("hypothesis_origin") == "system_default" and not hrefs:
             continue
-        if (not hrefs or not all((h["hypothesis_id"], int(h["revision"])) in seen_rev for h in hrefs)) and isinstance(br.get("hypothesis"), str) and br["hypothesis"].strip():
-            _add(bid, str(br.get("status") or "OPEN"), br["hypothesis"], kind="branch_hypothesis", hypothesis_refs=hrefs)
+        if (not hrefs or not all((h["hypothesis_id"], int(h["revision"])) in by_rev for h in hrefs)) and isinstance(br.get("hypothesis"), str) and br["hypothesis"].strip():
+            _upsert(
+                bid,
+                str(br.get("status") or "OPEN"),
+                br["hypothesis"],
+                kind="branch_hypothesis",
+                hypothesis_refs=hrefs,
+            )
 
-    intents, seen_intents = [], set()
-    for route in brief_map.get("research_intents", ())[:max_intents]:
+    def _priority(pair: tuple[int, dict[str, Any]]) -> tuple[int, int]:
+        orig_idx, item = pair
+        if _is_adverse(item):
+            tier = 0
+        elif _is_open_competing(item):
+            tier = 1
+        elif item.get("has_branch_binding"):
+            tier = 1
+        else:
+            tier = 2
+        return (tier, orig_idx)
+
+    ordered = [item for _, item in sorted(enumerate(entries), key=_priority)]
+    for item in ordered:
+        item.pop("has_branch_binding", None)
+    kept_hyp = ordered[:max_hypotheses]
+    omitted_hyp = ordered[max_hypotheses:]
+
+    all_intents, seen_intents = [], set()
+    for route in brief_map.get("research_intents", ()):
         if isinstance(route, Mapping) and not ((rid_i := str(route.get("intent") or route.get("route_intent") or "")) and rid_i in seen_intents):
             if rid_i:
                 seen_intents.add(rid_i)
-            intents.append({"id": rid_i, "status": route.get("binding_state") or route.get("phase") or "open", "excerpt": _excerpt_text(route.get("question") or "", 140)})
-    return {"active_hypotheses": hypotheses, "active_intents": intents}
+            all_intents.append({
+                "id": rid_i,
+                "status": route.get("binding_state") or route.get("phase") or "open",
+                "excerpt": _excerpt_text(route.get("question") or "", 140),
+            })
+    kept_intents = all_intents[:max_intents]
+    omitted_intents_count = max(0, len(all_intents) - len(kept_intents))
+    out: dict[str, Any] = {"active_hypotheses": kept_hyp, "active_intents": kept_intents}
+    if omitted_hyp:
+        out["omitted_hypotheses_count"] = len(omitted_hyp)
+        adverse_omitted = [h["id"] for h in omitted_hyp if _is_adverse(h) and h.get("id")]
+        if adverse_omitted:
+            out["omitted_counterevidence_hypothesis_ids"] = adverse_omitted[:8]
+    if omitted_intents_count:
+        out["omitted_intents_count"] = omitted_intents_count
+    return out
 
 
 def project_evidence_layers(

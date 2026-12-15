@@ -230,10 +230,12 @@ def prepare(conn, rid, version, args, *, module_inputs=()):
         ports.append(dict(slot=port["slot"],required=port.get("required",False),alternatives=alternatives))
     spec = {k:v for k,v in macro["join"].items() if k != "ports"}
     spec.update(key=key,ports=ports,question=macro["decision_point"]["question"])
+    from . import research_questions
+    qb = research_questions.recipe_join_question_binding(rid, version, key, macro["decision_point"]["question"])
     instance = {key:args[key] for key in ("recipe","digest","prefix","branch","inputs")}
     instance.update(dependencies=dependencies,modules={
         slot:"module_"+ids.sha256_of_obj([rid,key+"-"+slot])[:32] for slot in modules})
-    return dict(scope="run",key=key,goal_version=version,revision=1,spec=spec,instance=instance)
+    return dict(scope="run",key=key,goal_version=version,revision=1,spec=spec,question_binding=qb,instance=instance)
 
 
 def adopt(conn, rid, plan, aliases=None):

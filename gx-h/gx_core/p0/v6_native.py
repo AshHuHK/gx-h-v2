@@ -1240,7 +1240,13 @@ def _call(roots, p, original=None):
             elif tool == v6_recipes.WATCH:
                 from . import research_joins
                 v6_recipes.authorize(roots.conn, identity, tool, args)
-                answer = research_joins.register(roots.conn, roots.run_id, args)
+                snap_row = roots.conn.execute(
+                    "SELECT c.snapshot_json FROM research_contexts c JOIN v6_decision_tasks t USING(context_ref) "
+                    "WHERE t.task_id=?",
+                    (row["task_id"],),
+                ).fetchone()
+                join_snap = json.loads(snap_row[0]) if snap_row else brief(row)
+                answer = research_joins.register(roots.conn, roots.run_id, args, brief_snapshot=join_snap)
             elif tool in (v6_recipes.SAVE, v6_recipes.INSTANTIATE):
                 v6_recipes.authorize(roots.conn, identity, tool, args)
                 if tool == v6_recipes.SAVE:

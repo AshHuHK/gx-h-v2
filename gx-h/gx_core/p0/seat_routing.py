@@ -1890,8 +1890,33 @@ def fit_pinned_handoff_header(header: dict[str, Any], max_bytes: int) -> dict[st
             for item in hyps:
                 if isinstance(item, dict) and item.get("excerpt"):
                     item["excerpt"] = _excerpt(item["excerpt"], lim)
+    dropped_adverse_hids: list[str] = list(data.get("omitted_counterevidence_hypothesis_ids") or ())
+    omitted_hyp_count = int(data.get("omitted_hypotheses_count") or 0)
     while hyps and _json_bytes(data) > max_bytes:
-        hyps.pop()
+        popped = hyps.pop()
+        omitted_hyp_count += 1
+        if isinstance(popped, dict):
+            st = str(popped.get("status") or "").upper()
+            dr = str(popped.get("direction") or "").lower()
+            if (st in {"REFUTED", "CONTRADICTED", "COUNTEREVIDENCE", "DISPROVED"} or dr in {"contradicts", "refutes", "adverse"}) and popped.get("id"):
+                if popped["id"] not in dropped_adverse_hids:
+                    dropped_adverse_hids.append(str(popped["id"]))
+    if omitted_hyp_count:
+        data["omitted_hypotheses_count"] = omitted_hyp_count
+        if _json_bytes(data) > max_bytes:
+            data.pop("omitted_hypotheses_count", None)
+    if dropped_adverse_hids:
+        kept_adv: list[str] = []
+        for hid in dropped_adverse_hids[:8]:
+            kept_adv.append(hid)
+            data["omitted_counterevidence_hypothesis_ids"] = kept_adv
+            if _json_bytes(data) > max_bytes:
+                kept_adv.pop()
+                if kept_adv:
+                    data["omitted_counterevidence_hypothesis_ids"] = kept_adv
+                else:
+                    data.pop("omitted_counterevidence_hypothesis_ids", None)
+                break
     if _json_bytes(data) > max_bytes:
         for item in handoffs:
             item.update(finding_excerpt="", structured_constraints={})
@@ -2015,6 +2040,7 @@ def build_pinned_handoff_header(
     hyp_section = object_envelope.project_hypothesis_brief_section(
         conn, run_id, as_of_seq=through_cursor, visible_refs=(visible_refs if scope != "run" else None),
         brief=context_view, include_shared_branches=bool(scope.startswith("module:") and brief.get("researcher_handoff") and not own_isolated),
+        priority_ids=list((brief.get("decision_delta") or {}).get("affected_hypothesis_ids") or ()),
     )
     return fit_pinned_handoff_header({
         "goal_version": brief.get("goal_version"),
@@ -2022,7 +2048,10 @@ def build_pinned_handoff_header(
         "goal_excerpt": _excerpt(brief.get("goal") or "", 360),
         "quantitative_commitments": [_compact_commitment(c) for c in (context_view.get("quantitative_commitments") or ())[:6]],
         "active_hypotheses": hyp_section["active_hypotheses"],
+        **({"omitted_hypotheses_count": hyp_section["omitted_hypotheses_count"]} if hyp_section.get("omitted_hypotheses_count") else {}),
+        **({"omitted_counterevidence_hypothesis_ids": hyp_section["omitted_counterevidence_hypothesis_ids"]} if hyp_section.get("omitted_counterevidence_hypothesis_ids") else {}),
         **({"active_intents": hyp_section["active_intents"]} if hyp_section["active_intents"] else {}),
+        **({"omitted_intents_count": hyp_section["omitted_intents_count"]} if hyp_section.get("omitted_intents_count") else {}),
         "high_water_topics": _compact_topics(context_view, visible_refs=visible_refs),
         "signed_module_handoffs": signed_handoffs,
         "pinned_evidence_refs": list(dict.fromkeys(pinned_refs)),

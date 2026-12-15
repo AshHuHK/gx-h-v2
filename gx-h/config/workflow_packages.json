@@ -455,6 +455,14 @@
     {
       "path": "org.gx.discriminating-experiment/1.0.0",
       "sha256": "f897ff1f81fff6ed59b4d93ef0282a06352ae237fe9e30eada1150111aa1681a"
+    },
+    {
+      "path": "org.gx.meter-energy-verifier/1.0.0",
+      "sha256": "e8bbf80d0e9ab4782baca1f32a693d42dafc3c092e78f6010e93c8325bd6426d"
+    },
+    {
+      "path": "org.gx.meter-energy-audit/1.0.0",
+      "sha256": "2de9d77f0f0fd47bc0a3db42ef903a433f93f453672ba9d6377f801130bca1d6"
     }
   ],
   "archived_methods": {
@@ -1297,6 +1305,12 @@
       "org.gx.model-protenix@1.2.1": [
         "protenix-20250630-fold-msa@2"
       ]
+    },
+    "meter_energy": {
+      "org.gx.meter-energy-audit@1.0.0": [
+        "meter-telemetry-ingest@1",
+        "meter-energy-balance@1"
+      ]
     }
   },
   "default_research_module_versions": {
@@ -1323,7 +1337,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 2,
-    "invalidation_key": "1e18d317228263550b6ae6141c9b70e95352e7b39191f0ead760d19d1d5206bb",
-    "sha256": "5b161eb1065006115aacc1688bfc63b02725ffcc35749a5b67b8c9789d827a5d"
+    "invalidation_key": "348cd230a034d3722f8c85fff85ccb3e5983adeaa5b85de5ea0468411cd7c40a",
+    "sha256": "e321ffba9c6a5bec3a6d3ea400057936320c1c10783ec9599869fc58a69b2562"
   }
 }

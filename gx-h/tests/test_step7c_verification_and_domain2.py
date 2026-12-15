@@ -12,18 +12,41 @@ Part A (Commit 1: 7C-core):
 from __future__ import annotations
 
 from contextlib import closing
+import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from gx_core import config
+from gx_core.artifacts import ArtifactService
 from gx_core.jobs import verification
-from gx_core.p0 import consumption_gate, cross_run_rsi, object_envelope, report_view, v62_sources
+from gx_core.jobs.service import JobService
+from gx_core.native_release import native_state
+from gx_core.p0 import (
+    capability_views,
+    catalog_index,
+    consumption_gate,
+    cross_run_rsi,
+    harness_policy,
+    manifest as exec_manifest,
+    object_envelope,
+    report_view,
+    v6_decisions,
+    v6_goal,
+    v6_jobs,
+    v6_recipes,
+    v62_sources,
+)
 from gx_core.persistence import store
+from gx_core.plugins import catalog_invariants, loader as plugin_loader
+from tests.test_v6_decisions import bind_native_fixture, branch, draft
 
 REPO = config.HARNESS_ROOT.parent
 PHASE5D_DB = Path(
@@ -532,6 +555,725 @@ class Step7CVerificationCoreTests(unittest.TestCase):
         self.assertEqual(verification.project_job_verification_state(db, "r1", "jSup", as_of_seq=10).overall_verdict, "VERIFIED")
         self.assertEqual(verification.project_job_verification_state(db, "r1", "jSup", as_of_seq=14).overall_verdict, "VERIFIED")
         self.assertEqual(verification.project_job_verification_state(db, "r1", "jSup", as_of_seq=15).overall_verdict, "CONTRADICTED")
+
+
+def _settle_nodes(conn: sqlite3.Connection, run_id: str, node_ids: list[str]) -> dict[str, dict]:
+    jobs_svc = JobService(conn)
+    v6_jobs.advance(conn, run_id)
+    for _ in range(60):
+        v6_jobs.advance(conn, run_id)
+        rows = {
+            r["node_id"]: dict(r)
+            for r in conn.execute(
+                "SELECT node_id, status, job_id, result_ref FROM v6_nodes WHERE run_id=?",
+                (run_id,),
+            )
+        }
+        if all(rows[nid]["status"] in ("SUCCEEDED", "FAILED", "REUSED") for nid in node_ids):
+            break
+        for nid in node_ids:
+            jid = rows[nid].get("job_id")
+            if jid and rows[nid]["status"] not in ("SUCCEEDED", "FAILED", "REUSED"):
+                jobs_svc.wait(jid, timeout_seconds=15.0)
+    v6_jobs.advance(conn, run_id)
+    jobs_svc.reconcile(run_id)
+    return {
+        r["node_id"]: dict(r)
+        for r in conn.execute(
+            "SELECT node_id, status, job_id, result_ref FROM v6_nodes WHERE run_id=?",
+            (run_id,),
+        )
+    }
+
+
+class Step7CDomain2MeterEnergyTests(unittest.TestCase):
+    """2nd non-biology domain (电表时序与电量守恒) proving 0-line gx_core/ & contracts/ onboarding."""
+
+    def test_05_domain2_zero_import_discovery_execution_verdicts_and_blocker_c_controls(self):
+        """End-to-end meter telemetry & energy conservation audit + Codex R01 Blocker C controls:
+        - Zero-import catalog discovery (bilingual query: '电量守恒' & 'meter_telemetry').
+        - Data method (`meter-telemetry-ingest@1`) -> SUCCEEDED + explicit `verification_skip` (`NOT_APPLICABLE`),
+          projected identically across `verification`, `object_envelope`, and `cross_run_rsi`.
+        - Domain method (`meter-energy-balance@1`) verified independently from frozen `admission.inputs` via
+          read-only `ctx.read_json` across:
+          * Run 1 (Site Alpha): balanced (VERIFIED), violated (CONTRADICTED), dropout (UNASSESSED).
+          * Run 2 (Site Beta, cross-run recipe reuse across ALL Codex Blocker C controls):
+            - Beta reported_loss=15 (main=500, sub=485) -> VERIFIED / ELIGIBLE / ACCEPTED
+            - Beta reported_loss=0  (main=500, sub=485) -> CONTRADICTED / INELIGIBLE_CONTRADICTED / CONTRADICTED
+            - Beta reported_loss missing (main=500) -> SUCCEEDED with inferred_gap=15, UNASSESSED / UNKNOWN
+            - Beta reported_loss missing (main=10000) -> SUCCEEDED with inferred_gap=9515, UNASSESSED / UNKNOWN
+            - Beta reported_loss missing + independent physical refutation (sub=600 > main=500) -> CONTRADICTED!
+          * Direct adversarial fabrication check: balance.json stuffing reported_loss_kwh=15 when frozen
+            admission inputs have None -> verifier catches fabrication via ctx.read_json -> CONTRADICTED!
+        """
+        # 1. Fresh-process zero-import discovery of both 2nd-domain capabilities via static catalog index
+        probe = r"""
+import json, sys
+from gx_core.p0 import catalog_index
+from gx_core.plugins import loader
+before = set(sys.modules)
+boots = 0
+orig = loader.bootstrap
+def _spy(*a, **kw):
+    global boots
+    boots += 1
+    return orig(*a, **kw)
+loader.bootstrap = _spy
+snap = catalog_index._snapshot(include_archived=False)
+by_ref = {r["capability_version"]: r for r in snap.methods}
+added = [m for m in (set(sys.modules) - before) if m.startswith("gx_ext_")]
+print(json.dumps({
+    "boots": boots,
+    "added_ext": added,
+    "has_ingest": "meter-telemetry-ingest@1" in by_ref,
+    "has_balance": "meter-energy-balance@1" in by_ref,
+    "ingest_cat": by_ref.get("meter-telemetry-ingest@1", {}).get("plugin_category"),
+    "balance_cat": by_ref.get("meter-energy-balance@1", {}).get("plugin_category"),
+}))
+"""
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", probe],
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": f"{config.HARNESS_ROOT}:{REPO}"},
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        disc = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(disc["boots"], 0, disc)
+        self.assertEqual(disc["added_ext"], [], disc)
+        self.assertTrue(disc["has_ingest"] and disc["has_balance"], disc)
+        self.assertEqual(disc["ingest_cat"], "small_module")
+        self.assertEqual(disc["balance_cat"], "method_model")
+
+        # 2. Run 1 (Site Alpha): balanced (VERIFIED), violated (CONTRADICTED), dropout (UNASSESSED)
+        stage = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(native_state(stage))
+
+        datasets = {
+            "balanced": {
+                "site_id": "site_alpha_balanced",
+                "intervals": [
+                    {"ts": "2026-12-01T00:00Z", "main_kwh": 100.0, "submeters": {"hvac": 40.0, "it": 55.0}},
+                    {"ts": "2026-12-01T01:00Z", "main_kwh": 120.0, "submeters": {"hvac": 50.0, "it": 64.0}},
+                ],
+                "reported_loss_kwh": 11.0,
+            },
+            "violated": {
+                "site_id": "site_alpha_violated",
+                "intervals": [
+                    {"ts": "2026-12-01T00:00Z", "main_kwh": 100.0, "submeters": {"hvac": 70.0, "it": 60.0}},
+                ],
+                "reported_loss_kwh": 2.0,
+            },
+            "dropout": {
+                "site_id": "site_alpha_dropout",
+                "intervals": [
+                    {"ts": "2026-12-01T00:00Z", "main_kwh": 100.0, "submeters": {"hvac": 40.0, "it": None}},
+                ],
+            },
+        }
+        spec_path = stage / "meter_spec.json"
+        spec_path.write_text(json.dumps({"site_id": "site_alpha", "tolerance_kwh": 0.05}), encoding="utf-8")
+        input_files = [{"role": "meter_spec", "path": str(spec_path)}]
+        for tag, payload in datasets.items():
+            p = stage / f"raw_{tag}.json"
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            input_files.append({"role": f"raw_{tag}", "path": str(p)})
+
+        conn = self.enterContext(closing(store.open_store(stage / "meter.db")))
+        run_id = v6_goal.start(
+            conn,
+            {
+                "mode": "goal",
+                "harness_policy": harness_policy.VERSION,
+                "discovery_policy": capability_views.DISCOVERY_POLICY,
+                "project": "meter-energy-domain2",
+                "research_effort": "quick",
+                "objective": "Audit electrical feeder energy conservation across sites.",
+                "capabilities": ["meter-telemetry-ingest@1", "meter-energy-balance@1"],
+                "input_files": input_files,
+            },
+            run_key="meter-domain2-run1",
+            current=None,
+        )["run_id"]
+
+        inputs_env = json.loads(conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()[0])
+        brief = {"run_id": run_id, "scope": "run", "materials": []}
+        zh_hits = catalog_index.query(conn, run_id, brief, {"kind": "method", "query": "电量守恒"}, inputs_env["inputs"])
+        self.assertIn("meter-energy-balance@1", [it["reference"] for it in zh_hits["items"]])
+
+        ref_by_role = {f["role"]: f["artifact_ref"] for f in inputs_env["files"]}
+        ops = []
+        for tag in ("balanced", "violated", "dropout"):
+            ops.append({
+                "op": "add_node",
+                "node": f"local:ingest-{tag}",
+                "branch": "local:sample",
+                "capability": "meter-telemetry-ingest@1",
+                "inputs": [{"role": "raw_telemetry", "ref": ref_by_role[f"raw_{tag}"]}],
+                "parameters": {},
+                "depends_on": [],
+                "question": f"Normalize {tag} telemetry",
+            })
+            ops.append({
+                "op": "add_node",
+                "node": f"local:balance-{tag}",
+                "branch": "local:sample",
+                "capability": "meter-energy-balance@1",
+                "inputs": [
+                    {"role": "telemetry_series", "ref": f"local:ingest-{tag}", "output": "telemetry_series.json"},
+                    {"role": "meter_spec", "ref": ref_by_role["meter_spec"]},
+                ],
+                "parameters": {},
+                "depends_on": [f"local:ingest-{tag}"],
+                "question": f"Audit {tag} energy conservation",
+            })
+
+        decision = draft({**branch(), "budget_limits": {"job_submissions": 6, "cpu_seconds": 180}}, *ops)
+        adopted = v6_decisions.adopt(conn, **bind_native_fixture(conn, run_id, stage), decision=decision)
+        aliases = adopted["aliases"]
+        node_aliases = {k: v for k, v in aliases.items() if k != "local:sample"}
+        settled = _settle_nodes(conn, run_id, list(node_aliases.values()))
+        for local_name, nid in node_aliases.items():
+            self.assertEqual(settled[nid]["status"], "SUCCEEDED", (local_name, settled[nid]))
+
+        for tag in ("balanced", "violated", "dropout"):
+            nid = aliases[f"local:ingest-{tag}"]
+            jid = settled[nid]["job_id"]
+            outcome_doc = json.loads(conn.execute("SELECT outcome_json FROM jobs WHERE job_id=?", (jid,)).fetchone()[0])
+            self.assertFalse(outcome_doc["verification_skip"]["applicable"])
+            st = verification.project_job_verification_state(conn, run_id, jid)
+            self.assertEqual((st.applicable, st.overall_verdict), (False, "NOT_APPLICABLE"))
+            rsi = cross_run_rsi.SiteRsiStore._evaluate_node_scientific_acceptance(
+                conn, run_id, capability="meter-telemetry-ingest@1", job_id=jid, result_ref=settled[nid]["result_ref"]
+            )
+            self.assertEqual((rsi["applicable"], rsi["status"], rsi["accepted"]), (False, "NOT_APPLICABLE", None))
+
+        expected_alpha = {
+            "balanced": ("VERIFIED", True, "ACCEPTED", True, False),
+            "violated": ("CONTRADICTED", True, "CONTRADICTED", False, True),
+            "dropout": ("UNASSESSED", True, "UNKNOWN", None, False),
+        }
+        assets = ArtifactService(conn)
+        for tag, (exp_verdict, exp_app, exp_rsi_status, exp_acc, exp_rej) in expected_alpha.items():
+            nid = aliases[f"local:balance-{tag}"]
+            jid = settled[nid]["job_id"]
+            comp = exec_manifest.read_manifest(conn, jid)["completion"]
+            rec_meta = comp["sci_verification_receipt"]
+            self.assertEqual(rec_meta["overall_scientific_verdict"], exp_verdict)
+            self.assertEqual(rec_meta["verifier_id"], "org.gx.meter_energy.conservation_verifier/1")
+            self.assertEqual(rec_meta["verifier_scope"], "independent_package")
+            rsi = cross_run_rsi.SiteRsiStore._evaluate_node_scientific_acceptance(
+                conn, run_id, capability="meter-energy-balance@1", job_id=jid, result_ref=settled[nid]["result_ref"]
+            )
+            self.assertEqual(
+                (rsi["applicable"], rsi["status"], rsi["accepted"], rsi["rejected"]),
+                (exp_app, exp_rsi_status, exp_acc, exp_rej),
+                (tag, rsi),
+            )
+
+        latest_seq = int(conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events WHERE run_id=?", (run_id,)).fetchone()[0])
+        view = report_view.ReportView.from_document({
+            "run_id": run_id,
+            "closure": {"closed_event": latest_seq},
+            "final_decision": {
+                "decision_ref": "gxa_dec_meter",
+                "rendered": {"reason": "Meter audit done.", "rationale": "Checked 3 sites.", "unresolved": []},
+            },
+            "jobs": [],
+        })
+        layers = object_envelope.project_evidence_layers(conn, run_id, view=view)
+        self.assertEqual(layers.execution.succeeded_count, 6)
+        self.assertEqual(layers.verification.verified_count, 1)
+        self.assertEqual(layers.verification.contradicted_count, 1)
+        self.assertEqual(layers.verification.unassessed_count, 1)
+        self.assertTrue(layers.verification.has_execution_verification_divergence)
+        self.assertEqual(sum(1 for r in layers.verification.receipts if r.overall_verdict == "NOT_APPLICABLE"), 3)
+
+        # 3. Save reusable cross-run recipe from Run 1 and instantiate across ALL FIVE Codex R01 Blocker C controls!
+        recipe_card = v6_recipes.save(
+            conn,
+            run_id,
+            {
+                "recipe_id": "meter-conservation-audit",
+                "version": "1",
+                "title": "Meter telemetry normalization and feeder energy conservation audit",
+                "units": "kWh",
+                "missing_values": "Report inferred gap diagnostically and mark conservation UNASSESSED",
+                "id_alignment": "By site_id and named ports",
+                "nodes": [
+                    {"slot": "ingest", "node_id": aliases["local:ingest-balanced"]},
+                    {"slot": "balance", "node_id": aliases["local:balance-balanced"]},
+                ],
+                "inputs": [
+                    {"name": "raw_telemetry", "artifact_ref": ref_by_role["raw_balanced"]},
+                    {"name": "meter_spec", "artifact_ref": ref_by_role["meter_spec"]},
+                ],
+            },
+        )
+        self.assertEqual(recipe_card["reference"], "meter-conservation-audit@1")
+
+        # 5 Site Beta controls exercising the EXACT same saved recipe:
+        beta_cases = {
+            "loss15": (
+                {
+                    "site_id": "site_beta_loss15",
+                    "intervals": [{"ts": "2026-12-10T00:00Z", "main_kwh": 500.0, "submeters": {"cold_room": 310.0, "lighting": 175.0}}],
+                    "reported_loss_kwh": 15.0,
+                },
+                "VERIFIED", "ACCEPTED", True, False, 15.0, 0.0,
+            ),
+            "loss0": (
+                {
+                    "site_id": "site_beta_loss0",
+                    "intervals": [{"ts": "2026-12-10T00:00Z", "main_kwh": 500.0, "submeters": {"cold_room": 310.0, "lighting": 175.0}}],
+                    "reported_loss_kwh": 0.0,
+                },
+                "CONTRADICTED", "CONTRADICTED", False, True, 0.0, -15.0,
+            ),
+            "missing500": (
+                {
+                    "site_id": "site_beta_missing500",
+                    "intervals": [{"ts": "2026-12-10T00:00Z", "main_kwh": 500.0, "submeters": {"cold_room": 310.0, "lighting": 175.0}}],
+                },
+                "UNASSESSED", "UNKNOWN", None, False, None, None,
+            ),
+            "missing10000": (
+                {
+                    "site_id": "site_beta_missing10000",
+                    "intervals": [{"ts": "2026-12-10T00:00Z", "main_kwh": 10000.0, "submeters": {"cold_room": 310.0, "lighting": 175.0}}],
+                },
+                "UNASSESSED", "UNKNOWN", None, False, None, None,
+            ),
+            "missing_sub_gt_main": (
+                {
+                    "site_id": "site_beta_missing_contra",
+                    "intervals": [{"ts": "2026-12-10T00:00Z", "main_kwh": 500.0, "submeters": {"cold_room": 350.0, "lighting": 250.0}}],
+                },
+                "CONTRADICTED", "CONTRADICTED", False, True, None, None,
+            ),
+        }
+        beta_spec = stage / "beta_spec.json"
+        beta_spec.write_text(json.dumps({"site_id": "site_beta", "tolerance_kwh": 0.1}), encoding="utf-8")
+        # Codex R02 C1 controls: meter_spec carrying reported_loss_kwh=15 for (a) matching site_id vs (b) foreign site_id
+        same_site_loss_spec = stage / "beta_same_site_loss15_spec.json"
+        same_site_loss_spec.write_text(
+            json.dumps({"site_id": "site_beta_missing500", "tolerance_kwh": 0.1, "reported_loss_kwh": 15.0}),
+            encoding="utf-8",
+        )
+        foreign_site_loss_spec = stage / "beta_foreign_site_loss15_spec.json"
+        foreign_site_loss_spec.write_text(
+            json.dumps({"site_id": "unrelated_alpha", "tolerance_kwh": 0.1, "reported_loss_kwh": 15.0}),
+            encoding="utf-8",
+        )
+        # Codex R03 lock: missing/empty site_id in raw telemetry MUST NEVER match placeholder "unknown_site" in meter_spec
+        placeholder_loss_spec = stage / "beta_placeholder_loss15_spec.json"
+        placeholder_loss_spec.write_text(
+            json.dumps({"site_id": "unknown_site", "tolerance_kwh": 0.1, "reported_loss_kwh": 15.0}),
+            encoding="utf-8",
+        )
+        raw_no_site = stage / "beta_missing_no_site.json"
+        raw_no_site.write_text(
+            json.dumps({
+                "intervals": [{"ts": "2026-12-10T00:00Z", "main_kwh": 500.0, "submeters": {"cold_room": 310.0, "lighting": 175.0}}],
+            }),
+            encoding="utf-8",
+        )
+        raw_empty_site = stage / "beta_missing_empty_site.json"
+        raw_empty_site.write_text(
+            json.dumps({
+                "site_id": "",
+                "intervals": [{"ts": "2026-12-10T00:00Z", "main_kwh": 500.0, "submeters": {"cold_room": 310.0, "lighting": 175.0}}],
+            }),
+            encoding="utf-8",
+        )
+        r2_input_files = [
+            {"role": "meter_spec", "path": str(beta_spec)},
+            {"role": "same_site_loss_spec", "path": str(same_site_loss_spec)},
+            {"role": "foreign_site_loss_spec", "path": str(foreign_site_loss_spec)},
+            {"role": "placeholder_loss_spec", "path": str(placeholder_loss_spec)},
+            {"role": "raw_no_site", "path": str(raw_no_site)},
+            {"role": "raw_empty_site", "path": str(raw_empty_site)},
+        ]
+        for key, (payload, *_rest) in beta_cases.items():
+            p = stage / f"beta_{key}.json"
+            p.write_text(json.dumps(payload), encoding="utf-8")
+            r2_input_files.append({"role": f"raw_{key}", "path": str(p)})
+
+        run2_id = v6_goal.start(
+            conn,
+            {
+                "mode": "goal",
+                "harness_policy": harness_policy.VERSION,
+                "discovery_policy": capability_views.DISCOVERY_POLICY,
+                "project": "meter-energy-domain2",
+                "research_effort": "quick",
+                "objective": "Audit electrical feeder energy conservation across sites.",
+                "capabilities": ["meter-telemetry-ingest@1", "meter-energy-balance@1"],
+                "input_files": r2_input_files,
+            },
+            run_key="meter-domain2-run2",
+            current=None,
+        )["run_id"]
+        r2_inputs = json.loads(conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run2_id,)).fetchone()[0])
+        r2_refs = {f["role"]: f["artifact_ref"] for f in r2_inputs["files"]}
+
+        r2_cat = catalog_index.query(
+            conn, run2_id, {"run_id": run2_id, "scope": "run", "materials": []},
+            {"kind": "recipe", "query": "meter-conservation-audit"}, r2_inputs["inputs"],
+        )
+        self.assertIn("meter-conservation-audit@1", [it["reference"] for it in r2_cat["items"]])
+
+        r2_ops = []
+        for key in beta_cases:
+            inst = v6_recipes.instantiate(
+                conn,
+                run2_id,
+                {
+                    "recipe": recipe_card["reference"],
+                    "digest": recipe_card["digest"],
+                    "prefix": f"b_{key}",
+                    "branch": "local:sample",
+                    "inputs": {
+                        "raw_telemetry": r2_refs[f"raw_{key}"],
+                        "meter_spec": r2_refs["meter_spec"],
+                    },
+                },
+            )
+            r2_ops.extend(inst["ops"])
+
+        # C1 cross-site loss attribution variants reusing the exact same saved recipe:
+        # 1) Same-site spec loss15 on missing500 -> VERIFIED / ACCEPTED (reported_loss_source="meter_spec")
+        # 2) Foreign-site (`unrelated_alpha`) spec loss15 on missing500 -> UNASSESSED / UNKNOWN (ignored!)
+        # 3) Foreign-site (`unrelated_alpha`) spec loss15 on missing_sub_gt_main -> STILL CONTRADICTED (physical refutation!)
+        c1_variants = [
+            ("c1_same_site_spec", "raw_missing500", "same_site_loss_spec"),
+            ("c1_foreign_site_spec", "raw_missing500", "foreign_site_loss_spec"),
+            ("c1_foreign_site_contra", "raw_missing_sub_gt_main", "foreign_site_loss_spec"),
+            ("c1_nosite_placeholder", "raw_no_site", "placeholder_loss_spec"),
+            ("c1_emptysite_placeholder", "raw_empty_site", "placeholder_loss_spec"),
+        ]
+        for prefix, raw_role, spec_role in c1_variants:
+            inst = v6_recipes.instantiate(
+                conn,
+                run2_id,
+                {
+                    "recipe": recipe_card["reference"],
+                    "digest": recipe_card["digest"],
+                    "prefix": prefix,
+                    "branch": "local:sample",
+                    "inputs": {
+                        "raw_telemetry": r2_refs[raw_role],
+                        "meter_spec": r2_refs[spec_role],
+                    },
+                },
+            )
+            r2_ops.extend(inst["ops"])
+
+        dec2 = draft({**branch(), "budget_limits": {"job_submissions": 20, "cpu_seconds": 420}}, *r2_ops)
+        adopted2 = v6_decisions.adopt(conn, **bind_native_fixture(conn, run2_id, stage), decision=dec2)
+        node_aliases2 = {k: v for k, v in adopted2["aliases"].items() if k != "local:sample"}
+        settled2 = _settle_nodes(conn, run2_id, list(node_aliases2.values()))
+
+        for key, (_payload, exp_verdict, exp_rsi, exp_acc, exp_rej, exp_loss, exp_res) in beta_cases.items():
+            bal_nid = adopted2["aliases"][f"local:b_{key}-balance"]
+            self.assertEqual(settled2[bal_nid]["status"], "SUCCEEDED", (key, settled2[bal_nid]))
+            bal_doc = assets.read_json(settled2[bal_nid]["result_ref"])
+            self.assertEqual(bal_doc["reported_loss_kwh"], exp_loss, (key, bal_doc))
+            if exp_loss is None:
+                self.assertIsNone(bal_doc["reported_loss_source"])
+                self.assertIsNotNone(bal_doc["inferred_unaccounted_gap_kwh"])
+            if exp_res is not None:
+                self.assertAlmostEqual(bal_doc["conservation_residual_kwh"], exp_res, places=5)
+            bal_jid = settled2[bal_nid]["job_id"]
+            st = verification.project_job_verification_state(conn, run2_id, bal_jid)
+            self.assertIsNotNone(st)
+            self.assertEqual(st.overall_verdict, exp_verdict, (key, st))
+            rsi = cross_run_rsi.SiteRsiStore._evaluate_node_scientific_acceptance(
+                conn, run2_id, capability="meter-energy-balance@1", job_id=bal_jid, result_ref=settled2[bal_nid]["result_ref"]
+            )
+            self.assertEqual((rsi["status"], rsi["accepted"], rsi["rejected"]), (exp_rsi, exp_acc, exp_rej), (key, rsi))
+
+        # Assert C1 cross-site loss attribution semantics end-to-end:
+        # (a) Same-site spec loss15 -> VERIFIED / ACCEPTED with reported_loss_source="meter_spec"
+        same_nid = adopted2["aliases"]["local:c1_same_site_spec-balance"]
+        same_doc = assets.read_json(settled2[same_nid]["result_ref"])
+        self.assertEqual((same_doc["reported_loss_kwh"], same_doc["reported_loss_source"], same_doc["status"]), (15.0, "meter_spec", "conserved"))
+        self.assertEqual(verification.project_job_verification_state(conn, run2_id, settled2[same_nid]["job_id"]).overall_verdict, "VERIFIED")
+        same_rsi = cross_run_rsi.SiteRsiStore._evaluate_node_scientific_acceptance(
+            conn, run2_id, capability="meter-energy-balance@1", job_id=settled2[same_nid]["job_id"], result_ref=settled2[same_nid]["result_ref"]
+        )
+        self.assertEqual((same_rsi["status"], same_rsi["accepted"], same_rsi["rejected"]), ("ACCEPTED", True, False))
+
+        # (b) Foreign-site (`unrelated_alpha`) spec loss15 -> IGNORED! UNASSESSED / UNKNOWN
+        for_nid = adopted2["aliases"]["local:c1_foreign_site_spec-balance"]
+        for_doc = assets.read_json(settled2[for_nid]["result_ref"])
+        self.assertEqual((for_doc["reported_loss_kwh"], for_doc["reported_loss_source"], for_doc["status"]), (None, None, "unassessable_missing_loss_measurement"))
+        for_jid = settled2[for_nid]["job_id"]
+        for_comp = exec_manifest.read_manifest(conn, for_jid)["completion"]["sci_verification_receipt"]
+        self.assertEqual(for_comp["overall_scientific_verdict"], "UNASSESSED")
+        for_rec_doc = assets.read_json(for_comp["artifact_ref"])
+        self.assertTrue(for_rec_doc["layer1_frozen_intent"]["unattributed_spec_loss_ignored"])
+        self.assertEqual(for_rec_doc["consumption_eligibility"][0]["reason"], "unattributed_spec_loss_ignored_unassessable")
+        for_rsi = cross_run_rsi.SiteRsiStore._evaluate_node_scientific_acceptance(
+            conn, run2_id, capability="meter-energy-balance@1", job_id=for_jid, result_ref=settled2[for_nid]["result_ref"]
+        )
+        self.assertEqual((for_rsi["status"], for_rsi["accepted"], for_rsi["rejected"]), ("UNKNOWN", None, False))
+
+        # (c) Foreign-site spec loss15 on sub_total > main -> STILL CONTRADICTED (physical refutation preserved!)
+        fcon_nid = adopted2["aliases"]["local:c1_foreign_site_contra-balance"]
+        self.assertEqual(verification.project_job_verification_state(conn, run2_id, settled2[fcon_nid]["job_id"]).overall_verdict, "CONTRADICTED")
+
+        # (d) Codex R03 lock: missing or empty site_id in raw telemetry -> ingest emits site_id=None (NOT "unknown_site"),
+        #     and placeholder meter_spec {"site_id":"unknown_site","reported_loss_kwh":15} MUST be ignored -> UNASSESSED / UNKNOWN!
+        for pfx in ("c1_nosite_placeholder", "c1_emptysite_placeholder"):
+            ing_nid = adopted2["aliases"][f"local:{pfx}-ingest"]
+            ing_doc = assets.read_json(settled2[ing_nid]["result_ref"])
+            self.assertIsNone(ing_doc["site_id"], (pfx, ing_doc))
+            bal_nid = adopted2["aliases"][f"local:{pfx}-balance"]
+            bal_doc = assets.read_json(settled2[bal_nid]["result_ref"])
+            self.assertEqual(
+                (bal_doc["reported_loss_kwh"], bal_doc["reported_loss_source"], bal_doc["inferred_unaccounted_gap_kwh"], bal_doc["status"]),
+                (None, None, 15.0, "unassessable_missing_loss_measurement"),
+                (pfx, bal_doc),
+            )
+            bal_jid = settled2[bal_nid]["job_id"]
+            comp_rec = exec_manifest.read_manifest(conn, bal_jid)["completion"]["sci_verification_receipt"]
+            self.assertEqual(comp_rec["overall_scientific_verdict"], "UNASSESSED", (pfx, comp_rec))
+            rec_doc = assets.read_json(comp_rec["artifact_ref"])
+            self.assertTrue(rec_doc["layer1_frozen_intent"]["unattributed_spec_loss_ignored"], (pfx, rec_doc))
+            self.assertEqual(rec_doc["consumption_eligibility"][0]["reason"], "unattributed_spec_loss_ignored_unassessable")
+            prsi = cross_run_rsi.SiteRsiStore._evaluate_node_scientific_acceptance(
+                conn, run2_id, capability="meter-energy-balance@1", job_id=bal_jid, result_ref=settled2[bal_nid]["result_ref"]
+            )
+            self.assertEqual((prsi["status"], prsi["accepted"], prsi["rejected"]), ("UNKNOWN", None, False), (pfx, prsi))
+
+        # 4. Adversarial checks (Blocker C fabrication + Codex R02 C2 full delivered-output fidelity):
+        #    (a) balance.json fabricating reported_loss_kwh=15 when frozen admission inputs had None -> CONTRADICTED
+        missing_bal_nid = adopted2["aliases"]["local:b_missing500-balance"]
+        missing_bal_jid = settled2[missing_bal_nid]["job_id"]
+        orig_adm = exec_manifest.read_manifest(conn, missing_bal_jid)["admission"]
+        reg = plugin_loader.bootstrap(selected=[("org.gx.meter-energy-verifier", "1.0.0")])
+        v_contrib = reg.get("org.gx.meter-energy-verifier", "1.0.0").contributions.verifiers[
+            "org.gx.meter_energy.conservation_verifier/1"
+        ]
+        ov = verification.OutputVerifier(
+            operator_version=v_contrib.operator_version,
+            evaluate=v_contrib.evaluate,
+            verifier_id=v_contrib.verifier_id,
+            sandboxed=True,
+        )
+        fabricated_path = stage / "fabricated_balance.json"
+        fabricated_bytes = json.dumps({
+            "schema": "gx.meter_energy_balance/1",
+            "site_id": "site_beta_missing500",
+            "tolerance_kwh": 0.1,
+            "timestamps_monotonic": True,
+            "sensor_dropout": False,
+            "main_meter_kwh": 500.0,
+            "submeter_kwh_by_id": {"cold_room": 310.0, "lighting": 175.0},
+            "submeter_total_kwh": 485.0,
+            "reported_loss_kwh": 15.0,  # FABRICATED — absent from frozen admission inputs!
+            "reported_loss_source": "self_filled",
+            "inferred_unaccounted_gap_kwh": 15.0,
+            "conservation_residual_kwh": 0.0,
+            "status": "conserved",
+        }).encode("utf-8")
+        fabricated_path.write_bytes(fabricated_bytes)
+        fab_rec = ov.assess(
+            conn=conn,
+            run_id=run2_id,
+            job_id="gxj_fab_test",
+            capability="meter-energy-balance@1",
+            staged_files={"balance.json": (fabricated_path, hashlib.sha256(fabricated_bytes).hexdigest())},
+            admission=orig_adm,
+        )
+        self.assertIsInstance(fab_rec, verification.Receipt)
+        self.assertEqual(fab_rec.document["overall_scientific_verdict"], "CONTRADICTED", fab_rec.document)
+        self.assertEqual(
+            fab_rec.document["consumption_eligibility"][0]["reason"],
+            "output_contradicts_frozen_inputs",
+        )
+        self.assertIn(
+            "fabricated_reported_loss_without_input",
+            fab_rec.document["layer3_coordinate_recomputation"]["output_contradictions"],
+        )
+
+        # (b) Codex R02 C2 full delivered-output fidelity on real `loss15` admission:
+        #     Clean untampered balance.json -> VERIFIED / ELIGIBLE;
+        #     EVERY single-field tamper (re-hashed) -> CONTRADICTED / INELIGIBLE_CONTRADICTED!
+        loss15_nid = adopted2["aliases"]["local:b_loss15-balance"]
+        loss15_jid = settled2[loss15_nid]["job_id"]
+        loss15_adm = exec_manifest.read_manifest(conn, loss15_jid)["admission"]
+        clean_loss15 = assets.read_json(settled2[loss15_nid]["result_ref"])
+
+        clean_path = stage / "clean_loss15.json"
+        clean_bytes = json.dumps(clean_loss15, sort_keys=True).encode("utf-8")
+        clean_path.write_bytes(clean_bytes)
+        clean_rec = ov.assess(
+            conn=conn,
+            run_id=run2_id,
+            job_id="gxj_c2_clean",
+            capability="meter-energy-balance@1",
+            staged_files={"balance.json": (clean_path, hashlib.sha256(clean_bytes).hexdigest())},
+            admission=loss15_adm,
+        )
+        self.assertEqual(clean_rec.document["overall_scientific_verdict"], "VERIFIED", clean_rec.document)
+        self.assertEqual(clean_rec.document["consumption_eligibility"][0]["eligibility_status"], "ELIGIBLE")
+
+        c2_tampers = [
+            ("residual", lambda d: d.__setitem__("conservation_residual_kwh", 1000.0), "conservation_residual_mismatch"),
+            ("submeter_item", lambda d: d["submeter_kwh_by_id"].__setitem__("cold_room", 1310.0), "submeter_readings_mismatch"),
+            ("submeter_total", lambda d: d.__setitem__("submeter_total_kwh", 1485.0), "submeter_total_mismatch"),
+            ("loss_source", lambda d: d.__setitem__("reported_loss_source", "meter_spec"), "reported_loss_source_mismatch"),
+            ("status", lambda d: d.__setitem__("status", "conservation_anomaly"), "status_mismatch"),
+        ]
+        for label, mutator, exp_code in c2_tampers:
+            tampered = json.loads(json.dumps(clean_loss15))
+            mutator(tampered)
+            tpath = stage / f"tamper_{label}.json"
+            tbytes = json.dumps(tampered, sort_keys=True).encode("utf-8")
+            tpath.write_bytes(tbytes)
+            trec = ov.assess(
+                conn=conn,
+                run_id=run2_id,
+                job_id=f"gxj_c2_{label}",
+                capability="meter-energy-balance@1",
+                staged_files={"balance.json": (tpath, hashlib.sha256(tbytes).hexdigest())},
+                admission=loss15_adm,
+            )
+            self.assertEqual(trec.document["overall_scientific_verdict"], "CONTRADICTED", (label, trec.document))
+            self.assertEqual(
+                trec.document["consumption_eligibility"][0]["eligibility_status"],
+                "INELIGIBLE_CONTRADICTED",
+                (label, trec.document),
+            )
+            self.assertEqual(
+                trec.document["consumption_eligibility"][0]["reason"],
+                "output_contradicts_frozen_inputs",
+                (label, trec.document),
+            )
+            self.assertIn(
+                exp_code,
+                trec.document["layer3_coordinate_recomputation"]["output_contradictions"],
+                (label, trec.document),
+            )
+
+        # (c) Legacy persisted "unknown_site" telemetry_series + "unknown_site" spec loss15 -> still UNASSESSED (never matched!)
+        #     and rounded boundary tolerance (main=500.0, sub=500.1, loss=0.0, tol=0.1) -> VERIFIED / ELIGIBLE.
+        legacy_series_ref = assets.put(
+            run_id=run2_id,
+            kind="json_report",
+            media_type="application/json",
+            origin="HOST_PUT",
+            put_by="test",
+            content=json.dumps({
+                "schema": "gx.meter_telemetry_series/1",
+                "site_id": "unknown_site",
+                "interval_count": 1,
+                "timestamps_monotonic": True,
+                "sensor_dropout": False,
+                "main_meter_kwh": 500.0,
+                "submeter_kwh_by_id": {"cold_room": 310.0, "lighting": 175.0},
+                "reported_loss_kwh": None,
+            }),
+        ).artifact_ref
+        legacy_bal_path = stage / "legacy_unknown_bal.json"
+        legacy_bal_bytes = json.dumps({
+            "schema": "gx.meter_energy_balance/1",
+            "site_id": "unknown_site",
+            "tolerance_kwh": 0.1,
+            "timestamps_monotonic": True,
+            "sensor_dropout": False,
+            "main_meter_kwh": 500.0,
+            "submeter_kwh_by_id": {"cold_room": 310.0, "lighting": 175.0},
+            "submeter_total_kwh": 485.0,
+            "reported_loss_kwh": None,
+            "reported_loss_source": None,
+            "inferred_unaccounted_gap_kwh": 15.0,
+            "conservation_residual_kwh": None,
+            "status": "unassessable_missing_loss_measurement",
+        }, sort_keys=True).encode("utf-8")
+        legacy_bal_path.write_bytes(legacy_bal_bytes)
+        legacy_rec = ov.assess(
+            conn=conn,
+            run_id=run2_id,
+            job_id="gxj_legacy_unknown_site",
+            capability="meter-energy-balance@1",
+            staged_files={"balance.json": (legacy_bal_path, hashlib.sha256(legacy_bal_bytes).hexdigest())},
+            admission={
+                "inputs": [
+                    {"role": "telemetry_series", "artifact_ref": legacy_series_ref},
+                    {"role": "meter_spec", "artifact_ref": r2_refs["placeholder_loss_spec"]},
+                ]
+            },
+        )
+        self.assertEqual(legacy_rec.document["overall_scientific_verdict"], "UNASSESSED", legacy_rec.document)
+        self.assertTrue(legacy_rec.document["layer1_frozen_intent"]["unattributed_spec_loss_ignored"])
+        self.assertEqual(
+            legacy_rec.document["consumption_eligibility"][0]["reason"],
+            "unattributed_spec_loss_ignored_unassessable",
+        )
+
+        # Boundary tolerance: main=500.0, sub=500.1, loss=0.0, tol=0.1 -> rounded residual 0.1 <= 0.1 -> VERIFIED / ELIGIBLE
+        bnd_series_ref = assets.put(
+            run_id=run2_id,
+            kind="json_report",
+            media_type="application/json",
+            origin="HOST_PUT",
+            put_by="test",
+            content=json.dumps({
+                "schema": "gx.meter_telemetry_series/1",
+                "site_id": "site_beta_boundary",
+                "interval_count": 1,
+                "timestamps_monotonic": True,
+                "sensor_dropout": False,
+                "main_meter_kwh": 500.0,
+                "submeter_kwh_by_id": {"cold_room": 310.0, "lighting": 190.1},
+                "reported_loss_kwh": 0.0,
+            }),
+        ).artifact_ref
+        bnd_bal_path = stage / "boundary_tol_bal.json"
+        bnd_bal_bytes = json.dumps({
+            "schema": "gx.meter_energy_balance/1",
+            "site_id": "site_beta_boundary",
+            "tolerance_kwh": 0.1,
+            "timestamps_monotonic": True,
+            "sensor_dropout": False,
+            "main_meter_kwh": 500.0,
+            "submeter_kwh_by_id": {"cold_room": 310.0, "lighting": 190.1},
+            "submeter_total_kwh": 500.1,
+            "reported_loss_kwh": 0.0,
+            "reported_loss_source": "telemetry_series",
+            "inferred_unaccounted_gap_kwh": -0.1,
+            "conservation_residual_kwh": 0.1,
+            "status": "conserved",
+        }, sort_keys=True).encode("utf-8")
+        bnd_bal_path.write_bytes(bnd_bal_bytes)
+        bnd_rec = ov.assess(
+            conn=conn,
+            run_id=run2_id,
+            job_id="gxj_boundary_tol",
+            capability="meter-energy-balance@1",
+            staged_files={"balance.json": (bnd_bal_path, hashlib.sha256(bnd_bal_bytes).hexdigest())},
+            admission={
+                "inputs": [
+                    {"role": "telemetry_series", "artifact_ref": bnd_series_ref},
+                    {"role": "meter_spec", "artifact_ref": r2_refs["meter_spec"]},
+                ]
+            },
+        )
+        self.assertEqual(bnd_rec.document["overall_scientific_verdict"], "VERIFIED", bnd_rec.document)
+        self.assertEqual(bnd_rec.document["consumption_eligibility"][0]["eligibility_status"], "ELIGIBLE")
+
+    def test_06_domain2_release_catalog_invariants_and_zero_pyc(self):
+        """Release catalog report passes with strict taxonomy on org.gx.meter-energy-audit/1.0.0 and 0 .pyc."""
+        rep = catalog_invariants.release_catalog_report()
+        self.assertTrue(rep["ok"], rep)
+        self.assertEqual(rep["problems"], [])
+        self.assertEqual(rep["checked"]["static_catalog_index"], "valid")
+        self.assertIn("org.gx.meter-energy-audit/1.0.0", rep["checked"]["strict_taxonomy_packages"])
+        pyc = list((config.HARNESS_ROOT / "plugins").rglob("*.pyc"))
+        self.assertEqual(pyc, [], pyc)
 
 
 if __name__ == "__main__":

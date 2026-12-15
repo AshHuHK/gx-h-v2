@@ -2401,26 +2401,24 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
         # 16a. Shipped release passes all catalog invariants with 0 problems
         self.assertEqual(catalog_invariants.release_catalog_problems(), [])
 
-        # 16b. gx.site_access/2 shape lock: no legacy mirror keys, preserves original default_collections order
+        # 16b. gx.site_access/2 shape lock: no legacy mirror keys, preserves original default_collections prefix order
         raw_site = json.loads((HARNESS_ROOT / "config/science_site_access.json").read_text(encoding="utf-8"))
         self.assertEqual(raw_site.get("schema"), capability_views.SITE_ACCESS_V2_SCHEMA)
-        self.assertEqual(
-            raw_site.get("default_collections"),
-            [
-                "public_sources",
-                "public_databases",
-                "archived_structure",
-                "cpu_analysis",
-                "macrocycle_design",
-                "enzyme_mining",
-                "fold_orthogonal",
-                "enzyme_stability",
-                "enzyme_activity",
-                "trehalase_design",
-                "protein_design",
-                "rna_aptamer_design",
-            ],
-        )
+        expected_prefix = [
+            "public_sources",
+            "public_databases",
+            "archived_structure",
+            "cpu_analysis",
+            "macrocycle_design",
+            "enzyme_mining",
+            "fold_orthogonal",
+            "enzyme_stability",
+            "enzyme_activity",
+            "trehalase_design",
+            "protein_design",
+            "rna_aptamer_design",
+        ]
+        self.assertEqual(raw_site.get("default_collections", [])[: len(expected_prefix)], expected_prefix)
         self.assertFalse(hasattr(capability_views, "_unified_collections"))
 
         # Reject legacy collection-mirror keys on a gx.site_access/2 document

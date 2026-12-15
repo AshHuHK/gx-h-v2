@@ -1,0 +1,17 @@
+{
+  "id": "org.gx.meter-energy-verifier",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "evaluator",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [
+    {
+      "id": "org.gx.meter_energy.conservation_verifier/1",
+      "contract": "verifier",
+      "version": "1.0"
+    }
+  ],
+  "description": "Independent non-biology OutputVerifier for meter time-series and electrical energy conservation audits."
+}

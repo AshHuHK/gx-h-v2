@@ -273,7 +273,7 @@ def run_jobs_and_receipts_at(
                     physical_node_by_job[str(mrow["job_id"])] = owner_nid
 
     jobs_by_id: dict[str, dict[str, Any]] = {}
-    receipts_by_job: dict[str, dict[str, Any]] = {}
+    settled_outcomes: dict[str, tuple[str, Mapping[str, Any]]] = {}
 
     for jrow in conn.execute(
         "SELECT job_id, capability_id, capability_version, status, outcome_json FROM jobs WHERE run_id=? ORDER BY rowid ASC",
@@ -309,78 +309,21 @@ def run_jobs_and_receipts_at(
             "output_refs": out_refs,
         }
         if settled:
-            receipt = outcome.get("sci_verification_receipt")
-            skip = outcome.get("verification_skip")
-            if isinstance(receipt, dict) and receipt.get("overall_scientific_verdict"):
-                rref = receipt.get("artifact_ref")
-                if published_refs is None or not rref or rref in published_refs:
-                    receipts_by_job[jid] = {
-                        "job_id": jid,
-                        "capability": cap,
-                        "overall_scientific_verdict": str(receipt["overall_scientific_verdict"]),
-                        "verifier_id": receipt.get("verifier_id"),
-                        "verifier_digest": receipt.get("verifier_digest"),
-                        "verifier_scope": receipt.get("verifier_scope"),
-                        "operator_version": receipt.get("operator_version"),
-                        "receipt_artifact_ref": rref,
-                        "receipt_sha256": receipt.get("sha256"),
-                        "schema_valid": receipt.get("schema_valid") if type(receipt.get("schema_valid")) is bool else None,
-                        "evaluation_error": receipt.get("evaluation_error") if isinstance(receipt.get("evaluation_error"), dict) else None,
-                        "eligible_member_count": int(receipt.get("eligible_member_count") or 0),
-                        "blocked_member_count": int(receipt.get("blocked_member_count") or 0),
-                    }
-            elif isinstance(skip, dict) and skip.get("applicable") is False:
-                receipts_by_job[jid] = {
-                    "job_id": jid,
-                    "capability": cap,
-                    "overall_scientific_verdict": "NOT_APPLICABLE",
-                    "verifier_id": skip.get("verifier_id"),
-                    "verifier_digest": skip.get("verifier_digest"),
-                    "verifier_scope": skip.get("verifier_scope"),
-                    "operator_version": skip.get("operator_version"),
-                    "receipt_artifact_ref": None,
-                    "receipt_sha256": None,
-                    "schema_valid": None,
-                    "evaluation_error": None,
-                    "eligible_member_count": 0,
-                    "blocked_member_count": 0,
-                }
+            settled_outcomes[jid] = (cap, outcome)
 
-    # 2. Authoritative scientific receipts at cursor H via consumption_gate.receipts_at + settlement check.
-    if _has_table(conn, "p0_sci_verification_receipts"):
-        relation, params = consumption_gate.receipts_at(conn, as_of_seq)
-        for rrow in conn.execute(
-            f"""SELECT job_id, capability, receipt_artifact_ref, receipt_sha256,
-                       overall_scientific_verdict, operator_version, summary_json
-                FROM {relation} WHERE run_id=? ORDER BY job_id ASC""",
-            (*params, run_id),
-        ):
-            jid = str(rrow["job_id"])
-            if as_of_seq is not None:
-                if rrow["receipt_artifact_ref"] and rrow["receipt_artifact_ref"] not in (published_refs or ()):
-                    continue
-                if jid not in jobs_by_id or not jobs_by_id[jid]["settled"]:
-                    if not evidence_audit_closeout._job_settled_through_event(conn, run_id, jid, as_of_seq):
-                        continue
-            summary = consumption_gate.read_receipt_summary(rrow["summary_json"]) or {}
-            verdict = str(summary.get("overall_scientific_verdict") or rrow["overall_scientific_verdict"])
-            sv = summary.get("schema_valid")
-            err = summary.get("evaluation_error_detail")
-            receipts_by_job[jid] = {
-                "job_id": jid,
-                "capability": rrow["capability"],
-                "overall_scientific_verdict": verdict,
-                "verifier_id": summary.get("verifier_id"),
-                "verifier_digest": summary.get("verifier_digest"),
-                "verifier_scope": summary.get("verifier_scope"),
-                "operator_version": rrow["operator_version"],
-                "receipt_artifact_ref": rrow["receipt_artifact_ref"],
-                "receipt_sha256": rrow["receipt_sha256"],
-                "schema_valid": sv if type(sv) is bool else None,
-                "evaluation_error": err if isinstance(err, dict) else None,
-                "eligible_member_count": int(summary.get("eligible_member_count") or 0),
-                "blocked_member_count": int(summary.get("blocked_member_count") or 0),
-            }
+    # 2. Shared pure verification-state projection (receipts + explicit skips at cursor H).
+    from ..jobs import verification
+    receipts_by_job = {
+        jid: state.to_envelope_dict()
+        for jid, state in verification.project_run_verification_states(
+            conn,
+            run_id,
+            jobs_by_id=jobs_by_id,
+            settled_outcomes=settled_outcomes,
+            published_refs=published_refs,
+            as_of_seq=as_of_seq,
+        ).items()
+    }
 
     return jobs_by_id, receipts_by_job, nodes_by_id
 

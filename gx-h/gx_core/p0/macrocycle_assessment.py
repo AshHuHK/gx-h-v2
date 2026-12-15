@@ -6,6 +6,7 @@ from functools import lru_cache
 
 from ..artifacts import ArtifactService
 from ..domain import ids
+from ..jobs.verification import bind_published_cohort_refs, published_output_ref, published_outputs_at
 from adapters.scientific.method_contracts import CLOSURE_OBSERVATION, observations, coordinate_binding
 
 VERSION = CLOSURE_OBSERVATION
@@ -53,11 +54,7 @@ def _projections(query, job_ids, pending):
                             "status": "PENDING", "reason": "legacy_receipt_requires_read_snapshot"})
         if facts == [] and "frozen_closure_missing" in cached:
             continue
-        outputs = {(name, digest): instance for name, digest, instance in conn.execute(
-            """SELECT json_extract(a.provenance_json,'$.output_name'),a.sha256,a.artifact_ref FROM artifacts a
-               WHERE a.run_id=? AND a.job_id=? AND a.published=1 AND EXISTS (SELECT 1 FROM events e
-               WHERE e.run_id=a.run_id AND e.kind='artifact.published' AND e.subject_id=a.artifact_ref AND e.event_id<=?)""",
-            (rid, job, cursor))}
+        outputs = published_outputs_at(conn, rid, job, cursor)
         if not facts and load_legacy:
             receipt = load_json(ref, sha) or {}
             facts = _prepared_observations(receipt)
@@ -73,14 +70,13 @@ def _projections(query, job_ids, pending):
         if not facts:
             continue
         for observation in facts:
-            instance = outputs.get((observation["structure_output"], observation["conformer_structure_sha256"]))
+            instance = published_output_ref(outputs, observation["structure_output"], observation["conformer_structure_sha256"])
             missing = set(observation.get("missing_reasons", ()))
             if instance is None and observation.get("measured_coordinate", True):
                 missing.add("structure_publication_unresolved")
             deps = sorted({r for r in (ref, instance, *observation["dependency_refs"]) if r})
             if "bound_evaluations" in observation:
-                subjects = [dict(s, cohort_ref=s.get("cohort_ref") or outputs.get((s["cohort_output"], s["cohort_sha256"])))
-                            for s in observation["bound_evaluations"]]
+                subjects = bind_published_cohort_refs(observation["bound_evaluations"], outputs)
                 observation = dict(observation, bound_evaluations=subjects)
                 deps = sorted(set(deps) | {s["cohort_ref"] for s in subjects if s["cohort_ref"]})
                 if any(not s["cohort_ref"] for s in subjects):

@@ -261,72 +261,36 @@ def _project_execution_and_verification(
             node_id=item.get("node_id"),
             output_refs=out_refs,
         )
-        receipt = item.get("sci_verification_receipt")
-        skip = item.get("verification_skip")
-        if isinstance(receipt, dict) and receipt.get("overall_scientific_verdict"):
+        from ..jobs import verification
+        state = verification.project_recorded_verification(
+            job_id=jid,
+            capability=cap,
+            receipt=item.get("sci_verification_receipt"),
+            skip=item.get("verification_skip"),
+        )
+        if state is not None:
             has_sealed_verification_field = True
-            verif_by_job[jid] = VerificationRecord(
-                job_id=jid,
-                capability=cap,
-                overall_verdict=str(receipt["overall_scientific_verdict"]),
-                verifier_id=receipt.get("verifier_id"),
-                verifier_digest=receipt.get("verifier_digest"),
-                verifier_scope=receipt.get("verifier_scope"),
-                operator_version=receipt.get("operator_version"),
-                receipt_ref=receipt.get("artifact_ref"),
-                receipt_sha256=receipt.get("sha256"),
-                schema_valid=receipt.get("schema_valid") if type(receipt.get("schema_valid")) is bool else None,
-                evaluation_error=receipt.get("evaluation_error") if isinstance(receipt.get("evaluation_error"), dict) else None,
-                eligible_member_count=int(receipt.get("eligible_member_count") or 0),
-                blocked_member_count=int(receipt.get("blocked_member_count") or 0),
-            )
-        elif isinstance(skip, dict) and skip.get("applicable") is False:
-            has_sealed_verification_field = True
-            verif_by_job[jid] = VerificationRecord(
-                job_id=jid,
-                capability=cap,
-                overall_verdict="NOT_APPLICABLE",
-                verifier_id=skip.get("verifier_id"),
-                verifier_digest=skip.get("verifier_digest"),
-                verifier_scope=skip.get("verifier_scope"),
-                operator_version=skip.get("operator_version"),
-            )
+            verif_by_job[jid] = VerificationRecord(**state.to_report_record_kwargs())
 
     # 1b. Sealed evidence_table.evaluation_records per-job scientific_receipt.
     ev_table = record.get("evidence_table")
     if isinstance(ev_table, dict):
+        from ..jobs import verification
         for rec in ev_table.get("evaluation_records") or ():
             if not isinstance(rec, dict) or not rec.get("job_id"):
                 continue
             jid = str(rec["job_id"])
             if jid in verif_by_job:
                 continue
-            srec = rec.get("scientific_receipt")
-            if not isinstance(srec, dict):
-                continue
-            summary = srec.get("summary") if isinstance(srec.get("summary"), dict) else {}
-            verdict = summary.get("overall_scientific_verdict") or srec.get("overall_verdict")
-            if not verdict:
-                continue
-            has_sealed_verification_field = True
             cap = str(rec.get("capability") or (exec_by_job[jid].capability if jid in exec_by_job else ""))
-            sv = summary.get("schema_valid")
-            err = summary.get("evaluation_error_detail")
-            verif_by_job[jid] = VerificationRecord(
+            state = verification.project_recorded_verification(
                 job_id=jid,
                 capability=cap,
-                overall_verdict=str(verdict),
-                verifier_id=summary.get("verifier_id") or srec.get("verifier_id"),
-                verifier_digest=summary.get("verifier_digest") or srec.get("verifier_digest"),
-                verifier_scope=summary.get("verifier_scope") or srec.get("verifier_scope"),
-                operator_version=summary.get("operator_version") or srec.get("operator_version"),
-                receipt_ref=srec.get("receipt_artifact_ref"),
-                receipt_sha256=srec.get("receipt_sha256"),
-                schema_valid=sv if type(sv) is bool else None,
-                evaluation_error=err if isinstance(err, dict) else None,
-                eligible_member_count=int(summary.get("eligible_member_count") or 0),
-                blocked_member_count=int(summary.get("blocked_member_count") or 0),
+                evaluation_record=rec,
             )
+            if state is not None:
+                has_sealed_verification_field = True
+                verif_by_job[jid] = VerificationRecord(**state.to_report_record_kwargs())
 
     # 1c. Sealed member-level structure_scope_corrections: keep at member granularity,
     # NEVER promote or collapse member corrections into a job-level overall_verdict!

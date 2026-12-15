@@ -88,7 +88,15 @@ from . import diagnostics
 from . import documents, executor, leases, resource_guard, retained
 from . import limits as limits_mod
 from . import runner as runner_mod
-from .verification import NotApplicable, resolve_for_job, schema_coverage
+from .verification import (
+    NotApplicable,
+    bind_published_cohort_refs,
+    index_published_outputs,
+    published_output_ref,
+    resolve_for_job,
+    schema_coverage,
+    verifier_provenance,
+)
 from .limits import limit_problems  # published here too: planning reads it as service.limit_problems
 
 MACHINE = "job"
@@ -2062,9 +2070,7 @@ class JobService:
                             "applicable": False,
                             "reason": verification.reason,
                             "operator_version": verifier.operator_version if verifier is not None else None,
-                            **({"verifier_id": verifier.verifier_id} if verifier and verifier.verifier_id else {}),
-                            **({"verifier_digest": verifier.verifier_digest} if verifier and verifier.verifier_digest else {}),
-                            **({"verifier_scope": verifier.verifier_scope} if verifier and verifier.verifier_scope else {}),
+                            **verifier_provenance(verifier, omit_empty=True),
                         }
                     elif verification is not None:
                         sci_receipt_doc = verification.document
@@ -2079,12 +2085,7 @@ class JobService:
                                 "capability_version": cap_ver,
                                 "operator_version": sci_receipt_doc.get("operator_version"),
                                 "overall_scientific_verdict": sci_receipt_doc.get("overall_scientific_verdict"),
-                                **({"verifier_id": sci_receipt_doc["verifier_id"]}
-                                   if sci_receipt_doc.get("verifier_id") else {}),
-                                **({"verifier_digest": sci_receipt_doc["verifier_digest"]}
-                                   if sci_receipt_doc.get("verifier_digest") else {}),
-                                **({"verifier_scope": sci_receipt_doc["verifier_scope"]}
-                                   if sci_receipt_doc.get("verifier_scope") else {}),
+                                **verifier_provenance(sci_receipt_doc, omit_empty=True),
                             },
                             run_id=row["run_id"],
                             path_id=row["path_id"],
@@ -2203,12 +2204,7 @@ class JobService:
                         "sha256": sci_art.sha256,
                         "bytes": sci_art.bytes,
                         "overall_scientific_verdict": sci_receipt_doc.get("overall_scientific_verdict"),
-                        **({"verifier_id": sci_receipt_doc["verifier_id"]}
-                           if sci_receipt_doc.get("verifier_id") else {}),
-                        **({"verifier_digest": sci_receipt_doc["verifier_digest"]}
-                           if sci_receipt_doc.get("verifier_digest") else {}),
-                        **({"verifier_scope": sci_receipt_doc["verifier_scope"]}
-                           if sci_receipt_doc.get("verifier_scope") else {}),
+                        **verifier_provenance(sci_receipt_doc, omit_empty=True),
                         **schema_coverage(sci_receipt_doc),
                     }
                 if to_state == SUCCEEDED:
@@ -2269,17 +2265,15 @@ class JobService:
                 if science:
                     science["dependency_refs"] = sorted({entry["artifact_ref"] for entry in (admission or {}).get("inputs", ())}
                         | {science["versions"][role]["artifact_ref"] for role in science.get("subscribed_roles", ())})
+                    published_index = index_published_outputs(published_by_name.items())
                     for claim in science.get("required_claim_assessments", ()):
                         if output := published_by_name.get(claim.get("output_name")):
                             claim["source_artifact_ref"] = output["artifact_ref"]
-                        for subject in claim.get("bound_evaluations", ()):
-                            output = published_by_name.get(subject.get("cohort_output"))
-                            if not subject.get("cohort_ref") and output and output["sha256"] == subject["cohort_sha256"]:
-                                subject["cohort_ref"] = output["artifact_ref"]
+                        bind_published_cohort_refs(claim.get("bound_evaluations", ()), published_index, mutate=True)
                         bindings = claim.get("binding_outputs", {})
                         claim["dependency_refs"] = sorted(set(claim["dependency_refs"]) | {
-                            published_by_name[name]["artifact_ref"] for name, sha in bindings.items()
-                            if name in published_by_name and published_by_name[name]["sha256"] == sha})
+                            ref for name, sha in bindings.items()
+                            if (ref := published_output_ref(published_index, name, sha))})
                     for attestation in science.get("condition_evidence", ()):
                         attestation["artifact_ref"] = published_by_name[attestation["output"]]["artifact_ref"]
                 terminal_event = self._end(

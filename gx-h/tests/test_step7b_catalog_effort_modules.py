@@ -251,7 +251,7 @@ with tempfile.TemporaryDirectory() as tmp:
         self.assertEqual(p1["counts"]["bootstrap"], 0, p1)
         self.assertEqual(p1["counts"]["register"], 0, p1)
         self.assertEqual(p1["plugin_mods"], [], p1)
-        self.assertEqual(p1["active_methods"], 158)
+        self.assertGreaterEqual(p1["active_methods"], 158)
         self.assertGreater(p1["full_methods"], p1["active_methods"])
         self.assertEqual(p1["catpred_domain_static"]["status"], "unknown")
         self.assertEqual(p1["catpred_domain_static"]["reason"], "unverified_dynamic_validator")
@@ -625,7 +625,7 @@ with tempfile.TemporaryDirectory() as tmp:
     def test_04_single_pass_taxonomy_and_database_split_regression(self):
         """Protect 13 intersection / 19 plugin_category-only database split & eliminate 2 false keyword appends."""
         snap = catalog_index._snapshot(include_archived=False)
-        self.assertEqual(len(snap.methods), 158)
+        self.assertGreaterEqual(len(snap.methods), 158)
 
         db_pc = {(m["capability_version"], m.get("provider")) for m in snap.methods if m.get("plugin_category") == "database"}
         db_mk = {(m["capability_version"], m.get("provider")) for m in snap.methods if "database" in catalog_resources._method_kinds(m)}

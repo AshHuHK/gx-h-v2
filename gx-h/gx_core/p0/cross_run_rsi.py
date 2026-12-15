@@ -1347,43 +1347,30 @@ class SiteRsiStore:
         - `rejected`: True iff scientific contradiction/rejection was detected for this member/artifact.
         - `attribution_scope`: 'member' | 'artifact' | 'job_receipt' | 'not_applicable'.
         """
+        from ..jobs import verification
         from . import consumption_gate, sci_verification
 
         cap_str = str(capability or "").strip()
         cap_id, _, _ = cap_str.partition("@")
-
-        # Check contract-driven applicability first (0 manual forms!)
         document = consumption_gate.registered_manifest(run_conn, cap_str)
-        governed = consumption_gate.governed_structural_method(run_conn, cap_str, document)
-        if governed is not None:
-            applicable = governed
+
+        # Shared pure verification-state projection (receipt / explicit verification_skip / retraction).
+        # Precedence: recorded receipt (even if retracted -> applicable=True, NEVER skip!) >
+        # explicit verification_skip (applicable=False -> NOT_APPLICABLE) > contract fallback.
+        vstate = verification.project_job_verification_state(
+            run_conn, run_id, job_id, check_retraction=True,
+        )
+        if vstate is not None:
+            applicable = vstate.applicable
         else:
-            applicable = bool(
-                cap_id
-                and sci_verification.should_run_scientific_verification(cap_str, None, (), {})
-            )
-
-        # Check if a sci-verification receipt row explicitly exists for this job
-        rec_row = None
-        if job_id:
-            try:
-                has_rec = run_conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_sci_verification_receipts'"
-                ).fetchone()
-                if has_rec:
-                    rec_row = run_conn.execute(
-                        "SELECT overall_scientific_verdict, schema_valid, summary_json, receipt_artifact_ref "
-                        "FROM p0_sci_verification_receipts WHERE job_id=? AND run_id=?",
-                        (job_id, run_id),
-                    ).fetchone()
-            except sqlite3.Error:
-                rec_row = None
-
-        if rec_row is not None:
-            applicable = True
-            if rec_row[3] and consumption_gate._receipt_reader(run_conn, run_id).source(
-                    rec_row[3]).reason_code == "SOURCE_RETRACTED":
-                rec_row = None
+            governed = consumption_gate.governed_structural_method(run_conn, cap_str, document)
+            if governed is not None:
+                applicable = governed
+            else:
+                applicable = bool(
+                    cap_id
+                    and sci_verification.should_run_scientific_verification(cap_str, None, (), {})
+                )
 
         if not applicable:
             return {
@@ -1397,23 +1384,25 @@ class SiteRsiStore:
                 "structure_sha256": structure_sha256,
             }
 
-        summary = consumption_gate.read_receipt_summary(rec_row[2]) if rec_row else {}
-        failed = summary is None or bool(summary.get("evaluation_error"))
-        summary = summary or {}
-        if "schema_checked_count" in summary:
-            schema_failed = summary.get("schema_valid") is False
-        else:
-            schema_failed = rec_row is not None and rec_row[1] == 0
+        active_receipt = (
+            vstate
+            if (vstate is not None and vstate.from_receipt_row and not vstate.retracted)
+            else None
+        )
+        summary = dict(active_receipt.summary) if active_receipt is not None else {}
+        failed = bool(active_receipt.evaluation_failed) if active_receipt is not None else False
+        schema_failed = bool(active_receipt.schema_failed) if active_receipt is not None else False
 
         if not result_ref and not structure_sha256:
             if failed:
-                rec_row = None
+                active_receipt = None
+            verdict = (active_receipt.recorded_verdict or active_receipt.overall_verdict or "UNKNOWN").upper() if active_receipt is not None else "UNKNOWN"
             return {
                 "applicable": True,
-                "accepted": False if rec_row and str(rec_row[0] or "").upper() in ("CONTRADICTED", "REJECTED") else None,
-                "status": str(rec_row[0] or "UNKNOWN").upper() if rec_row else "UNKNOWN",
-                "rejected": bool(rec_row and str(rec_row[0] or "").upper() in ("CONTRADICTED", "REJECTED")),
-                "attribution_scope": "job_receipt" if rec_row else "artifact",
+                "accepted": False if active_receipt is not None and verdict in ("CONTRADICTED", "REJECTED") else None,
+                "status": verdict,
+                "rejected": bool(active_receipt is not None and verdict in ("CONTRADICTED", "REJECTED")),
+                "attribution_scope": "job_receipt" if active_receipt is not None else "artifact",
                 "member_id": member_id,
                 "artifact_ref": result_ref,
                 "structure_sha256": structure_sha256,
@@ -1535,17 +1524,23 @@ class SiteRsiStore:
             }
 
         # Only a proven legacy job-wide receipt can decide without member rows.
+        # Authorization strictly uses authoritative `recorded_verdict` (never allowing summary_json
+        # to upgrade a recorded rejection/contradiction into acceptance).
         scope = "member" if member_id else "artifact"
         accepted, status = None, "UNKNOWN"
-        if (not member_id and not failed and rec_row is not None and
+        if (not member_id and not failed and active_receipt is not None and
                 consumption_gate.legacy_job_covers_output(run_conn, run_id, job_id, result_ref, summary)):
             scope = "job_receipt"
-            verdict = str(rec_row[0] or "").upper()
+            verdict = (active_receipt.recorded_verdict or active_receipt.overall_verdict or "").upper()
+            summary_verdict = str(summary.get("overall_scientific_verdict") or "").upper()
             if verdict in ("CONTRADICTED", "REJECTED", "FAIL", "FAILED") or schema_failed:
                 accepted = False
                 status = "CONTRADICTED" if verdict == "CONTRADICTED" else "REJECTED"
             elif verdict in ("VERIFIED", "PASS", "PASSED", "ELIGIBLE"):
-                accepted, status = True, "ACCEPTED"
+                if summary_verdict in ("CONTRADICTED", "REJECTED", "FAIL", "FAILED"):
+                    accepted, status = None, "UNKNOWN"
+                else:
+                    accepted, status = True, "ACCEPTED"
         return {
             "applicable": True,
             "accepted": accepted,

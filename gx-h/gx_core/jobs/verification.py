@@ -6,9 +6,11 @@ are inputs to the verifier, never a source of verifier code or authority.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping
+import json
+import sqlite3
+from typing import Any, Callable, Collection, Iterable, Mapping
 
-from ..domain import ids
+from ..domain import ids, machines
 
 RECEIPT_SCHEMA = "gx.sci_verification_receipt/1"
 REFUTATION_STATUSES = frozenset({"INELIGIBLE_CONTRADICTED", "INELIGIBLE_REJECTED"})
@@ -137,14 +139,7 @@ class OutputVerifier:
     sandboxed: bool = False
 
     def _provenance_fields(self) -> dict[str, Any]:
-        fields: dict[str, Any] = {}
-        if self.verifier_id is not None:
-            fields["verifier_id"] = self.verifier_id
-        if self.verifier_digest is not None:
-            fields["verifier_digest"] = self.verifier_digest
-        if self.verifier_scope is not None:
-            fields["verifier_scope"] = self.verifier_scope
-        return fields
+        return verifier_provenance(self, omit_empty=False)
 
     def assess(self, *, run_id, job_id, capability, staged_files, **context) -> Receipt | NotApplicable:
         """Check the full output inventory, including repeated content under distinct names."""
@@ -350,3 +345,408 @@ def resolve_for_job(
         )
     host_mod = importlib.import_module("gx_core.p0.sci_verification")
     return host_mod.settlement_verifier(), None
+
+
+# ---------------------------------------------------------------------------
+# Shared pure verification-state projection & published-output ref lookup (Step 7C)
+# ---------------------------------------------------------------------------
+
+_PROVENANCE_KEYS = ("verifier_id", "verifier_digest", "verifier_scope")
+_TERMINAL_JOB_STATES = frozenset(machines.terminal_states("job"))
+
+
+def _safe_count(value: Any) -> int:
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    return 0
+
+
+def verifier_provenance(source: Any, *, omit_empty: bool = False) -> dict[str, Any]:
+    """Extract optional verifier provenance fields from an OutputVerifier or Mapping.
+
+    Preserves exact absent-key semantics:
+    - `omit_empty=False`: includes keys whose value is not None (matches OutputVerifier._provenance_fields).
+    - `omit_empty=True`: includes keys whose value is truthy (matches settlement skip/provenance/meta records).
+    """
+    if source is None:
+        return {}
+    fields: dict[str, Any] = {}
+    is_map = isinstance(source, Mapping)
+    for key in _PROVENANCE_KEYS:
+        val = source.get(key) if is_map else getattr(source, key, None)
+        if (bool(val) if omit_empty else val is not None):
+            fields[key] = val
+    return fields
+
+
+def index_published_outputs(entries: Iterable[tuple[str, Mapping[str, Any]]]) -> dict[tuple[str, str], str]:
+    """Build a `(output_name, sha256) -> artifact_ref` lookup over already-published job outputs.
+
+    Strictly separate from pre-publish `v62_outputs.bind_published`.
+    """
+    index: dict[tuple[str, str], str] = {}
+    for name, entry in entries:
+        if not isinstance(name, str) or not name or not isinstance(entry, Mapping):
+            continue
+        sha = entry.get("sha256")
+        ref = entry.get("artifact_ref")
+        if isinstance(sha, str) and sha and isinstance(ref, str) and ref:
+            index[(name, sha)] = ref
+    return index
+
+
+def published_outputs_at(
+    conn: sqlite3.Connection,
+    run_id: str,
+    job_id: str,
+    as_of_seq: int,
+) -> dict[tuple[str, str], str]:
+    """Query `(output_name, sha256) -> artifact_ref` for outputs of `job_id` published at or before `as_of_seq`."""
+    return {
+        (name, digest): instance
+        for name, digest, instance in conn.execute(
+            """SELECT json_extract(a.provenance_json,'$.output_name'), a.sha256, a.artifact_ref
+               FROM artifacts a
+               WHERE a.run_id=? AND a.job_id=? AND a.published=1
+                 AND EXISTS (SELECT 1 FROM events e
+                             WHERE e.run_id=a.run_id AND e.kind='artifact.published'
+                               AND e.subject_id=a.artifact_ref AND e.event_id<=?)""",
+            (run_id, job_id, as_of_seq),
+        )
+        if isinstance(name, str) and isinstance(digest, str) and isinstance(instance, str)
+    }
+
+
+def published_output_ref(
+    index: Mapping[tuple[str, str], str],
+    output_name: Any,
+    sha256: Any,
+) -> str | None:
+    """Resolve one published artifact_ref strictly by exact `(output_name, sha256)` pair."""
+    if not isinstance(output_name, str) or not isinstance(sha256, str):
+        return None
+    return index.get((output_name, sha256))
+
+
+def bind_published_cohort_refs(
+    subjects: Iterable[Mapping[str, Any]],
+    index: Mapping[tuple[str, str], str],
+    *,
+    mutate: bool = False,
+) -> list[dict[str, Any]]:
+    """Populate missing `cohort_ref` values on bound evaluations by exact `(cohort_output, cohort_sha256)`."""
+    out: list[dict[str, Any]] = []
+    for subject in subjects:
+        existing = subject.get("cohort_ref")
+        resolved = existing or published_output_ref(index, subject.get("cohort_output"), subject.get("cohort_sha256"))
+        if mutate and isinstance(subject, dict):
+            if not existing and resolved:
+                subject["cohort_ref"] = resolved
+            out.append(subject)
+        else:
+            out.append(dict(subject, cohort_ref=resolved))
+    return out
+
+
+@dataclass(frozen=True)
+class VerificationState:
+    """Single canonical read-only verification state projected for one Job."""
+
+    job_id: str
+    capability: str
+    overall_verdict: str
+    applicable: bool
+    recorded_verdict: str = ""
+    retracted: bool = False
+    from_receipt_row: bool = False
+    verifier_id: str | None = None
+    verifier_digest: str | None = None
+    verifier_scope: str | None = None
+    operator_version: str | None = None
+    receipt_artifact_ref: str | None = None
+    receipt_sha256: str | None = None
+    schema_valid: bool | None = None
+    schema_failed: bool = False
+    evaluation_failed: bool = False
+    evaluation_error: dict[str, Any] | None = None
+    eligible_member_count: int = 0
+    blocked_member_count: int = 0
+    summary: Mapping[str, Any] = ()  # type: ignore[assignment]
+
+    def _common_fields(self) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "capability": self.capability,
+            "verifier_id": self.verifier_id,
+            "verifier_digest": self.verifier_digest,
+            "verifier_scope": self.verifier_scope,
+            "operator_version": self.operator_version,
+            "receipt_sha256": self.receipt_sha256,
+            "schema_valid": self.schema_valid,
+            "evaluation_error": self.evaluation_error,
+            "eligible_member_count": self.eligible_member_count,
+            "blocked_member_count": self.blocked_member_count,
+        }
+
+    def to_envelope_dict(self) -> dict[str, Any]:
+        return {
+            **self._common_fields(),
+            "overall_scientific_verdict": self.overall_verdict,
+            "receipt_artifact_ref": self.receipt_artifact_ref,
+        }
+
+    def to_report_record_kwargs(self) -> dict[str, Any]:
+        return {
+            **self._common_fields(),
+            "overall_verdict": self.overall_verdict,
+            "receipt_ref": self.receipt_artifact_ref,
+        }
+
+
+def project_recorded_verification(
+    *,
+    job_id: str,
+    capability: str,
+    receipt: Mapping[str, Any] | None = None,
+    skip: Mapping[str, Any] | None = None,
+    receipt_row: Mapping[str, Any] | None = None,
+    evaluation_record: Mapping[str, Any] | None = None,
+    summary: Mapping[str, Any] | None = None,
+    summary_invalid: bool = False,
+    retracted: bool = False,
+    published_refs: Collection[str] | None = None,
+) -> VerificationState | None:
+    """Single pure decoder for recorded receipt / explicit verification_skip / evaluation_record.
+
+    Precedence: receipt_row (even if retracted -> applicable=True, never skip) >
+    outcome/sealed receipt > sealed evaluation_record > explicit verification_skip (NOT_APPLICABLE).
+    """
+    if receipt_row is not None:
+        sdict: dict[str, Any] = dict(summary) if isinstance(summary, Mapping) else {}
+        recorded = str(receipt_row.get("overall_scientific_verdict") or "")
+        verdict = str(sdict.get("overall_scientific_verdict") or recorded)
+        sv = sdict.get("schema_valid")
+        eval_err = sdict.get("evaluation_error_detail")
+        schema_failed = (sv is False) if "schema_checked_count" in sdict else (receipt_row.get("schema_valid") == 0)
+        return VerificationState(
+            job_id=job_id, capability=str(receipt_row.get("capability") or capability),
+            overall_verdict=verdict, recorded_verdict=recorded,
+            applicable=True, retracted=retracted, from_receipt_row=True,
+            verifier_id=sdict.get("verifier_id"), verifier_digest=sdict.get("verifier_digest"),
+            verifier_scope=sdict.get("verifier_scope"), operator_version=receipt_row.get("operator_version"),
+            receipt_artifact_ref=receipt_row.get("receipt_artifact_ref"), receipt_sha256=receipt_row.get("receipt_sha256"),
+            schema_valid=sv if type(sv) is bool else None, schema_failed=schema_failed,
+            evaluation_failed=bool(summary_invalid or sdict.get("evaluation_error")),
+            evaluation_error=eval_err if isinstance(eval_err, dict) else None,
+            eligible_member_count=_safe_count(sdict.get("eligible_member_count")),
+            blocked_member_count=_safe_count(sdict.get("blocked_member_count")),
+            summary=sdict,
+        )
+
+    if isinstance(receipt, Mapping) and receipt.get("overall_scientific_verdict"):
+        rref = receipt.get("artifact_ref")
+        if published_refs is None or not rref or rref in published_refs:
+            sv, eval_err = receipt.get("schema_valid"), receipt.get("evaluation_error")
+            verdict = str(receipt["overall_scientific_verdict"])
+            return VerificationState(
+                job_id=job_id, capability=capability,
+                overall_verdict=verdict, recorded_verdict=verdict,
+                applicable=True, retracted=retracted, from_receipt_row=False,
+                verifier_id=receipt.get("verifier_id"), verifier_digest=receipt.get("verifier_digest"),
+                verifier_scope=receipt.get("verifier_scope"), operator_version=receipt.get("operator_version"),
+                receipt_artifact_ref=rref, receipt_sha256=receipt.get("sha256"),
+                schema_valid=sv if type(sv) is bool else None, schema_failed=(sv is False),
+                evaluation_failed=bool(eval_err), evaluation_error=eval_err if isinstance(eval_err, dict) else None,
+                eligible_member_count=_safe_count(receipt.get("eligible_member_count")),
+                blocked_member_count=_safe_count(receipt.get("blocked_member_count")), summary={},
+            )
+
+    if isinstance(evaluation_record, Mapping) and isinstance(evaluation_record.get("scientific_receipt"), Mapping):
+        srec = evaluation_record["scientific_receipt"]
+        sdict = dict(srec["summary"]) if isinstance(srec.get("summary"), Mapping) else {}
+        verdict = sdict.get("overall_scientific_verdict") or srec.get("overall_verdict")
+        if verdict:
+            sv, eval_err = sdict.get("schema_valid"), sdict.get("evaluation_error_detail")
+            rec_v = str(srec.get("overall_verdict") or verdict)
+            return VerificationState(
+                job_id=job_id, capability=str(evaluation_record.get("capability") or capability),
+                overall_verdict=str(verdict), recorded_verdict=rec_v,
+                applicable=True, retracted=retracted, from_receipt_row=False,
+                verifier_id=sdict.get("verifier_id") or srec.get("verifier_id"),
+                verifier_digest=sdict.get("verifier_digest") or srec.get("verifier_digest"),
+                verifier_scope=sdict.get("verifier_scope") or srec.get("verifier_scope"),
+                operator_version=sdict.get("operator_version") or srec.get("operator_version"),
+                receipt_artifact_ref=srec.get("receipt_artifact_ref"), receipt_sha256=srec.get("receipt_sha256"),
+                schema_valid=sv if type(sv) is bool else None, schema_failed=(sv is False),
+                evaluation_failed=bool(sdict.get("evaluation_error") or eval_err),
+                evaluation_error=eval_err if isinstance(eval_err, dict) else None,
+                eligible_member_count=_safe_count(sdict.get("eligible_member_count")),
+                blocked_member_count=_safe_count(sdict.get("blocked_member_count")), summary=sdict,
+            )
+
+    if isinstance(skip, Mapping) and skip.get("applicable") is False:
+        return VerificationState(
+            job_id=job_id, capability=capability, overall_verdict="NOT_APPLICABLE",
+            recorded_verdict="NOT_APPLICABLE",
+            applicable=False, retracted=False, from_receipt_row=False,
+            verifier_id=skip.get("verifier_id"), verifier_digest=skip.get("verifier_digest"),
+            verifier_scope=skip.get("verifier_scope"), operator_version=skip.get("operator_version"),
+            summary={},
+        )
+    return None
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone())
+
+
+def project_run_verification_states(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    jobs_by_id: Mapping[str, Mapping[str, Any]] | None = None,
+    settled_outcomes: Mapping[str, tuple[str, Mapping[str, Any]]] | None = None,
+    published_refs: Collection[str] | None = None,
+    as_of_seq: int | None = None,
+    check_retraction: bool = False,
+    job_ids: Collection[str] | None = None,
+) -> dict[str, VerificationState]:
+    """Batch cursor-aware read of recorded verification/skip/retraction states for a Run."""
+    from ..p0 import consumption_gate, evidence_audit_closeout
+
+    states: dict[str, VerificationState] = {}
+    target_ids = sorted(set(job_ids)) if job_ids is not None else None
+    if target_ids is not None and not target_ids:
+        return states
+    if as_of_seq is not None and published_refs is None and _has_table(conn, "events"):
+        published_refs = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT subject_id FROM events WHERE run_id=? AND kind='artifact.published' AND event_id<=?",
+                (run_id, as_of_seq),
+            )
+            if r[0]
+        }
+
+    reader = None
+
+    def _is_retracted(ref: Any) -> bool:
+        nonlocal reader
+        if not check_retraction or not ref:
+            return False
+        if reader is None:
+            reader = consumption_gate._receipt_reader(conn, run_id, through_event=as_of_seq)
+        return reader.source(ref).reason_code == "SOURCE_RETRACTED"
+
+    # Shared settlement visibility map across BOTH outcome_json and p0_sci_verification_receipts.
+    # Unsettled jobs (e.g. RUNNING) are excluded from both paths; missing `jobs` table preserves legacy DB reads.
+    job_settled: dict[str, bool] = {}
+    if jobs_by_id is not None:
+        job_settled = {str(jid): bool(info.get("settled")) for jid, info in jobs_by_id.items()}
+
+    if settled_outcomes is not None:
+        outcome_items: Iterable[tuple[str, str, Mapping[str, Any]]] = (
+            (jid, cap, out)
+            for jid, (cap, out) in settled_outcomes.items()
+            if (target_ids is None or jid in target_ids) and job_settled.get(jid, True)
+        )
+    elif _has_table(conn, "jobs"):
+        where = "run_id=?" + (f" AND job_id IN ({','.join('?' for _ in target_ids)})" if target_ids is not None else "")
+        qargs: list[Any] = [run_id, *(target_ids or ())]
+        outcome_items = []
+        for raw_jid, cap_id, cap_ver, status, raw_outcome in conn.execute(
+            f"SELECT job_id, capability_id, capability_version, status, outcome_json FROM jobs WHERE {where} ORDER BY rowid ASC",
+            qargs,
+        ):
+            jid = str(raw_jid)
+            if jid in job_settled:
+                settled = job_settled[jid]
+            elif as_of_seq is not None:
+                settled = (
+                    str(status) in _TERMINAL_JOB_STATES
+                    and evidence_audit_closeout._job_settled_through_event(conn, run_id, jid, as_of_seq)
+                )
+            else:
+                settled = str(status) in _TERMINAL_JOB_STATES
+            job_settled[jid] = settled
+            if not settled or not raw_outcome:
+                continue
+            try:
+                outcome = json.loads(raw_outcome)
+            except ValueError:
+                continue
+            if isinstance(outcome, dict):
+                outcome_items.append((jid, f"{cap_id}@{cap_ver}", outcome))
+    else:
+        outcome_items = ()
+
+    for jid, cap, outcome in outcome_items:
+        receipt = outcome.get("sci_verification_receipt")
+        skip = outcome.get("verification_skip")
+        rref = receipt.get("artifact_ref") if isinstance(receipt, Mapping) else None
+        state = project_recorded_verification(
+            job_id=jid, capability=cap,
+            receipt=receipt if isinstance(receipt, Mapping) else None,
+            skip=skip if isinstance(skip, Mapping) else None,
+            retracted=_is_retracted(rref) if isinstance(receipt, Mapping) else False,
+            published_refs=published_refs,
+        )
+        if state is not None:
+            states[jid] = state
+
+    if _has_table(conn, "p0_sci_verification_receipts"):
+        relation, params = consumption_gate.receipts_at(conn, as_of_seq)
+        sql = (
+            f"SELECT job_id, capability, receipt_artifact_ref, receipt_sha256, "
+            f"overall_scientific_verdict, operator_version, schema_valid, summary_json "
+            f"FROM {relation} WHERE run_id=?"
+        )
+        qparams: list[Any] = [*params, run_id]
+        if target_ids is not None:
+            sql += f" AND job_id IN ({','.join('?' for _ in target_ids)})"
+            qparams.extend(target_ids)
+        sql += " ORDER BY job_id ASC"
+        for raw_jid, cap, rref, rsha, verdict, op_ver, raw_sv, raw_summary in conn.execute(sql, qparams):
+            jid = str(raw_jid)
+            if jid in job_settled and not job_settled[jid]:
+                continue
+            if as_of_seq is not None:
+                if rref and rref not in (published_refs or ()):
+                    continue
+                if jid not in job_settled:
+                    if not evidence_audit_closeout._job_settled_through_event(conn, run_id, jid, as_of_seq):
+                        continue
+            parsed_summary = consumption_gate.read_receipt_summary(raw_summary)
+            state = project_recorded_verification(
+                job_id=jid, capability=str(cap),
+                receipt_row={
+                    "job_id": jid, "capability": cap, "receipt_artifact_ref": rref,
+                    "receipt_sha256": rsha, "overall_scientific_verdict": verdict,
+                    "operator_version": op_ver, "schema_valid": raw_sv,
+                },
+                summary=parsed_summary if isinstance(parsed_summary, Mapping) else None,
+                summary_invalid=(parsed_summary is None),
+                retracted=_is_retracted(rref),
+            )
+            if state is not None:
+                states[jid] = state
+
+    return states
+
+
+def project_job_verification_state(
+    conn: sqlite3.Connection,
+    run_id: str,
+    job_id: str | None,
+    *,
+    as_of_seq: int | None = None,
+    check_retraction: bool = True,
+) -> VerificationState | None:
+    """Project the recorded verification/skip/retraction state of a single Job, or None if unrecorded."""
+    if not job_id:
+        return None
+    return project_run_verification_states(
+        conn, run_id, as_of_seq=as_of_seq, check_retraction=check_retraction, job_ids=(job_id,),
+    ).get(job_id)

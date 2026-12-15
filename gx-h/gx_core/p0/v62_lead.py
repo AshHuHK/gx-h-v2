@@ -221,6 +221,34 @@ def _trim_continuity_context(packet, room):
     if not isinstance(orig, dict):
         packet.pop("continuity_context", None)
         return
+
+    def _ce_ref(item):
+        if not isinstance(item, dict) or item.get("kind") != "substantive_counterevidence":
+            return None
+        return item.get("flag_ref") or item.get("report_ref") or item.get("fingerprint")
+
+    all_ce_refs = []
+    for item in orig.get("newly_arrived_answers") or ():
+        ref = _ce_ref(item)
+        if ref and ref not in all_ce_refs:
+            all_ce_refs.append(ref)
+
+    def _attach_dropped_ce(target_cc, refs_to_record):
+        target_cc.pop("dropped_counterevidence_refs", None)
+        if not refs_to_record:
+            return
+        recorded = []
+        for ref in refs_to_record:
+            recorded.append(ref)
+            target_cc["dropped_counterevidence_refs"] = recorded
+            if _size(packet) > room:
+                recorded.pop()
+                if recorded:
+                    target_cc["dropped_counterevidence_refs"] = recorded
+                else:
+                    target_cc.pop("dropped_counterevidence_refs", None)
+                break
+
     cc = dict(orig)
     cc["truncated"] = True
     cc["full_brief_available"] = True
@@ -306,7 +334,8 @@ def _trim_continuity_context(packet, room):
         if _size(packet) <= room:
             return
 
-    # 4. Trim counterevidence summaries/source_refs to minimal IDs before dropping items.
+    # 4. Trim counterevidence summaries/source_refs to minimal IDs before dropping items,
+    #    preserving bounded dropped_counterevidence_refs fingerprints when items cannot fit.
     if isinstance(cc.get("newly_arrived_answers"), list):
         minimal_ce = [
             {k: item[k] for k in ("kind", "flag_ref", "report_ref") if k in item}
@@ -316,17 +345,30 @@ def _trim_continuity_context(packet, room):
         cc["newly_arrived_answers"] = minimal_ce
         if _size(packet) <= room:
             return
+        dropped_ce_rev = []
         while minimal_ce and _size(packet) > room:
-            minimal_ce.pop()
+            popped = minimal_ce.pop()
+            ref = _ce_ref(popped)
+            if ref and ref not in dropped_ce_rev:
+                dropped_ce_rev.append(ref)
             cc["newly_arrived_answers"] = minimal_ce
+            if dropped_ce_rev:
+                cc["dropped_counterevidence_refs"] = list(reversed(dropped_ce_rev))
         if _size(packet) <= room:
             return
+        if dropped_ce_rev:
+            _attach_dropped_ce(cc, list(reversed(dropped_ce_rev)))
+            if _size(packet) <= room:
+                return
 
-    # 5. Last resort: keep minimal pointer stub if it fits, else pop.
+    # 5. Last resort: keep minimal pointer stub (with bounded dropped counterevidence refs) if it fits, else pop.
     stub = {"scope": orig.get("scope"), "truncated": True, "full_brief_available": True}
     packet["continuity_context"] = stub
-    if _size(packet) > room:
-        packet.pop("continuity_context", None)
+    if _size(packet) <= room:
+        if all_ce_refs:
+            _attach_dropped_ce(stub, all_ce_refs)
+        return
+    packet.pop("continuity_context", None)
 
 
 def deliver(conn, brief, limit, *, staged=None):

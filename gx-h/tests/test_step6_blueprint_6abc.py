@@ -179,6 +179,22 @@ class TestStep6ABlueprintEntryAndShorthand(unittest.TestCase):
                 self.assertEqual(ver_only_err.exception.details.get("field"), "module_id")
                 self.assertEqual(ver_only_err.exception.details.get("reason"), "module_id_required_with_version")
 
+                # 2b) Omitting both module_id and module_version when ad_hoc@1 is granted (Phase 5D / Track 1 / Track 2
+                #     minimalist 3-field custom seat contract) intentionally opens ad_hoc@1 (unified single granted_modules set).
+                opened_adhoc = s.call(
+                    s.lead,
+                    "gx_open_module",
+                    {
+                        "question": "Own a custom design route for the attached target.",
+                        "expected_output": "Ranked design candidates.",
+                        "input_refs": [s.materials[0]],
+                        "seat_category": "compute_design",
+                    },
+                    "open-minimal-adhoc-phase5d-shape",
+                )
+                self.assertEqual(opened_adhoc["module_id"], "ad_hoc")
+                self.assertEqual(opened_adhoc["module_version"], "1")
+
         # 3) ad_hoc_delegation=False with multiple granted modules refuses blind catalog['modules'][0] pick.
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "no_adhoc_multi"
@@ -579,6 +595,56 @@ class TestStep6BHonestyAndDiagnostics(unittest.TestCase):
                 self.assertEqual(kept_open[1].get("job_id"), "gxj_run_2")
                 self.assertNotIn("job_id", kept_open[2])
                 self.assertEqual(kept_open[2].get("status"), "PENDING")
+
+                # Claude R01 M1: when counterevidence items cannot all fit, dropped items leave bounded
+                # dropped_counterevidence_refs fingerprints in both partial step-4 trimming and step-5 stub fallback!
+                ce_items = [
+                    {
+                        "kind": "substantive_counterevidence",
+                        "summary": f"Counterevidence finding #{idx} contradicting prior claim. " * 10,
+                        "flag_ref": f"gxa_flag_drop_{idx}",
+                        "report_ref": s.materials[0],
+                        "source_refs": [s.materials[0]],
+                    }
+                    for idx in range(1, 6)
+                ]
+                partial_ce_packet = {
+                    "run_id": s.run_id,
+                    "full_brief_ref": s_packet["full_brief_ref"],
+                    "continuity_context": {
+                        "scope": "run",
+                        "decision_rationale_and_evidence": {"rationale": "R" * 1200},
+                        "newly_arrived_answers": ce_items,
+                    },
+                }
+                v62_lead._trim_continuity_context(partial_ce_packet, 540)
+                self.assertLessEqual(v62_lead._size(partial_ce_packet), 540)
+                pcc = partial_ce_packet["continuity_context"]
+                kept_flags = [item["flag_ref"] for item in pcc.get("newly_arrived_answers", [])]
+                dropped_flags = pcc.get("dropped_counterevidence_refs") or []
+                self.assertTrue(kept_flags, f"expected at least one kept counterevidence item: {pcc}")
+                self.assertTrue(dropped_flags, f"expected dropped_counterevidence_refs fingerprint trace: {pcc}")
+                self.assertEqual(kept_flags + dropped_flags, [f"gxa_flag_drop_{i}" for i in range(1, 6)])
+
+                stub_ce_packet = {
+                    "run_id": s.run_id,
+                    "full_brief_ref": s_packet["full_brief_ref"],
+                    "continuity_context": {
+                        "scope": "run",
+                        "newly_arrived_answers": ce_items,
+                        "open_questions_to_verify": [
+                            {"kind": "open_module", "module_instance_id": f"mod_fill_{i}", "question": "Q" * 120}
+                            for i in range(1, 6)
+                        ],
+                    },
+                }
+                v62_lead._trim_continuity_context(stub_ce_packet, 290)
+                self.assertLessEqual(v62_lead._size(stub_ce_packet), 290)
+                scc = stub_ce_packet["continuity_context"]
+                self.assertTrue(scc.get("truncated"))
+                self.assertTrue(scc.get("full_brief_available"))
+                self.assertTrue(scc.get("dropped_counterevidence_refs"), scc)
+                self.assertTrue(set(scc["dropped_counterevidence_refs"]).issubset({f"gxa_flag_drop_{i}" for i in range(1, 6)}))
 
     def test_06_non_op_auto_filled_open_branch_provenance_no_string_matching(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -423,9 +423,11 @@ def open_tool(brief):
         "description": "Minimalist expected deliverable (maps to expected_delivery). Use with question and input_refs.",
     }
     minimal_hint = (
-        " Minimal 3-field call: {question, expected_output, input_refs} — GX derives module_id, round, "
-        "deterministic operation_key, and a working sub_budget from remaining headroom while reserving "
-        "Run Lead closeout headroom. Full explicit calls and explicit zero quotas remain supported."
+        " Minimal 3-field call: {question, expected_output, input_refs} — opens an ad_hoc@1 custom seat when "
+        "ad_hoc delegation is enabled (or the sole granted module otherwise), deriving round, deterministic "
+        "operation_key, and working sub_budget while reserving Run Lead closeout headroom. To open a named "
+        "catalog module (e.g. data_inventory or method_workflow_survey), pass module_id (module_version "
+        "auto-resolves when unique in this Run's grant). Full explicit calls and explicit zero quotas remain supported."
     )
     if not harness_policy.enabled(brief):
         return {

@@ -1203,14 +1203,18 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
         return c_sha, leg_sha, tuple(shas)
 
     # Preserve historical retry lookup ONLY for already-committed shorthand opens (never as a new default).
+    # Derive ALL module resolution from the single authorized `granted_modules` set (`v62_catalog.module_choices`).
+    ad_hoc_granted = any(
+        (m.get("module_id"), m.get("version")) == ("ad_hoc", "1") for m in granted_modules
+    )
     legacy_pair = None
     if "module_id" not in payload or "module_version" not in payload:
-        if catalog.get("ad_hoc_delegation"):
+        if ad_hoc_granted:
             legacy_pair = (payload.get("module_id", "ad_hoc"), payload.get("module_version", "1"))
-        elif catalog.get("modules"):
+        elif granted_modules:
             chosen_legacy = next(
-                (m for m in catalog["modules"] if "*" in (m.get("input_roles") or ())),
-                catalog["modules"][0],
+                (m for m in granted_modules if "*" in (m.get("input_roles") or ())),
+                granted_modules[0],
             )
             legacy_pair = (
                 payload.get("module_id", chosen_legacy["module_id"]),
@@ -1265,12 +1269,15 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
                     },
                 )
     else:
-        if catalog.get("ad_hoc_delegation"):
+        # Track 1/Track 2 minimalist 3-field contract: omitting both module_id and module_version
+        # opens a custom ad_hoc@1 seat (Stage Lead / consultation worker) whenever ad_hoc@1 is granted,
+        # or the sole granted catalog module when exactly one module is granted.
+        if ad_hoc_granted:
             resolved_pair = ("ad_hoc", "1")
-        elif len(catalog.get("modules") or ()) == 1:
-            only = catalog["modules"][0]
+        elif len(granted_modules) == 1:
+            only = granted_modules[0]
             resolved_pair = (only["module_id"], only["version"])
-        elif len(catalog.get("modules") or ()) > 1:
+        elif len(granted_modules) > 1:
             resolution_error = SchemaInvalid(
                 "Multiple research modules are granted; specify exact module_id and module_version",
                 details={

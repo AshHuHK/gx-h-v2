@@ -595,6 +595,13 @@ def _manifest_for_cap(conn, capability, scope_info=None):
             from ..plugins.catalog import Pin
             choice = scope_info["selectable"][capability]
             provider = choice.get("provider")
+            if not provider and capability in shipped.MANIFESTS:
+                decl_path = config.HARNESS_ROOT / shipped.MANIFESTS[capability]
+                if decl_path.is_file():
+                    from . import v62_catalog
+                    card = v62_catalog._release_method_card(capability, decl_path, with_manifest=True)
+                    if not choice.get("digest") or card.get("portable_sha256") == choice["digest"]:
+                        return card["_manifest"]
             if provider and "@" in provider:
                 pid, pver = provider.rsplit("@", 1)
                 saved_digest = choice.get("provider_digest")

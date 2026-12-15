@@ -273,13 +273,17 @@ def _trim_continuity_context(packet, room):
         if _size(packet) <= room:
             return
 
-    # 3. Compact open_questions_to_verify to preserve pending IDs and concise question excerpts.
+    # 3. Compact open_questions_to_verify to preserve pending IDs (including in_flight_job node_id/job_id)
+    #    before trimming concise question excerpts.
     if isinstance(cc.get("open_questions_to_verify"), list):
+        id_keys = ("kind", "module_instance_id", "gap_ref", "node_id", "job_id", "branch_id", "status", "communication")
         compact_open = []
         for item in cc["open_questions_to_verify"]:
             if not isinstance(item, dict):
                 continue
-            row = {k: item[k] for k in ("kind", "module_instance_id", "gap_ref", "status", "communication") if k in item}
+            row = {k: item[k] for k in id_keys if k in item and item[k] is not None}
+            if item.get("capability"):
+                row["capability"] = item["capability"]
             if item.get("question"):
                 row["question"] = _excerpt(str(item["question"]), 96)
             elif item.get("description"):
@@ -288,8 +292,9 @@ def _trim_continuity_context(packet, room):
         cc["open_questions_to_verify"] = compact_open
         if _size(packet) <= room:
             return
+        strict_id_keys = ("kind", "module_instance_id", "gap_ref", "node_id", "job_id", "status")
         id_only = [
-            {k: item[k] for k in ("kind", "module_instance_id", "gap_ref", "status") if k in item}
+            {k: item[k] for k in strict_id_keys if k in item and item[k] is not None}
             for item in compact_open
         ]
         cc["open_questions_to_verify"] = id_only

@@ -940,7 +940,7 @@ def prewarm_for_query(conn, run_id, args=None):
             return
 
 
-def _detail_dispatch_preview(conn, run_id, scope, row, version_facts):
+def _detail_dispatch_preview(conn, run_id, scope, row, version_facts, *, scope_info=None):
     """Read-only advisory preview of how bare-name vs explicit-pin dispatch resolves in this caller's scope.
 
     Reuses `atomic_select.authorized_scope` and `version_routing.resolve_with_receipt` directly;
@@ -948,18 +948,20 @@ def _detail_dispatch_preview(conn, run_id, scope, row, version_facts):
     """
     if row.get("kind") != "method":
         return None
-    goal_row = conn.execute("SELECT * FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
-    if goal_row is None:
-        return None
-    module_row = None
-    if scope != "run":
-        from . import v62_modules
-        try:
-            module_row = v62_modules.require_active(conn, run_id, scope)
-        except GxError:
+    if scope_info is None:
+        goal_row = conn.execute("SELECT * FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
+        if goal_row is None:
             return None
-    from . import atomic_select, version_routing
-    scope_info = atomic_select.authorized_scope(conn, run_id, goal_row, scope=scope, module=module_row)
+        module_row = None
+        if scope != "run":
+            from . import v62_modules
+            try:
+                module_row = v62_modules.require_active(conn, run_id, scope)
+            except GxError:
+                return None
+        from . import atomic_select
+        scope_info = atomic_select.authorized_scope(conn, run_id, goal_row, scope=scope, module=module_row)
+    from . import version_routing
     ref = str(row["reference"])
     family_id = _family_id(ref)
     bare_res, bare_choices, bare_err, bare_rec = version_routing.resolve_with_receipt(
@@ -1225,22 +1227,65 @@ def _dedup_rows(rows):
     return deduped
 
 
-def _module_instances_index(conn, run_id, goal_version):
-    """Index existing module instances by (module_id, version) for Run Lead continuation projection."""
+def _module_instances_index(conn, run_id, goal_version, *, scope="run", through_cursor=None):
+    """Index caller-visible module instances by (module_id, version) using hierarchy & report-release rules."""
     out = {}
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v62_modules'").fetchone():
         return out
+    from . import module_hierarchy, v62_reports
+
+    if scope.startswith("module:"):
+        parent_mid = module_hierarchy.module_instance_from_scope(scope)
+        if not parent_mid:
+            return out
+        for child in module_hierarchy.children_of(conn, run_id, parent_mid):
+            if goal_version is not None and child.get("goal_version") != goal_version:
+                continue
+            bucket = out.setdefault((child["module_id"], child["module_version"]), {"open": [], "finalized": []})
+            if child["status"] == "OPEN":
+                bucket["open"].append(child["module_instance_id"])
+            else:
+                bucket["finalized"].append(child["module_instance_id"])
+        return out
+
+    if scope != "run":
+        return out
+
+    # Run Lead visibility: direct top-level delegations only (depth < 2, no parent_module_instance_id),
+    # and finalized reported modules must already be released to Run Lead via v62_reports._released_rows().
+    hier_filter = (
+        " AND NOT EXISTS (SELECT 1 FROM p0_module_hierarchy h "
+        "WHERE h.module_instance_id=m.module_instance_id AND h.depth>=2)"
+        if module_hierarchy.has_tables(conn)
+        else ""
+    )
     rows = conn.execute(
-        "SELECT module_instance_id, module_id, module_version, status FROM v62_modules "
-        "WHERE run_id=? AND (? IS NULL OR goal_version=?) ORDER BY rowid ASC",
+        "SELECT m.module_instance_id, m.module_id, m.module_version, m.status, m.grant_json, "
+        "r.report_ref "
+        "FROM v62_modules m LEFT JOIN v62_module_reports r "
+        "ON r.run_id=m.run_id AND r.module_instance_id=m.module_instance_id "
+        "WHERE m.run_id=? AND (? IS NULL OR m.goal_version=?)"
+        + hier_filter
+        + " ORDER BY m.rowid ASC",
         (run_id, goal_version, goal_version),
     ).fetchall()
+    released_mids = {
+        r["module_instance_id"]
+        for r in v62_reports._released_rows(conn, run_id, through_cursor)
+    }
     for r in rows:
-        bucket = out.setdefault((r["module_id"], r["module_version"]), {"open": [], "finalized": []})
+        grant = json.loads(r["grant_json"] or "{}")
+        if grant.get("parent_module_instance_id"):
+            continue
+        mid = r["module_instance_id"]
         if r["status"] == "OPEN":
-            bucket["open"].append(r["module_instance_id"])
-        else:
-            bucket["finalized"].append(r["module_instance_id"])
+            bucket = out.setdefault((r["module_id"], r["module_version"]), {"open": [], "finalized": []})
+            bucket["open"].append(mid)
+            continue
+        if r["report_ref"] and mid not in released_mids:
+            continue
+        bucket = out.setdefault((r["module_id"], r["module_version"]), {"open": [], "finalized": []})
+        bucket["finalized"].append(mid)
     return out
 
 
@@ -1252,6 +1297,7 @@ def _project_entry_action(
     available_tools=None,
     modern=False,
     module_instances=None,
+    scope_info=None,
 ):
     """Single canonical invocation projection shared across list and detail views for all 5 blueprint classes."""
     kind = row.get("kind")
@@ -1310,16 +1356,16 @@ def _project_entry_action(
         }
         if callable_now:
             action_doc["entry_tool"] = "gx_open_module"
+            if isinstance(module_instances, dict) and (mid, mver) in module_instances:
+                inst = module_instances[(mid, mver)]
+                if inst.get("open"):
+                    action_doc["continuation"] = "open_instance_exists"
+                    action_doc["open_instance_ids"] = list(inst["open"])
+                elif inst.get("finalized"):
+                    action_doc["continuation"] = "open_successor_with_predecessor"
+                    action_doc["predecessor_instance_ids"] = list(inst["finalized"])
         else:
             action_doc["reason"] = "tool_not_bound" if status == "available" else str(status or "unavailable")
-        if scope == "run" and isinstance(module_instances, dict) and (mid, mver) in module_instances:
-            inst = module_instances[(mid, mver)]
-            if inst.get("open"):
-                action_doc["continuation"] = "open_instance_exists"
-                action_doc["open_instance_ids"] = list(inst["open"])
-            elif inst.get("finalized"):
-                action_doc["continuation"] = "open_successor_with_predecessor"
-                action_doc["predecessor_instance_ids"] = list(inst["finalized"])
         return action_doc
 
     if kind == "research" and isinstance(row.get("handler"), str):
@@ -1356,9 +1402,101 @@ def _project_entry_action(
             "action": "read_only",
             "reason": status,
         }
+
+    cap = row["reference"]
+    can_decide = _has_tool("gx_decide_revision")
+    can_select = _has_tool("gx_select_capability")
+
+    if scope_info is not None:
+        if scope_info["is_banned"](cap):
+            return {
+                "plugin_category": plugin_cat,
+                "callable": False,
+                "action": "unavailable",
+                "reason": "banned",
+            }
+        if cap in scope_info["disabled"]:
+            return {
+                "plugin_category": plugin_cat,
+                "callable": False,
+                "action": "unavailable",
+                "reason": "explicitly_disabled",
+            }
+        if (
+            cap in scope_info["enabled"]
+            and status == "available"
+            and row.get("execution_granted")
+            and row.get("installation_status", "installed") == "installed"
+        ):
+            if can_decide:
+                return {
+                    "plugin_category": plugin_cat,
+                    "callable": True,
+                    "action": "execute",
+                    "entry_tool": "gx_decide_revision",
+                    "exact_target": {"op": "add_node", "capability": cap},
+                }
+            return {
+                "plugin_category": plugin_cat,
+                "callable": False,
+                "action": "read_only",
+                "reason": "tool_not_bound",
+            }
+        if cap in scope_info["selectable"] and row.get("installation_status", "installed") == "installed":
+            if modern and can_decide:
+                return {
+                    "plugin_category": plugin_cat,
+                    "callable": True,
+                    "action": "select_then_execute",
+                    "requires_selection": True,
+                    "atomic_select_via": "gx_decide_revision",
+                    **({"selection_tool": "gx_select_capability"} if can_select else {}),
+                    "entry_tool": "gx_decide_revision",
+                    "exact_target": {"op": "add_node", "capability": cap},
+                }
+            if can_select:
+                return {
+                    "plugin_category": plugin_cat,
+                    "callable": True,
+                    "action": "select_capability_first",
+                    "requires_selection": True,
+                    "entry_tool": "gx_select_capability",
+                    "selection_tool": "gx_select_capability",
+                    "exact_target": {"action": "enable", "method": cap, "revision": scope_info["revision"]},
+                }
+            return {
+                "plugin_category": plugin_cat,
+                "callable": False,
+                "action": "read_only",
+                "reason": "tool_not_bound",
+            }
+        if status == "selectable" and row.get("installation_status", "installed") == "installed":
+            # In scope's explicit method_choices (atomic auto-select is disallowed by authorized_scope).
+            if can_select:
+                return {
+                    "plugin_category": plugin_cat,
+                    "callable": True,
+                    "action": "select_capability_first",
+                    "requires_selection": True,
+                    "entry_tool": "gx_select_capability",
+                    "selection_tool": "gx_select_capability",
+                    "exact_target": {"action": "enable", "method": cap, "revision": scope_info["revision"]},
+                }
+            return {
+                "plugin_category": plugin_cat,
+                "callable": False,
+                "action": "read_only",
+                "reason": "tool_not_bound",
+            }
+        return {
+            "plugin_category": plugin_cat,
+            "callable": False,
+            "action": "unavailable",
+            "reason": "outside_scope",
+        }
+
+    # Offline fallback when invoked without a live Run goal / authorized_scope
     if status == "selectable":
-        can_decide = _has_tool("gx_decide_revision")
-        can_select = _has_tool("gx_select_capability")
         if modern and can_decide:
             return {
                 "plugin_category": plugin_cat,
@@ -1368,16 +1506,17 @@ def _project_entry_action(
                 "atomic_select_via": "gx_decide_revision",
                 **({"selection_tool": "gx_select_capability"} if can_select else {}),
                 "entry_tool": "gx_decide_revision",
-                "exact_target": {"op": "add_node", "capability": row["reference"]},
+                "exact_target": {"op": "add_node", "capability": cap},
             }
         if can_select:
             return {
                 "plugin_category": plugin_cat,
-                "callable": False,
+                "callable": True,
                 "action": "select_capability_first",
                 "requires_selection": True,
+                "entry_tool": "gx_select_capability",
                 "selection_tool": "gx_select_capability",
-                "exact_target": {"capability": row["reference"]},
+                "exact_target": {"action": "enable", "method": cap},
             }
         return {
             "plugin_category": plugin_cat,
@@ -1386,13 +1525,13 @@ def _project_entry_action(
             "reason": "tool_not_bound",
         }
     if status == "available" and row.get("execution_granted") and row.get("installation_status", "installed") == "installed":
-        if _has_tool("gx_decide_revision"):
+        if can_decide:
             return {
                 "plugin_category": plugin_cat,
                 "callable": True,
                 "action": "execute",
                 "entry_tool": "gx_decide_revision",
-                "exact_target": {"op": "add_node", "capability": row["reference"]},
+                "exact_target": {"op": "add_node", "capability": cap},
             }
         return {
             "plugin_category": plugin_cat,
@@ -1416,6 +1555,7 @@ def _annotate_row_views_and_workflow(
     available_tools=None,
     modern=False,
     module_instances=None,
+    scope_info=None,
 ):
     """Attach canonical quick views, per-contribution 5-category taxonomy, workflow flags, and unified entry_action."""
     kind = row.get("kind")
@@ -1448,6 +1588,7 @@ def _annotate_row_views_and_workflow(
         available_tools=available_tools,
         modern=modern,
         module_instances=module_instances,
+        scope_info=scope_info,
     )
     return row
 
@@ -1526,7 +1667,30 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         references, unavailable_assets = catalog_resources.reference_rows("all" if scope == "run" else "method", occupied)
         base_rows.extend(references)
 
-    module_instances = _module_instances_index(conn, run_id, brief.get("goal_version")) if scope == "run" else {}
+    scope_info = None
+    goal_row = conn.execute("SELECT * FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
+    if goal_row is not None:
+        module_row = None
+        if scope != "run":
+            from . import v62_modules
+            try:
+                module_row = v62_modules.require_active(conn, run_id, scope)
+            except GxError:
+                module_row = None
+        if scope == "run" or module_row is not None:
+            from . import atomic_select
+            scope_info = atomic_select.authorized_scope(
+                conn, run_id, goal_row, scope=scope, module=module_row
+            )
+    can_open_modules = (available_tools is None and scope == "run") or (
+        available_tools is not None and "gx_open_module" in available_tools
+    )
+    through_cursor = (brief.get("trigger") or {}).get("through_cursor")
+    module_instances = (
+        _module_instances_index(conn, run_id, brief.get("goal_version"), scope=scope, through_cursor=through_cursor)
+        if can_open_modules
+        else {}
+    )
     modern_policy = harness_policy.enabled(inputs)
     base_rows = [
         _annotate_row_views_and_workflow(
@@ -1536,6 +1700,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             available_tools=available_tools,
             modern=modern_policy,
             module_instances=module_instances,
+            scope_info=scope_info,
         )
         for r in _dedup_rows(base_rows)
     ]
@@ -1645,7 +1810,9 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             if k in row and row[k] is not None:
                 extra_meta[k] = row[k]
         version_facts = _family_version_facts(row, scope_rows_by_family, routing_families)
-        dispatch_preview = _detail_dispatch_preview(conn, run_id, scope, row, version_facts)
+        dispatch_preview = _detail_dispatch_preview(
+            conn, run_id, scope, row, version_facts, scope_info=scope_info
+        )
         rsi_hints = []
         if row["kind"] == "method" and not conn.in_transaction:
             try:

@@ -359,31 +359,34 @@ class TestStep6ABlueprintEntryAndShorthand(unittest.TestCase):
 
                 worker = s.bind(opened["task_id"])
                 s.call(worker, "gx_read_source", {"source_ref": s.materials[0], "segment_id": "p1"}, "read-di")
+                s.call(s.lead, v6_native.DECIDE, {"decision": draft()}, "lead-wait-di")
                 s.report(worker, s.materials[0], key="rep-di")
-                di_done = s.call(s.lead, v62_native.QUERY, {"kind": "module", "reference": "data_inventory@3"}, "q-mod-done")
+                lead2 = s.next_actor("run")
+                di_done = s.call(lead2, v62_native.QUERY, {"kind": "module", "reference": "data_inventory@3"}, "q-mod-done")
                 self.assertEqual(di_done["entry_action"]["continuation"], "open_successor_with_predecessor")
                 self.assertIn(opened["module_instance_id"], di_done["entry_action"]["predecessor_instance_ids"])
 
                 # 2) Granted method vs read-only skill vs native read-only child seat
-                m_detail = s.call(s.lead, v62_native.QUERY, {"kind": "method", "reference": "fixture-grid@1"}, "q-m-detail")
+                m_detail = s.call(lead2, v62_native.QUERY, {"kind": "method", "reference": "fixture-grid@1"}, "q-m-detail")
                 self.assertTrue(m_detail["entry_action"]["callable"])
                 self.assertEqual(m_detail["entry_action"]["action"], "execute")
                 self.assertEqual(m_detail["entry_action"]["entry_tool"], "gx_decide_revision")
 
-                sk_list = s.call(s.lead, v62_native.QUERY, {"kind": "skill", "limit": 20}, "q-sk-list")
+                sk_list = s.call(lead2, v62_native.QUERY, {"kind": "skill", "limit": 20}, "q-sk-list")
                 sk_item = sk_list["items"][0]
-                sk_detail = s.call(s.lead, v62_native.QUERY, {"kind": "skill", "reference": sk_item["reference"]}, "q-sk-detail")
+                sk_detail = s.call(lead2, v62_native.QUERY, {"kind": "skill", "reference": sk_item["reference"]}, "q-sk-detail")
                 self.assertEqual(sk_item["entry_action"], sk_detail["entry_action"])
                 self.assertFalse(sk_detail["entry_action"]["callable"])
                 self.assertEqual(sk_detail["entry_action"]["action"], "read_only")
 
-                # Native child seat (read-only) must NOT see compute methods or modules as callable!
-                parent = s.roots._binding(s.lead.thread)
+                # Native child seat (read-only) must NOT see compute methods or modules as callable,
+                # and must NOT leak module open/predecessor instance IDs!
+                parent = s.roots._binding(lead2.thread)
                 with store.transaction(s.conn):
                     s.conn.execute(
                         "INSERT INTO p0_native_child_meters(child_id,run_id,root_id,parent_id,owner_turn,"
                         "metadata_verified) VALUES(?,?,?,?,?,1)",
-                        ("child-ro", s.run_id, s.lead.thread, s.lead.thread, s.lead.turn),
+                        ("child-ro", s.run_id, lead2.thread, lead2.thread, lead2.turn),
                     )
                 s.roots._child_turns["child-ro"] = "child-turn"
                 child_m = s.roots._call(
@@ -398,6 +401,19 @@ class TestStep6ABlueprintEntryAndShorthand(unittest.TestCase):
                 )
                 self.assertFalse(child_m["entry_action"]["callable"])
                 self.assertEqual(child_m["entry_action"]["reason"], "tool_not_bound")
+                child_mod = s.roots._call(
+                    {
+                        "threadId": "child-ro",
+                        "turnId": "child-turn",
+                        "callId": "child-q-mod",
+                        "tool": "gx_query_catalog",
+                        "arguments": {"kind": "module", "reference": "data_inventory@3"},
+                    },
+                    pool_id=s.roots._pool_for_row(parent),
+                )
+                self.assertFalse(child_mod["entry_action"]["callable"])
+                self.assertNotIn("open_instance_ids", child_mod["entry_action"])
+                self.assertNotIn("predecessor_instance_ids", child_mod["entry_action"])
 
                 # Direct unit check of pinned_deployment_missing, selectable, knowledge_guide, recipe preview-only
                 from gx_core.p0 import catalog_index
@@ -536,6 +552,34 @@ class TestStep6BHonestyAndDiagnostics(unittest.TestCase):
                     v62_lead.install_refresh(s.conn, staged[0], s_full, s_packet, 4096)
                 self.assertEqual(s_full["full_brief_ref"], s_packet["full_brief_ref"])
 
+                # Codex R01 §2: direct _trim_continuity_context under tight room (700 bytes) with:
+                #   - two RUNNING in_flight_job entries sharing identical 2000-char question text
+                #   - one PENDING in_flight_job without job_id
+                # All three must remain distinguishable via node_id and (for RUNNING) job_id!
+                same_q = "Compare candidate conformations under identical scoring rubric. " * 35
+                tight_packet = {
+                    "run_id": s.run_id,
+                    "full_brief_ref": s_packet["full_brief_ref"],
+                    "continuity_context": {
+                        "scope": "run",
+                        "decision_rationale_and_evidence": {"rationale": "Z" * 1500},
+                        "open_questions_to_verify": [
+                            {"kind": "in_flight_job", "node_id": "node_run_1", "job_id": "gxj_run_1", "status": "RUNNING", "question": same_q},
+                            {"kind": "in_flight_job", "node_id": "node_run_2", "job_id": "gxj_run_2", "status": "RUNNING", "question": same_q},
+                            {"kind": "in_flight_job", "node_id": "node_pend_3", "job_id": None, "status": "PENDING", "question": same_q},
+                        ],
+                    },
+                }
+                v62_lead._trim_continuity_context(tight_packet, 700)
+                self.assertLessEqual(v62_lead._size(tight_packet), 700)
+                kept_open = tight_packet["continuity_context"]["open_questions_to_verify"]
+                self.assertEqual(len(kept_open), 3)
+                self.assertEqual([item.get("node_id") for item in kept_open], ["node_run_1", "node_run_2", "node_pend_3"])
+                self.assertEqual(kept_open[0].get("job_id"), "gxj_run_1")
+                self.assertEqual(kept_open[1].get("job_id"), "gxj_run_2")
+                self.assertNotIn("job_id", kept_open[2])
+                self.assertEqual(kept_open[2].get("status"), "PENDING")
+
     def test_06_non_op_auto_filled_open_branch_provenance_no_string_matching(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "autofill_prov"
@@ -662,6 +706,20 @@ class TestStep6BHonestyAndDiagnostics(unittest.TestCase):
             # Verify counterevidence retrieval & duplicate-delivery no-op on in-memory copy
             ce = v62_reports.substantive_counterevidence(mem, rid, scope="run", goal_version=1)
             self.assertIsInstance(ce, list)
+            if ce:
+                sample_root = mem.execute(
+                    "SELECT * FROM p0_roots WHERE run_id=? AND task_id IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+                    (rid,),
+                ).fetchone()
+                if sample_root is not None:
+                    before_cnt = mem.execute("SELECT COUNT(*) FROM p0_counterevidence_deliveries").fetchone()[0]
+                    pkt = {"scope": "run", "goal_version": 1, "substantive_counterevidence": ce[:1]}
+                    v62_reports.record_brief_corrections(mem, sample_root, "turn_replay_1", 999999, pkt, stage="TURN_ACKNOWLEDGED")
+                    mid_cnt = mem.execute("SELECT COUNT(*) FROM p0_counterevidence_deliveries").fetchone()[0]
+                    v62_reports.record_brief_corrections(mem, sample_root, "turn_replay_1", 999999, pkt, stage="TURN_ACKNOWLEDGED")
+                    after_cnt = mem.execute("SELECT COUNT(*) FROM p0_counterevidence_deliveries").fetchone()[0]
+                    self.assertEqual(mid_cnt, after_cnt)
+                    self.assertGreaterEqual(mid_cnt, before_cnt)
             # Re-check project_hypotheses executes cleanly on historical DB without auto_filled_branch_fields
             proj = object_envelope.project_hypotheses(mem, rid, as_of_seq=8619)
             self.assertIn("branches", proj)
@@ -956,6 +1014,284 @@ class TestStep6CRecipeSaveAndAdoption(unittest.TestCase):
             nid2 = adopted2["aliases"][preview["ops"][0]["node"]]
             settled2 = s.settle(nid2)
             self.assertEqual(settled2["status"], "SUCCEEDED")
+
+    def test_12_codex_r01_four_state_entry_action_execution_parity(self):
+        """Codex R01 P1 acceptance: auto-select, explicit-select, Run-disabled, and read-only subagent parity."""
+        from gx_core.capabilities import registry as cap_registry, shipped
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "four_state"
+            grid = Path(tmp) / "grid.json"
+            grid.write_text(
+                json.dumps(
+                    {
+                        "fixture_version": "1",
+                        "synthetic": True,
+                        "method_id": "fixture-grid",
+                        "method_version": "1",
+                        "candidates": [{"candidate_id": "c1", "x": 1}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Obtain exact portable digest of fixture-grid@1 via a bootstrap query or shipped pin
+            pin_digest = shipped.pin("fixture-grid@1")
+            with ResearchStudy(
+                work,
+                spec_updates={
+                    "research_effort": "medium",
+                    "capabilities": [],
+                    "capability_options": [{"method": "fixture-grid@1", "digest": pin_digest}],
+                    "input_files": [{"path": str(grid), "role": "grid"}],
+                },
+            ) as s:
+                # ---- State 1: Module with explicit method_choices=["fixture-grid@1"] (MUST explicit-select!) ----
+                opened = s.call(
+                    s.lead,
+                    "gx_open_module",
+                    {
+                        "module_id": "ad_hoc",
+                        "module_version": "1",
+                        "round": 1,
+                        "focus": "Evaluate fixture-grid under explicit selection.",
+                        "expected_delivery": "Report.",
+                        "input_refs": [s.materials[0]],
+                        "capabilities": [],
+                        "method_choices": ["fixture-grid@1"],
+                        "tools": [
+                            "gx_task_context",
+                            "gx_query_catalog",
+                            "gx_read_artifact",
+                            "gx_decide_revision",
+                            "gx_select_capability",
+                            "gx_submit_module_report",
+                        ],
+                        "sub_budget": {"api_calls": 4, "worker_tasks": 4, "job_submissions": 2, "cpu_seconds": 120},
+                        "operation_key": "mod-explicit-choice",
+                    },
+                    "open-mod-explicit",
+                )
+                mod = s.bind(opened["task_id"])
+                mlist = s.call(mod, v62_native.QUERY, {"kind": "method", "query": "fixture-grid", "limit": 20}, "mod-q-list")
+                mitem = next(r for r in mlist["items"] if r["reference"] == "fixture-grid@1")
+                mdetail = s.call(mod, v62_native.QUERY, {"kind": "method", "reference": "fixture-grid@1"}, "mod-q-detail")
+                self.assertEqual(mitem["entry_action"], mdetail["entry_action"])
+                ea = mdetail["entry_action"]
+                self.assertTrue(ea["callable"])
+                self.assertEqual(ea["action"], "select_capability_first")
+                self.assertEqual(ea["entry_tool"], "gx_select_capability")
+                self.assertNotIn("atomic_select_via", ea)
+                self.assertEqual(mdetail["dispatch_preview"]["explicit_refusal_reason"], "outside_scope")
+
+                # Execute the card's recommended first step (gx_select_capability), then re-query & submit add_node!
+                sel_res = s.call(mod, ea["entry_tool"], ea["exact_target"], "mod-sel-enable")
+                self.assertIn("fixture-grid@1", sel_res["active"])
+
+                mdetail2 = s.call(mod, v62_native.QUERY, {"kind": "method", "reference": "fixture-grid@1"}, "mod-q-detail-after")
+                ea2 = mdetail2["entry_action"]
+                self.assertTrue(ea2["callable"])
+                self.assertEqual(ea2["action"], "execute")
+                self.assertEqual(ea2["entry_tool"], "gx_decide_revision")
+                mod_dec = s.call(
+                    mod,
+                    ea2["entry_tool"],
+                    {
+                        "decision": {
+                            "rationale": "Run fixture-grid after explicit selection.",
+                            "evidence_refs": [s.materials[0]],
+                            "ops": [
+                                {
+                                    **ea2["exact_target"],
+                                    "inputs": [{"role": "grid", "ref": s.materials[0]}],
+                                    "parameters": {"operation": "direct"},
+                                    "question": "Evaluate grid c1.",
+                                }
+                            ],
+                        }
+                    },
+                    "mod-add-node",
+                )
+                self.assertEqual(mod_dec["task_status"], "ACCEPTED")
+
+                # ---- State 2: Read-only native subagent on Run Lead (cannot select or decide!) ----
+                parent = s.roots._binding(s.lead.thread)
+                with store.transaction(s.conn):
+                    s.conn.execute(
+                        "INSERT INTO p0_native_child_meters(child_id,run_id,root_id,parent_id,owner_turn,"
+                        "metadata_verified) VALUES(?,?,?,?,?,1)",
+                        ("child-4st", s.run_id, s.lead.thread, s.lead.thread, s.lead.turn),
+                    )
+                s.roots._child_turns["child-4st"] = "child-turn"
+                ro_detail = s.roots._call(
+                    {
+                        "threadId": "child-4st",
+                        "turnId": "child-turn",
+                        "callId": "ro-q-grid",
+                        "tool": "gx_query_catalog",
+                        "arguments": {"kind": "method", "reference": "fixture-grid@1"},
+                    },
+                    pool_id=s.roots._pool_for_row(parent),
+                )
+                self.assertFalse(ro_detail["entry_action"]["callable"])
+                self.assertEqual(ro_detail["entry_action"]["action"], "read_only")
+                self.assertEqual(ro_detail["entry_action"]["reason"], "tool_not_bound")
+
+                # ---- State 3: Run Lead with auto-selectable fixture-grid@1 -> direct single-step add_node! ----
+                l_list = s.call(s.lead, v62_native.QUERY, {"kind": "method", "query": "fixture-grid", "limit": 20}, "lead-q-list")
+                l_item = next(r for r in l_list["items"] if r["reference"] == "fixture-grid@1")
+                l_detail = s.call(s.lead, v62_native.QUERY, {"kind": "method", "reference": "fixture-grid@1"}, "lead-q-detail")
+                self.assertEqual(l_item["entry_action"], l_detail["entry_action"])
+                l_ea = l_detail["entry_action"]
+                self.assertTrue(l_ea["callable"])
+                self.assertEqual(l_ea["action"], "select_then_execute")
+                self.assertEqual(l_ea["entry_tool"], "gx_decide_revision")
+                self.assertEqual(l_ea["atomic_select_via"], "gx_decide_revision")
+
+                # ---- State 4: Run Lead explicitly disables fixture-grid@1 -> unavailable/explicitly_disabled! ----
+                # First enable then disable so capability_views records explicit disable event.
+                rev0 = l_detail["capability_revision"]
+                s.call(s.lead, "gx_select_capability", {"method": "fixture-grid@1", "action": "enable", "revision": rev0}, "lead-en")
+                s.call(s.lead, "gx_select_capability", {"method": "fixture-grid@1", "action": "disable", "revision": rev0 + 1}, "lead-dis")
+                dis_list = s.call(s.lead, v62_native.QUERY, {"kind": "method", "query": "fixture-grid", "limit": 20}, "lead-q-dis-list")
+                dis_item = next(r for r in dis_list["items"] if r["reference"] == "fixture-grid@1")
+                dis_detail = s.call(s.lead, v62_native.QUERY, {"kind": "method", "reference": "fixture-grid@1"}, "lead-q-dis-detail")
+                self.assertEqual(dis_item["entry_action"], dis_detail["entry_action"])
+                self.assertFalse(dis_detail["entry_action"]["callable"])
+                self.assertEqual(dis_detail["entry_action"]["action"], "unavailable")
+                self.assertEqual(dis_detail["entry_action"]["reason"], "explicitly_disabled")
+                self.assertEqual(dis_detail["dispatch_preview"]["explicit_refusal_reason"], "explicitly_disabled")
+
+                rev_before = capability_views.current(s.conn, s.run_id)["revision"]
+                with self.assertRaises(ScopeDenied):
+                    s.call(
+                        s.lead,
+                        "gx_decide_revision",
+                        {
+                            "decision": {
+                                "rationale": "Try disabled method.",
+                                "evidence_refs": [s.materials[0]],
+                                "ops": [
+                                    {
+                                        "op": "add_node",
+                                        "capability": "fixture-grid@1",
+                                        "inputs": [{"role": "grid", "ref": s.materials[0]}],
+                                        "parameters": {"operation": "direct"},
+                                        "question": "Should be rejected.",
+                                    }
+                                ],
+                            }
+                        },
+                        "lead-try-disabled",
+                    )
+                self.assertEqual(capability_views.current(s.conn, s.run_id)["revision"], rev_before)
+
+                # Confirm a fresh Run Lead with selectable fixture-grid@1 can still execute directly in 1 step!
+            work2 = Path(tmp) / "four_state_direct"
+            with ResearchStudy(
+                work2,
+                spec_updates={
+                    "research_effort": "medium",
+                    "capabilities": [],
+                    "capability_options": [{"method": "fixture-grid@1", "digest": pin_digest}],
+                    "input_files": [{"path": str(grid), "role": "grid"}],
+                },
+            ) as s2:
+                d2 = s2.call(s2.lead, v62_native.QUERY, {"kind": "method", "reference": "fixture-grid@1"}, "s2-q")
+                ea = d2["entry_action"]
+                self.assertEqual(ea["action"], "select_then_execute")
+                accepted = s2.call(
+                    s2.lead,
+                    ea["entry_tool"],
+                    {
+                        "decision": {
+                            "rationale": "Single-step atomic selection from entry_action.",
+                            "evidence_refs": [s2.materials[0]],
+                            "ops": [
+                                {
+                                    **ea["exact_target"],
+                                    "inputs": [{"role": "grid", "ref": s2.materials[0]}],
+                                    "parameters": {"operation": "direct"},
+                                    "question": "Run c1.",
+                                }
+                            ],
+                        }
+                    },
+                    "s2-direct-add",
+                )
+                self.assertEqual(accepted["task_status"], "ACCEPTED")
+                self.assertIn("fixture-grid@1", accepted.get("atomic_selections", []))
+
+    def test_13_codex_r01_module_continuation_hierarchy_and_release_isolation(self):
+        """Codex R01 §2: Unreleased L2 ordinary consultation never leaks into Run Lead's predecessor_instance_ids."""
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "mod_cont_iso"
+            note = Path(tmp) / "note.md"
+            note.write_text("# Note\nHierarchy isolation control.\n", encoding="utf-8")
+            with ResearchStudy(
+                work,
+                spec_updates={
+                    "research_effort": "medium",
+                    "input_files": [{"path": str(note), "role": "material"}],
+                },
+            ) as s:
+                # 1) Run Lead opens L1 Stage Lead (ad_hoc@1)
+                l1_open = s.call(
+                    s.lead,
+                    "gx_open_module",
+                    {
+                        "question": "Lead stage 1 investigation.",
+                        "expected_output": "Stage 1 report.",
+                        "input_refs": [s.materials[0]],
+                        "sub_budget": {"api_calls": 6, "worker_tasks": 4, "tokens": 20000},
+                        "operation_key": "l1-stage",
+                    },
+                    "open-l1",
+                )
+                l1_mid = l1_open["module_instance_id"]
+                l1 = s.bind(l1_open["task_id"])
+
+                # 2) L1 opens L2 ordinary consultation child (ad_hoc@1) and L2 completes its report
+                l2_open = s.call(
+                    l1,
+                    "gx_open_module",
+                    {
+                        "question": "Check detail in note.",
+                        "expected_output": "Short consultation answer.",
+                        "input_refs": [s.materials[0]],
+                        "consultation_kind": "consultation",
+                        "operation_key": "l2-consult",
+                    },
+                    "open-l2",
+                )
+                l2_mid = l2_open["module_instance_id"]
+                l2 = s.bind(l2_open["task_id"])
+                s.call(l2, "gx_read_source", {"source_ref": s.materials[0], "segment_id": "p1"}, "l2-read")
+                s.report(l2, s.materials[0], key="l2-rep")
+
+                # Confirm v62_reports._released_rows() is still empty for Run Lead!
+                self.assertEqual(v62_reports._released_rows(s.conn, s.run_id, None), [])
+
+                # Run Lead's catalog MUST see L1 as open, and MUST NOT leak L2 in open or predecessor IDs!
+                lead_mod = s.call(s.lead, v62_native.QUERY, {"kind": "module", "reference": "ad_hoc@1"}, "lead-q-adhoc")
+                self.assertEqual(lead_mod["entry_action"].get("open_instance_ids"), [l1_mid])
+                self.assertNotIn("predecessor_instance_ids", lead_mod["entry_action"])
+                self.assertNotIn(l2_mid, json.dumps(lead_mod["entry_action"]))
+
+                # Direct L1 parent CAN see its own finalized L2 consultation child!
+                l1_mod = s.call(l1, v62_native.QUERY, {"kind": "module", "reference": "ad_hoc@1"}, "l1-q-adhoc")
+                self.assertEqual(l1_mod["entry_action"].get("predecessor_instance_ids"), [l2_mid])
+                self.assertNotIn(l1_mid, l1_mod["entry_action"].get("open_instance_ids", []))
+
+                # Positive control: complete L1, advance Run Lead to Turn 2 (report released to Run Lead) ->
+                # L1 NOW appears in Run Lead's predecessor_instance_ids, while L2 STILL stays excluded!
+                s.call(l1, "gx_read_source", {"source_ref": s.materials[0], "segment_id": "p1"}, "l1-read")
+                s.call(s.lead, v6_native.DECIDE, {"decision": draft()}, "lead-wait-l1")
+                s.report(l1, s.materials[0], key="l1-rep")
+                lead2 = s.next_actor("run")
+                lead2_mod = s.call(lead2, v62_native.QUERY, {"kind": "module", "reference": "ad_hoc@1"}, "lead2-q-adhoc")
+                self.assertEqual(lead2_mod["entry_action"].get("continuation"), "open_successor_with_predecessor")
+                self.assertEqual(lead2_mod["entry_action"].get("predecessor_instance_ids"), [l1_mid])
+                self.assertNotIn(l2_mid, lead2_mod["entry_action"].get("predecessor_instance_ids", []))
 
 
 if __name__ == "__main__":

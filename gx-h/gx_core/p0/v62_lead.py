@@ -22,10 +22,12 @@ def branch_ids(conn, run_id):
     return {row[0] for row in conn.execute("SELECT branch_id FROM v62_modules WHERE run_id=?", (run_id,))}
 
 
-def attach_pinned_handoff_header(conn, brief, cursor=None):
+def attach_pinned_handoff_header(conn, brief, cursor=None, *, hypothesis_section=None):
     from . import seat_routing
     scope = brief.get("scope", "run")
-    header = seat_routing.build_pinned_handoff_header(conn, brief["run_id"], scope, brief, through_cursor=cursor)
+    header = seat_routing.build_pinned_handoff_header(
+        conn, brief["run_id"], scope, brief, through_cursor=cursor, hypothesis_section=hypothesis_section,
+    )
     has_multi_pool = seat_routing.has_multi_pool_seats(conn, brief["run_id"])
     should_attach = bool(
         brief.get("module_reports")
@@ -34,6 +36,8 @@ def attach_pinned_handoff_header(conn, brief, cursor=None):
         or brief.get("research_topic_findings")
         or brief.get("quantitative_commitments")
         or header.get("signed_module_handoffs")
+        or len(header.get("active_hypotheses") or ()) >= 2
+        or bool(header.get("omitted_hypotheses_count"))
         or has_multi_pool
     )
     if should_attach:
@@ -616,9 +620,6 @@ def deliver(conn, brief, limit, *, staged=None):
     # Reserve headers before any variable-length content is fitted. Opening a
     # new empty section on a full packet can itself exceed the native limit.
     pinned_source = brief.get("pinned_handoff_header")
-    pin_first = bool(pinned_source and limit >= 16384)
-    if pin_first:
-        packet["pinned_handoff_header"] = {}
     for section in ("quantitative_commitments", "prior_pi_objectives", "withdrawn_goal_passages", "core_materials", "research_joins", "research_topic_findings", "recipe_decisions", "research_intents",
                     "pi_dialogue", "comparisons"):
         if brief.get(section):
@@ -717,6 +718,90 @@ def deliver(conn, brief, limit, *, staged=None):
                 packet["evidence_refs"].pop()
                 break
 
+    def _pack_pinned_header(*, max_floor):
+        from . import seat_routing
+        if not pinned_source:
+            return
+        if "pinned_handoff_header" not in packet:
+            packet["pinned_handoff_header"] = {}
+            if _size(packet) > room:
+                packet.pop("pinned_handoff_header", None)
+                return
+        for pinned_ref in pinned_source.get("pinned_evidence_refs", ()):
+            if isinstance(pinned_ref, str) and pinned_ref and pinned_ref not in packet["evidence_refs"]:
+                append("evidence_refs", pinned_ref)
+        base_without_pinned = _size(packet) - _size(packet["pinned_handoff_header"])
+        pinned_budget = min(max_floor, max(0, room - base_without_pinned))
+        fitted = seat_routing.fit_pinned_handoff_header(pinned_source, pinned_budget)
+        packet["pinned_handoff_header"] = fitted
+        if _size(packet) > room:
+            extra = _size(packet) - room
+            tight = max(64, _size(fitted) - extra)
+            packet["pinned_handoff_header"] = seat_routing.fit_pinned_handoff_header(fitted, tight)
+        if _size(packet) > room:
+            # Never drop competing hypothesis identities or omitted counts on tight fallback.
+            minimal = {
+                "goal_version": pinned_source.get("goal_version"),
+                "goal_excerpt": _excerpt(pinned_source.get("goal_excerpt") or "", 48),
+                "active_hypotheses": [
+                    {k: h[k] for k in ("id", "status", "kind") if k in h}
+                    for h in (pinned_source.get("active_hypotheses") or ())[:4]
+                    if isinstance(h, dict)
+                ],
+                **({"omitted_hypotheses_count": pinned_source["omitted_hypotheses_count"]}
+                   if pinned_source.get("omitted_hypotheses_count") else {}),
+                **({"omitted_counterevidence_hypothesis_ids": list(pinned_source["omitted_counterevidence_hypothesis_ids"])[:4]}
+                   if pinned_source.get("omitted_counterevidence_hypothesis_ids") else {}),
+                "pinned_evidence_refs": list(pinned_source.get("pinned_evidence_refs", ()))[:1],
+                "signed_module_handoffs": [
+                    {k: h[k] for k in ("module_instance_id", "report_ref", "handoff_state") if k in h}
+                    for h in pinned_source.get("signed_module_handoffs", ())[:1]
+                ],
+            }
+            packet["pinned_handoff_header"] = minimal
+            if _size(packet) > room:
+                packet["pinned_handoff_header"] = {
+                    "goal_version": pinned_source.get("goal_version"),
+                    "active_hypotheses": minimal["active_hypotheses"][:2],
+                    **({"omitted_hypotheses_count": minimal["omitted_hypotheses_count"]}
+                       if "omitted_hypotheses_count" in minimal else {}),
+                }
+                if _size(packet) > room:
+                    packet.pop("pinned_handoff_header", None)
+
+    # Reserve bounded Tier-0 delta (counterevidence / >=2 competing explanations, or >=16KB) and
+    # pinned competing-hypothesis identities BEFORE routine scientific_assessments, while allowing
+    # routine 4KB packets without counterevidence/competing branches to prioritize primary endpoint_rows.
+    dd_orig = brief.get("decision_delta")
+    dd_summary = (dd_orig.get("summary") or {}) if isinstance(dd_orig, dict) else {}
+    dd_priority = bool(
+        isinstance(dd_orig, dict) and (
+            limit >= 16384
+            or dd_summary.get("counterevidence_count")
+            or dd_summary.get("critical_counterevidence_observed")
+            or int(dd_summary.get("open_competing_hypotheses") or 0) >= 2
+        )
+    )
+    dd_packed = False
+    if dd_priority:
+        base_before_dd = _size(packet)
+        dd_allowance = 480 if limit < 16384 else min(max(room // 4, 1024), 4096)
+        dd_cap = min(room, base_before_dd + dd_allowance)
+        packet["decision_delta"] = dd_orig
+        if _size(packet) > dd_cap:
+            _trim_decision_delta(packet, dd_cap)
+        dd_packed = True
+    pin_priority = bool(
+        pinned_source and (
+            limit >= 16384
+            or len(pinned_source.get("active_hypotheses") or ()) >= 2
+            or pinned_source.get("omitted_hypotheses_count")
+            or pinned_source.get("omitted_counterevidence_hypothesis_ids")
+        )
+    )
+    if pin_priority:
+        _pack_pinned_header(max_floor=680 if limit < 16384 else min(room // 4, 8192))
+
     if brief.get("scientific_assessments"):
         packet["scientific_assessments"] = []
         for row in brief["scientific_assessments"]:
@@ -771,46 +856,6 @@ def deliver(conn, brief, limit, *, staged=None):
                 break
         if not packet["pending_closure_receipts"]:
             packet.pop("pending_closure_receipts")
-
-    def _pack_pinned_header(*, max_floor):
-        from . import seat_routing
-        if not pinned_source:
-            return
-        if "pinned_handoff_header" not in packet:
-            packet["pinned_handoff_header"] = {}
-            if _size(packet) > room:
-                packet.pop("pinned_handoff_header", None)
-                return
-        for pinned_ref in pinned_source.get("pinned_evidence_refs", ()):
-            if isinstance(pinned_ref, str) and pinned_ref and pinned_ref not in packet["evidence_refs"]:
-                append("evidence_refs", pinned_ref)
-        base_without_pinned = _size(packet) - _size(packet["pinned_handoff_header"])
-        pinned_budget = min(max_floor, max(0, room - base_without_pinned))
-        fitted = seat_routing.fit_pinned_handoff_header(pinned_source, pinned_budget)
-        packet["pinned_handoff_header"] = fitted
-        if _size(packet) > room:
-            extra = _size(packet) - room
-            tight = max(64, _size(fitted) - extra)
-            packet["pinned_handoff_header"] = seat_routing.fit_pinned_handoff_header(fitted, tight)
-        if _size(packet) > room:
-            # Never empty pinned_handoff_header when reserved first: keep its minimal identity fields.
-            minimal = {
-                "goal_version": pinned_source.get("goal_version"),
-                "goal_excerpt": _excerpt(pinned_source.get("goal_excerpt") or "", 48),
-                "pinned_evidence_refs": list(pinned_source.get("pinned_evidence_refs", ()))[:1],
-                "signed_module_handoffs": [
-                    {k: h[k] for k in ("module_instance_id", "report_ref", "handoff_state") if k in h}
-                    for h in pinned_source.get("signed_module_handoffs", ())[:1]
-                ],
-            }
-            packet["pinned_handoff_header"] = minimal
-            if _size(packet) > room:
-                packet["pinned_handoff_header"] = {"goal_version": pinned_source.get("goal_version")}
-                if _size(packet) > room:
-                    packet.pop("pinned_handoff_header", None)
-
-    if pin_first:
-        _pack_pinned_header(max_floor=min(room // 4, 8192))
 
     for section in ("quantitative_commitments", "prior_pi_objectives", "withdrawn_goal_passages"):
         allowance = room // 8
@@ -950,7 +995,7 @@ def deliver(conn, brief, limit, *, staged=None):
                     summary[name] = original[name]
                     if _size(packet) > room:
                         del summary[name]
-    if pinned_source and not pin_first:
+    if pinned_source and not pin_priority:
         _pack_pinned_header(max_floor=min(room // 4, 8192))
     if brief.get("capability_summary") and limit < 16384:
         _pack_capability_summary()
@@ -958,8 +1003,8 @@ def deliver(conn, brief, limit, *, staged=None):
         packet["effort_guidance"] = brief["effort_guidance"]
         if _size(packet) > room:
             packet.pop("effort_guidance", None)
-    if brief.get("decision_delta"):
-        packet["decision_delta"] = brief["decision_delta"]
+    if dd_orig and not dd_packed:
+        packet["decision_delta"] = dd_orig
         if _size(packet) > room:
             _trim_decision_delta(packet, room)
     if brief.get("continuity_context"):

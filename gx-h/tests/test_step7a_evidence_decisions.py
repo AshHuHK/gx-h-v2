@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 
@@ -328,6 +329,92 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
         self.assertLessEqual(v62_lead._size(pkt_stub), 280)
         self.assertTrue(pkt_stub["decision_delta"].get("dropped_counterevidence_refs"))
 
+        # Codex R01 Blocker 1 regressions:
+        # 1) Real frozen v6.node.settled uses subject_ref (no top-level node_id/status) -> joins nodes_by_id!
+        s_sub = {
+            "trigger": {"since_cursor": 9, "through_cursor": 10, "changes": [{"event": "v6.node.settled", "event_id": 10, "subject_ref": "N"}]},
+            "nodes": [{"node_id": "N", "status": "SUCCEEDED", "result_ref": "A"}],
+            "evidence_refs": ["A"],
+        }
+        d_sub = v62_rounds.decision_delta(s_sub)
+        self.assertEqual([x["kind"] for x in d_sub["changed_items"]], ["node_succeeded"])
+        self.assertEqual(d_sub["changed_items"][0]["node_id"], "N")
+
+        # 2) Ordinary v62.claim.reassessed (critical_counterevidence=False) MUST NOT invert to counterevidence!
+        s_ord_re = {
+            "trigger": {
+                "since_cursor": 9, "through_cursor": 10,
+                "changes": [{"event": "v62.claim.reassessed", "event_id": 10, "subject_ref": "H", "critical_counterevidence": False}],
+            },
+            "evidence_refs": ["A"],
+        }
+        d_ord_re = v62_rounds.decision_delta(s_ord_re)
+        self.assertFalse(d_ord_re["summary"]["critical_counterevidence_observed"])
+        self.assertEqual(d_ord_re["changed_items"][0]["kind"], "claim_reassessed")
+        self.assertEqual(d_ord_re["changed_items"][0]["direction"], "unknown")
+        self.assertEqual(d_ord_re["generative_offers"], [])
+
+        # 3) Empty evidence_refs=[] and event_id > through_cursor (even with base_cursor=0) MUST NOT leak!
+        d_leak = v62_rounds.decision_delta({
+            "trigger": {"through_cursor": 10, "changes": []},
+            "evidence_refs": [],
+            "substantive_counterevidence": [{"event_id": 11, "flag_ref": "F", "source_refs": ["s"]}],
+        })
+        self.assertEqual(d_leak["changed_items"], [])
+
+        # 4) substantive_counterevidence (latest_event_id/version) + matching v62.counterevidence.flagged dedupe to 1!
+        d_dedupe = v62_rounds.decision_delta({
+            "trigger": {
+                "since_cursor": 9, "through_cursor": 12,
+                "changes": [{"event": "v62.counterevidence.flagged", "event_id": 12, "subject_ref": "gxa_flag_x", "flag_ref": "gxa_flag_x", "fingerprint": "fp_x"}],
+            },
+            "evidence_refs": ["gxa_s1", "gxa_flag_x"],
+            "substantive_counterevidence": [{"latest_event_id": 12, "version": 12, "fingerprint": "fp_x", "flag_ref": "gxa_flag_x", "source_refs": ["gxa_s1"], "summary": "Contradiction"}],
+        })
+        self.assertEqual(d_dedupe["summary"]["counterevidence_count"], 1)
+
+        # 5) Nested real branch["spec"]["hypothesis"] == flat branch["hypothesis"] -> BOTH count 2 competing!
+        nested_br = [{"branch_id": f"b{i}", "status": "OPEN", "spec": {"hypothesis": f"H{i}"}} for i in (1, 2)]
+        for rows in (nested_br, [{**x, **x["spec"]} for x in nested_br]):
+            d_br = v62_rounds.decision_delta({
+                "run_id": "r", "goal_version": 1, "goal": "signal", "evidence_refs": ["A"],
+                "trigger": {"since_cursor": 9, "through_cursor": 10, "changes": [{"event": "v6.observation.added", "event_id": 10, "subject_ref": "A"}]},
+                "branches": rows,
+            })
+            self.assertEqual(d_br["summary"]["open_competing_hypotheses"], 2)
+            self.assertEqual(len(d_br["generative_offers"]), 1)
+
+        # 6) Ready Join with single explanation and NO gaps does NOT spuriously nag to expand!
+        d_ready_single = v62_rounds.decision_delta({
+            "run_id": "r", "goal_version": 1, "goal": "signal", "evidence_refs": ["A"],
+            "trigger": {"since_cursor": 9, "through_cursor": 10, "changes": []},
+            "research_joins": [{"key": "j1", "question": "Single check", "state": "READY", "outcome_event": 10, "outcome": {"ports": []}}],
+            "branches": [{"branch_id": "b1", "status": "OPEN", "spec": {"hypothesis": "Single explanation"}}],
+        })
+        self.assertEqual(d_ready_single["generative_offers"], [])
+
+        # 7) Archived Phase 5D DB replay (17 adopted Run snapshots -> 7/7 settled SUCCEEDED matched!).
+        phase5d = Path(
+            "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx-phase1/"
+            "runs/phase5d-mdm2-1ycr-macrocycle-medium-oauth/state/gx.db"
+        )
+        if phase5d.is_file():
+            ro = sqlite3.connect(f"file:{phase5d}?mode=ro&immutable=1", uri=True)
+            try:
+                snaps = ro.execute(
+                    "SELECT c.snapshot_json FROM v6_decisions d JOIN v6_decision_tasks t USING(task_id) "
+                    "JOIN research_contexts c ON c.context_ref=t.context_ref "
+                    "WHERE d.run_id='gxr_01m9v4m4v0ef8vpngv' AND t.scope='run' ORDER BY d.rowid"
+                ).fetchall()
+            finally:
+                ro.close()
+            total_succ = sum(
+                sum(1 for it in v62_rounds.decision_delta(json.loads(sj))["changed_items"] if it["kind"] == "node_succeeded")
+                for (sj,) in snaps
+            )
+            self.assertEqual(len(snaps), 17)
+            self.assertEqual(total_succ, 7)
+
     def test_04_superseded_brief_preserves_delta_and_as_of_cold_read_no_leak(self):
         """Codex R03 + Claude R03 B: superseded brief replaced via real _refresh_due critical counterevidence
         preserves delta from last ADOPTED decision, keeps 2/2/2 competing hypotheses, stops nagging after adoption,
@@ -428,16 +515,56 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
 
                 lead2 = s.bind(refreshed_task_id)
                 brief2 = s.brief(lead2)
-                # Refreshed brief still has BOTH obs1 AND critical counterevidence since last ADOPTED decision!
+                # Refreshed brief still has BOTH obs1 AND critical counterevidence since last ADOPTED decision,
+                # AND recognizes BOTH real branch.spec.hypothesis competing explanations (2, NOT 0)!
                 dd2 = brief2.get("decision_delta") or {}
                 kinds2 = {item["kind"] for item in dd2.get("changed_items") or ()}
                 self.assertIn("observation_added", kinds2, dd2)
                 self.assertIn("counterevidence", kinds2, dd2)
                 self.assertIn(b_h1, dd2.get("affected_hypothesis_ids") or ())
-                # Compact delivery at 4096B preserves decision_delta and both competing hypotheses!
-                full2, compact2 = v62_lead.deliver(s.conn, brief2, limit=4096)
-                self.assertIn("decision_delta", compact2)
-                self.assertLessEqual(v62_lead._size(compact2) + len(v6_native.PREFIX.encode("utf-8")), 4096)
+                self.assertEqual(dd2["summary"]["open_competing_hypotheses"], 2)
+                self.assertIn("pinned_handoff_header", brief2)
+
+                # Compact delivery at BOTH 4096B (10 routine cards — Codex R01 exact probe!) and 16384B
+                # (120 routine cards + 8 routine claims forcing real 16KB pagination) preserves decision_delta,
+                # pinned_handoff_header, BOTH competing hypothesis identities (H1 & H2), omitted counts, and full_brief_ref!
+                for cap_bytes, n_cards, extra_claims in ((4096, 10, 0), (16384, 120, 8)):
+                    with self.subTest(compact_limit=cap_bytes):
+                        stress_brief = dict(
+                            brief2,
+                            scientific_assessments=[
+                                {"claim_binding_id": f"cb_{i:04}", "status": "VERIFIED", "metric_id": "calibration", "value": str(i)}
+                                for i in range(n_cards)
+                            ],
+                        )
+                        if extra_claims:
+                            stress_brief = dict(
+                                stress_brief,
+                                claims=[
+                                    {"claim_revision_id": f"crev_routine_{i}", "statement": f"Routine calibration note #{i}.", "level": "preliminary"}
+                                    for i in range(extra_claims)
+                                ],
+                            )
+                            stress_brief.pop("pinned_handoff_header", None)
+                            v62_lead.attach_pinned_handoff_header(s.conn, stress_brief, stress_brief["trigger"]["through_cursor"])
+                        _, compact_c = v62_lead.deliver(s.conn, stress_brief, limit=cap_bytes)
+                        self.assertLessEqual(
+                            v62_lead._size(compact_c) + len(v6_native.PREFIX.encode("utf-8")), cap_bytes
+                        )
+                        self.assertIn("full_brief_ref", compact_c)
+                        self.assertIn("decision_delta", compact_c)
+                        self.assertIn("pinned_handoff_header", compact_c)
+                        ph_ids = {
+                            h.get("branch_id") or h.get("id")
+                            for h in (compact_c["pinned_handoff_header"].get("active_hypotheses") or ())
+                            if isinstance(h, dict)
+                        }
+                        self.assertGreaterEqual(len(ph_ids), 2, compact_c["pinned_handoff_header"])
+                        raw_ph = json.dumps(compact_c["pinned_handoff_header"])
+                        self.assertIn(b_h1, raw_ph)
+                        self.assertIn(b_h2, raw_ph)
+                        if extra_claims:
+                            self.assertGreater(compact_c["pinned_handoff_header"].get("omitted_hypotheses_count", 0), 0)
 
                 # Adopt T2 -> when no new events arrive afterwards, delta has zero actionable changes!
                 s.call(
@@ -451,6 +578,80 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
                 d_quiet = v62_rounds.decision_delta(quiet_snap, since_cursor=latest_cursor)
                 self.assertFalse(d_quiet["summary"]["has_actionable_delta"])
                 self.assertEqual(d_quiet["generative_offers"], [])
+
+                # Real event-path ordinary reassessment (critical_counterevidence=False, direction="supported")
+                # + real flag_counterevidence dedupe + goal_version=2 reopen isolation!
+                with store.transaction(s.conn):
+                    store.append_event(
+                        s.conn,
+                        run_id=s.run_id,
+                        kind="v62.claim.reassessed",
+                        actor="GX",
+                        subject_kind="hypothesis",
+                        subject_id=b_h2,
+                        payload={
+                            "scope": "run",
+                            "goal_version": 1,
+                            "claim_ref": f"{b_h2}@2",
+                            "claim_revision_id": f"{b_h2}@2",
+                            "before": "preliminary",
+                            "after": "corroborated",
+                            "direction": "supported",
+                            "critical_counterevidence": False,
+                            "evidence_refs": [obs1],
+                        },
+                    )
+                obs_ord = ArtifactService(s.conn).put(
+                    run_id=s.run_id, content='{"flow_check": 1}', kind="observation",
+                    media_type="application/json", put_by="test", origin="INGEST",
+                ).artifact_ref
+                v6_goal.record_observation(s.conn, s.run_id, obs_ord, source="flow-reading-2")
+                lead3 = s.next_actor("run")
+                brief3 = s.brief(lead3)
+                dd3 = brief3.get("decision_delta") or {}
+                self.assertFalse(dd3["summary"]["critical_counterevidence_observed"], dd3)
+                re_items = [it for it in dd3.get("changed_items") or () if it.get("kind") == "claim_reassessed"]
+                self.assertEqual(len(re_items), 1, dd3)
+                self.assertEqual(re_items[0]["direction"], "supported")
+                self.assertEqual(re_items[0]["evidence_refs"], [obs1])
+                # Flagging real counterevidence via v62_reports.flag_counterevidence deduplicates to 1 item!
+                s.call(
+                    lead3,
+                    v6_native.DECIDE,
+                    {"decision": {"rationale": "Acknowledge corroborated flow reading.", "evidence_refs": [obs_ord], "ops": []}},
+                    "t3-adopt",
+                )
+                from gx_core.p0 import v62_reports
+                parent_root = s.roots._binding(lead3.thread)
+                with store.transaction(s.conn):
+                    v62_reports.flag_counterevidence(
+                        s.conn,
+                        run_id=s.run_id,
+                        actor_thread_id=lead3.thread,
+                        actor_kind="root",
+                        parent_root=parent_root,
+                        parent_turn_id=lead3.turn,
+                        call_id="flag-ce-1",
+                        args={
+                            "summary": "Real flagged contradiction against H2 flow model.",
+                            "source_refs": [obs_ord],
+                            "affected_object": b_h2,
+                        },
+                    )
+                lead4 = s.next_actor("run")
+                brief4 = s.brief(lead4)
+                self.assertEqual(brief4["decision_delta"]["summary"]["counterevidence_count"], 1)
+
+                # Goal reopen boundary (goal_version=2): old goal_version=1 events do NOT leak into v2 delta!
+                v2_start = s.conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=?", (s.run_id,)).fetchone()[0] + 1
+                v2_snap = {
+                    **brief4,
+                    "goal_version": 2,
+                    "trigger": {"since_cursor": v2_start - 1, "through_cursor": v2_start, "changes": []},
+                }
+                d_v2 = v62_rounds.decision_delta(v2_snap, since_cursor=v2_start - 1)
+                self.assertEqual(d_v2["changed_items"], [])
+                self.assertEqual(d_v2["summary"]["counterevidence_count"], 0)
 
     def test_05_join_question_id_stability_cjk_safe_recipe_save_and_auto_adopt_closeout(self):
         """Codex R02/R03 + Claude R02/R03: Join stable question_id survives intent rename & duplicate title,
@@ -554,6 +755,36 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
                 self.assertEqual(rev3["question_binding"]["question_id"], intent_id)
                 self.assertEqual(rev3["question_binding"]["binding_mode"], "explicit_id")
 
+                # Codex R01 Blocker 3A: Passing an existing visible Join's q_<32hex> into another Join
+                # MUST pin that exact q_<32hex> with its display title (NOT mint a new q or leak raw ID as title)!
+                base_join = s.call(
+                    lead_t2,
+                    "gx_watch_join",
+                    {
+                        "key": "base-time",
+                        "question": "Source time?",
+                        "mode": "all",
+                        "ports": [{"slot": "inv", "required": True, "alternatives": [{"module_instance_id": mid, "output_name": "report"}]}],
+                    },
+                    "watch-base-join",
+                )
+                base_qid = base_join["question_binding"]["question_id"]
+                self.assertEqual(base_join["question_binding"]["question"], "Source time?")
+                derived_join = s.call(
+                    lead_t2,
+                    "gx_watch_join",
+                    {
+                        "key": "derived-time",
+                        "question": base_qid,
+                        "mode": "all",
+                        "ports": [{"slot": "inv", "required": True, "alternatives": [{"module_instance_id": mid, "output_name": "report"}]}],
+                    },
+                    "watch-derived-join",
+                )
+                self.assertEqual(derived_join["question_binding"]["question_id"], base_qid)
+                self.assertEqual(derived_join["question_binding"]["question"], "Source time?")
+                self.assertEqual(derived_join["question_binding"]["binding_mode"], "explicit_id")
+
                 # Commit lead_t2 decision so lead2 wakes cleanly after module report + Join settlement.
                 s.call(
                     lead_t2,
@@ -593,17 +824,28 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
                 self.assertEqual(join_items[0]["question_id"], intent_id)
                 self.assertEqual(join_items[0]["ref"], rep["report_ref"])
 
-                # CJK-safe anti-leak guard catches adjacent CJK + intent_/q_ IDs!
+                # CJK-safe anti-leak guard catches adjacent CJK + unresolved intent_/q_ IDs,
+                # while NEVER rejecting ordinary English tokens like q_calibrationcontrol!
+                unresolved_intent = "intent_" + "f" * 32
                 for leaked in (
-                    f"对比{intent_id}结果",
-                    "比较q_0123456789abcdef差异",
-                    "compare intent_0123456789abcdef now",
+                    f"对比{unresolved_intent}结果",
+                    "比较q_0123456789abcdef0123456789abcdef差异",
+                    f"compare {unresolved_intent} now",
                 ):
                     with self.assertRaises(SchemaInvalid):
                         v6_macro_recipes._question(leaked, "join question")
+                self.assertEqual(
+                    v6_macro_recipes._question("Compare q_calibrationcontrol baseline", "join question"),
+                    "Compare q_calibrationcontrol baseline",
+                )
+                # Embedded known intent_id inside CJK prose is substituted cleanly BEFORE leak guard!
+                self.assertEqual(
+                    v6_macro_recipes._question(f"比较{intent_id}的证据", "join question", question_labels={intent_id: "Explain peak lag cause"}),
+                    "比较Explain peak lag cause的证据",
+                )
 
-                # Saving macro recipe from the Join whose spec["question"] == intent_id MUST SUCCEED
-                # (resolves intent_id -> portable text BEFORE leak guard; zero Red Line #2 restriction!)
+                # Saving macro recipe from the Join whose spec["question"] == intent_id AND with an embedded
+                # CJK module question f"比较{intent_id}的证据" MUST SUCCEED cleanly (zero Red Line #2 restriction!)
                 saved = s.call(
                     lead2,
                     "gx_save_recipe",
@@ -622,7 +864,7 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
                                 {
                                     "slot": "inv",
                                     "module_instance_id": mid,
-                                    "question": intent_id,
+                                    "question": f"比较{intent_id}的证据 (q_calibrationcontrol)",
                                     "expected_delivery": "Sourced lag inventory.",
                                 }
                             ],
@@ -637,11 +879,15 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
                     ).fetchone()[0]
                 )
                 self.assertEqual(saved_def["macro"]["decision_point"]["question"], "Explain peak lag cause")
-                self.assertEqual(saved_def["macro"]["modules"][0]["question"], "Explain peak lag cause")
+                self.assertEqual(
+                    saved_def["macro"]["modules"][0]["question"],
+                    "比较Explain peak lag cause的证据 (q_calibrationcontrol)",
+                )
                 self.assertNotIn(intent_id, json.dumps(saved_def))
 
-                # Target-run auto-adopt: prepare + adopt into a target context that ALREADY has 2 duplicate-title intents!
-                target_plan = recipe_instances.prepare(
+                # Manual preview & auto-adopt SHARE the exact same target attribution (resolve_join_question_binding):
+                # 1) When target run has 1 unique matching intent -> BOTH bind & pin intent_id (`unique_title`).
+                target_plan_unique = recipe_instances.prepare(
                     s.conn,
                     s.run_id,
                     1,
@@ -653,11 +899,53 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
                         "inputs": {"readings": s.materials[0]},
                     },
                 )
-                self.assertEqual(target_plan["question_binding"]["binding_mode"], "recipe_join_key")
-                expected_target_qid = research_questions.join_question_id(s.run_id, 1, target_plan["key"])
-                self.assertEqual(target_plan["question_binding"]["question_id"], expected_target_qid)
+                goal_row = s.conn.execute("SELECT goal_version,status,goal FROM v6_goals WHERE run_id=?", (s.run_id,)).fetchone()
+                manual_unique = research_questions.resolve_join_question_binding(
+                    research_joins._registration_snapshot(s.conn, s.run_id, goal_row, None),
+                    key=target_plan_unique["key"],
+                    label=saved_def["macro"]["decision_point"]["question"],
+                )
+                self.assertEqual(target_plan_unique["question_binding"], manual_unique)
+                self.assertEqual(target_plan_unique["question_binding"]["binding_mode"], "unique_title")
+                self.assertEqual(target_plan_unique["question_binding"]["question_id"], intent_id)
 
-                # Verify research_closeout._collect attributes auto-adopted Join stably to expected_target_qid
+                # 2) Open a 2nd duplicate-title intent on target run -> BOTH manual preview and auto-adopt
+                # deterministically derive join_question_id(target_run_id, gv, key) (`join_key`), immune to hijacking!
+                s.call(
+                    lead2,
+                    v6_native.DECIDE,
+                    {
+                        "decision": {
+                            "rationale": "Open second intent with identical title to test ambiguity resolution.",
+                            "evidence_refs": [s.materials[0]],
+                            "ops": [{"op": "open_intent", "intent": "local:lag_cause_dup", "question": "Explain peak lag cause"}],
+                        }
+                    },
+                    "open-dup-intent",
+                )
+                target_plan_dup = recipe_instances.prepare(
+                    s.conn,
+                    s.run_id,
+                    1,
+                    {
+                        "recipe": saved["reference"],
+                        "digest": saved["digest"],
+                        "prefix": "station3",
+                        "branch": "local:target_b",
+                        "inputs": {"readings": s.materials[0]},
+                    },
+                )
+                manual_dup = research_questions.resolve_join_question_binding(
+                    research_joins._registration_snapshot(s.conn, s.run_id, goal_row, None),
+                    key=target_plan_dup["key"],
+                    label=saved_def["macro"]["decision_point"]["question"],
+                )
+                self.assertEqual(target_plan_dup["question_binding"], manual_dup)
+                expected_dup_qid = research_questions.join_question_id(s.run_id, 1, target_plan_dup["key"])
+                self.assertEqual(target_plan_dup["question_binding"]["binding_mode"], "join_key")
+                self.assertEqual(target_plan_dup["question_binding"]["question_id"], expected_dup_qid)
+
+                # Verify research_closeout._collect attributes auto-adopted Join stably to expected_dup_qid
                 # regardless of 1 vs 2 duplicate-title intents in the target run!
                 for dup_intents in (
                     [{"intent": "intent_" + "d" * 32, "question": "Explain peak lag cause"}],
@@ -675,10 +963,10 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
                         "research_intents": dup_intents,
                         "research_joins": [
                             {
-                                "key": target_plan["key"],
-                                "question": target_plan["spec"]["question"],
-                                "question_id": target_plan["question_binding"]["question_id"],
-                                "question_display": target_plan["question_binding"]["question"],
+                                "key": target_plan_dup["key"],
+                                "question": target_plan_dup["spec"]["question"],
+                                "question_id": target_plan_dup["question_binding"]["question_id"],
+                                "question_display": target_plan_dup["question_binding"]["question"],
                                 "state": "READY",
                                 "outcome": {
                                     "ports": [
@@ -692,9 +980,9 @@ class TestStep7AEvidenceDecisions(unittest.TestCase):
                         s.conn, target_brief, set(target_brief["evidence_refs"]),
                         inputs_doc["files"], inputs_doc["inputs"]["p0_spec"],
                     )
-                    t_join = [it for it in t_items if it.get("linked_by") == "join:" + target_plan["key"]]
+                    t_join = [it for it in t_items if it.get("linked_by") == "join:" + target_plan_dup["key"]]
                     self.assertEqual(len(t_join), 1)
-                    self.assertEqual(t_join[0]["question_id"], expected_target_qid)
+                    self.assertEqual(t_join[0]["question_id"], expected_dup_qid)
                     self.assertEqual(t_join[0]["question"], "Explain peak lag cause")
 
 

@@ -136,16 +136,23 @@ def _emit(conn, rid, kind, payload):
 
 def _registration_snapshot(conn, run_id, goal, brief_snapshot):
     if isinstance(brief_snapshot, dict) and brief_snapshot.get("goal_version") == goal["goal_version"]:
-        return brief_snapshot
+        if "research_joins" in brief_snapshot:
+            return brief_snapshot
+        snap = {**brief_snapshot, "evidence_refs": list(brief_snapshot.get("evidence_refs") or ())}
+        attach(conn, run_id, None, snap)
+        return snap
     from . import v6_decisions, v6_routes
     head = v6_decisions.head(conn, run_id)
     routes = v6_routes.projection(conn, run_id, head, version=goal["goal_version"]) if head else []
-    return {
+    snap = {
         "run_id": run_id,
         "goal_version": goal["goal_version"],
         "goal": goal["goal"],
         "research_intents": routes,
+        "evidence_refs": [],
     }
+    attach(conn, run_id, None, snap)
+    return snap
 
 
 def register(conn, run_id, spec, *, brief_snapshot=None):

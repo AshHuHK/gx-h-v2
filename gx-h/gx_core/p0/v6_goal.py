@@ -1152,6 +1152,21 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
         if event["kind"] in {"v62.module.wake", "v62.module.invalidated"}:
             payload = store.loads(event, "payload_json")
             change.update({k: payload[k] for k in ("round", "reason", "module_instance_ids", "module_instance_id", "report_refs", "goal_version") if k in payload})
+        if event["kind"] == "v62.claim.reassessed":
+            payload = store.loads(event, "payload_json")
+            change.update({
+                k: payload[k]
+                for k in ("claim_ref", "claim_revision_id", "before", "after", "direction",
+                          "critical_counterevidence", "affected_object", "reason")
+                if k in payload
+            })
+        if event["kind"] == "v62.counterevidence.flagged":
+            payload = store.loads(event, "payload_json")
+            change.update({
+                k: payload[k]
+                for k in ("flag_ref", "fingerprint", "affected_object", "summary")
+                if k in payload
+            })
         if event["kind"] in {"v625.prerequisite.missing", "v625.prerequisite.blocked"}:
             payload = store.loads(event, "payload_json")
             change.update({
@@ -1458,15 +1473,27 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                         for r in entry["required_claim_assessments"]]
             if visible:
                 brief["scientific_assessments"] = visible
-    # Single unified decision_delta computed purely from this frozen brief snapshot against the
-    # last ADOPTED Run decision of this goal_version (superseded/unadopted briefs never consume deltas).
-    from . import v62_rounds as _rounds
+    # Attach visible evidence_refs onto claim.reassessed changes using the finalized brief evidence_refs.
+    final_visible = set(brief["evidence_refs"])
+    for change, event in zip(deltas, events):
+        if event["kind"] == "v62.claim.reassessed":
+            raw_refs = store.loads(event, "payload_json").get("evidence_refs")
+            if isinstance(raw_refs, list):
+                vis_ev = [r for r in raw_refs if isinstance(r, str) and r in final_visible]
+                if vis_ev:
+                    change["evidence_refs"] = vis_ev
+    # Single merged visible hypothesis projection shared across decision_delta, pinned_handoff_header,
+    # full brief, and compact brief (computed ONCE at cursor, zero duplicate DB queries).
+    from . import object_envelope as _oe, v62_rounds as _rounds
+    raw_hyp = _oe.project_hypothesis_brief_section(
+        conn, rid, as_of_seq=cursor, brief=brief, max_hypotheses=64, max_intents=64,
+    )
     delta_since = (
         prior["event_cursor"]
         if (prior is not None and prior["goal_version"] == goal["goal_version"])
-        else 0
+        else max(0, v621_goal_scope.start_cursor(conn, rid, goal["goal_version"]) - 1)
     )
-    delta = _rounds.decision_delta(brief, since_cursor=delta_since)
+    delta = _rounds.decision_delta(brief, since_cursor=delta_since, hypothesis_section=raw_hyp)
     if (
         delta["changed_items"]
         or delta["generative_offers"]
@@ -1476,9 +1503,15 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
         brief["decision_delta"] = delta
     if wp_active:
         brief.update(_rounds.legacy_advisories_from_delta(brief, delta, prev_brief=prev_brief))
-    # Build pinned_handoff_header ONCE at the end so full brief, compact brief, and pinned handoff
-    # share identical visible evidence_refs, branch_hits, and affected_hypothesis_ids priority order.
-    v62_lead.attach_pinned_handoff_header(conn, brief, cursor)
+    ranked_hyp = _oe.rank_hypothesis_section(
+        raw_hyp["active_hypotheses"],
+        priority_ids=delta["affected_hypothesis_ids"],
+        max_hypotheses=8,
+        intents=raw_hyp["active_intents"],
+        max_intents=8,
+    )
+    # Build pinned_handoff_header ONCE at the end reusing the exact ranked hypothesis projection.
+    v62_lead.attach_pinned_handoff_header(conn, brief, cursor, hypothesis_section=ranked_hyp)
     return brief
 
 

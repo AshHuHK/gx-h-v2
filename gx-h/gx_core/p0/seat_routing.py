@@ -1890,6 +1890,11 @@ def fit_pinned_handoff_header(header: dict[str, Any], max_bytes: int) -> dict[st
             for item in hyps:
                 if isinstance(item, dict) and item.get("excerpt"):
                     item["excerpt"] = _excerpt(item["excerpt"], lim)
+    if _json_bytes(data) > max_bytes:
+        for item in hyps:
+            if isinstance(item, dict):
+                item.pop("excerpt", None)
+                item.pop("observable", None)
     dropped_adverse_hids: list[str] = list(data.get("omitted_counterevidence_hypothesis_ids") or ())
     omitted_hyp_count = int(data.get("omitted_hypotheses_count") or 0)
     while hyps and _json_bytes(data) > max_bytes:
@@ -1928,7 +1933,9 @@ def fit_pinned_handoff_header(header: dict[str, Any], max_bytes: int) -> dict[st
 
 def build_pinned_handoff_header(
     conn: sqlite3.Connection, run_id: str, scope: str, brief: dict[str, Any], *,
-    through_cursor: int | None = None, upstream_report_refs: Iterable[str] = (), extra_context: Mapping[str, Any] | None = None,
+    through_cursor: int | None = None, upstream_report_refs: Iterable[str] = (),
+    extra_context: Mapping[str, Any] | None = None,
+    hypothesis_section: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a compact, bounded (<= 6 KB) pinned handoff header for Lead or Module briefs."""
     visible_refs = {r for r in brief.get("evidence_refs", ()) if isinstance(r, str) and r}
@@ -2031,16 +2038,23 @@ def build_pinned_handoff_header(
             if extra_context.get(ctx_key):
                 if ctx_key == "branches":
                     cur = list(context_view.get("branches") or ())
-                    if not any(isinstance(b, dict) and b.get("hypothesis") for b in cur):
+                    if not any(
+                        isinstance(b, dict) and (b.get("hypothesis") or (isinstance(b.get("spec"), dict) and b["spec"].get("hypothesis")))
+                        for b in cur
+                    ):
                         context_view["branches"] = [*cur, *list(extra_context["branches"])]
                 elif not context_view.get(ctx_key):
                     context_view[ctx_key] = extra_context[ctx_key]
 
     from . import object_envelope
-    hyp_section = object_envelope.project_hypothesis_brief_section(
-        conn, run_id, as_of_seq=through_cursor, visible_refs=(visible_refs if scope != "run" else None),
-        brief=context_view, include_shared_branches=bool(scope.startswith("module:") and brief.get("researcher_handoff") and not own_isolated),
-        priority_ids=list((brief.get("decision_delta") or {}).get("affected_hypothesis_ids") or ()),
+    hyp_section = (
+        dict(hypothesis_section)
+        if isinstance(hypothesis_section, Mapping)
+        else object_envelope.project_hypothesis_brief_section(
+            conn, run_id, as_of_seq=through_cursor, visible_refs=(visible_refs if scope != "run" else None),
+            brief=context_view, include_shared_branches=bool(scope.startswith("module:") and brief.get("researcher_handoff") and not own_isolated),
+            priority_ids=list((brief.get("decision_delta") or {}).get("affected_hypothesis_ids") or ()),
+        )
     )
     return fit_pinned_handoff_header({
         "goal_version": brief.get("goal_version"),

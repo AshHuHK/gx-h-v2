@@ -9,31 +9,37 @@ from ..errors import SchemaInvalid, ScopeDenied
 from . import v62_catalog
 
 
-# Match run-local IDs even when immediately adjacent to CJK or non-ASCII text (avoid ASCII \b blind spot).
+# Match ONLY real GX run-local ID formats (Crockford-b32 ids.new_id or 16..32-char hex hashes)
+# even when immediately adjacent to CJK text, without rejecting ordinary English tokens like q_calibrationcontrol.
 _RUN_LOCAL_ID_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:gxa|gxt|gxr|gxj|module|node|intent|q)_[0-9a-z]{12,}(?![A-Za-z0-9_])"
+    r"(?<![A-Za-z0-9_])(?:"
+    r"(?:gxa|gxt|gxr|gxj)_(?=[0-9a-hjkmnp-tv-z]*[0-9])[0-9a-hjkmnp-tv-z]{12,}"
+    r"|(?:module|node|intent|q)_[0-9a-f]{16,32}"
+    r")(?![A-Za-z0-9_])"
 )
 
 
 def _source_question_labels(conn, run_id, goal_version, record):
-    """Map authorized run-local question/intent IDs to portable human-readable question text."""
-    from . import research_questions, v6_decisions, v6_routes
-    labels = {}
+    """Build the full authorized run-local question-ID -> portable-text map via Questions()."""
+    from . import research_joins, research_questions, v6_decisions, v6_routes
     goal = conn.execute("SELECT goal,goal_version FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
-    if goal:
-        g_text = goal["goal"]
-        if isinstance(g_text, str) and g_text.strip():
-            labels["goal"] = g_text
-            labels[research_questions.goal_question_id(run_id, goal_version)] = g_text
+    g_text = goal["goal"] if goal and isinstance(goal["goal"], str) else ""
     head = v6_decisions.head(conn, run_id)
-    if head:
-        through = (record or {}).get("outcome_event")
-        for route in v6_routes.projection(conn, run_id, head, version=goal_version, through=through):
-            if route.get("intent") and isinstance(route.get("question"), str) and route["question"].strip():
-                labels[route["intent"]] = route["question"]
+    through = (record or {}).get("outcome_event")
+    routes = v6_routes.projection(conn, run_id, head, version=goal_version, through=through) if head else []
+    snap = {
+        "run_id": run_id,
+        "goal_version": goal_version,
+        "goal": g_text,
+        "research_intents": routes,
+        "evidence_refs": [],
+    }
+    research_joins.attach(conn, run_id, through, snap)
+    labels = {k: v for k, v in research_questions.Questions(snap).labels.items() if isinstance(v, str) and v.strip()}
+    if g_text.strip():
+        labels["goal"] = g_text
     if isinstance(qb := (record or {}).get("question_binding"), dict):
-        qid = qb.get("question_id")
-        qtext = qb.get("question")
+        qid, qtext = qb.get("question_id"), qb.get("question")
         if isinstance(qid, str) and qid and isinstance(qtext, str) and qtext.strip():
             labels.setdefault(qid, qtext)
     return labels
@@ -42,11 +48,24 @@ def _source_question_labels(conn, run_id, goal_version, record):
 def _question(text, what, *, question_labels=None):
     if not isinstance(text, str) or not text.strip():
         raise SchemaInvalid(f"Give the next Lead a reusable {what}")
-    # Resolve authorized run-local question/intent IDs to portable text BEFORE checking for leaks
-    # so valid same-run Join registrations using intent_<id> remain saveable without new restrictions.
+    # Resolve authorized run-local question/intent IDs (both standalone and embedded in prose)
+    # BEFORE checking for unresolved run-local ID leaks (preserves Red Line #2).
     stripped = text.strip()
-    if question_labels and stripped in question_labels:
-        text = question_labels[stripped]
+    if question_labels:
+        if stripped in question_labels:
+            text = question_labels[stripped]
+        else:
+            id_keys = sorted(
+                (k for k in question_labels if k != "goal" and isinstance(k, str) and k in text),
+                key=len,
+                reverse=True,
+            )
+            for known_id in id_keys:
+                text = re.sub(
+                    r"(?<![A-Za-z0-9_])" + re.escape(known_id) + r"(?![A-Za-z0-9_])",
+                    lambda _m, rep=question_labels[known_id]: rep,
+                    text,
+                )
     if _RUN_LOCAL_ID_RE.search(text):
         raise SchemaInvalid(f"Refer to materials by their slots in the reusable {what}")
     return text

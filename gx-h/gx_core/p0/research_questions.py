@@ -34,13 +34,19 @@ def _route_labels(brief):
 
 
 def resolve_join_question_binding(brief, *, key, label):
-    """Resolve one Join's stable question identity once at registration against its authorized snapshot."""
-    root, routes = _route_labels(brief)
+    """Resolve one Join's stable question identity once at registration against its authorized snapshot.
+
+    Uses the full visible ``Questions(brief)`` table (goal, active intents, module focuses, and
+    existing visible Joins) for exact ID lookup, and matches unique title only against routes so
+    unrelated Joins with the same prose wording never merge silently.
+    """
+    q = Questions(brief)
+    _, routes = _route_labels(brief)
     text = str(label or "").strip()
     if text in ("goal", str(brief.get("goal") or "").strip()):
-        return {"question_id": root, "question": brief["goal"], "binding_mode": "goal"}
-    if text in routes:
-        return {"question_id": text, "question": routes[text], "binding_mode": "explicit_id"}
+        return {"question_id": q.root, "question": brief["goal"], "binding_mode": "goal"}
+    if text in q.labels:
+        return {"question_id": text, "question": q.labels[text], "binding_mode": "explicit_id"}
     matches = [oid for oid, title in routes.items() if str(title or "").strip() == text]
     if len(matches) == 1:
         return {"question_id": matches[0], "question": routes[matches[0]], "binding_mode": "unique_title"}
@@ -48,29 +54,6 @@ def resolve_join_question_binding(brief, *, key, label):
         "question_id": join_question_id(brief["run_id"], brief["goal_version"], key),
         "question": str(label or ""),
         "binding_mode": "join_key",
-    }
-
-
-def recipe_join_question_binding(
-    run_id, goal_version, key, portable_question, *, explicit_question_id=None, visible_routes=None
-):
-    """Shared pure transform for target-run recipe Join attribution (manual and automatic adoption).
-
-    When a caller explicitly binds a visible target-run question/intent ID, preserve it.
-    Otherwise derive a deterministic target-run local q_id from (run_id, goal_version, key) so
-    duplicate-title intents in the target run never hijack closeout material attribution.
-    """
-    routes = visible_routes or {}
-    if explicit_question_id and explicit_question_id in routes:
-        return {
-            "question_id": explicit_question_id,
-            "question": routes[explicit_question_id],
-            "binding_mode": "explicit_id",
-        }
-    return {
-        "question_id": join_question_id(run_id, goal_version, key),
-        "question": str(portable_question or ""),
-        "binding_mode": "recipe_join_key",
     }
 
 

@@ -231,7 +231,13 @@ def prepare(conn, rid, version, args, *, module_inputs=()):
     spec = {k:v for k,v in macro["join"].items() if k != "ports"}
     spec.update(key=key,ports=ports,question=macro["decision_point"]["question"])
     from . import research_questions
-    qb = research_questions.recipe_join_question_binding(rid, version, key, macro["decision_point"]["question"])
+    goal = conn.execute("SELECT goal_version,status,goal FROM v6_goals WHERE run_id=?", (rid,)).fetchone()
+    target_snap = research_joins._registration_snapshot(
+        conn, rid, goal or {"goal_version": version, "goal": ""}, None
+    )
+    qb = research_questions.resolve_join_question_binding(
+        target_snap, key=key, label=macro["decision_point"]["question"]
+    )
     instance = {key:args[key] for key in ("recipe","digest","prefix","branch","inputs")}
     instance.update(dependencies=dependencies,modules={
         slot:"module_"+ids.sha256_of_obj([rid,key+"-"+slot])[:32] for slot in modules})

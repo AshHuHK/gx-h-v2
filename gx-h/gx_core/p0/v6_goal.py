@@ -781,6 +781,63 @@ def _run_wakes(conn, rid, prior, events):
     return bool(_pending_brief_corrections(conn, rid, prior))
 
 
+def _empty_branch_opening_wake_event(conn, rid, prior):
+    """Wake the Lead once after an open_branch-only decision with omitted reconsider_when and zero in-flight work."""
+    if not prior:
+        return None
+    receipt = store.loads(prior, "receipt_json")
+    if receipt.get("outcome") != "adopted":
+        return None
+    dec_ev = receipt.get("event_id")
+    if type(dec_ev) is not int:
+        return None
+    request = store.loads(prior, "request_json")
+    orig = request.get("original_decision")
+    if not isinstance(orig, dict) or "reconsider_when" in orig or "watches" in orig:
+        return None
+    ops = [
+        item.get("spec")
+        for item in (receipt.get("resolved_ops") or ())
+        if isinstance(item, dict) and isinstance(item.get("spec"), dict)
+    ]
+    opened_branches = [op.get("branch") for op in ops if op.get("op") == "open_branch" and op.get("branch")]
+    if not opened_branches:
+        return None
+    if any(op.get("op") in ("add_node", "close_run") for op in ops):
+        return None
+    if any(op.get("op") == "open_intent" and op.get("wake_condition") for op in ops):
+        return None
+    marks = ",".join("?" for _ in opened_branches)
+    if (
+        conn.execute(
+            f"SELECT 1 FROM v6_branches WHERE run_id=? AND status='OPEN' AND branch_id IN ({marks}) LIMIT 1",
+            (rid, *opened_branches),
+        ).fetchone()
+        is None
+    ):
+        return None
+    has_inflight = (
+        conn.execute(
+            "SELECT 1 FROM v6_nodes WHERE run_id=? AND status IN ('PENDING','RUNNING','CANCEL_REQUESTED') LIMIT 1",
+            (rid,),
+        ).fetchone()
+        is not None
+        or conn.execute(
+            "SELECT 1 FROM v62_modules WHERE run_id=? AND status='OPEN' LIMIT 1",
+            (rid,),
+        ).fetchone()
+        is not None
+    )
+    if has_inflight:
+        return None
+    if capability_wait.pending(conn, rid):
+        return None
+    from . import v6_prospective
+    if v6_prospective.opening_pending(conn, rid):
+        return None
+    return dec_ev
+
+
 def _pending_brief_corrections(conn, rid, prior):
     """Find corrections omitted by the most recent adopted brief at this decision seat."""
     snapshot = conn.execute("""SELECT json_extract(snapshot_json,'$.substantive_counterevidence') AS contents,
@@ -1725,10 +1782,15 @@ def _prepare_brief(conn, run_id, *, replacing=None):
     ).fetchone():
         return None
     branch_hits = _branch_watch_hits(conn, run_id, goal["goal_version"], events)
+    open_branch_wake = None
     if prior and not changed and not branch_hits and not _run_wakes(conn, run_id, prior, events):
-        return None
+        open_branch_wake = _empty_branch_opening_wake_event(conn, run_id, prior)
+        if not open_branch_wake:
+            return None
     head = v6_decisions.head(conn, run_id)
     cursor = events[-1]["event_id"] if events else last
+    if open_branch_wake is not None and open_branch_wake > cursor:
+        cursor = open_branch_wake
     identity = [goal["goal_version"], head, cursor]
     if prior and not changed and (missing := _pending_brief_corrections(conn, run_id, prior)):
         identity.append([(item["fingerprint"], item["version"]) for item in missing])

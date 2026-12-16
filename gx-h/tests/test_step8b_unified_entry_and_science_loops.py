@@ -1960,6 +1960,160 @@ class TestStep8BUnifiedEntryAndScienceLoops(unittest.TestCase):
         )
         self.assertTrue(inst_340["ops"])
 
+    def test_11_open_branch_only_wakes_and_recipe_topological_order(self):
+        """R06 live-experiment fixes: open_branch-only wake without deadlock, local:<name> branch doc, topological candidate title."""
+        from gx_core.p0 import harness_policy, v6_goal, v6_native, v6_recipes
+        from tests import test_v6_goal
+
+        # 1) gx_instantiate_recipe documents 'local:<name>' for branch under modern harness_policy without altering mcp_tools.json
+        inst_tool = v6_native._instantiate_tool({"harness_policy": harness_policy.VERSION})
+        branch_desc = inst_tool["inputSchema"]["properties"]["branch"].get("description", "")
+        self.assertIn("local:<name>", branch_desc)
+
+        # 2) Topological candidate title even when downstream balance node_id sorts lexically before upstream ingest node_id
+        if STEP8A_MAIN_DB.exists():
+            tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            copy_db = tmp_dir / "gx.db"
+            (tmp_dir / "artifacts").symlink_to(STEP8A_MAIN_DB.parent / "artifacts")
+            src = self.enterContext(closing(sqlite3.connect(f"file:{STEP8A_MAIN_DB}?mode=ro&immutable=1", uri=True)))
+            mem = self.enterContext(closing(sqlite3.connect(str(copy_db))))
+            src.backup(mem)
+            mem.row_factory = sqlite3.Row
+            closed_runs = [r[0] for r in mem.execute("SELECT run_id FROM v6_goals WHERE status='CLOSED' ORDER BY rowid")]
+            arm_a, arm_c = closed_runs[0], closed_runs[1]
+            nodes = mem.execute(
+                "SELECT node_id, spec_json FROM v6_nodes WHERE run_id=? ORDER BY rowid", (arm_a,)
+            ).fetchall()
+            ingest_nid = next(r["node_id"] for r in nodes if "ingest" in r["spec_json"])
+            bal_nid = next(r["node_id"] for r in nodes if "balance" in r["spec_json"])
+            old_bal, new_bal = bal_nid, "node_0000_balance"
+            old_ing, new_ing = ingest_nid, "node_zzzz_ingest"
+            mem.execute("PRAGMA foreign_keys=OFF")
+            ing_spec = json.loads(
+                mem.execute("SELECT spec_json FROM v6_nodes WHERE run_id=? AND node_id=?", (arm_a, old_ing)).fetchone()[0]
+            )
+            ing_spec["node"] = new_ing
+            mem.execute(
+                "UPDATE v6_nodes SET node_id=?, spec_json=? WHERE run_id=? AND node_id=?",
+                (new_ing, json.dumps(ing_spec), arm_a, old_ing),
+            )
+            bal_spec = json.loads(
+                mem.execute("SELECT spec_json FROM v6_nodes WHERE run_id=? AND node_id=?", (arm_a, old_bal)).fetchone()[0]
+            )
+            bal_spec["node"] = new_bal
+            bal_spec["depends_on"] = [new_ing if d == old_ing else d for d in (bal_spec.get("depends_on") or ())]
+            bal_spec["inputs"] = [new_ing if x == old_ing else x for x in (bal_spec.get("inputs") or ())]
+            mem.execute(
+                "UPDATE v6_nodes SET node_id=?, spec_json=? WHERE run_id=? AND node_id=?",
+                (new_bal, json.dumps(bal_spec), arm_a, old_bal),
+            )
+            cands = v6_recipes.visible_candidates(mem, arm_c, as_of_seq=322)
+            self.assertTrue(cands)
+            for cand in cands:
+                title = cand["definition"]["title"]
+                self.assertIn("meter-telemetry-ingest@1 -> meter-energy-balance@1", title)
+                self.assertNotIn("meter-energy-balance@1 -> meter-telemetry-ingest@1", title)
+
+        # 3) open_branch-only decision wake behavior under real modern harness_policy:
+        # Case A: omitted reconsider_when + zero in-flight work -> wakes Turn 2 ONCE;
+        # Case B: Turn 2 ops=[] omitted reconsider_when -> does NOT loop!
+        # Case C: explicit reconsider_when on open_branch -> respected, stays parked!
+        # Case D: open_branch while a node is RUNNING -> does NOT spuriously wake!
+        with tempfile.TemporaryDirectory() as tmp:
+            with ResearchStudy(Path(tmp) / "r06_open_branch_wake") as s:
+                open_op = {
+                    "op": "open_branch",
+                    "branch": "lambda",
+                    "hypothesis": "feeder_lambda conserves energy within tolerance",
+                    "alternative": "feeder_lambda violates conservation",
+                    "method_family": "meter_energy_conservation",
+                    "discriminating_observation": "compare full-window residual against tolerance",
+                    "stop_condition": "balance verified or refuted",
+                    "budget_limits": {"cpu_seconds": 60, "job_submissions": 3},
+                }
+                s.call(
+                    s.lead,
+                    v6_native.DECIDE,
+                    {"decision": {"ops": [open_op], "rationale": "Open branch before recipe instantiation."}},
+                    "open-lambda",
+                )
+                t2 = v6_goal.ensure_task(s.conn, s.run_id)
+                self.assertIsNotNone(t2, "open_branch-only with omitted reconsider_when must wake Lead once")
+                self.assertIsNone(v6_goal.ensure_task(s.conn, s.run_id))
+                brief_2 = json.loads(
+                    s.conn.execute("SELECT input_json FROM tasks WHERE task_id=?", (t2,)).fetchone()[0]
+                )["brief"]
+                self.assertTrue(any(b.get("status") == "OPEN" for b in (brief_2.get("branches") or ())))
+
+                # Case B: Turn 2 commits ops=[] -> must NOT wake again (no infinite loop!)
+                lead2 = s.next_actor("run")
+                s.call(
+                    lead2,
+                    v6_native.DECIDE,
+                    {"decision": {"ops": [], "rationale": "Hold for external input."}},
+                    "hold-turn2",
+                )
+                self.assertIsNone(v6_goal.ensure_task(s.conn, s.run_id))
+
+                # Case C: explicit reconsider_when on open_branch -> respected, must NOT wake
+                obs_ref = ArtifactService(s.conn).put(
+                    run_id=s.run_id,
+                    content=json.dumps({"note": "obs-c"}),
+                    kind="observation",
+                    media_type="application/json",
+                    put_by="test",
+                    origin="INGEST",
+                ).artifact_ref
+                v6_goal.record_observation(s.conn, s.run_id, obs_ref, source="obs-trigger-c")
+                lead3 = s.next_actor("run")
+                s.call(
+                    lead3,
+                    v6_native.DECIDE,
+                    {
+                        "decision": {
+                            "ops": [{**open_op, "branch": "mu"}],
+                            "rationale": "Open branch mu and explicitly wait for external evidence.",
+                            "reconsider_when": [{"event": "evidence_added", "subject_ref": "run"}],
+                        }
+                    },
+                    "open-mu-explicit-watch",
+                )
+                self.assertIsNone(
+                    v6_goal.ensure_task(s.conn, s.run_id),
+                    "explicit reconsider_when on open_branch must remain parked as requested",
+                )
+
+                # Case D: open_branch with omitted reconsider_when while a node is RUNNING -> must NOT spuriously wake
+                obs_ref_d = ArtifactService(s.conn).put(
+                    run_id=s.run_id,
+                    content=json.dumps({"note": "obs-d"}),
+                    kind="observation",
+                    media_type="application/json",
+                    put_by="test",
+                    origin="INGEST",
+                ).artifact_ref
+                v6_goal.record_observation(s.conn, s.run_id, obs_ref_d, source="obs-trigger-d")
+                lead4 = s.next_actor("run")
+                b_any = s.conn.execute(
+                    "SELECT branch_id, decision_ref FROM v6_branches WHERE run_id=? LIMIT 1", (s.run_id,)
+                ).fetchone()
+                s.conn.execute(
+                    "INSERT INTO v6_nodes(node_id,run_id,branch_id,version,decision_ref,spec_json,operation_key,status) "
+                    "VALUES('node_inflight_d',?,?,1,?,'{}','op_inflight_d','RUNNING')",
+                    (s.run_id, b_any["branch_id"], b_any["decision_ref"]),
+                )
+                s.conn.commit()
+                s.call(
+                    lead4,
+                    v6_native.DECIDE,
+                    {"decision": {"ops": [{**open_op, "branch": "nu"}], "rationale": "Open nu while work is running."}},
+                    "open-nu-inflight",
+                )
+                self.assertIsNone(
+                    v6_goal.ensure_task(s.conn, s.run_id),
+                    "open_branch with existing in-flight RUNNING node must NOT spuriously wake Lead",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

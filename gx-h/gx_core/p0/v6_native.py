@@ -249,6 +249,15 @@ def _instantiate_tool(packet):
     if (packet or {}).get("harness_policy") != harness_policy.VERSION:
         return tool
     spec = deepcopy(tool)
+    branch_prop = spec["inputSchema"]["properties"].get("branch")
+    if isinstance(branch_prop, dict):
+        spec["inputSchema"]["properties"]["branch"] = {
+            **branch_prop,
+            "description": (
+                "Existing open branch_id to extend, or 'local:<name>' to open a new branch "
+                "together with the expanded steps in one gx_decide_revision call."
+            ),
+        }
     spec["inputSchema"]["properties"]["adopt"] = {"type":"boolean","description":
         "For a macro, adopt its logical dependencies now, ahead of any Jobs or modules. Omit for a read-only preview."}
     return spec

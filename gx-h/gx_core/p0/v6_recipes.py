@@ -645,7 +645,40 @@ def visible_candidates(conn, run_id, *, as_of_seq: int | None = None, limit: int
                 for nid in comp
                 for out in node_specs[nid][2]
             }
-            comp.sort(key=lambda nid: node_specs[nid][0]["node_id"])
+            # Order component steps topologically (upstream producer -> downstream consumer)
+            # so candidate titles and canonical definitions match execution order and deduplicate cleanly.
+            deps_map = {nid: set() for nid in comp}
+            children_map = {nid: set() for nid in comp}
+            for nid in comp:
+                sp_cur = node_specs[nid][1]
+                for dep in sp_cur.get("depends_on") or ():
+                    if dep in comp_set and dep != nid:
+                        deps_map[nid].add(dep)
+                        children_map[dep].add(nid)
+                for edge in capability_contract.spec_input_edges(sp_cur):
+                    if edge.ref in comp_set and edge.ref != nid:
+                        deps_map[nid].add(edge.ref)
+                        children_map[edge.ref].add(nid)
+                    else:
+                        for prod in produced_by.get(edge.ref, ()):
+                            if prod in comp_set and prod != nid:
+                                deps_map[nid].add(prod)
+                                children_map[prod].add(nid)
+            indeg = {nid: len(deps_map[nid]) for nid in comp}
+            tie_key = lambda nid: (str(node_specs[nid][1].get("capability") or ""), nid)
+            ready = sorted((nid for nid in comp if indeg[nid] == 0), key=tie_key)
+            ordered_comp = []
+            while ready:
+                cur = ready.pop(0)
+                ordered_comp.append(cur)
+                for ch in children_map[cur]:
+                    indeg[ch] -= 1
+                    if indeg[ch] == 0:
+                        ready.append(ch)
+                        ready.sort(key=tie_key)
+            if len(ordered_comp) < len(comp):
+                ordered_comp.extend(sorted((nid for nid in comp if nid not in set(ordered_comp)), key=tie_key))
+            comp = ordered_comp
             nodes_arg = []
             used_slots = set()
             ext_bindings = {}

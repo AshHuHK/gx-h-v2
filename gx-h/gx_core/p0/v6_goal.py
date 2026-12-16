@@ -1437,6 +1437,32 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                 vis_ev = [r for r in raw_refs if isinstance(r, str) and r in final_visible]
                 if vis_ev:
                     change["evidence_refs"] = vis_ev
+    # Attach cursor-exact minimal verification facts strictly onto visible non-module settled nodes
+    # (preserving module handoff visibility isolation and pure cold-read decision_delta semantics).
+    visible_settled_job_ids = sorted({
+        str(n["job_id"]) for n in nodes
+        if isinstance(n, dict) and n.get("job_id")
+        and n.get("branch_id") not in module_branches
+        and n.get("status") in ("SUCCEEDED", "REUSED")
+    })
+    if visible_settled_job_ids:
+        from ..jobs import verification as _verif
+        v_states = _verif.project_run_verification_states(
+            conn, rid, as_of_seq=cursor, check_retraction=True, job_ids=visible_settled_job_ids,
+        )
+        for node in nodes:
+            if not isinstance(node, dict) or node.get("branch_id") in module_branches:
+                continue
+            jid = node.get("job_id")
+            if not jid or node.get("status") not in ("SUCCEEDED", "REUSED"):
+                continue
+            st = v_states.get(str(jid))
+            if st is not None:
+                node["verification"] = {
+                    "overall_verdict": st.overall_verdict,
+                    "retracted": bool(st.retracted),
+                    "applicable": bool(st.applicable),
+                }
     # Single merged visible hypothesis projection shared across decision_delta, pinned_handoff_header,
     # full brief, and compact brief (computed ONCE at cursor, zero duplicate DB queries).
     from . import object_envelope as _oe, v62_rounds as _rounds

@@ -451,7 +451,12 @@ def bind_published_cohort_refs(
 
 
 def verdict_bucket(overall_verdict: str, *, retracted: bool = False) -> str:
-    """Canonical 5-way verdict bucket preserving the original verdict string on records."""
+    """Canonical 5-way verdict bucket preserving the original verdict string on records.
+
+    Note: non-verified, non-contradicted, non-skip verdicts (including NATIVE_EMPTY_COHORT
+    and any future unrecognized verdict string) intentionally fall back to 'unassessed' so
+    the 5-bucket partition remains closed until an explicit mapping is added here.
+    """
     if retracted:
         return "retracted"
     v = str(overall_verdict or "").upper()

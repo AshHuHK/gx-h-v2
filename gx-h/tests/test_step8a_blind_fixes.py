@@ -538,6 +538,108 @@ class TestStep8ABlindFixes(unittest.TestCase):
                     ],
                 },
             ) as study:
+                # Codex R02 real producer->consumer verification check in medium mode (reported_loss_kwh=10 -> 0 contradicted;
+                # reported_loss_kwh=0 -> 1 contradicted in BOTH snapshot decision_delta AND dispatched p0_roots.brief)!
+                for loss_kwh, exp_ver, exp_con in ((10.0, 1, 0), (0.0, 0, 1)):
+                    with self.subTest(reported_loss_kwh=loss_kwh):
+                        sub_dir = work / f"med_loss_{int(loss_kwh)}"
+                        sub_dir.mkdir(parents=True, exist_ok=True)
+                        p_raw = sub_dir / "raw.json"
+                        p_spec = sub_dir / "spec.json"
+                        p_raw.write_text(raw_path.read_text(encoding="utf-8"), encoding="utf-8")
+                        p_spec.write_text(
+                            json.dumps({"site_id": "site_alpha", "reported_loss_kwh": loss_kwh, "tolerance_kwh": 1.0}),
+                            encoding="utf-8",
+                        )
+                        with ResearchStudy(
+                            sub_dir,
+                            spec_updates={
+                                "research_effort": "medium",
+                                "capabilities": ["meter-telemetry-ingest@1", "meter-energy-balance@1"],
+                                "input_files": [
+                                    {"path": str(p_raw), "role": "raw_telemetry"},
+                                    {"path": str(p_spec), "role": "meter_spec"},
+                                ],
+                            },
+                        ) as med_study:
+                            mb = med_study.brief(med_study.lead)
+                            mm = {m["role"]: m["artifact_ref"] for m in mb["materials"]}
+                            d1 = med_study.call(
+                                med_study.lead,
+                                v6_native.DECIDE,
+                                {
+                                    "decision": {
+                                        "rationale": "Run telemetry ingest and energy balance check.",
+                                        "evidence_refs": [mm["raw_telemetry"], mm["meter_spec"]],
+                                        "ops": [
+                                            {
+                                                "op": "open_branch",
+                                                "branch": "local:m1",
+                                                "hypothesis": "H: energy balance matches reported loss.",
+                                                "alternative": "unattributed loss",
+                                                "method_family": "meter_conservation",
+                                                "discriminating_observation": "balance residual",
+                                                "stop_condition": "verified",
+                                                "budget_limits": {"job_submissions": 4, "cpu_seconds": 120},
+                                            },
+                                            {
+                                                "op": "add_node",
+                                                "node": "local:mi",
+                                                "branch": "local:m1",
+                                                "capability": "meter-telemetry-ingest@1",
+                                                "inputs": [{"role": "raw_telemetry", "ref": mm["raw_telemetry"]}],
+                                                "parameters": {},
+                                                "depends_on": [],
+                                                "question": "Ingest telemetry",
+                                            },
+                                            {
+                                                "op": "add_node",
+                                                "node": "local:mb",
+                                                "branch": "local:m1",
+                                                "capability": "meter-energy-balance@1",
+                                                "inputs": [
+                                                    {"role": "telemetry_series", "ref": "local:mi", "output": "telemetry_series.json"},
+                                                    {"role": "meter_spec", "ref": mm["meter_spec"]},
+                                                ],
+                                                "parameters": {},
+                                                "depends_on": ["local:mi"],
+                                                "question": "Check balance",
+                                            },
+                                        ],
+                                    }
+                                },
+                                f"r02-med-{int(loss_kwh)}",
+                            )
+                            _settle_nodes(med_study.conn, med_study.run_id, [d1["aliases"]["local:mi"], d1["aliases"]["local:mb"]])
+                            tid_next = v6_goal.ensure_task(med_study.conn, med_study.run_id)
+                            self.assertIsNotNone(tid_next)
+                            lead_next = med_study.bind(tid_next)
+                            snap_next = med_study.brief(lead_next)
+                            h_seq = snap_next["snapshot_head_seq"]
+                            snap_sum = snap_next["decision_delta"]["summary"]
+                            self.assertEqual(snap_sum["settled_succeeded"], 2)
+                            self.assertEqual(snap_sum["verified_verdict_count"], exp_ver)
+                            self.assertEqual(snap_sum["contradicted_verdict_count"], exp_con)
+                            self.assertEqual(snap_sum["not_applicable_verdict_count"], 1)
+                            self.assertEqual(snap_sum["retracted_verdict_count"], 0)
+                            self.assertEqual(snap_sum["unrecorded_verification_count"], 0)
+                            # Dispatched p0_roots.brief MUST agree with snapshot & cursor-exact receipts!
+                            root_brief = med_study.conn.execute(
+                                "SELECT brief FROM p0_roots WHERE run_id=? AND task_id=? ORDER BY rowid DESC LIMIT 1",
+                                (med_study.run_id, tid_next),
+                            ).fetchone()[0]
+                            deliv_dd = v62_rounds._extract_delivered_delta(root_brief)
+                            self.assertIsNotNone(deliv_dd)
+                            self.assertEqual(deliv_dd["summary"]["verified_verdict_count"], exp_ver)
+                            self.assertEqual(deliv_dd["summary"]["contradicted_verdict_count"], exp_con)
+                            _, recs_at, _ = object_envelope.run_jobs_and_receipts_at(
+                                med_study.conn, med_study.run_id, as_of_seq=h_seq
+                            )
+                            self.assertEqual(
+                                sum(1 for r in recs_at.values() if r.get("overall_scientific_verdict") == "CONTRADICTED"),
+                                exp_con,
+                            )
+
                 # Verify new non-replay run pins report_export_policy = gx.report_export/2.
                 self.assertEqual(
                     research_report.export_policy_for_run(study.conn, study.run_id),
@@ -1028,12 +1130,14 @@ class TestStep8ABlindFixes(unittest.TestCase):
         self.assertEqual(d_hon["summary"]["open_hypotheses"], 2)
         self.assertEqual(d_hon["summary"]["distinguishable_competing_hypotheses"], 0)
         self.assertEqual(d_hon["summary"]["settled_succeeded"], 1)
-        self.assertEqual(d_hon["summary"]["contradicted_verified_count"], 1)
-        self.assertEqual(d_hon["summary"]["verified_eligible_count"], 0)
+        self.assertEqual(d_hon["summary"]["contradicted_verdict_count"], 1)
+        self.assertEqual(d_hon["summary"]["verified_verdict_count"], 0)
+        self.assertEqual(d_hon["summary"]["retracted_verdict_count"], 0)
+        self.assertEqual(d_hon["summary"]["unrecorded_verification_count"], 0)
         self.assertEqual(len(d_hon["generative_offers"]), 1)
         self.assertIn("no explicit discriminating relation recorded", d_hon["generative_offers"][0]["why_unresolved"])
 
-        # Adverse wave offer explicitly separates settled_succeeded_count from contradicted_verified_count.
+        # Adverse wave offer explicitly separates settled_succeeded_count from verdict counts (no still_valid_succeeded_count!).
         snap_hon_adv = {
             **snap_honest,
             "substantive_counterevidence": [
@@ -1043,9 +1147,31 @@ class TestStep8ABlindFixes(unittest.TestCase):
         d_hon_adv = v62_rounds.decision_delta(snap_hon_adv, since_cursor=1)
         adv_offer = d_hon_adv["generative_offers"][0]
         self.assertEqual(adv_offer["kind"], "reassess_after_adverse_or_failure")
+        self.assertNotIn("still_valid_succeeded_count", adv_offer)
         self.assertEqual(adv_offer["settled_succeeded_count"], 1)
-        self.assertEqual(adv_offer["contradicted_verified_count"], 1)
-        self.assertEqual(adv_offer["verified_eligible_count"], 0)
+        self.assertEqual(adv_offer["contradicted_verdict_count"], 1)
+        self.assertEqual(adv_offer["verified_verdict_count"], 0)
+
+        # Deduplicate REUSED jobs by job_id, count retracted & unrecorded separately, and exclude redacted module branches!
+        snap_dedup = {
+            **snap_honest,
+            "branches": [
+                {"branch_id": "b1", "status": "OPEN", "hypothesis": "H1"},
+                {"branch_id": "b_mod", "status": "OPEN", "spec": {"module_instance_id": "mod_unreleased"}},
+            ],
+            "nodes": [
+                {"node_id": "n1", "job_id": "j_shared", "branch_id": "b1", "status": "SUCCEEDED", "verification": {"overall_verdict": "VERIFIED", "retracted": False}},
+                {"node_id": "n2", "job_id": "j_shared", "branch_id": "b1", "status": "REUSED", "verification": {"overall_verdict": "VERIFIED", "retracted": False}},
+                {"node_id": "n3", "job_id": "j_ret", "branch_id": "b1", "status": "SUCCEEDED", "verification": {"overall_verdict": "VERIFIED", "retracted": True}},
+                {"node_id": "n4", "job_id": "j_unrec", "branch_id": "b1", "status": "SUCCEEDED"},
+                {"node_id": "n_mod", "job_id": "j_mod", "branch_id": "b_mod", "status": "SUCCEEDED", "verification": {"overall_verdict": "CONTRADICTED", "retracted": False}},
+            ],
+        }
+        s_dedup = v62_rounds.decision_delta(snap_dedup, since_cursor=1)["summary"]
+        self.assertEqual(s_dedup["verified_verdict_count"], 1)
+        self.assertEqual(s_dedup["retracted_verdict_count"], 1)
+        self.assertEqual(s_dedup["unrecorded_verification_count"], 1)
+        self.assertEqual(s_dedup["contradicted_verdict_count"], 0)
 
         # Synthetic trimmed-out offer telemetry verification.
         pkt_trim = {
@@ -1061,6 +1187,17 @@ class TestStep8ABlindFixes(unittest.TestCase):
         }
         v62_lead._trim_decision_delta(pkt_trim, 650)
         self.assertFalse(pkt_trim["decision_delta"].get("generative_offers"))
+        # Compact/trimmed decision_delta omits verdict distribution and points to full_brief_available (never fake zeros!).
+        self.assertTrue(pkt_trim["decision_delta"].get("full_brief_available"))
+        for vk in ("verified_verdict_count", "contradicted_verdict_count", "unassessed_verdict_count",
+                   "not_applicable_verdict_count", "retracted_verdict_count", "unrecorded_verification_count"):
+            self.assertNotIn(vk, pkt_trim["decision_delta"].get("summary") or {})
+        pkt_stub = {"run_id": "gxr_t", "full_brief_ref": "gxa_full", "decision_delta": dict(d_hon)}
+        v62_lead._trim_decision_delta(pkt_stub, 340)
+        self.assertTrue(pkt_stub["decision_delta"].get("full_brief_available"))
+        for vk in ("verified_verdict_count", "contradicted_verdict_count"):
+            self.assertNotIn(vk, pkt_stub["decision_delta"])
+            self.assertNotIn(vk, pkt_stub["decision_delta"].get("summary") or {})
         # Read-only summarize_delta_telemetry separates offers_generated vs offers_delivered (trimmed out) cleanly!
         mem = self.enterContext(closing(sqlite3.connect(":memory:")))
         mem.row_factory = sqlite3.Row
@@ -1076,10 +1213,24 @@ class TestStep8ABlindFixes(unittest.TestCase):
         mem.execute("INSERT INTO research_contexts VALUES('r_tel', 'ctx1', ?)", (json.dumps(full_snap),))
         mem.execute("INSERT INTO v6_decision_tasks VALUES('t1', 'r_tel', 'run', 'ctx1')")
         mem.execute("INSERT INTO p0_roots VALUES('r_tel', 't1', 'th1', ?)", (json.dumps(pkt_trim),))
-        # Second context delivered WITH offer, but only a REJECTED draft exists -> MUST NOT count as adopted!
+        # Second context delivered WITH offer, including a retry root on th2_retry -> MUST NOT double-count!
+        mem.execute("CREATE TABLE events(event_id INTEGER, run_id TEXT, actor TEXT, kind TEXT, payload_json TEXT)")
+        mem.execute(
+            "INSERT INTO events VALUES(1, 'r_tel', 'th1', 'gx.native_input.assigned', ?)",
+            (json.dumps({"task_id": "t1"}),),
+        )
+        mem.execute(
+            "INSERT INTO events VALUES(2, 'r_tel', 'th2', 'gx.native_input.assigned', ?)",
+            (json.dumps({"task_id": "t2"}),),
+        )
+        mem.execute(
+            "INSERT INTO events VALUES(20, 'r_tel', 'th2_retry', 'gx.native_input.assigned', ?)",
+            (json.dumps({"task_id": "t2"}),),
+        )
         mem.execute("INSERT INTO research_contexts VALUES('r_tel', 'ctx2', ?)", (json.dumps(full_snap),))
         mem.execute("INSERT INTO v6_decision_tasks VALUES('t2', 'r_tel', 'run', 'ctx2')")
         mem.execute("INSERT INTO p0_roots VALUES('r_tel', 't2', 'th2', ?)", (json.dumps(full_snap),))
+        mem.execute("INSERT INTO p0_roots VALUES('r_tel', 't2', 'th2_retry', ?)", (json.dumps(pkt_trim),))
         mem.execute(
             "INSERT INTO v6_decisions VALUES('r_tel', 't2', 'dec_rej', ?, ?)",
             (
@@ -1087,12 +1238,18 @@ class TestStep8ABlindFixes(unittest.TestCase):
                 json.dumps({"event_id": 10, "outcome": "rejected"}),
             ),
         )
-        tel_trim = v62_rounds.summarize_delta_telemetry(mem, "r_tel")
-        self.assertEqual(tel_trim["offers_generated"], 2)
-        self.assertEqual(tel_trim["offers_delivered"], 1)
-        self.assertEqual(tel_trim["offers_trimmed_out"], 1)
-        self.assertEqual(tel_trim["traceable_adopted"], 0)
-        self.assertEqual(tel_trim["unresponded_offers"], 1)
+        # At as_of_seq=15, only th2 was dispatched (full_snap); th2_retry (at seq=20) MUST NOT leak!
+        tel_before_retry = v62_rounds.summarize_delta_telemetry(mem, "r_tel", as_of_seq=15)
+        self.assertEqual(tel_before_retry["offers_generated"], 2)
+        self.assertEqual(tel_before_retry["offers_delivered"], 1)
+        self.assertEqual(tel_before_retry["offers_trimmed_out"], 1)
+        self.assertEqual(tel_before_retry["traceable_adopted"], 0)
+        self.assertEqual(tel_before_retry["unresponded_offers"], 1)
+        # At head (after retry at seq=20), latest dispatched root for t2 is th2_retry (trimmed), never double-counted!
+        tel_after_retry = v62_rounds.summarize_delta_telemetry(mem, "r_tel")
+        self.assertEqual(tel_after_retry["offers_generated"], 2)
+        self.assertEqual(tel_after_retry["offers_delivered"], 0)
+        self.assertEqual(tel_after_retry["offers_trimmed_out"], 2)
         # Verify research_contexts.snapshot_json remained completely unmutated!
         self.assertEqual(
             json.loads(mem.execute("SELECT snapshot_json FROM research_contexts WHERE context_ref='ctx1'").fetchone()[0]),

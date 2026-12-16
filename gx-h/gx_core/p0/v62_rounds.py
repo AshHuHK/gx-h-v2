@@ -1151,27 +1151,51 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
     succeeded_count = sum(1 for n in settled_nodes if n.get("status") in ("SUCCEEDED", "REUSED"))
     failed_count = sum(1 for n in settled_nodes if n.get("status") == "FAILED")
     failed_only = bool(settled_nodes) and failed_count == len(settled_nodes)
-    # Separate technical execution success from verified scientific eligibility whenever receipts exist.
+    # Separate technical execution success from cursor-exact independent verification verdicts.
+    # Deduplicate by job_id (so REUSED nodes never double-count) and exclude unreleased redacted module nodes.
     from ..jobs import verification as _verif
-    verified_eligible_count = 0
-    contradicted_verified_count = 0
-    unassessed_verified_count = 0
-    for n in settled_nodes:
+    redacted_module_branches = {
+        str(br.get("branch_id"))
+        for br in (snap.get("branches") or ())
+        if isinstance(br, dict)
+        and isinstance(br.get("spec"), dict)
+        and set(br["spec"].keys()) == {"module_instance_id"}
+        and br.get("branch_id")
+    }
+    verified_verdict_count = 0
+    contradicted_verdict_count = 0
+    unassessed_verdict_count = 0
+    not_applicable_verdict_count = 0
+    retracted_verdict_count = 0
+    unrecorded_verification_count = 0
+    seen_verif_jobs = set()
+    for idx_n, n in enumerate(settled_nodes):
         if n.get("status") not in ("SUCCEEDED", "REUSED"):
             continue
+        if n.get("branch_id") in redacted_module_branches:
+            continue
+        jkey = f"job:{n['job_id']}" if n.get("job_id") else f"node:{n.get('node_id') or idx_n}"
+        if jkey in seen_verif_jobs:
+            continue
+        seen_verif_jobs.add(jkey)
         ver = n.get("verification") if isinstance(n.get("verification"), dict) else (
-            n.get("sci_verification_receipt") if isinstance(n.get("sci_verification_receipt"), dict) else {}
+            n.get("sci_verification_receipt") if isinstance(n.get("sci_verification_receipt"), dict) else None
         )
-        verdict = str(ver.get("overall_scientific_verdict") or ver.get("overall_verdict") or "")
+        verdict = str(ver.get("overall_scientific_verdict") or ver.get("overall_verdict") or "") if ver else ""
         if not verdict:
+            unrecorded_verification_count += 1
             continue
         bucket = _verif.verdict_bucket(verdict, retracted=bool(ver.get("retracted")))
         if bucket == "verified":
-            verified_eligible_count += 1
+            verified_verdict_count += 1
         elif bucket == "contradicted":
-            contradicted_verified_count += 1
+            contradicted_verdict_count += 1
         elif bucket == "unassessed":
-            unassessed_verified_count += 1
+            unassessed_verdict_count += 1
+        elif bucket == "not_applicable":
+            not_applicable_verdict_count += 1
+        elif bucket == "retracted":
+            retracted_verdict_count += 1
     explicit_gaps.extend(join_unresolved_reasons)
 
     if new_counterevidence or new_failed_nodes or (failed_only and has_new_evidence):
@@ -1185,12 +1209,15 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             **({"affected_descriptions": affected_descriptions[:6]} if affected_descriptions else {}),
             "evidence_refs": offer_refs[:6],
             "settled_succeeded_count": succeeded_count,
-            "still_valid_succeeded_count": succeeded_count,
-            "verified_eligible_count": verified_eligible_count,
-            "contradicted_verified_count": contradicted_verified_count,
+            "verified_verdict_count": verified_verdict_count,
+            "contradicted_verdict_count": contradicted_verdict_count,
+            "unassessed_verdict_count": unassessed_verdict_count,
+            "not_applicable_verdict_count": not_applicable_verdict_count,
+            "retracted_verdict_count": retracted_verdict_count,
+            "unrecorded_verification_count": unrecorded_verification_count,
             "options": options,
             "reason": (
-                "Counterevidence or execution failure arrived; unaffected succeeded work remains reusable (verify independent verdicts before relying on outputs)."
+                "Counterevidence or execution failure arrived; unaffected succeeded work remains reusable (verify independent verdicts and purpose eligibility before relying on outputs)."
                 if succeeded_count else
                 "Settled work failed or counterevidence arrived; revise strategy or close with bounded conclusion."
             ),
@@ -1230,9 +1257,12 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             "open_hypotheses": len(open_competing),
             "distinguishable_competing_hypotheses": distinguishable_competing_count,
             "settled_succeeded": succeeded_count, "settled_failed": failed_count, "failed_only": failed_only,
-            "verified_eligible_count": verified_eligible_count,
-            "contradicted_verified_count": contradicted_verified_count,
-            "unassessed_verified_count": unassessed_verified_count,
+            "verified_verdict_count": verified_verdict_count,
+            "contradicted_verdict_count": contradicted_verdict_count,
+            "unassessed_verdict_count": unassessed_verdict_count,
+            "not_applicable_verdict_count": not_applicable_verdict_count,
+            "retracted_verdict_count": retracted_verdict_count,
+            "unrecorded_verification_count": unrecorded_verification_count,
             "unexecuted_nodes": unexecuted_nodes[:6], "unexecuted_node_count": len(unexecuted_nodes),
             "conflicting_capabilities": conflicting_caps[:6],
             "has_actionable_delta": bool(changed_items or generative_offers),
@@ -1330,11 +1360,12 @@ def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
     has_decisions = _has("v6_decisions")
     has_modules = _has("v62_modules")
 
-    # Exact task dispatch visibility at `as_of_seq` (`gx.native_input.assigned`).
-    dispatched_tasks = None
+    # Exact task + thread dispatch visibility at `as_of_seq` (`gx.native_input.assigned`).
+    dispatched_pairs = None
+    dispatched_tasks_no_actor = set()
     if has_events:
-        dispatched_tasks = set()
-        ev_sql = "SELECT payload_json FROM events WHERE run_id=? AND kind='gx.native_input.assigned'"
+        dispatched_pairs = set()
+        ev_sql = "SELECT actor, payload_json FROM events WHERE run_id=? AND kind='gx.native_input.assigned'"
         ev_params = [run_id]
         if as_of_seq is not None:
             ev_sql += " AND event_id<=?"
@@ -1346,7 +1377,11 @@ def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
                 continue
             tid = p.get("task_id")
             if isinstance(tid, str) and tid:
-                dispatched_tasks.add(tid)
+                actor = str(erow["actor"] or "").strip()
+                if actor:
+                    dispatched_pairs.add((tid, actor))
+                else:
+                    dispatched_tasks_no_actor.add(tid)
 
     roots_by_task = defaultdict(list)
     if has_roots:
@@ -1355,8 +1390,10 @@ def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
             (run_id,),
         ):
             tid = rrow["task_id"]
-            if dispatched_tasks is not None and tid not in dispatched_tasks:
-                continue
+            thid = str(rrow["thread_id"] or "").strip()
+            if dispatched_pairs is not None:
+                if (tid, thid) not in dispatched_pairs and tid not in dispatched_tasks_no_actor:
+                    continue
             roots_by_task[tid].append(dict(rrow))
 
     # Committed decisions per task strictly `<= as_of_seq` (adopted / maintained only; never rejected).
@@ -1496,10 +1533,10 @@ def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
 
         delivered_here = []
         seen_deliv_keys = set()
-        for rrow in dispatched_roots:
+        for rrow in reversed(dispatched_roots):
             deliv_dd = _extract_delivered_delta(rrow.get("brief"))
             deliv_list = [o for o in ((deliv_dd or {}).get("generative_offers") or ()) if isinstance(o, dict)]
-            dkey = (cref, str(rrow.get("thread_id") or tid))
+            dkey = (cref, str(tid))
             if dkey in seen_deliv_keys:
                 continue
             seen_deliv_keys.add(dkey)

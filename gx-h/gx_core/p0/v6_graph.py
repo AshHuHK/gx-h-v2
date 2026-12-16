@@ -133,13 +133,27 @@ def require_cancellable(conn, run_id, node_id):
 
 def _aliases(operations, request_key):
     aliases = {}
-    for op in operations:
+    for idx, op in enumerate(operations):
         target = {"open_branch": "branch", "add_node": "node", "open_intent": "intent"}.get(op["op"])
         if not target:
             continue
-        local = op[target]
-        if not local.startswith("local:") or not local[6:].strip() or local in aliases:
-            raise SchemaInvalid("New graph subjects require distinct local: names")
+        local = op.get(target)
+        pub_field = f"ops[{idx}].{target}"
+        if not isinstance(local, str) or not local.strip():
+            raise SchemaInvalid(
+                "New graph subjects require a nonempty local: name",
+                details={"field": pub_field, "public_field": pub_field, "reason": "missing_local_subject_name"},
+            )
+        if not local.startswith("local:") or not local[6:].strip():
+            raise SchemaInvalid(
+                "New graph subjects require a local:<name> identifier",
+                details={"field": pub_field, "public_field": pub_field, "reason": "invalid_local_subject_name"},
+            )
+        if local in aliases:
+            raise SchemaInvalid(
+                "New graph subjects require distinct local: names",
+                details={"field": pub_field, "public_field": pub_field, "reason": "duplicate_local_subject_name"},
+            )
         aliases[local] = f"{target}_" + ids.sha256_of_obj([request_key, local])[:32]
     return aliases
 

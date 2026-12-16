@@ -799,11 +799,34 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
         and (gv is None or c.get("goal_version") is None or c.get("goal_version") == gv)
     ]
 
-    changed_items, affected_hids, affected_qids = [], [], []
+    changed_items, affected_hids, affected_descriptions, affected_qids = [], [], [], []
+    known_branch_ids = {
+        str(br.get("branch_id") or br.get("branch"))
+        for br in (snap.get("branches") or ())
+        if isinstance(br, dict) and (br.get("branch_id") or br.get("branch"))
+    }
 
     def _note(target, val):
         if isinstance(val, str) and val and val not in target:
             target.append(val)
+
+    def _note_structured_hyp_refs(record):
+        if not isinstance(record, dict):
+            return
+        for raw_hr in (
+            ([record["hypothesis_ref"]] if record.get("hypothesis_ref") is not None else [])
+            + list(record.get("hypothesis_refs") or ())
+        ):
+            try:
+                hid, rev = object_envelope.parse_hypothesis_ref(raw_hr)
+                _note(affected_hids, f"{hid}@{rev}")
+            except Exception:
+                pass
+        _note(affected_hids, record.get("branch_id"))
+        for candidate_key in ("subject_ref", "affected_object"):
+            val = record.get(candidate_key)
+            if isinstance(val, str) and val in known_branch_ids:
+                _note(affected_hids, val)
 
     for ch in changes:
         for hit in ch.get("branch_watches") or ():
@@ -839,10 +862,11 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             if isinstance(ce.get(fk), str) and ce[fk]:
                 seen_flag_ids.add(ce[fk])
         new_counterevidence = True
-        _note(affected_hids, ce.get("affected_object"))
+        _note_structured_hyp_refs(ce)
+        _note(affected_descriptions, ce.get("affected_object"))
         changed_items.append({
             "priority": 0, "kind": "counterevidence", "event_id": ev_id,
-            **{k: ce[k] for k in ("flag_ref", "report_ref", "fingerprint", "affected_object") if ce.get(k)},
+            **{k: ce[k] for k in ("flag_ref", "report_ref", "fingerprint", "affected_object", "hypothesis_refs") if ce.get(k)},
             "evidence_refs": vis_ce_refs,
             "reason": str(ce.get("summary") or "Substantive counterevidence arrived")[:180],
         })
@@ -862,16 +886,18 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
                 continue
             seen_flag_ids.update(flag_aliases)
             new_counterevidence = True
-            _note(affected_hids, ch.get("affected_object") or ch.get("subject_ref"))
+            _note_structured_hyp_refs(ch)
+            _note(affected_descriptions, ch.get("affected_object"))
             changed_items.append({
                 "priority": 0, "kind": "counterevidence", "event_id": ev_id,
-                **{k: ch[k] for k in ("flag_ref", "fingerprint", "subject_ref", "affected_object") if ch.get(k)},
+                **{k: ch[k] for k in ("flag_ref", "fingerprint", "subject_ref", "affected_object", "hypothesis_refs") if ch.get(k)},
                 "evidence_refs": _vis_refs([ch.get("flag_ref"), ch.get("subject_ref")]),
                 "reason": str(ch.get("summary") or ch.get("reason") or ev)[:180],
             })
         elif ev in {"evidence.withdrawal.observed", "v62.module.invalidated"}:
             new_counterevidence = True
-            _note(affected_hids, ch.get("affected_object") or ch.get("subject_ref"))
+            _note_structured_hyp_refs(ch)
+            _note(affected_descriptions, ch.get("affected_object"))
             changed_items.append({
                 "priority": 0, "kind": "withdrawal" if ev == "evidence.withdrawal.observed" else "counterevidence",
                 "event_id": ev_id,
@@ -883,12 +909,13 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             crit = ch.get("critical_counterevidence")
             direction = str(ch.get("direction") or "").lower()
             is_adverse = (crit is True) or (crit is not False and direction in _ADVERSE_DIRECTIONS)
-            target_hid = ch.get("claim_revision_id") or ch.get("claim_ref") or ch.get("affected_object") or ch.get("subject_ref")
+            target_hid = ch.get("claim_revision_id") or ch.get("claim_ref")
             if is_adverse:
                 critical_reassessment = True
                 new_counterevidence = True
-                _note(affected_hids, ch.get("affected_object") or ch.get("subject_ref"))
+                _note_structured_hyp_refs(ch)
                 _note(affected_hids, target_hid)
+                _note(affected_descriptions, ch.get("affected_object"))
                 changed_items.append({
                     "priority": 0, "kind": "counterevidence", "event_id": ev_id,
                     **{k: ch[k] for k in ("claim_ref", "claim_revision_id", "subject_ref", "affected_object", "direction") if ch.get(k)},
@@ -958,7 +985,11 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             eq_refutations.append(eq)
         for eq in eq_refutations:
             new_counterevidence = True
-            _note(affected_hids, eq.get("affected_object") or eq.get("node_id"))
+            _note_structured_hyp_refs(eq)
+            eq_node = eq.get("node_id")
+            if eq_node and eq_node in nodes_by_id:
+                _note(affected_hids, nodes_by_id[eq_node].get("branch_id"))
+            _note(affected_descriptions, eq.get("affected_object"))
             changed_items.append({
                 "priority": 0, "kind": "observation_refutation",
                 **{k: eq[k] for k in ("node_id", "equivalent_to", "current_status") if eq.get(k)},
@@ -1082,6 +1113,27 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
         h for h in hyp_sec.get("active_hypotheses") or ()
         if object_envelope._is_open_competing_hypothesis(h)
     ]
+    # Distinguish genuinely competing explanations (opposing predictions/directions or shared question_id
+    # with explicit discriminating relation) from merely coexisting open hypotheses/branches.
+    open_branch_specs = {}
+    for br in snap.get("branches") or ():
+        if isinstance(br, dict) and (bid := br.get("branch_id") or br.get("branch")):
+            open_branch_specs[str(bid)] = br.get("spec") if isinstance(br.get("spec"), dict) else br
+    has_explicit_discrimination = False
+    if len(open_competing) >= 2:
+        obs_by_open = [h.get("observable") for h in open_competing if isinstance(h.get("observable"), str) and h.get("observable")]
+        dirs_by_open = {str(h.get("direction") or "").lower() for h in open_competing if h.get("direction")}
+        if (obs_by_open and len(obs_by_open) >= 2 and len(set(obs_by_open)) < len(obs_by_open)) or (
+            dirs_by_open & {"supported", "supports"} and dirs_by_open & _ADVERSE_DIRECTIONS
+        ):
+            has_explicit_discrimination = True
+        elif affected_qids and any(
+            isinstance(open_branch_specs.get(str(h.get("branch_id") or h.get("id") or "")), dict)
+            and open_branch_specs[str(h.get("branch_id") or h.get("id") or "")].get("discriminating_observation")
+            for h in open_competing
+        ):
+            has_explicit_discrimination = True
+    distinguishable_competing_count = len(open_competing) if has_explicit_discrimination else 0
     changed_items.sort(key=lambda r: (int(r.get("priority", 2)), int(r.get("event_id") or 0)))
 
     # Restrained, factual, strictly non-blocking generative offers (never nag on sufficient all-success).
@@ -1099,6 +1151,25 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
     succeeded_count = sum(1 for n in settled_nodes if n.get("status") in ("SUCCEEDED", "REUSED"))
     failed_count = sum(1 for n in settled_nodes if n.get("status") == "FAILED")
     failed_only = bool(settled_nodes) and failed_count == len(settled_nodes)
+    # Separate technical execution success from verified scientific eligibility whenever receipts exist.
+    verified_eligible_count = 0
+    contradicted_verified_count = 0
+    unassessed_verified_count = 0
+    for n in settled_nodes:
+        if n.get("status") not in ("SUCCEEDED", "REUSED"):
+            continue
+        ver = n.get("verification") if isinstance(n.get("verification"), dict) else (
+            n.get("sci_verification_receipt") if isinstance(n.get("sci_verification_receipt"), dict) else {}
+        )
+        verdict = str(ver.get("overall_scientific_verdict") or ver.get("overall_verdict") or "")
+        if not verdict or ver.get("retracted"):
+            continue
+        if verdict in ("VERIFIED", "BACKBONE_ONLY_VERIFIED"):
+            verified_eligible_count += 1
+        elif verdict in ("CONTRADICTED", "REJECTED"):
+            contradicted_verified_count += 1
+        elif verdict == "UNASSESSED":
+            unassessed_verified_count += 1
     explicit_gaps.extend(join_unresolved_reasons)
 
     if new_counterevidence or new_failed_nodes or (failed_only and has_new_evidence):
@@ -1108,10 +1179,16 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             options.insert(1, "delegate_targeted_check_via_gx_open_module")
         generative_offers.append({
             "kind": "reassess_after_adverse_or_failure", "non_blocking": True,
-            "affected_hypothesis_ids": affected_hids[:6], "evidence_refs": offer_refs[:6],
-            "still_valid_succeeded_count": succeeded_count, "options": options,
+            "affected_hypothesis_ids": affected_hids[:6],
+            **({"affected_descriptions": affected_descriptions[:6]} if affected_descriptions else {}),
+            "evidence_refs": offer_refs[:6],
+            "settled_succeeded_count": succeeded_count,
+            "still_valid_succeeded_count": succeeded_count,
+            "verified_eligible_count": verified_eligible_count,
+            "contradicted_verified_count": contradicted_verified_count,
+            "options": options,
             "reason": (
-                "Counterevidence or execution failure arrived; unaffected succeeded results remain valid."
+                "Counterevidence or execution failure arrived; unaffected succeeded work remains reusable (verify independent verdicts before relying on outputs)."
                 if succeeded_count else
                 "Settled work failed or counterevidence arrived; revise strategy or close with bounded conclusion."
             ),
@@ -1119,8 +1196,10 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
     elif has_new_evidence and (explicit_gaps or len(open_competing) >= 2):
         offer_refs = _vis_refs([r for item in changed_items for r in item.get("evidence_refs", ())])
         reasons = []
-        if len(open_competing) >= 2:
-            reasons.append(f"{len(open_competing)} open competing explanations remain distinguishable")
+        if distinguishable_competing_count >= 2:
+            reasons.append(f"{distinguishable_competing_count} open competing explanations remain distinguishable")
+        elif len(open_competing) >= 2:
+            reasons.append(f"{len(open_competing)} open hypotheses/branches remain active (no explicit discriminating relation recorded)")
         if explicit_gaps:
             reasons.append(f"{len(explicit_gaps)} explicit open gap(s) recorded")
         if new_resolved_joins:
@@ -1132,19 +1211,26 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
         generative_offers.append({
             "kind": "discriminate_or_expand", "non_blocking": True,
             "question_ids": affected_qids[:4], "affected_hypothesis_ids": comp_ids,
+            **({"affected_descriptions": affected_descriptions[:6]} if affected_descriptions else {}),
             "evidence_refs": offer_refs[:6], "why_unresolved": "; ".join(reasons), "options": options,
         })
 
     return {
         "since_cursor": base_cursor, "through_cursor": through_cursor, "goal_version": gv,
         "changed_items": changed_items, "affected_hypothesis_ids": affected_hids,
+        **({"affected_descriptions": affected_descriptions} if affected_descriptions else {}),
         "affected_question_ids": affected_qids, "generative_offers": generative_offers,
         "summary": {
             "changed_count": len(changed_items),
             "counterevidence_count": sum(1 for item in changed_items if item.get("priority") == 0),
             "critical_counterevidence_observed": bool(critical_reassessment or new_counterevidence),
             "open_competing_hypotheses": len(open_competing),
+            "open_hypotheses": len(open_competing),
+            "distinguishable_competing_hypotheses": distinguishable_competing_count,
             "settled_succeeded": succeeded_count, "settled_failed": failed_count, "failed_only": failed_only,
+            "verified_eligible_count": verified_eligible_count,
+            "contradicted_verified_count": contradicted_verified_count,
+            "unassessed_verified_count": unassessed_verified_count,
             "unexecuted_nodes": unexecuted_nodes[:6], "unexecuted_node_count": len(unexecuted_nodes),
             "conflicting_capabilities": conflicting_caps[:6],
             "has_actionable_delta": bool(changed_items or generative_offers),
@@ -1152,8 +1238,16 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
     }
 
 
+LEGACY_ADVISORIES_DEPRECATION_TARGET = "step8/8b"
+
+
 def legacy_advisories_from_delta(brief, delta, *, prev_brief=None):
-    """Derive backward-compatible non-blocking advisories from ``decision_delta`` facts."""
+    """DEPRECATED (exit target: ``step8/8b``): derive legacy advisories from ``decision_delta``.
+
+    Removal gate in ``step8/8b``: remove active-path call in ``v6_goal.py`` once active consumers
+    migrate to ``decision_delta.generative_offers`` with trim and legacy replay equivalence verified,
+    then delete this function once the last frozen reader retires.
+    """
     summary = (delta or {}).get("summary") or {}
     budget = brief.get("budget") or {}
     lim, avail = budget.get("limits") or {}, budget.get("available") or {}
@@ -1189,3 +1283,150 @@ def legacy_advisories_from_delta(brief, delta, *, prev_brief=None):
             ),
         }
     return out
+
+
+def _extract_delivered_delta(brief_text):
+    """Parse delivered `decision_delta` from a root's prompt text without mutating any records."""
+    if not isinstance(brief_text, str) or not brief_text:
+        return None
+    brace = brief_text.find("{")
+    if brace < 0:
+        return None
+    try:
+        doc = json.loads(brief_text[brace:])
+    except Exception:
+        return None
+    dd = doc.get("decision_delta") if isinstance(doc, dict) else None
+    return dd if isinstance(dd, dict) else None
+
+
+def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
+    """Pure read-only A' telemetry over existing research_contexts, p0_roots, and native tool calls.
+
+    Separately tracks opportunities, generated offers, delivered offers (post-trim), trimmed offers,
+    and traceable adoptions vs unknown attribution — deduplicated by (context_ref, turn_id) and
+    without modifying any sealed context snapshots.
+    """
+    rows = conn.execute(
+        """SELECT c.context_ref, c.snapshot_json, t.task_id
+           FROM research_contexts c
+           LEFT JOIN v6_decision_tasks t ON t.run_id=c.run_id AND t.context_ref=c.context_ref
+           WHERE c.run_id=? ORDER BY c.rowid""",
+        (run_id,),
+    ).fetchall()
+
+    roots_by_task = {}
+    has_roots = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_roots'").fetchone())
+    has_calls = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_v6_native_calls'").fetchone())
+    if has_roots:
+        for rrow in conn.execute(
+            "SELECT task_id, thread_id, brief FROM p0_roots WHERE run_id=? ORDER BY rowid",
+            (run_id,),
+        ):
+            roots_by_task.setdefault(rrow["task_id"], []).append(dict(rrow))
+
+    calls_by_thread = defaultdict(list)
+    if has_calls and has_roots:
+        threads = [r["thread_id"] for rs in roots_by_task.values() for r in rs if r.get("thread_id")]
+        if threads:
+            marks = ",".join("?" for _ in threads)
+            for crow in conn.execute(
+                f"SELECT thread_id, turn_id, request_json FROM p0_v6_native_calls WHERE thread_id IN ({marks}) ORDER BY rowid",
+                threads,
+            ):
+                try:
+                    req = json.loads(crow["request_json"] or "{}")
+                except Exception:
+                    continue
+                tname = req.get("tool") or req.get("name") or ""
+                if tname:
+                    calls_by_thread[crow["thread_id"]].append((crow["turn_id"], str(tname)))
+
+    contexts_total = 0
+    contexts_with_delta = 0
+    opportunity_count = 0
+    offers_generated = 0
+    offers_delivered = 0
+    offers_trimmed = 0
+    traceable_adopted = 0
+    unknown_attribution = 0
+    gen_by_kind = defaultdict(int)
+    deliv_by_kind = defaultdict(int)
+    seen_contexts = set()
+
+    for row in rows:
+        cref = str(row["context_ref"])
+        if cref in seen_contexts:
+            continue
+        try:
+            snap = json.loads(row["snapshot_json"] or "{}")
+        except Exception:
+            continue
+        snap_seq = snap.get("snapshot_head_seq")
+        if as_of_seq is not None and type(snap_seq) is int and snap_seq > int(as_of_seq):
+            continue
+        seen_contexts.add(cref)
+        contexts_total += 1
+        dd = snap.get("decision_delta")
+        if not isinstance(dd, dict):
+            continue
+        contexts_with_delta += 1
+        summary = dd.get("summary") if isinstance(dd.get("summary"), dict) else {}
+        gen_offers = [o for o in (dd.get("generative_offers") or ()) if isinstance(o, dict)]
+        if summary.get("has_actionable_delta") or gen_offers:
+            opportunity_count += 1
+        for o in gen_offers:
+            offers_generated += 1
+            gen_by_kind[str(o.get("kind") or "unknown")] += 1
+
+        task_id = row["task_id"]
+        task_roots = roots_by_task.get(task_id, ()) if task_id else ()
+        if not gen_offers:
+            continue
+        if not task_roots:
+            unknown_attribution += len(gen_offers)
+            continue
+
+        # Deduplicate per (context_ref, turn_id) across delivered roots for this context.
+        delivered_here = []
+        seen_deliv_keys = set()
+        turn_tools = set()
+        for rinfo in task_roots:
+            deliv_dd = _extract_delivered_delta(rinfo.get("brief"))
+            deliv_list = [o for o in ((deliv_dd or {}).get("generative_offers") or ()) if isinstance(o, dict)]
+            tid = rinfo.get("thread_id")
+            tcalls = calls_by_thread.get(tid, ())
+            first_turn = tcalls[0][0] if tcalls else (tid or "")
+            dkey = (cref, first_turn)
+            if dkey in seen_deliv_keys:
+                continue
+            seen_deliv_keys.add(dkey)
+            delivered_here.extend(deliv_list)
+            for _turn_id, tname in tcalls:
+                turn_tools.add(tname)
+
+        for o in delivered_here:
+            offers_delivered += 1
+            deliv_by_kind[str(o.get("kind") or "unknown")] += 1
+        trimmed_delta = max(0, len(gen_offers) - len(delivered_here))
+        offers_trimmed += trimmed_delta
+
+        if delivered_here:
+            action_tools = {"gx_decide_revision", "gx_open_module", "gx_close_run"}
+            if turn_tools & action_tools:
+                traceable_adopted += len(delivered_here)
+            else:
+                unknown_attribution += len(delivered_here)
+
+    return {
+        "contexts_total": contexts_total,
+        "contexts_with_delta": contexts_with_delta,
+        "opportunity_count": opportunity_count,
+        "offers_generated": offers_generated,
+        "offers_generated_by_kind": dict(sorted(gen_by_kind.items())),
+        "offers_delivered": offers_delivered,
+        "offers_delivered_by_kind": dict(sorted(deliv_by_kind.items())),
+        "offers_trimmed_out": offers_trimmed,
+        "traceable_adopted": traceable_adopted,
+        "unknown_attribution": unknown_attribution,
+    }

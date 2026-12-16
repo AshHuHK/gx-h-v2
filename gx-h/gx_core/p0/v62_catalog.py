@@ -46,6 +46,23 @@ def _policy(spec):
             **({"explicit_module_calls": True} if spec.get("harness_policy") == harness_policy.VERSION else {})}
 
 
+def profile_outputs_from_manifest(outputs):
+    """Minimal internal output facts for `_fits_profile`, independent of `metric_specs`."""
+    projected = []
+    for item in outputs or ():
+        if not isinstance(item, dict):
+            continue
+        entry = {k: item[k] for k in ("name", "kind", "nature") if isinstance(item.get(k), str)}
+        sources = item.get("source_roles")
+        if isinstance(sources, (list, tuple)):
+            roles = [r for r in sources if isinstance(r, str)]
+            if roles:
+                entry["source_roles"] = roles
+        if entry:
+            projected.append(entry)
+    return projected
+
+
 def card_from_bundle(bundle, pin, *, capability_version=None, metric_contract=False):
     """Single canonical method-card projection from a verified bundle dict and portable digest."""
     method = bundle["manifest"]
@@ -193,7 +210,7 @@ def _release_method_card(cap, declaration, *, harness_root=None, shipped_pins=No
     if with_dependencies:
         from . import catalog_facts
         card["_dependencies"] = catalog_facts.dependencies(method)
-        card["_profile_outputs"] = method["outputs"]
+        card["_profile_outputs"] = profile_outputs_from_manifest(method["outputs"])
     if with_manifest:
         card["_manifest"] = method
     return card
@@ -480,9 +497,8 @@ def _fits_profile(method, profiles):
     inputs = set(method.get("inputs", ()))
     card = method.get("method")
     family = method.get("family") or (card.get("family") if isinstance(card, dict) else None)
-    for output in method.get("_profile_outputs", method.get("outputs", ())):
-        if not isinstance(output, dict):
-            continue
+    raw_outputs = method["_profile_outputs"] if "_profile_outputs" in method else method.get("outputs", ())
+    for output in profile_outputs_from_manifest(raw_outputs):
         for profile in profiles:
             if "output_nature" in profile:
                 # A classified measurement is eligible only with a named scientific output

@@ -1526,7 +1526,41 @@ def flag_counterevidence_tool_spec():
                 "affected_object": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Optional affected sample, candidate, claim, or table identifier.",
+                    "description": "Optional human-readable affected sample, candidate, site, or table description.",
+                },
+                "hypothesis_ref": {
+                    "oneOf": [
+                        {"type": "string", "minLength": 1},
+                        {
+                            "type": "object",
+                            "required": ["hypothesis_id", "revision"],
+                            "additionalProperties": False,
+                            "properties": {
+                                "hypothesis_id": {"type": "string", "minLength": 1},
+                                "revision": {"type": "integer", "minimum": 1},
+                            },
+                        },
+                    ],
+                    "description": "Optional registered hypothesis version '<hypothesis_id>@<revision>' affected by this counterevidence.",
+                },
+                "hypothesis_refs": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "oneOf": [
+                            {"type": "string", "minLength": 1},
+                            {
+                                "type": "object",
+                                "required": ["hypothesis_id", "revision"],
+                                "additionalProperties": False,
+                                "properties": {
+                                    "hypothesis_id": {"type": "string", "minLength": 1},
+                                    "revision": {"type": "integer", "minimum": 1},
+                                },
+                            },
+                        ]
+                    },
+                    "description": "Optional list of registered hypothesis versions affected by this counterevidence.",
                 },
                 "operation_key": {
                     "type": "string",
@@ -1554,13 +1588,23 @@ def flag_counterevidence(
 
     if not conn.in_transaction:
         raise RuntimeError("Counterevidence registration requires an active transaction")
-    allowed = {"summary", "source_refs", "affected_object", "operation_key"}
+    allowed = {"summary", "source_refs", "affected_object", "hypothesis_ref", "hypothesis_refs", "operation_key"}
     if not isinstance(args, dict) or (set(args) - allowed):
-        raise SchemaInvalid("gx_flag_counterevidence accepts summary, source_refs, optional affected_object and operation_key")
+        raise SchemaInvalid(
+            "gx_flag_counterevidence accepts summary, source_refs, optional affected_object, "
+            "hypothesis_ref(s) and operation_key"
+        )
     summary = args.get("summary")
     source_refs = args.get("source_refs")
     affected_object = args.get("affected_object")
     operation_key = args.get("operation_key")
+    raw_hyp_refs = []
+    if args.get("hypothesis_ref") is not None:
+        raw_hyp_refs.append(("hypothesis_ref", args["hypothesis_ref"]))
+    if args.get("hypothesis_refs") is not None:
+        if not isinstance(args["hypothesis_refs"], list) or not args["hypothesis_refs"]:
+            raise SchemaInvalid("hypothesis_refs must be a nonempty list when provided")
+        raw_hyp_refs.extend(("hypothesis_refs", item) for item in args["hypothesis_refs"])
     if not isinstance(summary, str) or not summary.strip():
         raise SchemaInvalid("summary must be a nonempty string")
     if not _strings(source_refs) or not source_refs:
@@ -1573,6 +1617,26 @@ def flag_counterevidence(
     affected_object = affected_object.strip() if isinstance(affected_object, str) else None
     operation_key = operation_key.strip() if isinstance(operation_key, str) else None
     unique_refs = list(dict.fromkeys(r.strip() for r in source_refs))
+
+    linked_hyp_refs = []
+    if raw_hyp_refs:
+        from . import object_envelope
+        seen_hr = set()
+        for field_name, raw_hr in raw_hyp_refs:
+            hid, rev = object_envelope.parse_hypothesis_ref(raw_hr, field=field_name)
+            exists = conn.execute(
+                "SELECT 1 FROM hypotheses h JOIN hypothesis_revisions r USING(hypothesis_id) "
+                "WHERE h.run_id=? AND h.hypothesis_id=? AND r.revision=?",
+                (run_id, hid, rev),
+            ).fetchone()
+            if exists is None:
+                raise ScopeDenied(
+                    f"Referenced hypothesis version {hid}@{rev} does not exist in this run",
+                    details={"field": field_name, "reason": "unknown_hypothesis_ref", "hypothesis_ref": f"{hid}@{rev}"},
+                )
+            if (hid, rev) not in seen_hr:
+                seen_hr.add((hid, rev))
+                linked_hyp_refs.append({"hypothesis_id": hid, "revision": rev})
 
     assets = ArtifactService(conn)
     source_shas = {}
@@ -1648,6 +1712,7 @@ def flag_counterevidence(
         "source_refs": unique_refs,
         "source_shas": source_shas,
         **({"affected_object": affected_object} if affected_object else {}),
+        **({"hypothesis_refs": linked_hyp_refs} if linked_hyp_refs else {}),
         **({"operation_key": operation_key} if operation_key else {}),
         "origin_kind": actor_kind,
         "actor_thread_id": actor_thread_id,
@@ -1692,6 +1757,7 @@ def flag_counterevidence(
         "summary": summary,
         "source_refs": unique_refs,
         **({"affected_object": affected_object} if affected_object else {}),
+        **({"hypothesis_refs": linked_hyp_refs} if linked_hyp_refs else {}),
         "target_scopes": target_scopes,
         "direct_to_lead": True,
     }
@@ -1970,17 +2036,26 @@ def substantive_counterevidence(conn, run_id, *, scope="run", goal_version=None,
     merged = {}
     order = []
 
-    def _add_item(dedup_key, *, summary, source_refs, affected_object, origin_kind, source_entry, event_id):
+    def _add_item(
+        dedup_key, *, summary, source_refs, affected_object, origin_kind, source_entry, event_id, hypothesis_refs=None
+    ):
         def _source_identity(entry):
             if entry.get("actor_id"):
                 return (entry.get("origin_kind"), entry.get("actor_id"))
             return (entry.get("origin_kind"), entry.get("flag_ref"), entry.get("report_ref"))
+
+        norm_hrefs = [
+            {"hypothesis_id": str(h["hypothesis_id"]), "revision": int(h["revision"])}
+            for h in (hypothesis_refs or ())
+            if isinstance(h, dict) and h.get("hypothesis_id") and type(h.get("revision")) is int
+        ]
 
         if dedup_key not in merged:
             merged[dedup_key] = {
                 "summary": summary,
                 "source_refs": list(dict.fromkeys(source_refs)),
                 **({"affected_object": affected_object} if affected_object else {}),
+                **({"hypothesis_refs": norm_hrefs} if norm_hrefs else {}),
                 "origin_kind": origin_kind,
                 "independent_sources": [source_entry],
                 "independent_source_count": 1,
@@ -1996,6 +2071,15 @@ def substantive_counterevidence(conn, run_id, *, scope="run", goal_version=None,
             bucket["source_refs"] = list(dict.fromkeys([*bucket["source_refs"], *source_refs]))
             if affected_object and not bucket.get("affected_object"):
                 bucket["affected_object"] = affected_object
+            if norm_hrefs:
+                existing_hr = list(bucket.get("hypothesis_refs") or ())
+                seen_hr = {(h["hypothesis_id"], h["revision"]) for h in existing_hr}
+                for h in norm_hrefs:
+                    key_hr = (h["hypothesis_id"], h["revision"])
+                    if key_hr not in seen_hr:
+                        seen_hr.add(key_hr)
+                        existing_hr.append(h)
+                bucket["hypothesis_refs"] = existing_hr
             existing_ids = {_source_identity(s) for s in bucket["independent_sources"]}
             sig = _source_identity(source_entry)
             if sig not in existing_ids:
@@ -2032,6 +2116,7 @@ def substantive_counterevidence(conn, run_id, *, scope="run", goal_version=None,
             summary=summary,
             source_refs=srefs,
             affected_object=p.get("affected_object"),
+            hypothesis_refs=p.get("hypothesis_refs"),
             origin_kind=p.get("origin_kind") or "native_subagent",
             source_entry={
                 "origin_kind": p.get("origin_kind") or "native_subagent",

@@ -1608,7 +1608,9 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
             if set(selected) - eligible.keys():
                 raise ScopeDenied("Requested method choices exceed the site, PI or local role grant")
             local_choices = {cap: eligible[cap] for cap in sorted(selected)}
-        if not local_choices and "gx_select_capability" in available_tools:
+        if local_choices and "gx_select_capability" not in available_tools:
+            available_tools.append("gx_select_capability")
+        elif not local_choices and "gx_select_capability" in available_tools:
             available_tools.remove("gx_select_capability")
 
     if is_consultation:

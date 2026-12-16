@@ -174,7 +174,7 @@ def _spec(conn, directory, parent, close, mid, text, options):
         "project", "workspace", "budget_profile", "turn_token_budget",
         "research_effort", "research_modules", "module_policy", "branch_delegation", "initial_job_limit",
         "capabilities", "plugins", "max_parallel_roots", "harness_policy",
-        "method_scope_policy", "budget_pool_policy", "pi_method_groups", "report_language",
+        "method_scope_policy", "budget_pool_policy", "report_export_policy", "pi_method_groups", "report_language",
     }}
     # New studies inherit the live workspace budget; the parent bootstrap may predate a funded extension.
     from . import capability_views

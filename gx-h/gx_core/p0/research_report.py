@@ -381,7 +381,70 @@ def _reference_sections(query, originals, facts):
     return references, links
 
 
-def _build_view(conn, rid, directory, invocation, close, query, *, signoff_cursor=None):
+REPORT_EXPORT_POLICY_V2 = "gx.report_export/2"
+
+
+def export_policy_for_run(conn, rid):
+    row = conn.execute(
+        "SELECT json_extract(inputs_json, '$.inputs.report_export_policy') FROM runs WHERE run_id=?",
+        (rid,),
+    ).fetchone()
+    val = row[0] if row else None
+    return str(val) if isinstance(val, str) and val else None
+
+
+def _tool_call_diagnostics(conn, rid):
+    """Summarize failed GX dynamic tool callbacks reusing response_attribution's contract."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_response_tools'").fetchone():
+        return {"total_errors": 0, "stage_claim_failures": 0, "read_source_errors": 0, "by_tool": {}}
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(p0_response_tools)")}
+    diagnostic_col = "diagnostic_json" if "diagnostic_json" in columns else "NULL"
+    source_filter = "AND source IN ('GX', 'GX_UNLINKED')" if "source" in columns else ""
+    key_cols = "thread_id, turn_id, call_id," if {"thread_id", "turn_id", "call_id"} <= columns else "NULL, NULL, rowid,"
+    by_tool = {}
+    total_errors = 0
+    stage_claim_failures = 0
+    read_source_errors = 0
+    seen = set()
+    for row in conn.execute(
+        f"SELECT {key_cols} tool, outcome, {diagnostic_col} FROM p0_response_tools "
+        f"WHERE run_id=? {source_filter} ORDER BY rowid",
+        (rid,),
+    ):
+        key_id = (row[0], row[1], row[2])
+        if key_id in seen:
+            continue
+        seen.add(key_id)
+        tool = str(row[3] or "unknown")
+        outcome = str(row[4] or "")
+        raw_diag = row[5]
+        try:
+            diag = json.loads(raw_diag) if raw_diag else {}
+        except Exception:
+            diag = {}
+        code = str(diag.get("code") or outcome)
+        if not code or code in ("SUCCESS", "ACCEPTED", "OK"):
+            continue
+        field = diag.get("field")
+        reason = diag.get("reason")
+        key = "|".join(str(x or "") for x in (code, field, reason))
+        bucket = by_tool.setdefault(tool, {"total": 0, "details": {}})
+        bucket["total"] += 1
+        bucket["details"][key] = bucket["details"].get(key, 0) + 1
+        total_errors += 1
+        if tool == "gx_stage_claim":
+            stage_claim_failures += 1
+        elif tool == "gx_read_source":
+            read_source_errors += 1
+    return {
+        "total_errors": total_errors,
+        "stage_claim_failures": stage_claim_failures,
+        "read_source_errors": read_source_errors,
+        "by_tool": by_tool,
+    }
+
+
+def _build_view(conn, rid, directory, invocation, close, query, *, signoff_cursor=None, export_policy=None):
     from .intent import read_item
     from .research_evidence import evidence
     from .research_routes import routes
@@ -402,6 +465,36 @@ def _build_view(conn, rid, directory, invocation, close, query, *, signoff_curso
     result = {"schema":"gx.research-result/1", "run_id":rid, "goal":goal, "goal_status":"CLOSED",
               "goal_version":close["goal_version"], "closure":close, "final_decision":final,
               **science, "routes":work, "post_read_actions":actions, "rejected_decisions":rejected, "invocation":invocation}
+    v2_export = (export_policy == REPORT_EXPORT_POLICY_V2)
+    receipt_review_refs = set()
+    if v2_export:
+        result["export_policy"] = REPORT_EXPORT_POLICY_V2
+        from ..jobs import verification
+        node_by_job = {}
+        for nrow in conn.execute(
+            "SELECT node_id, job_id, status FROM v6_nodes WHERE run_id=? AND job_id IS NOT NULL ORDER BY rowid",
+            (rid,),
+        ):
+            jid = str(nrow["job_id"])
+            if nrow["status"] != "REUSED" and jid not in node_by_job:
+                node_by_job[jid] = str(nrow["node_id"])
+        v_states = verification.project_run_verification_states(
+            conn, rid, as_of_seq=query.as_of_seq, check_retraction=True,
+        )
+        for job_entry in result.get("jobs") or ():
+            if not isinstance(job_entry, dict) or not job_entry.get("job_id"):
+                continue
+            jid = str(job_entry["job_id"])
+            if jid in node_by_job and not job_entry.get("node_id"):
+                job_entry["node_id"] = node_by_job[jid]
+            if (st := v_states.get(jid)) is not None:
+                job_entry.update(st.to_sealed_job_fields())
+                if st.applicable and st.receipt_artifact_ref:
+                    receipt_review_refs.add(st.receipt_artifact_ref)
+        from . import object_envelope, v62_rounds
+        result["hypotheses"] = object_envelope.project_hypotheses_for_export(conn, rid, as_of_seq=query.as_of_seq)
+        result["decision_delta_summary"] = v62_rounds.summarize_delta_telemetry(conn, rid, as_of_seq=query.as_of_seq)
+        result["tool_call_diagnostics"] = _tool_call_diagnostics(conn, rid)
     if cer := final.get("closeout_evidence_record"):
         result["closeout_evidence_record"] = cer
         if isinstance(cer.get("execution_summary"), dict):
@@ -576,6 +669,7 @@ def _build_view(conn, rid, directory, invocation, close, query, *, signoff_curso
         material_counts=counts, inventory_summary=result.get("source_inventory_summary", ""),
         measurements=(result.get("evidence_table") or {}).get("rows", []))
     review_refs = set(originals)
+    review_refs.update(receipt_review_refs)
     review_refs.update(fact["ref"] for fact in bound)
     for entry in (enzyme_summary or {}).get("literature_attributions", ()):
         review_refs.update((entry["source_ref"], entry["extraction_ref"], entry["evidence_ref"]))
@@ -635,7 +729,7 @@ def _decision_snapshot(conn, rid, directory, cursor, invocation):
             "formal_report": None, "goal_status": status, "invocation": invocation}
 
 
-def export(conn, rid, directory, invocation, *, as_of_seq=None, report_name: str = "REPORT.md"):
+def export(conn, rid, directory, invocation, *, as_of_seq=None, report_name: str = "REPORT.md", export_policy=None):
     """Export a sealed report or, during closing, the adopted decision at the specified cursor."""
     from ..domain import ids
     import os
@@ -655,11 +749,15 @@ def export(conn, rid, directory, invocation, *, as_of_seq=None, report_name: str
         close = completed_close(conn, rid, as_of_seq=as_of_seq)
         if close is None:
             return _decision_snapshot(conn, rid, directory, as_of_seq, invocation)
+        effective_export_policy = export_policy_for_run(conn, rid) if export_policy is None else export_policy
         version = v621_policy.pinned(conn, rid)
         head = EvidenceQuery(conn, rid, head_seq(conn), version, "LEAD")
         query = EvidenceQuery(conn, rid, close["closed_event"] if as_of_seq is None else as_of_seq, version, "LEAD")
         signoff_cursor = head.as_of_seq if as_of_seq is None else as_of_seq
-        view, original_refs = _build_view(conn, rid, directory, invocation, close, query, signoff_cursor=signoff_cursor)
+        view, original_refs = _build_view(
+            conn, rid, directory, invocation, close, query,
+            signoff_cursor=signoff_cursor, export_policy=effective_export_policy,
+        )
         review_requested = False
         if as_of_seq is None and head.as_of_seq != query.as_of_seq:
             reviews = (source_endorsement(conn, rid, close["closed_event"], ref, as_of_seq=head.as_of_seq,
@@ -667,7 +765,10 @@ def export(conn, rid, directory, invocation, *, as_of_seq=None, report_name: str
                        for ref in original_refs)
             review_requested = any(item["current"] != item["at_close"] for item in reviews)
             if review_requested:
-                view, _ = _build_view(conn, rid, directory, invocation, close, head, signoff_cursor=head.as_of_seq)
+                view, _ = _build_view(
+                    conn, rid, directory, invocation, close, head,
+                    signoff_cursor=head.as_of_seq, export_policy=effective_export_policy,
+                )
         final = view.record["final_decision"]
         translations = [json.loads(row[0]) for row in conn.execute("""SELECT c.value FROM events e,
             json_each(e.payload_json,'$.clauses') c WHERE e.run_id=? AND e.event_id>?

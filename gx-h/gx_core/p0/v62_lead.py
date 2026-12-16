@@ -1008,12 +1008,6 @@ def deliver(conn, brief, limit, *, staged=None):
                         del summary[name]
     if pinned_source and not pin_priority:
         _pack_pinned_header(max_floor=min(room // 4, 8192))
-    if brief.get("capability_summary") and limit < 16384:
-        _pack_capability_summary()
-    if brief.get("effort_guidance") and limit < 16384:
-        packet["effort_guidance"] = brief["effort_guidance"]
-        if _size(packet) > room:
-            packet.pop("effort_guidance", None)
     if dd_orig and not dd_packed:
         packet["decision_delta"] = dd_orig
         if _size(packet) > room:
@@ -1022,6 +1016,12 @@ def deliver(conn, brief, limit, *, staged=None):
         packet["continuity_context"] = brief["continuity_context"]
         if _size(packet) > room:
             _trim_continuity_context(packet, room)
+    if brief.get("capability_summary") and limit < 16384:
+        _pack_capability_summary()
+    if brief.get("effort_guidance") and limit < 16384:
+        packet["effort_guidance"] = brief["effort_guidance"]
+        if _size(packet) > room:
+            packet.pop("effort_guidance", None)
     for report in [*adverse, *ordinary]:
         if report["report_ref"] in placed:
             continue

@@ -90,6 +90,7 @@ def cli_spec(args):
         "intent_items",
         "budget_pool_policy",
         "method_scope_policy",
+        "report_export_policy",
         "disabled_capabilities",
         "paused_capabilities",
         "feature_flags",
@@ -245,6 +246,14 @@ def start(conn, spec, *, run_key, current):
     pool_policy = budget_pool.for_start(spec)
     if pool_policy == budget_pool.POLICY or "budget_pool_policy" in spec:
         inputs["budget_pool_policy"] = pool_policy
+    if "report_export_policy" in spec:
+        export_policy = spec["report_export_policy"]
+        if export_policy not in (None, "gx.report_export/1", "gx.report_export/2"):
+            raise SchemaInvalid("report_export_policy must be gx.report_export/1 or gx.report_export/2")
+        if export_policy:
+            inputs["report_export_policy"] = export_policy
+    elif not spec.get("historical_replay"):
+        inputs["report_export_policy"] = "gx.report_export/2"
     if spec.get("historical_replay"):
         inputs["study_class"] = "historical_replay"
     if research_catalog is not None:
@@ -867,14 +876,24 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
 
     rid = run["run_id"]
     data = store.loads(run, "inputs_json")
+    from . import pi_materials, v621_assignment, v621_policy, v62_sources
     files = [
-        {"name": Path(f["path"]).name, **{k: f.get(k) for k in ("artifact_ref", "sha256", "role")}}
+        {
+            "name": Path(f["path"]).name,
+            **{k: f.get(k) for k in ("artifact_ref", "sha256", "role")},
+            "read_with": v62_sources.material_read_tool(Path(f["path"]).name, origin=f.get("origin")),
+        }
         for f in data["files"]
     ]
-    from . import pi_materials, v621_assignment, v621_policy
     current_policy = data["inputs"].get("evidence_policy") in v621_policy.GOVERNED
     if current_policy:
-        files.extend(v621_assignment.for_lead(conn, rid, goal["goal_version"], cursor))
+        for assigned in v621_assignment.for_lead(conn, rid, goal["goal_version"], cursor):
+            if isinstance(assigned, dict) and "read_with" not in assigned:
+                assigned = {
+                    **assigned,
+                    "read_with": v62_sources.material_read_tool(assigned.get("name"), origin=assigned.get("origin")),
+                }
+            files.append(assigned)
     observations = []
     specs = pi_materials.specifications(conn, rid, goal["goal_version"], "run", cursor=cursor)
     refs = [item["artifact_ref"] for item in (*files, *specs)]

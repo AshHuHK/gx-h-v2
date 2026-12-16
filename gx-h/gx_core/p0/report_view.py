@@ -119,6 +119,7 @@ class VerificationRecord(ViewRecord):
     evaluation_error: dict[str, JsonValue] | None = None
     eligible_member_count: int = 0
     blocked_member_count: int = 0
+    retracted: bool = False
 
 
 class ExecutionLayer(ViewRecord):
@@ -147,6 +148,9 @@ class VerificationLayer(ViewRecord):
     contradicted_count: int = 0
     unassessed_count: int = 0
     not_applicable_count: int = 0
+    retracted_count: int = 0
+    recorded_jobs_count: int = 0
+    unrecorded_jobs_count: int = 0
     has_execution_verification_divergence: bool = False
     sealed_in_document: bool = True
 
@@ -218,16 +222,34 @@ def build_execution_and_verification_layers(
     divergent = any(
         (j := exec_by_job.get(r.job_id)) is not None
         and j.status in ("SUCCEEDED", "REUSED")
+        and (not r.retracted)
         and r.overall_verdict in _DIVERGENT_VERDICTS
         for r in receipts_list
     )
+    recorded_in_exec = sum(1 for jid in exec_by_job if jid in verif_by_job)
+    unrecorded_in_exec = max(0, len(exec_by_job) - recorded_in_exec)
     verif_layer = VerificationLayer(
         receipts=receipts_list,
         scope_corrections=corrections_list,
-        verified_count=sum(1 for r in receipts_list if r.overall_verdict in ("VERIFIED", "BACKBONE_ONLY_VERIFIED")),
-        contradicted_count=sum(1 for r in receipts_list if r.overall_verdict in ("CONTRADICTED", "REJECTED")),
-        unassessed_count=sum(1 for r in receipts_list if r.overall_verdict == "UNASSESSED"),
-        not_applicable_count=sum(1 for r in receipts_list if r.overall_verdict == "NOT_APPLICABLE"),
+        verified_count=sum(
+            1 for r in receipts_list
+            if (not r.retracted) and r.overall_verdict in ("VERIFIED", "BACKBONE_ONLY_VERIFIED")
+        ),
+        contradicted_count=sum(
+            1 for r in receipts_list
+            if (not r.retracted) and r.overall_verdict in ("CONTRADICTED", "REJECTED")
+        ),
+        unassessed_count=sum(
+            1 for r in receipts_list
+            if (not r.retracted) and r.overall_verdict == "UNASSESSED"
+        ),
+        not_applicable_count=sum(
+            1 for r in receipts_list
+            if (not r.retracted) and r.overall_verdict == "NOT_APPLICABLE"
+        ),
+        retracted_count=sum(1 for r in receipts_list if r.retracted),
+        recorded_jobs_count=recorded_in_exec,
+        unrecorded_jobs_count=unrecorded_in_exec,
         has_execution_verification_divergence=divergent,
         sealed_in_document=sealed_in_document,
     )
@@ -239,10 +261,12 @@ def _project_execution_and_verification(
 ) -> tuple[ExecutionLayer, VerificationLayer]:
     """Pure sealed-document projection of Execution and Verification (never queries custody)."""
     exec_by_job: dict[str, ExecutionRecord] = {}
-    verif_by_job: dict[str, VerificationRecord] = {}
-    has_sealed_verification_field = False
+    job_entries: dict[str, dict[str, Any]] = {}
+    eval_by_job: dict[str, dict[str, Any]] = {}
 
-    # 1. Sealed jobs list.
+    # 1. Converge sealed jobs list and evidence_table.evaluation_records per unique job_id FIRST,
+    #    then decode ONCE through `verification.project_recorded_verification` (precedence:
+    #    receipt > evaluation_record > explicit skip; explicit retraction preserved).
     for item in record.get("jobs") or ():
         if not isinstance(item, dict) or not item.get("job_id"):
             continue
@@ -261,36 +285,39 @@ def _project_execution_and_verification(
             node_id=item.get("node_id"),
             output_refs=out_refs,
         )
-        from ..jobs import verification
-        state = verification.project_recorded_verification(
-            job_id=jid,
-            capability=cap,
-            receipt=item.get("sci_verification_receipt"),
-            skip=item.get("verification_skip"),
-        )
-        if state is not None:
-            has_sealed_verification_field = True
-            verif_by_job[jid] = VerificationRecord(**state.to_report_record_kwargs())
+        job_entries[jid] = item
 
-    # 1b. Sealed evidence_table.evaluation_records per-job scientific_receipt.
     ev_table = record.get("evidence_table")
     if isinstance(ev_table, dict):
-        from ..jobs import verification
         for rec in ev_table.get("evaluation_records") or ():
             if not isinstance(rec, dict) or not rec.get("job_id"):
                 continue
             jid = str(rec["job_id"])
-            if jid in verif_by_job:
-                continue
-            cap = str(rec.get("capability") or (exec_by_job[jid].capability if jid in exec_by_job else ""))
-            state = verification.project_recorded_verification(
-                job_id=jid,
-                capability=cap,
-                evaluation_record=rec,
-            )
-            if state is not None:
-                has_sealed_verification_field = True
-                verif_by_job[jid] = VerificationRecord(**state.to_report_record_kwargs())
+            if jid not in eval_by_job:
+                eval_by_job[jid] = rec
+
+    from ..jobs import verification
+    verif_by_job: dict[str, VerificationRecord] = {}
+    has_sealed_verification_field = False
+    ordered_job_ids = list(job_entries.keys()) if job_entries else list(eval_by_job.keys())
+    for jid in ordered_job_ids:
+        item = job_entries.get(jid)
+        ev_rec = eval_by_job.get(jid)
+        cap = (
+            exec_by_job[jid].capability
+            if jid in exec_by_job
+            else str((ev_rec or {}).get("capability") or "")
+        )
+        state = verification.project_recorded_verification(
+            job_id=jid,
+            capability=cap,
+            receipt=item.get("sci_verification_receipt") if item is not None else None,
+            evaluation_record=ev_rec,
+            skip=item.get("verification_skip") if item is not None else None,
+        )
+        if state is not None:
+            has_sealed_verification_field = True
+            verif_by_job[jid] = VerificationRecord(**state.to_report_record_kwargs())
 
     # 1c. Sealed member-level structure_scope_corrections: keep at member granularity,
     # NEVER promote or collapse member corrections into a job-level overall_verdict!

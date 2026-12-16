@@ -311,7 +311,7 @@ def run_jobs_and_receipts_at(
         if settled:
             settled_outcomes[jid] = (cap, outcome)
 
-    # 2. Shared pure verification-state projection (receipts + explicit skips at cursor H).
+    # 2. Shared pure verification-state projection (receipts + explicit skips + cursor-exact retractions at H).
     from ..jobs import verification
     receipts_by_job = {
         jid: state.to_envelope_dict()
@@ -322,6 +322,7 @@ def run_jobs_and_receipts_at(
             settled_outcomes=settled_outcomes,
             published_refs=published_refs,
             as_of_seq=as_of_seq,
+            check_retraction=True,
         ).items()
     }
 
@@ -867,13 +868,22 @@ def _extract_branch_hypothesis_refs(br: Mapping[str, Any]) -> list[dict[str, Any
 def _is_adverse_hypothesis(item: Mapping[str, Any], affected: set[str]) -> bool:
     st = str(item.get("status") or "").upper()
     dr = str(item.get("direction") or "").lower()
-    return (
+    if (
         item.get("id") in affected
+        or item.get("hypothesis_ref") in affected
         or item.get("branch_id") in affected
         or any(b in affected for b in (item.get("branch_ids") or ()))
         or st in {"REFUTED", "CONTRADICTED", "COUNTEREVIDENCE", "DISPROVED"}
         or dr in {"contradicts", "refutes", "adverse", "opposed"}
-    )
+    ):
+        return True
+    for hr in item.get("hypothesis_refs") or ():
+        if isinstance(hr, Mapping) and hr.get("hypothesis_id") and type(hr.get("revision")) is int:
+            if f"{hr['hypothesis_id']}@{hr['revision']}" in affected:
+                return True
+        elif isinstance(hr, str) and hr in affected:
+            return True
+    return False
 
 
 def _is_open_competing_hypothesis(item: Mapping[str, Any]) -> bool:
@@ -949,12 +959,31 @@ def project_hypothesis_brief_section(
     by_rev: dict[tuple[str, int], int] = {}
     covered_branches: set[str] = set()
     brief_map = brief if isinstance(brief, Mapping) else {}
-    affected = {str(x) for x in (priority_ids or ()) if isinstance(x, str) and x}
+    affected: set[str] = set()
+    for x in (priority_ids or ()):
+        if not isinstance(x, str) or not x.strip():
+            continue
+        sx = x.strip()
+        try:
+            hid, rev = parse_hypothesis_ref(sx)
+            affected.add(f"{hid}@{rev}")
+        except Exception:
+            affected.add(sx)
+    # Only extract structured hypothesis/branch links from counterevidence — NEVER free-text affected_object!
     for ce in brief_map.get("substantive_counterevidence") or ():
-        if isinstance(ce, Mapping):
-            for key in ("affected_object", "flag_ref", "report_ref"):
-                if isinstance(ce.get(key), str) and ce[key]:
-                    affected.add(ce[key])
+        if not isinstance(ce, Mapping):
+            continue
+        for raw_hr in (
+            ([ce["hypothesis_ref"]] if ce.get("hypothesis_ref") is not None else [])
+            + list(ce.get("hypothesis_refs") or ())
+        ):
+            try:
+                hid, rev = parse_hypothesis_ref(raw_hr)
+                affected.add(f"{hid}@{rev}")
+            except Exception:
+                pass
+        if isinstance(ce.get("branch_id"), str) and ce["branch_id"].strip():
+            affected.add(ce["branch_id"].strip())
 
     def _upsert(hid: str, status: str, excerpt: str, *, rk: tuple[str, int] | None = None, **extra: Any) -> None:
         if not excerpt or not str(excerpt).strip():
@@ -963,6 +992,8 @@ def project_hypothesis_brief_section(
         if idx is None and hid:
             idx = by_hid.get(hid)
         clean_extra = {k: v for k, v in extra.items() if v not in (None, [], {})}
+        if rk is not None:
+            clean_extra.setdefault("hypothesis_ref", f"{rk[0]}@{rk[1]}")
         if idx is not None:
             existing = entries[idx]
             for k, v in clean_extra.items():
@@ -991,11 +1022,17 @@ def project_hypothesis_brief_section(
         mat = claim.get("maturity") if isinstance(claim.get("maturity"), Mapping) else {}
         pred = (mat.get("registration") or {}).get("prediction") if isinstance(mat.get("registration"), Mapping) else None
         cid, crev = claim.get("hypothesis_id"), claim.get("revision")
+        if (not isinstance(cid, str) or type(crev) is not int) and isinstance(claim.get("hypothesis_ref"), str):
+            try:
+                cid, crev = parse_hypothesis_ref(claim["hypothesis_ref"])
+            except Exception:
+                cid, crev = None, None
+        rk = (str(cid), int(crev)) if isinstance(cid, str) and type(crev) is int else None
         _upsert(
             str(claim.get("claim_revision_id") or claim.get("claim_ref") or cid or ""),
             str(mat.get("stage") or claim.get("level") or "active"),
             str(claim.get("statement") or ""),
-            rk=((str(cid), int(crev)) if isinstance(cid, str) and type(crev) is int else None),
+            rk=rk,
             kind="claim",
             direction=mat.get("direction"),
             observable=(pred.get("observable") if isinstance(pred, Mapping) else None),
@@ -1064,6 +1101,36 @@ def project_hypothesis_brief_section(
                 hypothesis_refs=hrefs,
             )
 
+    # When custody conn is provided, validate cursor-visible versioned hypothesis refs in `affected`
+    # so uncreated/future hypothesis refs never leak priority, and resolve versioned refs to merged IDs.
+    if conn is not None and run_id:
+        valid_revs = set(by_rev.keys())
+        filtered_affected: set[str] = set()
+        for tok in affected:
+            if "@" in tok:
+                try:
+                    hid, rev = parse_hypothesis_ref(tok)
+                except Exception:
+                    filtered_affected.add(tok)
+                    continue
+                if (hid, rev) in valid_revs:
+                    filtered_affected.add(f"{hid}@{rev}")
+                    pos = by_rev[(hid, rev)]
+                    if entries[pos].get("id"):
+                        filtered_affected.add(str(entries[pos]["id"]))
+            else:
+                filtered_affected.add(tok)
+        affected = filtered_affected
+    else:
+        for tok in list(affected):
+            if "@" in tok:
+                try:
+                    hid, rev = parse_hypothesis_ref(tok)
+                except Exception:
+                    continue
+                if (hid, rev) in by_rev and entries[by_rev[(hid, rev)]].get("id"):
+                    affected.add(str(entries[by_rev[(hid, rev)]]["id"]))
+
     all_intents, seen_intents = [], set()
     for route in brief_map.get("research_intents", ()):
         if isinstance(route, Mapping) and not ((rid_i := str(route.get("intent") or route.get("route_intent") or "")) and rid_i in seen_intents):
@@ -1078,6 +1145,166 @@ def project_hypothesis_brief_section(
         entries, priority_ids=affected, max_hypotheses=max_hypotheses,
         intents=all_intents, max_intents=max_intents,
     )
+
+
+def project_hypotheses_for_export(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    as_of_seq: int | None = None,
+) -> list[dict[str, Any]]:
+    """Read-only export projection of registered hypotheses and deduplicated evidence links.
+
+    Preserves immutable revision history (`PROPOSED` etc.) and branch execution status separately
+    from derived evidence standing (never mutating hypothesis records on closeout).
+    """
+    from . import module_hierarchy
+    proj = project_hypotheses(conn, run_id, as_of_seq=as_of_seq, include_shared_branches=True)
+    jobs_at, receipts_at, _nodes_at = run_jobs_and_receipts_at(conn, run_id, as_of_seq=as_of_seq)
+
+    # Map branch_id -> jobs executed on that branch at cursor.
+    branch_jobs: dict[str, list[str]] = {}
+    for nrow in conn.execute(
+        "SELECT node_id, branch_id, job_id FROM v6_nodes WHERE run_id=? AND branch_id IS NOT NULL AND job_id IS NOT NULL ORDER BY rowid",
+        (run_id,),
+    ):
+        jid = str(nrow["job_id"])
+        if jid in jobs_at:
+            branch_jobs.setdefault(str(nrow["branch_id"]), []).append(jid)
+
+    # Collect visible counterevidence flags (direct hypothesis_ref links) at cursor.
+    flag_refs_all: set[str] = set()
+    direct_ce_by_rev: dict[tuple[str, int], list[str]] = {}
+    ce_sql = "SELECT event_id, subject_id, payload_json FROM events WHERE run_id=? AND kind=?"
+    ce_params: list[Any] = [run_id, module_hierarchy.EVENT_COUNTEREVIDENCE_FLAGGED]
+    if as_of_seq is not None:
+        ce_sql += " AND event_id<=?"
+        ce_params.append(int(as_of_seq))
+    ce_sql += " ORDER BY event_id"
+    for row in conn.execute(ce_sql, ce_params):
+        p = json.loads(row["payload_json"] or "{}")
+        fref = str(p.get("flag_ref") or row["subject_id"] or "")
+        if not fref:
+            continue
+        flag_refs_all.add(fref)
+        for hr in p.get("hypothesis_refs") or ():
+            if isinstance(hr, Mapping) and hr.get("hypothesis_id") and type(hr.get("revision")) is int:
+                direct_ce_by_rev.setdefault((str(hr["hypothesis_id"]), int(hr["revision"])), []).append(fref)
+
+    # Deduplicated decision-mediated links: subsequent decisions citing an existing visible flag_ref
+    # in top-level evidence_refs alongside registering/referencing a hypothesis_ref or branch_id.
+    decision_ce_by_rev: dict[tuple[str, int], list[str]] = {}
+    decision_ce_by_branch: dict[str, list[str]] = {}
+    if flag_refs_all:
+        from ..artifacts import ArtifactService
+        assets = ArtifactService(conn)
+        dec_sql = "SELECT decision_ref, receipt_json FROM v6_decisions WHERE run_id=? ORDER BY rowid"
+        for drow in conn.execute(dec_sql, (run_id,)):
+            rec = json.loads(drow["receipt_json"] or "{}")
+            ev_id = rec.get("event_id")
+            if as_of_seq is not None and type(ev_id) is int and ev_id > int(as_of_seq):
+                continue
+            try:
+                dec_doc = assets.read_json(drow["decision_ref"])
+            except Exception:
+                continue
+            cited_flags = [
+                str(r) for r in (dec_doc.get("evidence_refs") or ())
+                if isinstance(r, str) and r in flag_refs_all
+            ]
+            if not cited_flags:
+                continue
+            aliases = rec.get("aliases") if isinstance(rec.get("aliases"), Mapping) else {}
+            for op in dec_doc.get("ops") or ():
+                if not isinstance(op, Mapping):
+                    continue
+                br_raw = op.get("branch")
+                br_id = aliases.get(br_raw, br_raw) if isinstance(br_raw, str) else None
+                if isinstance(br_id, str) and br_id:
+                    decision_ce_by_branch.setdefault(br_id, []).extend(cited_flags)
+                for raw_hr in (
+                    ([op["hypothesis_ref"]] if op.get("hypothesis_ref") is not None else [])
+                    + list(op.get("hypothesis_refs") or ())
+                ):
+                    try:
+                        hid, rev = parse_hypothesis_ref(raw_hr)
+                        decision_ce_by_rev.setdefault((hid, rev), []).extend(cited_flags)
+                    except Exception:
+                        pass
+
+    br_by_rev: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for br in proj.get("branches", ()):
+        for href in br.get("hypothesis_refs") or ():
+            br_by_rev.setdefault((str(href["hypothesis_id"]), int(href["revision"])), []).append(br)
+
+    out: list[dict[str, Any]] = []
+    seen_revs: set[tuple[str, int]] = set()
+    for sh in [*proj.get("structured_hypotheses", ()), *proj.get("pinned_revisions", ())]:
+        rk = (str(sh["hypothesis_id"]), int(sh["head_revision"]))
+        if rk in seen_revs:
+            continue
+        seen_revs.add(rk)
+        doc = sh.get("document") if isinstance(sh.get("document"), Mapping) else {}
+        branches = br_by_rev.get(rk, ())
+        branch_ids = [str(b["branch_id"]) for b in branches if b.get("branch_id")]
+        branch_statuses = {str(b["branch_id"]): str(b.get("status") or "OPEN") for b in branches if b.get("branch_id")}
+
+        linked_ce: list[str] = list(direct_ce_by_rev.get(rk, ()))
+        linked_ce.extend(decision_ce_by_rev.get(rk, ()))
+        for bid in branch_ids:
+            linked_ce.extend(decision_ce_by_branch.get(bid, ()))
+        linked_ce = list(dict.fromkeys(linked_ce))
+
+        ver_counts = {"VERIFIED": 0, "CONTRADICTED": 0, "UNASSESSED": 0, "NOT_APPLICABLE": 0, "RETRACTED": 0}
+        linked_job_ids: list[str] = []
+        for bid in branch_ids:
+            for jid in branch_jobs.get(bid, ()):
+                if jid in linked_job_ids:
+                    continue
+                linked_job_ids.append(jid)
+                rinfo = receipts_at.get(jid)
+                if not rinfo:
+                    continue
+                if rinfo.get("retracted"):
+                    ver_counts["RETRACTED"] += 1
+                else:
+                    v = str(rinfo.get("overall_scientific_verdict") or "")
+                    if v in ("VERIFIED", "BACKBONE_ONLY_VERIFIED"):
+                        ver_counts["VERIFIED"] += 1
+                    elif v in ("CONTRADICTED", "REJECTED"):
+                        ver_counts["CONTRADICTED"] += 1
+                    elif v == "UNASSESSED":
+                        ver_counts["UNASSESSED"] += 1
+                    elif v == "NOT_APPLICABLE":
+                        ver_counts["NOT_APPLICABLE"] += 1
+
+        has_pos = ver_counts["VERIFIED"] > 0
+        has_neg = ver_counts["CONTRADICTED"] > 0 or bool(linked_ce)
+        if has_pos and has_neg:
+            standing = "mixed"
+        elif has_neg:
+            standing = "contradicted"
+        elif has_pos:
+            standing = "supported"
+        elif ver_counts["UNASSESSED"] > 0 or ver_counts["RETRACTED"] > 0:
+            standing = "unassessed"
+        else:
+            standing = "no_linked_evidence"
+
+        out.append({
+            "hypothesis_id": rk[0],
+            "revision": rk[1],
+            "hypothesis_ref": f"{rk[0]}@{rk[1]}",
+            "recorded_status": str(doc.get("status") or doc.get("stage") or "PROPOSED"),
+            "statement": str(doc.get("statement") or doc.get("hypothesis") or ""),
+            "branch_ids": branch_ids,
+            "branch_statuses": branch_statuses,
+            "linked_job_ids": linked_job_ids,
+            "linked_counterevidence_refs": linked_ce,
+            "verification_counts": ver_counts,
+            "derived_evidence_standing": standing,
+        })
+    return out
 
 
 def project_evidence_layers(
@@ -1138,6 +1365,7 @@ def project_evidence_layers(
             evaluation_error=rinfo.get("evaluation_error"),
             eligible_member_count=int(rinfo.get("eligible_member_count") or 0),
             blocked_member_count=int(rinfo.get("blocked_member_count") or 0),
+            retracted=bool(rinfo.get("retracted")),
         )
         for jid, rinfo in receipts_at.items()
     }

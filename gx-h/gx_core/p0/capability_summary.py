@@ -47,7 +47,16 @@ def _goal_text(brief: dict[str, Any], *, focus_text: str = "") -> str:
 
 
 def _goal_words(brief: dict[str, Any], *, focus_text: str = "") -> tuple[str, ...]:
-    return tuple(catalog_index._words(_goal_text(brief, focus_text=focus_text)))
+    avail = []
+    if isinstance(brief.get("catalog_discovery"), dict):
+        avail.extend(brief["catalog_discovery"].get("available_inputs") or ())
+    if not avail:
+        avail.extend(brief.get("materials") or ())
+    ctx = {
+        "question": _goal_text(brief, focus_text=focus_text),
+        "available_inputs": avail,
+    }
+    return tuple(catalog_index._context_words(ctx))
 
 
 def _row_match_score(
@@ -58,7 +67,7 @@ def _row_match_score(
     if not words:
         return 0, 0
     fields = catalog_index._fields(row)
-    matches = catalog_index._match(fields, words)
+    matches = catalog_index._match(fields, words, whole_token_ascii=True)
     if not matches:
         return 0, 0
     score = catalog_index._match_score(row, fields, words, query_text, matches)

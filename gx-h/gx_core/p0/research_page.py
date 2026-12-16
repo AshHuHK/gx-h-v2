@@ -418,12 +418,25 @@ def page(report, *, regions=None):
         if result["final_decision"].get("withheld_readings"):
             lines.append("")
 
+    v2_display = result.get("export_policy") == "gx.report_export/2"
     def present_reference(r):
+        location = json.dumps(r.range_spec, sort_keys=True, ensure_ascii=False)
+        if (
+            v2_display
+            and r.parser_version == "gx.v623.endpoint_compact/1"
+            and isinstance(r.range_spec, dict)
+            and r.range_spec.get("returned_rows") == 0
+            and r.quote is None
+        ):
+            return [
+                f"- {tr('Empty compact-endpoint check', '空页端点查询')} [{r.source_ref} · {r.locator}] · "
+                f"SHA-256 {r.source_sha256} · {r.status} · {r.reason_code} · {r.reader_seat} → {r.recipient_seat} · "
+                f"{r.parser_version} · {location} · {tr('event', '事件')} {r.event_seq}",
+            ]
         label = {"RAW_SPAN": tr("Original passage", "原件段落"), "SUMMARY": tr("Delivered summary", "已送达摘要"),
                  "DOCUMENT": tr("Document reference", "文档引用")}[r.delivery_kind]
         if r.delivery_kind == "RAW_SPAN" and r.quote is None:
             label = tr("Delivered range", "已送达原件范围")
-        location = json.dumps(r.range_spec, sort_keys=True, ensure_ascii=False)
         span = f" · bytes [{r.original_bytes[0]},{r.original_bytes[1]})" if r.original_bytes else ""
         partial = tr(" · partial passage", " · 段落节选") if r.complete_paragraph is False else ""
         return [f"{label} [{r.source_ref} · {r.locator}]{partial}", *([r.quote] if r.quote is not None else []),
@@ -456,7 +469,10 @@ def page(report, *, regions=None):
                               tr("## Original closing analysis and next steps", "## 原始结题说明与后续建议") + " · Lead", ""])
             else:
                 lines.extend([tr("## Analysis and rationale · Lead interpretation", "## 分析与依据 · Lead 解读"), ""])
-            lines.extend([sections.interpretation.conclusion, "", sections.interpretation.rationale, ""])
+            if v2_display and sections.interpretation.conclusion == sections.interpretation.rationale:
+                lines.extend([sections.interpretation.conclusion, ""])
+            else:
+                lines.extend([sections.interpretation.conclusion, "", sections.interpretation.rationale, ""])
             if sections.interpretation.limitations:
                 lines.extend([tr("Limitations", "限定与未决问题"), "", *sections.interpretation.limitations, ""])
 
@@ -562,6 +578,47 @@ def page(report, *, regions=None):
                 f"结算类别 · {sup_cls}。科学结论见 Lead 的结题判断。",
             )
         lines.extend([tr("## Execution and closure", "## 执行与结算"), "", f"- {exec_line}", f"- {sup_line}", ""])
+
+    if v2_display:
+        layers = view.evidence_layers()
+        vlayer = layers.verification
+        total_jobs = len(layers.execution.jobs)
+        if total_jobs or vlayer.receipts:
+            lines.extend([tr("## Independent scientific verification", "## 独立科学核验"), ""])
+            cov_line = tr(
+                f"Recorded coverage: {vlayer.recorded_jobs_count}/{total_jobs} job(s) recorded"
+                + (f", {vlayer.unrecorded_jobs_count} unrecorded/unknown" if vlayer.unrecorded_jobs_count else ""),
+                f"核验覆盖：{vlayer.recorded_jobs_count}/{total_jobs} 项作业已记录"
+                + (f"，{vlayer.unrecorded_jobs_count} 项未记录/未知" if vlayer.unrecorded_jobs_count else ""),
+            )
+            dist_line = tr(
+                f"Verdicts: VERIFIED={vlayer.verified_count}, CONTRADICTED={vlayer.contradicted_count}, "
+                f"UNASSESSED={vlayer.unassessed_count}, NOT_APPLICABLE={vlayer.not_applicable_count}"
+                + (f", RETRACTED={vlayer.retracted_count}" if vlayer.retracted_count else ""),
+                f"核验分布：VERIFIED={vlayer.verified_count}、CONTRADICTED={vlayer.contradicted_count}、"
+                f"UNASSESSED={vlayer.unassessed_count}、NOT_APPLICABLE={vlayer.not_applicable_count}"
+                + (f"、RETRACTED={vlayer.retracted_count}" if vlayer.retracted_count else ""),
+            )
+            lines.extend([f"- {cov_line}", f"- {dist_line}"])
+            if vlayer.has_execution_verification_divergence:
+                lines.append("- " + tr(
+                    "Execution vs verification divergence: one or more succeeded jobs have a CONTRADICTED/REJECTED verification verdict.",
+                    "执行与核验存在分歧：至少一项技术成功的作业在独立核验中被判 CONTRADICTED/REJECTED。",
+                ))
+            if vlayer.receipts:
+                lines.extend([
+                    "",
+                    tr("| Job | Capability | Verdict | Verifier | Receipt |", "| 作业 | 方法 | 独立核验 | 核验器 | 回执 |"),
+                    "|---|---|---|---|---|",
+                ])
+                for rec in vlayer.receipts:
+                    v_txt = f"{rec.overall_verdict} (RETRACTED)" if rec.retracted else rec.overall_verdict
+                    ver_lbl = rec.verifier_id or rec.operator_version or "-"
+                    ref_lbl = rec.receipt_ref or "-"
+                    lines.append(
+                        f"| `{_cell(rec.job_id)}` | {_cell(rec.capability)} | {_cell(v_txt)} | {_cell(ver_lbl)} | `{_cell(ref_lbl)}` |"
+                    )
+            lines.append("")
 
     evaluations = [job for job in result["jobs"] if job.get("recipe_evaluation")]
     if evaluations:

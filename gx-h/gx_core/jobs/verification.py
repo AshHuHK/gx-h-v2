@@ -473,6 +473,7 @@ class VerificationState:
     evaluation_error: dict[str, Any] | None = None
     eligible_member_count: int = 0
     blocked_member_count: int = 0
+    skip_reason: str | None = None
     summary: Mapping[str, Any] = ()  # type: ignore[assignment]
 
     def _common_fields(self) -> dict[str, Any]:
@@ -488,6 +489,7 @@ class VerificationState:
             "evaluation_error": self.evaluation_error,
             "eligible_member_count": self.eligible_member_count,
             "blocked_member_count": self.blocked_member_count,
+            "retracted": self.retracted,
         }
 
     def to_envelope_dict(self) -> dict[str, Any]:
@@ -503,6 +505,39 @@ class VerificationState:
             "overall_verdict": self.overall_verdict,
             "receipt_ref": self.receipt_artifact_ref,
         }
+
+    def to_sealed_job_fields(self) -> dict[str, Any]:
+        """Serialize recorded verification or explicit skip for sealed export (`jobs[]`)."""
+        if self.applicable:
+            rec: dict[str, Any] = {
+                "overall_scientific_verdict": self.overall_verdict,
+                "recorded_verdict": self.recorded_verdict,
+                "artifact_ref": self.receipt_artifact_ref,
+                "sha256": self.receipt_sha256,
+                "verifier_id": self.verifier_id,
+                "verifier_digest": self.verifier_digest,
+                "verifier_scope": self.verifier_scope,
+                "operator_version": self.operator_version,
+                "schema_valid": self.schema_valid,
+                "evaluation_error": self.evaluation_error,
+                "eligible_member_count": self.eligible_member_count,
+                "blocked_member_count": self.blocked_member_count,
+                "retracted": bool(self.retracted),
+            }
+            return {"sci_verification_receipt": rec}
+        skip_doc: dict[str, Any] = {
+            "applicable": False,
+            "operator_version": self.operator_version,
+        }
+        if self.skip_reason is not None:
+            skip_doc["reason"] = self.skip_reason
+        if self.verifier_id is not None:
+            skip_doc["verifier_id"] = self.verifier_id
+        if self.verifier_digest is not None:
+            skip_doc["verifier_digest"] = self.verifier_digest
+        if self.verifier_scope is not None:
+            skip_doc["verifier_scope"] = self.verifier_scope
+        return {"verification_skip": skip_doc}
 
 
 def project_recorded_verification(
@@ -550,10 +585,12 @@ def project_recorded_verification(
         if published_refs is None or not rref or rref in published_refs:
             sv, eval_err = receipt.get("schema_valid"), receipt.get("evaluation_error")
             verdict = str(receipt["overall_scientific_verdict"])
+            rec_v = str(receipt.get("recorded_verdict") or verdict)
+            is_retracted = bool(retracted or receipt.get("retracted"))
             return VerificationState(
                 job_id=job_id, capability=capability,
-                overall_verdict=verdict, recorded_verdict=verdict,
-                applicable=True, retracted=retracted, from_receipt_row=False,
+                overall_verdict=verdict, recorded_verdict=rec_v,
+                applicable=True, retracted=is_retracted, from_receipt_row=False,
                 verifier_id=receipt.get("verifier_id"), verifier_digest=receipt.get("verifier_digest"),
                 verifier_scope=receipt.get("verifier_scope"), operator_version=receipt.get("operator_version"),
                 receipt_artifact_ref=rref, receipt_sha256=receipt.get("sha256"),
@@ -570,10 +607,11 @@ def project_recorded_verification(
         if verdict:
             sv, eval_err = sdict.get("schema_valid"), sdict.get("evaluation_error_detail")
             rec_v = str(srec.get("overall_verdict") or verdict)
+            is_retracted = bool(retracted or srec.get("retracted") or sdict.get("retracted"))
             return VerificationState(
                 job_id=job_id, capability=str(evaluation_record.get("capability") or capability),
                 overall_verdict=str(verdict), recorded_verdict=rec_v,
-                applicable=True, retracted=retracted, from_receipt_row=False,
+                applicable=True, retracted=is_retracted, from_receipt_row=False,
                 verifier_id=sdict.get("verifier_id") or srec.get("verifier_id"),
                 verifier_digest=sdict.get("verifier_digest") or srec.get("verifier_digest"),
                 verifier_scope=sdict.get("verifier_scope") or srec.get("verifier_scope"),
@@ -593,6 +631,7 @@ def project_recorded_verification(
             applicable=False, retracted=False, from_receipt_row=False,
             verifier_id=skip.get("verifier_id"), verifier_digest=skip.get("verifier_digest"),
             verifier_scope=skip.get("verifier_scope"), operator_version=skip.get("operator_version"),
+            skip_reason=skip.get("reason") if isinstance(skip.get("reason"), str) else None,
             summary={},
         )
     return None

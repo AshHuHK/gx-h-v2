@@ -1847,7 +1847,12 @@ def _compact_topics(brief: Mapping[str, Any], *, visible_refs: set[str] | None =
     return items
 
 
-def fit_pinned_handoff_header(header: dict[str, Any], max_bytes: int) -> dict[str, Any]:
+def fit_pinned_handoff_header(
+    header: dict[str, Any],
+    max_bytes: int,
+    *,
+    priority_ids: Iterable[str] = (),
+) -> dict[str, Any]:
     """Shrink a pinned handoff header deterministically to <= max_bytes without ever emptying it."""
     data = json.loads(ids.canonical_json(header))
     if _json_bytes(data) <= max_bytes:
@@ -1919,26 +1924,29 @@ def fit_pinned_handoff_header(header: dict[str, Any], max_bytes: int) -> dict[st
         for item in hyps:
             if isinstance(item, dict):
                 item.pop("kind", None)
+                if item.get("hypothesis_ref") == item.get("id"):
+                    item.pop("hypothesis_ref", None)
+    from . import object_envelope
+    affected = {str(x) for x in (priority_ids or ()) if isinstance(x, str) and x}
     dropped_adverse_hids: list[str] = list(data.get("omitted_counterevidence_hypothesis_ids") or ())
     omitted_hyp_count = int(data.get("omitted_hypotheses_count") or 0)
     while hyps and _json_bytes(data) > max_bytes:
         popped = hyps.pop()
         omitted_hyp_count += 1
-        if isinstance(popped, dict):
-            st = str(popped.get("status") or "").upper()
-            dr = str(popped.get("direction") or "").lower()
-            if (st in {"REFUTED", "CONTRADICTED", "COUNTEREVIDENCE", "DISPROVED"} or dr in {"contradicts", "refutes", "adverse"}) and popped.get("id"):
-                if popped["id"] not in dropped_adverse_hids:
-                    dropped_adverse_hids.append(str(popped["id"]))
-    if omitted_hyp_count:
-        data["omitted_hypotheses_count"] = omitted_hyp_count
-        if _json_bytes(data) > max_bytes:
-            data.pop("omitted_hypotheses_count", None)
+        if isinstance(popped, dict) and object_envelope._is_adverse_hypothesis(popped, affected) and popped.get("id"):
+            if popped["id"] not in dropped_adverse_hids:
+                dropped_adverse_hids.append(str(popped["id"]))
     if dropped_adverse_hids:
         kept_adv: list[str] = []
         for hid in dropped_adverse_hids[:8]:
             kept_adv.append(hid)
             data["omitted_counterevidence_hypothesis_ids"] = kept_adv
+            while hyps and _json_bytes(data) > max_bytes:
+                extra_pop = hyps.pop()
+                omitted_hyp_count += 1
+                if isinstance(extra_pop, dict) and object_envelope._is_adverse_hypothesis(extra_pop, affected) and extra_pop.get("id"):
+                    if extra_pop["id"] not in dropped_adverse_hids:
+                        dropped_adverse_hids.append(str(extra_pop["id"]))
             if _json_bytes(data) > max_bytes:
                 kept_adv.pop()
                 if kept_adv:
@@ -1946,6 +1954,10 @@ def fit_pinned_handoff_header(header: dict[str, Any], max_bytes: int) -> dict[st
                 else:
                     data.pop("omitted_counterevidence_hypothesis_ids", None)
                 break
+    if omitted_hyp_count:
+        data["omitted_hypotheses_count"] = omitted_hyp_count
+        if _json_bytes(data) > max_bytes:
+            data.pop("omitted_hypotheses_count", None)
     return data
 
 
@@ -2065,13 +2077,14 @@ def build_pinned_handoff_header(
                     context_view[ctx_key] = extra_context[ctx_key]
 
     from . import object_envelope
+    delta_priority_ids = list((brief.get("decision_delta") or {}).get("affected_hypothesis_ids") or ())
     hyp_section = (
         dict(hypothesis_section)
         if isinstance(hypothesis_section, Mapping)
         else object_envelope.project_hypothesis_brief_section(
             conn, run_id, as_of_seq=through_cursor, visible_refs=(visible_refs if scope != "run" else None),
             brief=context_view, include_shared_branches=bool(scope.startswith("module:") and brief.get("researcher_handoff") and not own_isolated),
-            priority_ids=list((brief.get("decision_delta") or {}).get("affected_hypothesis_ids") or ()),
+            priority_ids=delta_priority_ids,
         )
     )
     return fit_pinned_handoff_header({
@@ -2087,4 +2100,4 @@ def build_pinned_handoff_header(
         "high_water_topics": _compact_topics(context_view, visible_refs=visible_refs),
         "signed_module_handoffs": signed_handoffs,
         "pinned_evidence_refs": list(dict.fromkeys(pinned_refs)),
-    }, HEADER_MAX_BYTES)
+    }, HEADER_MAX_BYTES, priority_ids=delta_priority_ids)

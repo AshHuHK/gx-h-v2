@@ -365,6 +365,7 @@ def _compile_from_registry(root, directory, packages, catalog, *, include_archiv
                     if legacy and not input_domain.declarations(legacy, None) and hooks and hooks.validate:
                         card["_domain_provider"] = goal._document(package.pin)
                     card["_dependencies"] = catalog_facts.dependencies(method_manifest)
+                    card["_profile_outputs"] = v62_catalog.profile_outputs_from_manifest(method_manifest["outputs"])
                     card["_deployment_files"] = [bundle[k]["path"] for k in ("entry_script", "parser") if bundle.get(k)]
                 except (GxError, KeyError, TypeError, ValueError, OSError):
                     unavailable.append(f"{provider} / {cap}")
@@ -738,6 +739,7 @@ _EQUIVALENTS = (
     ("文獻", "文献", "論文", "论文", "literature", "publication", "paper", "bibliographic"),
     ("全文", "full text", "full-text"),
     ("資料庫", "数据库", "database"),
+    ("時間序列", "时间序列", "時序", "时序", "time series", "time_series", "timeseries", "time-series"),
     ("序列", "sequence"),
     ("工作流", "workflow", "recipe"),
     ("溶劑可及", "溶剂可及", "sasa", "solvent accessible"),
@@ -776,6 +778,7 @@ _GENERIC_TERMS = frozenset(_fold(t) for t in (
     "design", "method", "model", "analysis", "structure", "protein", "data", "search",
     "tool", "filter", "eval", "check", "prep", "score", "run", "prediction", "validation",
     "generation", "screening", "qc", "source", "sources", "record", "records",
+    "spec", "specs",
 ))
 # Non-ASCII alias compounds decomposable into a known concept plus generic suffix
 # (e.g. "环肽设计" = "环肽" + "设计") so phrases like "环肽靶点的设计" keep compound recall
@@ -787,6 +790,7 @@ _SPLIT_CONCEPTS = tuple(
     for i in range(2, len(key) - 1)
     if key[:i] in _ALIASES and key[i:] in _GENERIC_TERMS
 )
+_SPLIT_CONCEPT_KEYS = frozenset(concept for concept, _, _ in _SPLIT_CONCEPTS)
 
 
 def _text(value):
@@ -804,7 +808,24 @@ def _words(query):
     # Preserve raw folded phrases alongside embedded concepts so _match() can recognize
     # card-declared aliases and tags inside unsegmented Chinese questions.
     terms = re.findall(r"[^\W_]+(?:[-_.@][^\W_]+)*", query, flags=re.UNICODE)
-    embedded = [key for key in _ALIASES if not key.isascii() and key in query]
+    non_ascii_hits = [key for key in _ALIASES if not key.isascii() and key in query]
+    # Mask longer non-split compound aliases (e.g. "时间序列", "多序列比对") before emitting
+    # shorter substrings (e.g. "序列") so compound scientific terms do not leak unrelated aliases.
+    non_split_hits = sorted(
+        (key for key in non_ascii_hits if key not in _SPLIT_CONCEPT_KEYS),
+        key=len,
+        reverse=True,
+    )
+    embedded = []
+    for key in non_ascii_hits:
+        longer = [other for other in non_split_hits if len(other) > len(key) and key in other]
+        if longer:
+            masked = query
+            for other in longer:
+                masked = masked.replace(other, " ")
+            if key not in masked:
+                continue
+        embedded.append(key)
     if not query.isascii():
         for concept, prefix, suffix in _SPLIT_CONCEPTS:
             if any(prefix in term and suffix in term for term in terms):
@@ -815,30 +836,42 @@ def _words(query):
 def _context_words(context):
     """Rank against the research question, materials and findings. Opaque object IDs do not describe methods."""
     values = [context.get("question"), context.get("pi_update"), context.get("required_outputs")]
+    role_parts = []
     for item in context.get("available_inputs", ()):
-        values.extend([item.get("name"), item.get("role")])
+        if not isinstance(item, dict):
+            continue
+        for k in ("name", "role"):
+            raw = item.get(k)
+            if isinstance(raw, str) and raw:
+                values.append(raw)
+                stem = raw.rsplit(".", 1)[0] if k == "name" and "." in raw else raw
+                role_parts.extend(p for p in re.split(r"[^a-zA-Z0-9\u4e00-\u9fff]+", stem) if p)
     for update in context.get("updates", ()):
         for message in update.get("researcher_messages", ()):
             values.extend([(message.get("finding") or {}).get("text"), message.get("gaps"), message.get("next_steps")])
-    return _words(_text(values))
+    words = _words(_text([*values, *role_parts]))
+    # Exclude bare numeric list-item digits ("1", "2", "3", "4") from automatic context ranking
+    # without touching explicit user queries in `_words(query)`.
+    return [w for w in words if not w.isdigit()]
 
 
 def _fields(row):
     return {key: _text(row[key]) for key in (
         "reference", "canonical_method_id", "provider", "title", "names", "aliases",
         "capability_tags", "gx_capability_tags", "gx_capability_tags_zh", "collections",
+        "object_tags", "taxonomy_paths",
         "category", "focuses", "purpose", "method", "inputs", "outputs",
         "limitations", "kind", "description", "related_methods", "methods",
         "tools", "source", "cost_class", "units", "id_alignment", "missing_values", "version",
         "training_data_lineage", "provider_binding", "domain",
-        "taxonomy_paths", "object_tags", "eval_card", "workflow_card",
+        "eval_card", "workflow_card",
     ) if row.get(key)}
 
 
 _EXACT_NAME_FIELDS = frozenset({"reference", "canonical_method_id", "provider"})
 _TAG_ALIAS_FIELDS = frozenset({
     "aliases", "names", "title", "capability_tags", "gx_capability_tags",
-    "gx_capability_tags_zh", "collections", "focuses", "category",
+    "gx_capability_tags_zh", "collections", "object_tags", "taxonomy_paths", "focuses", "category",
 })
 
 
@@ -889,30 +922,49 @@ def _declared_phrases(row, keys):
     return out
 
 
-def _match(fields, words):
+def _match(fields, words, *, whole_token_ascii: bool = False):
     hits = {}
     for word in words:
         candidates = _ALIASES.get(word, (word,))
         for key, value in fields.items():
-            if any(candidate in value for candidate in candidates):
+            matched = (
+                any(_whole_token_in(candidate, value) for candidate in candidates)
+                if whole_token_ascii
+                else any(candidate in value for candidate in candidates)
+            )
+            if matched:
                 hits[word] = key
                 break
     # Chinese questions often contain the declared alias or zh tag inside an unsegmented phrase.
-    for tag_field in ("aliases", "gx_capability_tags_zh", "capability_tags"):
+    for tag_field in ("aliases", "gx_capability_tags_zh", "capability_tags", "object_tags", "taxonomy_paths"):
         for alias in re.findall(r"[㐀-鿿]{2,}", fields.get(tag_field, "")):
             if any(alias in word for word in words):
                 hits.setdefault(alias, tag_field)
     return hits
 
 
+def _whole_token_in(candidate: str, value: str) -> bool:
+    if not candidate or not value:
+        return False
+    if candidate.isascii():
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(candidate)}(?![a-z0-9])", value))
+    return candidate in value
+
+
 def _match_score(row, fields, words, query_text, hits):
-    """Tiered term score: exact model/method name > method aliases & capability tags > generic words."""
+    """Tiered term score: exact model/method name > method aliases & capability tags > input roles > whole-token > loose substring."""
     if not words or not hits:
         return 0
     q_norm = _fold(query_text).strip()
     id_tokens = _identifier_tokens(row)
     alias_phrases = set(_declared_phrases(row, ("aliases", "names")))
-    tag_phrases = set(_declared_phrases(row, ("capability_tags", "gx_capability_tags", "gx_capability_tags_zh", "collections")))
+    tag_phrases = set(_declared_phrases(row, ("capability_tags", "gx_capability_tags", "gx_capability_tags_zh", "collections", "object_tags")))
+    input_tokens = set()
+    for inp in row.get("inputs") or ():
+        if isinstance(inp, str) and inp:
+            folded = _fold(inp)
+            input_tokens.add(folded)
+            input_tokens.update(p for p in re.split(r"[^a-z0-9\u4e00-\u9fff]+", folded) if p)
     score = 0
     # Direct exact query match on identifier token, alias, or capability tag.
     if q_norm:
@@ -928,19 +980,28 @@ def _match_score(row, fields, words, query_text, hits):
     for word, field in hits.items():
         candidates = _ALIASES.get(word, (word,))
         generic = word in _GENERIC_TERMS
+        field_val = fields.get(field, "")
+        whole = any(_whole_token_in(c, field_val) for c in candidates)
         if not generic and any(c in id_tokens for c in candidates if c not in _GENERIC_TERMS):
             score += 100
         elif field in _EXACT_NAME_FIELDS and not generic:
-            score += 70
+            score += 70 if whole else 2
         elif field in _TAG_ALIAS_FIELDS:
             if not generic and any(c in alias_phrases for c in candidates):
                 score += 45
             elif not generic and any(c in tag_phrases for c in candidates):
                 score += 40
-            else:
+            elif whole:
                 score += 4 if generic else 25
+            else:
+                score += 2
+        elif not generic and (field == "inputs" or any(c in input_tokens for c in candidates)):
+            score += 20 if whole else 2
         else:
-            score += 1 if generic else 10
+            if not whole:
+                score += 1 if generic else 2
+            else:
+                score += 1 if generic else 10
     return score
 
 
@@ -1950,7 +2011,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             continue
         fields = _fields(row)
         matches = _match(fields, words)
-        context_matches = _match(fields, context_words)
+        context_matches = _match(fields, context_words, whole_token_ascii=True)
         exact = bool(query_text) and _fold(query_text) == fields["reference"]
         if words and not matches and not exact:
             continue
@@ -2029,13 +2090,18 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         if collection_match and subsumed_terms:
             score_hits = {term: field for term, field in matches.items() if term not in subsumed_terms}
         match_score = _match_score(row, fields, words, query_text, score_hits)
+        context_score = (
+            _match_score(row, fields, context_words, "", context_matches)
+            if (not words and context_words and context_matches)
+            else 0
+        )
         ver_order = _version_order(row["reference"])
         family_key = (row["kind"], ver_order[0])
         candidates.append({
             "row": row, "summary": summary, "exact": exact, "missing": missing,
             "domain_fit": domain_fit, "scope_priority": scope_priority, "usable_tier": usable_tier,
             "alias_match": alias_match, "match_score": match_score, "matches": matches,
-            "collection_match": collection_match,
+            "collection_match": collection_match, "context_score": context_score,
             "context_matches": context_matches, "ver_order": ver_order, "family_key": family_key,
         })
     # Collapse to one canonical representative per family before ranking & pagination, reusing
@@ -2067,6 +2133,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         provider = _version_order(row.get("provider"))
         rank = (
             priority,
+            -(0 if words else item["context_score"]),
             -effective_score,
             len(row.get("collections", ())) if item["collection_match"] else 0,
             -sel_weight,

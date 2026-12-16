@@ -27,6 +27,14 @@ LEGACY_PARSER = 'gx.offline.paragraphs.1'
 FORMATS = {'.txt': 'text', '.text': 'text', '.md': 'markdown', '.markdown': 'markdown',
            '.xml': 'jats', '.nxml': 'jats', '.jats': 'jats', '.json': 'json',
            '.pdf': 'pdf', '.htm': 'html', '.html': 'html'}
+
+
+def material_read_tool(name, *, origin=None):
+    """Return the legal read tool for a registered material (matching source-reader format rules)."""
+    fmt = FORMATS.get(Path(str(name or "")).suffix.lower())
+    if not fmt or (fmt == "json" and origin != "JOB_OUTPUT"):
+        return "gx_read_artifact"
+    return "gx_read_source"
 MEDIA = {'text':'text/plain', 'markdown':'text/markdown','jats':'application/xml',
          'pdf':'application/pdf', 'html':'text/html', 'json':'application/json'}
 PAGE = 12

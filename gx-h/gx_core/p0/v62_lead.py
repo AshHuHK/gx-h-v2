@@ -541,6 +541,8 @@ def deliver(conn, brief, limit, *, staged=None):
         ref = ids.new_id("artifact")
     full = {**brief, "full_brief_ref": ref, "evidence_refs": list(dict.fromkeys([*brief["evidence_refs"], ref]))}
     packet = {k: brief[k] for k in ("run_id", "scope", "goal_version", "head", "research_effort")}
+    if "snapshot_head_seq" in brief and brief["snapshot_head_seq"] is not None:
+        packet["snapshot_head_seq"] = brief["snapshot_head_seq"]
     if survey := brief.get("catalog_discovery"):
         packet["catalog_discovery"] = {
             k: survey[k]

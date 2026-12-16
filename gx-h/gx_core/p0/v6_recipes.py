@@ -771,6 +771,14 @@ def _preview_method_resolution(conn, run_id, cap, *, selectable_scope=None):
                             goal_plugins.method(conn, run_id, cap, module_binding=preview_binding),
                             True,
                         )
+            # Declared provider failed to load or verify: keep manifest if available for display,
+            # but report resolved_ok=False so callers see method_validator_unresolved (not no_method_input_validator).
+            try:
+                from . import v624_operations
+                step_manifest = v624_operations._manifest_for_cap(conn, cap, scope_info=selectable_scope)
+            except Exception:
+                step_manifest = None
+            return step_manifest, None, False
         try:
             from . import v624_operations
             step_manifest = v624_operations._manifest_for_cap(conn, cap, scope_info=selectable_scope)

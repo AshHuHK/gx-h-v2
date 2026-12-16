@@ -1836,6 +1836,130 @@ class TestStep8BUnifiedEntryAndScienceLoops(unittest.TestCase):
             {"meter-telemetry-ingest@1": "ready", "meter-energy-balance@1": "enabled"},
         )
 
+    def test_10_r04_compact_delivery_snapshot_head_seq_and_provider_load_failure(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        from gx_core.plugins import loader as plugin_loader
+        from gx_core.p0 import capability_views, roots as p0_roots, v62_catalog, v62_lead, v6_native
+
+        if not STEP8A_MAIN_DB.exists():
+            return
+
+        tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        copy_db = tmp_dir / "gx.db"
+        (tmp_dir / "artifacts").symlink_to(STEP8A_MAIN_DB.parent / "artifacts")
+        src = self.enterContext(closing(sqlite3.connect(f"file:{STEP8A_MAIN_DB}?mode=ro&immutable=1", uri=True)))
+        mem = self.enterContext(closing(sqlite3.connect(str(copy_db))))
+        src.backup(mem)
+        mem.row_factory = sqlite3.Row
+        closed_runs = [r[0] for r in mem.execute("SELECT run_id FROM v6_goals WHERE status='CLOSED' ORDER BY rowid")]
+        arm_a, arm_c = closed_runs[0], closed_runs[1]
+        mat_c = json.loads(mem.execute("SELECT inputs_json FROM runs WHERE run_id=?", (arm_c,)).fetchone()[0])["files"]
+        by_role = {m["role"]: m["artifact_ref"] for m in mat_c}
+        raw_ref, spec_ref = by_role["feeder_delta_readings"], by_role["site_spec_delta"]
+
+        # 1) Provider load failure in selectable-only state keeps preview & reports method_validator_unresolved
+        cand_orig = v6_recipes.visible_candidates(mem, arm_c, as_of_seq=322)[0]
+        mem_unres = self.enterContext(closing(sqlite3.connect(str(tmp_dir / "gx_unres.db"))))
+        src.backup(mem_unres)
+        mem_unres.row_factory = sqlite3.Row
+        mem_unres.execute("DELETE FROM events WHERE run_id=? AND kind=?", (arm_c, capability_views.EVENT))
+        mem_unres.execute("UPDATE v6_goals SET capabilities_json='{}' WHERE run_id=?", (arm_c,))
+        with patch.object(plugin_loader, "bootstrap", side_effect=FileNotFoundError("simulated missing plugin")):
+            inst_unres = v6_recipes.instantiate(
+                mem_unres, arm_c,
+                {"recipe": cand_orig["reference"], "digest": cand_orig["digest"], "branch": "local:unres",
+                 "prefix": "unr", "inputs": {"raw_telemetry": raw_ref, "meter_spec": spec_ref}},
+                as_of_seq=322,
+            )
+        notes_unres = [n for n in inst_unres.get("slot_compatibility_notes") or () if n.get("layer") == "method_validator"]
+        self.assertEqual(
+            {(n["slot"], n["status"], n["reason"]) for n in notes_unres},
+            {
+                ("raw_telemetry", "unknown", "method_validator_unresolved"),
+                ("meter_spec", "unknown", "method_validator_unresolved"),
+            },
+        )
+
+        # 2) Compact delivery packet preserves snapshot_head_seq so full vs compact brief agree across
+        #    a concurrent source-run close boundary (Arm A close moved from 305/306 -> 330/331 via TEMP events).
+        mem.execute("CREATE TEMP TABLE events AS SELECT * FROM main.events")
+        high_ids = [r[0] for r in mem.execute("SELECT event_id FROM temp.events WHERE event_id >= 330 ORDER BY event_id DESC")]
+        for eid in high_ids:
+            mem.execute("UPDATE temp.events SET event_id = ? WHERE event_id = ?", (eid + 2, eid))
+        mem.execute("UPDATE temp.events SET event_id = 330 WHERE event_id = 305 AND run_id = ?", (arm_a,))
+        mem.execute("UPDATE temp.events SET event_id = 331 WHERE event_id = 306 AND run_id = ?", (arm_a,))
+        mem.commit()
+
+        brief_322 = json.loads(
+            mem.execute(
+                "SELECT snapshot_json FROM research_contexts WHERE run_id=? AND event_cursor=322 LIMIT 1",
+                (arm_c,),
+            ).fetchone()[0]
+        )
+
+        def _check_full_vs_compact(snap_seq: int, expected_count: int):
+            from gx_core.artifacts import ArtifactService
+            base_brief = deepcopy(brief_322)
+            base_brief["snapshot_head_seq"] = snap_seq
+            base_brief["goal"] = str(base_brief.get("goal") or "") + (" " * 65536)
+            staged = []
+            with patch.object(ArtifactService, "stage_bytes", return_value={"staged": True}):
+                full_pkt, compact_pkt = v62_lead.deliver(mem, base_brief, limit=65536, staged=staged)
+            self.assertNotEqual(full_pkt, compact_pkt, "Expected compact delivery packet under 65536B limit")
+            self.assertEqual(compact_pkt.get("snapshot_head_seq"), snap_seq)
+
+            if compact_pkt.get("catalog_discovery") and "catalog_discovery" in full_pkt:
+                compact_pkt["catalog_discovery"] = full_pkt["catalog_discovery"]
+
+            full_tools = {t["name"] for t in v6_native.tool_specs(p0_roots.WORKER_TOOLS, brief=full_pkt, conn=mem, run_id=arm_c)}
+            comp_tools = {t["name"] for t in v6_native.tool_specs(p0_roots.WORKER_TOOLS, brief=compact_pkt, conn=mem, run_id=arm_c)}
+            self.assertEqual(full_tools, comp_tools)
+            self.assertEqual(v6_recipes.INSTANTIATE in full_tools, expected_count > 0)
+
+            q_full = [
+                it for it in v62_catalog.query(
+                    mem, arm_c, full_pkt, {"kind": "recipe", "limit": 40},
+                    can_instantiate_recipe=(v6_recipes.INSTANTIATE in full_tools),
+                    available_tools=full_tools,
+                )["items"]
+                if it.get("status") != "reference_only"
+            ]
+            q_comp = [
+                it for it in v62_catalog.query(
+                    mem, arm_c, compact_pkt, {"kind": "recipe", "limit": 40},
+                    can_instantiate_recipe=(v6_recipes.INSTANTIATE in comp_tools),
+                    available_tools=comp_tools,
+                )["items"]
+                if it.get("status") != "reference_only"
+            ]
+            self.assertEqual(len(q_full), expected_count)
+            self.assertEqual([(it["reference"], it["digest"]) for it in q_full], [(it["reference"], it["digest"]) for it in q_comp])
+            return q_comp
+
+        # Before Arm A closes (322 < 330): full and compact BOTH hide gx_instantiate_recipe & show 0 candidates;
+        # instantiate at 322 refuses with recipe_not_found.
+        _check_full_vs_compact(322, 0)
+        with self.assertRaises(SchemaInvalid) as ctx_322:
+            v6_recipes.instantiate(
+                mem, arm_c,
+                {"recipe": cand_orig["reference"], "digest": cand_orig["digest"], "branch": "local:too_early_c",
+                 "prefix": "te", "inputs": {"raw_telemetry": raw_ref, "meter_spec": spec_ref}},
+                as_of_seq=322,
+            )
+        self.assertEqual(ctx_322.exception.details.get("reason"), "recipe_not_found")
+
+        # After Arm A closes (340 > 331): full and compact BOTH expose gx_instantiate_recipe & same 2 candidates,
+        # and instantiate at 340 succeeds!
+        items_340 = _check_full_vs_compact(340, 2)
+        inst_340 = v6_recipes.instantiate(
+            mem, arm_c,
+            {"recipe": items_340[0]["reference"], "digest": items_340[0]["digest"], "branch": "local:after_close",
+             "prefix": "ac", "inputs": {"raw_telemetry": raw_ref, "meter_spec": spec_ref}},
+            as_of_seq=340,
+        )
+        self.assertTrue(inst_340["ops"])
+
 
 if __name__ == "__main__":
     unittest.main()

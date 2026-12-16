@@ -1302,10 +1302,14 @@ def _call(roots, p, original=None):
                 packet = brief(binding)
                 bound_tools = frozenset(json.loads(binding["tool_names_json"] or "[]"))
                 can_instantiate = v6_recipes.INSTANTIATE in bound_tools
-                if packet.get("catalog_discovery") and packet.get("full_brief_ref"):
+                if packet.get("full_brief_ref") and (packet.get("catalog_discovery") or "snapshot_head_seq" not in packet):
                     snapshot, = roots.conn.execute("SELECT c.snapshot_json FROM research_contexts c "
                         "JOIN v6_decision_tasks t USING(context_ref) WHERE t.task_id=?", (row["task_id"],)).fetchone()
-                    packet["catalog_discovery"] = json.loads(snapshot)["catalog_discovery"]
+                    full_snap = json.loads(snapshot)
+                    if packet.get("catalog_discovery") and "catalog_discovery" in full_snap:
+                        packet["catalog_discovery"] = full_snap["catalog_discovery"]
+                    if "snapshot_head_seq" not in packet and full_snap.get("snapshot_head_seq") is not None:
+                        packet["snapshot_head_seq"] = full_snap["snapshot_head_seq"]
                 from . import pi_method_scope
                 wp_policy = pi_method_scope.is_working_plan_policy(roots.conn, roots.run_id)
                 interpret = "pi_method_scope" in args

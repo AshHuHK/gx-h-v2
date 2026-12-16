@@ -1222,8 +1222,7 @@ class TestStep8CIndependentRunCatalogWakeAuth(unittest.TestCase):
             }
 
             with patch.object(gx_config, "HARNESS_ROOT", harness_root), \
-                    patch.object(gx_config, "CONFIG_DIR", config_dir), \
-                    patch("gx_core.p0.v624_operations._manifest_for_cap", return_value=res_manifest):
+                    patch.object(gx_config, "CONFIG_DIR", config_dir):
                 _set_selectable_option(pin_p)
                 card_dp_q = _pub("sel-saved-dpq@1", {"plugin": pin_p, "closure": [pin_q, pin_p, pin_d]})
                 card_dp = _pub("sel-saved-dp@1", {"plugin": pin_p, "closure": [pin_d, pin_p]})
@@ -1231,7 +1230,7 @@ class TestStep8CIndependentRunCatalogWakeAuth(unittest.TestCase):
 
                 # A) Positive control: target catalog has [D, P] (O NOT installed).
                 #    Saved old-batch [Q, P, D] differs ONLY by unrelated root Q -> MUST resolve available,
-                #    emit recipe_decision, and pass formal decision_for(pending_bindings=...)!
+                #    emit recipe_decision, return minimum_budget_limits, and pass formal decision_for!
                 (config_dir / "workflow_packages.json").write_text(
                     json.dumps({"plugins": [dep_d["entry"], prov_p["entry"]], "archived_plugins": []}),
                     encoding="utf-8",
@@ -1244,13 +1243,16 @@ class TestStep8CIndependentRunCatalogWakeAuth(unittest.TestCase):
                     can_instantiate_recipe=True, available_tools=frozenset({v6_recipes.INSTANTIATE}), modern=True,
                 )
                 self.assertTrue(ann_dpq["execution_granted"])
-                ans_dpq = v6_recipes.instantiate(
-                    conn, rid,
-                    {"recipe": card_dp_q["reference"], "digest": card_dp_q["digest"],
-                     "inputs": {"data": mat_ref}, "prefix": "pos", "branch": "local:bpos"},
-                )
+                with patch("gx_core.p0.v624_operations._manifest_for_cap", return_value=res_manifest):
+                    ans_dpq = v6_recipes.instantiate(
+                        conn, rid,
+                        {"recipe": card_dp_q["reference"], "digest": card_dp_q["digest"],
+                         "inputs": {"data": mat_ref}, "prefix": "pos", "branch": "local:bpos"},
+                    )
                 self.assertFalse(ans_dpq.get("preview_only"))
                 self.assertIn("recipe_decision", ans_dpq["ops"][0])
+                self.assertIn("submission", ans_dpq)
+                self.assertIn("minimum_budget_limits", ans_dpq["submission"])
                 pending_dp = {
                     "cap-p@1": {
                         "descriptor": {
@@ -1315,7 +1317,10 @@ class TestStep8CIndependentRunCatalogWakeAuth(unittest.TestCase):
                          "inputs": {"data": mat_ref}, "prefix": "negd", "branch": "local:bnegd"},
                     )
 
-                # D) Unresolved root-only selectable option (missing on disk) -> preview_only, strips recipe_decision!
+                # D) Unresolved root-only selectable option (missing on disk AND unregistered cap, ZERO _manifest_for_cap mock!):
+                #    Catalog promises preview_only; instantiate(branch="local:bunk") MUST NOT crash with CAPABILITY_NOT_APPROVED,
+                #    returns adaptable ops without recipe_decision, flags budget_estimate_unavailable + missing_manifest_capabilities,
+                #    and omits submission / minimum_budget_limits (never counts unknown resources as 0)!
                 _set_selectable_option(unknown_owner)
                 card_unk = _pub("sel-saved-unk@1", {"plugin": unknown_owner, "closure": [unknown_owner, pin_d]})
                 rows_d = catalog_resources.rows_for_kind(conn, rid, brief_h3, "recipe", (), ())
@@ -1328,7 +1333,11 @@ class TestStep8CIndependentRunCatalogWakeAuth(unittest.TestCase):
                 )
                 self.assertTrue(ans_unk["preview_only"])
                 self.assertEqual(ans_unk["provider_equivalence"], "unverified_closure")
+                self.assertTrue(ans_unk["ops"])
                 self.assertNotIn("recipe_decision", ans_unk["ops"][0])
+                self.assertTrue(ans_unk["budget_estimate_unavailable"])
+                self.assertEqual(ans_unk["missing_manifest_capabilities"], ["cap-p@1"])
+                self.assertNotIn("submission", ans_unk)
 
     def test_10_t2_legacy_overview_fallback_refuses_unsynced_inventory_change(self):
         """Codex R01 §3: legacy no-semantic_key overview fallback must not cache stale reply under changed unsynced inventory."""
@@ -1363,6 +1372,153 @@ class TestStep8CIndependentRunCatalogWakeAuth(unittest.TestCase):
                     # Re-querying under same context must NOT replay stale total=0 from legacy fallback!
                     res2 = s.call(lead, "gx_query_catalog", args, "after-unsynced-disk-change")
                     self.assertIn("step8c-unsynced@1", [it["reference"] for it in res2["items"]])
+
+    def test_11_t42_on_demand_selectable_resolution_call_counts_empty_single_and_multi_card(self):
+        """Codex R02 #1: 0 resolutions on empty catalog; 1 card never touches unrelated methods; multi-card reuses index/root."""
+        from gx_core.plugins import static_catalog_index
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            harness_root = root / "harness"
+            install_root = harness_root / "plugins" / "installed"
+            config_dir = root / "config"
+            shutil.copytree(gx_config.CONFIG_DIR, config_dir)
+
+            dep_d = _write_plugin_pkg(install_root, pid="org.test.dep-d", version="1.0.0")
+            prov_p = _write_plugin_pkg(
+                install_root,
+                pid="org.test.prov-p",
+                version="1.0.0",
+                deps=[{"id": "org.test.dep-d", "version": "1.0.0", "optional": False}],
+                cap_name="cap-p@1",
+            )
+            unrel_q = _write_plugin_pkg(install_root, pid="org.test.unrel-q", version="1.0.0", cap_name="cap-q@1")
+            (config_dir / "workflow_packages.json").write_text(
+                json.dumps({"plugins": [dep_d["entry"], prov_p["entry"], unrel_q["entry"]], "archived_plugins": []}),
+                encoding="utf-8",
+            )
+            pin_d, pin_p, pin_q = dep_d["pin"], prov_p["pin"], unrel_q["pin"]
+
+            conn = store.open_store(root / "perf.db")
+            self.addCleanup(conn.close)
+            rid = "run-perf-t42"
+            method_sha = "4" * 64
+            with store.transaction(conn):
+                conn.execute(
+                    "INSERT INTO runs(run_id,project_ref,objective,status,budget_ref,inputs_json,created_at,updated_at) "
+                    "VALUES(?,'p-perf','o-perf','ACTIVE','b-perf','{}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                    (rid,),
+                )
+            mat_ref = ArtifactService(conn).publish_bytes(
+                namespace=rid, kind="run_input", rel_path="in.json",
+                data=b'{"v":1}', run_id=rid, media_type="application/json",
+            ).artifact_ref
+            mat_meta = ArtifactService(conn).describe(mat_ref)
+
+            # Build 40 selectable methods (cap-p@1 + cap-p2@1 sharing prov-p, plus 38 unrelated methods on unrel-q).
+            options = [
+                {
+                    "method": "cap-p@1", "digest": method_sha,
+                    "provider": f"{pin_p['id']}@{pin_p['version']}", "provider_digest": pin_p["sha256"],
+                },
+                {
+                    "method": "cap-p2@1", "digest": method_sha,
+                    "provider": f"{pin_p['id']}@{pin_p['version']}", "provider_digest": pin_p["sha256"],
+                },
+            ] + [
+                {
+                    "method": f"cap-unused-{i}@1", "digest": f"{i:064x}",
+                    "provider": f"{pin_q['id']}@{pin_q['version']}", "provider_digest": pin_q["sha256"],
+                }
+                for i in range(1, 39)
+            ]
+            inputs_payload = {
+                "inputs": {
+                    "p0": True,
+                    "harness_policy": "gx.harness/3",
+                    "capability_catalog": [],
+                    "method_scope": {"capability_options": options},
+                },
+                "files": [{"artifact_ref": mat_ref, "path": "in.json", "sha256": mat_meta["sha256"]}],
+            }
+            with store.transaction(conn):
+                conn.execute("UPDATE runs SET inputs_json=? WHERE run_id=?", (json.dumps(inputs_payload), rid))
+                conn.execute(
+                    "INSERT INTO v6_goals(run_id,goal,goal_version,status,capabilities_json,materials_json,limits_json) "
+                    "VALUES(?,'o-perf',1,'OPEN','{}','[]','{}')",
+                    (rid,),
+                )
+
+            brief_h3 = {"scope": "run", "harness_policy": "gx.harness/3"}
+            with patch.object(gx_config, "HARNESS_ROOT", harness_root), \
+                    patch.object(gx_config, "CONFIG_DIR", config_dir):
+                # 1) Empty recipe catalog with 40 selectable options: ZERO calls to historical_method / load_valid / Catalog!
+                with patch.object(capability_views, "historical_method", side_effect=AssertionError("must not query history")), \
+                        patch.object(static_catalog_index, "load_valid", side_effect=AssertionError("must not load index")), \
+                        patch.object(goal_plugins.Catalog, "current", side_effect=AssertionError("must not scan catalog")):
+                    empty_rows = catalog_resources.rows_for_kind(
+                        conn, rid, brief_h3, "recipe", (), (), current_reading=True, include_references=False
+                    )
+                self.assertEqual(empty_rows, [])
+
+                # Publish 3 cards referencing cap-p@1 and cap-p2@1 (both on the SAME root prov-p, old-batch [Q, P, D]).
+                def _pub_cap(ref_name: str, cap_name: str):
+                    defn = {
+                        "schema": "gx.research-recipe/2",
+                        "reference": ref_name,
+                        "title": ref_name,
+                        "inputs": {"data": {"kind": mat_meta["kind"], "media_type": mat_meta.get("media_type")}},
+                        "steps": [{
+                            "slot": "s1", "capability": cap_name, "method_digest": method_sha,
+                            "parameters": {}, "inputs": [{"input": "data"}],
+                            "outputs": [{"name": "out", "kind": "job_output"}],
+                            "depends_on": [], "question": "q",
+                        }],
+                        "method_pins": {cap_name: method_sha},
+                        "provider_pins": {cap_name: {"plugin": pin_p, "closure": [pin_q, pin_p, pin_d]}},
+                    }
+                    return v6_recipes.publish(conn, rid, defn, {"s1": {"node_id": "n1"}})
+
+                c1 = _pub_cap("perf-rec-1@1", "cap-p@1")
+                _pub_cap("perf-rec-2@1", "cap-p@1")
+                _pub_cap("perf-rec-3@1", "cap-p2@1")
+
+                # 2) Multi-card rows_for_kind: NEVER touches the 38 unrelated methods, loads static index AT MOST ONCE,
+                #    and reuses root prov-p across cap-p@1 & cap-p2@1 (verified at most once per call)!
+                hist_caps = []
+                load_calls = []
+                orig_hist = capability_views.historical_method
+                orig_load = static_catalog_index.load_valid
+                with patch.object(capability_views, "historical_method", side_effect=lambda c, r, cap: (hist_caps.append(cap), orig_hist(c, r, cap))[1]), \
+                        patch.object(static_catalog_index, "load_valid", side_effect=lambda *a, **kw: (load_calls.append(1), orig_load(*a, **kw))[1]):
+                    rows = catalog_resources.rows_for_kind(
+                        conn, rid, brief_h3, "recipe", (), (), current_reading=True, include_references=False
+                    )
+                self.assertEqual(len(rows), 3)
+                self.assertTrue(all(r["status"] == "available" for r in rows))
+                self.assertEqual(set(hist_caps), {"cap-p@1", "cap-p2@1"})
+                self.assertEqual(len(hist_caps), 2)
+                self.assertLessEqual(len(load_calls), 1)
+
+                # 3) Single-card instantiate: resolves ONLY cap-p@1 (NOT cap-p2@1, NOT the 38 unused options),
+                #    and calls load_valid AT MOST ONCE!
+                hist_caps.clear()
+                load_calls.clear()
+                res_manifest = {
+                    "entry": {"argv_template": []},
+                    "resources": {"cpu_threads": 1, "memory_gb": 1, "wall_seconds": 60, "gpu_count": 0},
+                }
+                with patch.object(capability_views, "historical_method", side_effect=lambda c, r, cap: (hist_caps.append(cap), orig_hist(c, r, cap))[1]), \
+                        patch.object(static_catalog_index, "load_valid", side_effect=lambda *a, **kw: (load_calls.append(1), orig_load(*a, **kw))[1]), \
+                        patch("gx_core.p0.v624_operations._manifest_for_cap", return_value=res_manifest):
+                    ans = v6_recipes.instantiate(
+                        conn, rid,
+                        {"recipe": c1["reference"], "digest": c1["digest"],
+                         "inputs": {"data": mat_ref}, "prefix": "p1", "branch": "local:bp1"},
+                    )
+                self.assertFalse(ans.get("preview_only"))
+                self.assertEqual(hist_caps, ["cap-p@1"])
+                self.assertLessEqual(len(load_calls), 1)
 
 
 if __name__ == "__main__":

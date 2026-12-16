@@ -126,22 +126,6 @@ def rows_for_kind(conn, run_id, brief, kind, methods, choices, *, current_readin
     tools = set(brief.get("allowed_tools" if module else "source_tools", ()))
     rows = []
     if kind == "recipe":
-        if not module:
-            if scope_info is None:
-                scope_info = atomic_select.scope_for_run(conn, run_id, scope=brief["scope"])
-            if scope_info is not None:
-                enabled_set = scope_info["enabled"]
-                visible_enabled = [r for r in visible if r["capability_version"] in enabled_set]
-                pins = {r["capability_version"]: r["portable_sha256"] for r in visible_enabled}
-                providers = {r["capability_version"]: v6_recipes.provider_pin(r) for r in visible_enabled}
-                if harness_policy.enabled(brief):
-                    for ref, opt in scope_info["selectable"].items():
-                        pins.setdefault(ref, opt["digest"])
-                        if ref not in providers:
-                            providers[ref] = v6_recipes.selectable_provider_pin(conn, run_id, ref, opt)
-            else:
-                pins = {r["capability_version"]: r["portable_sha256"] for r in visible}
-                providers = {r["capability_version"]: v6_recipes.provider_pin(r) for r in visible}
         all_recipe_cards = list(v6_recipes.cards(conn))
         if harness_policy.enabled(brief):
             snap_seq = brief.get("snapshot_head_seq")
@@ -151,42 +135,77 @@ def rows_for_kind(conn, run_id, brief, kind, methods, choices, *, current_readin
                     conn, run_id, as_of_seq=int(snap_seq) if type(snap_seq) is int else None
                 )
             )
-        for card in all_recipe_cards:
-            if card.get("schema") == "gx.research-recipe/4" and brief.get("harness_policy") != harness_policy.VERSION:
-                continue
-            if "macro" in card and not harness_policy.enabled(brief):
-                continue
-            row = dict(card, category="workflow", purpose=card["title"])
-            if module:
-                # Sub-seats may discover shareable workspace recipes and suggest adoption to the Run Lead,
-                # without granting direct module-level recipe instantiation.
-                if not harness_policy.enabled(brief):
+        if all_recipe_cards:
+            if not module:
+                if scope_info is None:
+                    scope_info = atomic_select.scope_for_run(conn, run_id, scope=brief["scope"])
+                if scope_info is not None:
+                    enabled_set = scope_info["enabled"]
+                    visible_enabled = [r for r in visible if r["capability_version"] in enabled_set]
+                    pins = {r["capability_version"]: r["portable_sha256"] for r in visible_enabled}
+                    providers = {r["capability_version"]: v6_recipes.provider_pin(r) for r in visible_enabled}
+                    selectable_opts = scope_info["selectable"] if harness_policy.enabled(brief) else {}
+                    for ref, opt in selectable_opts.items():
+                        pins.setdefault(ref, opt["digest"])
+                else:
+                    pins = {r["capability_version"]: r["portable_sha256"] for r in visible}
+                    providers = {r["capability_version"]: v6_recipes.provider_pin(r) for r in visible}
+                    selectable_opts = {}
+                resolver_ctx = {}
+                resolved_selectable = {}
+
+                def _provider_for(ref):
+                    if ref in providers:
+                        return providers[ref]
+                    if ref in resolved_selectable:
+                        return resolved_selectable[ref]
+                    if ref in selectable_opts:
+                        resolved_selectable[ref] = v6_recipes.selectable_provider_pin(
+                            conn, run_id, ref, selectable_opts[ref], resolver_ctx=resolver_ctx
+                        )
+                        return resolved_selectable[ref]
+                    return None
+            for card in all_recipe_cards:
+                if card.get("schema") == "gx.research-recipe/4" and brief.get("harness_policy") != harness_policy.VERSION:
                     continue
-                row["status"] = "shareable_suggest_lead"
-                row["execution_granted"] = False
-                row["entry"] = "suggest_to_lead_for_gx_instantiate_recipe"
+                if "macro" in card and not harness_policy.enabled(brief):
+                    continue
+                row = dict(card, category="workflow", purpose=card["title"])
+                if module:
+                    # Sub-seats may discover shareable workspace recipes and suggest adoption to the Run Lead,
+                    # without granting direct module-level recipe instantiation.
+                    if not harness_policy.enabled(brief):
+                        continue
+                    row["status"] = "shareable_suggest_lead"
+                    row["execution_granted"] = False
+                    row["entry"] = "suggest_to_lead_for_gx_instantiate_recipe"
+                    rows.append(row)
+                    continue
+                method_ok = all(pins.get(ref) == value for ref, value in card["method_pins"].items())
+                if method_ok:
+                    pin_states = [
+                        v6_recipes.provider_pin_equivalence(
+                            _provider_for(ref), value, allow_selectable=True, resolver_ctx=resolver_ctx
+                        )
+                        for ref, value in card.get("provider_pins", {}).items()
+                    ]
+                else:
+                    pin_states = []
+                if method_ok and all(state == "equivalent" for state in pin_states):
+                    status = "available"
+                    if "macro" in card:
+                        try:
+                            v6_macro_recipes.require_target(conn, run_id, card["macro"])
+                        except (ScopeDenied, VersionImmutable):
+                            status = "requires_method"
+                elif method_ok and pin_states and all(
+                    state in ("equivalent", "insufficient_evidence") for state in pin_states
+                ):
+                    status = "preview_only"
+                else:
+                    status = "requires_method"
+                row["status"] = status
                 rows.append(row)
-                continue
-            method_ok = all(pins.get(ref) == value for ref, value in card["method_pins"].items())
-            pin_states = [
-                v6_recipes.provider_pin_equivalence(providers.get(ref), value, allow_selectable=True)
-                for ref, value in card.get("provider_pins", {}).items()
-            ]
-            if method_ok and all(state == "equivalent" for state in pin_states):
-                status = "available"
-                if "macro" in card:
-                    try:
-                        v6_macro_recipes.require_target(conn, run_id, card["macro"])
-                    except (ScopeDenied, VersionImmutable):
-                        status = "requires_method"
-            elif method_ok and pin_states and all(
-                state in ("equivalent", "insufficient_evidence") for state in pin_states
-            ):
-                status = "preview_only"
-            else:
-                status = "requires_method"
-            row["status"] = status
-            rows.append(row)
     elif kind == "skill":
         if not module:
             for card in development.skills(conn, run_id):

@@ -318,7 +318,31 @@ def _verified_manifest_deps(key, sha256, *, index_by_key=None, catalog=None):
     return None
 
 
-def provider_pin_equivalence(actual, saved):
+def _cached_static_index(include_archived, resolver_ctx=None):
+    key = ("static_index", bool(include_archived))
+    if resolver_ctx is not None and key in resolver_ctx:
+        return resolver_ctx[key]
+    doc = static_catalog_index.load_valid(config.HARNESS_ROOT, config.CONFIG_DIR, include_archived=bool(include_archived))
+    if resolver_ctx is not None:
+        resolver_ctx[key] = doc
+    return doc
+
+
+def _cached_catalog(saved_digests, *, include_archived=False, resolver_ctx=None):
+    digests = frozenset(saved_digests)
+    key = ("catalog", digests, bool(include_archived))
+    if resolver_ctx is not None and key in resolver_ctx:
+        return resolver_ctx[key]
+    try:
+        cat = Catalog.current(saved_digests=digests, include_archived=bool(include_archived))
+    except (ValueError, OSError):
+        cat = None
+    if resolver_ctx is not None:
+        resolver_ctx[key] = cat
+    return cat
+
+
+def provider_pin_equivalence(actual, saved, *, resolver_ctx=None):
     """Compare two full provider pins (owner + reachable dependency closure).
 
     Returns:
@@ -343,16 +367,13 @@ def provider_pin_equivalence(actual, saved):
     # Historical batch-union compatibility BFS (deletion trigger: retire this block once
     # all active recipe_archive records post-date Step 8C per-root provider_closure freezes).
     all_digests = set(map_a.values()) | set(map_s.values())
-    doc = static_catalog_index.load_valid(config.HARNESS_ROOT, config.CONFIG_DIR, include_archived=True)
+    doc = _cached_static_index(True, resolver_ctx)
     index_by_key = (
         {(p["pin"]["id"], p["pin"]["version"]): p for p in doc["providers"]}
         if isinstance(doc, Mapping) and isinstance(doc.get("providers"), list)
         else None
     )
-    try:
-        cat = Catalog.current(saved_digests=all_digests, include_archived=True)
-    except (ValueError, OSError):
-        cat = None
+    cat = _cached_catalog(all_digests, include_archived=True, resolver_ctx=resolver_ctx)
 
     owner_key = (owner_a[0], owner_a[1])
     queue = [owner_key]
@@ -384,7 +405,7 @@ def provider_pin_equivalence(actual, saved):
     return "equivalent"
 
 
-def resolve_selectable_provider_pin(provider_ref, expected_provider_digest=None):
+def resolve_selectable_provider_pin(provider_ref, expected_provider_digest=None, *, resolver_ctx=None):
     """Resolve the full verified provider pin ({plugin, closure}) that atomic_select will bind for a selectable option.
 
     Uses the exact same active/saved catalog visibility and optional-dependency rule as
@@ -393,17 +414,24 @@ def resolve_selectable_provider_pin(provider_ref, expected_provider_digest=None)
     """
     if not isinstance(provider_ref, str) or "@" not in provider_ref:
         return None
+    norm_digest = expected_provider_digest if isinstance(expected_provider_digest, str) and expected_provider_digest else None
+    cache_key = ("selectable_root", provider_ref, norm_digest)
+    if resolver_ctx is not None and cache_key in resolver_ctx:
+        return resolver_ctx[cache_key]
     pid, pver = provider_ref.rsplit("@", 1)
     root_key = (pid, pver)
-    saved_digests = {expected_provider_digest} if isinstance(expected_provider_digest, str) and expected_provider_digest else set()
-    try:
-        cat = Catalog.current(saved_digests=saved_digests)
-    except (ValueError, OSError):
+    saved_digests = {norm_digest} if norm_digest else set()
+    cat = _cached_catalog(saved_digests, include_archived=False, resolver_ctx=resolver_ctx)
+    if cat is None:
+        if resolver_ctx is not None:
+            resolver_ctx[cache_key] = None
         return None
     visible_keys = set(cat.keys())
     if root_key not in visible_keys:
+        if resolver_ctx is not None:
+            resolver_ctx[cache_key] = None
         return None
-    doc = static_catalog_index.load_valid(config.HARNESS_ROOT, config.CONFIG_DIR, include_archived=bool(saved_digests))
+    doc = _cached_static_index(True, resolver_ctx)
     index_by_key = (
         {(p["pin"]["id"], p["pin"]["version"]): p for p in doc["providers"]}
         if isinstance(doc, Mapping) and isinstance(doc.get("providers"), list)
@@ -451,12 +479,15 @@ def resolve_selectable_provider_pin(provider_ref, expected_provider_digest=None)
                     return False
         return True
 
-    if not _visit(root_key, expected_sha=expected_provider_digest if isinstance(expected_provider_digest, str) and expected_provider_digest else None):
-        return None
-    return {
-        "plugin": visited[root_key],
-        "closure": [visited[k] for k in sorted(visited)],
-    }
+    result = None
+    if _visit(root_key, expected_sha=norm_digest):
+        result = {
+            "plugin": visited[root_key],
+            "closure": [visited[k] for k in sorted(visited)],
+        }
+    if resolver_ctx is not None:
+        resolver_ctx[cache_key] = result
+    return result
 
 
 def dependency_closure(loaded_plugins, root_plugin, *, visible_keys=None):

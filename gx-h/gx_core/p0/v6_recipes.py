@@ -54,7 +54,7 @@ def provider_pin(entry):
     return {"plugin": entry["plugin"], "closure": entry.get("provider_closure", [entry["plugin"]])}
 
 
-def selectable_provider_pin(conn, run_id, cap, opt):
+def selectable_provider_pin(conn, run_id, cap, opt, *, resolver_ctx=None):
     """Resolve the effective provider pin for a selectable option matching atomic_select.py:323-342.
 
     1) Reuses any historical Goal binding for `cap`;
@@ -71,7 +71,8 @@ def selectable_provider_pin(conn, run_id, cap, opt):
         return provider_pin(prior)
     if not provider:
         try:
-            inferred = goal_plugins.select_providers_from_index([cap], [])
+            cached_doc = goal_plugins._cached_static_index(True, resolver_ctx) if resolver_ctx is not None else None
+            inferred = goal_plugins.select_providers_from_index([cap], [], indexed=cached_doc)
         except Exception:
             inferred = None
         if isinstance(inferred, dict) and cap in inferred:
@@ -80,13 +81,15 @@ def selectable_provider_pin(conn, run_id, cap, opt):
             provider_digest = provider_digest or pin.digest
         else:
             return None
-    resolved = goal_plugins.resolve_selectable_provider_pin(provider, expected_provider_digest=provider_digest)
+    resolved = goal_plugins.resolve_selectable_provider_pin(
+        provider, expected_provider_digest=provider_digest, resolver_ctx=resolver_ctx
+    )
     if resolved is not None:
         return resolved
     return {"provider": provider, "provider_digest": provider_digest}
 
 
-def provider_pin_equivalence(actual, saved, *, allow_selectable=True):
+def provider_pin_equivalence(actual, saved, *, allow_selectable=True, resolver_ctx=None):
     """Compare a live (or selectable) provider pin against a saved recipe provider_pin.
 
     Returns 'equivalent', 'insufficient_evidence', or 'mismatch'.
@@ -98,7 +101,7 @@ def provider_pin_equivalence(actual, saved, *, allow_selectable=True):
     if not isinstance(actual, dict) or not isinstance(saved, dict):
         return "mismatch"
     if "plugin" in actual and "plugin" in saved:
-        return goal_plugins.provider_pin_equivalence(actual, saved)
+        return goal_plugins.provider_pin_equivalence(actual, saved, resolver_ctx=resolver_ctx)
     saved_plugin = saved.get("plugin")
     if allow_selectable and isinstance(saved_plugin, dict) and isinstance(actual.get("provider"), str):
         saved_id = f"{saved_plugin.get('id', '')}@{saved_plugin.get('version', '')}"
@@ -112,9 +115,9 @@ def provider_pin_equivalence(actual, saved, *, allow_selectable=True):
     return "mismatch"
 
 
-def provider_pin_matches(actual, saved, *, allow_selectable=True):
+def provider_pin_matches(actual, saved, *, allow_selectable=True, resolver_ctx=None):
     """Compare a live or selectable provider pin against a saved recipe provider_pin."""
-    return provider_pin_equivalence(actual, saved, allow_selectable=allow_selectable) == "equivalent"
+    return provider_pin_equivalence(actual, saved, allow_selectable=allow_selectable, resolver_ctx=resolver_ctx) == "equivalent"
 
 
 _JSON_DATA_KINDS = frozenset({"run_input", "derived_transform", "observation", "job_output"})
@@ -963,18 +966,23 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
         active_opts = scope_info["selectable"] if harness_policy.active(conn, run_id) else {}
         for ref, opt in active_opts.items():
             grants.setdefault(ref, opt["digest"])
-            if ref not in target_providers:
-                target_providers[ref] = selectable_provider_pin(conn, run_id, ref, opt)
     else:
         grants = raw_grants
         target_providers = {g["capability_version"]: provider_pin(g) for g in goal_plugins.catalog(conn, run_id)}
         active_opts = {}
     selectable_scope = {"selectable": active_opts} if active_opts else None
+    resolver_ctx = {}
     unverified_provider_caps = []
     for cap, pin in definition.get("provider_pins", {}).items():
+        if cap not in target_providers and cap in active_opts:
+            target_providers[cap] = selectable_provider_pin(
+                conn, run_id, cap, active_opts[cap], resolver_ctx=resolver_ctx
+            )
         if cap not in target_providers:
             raise ScopeDenied(f"The target Goal needs the saved provider and dependencies for {cap}")
-        equiv = provider_pin_equivalence(target_providers[cap], pin, allow_selectable=True)
+        equiv = provider_pin_equivalence(
+            target_providers[cap], pin, allow_selectable=True, resolver_ctx=resolver_ctx
+        )
         if equiv == "mismatch":
             raise ScopeDenied(f"The target Goal needs the saved provider and dependencies for {cap}")
         if equiv == "insufficient_evidence":
@@ -1017,6 +1025,7 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
         else:
             receipt = {"step": slot, "status": "run_on_target", "scope": arguments.get("calibration_scope")}
     ops = []
+    step_manifests = {}
     producers_by_alias = {alias[s["slot"]]: s["capability"] for s in steps}
     validated_edges: set[tuple[str, str, str, str | None]] = set()
     all_consumer_edges: list[tuple[str, str, str, str | None]] = []
@@ -1053,6 +1062,7 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
         step_manifest, provider, resolved_ok = _preview_method_resolution(
             conn, run_id, cap, selectable_scope=selectable_scope
         )
+        step_manifests[alias[step["slot"]]] = step_manifest
         step_roles = (
             list(step["input_role_order"])
             if isinstance(step.get("input_role_order"), list) and len(step["input_role_order"]) == len(inputs)
@@ -1175,14 +1185,32 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
         contracts = v6_graph.decision_schema()["properties"]["ops"]["items"]["oneOf"]
         opening = next(kind for kind in contracts if kind["properties"]["op"]["const"] == "open_branch")
         minimum = Counter()
+        missing_budget_caps = []
         for op in ops:
-            method = v624_operations._manifest_for_cap(conn, op["capability"], scope_info=selectable_scope)
-            minimum.update(JobService._budget_amounts(capabilities.effective_resources(method, {})))
-        answer["submission"] = {
-            "tool": "gx_decide_revision", "branch": branch,
-            "instructions": "Prepend one open_branch operation to these add_node operations and fund the expanded Jobs "
-                            "(narrative fields hypothesis/alternative/discriminating_observation are optional when not yet formulated).",
-            "required_open_branch_fields": opening["required"], "minimum_budget_limits": dict(minimum)}
+            method = step_manifests.get(op["node"])
+            if method is None:
+                try:
+                    method = v624_operations._manifest_for_cap(conn, op["capability"], scope_info=selectable_scope)
+                except Exception:
+                    if not preview_only_closure:
+                        raise
+                    missing_budget_caps.append(op["capability"])
+                    continue
+            try:
+                minimum.update(JobService._budget_amounts(capabilities.effective_resources(method, {})))
+            except Exception:
+                if not preview_only_closure:
+                    raise
+                missing_budget_caps.append(op["capability"])
+        if missing_budget_caps:
+            answer["budget_estimate_unavailable"] = True
+            answer["missing_manifest_capabilities"] = sorted(set(missing_budget_caps))
+        else:
+            answer["submission"] = {
+                "tool": "gx_decide_revision", "branch": branch,
+                "instructions": "Prepend one open_branch operation to these add_node operations and fund the expanded Jobs "
+                                "(narrative fields hypothesis/alternative/discriminating_observation are optional when not yet formulated).",
+                "required_open_branch_fields": opening["required"], "minimum_budget_limits": dict(minimum)}
     if staged:
         answer.update({k:definition[k] for k in recipe_stages.FIELDS if k in definition})
         recipe_stages.bound_ops(conn, run_id, definition, row["digest"], arguments, answer)

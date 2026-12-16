@@ -636,8 +636,18 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
                 AND (json_extract(definition_json,'$.schema') != 'gx.research-recipe/4' OR ?) LIMIT 1""",
                 (modern, brief.get("harness_policy") == harness_policy.VERSION)).fetchone()
         )
+        snap_seq = brief.get("snapshot_head_seq")
         has_candidate_recipes = bool(
-            not has_saved_recipes and conn is not None and run_id and modern and v6_recipes.visible_candidates(conn, run_id, limit=1)
+            not has_saved_recipes
+            and conn is not None
+            and run_id
+            and modern
+            and v6_recipes.visible_candidates(
+                conn,
+                run_id,
+                as_of_seq=int(snap_seq) if type(snap_seq) is int else None,
+                limit=1,
+            )
         )
         if has_saved_recipes or has_candidate_recipes:
             if not any(tool["name"] == v62_native.QUERY for tool in catalog):

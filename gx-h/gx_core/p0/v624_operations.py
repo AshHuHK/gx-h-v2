@@ -119,7 +119,7 @@ def _apply_alias_map(obj, alias_map, *, field_prefix=""):
         for rk in raw_keys:
             val = out[rk]
             if target in _LIST_TARGET_FIELDS and isinstance(val, str) and val.strip():
-                val = [val.strip()]
+                val = [val if val.startswith("local:") else val.strip()]
             candidates.append((rk, val))
         # Ensure all supplied spellings agree; refuse ambiguous conflict rather than guessing!
         first_val = candidates[0][1]
@@ -296,7 +296,13 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
             prefix = f"ops[{index}].inputs[{source_index}]."
             item, _ = _apply_alias_map(
                 {
-                    k: (_preserve_ref(v) if k in _REF_KEYS else v.strip()) if isinstance(v, str) else v
+                    k: (
+                        _preserve_ref(v)
+                        if (isinstance(k, str) and k.strip().lower().replace("-", "_") in _REF_KEYS)
+                        else v.strip()
+                    )
+                    if isinstance(v, str)
+                    else v
                     for k, v in item.items()
                 },
                 _INPUT_ALIASES,

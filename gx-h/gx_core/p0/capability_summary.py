@@ -104,12 +104,24 @@ def _previous_ready_map(previous_brief: dict[str, Any] | None) -> dict[str, str]
         return {}
     prev: dict[str, str] = {}
     for item in summary.get("top_ready_methods") or ():
-        if isinstance(item, dict) and item.get("reference"):
-            prev[item["reference"]] = "ready"
+        if isinstance(item, dict):
+            ref = item.get("ref") or item.get("reference")
+            if isinstance(ref, str) and ref:
+                prev[ref] = "ready"
     for item in summary.get("changed_items") or ():
-        if isinstance(item, dict) and item.get("reference") and item.get("state"):
-            prev[item["reference"]] = str(item["state"])
+        if isinstance(item, dict):
+            ref = item.get("ref") or item.get("reference")
+            if isinstance(ref, str) and ref and item.get("state"):
+                prev[ref] = str(item["state"])
     return prev
+
+
+def _as_cap_list(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        return [raw] if raw else []
+    if isinstance(raw, (list, tuple)):
+        return [x for x in raw if isinstance(x, str) and x]
+    return []
 
 
 def visibility_ledger(conn: sqlite3.Connection, run_id: str) -> dict[str, bool]:
@@ -281,14 +293,38 @@ def build_summary(
             "entry": "suggest_to_lead_for_gx_instantiate_recipe" if is_module else "gx_instantiate_recipe",
         }
 
-    # Detect status changes on subsequent / Recycle briefs
+    # Detect status changes on subsequent / Recycle briefs since previous_brief snapshot_head_seq
     changed_items: list[dict[str, Any]] = []
     if not is_module and previous_brief is not None:
-        rev_latest = capability_views.latest(conn, run_id)
-        if rev_latest:
-            for cap in (rev_latest.get("enabled") or ())[-3:]:
+        prev_seq = previous_brief.get("snapshot_head_seq")
+        cur_seq = brief.get("snapshot_head_seq") if isinstance(brief, dict) else None
+        revisions: list[dict[str, Any]] = []
+        if type(prev_seq) is int:
+            for erow in conn.execute(
+                "SELECT payload_json FROM events WHERE run_id=? AND kind=? AND event_id>? "
+                "AND (? IS NULL OR event_id<=?) ORDER BY event_id ASC",
+                (
+                    run_id,
+                    capability_views.EVENT,
+                    prev_seq,
+                    int(cur_seq) if type(cur_seq) is int else None,
+                    int(cur_seq) if type(cur_seq) is int else None,
+                ),
+            ):
+                try:
+                    p = json.loads(erow[0] or "{}")
+                except Exception:
+                    continue
+                if isinstance(p, dict):
+                    revisions.append(p)
+        else:
+            rev_latest = capability_views.latest(conn, run_id)
+            if isinstance(rev_latest, dict):
+                revisions.append(rev_latest)
+        for rev in revisions:
+            for cap in _as_cap_list(rev.get("enabled"))[-3:]:
                 changed_items.append({"ref": cap, "state": "enabled"})
-            for cap in (rev_latest.get("disabled") or ())[-3:]:
+            for cap in _as_cap_list(rev.get("disabled"))[-3:]:
                 changed_items.append({"ref": cap, "state": "disabled"})
         disabled_pi = sorted(pi_method_scope.pi_disabled_capabilities(conn, run_id))
         for cap in disabled_pi[:3]:

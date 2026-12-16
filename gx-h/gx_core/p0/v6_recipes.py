@@ -553,7 +553,7 @@ def visible_candidates(conn, run_id, *, as_of_seq: int | None = None, limit: int
         """SELECT r.run_id, r.inputs_json, r.updated_at
            FROM runs r JOIN v6_goals g ON g.run_id=r.run_id
            WHERE r.project_ref=? AND r.run_id!=? AND g.status='CLOSED'
-           ORDER BY r.rowid DESC LIMIT 10""",
+           ORDER BY r.rowid DESC""",
         (proj_ref, run_id),
     ).fetchall()
     if not prior_runs:
@@ -561,6 +561,7 @@ def visible_candidates(conn, run_id, *, as_of_seq: int | None = None, limit: int
     from ..capabilities import contract as capability_contract
     seen_digests = set(saved_digests)
     candidates = []
+    eligible_runs_checked = 0
     for prow in prior_runs:
         prev_rid = prow["run_id"]
         if target_cursor is not None:
@@ -576,6 +577,9 @@ def visible_candidates(conn, run_id, *, as_of_seq: int | None = None, limit: int
             continue
         if p_inputs.get("historical_replay"):
             continue
+        eligible_runs_checked += 1
+        if eligible_runs_checked > 10:
+            break
         mod_branches = {
             r[0] for r in conn.execute(
                 "SELECT branch_id FROM v62_modules WHERE run_id=? AND branch_id IS NOT NULL", (prev_rid,)
@@ -712,6 +716,75 @@ def visible_candidates(conn, run_id, *, as_of_seq: int | None = None, limit: int
     return candidates
 
 
+def _preview_method_resolution(conn, run_id, cap, *, selectable_scope=None):
+    """Resolve (manifest, provider, resolved_ok) for a live or authorized selectable method strictly read-only.
+
+    Reuses `goal_plugins.method(conn, run_id, cap, module_binding=...)` without mutating DB or emitting
+    selection events so both already-activated and first-use selectable methods run the exact same
+    authorized `provider.validate` hook.
+    """
+    from ..plugins import loader
+    from ..plugins.catalog import Pin
+
+    live_rows = {row["capability_version"]: row for row in goal_plugins.catalog(conn, run_id)}
+    if cap in live_rows:
+        try:
+            step_manifest = registry.candidate(conn, cap)["manifest"]
+        except Exception:
+            step_manifest = None
+        return step_manifest, goal_plugins.method(conn, run_id, cap), True
+
+    choice = (selectable_scope or {}).get("selectable", {}).get(cap)
+    if isinstance(choice, dict):
+        provider_id = choice.get("provider")
+        saved_digest = choice.get("provider_digest")
+        expected_digest = choice.get("digest")
+        if isinstance(provider_id, str) and "@" in provider_id:
+            pid, pver = provider_id.rsplit("@", 1)
+            owner = Pin(pid, pver, saved_digest) if saved_digest else (pid, pver)
+            try:
+                loaded = loader.bootstrap(selected=[owner])
+                pkg = (
+                    loaded.get(pid, pver, saved_digest)
+                    if saved_digest
+                    else next(
+                        (p for p in loaded.plugins.values() if p.pin.id == pid and p.pin.version == pver),
+                        None,
+                    )
+                )
+            except Exception:
+                pkg = None
+            if pkg is not None:
+                ref = goal_plugins._methods(pkg).get(cap)
+                if ref is not None:
+                    bundle = shipped._package_bundle(pkg, ref)
+                    if not expected_digest or shipped.portable_digest(bundle) == expected_digest:
+                        closure = goal_plugins.dependency_closure(loaded.plugins.values(), pkg)
+                        descriptor = {
+                            "capability_version": cap,
+                            "plugin": goal_plugins._document(pkg.pin),
+                            "provider_closure": [goal_plugins._document(p.pin) for p in closure],
+                        }
+                        preview_binding = {"descriptor": descriptor, "atomic_preview": True}
+                        return (
+                            bundle["manifest"],
+                            goal_plugins.method(conn, run_id, cap, module_binding=preview_binding),
+                            True,
+                        )
+        try:
+            from . import v624_operations
+            step_manifest = v624_operations._manifest_for_cap(conn, cap, scope_info=selectable_scope)
+            return step_manifest, None, True
+        except Exception:
+            return None, None, False
+
+    try:
+        step_manifest = registry.candidate(conn, cap)["manifest"]
+        return step_manifest, goal_plugins.method(conn, run_id, cap), True
+    except Exception:
+        return None, None, False
+
+
 def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | None = None):
     reference = arguments["recipe"]
     row = recipe_archive.record(conn, reference)
@@ -753,7 +826,7 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
                 details={"field": f"inputs.{name}", "public_field": "inputs", "reason": "input_contract_mismatch"},
             )
         if note:
-            slot_notes.append({"slot": name, "status": "compatible", "note": note})
+            slot_notes.append({"slot": name, "layer": "format", "status": "compatible", "note": note})
     staged = definition["schema"] == recipe_stages.SCHEMA
     if staged:
         recipe_stages.validate_target(conn, run_id, definition, bindings)
@@ -811,7 +884,9 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
             receipt = {"step": slot, "status": "run_on_target", "scope": arguments.get("calibration_scope")}
     ops = []
     producers_by_alias = {alias[s["slot"]]: s["capability"] for s in steps}
-    validated_slots: set[str] = set()
+    validated_edges: set[tuple[str, str, str, str | None]] = set()
+    all_consumer_edges: list[tuple[str, str, str, str | None]] = []
+    edge_resolved: dict[tuple[str, str, str, str | None], bool] = {}
     slot_consumers: dict[str, list[dict]] = {}
     for s_name, s_meta in definition["inputs"].items():
         if isinstance(s_meta, dict) and isinstance(s_meta.get("consumers"), list):
@@ -841,70 +916,76 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
         else:
             ext_slot_by_idx = dict(ext_slot_by_orig_idx)
         from ..capabilities import contract as capability_contract
-        try:
-            step_manifest = v624_operations._manifest_for_cap(conn, cap, scope_info=selectable_scope)
-        except Exception:
-            step_manifest = None
+        step_manifest, provider, resolved_ok = _preview_method_resolution(
+            conn, run_id, cap, selectable_scope=selectable_scope
+        )
         step_roles = (
             list(step["input_role_order"])
             if isinstance(step.get("input_role_order"), list) and len(step["input_role_order"]) == len(inputs)
             else (capabilities.ordered_input_roles(step_manifest) if step_manifest else [])
         )
+        step_edges: list[tuple[str, str, str, str | None]] = []
         for idx_r, sname in ext_slot_by_idx.items():
             role_r = step_roles[idx_r] if idx_r < len(step_roles) else None
+            edge_key = (sname, step["slot"], cap, role_r)
+            step_edges.append(edge_key)
+            if edge_key not in edge_resolved:
+                all_consumer_edges.append(edge_key)
+                edge_resolved[edge_key] = resolved_ok
+            else:
+                edge_resolved[edge_key] = edge_resolved[edge_key] and resolved_ok
             if role_r:
                 cons_list = slot_consumers.setdefault(sname, [])
                 cons_rec = {"step": step["slot"], "capability": cap, "role": role_r}
                 if cons_rec not in cons_list:
                     cons_list.append(cons_rec)
         # Reuse the consuming method's existing provider.validate hook on bound external inputs
-        # (zero parallel validator wheel; pinpoints offending inputs.<slot> on incompatibility).
-        if ext_slot_by_idx:
-            provider = goal_plugins.method(conn, run_id, cap)
-            if provider and provider.validate:
-                val_inputs = []
-                val_slot_by_idx: dict[int, str] = {}
-                for orig_i, val_ref in enumerate(inputs):
-                    if val_ref is None:
-                        continue
-                    if orig_i in ext_slot_by_idx:
-                        val_slot_by_idx[len(val_inputs)] = ext_slot_by_idx[orig_i]
-                    val_inputs.append(val_ref)
-                eff_params = (
-                    capabilities.effective_parameters(step_manifest, step["parameters"])
-                    if step_manifest is not None
-                    else step["parameters"]
+        # (both already-activated AND authorized selectable methods via read-only preview binding;
+        # tracks coverage per consumer edge so one validated step never masks another unvalidated step).
+        if ext_slot_by_idx and provider and provider.validate:
+            val_inputs = []
+            val_slot_by_idx: dict[int, str] = {}
+            for orig_i, val_ref in enumerate(inputs):
+                if val_ref is None:
+                    continue
+                if orig_i in ext_slot_by_idx:
+                    val_slot_by_idx[len(val_inputs)] = ext_slot_by_idx[orig_i]
+                val_inputs.append(val_ref)
+            eff_params = (
+                capabilities.effective_parameters(step_manifest, step["parameters"])
+                if step_manifest is not None
+                else step["parameters"]
+            )
+            ctx = v6_method_context.MethodContext(conn, run_id, val_inputs)
+            try:
+                v6_method_context.invoke(
+                    provider.validate,
+                    ctx,
+                    cap,
+                    val_inputs,
+                    eff_params,
+                    producers=producers_by_alias,
+                    _gx_stage="validate",
                 )
-                ctx = v6_method_context.MethodContext(conn, run_id, val_inputs)
-                try:
-                    v6_method_context.invoke(
-                        provider.validate,
-                        ctx,
-                        cap,
-                        val_inputs,
-                        eff_params,
-                        producers=producers_by_alias,
-                        _gx_stage="validate",
-                    )
-                except SchemaInvalid as exc:
-                    ed = dict(exc.details or {})
-                    mapped_slot = None
-                    if type(ed.get("input_index")) is int and ed["input_index"] in val_slot_by_idx:
-                        mapped_slot = val_slot_by_idx[ed["input_index"]]
-                    elif isinstance(ed.get("role"), str):
-                        for idx_r, sname in ext_slot_by_idx.items():
-                            if idx_r < len(step_roles) and step_roles[idx_r] == ed["role"]:
-                                mapped_slot = sname
-                                break
-                    elif len(set(ext_slot_by_idx.values())) == 1:
-                        mapped_slot = next(iter(ext_slot_by_idx.values()))
-                    ed["field"] = f"inputs.{mapped_slot}" if mapped_slot else "inputs"
-                    ed["public_field"] = "inputs"
-                    ed["reason"] = "input_contract_mismatch"
-                    ed["capability"] = cap
-                    ed["step"] = step["slot"]
-                    raise SchemaInvalid(exc.message, details=ed) from exc
-                validated_slots.update(ext_slot_by_idx.values())
+            except SchemaInvalid as exc:
+                ed = dict(exc.details or {})
+                mapped_slot = None
+                if type(ed.get("input_index")) is int and ed["input_index"] in val_slot_by_idx:
+                    mapped_slot = val_slot_by_idx[ed["input_index"]]
+                elif isinstance(ed.get("role"), str):
+                    for idx_r, sname in ext_slot_by_idx.items():
+                        if idx_r < len(step_roles) and step_roles[idx_r] == ed["role"]:
+                            mapped_slot = sname
+                            break
+                elif len(set(ext_slot_by_idx.values())) == 1:
+                    mapped_slot = next(iter(ext_slot_by_idx.values()))
+                ed["field"] = f"inputs.{mapped_slot}" if mapped_slot else "inputs"
+                ed["public_field"] = "inputs"
+                ed["reason"] = "input_contract_mismatch"
+                ed["capability"] = cap
+                ed["step"] = step["slot"]
+                raise SchemaInvalid(exc.message, details=ed) from exc
+            validated_edges.update(step_edges)
         step_disable_reuse = capability_contract.manifest_disable_cross_node_reuse(step_manifest)
         step_question = (
             f"Apply {cap} to the bound inputs for branch {branch} (slot {step['slot']})."
@@ -922,12 +1003,27 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
             ops[-1]["evidence_gate"] = {"producer_node": alias[gate["producer_step"]], "producer_version": 1,
                 "source_ref": bindings[gate["source_input"]], **{k:gate[k] for k in ("output_name","pointer","equals","require_lead_review","source_role")}}
     for name in bindings:
-        if name not in validated_slots:
+        slot_edges = [e for e in all_consumer_edges if e[0] == name]
+        unvalidated = [e for e in slot_edges if e not in validated_edges]
+        if not slot_edges:
             slot_notes.append({
                 "slot": name,
+                "layer": "method_validator",
                 "status": "unknown",
                 "reason": "no_method_input_validator",
                 **({"consumers": slot_consumers[name]} if slot_consumers.get(name) else {}),
+            })
+        elif unvalidated:
+            all_resolved = all(edge_resolved.get(e, False) for e in unvalidated)
+            slot_notes.append({
+                "slot": name,
+                "layer": "method_validator",
+                "status": "unknown",
+                "reason": "no_method_input_validator" if all_resolved else "method_validator_unresolved",
+                "consumers": [
+                    {"step": e[1], "capability": e[2], **({"role": e[3]} if e[3] else {})}
+                    for e in unvalidated
+                ],
             })
     unknown_curation = [k for k in ("id_alignment", "missing_values", "units") if not definition.get(k)]
     answer = {"recipe": reference, "digest": row["digest"], "ops": ops,

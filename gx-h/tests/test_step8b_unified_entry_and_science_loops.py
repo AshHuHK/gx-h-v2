@@ -1567,6 +1567,275 @@ class TestStep8BUnifiedEntryAndScienceLoops(unittest.TestCase):
         self.assertEqual(tel["traceable_adopted"], 1)
         self.assertEqual(tel["unknown_attribution"], 0)
 
+    def test_09_r03_selectable_preview_binding_causal_limit_and_summary_fix(self):
+        from copy import deepcopy
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from gx_core.native_release import native_state
+        from gx_core.plugins import goal as goal_plugins
+        from gx_core.p0 import capability_summary, capability_views, recipe_archive, v6_graph, v6_native
+
+        # 1) Selectable (not-yet-activated) vs Activated method preview via REAL goal_plugins.method
+        #    (injecting test validate hook ONLY at goal_plugins._provider; zero selection events written;
+        #    cross-run candidates never persisted into recipe_archive.RECORDS) + causal-before-LIMIT-10
+        #    + v6_native tool-menu cursor + per-consumer-edge coverage!
+        if STEP8A_MAIN_DB.exists():
+            tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            copy_db = tmp_dir / "gx.db"
+            (tmp_dir / "artifacts").symlink_to(STEP8A_MAIN_DB.parent / "artifacts")
+            src = self.enterContext(closing(sqlite3.connect(f"file:{STEP8A_MAIN_DB}?mode=ro&immutable=1", uri=True)))
+            src.row_factory = sqlite3.Row
+            mem = self.enterContext(closing(sqlite3.connect(str(copy_db))))
+            src.backup(mem)
+            mem.row_factory = sqlite3.Row
+            closed_runs = [r[0] for r in mem.execute("SELECT run_id FROM v6_goals WHERE status='CLOSED' ORDER BY rowid")]
+            arm_a, arm_c = closed_runs[0], closed_runs[1]
+            mat_c = json.loads(mem.execute("SELECT inputs_json FROM runs WHERE run_id=?", (arm_c,)).fetchone()[0])["files"]
+            by_role = {m["role"]: m["artifact_ref"] for m in mat_c}
+            raw_ref, spec_ref = by_role["feeder_delta_readings"], by_role["site_spec_delta"]
+
+            hook_calls: list[str] = []
+
+            def _val_ingest(ctx, cap, inputs, params, *, producers):
+                hook_calls.append(cap)
+                doc = ctx.read_json(inputs[0])
+                if not isinstance(doc, dict) or not isinstance(doc.get("intervals"), list):
+                    raise ValueError("raw_telemetry requires an 'intervals' list")
+
+            def _val_balance(ctx, cap, inputs, params, *, producers):
+                hook_calls.append(cap)
+                if inputs[1] not in producers:
+                    doc = ctx.read_json(inputs[1])
+                    if not isinstance(doc, dict) or "tolerance_kwh" not in doc:
+                        raise ValueError("meter_spec requires 'tolerance_kwh'")
+
+            real_provider = goal_plugins._provider
+
+            def _patched_provider(row):
+                real_pkg = real_provider(row)
+                cap_v = row.get("capability_version")
+                if cap_v in ("meter-telemetry-ingest@1", "meter-energy-balance@1"):
+                    return SimpleNamespace(
+                        contributions=SimpleNamespace(
+                            goal_methods={
+                                "meter-telemetry-ingest@1": SimpleNamespace(validate=_val_ingest, bind=None),
+                                "meter-energy-balance@1": SimpleNamespace(validate=_val_balance, bind=None),
+                            }
+                        )
+                    )
+                return real_pkg
+
+            if True:
+                cand = v6_recipes.visible_candidates(mem, arm_c, as_of_seq=322)[0]
+                # 1a) Activated state: real goal_plugins.method dispatches hook, rejects swapped inputs
+                with patch.object(goal_plugins, "_provider", side_effect=_patched_provider):
+                    hook_calls.clear()
+                    inst_act = v6_recipes.instantiate(
+                        mem, arm_c,
+                        {"recipe": cand["reference"], "digest": cand["digest"], "branch": "local:act_ok",
+                         "prefix": "aok", "inputs": {"raw_telemetry": raw_ref, "meter_spec": spec_ref}},
+                        as_of_seq=322,
+                    )
+                    self.assertEqual(set(hook_calls), {"meter-telemetry-ingest@1", "meter-energy-balance@1"})
+                    self.assertFalse(any(n.get("status") == "unknown" for n in inst_act.get("slot_compatibility_notes") or ()))
+                    with self.assertRaises(SchemaInvalid) as ctx_act_swap:
+                        v6_recipes.instantiate(
+                            mem, arm_c,
+                            {"recipe": cand["reference"], "digest": cand["digest"], "branch": "local:act_swap",
+                             "prefix": "asw", "inputs": {"raw_telemetry": spec_ref, "meter_spec": raw_ref}},
+                            as_of_seq=322,
+                        )
+                    act_swap_field = ctx_act_swap.exception.details.get("field")
+                    self.assertIn(act_swap_field, ("inputs.raw_telemetry", "inputs.meter_spec"))
+                    self.assertEqual(ctx_act_swap.exception.details.get("reason"), "input_contract_mismatch")
+
+                # 1b) Selectable-only state (0 activated, 135 selectable): remove activation events & clear capabilities_json
+                mem.execute("DELETE FROM events WHERE run_id=? AND kind=?", (arm_c, capability_views.EVENT))
+                mem.execute("UPDATE v6_goals SET capabilities_json='{}' WHERE run_id=?", (arm_c,))
+                self.assertEqual(list(goal_plugins.catalog(mem, arm_c)), [])
+                ev_before = mem.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+                rec_before = mem.execute(f"SELECT COUNT(*) FROM {recipe_archive.RECORDS}").fetchone()[0]
+
+                with patch.object(goal_plugins, "_provider", side_effect=_patched_provider):
+                    hook_calls.clear()
+                    inst_sel = v6_recipes.instantiate(
+                        mem, arm_c,
+                        {"recipe": cand["reference"], "digest": cand["digest"], "branch": "local:sel_ok",
+                         "prefix": "sok", "inputs": {"raw_telemetry": raw_ref, "meter_spec": spec_ref}},
+                        as_of_seq=322,
+                    )
+                    self.assertEqual(set(hook_calls), {"meter-telemetry-ingest@1", "meter-energy-balance@1"})
+                    self.assertFalse(any(n.get("status") == "unknown" for n in inst_sel.get("slot_compatibility_notes") or ()))
+                    with self.assertRaises(SchemaInvalid) as ctx_sel_swap:
+                        v6_recipes.instantiate(
+                            mem, arm_c,
+                            {"recipe": cand["reference"], "digest": cand["digest"], "branch": "local:sel_swap",
+                             "prefix": "ssw", "inputs": {"raw_telemetry": spec_ref, "meter_spec": raw_ref}},
+                            as_of_seq=322,
+                        )
+                    self.assertEqual(ctx_sel_swap.exception.details.get("field"), act_swap_field)
+                    self.assertEqual(ctx_sel_swap.exception.details.get("reason"), "input_contract_mismatch")
+
+                # Truly hookless frozen 1.0.0 in selectable-only state still previews & marks unknown (zero writes!)
+                inst_nohook = v6_recipes.instantiate(
+                    mem, arm_c,
+                    {"recipe": cand["reference"], "digest": cand["digest"], "branch": "local:nohook",
+                     "prefix": "nh", "inputs": {"raw_telemetry": spec_ref, "meter_spec": raw_ref}},
+                    as_of_seq=322,
+                )
+                notes_nh = inst_nohook.get("slot_compatibility_notes") or []
+                self.assertEqual(
+                    {(n["slot"], n["layer"], n["status"], n["reason"]) for n in notes_nh},
+                    {
+                        ("raw_telemetry", "method_validator", "unknown", "no_method_input_validator"),
+                        ("meter_spec", "method_validator", "unknown", "no_method_input_validator"),
+                    },
+                )
+                self.assertEqual(mem.execute("SELECT COUNT(*) FROM events").fetchone()[0], ev_before)
+                self.assertEqual(mem.execute(f"SELECT COUNT(*) FROM {recipe_archive.RECORDS}").fetchone()[0], rec_before)
+
+                # 1c) Per-consumer-edge coverage: step1 validated must NOT mask step2 unvalidated on a shared slot!
+                def _only_ingest_provider(row):
+                    if row.get("capability_version") == "meter-telemetry-ingest@1":
+                        return SimpleNamespace(
+                            contributions=SimpleNamespace(
+                                goal_methods={"meter-telemetry-ingest@1": SimpleNamespace(validate=_val_ingest, bind=None)}
+                            )
+                        )
+                    return real_provider(row)
+
+                shared_def = deepcopy(cand["definition"])
+                shared_def["inputs"] = {"shared_in": dict(cand["definition"]["inputs"]["raw_telemetry"])}
+                for s in shared_def["steps"]:
+                    s["inputs"] = [{"input": "shared_in"} if "input" in x else x for x in s["inputs"]]
+                shared_dig = ids.sha256_of_obj(shared_def)
+                shared_cand = {**cand, "reference": "candidate:shared-slot", "digest": shared_dig, "definition": shared_def}
+                with patch.object(goal_plugins, "_provider", side_effect=_only_ingest_provider), patch.object(
+                    v6_recipes, "visible_candidates", return_value=[shared_cand]
+                ):
+                    inst_shared = v6_recipes.instantiate(
+                        mem, arm_c,
+                        {"recipe": "candidate:shared-slot", "digest": shared_dig, "branch": "local:shared",
+                         "prefix": "sh", "inputs": {"shared_in": raw_ref}},
+                        as_of_seq=322,
+                    )
+                    unval_notes = [n for n in inst_shared.get("slot_compatibility_notes") or () if n.get("status") == "unknown"]
+                    self.assertEqual(len(unval_notes), 1)
+                    self.assertEqual(unval_notes[0]["slot"], "shared_in")
+                    self.assertEqual([c["capability"] for c in unval_notes[0]["consumers"]], ["meter-energy-balance@1"])
+
+                # 1d) Causal filter BEFORE LIMIT 10: adding 10 later closed runs in the same project never hides Arm A!
+                run_cols = [r[1] for r in mem.execute("PRAGMA table_info(runs)").fetchall()]
+                base_run = dict(mem.execute("SELECT * FROM runs WHERE run_id=?", (arm_c,)).fetchone())
+                for i in range(10):
+                    fut_rid = f"gxr_future_{i:02d}"
+                    row_vals = {
+                        **base_run,
+                        "run_id": fut_rid,
+                        "status": "COMPLETED",
+                        "inputs_json": json.dumps({"inputs": {}}),
+                        "created_at": "2026-12-16T02:00:00Z",
+                        "updated_at": "2026-12-16T02:05:00Z",
+                    }
+                    if "run_key" in row_vals and row_vals["run_key"] is not None:
+                        row_vals["run_key"] = f"future_key_{i:02d}"
+                    mem.execute(
+                        f"INSERT INTO runs({','.join(run_cols)}) VALUES({','.join('?' for _ in run_cols)})",
+                        [row_vals[c] for c in run_cols],
+                    )
+                    mem.execute(
+                        "INSERT INTO v6_goals(run_id, goal, goal_version, capabilities_json, materials_json, limits_json, status) "
+                        "VALUES(?, 'future', 1, '{}', '[]', '{}', 'CLOSED')",
+                        (fut_rid,),
+                    )
+                    mem.execute(
+                        "INSERT INTO events(event_id, run_id, ts, kind, actor, subject_kind, subject_id, payload_json) "
+                        "VALUES(?, ?, '2026-12-16T02:05:00Z', 'v6.run.closed', 'host', 'run', ?, '{}')",
+                        (601 + i, fut_rid, fut_rid),
+                    )
+                cands_after_10 = v6_recipes.visible_candidates(mem, arm_c, as_of_seq=322)
+                self.assertEqual(len(cands_after_10), 2)
+                self.assertTrue(all(c["source_run"] == arm_a for c in cands_after_10))
+
+                # 1e) v6_native tool menu respects snapshot_head_seq causal cursor
+                brief_row = mem.execute(
+                    "SELECT snapshot_json FROM research_contexts WHERE run_id=? AND event_cursor=322 LIMIT 1",
+                    (arm_c,),
+                ).fetchone()
+                if brief_row is not None:
+                    b_322 = json.loads(brief_row[0])
+                    b_300 = {**b_322, "snapshot_head_seq": 300}
+                    names_300 = {t["name"] for t in v6_native.tool_specs([], brief=b_300, conn=mem, run_id=arm_c)}
+                    names_322 = {t["name"] for t in v6_native.tool_specs([], brief=b_322, conn=mem, run_id=arm_c)}
+                    self.assertNotIn(v6_recipes.INSTANTIATE, names_300)
+                    self.assertIn(v6_recipes.INSTANTIATE, names_322)
+
+                # 1f) End-to-end capability_summary.build_summary on real Arm A DB: single-string enabled
+                #     produces full capability name (never ["t","@","1"]) and reads compact prev "ref" keys.
+                a_ctxs = [
+                    json.loads(r[0])
+                    for r in src.execute(
+                        "SELECT snapshot_json FROM research_contexts WHERE run_id=? ORDER BY rowid", (arm_a,)
+                    ).fetchall()
+                    if json.loads(r[0]).get("scope") == "run"
+                ]
+                a_inputs = json.loads(src.execute("SELECT inputs_json FROM runs WHERE run_id=?", (arm_a,)).fetchone()[0])["inputs"]
+                if len(a_ctxs) >= 2:
+                    s_rebuilt = capability_summary.build_summary(
+                        src, arm_a, a_ctxs[1], a_inputs, scope="run", previous_brief=a_ctxs[0]
+                    )
+                    for item in s_rebuilt.get("changed_items") or ():
+                        self.assertNotIn(item.get("ref"), ("t", "@", "1"), f"Sliced string leaked: {s_rebuilt}")
+                        self.assertGreater(len(str(item.get("ref") or "")), 2, f"Truncated ref: {item}")
+
+        # 2) v624_operations scalar input=/deps= and case-insensitive NODE alias preserve trailing-space 'local:x '
+        fake_manifest = {
+            "capability_id": "cap",
+            "version": "1",
+            "entry": {"argv_template": ["python", "run.py", "{in.data}", "{out.dir}"]},
+            "outputs": [{"name": "out.json", "kind": "file:json_report"}],
+        }
+        with patch.object(v624_operations, "_manifest_for_cap", return_value=fake_manifest):
+            for order in (("local:x ", "local:x"), ("local:x", "local:x ")):
+                for chosen in ("local:x ", "local:x"):
+                    for variant in (
+                        {"input": chosen, "deps": chosen},
+                        {"inputs": [{"role": "data", "NODE": chosen}], "depends_on": [chosen]},
+                    ):
+                        raw_sc = {
+                            "mode": "amend",
+                            "rationale": "preserve explicit local: in scalar/alias shorthands",
+                            "evidence_refs": [],
+                            "reconsider_when": [{"event": "node_settled", "subject_ref": "local:y"}],
+                            "ops": [
+                                {"op": "add_node", "node": order[0], "branch": "b1", "capability": "cap@1",
+                                 "inputs": [], "parameters": {}, "depends_on": [], "question": "a"},
+                                {"op": "add_node", "node": order[1], "branch": "b1", "capability": "cap@1",
+                                 "inputs": [], "parameters": {}, "depends_on": [], "question": "b"},
+                                {"op": "add_node", "node": "local:y", "branch": "b1", "capability": "cap@1",
+                                 "parameters": {}, "question": "y", **variant},
+                            ],
+                        }
+                        prep_sc = v624_operations.prepare_shorthand(None, "r1", raw_sc)
+                        self.assertEqual(prep_sc["ops"][2]["inputs"], [chosen])
+                        self.assertEqual(prep_sc["ops"][2]["depends_on"], [chosen])
+                        v6_graph.validate_body(prep_sc, lead_routes=True)
+
+        # 3) capability_summary: single-string enabled never slices to ["t","@","1"], and _previous_ready_map reads "ref"
+        self.assertEqual(
+            capability_summary._as_cap_list("meter-telemetry-ingest@1"),
+            ["meter-telemetry-ingest@1"],
+        )
+        self.assertEqual(
+            capability_summary._previous_ready_map({
+                "capability_summary": {
+                    "top_ready_methods": [{"ref": "meter-telemetry-ingest@1", "cost": "local_cpu"}],
+                    "changed_items": [{"ref": "meter-energy-balance@1", "state": "enabled"}],
+                }
+            }),
+            {"meter-telemetry-ingest@1": "ready", "meter-energy-balance@1": "enabled"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1750,6 +1750,53 @@ def _commit_brief(conn, run_id, planned, replacing, staged):
         )
 
 
+def _goal_version_changed(conn, rid, goal_version):
+    return (
+        conn.execute(
+            "SELECT 1 FROM v6_decision_tasks WHERE run_id=? AND scope='run' AND goal_version=? LIMIT 1",
+            (rid, goal_version),
+        ).fetchone()
+        is None
+    )
+
+
+def _resolve_lead_wake(conn, rid, goal, prior, events, *, changed=None):
+    """Single read-only Lead wake and task identity resolver shared by _prepare_brief and waiting_for.
+
+    Normal wakes and branch watch hits always take precedence over the empty-branch-opening
+    fallback. Reuses the exact existing event_key composition (including pending brief
+    corrections when non-empty, with no empty-list suffix) so both call sites agree byte-for-byte.
+    """
+    from . import v6_decisions
+
+    goal_version = goal["goal_version"]
+    if changed is None:
+        changed = _goal_version_changed(conn, rid, goal_version)
+    last = prior["event_cursor"] if prior else 0
+    cursor = events[-1]["event_id"] if events else last
+    branch_hits = _branch_watch_hits(conn, rid, goal_version, events)
+    open_branch_wake = None
+    if prior and not changed and not branch_hits and not _run_wakes(conn, rid, prior, events):
+        open_branch_wake = _empty_branch_opening_wake_event(conn, rid, prior)
+        if not open_branch_wake:
+            return False, cursor, None, branch_hits
+    if open_branch_wake is not None and open_branch_wake > cursor:
+        cursor = open_branch_wake
+    head = v6_decisions.head(conn, rid)
+    identity = [goal_version, head, cursor]
+    if prior and not changed and (missing := _pending_brief_corrections(conn, rid, prior)):
+        identity.append([(item["fingerprint"], item["version"]) for item in missing])
+    event_key = ids.sha256_of_obj(identity)
+    already_queued = (
+        conn.execute(
+            "SELECT 1 FROM v6_decision_tasks WHERE run_id=? AND scope='run' AND event_key=?",
+            (rid, event_key),
+        ).fetchone()
+        is not None
+    )
+    return (not already_queued), cursor, event_key, branch_hits
+
+
 def _prepare_brief(conn, run_id, *, replacing=None):
     from . import v6_decisions
 
@@ -1778,35 +1825,17 @@ def _prepare_brief(conn, run_id, *, replacing=None):
             events = [by_id[i] for i in sorted(by_id)]
         if not _refresh_due(prior, replacing, events):
             return None
-    changed = (
-        conn.execute(
-            "SELECT 1 FROM v6_decision_tasks WHERE run_id=? AND scope='run' AND goal_version=? LIMIT 1",
-            (run_id, goal["goal_version"]),
-        ).fetchone()
-        is None
-    )
+    changed = _goal_version_changed(conn, run_id, goal["goal_version"])
     if not prior and not changed and not events and conn.execute(
         "SELECT 1 FROM v62_modules WHERE run_id=? AND status='OPEN' LIMIT 1", (run_id,)
     ).fetchone():
         return None
-    branch_hits = _branch_watch_hits(conn, run_id, goal["goal_version"], events)
-    open_branch_wake = None
-    if prior and not changed and not branch_hits and not _run_wakes(conn, run_id, prior, events):
-        open_branch_wake = _empty_branch_opening_wake_event(conn, run_id, prior)
-        if not open_branch_wake:
-            return None
-    head = v6_decisions.head(conn, run_id)
-    cursor = events[-1]["event_id"] if events else last
-    if open_branch_wake is not None and open_branch_wake > cursor:
-        cursor = open_branch_wake
-    identity = [goal["goal_version"], head, cursor]
-    if prior and not changed and (missing := _pending_brief_corrections(conn, run_id, prior)):
-        identity.append([(item["fingerprint"], item["version"]) for item in missing])
-    key = ids.sha256_of_obj(identity)
-    if conn.execute(
-        "SELECT 1 FROM v6_decision_tasks WHERE run_id=? AND scope='run' AND event_key=?", (run_id, key)
-    ).fetchone():
+    should_wake, cursor, key, branch_hits = _resolve_lead_wake(
+        conn, run_id, goal, prior, events, changed=changed
+    )
+    if not should_wake:
         return None
+    head = v6_decisions.head(conn, run_id)
     brief = _brief(conn, run, goal, head, events, cursor, prior, branch_hits=branch_hits)
     return run, goal, prior, head, cursor, key, brief
 
@@ -2015,8 +2044,13 @@ def filter_intent_for_scope(
         - own_tokens
         - own_scopes
     )
+    from . import workspace as _workspace
+    # _GLOBAL_SAFE_TYPES governs ONLY foreign branch/module token filtering (it includes
+    # objective and goal_withdrawal) and MUST NOT be conflated with cross-run workspace sharing
+    # (workspace.HARD_GOVERNANCE_INTENT_TYPES). Ranking-hint isolation shares the single
+    # workspace.RANKING_HINT_INTENT_TYPES definition.
     _GLOBAL_SAFE_TYPES = {"objective", "method_ban", "hard_constraint", "resource_limit", "goal_withdrawal"}
-    _RANKING_HINT_TYPES = {"priority", "soft_preference", "optimization_target"}
+    _RANKING_HINT_TYPES = _workspace.RANKING_HINT_INTENT_TYPES
 
     filtered = {}
     for item_id, item in items.items():
@@ -2313,25 +2347,16 @@ def waiting_for(conn, rid):
                 for r in watches_pending], "continue_with": "gx-p0 run"}
     prior = _latest(conn, rid)
     if prior:
-        version = conn.execute("SELECT goal_version FROM v6_goals WHERE run_id=?", (rid,)).fetchone()[0]
+        goal = conn.execute("SELECT * FROM v6_goals WHERE run_id=?", (rid,)).fetchone()
         events = _events(conn, rid, prior["event_cursor"], prior_context=prior["context_ref"])
         watches = store.loads(prior, "receipt_json")["reconsider_when"]
-        open_branch_wake = _empty_branch_opening_wake_event(conn, rid, prior)
-        if open_branch_wake is not None:
-            from . import v6_decisions
-            ob_cursor = max(events[-1]["event_id"] if events else prior["event_cursor"], open_branch_wake)
-            ob_key = ids.sha256_of_obj([version, v6_decisions.head(conn, rid), ob_cursor])
-            if conn.execute(
-                "SELECT 1 FROM v6_decision_tasks WHERE run_id=? AND scope='run' AND event_key=?",
-                (rid, ob_key),
-            ).fetchone():
-                open_branch_wake = None
-        if (_run_wakes(conn, rid, prior, events) or _branch_watch_hits(conn, rid, version, events)
-                or open_branch_wake is not None
-                or prior["survey_cursor"] is not None and catalog_survey.inventory_changed(conn, rid) and not capability_wait.all_parked(conn, rid)):
-            cursor = events[-1]["event_id"] if events else prior["event_cursor"]
-            if open_branch_wake is not None and open_branch_wake > cursor:
-                cursor = open_branch_wake
+        should_wake, cursor, _, _ = _resolve_lead_wake(conn, rid, goal, prior, events)
+        inventory_wake = (
+            prior["survey_cursor"] is not None
+            and catalog_survey.inventory_changed(conn, rid)
+            and not capability_wait.all_parked(conn, rid)
+        )
+        if should_wake or inventory_wake:
             return {"kind": "research_event", "through_cursor": cursor,
                     "decision_ref": prior["decision_ref"], "watches": watches, "continue_with": "gx-p0 run"}
         if waits := capability_wait.pending(conn, rid):

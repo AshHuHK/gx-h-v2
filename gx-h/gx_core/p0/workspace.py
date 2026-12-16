@@ -13,6 +13,16 @@ PROJECT_INTENT_TYPES = frozenset({
     "objective", "resource_limit", "method_ban", "hard_constraint",
     "soft_preference", "optimization_target", "priority",
 })
+# Shared with v6_goal's isolated-seat ranking-hint isolation: problem-specific
+# priorities, preferences, and optimization targets must not leak across
+# independent questions. Distinct from v6_goal._GLOBAL_SAFE_TYPES, which only
+# governs foreign branch/module token filtering (and includes objective and
+# goal_withdrawal) — never treat _GLOBAL_SAFE_TYPES as a cross-run share list.
+RANKING_HINT_INTENT_TYPES = frozenset({
+    "priority", "soft_preference", "optimization_target",
+})
+HARD_GOVERNANCE_INTENT_TYPES = PROJECT_INTENT_TYPES - frozenset({"objective"}) - RANKING_HINT_INTENT_TYPES
+OBJECTIVE_SCOPES = frozenset({"shared", "run"})
 
 
 def _has_workspace_schema(conn):
@@ -82,6 +92,35 @@ def _root_cap(spec):
     return cap
 
 
+def objective_scope(spec):
+    settings = (spec or {}).get("workspace", {})
+    if not isinstance(settings, dict):
+        raise SchemaInvalid("workspace must be a configuration object")
+    scope = settings.get("objective_scope")
+    if scope is None:
+        return "shared"
+    if scope not in OBJECTIVE_SCOPES:
+        raise SchemaInvalid("workspace.objective_scope must be 'shared' or 'run'")
+    return scope
+
+
+def shared_intent_types(source_spec, target_spec):
+    """Intent item types shared across two runs in the same workspace.
+
+    - If either run explicitly declares workspace.objective_scope == 'run',
+      only hard governance types (resource_limit, method_ban, hard_constraint)
+      are shared; objective and ranking hints stay run-local.
+    - Otherwise (legacy shared runs and successors of shared runs), all
+      PROJECT_INTENT_TYPES except 'objective' (when either side has a
+      predecessor) are shared.
+    """
+    if objective_scope(source_spec) == "run" or objective_scope(target_spec) == "run":
+        return HARD_GOVERNANCE_INTENT_TYPES
+    if (source_spec or {}).get("predecessor") or (target_spec or {}).get("predecessor"):
+        return PROJECT_INTENT_TYPES - {"objective"}
+    return PROJECT_INTENT_TYPES
+
+
 def max_parallel_roots(conn):
     if _has_workspace_schema(conn):
         group = conn.execute("SELECT max_parallel_roots FROM p0_workspace WHERE singleton=1").fetchone()
@@ -113,23 +152,84 @@ def budget_summary(conn):
         conn.execute("RELEASE p0_workspace_summary")
 
 
-def _inherit_intent(conn, anchor_id, run_id, spec):
+def _workspace_siblings(conn, run_id):
+    return conn.execute(
+        "SELECT other.run_id, r.inputs_json, r.rowid AS run_rowid, g.status AS goal_status "
+        "FROM p0_workspace_runs member JOIN p0_workspace_runs other USING(workspace_id) "
+        "JOIN runs r ON r.run_id=other.run_id "
+        "LEFT JOIN v6_goals g ON g.run_id=other.run_id "
+        "WHERE member.run_id=? AND other.run_id<>member.run_id "
+        "ORDER BY other.rowid",
+        (run_id,),
+    ).fetchall()
+
+
+def _inherit_intent(conn, run_id, spec):
+    """Inherit the latest committed shared version chain per item_id (including removed rows)."""
     from . import intent
+
+    siblings = _workspace_siblings(conn, run_id)
+    # First filter each sibling's rows by the pairwise shared_intent_types scope, then
+    # select the latest committed version chain per item_id (never modifying closed anchors).
+    chains = {}
+    for other in siblings:
+        other_spec = store.loads(other, "inputs_json")["inputs"].get("p0_spec", {})
+        allowed = sorted(shared_intent_types(other_spec, spec))
+        if not allowed:
+            continue
+        marks = ",".join("?" for _ in allowed)
+        rows = conn.execute(
+            "SELECT item_id,version,item_type,value_json,sha256,status,change_id,source_message_id,created_at "
+            f"FROM p0_intent_versions WHERE run_id=? AND item_type IN ({marks}) "
+            "ORDER BY item_id, version",
+            (other["run_id"], *allowed),
+        ).fetchall()
+        by_item = {}
+        for row in rows:
+            by_item.setdefault(row["item_id"], []).append(row)
+        for item_id, item_rows in by_item.items():
+            key = (item_rows[-1]["version"], other["run_rowid"])
+            if item_id not in chains or key > chains[item_id][0]:
+                chains[item_id] = (key, item_rows)
+
+    # An explicit successor of an independent parent keeps its own workspace.objective_scope='run'
+    # (so its preferences never broadcast to unrelated shared runs), while still inheriting its
+    # sealed parent's non-objective ranking hints alongside the workspace's latest hard governance.
+    predecessor = (spec or {}).get("predecessor")
+    if predecessor and objective_scope(spec) == "run":
+        parent_id = predecessor["parent_run_id"]
+        hint_types = sorted(RANKING_HINT_INTENT_TYPES)
+        marks = ",".join("?" for _ in hint_types)
+        parent_rows = conn.execute(
+            "SELECT item_id,version,item_type,value_json,sha256,status,change_id,source_message_id,created_at "
+            f"FROM p0_intent_versions WHERE run_id=? AND item_type IN ({marks}) "
+            "ORDER BY item_id, version",
+            (parent_id, *hint_types),
+        ).fetchall()
+        by_item = {}
+        for row in parent_rows:
+            by_item.setdefault(row["item_id"], []).append(row)
+        for item_id, item_rows in by_item.items():
+            if item_id not in chains:
+                chains[item_id] = ((item_rows[-1]["version"], -1), item_rows)
+
+    for item_id in sorted(chains):
+        _, item_rows = chains[item_id]
+        conn.executemany(
+            "INSERT INTO p0_intent_versions VALUES(?,?,?,?,?,?,?,?,?,?)",
+            [(run_id, r["item_id"], r["version"], r["item_type"], r["value_json"], r["sha256"],
+              r["status"], r["change_id"], r["source_message_id"], r["created_at"])
+             for r in item_rows],
+        )
+
     for edit in spec.get("intent_items", []):
         if edit["item_type"] not in PROJECT_INTENT_TYPES or edit["item_id"] == "objective":
             continue
         previous = conn.execute("SELECT MAX(version) FROM p0_intent_versions WHERE run_id=? AND item_id=?",
-                                (anchor_id, edit["item_id"])).fetchone()[0]
-        if previous and intent._changes(conn, anchor_id, [{**edit, "expected_version": previous}]):
+                                (run_id, edit["item_id"])).fetchone()[0]
+        if previous and intent._changes(conn, run_id, [{**edit, "expected_version": previous}]):
             raise SchemaInvalid(f"Initial item {edit['item_id']!r} conflicts with current project Intent. "
                                 "Submit a project Intent change to update it.")
-    types = sorted(PROJECT_INTENT_TYPES - {"objective"} if spec.get("predecessor") else PROJECT_INTENT_TYPES)
-    marks = ",".join("?" for _ in types)
-    conn.execute(
-        "INSERT INTO p0_intent_versions "
-        "SELECT ?,item_id,version,item_type,value_json,sha256,status,change_id,source_message_id,created_at "
-        f"FROM p0_intent_versions WHERE run_id=? AND item_type IN ({marks})",
-        (run_id, anchor_id, *types))
 
 
 def release_finished(conn, *, actor="gx-p0-workspace"):
@@ -166,6 +266,7 @@ def attach_run(conn, run_id, *, project_ref, run_key, profile_name, spec, actor)
     root_limits = _limits(spec, "workspace_budget")
     run_limits = _limits(spec, "run_budget")
     cap = _root_cap(spec)
+    objective_scope(spec)
     if run_key is None and not (root_limits or run_limits):
         # The v2 allocation, run ID and idempotency record retain their original meaning.
         limits = dict(budgets.profile(profile_name)["limits"])
@@ -240,8 +341,7 @@ def attach_run(conn, run_id, *, project_ref, run_key, profile_name, spec, actor)
     conn.execute("INSERT INTO p0_workspace_runs(run_id,run_key,workspace_id) VALUES(?,?,?)",
                  (run_id, run_key, project_ref))
     if run_id != anchor_id:
-        inherit_from = predecessor["parent_run_id"] if predecessor else anchor_id
-        _inherit_intent(conn, inherit_from, run_id, spec)
+        _inherit_intent(conn, run_id, spec)
     return child["budget_ref"]
 
 
@@ -261,8 +361,15 @@ def bootstrap_action(conn, run_id, action):
                  "run_id=? AND item_type IN (" + ",".join("?" for _ in PROJECT_INTENT_TYPES) + ")",
                  (run_id, *PROJECT_INTENT_TYPES))}
     run = find_run(conn, run_id=run_id)
-    successor = store.loads(run, "inputs_json")["inputs"]["p0_spec"].get("predecessor")
-    if "objective" not in inherited and not successor:
+    run_spec = store.loads(run, "inputs_json")["inputs"].get("p0_spec", {})
+    shares_objective_with_sibling = any(
+        "objective" in shared_intent_types(
+            store.loads(other, "inputs_json")["inputs"].get("p0_spec", {}),
+            run_spec,
+        )
+        for other in _workspace_siblings(conn, run_id)
+    )
+    if "objective" not in inherited and shares_objective_with_sibling:
         raise ValueError("The first run's initial project Intent is pending. Resume its start before this run.")
     return {**action, "items": [edit for edit in action["items"]
                                 if edit["item_type"] not in PROJECT_INTENT_TYPES or edit["item_id"] not in inherited]}
@@ -277,16 +384,12 @@ def intent_targets(conn, run_id, diffs):
     if not conn.execute("SELECT 1 FROM p0_workspace_runs WHERE run_id=?", (run_id,)).fetchone():
         return
     origin = find_run(conn, run_id=run_id)
-    successor = store.loads(origin, "inputs_json")["inputs"]["p0_spec"].get("predecessor")
-    siblings = conn.execute("SELECT other.run_id, r.inputs_json, g.status goal_status FROM p0_workspace_runs member JOIN p0_workspace_runs other "
-                            "USING(workspace_id) JOIN runs r ON r.run_id=other.run_id "
-                            "LEFT JOIN v6_goals g ON g.run_id=other.run_id "
-                            "WHERE member.run_id=? AND other.run_id<>member.run_id "
-                            "ORDER BY other.rowid", (run_id,))
-    for other in siblings:
+    origin_spec = store.loads(origin, "inputs_json")["inputs"].get("p0_spec", {})
+    for other in _workspace_siblings(conn, run_id):
         if other["goal_status"] in {"CLOSING", "CLOSED"}:
             continue
-        distinct_goal = successor or store.loads(other, "inputs_json")["inputs"].get("p0_spec", {}).get("predecessor")
-        edits = [d for d in shared if not distinct_goal or d["item_type"] != "objective"]
+        other_spec = store.loads(other, "inputs_json")["inputs"].get("p0_spec", {})
+        allowed = shared_intent_types(origin_spec, other_spec)
+        edits = [d for d in shared if d["item_type"] in allowed]
         if edits:
             yield other["run_id"], edits

@@ -153,7 +153,7 @@ def authorized_scope(
         }
 
     # Run Lead (or delegated non-module branch)
-    enabled = {c for c in goal_caps if not _is_banned(c)}
+    enabled = {c for c in goal_caps if c not in run_disabled and not _is_banned(c)}
     if scope != "run":
         return {
             "enabled": enabled,
@@ -174,6 +174,29 @@ def authorized_scope(
         **shared,
         "revision": capability_views.current(conn, run_id)["revision"],
     }
+
+
+def scope_for_run(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    scope: str = "run",
+) -> dict[str, Any] | None:
+    """Resolve effective authorized_scope for a Run Lead or active module seat, or None if unavailable."""
+    goal_row = conn.execute("SELECT * FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
+    if goal_row is None:
+        return None
+    module_row = None
+    if scope != "run":
+        from . import v62_modules
+        from ..errors import GxError
+        try:
+            module_row = v62_modules.require_active(conn, run_id, scope)
+        except GxError:
+            module_row = None
+    if scope == "run" or module_row is not None:
+        return authorized_scope(conn, run_id, goal_row, scope=scope, module=module_row)
+    return None
 
 
 def resolve_capability_ref(

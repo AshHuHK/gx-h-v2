@@ -51,6 +51,7 @@ def _gate_mapping(gate, steps, inputs):
 
 
 def _linked(conn, definition, child, points, evaluations):
+    from . import v6_recipes
     ref = child["recipe"]
     doc = _registered(conn, ref, child["digest"], {definition["reference"]})
     mapping, inputs = child["steps"], child["inputs"]
@@ -89,7 +90,11 @@ def _linked(conn, definition, child, points, evaluations):
                 or action.get("input_role_order") != s.get("input_role_order")
                 or action.get("input_edge_origins") != s.get("input_edge_origins")
                 or any(any(outputs.get(o["name"],{}).get(k) != v for k,v in o.items()) for o in s["outputs"])
-                or definition.get("provider_pins",{}).get(s["capability"]) != doc.get("provider_pins",{}).get(s["capability"])
+                or not v6_recipes.provider_pin_matches(
+                    definition.get("provider_pins", {}).get(s["capability"]),
+                    doc.get("provider_pins", {}).get(s["capability"]),
+                    allow_selectable=False,
+                )
                 or action.get("evidence_gate") != (_gate_mapping(s["evidence_gate"],mapping,inputs) if "evidence_gate" in s else None)):
             raise SchemaInvalid("A nested step must reproduce its pinned procedure, named roles, ports and filter")
     if doc.get("decision_point"):

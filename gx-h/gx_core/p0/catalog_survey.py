@@ -197,6 +197,15 @@ def required(conn, brief):
                                      "state_key": survey["state_key"]})
 
 
+def _query_includes_dynamic_recipes(raw_kind):
+    if raw_kind in ("all", "recipe"):
+        return True
+    if raw_kind in ("method", "skill", "module", "research", "database"):
+        return False
+    from . import catalog_taxonomy
+    return catalog_taxonomy.normalize_view(raw_kind) is not None
+
+
 def lead_query(conn, packet, arguments, identity, query):
     survey = packet.get("catalog_discovery")
     if not survey or arguments.get("reference"):
@@ -204,8 +213,28 @@ def lead_query(conn, packet, arguments, identity, query):
     # A method selected during this turn immediately changes the choice shown to the same caller.
     revision, = conn.execute("SELECT max(event_id) FROM events WHERE run_id=? AND kind IN ('research.capabilities.changed','research.capability.option_pinned','research.pi.method_scope','research.working_plan.updated','research.skill.proposed')",
                              (identity["run_id"],)).fetchone()
+    task_row = conn.execute("SELECT context_ref FROM v6_decision_tasks WHERE task_id=?",
+                            (identity["task_id"],)).fetchone()
+    context_ref = task_row["context_ref"] if task_row else None
     request = {"kind": "all", "offset": 0, "limit": 15, **arguments}
-    cache_key = "catalog.query:" + ids.sha256_of_obj([survey["state_key"], inventory(conn), revision, request])
+    dynamic_recipes = _query_includes_dynamic_recipes(request.get("kind", "all"))
+    key_parts = [survey["state_key"], inventory(conn), revision, request]
+    if dynamic_recipes:
+        from . import v6_recipes
+        snap_seq = packet.get("snapshot_head_seq")
+        if type(snap_seq) is not int and context_ref:
+            snap_row = conn.execute(
+                "SELECT json_extract(snapshot_json,'$.snapshot_head_seq') "
+                "FROM research_contexts WHERE context_ref=?",
+                (context_ref,),
+            ).fetchone()
+            if snap_row and type(snap_row[0]) is int:
+                snap_seq = snap_row[0]
+        # Same-context reuse within one frozen Lead decision turn is intentional (matches
+        # research_contexts' frozen-turn invariant). Across contexts, snapshot watermarks, or
+        # candidate projection versions, cache_key changes so dynamic recipes recompute cleanly.
+        key_parts.extend([context_ref, snap_seq, v6_recipes.CANDIDATE_PROJECTION_VERSION])
+    cache_key = "catalog.query:" + ids.sha256_of_obj(key_parts)
     record = store.begin_idempotent(conn, cache_key, "catalog.query", request)
     if record.replay and (original := _native_answer(conn, record.response)) is not None:
         return original
@@ -216,7 +245,8 @@ def lead_query(conn, packet, arguments, identity, query):
                                       "subject_kind='research_catalog_inventory' AND subject_id=?",
                                       (identity["run_id"],)).fetchone()
         previous = {"kind": "all", "offset": 0, "limit": 15, **saved["arguments"]}
-        if previous == request and saved["event_id"] >= (latest_change or 0):
+        same_context = not dynamic_recipes or (context_ref is not None and saved.get("context_ref") == context_ref)
+        if same_context and previous == request and saved["event_id"] >= (latest_change or 0):
             original = _native_answer(conn, saved)
             if original is not None:
                 store.complete_idempotent(conn, cache_key, {k: saved[k] for k in ("thread_id", "call_id")})
@@ -225,8 +255,6 @@ def lead_query(conn, packet, arguments, identity, query):
     result = query(arguments)
     if overview and not saved:
         # The context event, semantic query key and exact native response share the same GX transaction.
-        context_ref, = conn.execute("SELECT context_ref FROM v6_decision_tasks WHERE task_id=?",
-                                    (identity["task_id"],)).fetchone()
         event = store.append_event(conn, kind="research.catalog.surveyed", actor=identity["thread_id"],
                                    run_id=identity["run_id"], subject_kind="catalog_survey", subject_id=survey["state_key"],
                                    payload={"context_ref": context_ref, "through_event": survey["through_event"],

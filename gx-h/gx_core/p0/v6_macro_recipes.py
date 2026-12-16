@@ -241,10 +241,17 @@ def _bound_nodes(conn, run_id, ref, digest, prefix, branch, slots, bindings):
 
 
 def require_target(conn, run_id, macro):
-    from . import v62_modules, v6_recipes
+    from . import atomic_select, v62_modules, v6_recipes
     from ..plugins import goal as providers
-    target_methods = {m["capability_version"]:v6_recipes.provider_pin(m) for m in providers.catalog(conn, run_id)}
-    pins = json.loads(conn.execute("SELECT capabilities_json FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()[0])
+    scope_info = atomic_select.scope_for_run(conn, run_id, scope="run")
+    enabled_set = scope_info["enabled"] if scope_info is not None else None
+    target_methods = {
+        m["capability_version"]: v6_recipes.provider_pin(m)
+        for m in providers.catalog(conn, run_id)
+        if enabled_set is None or m["capability_version"] in enabled_set
+    }
+    raw_pins = json.loads(conn.execute("SELECT capabilities_json FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()[0])
+    pins = {k: v for k, v in raw_pins.items() if enabled_set is None or k in enabled_set}
     offers = {}
     for module in macro["modules"]:
         decl = v62_catalog.resolve(conn, run_id, module["module_id"], module["module_version"])
@@ -258,7 +265,11 @@ def require_target(conn, run_id, macro):
             raise ScopeDenied("The target Goal does not provide the saved research module and tools")
         if (not set(module["capabilities"]) <= set(decl["capabilities"])
                 or any(pins.get(cap) != pin for cap, pin in module["method_pins"].items())
-                or any(target_methods.get(cap) != pin for cap, pin in module["method_providers"].items())):
+                or any(
+                    cap not in target_methods
+                    or not v6_recipes.provider_pin_matches(target_methods.get(cap), pin, allow_selectable=False)
+                    for cap, pin in module["method_providers"].items()
+                )):
             raise ScopeDenied("A delegated method or its exact release is unavailable in the target Goal")
         offers[module["slot"]] = (sorted(required_tools), sorted(optional))
     return offers

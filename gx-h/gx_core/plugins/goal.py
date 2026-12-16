@@ -200,7 +200,8 @@ def for_start(ctx, requested, references, *, module_catalog=None, required_provi
     providers = _discover(requested, references, module_providers=[(p.id, p.version) for p in owners],
                           required_providers=required_providers)
     roots = {package.pin for package, _ in providers.values()}
-    pins = sorted(_load(roots).plugins, key=lambda p: (p.id, p.version)) if roots else []
+    loaded = _load(roots) if roots else None
+    pins = sorted(loaded.plugins, key=lambda p: (p.id, p.version)) if loaded else []
     catalog = []
     receipts = []
     for cap in requested:
@@ -232,7 +233,10 @@ def for_start(ctx, requested, references, *, module_catalog=None, required_provi
                 from ..capabilities.contract import CONTRACT_RESERVED_KEYS
                 extra = hooks.describe(cap) or {}
                 descriptor.update({k: v for k, v in extra.items() if k not in CONTRACT_RESERVED_KEYS})
-            provider = {"plugin": _document(package.pin), "provider_closure": [_document(p) for p in pins]}
+            root_pkg = loaded.plugins.get(package.pin, package) if loaded else package
+            reachable = dependency_closure(loaded.plugins.values(), root_pkg) if loaded else [package]
+            provider_pins = sorted({p.pin for p in reachable}, key=lambda p: (p.id, p.version))
+            provider = {"plugin": _document(package.pin), "provider_closure": [_document(p) for p in provider_pins]}
         catalog.append({**descriptor, **receipt, **provider})
         receipts.append(receipt)
     # Verify native tool names before the first Task can be issued.
@@ -261,6 +265,121 @@ def _provider(row):
     closure = tuple(_pin(p) for p in row.get("provider_closure", ()))
     adapter = _compatibility().get(owner)
     return _restore(config.HARNESS_ROOT, config.CONFIG_DIR, owner, closure or None, adapter)[0]
+
+
+def _pin_tuple(doc):
+    if not isinstance(doc, Mapping):
+        return None
+    pid, ver, sha = doc.get("id"), doc.get("version"), doc.get("sha256")
+    if not all(isinstance(v, str) and v for v in (pid, ver, sha)):
+        return None
+    return (pid, ver, sha)
+
+
+def _closure_map(owner_doc, closure_docs):
+    owner = _pin_tuple(owner_doc)
+    if owner is None or not isinstance(closure_docs, list):
+        return None, None
+    by_key = {}
+    for item in closure_docs:
+        tup = _pin_tuple(item)
+        if tup is None:
+            return None, None
+        key = (tup[0], tup[1])
+        prev = by_key.get(key)
+        if prev is not None and prev != tup[2]:
+            return None, None
+        by_key[key] = tup[2]
+    owner_key = (owner[0], owner[1])
+    if by_key.get(owner_key) != owner[2]:
+        return None, None
+    return owner, by_key
+
+
+def _verified_manifest_deps(key, sha256, *, index_by_key=None, catalog=None):
+    """Return verified manifest dependency declarations for an exact (id, version, sha256) without importing code."""
+    if index_by_key is not None:
+        entry = index_by_key.get(key)
+        if entry is not None and isinstance(entry.get("pin"), Mapping) and entry["pin"].get("sha256") == sha256:
+            return [
+                {"id": d["id"], "version": d["version"], "optional": bool(d.get("optional"))}
+                for d in (entry.get("dependencies") or ())
+            ]
+    if catalog is not None:
+        try:
+            pkg = catalog.verified(key)
+        except (ValueError, OSError):
+            pkg = None
+        if pkg is not None and pkg.pin.digest == sha256:
+            return [
+                {"id": d.id, "version": d.version, "optional": bool(d.optional)}
+                for d in pkg.manifest.dependencies
+            ]
+    return None
+
+
+def provider_pin_equivalence(actual, saved):
+    """Compare two full provider pins (owner + reachable dependency closure).
+
+    Returns:
+      - 'equivalent': identical owner & provably identical reachable dependency closure
+        (excluding proven-unrelated batch roots while preserving required and visible optional deps).
+      - 'mismatch': owner differs, closure malformed, or a proven-reachable dependency differs
+        (digest drift or optional dependency presence mismatch).
+      - 'insufficient_evidence': identical owner but differing closures and verified manifest
+        evidence for a reachable package is unavailable on disk.
+    """
+    if actual is None and saved is None:
+        return "equivalent"
+    if not isinstance(actual, Mapping) or not isinstance(saved, Mapping):
+        return "mismatch"
+    owner_a, map_a = _closure_map(actual.get("plugin"), actual.get("closure"))
+    owner_s, map_s = _closure_map(saved.get("plugin"), saved.get("closure"))
+    if owner_a is None or owner_s is None or owner_a != owner_s:
+        return "mismatch"
+    if map_a == map_s:
+        return "equivalent"
+
+    all_digests = set(map_a.values()) | set(map_s.values())
+    doc = static_catalog_index.load_valid(config.HARNESS_ROOT, config.CONFIG_DIR, include_archived=True)
+    index_by_key = (
+        {(p["pin"]["id"], p["pin"]["version"]): p for p in doc["providers"]}
+        if isinstance(doc, Mapping) and isinstance(doc.get("providers"), list)
+        else None
+    )
+    try:
+        cat = Catalog.current(saved_digests=all_digests, include_archived=True)
+    except (ValueError, OSError):
+        cat = None
+
+    owner_key = (owner_a[0], owner_a[1])
+    queue = [owner_key]
+    visited = set()
+    while queue:
+        key = queue.pop(0)
+        if key in visited:
+            continue
+        visited.add(key)
+        sha_a = map_a.get(key)
+        sha_s = map_s.get(key)
+        if sha_a != sha_s:
+            # key is already proven reachable from the shared owner (via verified ancestor manifests).
+            return "mismatch"
+        deps = _verified_manifest_deps(key, sha_a, index_by_key=index_by_key, catalog=cat)
+        if deps is None:
+            return "insufficient_evidence"
+        for dep in sorted(deps, key=lambda item: (item["id"], item["version"])):
+            dep_key = (dep["id"], dep["version"])
+            in_a = dep_key in map_a
+            in_s = dep_key in map_s
+            if in_a != in_s:
+                return "mismatch"
+            if not in_a and not in_s:
+                if dep["optional"]:
+                    continue
+                return "insufficient_evidence"
+            queue.append(dep_key)
+    return "equivalent"
 
 
 def dependency_closure(loaded_plugins, root_plugin, *, visible_keys=None):

@@ -196,9 +196,20 @@ def build_summary(
         method_rows = list(catalog_index._method_rows(conn, run_id, brief, inputs, active))
     envs: dict[str, Any] = {}
 
+    from . import atomic_select
+    scope_info = atomic_select.scope_for_run(conn, run_id, scope=scope)
     installed_methods = {m["capability_version"] for m in snap.methods}
     authorized_rows = [
-        r for r in method_rows if r.get("status") in ("available", "selectable")
+        r for r in method_rows
+        if r.get("status") in ("available", "selectable")
+        and (
+            scope_info is None
+            or (
+                r["reference"] not in scope_info["disabled"]
+                and not scope_info["is_banned"](r["reference"])
+                and (r.get("status") != "available" or r["reference"] in scope_info["enabled"])
+            )
+        )
     ]
     ready_rows = []
     unprobed_rows = []
@@ -232,7 +243,8 @@ def build_summary(
 
     # Compatible workspace Recipes
     recipe_rows = catalog_resources.rows_for_kind(
-        conn, run_id, brief, "recipe", active, (), current_reading=True, include_references=False
+        conn, run_id, brief, "recipe", active, (), current_reading=True, include_references=False,
+        scope_info=scope_info,
     )
     compatible_recipes = [
         r for r in recipe_rows if r.get("status") in ("available", "shareable_suggest_lead")

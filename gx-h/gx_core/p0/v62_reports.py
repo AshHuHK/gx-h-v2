@@ -709,8 +709,13 @@ def module_rejection_history(conn, run_id, *, task_id=None, module_instance_id=N
     return out
 
 
-def subagent_rejection_escalations(conn, run_id, *, through_cursor=None):
-    """Build sanitized Lead / main-agent visible escalation records for any subagent with repeated rejections."""
+def subagent_rejection_escalations(conn, run_id):
+    """Build sanitized Lead / main-agent visible escalation records from live runtime diagnostics at brief-freeze time.
+
+    Unlike cursor-bounded report and evidence helpers, rejection diagnostics summarize live runtime
+    state when a brief is frozen; unapproved diagnostic refs are never added to visible_refs, and
+    later rejections never mutate an already persisted brief.
+    """
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not {"p0_product_repairs", "p0_roots", "v6_decision_tasks", "v62_modules"} <= tables:
         return []

@@ -115,8 +115,9 @@ def reference_rows(kind, occupied, *, files=REFERENCE_FILES):
     return result, problems
 
 
-def rows_for_kind(conn, run_id, brief, kind, methods, choices, *, current_reading=False, include_references=True):
-    from . import harness_policy, v62_catalog, v6_macro_recipes, v6_recipes
+def rows_for_kind(conn, run_id, brief, kind, methods, choices, *, current_reading=False, include_references=True,
+                  scope_info=None):
+    from . import atomic_select, harness_policy, v62_catalog, v6_macro_recipes, v6_recipes
     from ..errors import ScopeDenied, VersionImmutable
     from ..plugins import development
     module = brief["scope"].startswith("module:")
@@ -125,16 +126,22 @@ def rows_for_kind(conn, run_id, brief, kind, methods, choices, *, current_readin
     tools = set(brief.get("allowed_tools" if module else "source_tools", ()))
     rows = []
     if kind == "recipe":
-        pins = {r["capability_version"]: r["portable_sha256"] for r in visible}
-        providers = {r["capability_version"]: v6_recipes.provider_pin(r) for r in visible}
-        if not module and harness_policy.enabled(brief):
-            from . import capability_views
-            run_row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
-            run_inputs = json.loads(run_row[0])["inputs"] if run_row else {}
-            for ref, opt in capability_views.active_options(conn, run_id, run_inputs).items():
-                pins.setdefault(ref, opt["digest"])
-                if ref not in providers and opt.get("provider"):
-                    providers[ref] = {"provider": opt["provider"], "provider_digest": opt.get("provider_digest")}
+        if not module:
+            if scope_info is None:
+                scope_info = atomic_select.scope_for_run(conn, run_id, scope=brief["scope"])
+            if scope_info is not None:
+                enabled_set = scope_info["enabled"]
+                visible_enabled = [r for r in visible if r["capability_version"] in enabled_set]
+                pins = {r["capability_version"]: r["portable_sha256"] for r in visible_enabled}
+                providers = {r["capability_version"]: v6_recipes.provider_pin(r) for r in visible_enabled}
+                if harness_policy.enabled(brief):
+                    for ref, opt in scope_info["selectable"].items():
+                        pins.setdefault(ref, opt["digest"])
+                        if ref not in providers and opt.get("provider"):
+                            providers[ref] = {"provider": opt["provider"], "provider_digest": opt.get("provider_digest")}
+            else:
+                pins = {r["capability_version"]: r["portable_sha256"] for r in visible}
+                providers = {r["capability_version"]: v6_recipes.provider_pin(r) for r in visible}
         all_recipe_cards = list(v6_recipes.cards(conn))
         if harness_policy.enabled(brief):
             snap_seq = brief.get("snapshot_head_seq")
@@ -160,19 +167,25 @@ def rows_for_kind(conn, run_id, brief, kind, methods, choices, *, current_readin
                 row["entry"] = "suggest_to_lead_for_gx_instantiate_recipe"
                 rows.append(row)
                 continue
-            matches = (
-                all(pins.get(ref) == value for ref, value in card["method_pins"].items())
-                and all(
-                    v6_recipes.provider_pin_matches(providers.get(ref), value)
-                    for ref, value in card.get("provider_pins", {}).items()
-                )
-            )
-            if matches and "macro" in card:
-                try:
-                    v6_macro_recipes.require_target(conn, run_id, card["macro"])
-                except (ScopeDenied, VersionImmutable):
-                    matches = False
-            row["status"] = "available" if matches else "requires_method"
+            method_ok = all(pins.get(ref) == value for ref, value in card["method_pins"].items())
+            pin_states = [
+                v6_recipes.provider_pin_equivalence(providers.get(ref), value, allow_selectable=True)
+                for ref, value in card.get("provider_pins", {}).items()
+            ]
+            if method_ok and all(state == "equivalent" for state in pin_states):
+                status = "available"
+                if "macro" in card:
+                    try:
+                        v6_macro_recipes.require_target(conn, run_id, card["macro"])
+                    except (ScopeDenied, VersionImmutable):
+                        status = "requires_method"
+            elif method_ok and pin_states and all(
+                state in ("equivalent", "insufficient_evidence") for state in pin_states
+            ):
+                status = "preview_only"
+            else:
+                status = "requires_method"
+            row["status"] = status
             rows.append(row)
     elif kind == "skill":
         if not module:

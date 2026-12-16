@@ -54,23 +54,33 @@ def provider_pin(entry):
     return {"plugin": entry["plugin"], "closure": entry.get("provider_closure", [entry["plugin"]])}
 
 
-def provider_pin_matches(actual, saved):
-    """Compare a live or selectable provider pin against a saved recipe provider_pin."""
-    if actual == saved:
-        return True
+def provider_pin_equivalence(actual, saved, *, allow_selectable=True):
+    """Compare a live (or optional selectable) provider pin against a saved recipe provider_pin.
+
+    Returns 'equivalent', 'insufficient_evidence', or 'mismatch'.
+    """
+    if actual is None and saved is None:
+        return "equivalent"
     if not isinstance(actual, dict) or not isinstance(saved, dict):
-        return False
+        return "mismatch"
+    if "plugin" in actual and "plugin" in saved:
+        return goal_plugins.provider_pin_equivalence(actual, saved)
     saved_plugin = saved.get("plugin")
-    if isinstance(saved_plugin, dict) and isinstance(actual.get("provider"), str):
+    if allow_selectable and isinstance(saved_plugin, dict) and isinstance(actual.get("provider"), str):
         saved_id = f"{saved_plugin.get('id', '')}@{saved_plugin.get('version', '')}"
         if actual["provider"] != saved_id:
-            return False
+            return "mismatch"
         saved_sha = saved_plugin.get("sha256")
         actual_sha = actual.get("provider_digest")
         if saved_sha and actual_sha and saved_sha != actual_sha:
-            return False
-        return True
-    return False
+            return "mismatch"
+        return "equivalent"
+    return "mismatch"
+
+
+def provider_pin_matches(actual, saved, *, allow_selectable=True):
+    """Compare a live or selectable provider pin against a saved recipe provider_pin."""
+    return provider_pin_equivalence(actual, saved, allow_selectable=allow_selectable) == "equivalent"
 
 
 _JSON_DATA_KINDS = frozenset({"run_input", "derived_transform", "observation", "job_output"})
@@ -429,7 +439,10 @@ def decision_for(conn, spec, *, run_id=None, with_material_history=False, with_d
                 grant = desc
         grant = grant or {}
         if grant.get("portable_sha256") != step["method_digest"] or (
-                cap in definition.get("provider_pins", {}) and provider_pin(grant) != definition["provider_pins"][cap]):
+                cap in definition.get("provider_pins", {})
+                and not provider_pin_matches(
+                    provider_pin(grant), definition["provider_pins"][cap], allow_selectable=False
+                )):
             raise ScopeDenied("The recipe decision's method or provider differs from the saved procedure")
         if step["parameters"] != spec.get("parameters", {}):
             raise SchemaInvalid("The recipe decision's method parameters differ from the saved procedure")
@@ -551,6 +564,9 @@ def _compatible_slot_meta(item, expected, *, assets=None, ref=None):
     ):
         return True, f"compatible_json_kind:{expected['kind']}->{item['kind']}"
     return False, None
+
+
+CANDIDATE_PROJECTION_VERSION = "gx.recipe_candidates/1"
 
 
 def visible_candidates(conn, run_id, *, as_of_seq: int | None = None, limit: int = 8):
@@ -790,7 +806,10 @@ def _preview_method_resolution(conn, run_id, cap, *, selectable_scope=None):
             step_manifest = registry.candidate(conn, cap)["manifest"]
         except Exception:
             step_manifest = None
-        return step_manifest, goal_plugins.method(conn, run_id, cap), True
+        try:
+            return step_manifest, goal_plugins.method(conn, run_id, cap), True
+        except Exception:
+            return step_manifest, None, False
 
     choice = (selectable_scope or {}).get("selectable", {}).get(cap)
     if isinstance(choice, dict):
@@ -896,22 +915,37 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
     staged = definition["schema"] == recipe_stages.SCHEMA
     if staged:
         recipe_stages.validate_target(conn, run_id, definition, bindings)
-    grants = json.loads(conn.execute("SELECT capabilities_json FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()[0])
-    target_providers = {g["capability_version"]: provider_pin(g) for g in goal_plugins.catalog(conn, run_id)}
-    from . import capability_views, harness_policy, v624_operations
-    active_opts = {}
-    if harness_policy.active(conn, run_id):
-        run_row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
-        run_inputs = json.loads(run_row[0])["inputs"] if run_row else {}
-        active_opts = capability_views.active_options(conn, run_id, run_inputs)
+    from . import atomic_select, harness_policy, v624_operations
+    scope_info = atomic_select.scope_for_run(conn, run_id, scope="run")
+    raw_grants = json.loads(conn.execute("SELECT capabilities_json FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()[0])
+    if scope_info is not None:
+        enabled_set = scope_info["enabled"]
+        grants = {ref: digest for ref, digest in raw_grants.items() if ref in enabled_set}
+        target_providers = {
+            g["capability_version"]: provider_pin(g)
+            for g in goal_plugins.catalog(conn, run_id)
+            if g["capability_version"] in enabled_set
+        }
+        active_opts = scope_info["selectable"] if harness_policy.active(conn, run_id) else {}
         for ref, opt in active_opts.items():
             grants.setdefault(ref, opt["digest"])
             if ref not in target_providers and opt.get("provider"):
                 target_providers[ref] = {"provider": opt["provider"], "provider_digest": opt.get("provider_digest")}
+    else:
+        grants = raw_grants
+        target_providers = {g["capability_version"]: provider_pin(g) for g in goal_plugins.catalog(conn, run_id)}
+        active_opts = {}
     selectable_scope = {"selectable": active_opts} if active_opts else None
+    unverified_provider_caps = []
     for cap, pin in definition.get("provider_pins", {}).items():
-        if cap not in target_providers or not provider_pin_matches(target_providers[cap], pin):
+        if cap not in target_providers:
             raise ScopeDenied(f"The target Goal needs the saved provider and dependencies for {cap}")
+        equiv = provider_pin_equivalence(target_providers[cap], pin, allow_selectable=True)
+        if equiv == "mismatch":
+            raise ScopeDenied(f"The target Goal needs the saved provider and dependencies for {cap}")
+        if equiv == "insufficient_evidence":
+            unverified_provider_caps.append(cap)
+    preview_only_closure = bool(unverified_provider_caps)
     prefix = _name(arguments["prefix"])
     branch = arguments["branch"]
     if definition["schema"] in ("gx.research-recipe/2","gx.research-recipe/3",recipe_stages.SCHEMA) and definition["steps"] and not branch.startswith("local:"):
@@ -1063,7 +1097,7 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
                     "depends_on": [alias[d] for d in step["depends_on"] if d != skipped], "question": step_question,
                     **({"independent_repeat": True} if repeat or step_disable_reuse or definition.get("evaluation",{}).get("step") == step["slot"] or (calibration and step["slot"] == calibration["step"]) else {}),
                     **({"recipe_decision": {"recipe": reference, "digest": row["digest"], "step": step["slot"]}}
-                       if staged or definition.get("macro") or (point and point["step"] == step["slot"]) else {}),
+                       if not preview_only_closure and (staged or definition.get("macro") or (point and point["step"] == step["slot"])) else {}),
                     **({"input_ports": ports} if ports else {})})
         if gate := step.get("evidence_gate"):
             ops[-1]["evidence_gate"] = {"producer_node": alias[gate["producer_step"]], "producer_version": 1,
@@ -1093,6 +1127,11 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
             })
     unknown_curation = [k for k in ("id_alignment", "missing_values", "units") if not definition.get(k)]
     answer = {"recipe": reference, "digest": row["digest"], "ops": ops,
+              **({"preview_only": True, "provider_equivalence": "unverified_closure",
+                  "unverified_provider_capabilities": sorted(unverified_provider_caps),
+                  "note": "Closure evidence is insufficient to prove exact-environment equivalence; "
+                          "preview ops omit recipe_decision pinning so you may adapt them as ordinary add_node steps."}
+                 if preview_only_closure else {}),
               **({"candidate_only": True, "source_run_id": row["source_run"]} if candidate_entry is not None else {}),
               **({"unknown_curation_fields": unknown_curation} if unknown_curation else {}),
               **({"slot_compatibility_notes": slot_notes} if slot_notes else {}),
@@ -1121,7 +1160,7 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
             elif "material_history" not in grade:
                 grade["material_history"] = recipe_stages.evaluation_material(conn, definition, bindings[evaluation["holdout_input"]])
             answer["evaluation"] = {**evaluation, **grade}
-    if "macro" in definition:
+    if "macro" in definition and not preview_only_closure:
         from . import harness_policy, v6_macro_recipes
         if not harness_policy.active(conn, run_id):
             raise ScopeDenied("This archived Goal has no macro research policy")

@@ -60,7 +60,7 @@ def attach_reports(conn, brief, cursor, policy):
         brief["consultation_answers"] = short_answers
     released = v62_reports.released_evidence_refs(conn, brief["run_id"], through_cursor=cursor)
     brief["evidence_refs"] = list(dict.fromkeys([*brief["evidence_refs"], *released]))
-    escalations = v62_reports.subagent_rejection_escalations(conn, brief["run_id"], through_cursor=cursor)
+    escalations = v62_reports.subagent_rejection_escalations(conn, brief["run_id"])
     if escalations:
         brief["subagent_rejection_escalations"] = escalations
     return released

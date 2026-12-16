@@ -1463,6 +1463,16 @@ def _project_entry_action(
                 "preview_only": True,
                 "note": "Preview returns ops/module_calls; submit via gx_decide_revision/gx_open_module (or adopt=true for macro join) to execute.",
             }
+        if scope == "run" and can_instantiate_recipe and status == "preview_only" and _has_tool(v6_recipes.INSTANTIATE):
+            return {
+                "plugin_category": plugin_cat,
+                "callable": True,
+                "action": "preview_only",
+                "entry_tool": v6_recipes.INSTANTIATE,
+                "preview_only": True,
+                "reason": "unverified_provider_closure",
+                "note": "Closure evidence is insufficient for exact-environment equivalence; preview to adapt as regular add_node operations.",
+            }
         if status == "shareable_suggest_lead":
             return {
                 "plugin_category": plugin_cat,
@@ -1790,11 +1800,16 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         base_rows.extend(
             dict(s) for s in knowledge_skills.scoped_cards(conn, run_id, brief, installed, reference=args.get("reference"))
         )
-    for resource_kind in ("skill", "recipe", "research", "database"):
+    from . import atomic_select
+    scope_info = atomic_select.scope_for_run(conn, run_id, scope=scope)
+    # Explicit kind="method" queries never display recipes; skip dynamic candidate projection.
+    resource_kinds = ("skill", "research", "database") if kind == "method" else ("skill", "recipe", "research", "database")
+    for resource_kind in resource_kinds:
         records = catalog_resources.rows_for_kind(
             conn, run_id, brief, resource_kind,
             active if resource_kind == "recipe" else (), (), current_reading=True,
             include_references=False,
+            scope_info=scope_info if resource_kind == "recipe" else None,
         )
         base_rows.extend(dict(r, kind=resource_kind) for r in records)
     modules = v62_catalog.module_choices(inputs.get("research_catalog") or {})
@@ -1810,21 +1825,6 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         references, unavailable_assets = catalog_resources.reference_rows("all" if scope == "run" else "method", occupied)
         base_rows.extend(references)
 
-    scope_info = None
-    goal_row = conn.execute("SELECT * FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
-    if goal_row is not None:
-        module_row = None
-        if scope != "run":
-            from . import v62_modules
-            try:
-                module_row = v62_modules.require_active(conn, run_id, scope)
-            except GxError:
-                module_row = None
-        if scope == "run" or module_row is not None:
-            from . import atomic_select
-            scope_info = atomic_select.authorized_scope(
-                conn, run_id, goal_row, scope=scope, module=module_row
-            )
     can_open_modules = (available_tools is None and scope == "run") or (
         available_tools is not None and "gx_open_module" in available_tools
     )

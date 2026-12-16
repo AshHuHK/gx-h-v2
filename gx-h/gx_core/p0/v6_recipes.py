@@ -54,10 +54,44 @@ def provider_pin(entry):
     return {"plugin": entry["plugin"], "closure": entry.get("provider_closure", [entry["plugin"]])}
 
 
+def selectable_provider_pin(conn, run_id, cap, opt):
+    """Resolve the effective provider pin for a selectable option matching atomic_select.py:323-342.
+
+    1) Reuses any historical Goal binding for `cap`;
+    2) Otherwise resolves the exact verified target closure via goal_plugins.resolve_selectable_provider_pin
+       (obeying loader._Planner optional-dependency visibility, zero plugin code import);
+    3) Falls back to unresolved root-only metadata so callers downgrade honestly to 'insufficient_evidence'
+       instead of falsely promising exact environment equivalence.
+    """
+    from . import capability_views
+    provider = opt.get("provider") if isinstance(opt, dict) else None
+    provider_digest = opt.get("provider_digest") if isinstance(opt, dict) else None
+    prior = capability_views.historical_method(conn, run_id, cap)
+    if prior is not None:
+        return provider_pin(prior)
+    if not provider:
+        try:
+            inferred = goal_plugins.select_providers_from_index([cap], [])
+        except Exception:
+            inferred = None
+        if isinstance(inferred, dict) and cap in inferred:
+            pin, _ = inferred[cap]
+            provider = f"{pin.id}@{pin.version}"
+            provider_digest = provider_digest or pin.digest
+        else:
+            return None
+    resolved = goal_plugins.resolve_selectable_provider_pin(provider, expected_provider_digest=provider_digest)
+    if resolved is not None:
+        return resolved
+    return {"provider": provider, "provider_digest": provider_digest}
+
+
 def provider_pin_equivalence(actual, saved, *, allow_selectable=True):
-    """Compare a live (or optional selectable) provider pin against a saved recipe provider_pin.
+    """Compare a live (or selectable) provider pin against a saved recipe provider_pin.
 
     Returns 'equivalent', 'insufficient_evidence', or 'mismatch'.
+    Unresolved root-only selectable metadata (lacking a verified closure) NEVER returns
+    'equivalent': matching roots downgrade honestly to 'insufficient_evidence' (preview_only).
     """
     if actual is None and saved is None:
         return "equivalent"
@@ -74,7 +108,7 @@ def provider_pin_equivalence(actual, saved, *, allow_selectable=True):
         actual_sha = actual.get("provider_digest")
         if saved_sha and actual_sha and saved_sha != actual_sha:
             return "mismatch"
-        return "equivalent"
+        return "insufficient_evidence"
     return "mismatch"
 
 
@@ -929,8 +963,8 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
         active_opts = scope_info["selectable"] if harness_policy.active(conn, run_id) else {}
         for ref, opt in active_opts.items():
             grants.setdefault(ref, opt["digest"])
-            if ref not in target_providers and opt.get("provider"):
-                target_providers[ref] = {"provider": opt["provider"], "provider_digest": opt.get("provider_digest")}
+            if ref not in target_providers:
+                target_providers[ref] = selectable_provider_pin(conn, run_id, ref, opt)
     else:
         grants = raw_grants
         target_providers = {g["capability_version"]: provider_pin(g) for g in goal_plugins.catalog(conn, run_id)}

@@ -217,8 +217,9 @@ def lead_query(conn, packet, arguments, identity, query):
                             (identity["task_id"],)).fetchone()
     context_ref = task_row["context_ref"] if task_row else None
     request = {"kind": "all", "offset": 0, "limit": 15, **arguments}
+    current_inv = inventory(conn)
     dynamic_recipes = _query_includes_dynamic_recipes(request.get("kind", "all"))
-    key_parts = [survey["state_key"], inventory(conn), revision, request]
+    key_parts = [survey["state_key"], current_inv, revision, request]
     if dynamic_recipes:
         from . import v6_recipes
         snap_seq = packet.get("snapshot_head_seq")
@@ -246,7 +247,9 @@ def lead_query(conn, packet, arguments, identity, query):
                                       (identity["run_id"],)).fetchone()
         previous = {"kind": "all", "offset": 0, "limit": 15, **saved["arguments"]}
         same_context = not dynamic_recipes or (context_ref is not None and saved.get("context_ref") == context_ref)
-        if same_context and previous == request and saved["event_id"] >= (latest_change or 0):
+        synced_inv = _last_inventory(conn, identity["run_id"])
+        inventory_current = synced_inv is None or synced_inv == current_inv
+        if same_context and inventory_current and previous == request and saved["event_id"] >= (latest_change or 0):
             original = _native_answer(conn, saved)
             if original is not None:
                 store.complete_idempotent(conn, cache_key, {k: saved[k] for k in ("thread_id", "call_id")})

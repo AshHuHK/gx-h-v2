@@ -21,6 +21,9 @@ PROJECT_INTENT_TYPES = frozenset({
 RANKING_HINT_INTENT_TYPES = frozenset({
     "priority", "soft_preference", "optimization_target",
 })
+# Derived by subtraction so legacy behavior stays safe; any future type added to
+# PROJECT_INTENT_TYPES MUST be explicitly classified as workspace-shared vs run-local
+# (RANKING_HINT_INTENT_TYPES) rather than relying on this default silently.
 HARD_GOVERNANCE_INTENT_TYPES = PROJECT_INTENT_TYPES - frozenset({"objective"}) - RANKING_HINT_INTENT_TYPES
 OBJECTIVE_SCOPES = frozenset({"shared", "run"})
 
@@ -154,7 +157,7 @@ def budget_summary(conn):
 
 def _workspace_siblings(conn, run_id):
     return conn.execute(
-        "SELECT other.run_id, r.inputs_json, r.rowid AS run_rowid, g.status AS goal_status "
+        "SELECT other.run_id, other.rowid AS member_rowid, r.inputs_json, r.rowid AS run_rowid, g.status AS goal_status "
         "FROM p0_workspace_runs member JOIN p0_workspace_runs other USING(workspace_id) "
         "JOIN runs r ON r.run_id=other.run_id "
         "LEFT JOIN v6_goals g ON g.run_id=other.run_id "
@@ -353,7 +356,7 @@ def bootstrap_action(conn, run_id, action):
                           (message_id, run_id, message_id, run_id)).fetchone()
     if queued:
         return json.loads(queued["action_json"])
-    group = conn.execute("SELECT g.intent_run_id FROM p0_workspace_runs w JOIN p0_workspace g "
+    group = conn.execute("SELECT w.rowid AS member_rowid, g.intent_run_id FROM p0_workspace_runs w JOIN p0_workspace g "
                          "USING(workspace_id) WHERE w.run_id=?", (run_id,)).fetchone()
     if not group or group["intent_run_id"] == run_id:
         return action
@@ -362,14 +365,17 @@ def bootstrap_action(conn, run_id, action):
                  (run_id, *PROJECT_INTENT_TYPES))}
     run = find_run(conn, run_id=run_id)
     run_spec = store.loads(run, "inputs_json")["inputs"].get("p0_spec", {})
-    shares_objective_with_sibling = any(
-        "objective" in shared_intent_types(
+    # Among members that share 'objective', only an earlier member (by workspace admission order)
+    # owns initial objective bootstrap; later-admitted members must never block that initializer's recovery.
+    earlier_shared_objective = any(
+        other["member_rowid"] < group["member_rowid"]
+        and "objective" in shared_intent_types(
             store.loads(other, "inputs_json")["inputs"].get("p0_spec", {}),
             run_spec,
         )
         for other in _workspace_siblings(conn, run_id)
     )
-    if "objective" not in inherited and shares_objective_with_sibling:
+    if "objective" not in inherited and earlier_shared_objective:
         raise ValueError("The first run's initial project Intent is pending. Resume its start before this run.")
     return {**action, "items": [edit for edit in action["items"]
                                 if edit["item_type"] not in PROJECT_INTENT_TYPES or edit["item_id"] not in inherited]}

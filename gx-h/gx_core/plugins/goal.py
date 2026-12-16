@@ -340,6 +340,8 @@ def provider_pin_equivalence(actual, saved):
     if map_a == map_s:
         return "equivalent"
 
+    # Historical batch-union compatibility BFS (deletion trigger: retire this block once
+    # all active recipe_archive records post-date Step 8C per-root provider_closure freezes).
     all_digests = set(map_a.values()) | set(map_s.values())
     doc = static_catalog_index.load_valid(config.HARNESS_ROOT, config.CONFIG_DIR, include_archived=True)
     index_by_key = (
@@ -380,6 +382,81 @@ def provider_pin_equivalence(actual, saved):
                 return "insufficient_evidence"
             queue.append(dep_key)
     return "equivalent"
+
+
+def resolve_selectable_provider_pin(provider_ref, expected_provider_digest=None):
+    """Resolve the full verified provider pin ({plugin, closure}) that atomic_select will bind for a selectable option.
+
+    Uses the exact same active/saved catalog visibility and optional-dependency rule as
+    loader._Planner (loader.py:191-199) and select_providers_from_index (zero plugin code import).
+    Returns None when the package or any required/visible dependency cannot be verified on disk.
+    """
+    if not isinstance(provider_ref, str) or "@" not in provider_ref:
+        return None
+    pid, pver = provider_ref.rsplit("@", 1)
+    root_key = (pid, pver)
+    saved_digests = {expected_provider_digest} if isinstance(expected_provider_digest, str) and expected_provider_digest else set()
+    try:
+        cat = Catalog.current(saved_digests=saved_digests)
+    except (ValueError, OSError):
+        return None
+    visible_keys = set(cat.keys())
+    if root_key not in visible_keys:
+        return None
+    doc = static_catalog_index.load_valid(config.HARNESS_ROOT, config.CONFIG_DIR, include_archived=bool(saved_digests))
+    index_by_key = (
+        {(p["pin"]["id"], p["pin"]["version"]): p for p in doc["providers"]}
+        if isinstance(doc, Mapping) and isinstance(doc.get("providers"), list)
+        else None
+    )
+    failures = (doc.get("failures") or {}) if isinstance(doc, Mapping) else {}
+
+    visited = {}
+
+    def _visit(key, expected_sha=None):
+        if key in visited:
+            return expected_sha is None or visited[key]["sha256"] == expected_sha
+        if key not in visible_keys or "@".join(key) in failures:
+            return False
+        sha = None
+        deps = None
+        if index_by_key is not None and key in index_by_key:
+            entry = index_by_key[key]
+            pin_doc = entry.get("pin") if isinstance(entry.get("pin"), Mapping) else None
+            if pin_doc and isinstance(pin_doc.get("sha256"), str):
+                sha = pin_doc["sha256"]
+                deps = [
+                    {"id": d["id"], "version": d["version"], "optional": bool(d.get("optional"))}
+                    for d in (entry.get("dependencies") or ())
+                ]
+        if sha is None:
+            try:
+                pkg = cat.verified(key)
+            except (ValueError, OSError):
+                return False
+            sha = pkg.pin.digest
+            deps = [
+                {"id": d.id, "version": d.version, "optional": bool(d.optional)}
+                for d in pkg.manifest.dependencies
+            ]
+        if expected_sha is not None and sha != expected_sha:
+            return False
+        visited[key] = {"id": key[0], "version": key[1], "sha256": sha}
+        for dep in sorted(deps or (), key=lambda item: (item["id"], item["version"])):
+            dep_key = (dep["id"], dep["version"])
+            # Exact same visibility rule as loader._Planner (loader.py:191-199):
+            # required deps must resolve; optional deps resolve iff visible in the target catalog.
+            if not dep["optional"] or dep_key in visible_keys:
+                if not _visit(dep_key):
+                    return False
+        return True
+
+    if not _visit(root_key, expected_sha=expected_provider_digest if isinstance(expected_provider_digest, str) and expected_provider_digest else None):
+        return None
+    return {
+        "plugin": visited[root_key],
+        "closure": [visited[k] for k in sorted(visited)],
+    }
 
 
 def dependency_closure(loaded_plugins, root_plugin, *, visible_keys=None):

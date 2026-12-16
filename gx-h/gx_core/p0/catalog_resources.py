@@ -137,8 +137,8 @@ def rows_for_kind(conn, run_id, brief, kind, methods, choices, *, current_readin
                 if harness_policy.enabled(brief):
                     for ref, opt in scope_info["selectable"].items():
                         pins.setdefault(ref, opt["digest"])
-                        if ref not in providers and opt.get("provider"):
-                            providers[ref] = {"provider": opt["provider"], "provider_digest": opt.get("provider_digest")}
+                        if ref not in providers:
+                            providers[ref] = v6_recipes.selectable_provider_pin(conn, run_id, ref, opt)
             else:
                 pins = {r["capability_version"]: r["portable_sha256"] for r in visible}
                 providers = {r["capability_version"]: v6_recipes.provider_pin(r) for r in visible}

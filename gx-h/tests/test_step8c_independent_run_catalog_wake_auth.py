@@ -1058,6 +1058,312 @@ class TestStep8CIndependentRunCatalogWakeAuth(unittest.TestCase):
                         run_id=rid,
                     )
 
+    def test_08_t1_first_shared_workflow_interrupt_recovery_not_blocked_by_later_member(self):
+        """Codex R01 #1: independent first run I + interrupted first shared workflow S1 + later S2 -> S1 recovers cleanly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            state_dir = directory / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            conn = store.open_store(state_dir / "gx.db")
+            self.addCleanup(conn.close)
+
+            budget = {
+                "job_submissions": 2, "api_calls": 10, "tokens": 20000,
+                "cpu_seconds": 60, "gpu_jobs": 0, "gpu_minutes": 0, "worker_tasks": 8, "wall_hours": 1,
+            }
+            ws_budget = {k: v * 6 for k, v in budget.items()}
+            mat = directory / "i.json"
+            mat.write_text('{"x": 1}\n', encoding="utf-8")
+            indep_spec = {
+                "project": "t1-recover",
+                "mode": "goal",
+                "objective": "Independent Goal I",
+                "research_effort": "quick",
+                "capabilities": ["artifact-analysis@1"],
+                "plugins": [],
+                "input_files": [{"path": str(mat), "role": "data"}],
+                "workspace": {"objective_scope": "run"},
+                "workspace_budget": ws_budget,
+                "run_budget": budget,
+            }
+            r_i = cli.start(conn, state_dir, indep_spec, run_key="I")
+            self.assertEqual(intent.read_item(conn, r_i["run_id"], "objective")["value"], "Independent Goal I")
+
+            demo = cli.demo_spec()
+            s1_spec = {**demo, "project": "t1-recover", "objective": "Shared Workflow Goal S1"}
+            s2_spec = {**demo, "project": "t1-recover", "objective": "Shared Workflow Goal S2"}
+
+            # 1) First start of S1 fails inside bootstrap_action after S1 is committed in runs/p0_workspace_runs.
+            with patch.object(workspace, "bootstrap_action", side_effect=RuntimeError("simulated crash")):
+                with self.assertRaisesRegex(RuntimeError, "simulated crash"):
+                    cli.start(conn, state_dir, s1_spec, run_key="S1")
+
+            # 2) Later member S2 joins while S1's objective bootstrap is still pending -> S2 MUST wait.
+            with self.assertRaisesRegex(ValueError, "initial project Intent is pending"):
+                cli.start(conn, state_dir, s2_spec, run_key="S2")
+
+            # Confirm all 3 member rows (I, S1, S2) are persisted in the workspace.
+            self.assertEqual(len(workspace.list_runs(conn)), 3)
+
+            # 3) Retry S1 with its original run_key -> MUST recover cleanly (NOT blocked by later-joined S2!).
+            r_s1 = cli.start(conn, state_dir, s1_spec, run_key="S1")
+            s1_obj = intent.read_item(conn, r_s1["run_id"], "objective")
+            self.assertEqual(s1_obj["value"], "Shared Workflow Goal S1")
+
+            # 4) Retry S2 with its original run_key -> MUST succeed and share S1's exact objective chain!
+            r_s2 = cli.start(conn, state_dir, s2_spec, run_key="S2")
+            s2_obj = intent.read_item(conn, r_s2["run_id"], "objective")
+            self.assertEqual(s2_obj["value"], s1_obj["value"])
+            self.assertEqual(s2_obj["change_id"], s1_obj["change_id"])
+            self.assertEqual(s2_obj["version"], s1_obj["version"])
+
+            # Independent run I remains completely untouched!
+            self.assertEqual(intent.read_item(conn, r_i["run_id"], "objective")["value"], "Independent Goal I")
+
+            # Drain any spawned demo workflow jobs cleanly before TempDir cleanup.
+            from gx_core.jobs.service import JobService
+            jobs = JobService(conn)
+            for row in conn.execute("SELECT job_id FROM jobs").fetchall():
+                jobs.wait(row["job_id"], 30)
+
+    def test_09_t42_first_use_selectable_method_closure_positive_and_negative_controls(self):
+        """Codex R01 #2: selectable options resolve target closure before promising availability or recipe_decision."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            harness_root = root / "harness"
+            install_root = harness_root / "plugins" / "installed"
+            config_dir = root / "config"
+            shutil.copytree(gx_config.CONFIG_DIR, config_dir)
+
+            dep_d = _write_plugin_pkg(install_root, pid="org.test.dep-d", version="1.0.0")
+            opt_o = _write_plugin_pkg(install_root, pid="org.test.opt-o", version="1.0.0")
+            prov_p = _write_plugin_pkg(
+                install_root,
+                pid="org.test.prov-p",
+                version="1.0.0",
+                deps=[
+                    {"id": "org.test.dep-d", "version": "1.0.0", "optional": False},
+                    {"id": "org.test.opt-o", "version": "1.0.0", "optional": True},
+                ],
+                cap_name="cap-p@1",
+            )
+            unrel_q = _write_plugin_pkg(install_root, pid="org.test.unrel-q", version="1.0.0", cap_name="cap-q@1")
+
+            pin_d, pin_o, pin_p, pin_q = dep_d["pin"], opt_o["pin"], prov_p["pin"], unrel_q["pin"]
+            pin_d_old = {**pin_d, "sha256": "c" * 64}
+            unknown_owner = {"id": "org.test.missing", "version": "1.0.0", "sha256": "a" * 64}
+
+            conn = store.open_store(root / "sel.db")
+            self.addCleanup(conn.close)
+            rid = "run-sel-t42"
+            method_sha = "3" * 64
+            with store.transaction(conn):
+                conn.execute(
+                    "INSERT INTO runs(run_id,project_ref,objective,status,budget_ref,inputs_json,created_at,updated_at) "
+                    "VALUES(?,'p-sel','o-sel','ACTIVE','b-sel','{}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                    (rid,),
+                )
+            mat_ref = ArtifactService(conn).publish_bytes(
+                namespace=rid, kind="run_input", rel_path="in.json",
+                data=b'{"v":1}', run_id=rid, media_type="application/json",
+            ).artifact_ref
+            mat_meta = ArtifactService(conn).describe(mat_ref)
+
+            def _set_selectable_option(provider_pin_doc: dict):
+                inputs_payload = {
+                    "inputs": {
+                        "p0": True,
+                        "harness_policy": "gx.harness/3",
+                        "capability_catalog": [],
+                        "method_scope": {
+                            "capability_options": [{
+                                "method": "cap-p@1",
+                                "digest": method_sha,
+                                "provider": f"{provider_pin_doc['id']}@{provider_pin_doc['version']}",
+                                "provider_digest": provider_pin_doc["sha256"],
+                            }]
+                        },
+                    },
+                    "files": [{"artifact_ref": mat_ref, "path": "in.json", "sha256": mat_meta["sha256"]}],
+                }
+                with store.transaction(conn):
+                    conn.execute("UPDATE runs SET inputs_json=? WHERE run_id=?", (json.dumps(inputs_payload), rid))
+                    if conn.execute("SELECT 1 FROM v6_goals WHERE run_id=?", (rid,)).fetchone():
+                        conn.execute("UPDATE v6_goals SET capabilities_json='{}' WHERE run_id=?", (rid,))
+                    else:
+                        conn.execute(
+                            "INSERT INTO v6_goals(run_id,goal,goal_version,status,capabilities_json,materials_json,limits_json) "
+                            "VALUES(?,'o-sel',1,'OPEN','{}','[]','{}')",
+                            (rid,),
+                        )
+
+            def _pub(ref_name: str, saved_pin: dict):
+                defn = {
+                    "schema": "gx.research-recipe/2",
+                    "reference": ref_name,
+                    "title": ref_name,
+                    "inputs": {"data": {"kind": mat_meta["kind"], "media_type": mat_meta.get("media_type")}},
+                    "steps": [{
+                        "slot": "s1", "capability": "cap-p@1", "method_digest": method_sha,
+                        "parameters": {}, "inputs": [{"input": "data"}],
+                        "outputs": [{"name": "out", "kind": "job_output"}],
+                        "depends_on": [], "question": "q",
+                    }],
+                    "decision_point": {"step": "s1", "output": "out", "question": "decide"},
+                    "method_pins": {"cap-p@1": method_sha},
+                    "provider_pins": {"cap-p@1": saved_pin},
+                }
+                return v6_recipes.publish(conn, rid, defn, {"s1": {"node_id": "n1"}})
+
+            brief_h3 = {"scope": "run", "harness_policy": "gx.harness/3"}
+            res_manifest = {
+                "entry": {"argv_template": []},
+                "resources": {"cpu_threads": 1, "memory_gb": 1, "wall_seconds": 60, "gpu_count": 0},
+            }
+
+            with patch.object(gx_config, "HARNESS_ROOT", harness_root), \
+                    patch.object(gx_config, "CONFIG_DIR", config_dir), \
+                    patch("gx_core.p0.v624_operations._manifest_for_cap", return_value=res_manifest):
+                _set_selectable_option(pin_p)
+                card_dp_q = _pub("sel-saved-dpq@1", {"plugin": pin_p, "closure": [pin_q, pin_p, pin_d]})
+                card_dp = _pub("sel-saved-dp@1", {"plugin": pin_p, "closure": [pin_d, pin_p]})
+                card_d_old = _pub("sel-saved-dold@1", {"plugin": pin_p, "closure": [pin_d_old, pin_p]})
+
+                # A) Positive control: target catalog has [D, P] (O NOT installed).
+                #    Saved old-batch [Q, P, D] differs ONLY by unrelated root Q -> MUST resolve available,
+                #    emit recipe_decision, and pass formal decision_for(pending_bindings=...)!
+                (config_dir / "workflow_packages.json").write_text(
+                    json.dumps({"plugins": [dep_d["entry"], prov_p["entry"]], "archived_plugins": []}),
+                    encoding="utf-8",
+                )
+                rows_a = catalog_resources.rows_for_kind(conn, rid, brief_h3, "recipe", (), ())
+                row_dpq = next(r for r in rows_a if r["reference"] == card_dp_q["reference"])
+                self.assertEqual(row_dpq["status"], "available")
+                ann_dpq = catalog_index._annotate_row_views_and_workflow(
+                    dict(row_dpq, kind="recipe"), "run",
+                    can_instantiate_recipe=True, available_tools=frozenset({v6_recipes.INSTANTIATE}), modern=True,
+                )
+                self.assertTrue(ann_dpq["execution_granted"])
+                ans_dpq = v6_recipes.instantiate(
+                    conn, rid,
+                    {"recipe": card_dp_q["reference"], "digest": card_dp_q["digest"],
+                     "inputs": {"data": mat_ref}, "prefix": "pos", "branch": "local:bpos"},
+                )
+                self.assertFalse(ans_dpq.get("preview_only"))
+                self.assertIn("recipe_decision", ans_dpq["ops"][0])
+                pending_dp = {
+                    "cap-p@1": {
+                        "descriptor": {
+                            "capability_version": "cap-p@1",
+                            "portable_sha256": method_sha,
+                            "plugin": pin_p,
+                            "provider_closure": [pin_d, pin_p],
+                        }
+                    }
+                }
+                self.assertEqual(
+                    v6_recipes.decision_for(conn, ans_dpq["ops"][0], run_id=rid, pending_bindings=pending_dp)["step"],
+                    "s1",
+                )
+
+                # B) Negative control #1 (Codex exact counterexample!):
+                #    Target catalog ALSO installs optional dep O -> atomic_select will load [D, O, P] while saved froze [D, P].
+                #    Catalog MUST NOT promise available/execution_granted, and instantiate MUST NOT emit doomed recipe_decision!
+                (config_dir / "workflow_packages.json").write_text(
+                    json.dumps({"plugins": [dep_d["entry"], opt_o["entry"], prov_p["entry"]], "archived_plugins": []}),
+                    encoding="utf-8",
+                )
+                rows_b = catalog_resources.rows_for_kind(conn, rid, brief_h3, "recipe", (), ())
+                row_dp_b = next(r for r in rows_b if r["reference"] == card_dp["reference"])
+                self.assertEqual(row_dp_b["status"], "requires_method")
+                ann_dp_b = catalog_index._annotate_row_views_and_workflow(
+                    dict(row_dp_b, kind="recipe"), "run",
+                    can_instantiate_recipe=True, available_tools=frozenset({v6_recipes.INSTANTIATE}), modern=True,
+                )
+                self.assertFalse(ann_dp_b["execution_granted"])
+                with self.assertRaises(ScopeDenied):
+                    v6_recipes.instantiate(
+                        conn, rid,
+                        {"recipe": card_dp["reference"], "digest": card_dp["digest"],
+                         "inputs": {"data": mat_ref}, "prefix": "nego", "branch": "local:bnego"},
+                    )
+                pending_dop = {
+                    "cap-p@1": {
+                        "descriptor": {
+                            "capability_version": "cap-p@1",
+                            "portable_sha256": method_sha,
+                            "plugin": pin_p,
+                            "provider_closure": [pin_d, pin_o, pin_p],
+                        }
+                    }
+                }
+                with self.assertRaises(ScopeDenied):
+                    v6_recipes.decision_for(
+                        conn,
+                        {"capability": "cap-p@1", "parameters": {},
+                         "recipe_decision": {"recipe": card_dp["reference"], "digest": card_dp["digest"], "step": "s1"}},
+                        run_id=rid, pending_bindings=pending_dop,
+                    )
+
+                # C) Negative control #2: real dependency D digest drift on selectable option -> requires_method & ScopeDenied!
+                row_dold = next(r for r in rows_b if r["reference"] == card_d_old["reference"])
+                self.assertEqual(row_dold["status"], "requires_method")
+                with self.assertRaises(ScopeDenied):
+                    v6_recipes.instantiate(
+                        conn, rid,
+                        {"recipe": card_d_old["reference"], "digest": card_d_old["digest"],
+                         "inputs": {"data": mat_ref}, "prefix": "negd", "branch": "local:bnegd"},
+                    )
+
+                # D) Unresolved root-only selectable option (missing on disk) -> preview_only, strips recipe_decision!
+                _set_selectable_option(unknown_owner)
+                card_unk = _pub("sel-saved-unk@1", {"plugin": unknown_owner, "closure": [unknown_owner, pin_d]})
+                rows_d = catalog_resources.rows_for_kind(conn, rid, brief_h3, "recipe", (), ())
+                row_unk = next(r for r in rows_d if r["reference"] == card_unk["reference"])
+                self.assertEqual(row_unk["status"], "preview_only")
+                ans_unk = v6_recipes.instantiate(
+                    conn, rid,
+                    {"recipe": card_unk["reference"], "digest": card_unk["digest"],
+                     "inputs": {"data": mat_ref}, "prefix": "unk", "branch": "local:bunk"},
+                )
+                self.assertTrue(ans_unk["preview_only"])
+                self.assertEqual(ans_unk["provider_equivalence"], "unverified_closure")
+                self.assertNotIn("recipe_decision", ans_unk["ops"][0])
+
+    def test_10_t2_legacy_overview_fallback_refuses_unsynced_inventory_change(self):
+        """Codex R01 §3: legacy no-semantic_key overview fallback must not cache stale reply under changed unsynced inventory."""
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            conf = directory / "config"
+            shutil.copytree(gx_config.CONFIG_DIR, conf)
+            with patch.object(gx_config, "CONFIG_DIR", conf):
+                with patch.object(cli, "run_until_stopped", side_effect=lambda conn, _, rid, timeout: cli.snapshot(conn, rid)), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.main([
+                        "research", "--state", str(directory / "state"), "--run-key", "t2-inv",
+                        "--goal", "Verify legacy overview refuses unsynced inventory drift.",
+                    ]), 0)
+                with CloseStudy(directory, reopen=True) as s:
+                    lead = s.next_actor("run")
+                    args = {"kind": "all", "query": "pluviometrie_step8c_unique"}
+                    res1 = s.call(lead, "gx_query_catalog", {**args, "pi_method_scope": []}, "open")
+                    self.assertEqual(res1["total"], 0)
+                    # Convert receipt to legacy format (no semantic_key) and clear catalog.query cache.
+                    with store.transaction(s.conn):
+                        s.conn.execute(
+                            "UPDATE events SET payload_json=json_remove(payload_json,'$.semantic_key') WHERE event_id=?",
+                            (res1["survey_event"],),
+                        )
+                        s.conn.execute("DELETE FROM idempotency WHERE scope='catalog.query'")
+                    # Mutate disk inventory WITHOUT calling sync_inventory (so no research.catalog.updated event yet!).
+                    assets_path = conf / "research_asset_cards.json"
+                    cards = json.loads(assets_path.read_bytes())
+                    cards["cards"].append(dict(cards["cards"][0], reference="step8c-unsynced@1", title="Pluviometrie_step8c_unique"))
+                    assets_path.write_text(json.dumps(cards), encoding="utf-8")
+                    # Re-querying under same context must NOT replay stale total=0 from legacy fallback!
+                    res2 = s.call(lead, "gx_query_catalog", args, "after-unsynced-disk-change")
+                    self.assertIn("step8c-unsynced@1", [it["reference"] for it in res2["items"]])
+
 
 if __name__ == "__main__":
     unittest.main()

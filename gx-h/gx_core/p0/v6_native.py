@@ -1123,8 +1123,14 @@ def _call(roots, p, original=None):
         if tool == v6_recipes.SAVE:
             prepared = v6_recipes.prepare(roots.conn, roots.run_id, args)
         else:
-            answer = v6_recipes.instantiate(roots.conn, roots.run_id, args,
-                visible_refs=set(json.loads(recipe_task["visible_refs_json"])))
+            snap_seq = json.loads(recipe_task["snapshot_json"] or "{}").get("snapshot_head_seq")
+            answer = v6_recipes.instantiate(
+                roots.conn,
+                roots.run_id,
+                args,
+                visible_refs=set(json.loads(recipe_task["visible_refs_json"])),
+                as_of_seq=int(snap_seq) if type(snap_seq) is int else None,
+            )
     elif tool == research_closeout.LINK:
         failures = schema.validate(args, contracts.native_goal_tool_spec(research_closeout.LINK)["inputSchema"])
         if failures:

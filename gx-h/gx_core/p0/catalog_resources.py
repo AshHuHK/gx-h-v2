@@ -137,7 +137,13 @@ def rows_for_kind(conn, run_id, brief, kind, methods, choices, *, current_readin
                     providers[ref] = {"provider": opt["provider"], "provider_digest": opt.get("provider_digest")}
         all_recipe_cards = list(v6_recipes.cards(conn))
         if harness_policy.enabled(brief):
-            all_recipe_cards.extend(c["card"] for c in v6_recipes.visible_candidates(conn, run_id))
+            snap_seq = brief.get("snapshot_head_seq")
+            all_recipe_cards.extend(
+                c["card"]
+                for c in v6_recipes.visible_candidates(
+                    conn, run_id, as_of_seq=int(snap_seq) if type(snap_seq) is int else None
+                )
+            )
         for card in all_recipe_cards:
             if card.get("schema") == "gx.research-recipe/4" and brief.get("harness_policy") != harness_policy.VERSION:
                 continue

@@ -271,11 +271,19 @@ class TestStep8BUnifiedEntryAndScienceLoops(unittest.TestCase):
             self.assertGreaterEqual(len(closed_runs), 2)
             arm_a, arm_c = closed_runs[0], closed_runs[1]
 
+            # Causal time boundary: Arm A (closed@305) NEVER sees future Arm C (closed@551);
+            # Arm C sees Arm A ONLY at cursors >= 305 (not at 300).
+            self.assertEqual(v6_recipes.visible_candidates(conn, arm_a), [])
+            self.assertEqual(v6_recipes.visible_candidates(conn, arm_c, as_of_seq=300), [])
+            cands_at_322 = v6_recipes.visible_candidates(conn, arm_c, as_of_seq=322)
+            self.assertTrue(cands_at_322, "Expected cross-run candidates from Arm A at Arm C opening snapshot 322")
+
             # Cross-run candidate projection for Arm C sees candidates from closed Arm A (never from itself!)
             cands_for_c = v6_recipes.visible_candidates(conn, arm_c)
+            self.assertEqual([c["digest"] for c in cands_at_322], [c["digest"] for c in cands_for_c])
             self.assertTrue(cands_for_c, "Expected cross-run candidate recipes from closed Arm A")
-            self.assertTrue(all(c["source_run"] != arm_c for c in cands_for_c))
-            # Never leaks prior conclusion prose or raw data payloads
+            self.assertTrue(all(c["source_run"] == arm_a for c in cands_for_c))
+            # Never leaks prior conclusion prose or raw data payloads; declares consuming method roles
             for c in cands_for_c:
                 card = c["card"]
                 self.assertEqual(card["kind"], "recipe")
@@ -284,6 +292,8 @@ class TestStep8BUnifiedEntryAndScienceLoops(unittest.TestCase):
                 self.assertNotIn("raw_bytes", card)
                 self.assertTrue(c["definition"].get("steps"))
                 self.assertTrue(card.get("inputs"))
+                for inp_meta in card["inputs"].values():
+                    self.assertTrue(inp_meta.get("consumers"), f"Missing method consumer role declaration: {inp_meta}")
 
             # Verify Arm A/C recipe extraction 4-cell matrix (plain/enriched x internal recovery vs explicit external control)
             nodes_a = conn.execute(
@@ -346,13 +356,38 @@ class TestStep8BUnifiedEntryAndScienceLoops(unittest.TestCase):
                     f"Expected explicit external input override: {ctrl_inputs}",
                 )
 
-            # Instantiate a projected candidate into Arm C with site-neutral questions (no old site name contamination)
+            # Instantiate Candidate [0] into Arm C by explicit semantic role (NEVER positional file-index guessing!),
+            # verify order independence when files list is reversed, verify actual computation output,
+            # verify causal cursor refusal at as_of_seq=300, verify swapped inputs never silently claim verified,
+            # verify unrelated GX goal-v1.json is rejected, and verify Candidate [1] accepts site_spec_delta.json!
             cand = cands_for_c[0]
             mat_c = json.loads(conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (arm_c,)).fetchone()[0])["files"]
-            mat_by_role = {m.get("role"): m["artifact_ref"] for m in mat_c if m.get("role") and m.get("artifact_ref")}
-            bind_map = {}
-            for idx_i, (inp_name, inp_meta) in enumerate(cand["card"]["inputs"].items()):
-                bind_map[inp_name] = mat_by_role.get(inp_name) or mat_c[min(idx_i, len(mat_c) - 1)]["artifact_ref"]
+            goal_ref_c = conn.execute(
+                "SELECT artifact_ref FROM artifacts WHERE run_id=? AND rel_path='goal-v1.json' LIMIT 1",
+                (arm_c,),
+            ).fetchone()["artifact_ref"]
+
+            def _bind_delta_explicit(file_rows):
+                by_role = {m["role"]: m["artifact_ref"] for m in file_rows}
+                return {
+                    "raw_telemetry": by_role["feeder_delta_readings"],
+                    "meter_spec": by_role["site_spec_delta"],
+                }
+
+            bind_fwd = _bind_delta_explicit(mat_c)
+            bind_rev = _bind_delta_explicit(list(reversed(mat_c)))
+            self.assertEqual(bind_fwd, bind_rev)
+
+            # Causal boundary shared by instantiate: as_of_seq=300 (< Arm A close@305) refuses
+            with self.assertRaises(SchemaInvalid) as ctx_causal:
+                v6_recipes.instantiate(
+                    conn, arm_c,
+                    {"recipe": cand["reference"], "digest": cand["digest"], "branch": "local:too_early",
+                     "prefix": "reused", "inputs": bind_fwd},
+                    as_of_seq=300,
+                )
+            self.assertEqual(ctx_causal.exception.details.get("reason"), "recipe_not_found")
+
             inst = v6_recipes.instantiate(
                 conn,
                 arm_c,
@@ -361,17 +396,97 @@ class TestStep8BUnifiedEntryAndScienceLoops(unittest.TestCase):
                     "digest": cand["digest"],
                     "branch": "local:reuse_test",
                     "prefix": "reused",
-                    "inputs": bind_map,
+                    "inputs": bind_fwd,
                 },
+                as_of_seq=322,
             )
             self.assertTrue(inst["ops"])
             self.assertTrue(inst.get("candidate_only"))
             self.assertEqual(inst.get("source_run_id"), arm_a)
             self.assertEqual(inst.get("unknown_curation_fields"), ["id_alignment", "missing_values", "units"])
+            # Verify exact role -> artifact mapping on instantiated ops
+            ingest_op = next(op for op in inst["ops"] if op["capability"] == "meter-telemetry-ingest@1")
+            balance_op = next(op for op in inst["ops"] if op["capability"] == "meter-energy-balance@1")
+            ingest_refs = [x["ref"] if isinstance(x, dict) else x for x in ingest_op["inputs"]]
+            balance_refs = [x["ref"] if isinstance(x, dict) else x for x in balance_op["inputs"]]
+            self.assertEqual(ingest_refs, [bind_fwd["raw_telemetry"]])
+            self.assertIn(bind_fwd["meter_spec"], balance_refs)
             for op in inst["ops"]:
                 q = op.get("question", "")
                 self.assertNotIn("alpha", q.lower())
                 self.assertNotIn("beta", q.lower())
+
+            # Execute actual meter-energy-audit scripts on the instantiated ops' bound files to confirm output
+            from gx_core.artifacts import ArtifactService
+            import subprocess, sys
+            assets_c = ArtifactService(conn)
+            plugin_scripts = Path(__file__).resolve().parents[1] / "plugins/installed/org.gx.meter-energy-audit/1.0.0/scripts"
+            with tempfile.TemporaryDirectory() as run_tmp:
+                tp = Path(run_tmp)
+                raw_f = tp / "raw.json"
+                spec_f = tp / "spec.json"
+                raw_f.write_bytes(assets_c.read_bytes(bind_fwd["raw_telemetry"]))
+                spec_f.write_bytes(assets_c.read_bytes(bind_fwd["meter_spec"]))
+                subprocess.run([sys.executable, "-B", str(plugin_scripts / "ingest_telemetry.py"), str(raw_f), str(tp / "o1")], check=True)
+                subprocess.run([sys.executable, "-B", str(plugin_scripts / "evaluate_balance.py"), str(tp / "o1/telemetry_series.json"), str(spec_f), str(tp / "o2")], check=True)
+                series_out = json.loads((tp / "o1/telemetry_series.json").read_text())
+                balance_out = json.loads((tp / "o2/balance.json").read_text())
+                self.assertEqual(series_out["interval_count"], 4)
+                self.assertEqual(balance_out["status"], "conservation_anomaly")
+
+            # Frozen 1.0.0 declares no provider.validate hook: swapped inputs NEVER silently pass with empty notes
+            inst_swapped = v6_recipes.instantiate(
+                conn, arm_c,
+                {
+                    "recipe": cand["reference"], "digest": cand["digest"], "branch": "local:swap_check",
+                    "prefix": "reused",
+                    "inputs": {"raw_telemetry": bind_fwd["meter_spec"], "meter_spec": bind_fwd["raw_telemetry"]},
+                },
+                as_of_seq=322,
+            )
+            unknown_slots = {n["slot"] for n in inst_swapped.get("slot_compatibility_notes") or () if n.get("status") == "unknown"}
+            self.assertEqual(unknown_slots, {"raw_telemetry", "meter_spec"})
+
+            # Unrelated GX goal-v1.json (gx.pi_specification/1) is REJECTED at inputs.<slot>
+            with self.assertRaises(SchemaInvalid) as ctx_goal:
+                v6_recipes.instantiate(
+                    conn, arm_c,
+                    {
+                        "recipe": cand["reference"], "digest": cand["digest"], "branch": "local:goal_bad",
+                        "prefix": "reused",
+                        "inputs": {"raw_telemetry": bind_fwd["raw_telemetry"], "meter_spec": goal_ref_c},
+                    },
+                    as_of_seq=322,
+                )
+            self.assertEqual(ctx_goal.exception.details.get("field"), "inputs.meter_spec")
+            self.assertEqual(ctx_goal.exception.details.get("reason"), "input_contract_mismatch")
+
+            # Reverse direction (Candidate [1]: meter_spec was derived_transform/application/json in Arm A):
+            # site_spec_delta.json (run_input, media_type=None, .json) is ACCEPTED; goal-v1.json is REJECTED!
+            if len(cands_for_c) >= 2:
+                cand1 = cands_for_c[1]
+                inst1 = v6_recipes.instantiate(
+                    conn, arm_c,
+                    {
+                        "recipe": cand1["reference"], "digest": cand1["digest"], "branch": "local:cand1_ok",
+                        "prefix": "reused1", "inputs": bind_fwd,
+                    },
+                    as_of_seq=322,
+                )
+                compat_notes = [n.get("note") for n in inst1.get("slot_compatibility_notes") or () if n.get("note")]
+                self.assertIn("compatible_json_kind:derived_transform->run_input", compat_notes)
+                with self.assertRaises(SchemaInvalid) as ctx_c1_goal:
+                    v6_recipes.instantiate(
+                        conn, arm_c,
+                        {
+                            "recipe": cand1["reference"], "digest": cand1["digest"], "branch": "local:cand1_goal",
+                            "prefix": "reused1",
+                            "inputs": {"raw_telemetry": bind_fwd["raw_telemetry"], "meter_spec": goal_ref_c},
+                        },
+                        as_of_seq=322,
+                    )
+                self.assertEqual(ctx_c1_goal.exception.details.get("field"), "inputs.meter_spec")
+                self.assertEqual(ctx_c1_goal.exception.details.get("reason"), "input_contract_mismatch")
 
     def test_03_ws1_unified_entry_bare_subjects_guards_and_zero_raw_diagnostics(self):
         # 1) Root tools live in contracts.root_tools (outside native_goal_tools) and roots.WORKER_TOOLS uses them
@@ -1196,6 +1311,261 @@ class TestStep8BUnifiedEntryAndScienceLoops(unittest.TestCase):
                 {"ops": []},
             ))
             self.assertEqual(diag["reason"], rtok)
+
+    def test_08_r02_counterexamples_recipe_validator_second_rewrite_and_rev_bump(self):
+        from copy import deepcopy
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from gx_core.plugins import goal as goal_plugins
+        from gx_core.p0 import root_delivery, v6_graph, v6_native
+
+        # 1) Method provider.validate hook reused at v6_recipes.instantiate():
+        #    correct binding passes cleanly with zero 'unknown' notes; swapped / unrelated JSON rejected at inputs.<slot>
+        if STEP8A_MAIN_DB.exists():
+            conn = self.enterContext(closing(sqlite3.connect(f"file:{STEP8A_MAIN_DB}?mode=ro&immutable=1", uri=True)))
+            conn.row_factory = sqlite3.Row
+            closed_runs = [r[0] for r in conn.execute("SELECT run_id FROM v6_goals WHERE status='CLOSED' ORDER BY rowid")]
+            arm_c = closed_runs[1]
+            cand = v6_recipes.visible_candidates(conn, arm_c, as_of_seq=322)[0]
+            mat_c = json.loads(conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (arm_c,)).fetchone()[0])["files"]
+            by_role = {m["role"]: m["artifact_ref"] for m in mat_c}
+            raw_ref = by_role["feeder_delta_readings"]
+            spec_ref = by_role["site_spec_delta"]
+
+            def _validate_ingest(ctx, cap, inputs, params, *, producers):
+                doc = ctx.read_json(inputs[0])
+                if not isinstance(doc, dict) or not isinstance(doc.get("intervals"), list):
+                    raise ValueError("raw_telemetry requires an 'intervals' list")
+
+            def _validate_balance(ctx, cap, inputs, params, *, producers):
+                spec_in = inputs[1]
+                if spec_in not in producers:
+                    doc = ctx.read_json(spec_in)
+                    if not isinstance(doc, dict) or "tolerance_kwh" not in doc:
+                        raise ValueError("meter_spec requires 'tolerance_kwh'")
+
+            def _fake_method(c, rid, cap, **kw):
+                if cap == "meter-telemetry-ingest@1":
+                    return SimpleNamespace(validate=_validate_ingest, bind=None)
+                if cap == "meter-energy-balance@1":
+                    return SimpleNamespace(validate=_validate_balance, bind=None)
+                return None
+
+            with patch.object(goal_plugins, "method", side_effect=_fake_method):
+                ok_inst = v6_recipes.instantiate(
+                    conn, arm_c,
+                    {
+                        "recipe": cand["reference"], "digest": cand["digest"], "branch": "local:hook_ok",
+                        "prefix": "hk", "inputs": {"raw_telemetry": raw_ref, "meter_spec": spec_ref},
+                    },
+                    as_of_seq=322,
+                )
+                self.assertFalse(
+                    any(n.get("status") == "unknown" for n in ok_inst.get("slot_compatibility_notes") or ()),
+                    f"Validated slots should not be marked unknown: {ok_inst.get('slot_compatibility_notes')}",
+                )
+                # Swapped binding rejected cleanly with field=inputs.<slot> and reason=input_contract_mismatch
+                with self.assertRaises(SchemaInvalid) as ctx_swap:
+                    v6_recipes.instantiate(
+                        conn, arm_c,
+                        {
+                            "recipe": cand["reference"], "digest": cand["digest"], "branch": "local:hook_swap",
+                            "prefix": "hk", "inputs": {"raw_telemetry": spec_ref, "meter_spec": raw_ref},
+                        },
+                        as_of_seq=322,
+                    )
+                self.assertIn(ctx_swap.exception.details.get("field"), ("inputs.raw_telemetry", "inputs.meter_spec"))
+                self.assertEqual(ctx_swap.exception.details.get("reason"), "input_contract_mismatch")
+
+        # 2) v624_operations single-pass canonicalization:
+        #    a) adopt_governing_versions[].branch_id resolves identically to branch (no second overwrite from body)
+        for key_name in ("branch", "branch_id"):
+            raw_adopt = {
+                "mode": "amend",
+                "rationale": "adopt governing artifact on bare branch",
+                "evidence_refs": [],
+                "reconsider_when": [{"event": "node_settled", "subject_ref": "plan"}],
+                "adopt_governing_versions": [{key_name: "plan", "artifact_ref": "gxa_gov_1", "role": "spec"}],
+                "ops": [{"op": "open_branch", "branch": "plan", "budget_limits": {"job_submissions": 1}}],
+            }
+            orig = deepcopy(raw_adopt)
+            prep = v624_operations.prepare_shorthand(None, "r1", raw_adopt)
+            self.assertEqual(raw_adopt, orig)
+            self.assertEqual(prep["adopt_governing_versions"][0]["branch"], "local:plan")
+            self.assertNotIn("branch_id", prep["adopt_governing_versions"][0])
+
+        #    b) Explicit local: trailing-space label preserved across positional, dict, and ordered-named inputs
+        #       in BOTH declaration orders without double-strip
+        fake_manifest = {
+            "capability_id": "cap",
+            "version": "1",
+            "entry": {"argv_template": ["python", "run.py", "{in.data}", "{out.dir}"]},
+            "outputs": [{"name": "out.json", "kind": "file:json_report"}],
+        }
+        with patch.object(v624_operations, "_manifest_for_cap", return_value=fake_manifest):
+            for order in (("local:x ", "local:x"), ("local:x", "local:x ")):
+                for chosen in ("local:x ", "local:x"):
+                    for form_name, inp_val in (
+                        ("positional", [chosen]),
+                        ("dict", {"data": chosen}),
+                        ("ordered_named", [{"role": "data", "ref": chosen}]),
+                    ):
+                        raw_ws = {
+                            "mode": "amend",
+                            "rationale": f"explicit {form_name}",
+                            "evidence_refs": [],
+                            "reconsider_when": [{"event": "node_settled", "subject_ref": "local:y"}],
+                            "ops": [
+                                {"op": "add_node", "node": order[0], "branch": "b1", "capability": "cap@1",
+                                 "inputs": [], "parameters": {}, "depends_on": [], "question": "a"},
+                                {"op": "add_node", "node": order[1], "branch": "b1", "capability": "cap@1",
+                                 "inputs": [], "parameters": {}, "depends_on": [], "question": "b"},
+                                {"op": "add_node", "node": "local:y", "branch": "b1", "capability": "cap@1",
+                                 "inputs": inp_val, "parameters": {}, "depends_on": [chosen], "question": "y"},
+                            ],
+                        }
+                        prep_ws = v624_operations.prepare_shorthand(None, "r1", raw_ws)
+                        self.assertEqual(prep_ws["ops"][2]["inputs"], [chosen], f"order={order} chosen={chosen!r} form={form_name}")
+                        self.assertEqual(prep_ws["ops"][2]["depends_on"], [chosen])
+                        v6_graph.validate_body(prep_ws, lead_routes=True)
+
+        # 3) Unmocked SQLite: hypothesis revision bump h@1 -> h@2 without branch pinning preserves h@1's
+        #    explicit directional relations on h@1 without transferring them to h@2
+        for rel_name, expected_dir, expected_stand in (
+            ("supports", "supported", "supported"),
+            ("challenges", "opposed", "contradicted"),
+            ("inconclusive", "undetermined", "undetermined"),
+        ):
+            rconn = self.enterContext(closing(sqlite3.connect(":memory:")))
+            rconn.row_factory = sqlite3.Row
+            rconn.executescript(
+                """
+                CREATE TABLE hypotheses(hypothesis_id TEXT PRIMARY KEY, run_id TEXT, head_revision INTEGER, created_by TEXT, created_at TEXT);
+                CREATE TABLE hypothesis_revisions(hypothesis_id TEXT, revision INTEGER, parent_revision INTEGER, document_json TEXT, sha256 TEXT, proposal_id TEXT);
+                CREATE TABLE events(event_id INTEGER PRIMARY KEY, run_id TEXT, kind TEXT, subject_id TEXT, new_state TEXT, new_revision INTEGER, payload_json TEXT);
+                CREATE TABLE v6_decisions(run_id TEXT, decision_ref TEXT, request_json TEXT, receipt_json TEXT);
+                """
+            )
+            rconn.execute("INSERT INTO hypotheses VALUES('hyp_1', 'r_bump', 2, 'lead', '2026-01-01')")
+            rconn.execute(
+                "INSERT INTO hypothesis_revisions VALUES('hyp_1', 1, NULL, ?, 'sha1', NULL)",
+                (json.dumps({"status": "PROPOSED", "statement": "H1 rev 1"}),),
+            )
+            rconn.execute(
+                "INSERT INTO hypothesis_revisions VALUES('hyp_1', 2, 1, ?, 'sha2', NULL)",
+                (json.dumps({"status": "REVISED", "statement": "H1 rev 2"}),),
+            )
+            rconn.executemany(
+                "INSERT INTO events VALUES(?, 'r_bump', ?, 'hyp_1', NULL, ?, '{}')",
+                [
+                    (1, "hypothesis.created", 1),
+                    (3, "hypothesis.revised", 2),
+                ],
+            )
+            rconn.execute(
+                "INSERT INTO v6_decisions VALUES('r_bump', 'gxa_dec_2', ?, ?)",
+                (
+                    json.dumps({
+                        "decision": {
+                            "mode": "amend",
+                            "rationale": f"record {rel_name} on h@1",
+                            "hypothesis_relations": [{
+                                "hypothesis_ref": "hyp_1@1",
+                                "relation": rel_name,
+                                "evidence_refs": ["gxa_refA"],
+                                "scope": "test scope",
+                            }],
+                        }
+                    }),
+                    json.dumps({"outcome": "adopted", "event_id": 2}),
+                ),
+            )
+            # Cursor 1: h@1 exists, no relation yet
+            exp1 = {
+                h["hypothesis_ref"]: h
+                for h in object_envelope.project_hypotheses_for_export(
+                    rconn, "r_bump", as_of_seq=1, run_facts=object_envelope.RunFactPack("r_bump", 1, {}, {}, {}, {})
+                )
+            }
+            self.assertEqual(set(exp1.keys()), {"hyp_1@1"})
+            self.assertEqual(exp1["hyp_1@1"]["directional_assessments"], [])
+
+            # Cursor 2: h@1 carries relation & refA
+            exp2 = {
+                h["hypothesis_ref"]: h
+                for h in object_envelope.project_hypotheses_for_export(
+                    rconn, "r_bump", as_of_seq=2, run_facts=object_envelope.RunFactPack("r_bump", 2, {}, {}, {}, {})
+                )
+            }
+            self.assertEqual(exp2["hyp_1@1"]["derived_evidence_standing"], expected_stand)
+            self.assertEqual(exp2["hyp_1@1"]["directional_assessments"][0]["direction"], expected_dir)
+            self.assertEqual(exp2["hyp_1@1"]["directional_assessments"][0]["evidence_refs"], ["gxa_refA"])
+
+            # Cursor 3 & current (None): BOTH h@2 (clean head, relation NOT transferred) AND h@1 (relation preserved!)
+            for cur in (3, None):
+                exp_after = {
+                    h["hypothesis_ref"]: h
+                    for h in object_envelope.project_hypotheses_for_export(
+                        rconn, "r_bump", as_of_seq=cur, run_facts=object_envelope.RunFactPack("r_bump", cur, {}, {}, {}, {})
+                    )
+                }
+                self.assertIn("hyp_1@2", exp_after, f"rel={rel_name} cur={cur}")
+                self.assertIn("hyp_1@1", exp_after, f"rel={rel_name} cur={cur}")
+                self.assertEqual(exp_after["hyp_1@2"]["directional_assessments"], [])
+                self.assertEqual(exp_after["hyp_1@1"]["derived_evidence_standing"], expected_stand)
+                self.assertEqual(exp_after["hyp_1@1"]["directional_assessments"][0]["direction"], expected_dir)
+                self.assertEqual(exp_after["hyp_1@1"]["directional_assessments"][0]["evidence_refs"], ["gxa_refA"])
+
+        # 4) summarize_delta_telemetry counts offer adoption when evidence_refs appear ONLY in decision.hypothesis_relations
+        tconn = self.enterContext(closing(sqlite3.connect(":memory:")))
+        tconn.row_factory = sqlite3.Row
+        tconn.executescript(
+            """
+            CREATE TABLE research_contexts(run_id TEXT, context_ref TEXT, snapshot_json TEXT, event_cursor INTEGER);
+            CREATE TABLE v6_decision_tasks(run_id TEXT, context_ref TEXT, task_id TEXT);
+            CREATE TABLE tasks(run_id TEXT, task_id TEXT, input_json TEXT);
+            CREATE TABLE events(event_id INTEGER PRIMARY KEY, run_id TEXT, kind TEXT, actor TEXT, subject_id TEXT, payload_json TEXT);
+            CREATE TABLE p0_root_deliveries(run_id TEXT, event_id TEXT, thread_id TEXT, text_sha256 TEXT, state TEXT, turn_id TEXT);
+            CREATE TABLE v6_decisions(run_id TEXT, task_id TEXT, decision_ref TEXT, request_json TEXT, receipt_json TEXT);
+            """
+        )
+        offer_dd = {
+            "summary": {"has_actionable_delta": True},
+            "generative_offers": [{"kind": "reassess_after_adverse_or_failure", "evidence_refs": ["gxa_adv"]}],
+        }
+        brief = {"scope": "run", "snapshot_head_seq": 1, "decision_delta": offer_dd}
+        sha = root_delivery._digest(v6_native.PREFIX + ids.canonical_json(brief))
+        tconn.execute("INSERT INTO research_contexts VALUES('r_rel','ctx_1',?,1)", (json.dumps({"snapshot_head_seq": 1, "decision_delta": offer_dd}),))
+        tconn.execute("INSERT INTO v6_decision_tasks VALUES('r_rel','ctx_1','t1')")
+        tconn.execute("INSERT INTO tasks VALUES('r_rel','t1',?)", (json.dumps({"brief": brief}),))
+        tconn.execute("INSERT INTO p0_root_deliveries VALUES('r_rel','d1','th_1',?,'acknowledged','turn_1')", (sha,))
+        tconn.execute("INSERT INTO events VALUES(2,'r_rel','gx.native_input.assigned','th_1','d1',?)", (json.dumps({"task_id": "t1"}),))
+        tconn.execute("INSERT INTO events VALUES(3,'r_rel','v6.decision.committed','th_1','gxa_dec',?)", (json.dumps({"task_id": "t1"}),))
+        tconn.execute(
+            "INSERT INTO v6_decisions VALUES('r_rel','t1','gxa_dec',?,?)",
+            (
+                json.dumps({
+                    "decision": {
+                        "mode": "amend",
+                        "rationale": "link adverse ref via hypothesis_relations only",
+                        "evidence_refs": [],
+                        "hypothesis_relations": [{
+                            "hypothesis_ref": "hyp_1@1",
+                            "relation": "challenges",
+                            "evidence_refs": ["gxa_adv"],
+                            "scope": "adverse verification",
+                        }],
+                        "ops": [],
+                    }
+                }),
+                json.dumps({"outcome": "adopted", "event_id": 3}),
+            ),
+        )
+        tel = v62_rounds.summarize_delta_telemetry(tconn, "r_rel", as_of_seq=3)
+        self.assertEqual(tel["offers_dispatched"], 1)
+        self.assertEqual(tel["offers_acknowledged"], 1)
+        self.assertEqual(tel["traceable_adopted"], 1)
+        self.assertEqual(tel["unknown_attribution"], 0)
 
 
 if __name__ == "__main__":

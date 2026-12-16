@@ -263,6 +263,9 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
             raise
         return None
 
+    def _preserve_ref(v: str) -> str:
+        return v if v.startswith("local:") else v.strip()
+
     normalized_raw: list[dict] = []
     source_index_by_role: dict[str, int] = {}
     if isinstance(raw, dict):
@@ -279,20 +282,26 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
                         "An output selector must be a nonempty string",
                         details={"reason": "invalid_output_selector", "field": f"ops[{index}].inputs.{role}.output"},
                     )
-                item = {"role": role.strip(), "ref": ref.strip()}
+                item = {"role": role.strip(), "ref": _preserve_ref(ref)}
                 if out_port:
                     item["output"] = out_port.strip()
                 normalized_raw.append(item)
             elif isinstance(val, str) and val.strip():
-                normalized_raw.append({"role": role.strip(), "ref": val.strip()})
+                normalized_raw.append({"role": role.strip(), "ref": _preserve_ref(val)})
             else:
                 return None
     elif isinstance(raw, list) and raw and all(isinstance(item, dict) for item in raw):
+        _REF_KEYS = frozenset({"ref", "artifact_ref", "artifact", "id", "node", "source"})
         for source_index, item in enumerate(raw):
             prefix = f"ops[{index}].inputs[{source_index}]."
             item, _ = _apply_alias_map(
-                {k: v.strip() if isinstance(v, str) else v for k, v in item.items()},
-                _INPUT_ALIASES, field_prefix=prefix)
+                {
+                    k: (_preserve_ref(v) if k in _REF_KEYS else v.strip()) if isinstance(v, str) else v
+                    for k, v in item.items()
+                },
+                _INPUT_ALIASES,
+                field_prefix=prefix,
+            )
             role, ref = item.get("role"), item.get("ref")
             out_port = item.get("output")
             if not (isinstance(role, str) and role.strip() and isinstance(ref, str) and ref.strip()):
@@ -671,10 +680,27 @@ def prepare_shorthand(
     ):
         _mut()["mode"] = "amend"
 
-    # 2) Single-pass draft subject name resolution (open_branch, add_node, open_intent)
+    # 2) Normalize field-name synonyms (adopt_governing_versions[].branch_id -> branch) BEFORE single-pass
+    #    draft subject name resolution so canonical fields are written ONCE and never overwritten from raw body.
+    raw_adopts = body.get("adopt_governing_versions")
+    if isinstance(raw_adopts, list):
+        for idx, item in enumerate(raw_adopts):
+            if (
+                isinstance(item, dict)
+                and "branch_id" in item
+                and "branch" not in item
+                and isinstance(item["branch_id"], str)
+                and item["branch_id"].strip()
+            ):
+                t_item = _mut()["adopt_governing_versions"][idx]
+                t_item["branch"] = item["branch_id"]
+                del t_item["branch_id"]
+
+    # 3) Single-pass draft subject name resolution (open_branch, add_node, open_intent)
     #    before recording original op indices and normalizing named inputs.
     if isinstance(ops, list):
-        _resolve_draft_subject_names(conn, run_id, ops, body, _mut)
+        active_body = edited if edited is not None else body
+        _resolve_draft_subject_names(conn, run_id, active_body["ops"], active_body, _mut)
         active_ops = edited["ops"] if edited is not None else ops
         for index, op in enumerate(active_ops):
             if not isinstance(op, dict):
@@ -706,7 +732,7 @@ def prepare_shorthand(
                     if named_inputs_out is not None and requested_named:
                         named_inputs_out[op["node"]] = dict(requested_named)
 
-    # 3) Normalize reconsider_when unambiguous event synonyms
+    # 4) Normalize reconsider_when unambiguous event synonyms
     watches = body.get("reconsider_when")
     if isinstance(watches, list):
         for idx, w in enumerate(watches):
@@ -715,16 +741,12 @@ def prepare_shorthand(
                 if mapped:
                     _mut()["reconsider_when"][idx]["event"] = mapped
 
-    # 5) adopt_governing_versions: accept branch_id -> branch and verify/strip redundant DB-matching sha256
-    adopts = body.get("adopt_governing_versions")
+    # 5) adopt_governing_versions: verify/strip redundant DB-matching sha256 (branch_id already canonicalized above)
+    adopts = (edited if edited is not None else body).get("adopt_governing_versions")
     if isinstance(adopts, list):
         for idx, item in enumerate(adopts):
             if not isinstance(item, dict):
                 continue
-            if "branch_id" in item and "branch" not in item and isinstance(item["branch_id"], str) and item["branch_id"].strip():
-                t_item = _mut()["adopt_governing_versions"][idx]
-                t_item["branch"] = item["branch_id"]
-                del t_item["branch_id"]
             for sha_key in ("sha256", "artifact_sha256"):
                 if sha_key in item:
                     supplied = item[sha_key]

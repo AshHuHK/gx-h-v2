@@ -1335,6 +1335,7 @@ def project_hypotheses_for_export(
         assessments_by_rev.setdefault(rk_target, []).append(entry)
 
     # Also collect explicit exploratory directional relations recorded on adopted/maintained decisions <= as_of_seq.
+    explicit_relation_revs: set[tuple[str, int]] = set()
     if _has_table(conn, "v6_decisions"):
         _REL_DIR_MAP = {"supports": "supported", "challenges": "opposed", "inconclusive": "undetermined"}
         for drow in conn.execute(
@@ -1363,6 +1364,7 @@ def project_hypotheses_for_export(
                 except Exception:
                     continue
                 ev_list = [str(r) for r in (rel.get("evidence_refs") or ()) if isinstance(r, str) and r]
+                explicit_relation_revs.add(rk_rel)
                 assessments_by_rev.setdefault(rk_rel, []).append({
                     "source": "lead_decision_relation",
                     "decision_ref": str(drow["decision_ref"]),
@@ -1416,6 +1418,8 @@ def project_hypotheses_for_export(
                 except Exception:
                     pass
             for trk in targets:
+                if trk != self_rk:
+                    explicit_relation_revs.add(trk)
                 _collect_directional(trk, cdoc, ev_id=ev_id)
 
     br_by_rev: dict[tuple[str, int], list[dict[str, Any]]] = {}
@@ -1423,9 +1427,40 @@ def project_hypotheses_for_export(
         for href in br.get("hypothesis_refs") or ():
             br_by_rev.setdefault((str(href["hypothesis_id"]), int(href["revision"])), []).append(br)
 
+    # Preserve historical hypothesis revisions named by cursor-visible explicit relations or
+    # direct counterevidence flags even after the hypothesis bumps to a newer revision without
+    # an open branch pinning the older revision (never silently transfer old relations to head).
+    export_entries: list[dict[str, Any]] = [*proj.get("structured_hypotheses", ()), *proj.get("pinned_revisions", ())]
+    present_revs = {(str(sh["hypothesis_id"]), int(sh["head_revision"])) for sh in export_entries}
+    missing_rel_revs = sorted((explicit_relation_revs | set(direct_ce_by_rev.keys())) - present_revs)
+    if missing_rel_revs and _has_table(conn, "hypotheses") and _has_table(conn, "hypothesis_revisions"):
+        for hid, rev in missing_rel_revs:
+            if as_of_seq is None:
+                hrow = conn.execute(
+                    """SELECT r.document_json FROM hypotheses h
+                       JOIN hypothesis_revisions r ON r.hypothesis_id=h.hypothesis_id
+                       WHERE h.run_id=? AND h.hypothesis_id=? AND r.revision=? LIMIT 1""",
+                    (run_id, hid, rev),
+                ).fetchone()
+            else:
+                hrow = conn.execute(
+                    """SELECT r.document_json FROM hypotheses h
+                       JOIN hypothesis_revisions r ON r.hypothesis_id=h.hypothesis_id
+                       JOIN events e ON e.run_id=h.run_id AND e.subject_id=h.hypothesis_id
+                         AND e.new_revision=r.revision AND e.event_id<=?
+                       WHERE h.run_id=? AND h.hypothesis_id=? AND r.revision=? LIMIT 1""",
+                    (int(as_of_seq), run_id, hid, rev),
+                ).fetchone()
+            if hrow is not None:
+                export_entries.append({
+                    "hypothesis_id": hid,
+                    "head_revision": rev,
+                    "document": _loads(hrow["document_json"], {}),
+                })
+
     out: list[dict[str, Any]] = []
     seen_revs: set[tuple[str, int]] = set()
-    for sh in [*proj.get("structured_hypotheses", ()), *proj.get("pinned_revisions", ())]:
+    for sh in export_entries:
         rk = (str(sh["hypothesis_id"]), int(sh["head_revision"]))
         if rk in seen_revs:
             continue

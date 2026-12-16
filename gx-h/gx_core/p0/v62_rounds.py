@@ -1606,6 +1606,18 @@ def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
             refs = {str(r) for r in (dec.get("evidence_refs") or ()) if isinstance(r, str) and r}
             aliases = rec.get("aliases") if isinstance(rec.get("aliases"), dict) else {}
             targets = set()
+            for rel in dec.get("hypothesis_relations") or ():
+                if not isinstance(rel, dict):
+                    continue
+                for r in (rel.get("evidence_refs") or ()):
+                    if isinstance(r, str) and r:
+                        refs.add(r)
+                if rel.get("hypothesis_ref") is not None:
+                    try:
+                        hid, rev = object_envelope.parse_hypothesis_ref(rel["hypothesis_ref"])
+                        targets.add(f"{hid}@{rev}")
+                    except Exception:
+                        pass
             for op in ops:
                 for r in (op.get("evidence_refs") or ()):
                     if isinstance(r, str) and r:

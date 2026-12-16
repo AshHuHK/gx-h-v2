@@ -2,6 +2,7 @@
 from collections import Counter
 from copy import deepcopy
 import json
+import mimetypes
 import re
 
 from .. import contracts
@@ -13,7 +14,7 @@ from ..errors import SchemaInvalid, ScopeDenied, VersionImmutable
 from ..jobs.service import JobService
 from ..persistence import store
 from ..plugins import goal as goal_plugins
-from . import manifest, recipe_archive, recipe_holdout, recipe_stages, v6_jobs, v62_outputs
+from . import manifest, recipe_archive, recipe_holdout, recipe_stages, v6_jobs, v6_method_context, v62_outputs
 
 SAVE = "gx_save_recipe"
 INSTANTIATE = "gx_instantiate_recipe"
@@ -73,6 +74,58 @@ def provider_pin_matches(actual, saved):
 
 
 _JSON_DATA_KINDS = frozenset({"run_input", "derived_transform", "observation", "job_output"})
+_GX_CONTROL_SCHEMA_PREFIXES = ("gx.pi_specification/", "gx.research_")
+
+
+def _effective_media_type(meta):
+    mt = meta.get("media_type") if isinstance(meta, dict) else None
+    if isinstance(mt, str) and mt.strip():
+        return mt.strip().lower()
+    inferred = meta.get("inferred_media_type") if isinstance(meta, dict) else None
+    if isinstance(inferred, str) and inferred.strip():
+        return inferred.strip().lower()
+    rp = meta.get("rel_path") if isinstance(meta, dict) else None
+    if isinstance(rp, str) and rp:
+        guessed, _ = mimetypes.guess_type(rp)
+        if guessed:
+            return guessed.lower()
+    return None
+
+
+def _read_json_schema_id(assets, ref, meta):
+    if assets is None or not ref or _effective_media_type(meta) != "application/json":
+        return None
+    if isinstance(meta.get("bytes"), int) and meta["bytes"] > 1_048_576:
+        return None
+    try:
+        doc = assets.read_json(ref)
+    except Exception:
+        return None
+    if isinstance(doc, dict) and isinstance(doc.get("schema"), str) and doc["schema"].strip():
+        return doc["schema"].strip()
+    return None
+
+
+def _target_causal_cursor(conn, run_id, as_of_seq=None):
+    if as_of_seq is not None:
+        return int(as_of_seq)
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
+        return None
+    row = conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=?", (run_id,)).fetchone()
+    return int(row[0]) if row and row[0] is not None else None
+
+
+def _run_closed_event(conn, prev_rid):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
+        return None
+    row = conn.execute(
+        "SELECT MAX(event_id) FROM events WHERE run_id=? AND kind='v6.run.closed'",
+        (prev_rid,),
+    ).fetchone()
+    if row and row[0] is not None:
+        return int(row[0])
+    row2 = conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=?", (prev_rid,)).fetchone()
+    return int(row2[0]) if row2 and row2[0] is not None else None
 
 
 def _slug(text: str, fallback: str = "recipe") -> str:
@@ -175,7 +228,8 @@ def prepare(conn, run_id, arguments, *, _candidate_mode: bool = False):
             raise SchemaInvalid("The source Job has no frozen method grant")
         provider_pins[spec["capability"]] = provider_pin(source_grant)
         from ..capabilities import contract as capability_contract
-        spec_edges = capability_contract.spec_input_edges(spec)
+        mc = capability_contract.compile_contract(view["manifest"], capability_version=spec["capability"])
+        spec_edges = capability_contract.spec_input_edges(spec, contract=mc)
         selected = []
         dependencies = {node_slots[dep] for dep in spec["depends_on"]}
         for edge in spec_edges:
@@ -198,7 +252,18 @@ def prepare(conn, run_id, arguments, *, _candidate_mode: bool = False):
                 if meta["run_id"] != run_id:
                     raise ScopeDenied("Source input belongs to a different Goal")
                 key = external[ref]
-                required[key] = {"kind": meta["kind"], "media_type": meta["media_type"]}
+                entry = required.setdefault(key, {"kind": meta["kind"], "media_type": meta["media_type"]})
+                inferred_mt = _effective_media_type(meta)
+                if meta["media_type"] is None and inferred_mt:
+                    entry["inferred_media_type"] = inferred_mt
+                src_schema = _read_json_schema_id(assets, ref, meta)
+                if src_schema:
+                    entry["source_schema"] = src_schema
+                if edge.role and not edge.role.startswith("arg_"):
+                    consumers = entry.setdefault("consumers", [])
+                    cons_item = {"step": slot, "capability": spec["capability"], "role": edge.role}
+                    if cons_item not in consumers:
+                        consumers.append(cons_item)
                 selected.append({"input": key})
             elif edge.origin in ("authorized_lookup", "sibling_job_output"):
                 selected.append({"authorized_lookup": edge.role})
@@ -438,14 +503,27 @@ def _calibration_match(conn, run_id, step, bindings, source):
     return all(assets.verify(output["artifact_ref"])["ok"] for output in proof["completion"]["outputs"])
 
 
-def _compatible_slot_meta(item, expected):
-    """Verify target artifact compatibility without silently swapping incompatible media types or binary kinds."""
-    if item["media_type"] != expected["media_type"]:
+def _compatible_slot_meta(item, expected, *, assets=None, ref=None):
+    """Verify target artifact format/media & GX envelope compatibility without domain heuristics."""
+    item_mt = _effective_media_type(item)
+    expected_mt = _effective_media_type(expected)
+    if expected_mt is not None:
+        if item_mt != expected_mt:
+            return False, None
+    elif item.get("media_type") != expected.get("media_type"):
+        # Legacy saved recipe had media_type=None and no inferred_media_type; require raw media_type match.
         return False, None
+    target_schema = _read_json_schema_id(assets, ref, item) if item_mt == "application/json" else None
+    source_schema = expected.get("source_schema") if isinstance(expected, dict) else None
+    if target_schema and target_schema.startswith(_GX_CONTROL_SCHEMA_PREFIXES) and source_schema != target_schema:
+        return False, "gx_control_document_mismatch"
+    if source_schema and target_schema and source_schema != target_schema:
+        return False, "schema_mismatch"
     if item["kind"] == expected["kind"]:
         return True, None
     if (
-        item["media_type"] == "application/json"
+        item_mt == "application/json"
+        and expected_mt == "application/json"
         and item["kind"] in _JSON_DATA_KINDS
         and expected["kind"] in _JSON_DATA_KINDS
     ):
@@ -453,24 +531,26 @@ def _compatible_slot_meta(item, expected):
     return False, None
 
 
-def visible_candidates(conn, run_id, *, limit: int = 8):
+def visible_candidates(conn, run_id, *, as_of_seq: int | None = None, limit: int = 8):
     """On-demand projection of portable completed subgraphs from authorized CLOSED prior runs of the same project.
 
-    Never auto-publishes, never leaks prior-run conclusions or raw materials, and never exposes runs outside
-    the current project's authorization scope.
+    Never auto-publishes, never leaks prior-run conclusions or raw materials, never exposes runs outside
+    the current project's authorization scope, and strictly enforces causal ordering (source run closed
+    at or before the target task's snapshot cursor).
     """
     from . import harness_policy
     if conn is None or not run_id or not harness_policy.active(conn, run_id):
         return []
-    cur_run = conn.execute("SELECT project_ref FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    cur_run = conn.execute("SELECT project_ref, created_at FROM runs WHERE run_id=?", (run_id,)).fetchone()
     if not cur_run or not cur_run["project_ref"]:
         return []
     proj_ref = cur_run["project_ref"]
+    target_cursor = _target_causal_cursor(conn, run_id, as_of_seq=as_of_seq)
     saved_digests = {
         r[0] for r in conn.execute(f"SELECT digest FROM {recipe_archive.RECORDS}").fetchall()
     }
     prior_runs = conn.execute(
-        """SELECT r.run_id, r.inputs_json
+        """SELECT r.run_id, r.inputs_json, r.updated_at
            FROM runs r JOIN v6_goals g ON g.run_id=r.run_id
            WHERE r.project_ref=? AND r.run_id!=? AND g.status='CLOSED'
            ORDER BY r.rowid DESC LIMIT 10""",
@@ -483,6 +563,13 @@ def visible_candidates(conn, run_id, *, limit: int = 8):
     candidates = []
     for prow in prior_runs:
         prev_rid = prow["run_id"]
+        if target_cursor is not None:
+            close_ev = _run_closed_event(conn, prev_rid)
+            if close_ev is not None:
+                if close_ev > target_cursor:
+                    continue
+            elif prow["updated_at"] and cur_run["created_at"] and prow["updated_at"] > cur_run["created_at"]:
+                continue
         try:
             p_inputs = json.loads(prow["inputs_json"] or "{}").get("inputs") or {}
         except Exception:
@@ -569,7 +656,12 @@ def visible_candidates(conn, run_id, *, limit: int = 8):
                     n_s += 1
                 used_slots.add(slot)
                 nodes_arg.append({"slot": slot, "node_id": nid})
-                for edge in capability_contract.spec_input_edges(sp):
+                try:
+                    cview = registry.candidate(conn, sp["capability"])
+                    cmc = capability_contract.compile_contract(cview["manifest"], capability_version=sp["capability"])
+                except Exception:
+                    cmc = None
+                for edge in capability_contract.spec_input_edges(sp, contract=cmc):
                     if edge.origin in ("authorized_lookup", "sibling_job_output"):
                         continue
                     if edge.ref in comp_set or edge.ref in comp_produced:
@@ -620,12 +712,12 @@ def visible_candidates(conn, run_id, *, limit: int = 8):
     return candidates
 
 
-def instantiate(conn, run_id, arguments, *, visible_refs=None):
+def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | None = None):
     reference = arguments["recipe"]
     row = recipe_archive.record(conn, reference)
     candidate_entry = None
     if row is None:
-        for cand in visible_candidates(conn, run_id):
+        for cand in visible_candidates(conn, run_id, as_of_seq=as_of_seq):
             if cand["reference"] == reference and cand["digest"] == arguments.get("digest"):
                 candidate_entry = cand
                 row = {
@@ -654,14 +746,14 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
         item = assets.describe(ref)
         if item["run_id"] != run_id:
             raise ScopeDenied("A recipe must read inputs from its target Goal")
-        ok_slot, note = _compatible_slot_meta(item, definition["inputs"][name])
+        ok_slot, note = _compatible_slot_meta(item, definition["inputs"][name], assets=assets, ref=ref)
         if not ok_slot:
             raise SchemaInvalid(
-                f"Input {name} does not match the saved artifact kind and media type",
-                details={"field": f"inputs.{name}", "reason": "input_contract_mismatch"},
+                f"Input {name} does not match the saved artifact kind, media type, or envelope schema",
+                details={"field": f"inputs.{name}", "public_field": "inputs", "reason": "input_contract_mismatch"},
             )
         if note:
-            slot_notes.append({"slot": name, "note": note})
+            slot_notes.append({"slot": name, "status": "compatible", "note": note})
     staged = definition["schema"] == recipe_stages.SCHEMA
     if staged:
         recipe_stages.validate_target(conn, run_id, definition, bindings)
@@ -718,6 +810,12 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
         else:
             receipt = {"step": slot, "status": "run_on_target", "scope": arguments.get("calibration_scope")}
     ops = []
+    producers_by_alias = {alias[s["slot"]]: s["capability"] for s in steps}
+    validated_slots: set[str] = set()
+    slot_consumers: dict[str, list[dict]] = {}
+    for s_name, s_meta in definition["inputs"].items():
+        if isinstance(s_meta, dict) and isinstance(s_meta.get("consumers"), list):
+            slot_consumers[s_name] = list(s_meta["consumers"])
     for step in steps:
         if step["slot"] == skipped:
             continue
@@ -725,11 +823,13 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
         if grants.get(cap) != step["method_digest"]:
             raise ScopeDenied(f"The target Goal needs the saved method {cap} at its exact release digest")
         inputs, ports = [], []
+        ext_slot_by_orig_idx: dict[int, str] = {}
         for index, src in enumerate(step["inputs"]):
             if "authorized_lookup" in src:
                 inputs.append(None)
             elif "input" in src:
                 inputs.append(bindings[src["input"]])
+                ext_slot_by_orig_idx[index] = src["input"]
             else:
                 inputs.append(alias[src["step"]])
                 ports.append({"index": index, "output": src["output"]})
@@ -737,11 +837,74 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
             keep = {old: new for new, old in enumerate(i for i, v in enumerate(inputs) if v is not None)}
             inputs = [inputs[i] for i in keep]
             ports = [{"index": keep[p["index"]], "output": p["output"]} for p in ports if p["index"] in keep]
+            ext_slot_by_idx = {keep[old]: sname for old, sname in ext_slot_by_orig_idx.items() if old in keep}
+        else:
+            ext_slot_by_idx = dict(ext_slot_by_orig_idx)
         from ..capabilities import contract as capability_contract
         try:
             step_manifest = v624_operations._manifest_for_cap(conn, cap, scope_info=selectable_scope)
         except Exception:
             step_manifest = None
+        step_roles = (
+            list(step["input_role_order"])
+            if isinstance(step.get("input_role_order"), list) and len(step["input_role_order"]) == len(inputs)
+            else (capabilities.ordered_input_roles(step_manifest) if step_manifest else [])
+        )
+        for idx_r, sname in ext_slot_by_idx.items():
+            role_r = step_roles[idx_r] if idx_r < len(step_roles) else None
+            if role_r:
+                cons_list = slot_consumers.setdefault(sname, [])
+                cons_rec = {"step": step["slot"], "capability": cap, "role": role_r}
+                if cons_rec not in cons_list:
+                    cons_list.append(cons_rec)
+        # Reuse the consuming method's existing provider.validate hook on bound external inputs
+        # (zero parallel validator wheel; pinpoints offending inputs.<slot> on incompatibility).
+        if ext_slot_by_idx:
+            provider = goal_plugins.method(conn, run_id, cap)
+            if provider and provider.validate:
+                val_inputs = []
+                val_slot_by_idx: dict[int, str] = {}
+                for orig_i, val_ref in enumerate(inputs):
+                    if val_ref is None:
+                        continue
+                    if orig_i in ext_slot_by_idx:
+                        val_slot_by_idx[len(val_inputs)] = ext_slot_by_idx[orig_i]
+                    val_inputs.append(val_ref)
+                eff_params = (
+                    capabilities.effective_parameters(step_manifest, step["parameters"])
+                    if step_manifest is not None
+                    else step["parameters"]
+                )
+                ctx = v6_method_context.MethodContext(conn, run_id, val_inputs)
+                try:
+                    v6_method_context.invoke(
+                        provider.validate,
+                        ctx,
+                        cap,
+                        val_inputs,
+                        eff_params,
+                        producers=producers_by_alias,
+                        _gx_stage="validate",
+                    )
+                except SchemaInvalid as exc:
+                    ed = dict(exc.details or {})
+                    mapped_slot = None
+                    if type(ed.get("input_index")) is int and ed["input_index"] in val_slot_by_idx:
+                        mapped_slot = val_slot_by_idx[ed["input_index"]]
+                    elif isinstance(ed.get("role"), str):
+                        for idx_r, sname in ext_slot_by_idx.items():
+                            if idx_r < len(step_roles) and step_roles[idx_r] == ed["role"]:
+                                mapped_slot = sname
+                                break
+                    elif len(set(ext_slot_by_idx.values())) == 1:
+                        mapped_slot = next(iter(ext_slot_by_idx.values()))
+                    ed["field"] = f"inputs.{mapped_slot}" if mapped_slot else "inputs"
+                    ed["public_field"] = "inputs"
+                    ed["reason"] = "input_contract_mismatch"
+                    ed["capability"] = cap
+                    ed["step"] = step["slot"]
+                    raise SchemaInvalid(exc.message, details=ed) from exc
+                validated_slots.update(ext_slot_by_idx.values())
         step_disable_reuse = capability_contract.manifest_disable_cross_node_reuse(step_manifest)
         step_question = (
             f"Apply {cap} to the bound inputs for branch {branch} (slot {step['slot']})."
@@ -758,6 +921,14 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
         if gate := step.get("evidence_gate"):
             ops[-1]["evidence_gate"] = {"producer_node": alias[gate["producer_step"]], "producer_version": 1,
                 "source_ref": bindings[gate["source_input"]], **{k:gate[k] for k in ("output_name","pointer","equals","require_lead_review","source_role")}}
+    for name in bindings:
+        if name not in validated_slots:
+            slot_notes.append({
+                "slot": name,
+                "status": "unknown",
+                "reason": "no_method_input_validator",
+                **({"consumers": slot_consumers[name]} if slot_consumers.get(name) else {}),
+            })
     unknown_curation = [k for k in ("id_alignment", "missing_values", "units") if not definition.get(k)]
     answer = {"recipe": reference, "digest": row["digest"], "ops": ops,
               **({"candidate_only": True, "source_run_id": row["source_run"]} if candidate_entry is not None else {}),

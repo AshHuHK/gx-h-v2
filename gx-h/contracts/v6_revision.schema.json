@@ -97,12 +97,7 @@
                 "required": [
                   "op",
                   "branch",
-                  "hypothesis",
-                  "method_family",
-                  "alternative",
-                  "discriminating_observation",
-                  "budget_limits",
-                  "stop_condition"
+                  "budget_limits"
                 ],
                 "properties": {
                   "op": {
@@ -510,6 +505,47 @@
         },
         "pi_dispositions": {
           "$ref": "#/$defs/pi_dispositions"
+        },
+        "hypothesis_relations": {
+          "type": "array",
+          "description": "Optional directional evidence relations linking visible observations to specific versioned hypotheses (e.g. hyp_...@1) within an explicit scope.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "hypothesis_ref",
+              "relation",
+              "evidence_refs",
+              "scope"
+            ],
+            "properties": {
+              "hypothesis_ref": {
+                "$ref": "#/$defs/text"
+              },
+              "relation": {
+                "type": "string",
+                "enum": [
+                  "supports",
+                  "challenges",
+                  "inconclusive"
+                ]
+              },
+              "evidence_refs": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/text"
+                },
+                "minItems": 1,
+                "uniqueItems": true
+              },
+              "scope": {
+                "$ref": "#/$defs/text"
+              },
+              "note": {
+                "$ref": "#/$defs/text"
+              }
+            }
+          }
         }
       },
       "allOf": [
@@ -626,19 +662,14 @@
     }
   },
   "x-gx-lead-submission": {
-    "description": "Submit the scientific reason and the operation to enact. Select delivered measurements by their exact row keys in metric_refs. GX binds their sources and the matching registered comparison, fills unique branch fields and wakes on Job results. With multiple matches, select from the comparison_id options in the reply. Legacy explicit fields remain valid.",
+    "description": "Submit the scientific reason and the operation to enact. Select delivered measurements by their exact row keys in metric_refs. Name linked new nodes with distinct local:<slug> IDs (or bare slugs resolved within the same draft) when downstream nodes reference them. GX binds their sources and the matching registered comparison, fills unique branch fields and wakes on Job results. Legacy explicit fields remain valid.",
     "required": [
       "rationale",
       "ops"
     ],
     "operation_required": {
       "open_branch": [
-        "op",
-        "hypothesis",
-        "method_family",
-        "alternative",
-        "discriminating_observation",
-        "stop_condition"
+        "op"
       ],
       "add_node": [
         "op",
@@ -650,21 +681,29 @@
     "metric_refs_description": "Copy the key from each delivered endpoint row, its metric_ref, or source_ref#key. Use the reading that supports the action.",
     "example": {
       "decision": {
-        "rationale": "The calibration residual leaves the drift estimate uncertain; measure the second standard.",
-        "metric_refs": [
-          "<delivered row key>"
-        ],
+        "rationale": "Normalize the raw series and verify balance against the site specification.",
         "ops": [
           {
             "op": "add_node",
-            "capability": "<listed method@version>",
+            "node": "local:step_1",
+            "capability": "<listed normalize@version>",
             "inputs": [
-              "<second calibration standard ref>"
+              "<raw material ref>"
             ],
-            "parameters": {
-              "channel": "<method-supported channel>"
-            },
-            "question": "Does drift persist on the second standard?"
+            "question": "Normalize raw measurements"
+          },
+          {
+            "op": "add_node",
+            "node": "local:step_2",
+            "capability": "<listed check@version>",
+            "depends_on": [
+              "local:step_1"
+            ],
+            "inputs": [
+              "local:step_1",
+              "<spec material ref>"
+            ],
+            "question": "Check consistency on normalized series"
           }
         ]
       }

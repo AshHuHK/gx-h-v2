@@ -45,15 +45,8 @@ def _tool(name, description, key, schema):
 
 
 WORKER_TOOLS = (
-    {"type":"function","name":"gx_task_context",
-     "description":"Read this task's current requirements and relevant supplemental sources.",
-     "inputSchema":{"type":"object","properties":{},"additionalProperties":False}},
-    {"type": "function", "name": "gx_read_artifact",
-     "description": "Read a cited GX artifact. Small JSON returns its value. Larger JSON and text pages include content and "
-                    "metadata.next_offset. Pass that byte offset to read the next page.",
-     "inputSchema": {"type": "object", "properties": {"ref": {"type": "string"},
-                     "offset": {"type": "integer", "minimum": 0}}, "required": ["ref"],
-                     "additionalProperties": False}},
+    contracts.root_tool_spec("gx_task_context"),
+    contracts.root_tool_spec("gx_read_artifact"),
     *compute.TOOLS,
     _tool("gx_wait_job", "Wait for your current attempt's GX job. End this turn after parking.",
           "job_id", {"type": "string"}),
@@ -2661,8 +2654,23 @@ class Roots:
         elif isinstance(exc, GxError) and tool in ("gx_reply_module", "gx_request_guidance"):
             status = exc.code
             out.update(code=exc.code, **{key: exc.details[key] for key in (
-                "reason", "module_instance_id", "module_status", "report_ref", "suggested_tool", "denied_refs"
+                "reason", "field", "module_instance_id", "module_status", "report_ref", "suggested_tool", "denied_refs"
             ) if key in exc.details})
+            out.setdefault("reason", "unknown_tool_error")
+        elif isinstance(exc, GxError):
+            status = exc.code
+            safe_keys = (
+                "reason",
+                "field",
+                "read_with",
+                "summary_location",
+                "suggested_tool",
+                "options",
+                "choices",
+                "missing_fields",
+            )
+            out.update(code=exc.code, **{key: exc.details[key] for key in safe_keys if key in exc.details})
+            out.setdefault("reason", "unknown_tool_error")
         return status, out
 
     def _callback(self, received, *, pool_id=None):
@@ -3152,13 +3160,35 @@ class Roots:
                                     "WHERE root_key=? AND artifact_ref=? AND (run_id=? OR run_id IS NULL)",
                                     (binding["root_key"], ref, self.run_id)).fetchone()
         if not allowed:
-            raise ScopeDenied("this artifact has not been cited in the task inputs")
+            is_receipt = False
+            try:
+                is_receipt = bool(
+                    isinstance(ref, str) and ref
+                    and self.conn.execute(
+                        "SELECT 1 FROM p0_sci_verification_receipts WHERE run_id=? AND receipt_artifact_ref=? LIMIT 1",
+                        (self.run_id, ref),
+                    ).fetchone()
+                )
+            except Exception:
+                is_receipt = False
+            if is_receipt:
+                raise ScopeDenied(
+                    "Verification receipt artifacts are proof-only; inspect the job's verification summary in the brief or read the job output artifact instead",
+                    details={"field": "ref", "reason": "proof_only_receipt"},
+                )
+            raise ScopeDenied(
+                "this artifact has not been cited in the task inputs",
+                details={"field": "ref", "reason": "artifact_not_authorized"},
+            )
         private = allowed["private_branch"]
         if private and not self.conn.execute("""SELECT 1 FROM v6_decision_tasks d
             LEFT JOIN v62_modules m USING(run_id,scope) WHERE d.run_id=? AND d.task_id=?
             AND (d.scope='branch:' || ? OR m.branch_id=?)""",
             (self.run_id, binding["task_id"], private, private)).fetchone():
-            raise ScopeDenied("The PI assigned this original to a different research route")
+            raise ScopeDenied(
+                "The PI assigned this original to a different research route",
+                details={"field": "ref", "reason": "artifact_not_authorized"},
+            )
         return allowed
 
     def _artifact_body(self, allowed, ref, offset=None):
@@ -3211,22 +3241,58 @@ class Roots:
     ):
         ref, offset = args.get("ref"), args.get("offset")
         paged_index = False
-        if "endpoint_offset" in args:
-            if (args.keys() - {"ref", "endpoint_offset", "endpoint_view"} or not isinstance(ref, str)
-                    or not v621_policy.live_science(self.conn, self.run_id)):
-                raise SchemaInvalid("An endpoint page requires a scoped ref and endpoint_offset")
+        wants_endpoint = "endpoint_offset" in args or "endpoint_view" in args
+        if wants_endpoint:
+            live_sci = v621_policy.live_science(self.conn, self.run_id)
+            if not live_sci:
+                raise SchemaInvalid(
+                    "Endpoint pagination is not enabled for this Goal policy",
+                    details={"field": "endpoint_offset" if "endpoint_offset" in args else "endpoint_view", "reason": "endpoint_not_authorized"},
+                )
+            extra_keys = args.keys() - {"ref", "endpoint_offset", "endpoint_view"}
+            if extra_keys:
+                raise SchemaInvalid(
+                    "An endpoint page accepts only ref, endpoint_offset, and optional endpoint_view='compact'",
+                    details={"field": "offset" if "offset" in extra_keys else "endpoint_offset", "reason": "invalid_parameter"},
+                )
+            if not isinstance(ref, str) or not ref.strip():
+                raise SchemaInvalid("An endpoint page requires a nonempty ref", details={"field": "ref", "reason": "invalid_parameter"})
             if "endpoint_view" in args:
                 if args["endpoint_view"] != "compact":
-                    raise SchemaInvalid("The optional endpoint_view must be compact")
+                    raise SchemaInvalid(
+                        "The optional endpoint_view must be compact",
+                        details={"field": "endpoint_view", "reason": "invalid_parameter"},
+                    )
                 if actor_kind == "native_subagent" or cite_inputs or not self.mode.decision_root(binding):
-                    raise ScopeDenied("Compact endpoint pages require a Lead or Module reader")
+                    raise ScopeDenied(
+                        "Compact endpoint pages require a Lead or Module reader",
+                        details={"field": "endpoint_view", "reason": "endpoint_not_authorized"},
+                    )
+            ep_offset = args.get("endpoint_offset", 0)
+            if type(ep_offset) is not int or ep_offset < 0:
+                raise SchemaInvalid(
+                    "endpoint_offset must be a nonnegative integer",
+                    details={"field": "endpoint_offset", "reason": "invalid_parameter"},
+                )
             self._artifact_access(binding, ref, metadata=True)
             from . import v623_endpoints
-            result = v623_endpoints.page(self.conn, self.run_id, ref, args["endpoint_offset"],
+            result = v623_endpoints.page(self.conn, self.run_id, ref, ep_offset,
                                          view=args.get("endpoint_view"))
-        elif not isinstance(ref, str) or args.keys() - {"ref", "offset"} or (
-                "offset" in args and (type(offset) is not int or offset < 0)):
-            raise SchemaInvalid("gx_read_artifact requires a reference and accepts a nonnegative byte offset")
+        elif not isinstance(ref, str) or not ref.strip():
+            raise SchemaInvalid(
+                "gx_read_artifact requires a nonempty artifact ref",
+                details={"field": "ref", "reason": "invalid_parameter"},
+            )
+        elif args.keys() - {"ref", "offset"}:
+            raise SchemaInvalid(
+                "gx_read_artifact accepts only ref and optional nonnegative byte offset",
+                details={"field": "ref", "reason": "invalid_parameter"},
+            )
+        elif "offset" in args and (type(offset) is not int or offset < 0):
+            raise SchemaInvalid(
+                "gx_read_artifact offset must be a nonnegative integer",
+                details={"field": "offset", "reason": "invalid_parameter"},
+            )
         else:
             allowed = self._artifact_access(binding, ref, metadata=True)
             result, inline_json = self._artifact_body(allowed, ref, offset)

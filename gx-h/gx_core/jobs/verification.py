@@ -17,6 +17,163 @@ REFUTATION_STATUSES = frozenset({"INELIGIBLE_CONTRADICTED", "INELIGIBLE_REJECTED
 NATIVE_EMPTY_STATUS = "NATIVE_EMPTY_COHORT"
 BLOCKED_STATUSES = REFUTATION_STATUSES | {"INELIGIBLE_UNASSESSED", NATIVE_EMPTY_STATUS}
 
+# Canonical receipt storage schema & cursor-aware read primitives (single source of truth;
+# no imports from gx_core.p0).
+_RECEIPT_COLUMNS = {
+    "job_id": "TEXT", "run_id": "TEXT NOT NULL", "capability": "TEXT NOT NULL",
+    "receipt_artifact_ref": "TEXT", "receipt_sha256": "TEXT NOT NULL", "overall_scientific_verdict": "TEXT NOT NULL",
+    "schema_valid": "INTEGER NOT NULL DEFAULT 1", "chiral_inversion_count": "INTEGER NOT NULL DEFAULT 0",
+    "receptor_mutation_count": "INTEGER NOT NULL DEFAULT 0", "operator_version": "TEXT NOT NULL",
+    "summary_json": "TEXT NOT NULL", "recorded_at": "TEXT NOT NULL",
+}
+_RECEIPT_EVENT = "COALESCE(json_extract(summary_json, '$.settlement_event_id'), 0)"
+
+_RETRACTION_QUERY_FACTORY: Callable[[sqlite3.Connection, str, int | None], Any] | None = None
+
+
+def set_retraction_query_factory(factory: Callable[[sqlite3.Connection, str, int | None], Any] | None) -> None:
+    """Register upper-layer EvidenceQuery factory without importing gx_core.p0 from gx_core.jobs."""
+    global _RETRACTION_QUERY_FACTORY
+    _RETRACTION_QUERY_FACTORY = factory
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone())
+
+
+def receipts_at(conn: sqlite3.Connection, cursor: int | None):
+    """(relation, parameters): each job's verification receipt as it stood at an event cursor.
+
+    The table holds the latest receipt of each job. Where that one was recorded after the cursor, the reader is
+    given the last one recorded at or before it, from the receipts that were kept when a later one replaced them.
+    """
+    if cursor is None:
+        return "p0_sci_verification_receipts", ()
+    columns = ", ".join(_RECEIPT_COLUMNS)
+    latest = f"SELECT {columns} FROM p0_sci_verification_receipts WHERE {_RECEIPT_EVENT}<=?"
+    if not _has_table(conn, "p0_sci_verification_receipts_superseded"):
+        return f"({latest})", (cursor,)
+    return f"""({latest} UNION ALL SELECT {columns} FROM p0_sci_verification_receipts_superseded kept
+        WHERE superseded_id=(SELECT superseded_id FROM p0_sci_verification_receipts_superseded
+                             WHERE job_id=kept.job_id AND {_RECEIPT_EVENT}<=?
+                             ORDER BY {_RECEIPT_EVENT} DESC, superseded_id DESC LIMIT 1)
+          AND NOT EXISTS (SELECT 1 FROM p0_sci_verification_receipts
+                          WHERE job_id=kept.job_id AND {_RECEIPT_EVENT}<=?))""", (cursor, cursor, cursor)
+
+
+def _stored_object(raw: Any):
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def read_receipt_summary(raw: Any):
+    """An unreadable summary cannot establish the absence of member-level restrictions."""
+    summary = {} if raw is None else _stored_object(raw)
+    if summary is not None and "member_sources" in summary:
+        sources = summary["member_sources"]
+        if not isinstance(sources, list) or not all(isinstance(item, dict) for item in sources):
+            return None
+    return summary
+
+
+def job_settled_through_event(
+    conn: sqlite3.Connection,
+    run_id: str,
+    job_id: str | None,
+    through_event: int | None,
+) -> bool:
+    """Return True if `job_id` has reached terminal SUCCEEDED by `through_event` (or has no job-transition events)."""
+    if through_event is None or not job_id:
+        return True
+    try:
+        has_terminal = conn.execute(
+            """SELECT 1 FROM events
+               WHERE run_id=? AND subject_id=? AND kind='job.transition'
+                 AND new_state IN ('SUCCEEDED', 'FAILED', 'CANCELLED')
+               LIMIT 1""",
+            (run_id, job_id),
+        ).fetchone()
+        if has_terminal is None:
+            has_node_settled = conn.execute(
+                """SELECT 1 FROM events e
+                   LEFT JOIN v6_nodes n ON n.run_id=e.run_id AND n.node_id=e.subject_id
+                   WHERE e.run_id=? AND e.kind='v6.node.settled'
+                     AND (e.subject_id=? OR n.job_id=? OR json_extract(e.payload_json, '$.job_id')=?)
+                   LIMIT 1""",
+                (run_id, job_id, job_id, job_id),
+            ).fetchone()
+            if has_node_settled is None:
+                return True
+        ok_job = conn.execute(
+            """SELECT 1 FROM events
+               WHERE run_id=? AND subject_id=? AND kind='job.transition'
+                 AND new_state='SUCCEEDED' AND event_id<=?
+               LIMIT 1""",
+            (run_id, job_id, int(through_event)),
+        ).fetchone()
+        if ok_job is not None:
+            return True
+        ok_node = conn.execute(
+            """SELECT 1 FROM events e
+               LEFT JOIN v6_nodes n ON n.run_id=e.run_id AND n.node_id=e.subject_id
+               WHERE e.run_id=? AND e.kind='v6.node.settled'
+                 AND e.new_state IN ('SUCCEEDED', 'REUSED')
+                 AND (e.subject_id=? OR n.job_id=? OR json_extract(e.payload_json, '$.job_id')=?)
+                 AND e.event_id<=?
+               LIMIT 1""",
+            (run_id, job_id, job_id, job_id, int(through_event)),
+        ).fetchone()
+        return ok_node is not None
+    except sqlite3.Error:
+        return True
+
+
+def _batch_settled_jobs_at(
+    conn: sqlite3.Connection,
+    run_id: str,
+    as_of_seq: int,
+) -> tuple[set[str], set[str]]:
+    """Return (jobs_with_any_settlement_event, jobs_settled_succeeded_through_cursor) in O(1) SQL."""
+    any_events: set[str] = set()
+    ok_at_cursor: set[str] = set()
+    if not _has_table(conn, "events"):
+        return any_events, ok_at_cursor
+    for ev_id, subj, state in conn.execute(
+        """SELECT event_id, subject_id, new_state FROM events
+           WHERE run_id=? AND kind='job.transition' AND new_state IN ('SUCCEEDED', 'FAILED', 'CANCELLED')""",
+        (run_id,),
+    ):
+        if not subj:
+            continue
+        jid = str(subj)
+        any_events.add(jid)
+        if state == "SUCCEEDED" and int(ev_id) <= int(as_of_seq):
+            ok_at_cursor.add(jid)
+    has_nodes = _has_table(conn, "v6_nodes")
+    if has_nodes:
+        rows = conn.execute(
+            """SELECT e.event_id, e.subject_id, e.new_state, n.job_id, json_extract(e.payload_json, '$.job_id')
+               FROM events e
+               LEFT JOIN v6_nodes n ON n.run_id=e.run_id AND n.node_id=e.subject_id
+               WHERE e.run_id=? AND e.kind='v6.node.settled'""",
+            (run_id,),
+        )
+    else:
+        rows = conn.execute(
+            """SELECT e.event_id, e.subject_id, e.new_state, NULL, json_extract(e.payload_json, '$.job_id')
+               FROM events e WHERE e.run_id=? AND e.kind='v6.node.settled'""",
+            (run_id,),
+        )
+    for ev_id, subj, state, node_jid, payload_jid in rows:
+        refs = [str(x) for x in (subj, node_jid, payload_jid) if x]
+        any_events.update(refs)
+        if state in ("SUCCEEDED", "REUSED") and int(ev_id) <= int(as_of_seq):
+            ok_at_cursor.update(refs)
+    return any_events, ok_at_cursor
+
 
 def measured_count(value):
     return value if type(value) is int and 0 <= value < 2**63 else None
@@ -494,6 +651,10 @@ class VerificationState:
     blocked_member_count: int = 0
     skip_reason: str | None = None
     summary: Mapping[str, Any] = ()  # type: ignore[assignment]
+    summary_unreadable: bool = False
+    legacy_chiral_inversion_count: int = 0
+    legacy_receptor_mutation_count: int = 0
+    settlement_event_id: int | None = None
 
     def _common_fields(self) -> dict[str, Any]:
         return {
@@ -584,6 +745,7 @@ def project_recorded_verification(
         sv = sdict.get("schema_valid")
         eval_err = sdict.get("evaluation_error_detail")
         schema_failed = (sv is False) if "schema_checked_count" in sdict else (receipt_row.get("schema_valid") == 0)
+        settle_ev = sdict.get("settlement_event_id")
         return VerificationState(
             job_id=job_id, capability=str(receipt_row.get("capability") or capability),
             overall_verdict=verdict, recorded_verdict=recorded,
@@ -597,6 +759,10 @@ def project_recorded_verification(
             eligible_member_count=_safe_count(sdict.get("eligible_member_count")),
             blocked_member_count=_safe_count(sdict.get("blocked_member_count")),
             summary=sdict,
+            summary_unreadable=bool(summary_invalid),
+            legacy_chiral_inversion_count=int(receipt_row.get("chiral_inversion_count") or 0),
+            legacy_receptor_mutation_count=int(receipt_row.get("receptor_mutation_count") or 0),
+            settlement_event_id=int(settle_ev) if type(settle_ev) is int else None,
         )
 
     if isinstance(receipt, Mapping) and receipt.get("overall_scientific_verdict"):
@@ -656,10 +822,6 @@ def project_recorded_verification(
     return None
 
 
-def _has_table(conn: sqlite3.Connection, name: str) -> bool:
-    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone())
-
-
 def project_run_verification_states(
     conn: sqlite3.Connection,
     run_id: str,
@@ -669,11 +831,11 @@ def project_run_verification_states(
     published_refs: Collection[str] | None = None,
     as_of_seq: int | None = None,
     check_retraction: bool = False,
+    evidence_query: Any = None,
+    retraction_checker: Callable[[str], bool] | None = None,
     job_ids: Collection[str] | None = None,
 ) -> dict[str, VerificationState]:
     """Batch cursor-aware read of recorded verification/skip/retraction states for a Run."""
-    from ..p0 import consumption_gate, evidence_audit_closeout
-
     states: dict[str, VerificationState] = {}
     target_ids = sorted(set(job_ids)) if job_ids is not None else None
     if target_ids is not None and not target_ids:
@@ -688,18 +850,38 @@ def project_run_verification_states(
             if r[0]
         }
 
-    reader = None
+    reader = evidence_query
 
     def _is_retracted(ref: Any) -> bool:
         nonlocal reader
         if not check_retraction or not ref:
             return False
+        if retraction_checker is not None:
+            return bool(retraction_checker(str(ref)))
         if reader is None:
-            reader = consumption_gate._receipt_reader(conn, run_id, through_event=as_of_seq)
+            factory = _RETRACTION_QUERY_FACTORY
+            if factory is None:
+                from ..p0 import v62_sources  # Lazy fallback only if upper layer did not register/inject.
+                factory = _RETRACTION_QUERY_FACTORY or (
+                    lambda c, r, cur: v62_sources.default_evidence_query(c, r, through_event=cur)
+                )
+            reader = factory(conn, run_id, as_of_seq)
         return reader.source(ref).reason_code == "SOURCE_RETRACTED"
 
-    # Shared settlement visibility map across BOTH outcome_json and p0_sci_verification_receipts.
-    # Unsettled jobs (e.g. RUNNING) are excluded from both paths; missing `jobs` table preserves legacy DB reads.
+    # Batch settlement visibility map across BOTH outcome_json and p0_sci_verification_receipts (O(1) SQL).
+    any_settle_events: set[str] | None = None
+    ok_settle_at_cursor: set[str] | None = None
+
+    def _settled_at_cursor(jid: str) -> bool:
+        nonlocal any_settle_events, ok_settle_at_cursor
+        if as_of_seq is None:
+            return True
+        if any_settle_events is None:
+            any_settle_events, ok_settle_at_cursor = _batch_settled_jobs_at(conn, run_id, int(as_of_seq))
+        if jid not in any_settle_events:
+            return True
+        return jid in (ok_settle_at_cursor or ())
+
     job_settled: dict[str, bool] = {}
     if jobs_by_id is not None:
         job_settled = {str(jid): bool(info.get("settled")) for jid, info in jobs_by_id.items()}
@@ -722,10 +904,7 @@ def project_run_verification_states(
             if jid in job_settled:
                 settled = job_settled[jid]
             elif as_of_seq is not None:
-                settled = (
-                    str(status) in _TERMINAL_JOB_STATES
-                    and evidence_audit_closeout._job_settled_through_event(conn, run_id, jid, as_of_seq)
-                )
+                settled = str(status) in _TERMINAL_JOB_STATES and _settled_at_cursor(jid)
             else:
                 settled = str(status) in _TERMINAL_JOB_STATES
             job_settled[jid] = settled
@@ -755,10 +934,11 @@ def project_run_verification_states(
             states[jid] = state
 
     if _has_table(conn, "p0_sci_verification_receipts"):
-        relation, params = consumption_gate.receipts_at(conn, as_of_seq)
+        relation, params = receipts_at(conn, as_of_seq)
         sql = (
             f"SELECT job_id, capability, receipt_artifact_ref, receipt_sha256, "
-            f"overall_scientific_verdict, operator_version, schema_valid, summary_json "
+            f"overall_scientific_verdict, operator_version, schema_valid, "
+            f"chiral_inversion_count, receptor_mutation_count, summary_json "
             f"FROM {relation} WHERE run_id=?"
         )
         qparams: list[Any] = [*params, run_id]
@@ -766,23 +946,23 @@ def project_run_verification_states(
             sql += f" AND job_id IN ({','.join('?' for _ in target_ids)})"
             qparams.extend(target_ids)
         sql += " ORDER BY job_id ASC"
-        for raw_jid, cap, rref, rsha, verdict, op_ver, raw_sv, raw_summary in conn.execute(sql, qparams):
+        for raw_jid, cap, rref, rsha, verdict, op_ver, raw_sv, raw_chiral, raw_mut, raw_summary in conn.execute(sql, qparams):
             jid = str(raw_jid)
             if jid in job_settled and not job_settled[jid]:
                 continue
             if as_of_seq is not None:
                 if rref and rref not in (published_refs or ()):
                     continue
-                if jid not in job_settled:
-                    if not evidence_audit_closeout._job_settled_through_event(conn, run_id, jid, as_of_seq):
-                        continue
-            parsed_summary = consumption_gate.read_receipt_summary(raw_summary)
+                if jid not in job_settled and not _settled_at_cursor(jid):
+                    continue
+            parsed_summary = read_receipt_summary(raw_summary)
             state = project_recorded_verification(
                 job_id=jid, capability=str(cap),
                 receipt_row={
                     "job_id": jid, "capability": cap, "receipt_artifact_ref": rref,
                     "receipt_sha256": rsha, "overall_scientific_verdict": verdict,
                     "operator_version": op_ver, "schema_valid": raw_sv,
+                    "chiral_inversion_count": raw_chiral, "receptor_mutation_count": raw_mut,
                 },
                 summary=parsed_summary if isinstance(parsed_summary, Mapping) else None,
                 summary_invalid=(parsed_summary is None),
@@ -801,10 +981,13 @@ def project_job_verification_state(
     *,
     as_of_seq: int | None = None,
     check_retraction: bool = True,
+    evidence_query: Any = None,
+    retraction_checker: Callable[[str], bool] | None = None,
 ) -> VerificationState | None:
     """Project the recorded verification/skip/retraction state of a single Job, or None if unrecorded."""
     if not job_id:
         return None
     return project_run_verification_states(
-        conn, run_id, as_of_seq=as_of_seq, check_retraction=check_retraction, job_ids=(job_id,),
+        conn, run_id, as_of_seq=as_of_seq, check_retraction=check_retraction,
+        evidence_query=evidence_query, retraction_checker=retraction_checker, job_ids=(job_id,),
     ).get(job_id)

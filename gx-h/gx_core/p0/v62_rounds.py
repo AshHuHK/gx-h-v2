@@ -871,11 +871,46 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             "reason": str(ce.get("summary") or "Substantive counterevidence arrived")[:180],
         })
 
+    from ..jobs import verification as _verif
+    redacted_module_branches = {
+        str(br.get("branch_id"))
+        for br in (snap.get("branches") or ())
+        if isinstance(br, dict)
+        and isinstance(br.get("spec"), dict)
+        and set(br["spec"].keys()) == {"module_instance_id"}
+        and br.get("branch_id")
+    }
     changed_node_ids = set()
     all_nodes = [n for n in (snap.get("nodes") or ()) if isinstance(n, dict)]
     nodes_by_id = {n["node_id"]: n for n in all_nodes if n.get("node_id")}
     new_failed_nodes, new_succeeded_nodes, new_observations = [], [], []
+    new_adverse_verifications = []
+    seen_adverse_jobs: set[str] = set()
     changed_report_refs, changed_mids = set(), set()
+
+    def _record_adverse_verification(*, ev_id, jid, nid, bid, verdict, rref, ev_refs):
+        if bid and bid in redacted_module_branches:
+            return
+        dedup_key = f"job:{jid}" if jid else (f"node:{nid}" if nid else None)
+        if dedup_key and dedup_key in seen_adverse_jobs:
+            return
+        if dedup_key:
+            seen_adverse_jobs.add(dedup_key)
+        _note(affected_hids, bid)
+        item = {
+            "priority": 0,
+            "kind": "adverse_verification",
+            "event_id": ev_id,
+            **({"job_id": jid} if jid else {}),
+            **({"node_id": nid} if nid else {}),
+            **({"branch_id": bid} if bid else {}),
+            **({"receipt_ref": rref} if rref else {}),
+            "overall_verdict": verdict,
+            "evidence_refs": _vis_refs(ev_refs),
+            "reason": f"Independent verification reported {verdict}; unaffected verified work remains reusable.",
+        }
+        changed_items.append(item)
+        new_adverse_verifications.append(item)
 
     for ch in changes:
         ev = ch.get("event")
@@ -930,6 +965,18 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
                     "evidence_refs": _vis_refs([*(ch.get("evidence_refs") or ()), ch.get("claim_revision_id")]),
                     "reason": str(ch.get("reason") or "Claim maturity reassessed"),
                 })
+        elif ev == "v6.verification.adverse":
+            verdict = str(ch.get("overall_verdict") or "")
+            if _verif.verdict_bucket(verdict, retracted=bool(ch.get("retracted"))) == "contradicted":
+                _record_adverse_verification(
+                    ev_id=ev_id,
+                    jid=ch.get("job_id"),
+                    nid=ch.get("node_id"),
+                    bid=ch.get("branch_id"),
+                    verdict=verdict,
+                    rref=ch.get("receipt_ref"),
+                    ev_refs=ch.get("evidence_refs") or (),
+                )
         elif ev == "v6.node.settled":
             nid = ch.get("node_id") or ch.get("subject_ref") or ch.get("subject_id")
             if nid:
@@ -957,6 +1004,22 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
                 }
                 changed_items.append(item)
                 new_succeeded_nodes.append(item)
+                # Cold-read fallback for settled SUCCEEDED (never REUSED) nodes carrying active CONTRADICTED verdict.
+                if status == "SUCCEEDED" and bid not in redacted_module_branches:
+                    ver = node_row.get("verification") if isinstance(node_row.get("verification"), dict) else (
+                        node_row.get("sci_verification_receipt") if isinstance(node_row.get("sci_verification_receipt"), dict) else None
+                    )
+                    verdict = str(ver.get("overall_scientific_verdict") or ver.get("overall_verdict") or "") if ver else ""
+                    if verdict and _verif.verdict_bucket(verdict, retracted=bool(ver.get("retracted"))) == "contradicted":
+                        _record_adverse_verification(
+                            ev_id=ev_id,
+                            jid=ch.get("source_job_id") or ch.get("job_id") or node_row.get("job_id"),
+                            nid=nid,
+                            bid=bid,
+                            verdict=verdict,
+                            rref=ver.get("receipt_ref") or ver.get("artifact_ref"),
+                            ev_refs=[ref],
+                        )
         elif ev == "v6.observation.added":
             item = {
                 "priority": 2, "kind": "observation_added", "event_id": ev_id,
@@ -1055,10 +1118,23 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             new_resolved_joins.append(item)
 
     report_index = {r["report_ref"]: r for r in (snap.get("module_report_index") or ()) if isinstance(r, dict) and r.get("report_ref")}
-    explicit_gaps = [
-        g for gap in ((snap.get("research_progress") or {}).get("open_gaps") or ())
-        if isinstance(gap, dict) and isinstance(g := (gap.get("question") or gap.get("text") or gap.get("gap_ref")), str) and g
-    ]
+    explicit_gaps: list[str] = []
+    seen_gap_keys: set[str] = set()
+
+    def _add_gap(text):
+        if not isinstance(text, str):
+            return
+        cleaned = " ".join(text.split())
+        if not cleaned:
+            return
+        key = cleaned.casefold()
+        if key not in seen_gap_keys:
+            seen_gap_keys.add(key)
+            explicit_gaps.append(cleaned)
+
+    for gap in ((snap.get("research_progress") or {}).get("open_gaps") or ()):
+        if isinstance(gap, dict):
+            _add_gap(gap.get("question") or gap.get("text") or gap.get("gap_ref"))
     new_reports = []
     for rep in snap.get("module_reports") or ():
         if not isinstance(rep, dict):
@@ -1071,7 +1147,8 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
         _note(affected_qids, qid)
         preview = idx_row.get("researcher_message") or rep.get("researcher_message") or {}
         rep_gaps = [g.strip() for g in (preview.get("gaps") or ()) if isinstance(g, str) and g.strip()] if isinstance(preview, dict) else []
-        explicit_gaps.extend(rep_gaps)
+        for g in rep_gaps:
+            _add_gap(g)
         item = {
             "priority": 1, "kind": "module_report", "module_instance_id": mid,
             **({"report_ref": rref} if rref else {}), **({"question_id": qid} if qid else {}),
@@ -1139,8 +1216,8 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
     # Restrained, factual, strictly non-blocking generative offers (never nag on sufficient all-success).
     generative_offers = []
     has_new_evidence = bool(
-        new_counterevidence or new_resolved_joins or new_reports or new_topic_findings
-        or new_failed_nodes or new_succeeded_nodes or new_observations
+        new_counterevidence or new_adverse_verifications or new_resolved_joins or new_reports
+        or new_topic_findings or new_failed_nodes or new_succeeded_nodes or new_observations
     )
     allowed_tools = snap.get("allowed_tools")
     can_open_module = (
@@ -1153,15 +1230,6 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
     failed_only = bool(settled_nodes) and failed_count == len(settled_nodes)
     # Separate technical execution success from cursor-exact independent verification verdicts.
     # Deduplicate by job_id (so REUSED nodes never double-count) and exclude unreleased redacted module nodes.
-    from ..jobs import verification as _verif
-    redacted_module_branches = {
-        str(br.get("branch_id"))
-        for br in (snap.get("branches") or ())
-        if isinstance(br, dict)
-        and isinstance(br.get("spec"), dict)
-        and set(br["spec"].keys()) == {"module_instance_id"}
-        and br.get("branch_id")
-    }
     verified_verdict_count = 0
     contradicted_verdict_count = 0
     unassessed_verdict_count = 0
@@ -1196,13 +1264,41 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             not_applicable_verdict_count += 1
         elif bucket == "retracted":
             retracted_verdict_count += 1
-    explicit_gaps.extend(join_unresolved_reasons)
+    for j_reason in join_unresolved_reasons:
+        _add_gap(j_reason)
 
-    if new_counterevidence or new_failed_nodes or (failed_only and has_new_evidence):
-        offer_refs = _vis_refs([r for item in changed_items for r in item.get("evidence_refs", ())])
+    if new_counterevidence or new_adverse_verifications or new_failed_nodes or (failed_only and has_new_evidence):
+        # Strictly bind offer_refs ONLY to the triggering adverse/failure items (never spray unrelated succeeded refs).
+        trigger_items = [
+            item for item in changed_items
+            if item.get("priority") == 0 or item.get("kind") == "node_failed"
+        ]
+        if not trigger_items and failed_only:
+            trigger_items = [
+                item for item in changed_items
+                if item.get("kind") in ("node_failed", "observation_added", "module_report", "join_ready")
+            ]
+        offer_refs = _vis_refs([r for item in trigger_items for r in item.get("evidence_refs", ())])
         options = ["revise_branch_or_method_via_gx_decide_revision", "close_with_evidence_backed_conclusion_via_gx_close_run"]
         if can_open_module:
             options.insert(1, "delegate_targeted_check_via_gx_open_module")
+        remaining_budget_dims = {}
+        if failed_only:
+            budget = snap.get("budget") if isinstance(snap.get("budget"), dict) else {}
+            lim = budget.get("limits") if isinstance(budget.get("limits"), dict) else {}
+            avail = budget.get("available") if isinstance(budget.get("available"), dict) else {}
+            for k in ("gpu_jobs", "job_submissions", "cpu_seconds"):
+                if (
+                    isinstance(lim.get(k), (int, float))
+                    and lim[k] > 0
+                    and isinstance(avail.get(k), (int, float))
+                    and (avail[k] / lim[k]) > 0.30
+                ):
+                    remaining_budget_dims[k] = {
+                        "available": avail[k],
+                        "limit": lim[k],
+                        "remaining_ratio": round(avail[k] / lim[k], 4),
+                    }
         generative_offers.append({
             "kind": "reassess_after_adverse_or_failure", "non_blocking": True,
             "affected_hypothesis_ids": affected_hids[:6],
@@ -1215,15 +1311,17 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             "not_applicable_verdict_count": not_applicable_verdict_count,
             "retracted_verdict_count": retracted_verdict_count,
             "unrecorded_verification_count": unrecorded_verification_count,
+            **({"remaining_budget_dimensions": remaining_budget_dims, "ample_remaining_budget": True} if remaining_budget_dims else {}),
             "options": options,
             "reason": (
-                "Counterevidence or execution failure arrived; unaffected succeeded work remains reusable (verify independent verdicts and purpose eligibility before relying on outputs)."
+                "Adverse independent verification, counterevidence, or execution failure arrived; unaffected verified work remains reusable (check independent verdicts and purpose eligibility before relying on outputs)."
                 if succeeded_count else
-                "Settled work failed or counterevidence arrived; revise strategy or close with bounded conclusion."
+                "Settled work failed or adverse evidence arrived; revise strategy or close with bounded conclusion."
             ),
         })
     elif has_new_evidence and (explicit_gaps or len(open_competing) >= 2):
-        offer_refs = _vis_refs([r for item in changed_items for r in item.get("evidence_refs", ())])
+        disc_trigger = [item for item in changed_items if int(item.get("priority", 2)) <= 1] or changed_items
+        offer_refs = _vis_refs([r for item in disc_trigger for r in item.get("evidence_refs", ())])
         reasons = []
         if distinguishable_competing_count >= 2:
             reasons.append(f"{distinguishable_competing_count} open competing explanations remain distinguishable")
@@ -1244,6 +1342,10 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             "evidence_refs": offer_refs[:6], "why_unresolved": "; ".join(reasons), "options": options,
         })
 
+    priority_zero_count = sum(1 for item in changed_items if item.get("priority") == 0)
+    adverse_verification_count = sum(1 for item in changed_items if item.get("kind") == "adverse_verification")
+    manual_counterevidence_count = priority_zero_count - adverse_verification_count
+
     return {
         "since_cursor": base_cursor, "through_cursor": through_cursor, "goal_version": gv,
         "changed_items": changed_items, "affected_hypothesis_ids": affected_hids,
@@ -1251,8 +1353,12 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
         "affected_question_ids": affected_qids, "generative_offers": generative_offers,
         "summary": {
             "changed_count": len(changed_items),
-            "counterevidence_count": sum(1 for item in changed_items if item.get("priority") == 0),
+            "priority_zero_count": priority_zero_count,
+            "counterevidence_count": manual_counterevidence_count,
+            "manual_counterevidence_count": manual_counterevidence_count,
+            "adverse_verification_count": adverse_verification_count,
             "critical_counterevidence_observed": bool(critical_reassessment or new_counterevidence),
+            "adverse_verification_observed": bool(new_adverse_verifications),
             "open_competing_hypotheses": len(open_competing),
             "open_hypotheses": len(open_competing),
             "distinguishable_competing_hypotheses": distinguishable_competing_count,
@@ -1268,53 +1374,6 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             "has_actionable_delta": bool(changed_items or generative_offers),
         },
     }
-
-
-LEGACY_ADVISORIES_DEPRECATION_TARGET = "step8/8b"
-
-
-def legacy_advisories_from_delta(brief, delta, *, prev_brief=None):
-    """DEPRECATED (exit target: ``step8/8b``): derive legacy advisories from ``decision_delta``.
-
-    Removal gate in ``step8/8b``: remove active-path call in ``v6_goal.py`` once active consumers
-    migrate to ``decision_delta.generative_offers`` with trim and legacy replay equivalence verified,
-    then delete this function once the last frozen reader retires.
-    """
-    summary = (delta or {}).get("summary") or {}
-    budget = brief.get("budget") or {}
-    lim, avail = budget.get("limits") or {}, budget.get("available") or {}
-    has_compute = any(isinstance(avail.get(k), (int, float)) and avail[k] > 0 for k in ("gpu_jobs", "job_submissions"))
-    ample = any(isinstance(lim.get(k), (int, float)) and lim[k] > 0 and (avail.get(k, 0) / lim[k]) > 0.30
-                for k in ("gpu_jobs", "job_submissions", "cpu_seconds"))
-    out = {}
-    prev_recycle = isinstance(prev_brief, dict) and bool(prev_brief.get("recycle_option"))
-    prev_closeout = isinstance(prev_brief, dict) and bool(prev_brief.get("closeout_advisory"))
-    has_delta = bool(summary.get("has_actionable_delta"))
-    if summary.get("failed_only") and ample and not prev_recycle and (has_delta or prev_brief is None):
-        out["recycle_option"] = {
-            "non_blocking": True, "advisory_only": True,
-            "settled_failed_count": int(summary.get("settled_failed") or 0),
-            "note": (
-                "Factual note (non-blocking): settled jobs produced no passing result while >30% budget remains. "
-                "You may either revise strategy / TargetSpec on a new branch (preserving prior branch results under "
-                "their original TargetSpec) or close directly with an evidence-backed negative conclusion."
-            ),
-        }
-    unexecuted = summary.get("unexecuted_nodes") or []
-    conflicts = summary.get("conflicting_capabilities") or []
-    has_counter = bool(summary.get("critical_counterevidence_observed"))
-    if has_compute and not prev_closeout and (has_delta or prev_brief is None) and (unexecuted or conflicts or has_counter):
-        out["closeout_advisory"] = {
-            "non_blocking": True, "advisory_only": True,
-            "scheduled_unexecuted_nodes": unexecuted[:6], "conflicting_capabilities": conflicts[:6],
-            "critical_counterevidence_observed": has_counter,
-            "note": (
-                "Factual reminder (non-blocking): scheduled compute remained unexecuted or results "
-                "showed execution variance / counterevidence while compute budget remains. Decide scientifically "
-                "whether to inspect further or close directly; GX will not block close_run."
-            ),
-        }
-    return out
 
 
 def _extract_delivered_delta(brief_text):
@@ -1356,45 +1415,112 @@ def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
     ).fetchall()
 
     has_events = _has("events")
-    has_roots = _has("p0_roots")
+    has_deliveries = _has("p0_root_deliveries")
+    has_tasks = _has("tasks")
     has_decisions = _has("v6_decisions")
     has_modules = _has("v62_modules")
 
-    # Exact task + thread dispatch visibility at `as_of_seq` (`gx.native_input.assigned`).
-    dispatched_pairs = None
-    dispatched_tasks_no_actor = set()
+    # Immutable delivery history strictly `<= as_of_seq`: join `events(gx.native_input.assigned)`
+    # with `p0_root_deliveries` and frozen `tasks.input_json.brief` (NEVER relies on overwritten `p0_roots`).
+    from . import root_delivery as _rd, v6_native as _v6n
+    deliveries_by_task = defaultdict(list)
+    acked_receipts_at_cursor = set()
+    acked_threads_after_ev = defaultdict(list)
+
     if has_events:
-        dispatched_pairs = set()
-        ev_sql = "SELECT actor, payload_json FROM events WHERE run_id=? AND kind='gx.native_input.assigned'"
+        ev_cols = {r[1] for r in conn.execute("PRAGMA table_info(events)")}
+        subj_expr = "subject_id" if "subject_id" in ev_cols else "NULL AS subject_id"
+        ev_sql = (
+            f"SELECT event_id, actor, {subj_expr}, payload_json FROM events "
+            "WHERE run_id=? AND kind='gx.native_input.assigned'"
+        )
         ev_params = [run_id]
         if as_of_seq is not None:
             ev_sql += " AND event_id<=?"
             ev_params.append(int(as_of_seq))
-        for erow in conn.execute(ev_sql, ev_params):
+        ev_sql += " ORDER BY event_id ASC"
+        assigned_rows = conn.execute(ev_sql, ev_params).fetchall()
+
+        # Immutable acknowledgment evidence strictly `<= as_of_seq` (never backfill future mutable `state`).
+        if as_of_seq is not None:
+            ack_rows = conn.execute(
+                """SELECT event_id, kind, actor, payload_json FROM events
+                   WHERE run_id=? AND event_id<=?
+                     AND kind IN ('v623.endpoints.received', 'gx.evidence.delivered',
+                                  'v6.decision.committed', 'v62.module.opened')""",
+                (run_id, int(as_of_seq)),
+            ).fetchall()
+            for arow in ack_rows:
+                try:
+                    ap = json.loads(arow["payload_json"] or "{}")
+                except Exception:
+                    ap = {}
+                if arow["kind"] == "v623.endpoints.received" and ap.get("observed_stage") == "TURN_ACKNOWLEDGED":
+                    if ap.get("receipt"):
+                        acked_receipts_at_cursor.add(str(ap["receipt"]))
+                if arow["actor"]:
+                    acked_threads_after_ev[str(arow["actor"])].append(int(arow["event_id"]))
+
+        delivery_map = {}
+        if has_deliveries:
+            for drow in conn.execute(
+                "SELECT event_id, thread_id, text_sha256, state, turn_id FROM p0_root_deliveries WHERE run_id=?",
+                (run_id,),
+            ):
+                delivery_map[(str(drow["event_id"]), str(drow["thread_id"]))] = dict(drow)
+
+        task_briefs = {}
+        if has_tasks:
+            for trow in conn.execute("SELECT task_id, input_json FROM tasks WHERE run_id=?", (run_id,)):
+                try:
+                    ij = json.loads(trow["input_json"] or "{}")
+                except Exception:
+                    ij = {}
+                if isinstance(ij, dict) and "brief" in ij:
+                    task_briefs[str(trow["task_id"])] = ij["brief"]
+
+        for erow in assigned_rows:
             try:
                 p = json.loads(erow["payload_json"] or "{}")
             except Exception:
                 continue
             tid = p.get("task_id")
-            if isinstance(tid, str) and tid:
-                actor = str(erow["actor"] or "").strip()
-                if actor:
-                    dispatched_pairs.add((tid, actor))
-                else:
-                    dispatched_tasks_no_actor.add(tid)
-
-    roots_by_task = defaultdict(list)
-    if has_roots:
-        for rrow in conn.execute(
-            "SELECT task_id, thread_id, brief FROM p0_roots WHERE run_id=? ORDER BY rowid",
-            (run_id,),
-        ):
-            tid = rrow["task_id"]
-            thid = str(rrow["thread_id"] or "").strip()
-            if dispatched_pairs is not None:
-                if (tid, thid) not in dispatched_pairs and tid not in dispatched_tasks_no_actor:
-                    continue
-            roots_by_task[tid].append(dict(rrow))
+            if not (isinstance(tid, str) and tid):
+                continue
+            actor = str(erow["actor"] or "").strip()
+            deliv_key = str(erow["subject_id"] or "").strip()
+            ev_id = int(erow["event_id"])
+            drow = delivery_map.get((deliv_key, actor)) if deliv_key else None
+            brief_obj = task_briefs.get(tid)
+            if brief_obj is None:
+                continue
+            if isinstance(brief_obj, dict):
+                prompt_text = _v6n.PREFIX + ids.canonical_json(brief_obj)
+                dd = brief_obj.get("decision_delta") if isinstance(brief_obj.get("decision_delta"), dict) else None
+            elif isinstance(brief_obj, str):
+                prompt_text = brief_obj
+                dd = _extract_delivered_delta(brief_obj)
+            else:
+                continue
+            if drow is not None and drow.get("text_sha256"):
+                if _rd._digest(prompt_text) != drow["text_sha256"]:
+                    # Delivery text differs from stored tasks.input_json (e.g., trimmed retry brief):
+                    # record dispatch without falsely attributing an unmatched attempt's offers.
+                    dd = None
+            if as_of_seq is None:
+                is_acked = bool(drow is not None and drow.get("state") == "acknowledged")
+            else:
+                is_acked = bool(
+                    (deliv_key and deliv_key in acked_receipts_at_cursor)
+                    or any(a_ev >= ev_id for a_ev in acked_threads_after_ev.get(actor, ()))
+                )
+            deliveries_by_task[tid].append({
+                "event_id": ev_id,
+                "delivery_event_id": deliv_key,
+                "thread_id": actor,
+                "decision_delta": dd,
+                "acknowledged": is_acked,
+            })
 
     # Committed decisions per task strictly `<= as_of_seq` (adopted / maintained only; never rejected).
     actions_by_task = defaultdict(list)
@@ -1487,7 +1613,8 @@ def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
     contexts_with_delta = 0
     opportunity_count = 0
     offers_generated = 0
-    offers_delivered = 0
+    offers_dispatched = 0
+    offers_acknowledged = 0
     offers_trimmed = 0
     traceable_adopted = 0
     unresponded_offers = 0
@@ -1526,31 +1653,28 @@ def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
             gen_by_kind[str(o.get("kind") or "unknown")] += 1
 
         tid = row["task_id"]
-        dispatched_roots = roots_by_task.get(tid, ()) if tid else ()
-        if not gen_offers or not dispatched_roots:
-            # Context has no offers, or task has not yet been dispatched to a root at `as_of_seq`.
+        dispatched_entries = deliveries_by_task.get(tid, ()) if tid else ()
+        if not gen_offers or not dispatched_entries:
+            # Context has no offers, or task has not yet been dispatched at `as_of_seq`.
             continue
 
-        delivered_here = []
-        seen_deliv_keys = set()
-        for rrow in reversed(dispatched_roots):
-            deliv_dd = _extract_delivered_delta(rrow.get("brief"))
-            deliv_list = [o for o in ((deliv_dd or {}).get("generative_offers") or ()) if isinstance(o, dict)]
-            dkey = (cref, str(tid))
-            if dkey in seen_deliv_keys:
-                continue
-            seen_deliv_keys.add(dkey)
-            delivered_here.extend(deliv_list)
+        # Dedup retries on the same (context_ref, task_id) using the latest dispatch `<= as_of_seq`.
+        latest_entry = dispatched_entries[-1]
+        deliv_dd = latest_entry.get("decision_delta")
+        delivered_here = [o for o in ((deliv_dd or {}).get("generative_offers") or ()) if isinstance(o, dict)]
+        task_actions = actions_by_task.get(tid, ())
+        acked_here = bool(latest_entry.get("acknowledged") or task_actions)
 
         for o in delivered_here:
-            offers_delivered += 1
+            offers_dispatched += 1
             deliv_by_kind[str(o.get("kind") or "unknown")] += 1
+            if acked_here:
+                offers_acknowledged += 1
         offers_trimmed += max(0, len(gen_offers) - len(delivered_here))
 
         if not delivered_here:
             continue
 
-        task_actions = actions_by_task.get(tid, ())
         if not task_actions:
             unresponded_offers += len(delivered_here)
             continue
@@ -1586,7 +1710,9 @@ def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
         "opportunity_count": opportunity_count,
         "offers_generated": offers_generated,
         "offers_generated_by_kind": dict(sorted(gen_by_kind.items())),
-        "offers_delivered": offers_delivered,
+        "offers_dispatched": offers_dispatched,
+        "offers_delivered": offers_dispatched,
+        "offers_acknowledged": offers_acknowledged,
         "offers_delivered_by_kind": dict(sorted(deliv_by_kind.items())),
         "offers_trimmed_out": offers_trimmed,
         "traceable_adopted": traceable_adopted,

@@ -62,11 +62,15 @@ class LegacyHandoff(unittest.TestCase):
     def test_only_unknown_governance_uses_the_fallback(self):
         evaluate = SiteRsiStore._evaluate_node_scientific_acceptance
         with closing(sqlite3.connect(":memory:")) as db:
-            for key, expected in (("macrocycle-target-prep@1", False),
-                                  ("macrocycle-stage1-filter@4", True), ("meter@1", None)):
-                for fallback in (True, False):
-                    with self.subTest(key=key, fallback=fallback), patch.object(
-                            sci_verification, "should_run_scientific_verification", return_value=fallback) as decide:
-                        record = evaluate(db, "run", capability=key, job_id=None, result_ref=None)
-                        self.assertIs(record["applicable"], fallback if expected is None else expected)
-                        self.assertEqual(decide.call_count, int(expected is None))
+            for key, expected_app, expected_status in (
+                ("macrocycle-target-prep@1", False, "NOT_APPLICABLE"),
+                ("macrocycle-stage1-filter@4", True, "UNKNOWN"),
+                ("meter@1", True, "UNKNOWN"),
+            ):
+                with self.subTest(key=key), patch.object(
+                        sci_verification, "should_run_scientific_verification") as decide:
+                    record = evaluate(db, "run", capability=key, job_id=None, result_ref=None)
+                    self.assertIs(record["applicable"], expected_app)
+                    self.assertEqual(record["status"], expected_status)
+                    self.assertIsNone(record["accepted"])
+                    self.assertEqual(decide.call_count, 0)

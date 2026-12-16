@@ -492,30 +492,23 @@ def _build_view(conn, rid, directory, invocation, close, query, *, signoff_curso
     receipt_review_refs = set()
     if v2_export:
         result["export_policy"] = REPORT_EXPORT_POLICY_V2
-        from ..jobs import verification
-        node_by_job = {}
-        for nrow in conn.execute(
-            "SELECT node_id, job_id, status FROM v6_nodes WHERE run_id=? AND job_id IS NOT NULL ORDER BY rowid",
-            (rid,),
-        ):
-            jid = str(nrow["job_id"])
-            if nrow["status"] != "REUSED" and jid not in node_by_job:
-                node_by_job[jid] = str(nrow["node_id"])
-        v_states = verification.project_run_verification_states(
-            conn, rid, as_of_seq=query.as_of_seq, check_retraction=True,
-        )
+        from . import object_envelope, v62_rounds
+        run_facts = object_envelope.load_run_fact_pack(conn, rid, as_of_seq=query.as_of_seq)
+        v_states = run_facts.verification_states
         for job_entry in result.get("jobs") or ():
             if not isinstance(job_entry, dict) or not job_entry.get("job_id"):
                 continue
             jid = str(job_entry["job_id"])
-            if jid in node_by_job and not job_entry.get("node_id"):
-                job_entry["node_id"] = node_by_job[jid]
+            jinfo = run_facts.jobs_by_id.get(jid)
+            if jinfo and jinfo.get("node_id") and not job_entry.get("node_id"):
+                job_entry["node_id"] = jinfo["node_id"]
             if (st := v_states.get(jid)) is not None:
                 job_entry.update(st.to_sealed_job_fields())
                 if st.applicable and st.receipt_artifact_ref:
                     receipt_review_refs.add(st.receipt_artifact_ref)
-        from . import object_envelope, v62_rounds
-        result["hypotheses"] = object_envelope.project_hypotheses_for_export(conn, rid, as_of_seq=query.as_of_seq)
+        result["hypotheses"] = object_envelope.project_hypotheses_for_export(
+            conn, rid, as_of_seq=query.as_of_seq, run_facts=run_facts,
+        )
         result["decision_delta_summary"] = v62_rounds.summarize_delta_telemetry(conn, rid, as_of_seq=query.as_of_seq)
         result["tool_call_diagnostics"] = _tool_call_diagnostics(conn, rid, as_of_seq=query.as_of_seq)
     if cer := final.get("closeout_evidence_record"):

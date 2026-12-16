@@ -95,7 +95,8 @@ class ReaderCursors(unittest.TestCase):
 
         def receipt(cursor):
             """The receipt a reader at this cursor is given for the job."""
-            relation, args = consumption_gate.receipts_at(db, cursor)
+            from gx_core.jobs import verification as _verif
+            relation, args = _verif.receipts_at(db, cursor)
             return db.execute(f"SELECT receipt_sha256 FROM {relation} WHERE job_id=?",
                               (*args, generator["job_id"])).fetchone()[0]
 

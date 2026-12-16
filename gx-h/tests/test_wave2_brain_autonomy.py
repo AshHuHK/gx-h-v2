@@ -938,10 +938,14 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         )
         self.assertEqual(q_v1["reference"], "af3-msa-template-search@1")
 
-        # 6) CONTRACT_SHA invariant preserved!
+        # 6) Step 8B additive CONTRACT_SHA + historical migration pin preserved!
         self.assertEqual(
             contracts.contract_digest()["__combined__"],
+            "10f2621dac9798d58e0b8b2e2f404d7c3543281b99fc17de1793acdad0a1c142",
+        )
+        self.assertIn(
             "67e45fda1fe869ed9e1b128e4849896ff6536069503b7b44e228059816811450",
+            contracts.additive_schema_sources(),
         )
 
     def test_08_working_plan_policy_no_opening_gate_revisable_unclear_and_precise_pi_hold(self):
@@ -2416,10 +2420,15 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
             )
         lead_b2 = study_b.next_actor("run")
         brief_b2 = study_b.brief(lead_b2)
-        # Confirm factual non-blocking recycle_option reminder appeared
-        self.assertIn("recycle_option", brief_b2)
-        self.assertTrue(brief_b2["recycle_option"]["non_blocking"])
-        self.assertTrue(brief_b2["recycle_option"]["advisory_only"])
+        # Confirm factual non-blocking adverse/failure offer with >30% budget dimensions in decision_delta
+        # (legacy recycle_option retired in Step 8B).
+        self.assertNotIn("recycle_option", brief_b2)
+        dd_b2 = brief_b2.get("decision_delta") or {}
+        offers_b2 = dd_b2.get("generative_offers") or []
+        self.assertTrue(offers_b2, dd_b2)
+        self.assertEqual(offers_b2[0]["kind"], "reassess_after_adverse_or_failure")
+        self.assertTrue(offers_b2[0]["non_blocking"])
+        self.assertTrue(offers_b2[0].get("remaining_budget_dimensions"), offers_b2[0])
         # Confirm Lead can close directly with a reasoned scientific negative conclusion (ZERO hard block!)
         closed_neg = study_b.call(
             lead_b2, v6_native.CLOSE,
@@ -2988,10 +2997,11 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         )
         lead_close = study_close.next_actor("run")
         brief_close = study_close.brief(lead_close)
-        # Factual reminder appears directly inside existing brief (non-blocking)
-        self.assertIn("closeout_advisory", brief_close)
-        self.assertTrue(brief_close["closeout_advisory"]["non_blocking"])
-        self.assertEqual(len(brief_close["closeout_advisory"]["scheduled_unexecuted_nodes"]), 1)
+        # Factual unexecuted-compute facts appear directly inside decision_delta.summary (legacy closeout_advisory retired).
+        self.assertNotIn("closeout_advisory", brief_close)
+        dd_close = brief_close.get("decision_delta") or {}
+        self.assertEqual((dd_close.get("summary") or {}).get("unexecuted_node_count"), 1)
+        self.assertEqual(len((dd_close.get("summary") or {}).get("unexecuted_nodes") or ()), 1)
         self.assertIn("effort_guidance", brief_close)
         # Close directly with INSUFFICIENT_DATA -> MUST NOT be intercepted for a forced extra round!
         close_rec = study_close.call(

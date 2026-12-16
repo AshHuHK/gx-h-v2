@@ -2,6 +2,7 @@
 from collections import Counter
 from copy import deepcopy
 import json
+import re
 
 from .. import config
 from ..capabilities import manifest, registry
@@ -356,6 +357,196 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
     return ordered_refs, ports, requested_named
 
 
+_PERSISTED_ID_RE = re.compile(r"^(?:gxa|node|branch|hyp|intent|gxj|gxt|gxr)_[A-Za-z0-9_.-]*$")
+_DECLARING_SUBJECT_KEY = {"open_branch": "branch", "add_node": "node", "open_intent": "intent"}
+_RESERVED_BARE_REFS = frozenset({"run"})
+
+
+def _resolve_draft_subject_names(conn, run_id, ops, body, _mut):
+    """Single-pass draft subject name resolution for open_branch, add_node, and open_intent.
+
+    1) Reserve explicit `local:<name>` declarations and validate/promote unique bare subject
+       names (rejecting persisted-ID-shaped bare names, existing persisted IDs, empty `local:`,
+       and duplicates).
+    2) Assign omitted `add_node.node` aliases AFTER reserving all declared names.
+    3) Rewrite ONLY typed reference slots (never free text, parameters, or original request).
+    """
+    existing_all: set[str] = set()
+    if conn is not None and run_id:
+        for sql in (
+            "SELECT branch_id FROM v6_branches WHERE run_id=?",
+            "SELECT node_id FROM v6_nodes WHERE run_id=?",
+            "SELECT DISTINCT subject_id FROM events WHERE run_id=? AND subject_kind='research_intent'",
+        ):
+            try:
+                existing_all.update(r[0] for r in conn.execute(sql, (run_id,)).fetchall() if isinstance(r[0], str))
+            except Exception:
+                pass
+
+    declared_locals: dict[str, tuple[str, int]] = {}
+    bare_by_kind: dict[str, dict[str, str]] = {"branch": {}, "node": {}, "intent": {}}
+    bare_all: dict[str, str] = {}
+    reserved_names = _subject_names(ops)
+
+    # Pass 1: validate & reserve explicit local: and unique bare subject declarations.
+    for index, op in enumerate(ops):
+        if not isinstance(op, dict):
+            continue
+        op_name = op.get("op")
+        key = _DECLARING_SUBJECT_KEY.get(op_name)
+        if key is None or key not in op:
+            continue
+        val = op[key]
+        if not isinstance(val, str):
+            continue  # Wire validation reports non-string.
+        field = f"ops[{index}].{key}"
+        stripped = val.strip()
+        if not stripped:
+            continue  # Wire/alias validation reports empty name.
+        if stripped.startswith("local:"):
+            tail = stripped[6:].strip()
+            if not tail:
+                raise SchemaInvalid(
+                    "New graph subjects require a local:<name> identifier",
+                    details={"field": field, "public_field": field, "reason": "invalid_local_subject_name"},
+                )
+            if val in declared_locals:
+                raise SchemaInvalid(
+                    "New graph subjects require distinct local: names",
+                    details={"field": field, "public_field": field, "reason": "duplicate_local_subject_name"},
+                )
+            declared_locals[val] = (key, index)
+            reserved_names.add(val)
+            if tail not in _RESERVED_BARE_REFS and not _PERSISTED_ID_RE.match(tail) and tail not in existing_all:
+                bare_by_kind[key].setdefault(tail, val)
+                bare_all.setdefault(tail, val)
+            continue
+
+        # Bare subject name: refuse persisted-ID patterns, existing persisted IDs, or reserved 'run'.
+        if _PERSISTED_ID_RE.match(stripped) or stripped in existing_all or stripped in _RESERVED_BARE_REFS:
+            raise SchemaInvalid(
+                f"New graph subject in {field} cannot use a persisted or reserved identifier; use a distinct local:<name> label",
+                details={"field": field, "public_field": field, "reason": "invalid_local_subject_name"},
+            )
+        slug = re.sub(r"\s+", "_", stripped)
+        target = "local:" + slug
+        if target in declared_locals:
+            raise SchemaInvalid(
+                "New graph subjects require distinct local: names",
+                details={"field": field, "public_field": field, "reason": "duplicate_local_subject_name"},
+            )
+        declared_locals[target] = (key, index)
+        reserved_names.add(target)
+        bare_by_kind[key][val] = target
+        bare_by_kind[key][stripped] = target
+        bare_all[val] = target
+        bare_all[stripped] = target
+        _mut()["ops"][index][key] = target
+
+    # Pass 2: assign omitted add_node.node aliases after all declared names are reserved.
+    cur_ops = _mut()["ops"] if bare_all else ops
+    for index, op in enumerate(cur_ops):
+        if isinstance(op, dict) and op.get("op") == "add_node" and "node" not in op:
+            _mut()["ops"][index]["node"] = _alias(reserved_names, "measurement")
+
+    # Pass 3: rewrite ONLY typed reference slots (never free text or parameters).
+    if not bare_all:
+        return
+    mut = _mut()
+    b_map = bare_by_kind["branch"]
+    n_map = bare_by_kind["node"]
+    i_map = bare_by_kind["intent"]
+
+    def _map_str(val, mapping):
+        return mapping.get(val, val) if isinstance(val, str) else val
+
+    def _map_node_inputs(raw_inputs):
+        if isinstance(raw_inputs, list):
+            changed = False
+            out = []
+            for item in raw_inputs:
+                if isinstance(item, str) and item in n_map:
+                    out.append(n_map[item])
+                    changed = True
+                elif isinstance(item, dict):
+                    item_copy = dict(item)
+                    item_changed = False
+                    for rk in ("ref", "artifact_ref", "node", "id"):
+                        rv = item_copy.get(rk)
+                        if isinstance(rv, str) and rv in n_map:
+                            item_copy[rk] = n_map[rv]
+                            item_changed = True
+                    out.append(item_copy if item_changed else item)
+                    changed = changed or item_changed
+                else:
+                    out.append(item)
+            return out if changed else raw_inputs
+        if isinstance(raw_inputs, dict):
+            changed = False
+            out_dict = {}
+            for role, val in raw_inputs.items():
+                if isinstance(val, str) and val in n_map:
+                    out_dict[role] = n_map[val]
+                    changed = True
+                elif isinstance(val, dict) and isinstance(val.get("ref"), str) and val["ref"] in n_map:
+                    out_dict[role] = {**val, "ref": n_map[val["ref"]]}
+                    changed = True
+                else:
+                    out_dict[role] = val
+            return out_dict if changed else raw_inputs
+        return raw_inputs
+
+    for op in mut["ops"]:
+        if not isinstance(op, dict):
+            continue
+        op_name = op.get("op")
+        if op_name == "add_node":
+            if b_map and isinstance(op.get("branch"), str) and op["branch"] in b_map:
+                op["branch"] = b_map[op["branch"]]
+            if n_map:
+                if "inputs" in op:
+                    op["inputs"] = _map_node_inputs(op["inputs"])
+                if isinstance(op.get("depends_on"), list):
+                    op["depends_on"] = [_map_str(r, n_map) for r in op["depends_on"]]
+                gate = op.get("evidence_gate")
+                if isinstance(gate, dict) and isinstance(gate.get("producer_node"), str) and gate["producer_node"] in n_map:
+                    gate["producer_node"] = n_map[gate["producer_node"]]
+        elif op_name == "stop_branch":
+            if b_map and isinstance(op.get("branch"), str) and op["branch"] in b_map:
+                op["branch"] = b_map[op["branch"]]
+        elif op_name == "cancel_node":
+            if n_map and isinstance(op.get("node"), str) and op["node"] in n_map:
+                op["node"] = n_map[op["node"]]
+        elif op_name == "open_intent":
+            if i_map and isinstance(op.get("parent_intent"), str) and op["parent_intent"] in i_map:
+                op["parent_intent"] = i_map[op["parent_intent"]]
+            wc = op.get("wake_condition")
+            if isinstance(wc, dict) and isinstance(wc.get("subject_ref"), str) and wc["subject_ref"] not in _RESERVED_BARE_REFS:
+                if wc["subject_ref"] in bare_all:
+                    wc["subject_ref"] = bare_all[wc["subject_ref"]]
+        elif op_name == "bind_intent":
+            if i_map and isinstance(op.get("intent"), str) and op["intent"] in i_map:
+                op["intent"] = i_map[op["intent"]]
+            if n_map and isinstance(op.get("nodes"), list):
+                op["nodes"] = [_map_str(r, n_map) for r in op["nodes"]]
+        elif op_name in ("resolve_intent", "converge_intent", "reopen_intent", "wait_capability"):
+            if i_map and isinstance(op.get("intent"), str) and op["intent"] in i_map:
+                op["intent"] = i_map[op["intent"]]
+
+    if b_map:
+        for item in mut.get("adopt_governing_versions") or ():
+            if isinstance(item, dict):
+                for bk in ("branch", "branch_id"):
+                    bv = item.get(bk)
+                    if isinstance(bv, str) and bv not in _RESERVED_BARE_REFS and bv in b_map:
+                        item[bk] = b_map[bv]
+    for w in mut.get("reconsider_when") or ():
+        if isinstance(w, dict):
+            sref = w.get("subject_ref")
+            if isinstance(sref, str) and sref not in _RESERVED_BARE_REFS and sref in bare_all:
+                w["subject_ref"] = bare_all[sref]
+
+
 def prepare_shorthand(
     conn,
     run_id,
@@ -368,7 +559,6 @@ def prepare_shorthand(
     node_input_edges=None,
     source_indices_out=None,
     caller_positions=None,
-    auto_filled_out=None,
 ):
     """Resolve unambiguous mechanical shorthands before wire shape validation.
 
@@ -399,20 +589,20 @@ def prepare_shorthand(
     ):
         _mut()["mode"] = "amend"
 
-    # 2) Reserve explicit names before assigning aliases. The graph compiler consumes these
-    # same aliases even when normalize() later inserts a branch ahead of the jobs.
+    # 2) Single-pass draft subject name resolution (open_branch, add_node, open_intent)
+    #    before recording original op indices and normalizing named inputs.
     if isinstance(ops, list):
-        names = _subject_names(ops)
-        for index, op in enumerate(ops):
-            if not isinstance(op, dict) or op.get("op") != "add_node":
+        _resolve_draft_subject_names(conn, run_id, ops, body, _mut)
+        active_ops = edited["ops"] if edited is not None else ops
+        for index, op in enumerate(active_ops):
+            if not isinstance(op, dict):
                 continue
-            if "node" not in op:
-                op = dict(op, node=_alias(names, "measurement"))
-                _mut()["ops"][index] = deepcopy(op)
-            if not isinstance(op["node"], str):
-                continue  # Wire validation reports the invalid name.
-            if source_indices_out is not None:
-                source_indices_out[op["node"]] = index
+            op_name = op.get("op")
+            subj_key = _DECLARING_SUBJECT_KEY.get(op_name)
+            if source_indices_out is not None and subj_key and isinstance(op.get(subj_key), str):
+                source_indices_out[op[subj_key]] = index
+            if op_name != "add_node" or not isinstance(op.get("node"), str):
+                continue
             if "inputs" in op:
                 converted = _normalize_named_inputs(
                     conn,
@@ -434,63 +624,7 @@ def prepare_shorthand(
                     if named_inputs_out is not None and requested_named:
                         named_inputs_out[op["node"]] = dict(requested_named)
 
-    # 3) Under working_plan policy, normalize bare new open_branch labels -> local:<slug>
-    #    and fill omitted boilerplate prose on open_branch from rationale / attached node
-    if working_plan_policy and isinstance(ops, list):
-        import re as _re
-        existing_branches = {
-            r[0] for r in conn.execute("SELECT branch_id FROM v6_branches WHERE run_id=?", (run_id,)).fetchall()
-        }
-        branch_renames: dict[str, str] = {}
-        for index, op in enumerate(ops):
-            if not (isinstance(op, dict) and op.get("op") == "open_branch"):
-                continue
-            b_ref = op.get("branch")
-            if isinstance(b_ref, str) and b_ref.strip() and not b_ref.startswith("local:") and b_ref not in existing_branches:
-                slug = _re.sub(r"\s+", "_", b_ref.strip())
-                if slug:
-                    branch_renames[b_ref] = "local:" + slug
-        if branch_renames:
-            mut = _mut()
-            for o in mut["ops"]:
-                if isinstance(o, dict) and isinstance(o.get("branch"), str) and o["branch"] in branch_renames:
-                    o["branch"] = branch_renames[o["branch"]]
-            for item in mut.get("adopt_governing_versions") or ():
-                if isinstance(item, dict) and isinstance(item.get("branch"), str) and item["branch"] in branch_renames:
-                    item["branch"] = branch_renames[item["branch"]]
-            for w in mut.get("reconsider_when") or ():
-                if isinstance(w, dict) and isinstance(w.get("subject_ref"), str) and w["subject_ref"] in branch_renames:
-                    w["subject_ref"] = branch_renames[w["subject_ref"]]
-            ops = mut["ops"]
-
-        rationale = str(body.get("rationale") or "").strip() or "Explore selected scientific route."
-        for index, op in enumerate(ops):
-            if not (isinstance(op, dict) and op.get("op") == "open_branch"):
-                continue
-            b_ref = op.get("branch")
-            attached = [
-                o for o in ops
-                if isinstance(o, dict) and o.get("op") == "add_node"
-                and (b_ref is None or o.get("branch") == b_ref or "branch" not in o)
-            ]
-            caps = [str(o.get("capability")) for o in attached if o.get("capability")]
-            q = next((str(o.get("question")).strip() for o in attached if isinstance(o.get("question"), str) and o["question"].strip()), "")
-            defaults = {
-                "hypothesis": q or rationale[:240],
-                "method_family": caps[0].split("@")[0] if caps else "research_route",
-                "alternative": "Pivot or stop if intermediate evidence falsifies or fails to support this route.",
-                "discriminating_observation": q or "Settled output artifacts and metrics from this branch.",
-                "stop_condition": "Stop when evidence answers the branch question or remaining routes dominate.",
-            }
-            missing = [k for k in defaults if k not in op]
-            if missing and (attached or rationale):
-                target = _mut()["ops"][index]
-                for k in missing:
-                    target[k] = defaults[k]
-                if auto_filled_out is not None:
-                    auto_filled_out[index] = sorted(missing)
-
-    # 4) Normalize reconsider_when unambiguous event synonyms
+    # 3) Normalize reconsider_when unambiguous event synonyms
     watches = body.get("reconsider_when")
     if isinstance(watches, list):
         for idx, w in enumerate(watches):
@@ -552,9 +686,6 @@ def draft_fields(body):
     if op.get("op") == "open_intent":
         if "intent" not in op:
             return dict(body, ops=[dict(op, intent="local:intent")])
-        if isinstance(op["intent"], str) and not op["intent"].startswith("local:"):
-            raise SchemaInvalid("ops[0].intent must be a new local: label, or omit it for a single open_intent.",
-                                details={"field":"ops[0].intent"})
     if op.get("op") == "close_run":
         body = dict(body)
         if "reason" not in op and isinstance(body.get("rationale"), str) and body["rationale"].strip():
@@ -928,8 +1059,8 @@ def normalize(conn, task, goal, body, *, module=None, scope_info=None, routing_r
                     else:
                         _, needed = _job_requirements(conn, allowed, job, scope_info=scope_info)
                         msg = ("Open an explicit funded branch for this measurement. Include open_branch "
-                               "and add_node in the same ops list. Supply your hypothesis, method_family, "
-                               "alternative, discriminating_observation and stop_condition as text. Give the "
+                               "and add_node in the same ops list (hypothesis, method_family, alternative, "
+                               "discriminating_observation and stop_condition are optional). Give the "
                                "branch and node distinct local: names. Set open_branch.branch=local:study, "
                                "add_node.branch=local:study and add_node.node=local:measurement, or omit all three. "
                                "This Job requires budget_limits of at least " + json.dumps(needed, sort_keys=True))

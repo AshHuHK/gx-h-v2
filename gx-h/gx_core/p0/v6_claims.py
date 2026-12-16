@@ -163,12 +163,16 @@ def _validate(payload):
             except SchemaInvalid as exc:
                 explain(exc, 'claim_prediction', field, expected_type='object', actual_type=claim_feedback.json_type(value))
                 raise
-        elif field in ('evidence_refs', 'chain_pairs'):
+        elif field in ('evidence_refs', 'chain_pairs', 'hypothesis_refs'):
             if (not isinstance(value, list) or (field == 'evidence_refs' and not value)
                     or any(not isinstance(v, str) or not v.strip() for v in value)
                     or len(set(value)) != len(value)):
                 raise explain(SchemaInvalid(f'{field} must contain distinct nonempty strings'), 'claim_type', field,
                               expected_type='array', actual_type=claim_feedback.json_type(value))
+            if field == 'hypothesis_refs':
+                from . import object_envelope
+                for idx_hr, raw_hr in enumerate(value):
+                    object_envelope.parse_hypothesis_ref(raw_hr, field=f'hypothesis_refs[{idx_hr}]')
         elif not isinstance(value, str) or not value.strip():
             raise explain(SchemaInvalid(f'claim {field} must be nonempty text'), 'claim_type', field,
                           expected_type='string', actual_type=claim_feedback.json_type(value))
@@ -352,6 +356,31 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
     visible = set(json.loads(task['visible_refs_json'])) & set(allowed_refs)
     visible |= evaluation_refs(conn, run_id, task_id, lease_id, thread_id, turn_id)
     claim_feedback.require_references(conn, binding, task['scope'], payload['evidence_refs'], visible)
+    if payload.get('hypothesis_refs'):
+        from . import object_envelope
+        canonical_hrefs = []
+        seen_hrefs = set()
+        for idx_hr, raw_hr in enumerate(payload['hypothesis_refs']):
+            f_hr = f'hypothesis_refs[{idx_hr}]'
+            hid, rev = object_envelope.parse_hypothesis_ref(raw_hr, field=f_hr)
+            if (hid, rev) in seen_hrefs:
+                continue
+            status, _doc = object_envelope.check_hypothesis_revision_visibility(
+                conn, run_id, hid, rev, as_of_seq=task['event_cursor'], visible_refs=visible, scope=task['scope']
+            )
+            if status == 'unknown':
+                raise SchemaInvalid(
+                    f'Unknown hypothesis reference {hid}@{rev} in this Run',
+                    details={'field': f_hr, 'reason': 'unknown_hypothesis_ref', 'hypothesis_ref': f'{hid}@{rev}'},
+                )
+            if status in ('not_visible_at_cursor', 'scope_denied'):
+                raise ScopeDenied(
+                    f'Hypothesis revision {hid}@{rev} is not visible in this decision scope',
+                    details={'field': f_hr, 'reason': 'hypothesis_revision_not_visible', 'hypothesis_ref': f'{hid}@{rev}'},
+                )
+            seen_hrefs.add((hid, rev))
+            canonical_hrefs.append(f'{hid}@{rev}')
+        payload = {**payload, 'hypothesis_refs': canonical_hrefs}
     brief = json.loads(task['snapshot_json'])
     sources = [_ground(conn, run_id, ref, brief.get('observations', []), task) for ref in payload['evidence_refs']]
     try:
@@ -1084,6 +1113,7 @@ def adopt(conn, run_id, task_id, lease_id, context_ref, decision_ref, decision, 
                            subject_id=hid, prev_revision=parent, new_revision=revision,
                            payload={'decision_ref': decision_ref, 'claim_revision_id': receipt['claim_revision_id'],
                                     'claim_ref': ref, 'evidence_refs': claim['evidence_refs'],
+                                    **({'hypothesis_refs': claim['hypothesis_refs']} if claim.get('hypothesis_refs') else {}),
                                     'inherited_evidence_refs': inherited_evidence,
                                     'inherited_counterevidence_refs': inherited_counterevidence})
         if 'verified_metrics' in draft:

@@ -135,7 +135,10 @@ def rows_for_kind(conn, run_id, brief, kind, methods, choices, *, current_readin
                 pins.setdefault(ref, opt["digest"])
                 if ref not in providers and opt.get("provider"):
                     providers[ref] = {"provider": opt["provider"], "provider_digest": opt.get("provider_digest")}
-        for card in v6_recipes.cards(conn):
+        all_recipe_cards = list(v6_recipes.cards(conn))
+        if harness_policy.enabled(brief):
+            all_recipe_cards.extend(c["card"] for c in v6_recipes.visible_candidates(conn, run_id))
+        for card in all_recipe_cards:
             if card.get("schema") == "gx.research-recipe/4" and brief.get("harness_policy") != harness_policy.VERSION:
                 continue
             if "macro" in card and not harness_policy.enabled(brief):

@@ -64,38 +64,13 @@ class UpstreamEmptySkip(DependencyUnmet):
     """Raised when a pending downstream node depends on an upstream node whose eligible passing set is empty."""
 
 
-# What a verification receipt records for its job. `p0_sci_verification_receipts` holds each job's latest receipt
-# and `p0_sci_verification_receipts_superseded` every receipt that a later one replaced.
-_RECEIPT_COLUMNS = {
-    "job_id": "TEXT", "run_id": "TEXT NOT NULL", "capability": "TEXT NOT NULL",
-    "receipt_artifact_ref": "TEXT", "receipt_sha256": "TEXT NOT NULL", "overall_scientific_verdict": "TEXT NOT NULL",
-    "schema_valid": "INTEGER NOT NULL DEFAULT 1", "chiral_inversion_count": "INTEGER NOT NULL DEFAULT 0",
-    "receptor_mutation_count": "INTEGER NOT NULL DEFAULT 0", "operator_version": "TEXT NOT NULL",
-    "summary_json": "TEXT NOT NULL", "recorded_at": "TEXT NOT NULL",
-}
-
-
-_RECEIPT_EVENT = "COALESCE(json_extract(summary_json, '$.settlement_event_id'), 0)"  # The event it was recorded at.
-
-
-def receipts_at(conn, cursor):
-    """(relation, parameters): each job's verification receipt as it stood at an event cursor.
-
-    The table holds the latest receipt of each job. Where that one was recorded after the cursor, the reader is
-    given the last one recorded at or before it, from the receipts that were kept when a later one replaced them.
-    """
-    if cursor is None:
-        return "p0_sci_verification_receipts", ()
-    columns = ", ".join(_RECEIPT_COLUMNS)
-    latest = f"SELECT {columns} FROM p0_sci_verification_receipts WHERE {_RECEIPT_EVENT}<=?"
-    if not _has_table(conn, "p0_sci_verification_receipts_superseded"):
-        return f"({latest})", (cursor,)
-    return f"""({latest} UNION ALL SELECT {columns} FROM p0_sci_verification_receipts_superseded kept
-        WHERE superseded_id=(SELECT superseded_id FROM p0_sci_verification_receipts_superseded
-                             WHERE job_id=kept.job_id AND {_RECEIPT_EVENT}<=?
-                             ORDER BY {_RECEIPT_EVENT} DESC, superseded_id DESC LIMIT 1)
-          AND NOT EXISTS (SELECT 1 FROM p0_sci_verification_receipts
-                          WHERE job_id=kept.job_id AND {_RECEIPT_EVENT}<=?))""", (cursor, cursor, cursor)
+from ..jobs.verification import (
+    _RECEIPT_COLUMNS,
+    _RECEIPT_EVENT,
+    _stored_object,
+    read_receipt_summary,
+    receipts_at,
+)
 
 
 def ensure_tables(conn: sqlite3.Connection) -> None:
@@ -799,24 +774,6 @@ def _receipt_reader(conn, run_id, through_event=None):
     from . import v62_sources, v621_policy
     cursor = v62_sources.head_seq(conn) if through_event is None else through_event
     return v62_sources.EvidenceQuery(conn, run_id, cursor, v621_policy.pinned(conn, run_id), "LEAD")
-
-
-def _stored_object(raw):
-    try:
-        value = json.loads(raw)
-    except (ValueError, TypeError):
-        return None
-    return value if isinstance(value, dict) else None
-
-
-def read_receipt_summary(raw):
-    """An unreadable summary cannot establish the absence of member-level restrictions."""
-    summary = {} if raw is None else _stored_object(raw)
-    if summary is not None and "member_sources" in summary:
-        sources = summary["member_sources"]
-        if not isinstance(sources, list) or not all(isinstance(item, dict) for item in sources):
-            return None
-    return summary
 
 
 def legacy_job_covers_output(conn, run_id, job_id, ref, summary):

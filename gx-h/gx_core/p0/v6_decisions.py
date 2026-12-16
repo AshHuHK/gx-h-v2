@@ -92,7 +92,6 @@ class Prepared:
     claim_lineage_snapshot: dict | None = None
     precomputed_read_process_refs: frozenset | None = None
     diagnostic_help_request: dict | None = None
-    auto_filled_branch_fields: dict | None = None
 
 
 def authority(conn, *, run_id, task_id, lease_id, thread_id, turn_id):
@@ -472,7 +471,6 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     node_role_orders = {}
     node_input_edges: dict[str, list[dict]] = {}
     routing_receipts_map: dict[str, dict] = {}
-    auto_filled_open_indices: dict[int, list[str]] = {}
     diagnostic_help_request = None
     equivalence = False
     if execution:
@@ -510,7 +508,6 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                     node_input_edges=node_input_edges,
                     source_indices_out=source_indices,
                     caller_positions=caller_positions,
-                    auto_filled_out=auto_filled_open_indices,
                 )
             except SchemaInvalid as exc:
                 if scope_info is not None:
@@ -523,7 +520,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                         )
                     else:
                         exc = prerequisites.pinpoint_op_field(
-                            decision, exc, scope_info, source_indices=source_indices,
+                            decision, exc, scope_info, original_decision=original_decision, source_indices=source_indices,
                         )
                 raise exc
             from copy import deepcopy
@@ -585,7 +582,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                             source_indices=source_indices,
                         )
                 exc = prerequisites.pinpoint_op_field(
-                    decision, exc, scope_info, source_indices=source_indices,
+                    decision, exc, scope_info, original_decision=original_decision, source_indices=source_indices,
                 )
             raise
         if updated and scope_info is not None and isinstance(decision, dict):
@@ -653,8 +650,15 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                     )
             decision = v624_comparison.normalize(conn, task, decision, metrics, received,
                                                  packet=packet, precise=updated, selected=selected, checks=checks)
-        v6_graph.validate_body(decision, measurement_branch=implicit, lead_routes=updated and task["scope"] == "run",
-                               reinterpretation=reinterpretation, equivalence=equivalence)
+        try:
+            v6_graph.validate_body(decision, measurement_branch=implicit, lead_routes=updated and task["scope"] == "run",
+                                   reinterpretation=reinterpretation, equivalence=equivalence)
+        except SchemaInvalid as exc:
+            if scope_info is not None:
+                exc = prerequisites.pinpoint_op_field(
+                    decision, exc, scope_info, original_decision=original_decision, source_indices=source_indices,
+                )
+            raise exc
     else:
         v6_graph.validate_body(decision)
         if {"prediction", "reference_refs"}.intersection(decision.get("comparison_plan", {})):
@@ -683,6 +687,62 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
         request.update(original_decision=json.loads(ids.canonical_json(original_decision)),
                        normalized_sha256=ids.sha256_of_obj(decision))
     refs = _visible(conn, task, lease_id, thread_id, turn_id, decision)
+    if decision.get("hypothesis_relations"):
+        from . import object_envelope
+        norm_rels = []
+        for idx_rel, rel in enumerate(decision["hypothesis_relations"]):
+            f_base = f"decision.hypothesis_relations[{idx_rel}]"
+            if not isinstance(rel, dict):
+                raise SchemaInvalid("Each hypothesis_relation must be an object", details={"field": f_base, "reason": "invalid_parameter"})
+            hid, rev = object_envelope.parse_hypothesis_ref(rel.get("hypothesis_ref"), field=f"{f_base}.hypothesis_ref")
+            status, _doc = object_envelope.check_hypothesis_revision_visibility(
+                conn, run_id, hid, rev, as_of_seq=task["event_cursor"], visible_refs=refs, scope=task["scope"]
+            )
+            if status == "unknown":
+                raise SchemaInvalid(
+                    f"Unknown hypothesis reference {hid}@{rev} in this Run",
+                    details={"field": f"{f_base}.hypothesis_ref", "reason": "unknown_hypothesis_ref"},
+                )
+            if status in ("not_visible_at_cursor", "scope_denied"):
+                raise ScopeDenied(
+                    f"Hypothesis revision {hid}@{rev} is not visible in this decision scope",
+                    details={"field": f"{f_base}.hypothesis_ref", "reason": "hypothesis_revision_not_visible"},
+                )
+            rel_kind = rel.get("relation")
+            if rel_kind not in ("supports", "challenges", "inconclusive"):
+                raise SchemaInvalid(
+                    "hypothesis_relations.relation must be supports, challenges, or inconclusive",
+                    details={"field": f"{f_base}.relation", "reason": "invalid_parameter"},
+                )
+            ev_refs = rel.get("evidence_refs")
+            if not isinstance(ev_refs, list) or not ev_refs or any(not isinstance(r, str) or not r.strip() for r in ev_refs):
+                raise SchemaInvalid(
+                    "hypothesis_relations.evidence_refs must be a nonempty list of visible references",
+                    details={"field": f"{f_base}.evidence_refs", "reason": "invalid_parameter"},
+                )
+            missing_ev = [r for r in ev_refs if r not in refs]
+            if missing_ev:
+                raise ScopeDenied(
+                    f"Evidence reference(s) {missing_ev} are outside this decision scope",
+                    details={"field": f"{f_base}.evidence_refs", "reason": "evidence_ref_not_visible"},
+                )
+            scope_txt = rel.get("scope")
+            if not isinstance(scope_txt, str) or not scope_txt.strip():
+                raise SchemaInvalid(
+                    "hypothesis_relations.scope must be nonempty text",
+                    details={"field": f"{f_base}.scope", "reason": "invalid_parameter"},
+                )
+            norm_rel = {
+                "hypothesis_ref": f"{hid}@{rev}",
+                "relation": rel_kind,
+                "evidence_refs": list(dict.fromkeys(ev_refs)),
+                "scope": scope_txt.strip(),
+            }
+            if isinstance(rel.get("note"), str) and rel["note"].strip():
+                norm_rel["note"] = rel["note"].strip()
+            norm_rels.append(norm_rel)
+        request["decision"]["hypothesis_relations"] = norm_rels
+        decision["hypothesis_relations"] = norm_rels
     if decision.get("resolved_gaps"):
         from . import v621_gaps, v621_policy
         if v621_policy.enabled(conn, run_id):
@@ -747,15 +807,6 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     watch_refs = {w["subject_ref"] for w in decision.get("reconsider_when", ())
                   if w["subject_ref"].startswith("gxa_")} - refs
     watch_citations = v62_sources.decision_citations(conn, task, lease_id, thread_id, turn_id, watch_refs)
-    auto_filled_by_local: dict[str, list[str]] = {}
-    auto_filled_idx_by_local: dict[str, int] = {}
-    if auto_filled_open_indices and isinstance(decision.get("ops"), list):
-        for orig_idx, filled_fields in auto_filled_open_indices.items():
-            if 0 <= orig_idx < len(decision["ops"]):
-                cand_op = decision["ops"][orig_idx]
-                if isinstance(cand_op, dict) and cand_op.get("op") == "open_branch" and isinstance(cand_op.get("branch"), str):
-                    auto_filled_by_local[cand_op["branch"]] = list(filled_fields)
-                    auto_filled_idx_by_local[cand_op["branch"]] = orig_idx
     try:
         graph, ops, aliases, watches = v6_graph.compile_graph(
             conn,
@@ -770,7 +821,6 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             node_role_orders=node_role_orders,
             node_input_edges=node_input_edges,
             event_cursor=task["event_cursor"],
-            auto_filled_branches=auto_filled_by_local or None,
         )
     except SchemaInvalid as exc:
         if scope_info is not None:
@@ -903,22 +953,13 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             # The immutable task contains the base grant. Freeze only additional
             # same-seat grants available at adoption, before any later transforms.
             request = dict(request, binding_extra_refs=extra)
-    auto_filled_branch_fields = None
-    if auto_filled_by_local:
-        auto_filled_branch_fields = {
-            aliases.get(local_b, local_b): {
-                "source_index": auto_filled_idx_by_local[local_b],
-                "fields": list(filled_fields),
-            }
-            for local_b, filled_fields in auto_filled_by_local.items()
-        }
     return Prepared(request, thread_id, turn_id, call_id, manifest, ids.canonical_json(graph), result, ops,
                     aliases, watches, funding, terms, config_pin, cap_pins, costs, dependencies, inventory,
                     comparison, selected, observed_prompt, quantity_progress, governing_adoptions,
                     pending_selections, env_notices, tuple(requested_named_slots),
                     tuple(resolved_routing_receipts), closeout_evidence_table, closeout_presentation_zh,
                     formal_readings, formal_reading_audit, claim_lineage, claim_lineage_snapshot,
-                    precomputed_read_process_refs, diagnostic_help_request, auto_filled_branch_fields)
+                    precomputed_read_process_refs, diagnostic_help_request)
 
 
 def _probe_node_environments(conn, run_id, ops, *, pending_bindings=None, visible_refs=()):
@@ -2080,14 +2121,10 @@ def commit(conn, plan):
         if "module_instance_id" in request:
             receipt.update(module_instance_id=request["module_instance_id"],
                            original_base=request["original_base"], adopted_base=base)
-        if plan.auto_filled_branch_fields:
-            receipt["auto_filled_branch_fields"] = plan.auto_filled_branch_fields
         receipt["event_id"] = store.append_event(conn, run_id=run_id, kind="v6.decision.committed",
             actor=plan.thread_id, subject_kind="decision", subject_id=decision_ref,
             payload=dict(decision_id=decision_ref, result_head=plan.result_head, task_id=task_id,
                          turn_id=plan.turn_id, call_id=plan.call_id, draft_sha256=request["draft_sha256"],
-                         **({"auto_filled_branch_fields": plan.auto_filled_branch_fields}
-                            if plan.auto_filled_branch_fields else {}),
                          **decision_facts))
         from . import fault_triage
         fault_triage.resolve_incidents_on_success(

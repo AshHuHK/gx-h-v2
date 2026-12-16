@@ -953,7 +953,14 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                     facts["unavailable"] = {"reason": getattr(exc, "code", "IO_ERROR"),
                                             "recovery": "Restore the cited bytes and verify their digest"}
             else:
-                facts.update(read_with="gx_read_artifact", media_type=meta["media_type"], bytes=meta["bytes"])
+                if meta.get("kind") == "sci_verification_receipt":
+                    facts.update(
+                        **v62_sources.read_descriptor(None, kind="sci_verification_receipt", proof_only=True),
+                        media_type=meta["media_type"],
+                        bytes=meta["bytes"],
+                    )
+                else:
+                    facts.update(read_with="gx_read_artifact", media_type=meta["media_type"], bytes=meta["bytes"])
             from . import v621_metrics
             if current_policy:
                 if row["kind"] == "v6.node.settled":
@@ -1360,14 +1367,12 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
         brief["evidence_refs"] = list(dict.fromkeys(brief["evidence_refs"]))
     v62_lead.describe_refresh(conn, brief, events)
     prev_brief = None
-    wp_active = False
     if data["inputs"].get("discovery_policy") == catalog_survey.POLICY:
         brief.setdefault("research_effort", "quick")
         brief["catalog_discovery"] = catalog_survey.describe(conn, brief, prior, observed_inputs,
                                                             catalog_sources=catalog_sources)
         from . import capability_summary, pi_method_scope
         if pi_method_scope.is_working_plan_policy(conn, rid):
-            wp_active = True
             prior_ctx = prior["context_ref"] if prior is not None and "context_ref" in prior.keys() else None
             if prior_ctx:
                 prev_row = conn.execute(
@@ -1437,6 +1442,11 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                 vis_ev = [r for r in raw_refs if isinstance(r, str) and r in final_visible]
                 if vis_ev:
                     change["evidence_refs"] = vis_ev
+    delta_since = (
+        prior["event_cursor"]
+        if (prior is not None and prior["goal_version"] == goal["goal_version"])
+        else max(0, v621_goal_scope.start_cursor(conn, rid, goal["goal_version"]) - 1)
+    )
     # Attach cursor-exact minimal verification facts strictly onto visible non-module settled nodes
     # (preserving module handoff visibility isolation and pure cold-read decision_delta semantics).
     visible_settled_job_ids = sorted({
@@ -1447,43 +1457,94 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
     })
     if visible_settled_job_ids:
         from ..jobs import verification as _verif
+        cur_eq = v62_sources.default_evidence_query(conn, rid, through_event=cursor)
         v_states = _verif.project_run_verification_states(
-            conn, rid, as_of_seq=cursor, check_retraction=True, job_ids=visible_settled_job_ids,
+            conn, rid, as_of_seq=cursor, check_retraction=True, evidence_query=cur_eq,
+            job_ids=visible_settled_job_ids,
         )
+        primary_node_by_job = {}
         for node in nodes:
             if not isinstance(node, dict) or node.get("branch_id") in module_branches:
                 continue
             jid = node.get("job_id")
             if not jid or node.get("status") not in ("SUCCEEDED", "REUSED"):
                 continue
-            st = v_states.get(str(jid))
+            jstr = str(jid)
+            if jstr not in primary_node_by_job or (
+                primary_node_by_job[jstr].get("status") == "REUSED" and node.get("status") == "SUCCEEDED"
+            ):
+                primary_node_by_job[jstr] = node
+            st = v_states.get(jstr)
             if st is not None:
-                node["verification"] = {
+                v_entry = {
                     "overall_verdict": st.overall_verdict,
                     "retracted": bool(st.retracted),
                     "applicable": bool(st.applicable),
                 }
+                if st.receipt_artifact_ref:
+                    v_entry["receipt_ref"] = st.receipt_artifact_ref
+                    v_entry.update(v62_sources.read_descriptor(None, kind="sci_verification_receipt", proof_only=True))
+                node["verification"] = v_entry
+        # Detect newly effective (in (delta_since, cursor]) non-retracted CONTRADICTED/REJECTED verdicts
+        # (including late-arriving superseded receipts) so decision_delta remains strictly zero-SQL.
+        active_adverse_jids = sorted(
+            jid for jid, st in v_states.items()
+            if st.applicable and not st.retracted
+            and _verif.verdict_bucket(st.overall_verdict, retracted=st.retracted) == "contradicted"
+        )
+        if active_adverse_jids:
+            prev_v_states = {}
+            if delta_since > 0:
+                prev_eq = v62_sources.default_evidence_query(conn, rid, through_event=delta_since)
+                prev_v_states = _verif.project_run_verification_states(
+                    conn, rid, as_of_seq=delta_since, check_retraction=True, evidence_query=prev_eq,
+                    job_ids=active_adverse_jids,
+                )
+            for jid in active_adverse_jids:
+                prev_st = prev_v_states.get(jid)
+                if (
+                    prev_st is not None
+                    and prev_st.applicable
+                    and not prev_st.retracted
+                    and _verif.verdict_bucket(prev_st.overall_verdict, retracted=prev_st.retracted) == "contradicted"
+                ):
+                    continue  # Already active CONTRADICTED at delta_since (no repeat / no REUSED re-fire).
+                st = v_states[jid]
+                pnode = primary_node_by_job.get(jid) or {}
+                ev_refs = [
+                    r for r in (
+                        pnode.get("result_ref"),
+                        *(o.get("artifact_ref") for o in (pnode.get("outputs") or ()) if isinstance(o, dict)),
+                    )
+                    if isinstance(r, str) and r in final_visible
+                ]
+                settle_ev = st.settlement_event_id if type(st.settlement_event_id) is int and st.settlement_event_id > delta_since else cursor
+                deltas.append({
+                    "event": "v6.verification.adverse",
+                    "event_id": settle_ev,
+                    "job_id": jid,
+                    **({"node_id": pnode["node_id"]} if pnode.get("node_id") else {}),
+                    **({"branch_id": pnode["branch_id"]} if pnode.get("branch_id") else {}),
+                    "capability": st.capability,
+                    "overall_verdict": st.overall_verdict,
+                    **({"receipt_ref": st.receipt_artifact_ref} if st.receipt_artifact_ref else {}),
+                    **({"receipt_sha256": st.receipt_sha256} if st.receipt_sha256 else {}),
+                    "evidence_refs": list(dict.fromkeys(ev_refs)),
+                })
     # Single merged visible hypothesis projection shared across decision_delta, pinned_handoff_header,
     # full brief, and compact brief (computed ONCE at cursor, zero duplicate DB queries).
     from . import object_envelope as _oe, v62_rounds as _rounds
     raw_hyp = _oe.project_hypothesis_brief_section(
         conn, rid, as_of_seq=cursor, brief=brief, max_hypotheses=None, max_intents=None,
     )
-    delta_since = (
-        prior["event_cursor"]
-        if (prior is not None and prior["goal_version"] == goal["goal_version"])
-        else max(0, v621_goal_scope.start_cursor(conn, rid, goal["goal_version"]) - 1)
-    )
     delta = _rounds.decision_delta(brief, since_cursor=delta_since, hypothesis_section=raw_hyp)
     if (
         delta["changed_items"]
         or delta["generative_offers"]
         or delta["summary"]["unexecuted_node_count"]
-        or delta["summary"]["counterevidence_count"]
+        or delta["summary"]["priority_zero_count"]
     ):
         brief["decision_delta"] = delta
-    if wp_active:
-        brief.update(_rounds.legacy_advisories_from_delta(brief, delta, prev_brief=prev_brief))
     ranked_hyp = _oe.rank_hypothesis_section(
         raw_hyp["active_hypotheses"],
         priority_ids=delta["affected_hypothesis_ids"],

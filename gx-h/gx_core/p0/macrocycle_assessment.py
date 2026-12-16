@@ -24,7 +24,7 @@ def _projections(query, job_ids, pending):
     conn, rid, cursor = query.conn, query.scope_id, query.as_of_seq
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='p0_sci_verification_receipts'").fetchone():
         return []
-    from .consumption_gate import receipts_at
+    from ..jobs.verification import receipts_at
     receipts, at = receipts_at(conn, cursor)
     sql = f"""SELECT r.job_id,r.capability,r.receipt_artifact_ref,r.receipt_sha256,r.summary_json
         FROM {receipts} r WHERE r.run_id=? AND EXISTS (

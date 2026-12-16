@@ -138,14 +138,30 @@ def native_goal_tool_names() -> list[str]:
     return sorted(mcp_tools()["native_goal_tools"]["tools"])
 
 
+def root_tool_names() -> list[str]:
+    return sorted((mcp_tools().get("root_tools") or {}).get("tools", {}))
+
+
+@functools.lru_cache(maxsize=None)
+def root_tool_spec(name: str) -> dict[str, Any]:
+    from copy import deepcopy
+    return deepcopy(mcp_tools()["root_tools"]["tools"][name])
+
+
 def compact_decision_description(*, named_inputs: bool = False) -> str:
     from copy import deepcopy
     form = _load("v6_revision.schema.json")["x-gx-lead-submission"]
     example = form["example"]
     if named_inputs:
         example = deepcopy(example)
-        node = example["decision"]["ops"][0]
-        node["inputs"] = [{"role": "<declared role>", "ref": node["inputs"][0]}]
+        ops = example["decision"]["ops"]
+        if ops:
+            ops[0]["inputs"] = [{"role": "<declared role>", "ref": ops[0]["inputs"][0]}]
+        if len(ops) >= 2 and len(ops[1].get("inputs") or ()) >= 2:
+            ops[1]["inputs"] = [
+                {"role": "<upstream role>", "ref": ops[1]["inputs"][0], "output": "<declared output>"},
+                {"role": "<spec role>", "ref": ops[1]["inputs"][1]},
+            ]
     return form["description"] + " Example: " + json.dumps(example, ensure_ascii=False, separators=(",", ":"))
 
 

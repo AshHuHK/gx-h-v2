@@ -72,11 +72,25 @@ def provider_pin_matches(actual, saved):
     return False
 
 
+_JSON_DATA_KINDS = frozenset({"run_input", "derived_transform", "observation", "job_output"})
+
+
+def _slug(text: str, fallback: str = "recipe") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", str(text or "").strip().lower()).strip(".-_")
+    if not cleaned or not re.match(r"[A-Za-z0-9]", cleaned):
+        cleaned = fallback + ("-" + cleaned if cleaned else "")
+    return cleaned[:48].rstrip(".-_") or fallback
+
+
 def _card(reference, digest, definition):
+    unknown_curation = [k for k in ("id_alignment", "missing_values", "units") if not definition.get(k)]
     return {**({"schema": recipe_stages.SCHEMA} if definition["schema"] == recipe_stages.SCHEMA else {}),
             "kind": "recipe", "reference": reference, "digest": digest, "title": definition["title"],
-            "id_alignment": definition["id_alignment"], "missing_values": definition["missing_values"],
-            "units": definition["units"], "inputs": definition["inputs"], "methods": {s["slot"]: s["capability"] for s in definition["steps"]},
+            "id_alignment": definition.get("id_alignment") or "unknown",
+            "missing_values": definition.get("missing_values") or "unknown",
+            "units": definition.get("units") or "unknown",
+            **({"unknown_curation_fields": unknown_curation} if unknown_curation else {}),
+            "inputs": definition["inputs"], "methods": {s["slot"]: s["capability"] for s in definition["steps"]},
             "method_pins": {s["capability"]: s["method_digest"] for s in definition["steps"]},
             "outputs": {s["slot"]: s["outputs"] for s in definition["steps"]},
             **{key: definition[key] for key in ("decision_point", "calibration", "provider_pins", "macro", *recipe_stages.FIELDS) if key in definition}}
@@ -87,8 +101,14 @@ def cards(conn):
             conn.execute(f"SELECT reference,digest,definition_json FROM {recipe_archive.RECORDS} ORDER BY reference")]
 
 
-def prepare(conn, run_id, arguments):
-    reference = _name(arguments["recipe_id"]) + "@" + _name(arguments["version"])
+def prepare(conn, run_id, arguments, *, _candidate_mode: bool = False):
+    if not isinstance(arguments, dict):
+        raise SchemaInvalid("Recipe arguments must be an object", details={"field": "recipe", "reason": "invalid_parameter"})
+    title = arguments.get("title")
+    if not isinstance(title, str) or not title.strip():
+        raise SchemaInvalid("A reusable recipe needs title", details={"field": "title", "reason": "invalid_parameter"})
+    explicit_id = _name(arguments["recipe_id"]) if arguments.get("recipe_id") is not None else None
+    explicit_ver = _name(arguments["version"]) if arguments.get("version") is not None else None
     slots = _mapping(arguments["nodes"], "slot", "node_id")
     macro = "macro" in arguments
     if macro and ("calibration" in arguments or "decision_point" in arguments):
@@ -160,9 +180,6 @@ def prepare(conn, run_id, arguments):
         dependencies = {node_slots[dep] for dep in spec["depends_on"]}
         for edge in spec_edges:
             ref = edge.ref
-            if edge.origin in ("authorized_lookup", "sibling_job_output") and ref not in external:
-                selected.append({"authorized_lookup": edge.role})
-                continue
             if ref in node_slots:
                 _, producer, _, inventory = proofs[ref]
                 name = edge.output
@@ -174,22 +191,32 @@ def prepare(conn, run_id, arguments):
                 if not any(row["output_name"] == name for row in inventory):
                     raise SchemaInvalid("Source graph used an unavailable named output")
                 selected.append({"step": node_slots[ref], "output": name})
-            elif enriched and (upstream := [pair for pair in produced.get(ref, []) if pair[0] != nid]):
-                candidates = [pair for pair in upstream if pair[0] in spec["depends_on"]] or upstream
-                if len(candidates) != 1:
-                    raise SchemaInvalid("A shared historical output needs an unambiguous producing dependency")
-                producer_id, name = candidates[0]
-                dependencies.add(node_slots[producer_id])
-                selected.append({"step": node_slots[producer_id], "output": name})
-            else:
-                if ref not in external:
-                    raise SchemaInvalid("Name each external input of the selected subgraph")
+            elif ref in external:
+                # Explicit external bindings ALWAYS take precedence over inferred internal producers
+                # (preserving independent external control comparisons on identical artifacts).
                 meta = assets.describe(ref)
                 if meta["run_id"] != run_id:
                     raise ScopeDenied("Source input belongs to a different Goal")
                 key = external[ref]
                 required[key] = {"kind": meta["kind"], "media_type": meta["media_type"]}
                 selected.append({"input": key})
+            elif edge.origin in ("authorized_lookup", "sibling_job_output"):
+                selected.append({"authorized_lookup": edge.role})
+            elif (upstream := [pair for pair in produced.get(ref, []) if pair[0] != nid]):
+                candidates = [pair for pair in upstream if pair[0] in spec["depends_on"]] or upstream
+                if len(candidates) != 1:
+                    raise SchemaInvalid(
+                        "A shared historical output needs an unambiguous producing dependency",
+                        details={"field": "nodes", "reason": "ambiguous_recipe_producer"},
+                    )
+                producer_id, name = candidates[0]
+                dependencies.add(node_slots[producer_id])
+                selected.append({"step": node_slots[producer_id], "output": name})
+            else:
+                raise SchemaInvalid(
+                    "Name each external input of the selected subgraph",
+                    details={"field": "inputs", "reason": "unnamed_external_input"},
+                )
         if any(row["nature"] not in portable_natures for row in outputs):
             raise SchemaInvalid("Cannot register a recipe with unverified scientific output provenance")
         steps.append({"slot": slot, "capability": spec["capability"], "method_digest": portable,
@@ -201,7 +228,7 @@ def prepare(conn, run_id, arguments):
                       "depends_on": sorted(dependencies),
                       "parameters": spec["parameters"], "question": (
                           f"Apply {spec['capability']} to the named inputs of this Goal."
-                          if enriched else spec["question"])})
+                          if (enriched or _candidate_mode) else spec["question"])})
         # Preserve the compact role order and non-explicit edge origins of a named call
         # (including grouped {inputs.json} roles and default_from provenance).
         roles = (
@@ -215,17 +242,17 @@ def prepare(conn, run_id, arguments):
                 steps[-1]["input_edge_origins"] = [e.origin for e in spec_edges]
         if gate := spec.get("evidence_gate"):
             steps[-1]["evidence_gate"] = recipe_stages.capture_gate(gate, proofs, node_slots, external)
-        sources[slot] = {"node_id": nid, "job_id": node["job_id"], "completion_sha256": proof["manifest_hash"]}
+        sources[slot] = {
+            "node_id": nid, "job_id": node["job_id"], "completion_sha256": proof["manifest_hash"],
+            "source_question": spec["question"],
+        }
     if macro:
         from . import v6_macro_recipes
         strategy, macro_proof = v6_macro_recipes.capture(conn, run_id, arguments, node_slots, external, produced, required)
     if required.keys() != bindings.keys():
-        raise SchemaInvalid("The named inputs must match exactly the external inputs of the subgraph")
-    definition = {"schema": "gx.research-recipe/1", "reference": reference,
-                  "inputs": required, "steps": steps}
-    previous = conn.execute(f"SELECT definition_json FROM {recipe_archive.RECORDS} WHERE reference=?", (reference,)).fetchone()
-    if not previous or "provider_pins" in json.loads(previous[0]):
-        definition["provider_pins"] = provider_pins
+        raise SchemaInvalid("The named inputs must match exactly the external inputs of the subgraph",
+                            details={"field": "inputs", "reason": "input_contract_mismatch"})
+    definition = {"schema": "gx.research-recipe/1", "inputs": required, "steps": steps}
     if enriched:
         definition["schema"] = "gx.research-recipe/2"
     if macro:
@@ -244,13 +271,28 @@ def prepare(conn, run_id, arguments):
                 or any(src.get("step") == slot for other in steps for src in other["inputs"])):
             raise SchemaInvalid("Select an independent calibration step whose output is not a science input or decision trigger")
         definition["calibration"] = calibration
-    for key in ("title", "units", "id_alignment", "missing_values"):
-        if not isinstance(arguments[key], str) or not arguments[key].strip():
-            raise SchemaInvalid(f"A reusable recipe needs {key}")
-        definition[key] = arguments[key]
+    definition["title"] = title
+    for key in ("units", "id_alignment", "missing_values"):
+        if key in arguments and arguments[key] is not None:
+            if not isinstance(arguments[key], str) or not arguments[key].strip():
+                raise SchemaInvalid(f"Recipe {key} must be nonempty text when supplied",
+                                    details={"field": key, "reason": "invalid_parameter"})
+            definition[key] = arguments[key]
     if staged:
         recipe_stages.require_current(conn, run_id)
         recipe_stages.capture(conn, definition, arguments, bindings, sources)
+    # Deterministically derive reference/version when omitted (content-addressed, retry-stable, no run/time leakage).
+    if explicit_id is None or explicit_ver is None:
+        content_hash = ids.sha256_of_obj({**definition, "provider_pins": provider_pins})
+        rid_part = explicit_id or f"{_slug(title)}-{content_hash[:8]}"
+        ver_part = explicit_ver or f"v-{content_hash[:8]}"
+        reference = f"{rid_part}@{ver_part}"
+    else:
+        reference = f"{explicit_id}@{explicit_ver}"
+    definition["reference"] = reference
+    previous = conn.execute(f"SELECT definition_json FROM {recipe_archive.RECORDS} WHERE reference=?", (reference,)).fetchone()
+    if not previous or "provider_pins" in json.loads(previous[0]):
+        definition["provider_pins"] = provider_pins
     return definition, sources
 
 
@@ -396,24 +438,230 @@ def _calibration_match(conn, run_id, step, bindings, source):
     return all(assets.verify(output["artifact_ref"])["ok"] for output in proof["completion"]["outputs"])
 
 
+def _compatible_slot_meta(item, expected):
+    """Verify target artifact compatibility without silently swapping incompatible media types or binary kinds."""
+    if item["media_type"] != expected["media_type"]:
+        return False, None
+    if item["kind"] == expected["kind"]:
+        return True, None
+    if (
+        item["media_type"] == "application/json"
+        and item["kind"] in _JSON_DATA_KINDS
+        and expected["kind"] in _JSON_DATA_KINDS
+    ):
+        return True, f"compatible_json_kind:{expected['kind']}->{item['kind']}"
+    return False, None
+
+
+def visible_candidates(conn, run_id, *, limit: int = 8):
+    """On-demand projection of portable completed subgraphs from authorized CLOSED prior runs of the same project.
+
+    Never auto-publishes, never leaks prior-run conclusions or raw materials, and never exposes runs outside
+    the current project's authorization scope.
+    """
+    from . import harness_policy
+    if conn is None or not run_id or not harness_policy.active(conn, run_id):
+        return []
+    cur_run = conn.execute("SELECT project_ref FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    if not cur_run or not cur_run["project_ref"]:
+        return []
+    proj_ref = cur_run["project_ref"]
+    saved_digests = {
+        r[0] for r in conn.execute(f"SELECT digest FROM {recipe_archive.RECORDS}").fetchall()
+    }
+    prior_runs = conn.execute(
+        """SELECT r.run_id, r.inputs_json
+           FROM runs r JOIN v6_goals g ON g.run_id=r.run_id
+           WHERE r.project_ref=? AND r.run_id!=? AND g.status='CLOSED'
+           ORDER BY r.rowid DESC LIMIT 10""",
+        (proj_ref, run_id),
+    ).fetchall()
+    if not prior_runs:
+        return []
+    from ..capabilities import contract as capability_contract
+    seen_digests = set(saved_digests)
+    candidates = []
+    for prow in prior_runs:
+        prev_rid = prow["run_id"]
+        try:
+            p_inputs = json.loads(prow["inputs_json"] or "{}").get("inputs") or {}
+        except Exception:
+            continue
+        if p_inputs.get("historical_replay"):
+            continue
+        mod_branches = {
+            r[0] for r in conn.execute(
+                "SELECT branch_id FROM v62_modules WHERE run_id=? AND branch_id IS NOT NULL", (prev_rid,)
+            ).fetchall()
+        } if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v62_modules'").fetchone() else set()
+        node_rows = conn.execute(
+            "SELECT node_id, branch_id, status, job_id, result_ref, spec_json FROM v6_nodes "
+            "WHERE run_id=? AND status IN ('SUCCEEDED','REUSED') AND job_id IS NOT NULL ORDER BY rowid",
+            (prev_rid,),
+        ).fetchall()
+        eligible_nodes = [r for r in node_rows if r["branch_id"] not in mod_branches]
+        if not eligible_nodes:
+            continue
+        # Map produced artifacts -> producer node_id to identify connected subgraphs cleanly.
+        produced_by = {}
+        node_specs = {}
+        for nr in eligible_nodes:
+            try:
+                sp = json.loads(nr["spec_json"] or "{}")
+                proof = manifest.read_manifest(conn, nr["job_id"])
+                inv = v62_outputs.recorded_outputs(conn, prev_rid, nr["job_id"], record=proof, check_publications=True)[0]
+            except Exception:
+                continue
+            node_specs[nr["node_id"]] = (nr, sp, inv)
+            for out in inv:
+                produced_by.setdefault(out["artifact_ref"], []).append(nr["node_id"])
+        if not node_specs:
+            continue
+        # Build undirected connected components of data/dependency-linked nodes.
+        adj = {nid: set() for nid in node_specs}
+        for nid, (_, sp, _) in node_specs.items():
+            for dep in sp.get("depends_on") or ():
+                if dep in node_specs:
+                    adj[nid].add(dep)
+                    adj[dep].add(nid)
+            for edge in capability_contract.spec_input_edges(sp):
+                if edge.ref in node_specs:
+                    adj[nid].add(edge.ref)
+                    adj[edge.ref].add(nid)
+                else:
+                    for prod in produced_by.get(edge.ref, ()):
+                        if prod != nid and prod in node_specs:
+                            adj[nid].add(prod)
+                            adj[prod].add(nid)
+        visited = set()
+        for start_nid in list(node_specs):
+            if start_nid in visited:
+                continue
+            comp, stack = [], [start_nid]
+            while stack:
+                cur = stack.pop()
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                comp.append(cur)
+                stack.extend(adj[cur] - visited)
+            comp_set = set(comp)
+            # Only consider components whose declared dependencies are self-contained.
+            if any(set(node_specs[nid][1].get("depends_on") or ()) - comp_set for nid in comp):
+                continue
+            comp_produced = {
+                out["artifact_ref"]
+                for nid in comp
+                for out in node_specs[nid][2]
+            }
+            comp.sort(key=lambda nid: node_specs[nid][0]["node_id"])
+            nodes_arg = []
+            used_slots = set()
+            ext_bindings = {}
+            used_names = set()
+            for idx_c, nid in enumerate(comp):
+                sp = node_specs[nid][1]
+                base_slot = _slug(sp["capability"].split("@")[0], f"step{idx_c + 1}")
+                slot = base_slot
+                n_s = 2
+                while slot in used_slots:
+                    slot = f"{base_slot}-{n_s}"
+                    n_s += 1
+                used_slots.add(slot)
+                nodes_arg.append({"slot": slot, "node_id": nid})
+                for edge in capability_contract.spec_input_edges(sp):
+                    if edge.origin in ("authorized_lookup", "sibling_job_output"):
+                        continue
+                    if edge.ref in comp_set or edge.ref in comp_produced:
+                        continue
+                    if edge.ref not in ext_bindings:
+                        base_in = _slug(edge.role or "input", "input")
+                        iname = base_in
+                        n_i = 2
+                        while iname in used_names:
+                            iname = f"{base_in}-{n_i}"
+                            n_i += 1
+                        used_names.add(iname)
+                        ext_bindings[edge.ref] = iname
+            if not ext_bindings:
+                continue
+            caps_chain = " -> ".join(node_specs[nid][1]["capability"] for nid in comp)
+            try:
+                definition, sources = prepare(
+                    conn,
+                    prev_rid,
+                    {
+                        "title": f"Prior workflow candidate: {caps_chain}",
+                        "nodes": nodes_arg,
+                        "inputs": [{"name": iname, "artifact_ref": aref} for aref, iname in ext_bindings.items()],
+                    },
+                    _candidate_mode=True,
+                )
+            except Exception:
+                continue
+            digest = ids.sha256_of_obj(definition)
+            if digest in seen_digests:
+                continue
+            seen_digests.add(digest)
+            card = _card(definition["reference"], digest, definition)
+            card["candidate_only"] = True
+            card["source_run_id"] = prev_rid
+            candidates.append({
+                "card": card,
+                "reference": definition["reference"],
+                "digest": digest,
+                "definition": definition,
+                "sources": sources,
+                "source_run": prev_rid,
+                "imported": 0,
+            })
+            if len(candidates) >= limit:
+                return candidates
+    return candidates
+
+
 def instantiate(conn, run_id, arguments, *, visible_refs=None):
     reference = arguments["recipe"]
     row = recipe_archive.record(conn, reference)
+    candidate_entry = None
+    if row is None:
+        for cand in visible_candidates(conn, run_id):
+            if cand["reference"] == reference and cand["digest"] == arguments.get("digest"):
+                candidate_entry = cand
+                row = {
+                    "reference": cand["reference"],
+                    "digest": cand["digest"],
+                    "definition_json": ids.canonical_json(cand["definition"]),
+                    "source_run": cand["source_run"],
+                    "sources_json": ids.canonical_json(cand["sources"]),
+                    "imported": 0,
+                }
+                break
     if not row or arguments["digest"] != row["digest"]:
-        raise SchemaInvalid("Recipe reference or digest does not match the saved workflow")
+        raise SchemaInvalid("Recipe reference or digest does not match the saved workflow",
+                            details={"field": "recipe", "reason": "recipe_not_found"})
     definition = json.loads(row["definition_json"])
     bindings = arguments["inputs"]
     if not isinstance(bindings, dict) or bindings.keys() != definition["inputs"].keys():
-        raise SchemaInvalid("Bind every named recipe input to an artifact of this Goal")
+        raise SchemaInvalid("Bind every named recipe input to an artifact of this Goal",
+                            details={"field": "inputs", "reason": "input_contract_mismatch"})
     assets = ArtifactService(conn)
+    slot_notes = []
     for name, ref in bindings.items():
         if not isinstance(ref, str):
-            raise SchemaInvalid(f"Recipe input {name} must be an artifact reference")
+            raise SchemaInvalid(f"Recipe input {name} must be an artifact reference",
+                                details={"field": f"inputs.{name}", "reason": "invalid_parameter"})
         item = assets.describe(ref)
         if item["run_id"] != run_id:
             raise ScopeDenied("A recipe must read inputs from its target Goal")
-        if any(item[key] != value for key, value in definition["inputs"][name].items()):
-            raise SchemaInvalid(f"Input {name} does not match the saved artifact kind and media type")
+        ok_slot, note = _compatible_slot_meta(item, definition["inputs"][name])
+        if not ok_slot:
+            raise SchemaInvalid(
+                f"Input {name} does not match the saved artifact kind and media type",
+                details={"field": f"inputs.{name}", "reason": "input_contract_mismatch"},
+            )
+        if note:
+            slot_notes.append({"slot": name, "note": note})
     staged = definition["schema"] == recipe_stages.SCHEMA
     if staged:
         recipe_stages.validate_target(conn, run_id, definition, bindings)
@@ -495,9 +743,14 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
         except Exception:
             step_manifest = None
         step_disable_reuse = capability_contract.manifest_disable_cross_node_reuse(step_manifest)
+        step_question = (
+            f"Apply {cap} to the bound inputs for branch {branch} (slot {step['slot']})."
+            if (definition["schema"] == "gx.research-recipe/1" and row["source_run"] != run_id)
+            else step["question"]
+        )
         ops.append({"op": "add_node", "node": alias[step["slot"]], "branch": branch,
                     "capability": cap, "parameters": step["parameters"], "inputs": inputs,
-                    "depends_on": [alias[d] for d in step["depends_on"] if d != skipped], "question": step["question"],
+                    "depends_on": [alias[d] for d in step["depends_on"] if d != skipped], "question": step_question,
                     **({"independent_repeat": True} if repeat or step_disable_reuse or definition.get("evaluation",{}).get("step") == step["slot"] or (calibration and step["slot"] == calibration["step"]) else {}),
                     **({"recipe_decision": {"recipe": reference, "digest": row["digest"], "step": step["slot"]}}
                        if staged or definition.get("macro") or (point and point["step"] == step["slot"]) else {}),
@@ -505,7 +758,11 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
         if gate := step.get("evidence_gate"):
             ops[-1]["evidence_gate"] = {"producer_node": alias[gate["producer_step"]], "producer_version": 1,
                 "source_ref": bindings[gate["source_input"]], **{k:gate[k] for k in ("output_name","pointer","equals","require_lead_review","source_role")}}
+    unknown_curation = [k for k in ("id_alignment", "missing_values", "units") if not definition.get(k)]
     answer = {"recipe": reference, "digest": row["digest"], "ops": ops,
+              **({"candidate_only": True, "source_run_id": row["source_run"]} if candidate_entry is not None else {}),
+              **({"unknown_curation_fields": unknown_curation} if unknown_curation else {}),
+              **({"slot_compatibility_notes": slot_notes} if slot_notes else {}),
               **({"decision_point": point} if point else {}), **({"calibration": receipt} if receipt else {})}
     if definition["schema"] in ("gx.research-recipe/2","gx.research-recipe/3",recipe_stages.SCHEMA) and definition["steps"] and branch.startswith("local:"):
         from . import v6_graph
@@ -517,8 +774,8 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None):
             minimum.update(JobService._budget_amounts(capabilities.effective_resources(method, {})))
         answer["submission"] = {
             "tool": "gx_decide_revision", "branch": branch,
-            "instructions": "Prepend one open_branch operation to these add_node operations. "
-                            "Fill the scientific fields for this Goal and fund the expanded Jobs.",
+            "instructions": "Prepend one open_branch operation to these add_node operations and fund the expanded Jobs "
+                            "(narrative fields hypothesis/alternative/discriminating_observation are optional when not yet formulated).",
             "required_open_branch_fields": opening["required"], "minimum_budget_limits": dict(minimum)}
     if staged:
         answer.update({k:definition[k] for k in recipe_stages.FIELDS if k in definition})

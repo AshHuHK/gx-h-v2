@@ -65,10 +65,6 @@ def _shape(value, spec, *, measurement_branch=None, path="$", operation=None, va
                             if candidate["properties"]["op"]["const"] == value.get("op")), None)
             if not variant:
                 raise reject(f"Unknown graph operation {value.get('op')!r}", field=f"{path}.op")
-            # An implicit branch funds the probe Jobs. Explicit hypotheses still use the full contract.
-            if (measurement_branch and value.get("branch") == measurement_branch and
-                    value.get("op") == "open_branch" and set(value) == {"op", "branch", "budget_limits"}):
-                variant = dict(variant, required=["op", "branch", "budget_limits"])
             _shape(value, variant, measurement_branch=measurement_branch, path=path,
                    operation=value["op"], variants=spec["oneOf"], budget_issues=budget_issues)
         for name, child in spec.get("properties", {}).items():
@@ -177,7 +173,6 @@ def _resolve_branch_hypotheses(
     event_cursor=None,
     visible_refs=None,
     scope=None,
-    auto_filled_fields=(),
 ):
     """Validate explicit hypothesis_ref/hypothesis_refs via shared visibility helper or plan auto-registration."""
     from . import object_envelope
@@ -207,8 +202,6 @@ def _resolve_branch_hypotheses(
         spec["hypothesis_refs"] = parsed
         spec["hypothesis_ref"] = f"{parsed[0]['hypothesis_id']}@{parsed[0]['revision']}"
         return
-    if "hypothesis" in (auto_filled_fields or ()):
-        return
     if isinstance(spec.get("hypothesis"), str) and spec["hypothesis"].strip() and harness_policy.current(conn, run_id):
         hid = auto_branch_hypothesis_id(run_id, branch_id)
         spec["hypothesis_ref"], spec["hypothesis_refs"] = f"{hid}@1", [{"hypothesis_id": hid, "revision": 1}]
@@ -216,7 +209,7 @@ def _resolve_branch_hypotheses(
 
 def compile_graph(conn, request, previous, visible_refs, capabilities, *, module=None, module_jobs=None,
                   pending_bindings=None, watch_citations=(), node_role_orders=None, node_input_edges=None,
-                  event_cursor=None, auto_filled_branches=None):
+                  event_cursor=None):
     from . import v6_jobs
 
     scope, run_id = request["scope"], request["run_id"]
@@ -276,13 +269,9 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
             raise SchemaInvalid("Conflicting operations target the same subject")
         changed.add(target)
         if op == "open_branch":
-            auto_fields = ()
-            if isinstance(auto_filled_branches, dict):
-                auto_fields = auto_filled_branches.get(source.get("branch")) or auto_filled_branches.get(branch) or ()
             _resolve_branch_hypotheses(
                 conn, run_id, spec, branch_id=branch, op_index=index,
                 event_cursor=event_cursor, visible_refs=visible_refs, scope=scope,
-                auto_filled_fields=auto_fields,
             )
             branches[branch] = dict(spec, state="OPEN")
         elif op == "add_node":

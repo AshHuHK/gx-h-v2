@@ -408,14 +408,15 @@ def _trim_decision_delta(packet, room):
         "generative_offers": [],
         "summary": {
             k: (orig.get("summary") or {}).get(k)
-            for k in ("changed_count", "counterevidence_count", "open_competing_hypotheses",
+            for k in ("changed_count", "priority_zero_count", "counterevidence_count",
+                      "adverse_verification_count", "open_competing_hypotheses",
                       "settled_succeeded", "settled_failed", "unexecuted_node_count", "has_actionable_delta")
             if k in (orig.get("summary") or {})
         },
         "truncated": True,
         "full_brief_available": True,
     }
-    # Compact items preserving priority order (0=counterevidence, 1=competing/joins/gaps/failures, 2=routine).
+    # Compact items preserving priority order (0=counterevidence/adverse_verification, 1=competing/joins/gaps/failures, 2=routine).
     ce_items, other_items = [], []
     for item in orig.get("changed_items") or ():
         if not isinstance(item, dict):
@@ -423,7 +424,8 @@ def _trim_decision_delta(packet, room):
         compact = {
             k: item[k]
             for k in ("priority", "kind", "event_id", "flag_ref", "report_ref", "fingerprint",
-                      "subject_ref", "affected_object", "question_id", "join_key", "node_id", "branch_id")
+                      "subject_ref", "affected_object", "question_id", "join_key", "node_id",
+                      "branch_id", "job_id", "overall_verdict", "receipt_ref")
             if k in item and item[k] is not None
         }
         if item.get("evidence_refs"):
@@ -434,9 +436,13 @@ def _trim_decision_delta(packet, room):
             other_items.append(compact)
     offers = [
         {
-            k: off[k]
-            for k in ("kind", "non_blocking", "question_ids", "affected_hypothesis_ids", "options")
-            if k in off
+            **{
+                k: off[k]
+                for k in ("kind", "non_blocking", "question_ids", "affected_hypothesis_ids",
+                          "remaining_budget_dimensions", "options")
+                if k in off
+            },
+            **({"evidence_refs": list(off["evidence_refs"])[:4]} if off.get("evidence_refs") else {}),
         }
         for off in (orig.get("generative_offers") or ())[:2]
         if isinstance(off, dict)

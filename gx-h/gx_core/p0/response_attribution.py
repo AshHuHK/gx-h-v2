@@ -54,33 +54,158 @@ _REASONS = frozenset({
     "module_report_structure", "product_structure", "uncited_own_reviews", "endpoint_use_unspecified",
     "ambiguous_module_version", "module_id_required_with_version", "ambiguous_research_module",
     "module_not_granted", "invalid_module_id", "minimal_open_fields_missing",
+    "missing_local_subject_name", "invalid_local_subject_name", "duplicate_local_subject_name",
+    "ambiguous_local_subject_name", "unknown_hypothesis_ref", "invalid_hypothesis_ref",
+    "hypothesis_revision_not_visible", "hypothesis_revision_not_authorized", "evidence_ref_not_visible",
+    "json_requires_artifact_reader", "source_not_registered", "unsupported_source_format",
+    "proof_only_receipt", "artifact_not_authorized", "endpoint_not_authorized",
+    "recipe_not_found", "unnamed_external_input", "ambiguous_recipe_producer",
+    "claim_type", "claim_fields", "claim_prediction", "claim_level", "claim_scope", "claim_grade",
+    "claim_previous", "claim_references", "claim_origin", "claim_ground", "claim_number", "claim_metric",
+    "claim_criterion", "invalid_diagnostic_help", "unknown_tool_error",
+})
+_DECLARED_TOP_FIELDS = frozenset({
+    "decision", "mode", "reconsider_when", "module_id", "module_version", "question", "expected_output",
+    "input_refs", "operation_key", "branch", "ref", "offset", "endpoint_offset", "endpoint_view",
+    "source_ref", "segment_id", "start", "query", "kind", "reference", "limit", "title", "nodes", "inputs",
+    "recipe", "recipe_id", "version", "digest", "prefix", "units", "id_alignment", "missing_values",
+    "statement", "scope", "criteria", "limitations", "rationale", "level", "evidence_refs", "hypothesis_refs",
+    "hypothesis_ref", "previous_claim_ref", "prediction", "evidence_check", "chain_pairs",
+    "before_topic_event", "snapshot_head_seq", "research_topic", "refresh_topics", "request_diagnostic_help",
+    "calibration_scope", "calibration_parameters", "independent_repeat", "method_choices", "sub_budget",
+    "consultation_kind", "claim",
 })
 _FIELD = re.compile(
-    r"(?:decision(?:\.evidence_refs)?|mode|reconsider_when(?:\[\d{1,5}\]\.subject_ref)?"
+    r"(?:decision(?:\.(?:evidence_refs|hypothesis_relations(?:\[\d{1,5}\](?:\.(?:hypothesis_ref|relation|evidence_refs|scope|note))?)?))?"
+    r"|mode|reconsider_when(?:\[\d{1,5}\]\.subject_ref)?"
     r"|module_id|module_version|question|expected_output|input_refs|operation_key|branch"
-    r"|ops\[\d{1,5}\](?:\.(?:inputs|input_ports|parameters|capability|node|branch|hypothesis_ref|hypothesis_refs|intent)"
-    r"(?:\[\d{1,5}\])?(?:\.[a-zA-Z_][a-zA-Z0-9_-]{0,63})?)?)"
+    r"|ref|offset|endpoint_offset|endpoint_view|source_ref|segment_id|start|query|kind|reference|limit"
+    r"|title|nodes|inputs|recipe|recipe_id|version|digest|prefix|units|id_alignment|missing_values"
+    r"|statement|scope|criteria|limitations|rationale|level|evidence_refs|hypothesis_refs(?:\[\d{1,5}\])?"
+    r"|hypothesis_ref|previous_claim_ref|prediction|evidence_check|chain_pairs|claim|request_diagnostic_help"
+    r"|before_topic_event|snapshot_head_seq|research_topic|refresh_topics"
+    r"|ops\[\d{1,5}\](?:\.(?:inputs|input_ports|parameters|capability|node|branch|hypothesis_ref|hypothesis_refs|intent|depends_on|budget_limits|op)"
+    r"(?:\[\d{1,5}\])?)?)"
 )
+_DIAG_MAX_BYTES = 1024
+_SHAPE_MAX_BYTES = 256
+_SHAPE_MAX_FIELDS = 8
+
+
+_DECLARED_DECISION_FIELDS = frozenset({
+    "mode", "rationale", "ops", "evidence_refs", "metric_refs", "reconsider_when",
+    "adopt_governing_versions", "hypothesis_relations", "pi_questions", "pi_dispositions",
+    "comparison_id", "disposition", "affected_scope",
+})
+
+
+def fold_public_field(raw, *, allowed_subkeys=None):
+    """Project a field path into the public contract vocabulary without leaking unknown caller keys."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    if _FIELD.fullmatch(raw):
+        return raw
+    # Allow declared parameter sub-keys (from method contract), while folding unknown caller keys to container.
+    m_param = re.match(r"^(ops\[\d{1,5}\]\.parameters)\.([a-zA-Z_][a-zA-Z0-9_-]{0,63})$", raw)
+    if m_param:
+        parent, sub = m_param.group(1), m_param.group(2)
+        if allowed_subkeys and sub in allowed_subkeys:
+            return raw
+        return parent
+    m = re.match(r"^(ops\[\d{1,5}\]\.(?:parameters|inputs|input_ports|budget_limits))\.", raw)
+    if m and _FIELD.fullmatch(m.group(1)):
+        return m.group(1)
+    m2 = re.match(r"^(inputs|parameters)\.", raw)
+    if m2 and _FIELD.fullmatch(m2.group(1)):
+        return m2.group(1)
+    return None
+
+
+_fold_public_field = fold_public_field
+
+
+def _len_bucket(val):
+    if val is None or isinstance(val, bool):
+        return 0
+    if isinstance(val, (int, float)):
+        return 1
+    if isinstance(val, (str, list, dict)):
+        n = len(val)
+        if n == 0:
+            return 0
+        if n <= 4:
+            return 1
+        if n <= 16:
+            return 2
+        if n <= 64:
+            return 3
+        return 4
+    return 1
+
+
+def _type_tag(val):
+    if val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "bool"
+    if isinstance(val, int):
+        return "int"
+    if isinstance(val, float):
+        return "num"
+    if isinstance(val, str):
+        return "str"
+    if isinstance(val, list):
+        return "arr"
+    if isinstance(val, dict):
+        return "obj"
+    return "other"
+
+
+def _rejected_shape(arguments):
+    """Zero-raw-value structural shape of rejected arguments (bounded <=256B, <=8 declared fields)."""
+    if not isinstance(arguments, dict):
+        return {"root": _type_tag(arguments)}
+    target = arguments.get("decision") if set(arguments) == {"decision"} and isinstance(arguments.get("decision"), dict) else arguments
+    declared = _DECLARED_DECISION_FIELDS if target is not arguments else _DECLARED_TOP_FIELDS
+    fields = []
+    unknown = 0
+    for key in sorted(target.keys()):
+        if key in declared:
+            if len(fields) < _SHAPE_MAX_FIELDS:
+                fields.append([key, _type_tag(target[key]), _len_bucket(target[key])])
+        else:
+            unknown += 1
+    shape = {"fields": fields, "unknown_keys": unknown}
+    if target is not arguments:
+        shape["wrapper"] = "decision"
+    if len(json.dumps(shape, separators=(",", ":")).encode("utf-8")) > _SHAPE_MAX_BYTES:
+        return {"omitted": True, "field_count": len(target), "unknown_keys": unknown}
+    return shape
 
 
 def _diagnostic(observed, disposition, arguments):
     bound = observed.get("binding") or {}
     route = observed["path"]
     info = observed.get("details") or {}
-    reason = info.get("reason") or info.get("category")
-    field = info.get("public_field") or info.get("field")
+    raw_reason = info.get("reason") or info.get("category")
+    raw_field = info.get("field") or info.get("public_field")
+    if isinstance(info.get("public_field"), str) and info.get("public_field"):
+        raw_field = info["public_field"]
     # Only the native projection can supply a typed correction. Ignore lookalike callback details.
     from .claim_feedback import Correction
     correction = observed.get("correction")
-    reason = reason if isinstance(reason, str) and reason in _REASONS else None
-    field = field if isinstance(field, str) and _FIELD.fullmatch(field) else None
+    code = observed.get("code", disposition)
+    is_error = code not in ("SUCCESS", "ACCEPTED", "OK")
+    reason = raw_reason if isinstance(raw_reason, str) and raw_reason in _REASONS else None
+    allowed_params = info.get("allowed_parameters") if isinstance(info.get("allowed_parameters"), (list, tuple, set)) else None
+    field = fold_public_field(raw_field, allowed_subkeys=allowed_params)
     if route == "v6_native" and isinstance(correction, Correction):
         reason, field = correction.reason, correction.field
     profile = json.loads(bound.get("effective_profile_json") or "{}") or {}
     # A verified child belongs to a seat but its effective menu was not observed.
     digest = profile.get("dynamic_tools_sha256") if route != "native_child" else None
-    return json.dumps({
-        "path": route, "code": observed.get("code", disposition),
+    payload = {
+        "path": route, "code": code,
         "reason": reason, "field": field,
         "stage": info.get("validation_stage") if info.get("validation_stage") in
                  ("manifest", "validate", "bind", "tool", "dependencies") else None,
@@ -89,7 +214,20 @@ def _diagnostic(observed, disposition, arguments):
         "dynamic_tools_sha256": digest if isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest) else None,
         "request_sha": observed.get("request_sha"),
         "argument_count": len(arguments) if isinstance(arguments, dict) else None,
-    }, separators=(",", ":"))
+    }
+    if is_error:
+        shape = _rejected_shape(arguments)
+        cand = {**payload, "rejected_shape": shape}
+        if len(json.dumps(cand, separators=(",", ":")).encode("utf-8")) <= _DIAG_MAX_BYTES:
+            payload = cand
+        else:
+            payload["shape_omitted"] = True
+    raw_out = json.dumps(payload, separators=(",", ":"))
+    if len(raw_out.encode("utf-8")) > _DIAG_MAX_BYTES:
+        payload.pop("rejected_shape", None)
+        payload["shape_omitted"] = True
+        raw_out = json.dumps(payload, separators=(",", ":"))
+    return raw_out
 
 
 class Attribution:

@@ -93,7 +93,8 @@ def register(ctx):
                 event = self.diagnostics()[name]
                 self.assertEqual(event["path"], "v6_native")
                 self.assertEqual(event["stage"], "validate")
-                self.assertEqual(event["field"], reply["field"])
+                expected_pub_field = reply["field"] if name == "aggregate" else "ops[0].parameters"
+                self.assertEqual(event["field"], expected_pub_field)
                 self.assertEqual(event["reason"], reply["reason"])
                 receipt = self.db.execute("SELECT result_json FROM p0_root_calls WHERE call_id=?", (name,)).fetchone()
                 self.assertEqual(json.loads(receipt[0])["decision_refusal"]["details"]["field"], reply["field"])

@@ -828,6 +828,7 @@ def pinpoint_op_field(
     error: SchemaInvalid,
     scope_info: dict[str, Any] | None = None,
     *,
+    original_decision: dict[str, Any] | None = None,
     source_indices: dict[str, int] | None = None,
 ) -> SchemaInvalid:
     """Narrow unambiguously attributable op errors to caller's ops[i] without fabricating unknown slots."""
@@ -846,10 +847,25 @@ def pinpoint_op_field(
     if m:
         norm_idx = int(m.group(1))
         if 0 <= norm_idx < len(ops) and isinstance(ops[norm_idx], dict):
-            node_name = ops[norm_idx].get("node")
-            orig_idx = src_map.get(node_name) if isinstance(node_name, str) else None
+            cur_op = ops[norm_idx]
+            op_kind = cur_op.get("op")
+            subj_key = {"add_node": "node", "open_branch": "branch", "open_intent": "intent"}.get(op_kind)
+            subj_name = cur_op.get(subj_key) if subj_key else None
+            orig_idx = src_map.get(subj_name) if isinstance(subj_name, str) else None
             if orig_idx is None:
-                orig_idx = norm_idx
+                if (
+                    isinstance(original_decision, dict)
+                    and isinstance(original_decision.get("ops"), list)
+                    and len(ops) == len(original_decision["ops"]) + 1
+                    and norm_idx > 0
+                    and isinstance(ops[0], dict)
+                    and ops[0].get("op") == "open_branch"
+                    and (not original_decision["ops"] or not isinstance(original_decision["ops"][0], dict)
+                         or original_decision["ops"][0].get("op") != "open_branch")
+                ):
+                    orig_idx = norm_idx - 1
+                else:
+                    orig_idx = norm_idx
     if orig_idx is None and isinstance(details.get("node"), str):
         node_name = details["node"]
         if node_name in src_map:
@@ -875,14 +891,27 @@ def pinpoint_op_field(
     if m:
         suffix = m.group(2)
         if orig_idx != norm_idx:
-            details["field"] = f"ops[{orig_idx}]{suffix}"
+            mapped = f"ops[{orig_idx}]{suffix}"
+            details["field"] = mapped
+            if isinstance(details.get("public_field"), str):
+                pub_m = re.match(r"^ops\[(\d+)\](.*)$", details["public_field"])
+                if pub_m and int(pub_m.group(1)) == norm_idx:
+                    details["public_field"] = f"ops[{orig_idx}]{pub_m.group(2)}"
+                else:
+                    details["public_field"] = mapped
     elif not raw_field:
-        details["field"] = f"ops[{orig_idx}]"
+        mapped = f"ops[{orig_idx}]"
+        details["field"] = mapped
+        if "public_field" in details:
+            details["public_field"] = mapped
     elif (
         raw_field in ("inputs", "input_ports", "parameters", "capability", "node", "branch")
         or raw_field.startswith(("parameters.", "inputs[", "input_ports["))
     ):
-        details["field"] = f"ops[{orig_idx}].{raw_field}"
+        mapped = f"ops[{orig_idx}].{raw_field}"
+        details["field"] = mapped
+        if isinstance(details.get("public_field"), str) and not details["public_field"].startswith("ops["):
+            details["public_field"] = f"ops[{orig_idx}].{details['public_field']}"
     return error
 
 

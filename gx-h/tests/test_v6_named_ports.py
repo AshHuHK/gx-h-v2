@@ -190,7 +190,7 @@ class ModelRecipe(unittest.TestCase):
         self.assertEqual(db.execute("SELECT count(*) FROM v6_nodes WHERE run_id=?", (self.run,)).fetchone()[0], 0)
         expansion = v6_recipes.instantiate(db, self.run, params)
         ops = expansion["ops"]
-        self.assertIn("stop_condition", expansion["submission"]["required_open_branch_fields"])
+        self.assertEqual(expansion["submission"]["required_open_branch_fields"], ["op", "branch", "budget_limits"])
         self.assertEqual(1, expansion["submission"]["minimum_budget_limits"]["job_submissions"])
         repeat = v6_recipes.instantiate(db, self.run, dict(params, prefix="replicate", independent_repeat=True))["ops"]
         call_b = bind_native_fixture(db, self.run, tmp)

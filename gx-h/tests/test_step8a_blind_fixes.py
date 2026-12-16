@@ -1103,8 +1103,9 @@ class TestStep8ABlindFixes(unittest.TestCase):
                 self.assertEqual(len(exp_dir[h2_ref]["directional_assessments"]), 1)
                 self.assertEqual(len(exp_dir[h1_ref]["directional_assessments"]), 1)
 
-        # 4. Honest v62_rounds semantics + deprecation target + trimmed-out delta telemetry without mutating DB.
-        self.assertEqual(v62_rounds.LEGACY_ADVISORIES_DEPRECATION_TARGET, "step8/8b")
+        # 4. Honest v62_rounds semantics + legacy advisories retired + trimmed-out delta telemetry without mutating DB.
+        self.assertFalse(hasattr(v62_rounds, "LEGACY_ADVISORIES_DEPRECATION_TARGET"))
+        self.assertFalse(hasattr(v62_rounds, "legacy_advisories_from_delta"))
         snap_honest = {
             "scope": "run",
             "goal_version": 1,
@@ -1134,8 +1135,19 @@ class TestStep8ABlindFixes(unittest.TestCase):
         self.assertEqual(d_hon["summary"]["verified_verdict_count"], 0)
         self.assertEqual(d_hon["summary"]["retracted_verdict_count"], 0)
         self.assertEqual(d_hon["summary"]["unrecorded_verification_count"], 0)
+        self.assertEqual(d_hon["summary"]["adverse_verification_count"], 1)
+        self.assertEqual(d_hon["summary"]["manual_counterevidence_count"], 0)
+        self.assertEqual(d_hon["summary"]["priority_zero_count"], 1)
         self.assertEqual(len(d_hon["generative_offers"]), 1)
-        self.assertIn("no explicit discriminating relation recorded", d_hon["generative_offers"][0]["why_unresolved"])
+        self.assertEqual(d_hon["generative_offers"][0]["kind"], "reassess_after_adverse_or_failure")
+        # Clean VERIFIED snap with 2 non-discriminating open hypotheses still uses honest wording.
+        snap_hon_verified = {
+            **snap_honest,
+            "nodes": [{"node_id": "n1", "status": "SUCCEEDED", "verification": {"overall_verdict": "VERIFIED", "retracted": False}}],
+        }
+        d_hon_v = v62_rounds.decision_delta(snap_hon_verified, since_cursor=1)
+        self.assertEqual(len(d_hon_v["generative_offers"]), 1)
+        self.assertIn("no explicit discriminating relation recorded", d_hon_v["generative_offers"][0]["why_unresolved"])
 
         # Adverse wave offer explicitly separates settled_succeeded_count from verdict counts (no still_valid_succeeded_count!).
         snap_hon_adv = {
@@ -1198,7 +1210,9 @@ class TestStep8ABlindFixes(unittest.TestCase):
         for vk in ("verified_verdict_count", "contradicted_verdict_count"):
             self.assertNotIn(vk, pkt_stub["decision_delta"])
             self.assertNotIn(vk, pkt_stub["decision_delta"].get("summary") or {})
-        # Read-only summarize_delta_telemetry separates offers_generated vs offers_delivered (trimmed out) cleanly!
+        # Read-only summarize_delta_telemetry joins p0_root_deliveries + frozen tasks.input_json.brief cleanly!
+        from gx_core.p0 import root_delivery as _rd
+        from gx_core.domain import ids as _ids
         mem = self.enterContext(closing(sqlite3.connect(":memory:")))
         mem.row_factory = sqlite3.Row
         mem.executescript(
@@ -1206,31 +1220,36 @@ class TestStep8ABlindFixes(unittest.TestCase):
             CREATE TABLE v6_decision_tasks(task_id TEXT, run_id TEXT, scope TEXT, context_ref TEXT);
             CREATE TABLE research_contexts(run_id TEXT, context_ref TEXT, snapshot_json TEXT);
             CREATE TABLE v6_decisions(run_id TEXT, task_id TEXT, decision_ref TEXT, request_json TEXT, receipt_json TEXT);
-            CREATE TABLE p0_roots(run_id TEXT, task_id TEXT, thread_id TEXT, brief TEXT);
+            CREATE TABLE tasks(task_id TEXT, run_id TEXT, input_json TEXT);
+            CREATE TABLE p0_root_deliveries(run_id TEXT, event_id TEXT, thread_id TEXT, text_sha256 TEXT, state TEXT, turn_id TEXT);
+            CREATE TABLE events(event_id INTEGER, run_id TEXT, actor TEXT, subject_id TEXT, kind TEXT, payload_json TEXT);
             """
         )
         full_snap = {"decision_delta": d_hon}
+        trim_sha = _rd._digest(v6_native.PREFIX + _ids.canonical_json(pkt_trim))
+        full_sha = _rd._digest(v6_native.PREFIX + _ids.canonical_json(full_snap))
         mem.execute("INSERT INTO research_contexts VALUES('r_tel', 'ctx1', ?)", (json.dumps(full_snap),))
         mem.execute("INSERT INTO v6_decision_tasks VALUES('t1', 'r_tel', 'run', 'ctx1')")
-        mem.execute("INSERT INTO p0_roots VALUES('r_tel', 't1', 'th1', ?)", (json.dumps(pkt_trim),))
-        # Second context delivered WITH offer, including a retry root on th2_retry -> MUST NOT double-count!
-        mem.execute("CREATE TABLE events(event_id INTEGER, run_id TEXT, actor TEXT, kind TEXT, payload_json TEXT)")
+        mem.execute("INSERT INTO tasks VALUES('t1', 'r_tel', ?)", (json.dumps({"brief": pkt_trim}),))
+        mem.execute("INSERT INTO p0_root_deliveries VALUES('r_tel', 'deliv_1', 'th1', ?, 'acknowledged', 'turn1')", (trim_sha,))
         mem.execute(
-            "INSERT INTO events VALUES(1, 'r_tel', 'th1', 'gx.native_input.assigned', ?)",
+            "INSERT INTO events VALUES(1, 'r_tel', 'th1', 'deliv_1', 'gx.native_input.assigned', ?)",
             (json.dumps({"task_id": "t1"}),),
         )
-        mem.execute(
-            "INSERT INTO events VALUES(2, 'r_tel', 'th2', 'gx.native_input.assigned', ?)",
-            (json.dumps({"task_id": "t2"}),),
-        )
-        mem.execute(
-            "INSERT INTO events VALUES(20, 'r_tel', 'th2_retry', 'gx.native_input.assigned', ?)",
-            (json.dumps({"task_id": "t2"}),),
-        )
+        # Second context delivered WITH offer, including a retry task dispatch at seq=20 -> MUST NOT leak at as_of_seq=15!
         mem.execute("INSERT INTO research_contexts VALUES('r_tel', 'ctx2', ?)", (json.dumps(full_snap),))
         mem.execute("INSERT INTO v6_decision_tasks VALUES('t2', 'r_tel', 'run', 'ctx2')")
-        mem.execute("INSERT INTO p0_roots VALUES('r_tel', 't2', 'th2', ?)", (json.dumps(full_snap),))
-        mem.execute("INSERT INTO p0_roots VALUES('r_tel', 't2', 'th2_retry', ?)", (json.dumps(pkt_trim),))
+        mem.execute("INSERT INTO tasks VALUES('t2', 'r_tel', ?)", (json.dumps({"brief": full_snap}),))
+        mem.execute("INSERT INTO p0_root_deliveries VALUES('r_tel', 'deliv_2', 'th2', ?, 'acknowledged', 'turn2')", (full_sha,))
+        mem.execute("INSERT INTO p0_root_deliveries VALUES('r_tel', 'deliv_2_retry', 'th2_retry', ?, 'acknowledged', 'turn2r')", (trim_sha,))
+        mem.execute(
+            "INSERT INTO events VALUES(2, 'r_tel', 'th2', 'deliv_2', 'gx.native_input.assigned', ?)",
+            (json.dumps({"task_id": "t2"}),),
+        )
+        mem.execute(
+            "INSERT INTO events VALUES(20, 'r_tel', 'th2_retry', 'deliv_2_retry', 'gx.native_input.assigned', ?)",
+            (json.dumps({"task_id": "t2"}),),
+        )
         mem.execute(
             "INSERT INTO v6_decisions VALUES('r_tel', 't2', 'dec_rej', ?, ?)",
             (
@@ -1238,10 +1257,13 @@ class TestStep8ABlindFixes(unittest.TestCase):
                 json.dumps({"event_id": 10, "outcome": "rejected"}),
             ),
         )
-        # At as_of_seq=15, only th2 was dispatched (full_snap); th2_retry (at seq=20) MUST NOT leak!
+        # At as_of_seq=15, only deliv_2 was dispatched (full_snap); deliv_2_retry (at seq=20) MUST NOT leak,
+        # and future mutable state='acknowledged' MUST NOT backfill offers_acknowledged at as_of_seq=15!
         tel_before_retry = v62_rounds.summarize_delta_telemetry(mem, "r_tel", as_of_seq=15)
         self.assertEqual(tel_before_retry["offers_generated"], 2)
+        self.assertEqual(tel_before_retry["offers_dispatched"], 1)
         self.assertEqual(tel_before_retry["offers_delivered"], 1)
+        self.assertEqual(tel_before_retry["offers_acknowledged"], 0)
         self.assertEqual(tel_before_retry["offers_trimmed_out"], 1)
         self.assertEqual(tel_before_retry["traceable_adopted"], 0)
         self.assertEqual(tel_before_retry["unresponded_offers"], 1)

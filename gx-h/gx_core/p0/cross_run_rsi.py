@@ -1348,29 +1348,32 @@ class SiteRsiStore:
         - `attribution_scope`: 'member' | 'artifact' | 'job_receipt' | 'not_applicable'.
         """
         from ..jobs import verification
-        from . import consumption_gate, sci_verification
+        from . import consumption_gate, v62_sources
 
         cap_str = str(capability or "").strip()
-        cap_id, _, _ = cap_str.partition("@")
         document = consumption_gate.registered_manifest(run_conn, cap_str)
 
         # Shared pure verification-state projection (receipt / explicit verification_skip / retraction).
         # Precedence: recorded receipt (even if retracted -> applicable=True, NEVER skip!) >
-        # explicit verification_skip (applicable=False -> NOT_APPLICABLE) > contract fallback.
+        # explicit verification_skip (applicable=False -> NOT_APPLICABLE) > contract declaration.
+        # Unknown governance without a recorded receipt or explicit skip remains UNKNOWN (never guesses).
+        has_events = bool(
+            run_conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone()
+        )
+        ev_query = v62_sources.default_evidence_query(run_conn, run_id) if has_events else None
         vstate = verification.project_job_verification_state(
-            run_conn, run_id, job_id, check_retraction=True,
+            run_conn, run_id, job_id, check_retraction=(ev_query is not None), evidence_query=ev_query,
         )
         if vstate is not None:
             applicable = vstate.applicable
         else:
             governed = consumption_gate.governed_structural_method(run_conn, cap_str, document)
-            if governed is not None:
-                applicable = governed
+            if governed is False:
+                applicable = False
             else:
-                applicable = bool(
-                    cap_id
-                    and sci_verification.should_run_scientific_verification(cap_str, None, (), {})
-                )
+                # governed is True OR None (no explicit verification_skip or contract exemption):
+                # keep applicable=True so missing receipt reports UNKNOWN rather than fabricating NOT_APPLICABLE.
+                applicable = True
 
         if not applicable:
             return {
@@ -1665,45 +1668,37 @@ class SiteRsiStore:
 
             first_row = ev_rows[0]
             first_exec_ok = first_row["new_state"] in ("SUCCEEDED", "REUSED")
-            first_eval = (
-                self._evaluate_node_scientific_acceptance(
-                    run_conn,
-                    run_id,
-                    capability=res_cap,
-                    job_id=first_row["job_id"],
-                    result_ref=first_row["result_ref"],
-                )
-                if first_exec_ok
-                else {"applicable": True, "accepted": False, "status": "FAILED", "rejected": False}
-            )
-            if first_exec_ok and not first_eval["applicable"]:
-                first_ok = True
-            else:
-                first_ok = bool(first_exec_ok and first_eval["accepted"] is True)
-
             failed_count = sum(1 for r in ev_rows if r["new_state"] == "FAILED")
             any_exec_ok = any(r["new_state"] in ("SUCCEEDED", "REUSED") for r in ev_rows)
             any_sci_applicable = False
             any_accepted = False
-            any_sci_rejected = bool(first_eval["rejected"])
+            any_sci_rejected = False
             any_sci_unknown = False
-            for r in ev_rows:
-                if r["new_state"] in ("SUCCEEDED", "REUSED"):
-                    ev_s = self._evaluate_node_scientific_acceptance(
-                        run_conn,
-                        run_id,
-                        capability=res_cap,
-                        job_id=r["job_id"],
-                        result_ref=r["result_ref"],
-                    )
-                    if ev_s["applicable"]:
-                        any_sci_applicable = True
-                        if ev_s["rejected"]:
-                            any_sci_rejected = True
-                        if ev_s["accepted"] is True:
-                            any_accepted = True
-                        elif ev_s["accepted"] is None:
-                            any_sci_unknown = True
+            first_eval: dict[str, Any] = {"applicable": True, "accepted": False, "status": "FAILED", "rejected": False}
+            for idx_r, r in enumerate(ev_rows):
+                if r["new_state"] not in ("SUCCEEDED", "REUSED"):
+                    continue
+                ev_s = self._evaluate_node_scientific_acceptance(
+                    run_conn,
+                    run_id,
+                    capability=res_cap,
+                    job_id=r["job_id"],
+                    result_ref=r["result_ref"],
+                )
+                if idx_r == 0:
+                    first_eval = ev_s
+                if ev_s["applicable"]:
+                    any_sci_applicable = True
+                    if ev_s["rejected"]:
+                        any_sci_rejected = True
+                    if ev_s["accepted"] is True:
+                        any_accepted = True
+                    elif ev_s["accepted"] is None:
+                        any_sci_unknown = True
+            if first_exec_ok and not first_eval["applicable"]:
+                first_ok = True
+            else:
+                first_ok = bool(first_exec_ok and first_eval["accepted"] is True)
 
             if not any_exec_ok:
                 # Never succeeded technically

@@ -288,52 +288,9 @@ def _trace_lineage_chain(
     return chain
 
 
-def _job_settled_through_event(conn: sqlite3.Connection, run_id: str, job_id: str | None, through_event: int | None) -> bool:
-    """Return True if `job_id` has reached terminal SUCCEEDED by `through_event` (or has no job-transition events)."""
-    if through_event is None or not job_id:
-        return True
-    try:
-        has_terminal = conn.execute(
-            """SELECT 1 FROM events
-               WHERE run_id=? AND subject_id=? AND kind='job.transition'
-                 AND new_state IN ('SUCCEEDED', 'FAILED', 'CANCELLED')
-               LIMIT 1""",
-            (run_id, job_id),
-        ).fetchone()
-        if has_terminal is None:
-            # Also check if any v6.node.settled event exists for this job
-            has_node_settled = conn.execute(
-                """SELECT 1 FROM events e
-                   LEFT JOIN v6_nodes n ON n.run_id=e.run_id AND n.node_id=e.subject_id
-                   WHERE e.run_id=? AND e.kind='v6.node.settled'
-                     AND (e.subject_id=? OR n.job_id=? OR json_extract(e.payload_json, '$.job_id')=?)
-                   LIMIT 1""",
-                (run_id, job_id, job_id, job_id),
-            ).fetchone()
-            if has_node_settled is None:
-                return True
-        ok_job = conn.execute(
-            """SELECT 1 FROM events
-               WHERE run_id=? AND subject_id=? AND kind='job.transition'
-                 AND new_state='SUCCEEDED' AND event_id<=?
-               LIMIT 1""",
-            (run_id, job_id, int(through_event)),
-        ).fetchone()
-        if ok_job is not None:
-            return True
-        ok_node = conn.execute(
-            """SELECT 1 FROM events e
-               LEFT JOIN v6_nodes n ON n.run_id=e.run_id AND n.node_id=e.subject_id
-               WHERE e.run_id=? AND e.kind='v6.node.settled'
-                 AND e.new_state IN ('SUCCEEDED', 'REUSED')
-                 AND (e.subject_id=? OR n.job_id=? OR json_extract(e.payload_json, '$.job_id')=?)
-                 AND e.event_id<=?
-               LIMIT 1""",
-            (run_id, job_id, job_id, job_id, int(through_event)),
-        ).fetchone()
-        return ok_node is not None
-    except sqlite3.Error:
-        return True
+from ..jobs import verification as _jobs_verification
+
+_job_settled_through_event = _jobs_verification.job_settled_through_event
 
 
 def _sealed_record(conn, run_id, job, through_event):
@@ -366,42 +323,27 @@ def _load_sci_receipts_by_job(
 ) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     try:
-        receipts, at = consumption_gate.receipts_at(conn, through_event)
-        rows = conn.execute(
-            "SELECT job_id, receipt_artifact_ref, overall_scientific_verdict, "
-            "chiral_inversion_count, receptor_mutation_count, summary_json "
-            f"FROM {receipts} WHERE run_id=?",
-            (*at, run_id),
-        ).fetchall()
+        states = _jobs_verification.project_run_verification_states(
+            conn, run_id, as_of_seq=through_event, check_retraction=False,
+        )
     except sqlite3.Error:
         return out
-    for r in rows:
-        jid = str(r[0]) if r[0] else None
-        if through_event is not None:
-            if r[1]:
-                ev = conn.execute(
-                    "SELECT 1 FROM events WHERE run_id=? AND kind='artifact.published' "
-                    "AND subject_id=? AND event_id<=? LIMIT 1",
-                    (run_id, r[1], int(through_event)),
-                ).fetchone()
-                if not ev:
-                    continue
-            if jid and not _job_settled_through_event(conn, run_id, jid, through_event):
-                continue
-        summary = consumption_gate.read_receipt_summary(r[5])
-        unreadable = summary is None
-        summary = summary or {}
+    for jid, st in states.items():
+        if not st.from_receipt_row:
+            continue
+        unreadable = bool(st.summary_unreadable)
+        summary = dict(st.summary) if isinstance(st.summary, Mapping) else {}
         modern = unreadable or "schema_checked_count" in summary
-        inversions = summary.get("chiral_inversion_count") if modern else int(r[3] or 0)
-        mutations = summary.get("receptor_mutation_count") if modern else int(r[4] or 0)
+        inversions = summary.get("chiral_inversion_count") if modern else int(st.legacy_chiral_inversion_count or 0)
+        mutations = summary.get("receptor_mutation_count") if modern else int(st.legacy_receptor_mutation_count or 0)
         reasons: list[str] = []
         if type(inversions) is int and inversions > 0:
             reasons.append(f"chiral_inversions={inversions}")
         if type(mutations) is int and mutations > 0:
             reasons.append(f"receptor_mutations={mutations}")
-        out[str(r[0])] = {
-            "receipt_artifact_ref": r[1],
-            "overall_verdict": "UNASSESSED" if unreadable else str(r[2] or ""),
+        out[jid] = {
+            "receipt_artifact_ref": st.receipt_artifact_ref,
+            "overall_verdict": "UNASSESSED" if unreadable else str(st.recorded_verdict or ""),
             "chiral_inversion_count": inversions,
             "receptor_mutation_count": mutations,
             "summary": summary,

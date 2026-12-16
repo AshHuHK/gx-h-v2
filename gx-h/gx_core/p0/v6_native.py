@@ -284,7 +284,7 @@ def _compact_lead_draft(spec):
             if key in group:
                 describe(key, group[key])
                 group[key] = {"type": "object", "additionalProperties": True}
-    for key in ("pi_questions", "pi_dispositions"):
+    for key in ("pi_questions", "pi_dispositions", "hypothesis_relations", "adopt_governing_versions"):
         if key in fields:
             describe(key + "[]", fields[key]["items"])
             fields[key] = {"type": "array", "items": {"type": "object", "additionalProperties": True}}
@@ -630,10 +630,16 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
             catalog.append(contracts.native_goal_tool_spec(v6_recipes.WATCH))
         if has_recipe_source(brief, modern):
             catalog.append(_save_recipe_tool(brief))
-        if conn is not None and conn.execute(f"""SELECT 1 FROM {recipe_archive.RECORDS} WHERE
+        has_saved_recipes = bool(
+            conn is not None and conn.execute(f"""SELECT 1 FROM {recipe_archive.RECORDS} WHERE
                 (json_extract(definition_json,'$.schema') != 'gx.research-recipe/3' OR ?)
                 AND (json_extract(definition_json,'$.schema') != 'gx.research-recipe/4' OR ?) LIMIT 1""",
-                (modern, brief.get("harness_policy") == harness_policy.VERSION)).fetchone():
+                (modern, brief.get("harness_policy") == harness_policy.VERSION)).fetchone()
+        )
+        has_candidate_recipes = bool(
+            not has_saved_recipes and conn is not None and run_id and modern and v6_recipes.visible_candidates(conn, run_id, limit=1)
+        )
+        if has_saved_recipes or has_candidate_recipes:
             if not any(tool["name"] == v62_native.QUERY for tool in catalog):
                 catalog.append(v62_native.query_tool(brief))
             catalog.append(_instantiate_tool(brief))
@@ -1549,11 +1555,18 @@ def _submission_event(roots, params, *, error=None, accepted=None):
         common["decision_event"] = accepted
     else:
         kind = "v624.decision.rejected"
-        field = error.details.get("public_field", error.details.get("field", "decision"))
+        from . import response_attribution
+        raw_field = error.details.get("public_field", error.details.get("field", "decision"))
+        allowed_params = (
+            error.details.get("allowed_parameters")
+            if isinstance(error.details.get("allowed_parameters"), (list, tuple, set))
+            else None
+        )
+        field = response_attribution.fold_public_field(raw_field, allowed_subkeys=allowed_params) or "decision"
         reason = error.details.get("reason", error.code)
         common.update(code=error.code,
                       reason=reason if isinstance(reason, str) and re.fullmatch(r"[A-Za-z_]{1,64}", reason) else error.code,
-                      field=field if isinstance(field, str) and re.fullmatch(r"[a-z][a-z0-9_.\[\]]{0,80}",field) else "decision")
+                      field=field)
     store.append_event(roots.conn, run_id=roots.run_id, kind=kind, actor="gx",
                        subject_kind="decision_submission", subject_id=task_key, payload=common)
 

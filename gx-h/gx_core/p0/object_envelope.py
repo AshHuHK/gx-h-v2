@@ -196,19 +196,27 @@ def _node_states_at(
     return nodes
 
 
-def run_jobs_and_receipts_at(
+@dataclass(frozen=True)
+class RunFactPack:
+    """Single per-request (run_id, as_of_seq) fact pack shared across envelope, hypotheses, and report."""
+
+    run_id: str
+    as_of_seq: int | None
+    jobs_by_id: dict[str, dict[str, Any]]
+    receipts_by_job: dict[str, dict[str, Any]]
+    nodes_by_id: dict[str, dict[str, Any]]
+    verification_states: dict[str, Any]
+
+
+def load_run_fact_pack(
     conn: sqlite3.Connection,
     run_id: str,
     *,
     as_of_seq: int | None = None,
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Single shared cursor-exact facts reader used by both ReportView and ObjectEnvelope.
-
-    Returns ``(jobs_by_id, receipts_by_job, nodes_by_id)`` strictly valid at ``as_of_seq``.
-    When ``as_of_seq`` is an integer (including ``0``), never leaks future job states, future
-    outputs, future receipts, or future skips from ``jobs.status`` / ``jobs.outcome_json``.
-    """
-    from . import consumption_gate, evidence_audit_closeout
+) -> RunFactPack:
+    """Load cursor-exact jobs, nodes, and verification states in one pass (zero duplicate queries)."""
+    from ..jobs import verification
+    from . import v62_sources
 
     published_refs = _published_refs_at(conn, run_id, as_of_seq) if as_of_seq is not None else None
 
@@ -217,7 +225,7 @@ def run_jobs_and_receipts_at(
     job_state_at_cursor: dict[str, str] = {}
     job_terminal_at_cursor: dict[str, bool] = {}
 
-    if as_of_seq is not None:
+    if as_of_seq is not None and _has_table(conn, "events"):
         for erow in conn.execute(
             """SELECT event_id, kind, subject_id, new_state
                FROM events
@@ -258,7 +266,7 @@ def run_jobs_and_receipts_at(
             physical_node_by_job[jid] = nid
 
     # Also consult immutable admission manifest owner.node_id so a reused node never claims physical ownership.
-    if _has_table(conn, "p0_execution_manifests"):
+    if _has_table(conn, "p0_execution_manifests") and _has_table(conn, "jobs"):
         for mrow in conn.execute(
             """SELECT m.job_id, m.admission_json
                FROM p0_execution_manifests m JOIN jobs j ON j.job_id=m.job_id
@@ -275,58 +283,84 @@ def run_jobs_and_receipts_at(
     jobs_by_id: dict[str, dict[str, Any]] = {}
     settled_outcomes: dict[str, tuple[str, Mapping[str, Any]]] = {}
 
-    for jrow in conn.execute(
-        "SELECT job_id, capability_id, capability_version, status, outcome_json FROM jobs WHERE run_id=? ORDER BY rowid ASC",
-        (run_id,),
-    ):
-        jid = jrow["job_id"]
-        if as_of_seq is not None and jid not in job_first_event:
-            continue
-        cap = f"{jrow['capability_id']}@{jrow['capability_version']}"
-        if as_of_seq is not None:
-            status = job_state_at_cursor.get(jid, "CREATED")
-            settled = job_terminal_at_cursor.get(jid, False)
-        else:
-            status = str(jrow["status"])
-            settled = status in _TERMINAL_JOB_STATES
-        outcome = _loads(jrow["outcome_json"], {}) if settled else {}
-        if not isinstance(outcome, dict):
-            outcome = {}
-        out_refs = [
-            str(o["artifact_ref"])
-            for o in (outcome.get("outputs") or ())
-            if isinstance(o, dict)
-            and o.get("artifact_ref")
-            and (published_refs is None or str(o["artifact_ref"]) in published_refs)
-        ]
-        jobs_by_id[jid] = {
-            "job_id": jid,
-            "capability": cap,
-            "status": status,
-            "settled": settled,
-            "node_id": physical_node_by_job.get(jid),
-            "reused_by_nodes": list(reused_nodes_by_job.get(jid, ())),
-            "output_refs": out_refs,
-        }
-        if settled:
-            settled_outcomes[jid] = (cap, outcome)
+    if _has_table(conn, "jobs"):
+        for jrow in conn.execute(
+            "SELECT job_id, capability_id, capability_version, status, outcome_json FROM jobs WHERE run_id=? ORDER BY rowid ASC",
+            (run_id,),
+        ):
+            jid = jrow["job_id"]
+            if as_of_seq is not None and jid not in job_first_event:
+                continue
+            cap = f"{jrow['capability_id']}@{jrow['capability_version']}"
+            if as_of_seq is not None:
+                status = job_state_at_cursor.get(jid, "CREATED")
+                settled = job_terminal_at_cursor.get(jid, False)
+            else:
+                status = str(jrow["status"])
+                settled = status in _TERMINAL_JOB_STATES
+            outcome = _loads(jrow["outcome_json"], {}) if settled else {}
+            if not isinstance(outcome, dict):
+                outcome = {}
+            out_refs = [
+                str(o["artifact_ref"])
+                for o in (outcome.get("outputs") or ())
+                if isinstance(o, dict)
+                and o.get("artifact_ref")
+                and (published_refs is None or str(o["artifact_ref"]) in published_refs)
+            ]
+            jobs_by_id[jid] = {
+                "job_id": jid,
+                "capability": cap,
+                "status": status,
+                "settled": settled,
+                "node_id": physical_node_by_job.get(jid),
+                "reused_by_nodes": list(reused_nodes_by_job.get(jid, ())),
+                "output_refs": out_refs,
+            }
+            if settled:
+                settled_outcomes[jid] = (cap, outcome)
 
-    # 2. Shared pure verification-state projection (receipts + explicit skips + cursor-exact retractions at H).
-    from ..jobs import verification
-    receipts_by_job = {
-        jid: state.to_envelope_dict()
-        for jid, state in verification.project_run_verification_states(
-            conn,
-            run_id,
-            jobs_by_id=jobs_by_id,
-            settled_outcomes=settled_outcomes,
-            published_refs=published_refs,
-            as_of_seq=as_of_seq,
-            check_retraction=True,
-        ).items()
-    }
+    # 2. Single shared verification-state projection with upper-layer EvidenceQuery injected.
+    ev_query = (
+        v62_sources.default_evidence_query(conn, run_id, through_event=as_of_seq)
+        if _has_table(conn, "events")
+        else None
+    )
+    verification_states = verification.project_run_verification_states(
+        conn,
+        run_id,
+        jobs_by_id=jobs_by_id,
+        settled_outcomes=settled_outcomes,
+        published_refs=published_refs,
+        as_of_seq=as_of_seq,
+        check_retraction=(ev_query is not None),
+        evidence_query=ev_query,
+    )
+    receipts_by_job = {jid: state.to_envelope_dict() for jid, state in verification_states.items()}
+    return RunFactPack(
+        run_id=run_id,
+        as_of_seq=as_of_seq,
+        jobs_by_id=jobs_by_id,
+        receipts_by_job=receipts_by_job,
+        nodes_by_id=nodes_by_id,
+        verification_states=verification_states,
+    )
 
-    return jobs_by_id, receipts_by_job, nodes_by_id
+
+def run_jobs_and_receipts_at(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    as_of_seq: int | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Single shared cursor-exact facts reader used by both ReportView and ObjectEnvelope.
+
+    Returns ``(jobs_by_id, receipts_by_job, nodes_by_id)`` strictly valid at ``as_of_seq``.
+    When ``as_of_seq`` is an integer (including ``0``), never leaks future job states, future
+    outputs, future receipts, or future skips from ``jobs.status`` / ``jobs.outcome_json``.
+    """
+    pack = load_run_fact_pack(conn, run_id, as_of_seq=as_of_seq)
+    return pack.jobs_by_id, pack.receipts_by_job, pack.nodes_by_id
 
 
 @dataclass(frozen=True)
@@ -741,10 +775,26 @@ def _auto_filled_branch_fields_map(
 def project_hypotheses(
     conn: sqlite3.Connection, run_id: str, *, as_of_seq: int | None = None,
     visible_refs: set[str] | frozenset[str] | None = None, include_shared_branches: bool = False,
+    run_facts: RunFactPack | None = None,
 ) -> dict[str, Any]:
     """Single canonical O(1)-SQL cursor-exact hypothesis view over existing tables (zero new tables)."""
     allowed_decisions = _allowed_decisions_at(conn, run_id, as_of_seq) if as_of_seq is not None else None
-    _, _, nodes_by_id = run_jobs_and_receipts_at(conn, run_id, as_of_seq=as_of_seq)
+    if run_facts is not None and run_facts.run_id == run_id and run_facts.as_of_seq == as_of_seq:
+        nodes_by_id = run_facts.nodes_by_id
+    else:
+        job_first_event: dict[str, int] | None = None
+        if as_of_seq is not None and _has_table(conn, "events"):
+            job_first_event = {}
+            for erow in conn.execute(
+                """SELECT event_id, subject_id FROM events
+                   WHERE run_id=? AND subject_kind='job' AND event_id<=?
+                   ORDER BY event_id ASC""",
+                (run_id, int(as_of_seq)),
+            ):
+                jid = erow["subject_id"]
+                if jid and jid not in job_first_event:
+                    job_first_event[jid] = int(erow["event_id"])
+        nodes_by_id = _node_states_at(conn, run_id, as_of_seq=as_of_seq, job_first_event=job_first_event)
     nodes_by_branch: dict[str, list[dict[str, Any]]] = {}
     for nid, ninfo in nodes_by_id.items():
         spec = ninfo.get("spec") or {}
@@ -1152,6 +1202,7 @@ def project_hypotheses_for_export(
     run_id: str,
     *,
     as_of_seq: int | None = None,
+    run_facts: RunFactPack | None = None,
 ) -> list[dict[str, Any]]:
     """Read-only export projection of registered hypotheses, factual links, and directional assessments.
 
@@ -1164,18 +1215,23 @@ def project_hypotheses_for_export(
     from ..jobs import verification as _verif
     from . import module_hierarchy, v6_claims
 
-    proj = project_hypotheses(conn, run_id, as_of_seq=as_of_seq, include_shared_branches=True)
-    jobs_at, receipts_at, _nodes_at = run_jobs_and_receipts_at(conn, run_id, as_of_seq=as_of_seq)
+    facts = (
+        run_facts
+        if (run_facts is not None and run_facts.run_id == run_id and run_facts.as_of_seq == as_of_seq)
+        else load_run_fact_pack(conn, run_id, as_of_seq=as_of_seq)
+    )
+    proj = project_hypotheses(
+        conn, run_id, as_of_seq=as_of_seq, include_shared_branches=True, run_facts=facts,
+    )
+    jobs_at, receipts_at, nodes_at = facts.jobs_by_id, facts.receipts_by_job, facts.nodes_by_id
 
-    # Map branch_id -> jobs executed on that branch at cursor.
+    # Map branch_id -> jobs executed on that branch strictly as of cursor (reusing fact pack, no current-state bypass).
     branch_jobs: dict[str, list[str]] = {}
-    for nrow in conn.execute(
-        "SELECT node_id, branch_id, job_id FROM v6_nodes WHERE run_id=? AND branch_id IS NOT NULL AND job_id IS NOT NULL ORDER BY rowid",
-        (run_id,),
-    ):
-        jid = str(nrow["job_id"])
-        if jid in jobs_at:
-            branch_jobs.setdefault(str(nrow["branch_id"]), []).append(jid)
+    for _nid, ninfo in nodes_at.items():
+        bid = ninfo.get("branch_id")
+        jid = ninfo.get("job_id")
+        if bid and jid and str(jid) in jobs_at:
+            branch_jobs.setdefault(str(bid), []).append(str(jid))
 
     # 1. Explicit counterevidence flags pointing directly at a specific (hypothesis_id, revision).
     flag_refs_all: set[str] = set()
@@ -1267,6 +1323,7 @@ def project_hypotheses_for_export(
         if not scope_val:
             return
         entry = {
+            "source": "v6_claim",
             "claim_revision_id": claim_doc.get("claim_revision_id") or f"{rk_target[0]}@{rk_target[1]}",
             "direction": direction,
             "stage": mat.get("stage"),
@@ -1276,6 +1333,47 @@ def project_hypotheses_for_export(
             **({"event_id": ev_id} if ev_id is not None else {}),
         }
         assessments_by_rev.setdefault(rk_target, []).append(entry)
+
+    # Also collect explicit exploratory directional relations recorded on adopted/maintained decisions <= as_of_seq.
+    if _has_table(conn, "v6_decisions"):
+        _REL_DIR_MAP = {"supports": "supported", "challenges": "opposed", "inconclusive": "undetermined"}
+        for drow in conn.execute(
+            "SELECT decision_ref, request_json, receipt_json FROM v6_decisions WHERE run_id=? ORDER BY rowid",
+            (run_id,),
+        ):
+            rec = _loads(drow["receipt_json"], {})
+            ev_id = rec.get("event_id") if isinstance(rec, Mapping) else None
+            if as_of_seq is not None and (type(ev_id) is not int or ev_id > int(as_of_seq)):
+                continue
+            if str((rec or {}).get("outcome") or "").lower() not in ("adopted", "maintained"):
+                continue
+            req = _loads(drow["request_json"], {})
+            dec = req.get("decision") if isinstance(req, Mapping) and isinstance(req.get("decision"), Mapping) else req
+            if not isinstance(dec, Mapping):
+                continue
+            for rel in dec.get("hypothesis_relations") or ():
+                if not isinstance(rel, Mapping):
+                    continue
+                direction = _REL_DIR_MAP.get(str(rel.get("relation") or "").strip().lower())
+                scope_val = rel.get("scope")
+                if not direction or not isinstance(scope_val, str) or not scope_val.strip():
+                    continue
+                try:
+                    rk_rel = parse_hypothesis_ref(rel.get("hypothesis_ref"))
+                except Exception:
+                    continue
+                ev_list = [str(r) for r in (rel.get("evidence_refs") or ()) if isinstance(r, str) and r]
+                assessments_by_rev.setdefault(rk_rel, []).append({
+                    "source": "lead_decision_relation",
+                    "decision_ref": str(drow["decision_ref"]),
+                    "direction": direction,
+                    "stage": "exploratory_relation",
+                    "scope": scope_val.strip(),
+                    "supporting_refs": ev_list if direction == "supported" else [],
+                    "opposing_refs": ev_list if direction == "opposed" else [],
+                    **({"note": rel["note"]} if isinstance(rel.get("note"), str) and rel["note"].strip() else {}),
+                    **({"event_id": int(ev_id)} if type(ev_id) is int else {}),
+                })
 
     if _has_table(conn, "hypotheses") and _has_table(conn, "hypothesis_revisions"):
         if as_of_seq is None:
@@ -1410,11 +1508,12 @@ def project_evidence_layers(
     as_of_seq: int | None = None,
     view: Any = None,
     renderer_version: str | None = None,
+    run_facts: RunFactPack | None = None,
 ):
     """Custody-side cursor-exact four-way EvidenceLayers projection (Execution/Verification/Observation/Judgment).
 
     Strictly replays immutable custody events ``<= as_of_seq`` (including ``as_of_seq=0``)
-    via ``run_jobs_and_receipts_at()``. Keeps ``report_view`` a pure offline renderer with
+    via ``load_run_fact_pack()``. Keeps ``report_view`` a pure offline renderer with
     zero custody queries.
     """
     from . import report_view
@@ -1435,7 +1534,12 @@ def project_evidence_layers(
                 f"ReportView snapshot ({sec.scope_id!r}, {sec.as_of_seq}) does not match "
                 f"requested custody snapshot ({run_id!r}, {cursor})"
             )
-    jobs_at, receipts_at, _nodes_at = run_jobs_and_receipts_at(conn, run_id, as_of_seq=cursor)
+    facts = (
+        run_facts
+        if (run_facts is not None and run_facts.run_id == run_id and run_facts.as_of_seq == cursor)
+        else load_run_fact_pack(conn, run_id, as_of_seq=cursor)
+    )
+    jobs_at, receipts_at = facts.jobs_by_id, facts.receipts_by_job
     exec_by_job = {
         jid: report_view.ExecutionRecord(
             job_id=jid,

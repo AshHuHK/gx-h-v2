@@ -475,21 +475,31 @@ class TestStep6ABlueprintEntryAndShorthand(unittest.TestCase):
                 self.assertEqual(rec_unbound["reason"], "tool_not_bound")
 
     def test_04_response_attribution_allows_bare_ops_and_module_fields(self):
-        for field, reason in (
-            ("ops[3]", "input_contract_mismatch"),
-            ("module_id", "module_not_granted"),
-            ("module_version", "ambiguous_module_version"),
-            ("ops[2].parameters.seed", "invalid_parameter"),
+        for field, reason, extra in (
+            ("ops[3]", "input_contract_mismatch", {}),
+            ("module_id", "module_not_granted", {}),
+            ("module_version", "ambiguous_module_version", {}),
+            ("ops[2].parameters.seed", "invalid_parameter", {"allowed_parameters": ["seed"]}),
         ):
             diag = json.loads(
                 response_attribution._diagnostic(
-                    {"path": "v6_native", "code": "SCHEMA_INVALID", "details": {"field": field, "reason": reason}},
+                    {"path": "v6_native", "code": "SCHEMA_INVALID", "details": {"field": field, "reason": reason, **extra}},
                     "ERROR",
                     {"a": 1},
                 )
             )
             self.assertEqual(diag["field"], field)
             self.assertEqual(diag["reason"], reason)
+        # Unknown dynamic parameter sub-keys fold to declared parent path without leaking caller text
+        folded = json.loads(
+            response_attribution._diagnostic(
+                {"path": "v6_native", "code": "SCHEMA_INVALID", "details": {"field": "ops[2].parameters.unknown_key", "reason": "invalid_parameter"}},
+                "ERROR",
+                {"a": 1},
+            )
+        )
+        self.assertEqual(folded["field"], "ops[2].parameters")
+        self.assertEqual(folded["reason"], "invalid_parameter")
         # Private/unlisted text still rejected
         bad = json.loads(
             response_attribution._diagnostic(
@@ -661,9 +671,9 @@ class TestStep6BHonestyAndDiagnostics(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "autofill_prov"
             with ResearchStudy(work) as s:
-                # Open two branches:
-                #  - local:b_auto omits hypothesis -> system fills placeholder
-                #  - local:b_real explicitly authors the exact default text -> must NOT be excluded!
+                # 1) New runs: open_branch prose fields are optional with ZERO write-side placeholder autofill.
+                #  - local:b_auto omits hypothesis -> spec stays clean, no placeholder, no auto_filled receipt.
+                #  - local:b_real explicitly authors hypothesis -> auto-registers branch hypothesis.
                 rec = s.call(
                     s.lead,
                     v6_native.DECIDE,
@@ -690,43 +700,72 @@ class TestStep6BHonestyAndDiagnostics(unittest.TestCase):
                 b_auto = rec["aliases"]["local:b_auto"]
                 b_real = rec["aliases"]["local:b_real"]
 
-                # 1) Non-op provenance recorded in receipt (NEVER inside spec_json!)
-                af = rec.get("auto_filled_branch_fields") or {}
-                self.assertIn(b_auto, af)
-                self.assertIn("hypothesis", af[b_auto]["fields"])
-                self.assertEqual(af[b_auto]["source_index"], 0)
-                self.assertIn(b_real, af)
-                self.assertNotIn("hypothesis", af[b_real]["fields"])
-
+                self.assertNotIn("auto_filled_branch_fields", rec)
                 spec_auto = json.loads(
                     s.conn.execute("SELECT spec_json FROM v6_branches WHERE branch_id=?", (b_auto,)).fetchone()[0]
                 )
+                for prose_key in ("hypothesis", "method_family", "alternative", "discriminating_observation", "stop_condition"):
+                    self.assertNotIn(prose_key, spec_auto)
                 self.assertNotIn("auto_filled_fields", spec_auto)
                 self.assertNotIn("hypothesis_origin", spec_auto)
 
-                # 2) Only caller-authored b_real auto-registered a gx.v6.branch_hypothesis/1 record!
+                # Only caller-authored b_real auto-registered a gx.v6.branch_hypothesis/1 record.
                 hyps = s.conn.execute("SELECT hypothesis_id FROM hypotheses WHERE run_id=?", (s.run_id,)).fetchall()
                 self.assertEqual(len(hyps), 1)
 
-                # 3) object_envelope marks b_auto as system_default and excludes it from active_hypotheses,
-                #    while keeping b_real despite having the EXACT SAME text (zero string matching)!
-                proj = object_envelope.project_hypotheses(s.conn, s.run_id)
+                proj_new = object_envelope.project_hypotheses(s.conn, s.run_id)
+                sec_new = object_envelope.project_hypothesis_brief_section(
+                    s.conn, s.run_id, brief={"branches": proj_new["branches"]}
+                )
+                active_new = {h.get("branch_id") or h.get("id") for h in sec_new["active_hypotheses"]}
+                self.assertNotIn(b_auto, active_new)
+                self.assertIn(b_real, active_new)
+
+                # 2) Legacy read-side parity: archived DBs that recorded `auto_filled_branch_fields` in receipt_json
+                #    still decode `hypothesis_origin == "system_default"` without string matching!
+                import sqlite3 as _sqlite3
+                mem = _sqlite3.connect(":memory:")
+                mem.row_factory = _sqlite3.Row
+                mem.execute("CREATE TABLE v6_decisions (run_id TEXT, decision_ref TEXT, receipt_json TEXT)")
+                mem.execute("CREATE TABLE events (event_id INTEGER, run_id TEXT, kind TEXT, subject_id TEXT, payload_json TEXT)")
+                mem.execute(
+                    "CREATE TABLE v6_branches (run_id TEXT, branch_id TEXT, decision_ref TEXT, spec_json TEXT, status TEXT, stop_decision_ref TEXT)"
+                )
+                mem.execute(
+                    "INSERT INTO v6_decisions VALUES (?, ?, ?)",
+                    (
+                        "legacy_run",
+                        "gxa_dec_legacy",
+                        json.dumps({"auto_filled_branch_fields": {"branch_auto": {"source_index": 0, "fields": ["hypothesis"]}}}),
+                    ),
+                )
+                mem.execute(
+                    "INSERT INTO v6_branches VALUES (?, ?, ?, ?, ?, ?)",
+                    ("legacy_run", "branch_auto", "gxa_dec_legacy", json.dumps({"hypothesis": "Explore selected scientific route."}), "OPEN", None),
+                )
+                mem.execute(
+                    "INSERT INTO v6_branches VALUES (?, ?, ?, ?, ?, ?)",
+                    ("legacy_run", "branch_real", "gxa_dec_legacy", json.dumps({"hypothesis": "Explore selected scientific route."}), "OPEN", None),
+                )
+
+                proj = object_envelope.project_hypotheses(mem, "legacy_run")
                 by_bid = {b["branch_id"]: b for b in proj["branches"]}
-                self.assertEqual(by_bid[b_auto].get("hypothesis_origin"), "system_default")
-                self.assertIsNone(by_bid[b_real].get("hypothesis_origin"))
+                self.assertEqual(by_bid["branch_auto"].get("hypothesis_origin"), "system_default")
+                self.assertIsNone(by_bid["branch_real"].get("hypothesis_origin"))
 
                 sec = object_envelope.project_hypothesis_brief_section(
-                    s.conn, s.run_id, brief={"branches": proj["branches"]}
+                    mem, "legacy_run", brief={"branches": proj["branches"]}
                 )
                 active_bids = {h.get("branch_id") or h.get("id") for h in sec["active_hypotheses"]}
-                self.assertNotIn(b_auto, active_bids)
-                self.assertIn(b_real, active_bids)
+                self.assertNotIn("branch_auto", active_bids)
+                self.assertIn("branch_real", active_bids)
 
                 # Fallback path without conn also respects hypothesis_origin flag
                 sec_offline = object_envelope.project_hypothesis_brief_section(
                     None, None, brief={"branches": proj["branches"]}
                 )
-                self.assertEqual([h["id"] for h in sec_offline["active_hypotheses"]], [b_real])
+                self.assertEqual([h["id"] for h in sec_offline["active_hypotheses"]], ["branch_real"])
+                mem.close()
 
     def test_07_safe_ops_index_pinpoint_shift_duplicate_and_unknown_slot(self):
         # 1) Implicit open_branch inserted at index 0: ops[2] maps back to caller's ops[1]!

@@ -49,6 +49,10 @@
     {
       "contract_sha256": "c22a981602c3fe6a8e0972fc18382a0353e58132bb49da5fd1e01b18c6fe15a2",
       "db_schema_sha256": "303e1ccd6438d045b280254647157aabb212e800fa4dca3c532acf20335ddd97"
+    },
+    {
+      "contract_sha256": "67e45fda1fe869ed9e1b128e4849896ff6536069503b7b44e228059816811450",
+      "db_schema_sha256": "303e1ccd6438d045b280254647157aabb212e800fa4dca3c532acf20335ddd97"
     }
   ]
 }

@@ -181,6 +181,15 @@
               },
               "uniqueItems": true
             },
+            "hypothesis_refs": {
+              "type": "array",
+              "description": "Optional versioned hypothesis references (e.g. hyp_...@1) evaluated by this claim.",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            },
             "prediction": {
               "type": "object",
               "description": "Preregister a falsifiable numeric comparison for this statement and scope. Each data reference identifies a pinned acquisition. The JSON Pointer selects the measured value in the original result. Pin a method and its named output for computation or a versioned measurement schema for an ingested observation.",
@@ -835,19 +844,14 @@
       "gx_save_recipe": {
         "type": "function",
         "name": "gx_save_recipe",
-        "description": "Save a reusable analytical subgraph from completed Lead-visible nodes. Name each external material and state alignment, units and missing-data rules.",
+        "description": "Save a reusable analytical subgraph from completed Lead-visible nodes. Name each external material; recipe_id, version, id_alignment, units, and missing_values are optional (omitted ids/versions are derived deterministically and omitted curation metadata stays unknown until bound).",
         "inputSchema": {
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "recipe_id",
-            "version",
             "title",
             "nodes",
-            "inputs",
-            "id_alignment",
-            "missing_values",
-            "units"
+            "inputs"
           ],
           "properties": {
             "recipe_id": {
@@ -1363,7 +1367,7 @@
       "gx_read_source": {
         "type": "function",
         "name": "gx_read_source",
-        "description": "List locators and extraction coverage for assigned documents and data records (text, Markdown, JATS, HTML, PDF or JSON), or read one original segment with a receipt for this lease.",
+        "description": "List locators and extraction coverage for registered publications and database originals (text, Markdown, JATS, HTML, PDF, or database-registered JSON records), or read one original segment with a receipt for this lease. Use gx_read_artifact for ordinary JSON attachments, job outputs, and endpoint pages.",
         "inputSchema": {
           "type": "object",
           "additionalProperties": false,
@@ -1392,6 +1396,43 @@
     "reserved": {
       "maturity": "M3. Independent from the level of evidential support. No maturity transition, archive or PI signature is emitted by this schema.",
       "watch_measure": "M3. An explicit predicate on a measured value and its units would require a new event contract. The current reconsider_when list accepts six event kinds and matches their subject references."
+    }
+  },
+  "root_tools": {
+    "description": "Root-owned native read and context tools dispatched by roots.py across worker, module, and Lead seats.",
+    "tools": {
+      "gx_task_context": {
+        "type": "function",
+        "name": "gx_task_context",
+        "description": "Read this task's current requirements and relevant supplemental sources.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        }
+      },
+      "gx_read_artifact": {
+        "type": "function",
+        "name": "gx_read_artifact",
+        "description": "Read a cited GX artifact. Small JSON returns its value. Larger JSON and text pages include content and metadata.next_offset. Pass that byte offset to read the next page.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "ref": {
+              "type": "string",
+              "minLength": 1
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "ref"
+          ],
+          "additionalProperties": false
+        }
+      }
     }
   },
   "tools": {

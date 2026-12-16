@@ -29,12 +29,21 @@ FORMATS = {'.txt': 'text', '.text': 'text', '.md': 'markdown', '.markdown': 'mar
            '.pdf': 'pdf', '.htm': 'html', '.html': 'html'}
 
 
-def material_read_tool(name, *, origin=None):
-    """Return the legal read tool for a registered material (matching source-reader format rules)."""
+def read_descriptor(name, *, origin=None, kind=None, readable=True, proof_only=False):
+    """Single executable read descriptor derived from registration, format, and authorization."""
+    if proof_only or kind == "sci_verification_receipt":
+        return {"read_with": "proof_only", "summary_location": "brief.nodes[].verification"}
+    if not readable:
+        return {"read_with": "not_authorized"}
     fmt = FORMATS.get(Path(str(name or "")).suffix.lower())
     if not fmt or (fmt == "json" and origin != "JOB_OUTPUT"):
-        return "gx_read_artifact"
-    return "gx_read_source"
+        return {"read_with": "gx_read_artifact", "format": fmt or "binary"}
+    return {"read_with": "gx_read_source", "format": fmt}
+
+
+def material_read_tool(name, *, origin=None, kind=None, readable=True, proof_only=False):
+    """Return the legal read tool for a registered material (matching source-reader format rules)."""
+    return read_descriptor(name, origin=origin, kind=kind, readable=readable, proof_only=proof_only)["read_with"]
 MEDIA = {'text':'text/plain', 'markdown':'text/markdown','jats':'application/xml',
          'pdf':'application/pdf', 'html':'text/html', 'json':'application/json'}
 PAGE = 12
@@ -1012,15 +1021,20 @@ def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False
             AND a.sha256=json_extract(e.payload_json,'$.sha256') AND (? IS NULL OR e.event_id<=?)
             ORDER BY e.event_id LIMIT 1""", (run_id, ref, cursor, cursor)).fetchone()
         if not material:
-            raise ScopeDenied('Source must be an original, registered material of this Goal')
+            raise ScopeDenied(
+                'Source must be an original, registered material of this Goal',
+                details={'field': 'source_ref', 'reason': 'source_not_registered'},
+            )
     path = Path(material['input_path'])
+    desc = read_descriptor(path.name, origin=material['origin'])
     fmt = FORMATS.get(path.suffix.lower())
-    if not fmt or (fmt == 'json' and material['origin'] != 'JOB_OUTPUT'):
+    if desc['read_with'] != 'gx_read_source' or not fmt:
+        reason_code = 'unsupported_source_format' if not fmt else 'json_requires_artifact_reader'
         reason = ('This registered file has no paragraph or record reader' if not fmt
                   else 'JSON record reads require a registered database original')
         if can_read_artifact and can_read_artifact(ref):
             reason += '. Read this attachment with gx_read_artifact(' + ids.canonical_json({'ref': ref}) + ').'
-        raise SchemaInvalid(reason)
+        raise SchemaInvalid(reason, details={'field': 'source_ref', 'reason': reason_code})
     digest = material['sha256']
     sid = 'gxs_' + ids.sha256_of_obj([run_id, ref, digest, PARSER])[:32]
     old_sid = 'gxs_' + ids.sha256_of_obj([run_id, ref, digest, LEGACY_PARSER])[:32]
@@ -1651,3 +1665,16 @@ def related_reviews(conn, run_id, scope, cursor, evidence_ref):
         return []
     evid = store.loads(owned, 'payload_json')['evidence_id']
     return _published_matches(conn, run_id, scope, cursor, '$.evidence_id', evid)
+
+
+def default_evidence_query(conn, run_id, *, through_event=None):
+    """Build a cursor-exact Lead EvidenceQuery for upper-layer retraction checks."""
+    cursor = head_seq(conn) if through_event is None else through_event
+    return EvidenceQuery(conn, run_id, cursor, v621_policy.pinned(conn, run_id), "LEAD")
+
+
+from ..jobs import verification as _jobs_verification
+
+_jobs_verification.set_retraction_query_factory(
+    lambda conn, run_id, cur: default_evidence_query(conn, run_id, through_event=cur)
+)

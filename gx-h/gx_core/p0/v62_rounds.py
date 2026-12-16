@@ -1152,6 +1152,7 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
     failed_count = sum(1 for n in settled_nodes if n.get("status") == "FAILED")
     failed_only = bool(settled_nodes) and failed_count == len(settled_nodes)
     # Separate technical execution success from verified scientific eligibility whenever receipts exist.
+    from ..jobs import verification as _verif
     verified_eligible_count = 0
     contradicted_verified_count = 0
     unassessed_verified_count = 0
@@ -1162,13 +1163,14 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             n.get("sci_verification_receipt") if isinstance(n.get("sci_verification_receipt"), dict) else {}
         )
         verdict = str(ver.get("overall_scientific_verdict") or ver.get("overall_verdict") or "")
-        if not verdict or ver.get("retracted"):
+        if not verdict:
             continue
-        if verdict in ("VERIFIED", "BACKBONE_ONLY_VERIFIED"):
+        bucket = _verif.verdict_bucket(verdict, retracted=bool(ver.get("retracted")))
+        if bucket == "verified":
             verified_eligible_count += 1
-        elif verdict in ("CONTRADICTED", "REJECTED"):
+        elif bucket == "contradicted":
             contradicted_verified_count += 1
-        elif verdict == "UNASSESSED":
+        elif bucket == "unassessed":
             unassessed_verified_count += 1
     explicit_gaps.extend(join_unresolved_reasons)
 
@@ -1301,46 +1303,148 @@ def _extract_delivered_delta(brief_text):
 
 
 def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
-    """Pure read-only A' telemetry over existing research_contexts, p0_roots, and native tool calls.
+    """Read-only cursor-exact telemetry summary for decision_delta opportunities, delivery, and adoption.
 
-    Separately tracks opportunities, generated offers, delivered offers (post-trim), trimmed offers,
-    and traceable adoptions vs unknown attribution — deduplicated by (context_ref, turn_id) and
-    without modifying any sealed context snapshots.
+    Enforces `as_of_seq` across context creation, task dispatch (`gx.native_input.assigned`),
+    committed decisions (`v6_decisions`), and opened modules (`v62_modules`). Never infers
+    delivery before task dispatch or adoption from raw tool names, rejected drafts, or
+    unrelated closeouts; never mutates `research_contexts.snapshot_json`.
     """
+    from . import object_envelope
+
+    def _has(name):
+        return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone())
+
+    ctx_cols = {r[1] for r in conn.execute("PRAGMA table_info(research_contexts)")}
+    cursor_expr = "c.event_cursor" if "event_cursor" in ctx_cols else "NULL AS event_cursor"
     rows = conn.execute(
-        """SELECT c.context_ref, c.snapshot_json, t.task_id
-           FROM research_contexts c
-           LEFT JOIN v6_decision_tasks t ON t.run_id=c.run_id AND t.context_ref=c.context_ref
-           WHERE c.run_id=? ORDER BY c.rowid""",
+        f"""SELECT c.context_ref, c.snapshot_json, {cursor_expr}, t.task_id
+            FROM research_contexts c
+            LEFT JOIN v6_decision_tasks t ON t.run_id=c.run_id AND t.context_ref=c.context_ref
+            WHERE c.run_id=? ORDER BY c.rowid""",
         (run_id,),
     ).fetchall()
 
-    roots_by_task = {}
-    has_roots = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_roots'").fetchone())
-    has_calls = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_v6_native_calls'").fetchone())
+    has_events = _has("events")
+    has_roots = _has("p0_roots")
+    has_decisions = _has("v6_decisions")
+    has_modules = _has("v62_modules")
+
+    # Exact task dispatch visibility at `as_of_seq` (`gx.native_input.assigned`).
+    dispatched_tasks = None
+    if has_events:
+        dispatched_tasks = set()
+        ev_sql = "SELECT payload_json FROM events WHERE run_id=? AND kind='gx.native_input.assigned'"
+        ev_params = [run_id]
+        if as_of_seq is not None:
+            ev_sql += " AND event_id<=?"
+            ev_params.append(int(as_of_seq))
+        for erow in conn.execute(ev_sql, ev_params):
+            try:
+                p = json.loads(erow["payload_json"] or "{}")
+            except Exception:
+                continue
+            tid = p.get("task_id")
+            if isinstance(tid, str) and tid:
+                dispatched_tasks.add(tid)
+
+    roots_by_task = defaultdict(list)
     if has_roots:
         for rrow in conn.execute(
             "SELECT task_id, thread_id, brief FROM p0_roots WHERE run_id=? ORDER BY rowid",
             (run_id,),
         ):
-            roots_by_task.setdefault(rrow["task_id"], []).append(dict(rrow))
+            tid = rrow["task_id"]
+            if dispatched_tasks is not None and tid not in dispatched_tasks:
+                continue
+            roots_by_task[tid].append(dict(rrow))
 
-    calls_by_thread = defaultdict(list)
-    if has_calls and has_roots:
-        threads = [r["thread_id"] for rs in roots_by_task.values() for r in rs if r.get("thread_id")]
-        if threads:
-            marks = ",".join("?" for _ in threads)
-            for crow in conn.execute(
-                f"SELECT thread_id, turn_id, request_json FROM p0_v6_native_calls WHERE thread_id IN ({marks}) ORDER BY rowid",
-                threads,
-            ):
-                try:
-                    req = json.loads(crow["request_json"] or "{}")
-                except Exception:
-                    continue
-                tname = req.get("tool") or req.get("name") or ""
-                if tname:
-                    calls_by_thread[crow["thread_id"]].append((crow["turn_id"], str(tname)))
+    # Committed decisions per task strictly `<= as_of_seq` (adopted / maintained only; never rejected).
+    actions_by_task = defaultdict(list)
+    if has_decisions:
+        for drow in conn.execute(
+            "SELECT task_id, decision_ref, request_json, receipt_json FROM v6_decisions WHERE run_id=? ORDER BY rowid",
+            (run_id,),
+        ):
+            try:
+                rec = json.loads(drow["receipt_json"] or "{}")
+                req = json.loads(drow["request_json"] or "{}")
+            except Exception:
+                continue
+            ev_id = rec.get("event_id")
+            if as_of_seq is not None and (type(ev_id) is not int or ev_id > int(as_of_seq)):
+                continue
+            if str(rec.get("outcome") or "").lower() not in ("adopted", "maintained"):
+                continue
+            dec = req.get("decision") if isinstance(req.get("decision"), dict) else req
+            if not isinstance(dec, dict):
+                continue
+            ops = [op for op in (dec.get("ops") or ()) if isinstance(op, dict)]
+            is_close = (
+                str(dec.get("mode") or "").lower() == "close"
+                or str(rec.get("mode") or "").lower() == "close"
+                or any(op.get("op") in ("close_goal", "close_run") for op in ops)
+            )
+            refs = {str(r) for r in (dec.get("evidence_refs") or ()) if isinstance(r, str) and r}
+            aliases = rec.get("aliases") if isinstance(rec.get("aliases"), dict) else {}
+            targets = set()
+            for op in ops:
+                for r in (op.get("evidence_refs") or ()):
+                    if isinstance(r, str) and r:
+                        refs.add(r)
+                for key in ("branch", "branch_id", "intent", "question_id"):
+                    val = op.get(key)
+                    if isinstance(val, str) and val:
+                        targets.add(aliases.get(val, val))
+                for raw_hr in (
+                    ([op["hypothesis_ref"]] if op.get("hypothesis_ref") is not None else [])
+                    + list(op.get("hypothesis_refs") or ())
+                ):
+                    try:
+                        hid, rev = object_envelope.parse_hypothesis_ref(raw_hr)
+                        targets.add(f"{hid}@{rev}")
+                    except Exception:
+                        pass
+            actions_by_task[drow["task_id"]].append({
+                "kind": "close" if is_close else "decision",
+                "refs": refs,
+                "targets": targets,
+            })
+
+    # Opened modules per parent_task_id strictly `<= as_of_seq`.
+    if has_modules:
+        mod_opened_ev = {}
+        if has_events:
+            msql = "SELECT subject_id, MIN(event_id) AS ev_id FROM events WHERE run_id=? AND kind='v62.module.opened'"
+            mparams = [run_id]
+            if as_of_seq is not None:
+                msql += " AND event_id<=?"
+                mparams.append(int(as_of_seq))
+            msql += " GROUP BY subject_id"
+            for mrow in conn.execute(msql, mparams):
+                mod_opened_ev[str(mrow["subject_id"])] = int(mrow["ev_id"])
+        for mrow in conn.execute(
+            "SELECT module_instance_id, parent_task_id, grant_json, snapshot_json FROM v62_modules WHERE run_id=? ORDER BY rowid",
+            (run_id,),
+        ):
+            mid = str(mrow["module_instance_id"])
+            if has_events and mid not in mod_opened_ev:
+                continue
+            try:
+                grant = json.loads(mrow["grant_json"] or "{}")
+                msnap = json.loads(mrow["snapshot_json"] or "{}")
+            except Exception:
+                grant, msnap = {}, {}
+            mrefs = {str(r) for r in (grant.get("input_refs") or ()) if isinstance(r, str) and r}
+            mtargets = set()
+            qid = (msnap.get("commission") or {}).get("question_id") if isinstance(msnap, dict) else None
+            if isinstance(qid, str) and qid:
+                mtargets.add(qid)
+            actions_by_task[mrow["parent_task_id"]].append({
+                "kind": "module",
+                "refs": mrefs,
+                "targets": mtargets,
+            })
 
     contexts_total = 0
     contexts_with_delta = 0
@@ -1349,6 +1453,7 @@ def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
     offers_delivered = 0
     offers_trimmed = 0
     traceable_adopted = 0
+    unresponded_offers = 0
     unknown_attribution = 0
     gen_by_kind = defaultdict(int)
     deliv_by_kind = defaultdict(int)
@@ -1363,8 +1468,12 @@ def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
         except Exception:
             continue
         snap_seq = snap.get("snapshot_head_seq")
-        if as_of_seq is not None and type(snap_seq) is int and snap_seq > int(as_of_seq):
-            continue
+        ev_cur = row["event_cursor"]
+        if as_of_seq is not None:
+            if type(snap_seq) is int and snap_seq > int(as_of_seq):
+                continue
+            if type(ev_cur) is int and ev_cur > int(as_of_seq):
+                continue
         seen_contexts.add(cref)
         contexts_total += 1
         dd = snap.get("decision_delta")
@@ -1379,44 +1488,60 @@ def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
             offers_generated += 1
             gen_by_kind[str(o.get("kind") or "unknown")] += 1
 
-        task_id = row["task_id"]
-        task_roots = roots_by_task.get(task_id, ()) if task_id else ()
-        if not gen_offers:
-            continue
-        if not task_roots:
-            unknown_attribution += len(gen_offers)
+        tid = row["task_id"]
+        dispatched_roots = roots_by_task.get(tid, ()) if tid else ()
+        if not gen_offers or not dispatched_roots:
+            # Context has no offers, or task has not yet been dispatched to a root at `as_of_seq`.
             continue
 
-        # Deduplicate per (context_ref, turn_id) across delivered roots for this context.
         delivered_here = []
         seen_deliv_keys = set()
-        turn_tools = set()
-        for rinfo in task_roots:
-            deliv_dd = _extract_delivered_delta(rinfo.get("brief"))
+        for rrow in dispatched_roots:
+            deliv_dd = _extract_delivered_delta(rrow.get("brief"))
             deliv_list = [o for o in ((deliv_dd or {}).get("generative_offers") or ()) if isinstance(o, dict)]
-            tid = rinfo.get("thread_id")
-            tcalls = calls_by_thread.get(tid, ())
-            first_turn = tcalls[0][0] if tcalls else (tid or "")
-            dkey = (cref, first_turn)
+            dkey = (cref, str(rrow.get("thread_id") or tid))
             if dkey in seen_deliv_keys:
                 continue
             seen_deliv_keys.add(dkey)
             delivered_here.extend(deliv_list)
-            for _turn_id, tname in tcalls:
-                turn_tools.add(tname)
 
         for o in delivered_here:
             offers_delivered += 1
             deliv_by_kind[str(o.get("kind") or "unknown")] += 1
-        trimmed_delta = max(0, len(gen_offers) - len(delivered_here))
-        offers_trimmed += trimmed_delta
+        offers_trimmed += max(0, len(gen_offers) - len(delivered_here))
 
-        if delivered_here:
-            action_tools = {"gx_decide_revision", "gx_open_module", "gx_close_run"}
-            if turn_tools & action_tools:
-                traceable_adopted += len(delivered_here)
+        if not delivered_here:
+            continue
+
+        task_actions = actions_by_task.get(tid, ())
+        if not task_actions:
+            unresponded_offers += len(delivered_here)
+            continue
+
+        for o in delivered_here:
+            okind = str(o.get("kind") or "")
+            orefs = {str(r) for r in (o.get("evidence_refs") or ()) if isinstance(r, str) and r}
+            otargets = {
+                str(x)
+                for x in [*(o.get("affected_hypothesis_ids") or ()), *(o.get("question_ids") or ())]
+                if isinstance(x, str) and x
+            }
+            matched = False
+            for act in task_actions:
+                if act["kind"] == "close":
+                    # Closing the run NEVER counts as adopting discriminate_or_expand; for adverse
+                    # reassessment, closeout counts ONLY when citing the offer's evidence_refs.
+                    if okind == "reassess_after_adverse_or_failure" and orefs and (act["refs"] & orefs):
+                        matched = True
+                        break
+                else:
+                    if (orefs and (act["refs"] & orefs)) or (otargets and (act["targets"] & otargets)):
+                        matched = True
+                        break
+            if matched:
+                traceable_adopted += 1
             else:
-                unknown_attribution += len(delivered_here)
+                unknown_attribution += 1
 
     return {
         "contexts_total": contexts_total,
@@ -1428,5 +1553,6 @@ def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
         "offers_delivered_by_kind": dict(sorted(deliv_by_kind.items())),
         "offers_trimmed_out": offers_trimmed,
         "traceable_adopted": traceable_adopted,
+        "unresponded_offers": unresponded_offers,
         "unknown_attribution": unknown_attribution,
     }

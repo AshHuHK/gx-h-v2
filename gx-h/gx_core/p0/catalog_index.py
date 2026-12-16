@@ -803,29 +803,33 @@ def _text(value):
     return ""
 
 
-def _words(query):
+def _words(query, *, mask_subsumed: bool = False):
     query = _fold(query)
     # Preserve raw folded phrases alongside embedded concepts so _match() can recognize
     # card-declared aliases and tags inside unsegmented Chinese questions.
     terms = re.findall(r"[^\W_]+(?:[-_.@][^\W_]+)*", query, flags=re.UNICODE)
     non_ascii_hits = [key for key in _ALIASES if not key.isascii() and key in query]
-    # Mask longer non-split compound aliases (e.g. "时间序列", "多序列比对") before emitting
-    # shorter substrings (e.g. "序列") so compound scientific terms do not leak unrelated aliases.
-    non_split_hits = sorted(
-        (key for key in non_ascii_hits if key not in _SPLIT_CONCEPT_KEYS),
-        key=len,
-        reverse=True,
-    )
-    embedded = []
-    for key in non_ascii_hits:
-        longer = [other for other in non_split_hits if len(other) > len(key) and key in other]
-        if longer:
-            masked = query
-            for other in longer:
-                masked = masked.replace(other, " ")
-            if key not in masked:
-                continue
-        embedded.append(key)
+    if mask_subsumed:
+        # For automatic brief context only, mask shorter substrings inside longer non-split
+        # compound aliases (e.g. "时间序列", "多序列比对") so compound concepts don't pollute context.
+        # Explicit user queries keep full recall and demote subsumed substrings in ranking only.
+        non_split_hits = sorted(
+            (key for key in non_ascii_hits if key not in _SPLIT_CONCEPT_KEYS),
+            key=len,
+            reverse=True,
+        )
+        embedded = []
+        for key in non_ascii_hits:
+            longer = [other for other in non_split_hits if len(other) > len(key) and key in other]
+            if longer:
+                masked = query
+                for other in longer:
+                    masked = masked.replace(other, " ")
+                if key not in masked:
+                    continue
+            embedded.append(key)
+    else:
+        embedded = non_ascii_hits
     if not query.isascii():
         for concept, prefix, suffix in _SPLIT_CONCEPTS:
             if any(prefix in term and suffix in term for term in terms):
@@ -849,7 +853,7 @@ def _context_words(context):
     for update in context.get("updates", ()):
         for message in update.get("researcher_messages", ()):
             values.extend([(message.get("finding") or {}).get("text"), message.get("gaps"), message.get("next_steps")])
-    words = _words(_text([*values, *role_parts]))
+    words = _words(_text([*values, *role_parts]), mask_subsumed=True)
     # Exclude bare numeric list-item digits ("1", "2", "3", "4") from automatic context ranking
     # without touching explicit user queries in `_words(query)`.
     return [w for w in words if not w.isdigit()]
@@ -951,10 +955,11 @@ def _whole_token_in(candidate: str, value: str) -> bool:
     return candidate in value
 
 
-def _match_score(row, fields, words, query_text, hits):
+def _match_score(row, fields, words, query_text, hits, *, weak_terms=()):
     """Tiered term score: exact model/method name > method aliases & capability tags > input roles > whole-token > loose substring."""
     if not words or not hits:
         return 0
+    weak_set = set(weak_terms) if weak_terms else set()
     q_norm = _fold(query_text).strip()
     id_tokens = _identifier_tokens(row)
     alias_phrases = set(_declared_phrases(row, ("aliases", "names")))
@@ -978,6 +983,9 @@ def _match_score(row, fields, words, query_text, hits):
         elif any(c in tag_phrases for c in q_candidates):
             score += 65
     for word, field in hits.items():
+        if word in weak_set:
+            score += 1
+            continue
         candidates = _ALIASES.get(word, (word,))
         generic = word in _GENERIC_TERMS
         field_val = fields.get(field, "")
@@ -1997,6 +2005,23 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         term for term in words
         if any(term != other and term in other for other in alias_words)
     }
+    non_split_subsumed = set()
+    q_folded = _fold(query_text)
+    non_split_aliases = sorted(
+        (term for term in alias_words if not term.isascii() and term not in _SPLIT_CONCEPT_KEYS),
+        key=len,
+        reverse=True,
+    )
+    for term in alias_words:
+        if term.isascii():
+            continue
+        longer = [other for other in non_split_aliases if len(other) > len(term) and term in other]
+        if longer:
+            masked = q_folded
+            for other in longer:
+                masked = masked.replace(other, " ")
+            if term not in masked:
+                non_split_subsumed.add(term)
     context_words = _context_words(context)
     candidates = []
     matched_before_view = []
@@ -2089,7 +2114,8 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         score_hits = matches
         if collection_match and subsumed_terms:
             score_hits = {term: field for term, field in matches.items() if term not in subsumed_terms}
-        match_score = _match_score(row, fields, words, query_text, score_hits)
+        match_score = _match_score(row, fields, words, query_text, score_hits, weak_terms=non_split_subsumed)
+        weak_only = bool(words and matches and non_split_subsumed and set(matches).issubset(non_split_subsumed))
         context_score = (
             _match_score(row, fields, context_words, "", context_matches)
             if (not words and context_words and context_matches)
@@ -2100,7 +2126,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         candidates.append({
             "row": row, "summary": summary, "exact": exact, "missing": missing,
             "domain_fit": domain_fit, "scope_priority": scope_priority, "usable_tier": usable_tier,
-            "alias_match": alias_match, "match_score": match_score, "matches": matches,
+            "alias_match": alias_match, "match_score": match_score, "weak_only": weak_only, "matches": matches,
             "collection_match": collection_match, "context_score": context_score,
             "context_matches": context_matches, "ver_order": ver_order, "family_key": family_key,
         })
@@ -2127,6 +2153,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             not item["exact"],
             len(item["missing"]),
             item["domain_fit"] == "unsupported",
+            item["weak_only"],
             not item["alias_match"],
             quarantined and not item["exact"],
         )

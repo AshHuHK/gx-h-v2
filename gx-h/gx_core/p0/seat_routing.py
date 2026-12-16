@@ -1956,6 +1956,23 @@ def fit_pinned_handoff_header(
                 break
     if omitted_hyp_count:
         data["omitted_hypotheses_count"] = omitted_hyp_count
+        while hyps and _json_bytes(data) > max_bytes:
+            extra_pop = hyps.pop()
+            omitted_hyp_count += 1
+            data["omitted_hypotheses_count"] = omitted_hyp_count
+            if isinstance(extra_pop, dict) and object_envelope._is_adverse_hypothesis(extra_pop, affected) and extra_pop.get("id"):
+                if extra_pop["id"] not in dropped_adverse_hids:
+                    dropped_adverse_hids.append(str(extra_pop["id"]))
+                    kept_adv = list(data.get("omitted_counterevidence_hypothesis_ids") or ())
+                    if len(kept_adv) < 8:
+                        kept_adv.append(str(extra_pop["id"]))
+                        data["omitted_counterevidence_hypothesis_ids"] = kept_adv
+                        if not hyps and _json_bytes(data) > max_bytes:
+                            kept_adv.pop()
+                            if kept_adv:
+                                data["omitted_counterevidence_hypothesis_ids"] = kept_adv
+                            else:
+                                data.pop("omitted_counterevidence_hypothesis_ids", None)
         if _json_bytes(data) > max_bytes:
             data.pop("omitted_hypotheses_count", None)
     return data

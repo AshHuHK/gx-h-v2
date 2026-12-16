@@ -1153,12 +1153,17 @@ def project_hypotheses_for_export(
     *,
     as_of_seq: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Read-only export projection of registered hypotheses and deduplicated evidence links.
+    """Read-only export projection of registered hypotheses, factual links, and directional assessments.
 
-    Preserves immutable revision history (`PROPOSED` etc.) and branch execution status separately
-    from derived evidence standing (never mutating hypothesis records on closeout).
+    Preserves immutable revision status (`PROPOSED` etc.), branch execution/verification counts,
+    contextual decision co-citations (`decision_context_refs`), direct targeted counterevidence
+    (`targeted_counterevidence_refs`), and directional assessments (`directional_assessments`)
+    strictly separately. Never upgrades decision co-citation or unoriented job verdicts into
+    support or refutation.
     """
-    from . import module_hierarchy
+    from ..jobs import verification as _verif
+    from . import module_hierarchy, v6_claims
+
     proj = project_hypotheses(conn, run_id, as_of_seq=as_of_seq, include_shared_branches=True)
     jobs_at, receipts_at, _nodes_at = run_jobs_and_receipts_at(conn, run_id, as_of_seq=as_of_seq)
 
@@ -1172,7 +1177,7 @@ def project_hypotheses_for_export(
         if jid in jobs_at:
             branch_jobs.setdefault(str(nrow["branch_id"]), []).append(jid)
 
-    # Collect visible counterevidence flags (direct hypothesis_ref links) at cursor.
+    # 1. Explicit counterevidence flags pointing directly at a specific (hypothesis_id, revision).
     flag_refs_all: set[str] = set()
     direct_ce_by_rev: dict[tuple[str, int], list[str]] = {}
     ce_sql = "SELECT event_id, subject_id, payload_json FROM events WHERE run_id=? AND kind=?"
@@ -1191,15 +1196,15 @@ def project_hypotheses_for_export(
             if isinstance(hr, Mapping) and hr.get("hypothesis_id") and type(hr.get("revision")) is int:
                 direct_ce_by_rev.setdefault((str(hr["hypothesis_id"]), int(hr["revision"])), []).append(fref)
 
-    # Deduplicated decision-mediated links: subsequent decisions citing an existing visible flag_ref
-    # in top-level evidence_refs alongside registering/referencing a hypothesis_ref or branch_id.
-    decision_ce_by_rev: dict[tuple[str, int], list[str]] = {}
-    decision_ce_by_branch: dict[str, list[str]] = {}
+    # 2. Contextual decision co-citations (strictly background context, NEVER refutation).
+    #    Op-level evidence_refs bind to that op's target; decision-level evidence_refs bind only
+    #    when the decision touches a single target branch/hypothesis (never sprayed across sibling branches).
+    context_flags_by_rev: dict[tuple[str, int], list[str]] = {}
+    context_flags_by_branch: dict[str, list[str]] = {}
     if flag_refs_all:
         from ..artifacts import ArtifactService
         assets = ArtifactService(conn)
-        dec_sql = "SELECT decision_ref, receipt_json FROM v6_decisions WHERE run_id=? ORDER BY rowid"
-        for drow in conn.execute(dec_sql, (run_id,)):
+        for drow in conn.execute("SELECT decision_ref, receipt_json FROM v6_decisions WHERE run_id=? ORDER BY rowid", (run_id,)):
             rec = json.loads(drow["receipt_json"] or "{}")
             ev_id = rec.get("event_id")
             if as_of_seq is not None and type(ev_id) is int and ev_id > int(as_of_seq):
@@ -1208,29 +1213,111 @@ def project_hypotheses_for_export(
                 dec_doc = assets.read_json(drow["decision_ref"])
             except Exception:
                 continue
-            cited_flags = [
+            top_flags = [
                 str(r) for r in (dec_doc.get("evidence_refs") or ())
                 if isinstance(r, str) and r in flag_refs_all
             ]
-            if not cited_flags:
-                continue
             aliases = rec.get("aliases") if isinstance(rec.get("aliases"), Mapping) else {}
+            touched_branches: set[str] = set()
+            touched_revs: set[tuple[str, int]] = set()
             for op in dec_doc.get("ops") or ():
                 if not isinstance(op, Mapping):
                     continue
                 br_raw = op.get("branch")
                 br_id = aliases.get(br_raw, br_raw) if isinstance(br_raw, str) else None
-                if isinstance(br_id, str) and br_id:
-                    decision_ce_by_branch.setdefault(br_id, []).extend(cited_flags)
+                op_revs: list[tuple[str, int]] = []
                 for raw_hr in (
                     ([op["hypothesis_ref"]] if op.get("hypothesis_ref") is not None else [])
                     + list(op.get("hypothesis_refs") or ())
                 ):
                     try:
-                        hid, rev = parse_hypothesis_ref(raw_hr)
-                        decision_ce_by_rev.setdefault((hid, rev), []).extend(cited_flags)
+                        op_revs.append(parse_hypothesis_ref(raw_hr))
                     except Exception:
                         pass
+                if isinstance(br_id, str) and br_id:
+                    touched_branches.add(br_id)
+                touched_revs.update(op_revs)
+                op_flags = [
+                    str(r) for r in (op.get("evidence_refs") or ())
+                    if isinstance(r, str) and r in flag_refs_all
+                ]
+                if op_flags:
+                    if isinstance(br_id, str) and br_id:
+                        context_flags_by_branch.setdefault(br_id, []).extend(op_flags)
+                    for rk_op in op_revs:
+                        context_flags_by_rev.setdefault(rk_op, []).extend(op_flags)
+            if top_flags and len(touched_branches) <= 1 and len(touched_revs) <= 1:
+                for br_id in touched_branches:
+                    context_flags_by_branch.setdefault(br_id, []).extend(top_flags)
+                for rk_op in touched_revs:
+                    context_flags_by_rev.setdefault(rk_op, []).extend(top_flags)
+
+    # 3. Directional assessments targeting a specific (hypothesis_id, revision) with explicit
+    #    direction and scope (from existing GX v6_claims / hypothesis_revisions maturity records).
+    assessments_by_rev: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    _VALID_DIRECTIONS = frozenset({"supported", "supports", "opposed", "contradicted", "refuted", "mixed", "undetermined"})
+
+    def _collect_directional(rk_target: tuple[str, int], claim_doc: Mapping[str, Any], *, ev_id: int | None = None) -> None:
+        mat = claim_doc.get("maturity") if isinstance(claim_doc.get("maturity"), Mapping) else {}
+        direction = str(mat.get("direction") or "").strip().lower()
+        if direction not in _VALID_DIRECTIONS:
+            return
+        reg = mat.get("registration") if isinstance(mat.get("registration"), Mapping) else {}
+        scope_val = claim_doc.get("scope") or claim_doc.get("decision_scope") or reg.get("prediction")
+        if not scope_val:
+            return
+        entry = {
+            "claim_revision_id": claim_doc.get("claim_revision_id") or f"{rk_target[0]}@{rk_target[1]}",
+            "direction": direction,
+            "stage": mat.get("stage"),
+            "scope": scope_val,
+            "supporting_refs": list(mat.get("supporting_refs") or ()),
+            "opposing_refs": list(mat.get("opposing_refs") or ()),
+            **({"event_id": ev_id} if ev_id is not None else {}),
+        }
+        assessments_by_rev.setdefault(rk_target, []).append(entry)
+
+    if _has_table(conn, "hypotheses") and _has_table(conn, "hypothesis_revisions"):
+        if as_of_seq is None:
+            claim_rows = conn.execute(
+                """SELECT h.hypothesis_id, r.revision, r.document_json, NULL AS ev_id
+                   FROM hypotheses h JOIN hypothesis_revisions r ON r.hypothesis_id=h.hypothesis_id
+                   WHERE h.run_id=? AND json_extract(r.document_json,'$.schema')=?
+                   ORDER BY r.rowid""",
+                (run_id, v6_claims.SCHEMA),
+            ).fetchall()
+        else:
+            claim_rows = conn.execute(
+                """SELECT h.hypothesis_id, r.revision, r.document_json, MAX(e.event_id) AS ev_id
+                   FROM hypotheses h JOIN hypothesis_revisions r ON r.hypothesis_id=h.hypothesis_id
+                   JOIN events e ON e.run_id=h.run_id AND e.subject_id=h.hypothesis_id
+                     AND e.new_revision=r.revision AND e.event_id<=?
+                   WHERE h.run_id=? AND json_extract(r.document_json,'$.schema')=?
+                   GROUP BY h.hypothesis_id, r.revision ORDER BY r.rowid""",
+                (int(as_of_seq), run_id, v6_claims.SCHEMA),
+            ).fetchall()
+        for crow in claim_rows:
+            cdoc = _loads(crow["document_json"], {})
+            if not isinstance(cdoc, Mapping):
+                continue
+            ev_id = int(crow["ev_id"]) if crow["ev_id"] is not None else None
+            self_rk = (str(crow["hypothesis_id"]), int(crow["revision"]))
+            targets: list[tuple[str, int]] = [self_rk]
+            for raw_ref in (
+                cdoc.get("hypothesis_ref"),
+                cdoc.get("target_hypothesis_ref"),
+                *(cdoc.get("hypothesis_refs") or ()),
+            ):
+                if raw_ref is None:
+                    continue
+                try:
+                    trk = parse_hypothesis_ref(raw_ref)
+                    if trk not in targets:
+                        targets.append(trk)
+                except Exception:
+                    pass
+            for trk in targets:
+                _collect_directional(trk, cdoc, ev_id=ev_id)
 
     br_by_rev: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for br in proj.get("branches", ()):
@@ -1249,13 +1336,20 @@ def project_hypotheses_for_export(
         branch_ids = [str(b["branch_id"]) for b in branches if b.get("branch_id")]
         branch_statuses = {str(b["branch_id"]): str(b.get("status") or "OPEN") for b in branches if b.get("branch_id")}
 
-        linked_ce: list[str] = list(direct_ce_by_rev.get(rk, ()))
-        linked_ce.extend(decision_ce_by_rev.get(rk, ()))
+        targeted_ce = list(dict.fromkeys(direct_ce_by_rev.get(rk, ())))
+        ctx_flags: list[str] = list(context_flags_by_rev.get(rk, ()))
         for bid in branch_ids:
-            linked_ce.extend(decision_ce_by_branch.get(bid, ()))
-        linked_ce = list(dict.fromkeys(linked_ce))
+            ctx_flags.extend(context_flags_by_branch.get(bid, ()))
+        decision_ctx_refs = list(dict.fromkeys(ctx_flags))
 
         ver_counts = {"VERIFIED": 0, "CONTRADICTED": 0, "UNASSESSED": 0, "NOT_APPLICABLE": 0, "RETRACTED": 0}
+        bucket_to_key = {
+            "verified": "VERIFIED",
+            "contradicted": "CONTRADICTED",
+            "unassessed": "UNASSESSED",
+            "not_applicable": "NOT_APPLICABLE",
+            "retracted": "RETRACTED",
+        }
         linked_job_ids: list[str] = []
         for bid in branch_ids:
             for jid in branch_jobs.get(bid, ()):
@@ -1265,28 +1359,28 @@ def project_hypotheses_for_export(
                 rinfo = receipts_at.get(jid)
                 if not rinfo:
                     continue
-                if rinfo.get("retracted"):
-                    ver_counts["RETRACTED"] += 1
-                else:
-                    v = str(rinfo.get("overall_scientific_verdict") or "")
-                    if v in ("VERIFIED", "BACKBONE_ONLY_VERIFIED"):
-                        ver_counts["VERIFIED"] += 1
-                    elif v in ("CONTRADICTED", "REJECTED"):
-                        ver_counts["CONTRADICTED"] += 1
-                    elif v == "UNASSESSED":
-                        ver_counts["UNASSESSED"] += 1
-                    elif v == "NOT_APPLICABLE":
-                        ver_counts["NOT_APPLICABLE"] += 1
+                bkey = bucket_to_key[_verif.verdict_bucket(
+                    str(rinfo.get("overall_scientific_verdict") or ""),
+                    retracted=bool(rinfo.get("retracted")),
+                )]
+                ver_counts[bkey] += 1
 
-        has_pos = ver_counts["VERIFIED"] > 0
-        has_neg = ver_counts["CONTRADICTED"] > 0 or bool(linked_ce)
-        if has_pos and has_neg:
-            standing = "mixed"
-        elif has_neg:
-            standing = "contradicted"
-        elif has_pos:
-            standing = "supported"
-        elif ver_counts["UNASSESSED"] > 0 or ver_counts["RETRACTED"] > 0:
+        dir_assessments = list(assessments_by_rev.get(rk, ()))
+        if dir_assessments:
+            dirs = {a["direction"] for a in dir_assessments}
+            has_pos = bool(dirs & {"supported", "supports"})
+            has_neg = bool(dirs & {"opposed", "contradicted", "refuted"})
+            if "mixed" in dirs or (has_pos and has_neg):
+                standing = "mixed"
+            elif has_neg:
+                standing = "contradicted"
+            elif has_pos:
+                standing = "supported"
+            else:
+                standing = "undetermined"
+        elif targeted_ce:
+            standing = "pending_review"
+        elif linked_job_ids or decision_ctx_refs:
             standing = "unassessed"
         else:
             standing = "no_linked_evidence"
@@ -1300,7 +1394,9 @@ def project_hypotheses_for_export(
             "branch_ids": branch_ids,
             "branch_statuses": branch_statuses,
             "linked_job_ids": linked_job_ids,
-            "linked_counterevidence_refs": linked_ce,
+            "targeted_counterevidence_refs": targeted_ce,
+            "decision_context_refs": decision_ctx_refs,
+            "directional_assessments": dir_assessments,
             "verification_counts": ver_counts,
             "derived_evidence_standing": standing,
         })

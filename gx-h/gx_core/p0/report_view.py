@@ -219,35 +219,28 @@ def build_execution_and_verification_layers(
         succeeded_count=sum(1 for j in jobs_list if j.status in ("SUCCEEDED", "REUSED")),
         failed_count=sum(1 for j in jobs_list if j.status in ("FAILED", "CANCELLED")),
     )
+    from ..jobs import verification as _verif
     divergent = any(
         (j := exec_by_job.get(r.job_id)) is not None
         and j.status in ("SUCCEEDED", "REUSED")
-        and (not r.retracted)
-        and r.overall_verdict in _DIVERGENT_VERDICTS
+        and _verif.verdict_bucket(r.overall_verdict, retracted=r.retracted) == "contradicted"
         for r in receipts_list
     )
-    recorded_in_exec = sum(1 for jid in exec_by_job if jid in verif_by_job)
-    unrecorded_in_exec = max(0, len(exec_by_job) - recorded_in_exec)
+    buckets = [_verif.verdict_bucket(r.overall_verdict, retracted=r.retracted) for r in receipts_list]
+    if exec_by_job:
+        recorded_in_exec = sum(1 for jid in exec_by_job if jid in verif_by_job)
+        unrecorded_in_exec = max(0, len(exec_by_job) - recorded_in_exec)
+    else:
+        recorded_in_exec = len(verif_by_job)
+        unrecorded_in_exec = 0
     verif_layer = VerificationLayer(
         receipts=receipts_list,
         scope_corrections=corrections_list,
-        verified_count=sum(
-            1 for r in receipts_list
-            if (not r.retracted) and r.overall_verdict in ("VERIFIED", "BACKBONE_ONLY_VERIFIED")
-        ),
-        contradicted_count=sum(
-            1 for r in receipts_list
-            if (not r.retracted) and r.overall_verdict in ("CONTRADICTED", "REJECTED")
-        ),
-        unassessed_count=sum(
-            1 for r in receipts_list
-            if (not r.retracted) and r.overall_verdict == "UNASSESSED"
-        ),
-        not_applicable_count=sum(
-            1 for r in receipts_list
-            if (not r.retracted) and r.overall_verdict == "NOT_APPLICABLE"
-        ),
-        retracted_count=sum(1 for r in receipts_list if r.retracted),
+        verified_count=sum(1 for b in buckets if b == "verified"),
+        contradicted_count=sum(1 for b in buckets if b == "contradicted"),
+        unassessed_count=sum(1 for b in buckets if b == "unassessed"),
+        not_applicable_count=sum(1 for b in buckets if b == "not_applicable"),
+        retracted_count=sum(1 for b in buckets if b == "retracted"),
         recorded_jobs_count=recorded_in_exec,
         unrecorded_jobs_count=unrecorded_in_exec,
         has_execution_verification_divergence=divergent,
@@ -299,7 +292,8 @@ def _project_execution_and_verification(
     from ..jobs import verification
     verif_by_job: dict[str, VerificationRecord] = {}
     has_sealed_verification_field = False
-    ordered_job_ids = list(job_entries.keys()) if job_entries else list(eval_by_job.keys())
+    has_jobs_list = isinstance(record.get("jobs"), list)
+    ordered_job_ids = list(job_entries.keys()) if has_jobs_list else list(eval_by_job.keys())
     for jid in ordered_job_ids:
         item = job_entries.get(jid)
         ev_rec = eval_by_job.get(jid)

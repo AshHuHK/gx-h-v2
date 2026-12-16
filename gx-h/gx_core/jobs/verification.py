@@ -450,6 +450,20 @@ def bind_published_cohort_refs(
     return out
 
 
+def verdict_bucket(overall_verdict: str, *, retracted: bool = False) -> str:
+    """Canonical 5-way verdict bucket preserving the original verdict string on records."""
+    if retracted:
+        return "retracted"
+    v = str(overall_verdict or "").upper()
+    if v in ("VERIFIED", "BACKBONE_ONLY_VERIFIED"):
+        return "verified"
+    if v in ("CONTRADICTED", "REJECTED"):
+        return "contradicted"
+    if v == "NOT_APPLICABLE":
+        return "not_applicable"
+    return "unassessed"
+
+
 @dataclass(frozen=True)
 class VerificationState:
     """Single canonical read-only verification state projected for one Job."""

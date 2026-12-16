@@ -311,11 +311,55 @@ class TestStep8ABlindFixes(unittest.TestCase):
         self.assertEqual(vl_t.unrecorded_jobs_count, 1)
         self.assertTrue(vl_t.has_execution_verification_divergence)
 
-        # Trap E: 0 jobs -> 0 recorded, 0 unrecorded.
-        el_0, vl_0 = report_view._project_execution_and_verification({"jobs": []})
+        # Trap E: Explicit jobs=[] + out-of-scope evaluation_record -> 0 recorded, 0 verified (NOT 1 verified!).
+        el_0, vl_0 = report_view._project_execution_and_verification({
+            "jobs": [],
+            "evidence_table": {
+                "evaluation_records": [
+                    {"job_id": "j_out", "scientific_receipt": {"overall_verdict": "VERIFIED", "receipt_artifact_ref": "gxa_o"}},
+                ],
+            },
+        })
         self.assertEqual(len(el_0.jobs), 0)
         self.assertEqual(vl_0.recorded_jobs_count, 0)
         self.assertEqual(vl_0.unrecorded_jobs_count, 0)
+        self.assertEqual(vl_0.verified_count, 0)
+        self.assertEqual(vl_0.receipts, [])
+
+        # Trap F: Legacy document without "jobs" key still reads evaluation_records cleanly.
+        _, vl_leg = report_view._project_execution_and_verification({
+            "evidence_table": {
+                "evaluation_records": [
+                    {"job_id": "j_leg", "scientific_receipt": {"overall_verdict": "VERIFIED", "receipt_artifact_ref": "gxa_l"}},
+                ],
+            },
+        })
+        self.assertEqual(vl_leg.recorded_jobs_count, 1)
+        self.assertEqual(vl_leg.verified_count, 1)
+
+        # Trap G: Valid NATIVE_EMPTY_COHORT verdict preserves original string AND sums cleanly into 5 buckets!
+        _, vl_nec = report_view._project_execution_and_verification({
+            "jobs": [
+                {
+                    "job_id": "j_nec",
+                    "capability": "rfd4-macrocycle-design@2",
+                    "status": "SUCCEEDED",
+                    "sci_verification_receipt": {
+                        "overall_scientific_verdict": "NATIVE_EMPTY_COHORT",
+                        "recorded_verdict": "NATIVE_EMPTY_COHORT",
+                        "retracted": False,
+                        "artifact_ref": "gxa_nec_1",
+                    },
+                }
+            ]
+        })
+        self.assertEqual(vl_nec.recorded_jobs_count, 1)
+        self.assertEqual(vl_nec.unassessed_count, 1)
+        self.assertEqual(vl_nec.receipts[0].overall_verdict, "NATIVE_EMPTY_COHORT")
+        self.assertEqual(
+            vl_nec.verified_count + vl_nec.contradicted_count + vl_nec.unassessed_count + vl_nec.not_applicable_count + vl_nec.retracted_count,
+            vl_nec.recorded_jobs_count,
+        )
 
         # 2. B2 verbatim conclusion/rationale deduplication + B4 compact 0-row endpoint_compact passing verify_export.
         range_spec_0 = {"endpoint_offset": 0, "returned_rows": 0, "view": "compact"}
@@ -684,7 +728,7 @@ class TestStep8ABlindFixes(unittest.TestCase):
         )
         self.assertEqual([h["id"] for h in sec_h2["active_hypotheses"]], ["cr2"])
 
-        # 2. Tight-byte fit_pinned_handoff_header(..., priority_ids=...) preserves omitted adverse IDs (Claude 7A B2).
+        # 2. Tight-byte fit_pinned_handoff_header(..., priority_ids=...) preserves BOTH omitted adverse IDs AND omitted_hypotheses_count (Claude 7A B2 + 8A §3).
         hdr = {
             "goal_version": 1,
             "snapshot_head_seq": 50,
@@ -695,10 +739,21 @@ class TestStep8ABlindFixes(unittest.TestCase):
             ],
         }
         fitted = seat_routing.fit_pinned_handoff_header(hdr, max_bytes=210, priority_ids=["hyp_c@1"])
-        self.assertLessEqual(len(json.dumps(fitted, ensure_ascii=False).encode("utf-8")), 210)
+        self.assertLessEqual(seat_routing._json_bytes(fitted), 210)
         kept_ids = {h["id"] for h in fitted.get("active_hypotheses") or ()}
         omitted_adv = set(fitted.get("omitted_counterevidence_hypothesis_ids") or ())
         self.assertIn("hyp_c@1", kept_ids | omitted_adv)
+
+        hyps_62 = [{"id": f"h_{i}", "status": "OPEN", "excerpt": "x"} for i in range(60)] + [
+            {"id": "h_refuted_1", "status": "REFUTED", "excerpt": "r"},
+            {"id": "h_affected_1", "status": "OPEN", "excerpt": "a"},
+        ]
+        fitted_500 = seat_routing.fit_pinned_handoff_header(
+            {"goal_version": 1, "active_hypotheses": hyps_62}, 500, priority_ids=["h_affected_1"]
+        )
+        self.assertLessEqual(seat_routing._json_bytes(fitted_500), 500)
+        self.assertEqual(fitted_500.get("omitted_counterevidence_hypothesis_ids"), ["h_affected_1", "h_refuted_1"])
+        self.assertGreater(int(fitted_500.get("omitted_hypotheses_count") or 0), 0)
 
         # 3. Cursor visibility filtering + real gx_flag_counterevidence(hypothesis_ref=...) validation.
         with tempfile.TemporaryDirectory() as td:
@@ -745,6 +800,49 @@ class TestStep8ABlindFixes(unittest.TestCase):
                 tid_h2 = v6_goal.ensure_task(study.conn, study.run_id)
                 self.assertIsNotNone(tid_h2)
                 lead_h2 = study.bind(tid_h2)
+                # Flag h1_ref during lead_h2's turn so the next task's frozen context visibly includes flag_ref_1!
+                h1_only = study.conn.execute(
+                    """SELECT h.hypothesis_id, r.revision FROM hypotheses h
+                       JOIN hypothesis_revisions r ON r.hypothesis_id=h.hypothesis_id
+                       WHERE h.run_id=? ORDER BY r.rowid LIMIT 1""",
+                    (study.run_id,),
+                ).fetchone()
+                h1_ref_pre = f"{h1_only['hypothesis_id']}@{h1_only['revision']}"
+                with self.assertRaises(ScopeDenied):
+                    study.call(
+                        lead_h2,
+                        "gx_flag_counterevidence",
+                        {
+                            "affected_object": "site_x",
+                            "summary": "bad ref",
+                            "source_refs": [study.materials[0]],
+                            "hypothesis_ref": "hyp_nonexistent@1",
+                        },
+                        "ws3-flag-bad",
+                    )
+                with self.assertRaises(SchemaInvalid):
+                    study.call(
+                        lead_h2,
+                        "gx_flag_counterevidence",
+                        {
+                            "affected_object": "site_x",
+                            "summary": "malformed ref",
+                            "source_refs": [study.materials[0]],
+                            "hypothesis_ref": "not-a-versioned-ref",
+                        },
+                        "ws3-flag-malformed",
+                    )
+                study.call(
+                    lead_h2,
+                    "gx_flag_counterevidence",
+                    {
+                        "affected_object": "site_x",
+                        "summary": "Synchronous reference contradicts H1 clock offset.",
+                        "source_refs": [study.materials[0]],
+                        "hypothesis_ref": h1_ref_pre,
+                    },
+                    "ws3-flag-1",
+                )
                 study.call(
                     lead_h2,
                     v6_native.DECIDE,
@@ -781,6 +879,7 @@ class TestStep8ABlindFixes(unittest.TestCase):
                 self.assertGreaterEqual(len(hyps), 2)
                 h1_ref = f"{hyps[0]['hypothesis_id']}@{hyps[0]['revision']}"
                 h2_ref = f"{hyps[1]['hypothesis_id']}@{hyps[1]['revision']}"
+                self.assertEqual(h1_ref, h1_ref_pre)
                 self.assertGreater(int(hyps[1]["event_id"]), before_h2_seq)
 
                 # Cursor visibility: at before_h2_seq, h2_ref does not exist yet so is absent AND cannot boost priority!
@@ -794,7 +893,6 @@ class TestStep8ABlindFixes(unittest.TestCase):
                 self.assertNotIn(h2_ref, [h["id"] for h in sec_early["active_hypotheses"]])
                 self.assertIn(h1_ref, [h["id"] for h in sec_early["active_hypotheses"]])
 
-                # gx_flag_counterevidence rejects nonexistent hypothesis_ref cleanly!
                 obs_ref2 = ArtifactService(study.conn).put(
                     run_id=study.run_id, content='{"pulse": 2}', kind="observation",
                     media_type="application/json", put_by="test", origin="INGEST",
@@ -803,49 +901,105 @@ class TestStep8ABlindFixes(unittest.TestCase):
                 tid_flag = v6_goal.ensure_task(study.conn, study.run_id)
                 self.assertIsNotNone(tid_flag)
                 lead_flag = study.bind(tid_flag)
-                # gx_flag_counterevidence rejects nonexistent (ScopeDenied) and malformed (SchemaInvalid) hypothesis_ref!
-                with self.assertRaises(ScopeDenied):
-                    study.call(
-                        lead_flag,
-                        "gx_flag_counterevidence",
-                        {
-                            "affected_object": "site_x",
-                            "summary": "bad ref",
-                            "source_refs": [study.materials[0]],
-                            "hypothesis_ref": "hyp_nonexistent@1",
-                        },
-                        "ws3-flag-bad",
-                    )
-                with self.assertRaises(SchemaInvalid):
-                    study.call(
-                        lead_flag,
-                        "gx_flag_counterevidence",
-                        {
-                            "affected_object": "site_x",
-                            "summary": "malformed ref",
-                            "source_refs": [study.materials[0]],
-                            "hypothesis_ref": "not-a-versioned-ref",
-                        },
-                        "ws3-flag-malformed",
-                    )
-
-                # Valid hypothesis_ref succeeds and propagates into substantive_counterevidence without inflating count!
-                study.call(
-                    lead_flag,
-                    "gx_flag_counterevidence",
-                    {
-                        "affected_object": "site_x",
-                        "summary": "Synchronous reference contradicts H1 clock offset.",
-                        "source_refs": [study.materials[0]],
-                        "hypothesis_ref": h1_ref,
-                    },
-                    "ws3-flag-1",
-                )
                 sub_ce = v62_reports.substantive_counterevidence(study.conn, study.run_id, scope="run", goal_version=1)
                 self.assertEqual(len(sub_ce), 1)
                 h1_id, h1_rev = h1_ref.split("@", 1)
                 self.assertEqual(sub_ce[0].get("hypothesis_refs"), [{"hypothesis_id": h1_id, "revision": int(h1_rev)}])
                 self.assertEqual(sub_ce[0].get("independent_source_count"), 1)
+                # Verify project_hypotheses_for_export separates targeted counterevidence from decision context
+                # AND tests Codex R01: (a) single decision opening 2 branches with a flag never sprays onto both;
+                # (b) explicit hypothesis_ref=h1_ref puts ONLY h1_ref in pending_review, NOT h2_ref;
+                # (c) same VERIFIED result with opposite directional assessments gives supported vs contradicted!
+                exp_h = {h["hypothesis_ref"]: h for h in object_envelope.project_hypotheses_for_export(study.conn, study.run_id)}
+                self.assertEqual(exp_h[h1_ref]["derived_evidence_standing"], "pending_review")
+                self.assertEqual(len(exp_h[h1_ref]["targeted_counterevidence_refs"]), 1)
+                self.assertEqual(exp_h[h2_ref]["derived_evidence_standing"], "no_linked_evidence")
+                self.assertEqual(exp_h[h2_ref]["targeted_counterevidence_refs"], [])
+
+                # Same decision opening TWO sibling branches while citing a flag in top-level evidence_refs
+                # MUST NOT spray the flag onto sibling branch b_sib2 (only targeted hypothesis_ref binds!).
+                flag_ref_1 = exp_h[h1_ref]["targeted_counterevidence_refs"][0]
+                study.call(
+                    lead_flag,
+                    v6_native.DECIDE,
+                    {
+                        "decision": {
+                            "rationale": "Open two sibling branches in one decision while referencing prior flag.",
+                            "evidence_refs": [study.materials[0], flag_ref_1],
+                            "ops": [
+                                {
+                                    "op": "open_branch",
+                                    "branch": "local:sib1",
+                                    "hypothesis": "Sibling H3a",
+                                    "alternative": "H3b",
+                                    "method_family": "timing",
+                                    "discriminating_observation": "check a",
+                                    "stop_condition": "done",
+                                    "budget_limits": {"job_submissions": 1, "cpu_seconds": 30},
+                                },
+                                {
+                                    "op": "open_branch",
+                                    "branch": "local:sib2",
+                                    "hypothesis": "Sibling H3b",
+                                    "alternative": "H3a",
+                                    "method_family": "timing",
+                                    "discriminating_observation": "check b",
+                                    "stop_condition": "done",
+                                    "budget_limits": {"job_submissions": 1, "cpu_seconds": 30},
+                                },
+                            ],
+                        }
+                    },
+                    "ws3-open-sibs",
+                )
+                exp_sib = object_envelope.project_hypotheses_for_export(study.conn, study.run_id)
+                sibs = [h for h in exp_sib if h["statement"] in ("Sibling H3a", "Sibling H3b")]
+                self.assertEqual(len(sibs), 2)
+                for sh in sibs:
+                    self.assertEqual(sh["targeted_counterevidence_refs"], [])
+                    self.assertEqual(sh["decision_context_refs"], [])
+                    self.assertEqual(sh["derived_evidence_standing"], "no_linked_evidence")
+
+                # Insert two opposite directional v6_claims assessments targeting h1_ref (opposed) & h2_ref (supported)
+                # for the SAME verified observation, plus verify unassessed hypothesis stays unassessed!
+                from gx_core.p0 import v6_claims
+                now_iso = "2026-12-16T00:00:00Z"
+                with store.transaction(study.conn):
+                    for cid, target_href, direction in (
+                        ("hyp_claim_sup", h2_ref, "supported"),
+                        ("hyp_claim_opp", h1_ref, "opposed"),
+                    ):
+                        cdoc = {
+                            "schema": v6_claims.SCHEMA,
+                            "hypothesis_id": cid,
+                            "claim_revision_id": f"{cid}@1",
+                            "hypothesis_ref": target_href,
+                            "statement": f"Directional assessment ({direction}) for {target_href}",
+                            "scope": {"site": "site_x", "observable": "delta_t"},
+                            "maturity": {
+                                "stage": "assessed",
+                                "direction": direction,
+                                "supporting_refs": [study.materials[0]] if direction == "supported" else [],
+                                "opposing_refs": [study.materials[0]] if direction == "opposed" else [],
+                            },
+                        }
+                        study.conn.execute(
+                            "INSERT INTO hypotheses(hypothesis_id, run_id, head_revision, created_by, created_at) VALUES(?,?,1,'lead',?)",
+                            (cid, study.run_id, now_iso),
+                        )
+                        study.conn.execute(
+                            "INSERT INTO hypothesis_revisions(hypothesis_id, revision, parent_revision, document_json, sha256, author_principal, created_at) VALUES(?,1,NULL,?,?,'lead',?)",
+                            (cid, json.dumps(cdoc), "a" * 64, now_iso),
+                        )
+                        store.append_event(
+                            study.conn, run_id=study.run_id, actor="lead", kind="v6.claim.adopted",
+                            subject_kind="hypothesis", subject_id=cid, new_revision=1, payload={},
+                        )
+                exp_dir = {h["hypothesis_ref"]: h for h in object_envelope.project_hypotheses_for_export(study.conn, study.run_id)}
+                self.assertEqual(exp_dir[h2_ref]["derived_evidence_standing"], "supported")
+                self.assertEqual(exp_dir[h1_ref]["derived_evidence_standing"], "contradicted")
+                self.assertEqual(len(exp_dir[h2_ref]["directional_assessments"]), 1)
+                self.assertEqual(len(exp_dir[h1_ref]["directional_assessments"]), 1)
 
         # 4. Honest v62_rounds semantics + deprecation target + trimmed-out delta telemetry without mutating DB.
         self.assertEqual(v62_rounds.LEGACY_ADVISORIES_DEPRECATION_TARGET, "step8/8b")
@@ -914,7 +1068,7 @@ class TestStep8ABlindFixes(unittest.TestCase):
             """
             CREATE TABLE v6_decision_tasks(task_id TEXT, run_id TEXT, scope TEXT, context_ref TEXT);
             CREATE TABLE research_contexts(run_id TEXT, context_ref TEXT, snapshot_json TEXT);
-            CREATE TABLE p0_v6_native_calls(thread_id TEXT, turn_id TEXT, request_json TEXT);
+            CREATE TABLE v6_decisions(run_id TEXT, task_id TEXT, decision_ref TEXT, request_json TEXT, receipt_json TEXT);
             CREATE TABLE p0_roots(run_id TEXT, task_id TEXT, thread_id TEXT, brief TEXT);
             """
         )
@@ -922,41 +1076,65 @@ class TestStep8ABlindFixes(unittest.TestCase):
         mem.execute("INSERT INTO research_contexts VALUES('r_tel', 'ctx1', ?)", (json.dumps(full_snap),))
         mem.execute("INSERT INTO v6_decision_tasks VALUES('t1', 'r_tel', 'run', 'ctx1')")
         mem.execute("INSERT INTO p0_roots VALUES('r_tel', 't1', 'th1', ?)", (json.dumps(pkt_trim),))
+        # Second context delivered WITH offer, but only a REJECTED draft exists -> MUST NOT count as adopted!
+        mem.execute("INSERT INTO research_contexts VALUES('r_tel', 'ctx2', ?)", (json.dumps(full_snap),))
+        mem.execute("INSERT INTO v6_decision_tasks VALUES('t2', 'r_tel', 'run', 'ctx2')")
+        mem.execute("INSERT INTO p0_roots VALUES('r_tel', 't2', 'th2', ?)", (json.dumps(full_snap),))
         mem.execute(
-            "INSERT INTO p0_v6_native_calls VALUES('th1', 'turn1', ?)",
-            (json.dumps({"tool": "gx_decide_revision"}),),
+            "INSERT INTO v6_decisions VALUES('r_tel', 't2', 'dec_rej', ?, ?)",
+            (
+                json.dumps({"decision": {"evidence_refs": ["gxa_1"], "ops": []}}),
+                json.dumps({"event_id": 10, "outcome": "rejected"}),
+            ),
         )
         tel_trim = v62_rounds.summarize_delta_telemetry(mem, "r_tel")
-        self.assertEqual(tel_trim["offers_generated"], 1)
-        self.assertEqual(tel_trim["offers_delivered"], 0)
+        self.assertEqual(tel_trim["offers_generated"], 2)
+        self.assertEqual(tel_trim["offers_delivered"], 1)
         self.assertEqual(tel_trim["offers_trimmed_out"], 1)
+        self.assertEqual(tel_trim["traceable_adopted"], 0)
+        self.assertEqual(tel_trim["unresponded_offers"], 1)
         # Verify research_contexts.snapshot_json remained completely unmutated!
         self.assertEqual(
             json.loads(mem.execute("SELECT snapshot_json FROM research_contexts WHERE context_ref='ctx1'").fetchone()[0]),
             full_snap,
         )
 
-        # Real Arm A & Arm B export hypothesis projection + read-only summarize_delta_telemetry.
+        # Real Arm A & Arm B export hypothesis projection + strict cursor-exact summarize_delta_telemetry (Codex R01 #1 & #2).
         if ARM_AB_DB.exists():
             conn = self.enterContext(closing(sqlite3.connect(f"file:{ARM_AB_DB}?mode=ro&immutable=1", uri=True)))
             conn.row_factory = sqlite3.Row
+            # Codex R01 #1: Arm A 211 -> 212 MUST NOT turn background motivation flag (event 59) into contradicted!
+            h_a211 = object_envelope.project_hypotheses_for_export(conn, ARM_A_RID, as_of_seq=211)
+            h_a212 = object_envelope.project_hypotheses_for_export(conn, ARM_A_RID, as_of_seq=212)
             hyps_a = object_envelope.project_hypotheses_for_export(conn, ARM_A_RID)
             hyps_b = object_envelope.project_hypotheses_for_export(conn, ARM_B_RID)
-            self.assertTrue(hyps_a)
-            self.assertTrue(hyps_b)
-            # Preserves raw PROPOSED status separately from derived_evidence_standing & branch_statuses!
+            self.assertEqual(h_a211[0]["derived_evidence_standing"], "no_linked_evidence")
+            self.assertEqual(h_a212[0]["derived_evidence_standing"], "unassessed")
+            self.assertEqual(h_a212[0]["targeted_counterevidence_refs"], [])
+            self.assertIn("gxa_01m9xxmfjc8s6hfwfd", h_a212[0]["decision_context_refs"])
+            self.assertEqual(h_a212[0]["linked_job_ids"], [])
+            # Preserves raw PROPOSED status separately from verification_counts & branch_statuses (no unoriented VERIFIED->supported jump).
             self.assertTrue(all(h["recorded_status"] == "PROPOSED" for h in hyps_a))
-            self.assertIn("contradicted", {h["derived_evidence_standing"] for h in hyps_a})
-            self.assertIn("supported", {h["derived_evidence_standing"] for h in hyps_b})
-            all_ce_refs_a = {r for h in hyps_a for r in h.get("linked_counterevidence_refs") or ()}
-            self.assertIn("gxa_01m9xxmfjc8s6hfwfd", all_ce_refs_a)
+            self.assertEqual(hyps_b[0]["verification_counts"]["VERIFIED"], 1)
+            self.assertEqual(hyps_b[0]["derived_evidence_standing"], "unassessed")
 
-            tel_a = v62_rounds.summarize_delta_telemetry(conn, ARM_A_RID)
-            tel_b = v62_rounds.summarize_delta_telemetry(conn, ARM_B_RID)
-            self.assertGreaterEqual(tel_a["contexts_with_delta"], 4)
-            self.assertGreaterEqual(tel_a["offers_generated"], 1)
-            self.assertEqual(tel_a["offers_delivered"], tel_a["offers_generated"] - tel_a["offers_trimmed_out"])
-            self.assertGreaterEqual(tel_b["offers_generated"], 2)
+            # Codex R01 #2: Strict cursor isolation in summarize_delta_telemetry (no pre-dispatch delivery / no closeout misattribution!).
+            tel_a83 = v62_rounds.summarize_delta_telemetry(conn, ARM_A_RID, as_of_seq=83)
+            tel_a87 = v62_rounds.summarize_delta_telemetry(conn, ARM_A_RID, as_of_seq=87)
+            tel_a160 = v62_rounds.summarize_delta_telemetry(conn, ARM_A_RID, as_of_seq=160)
+            self.assertEqual((tel_a83["offers_delivered"], tel_a83["traceable_adopted"]), (0, 0))
+            self.assertEqual((tel_a87["offers_delivered"], tel_a87["unresponded_offers"], tel_a87["traceable_adopted"]), (1, 1, 0))
+            self.assertEqual((tel_a160["offers_delivered"], tel_a160["traceable_adopted"]), (1, 1))
+
+            tel_b463 = v62_rounds.summarize_delta_telemetry(conn, ARM_B_RID, as_of_seq=463)
+            tel_b464 = v62_rounds.summarize_delta_telemetry(conn, ARM_B_RID, as_of_seq=464)
+            tel_b468 = v62_rounds.summarize_delta_telemetry(conn, ARM_B_RID, as_of_seq=468)
+            tel_b_end = v62_rounds.summarize_delta_telemetry(conn, ARM_B_RID)
+            self.assertEqual((tel_b463["offers_delivered"], tel_b463["traceable_adopted"]), (1, 1))
+            self.assertEqual((tel_b464["offers_delivered"], tel_b464["traceable_adopted"]), (1, 1))
+            self.assertEqual((tel_b468["offers_delivered"], tel_b468["unresponded_offers"], tel_b468["traceable_adopted"]), (2, 1, 1))
+            # Arm B's closing turn on discriminate_or_expand MUST count as unknown_attribution, NOT traceable_adopted!
+            self.assertEqual((tel_b_end["offers_delivered"], tel_b_end["traceable_adopted"], tel_b_end["unknown_attribution"]), (2, 1, 1))
 
     def test_05_ws4_aliases_read_with_catalog_ranking_and_tool_diagnostics(self):
         # 1. B5 _aliases structured reasons + public_field.
@@ -992,8 +1170,12 @@ class TestStep8ABlindFixes(unittest.TestCase):
         if ARM_AB_DB.exists():
             conn = self.enterContext(closing(sqlite3.connect(f"file:{ARM_AB_DB}?mode=ro&immutable=1", uri=True)))
             conn.row_factory = sqlite3.Row
-            diag_a = research_report._tool_call_diagnostics(conn, ARM_A_RID)
-            diag_b = research_report._tool_call_diagnostics(conn, ARM_B_RID)
+            diag_a_hist = research_report._tool_call_diagnostics(conn, ARM_A_RID, as_of_seq=100)
+            self.assertFalse(diag_a_hist["cursor_bounded"])
+            self.assertIsNone(diag_a_hist["total_errors"])
+            diag_a = research_report._tool_call_diagnostics(conn, ARM_A_RID, as_of_seq=327)
+            diag_b = research_report._tool_call_diagnostics(conn, ARM_B_RID, as_of_seq=513)
+            self.assertTrue(diag_a["cursor_bounded"])
             self.assertEqual(diag_a["total_errors"], 19)
             self.assertEqual(diag_a["stage_claim_failures"], 0)
             self.assertEqual(diag_a["read_source_errors"], 9)
@@ -1027,11 +1209,18 @@ class TestStep8ABlindFixes(unittest.TestCase):
             self.assertEqual(q_meter["items"][0]["reference"], "meter-energy-balance@1")
             self.assertEqual(q_meter["items"][1]["reference"], "meter-telemetry-ingest@1")
 
-            # Chinese compound "时间序列" matches meter-telemetry-ingest@1 without pulling in mpnn-sequence-design!
-            q_ts = catalog_index.query(conn, ARM_A_RID, brief, {"query": "时间序列", "limit": 10}, inputs)
-            ts_refs = [it["reference"] for it in q_ts["items"]]
-            self.assertIn("meter-telemetry-ingest@1", ts_refs)
-            self.assertFalse(any("mpnn-sequence-design" in r for r in ts_refs))
+            # Codex R01 #3: Chinese compound "时间序列" ranks meter-telemetry-ingest@1 #1 while keeping 100%
+            # full-pagination recall of all weaker "序列" fallback items (zero recall narrowing!).
+            ts_all_refs, ts_off = [], 0
+            while True:
+                q_ts = catalog_index.query(conn, ARM_A_RID, brief, {"query": "时间序列", "limit": 15, "offset": ts_off}, inputs)
+                ts_all_refs.extend(it["reference"] for it in q_ts["items"])
+                if q_ts["next_offset"] is None:
+                    break
+                ts_off = q_ts["next_offset"]
+            self.assertEqual(ts_all_refs[0], "meter-telemetry-ingest@1")
+            self.assertGreaterEqual(len(ts_all_refs), 60)
+            self.assertTrue(any("mpnn-sequence-design" in r for r in ts_all_refs[1:]))
 
             # Explicit version lookup & pagination integrity preserved.
             q_ver = catalog_index.query(conn, ARM_A_RID, brief, {"query": "colabfold-af2-fold@3", "limit": 5}, inputs)

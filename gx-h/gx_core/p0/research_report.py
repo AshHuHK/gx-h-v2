@@ -393,10 +393,31 @@ def export_policy_for_run(conn, rid):
     return str(val) if isinstance(val, str) and val else None
 
 
-def _tool_call_diagnostics(conn, rid):
-    """Summarize failed GX dynamic tool callbacks reusing response_attribution's contract."""
+def _tool_call_diagnostics(conn, rid, *, as_of_seq=None):
+    """Summarize failed GX dynamic tool callbacks reusing response_attribution's contract.
+
+    `p0_response_tools` carries no per-call event cursor; when `as_of_seq` precedes later
+    dispatched turns/decisions in `events`, report `cursor_bounded=False` with null counts
+    rather than leaking future-turn failures into a historical cursor export.
+    """
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_response_tools'").fetchone():
-        return {"total_errors": 0, "stage_claim_failures": 0, "read_source_errors": 0, "by_tool": {}}
+        return {"cursor_bounded": True, "scope": "run_total", "total_errors": 0, "stage_claim_failures": 0, "read_source_errors": 0, "by_tool": {}}
+    if as_of_seq is not None and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
+        last_ev = conn.execute(
+            """SELECT MAX(event_id) FROM events WHERE run_id=?
+               AND kind IN ('gx.native_input.assigned', 'v6.decision.committed', 'v62.module.opened', 'v624.decision.rejected')""",
+            (rid,),
+        ).fetchone()[0]
+        if last_ev is not None and int(as_of_seq) < int(last_ev):
+            return {
+                "cursor_bounded": False,
+                "scope": "unavailable_at_historical_cursor",
+                "reason": "p0_response_tools_has_no_event_cursor",
+                "total_errors": None,
+                "stage_claim_failures": None,
+                "read_source_errors": None,
+                "by_tool": {},
+            }
     columns = {r[1] for r in conn.execute("PRAGMA table_info(p0_response_tools)")}
     diagnostic_col = "diagnostic_json" if "diagnostic_json" in columns else "NULL"
     source_filter = "AND source IN ('GX', 'GX_UNLINKED')" if "source" in columns else ""
@@ -437,6 +458,8 @@ def _tool_call_diagnostics(conn, rid):
         elif tool == "gx_read_source":
             read_source_errors += 1
     return {
+        "cursor_bounded": True,
+        "scope": "run_total",
         "total_errors": total_errors,
         "stage_claim_failures": stage_claim_failures,
         "read_source_errors": read_source_errors,
@@ -494,7 +517,7 @@ def _build_view(conn, rid, directory, invocation, close, query, *, signoff_curso
         from . import object_envelope, v62_rounds
         result["hypotheses"] = object_envelope.project_hypotheses_for_export(conn, rid, as_of_seq=query.as_of_seq)
         result["decision_delta_summary"] = v62_rounds.summarize_delta_telemetry(conn, rid, as_of_seq=query.as_of_seq)
-        result["tool_call_diagnostics"] = _tool_call_diagnostics(conn, rid)
+        result["tool_call_diagnostics"] = _tool_call_diagnostics(conn, rid, as_of_seq=query.as_of_seq)
     if cer := final.get("closeout_evidence_record"):
         result["closeout_evidence_record"] = cer
         if isinstance(cer.get("execution_summary"), dict):

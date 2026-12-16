@@ -154,6 +154,27 @@ def cards(conn):
             conn.execute(f"SELECT reference,digest,definition_json FROM {recipe_archive.RECORDS} ORDER BY reference")]
 
 
+def _resolve_unique_producer(nid, ref, declared_deps, produced_map, *, allowed_nodes=None):
+    """Select the single unambiguous producer of `ref` for consumer `nid` using explicit `depends_on`."""
+    upstream = [
+        item
+        for item in produced_map.get(ref, ())
+        if (item[0] if isinstance(item, tuple) else item) != nid
+        and (allowed_nodes is None or (item[0] if isinstance(item, tuple) else item) in allowed_nodes)
+    ]
+    if not upstream:
+        return None, False
+    dep_set = set(declared_deps or ())
+    candidates = [
+        item
+        for item in upstream
+        if (item[0] if isinstance(item, tuple) else item) in dep_set
+    ] or upstream
+    if len(candidates) != 1:
+        return None, True
+    return candidates[0], False
+
+
 def prepare(conn, run_id, arguments, *, _candidate_mode: bool = False):
     if not isinstance(arguments, dict):
         raise SchemaInvalid("Recipe arguments must be an object", details={"field": "recipe", "reason": "invalid_parameter"})
@@ -267,21 +288,22 @@ def prepare(conn, run_id, arguments, *, _candidate_mode: bool = False):
                 selected.append({"input": key})
             elif edge.origin in ("authorized_lookup", "sibling_job_output"):
                 selected.append({"authorized_lookup": edge.role})
-            elif (upstream := [pair for pair in produced.get(ref, []) if pair[0] != nid]):
-                candidates = [pair for pair in upstream if pair[0] in spec["depends_on"]] or upstream
-                if len(candidates) != 1:
+            else:
+                producer, ambiguous = _resolve_unique_producer(nid, ref, spec["depends_on"], produced)
+                if ambiguous:
                     raise SchemaInvalid(
                         "A shared historical output needs an unambiguous producing dependency",
                         details={"field": "nodes", "reason": "ambiguous_recipe_producer"},
                     )
-                producer_id, name = candidates[0]
-                dependencies.add(node_slots[producer_id])
-                selected.append({"step": node_slots[producer_id], "output": name})
-            else:
-                raise SchemaInvalid(
-                    "Name each external input of the selected subgraph",
-                    details={"field": "inputs", "reason": "unnamed_external_input"},
-                )
+                if producer is not None:
+                    producer_id, name = producer
+                    dependencies.add(node_slots[producer_id])
+                    selected.append({"step": node_slots[producer_id], "output": name})
+                else:
+                    raise SchemaInvalid(
+                        "Name each external input of the selected subgraph",
+                        details={"field": "inputs", "reason": "unnamed_external_input"},
+                    )
         if any(row["nature"] not in portable_natures for row in outputs):
             raise SchemaInvalid("Cannot register a recipe with unverified scientific output provenance")
         steps.append({"slot": slot, "capability": spec["capability"], "method_digest": portable,
@@ -608,22 +630,35 @@ def visible_candidates(conn, run_id, *, as_of_seq: int | None = None, limit: int
                 produced_by.setdefault(out["artifact_ref"], []).append(nr["node_id"])
         if not node_specs:
             continue
-        # Build undirected connected components of data/dependency-linked nodes.
+        # Resolve directed data/dependency edges once using the shared unique-producer rule so
+        # connected grouping, topological ordering, and prepare() agree on shared/REUSED artifacts.
+        resolved_deps = {nid: set() for nid in node_specs}
         adj = {nid: set() for nid in node_specs}
         for nid, (_, sp, _) in node_specs.items():
-            for dep in sp.get("depends_on") or ():
-                if dep in node_specs:
+            declared_deps = sp.get("depends_on") or ()
+            for dep in declared_deps:
+                if dep in node_specs and dep != nid:
+                    resolved_deps[nid].add(dep)
                     adj[nid].add(dep)
                     adj[dep].add(nid)
             for edge in capability_contract.spec_input_edges(sp):
-                if edge.ref in node_specs:
+                if edge.ref in node_specs and edge.ref != nid:
+                    resolved_deps[nid].add(edge.ref)
                     adj[nid].add(edge.ref)
                     adj[edge.ref].add(nid)
                 else:
-                    for prod in produced_by.get(edge.ref, ()):
-                        if prod != nid and prod in node_specs:
-                            adj[nid].add(prod)
-                            adj[prod].add(nid)
+                    prod, ambiguous = _resolve_unique_producer(
+                        nid, edge.ref, declared_deps, produced_by, allowed_nodes=node_specs
+                    )
+                    if prod is not None:
+                        resolved_deps[nid].add(prod)
+                        adj[nid].add(prod)
+                        adj[prod].add(nid)
+                    elif ambiguous:
+                        for cand_prod in produced_by.get(edge.ref, ()):
+                            if cand_prod != nid and cand_prod in node_specs:
+                                adj[nid].add(cand_prod)
+                                adj[cand_prod].add(nid)
         visited = set()
         for start_nid in list(node_specs):
             if start_nid in visited:
@@ -645,25 +680,15 @@ def visible_candidates(conn, run_id, *, as_of_seq: int | None = None, limit: int
                 for nid in comp
                 for out in node_specs[nid][2]
             }
-            # Order component steps topologically (upstream producer -> downstream consumer)
-            # so candidate titles and canonical definitions match execution order and deduplicate cleanly.
+            # Order component steps topologically using the already-resolved unique producer edges
+            # (re-checked within comp_set) so shared/REUSED outputs never form false cycles.
             deps_map = {nid: set() for nid in comp}
             children_map = {nid: set() for nid in comp}
             for nid in comp:
-                sp_cur = node_specs[nid][1]
-                for dep in sp_cur.get("depends_on") or ():
+                for dep in resolved_deps[nid]:
                     if dep in comp_set and dep != nid:
                         deps_map[nid].add(dep)
                         children_map[dep].add(nid)
-                for edge in capability_contract.spec_input_edges(sp_cur):
-                    if edge.ref in comp_set and edge.ref != nid:
-                        deps_map[nid].add(edge.ref)
-                        children_map[edge.ref].add(nid)
-                    else:
-                        for prod in produced_by.get(edge.ref, ()):
-                            if prod in comp_set and prod != nid:
-                                deps_map[nid].add(prod)
-                                children_map[prod].add(nid)
             indeg = {nid: len(deps_map[nid]) for nid in comp}
             tie_key = lambda nid: (str(node_specs[nid][1].get("capability") or ""), nid)
             ready = sorted((nid for nid in comp if indeg[nid] == 0), key=tie_key)

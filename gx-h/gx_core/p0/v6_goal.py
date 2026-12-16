@@ -791,9 +791,17 @@ def _empty_branch_opening_wake_event(conn, rid, prior):
     dec_ev = receipt.get("event_id")
     if type(dec_ev) is not int:
         return None
+    from . import v624_operations
+
     request = store.loads(prior, "request_json")
     orig = request.get("original_decision")
-    if not isinstance(orig, dict) or "reconsider_when" in orig or "watches" in orig:
+    if not isinstance(orig, dict):
+        return None
+    try:
+        norm_orig = v624_operations.normalize_unambiguous_aliases(orig)
+    except Exception:
+        norm_orig = orig
+    if "reconsider_when" in norm_orig:
         return None
     ops = [
         item.get("spec")
@@ -2308,9 +2316,23 @@ def waiting_for(conn, rid):
         version = conn.execute("SELECT goal_version FROM v6_goals WHERE run_id=?", (rid,)).fetchone()[0]
         events = _events(conn, rid, prior["event_cursor"], prior_context=prior["context_ref"])
         watches = store.loads(prior, "receipt_json")["reconsider_when"]
+        open_branch_wake = _empty_branch_opening_wake_event(conn, rid, prior)
+        if open_branch_wake is not None:
+            from . import v6_decisions
+            ob_cursor = max(events[-1]["event_id"] if events else prior["event_cursor"], open_branch_wake)
+            ob_key = ids.sha256_of_obj([version, v6_decisions.head(conn, rid), ob_cursor])
+            if conn.execute(
+                "SELECT 1 FROM v6_decision_tasks WHERE run_id=? AND scope='run' AND event_key=?",
+                (rid, ob_key),
+            ).fetchone():
+                open_branch_wake = None
         if (_run_wakes(conn, rid, prior, events) or _branch_watch_hits(conn, rid, version, events)
+                or open_branch_wake is not None
                 or prior["survey_cursor"] is not None and catalog_survey.inventory_changed(conn, rid) and not capability_wait.all_parked(conn, rid)):
-            return {"kind": "research_event", "through_cursor": events[-1]["event_id"] if events else prior["event_cursor"],
+            cursor = events[-1]["event_id"] if events else prior["event_cursor"]
+            if open_branch_wake is not None and open_branch_wake > cursor:
+                cursor = open_branch_wake
+            return {"kind": "research_event", "through_cursor": cursor,
                     "decision_ref": prior["decision_ref"], "watches": watches, "continue_with": "gx-p0 run"}
         if waits := capability_wait.pending(conn, rid):
             return {"kind": capability_wait.WAITING, "intents": waits, "decision_ref": prior["decision_ref"],

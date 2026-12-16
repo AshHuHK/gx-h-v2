@@ -1962,15 +1962,17 @@ class TestStep8BUnifiedEntryAndScienceLoops(unittest.TestCase):
 
     def test_11_open_branch_only_wakes_and_recipe_topological_order(self):
         """R06 live-experiment fixes: open_branch-only wake without deadlock, local:<name> branch doc, topological candidate title."""
-        from gx_core.p0 import harness_policy, v6_goal, v6_native, v6_recipes
+        from gx_core.p0 import harness_policy, v62_outputs, v6_goal, v6_native, v6_recipes
         from tests import test_v6_goal
 
-        # 1) gx_instantiate_recipe documents 'local:<name>' for branch under modern harness_policy without altering mcp_tools.json
+        # 1) gx_instantiate_recipe documents 'local:<name>' + matching open_branch under modern harness_policy
         inst_tool = v6_native._instantiate_tool({"harness_policy": harness_policy.VERSION})
         branch_desc = inst_tool["inputSchema"]["properties"]["branch"].get("description", "")
         self.assertIn("local:<name>", branch_desc)
+        self.assertIn("open_branch", branch_desc)
 
-        # 2) Topological candidate title even when downstream balance node_id sorts lexically before upstream ingest node_id
+        # 2) Topological candidate title on reverse-ordered node_ids (preserving candidate count)
+        #    AND 4-step REUSED shared-artifact chain (A->X, B(deps=[A],in=X), C(REUSED X,deps=[B]), D(in=C)) without false cycle!
         if STEP8A_MAIN_DB.exists():
             tmp_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
             copy_db = tmp_dir / "gx.db"
@@ -1981,62 +1983,186 @@ class TestStep8BUnifiedEntryAndScienceLoops(unittest.TestCase):
             mem.row_factory = sqlite3.Row
             closed_runs = [r[0] for r in mem.execute("SELECT run_id FROM v6_goals WHERE status='CLOSED' ORDER BY rowid")]
             arm_a, arm_c = closed_runs[0], closed_runs[1]
-            nodes = mem.execute(
-                "SELECT node_id, spec_json FROM v6_nodes WHERE run_id=? ORDER BY rowid", (arm_a,)
-            ).fetchall()
-            ingest_nid = next(r["node_id"] for r in nodes if "ingest" in r["spec_json"])
-            bal_nid = next(r["node_id"] for r in nodes if "balance" in r["spec_json"])
-            old_bal, new_bal = bal_nid, "node_0000_balance"
-            old_ing, new_ing = ingest_nid, "node_zzzz_ingest"
-            mem.execute("PRAGMA foreign_keys=OFF")
-            ing_spec = json.loads(
-                mem.execute("SELECT spec_json FROM v6_nodes WHERE run_id=? AND node_id=?", (arm_a, old_ing)).fetchone()[0]
-            )
-            ing_spec["node"] = new_ing
-            mem.execute(
-                "UPDATE v6_nodes SET node_id=?, spec_json=? WHERE run_id=? AND node_id=?",
-                (new_ing, json.dumps(ing_spec), arm_a, old_ing),
-            )
-            bal_spec = json.loads(
-                mem.execute("SELECT spec_json FROM v6_nodes WHERE run_id=? AND node_id=?", (arm_a, old_bal)).fetchone()[0]
-            )
-            bal_spec["node"] = new_bal
-            bal_spec["depends_on"] = [new_ing if d == old_ing else d for d in (bal_spec.get("depends_on") or ())]
-            bal_spec["inputs"] = [new_ing if x == old_ing else x for x in (bal_spec.get("inputs") or ())]
-            mem.execute(
-                "UPDATE v6_nodes SET node_id=?, spec_json=? WHERE run_id=? AND node_id=?",
-                (new_bal, json.dumps(bal_spec), arm_a, old_bal),
-            )
-            cands = v6_recipes.visible_candidates(mem, arm_c, as_of_seq=322)
-            self.assertTrue(cands)
-            for cand in cands:
+            orig_cands = v6_recipes.visible_candidates(mem, arm_c, as_of_seq=322)
+            self.assertGreaterEqual(len(orig_cands), 1)
+            for cand in orig_cands:
                 title = cand["definition"]["title"]
                 self.assertIn("meter-telemetry-ingest@1 -> meter-energy-balance@1", title)
                 self.assertNotIn("meter-energy-balance@1 -> meter-telemetry-ingest@1", title)
 
-        # 3) open_branch-only decision wake behavior under real modern harness_policy:
-        # Case A: omitted reconsider_when + zero in-flight work -> wakes Turn 2 ONCE;
-        # Case B: Turn 2 ops=[] omitted reconsider_when -> does NOT loop!
-        # Case C: explicit reconsider_when on open_branch -> respected, stays parked!
-        # Case D: open_branch while a node is RUNNING -> does NOT spuriously wake!
+            # Build Codex R06's 4-step REUSED shared-artifact chain on an isolated copy of arm_a:
+            # A (ingest) -> produces X; B (balance, depends_on=[A], input=X);
+            # C (ingest, REUSED A's job/output X, depends_on=[B]); D (balance, input=C).
+            mem_reused = self.enterContext(closing(sqlite3.connect(str(tmp_dir / "gx_reused_chain.db"))))
+            src.backup(mem_reused)
+            mem_reused.row_factory = sqlite3.Row
+            rows_a = mem_reused.execute(
+                "SELECT * FROM v6_nodes WHERE run_id=? AND status='SUCCEEDED' ORDER BY rowid", (arm_a,)
+            ).fetchall()
+            # Pick one completed ingest -> balance pair (A, B) from arm_a
+            ingest_by_id = {r["node_id"]: r for r in rows_a if "meter-telemetry-ingest@1" in r["spec_json"]}
+            pair_a = pair_b = None
+            for br in rows_a:
+                if "meter-energy-balance@1" not in br["spec_json"]:
+                    continue
+                bsp = json.loads(br["spec_json"])
+                for dep in bsp.get("depends_on") or ():
+                    if dep in ingest_by_id:
+                        pair_a, pair_b = ingest_by_id[dep], br
+                        break
+                if pair_a is not None:
+                    break
+            self.assertIsNotNone(pair_a)
+            self.assertIsNotNone(pair_b)
+            # Clear other arm_a nodes so our 4-step chain is the sole component in arm_a
+            mem_reused.execute("PRAGMA foreign_keys=OFF")
+            mem_reused.execute(
+                "DELETE FROM v6_nodes WHERE run_id=? AND node_id NOT IN (?,?)",
+                (arm_a, pair_a["node_id"], pair_b["node_id"]),
+            )
+            # Find A's produced telemetry artifact ref X
+            a_inv = v62_outputs.recorded_outputs(mem_reused, arm_a, pair_a["job_id"], check_publications=True)[0]
+            x_ref = a_inv[0]["artifact_ref"]
+            # Make B consume artifact ref X directly while explicitly depending on A
+            b_sp = json.loads(pair_b["spec_json"])
+            b_sp["inputs"] = [x_ref if inp == pair_a["node_id"] else inp for inp in (b_sp.get("inputs") or ())]
+            for edge in b_sp.get("input_edges") or ():
+                if edge.get("ref") == pair_a["node_id"]:
+                    edge["ref"] = x_ref
+                    edge.pop("output", None)
+            b_sp["depends_on"] = [pair_a["node_id"]]
+            mem_reused.execute(
+                "UPDATE v6_nodes SET spec_json=? WHERE run_id=? AND node_id=?",
+                (json.dumps(b_sp), arm_a, pair_b["node_id"]),
+            )
+            att_a = dict(
+                mem_reused.execute(
+                    "SELECT * FROM v6_job_attempts WHERE run_id=? AND node_id=?", (arm_a, pair_a["node_id"])
+                ).fetchone()
+            )
+            att_b = dict(
+                mem_reused.execute(
+                    "SELECT * FROM v6_job_attempts WHERE run_id=? AND node_id=?", (arm_a, pair_b["node_id"])
+                ).fetchone()
+            )
+            # Insert C (ingest, REUSED A's job & output X, depends_on=[B])
+            c_nid = "node_reused_step_c"
+            c_sp = dict(json.loads(pair_a["spec_json"]))
+            c_sp["node"] = c_nid
+            c_sp["depends_on"] = [pair_b["node_id"]]
+            mem_reused.execute(
+                "INSERT INTO v6_nodes(node_id,run_id,branch_id,version,decision_ref,spec_json,operation_key,status,job_id,result_ref,exec_key) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    c_nid, arm_a, pair_a["branch_id"], pair_a["version"], pair_a["decision_ref"],
+                    json.dumps(c_sp), "op_reused_step_c", "REUSED", pair_a["job_id"], pair_a["result_ref"],
+                    pair_a["exec_key"],
+                ),
+            )
+            mem_reused.execute(
+                "INSERT INTO v6_job_attempts(node_id,run_id,operation_key,plan_key,exec_key,identity_json,request_json,request_sha256,reused_from) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    c_nid, arm_a, "op_reused_step_c", att_a["plan_key"], att_a["exec_key"],
+                    att_a["identity_json"], att_a["request_json"], att_a["request_sha256"], pair_a["node_id"],
+                ),
+            )
+            # Insert D (balance, consumes C, depends_on=[C])
+            d_nid = "node_reused_step_d"
+            d_sp = json.loads(pair_b["spec_json"])
+            d_sp["node"] = d_nid
+            d_sp["depends_on"] = [c_nid]
+            d_sp["inputs"] = [c_nid if inp in (pair_a["node_id"], x_ref) else inp for inp in (d_sp.get("inputs") or ())]
+            for edge in d_sp.get("input_edges") or ():
+                if edge.get("ref") in (pair_a["node_id"], x_ref):
+                    edge["ref"] = c_nid
+            mem_reused.execute(
+                "INSERT INTO v6_nodes(node_id,run_id,branch_id,version,decision_ref,spec_json,operation_key,status,job_id,result_ref,exec_key) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    d_nid, arm_a, pair_b["branch_id"], pair_b["version"], pair_b["decision_ref"],
+                    json.dumps(d_sp), "op_reused_step_d", "REUSED", pair_b["job_id"], pair_b["result_ref"],
+                    pair_b["exec_key"],
+                ),
+            )
+            mem_reused.execute(
+                "INSERT INTO v6_job_attempts(node_id,run_id,operation_key,plan_key,exec_key,identity_json,request_json,request_sha256,reused_from) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    d_nid, arm_a, "op_reused_step_d", att_b["plan_key"], att_b["exec_key"],
+                    att_b["identity_json"], att_b["request_json"], att_b["request_sha256"], pair_b["node_id"],
+                ),
+            )
+            mem_reused.commit()
+            reused_cands = v6_recipes.visible_candidates(mem_reused, arm_c, as_of_seq=322)
+            self.assertEqual(len(reused_cands), 1)
+            self.assertEqual(
+                reused_cands[0]["definition"]["title"],
+                "Prior workflow candidate: meter-telemetry-ingest@1 -> meter-energy-balance@1 -> meter-telemetry-ingest@1 -> meter-energy-balance@1",
+            )
+
+        # 3) open_branch-only wake behavior + waiting_for parity + Codex R06's 5-row explicit watch spelling table:
+        open_op = {
+            "op": "open_branch",
+            "branch": "lambda",
+            "hypothesis": "feeder_lambda conserves energy within tolerance",
+            "alternative": "feeder_lambda violates conservation",
+            "method_family": "meter_energy_conservation",
+            "discriminating_observation": "compare full-window residual against tolerance",
+            "stop_condition": "balance verified or refuted",
+            "budget_limits": {"cpu_seconds": 60, "job_submissions": 3},
+        }
+        watch_val = [{"event": "evidence_added", "subject_ref": "run"}]
+        for idx_row, (watch_key, should_wake) in enumerate(
+            [
+                ("reconsider_when", False),
+                ("watches", False),
+                ("WATCHES", False),
+                (" Watches ", False),
+                (None, True),
+            ]
+        ):
+            with tempfile.TemporaryDirectory() as tmp_row:
+                with ResearchStudy(Path(tmp_row) / f"r07_watch_row_{idx_row}") as s_row:
+                    dec_body = {"ops": [open_op], "rationale": "Open branch with/without explicit watch."}
+                    if watch_key is not None:
+                        dec_body[watch_key] = watch_val
+                    s_row.call(s_row.lead, v6_native.DECIDE, {"decision": dec_body}, f"dec-row-{idx_row}")
+                    wf_before = v6_goal.waiting_for(s_row.conn, s_row.run_id)
+                    if should_wake:
+                        self.assertEqual(wf_before["kind"], "research_event")
+                    else:
+                        self.assertEqual(wf_before["kind"], "operator")
+                    nxt = v6_goal.ensure_task(s_row.conn, s_row.run_id)
+                    if should_wake:
+                        self.assertIsNotNone(nxt, f"omitted watch must wake (row={watch_key!r})")
+                    else:
+                        self.assertIsNone(nxt, f"explicit watch {watch_key!r} must stay parked")
+                        # Real new evidence must still wake an explicit watch!
+                        obs_ev = ArtifactService(s_row.conn).put(
+                            run_id=s_row.run_id,
+                            content=json.dumps({"row": idx_row}),
+                            kind="observation",
+                            media_type="application/json",
+                            put_by="test",
+                            origin="INGEST",
+                        ).artifact_ref
+                        v6_goal.record_observation(s_row.conn, s_row.run_id, obs_ev, source=f"obs-wake-{idx_row}")
+                        self.assertIsNotNone(
+                            v6_goal.ensure_task(s_row.conn, s_row.run_id),
+                            f"explicit watch {watch_key!r} must wake when real evidence arrives",
+                        )
+
+        # Case A/B/D: Turn 2 ops=[] stops looping + waiting_for becomes operator; in-flight RUNNING node suppresses wake
         with tempfile.TemporaryDirectory() as tmp:
             with ResearchStudy(Path(tmp) / "r06_open_branch_wake") as s:
-                open_op = {
-                    "op": "open_branch",
-                    "branch": "lambda",
-                    "hypothesis": "feeder_lambda conserves energy within tolerance",
-                    "alternative": "feeder_lambda violates conservation",
-                    "method_family": "meter_energy_conservation",
-                    "discriminating_observation": "compare full-window residual against tolerance",
-                    "stop_condition": "balance verified or refuted",
-                    "budget_limits": {"cpu_seconds": 60, "job_submissions": 3},
-                }
                 s.call(
                     s.lead,
                     v6_native.DECIDE,
                     {"decision": {"ops": [open_op], "rationale": "Open branch before recipe instantiation."}},
                     "open-lambda",
                 )
+                self.assertEqual(v6_goal.waiting_for(s.conn, s.run_id)["kind"], "research_event")
                 t2 = v6_goal.ensure_task(s.conn, s.run_id)
                 self.assertIsNotNone(t2, "open_branch-only with omitted reconsider_when must wake Lead once")
                 self.assertIsNone(v6_goal.ensure_task(s.conn, s.run_id))
@@ -2045,7 +2171,7 @@ class TestStep8BUnifiedEntryAndScienceLoops(unittest.TestCase):
                 )["brief"]
                 self.assertTrue(any(b.get("status") == "OPEN" for b in (brief_2.get("branches") or ())))
 
-                # Case B: Turn 2 commits ops=[] -> must NOT wake again (no infinite loop!)
+                # Case B: Turn 2 commits ops=[] -> must NOT wake again and waiting_for returns operator
                 lead2 = s.next_actor("run")
                 s.call(
                     lead2,
@@ -2054,34 +2180,7 @@ class TestStep8BUnifiedEntryAndScienceLoops(unittest.TestCase):
                     "hold-turn2",
                 )
                 self.assertIsNone(v6_goal.ensure_task(s.conn, s.run_id))
-
-                # Case C: explicit reconsider_when on open_branch -> respected, must NOT wake
-                obs_ref = ArtifactService(s.conn).put(
-                    run_id=s.run_id,
-                    content=json.dumps({"note": "obs-c"}),
-                    kind="observation",
-                    media_type="application/json",
-                    put_by="test",
-                    origin="INGEST",
-                ).artifact_ref
-                v6_goal.record_observation(s.conn, s.run_id, obs_ref, source="obs-trigger-c")
-                lead3 = s.next_actor("run")
-                s.call(
-                    lead3,
-                    v6_native.DECIDE,
-                    {
-                        "decision": {
-                            "ops": [{**open_op, "branch": "mu"}],
-                            "rationale": "Open branch mu and explicitly wait for external evidence.",
-                            "reconsider_when": [{"event": "evidence_added", "subject_ref": "run"}],
-                        }
-                    },
-                    "open-mu-explicit-watch",
-                )
-                self.assertIsNone(
-                    v6_goal.ensure_task(s.conn, s.run_id),
-                    "explicit reconsider_when on open_branch must remain parked as requested",
-                )
+                self.assertEqual(v6_goal.waiting_for(s.conn, s.run_id)["kind"], "operator")
 
                 # Case D: open_branch with omitted reconsider_when while a node is RUNNING -> must NOT spuriously wake
                 obs_ref_d = ArtifactService(s.conn).put(

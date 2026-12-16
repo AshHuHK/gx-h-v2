@@ -255,7 +255,8 @@ def _instantiate_tool(packet):
             **branch_prop,
             "description": (
                 "Existing open branch_id to extend, or 'local:<name>' to open a new branch "
-                "together with the expanded steps in one gx_decide_revision call."
+                "together with the expanded steps (include a matching open_branch op in the same "
+                "gx_decide_revision call)."
             ),
         }
     spec["inputSchema"]["properties"]["adopt"] = {"type":"boolean","description":

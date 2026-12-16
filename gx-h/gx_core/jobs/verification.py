@@ -26,7 +26,15 @@ _RECEIPT_COLUMNS = {
     "receptor_mutation_count": "INTEGER NOT NULL DEFAULT 0", "operator_version": "TEXT NOT NULL",
     "summary_json": "TEXT NOT NULL", "recorded_at": "TEXT NOT NULL",
 }
-_RECEIPT_EVENT = "COALESCE(json_extract(summary_json, '$.settlement_event_id'), 0)"
+_RECEIPT_EVENT = (
+    "CASE WHEN json_valid(summary_json) AND json_type(summary_json)='object' "
+    "THEN CASE WHEN json_type(summary_json, '$.settlement_event_id') IS NULL "
+    "OR json_type(summary_json, '$.settlement_event_id')='null' THEN 0 "
+    "WHEN json_type(summary_json, '$.settlement_event_id')='integer' "
+    "THEN json_extract(summary_json, '$.settlement_event_id') "
+    "ELSE NULL END "
+    "ELSE NULL END"
+)
 
 _RETRACTION_QUERY_FACTORY: Callable[[sqlite3.Connection, str, int | None], Any] | None = None
 

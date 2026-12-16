@@ -1369,6 +1369,7 @@ def project_hypotheses_for_export(
                     "direction": direction,
                     "stage": "exploratory_relation",
                     "scope": scope_val.strip(),
+                    "evidence_refs": ev_list,
                     "supporting_refs": ev_list if direction == "supported" else [],
                     "opposing_refs": ev_list if direction == "opposed" else [],
                     **({"note": rel["note"]} if isinstance(rel.get("note"), str) and rel["note"].strip() else {}),

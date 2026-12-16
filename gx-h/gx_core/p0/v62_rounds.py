@@ -885,11 +885,17 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
     nodes_by_id = {n["node_id"]: n for n in all_nodes if n.get("node_id")}
     new_failed_nodes, new_succeeded_nodes, new_observations = [], [], []
     new_adverse_verifications = []
+    explicit_adverse_candidates = []
+    fallback_adverse_candidates = []
     seen_adverse_jobs: set[str] = set()
     changed_report_refs, changed_mids = set(), set()
 
     def _record_adverse_verification(*, ev_id, jid, nid, bid, verdict, rref, ev_refs):
         if bid and bid in redacted_module_branches:
+            return
+        raw_refs = [r for r in (ev_refs or ()) if isinstance(r, str) and r]
+        vis_ev_refs = _vis_refs(raw_refs)
+        if has_vis_field and raw_refs and not vis_ev_refs:
             return
         dedup_key = f"job:{jid}" if jid else (f"node:{nid}" if nid else None)
         if dedup_key and dedup_key in seen_adverse_jobs:
@@ -906,7 +912,7 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             **({"branch_id": bid} if bid else {}),
             **({"receipt_ref": rref} if rref else {}),
             "overall_verdict": verdict,
-            "evidence_refs": _vis_refs(ev_refs),
+            "evidence_refs": vis_ev_refs,
             "reason": f"Independent verification reported {verdict}; unaffected verified work remains reusable.",
         }
         changed_items.append(item)
@@ -968,15 +974,17 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
         elif ev == "v6.verification.adverse":
             verdict = str(ch.get("overall_verdict") or "")
             if _verif.verdict_bucket(verdict, retracted=bool(ch.get("retracted"))) == "contradicted":
-                _record_adverse_verification(
-                    ev_id=ev_id,
-                    jid=ch.get("job_id"),
-                    nid=ch.get("node_id"),
-                    bid=ch.get("branch_id"),
-                    verdict=verdict,
-                    rref=ch.get("receipt_ref"),
-                    ev_refs=ch.get("evidence_refs") or (),
-                )
+                nid = ch.get("node_id")
+                node_row = nodes_by_id.get(nid, {}) if nid else {}
+                explicit_adverse_candidates.append({
+                    "ev_id": ev_id,
+                    "jid": ch.get("job_id") or node_row.get("job_id"),
+                    "nid": nid,
+                    "bid": ch.get("branch_id") or node_row.get("branch_id"),
+                    "verdict": verdict,
+                    "rref": ch.get("receipt_ref"),
+                    "ev_refs": list(ch.get("evidence_refs") or ()),
+                })
         elif ev == "v6.node.settled":
             nid = ch.get("node_id") or ch.get("subject_ref") or ch.get("subject_id")
             if nid:
@@ -1011,15 +1019,15 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
                     )
                     verdict = str(ver.get("overall_scientific_verdict") or ver.get("overall_verdict") or "") if ver else ""
                     if verdict and _verif.verdict_bucket(verdict, retracted=bool(ver.get("retracted"))) == "contradicted":
-                        _record_adverse_verification(
-                            ev_id=ev_id,
-                            jid=ch.get("source_job_id") or ch.get("job_id") or node_row.get("job_id"),
-                            nid=nid,
-                            bid=bid,
-                            verdict=verdict,
-                            rref=ver.get("receipt_ref") or ver.get("artifact_ref"),
-                            ev_refs=[ref],
-                        )
+                        fallback_adverse_candidates.append({
+                            "ev_id": ev_id,
+                            "jid": ch.get("source_job_id") or ch.get("job_id") or node_row.get("job_id"),
+                            "nid": nid,
+                            "bid": bid,
+                            "verdict": verdict,
+                            "rref": ver.get("receipt_ref") or ver.get("artifact_ref"),
+                            "ev_refs": [ref] if ref else [],
+                        })
         elif ev == "v6.observation.added":
             item = {
                 "priority": 2, "kind": "observation_added", "event_id": ev_id,
@@ -1035,6 +1043,20 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             changed_mids.update(m for m in (ch.get("module_instance_ids") or ()) if isinstance(m, str))
             if isinstance(ch.get("module_instance_id"), str):
                 changed_mids.add(ch["module_instance_id"])
+
+    # Order-independent adverse verification resolution: valid, visible, non-retracted explicit
+    # `v6.verification.adverse` events always take precedence over `v6.node.settled` cold-read fallbacks
+    # for the same physical job/node (even when `v6.node.settled` precedes `v6.verification.adverse`).
+    for cand in sorted(
+        explicit_adverse_candidates,
+        key=lambda c: (-int(c["ev_id"] or 0), str(c["jid"] or ""), str(c["nid"] or "")),
+    ):
+        _record_adverse_verification(**cand)
+    for cand in sorted(
+        fallback_adverse_candidates,
+        key=lambda c: (-int(c["ev_id"] or 0), str(c["jid"] or ""), str(c["nid"] or "")),
+    ):
+        _record_adverse_verification(**cand)
 
     if through_cursor > base_cursor:
         # Evaluate each observation equivalence pair independently of loop order, then aggregate global flag.
@@ -1424,8 +1446,9 @@ def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
     # with `p0_root_deliveries` and frozen `tasks.input_json.brief` (NEVER relies on overwritten `p0_roots`).
     from . import root_delivery as _rd, v6_native as _v6n
     deliveries_by_task = defaultdict(list)
-    acked_receipts_at_cursor = set()
-    acked_threads_after_ev = defaultdict(list)
+    acked_receipts_at_cursor: dict[str, set[str]] = defaultdict(set)
+    acked_tasks_at_cursor: dict[tuple[str, str], list[int]] = defaultdict(list)
+    acked_turns_at_cursor: dict[tuple[str, str], list[int]] = defaultdict(list)
 
     if has_events:
         ev_cols = {r[1] for r in conn.execute("PRAGMA table_info(events)")}
@@ -1441,7 +1464,9 @@ def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
         ev_sql += " ORDER BY event_id ASC"
         assigned_rows = conn.execute(ev_sql, ev_params).fetchall()
 
-        # Immutable acknowledgment evidence strictly `<= as_of_seq` (never backfill future mutable `state`).
+        # Immutable acknowledgment evidence strictly `<= as_of_seq`, bound strictly by delivery
+        # receipt, task identity, or turn identity (never attributing another task's ACK on the
+        # same thread to an unacknowledged earlier delivery).
         if as_of_seq is not None:
             ack_rows = conn.execute(
                 """SELECT event_id, kind, actor, payload_json FROM events
@@ -1455,11 +1480,31 @@ def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
                     ap = json.loads(arow["payload_json"] or "{}")
                 except Exception:
                     ap = {}
-                if arow["kind"] == "v623.endpoints.received" and ap.get("observed_stage") == "TURN_ACKNOWLEDGED":
-                    if ap.get("receipt"):
-                        acked_receipts_at_cursor.add(str(ap["receipt"]))
-                if arow["actor"]:
-                    acked_threads_after_ev[str(arow["actor"])].append(int(arow["event_id"]))
+                if not isinstance(ap, dict):
+                    continue
+                aev = int(arow["event_id"])
+                aactor = str(arow["actor"] or "").strip()
+                kind = arow["kind"]
+                if kind == "v623.endpoints.received":
+                    if ap.get("observed_stage") != "TURN_ACKNOWLEDGED":
+                        continue
+                    if isinstance(ap.get("receipt"), str) and ap["receipt"]:
+                        acked_receipts_at_cursor[ap["receipt"]].add(aactor)
+                    if isinstance(ap.get("task_id"), str) and ap["task_id"]:
+                        acked_tasks_at_cursor[(aactor, ap["task_id"])].append(aev)
+                    if aactor and isinstance(ap.get("turn_id"), str) and ap["turn_id"]:
+                        acked_turns_at_cursor[(aactor, ap["turn_id"])].append(aev)
+                elif kind in ("gx.evidence.delivered", "v6.decision.committed"):
+                    if isinstance(ap.get("task_id"), str) and ap["task_id"]:
+                        acked_tasks_at_cursor[(aactor, ap["task_id"])].append(aev)
+                    if aactor and isinstance(ap.get("turn_id"), str) and ap["turn_id"]:
+                        acked_turns_at_cursor[(aactor, ap["turn_id"])].append(aev)
+                elif kind == "v62.module.opened":
+                    ptid = ap.get("parent_task_id")
+                    if isinstance(ptid, str) and ptid:
+                        acked_tasks_at_cursor[(aactor, ptid)].append(aev)
+                    if aactor and isinstance(ap.get("turn_id"), str) and ap["turn_id"]:
+                        acked_turns_at_cursor[(aactor, ap["turn_id"])].append(aev)
 
         delivery_map = {}
         if has_deliveries:
@@ -1510,10 +1555,20 @@ def summarize_delta_telemetry(conn, run_id, *, as_of_seq=None):
             if as_of_seq is None:
                 is_acked = bool(drow is not None and drow.get("state") == "acknowledged")
             else:
-                is_acked = bool(
-                    (deliv_key and deliv_key in acked_receipts_at_cursor)
-                    or any(a_ev >= ev_id for a_ev in acked_threads_after_ev.get(actor, ()))
+                rec_actors = acked_receipts_at_cursor.get(deliv_key, ()) if deliv_key else ()
+                receipt_acked = bool(rec_actors and (not actor or actor in rec_actors or "" in rec_actors))
+                task_acked = any(
+                    a_ev >= ev_id
+                    for a_ev in (
+                        *acked_tasks_at_cursor.get((actor, tid), ()),
+                        *(acked_tasks_at_cursor.get(("", tid), ()) if actor else ()),
+                    )
                 )
+                d_turn = str(drow.get("turn_id") or "").strip() if drow is not None else ""
+                turn_acked = bool(
+                    actor and d_turn and any(a_ev >= ev_id for a_ev in acked_turns_at_cursor.get((actor, d_turn), ()))
+                )
+                is_acked = bool(receipt_acked or task_acked or turn_acked)
             deliveries_by_task[tid].append({
                 "event_id": ev_id,
                 "delivery_event_id": deliv_key,

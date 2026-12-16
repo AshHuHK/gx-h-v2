@@ -836,6 +836,367 @@ class TestStep8BUnifiedEntryAndScienceLoops(unittest.TestCase):
                 self.assertEqual((status3, out3["code"], out3["field"], out3["reason"]),
                                  ("SCHEMA_INVALID", "SCHEMA_INVALID", "title", "unknown_tool_error"))
 
+    def test_07_r01_counterexamples_and_reasons_completeness(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        from gx_core.p0 import claim_feedback, root_delivery, v6_graph, v6_native
+
+        # 1) WS-1 bare-name ambiguity must be declaration-order independent; explicit local: works in both orders
+        for order in (("local: x", "local:x"), ("local:x", "local: x")):
+            raw_bare = {
+                "mode": "amend",
+                "rationale": "check bare ambiguity",
+                "evidence_refs": [],
+                "reconsider_when": [{"event": "node_settled", "subject_ref": "local:y"}],
+                "ops": [
+                    {
+                        "op": "add_node", "node": order[0], "branch": "branch_1", "capability": "c@1",
+                        "inputs": [], "parameters": {}, "depends_on": [], "question": "step A",
+                    },
+                    {
+                        "op": "add_node", "node": order[1], "branch": "branch_1", "capability": "c@1",
+                        "inputs": [], "parameters": {}, "depends_on": [], "question": "step B",
+                    },
+                    {
+                        "op": "add_node",
+                        "node": "local:y",
+                        "branch": "branch_1",
+                        "capability": "c@1",
+                        "inputs": ["x"],
+                        "depends_on": ["x"],
+                        "parameters": {"label": "x"},
+                        "question": "step Y",
+                    },
+                ],
+            }
+            snapshot_before = deepcopy(raw_bare)
+            with self.assertRaises(SchemaInvalid) as ctx:
+                v624_operations.prepare_shorthand(None, "run_1", raw_bare)
+            self.assertEqual(ctx.exception.details.get("reason"), "ambiguous_local_subject_name")
+            self.assertEqual(ctx.exception.details.get("field"), "ops[2].inputs[0]")
+            self.assertEqual(ctx.exception.details.get("options"), ["local: x", "local:x"])
+            self.assertEqual(raw_bare, snapshot_before)
+
+            # Ambiguous bare ref in depends_on (with explicit inputs) reports depends_on[0]
+            raw_dep = deepcopy(raw_bare)
+            raw_dep["ops"][2]["inputs"] = [order[0]]
+            with self.assertRaises(SchemaInvalid) as ctx_dep:
+                v624_operations.prepare_shorthand(None, "run_1", raw_dep)
+            self.assertEqual(ctx_dep.exception.details.get("reason"), "ambiguous_local_subject_name")
+            self.assertEqual(ctx_dep.exception.details.get("field"), "ops[2].depends_on[0]")
+            self.assertEqual(ctx_dep.exception.details.get("options"), ["local: x", "local:x"])
+
+            # Ambiguous bare ref in named dict inputs reports exact slot & public container
+            raw_named = deepcopy(raw_bare)
+            raw_named["ops"][2]["inputs"] = {"data": "x"}
+            raw_named["ops"][2]["depends_on"] = []
+            with self.assertRaises(SchemaInvalid) as ctx_named:
+                v624_operations.prepare_shorthand(None, "run_1", raw_named)
+            self.assertEqual(ctx_named.exception.details.get("reason"), "ambiguous_local_subject_name")
+            self.assertEqual(ctx_named.exception.details.get("field"), "ops[2].inputs.data")
+            self.assertEqual(ctx_named.exception.details.get("public_field"), "ops[2].inputs")
+
+            # Exact explicit local: references succeed in BOTH declaration orders and bind to the exact target
+            for chosen in ("local: x", "local:x"):
+                raw_explicit = deepcopy(raw_bare)
+                raw_explicit["ops"][2]["inputs"] = [chosen]
+                raw_explicit["ops"][2]["depends_on"] = [chosen]
+                orig_explicit = deepcopy(raw_explicit)
+                prepared = v624_operations.prepare_shorthand(None, "run_1", raw_explicit)
+                self.assertEqual(raw_explicit, orig_explicit)
+                self.assertEqual(prepared["ops"][2]["inputs"], [chosen])
+                self.assertEqual(prepared["ops"][2]["depends_on"], [chosen])
+                self.assertEqual(prepared["ops"][2]["parameters"], {"label": "x"})
+                v6_graph.validate_body(prepared, lead_routes=True)
+                aliases = v6_graph._aliases(prepared["ops"], "req_key_1")
+                self.assertNotEqual(aliases["local: x"], aliases["local:x"])
+                self.assertIn(chosen, aliases)
+
+        # 2) WS-0 inconclusive hypothesis_relations preserve evidence_refs without casting support/oppose votes
+        hconn = self.enterContext(closing(sqlite3.connect(":memory:")))
+        hconn.row_factory = sqlite3.Row
+        hconn.execute("CREATE TABLE events(event_id INTEGER PRIMARY KEY, run_id TEXT, kind TEXT, subject_id TEXT, payload_json TEXT)")
+        hconn.execute("CREATE TABLE v6_decisions(run_id TEXT, decision_ref TEXT, request_json TEXT, receipt_json TEXT)")
+        hconn.execute(
+            "INSERT INTO v6_decisions VALUES(?, ?, ?, ?)",
+            (
+                "r_inc",
+                "gxa_dec_2",
+                json.dumps({
+                    "decision": {
+                        "mode": "amend",
+                        "rationale": "inconclusive calibration",
+                        "hypothesis_relations": [{
+                            "hypothesis_ref": "hyp_1@1",
+                            "relation": "inconclusive",
+                            "evidence_refs": ["gxa_refA"],
+                            "scope": "calibration check",
+                        }],
+                    }
+                }),
+                json.dumps({"outcome": "adopted", "event_id": 2}),
+            ),
+        )
+        hconn.execute(
+            "INSERT INTO v6_decisions VALUES(?, ?, ?, ?)",
+            (
+                "r_inc",
+                "gxa_dec_3",
+                json.dumps({
+                    "decision": {
+                        "mode": "amend",
+                        "rationale": "supporting check",
+                        "hypothesis_relations": [{
+                            "hypothesis_ref": "hyp_1@1",
+                            "relation": "supports",
+                            "evidence_refs": ["gxa_refB"],
+                            "scope": "follow-up check",
+                        }],
+                    }
+                }),
+                json.dumps({"outcome": "adopted", "event_id": 3}),
+            ),
+        )
+        fake_proj = {
+            "structured_hypotheses": [{
+                "hypothesis_id": "hyp_1",
+                "head_revision": 1,
+                "document": {"status": "PROPOSED", "statement": "H1"},
+            }],
+            "pinned_revisions": [],
+            "branches": [],
+        }
+        with patch.object(object_envelope, "project_hypotheses", return_value=fake_proj):
+            # Before event 2: invisible
+            p1 = object_envelope.project_hypotheses_for_export(
+                hconn, "r_inc", as_of_seq=1,
+                run_facts=object_envelope.RunFactPack("r_inc", 1, {}, {}, {}, {}),
+            )
+            self.assertEqual(p1[0]["directional_assessments"], [])
+            self.assertEqual(p1[0]["derived_evidence_standing"], "no_linked_evidence")
+
+            # At event 2: inconclusive is visible, preserves evidence_refs=["gxa_refA"], empty support/oppose
+            p2 = object_envelope.project_hypotheses_for_export(
+                hconn, "r_inc", as_of_seq=2,
+                run_facts=object_envelope.RunFactPack("r_inc", 2, {}, {}, {}, {}),
+            )
+            self.assertEqual(p2[0]["derived_evidence_standing"], "undetermined")
+            self.assertEqual(len(p2[0]["directional_assessments"]), 1)
+            a2 = p2[0]["directional_assessments"][0]
+            self.assertEqual(a2["source"], "lead_decision_relation")
+            self.assertEqual(a2["direction"], "undetermined")
+            self.assertEqual(a2["evidence_refs"], ["gxa_refA"])
+            self.assertEqual(a2["supporting_refs"], [])
+            self.assertEqual(a2["opposing_refs"], [])
+
+            # At event 3: inconclusive does not conflict with supports; both preserve evidence_refs
+            p3 = object_envelope.project_hypotheses_for_export(
+                hconn, "r_inc", as_of_seq=3,
+                run_facts=object_envelope.RunFactPack("r_inc", 3, {}, {}, {}, {}),
+            )
+            self.assertEqual(p3[0]["derived_evidence_standing"], "supported")
+            self.assertEqual(len(p3[0]["directional_assessments"]), 2)
+            self.assertEqual(p3[0]["directional_assessments"][0]["evidence_refs"], ["gxa_refA"])
+            self.assertEqual(p3[0]["directional_assessments"][1]["evidence_refs"], ["gxa_refB"])
+            self.assertEqual(p3[0]["directional_assessments"][1]["supporting_refs"], ["gxa_refB"])
+
+        # 3) WS-3 explicit v6.verification.adverse must win over v6.node.settled cold-read fallback in BOTH orders
+        ev_settled = {
+            "event_id": 19,
+            "event": "v6.node.settled",
+            "node_id": "n1",
+            "job_id": "j1",
+            "branch_id": "b1",
+            "status": "SUCCEEDED",
+            "result_ref": "gxa_out",
+        }
+        ev_adverse = {
+            "event_id": 17,
+            "event": "v6.verification.adverse",
+            "job_id": "j1",
+            "node_id": "n1",
+            "branch_id": "b1",
+            "overall_verdict": "CONTRADICTED",
+            "receipt_ref": "gxa_rec",
+            "evidence_refs": ["gxa_out", "gxa_other"],
+        }
+        deltas_both_orders = []
+        for changes_seq in ([ev_settled, ev_adverse], [ev_adverse, ev_settled]):
+            snap_ord = {
+                "scope": "run",
+                "goal_version": 1,
+                "evidence_refs": ["gxa_out", "gxa_other"],
+                "branches": [{"branch_id": "b1", "status": "OPEN", "hypothesis": "H1"}],
+                "nodes": [{
+                    "node_id": "n1",
+                    "job_id": "j1",
+                    "branch_id": "b1",
+                    "status": "SUCCEEDED",
+                    "result_ref": "gxa_out",
+                    "verification": {"overall_verdict": "CONTRADICTED", "retracted": False},
+                }],
+                "trigger": {"since_cursor": 10, "through_cursor": 20, "changes": changes_seq},
+            }
+            d_ord = v62_rounds.decision_delta(snap_ord, since_cursor=10)
+            adv_items = [i for i in d_ord["changed_items"] if i["kind"] == "adverse_verification"]
+            self.assertEqual(len(adv_items), 1)
+            self.assertEqual(adv_items[0]["event_id"], 17)
+            self.assertEqual(adv_items[0]["evidence_refs"], ["gxa_out", "gxa_other"])
+            self.assertEqual(d_ord["generative_offers"][0]["evidence_refs"], ["gxa_out", "gxa_other"])
+            deltas_both_orders.append((adv_items[0], d_ord["generative_offers"][0]))
+        self.assertEqual(deltas_both_orders[0], deltas_both_orders[1])
+
+        # Invisible explicit adverse event must not mask visible fallback
+        snap_invis = {
+            "scope": "run",
+            "goal_version": 1,
+            "evidence_refs": ["gxa_out"],
+            "branches": [{"branch_id": "b1", "status": "OPEN", "hypothesis": "H1"}],
+            "nodes": [{
+                "node_id": "n1",
+                "job_id": "j1",
+                "branch_id": "b1",
+                "status": "SUCCEEDED",
+                "result_ref": "gxa_out",
+                "verification": {"overall_verdict": "CONTRADICTED", "retracted": False},
+            }],
+            "trigger": {
+                "since_cursor": 10,
+                "through_cursor": 20,
+                "changes": [ev_settled, {**ev_adverse, "evidence_refs": ["gxa_secret_unreleased"]}],
+            },
+        }
+        d_invis = v62_rounds.decision_delta(snap_invis, since_cursor=10)
+        adv_invis = [i for i in d_invis["changed_items"] if i["kind"] == "adverse_verification"]
+        self.assertEqual(len(adv_invis), 1)
+        self.assertEqual(adv_invis[0]["event_id"], 19)
+        self.assertEqual(adv_invis[0]["evidence_refs"], ["gxa_out"])
+
+        # 4) WS-3 malformed summary_json must be isolated at fixed cursors (including superseded path)
+        vconn = self.enterContext(closing(sqlite3.connect(":memory:")))
+        vconn.row_factory = sqlite3.Row
+        consumption_gate.ensure_tables(vconn)
+        vconn.execute(
+            "CREATE TABLE events(event_id INTEGER PRIMARY KEY, run_id TEXT, kind TEXT, subject_id TEXT, new_state TEXT, payload_json TEXT)"
+        )
+        vconn.executemany(
+            "INSERT INTO events VALUES(?, 'r_cur', ?, ?, ?, '{}')",
+            [
+                (1, "artifact.published", "gxa_r_bad", None),
+                (2, "artifact.published", "gxa_r_leg", None),
+                (3, "job.transition", "j_bad", "SUCCEEDED"),
+                (4, "job.transition", "j_legacy", "SUCCEEDED"),
+                (5, "artifact.published", "gxa_r_sup_old", None),
+                (6, "job.transition", "j_sup", "SUCCEEDED"),
+            ],
+        )
+        vconn.execute(
+            "INSERT INTO p0_sci_verification_receipts VALUES('j_bad','r_cur','cap@1','gxa_r_bad','s1','VERIFIED',1,0,0,'op1','not-json','2026-01-01')"
+        )
+        vconn.execute(
+            "INSERT INTO p0_sci_verification_receipts VALUES('j_nonobj','r_cur','cap@1','gxa_r_bad','s1b','VERIFIED',1,0,0,'op1','[]','2026-01-01')"
+        )
+        vconn.execute(
+            "INSERT INTO p0_sci_verification_receipts VALUES('j_legacy','r_cur','cap@1','gxa_r_leg','s2','CONTRADICTED',1,2,0,'op1','{}','2026-01-01')"
+        )
+        # Superseded path: latest row corrupt + one corrupt superseded row + one valid superseded row at seq=3
+        vconn.execute(
+            "INSERT INTO p0_sci_verification_receipts VALUES('j_sup','r_cur','cap@1','gxa_r_sup_old','s3','CONTRADICTED',1,0,0,'op1','corrupt-latest','2026-01-02')"
+        )
+        cols = ", ".join(verification._RECEIPT_COLUMNS)
+        vconn.execute(
+            f"INSERT INTO p0_sci_verification_receipts_superseded({cols}) VALUES('j_sup','r_cur','cap@1','gxa_r_sup_old','s3a','VERIFIED',1,0,0,'op1',?,'2026-01-01')",
+            (json.dumps({"settlement_event_id": 3}),),
+        )
+        vconn.execute(
+            f"INSERT INTO p0_sci_verification_receipts_superseded({cols}) VALUES('j_sup','r_cur','cap@1','gxa_r_sup_old','s3b','CONTRADICTED',1,0,0,'op1','not-json-sup','2026-01-01')"
+        )
+
+        # Current state (cursor=None): j_bad -> UNASSESSED, j_legacy -> CONTRADICTED
+        now_rec = evidence_audit_closeout._load_sci_receipts_by_job(vconn, "r_cur", through_event=None)
+        self.assertEqual(now_rec["j_bad"]["overall_verdict"], "UNASSESSED")
+        self.assertEqual(now_rec["j_legacy"]["overall_verdict"], "CONTRADICTED")
+
+        # Fixed cursor=4: NO OperationalError, j_legacy preserved, j_bad/j_nonobj NOT backfilled
+        st_4 = verification.project_run_verification_states(vconn, "r_cur", as_of_seq=4, check_retraction=False)
+        self.assertIn("j_legacy", st_4)
+        self.assertEqual(st_4["j_legacy"].overall_verdict, "CONTRADICTED")
+        self.assertNotIn("j_bad", st_4)
+        self.assertNotIn("j_nonobj", st_4)
+        rec_4 = evidence_audit_closeout._load_sci_receipts_by_job(vconn, "r_cur", through_event=4)
+        self.assertEqual(rec_4["j_legacy"]["overall_verdict"], "CONTRADICTED")
+        self.assertNotIn("j_bad", rec_4)
+
+        # Fixed cursor=6: j_sup recovers valid superseded row at seq=3 despite corrupt latest & corrupt superseded rows
+        st_6 = verification.project_run_verification_states(vconn, "r_cur", as_of_seq=6, check_retraction=False)
+        self.assertIn("j_sup", st_6)
+        self.assertEqual(st_6["j_sup"].overall_verdict, "VERIFIED")
+        self.assertEqual(st_6["j_sup"].settlement_event_id, 3)
+
+        # 5) WS-3 same-thread multi-task ACK isolation in summarize_delta_telemetry
+        tconn = self.enterContext(closing(sqlite3.connect(":memory:")))
+        tconn.row_factory = sqlite3.Row
+        tconn.execute("CREATE TABLE research_contexts(run_id TEXT, context_ref TEXT, snapshot_json TEXT, event_cursor INTEGER)")
+        tconn.execute("CREATE TABLE v6_decision_tasks(run_id TEXT, context_ref TEXT, task_id TEXT)")
+        tconn.execute("CREATE TABLE tasks(run_id TEXT, task_id TEXT, input_json TEXT)")
+        tconn.execute("CREATE TABLE events(event_id INTEGER PRIMARY KEY, run_id TEXT, kind TEXT, actor TEXT, subject_id TEXT, payload_json TEXT)")
+        tconn.execute("CREATE TABLE p0_root_deliveries(run_id TEXT, event_id TEXT, thread_id TEXT, text_sha256 TEXT, state TEXT, turn_id TEXT)")
+        offer_dd = {
+            "summary": {"has_actionable_delta": True},
+            "generative_offers": [{"kind": "reassess_after_adverse_or_failure", "evidence_refs": ["gxa_1"]}],
+        }
+        brief_t = {"scope": "run", "snapshot_head_seq": 1, "decision_delta": offer_dd}
+        brief_other = {"scope": "run", "snapshot_head_seq": 2, "decision_delta": {"summary": {}, "generative_offers": []}}
+        tconn.execute("INSERT INTO research_contexts VALUES('r_ack','ctx_1',?,1)", (json.dumps({"snapshot_head_seq": 1, "decision_delta": offer_dd}),))
+        tconn.execute("INSERT INTO v6_decision_tasks VALUES('r_ack','ctx_1','t')")
+        tconn.execute("INSERT INTO tasks VALUES('r_ack','t',?)", (json.dumps({"brief": brief_t}),))
+        tconn.execute("INSERT INTO tasks VALUES('r_ack','other',?)", (json.dumps({"brief": brief_other}),))
+        sha_t = root_delivery._digest(v6_native.PREFIX + ids.canonical_json(brief_t))
+        sha_o = root_delivery._digest(v6_native.PREFIX + ids.canonical_json(brief_other))
+        tconn.execute("INSERT INTO p0_root_deliveries VALUES('r_ack','d1','th_1',?,'sent',NULL)", (sha_t,))
+        tconn.execute("INSERT INTO p0_root_deliveries VALUES('r_ack','d2','th_1',?,'acknowledged','turn_2')", (sha_o,))
+        tconn.executemany(
+            "INSERT INTO events VALUES(?, 'r_ack', ?, 'th_1', ?, ?)",
+            [
+                (2, "gx.native_input.assigned", "d1", json.dumps({"task_id": "t"})),
+                (3, "gx.native_input.assigned", "d2", json.dumps({"task_id": "other"})),
+                (4, "v623.endpoints.received", "d2", json.dumps({"observed_stage": "TURN_ACKNOWLEDGED", "receipt": "d2"})),
+            ],
+        )
+        for cur in (2, 3, 4, None):
+            tel = v62_rounds.summarize_delta_telemetry(tconn, "r_ack", as_of_seq=cur)
+            self.assertEqual(tel["offers_dispatched"], 1, f"cursor={cur}")
+            self.assertEqual(tel["offers_acknowledged"], 0, f"cursor={cur} falsely attributed d2 ACK to t/d1")
+
+        # Now explicit ACK of d1 at seq=5 marks t/d1 acknowledged ONLY from cursor=5 onward
+        tconn.execute(
+            "INSERT INTO events VALUES(5, 'r_ack', 'v623.endpoints.received', 'th_1', 'd1', ?)",
+            (json.dumps({"observed_stage": "TURN_ACKNOWLEDGED", "receipt": "d1"}),),
+        )
+        self.assertEqual(v62_rounds.summarize_delta_telemetry(tconn, "r_ack", as_of_seq=4)["offers_acknowledged"], 0)
+        self.assertEqual(v62_rounds.summarize_delta_telemetry(tconn, "r_ack", as_of_seq=5)["offers_acknowledged"], 1)
+
+        # 6) Claude R01 non-blocking check: every Step 8B & claim_feedback reason token must be in _REASONS
+        expected_reasons = {
+            "missing_local_subject_name", "invalid_local_subject_name", "duplicate_local_subject_name",
+            "ambiguous_local_subject_name", "ambiguous_local_label", "unknown_hypothesis_ref",
+            "invalid_hypothesis_ref", "hypothesis_revision_not_visible", "hypothesis_revision_not_authorized",
+            "evidence_ref_not_visible", "json_requires_artifact_reader", "source_not_registered",
+            "unsupported_source_format", "proof_only_receipt", "artifact_not_authorized",
+            "endpoint_not_authorized", "recipe_not_found", "unnamed_external_input",
+            "ambiguous_recipe_producer", "unknown_tool_error",
+            *claim_feedback._HINTS.keys(),
+        }
+        missing = sorted(expected_reasons - set(response_attribution._REASONS))
+        self.assertEqual(missing, [], f"Unregistered reason tokens would silently fold to None: {missing}")
+        for rtok in sorted(expected_reasons):
+            diag = json.loads(response_attribution._diagnostic(
+                {"path": "roots", "code": "SCHEMA_INVALID", "details": {"reason": rtok, "field": "ops[0].inputs[0]"}},
+                "SCHEMA_INVALID",
+                {"ops": []},
+            ))
+            self.assertEqual(diag["reason"], rtok)
+
 
 if __name__ == "__main__":
     unittest.main()

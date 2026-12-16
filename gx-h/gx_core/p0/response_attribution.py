@@ -55,7 +55,7 @@ _REASONS = frozenset({
     "ambiguous_module_version", "module_id_required_with_version", "ambiguous_research_module",
     "module_not_granted", "invalid_module_id", "minimal_open_fields_missing",
     "missing_local_subject_name", "invalid_local_subject_name", "duplicate_local_subject_name",
-    "ambiguous_local_subject_name", "unknown_hypothesis_ref", "invalid_hypothesis_ref",
+    "ambiguous_local_subject_name", "ambiguous_local_label", "unknown_hypothesis_ref", "invalid_hypothesis_ref",
     "hypothesis_revision_not_visible", "hypothesis_revision_not_authorized", "evidence_ref_not_visible",
     "json_requires_artifact_reader", "source_not_registered", "unsupported_source_format",
     "proof_only_receipt", "artifact_not_authorized", "endpoint_not_authorized",
@@ -78,13 +78,14 @@ _DECLARED_TOP_FIELDS = frozenset({
 _FIELD = re.compile(
     r"(?:decision(?:\.(?:evidence_refs|hypothesis_relations(?:\[\d{1,5}\](?:\.(?:hypothesis_ref|relation|evidence_refs|scope|note))?)?))?"
     r"|mode|reconsider_when(?:\[\d{1,5}\]\.subject_ref)?"
+    r"|adopt_governing_versions(?:\[\d{1,5}\]\.(?:branch|branch_id))?"
     r"|module_id|module_version|question|expected_output|input_refs|operation_key|branch"
     r"|ref|offset|endpoint_offset|endpoint_view|source_ref|segment_id|start|query|kind|reference|limit"
     r"|title|nodes|inputs|recipe|recipe_id|version|digest|prefix|units|id_alignment|missing_values"
     r"|statement|scope|criteria|limitations|rationale|level|evidence_refs|hypothesis_refs(?:\[\d{1,5}\])?"
     r"|hypothesis_ref|previous_claim_ref|prediction|evidence_check|chain_pairs|claim|request_diagnostic_help"
     r"|before_topic_event|snapshot_head_seq|research_topic|refresh_topics"
-    r"|ops\[\d{1,5}\](?:\.(?:inputs|input_ports|parameters|capability|node|branch|hypothesis_ref|hypothesis_refs|intent|depends_on|budget_limits|op)"
+    r"|ops\[\d{1,5}\](?:\.(?:inputs|input_ports|parameters|capability|node|nodes|branch|hypothesis_ref|hypothesis_refs|intent|parent_intent|depends_on|budget_limits|op|evidence_gate\.producer_node|wake_condition\.subject_ref)"
     r"(?:\[\d{1,5}\])?)?)"
 )
 _DIAG_MAX_BYTES = 1024

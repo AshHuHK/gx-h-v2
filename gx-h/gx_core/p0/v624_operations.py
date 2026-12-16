@@ -384,9 +384,27 @@ def _resolve_draft_subject_names(conn, run_id, ops, body, _mut):
                 pass
 
     declared_locals: dict[str, tuple[str, int]] = {}
-    bare_by_kind: dict[str, dict[str, str]] = {"branch": {}, "node": {}, "intent": {}}
-    bare_all: dict[str, str] = {}
+    bare_by_kind: dict[str, dict[str, list[str]]] = {"branch": {}, "node": {}, "intent": {}}
+    bare_all: dict[str, list[str]] = {}
     reserved_names = _subject_names(ops)
+    mutated_decl = False
+
+    def _register_bare(kind: str, raw_key: str, target: str) -> None:
+        alias_key = raw_key.strip() if isinstance(raw_key, str) else ""
+        if (
+            not alias_key
+            or alias_key.startswith("local:")
+            or alias_key in _RESERVED_BARE_REFS
+            or _PERSISTED_ID_RE.match(alias_key)
+            or alias_key in existing_all
+        ):
+            return
+        bucket = bare_by_kind[kind].setdefault(alias_key, [])
+        if target not in bucket:
+            bucket.append(target)
+        all_bucket = bare_all.setdefault(alias_key, [])
+        if target not in all_bucket:
+            all_bucket.append(target)
 
     # Pass 1: validate & reserve explicit local: and unique bare subject declarations.
     for index, op in enumerate(ops):
@@ -417,9 +435,7 @@ def _resolve_draft_subject_names(conn, run_id, ops, body, _mut):
                 )
             declared_locals[val] = (key, index)
             reserved_names.add(val)
-            if tail not in _RESERVED_BARE_REFS and not _PERSISTED_ID_RE.match(tail) and tail not in existing_all:
-                bare_by_kind[key].setdefault(tail, val)
-                bare_all.setdefault(tail, val)
+            _register_bare(key, tail, val)
             continue
 
         # Bare subject name: refuse persisted-ID patterns, existing persisted IDs, or reserved 'run'.
@@ -437,45 +453,70 @@ def _resolve_draft_subject_names(conn, run_id, ops, body, _mut):
             )
         declared_locals[target] = (key, index)
         reserved_names.add(target)
-        bare_by_kind[key][val] = target
-        bare_by_kind[key][stripped] = target
-        bare_all[val] = target
-        bare_all[stripped] = target
+        _register_bare(key, stripped, target)
+        if slug != stripped:
+            _register_bare(key, slug, target)
         _mut()["ops"][index][key] = target
+        mutated_decl = True
 
     # Pass 2: assign omitted add_node.node aliases after all declared names are reserved.
-    cur_ops = _mut()["ops"] if bare_all else ops
+    cur_ops = _mut()["ops"] if mutated_decl else ops
     for index, op in enumerate(cur_ops):
         if isinstance(op, dict) and op.get("op") == "add_node" and "node" not in op:
             _mut()["ops"][index]["node"] = _alias(reserved_names, "measurement")
+            mutated_decl = True
 
-    # Pass 3: rewrite ONLY typed reference slots (never free text or parameters).
+    # Pass 3: rewrite ONLY typed reference slots when the normalized bare name maps uniquely;
+    # raise an explicit ambiguity error at the original reference slot when multiple declarations match.
+    # Exact explicit `local:...` references are never rewritten or treated as ambiguous.
     if not bare_all:
         return
-    mut = _mut()
     b_map = bare_by_kind["branch"]
     n_map = bare_by_kind["node"]
     i_map = bare_by_kind["intent"]
 
-    def _map_str(val, mapping):
-        return mapping.get(val, val) if isinstance(val, str) else val
+    def _resolve_ref(val, mapping, field, *, public_field=None):
+        if not isinstance(val, str):
+            return val
+        stripped_ref = val.strip()
+        if not stripped_ref or stripped_ref.startswith("local:") or stripped_ref in _RESERVED_BARE_REFS:
+            return val
+        targets = mapping.get(stripped_ref)
+        if not targets:
+            return val
+        if len(targets) > 1:
+            pub = public_field or field
+            raise SchemaInvalid(
+                f"Ambiguous bare local subject reference in {field}; specify an explicit local: identifier",
+                details={
+                    "field": field,
+                    "public_field": pub,
+                    "reason": "ambiguous_local_subject_name",
+                    "options": sorted(targets),
+                },
+            )
+        return targets[0]
 
-    def _map_node_inputs(raw_inputs):
+    def _map_node_inputs(raw_inputs, op_index):
         if isinstance(raw_inputs, list):
             changed = False
             out = []
-            for item in raw_inputs:
-                if isinstance(item, str) and item in n_map:
-                    out.append(n_map[item])
-                    changed = True
+            for j, item in enumerate(raw_inputs):
+                slot_field = f"ops[{op_index}].inputs[{j}]"
+                if isinstance(item, str):
+                    resolved = _resolve_ref(item, n_map, slot_field)
+                    out.append(resolved)
+                    changed = changed or (resolved != item)
                 elif isinstance(item, dict):
                     item_copy = dict(item)
                     item_changed = False
                     for rk in ("ref", "artifact_ref", "node", "id"):
                         rv = item_copy.get(rk)
-                        if isinstance(rv, str) and rv in n_map:
-                            item_copy[rk] = n_map[rv]
-                            item_changed = True
+                        if isinstance(rv, str):
+                            resolved = _resolve_ref(rv, n_map, slot_field)
+                            if resolved != rv:
+                                item_copy[rk] = resolved
+                                item_changed = True
                     out.append(item_copy if item_changed else item)
                     changed = changed or item_changed
                 else:
@@ -484,67 +525,108 @@ def _resolve_draft_subject_names(conn, run_id, ops, body, _mut):
         if isinstance(raw_inputs, dict):
             changed = False
             out_dict = {}
+            pub_inputs = f"ops[{op_index}].inputs"
             for role, val in raw_inputs.items():
-                if isinstance(val, str) and val in n_map:
-                    out_dict[role] = n_map[val]
-                    changed = True
-                elif isinstance(val, dict) and isinstance(val.get("ref"), str) and val["ref"] in n_map:
-                    out_dict[role] = {**val, "ref": n_map[val["ref"]]}
-                    changed = True
+                slot_field = f"ops[{op_index}].inputs.{role}"
+                if isinstance(val, str):
+                    resolved = _resolve_ref(val, n_map, slot_field, public_field=pub_inputs)
+                    out_dict[role] = resolved
+                    changed = changed or (resolved != val)
+                elif isinstance(val, dict) and isinstance(val.get("ref"), str):
+                    resolved = _resolve_ref(val["ref"], n_map, slot_field, public_field=pub_inputs)
+                    if resolved != val["ref"]:
+                        out_dict[role] = {**val, "ref": resolved}
+                        changed = True
+                    else:
+                        out_dict[role] = val
                 else:
                     out_dict[role] = val
             return out_dict if changed else raw_inputs
         return raw_inputs
 
-    for op in mut["ops"]:
+    scan_ops = _mut()["ops"] if mutated_decl else ops
+    for index, op in enumerate(scan_ops):
         if not isinstance(op, dict):
             continue
         op_name = op.get("op")
         if op_name == "add_node":
-            if b_map and isinstance(op.get("branch"), str) and op["branch"] in b_map:
-                op["branch"] = b_map[op["branch"]]
+            if b_map and isinstance(op.get("branch"), str):
+                resolved = _resolve_ref(op["branch"], b_map, f"ops[{index}].branch")
+                if resolved != op["branch"]:
+                    _mut()["ops"][index]["branch"] = resolved
             if n_map:
                 if "inputs" in op:
-                    op["inputs"] = _map_node_inputs(op["inputs"])
+                    new_inputs = _map_node_inputs(op["inputs"], index)
+                    if new_inputs is not op["inputs"]:
+                        _mut()["ops"][index]["inputs"] = new_inputs
                 if isinstance(op.get("depends_on"), list):
-                    op["depends_on"] = [_map_str(r, n_map) for r in op["depends_on"]]
+                    new_deps = [
+                        _resolve_ref(r, n_map, f"ops[{index}].depends_on[{j}]")
+                        for j, r in enumerate(op["depends_on"])
+                    ]
+                    if new_deps != op["depends_on"]:
+                        _mut()["ops"][index]["depends_on"] = new_deps
                 gate = op.get("evidence_gate")
-                if isinstance(gate, dict) and isinstance(gate.get("producer_node"), str) and gate["producer_node"] in n_map:
-                    gate["producer_node"] = n_map[gate["producer_node"]]
+                if isinstance(gate, dict) and isinstance(gate.get("producer_node"), str):
+                    resolved = _resolve_ref(
+                        gate["producer_node"], n_map, f"ops[{index}].evidence_gate.producer_node"
+                    )
+                    if resolved != gate["producer_node"]:
+                        _mut()["ops"][index]["evidence_gate"]["producer_node"] = resolved
         elif op_name == "stop_branch":
-            if b_map and isinstance(op.get("branch"), str) and op["branch"] in b_map:
-                op["branch"] = b_map[op["branch"]]
+            if b_map and isinstance(op.get("branch"), str):
+                resolved = _resolve_ref(op["branch"], b_map, f"ops[{index}].branch")
+                if resolved != op["branch"]:
+                    _mut()["ops"][index]["branch"] = resolved
         elif op_name == "cancel_node":
-            if n_map and isinstance(op.get("node"), str) and op["node"] in n_map:
-                op["node"] = n_map[op["node"]]
+            if n_map and isinstance(op.get("node"), str):
+                resolved = _resolve_ref(op["node"], n_map, f"ops[{index}].node")
+                if resolved != op["node"]:
+                    _mut()["ops"][index]["node"] = resolved
         elif op_name == "open_intent":
-            if i_map and isinstance(op.get("parent_intent"), str) and op["parent_intent"] in i_map:
-                op["parent_intent"] = i_map[op["parent_intent"]]
+            if i_map and isinstance(op.get("parent_intent"), str):
+                resolved = _resolve_ref(op["parent_intent"], i_map, f"ops[{index}].parent_intent")
+                if resolved != op["parent_intent"]:
+                    _mut()["ops"][index]["parent_intent"] = resolved
             wc = op.get("wake_condition")
-            if isinstance(wc, dict) and isinstance(wc.get("subject_ref"), str) and wc["subject_ref"] not in _RESERVED_BARE_REFS:
-                if wc["subject_ref"] in bare_all:
-                    wc["subject_ref"] = bare_all[wc["subject_ref"]]
+            if isinstance(wc, dict) and isinstance(wc.get("subject_ref"), str):
+                resolved = _resolve_ref(wc["subject_ref"], bare_all, f"ops[{index}].wake_condition.subject_ref")
+                if resolved != wc["subject_ref"]:
+                    _mut()["ops"][index]["wake_condition"]["subject_ref"] = resolved
         elif op_name == "bind_intent":
-            if i_map and isinstance(op.get("intent"), str) and op["intent"] in i_map:
-                op["intent"] = i_map[op["intent"]]
+            if i_map and isinstance(op.get("intent"), str):
+                resolved = _resolve_ref(op["intent"], i_map, f"ops[{index}].intent")
+                if resolved != op["intent"]:
+                    _mut()["ops"][index]["intent"] = resolved
             if n_map and isinstance(op.get("nodes"), list):
-                op["nodes"] = [_map_str(r, n_map) for r in op["nodes"]]
+                new_nodes = [
+                    _resolve_ref(r, n_map, f"ops[{index}].nodes[{j}]")
+                    for j, r in enumerate(op["nodes"])
+                ]
+                if new_nodes != op["nodes"]:
+                    _mut()["ops"][index]["nodes"] = new_nodes
         elif op_name in ("resolve_intent", "converge_intent", "reopen_intent", "wait_capability"):
-            if i_map and isinstance(op.get("intent"), str) and op["intent"] in i_map:
-                op["intent"] = i_map[op["intent"]]
+            if i_map and isinstance(op.get("intent"), str):
+                resolved = _resolve_ref(op["intent"], i_map, f"ops[{index}].intent")
+                if resolved != op["intent"]:
+                    _mut()["ops"][index]["intent"] = resolved
 
     if b_map:
-        for item in mut.get("adopt_governing_versions") or ():
+        for j, item in enumerate(body.get("adopt_governing_versions") or ()):
             if isinstance(item, dict):
                 for bk in ("branch", "branch_id"):
                     bv = item.get(bk)
-                    if isinstance(bv, str) and bv not in _RESERVED_BARE_REFS and bv in b_map:
-                        item[bk] = b_map[bv]
-    for w in mut.get("reconsider_when") or ():
+                    if isinstance(bv, str):
+                        resolved = _resolve_ref(bv, b_map, f"adopt_governing_versions[{j}].{bk}")
+                        if resolved != bv:
+                            _mut()["adopt_governing_versions"][j][bk] = resolved
+    for j, w in enumerate(body.get("reconsider_when") or ()):
         if isinstance(w, dict):
             sref = w.get("subject_ref")
-            if isinstance(sref, str) and sref not in _RESERVED_BARE_REFS and sref in bare_all:
-                w["subject_ref"] = bare_all[sref]
+            if isinstance(sref, str):
+                resolved = _resolve_ref(sref, bare_all, f"reconsider_when[{j}].subject_ref")
+                if resolved != sref:
+                    _mut()["reconsider_when"][j]["subject_ref"] = resolved
 
 
 def prepare_shorthand(

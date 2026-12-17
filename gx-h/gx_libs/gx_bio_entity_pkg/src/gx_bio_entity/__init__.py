@@ -81,6 +81,20 @@ from .lineage import (
     infer_architecture_family,
     is_non_orthogonal_status,
 )
+from .deposited_mmcif import (
+    ALTLOC_POLICY,
+    DEPOSITED_VIEW_SCHEMA,
+    DepositedChain,
+    DepositedConnection,
+    DepositedConnectionPartner,
+    DepositedEntryView,
+    DepositedPosition,
+    FieldValue,
+    SkippedRecord,
+    SourceLocation,
+    load_deposited_mmcif,
+    runtime_observation_payload,
+)
 
 __all__ = [
     "VERSION",
@@ -140,4 +154,16 @@ __all__ = [
     "has_unknown_generator_in_lineage",
     "is_non_orthogonal_status",
     "check_orthogonality",
+    "DEPOSITED_VIEW_SCHEMA",
+    "ALTLOC_POLICY",
+    "SourceLocation",
+    "FieldValue",
+    "SkippedRecord",
+    "DepositedPosition",
+    "DepositedChain",
+    "DepositedConnectionPartner",
+    "DepositedConnection",
+    "DepositedEntryView",
+    "load_deposited_mmcif",
+    "runtime_observation_payload",
 ]

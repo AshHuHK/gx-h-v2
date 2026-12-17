@@ -1602,6 +1602,11 @@ def project_evidence_layers(
             eligible_member_count=int(rinfo.get("eligible_member_count") or 0),
             blocked_member_count=int(rinfo.get("blocked_member_count") or 0),
             retracted=bool(rinfo.get("retracted")),
+            observations_summary=(
+                rinfo.get("observations_summary")
+                if isinstance(rinfo.get("observations_summary"), Mapping)
+                else None
+            ),
         )
         for jid, rinfo in receipts_at.items()
     }

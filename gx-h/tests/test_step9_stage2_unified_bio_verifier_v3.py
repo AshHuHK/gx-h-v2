@@ -255,13 +255,21 @@ class TestStep9Stage2UnifiedBioVerifierV3(unittest.TestCase):
         inputs_env = json.loads(conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()[0])["inputs"]
         brief_run = {"run_id": run_id, "scope": "run", "materials": []}
 
+        def _signed_card_text(detail: dict) -> str:
+            spec = detail.get("spec") if isinstance(detail.get("spec"), dict) else {}
+            method = spec.get("method") if isinstance(spec.get("method"), dict) else {}
+            mech = str(method.get("mechanism") or "")
+            lim = str(spec.get("limitations") or "")
+            self.assertTrue(mech or lim, f"Expected signed method_card mechanism/limitations in detail.spec: {detail}")
+            return mech + "\n" + lim
+
         # View 1: Lead first-selectable (NOT granted yet -> status == 'selectable')
         for cap, tokens in _MIGRATED_CAPS_AND_TOKENS.items():
             detail = catalog_index.query(conn, run_id, brief_run, {"kind": "method", "reference": cap}, inputs_env)
             self.assertEqual(detail.get("status"), "selectable", (cap, detail.get("status")))
-            text_blob = json.dumps(detail, ensure_ascii=False)
+            card_text = _signed_card_text(detail)
             for tok in tokens:
-                self.assertIn(tok, text_blob, f"View 1 (first-selectable) missing {tok!r} on {cap}")
+                self.assertIn(tok, card_text, f"View 1 (first-selectable) missing {tok!r} in signed method_card of {cap}")
 
         # View 2: Lead granted (scope == 'run' -> status == 'available', hits active[key] branch)
         from gx_core.capabilities import environments as cap_envs
@@ -299,9 +307,9 @@ class TestStep9Stage2UnifiedBioVerifierV3(unittest.TestCase):
         for cap, tokens in _MIGRATED_CAPS_AND_TOKENS.items():
             detail = catalog_index.query(conn, run2_id, brief_run2, {"kind": "method", "reference": cap}, inputs_env2)
             self.assertEqual(detail.get("status"), "available", (cap, detail.get("status")))
-            text_blob = json.dumps(detail, ensure_ascii=False)
+            card_text = _signed_card_text(detail)
             for tok in tokens:
-                self.assertIn(tok, text_blob, f"View 2 (Lead granted) missing {tok!r} on {cap}")
+                self.assertIn(tok, card_text, f"View 2 (Lead granted) missing {tok!r} in signed method_card of {cap}")
 
         # View 3: Real opened Research Module (granted == True and scope == 'module:...' -> hits static card branch!)
         from gx_core.p0 import v62_modules
@@ -328,43 +336,73 @@ class TestStep9Stage2UnifiedBioVerifierV3(unittest.TestCase):
         for cap, tokens in _MIGRATED_CAPS_AND_TOKENS.items():
             detail = catalog_index.query(conn, run2_id, brief_sub, {"kind": "method", "reference": cap}, inputs_env2)
             self.assertEqual(detail.get("status"), "available", (cap, detail.get("status")))
-            text_blob = json.dumps(detail, ensure_ascii=False)
+            card_text = _signed_card_text(detail)
             for tok in tokens:
-                self.assertIn(tok, text_blob, f"View 3 (Module granted) missing {tok!r} on {cap}")
+                self.assertIn(tok, card_text, f"View 3 (Module granted) missing {tok!r} in signed method_card of {cap}")
 
-        # Non-bio domain-neutral multi-representation observations_summary round-trip through consumption_gate + verification
-        f_json = stage / "feeder_alpha.json"
-        f_csv = stage / "feeder_alpha.csv"
-        f_dup1 = stage / "feeder_beta_a.json"
-        f_dup2 = stage / "feeder_beta_b.json"
-        f_json.write_text('{"feeder":"alpha","delta_kwh":0.0}\n', encoding="utf-8")
-        f_csv.write_text("feeder,delta_kwh\nalpha,0.5\n", encoding="utf-8")
-        same_bytes = b'{"feeder":"beta","delta_kwh":0.0}\n'
-        f_dup1.write_bytes(same_bytes)
-        f_dup2.write_bytes(same_bytes)
-        staged_nonbio = {
-            "feeder_alpha.json": (f_json, _sha256_bytes(f_json.read_bytes())),
-            "feeder_alpha.csv": (f_csv, _sha256_bytes(f_csv.read_bytes())),
-            "feeder_beta_a.json": (f_dup1, _sha256_bytes(same_bytes)),
-            "feeder_beta_b.json": (f_dup2, _sha256_bytes(same_bytes)),
-        }
-        nonbio_summary = {
-            "observed_unit_count": 3,  # alpha (1 obs, 2 formats) + beta_a + beta_b (2 distinct IDs)
-            "artifact_count": 4,
-            "representation_discrepancy_count": 1,
-            "representation_discrepancies": [
-                {"group_key": "feeder_alpha", "field": "delta_kwh", "values_by_output": {"feeder_alpha.json": 0.0, "feeder_alpha.csv": 0.5}}
-            ],
-            "identical_byte_collision_count": 1,
-            "identical_byte_collisions": [
-                {"sha256": _sha256_bytes(same_bytes), "group_keys": ["feeder_beta_a", "feeder_beta_b"], "output_names": ["feeder_beta_a.json", "feeder_beta_b.json"]}
-            ],
-            "independence_unproven": True,
-            "independence_unproven_count": 2,
-            "independence_unproven_groups": ["feeder_beta_a", "feeder_beta_b"],
-        }
+        # Non-bio domain-neutral multi-representation observations_summary:
+        # 1) Data-driven meter verifier callback (strictly provider-side, zero host grouping rules)
+        #    recomputes unit counts, cross-format discrepancies, identical-byte collisions, and
+        #    unproven independence directly from actual staged files + optional provenance manifest.
+        import csv
+        from gx_core.p0 import object_envelope, report_view
+
+        def _parse_meter_delta(path: Path) -> float:
+            if path.suffix.lower() == ".json":
+                return float(json.loads(path.read_text(encoding="utf-8"))["delta_kwh"])
+            with path.open("r", encoding="utf-8", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+            return float(rows[0]["delta_kwh"])
 
         def _nonbio_eval(**kw):
+            staged_files = kw["staged_files"]
+            manifest_entry = staged_files.get("series_manifest.json")
+            groups: list[tuple[str, list[str], bool]] = []
+            if manifest_entry is not None:
+                mdoc = json.loads(Path(manifest_entry[0]).read_text(encoding="utf-8"))
+                for item in mdoc["readings"]:
+                    groups.append((str(item["reading_id"]), list(item["outputs"]), False))
+            else:
+                for nm in sorted(staged_files.keys()):
+                    groups.append((nm, [nm], True))
+
+            discrepancies = []
+            sha_groups: dict[str, list[tuple[str, str]]] = {}
+            unproven_groups = []
+            artifact_count = 0
+            for gkey, outs, is_unproven in groups:
+                if is_unproven:
+                    unproven_groups.append(gkey)
+                deltas: dict[str, float] = {}
+                for nm in outs:
+                    fpath, fsha = staged_files[nm]
+                    artifact_count += 1
+                    deltas[nm] = _parse_meter_delta(Path(fpath))
+                    sha_groups.setdefault(fsha, []).append((gkey, nm))
+                if len(set(deltas.values())) > 1:
+                    discrepancies.append({"group_key": gkey, "field": "delta_kwh", "values_by_output": deltas})
+
+            collisions = []
+            for fsha, entries in sorted(sha_groups.items()):
+                distinct_gkeys = sorted({gk for gk, _ in entries})
+                if len(distinct_gkeys) > 1:
+                    collisions.append({
+                        "sha256": fsha,
+                        "group_keys": distinct_gkeys,
+                        "output_names": sorted({nm for _, nm in entries}),
+                    })
+
+            summary = {
+                "observed_unit_count": len(groups),
+                "artifact_count": artifact_count,
+                "representation_discrepancy_count": len(discrepancies),
+                "representation_discrepancies": discrepancies,
+                "identical_byte_collision_count": len(collisions),
+                "identical_byte_collisions": collisions,
+                "independence_unproven": bool(unproven_groups),
+                "independence_unproven_count": len(unproven_groups),
+                "independence_unproven_groups": unproven_groups,
+            }
             return {
                 "schema": "gx.sci_verification_receipt/1",
                 "job_id": kw["job_id"],
@@ -372,8 +410,8 @@ class TestStep9Stage2UnifiedBioVerifierV3(unittest.TestCase):
                 "capability": kw["capability"],
                 "operator_version": "org.gx.meter-energy-audit/test",
                 "overall_scientific_verdict": "VERIFIED",
-                "published_outputs": [{"output_name": k, "sha256": v[1]} for k, v in sorted(kw["staged_files"].items())],
-                "observations_summary": nonbio_summary,
+                "published_outputs": [{"output_name": k, "sha256": v[1]} for k, v in sorted(staged_files.items())],
+                "observations_summary": summary,
                 "layer1_frozen_intent": {"verifier": "org.gx.meter_energy.test/1"},
                 "layer2_model_actual_read": {},
                 "layer3_coordinate_recomputation": {},
@@ -390,7 +428,7 @@ class TestStep9Stage2UnifiedBioVerifierV3(unittest.TestCase):
                         "eligibility_status": "ELIGIBLE",
                         "reason": "verified",
                     }
-                    for nm, (_, sha) in sorted(kw["staged_files"].items())
+                    for nm, (_, sha) in sorted(staged_files.items())
                 ],
             }
 
@@ -402,18 +440,99 @@ class TestStep9Stage2UnifiedBioVerifierV3(unittest.TestCase):
             verifier_scope="independent_package",
             sandboxed=True,
         )
+
+        def _make_meter_staged(
+            subdir: str,
+            *,
+            csv_delta: float = 0.5,
+            beta_b_delta: float = 0.0,
+            include_manifest: bool = True,
+        ) -> dict[str, tuple[Path, str]]:
+            mdir = stage / subdir
+            mdir.mkdir(parents=True, exist_ok=True)
+            f_json = mdir / "feeder_alpha.json"
+            f_csv = mdir / "feeder_alpha.csv"
+            f_dup1 = mdir / "feeder_beta_a.json"
+            f_dup2 = mdir / "feeder_beta_b.json"
+            f_json.write_text('{"feeder":"alpha","delta_kwh":0.0}\n', encoding="utf-8")
+            f_csv.write_text(f"feeder,delta_kwh\nalpha,{csv_delta}\n", encoding="utf-8")
+            f_dup1.write_text('{"feeder":"beta","delta_kwh":0.0}\n', encoding="utf-8")
+            f_dup2.write_text(f'{{"feeder":"beta","delta_kwh":{beta_b_delta}}}\n', encoding="utf-8")
+            staged = {
+                "feeder_alpha.json": (f_json, _sha256_bytes(f_json.read_bytes())),
+                "feeder_alpha.csv": (f_csv, _sha256_bytes(f_csv.read_bytes())),
+                "feeder_beta_a.json": (f_dup1, _sha256_bytes(f_dup1.read_bytes())),
+                "feeder_beta_b.json": (f_dup2, _sha256_bytes(f_dup2.read_bytes())),
+            }
+            if include_manifest:
+                mf = mdir / "series_manifest.json"
+                mf.write_text(json.dumps({
+                    "readings": [
+                        {"reading_id": "feeder_alpha", "outputs": ["feeder_alpha.json", "feeder_alpha.csv"]},
+                        {"reading_id": "feeder_beta_a", "outputs": ["feeder_beta_a.json"]},
+                        {"reading_id": "feeder_beta_b", "outputs": ["feeder_beta_b.json"]},
+                    ]
+                }), encoding="utf-8")
+                staged["series_manifest.json"] = (mf, _sha256_bytes(mf.read_bytes()))
+            return staged
+
+        # Case A (baseline with provenance): 1 obs across 2 formats (discrepancy=1), 2 distinct IDs same bytes (collision=1), provenance proven (unproven=False)
+        staged_base = _make_meter_staged("meter_base", csv_delta=0.5, beta_b_delta=0.0, include_manifest=True)
         rec_nb = ov_nb.assess(
             conn=conn, run_id=run_id, job_id="gxj_nonbio_multirep", capability="meter-energy-balance@1",
-            admission={"inputs": []}, manifest_doc=None, staged_files=staged_nonbio,
+            admission={"inputs": []}, manifest_doc=None, staged_files=staged_base,
         )
+        obs_base = rec_nb.document["observations_summary"]
+        self.assertEqual(obs_base["observed_unit_count"], 3)
+        self.assertEqual(obs_base["artifact_count"], 4)
+        self.assertEqual(obs_base["representation_discrepancy_count"], 1)
+        self.assertEqual(obs_base["identical_byte_collision_count"], 1)
+        self.assertFalse(obs_base["independence_unproven"])
+
+        # Case B (factual mutation 1): change ONLY CSV 0.5 -> 0.0 -> discrepancy drops 1 -> 0 while collision stays 1!
+        staged_csv_ok = _make_meter_staged("meter_csv_ok", csv_delta=0.0, beta_b_delta=0.0, include_manifest=True)
+        obs_csv_ok = ov_nb.assess(
+            conn=conn, run_id=run_id, job_id="gxj_nonbio_csv_ok", capability="meter-energy-balance@1",
+            admission={"inputs": []}, manifest_doc=None, staged_files=staged_csv_ok,
+        ).document["observations_summary"]
+        self.assertEqual(obs_csv_ok["representation_discrepancy_count"], 0)
+        self.assertEqual(obs_csv_ok["identical_byte_collision_count"], 1)
+        self.assertFalse(obs_csv_ok["independence_unproven"])
+
+        # Case C (factual mutation 2): change ONLY beta_b content + real SHA -> collision drops 1 -> 0 while discrepancy stays 1!
+        staged_beta_diff = _make_meter_staged("meter_beta_diff", csv_delta=0.5, beta_b_delta=1.25, include_manifest=True)
+        obs_beta_diff = ov_nb.assess(
+            conn=conn, run_id=run_id, job_id="gxj_nonbio_beta_diff", capability="meter-energy-balance@1",
+            admission={"inputs": []}, manifest_doc=None, staged_files=staged_beta_diff,
+        ).document["observations_summary"]
+        self.assertEqual(obs_beta_diff["representation_discrepancy_count"], 1)
+        self.assertEqual(obs_beta_diff["identical_byte_collision_count"], 0)
+        self.assertFalse(obs_beta_diff["independence_unproven"])
+
+        # Case D (factual mutation 3): omit provenance manifest (bare unlinked files) -> independence_unproven flips False -> True!
+        staged_unlinked = _make_meter_staged("meter_unlinked", csv_delta=0.5, beta_b_delta=0.0, include_manifest=False)
+        obs_unlinked = ov_nb.assess(
+            conn=conn, run_id=run_id, job_id="gxj_nonbio_unlinked", capability="meter-energy-balance@1",
+            admission={"inputs": []}, manifest_doc=None, staged_files=staged_unlinked,
+        ).document["observations_summary"]
+        self.assertTrue(obs_unlinked["independence_unproven"])
+        self.assertEqual(obs_unlinked["independence_unproven_count"], 4)
+
+        # 2) Full host persistence + sealed decode + re-envelope + re-sealed + ReportView/live VerificationRecord round-trip
         pub_map = {
             nm: {"artifact_ref": f"gxa_nb_{i}", "sha256": sha, "run_id": run_id}
-            for i, (nm, (_, sha)) in enumerate(sorted(staged_nonbio.items()))
+            for i, (nm, (_, sha)) in enumerate(sorted(staged_base.items()))
         }
-        in_ref = ArtifactService(conn).put(
+        arts = ArtifactService(conn)
+        in_ref = arts.put(
             run_id=run_id, content='{}', kind="json_data",
             media_type="application/json", put_by="test", origin="INGEST",
         ).artifact_ref
+        rec_nb_art = arts.put(
+            run_id=run_id, content=json.dumps(rec_nb.document, sort_keys=True), kind="json_data",
+            media_type="application/json", put_by="test", origin="INGEST",
+        )
+        settle_ev1 = int(conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events WHERE run_id=?", (run_id,)).fetchone()[0])
         with store.transaction(conn):
             conn.execute(
                 "INSERT INTO jobs(job_id,run_id,capability_id,capability_version,status,idempotency_key,"
@@ -423,17 +542,34 @@ class TestStep9Stage2UnifiedBioVerifierV3(unittest.TestCase):
             )
             consumption_gate.record_receipt_and_eligibility(
                 conn, run_id=run_id, job_id="gxj_nonbio_multirep", capability="meter-energy-balance@1",
-                receipt_artifact_ref="gxa_rec_nb", receipt_sha256="2" * 64,
-                receipt_doc=rec_nb.document, published_by_name=pub_map, settlement_event_id=1,
+                receipt_artifact_ref=rec_nb_art.artifact_ref, receipt_sha256=rec_nb_art.sha256,
+                receipt_doc=rec_nb.document, published_by_name=pub_map, settlement_event_id=settle_ev1,
             )
         st = job_verification.project_job_verification_state(conn, run_id, "gxj_nonbio_multirep")
-        self.assertEqual(st.to_envelope_dict()["observations_summary"], nonbio_summary)
-        self.assertEqual(st.to_sealed_job_fields()["sci_verification_receipt"]["observations_summary"], nonbio_summary)
+        env1 = st.to_envelope_dict()
+        sealed1 = st.to_sealed_job_fields()["sci_verification_receipt"]
+        self.assertEqual(env1["observations_summary"], obs_base)
+        self.assertEqual(sealed1["observations_summary"], obs_base)
 
-        # Negative control: a receipt WITHOUT observations_summary omits the key cleanly in both projections
+        # Codex R01 Finding #1 round-trip: feed sealed sci_verification_receipt back into standard decoder!
+        st_decoded = job_verification.project_recorded_verification(
+            job_id="gxj_nonbio_multirep", capability="meter-energy-balance@1", receipt=sealed1,
+        )
+        self.assertIsNotNone(st_decoded)
+        self.assertEqual(st_decoded.to_envelope_dict()["observations_summary"], obs_base)
+        self.assertEqual(st_decoded.to_sealed_job_fields()["sci_verification_receipt"]["observations_summary"], obs_base)
+        vr_sealed = report_view.VerificationRecord(**st_decoded.to_report_record_kwargs())
+        self.assertEqual(vr_sealed.observations_summary, obs_base)
+
+        # Negative control: a receipt WITHOUT observations_summary omits the key cleanly across BOTH initial AND sealed-decoded round-trip
         plain_doc = dict(rec_nb.document)
         plain_doc.pop("observations_summary", None)
         plain_doc["job_id"] = "gxj_nonbio_plain"
+        rec_plain_art = arts.put(
+            run_id=run_id, content=json.dumps(plain_doc, sort_keys=True), kind="json_data",
+            media_type="application/json", put_by="test", origin="INGEST",
+        )
+        settle_ev2 = int(conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events WHERE run_id=?", (run_id,)).fetchone()[0])
         with store.transaction(conn):
             conn.execute(
                 "INSERT INTO jobs(job_id,run_id,capability_id,capability_version,status,idempotency_key,"
@@ -443,24 +579,82 @@ class TestStep9Stage2UnifiedBioVerifierV3(unittest.TestCase):
             )
             consumption_gate.record_receipt_and_eligibility(
                 conn, run_id=run_id, job_id="gxj_nonbio_plain", capability="meter-energy-balance@1",
-                receipt_artifact_ref="gxa_rec_nb_plain", receipt_sha256="4" * 64,
-                receipt_doc=plain_doc, published_by_name=pub_map, settlement_event_id=2,
+                receipt_artifact_ref=rec_plain_art.artifact_ref, receipt_sha256=rec_plain_art.sha256,
+                receipt_doc=plain_doc, published_by_name=pub_map, settlement_event_id=settle_ev2,
             )
         st_plain = job_verification.project_job_verification_state(conn, run_id, "gxj_nonbio_plain")
+        sealed_plain = st_plain.to_sealed_job_fields()["sci_verification_receipt"]
         self.assertNotIn("observations_summary", st_plain.to_envelope_dict())
-        self.assertNotIn("observations_summary", st_plain.to_sealed_job_fields()["sci_verification_receipt"])
+        self.assertNotIn("observations_summary", sealed_plain)
+        st_plain_decoded = job_verification.project_recorded_verification(
+            job_id="gxj_nonbio_plain", capability="meter-energy-balance@1", receipt=sealed_plain,
+        )
+        self.assertNotIn("observations_summary", st_plain_decoded.to_envelope_dict())
+        self.assertNotIn("observations_summary", st_plain_decoded.to_sealed_job_fields()["sci_verification_receipt"])
+        self.assertIsNone(report_view.VerificationRecord(**st_plain_decoded.to_report_record_kwargs()).observations_summary)
+
+        # Live object_envelope.project_evidence_layers() matches sealed report_view projection bit-for-bit on BOTH jobs!
+        _, sealed_vlayer = report_view._project_execution_and_verification({
+            "jobs": [
+                {"job_id": "gxj_nonbio_multirep", "capability": "meter-energy-balance@1", "status": "SUCCEEDED", **st.to_sealed_job_fields()},
+                {"job_id": "gxj_nonbio_plain", "capability": "meter-energy-balance@1", "status": "SUCCEEDED", **st_plain.to_sealed_job_fields()},
+            ]
+        })
+        sealed_by_job = {r.job_id: r for r in sealed_vlayer.receipts}
+        live_layers = object_envelope.project_evidence_layers(conn, run_id)
+        live_by_job = {r.job_id: r for r in live_layers.verification.receipts}
+        self.assertEqual(sealed_by_job["gxj_nonbio_multirep"].observations_summary, obs_base)
+        self.assertIsNone(sealed_by_job["gxj_nonbio_plain"].observations_summary)
+        self.assertEqual(live_by_job["gxj_nonbio_multirep"], sealed_by_job["gxj_nonbio_multirep"])
+        self.assertEqual(live_by_job["gxj_nonbio_plain"], sealed_by_job["gxj_nonbio_plain"])
 
     def test_02_static_redline_gate_zero_downstream_branching_and_frozen_invariants(self):
-        """Mechanical AST/grep gate: Stage B core has zero tool/modality/doc-type branching; frozen pkgs & contracts intact."""
+        """Lexical/name-level AST call-closure gate on Stage B core + frozen package & contract invariants.
+
+        Scope note (Claude R01): This gate mechanically checks the lexical/name layer across the
+        complete module-local call transitive closure reachable from `_evaluate_representation` and
+        `verify_observation_groups` (eliminating any helper-function blind spot). Structural and
+        document-type independence is enforced behaviorally by `test_03`'s invariance checks.
+        """
         from gx_bio_entity import verify_v3
 
-        stage_b_src = inspect.getsource(verify_v3._evaluate_representation) + "\n" + inspect.getsource(verify_v3.verify_observation_groups)
+        mod_path = Path(inspect.getsourcefile(verify_v3))
+        mod_src = mod_path.read_text(encoding="utf-8")
+        mod_tree = ast.parse(mod_src)
+        func_nodes = {
+            node.name: node
+            for node in mod_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        # Compute full module-local call transitive closure starting from Stage B entry functions
+        closure_names: set[str] = set()
+        queue = ["_evaluate_representation", "verify_observation_groups"]
+        while queue:
+            fn = queue.pop()
+            if fn in closure_names or fn not in func_nodes:
+                continue
+            closure_names.add(fn)
+            for sub in ast.walk(func_nodes[fn]):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in func_nodes:
+                    queue.append(sub.func.id)
+                elif isinstance(sub, ast.Name) and sub.id in func_nodes:
+                    queue.append(sub.id)
+        # Confirm closure really reaches Stage B's module-local helpers (non-vacuous)
+        self.assertTrue(
+            {"_evaluate_representation", "verify_observation_groups", "_match_expected_instance", "_resolve_reference_instance", "_rep_sort_key"}.issubset(closure_names),
+            closure_names,
+        )
+        lines = mod_src.splitlines()
+        stage_b_src = "\n".join(
+            "\n".join(lines[func_nodes[fn].lineno - 1 : func_nodes[fn].end_lineno])
+            for fn in sorted(closure_names)
+        )
         low = stage_b_src.lower()
         for forbidden in (
             "nacraft", "rfdpoly", "nampnn", "af3", "alphafold", "protenix", "boltz",
             "colabfold", "rosetta", "rfpeptides", "candidate-cohort", "inference.json", "input_mode",
         ):
-            self.assertNotIn(forbidden, low, f"Red-line #3 violation: forbidden token {forbidden!r} found in Stage B core")
+            self.assertNotIn(forbidden, low, f"Red-line #3 violation: forbidden token {forbidden!r} found in Stage B call closure {sorted(closure_names)}")
 
         # org.gx.bio-verifier@3.0.0/plugin.py imports ONLY Python stdlib and carries no duplicate schema files
         v3_dir = gx_config.HARNESS_ROOT / "plugins" / "installed" / "org.gx.bio-verifier" / "3.0.0"

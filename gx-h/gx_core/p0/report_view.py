@@ -120,6 +120,7 @@ class VerificationRecord(ViewRecord):
     eligible_member_count: int = 0
     blocked_member_count: int = 0
     retracted: bool = False
+    observations_summary: dict[str, JsonValue] | None = None
 
 
 class ExecutionLayer(ViewRecord):

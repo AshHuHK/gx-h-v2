@@ -690,10 +690,12 @@ class VerificationState:
         }
 
     def to_report_record_kwargs(self) -> dict[str, Any]:
+        obs = self.summary.get("observations_summary") if isinstance(self.summary, Mapping) else None
         return {
             **self._common_fields(),
             "overall_verdict": self.overall_verdict,
             "receipt_ref": self.receipt_artifact_ref,
+            **({"observations_summary": obs} if isinstance(obs, Mapping) else {}),
         }
 
     def to_sealed_job_fields(self) -> dict[str, Any]:
@@ -785,6 +787,8 @@ def project_recorded_verification(
             verdict = str(receipt["overall_scientific_verdict"])
             rec_v = str(receipt.get("recorded_verdict") or verdict)
             is_retracted = bool(retracted or receipt.get("retracted"))
+            obs = receipt.get("observations_summary")
+            sdict: dict[str, Any] = {"observations_summary": obs} if isinstance(obs, Mapping) else {}
             return VerificationState(
                 job_id=job_id, capability=capability,
                 overall_verdict=verdict, recorded_verdict=rec_v,
@@ -795,7 +799,7 @@ def project_recorded_verification(
                 schema_valid=sv if type(sv) is bool else None, schema_failed=(sv is False),
                 evaluation_failed=bool(eval_err), evaluation_error=eval_err if isinstance(eval_err, dict) else None,
                 eligible_member_count=_safe_count(receipt.get("eligible_member_count")),
-                blocked_member_count=_safe_count(receipt.get("blocked_member_count")), summary={},
+                blocked_member_count=_safe_count(receipt.get("blocked_member_count")), summary=sdict,
             )
 
     if isinstance(evaluation_record, Mapping) and isinstance(evaluation_record.get("scientific_receipt"), Mapping):

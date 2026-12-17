@@ -47,6 +47,7 @@ from gx_core.p0 import (
     version_routing,
 )
 from gx_core.persistence import store
+from tests import helpers_wave3_stage1
 
 ROOT = Path(__file__).resolve().parents[2]
 GX_H = ROOT / "gx-h"
@@ -375,7 +376,7 @@ class TestBaselineRedlinesAndFeatureFlags(unittest.TestCase):
 class TestModule1FormalVersionRouting(unittest.TestCase):
     def test_layered_stage1_v5_verification_honest_gap_report(self):
         # Case A: Default formal entry (no coordinate receptor guard in entry)
-        res_default = version_routing.verify_stage1_v5_layered(enforce_upstream_receptor_guard=False)
+        res_default = helpers_wave3_stage1.verify_stage1_v5_layered(enforce_upstream_receptor_guard=False)
         self.assertTrue(res_default["positive_case_passed"])
         self.assertEqual(res_default["actual_blocker"], "neither")
         self.assertFalse(res_default["plugin_body_proved_fixed_receptor_check"])
@@ -391,7 +392,7 @@ class TestModule1FormalVersionRouting(unittest.TestCase):
         )
 
         # Case B: Upstream entry enforces fixed-receptor guard -> receipt credits upstream_entry ONLY, NEVER @5 body!
-        res_guarded = version_routing.verify_stage1_v5_layered(enforce_upstream_receptor_guard=True)
+        res_guarded = helpers_wave3_stage1.verify_stage1_v5_layered(enforce_upstream_receptor_guard=True)
         self.assertTrue(res_guarded["positive_case_passed"])
         self.assertEqual(res_guarded["actual_blocker"], "upstream_entry")
         self.assertFalse(res_guarded["plugin_body_proved_fixed_receptor_check"])

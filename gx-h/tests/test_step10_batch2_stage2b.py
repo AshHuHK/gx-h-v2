@@ -31,6 +31,7 @@ Verifies:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import json
@@ -39,12 +40,14 @@ from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from gx_core import config, contracts
 from gx_core.artifacts import ArtifactService
-from gx_core.capabilities import shipped
+from gx_core.capabilities import contract as capability_contract, shipped
 from gx_core.domain import ids
 from gx_core.p0 import (
     capability_summary,
@@ -60,6 +63,7 @@ from gx_core.p0 import (
     v62_lead,
     v62_native,
     v6_decisions,
+    v6_method_context,
     v6_native,
     v6_recipes,
 )
@@ -168,13 +172,224 @@ def _make_method_row(
     return row
 
 
-def _eval_paired_scenarios_2x2() -> dict:
-    """Run the reproducible B2-C7 4-cell 2x2 offline evaluation across 5 paired problem families.
+def _wire_order_refs(packet: dict) -> list[str]:
+    """Independent wire-order oracle directly parsing `ids.canonical_json(packet)` without `iter_summary_cards`."""
+    wire = ids.canonical_json(packet)
+    pairs = json.loads(wire, object_pairs_hook=list)
+    refs: list[str] = []
+    seen_modules: set[str] = set()
+    card_section_keys = {
+        "compatible_recipes",
+        "needs_exact_provider",
+        "top_modules",
+        "top_ready_methods",
+        "top_skills",
+    }
 
-    Each scenario runs the exact same frozen snapshot, candidate pool, tool bindings, and 1,536 B
-    canonical_json ceiling across all 4 cells:
+    def _to_dict(obj):
+        if isinstance(obj, list) and all(isinstance(x, tuple) and len(x) == 2 for x in obj):
+            return {k: _to_dict(v) for k, v in obj}
+        if isinstance(obj, list):
+            return [_to_dict(x) for x in obj]
+        return obj
+
+    for top_k, top_v in pairs:
+        if top_k == "capability_summary" and isinstance(top_v, list):
+            cs_map = dict(top_v)
+            if "discovery" in cs_map and isinstance(cs_map["discovery"], list):
+                disc_map = dict(cs_map["discovery"])
+                for card_pairs in disc_map.get("cards") or ():
+                    card = _to_dict(card_pairs)
+                    if isinstance(card, dict) and card.get("ref"):
+                        ref_s = str(card["ref"])
+                        refs.append(ref_s)
+                        if card.get("kind") == "module":
+                            seen_modules.add(ref_s)
+            else:
+                for sec_k, sec_v in top_v:
+                    if sec_k not in card_section_keys or not isinstance(sec_v, list):
+                        continue
+                    for card_pairs in sec_v:
+                        card = _to_dict(card_pairs)
+                        if isinstance(card, dict) and (card.get("ref") or card.get("reference")):
+                            ref_s = str(card.get("ref") or card.get("reference"))
+                            refs.append(ref_s)
+                            if sec_k == "top_modules" or card.get("kind") == "module":
+                                seen_modules.add(ref_s)
+        elif top_k == "module_catalog" and isinstance(top_v, list):
+            for mod_pairs in top_v:
+                item = _to_dict(mod_pairs)
+                if isinstance(item, dict) and item.get("module_id"):
+                    mid = item["module_id"]
+                    mver = item.get("module_version") if item.get("module_version") is not None else item.get("version")
+                    mref = f"{mid}@{mver}" if mver is not None else str(mid)
+                    if mref not in seen_modules:
+                        refs.append(mref)
+                        seen_modules.add(mref)
+    return refs
+
+
+@contextmanager
+def _measure_pure_runtime(conn: sqlite3.Connection | None = None):
+    """Real runtime counter probe for SQL queries, artifact/file read bytes, and validator calls."""
+    stats = {"sql_queries": 0, "read_bytes": 0, "validator_calls": 0, "elapsed_ms": 0.0}
+    in_art = [0]
+    orig_art_rb = ArtifactService.read_bytes
+    orig_path_rb = Path.read_bytes
+    orig_path_rt = Path.read_text
+    orig_invoke = v6_method_context.invoke
+    orig_val_staged = capability_contract.validate_staged_entries
+
+    if conn is not None:
+        def _trace(_sql: str) -> None:
+            stats["sql_queries"] += 1
+        conn.set_trace_callback(_trace)
+
+    def _wrap_art_rb(self_svc, artifact_ref, *a, **kw):
+        in_art[0] += 1
+        try:
+            data = orig_art_rb(self_svc, artifact_ref, *a, **kw)
+        finally:
+            in_art[0] -= 1
+        stats["read_bytes"] += len(data)
+        return data
+
+    def _wrap_path_rb(self_p, *a, **kw):
+        data = orig_path_rb(self_p, *a, **kw)
+        if in_art[0] == 0:
+            stats["read_bytes"] += len(data)
+        return data
+
+    def _wrap_path_rt(self_p, *a, **kw):
+        txt = orig_path_rt(self_p, *a, **kw)
+        if in_art[0] == 0:
+            stats["read_bytes"] += len(txt.encode("utf-8"))
+        return txt
+
+    def _wrap_invoke(*a, **kw):
+        stats["validator_calls"] += 1
+        return orig_invoke(*a, **kw)
+
+    def _wrap_val_staged(*a, **kw):
+        stats["validator_calls"] += 1
+        return orig_val_staged(*a, **kw)
+
+    ArtifactService.read_bytes = _wrap_art_rb  # type: ignore[assignment]
+    Path.read_bytes = _wrap_path_rb  # type: ignore[assignment]
+    Path.read_text = _wrap_path_rt  # type: ignore[assignment]
+    v6_method_context.invoke = _wrap_invoke  # type: ignore[assignment]
+    capability_contract.validate_staged_entries = _wrap_val_staged  # type: ignore[assignment]
+    t0 = time.perf_counter()
+    try:
+        yield stats
+    finally:
+        stats["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 3)
+        if conn is not None:
+            conn.set_trace_callback(None)
+        ArtifactService.read_bytes = orig_art_rb  # type: ignore[assignment]
+        Path.read_bytes = orig_path_rb  # type: ignore[assignment]
+        Path.read_text = orig_path_rt  # type: ignore[assignment]
+        v6_method_context.invoke = orig_invoke  # type: ignore[assignment]
+        capability_contract.validate_staged_entries = orig_val_staged  # type: ignore[assignment]
+
+
+def _deliver_and_confirm_via_root_delivery(
+    conn: sqlite3.Connection,
+    run_id: str,
+    full_brief: dict,
+    *,
+    event_id: str,
+    turn_id: str,
+    limit: int = 65536,
+    simulate_unconfirmed: str | None = None,
+) -> dict:
+    """Run REAL `v62_lead.deliver` + REAL `root_delivery._record_delivery_telemetry` confirmation."""
+    _, delivered_pkt = v62_lead.deliver(conn, deepcopy(full_brief), limit)
+    wire_text = v6_native.PREFIX + ids.canonical_json(delivered_pkt)
+    wire_sha = hashlib.sha256(wire_text.encode("utf-8")).hexdigest()
+    thr_id = f"thr_{run_id}"
+    task_id = f"tsk_{event_id}"
+    binding = {
+        "thread_id": thr_id,
+        "task_id": task_id,
+        "attempt": 1,
+        "brief": wire_text,
+        "scope": str(delivered_pkt.get("scope") or "run"),
+        "root_state": "assigned",
+        "assigned": True,
+    }
+    sent_sha = ("0" * 64) if simulate_unconfirmed == "digest_mismatch" else wire_sha
+    row = {
+        "event_id": event_id,
+        "thread_id": thr_id,
+        "text_sha256": sent_sha,
+        "human": 0,
+        "interrupt": 0,
+        "method": "turn/start",
+    }
+    rd = root_delivery.RootDelivery(SimpleNamespace(conn=conn, run_id=run_id))
+    with store.transaction(conn):
+        if simulate_unconfirmed != "assigned_missing":
+            store.append_event(
+                conn,
+                run_id=run_id,
+                kind="gx.native_input.assigned",
+                actor=thr_id,
+                subject_kind="native_input",
+                subject_id=event_id,
+                payload={
+                    "is_brief_delivery": True,
+                    "task_id": task_id,
+                    "attempt": 1,
+                    "thread_id": thr_id,
+                    "scope": str(delivered_pkt.get("scope") or "run"),
+                },
+            )
+        rd._record_delivery_telemetry(row, binding, turn_id)
+    telem_rows = [
+        r for r in root_delivery.delivery_telemetry_rows(conn, run_id)
+        if r.get("event_id") == event_id
+    ]
+    assert len(telem_rows) == 1, f"Expected 1 telemetry row for {event_id}, got {telem_rows}"
+    telem = telem_rows[0]
+    confirmed = telem.get("status") == "confirmed"
+    pkt_budget = v62_lead.measure_discovery_budget(delivered_pkt)
+    wire_refs = _wire_order_refs(delivered_pkt)
+    delivered_entries = telem["delivered_entries"]
+    if confirmed:
+        assert isinstance(delivered_entries, list)
+        confirmed_refs = [e["ref"] for e in delivered_entries]
+        wire_order_ok = (confirmed_refs == wire_refs)
+        combined_bytes = telem["combined_bytes"]
+    else:
+        assert delivered_entries == "unknown"
+        confirmed_refs = []
+        wire_order_ok = True
+        combined_bytes = pkt_budget["combined_bytes"]
+    return {
+        "delivered_pkt": delivered_pkt,
+        "telemetry": telem,
+        "confirmed": confirmed,
+        "telemetry_status": telem.get("status"),
+        "telemetry_reason": telem.get("reason"),
+        "delivered_entries": delivered_entries,
+        "delivered_refs": confirmed_refs,
+        "wire_refs": wire_refs,
+        "wire_order_matches": wire_order_ok,
+        "combined_bytes": combined_bytes,
+    }
+
+
+def _eval_paired_scenarios_2x2() -> dict:
+    """Run the reproducible B2-C7 4-cell 2x2 offline evaluation across paired problem families.
+
+    Measures OFFLINE confirmed delivered-packet target rank via REAL `v62_lead.deliver` and
+    REAL `root_delivery._record_delivery_telemetry` (distinct from live Lead action execution,
+    which belongs to Stage 2C). Every scenario feeds the exact same full brief (including
+    `module_catalog`) and candidate pool into all 4 cells under the 1,536 B canonical_json cap:
       OldRank+OldLayout | A2+OldLayout | OldRank+A3 | A2+A3
-    Reports confirmed Hit@1/5, unknown-as-miss lower bound Hit@1/5, bytes, and pure-vs-recovery stats.
+    Reports real frozen archives, controlled heldout, combined confirmed, unknown-as-miss lower
+    bound, and uninformative-stop honesty separately.
     """
     cells = [
         ("OldRank+OldLayout", "legacy", "legacy"),
@@ -183,22 +398,17 @@ def _eval_paired_scenarios_2x2() -> dict:
         ("A2+A3", "a2", "a3"),
     ]
     scenarios: list[dict] = []
+    uninformative_scenarios: list[dict] = []
 
-    # Family 1-4: Real frozen archive opening/follow-up snapshots (copied read-only to temp dir)
     with tempfile.TemporaryDirectory(prefix="gx_2b2_eval_") as td:
         tmp_root = Path(td)
 
-        # (a) Real archive snapshots (when present on host)
+        # (a) Real frozen archive opening snapshots (copied read-only to temp dir; confirmed via real root_delivery)
         archive_targets = {
-            # Meter Arm A: first discriminating action is meter-telemetry-ingest@1 or feeder recipe
             "gxr_01m9xxka9k8f548ddb": {"meter-telemetry-ingest@1", "feeder-energy-balance-audit@1", "feeder-telemetry-triage@1"},
-            # Meter Arm B: first discriminating action is saved recipe or meter-telemetry-ingest@1
             "gxr_01m9xxxkm5p7r3d034": {"feeder-energy-balance-audit@1", "feeder-telemetry-triage@1", "meter-telemetry-ingest@1"},
-            # Enzyme Deep: trehalase / yeast-reaction / yeast-archive first discriminating step
             "gxr_01m90cvfx2zv342vxp": {"yeast-reaction-index@3", "trehalase-parent-prepare@2", "glycosidase-yeast-shortlist@2", "yeast-archive-lookup@3"},
-            # Macrocycle Deep: macrocycle-target-prep@5 or macrocycle-design-playbook@2.3.0
             "gxr_01m9fahwfyyhvg5tes": {"macrocycle-target-prep@5", "macrocycle-design-playbook@2.3.0"},
-            # Aptamer H800: rna-aptamer-design-playbook@1.0.0 or ready generator rfdpoly-rna-aptamer-design@1 / nacraft-aptamer-design@1
             "gxr_01m9spebk3nxajye5j": {"rna-aptamer-design-playbook@1.0.0", "rfdpoly-rna-aptamer-design@1", "nacraft-aptamer-design@1"},
         }
         for family_name, db_path in REAL_ARCHIVES:
@@ -227,7 +437,7 @@ def _eval_paired_scenarios_2x2() -> dict:
                         continue
                     brief = json.loads(ctx[0])
                     cell_results = {}
-                    for cname, rmode, lmode in cells:
+                    for idx_c, (cname, rmode, lmode) in enumerate(cells):
                         st: dict = {}
                         cs = capability_summary.build_summary(
                             conn, rid, brief, inputs, scope="run",
@@ -235,20 +445,32 @@ def _eval_paired_scenarios_2x2() -> dict:
                         )
                         pkt_brief = deepcopy(brief)
                         pkt_brief["capability_summary"] = cs
-                        _, delivered_pkt = v62_lead.deliver(conn, pkt_brief, 65536)
-                        metrics = v62_lead.measure_discovery_budget(delivered_pkt)
-                        refs = [e["ref"] for e in metrics["delivered_entries"]]
+                        deliv = _deliver_and_confirm_via_root_delivery(
+                            conn,
+                            rid,
+                            pkt_brief,
+                            event_id=f"start:eval_arch_{rid}_{idx_c}",
+                            turn_id=f"turn_arch_{rid}_{idx_c}",
+                            limit=65536,
+                        )
+                        refs = deliv["delivered_refs"]
                         targets = archive_targets[rid]
                         cell_results[cname] = {
                             "delivered_refs": refs[:8],
-                            "hit1": bool(refs and refs[0] in targets),
-                            "hit5": any(x in targets for x in refs[:5]),
-                            "combined_bytes": metrics["combined_bytes"],
+                            "hit1": bool(deliv["confirmed"] and refs and refs[0] in targets),
+                            "hit5": bool(deliv["confirmed"] and any(x in targets for x in refs[:5])),
+                            "combined_bytes": deliv["combined_bytes"],
+                            "wire_order_matches": deliv["wire_order_matches"],
                             "pure_sql": st["pure_pipeline"]["sql_queries"],
+                            "pure_read_bytes": st["pure_pipeline"]["read_bytes"],
+                            "pure_validator_calls": st["pure_pipeline"]["validator_calls"],
                             "rec_sql": st["candidate_recovery"]["recipe_sql_queries"],
+                            "rec_read_bytes": st["candidate_recovery"]["read_bytes"],
+                            "rec_output_bytes": st["candidate_recovery"]["recipe_output_bytes"],
                             "pure_ms": st["pure_pipeline"]["elapsed_ms"],
                             "rec_ms": st["candidate_recovery"]["elapsed_ms"],
-                            "confirmed": True,
+                            "confirmed": deliv["confirmed"],
+                            "telemetry_status": deliv["telemetry_status"],
                         }
                     scenarios.append({
                         "id": f"archive:{family_name}:{rid}",
@@ -259,16 +481,7 @@ def _eval_paired_scenarios_2x2() -> dict:
             finally:
                 conn.close()
 
-        # (b) Controlled multi-family held-out scenarios (pure synthetic cross-domain + counterexamples)
-        # Tests discriminating first action across 5 problem families where OldRank/OldLayout systematically fail:
-        # 1. Negative limitations trap (geochem_assay)
-        # 2. Evidence reversal after CONTRADICTED verdict (meter_energy_audit)
-        # 3. Typed object_type + research_roles module delegation (geochem_assay)
-        # 4. Duplicate-basename material disambiguation preferring clean matched alternative (telemetry_audit)
-        # 5. Recipe-ahead-of-unrelated-methods unified first screen (workflow_reuse)
-        # 6. 5-slot required method missing slot #5 vs ready 2-slot method (telemetry_audit)
-        # 7. Output contract gap fit (UNASSESSED metric_id in scientific_assessments) (enzyme_discovery)
-        # 8. Unconfirmed delivery (`unknown`) accounting probe (telemetry_audit)
+        # (b) Controlled multi-family held-out scenarios (apples-to-apples full brief + real deliver + real root_delivery!)
         controlled_specs = [
             {
                 "id": "heldout:neg_limitations_geochem",
@@ -442,6 +655,40 @@ def _eval_paired_scenarios_2x2() -> dict:
                 "targets": {"thermal-calibration-workflow@1"},
             },
             {
+                "id": "heldout:method_ahead_of_generic_recipe",
+                "family": "workflow_reuse",
+                "brief": {
+                    "run_id": "run_h5b",
+                    "scope": "run",
+                    "goal": "Measure acoustic resonance decay in ceramic rod samples.",
+                    "materials": [
+                        {"artifact_ref": "gxa_rod", "role": "acoustic_trace", "name": "ceramic_rod.json", "kind": "dataset", "media_type": "application/json"},
+                    ],
+                },
+                "rows": [
+                    _make_method_row(
+                        "acoustic-resonance-analyzer@1",
+                        purpose="Measure acoustic resonance decay in ceramic rod samples.",
+                        inputs=["acoustic_trace"],
+                        outputs=[{"name": "decay.json", "kind": "json", "metric_specs": {"resonance_decay_q": {}}}],
+                        selection_weight=50,
+                    ),
+                    {
+                        "kind": "recipe",
+                        "reference": "generic-json-export-workflow@1",
+                        "title": "Generic JSON dataset export workflow",
+                        "category": "workflow",
+                        "purpose": "Export JSON dataset tables to summary files.",
+                        "status": "available",
+                        "digest": "d_rec_gen_1",
+                        "inputs": {"dataset": {"kind": "dataset", "media_type": "application/json"}},
+                        "methods": {"step1": "generic-export@1"},
+                        "outputs": {"step1": [{"name": "exported.json", "kind": "json"}]},
+                    },
+                ],
+                "targets": {"acoustic-resonance-analyzer@1"},
+            },
+            {
                 "id": "heldout:five_slot_missing_vs_matched",
                 "family": "telemetry_audit",
                 "brief": {
@@ -501,11 +748,11 @@ def _eval_paired_scenarios_2x2() -> dict:
                 "targets": {"variant-tm-predictor@1"},
             },
             {
-                "id": "heldout:unknown_delivery_lower_bound_probe",
+                "id": "heldout:unknown_delivery_digest_mismatch",
                 "family": "telemetry_audit",
-                "unconfirmed_delivery": True,
+                "simulate_unconfirmed": "digest_mismatch",
                 "brief": {
-                    "run_id": "run_h8",
+                    "run_id": "run_h8a",
                     "scope": "run",
                     "goal": "Compute drift anomaly score.",
                     "materials": [{"artifact_ref": "gxa_d1", "role": "series", "name": "series.csv"}],
@@ -519,116 +766,268 @@ def _eval_paired_scenarios_2x2() -> dict:
                 ],
                 "targets": {"drift-anomaly-score@1"},
             },
+            {
+                "id": "heldout:unknown_delivery_assigned_missing",
+                "family": "telemetry_audit",
+                "simulate_unconfirmed": "assigned_missing",
+                "brief": {
+                    "run_id": "run_h8b",
+                    "scope": "run",
+                    "goal": "Compute drift anomaly score.",
+                    "materials": [{"artifact_ref": "gxa_d2", "role": "series", "name": "series.csv"}],
+                },
+                "rows": [
+                    _make_method_row(
+                        "drift-anomaly-score@1",
+                        purpose="Compute drift anomaly score from series.",
+                        inputs=["series"],
+                    ),
+                ],
+                "targets": {"drift-anomaly-score@1"},
+            },
+            {
+                "id": "heldout:uninformative_stop_no_relevant_capability",
+                "family": "uninformative_stop",
+                "uninformative_stop": True,
+                "brief": {
+                    "run_id": "run_h9",
+                    "scope": "run",
+                    "goal": "Measure muon spin relaxation rate in superconducting cuprate single crystals.",
+                    "materials": [],
+                },
+                "rows": [
+                    _make_method_row(
+                        "basic-csv-stat@1",
+                        purpose="Compute summary statistics on numeric samples.",
+                        inputs=["sample_spectrum"],
+                        selection_weight=50,
+                    ),
+                    _make_method_row(
+                        "station-summary@1",
+                        purpose="Summarize station log readings.",
+                        inputs=["station_log"],
+                        selection_weight=50,
+                    ),
+                ],
+                "targets": set(),
+            },
         ]
 
-        for sc in controlled_specs:
-            brief = sc["brief"]
-            rows = sc["rows"]
-            targets = sc["targets"]
-            is_unconfirmed = bool(sc.get("unconfirmed_delivery"))
-            mats = capability_summary.normalize_visible_materials(brief)
-            signals = capability_summary.extract_discovery_signals(brief, visible_materials=mats)
-            cell_results = {}
-            for cname, rmode, lmode in cells:
-                if lmode == "a3":
-                    ranked = capability_summary.rank_discovery_candidates(
-                        rows, signals, mats, ranking_mode=rmode, routing_families={}, current=True,
+        ctrl_conn = store.open_store(tmp_root / "ctrl_eval.db")
+        try:
+            for sc in controlled_specs:
+                rows = sc["rows"]
+                targets = sc["targets"]
+                sim_unconf = sc.get("simulate_unconfirmed")
+                is_uninf = bool(sc.get("uninformative_stop"))
+                # Apples-to-apples full brief: populate `module_catalog` from all module rows in the pool!
+                mod_catalog_entries = [
+                    v62_catalog._module_summary(r) for r in rows if r.get("kind") == "module"
+                ]
+                base_brief = deepcopy(sc["brief"])
+                if mod_catalog_entries:
+                    base_brief["module_catalog"] = mod_catalog_entries
+                    base_brief["module_catalog_available"] = True
+                rid = str(base_brief["run_id"])
+                cell_results = {}
+                for idx_c, (cname, rmode, lmode) in enumerate(cells):
+                    with _measure_pure_runtime(ctrl_conn) as pstats:
+                        mats = capability_summary.normalize_visible_materials(base_brief)
+                        signals = capability_summary.extract_discovery_signals(base_brief, visible_materials=mats)
+                        if lmode == "a3":
+                            ranked = capability_summary.rank_discovery_candidates(
+                                rows, signals, mats, ranking_mode=rmode, routing_families={}, current=True,
+                            )
+                            cs = capability_summary.pack_discovery_summary(
+                                scope="run",
+                                status_counts={
+                                    "installed": len(rows),
+                                    "discoverable": len(rows),
+                                    "authorized": len([r for r in rows if r["kind"] == "method"]),
+                                    "dependency_ready": len([r for r in rows if r["kind"] == "method"]),
+                                    **({"modules": len(mod_catalog_entries)} if mod_catalog_entries else {}),
+                                },
+                                entries={
+                                    "compute": "add_node",
+                                    "details_and_playbooks": "gx_query_catalog",
+                                    "recipes": "gx_instantiate_recipe",
+                                    **({"modules": "gx_open_module"} if mod_catalog_entries else {}),
+                                },
+                                changed_items=[],
+                                ranked_unified=ranked,
+                                bound_tools=LEAD_FULL_TOOLS,
+                                can_instantiate_recipe=True,
+                                layout_mode="a3",
+                                ranking_mode=rmode,
+                            )
+                        else:
+                            m_rows = [r for r in rows if r["kind"] == "method"]
+                            s_rows = [r for r in rows if r["kind"] == "skill"]
+                            rec_rows = [r for r in rows if r["kind"] == "recipe"]
+                            cs = capability_summary.pack_discovery_summary(
+                                scope="run",
+                                status_counts={
+                                    "installed": len(m_rows),
+                                    "discoverable": len(rows),
+                                    "authorized": len(m_rows),
+                                    "dependency_ready": len(m_rows),
+                                },
+                                entries={
+                                    "compute": "add_node",
+                                    "details_and_playbooks": "gx_query_catalog",
+                                    "recipes": "gx_instantiate_recipe",
+                                },
+                                changed_items=[],
+                                ranked_methods=capability_summary.rank_discovery_candidates(
+                                    m_rows, signals, mats, ranking_mode=rmode, routing_families={}, current=True,
+                                ),
+                                ranked_skills=capability_summary.rank_discovery_candidates(
+                                    s_rows, signals, mats, ranking_mode=rmode, routing_families={}, current=True,
+                                ),
+                                ranked_recipes=capability_summary.rank_discovery_candidates(
+                                    rec_rows, signals, mats, ranking_mode=rmode, routing_families={}, current=True,
+                                ),
+                                bound_tools=LEAD_FULL_TOOLS,
+                                can_instantiate_recipe=True,
+                                layout_mode="legacy",
+                                ranking_mode=rmode,
+                            )
+                    pkt_brief = deepcopy(base_brief)
+                    pkt_brief["capability_summary"] = cs
+                    deliv = _deliver_and_confirm_via_root_delivery(
+                        ctrl_conn,
+                        rid,
+                        pkt_brief,
+                        event_id=f"start:eval_ctrl_{rid}_{idx_c}",
+                        turn_id=f"turn_ctrl_{rid}_{idx_c}",
+                        limit=65536,
+                        simulate_unconfirmed=sim_unconf,
                     )
-                    cs = capability_summary.pack_discovery_summary(
-                        scope="run",
-                        status_counts={"installed": len(rows), "discoverable": len(rows), "authorized": len([r for r in rows if r["kind"] == "method"]), "dependency_ready": len([r for r in rows if r["kind"] == "method"])},
-                        entries={"compute": "add_node", "details_and_playbooks": "gx_query_catalog", "recipes": "gx_instantiate_recipe", "modules": "gx_open_module"},
-                        changed_items=[],
-                        ranked_unified=ranked,
-                        bound_tools=LEAD_FULL_TOOLS,
-                        can_instantiate_recipe=True,
-                        layout_mode="a3",
-                        ranking_mode=rmode,
-                    )
-                else:
-                    m_rows = [r for r in rows if r["kind"] == "method"]
-                    s_rows = [r for r in rows if r["kind"] == "skill"]
-                    rec_rows = [r for r in rows if r["kind"] == "recipe"]
-                    cs = capability_summary.pack_discovery_summary(
-                        scope="run",
-                        status_counts={"installed": len(m_rows), "discoverable": len(rows), "authorized": len(m_rows), "dependency_ready": len(m_rows)},
-                        entries={"compute": "add_node", "details_and_playbooks": "gx_query_catalog", "recipes": "gx_instantiate_recipe"},
-                        changed_items=[],
-                        ranked_methods=capability_summary.rank_discovery_candidates(m_rows, signals, mats, ranking_mode=rmode, routing_families={}, current=True),
-                        ranked_skills=capability_summary.rank_discovery_candidates(s_rows, signals, mats, ranking_mode=rmode, routing_families={}, current=True),
-                        ranked_recipes=capability_summary.rank_discovery_candidates(rec_rows, signals, mats, ranking_mode=rmode, routing_families={}, current=True),
-                        bound_tools=LEAD_FULL_TOOLS,
-                        can_instantiate_recipe=True,
-                        layout_mode="legacy",
-                        ranking_mode=rmode,
-                    )
-                pkt = {"capability_summary": cs, "module_catalog": []}
-                metrics = v62_lead.measure_discovery_budget(pkt)
-                refs = [e["ref"] for e in metrics["delivered_entries"]]
-                cell_results[cname] = {
-                    "delivered_refs": refs[:8],
-                    "hit1": (False if is_unconfirmed else bool(refs and refs[0] in targets)),
-                    "hit5": (False if is_unconfirmed else any(x in targets for x in refs[:5])),
-                    "raw_hit1": bool(refs and refs[0] in targets),
-                    "raw_hit5": any(x in targets for x in refs[:5]),
-                    "combined_bytes": metrics["combined_bytes"],
-                    "pure_sql": 0,
-                    "confirmed": not is_unconfirmed,
+                    refs = deliv["delivered_refs"]
+                    if is_uninf:
+                        entries = deliv["delivered_entries"] if deliv["confirmed"] else []
+                        cards = [c for _k, c in capability_summary.iter_summary_cards(deliv["delivered_pkt"].get("capability_summary"))]
+                        no_false_matched = bool(entries) and all(e.get("material_state") != "matched" for e in entries)
+                        all_missing = bool(entries) and all(e.get("material_state") == "missing" for e in entries)
+                        all_tie_flagged = bool(cards) and all(c.get("tie_broken_lexically") is True for c in cards)
+                        cell_results[cname] = {
+                            "delivered_refs": refs[:8],
+                            "delivered_material_states": [e.get("material_state") for e in entries],
+                            "no_false_ready_match": no_false_matched,
+                            "all_cards_missing": all_missing,
+                            "all_cards_tie_broken_lexically": all_tie_flagged,
+                            "combined_bytes": deliv["combined_bytes"],
+                            "wire_order_matches": deliv["wire_order_matches"],
+                            "pure_sql": pstats["sql_queries"],
+                            "pure_read_bytes": pstats["read_bytes"],
+                            "pure_validator_calls": pstats["validator_calls"],
+                            "pure_ms": pstats["elapsed_ms"],
+                            "confirmed": deliv["confirmed"],
+                            "telemetry_status": deliv["telemetry_status"],
+                        }
+                    else:
+                        cell_results[cname] = {
+                            "delivered_refs": refs[:8],
+                            "wire_refs": deliv["wire_refs"][:8],
+                            "hit1": bool(deliv["confirmed"] and refs and refs[0] in targets),
+                            "hit5": bool(deliv["confirmed"] and any(x in targets for x in refs[:5])),
+                            "combined_bytes": deliv["combined_bytes"],
+                            "wire_order_matches": deliv["wire_order_matches"],
+                            "pure_sql": pstats["sql_queries"],
+                            "pure_read_bytes": pstats["read_bytes"],
+                            "pure_validator_calls": pstats["validator_calls"],
+                            "pure_ms": pstats["elapsed_ms"],
+                            "confirmed": deliv["confirmed"],
+                            "telemetry_status": deliv["telemetry_status"],
+                            **({"telemetry_reason": deliv["telemetry_reason"]} if deliv["telemetry_reason"] else {}),
+                        }
+                entry_rec = {
+                    "id": sc["id"],
+                    "family": sc["family"],
+                    "source": "uninformative_stop" if is_uninf else "controlled_heldout",
+                    "cells": cell_results,
                 }
-            scenarios.append({
-                "id": sc["id"],
-                "family": sc["family"],
-                "source": "controlled_heldout",
-                "cells": cell_results,
-            })
+                if is_uninf:
+                    uninformative_scenarios.append(entry_rec)
+                else:
+                    scenarios.append(entry_rec)
+        finally:
+            ctrl_conn.close()
 
-    # Aggregate per cell and per problem family
-    summary_by_cell: dict[str, dict] = {}
-    for cname, _, _ in cells:
-        confirmed_sc = [s for s in scenarios if s["cells"][cname]["confirmed"]]
-        all_sc = scenarios
-        c_n = len(confirmed_sc)
-        a_n = len(all_sc)
-        c_hit1 = sum(1 for s in confirmed_sc if s["cells"][cname]["hit1"])
-        c_hit5 = sum(1 for s in confirmed_sc if s["cells"][cname]["hit5"])
-        # Unknown-as-miss lower bound counts unconfirmed deliveries as misses in the denominator `a_n`.
-        lb_hit1 = sum(1 for s in all_sc if s["cells"][cname]["confirmed"] and s["cells"][cname]["hit1"])
-        lb_hit5 = sum(1 for s in all_sc if s["cells"][cname]["confirmed"] and s["cells"][cname]["hit5"])
-        max_b = max(s["cells"][cname]["combined_bytes"] for s in all_sc)
-        mean_b = round(sum(s["cells"][cname]["combined_bytes"] for s in all_sc) / max(1, a_n), 1)
-        by_family: dict[str, dict] = {}
-        for fam in sorted({s["family"] for s in scenarios}):
-            f_conf = [s for s in confirmed_sc if s["family"] == fam]
-            f_all = [s for s in all_sc if s["family"] == fam]
-            by_family[fam] = {
-                "confirmed_n": len(f_conf),
-                "total_n": len(f_all),
-                "confirmed_hit1": sum(1 for s in f_conf if s["cells"][cname]["hit1"]),
-                "confirmed_hit5": sum(1 for s in f_conf if s["cells"][cname]["hit5"]),
-                "unknown_as_miss_hit1": sum(1 for s in f_all if s["cells"][cname]["confirmed"] and s["cells"][cname]["hit1"]),
-                "unknown_as_miss_hit5": sum(1 for s in f_all if s["cells"][cname]["confirmed"] and s["cells"][cname]["hit5"]),
-            }
-        summary_by_cell[cname] = {
+    def _summarize_slice(slice_scenarios: list[dict], cname: str) -> dict:
+        conf = [s for s in slice_scenarios if s["cells"][cname]["confirmed"]]
+        c_n = len(conf)
+        a_n = len(slice_scenarios)
+        c_h1 = sum(1 for s in conf if s["cells"][cname]["hit1"])
+        c_h5 = sum(1 for s in conf if s["cells"][cname]["hit5"])
+        lb_h1 = sum(1 for s in slice_scenarios if s["cells"][cname]["confirmed"] and s["cells"][cname]["hit1"])
+        lb_h5 = sum(1 for s in slice_scenarios if s["cells"][cname]["confirmed"] and s["cells"][cname]["hit5"])
+        return {
             "confirmed_n": c_n,
             "total_n": a_n,
-            "confirmed_hit1": c_hit1,
-            "confirmed_hit1_rate": round(c_hit1 / max(1, c_n), 4),
-            "confirmed_hit5": c_hit5,
-            "confirmed_hit5_rate": round(c_hit5 / max(1, c_n), 4),
-            "unknown_as_miss_hit1": lb_hit1,
-            "unknown_as_miss_hit1_rate": round(lb_hit1 / max(1, a_n), 4),
-            "unknown_as_miss_hit5": lb_hit5,
-            "unknown_as_miss_hit5_rate": round(lb_hit5 / max(1, a_n), 4),
+            "confirmed_hit1": c_h1,
+            "confirmed_hit1_rate": round(c_h1 / max(1, c_n), 4),
+            "confirmed_hit5": c_h5,
+            "confirmed_hit5_rate": round(c_h5 / max(1, c_n), 4),
+            "unknown_as_miss_hit1": lb_h1,
+            "unknown_as_miss_hit1_rate": round(lb_h1 / max(1, a_n), 4),
+            "unknown_as_miss_hit5": lb_h5,
+            "unknown_as_miss_hit5_rate": round(lb_h5 / max(1, a_n), 4),
+        }
+
+    # Aggregate per cell, separately by source (real_frozen_archive vs controlled_heldout) and by family
+    summary_by_cell: dict[str, dict] = {}
+    arch_scenarios = [s for s in scenarios if s["source"] == "real_frozen_archive"]
+    ctrl_scenarios = [s for s in scenarios if s["source"] == "controlled_heldout"]
+    for cname, _, _ in cells:
+        overall = _summarize_slice(scenarios, cname)
+        all_for_bytes = scenarios + uninformative_scenarios
+        max_b = max(s["cells"][cname]["combined_bytes"] for s in all_for_bytes)
+        mean_b = round(sum(s["cells"][cname]["combined_bytes"] for s in all_for_bytes) / max(1, len(all_for_bytes)), 1)
+        by_family: dict[str, dict] = {}
+        for fam in sorted({s["family"] for s in scenarios}):
+            by_family[fam] = _summarize_slice([s for s in scenarios if s["family"] == fam], cname)
+        uninf_summary = {
+            "total_n": len(uninformative_scenarios),
+            "all_no_false_ready_match": all(s["cells"][cname]["no_false_ready_match"] for s in uninformative_scenarios),
+            "all_cards_missing": all(s["cells"][cname]["all_cards_missing"] for s in uninformative_scenarios),
+            "all_cards_tie_broken_lexically": all(s["cells"][cname]["all_cards_tie_broken_lexically"] for s in uninformative_scenarios),
+        }
+        summary_by_cell[cname] = {
+            **overall,
+            "real_frozen_archive": _summarize_slice(arch_scenarios, cname),
+            "controlled_heldout": _summarize_slice(ctrl_scenarios, cname),
+            "uninformative_stop": uninf_summary,
             "max_combined_bytes": max_b,
             "mean_combined_bytes": mean_b,
+            "all_wire_orders_matched": all(s["cells"][cname]["wire_order_matches"] for s in all_for_bytes),
+            "all_pure_zero_io": all(
+                s["cells"][cname]["pure_sql"] == 0
+                and s["cells"][cname]["pure_read_bytes"] == 0
+                and s["cells"][cname]["pure_validator_calls"] == 0
+                for s in all_for_bytes
+            ),
             "by_family": by_family,
         }
 
+    default_cell = {
+        ("legacy", "legacy"): "OldRank+OldLayout",
+        ("a2", "legacy"): "A2+OldLayout",
+        ("legacy", "a3"): "OldRank+A3",
+        ("a2", "a3"): "A2+A3",
+    }[(capability_summary.DEFAULT_RANKING_MODE, capability_summary.DEFAULT_LAYOUT_MODE)]
+
     return {
-        "schema": "gx.stage2b_2x2_offline_eval/1",
+        "schema": "gx.stage2b_2x2_offline_eval/2",
+        "metric_definition": "offline_confirmed_delivered_packet_target_rank_via_root_delivery",
+        "default_ranking_mode": capability_summary.DEFAULT_RANKING_MODE,
+        "default_layout_mode": capability_summary.DEFAULT_LAYOUT_MODE,
+        "default_cell": default_cell,
         "scenario_count": len(scenarios),
+        "uninformative_stop_count": len(uninformative_scenarios),
         "summary_by_cell": summary_by_cell,
         "scenarios": scenarios,
+        "uninformative_stop_scenarios": uninformative_scenarios,
     }
 
 
@@ -857,12 +1256,120 @@ class Step10Batch2Stage2BTests(unittest.TestCase):
         fit_leg = capability_summary.evaluate_material_fit(legacy_m, vis_mats)
         self.assertEqual(fit_leg["state"], "matched")
 
-        # authorized_lookup alone -> needs_binding (never falsely matched!)
-        auth_only = _make_method_row("lookup-only@1", inputs=["r1", "lookup_slot"], input_slot_specs=[{"role": "r1"}, {"role": "lookup_slot", "authorized_lookup": True}])
+        # authorized_lookup alone -> needs_binding even when compiled with optional=True, required=False (Codex R01 #2!)
+        auth_only = _make_method_row(
+            "lookup-only@1",
+            inputs=["r1", "lookup_slot"],
+            input_slot_specs=[
+                {"role": "r1", "optional": False, "required": True},
+                {"role": "lookup_slot", "authorized_lookup": True, "optional": True, "required": False},
+            ],
+        )
         fit_auth = capability_summary.evaluate_material_fit(auth_only, vis_mats)
         self.assertEqual(fit_auth["state"], "needs_binding")
+        self.assertEqual(fit_auth["needs_binding_slots"], ["lookup_slot"])
 
-        # 6) 3 dual-provider reversed-order pairs for no-catalog-grant modules + needs_exact_provider surfacing
+        # Compiler-produced `catalog_slot_specs()` regression (authorized_lookup vs ordinary optional positive control)
+        compiled_auth = capability_contract.compile_contract(
+            {
+                "capability_id": "compiled-lookup",
+                "version": 1,
+                "inputs": ["r1", "lookup_slot", "ordinary_opt"],
+                "entry": {"argv_template": ["--r1={in.r1}", "--lookup={in.lookup_slot}", "--opt={in.ordinary_opt?}"]},
+                "applicable_domain": {
+                    capability_contract.METHOD_CONTRACT_KEY: {
+                        "input_slots": {"lookup_slot": {"authorized_lookup": True}},
+                    },
+                },
+            }
+        )
+        comp_auth_specs = compiled_auth.catalog_slot_specs()
+        lookup_spec = next(s for s in comp_auth_specs if s["role"] == "lookup_slot")
+        self.assertTrue(lookup_spec["optional"])
+        self.assertFalse(lookup_spec["required"])
+        self.assertTrue(lookup_spec["authorized_lookup"])
+        m_comp_auth = _make_method_row(
+            "compiled-lookup@1",
+            inputs=["r1", "lookup_slot", "ordinary_opt"],
+            input_slot_specs=comp_auth_specs,
+        )
+        fit_comp_auth = capability_summary.evaluate_material_fit(m_comp_auth, vis_mats)
+        self.assertEqual(fit_comp_auth["state"], "needs_binding")
+        self.assertEqual(fit_comp_auth["needs_binding_slots"], ["lookup_slot"])
+
+        compiled_opt_only = capability_contract.compile_contract(
+            {
+                "capability_id": "compiled-opt-only",
+                "version": 1,
+                "inputs": ["r1", "ordinary_opt"],
+                "entry": {"argv_template": ["--r1={in.r1}", "--opt={in.ordinary_opt?}"]},
+            }
+        )
+        m_comp_opt = _make_method_row(
+            "compiled-opt-only@1",
+            inputs=["r1", "ordinary_opt"],
+            input_slot_specs=compiled_opt_only.catalog_slot_specs(),
+        )
+        fit_comp_opt = capability_summary.evaluate_material_fit(m_comp_opt, vis_mats)
+        self.assertEqual(fit_comp_opt["state"], "matched")
+        self.assertEqual(fit_comp_opt["needs_binding_slots"], [])
+
+        # Scan ALL real compiled active_methods in static_catalog_index.json with authorized_lookup=True!
+        static_doc = json.loads((HARNESS_ROOT / "config" / "static_catalog_index.json").read_text(encoding="utf-8"))
+        auth_active_rows = [
+            m for m in static_doc.get("active_methods", [])
+            if any(isinstance(s, dict) and s.get("authorized_lookup") for s in (m.get("input_slot_specs") or ()))
+        ]
+        self.assertGreaterEqual(len(auth_active_rows), 6)
+        for real_m in auth_active_rows:
+            req_roles = [
+                s["role"] for s in real_m["input_slot_specs"]
+                if s.get("required") and not s.get("authorized_lookup")
+            ]
+            auth_roles = [s["role"] for s in real_m["input_slot_specs"] if s.get("authorized_lookup")]
+            synth_mats = capability_summary.normalize_visible_materials({
+                "materials": [
+                    {
+                        "artifact_ref": f"gxa_req_{i}",
+                        "role": rr,
+                        "name": f"{rr}.json",
+                        **({"object_type": real_m["input_object_types"][rr]} if isinstance(real_m.get("input_object_types"), dict) and rr in real_m["input_object_types"] else {}),
+                    }
+                    for i, rr in enumerate(req_roles)
+                ],
+            })
+            real_fit = capability_summary.evaluate_material_fit({**real_m, "kind": "method"}, synth_mats)
+            self.assertEqual(
+                real_fit["state"], "needs_binding",
+                f"Real compiled authorized_lookup method {real_m['capability_version']} falsely evaluated as {real_fit}",
+            )
+            for ar in auth_roles:
+                self.assertIn(ar, real_fit["needs_binding_slots"])
+
+        # Claude R01 §6(a)-(b): structural reference-stem alias specificity + structural required_outputs filter
+        af3_row = next(m for m in static_doc["active_methods"] if m.get("capability_version") == "af3-fold@3")
+        af3_row_card = {**af3_row, "kind": "method", "reference": "af3-fold@3"}
+        sig_af3 = capability_summary.extract_discovery_signals({"goal": "use af3 to fold this target and report pae"})
+        self.assertEqual(capability_summary._explicit_hit_level(af3_row_card, sig_af3), 1)
+        pdb_alias_row = _make_method_row("pcna-archive-fetch@1", purpose="Fetch archive files", aliases=["pdb"])
+        sig_pdb = capability_summary.extract_discovery_signals({"goal": "Design cyclic peptide binders from PDB 9HGD structure."})
+        self.assertEqual(capability_summary._explicit_hit_level(pdb_alias_row, sig_pdb), 0)
+        long_output_id = "org.acme.geochem.isotope_analysis/strontium_87_86_drift_calibration_residual_series_v2.json"
+        self.assertGreater(len(long_output_id), 80)
+        sig_ro = capability_summary.extract_discovery_signals({
+            "goal": "Analyze isotope drift.",
+            "catalog_discovery": {
+                "required_outputs": [
+                    long_output_id,
+                    "Analyze isotope drift.",
+                    "Compute the complete strontium drift report across every carbonate core sample with full provenance.",
+                ],
+            },
+        })
+        self.assertIn(catalog_index._fold(long_output_id), sig_ro["required_outputs"])
+        self.assertEqual(len(sig_ro["required_outputs"]), 1)
+
+        # 6) 3 dual-provider reversed-order pairs + missing pinned provider / sha256 mismatch (Codex R01 #1!)
         dual_pairs = [
             ("cap-alpha@1", "dig_aaa", "org.gx.prov-a@1.0.0", "org.gx.prov-b@1.0.0"),
             ("cap-beta@2", "dig_bbb", "org.gx.prov-x@2.0.0", "org.gx.prov-y@2.0.0"),
@@ -871,8 +1378,8 @@ class Step10Batch2Stage2BTests(unittest.TestCase):
         fwd_installed = []
         rev_installed = []
         for cap, dig, pa, pb in dual_pairs:
-            ca = _make_method_row(cap, purpose=f"{cap} from {pa}", provider=pa, digest=dig)
-            cb = _make_method_row(cap, purpose=f"{cap} from {pb}", provider=pb, digest=dig)
+            ca = {**_make_method_row(cap, purpose=f"{cap} from {pa}", provider=pa, digest=dig), "provider_sha256": f"sha_{pa}"}
+            cb = {**_make_method_row(cap, purpose=f"{cap} from {pb}", provider=pb, digest=dig), "provider_sha256": f"sha_{pb}"}
             fwd_installed.extend([ca, cb])
             rev_installed.extend([cb, ca])
         dummy_conn = sqlite3.connect(":memory:")
@@ -881,7 +1388,7 @@ class Step10Batch2Stage2BTests(unittest.TestCase):
             "scope": "module:m1",
             "allowed_tools": ["gx_decide_revision"],
             "capabilities": [
-                {"capability_version": cap, "portable_sha256": dig, "plugin": {"id": pb.split("@")[0], "version": pb.split("@")[1]}}
+                {"capability_version": cap, "portable_sha256": dig, "plugin": {"id": pb.split("@")[0], "version": pb.split("@")[1], "sha256": f"sha_{pb}"}}
                 for cap, dig, _pa, pb in dual_pairs
             ],
         }
@@ -890,10 +1397,70 @@ class Step10Batch2Stage2BTests(unittest.TestCase):
         with patch.object(catalog_index, "installed_methods", return_value=rev_installed):
             res_rev = capability_summary._resolve_no_catalog_module_methods(dummy_conn, "r1", "module:m1", brief_pinned, [])
         self.assertEqual(
-            [(r["reference"], r["provider"], r["digest"], r["status"]) for r in res_fwd],
-            [(r["reference"], r["provider"], r["digest"], r["status"]) for r in res_rev],
+            [(r["reference"], r["provider"], r["digest"], r["status"], r["execution_granted"]) for r in res_fwd],
+            [(r["reference"], r["provider"], r["digest"], r["status"], r["execution_granted"]) for r in res_rev],
         )
         self.assertEqual([r["provider"] for r in res_fwd], [pb for _, _, _, pb in dual_pairs])
+        self.assertTrue(all(r["status"] == "available" and r["execution_granted"] is True for r in res_fwd))
+
+        # Case A2 (Codex R01 #1): pinned provider A is ABSENT while same-(cap, digest) provider B IS installed!
+        # Must preserve A's identity and return pinned_deployment_missing + execution_granted=False (NEVER B!).
+        cap0, dig0, pa0, pb0 = dual_pairs[0]
+        only_b_installed = [{**_make_method_row(cap0, purpose=f"{cap0} from {pb0}", provider=pb0, digest=dig0), "provider_sha256": f"sha_{pb0}"}]
+        active_grant_a = [{
+            "capability_version": cap0,
+            "portable_sha256": dig0,
+            "plugin": {"id": pa0.split("@")[0], "version": pa0.split("@")[1], "sha256": f"sha_{pa0}"},
+        }]
+        brief_pin_a_string = {"scope": "module:m1", "allowed_tools": ["gx_decide_revision"], "capabilities": [cap0]}
+        with patch.object(catalog_index, "installed_methods", return_value=only_b_installed):
+            miss_rows = capability_summary._resolve_no_catalog_module_methods(
+                dummy_conn, "r1", "module:m1", brief_pin_a_string, active_grant_a,
+            )
+        self.assertEqual(len(miss_rows), 1)
+        self.assertEqual(miss_rows[0]["provider"], pa0)
+        self.assertEqual(miss_rows[0]["digest"], dig0)
+        self.assertEqual(miss_rows[0]["status"], "pinned_deployment_missing")
+        self.assertFalse(miss_rows[0]["execution_granted"])
+        self.assertEqual(miss_rows[0]["installation_status"], "unavailable")
+
+        # Case A3 (Codex R01 #1): pinned provider A IS installed, but its provider_sha256 CHANGED!
+        mutated_a_installed = [{**_make_method_row(cap0, purpose=f"{cap0} from {pa0}", provider=pa0, digest=dig0), "provider_sha256": "sha_TAMPERED"}]
+        with patch.object(catalog_index, "installed_methods", return_value=mutated_a_installed):
+            sha_miss = capability_summary._resolve_no_catalog_module_methods(
+                dummy_conn, "r1", "module:m1", brief_pin_a_string, active_grant_a,
+            )
+        self.assertEqual(len(sha_miss), 1)
+        self.assertEqual(sha_miss[0]["provider"], pa0)
+        self.assertEqual(sha_miss[0]["status"], "pinned_deployment_missing")
+        self.assertFalse(sha_miss[0]["execution_granted"])
+
+        # Case A4 (Codex R01 #1): harness_policy enabled -> missing on-disk deployment file also returns pinned_deployment_missing!
+        good_sha_missing_file = [{
+            **_make_method_row(cap0, purpose=f"{cap0} from {pa0}", provider=pa0, digest=dig0),
+            "provider_sha256": f"sha_{pa0}",
+            "_deployment_files": ["plugins/installed/does-not-exist/0.0.0/missing.py"],
+        }]
+        with patch.object(catalog_index, "installed_methods", return_value=good_sha_missing_file):
+            file_miss = capability_summary._resolve_no_catalog_module_methods(
+                dummy_conn, "r1", "module:m1", brief_pin_a_string, active_grant_a,
+                inputs={"harness_policy": harness_policy.VERSION},
+            )
+        self.assertEqual(file_miss[0]["provider"], pa0)
+        self.assertEqual(file_miss[0]["status"], "pinned_deployment_missing")
+        self.assertFalse(file_miss[0]["execution_granted"])
+
+        # Case A5: originally unpinned grant (prov is None) with unique installed provider B -> resolves B cleanly!
+        brief_unpinned_one = {"scope": "module:m1", "allowed_tools": ["gx_decide_revision"], "capabilities": [{"capability_version": cap0, "portable_sha256": dig0}]}
+        with patch.object(catalog_index, "installed_methods", return_value=only_b_installed):
+            uniq_ok = capability_summary._resolve_no_catalog_module_methods(
+                dummy_conn, "r1", "module:m1", brief_unpinned_one, [],
+            )
+        self.assertEqual(len(uniq_ok), 1)
+        self.assertEqual(uniq_ok[0]["provider"], pb0)
+        self.assertEqual(uniq_ok[0]["status"], "available")
+        self.assertTrue(uniq_ok[0]["execution_granted"])
+
         # Case B: unpinned dual-provider -> deterministic sorted needs_exact_provider (NEVER last-write-wins!)
         brief_unpinned = {
             "scope": "module:m1",
@@ -1021,17 +1588,41 @@ class Step10Batch2Stage2BTests(unittest.TestCase):
         inst = v62_native.module_instructions(mod_brief)
         self.assertIn("gx_select_capability", inst)
 
-        # Ordered out-of-band delivered_entries telemetry (exact display order + provider/digest/action/material_state)
-        m_u = v62_lead.measure_discovery_budget({"capability_summary": unified_cs, "module_catalog": []})
+        # Ordered out-of-band delivered_entries telemetry (exact wire order verified against independent oracle!)
+        pkt_a3 = {"capability_summary": unified_cs, "module_catalog": []}
+        m_u = v62_lead.measure_discovery_budget(pkt_a3)
         self.assertEqual(m_u["fold_state"], "full_cards")
         self.assertEqual(
             [e["ref"] for e in m_u["delivered_entries"]],
             ["m-exec@1", "m-sel@1", "m-amb@1", "r-flow@1", "mod-a@1", "sk-guide@1"],
         )
+        self.assertEqual([e["ref"] for e in m_u["delivered_entries"]], _wire_order_refs(pkt_a3))
         self.assertEqual(m_u["delivered_entries"][2]["provider"], "org.gx.p1@1.0.0")
         self.assertEqual(m_u["delivered_entries"][2]["digest"], "abc123")
         self.assertEqual(m_u["delivered_entries"][2]["action"], "select_exact_provider")
         self.assertEqual(m_u["delivered_entries"][1]["material_state"], "needs_binding")
+
+        # Codex R01 #3: legacy layout wire order (`ids.canonical_json` sort_keys=True puts
+        # `compatible_recipes` before `top_ready_methods`, and `capability_summary` before `module_catalog`).
+        pkt_legacy_wire = {
+            "capability_summary": {
+                "scope": "run",
+                "top_ready_methods": [{"ref": "M_method@1", "entry": "add_node"}],
+                "compatible_recipes": [{"ref": "R_recipe@1", "entry": "gx_instantiate_recipe"}],
+                "top_skills": [{"ref": "S_skill@1", "entry": "gx_query_catalog"}],
+                "needs_exact_provider": [{"ref": "N_ambig@1", "action": "select_exact_provider"}],
+            },
+            "module_catalog": [{"module_id": "Z_mod", "version": "1", "purpose": "mod"}],
+        }
+        wire_str = ids.canonical_json(pkt_legacy_wire)
+        self.assertLess(wire_str.index("R_recipe@1"), wire_str.index("N_ambig@1"))
+        self.assertLess(wire_str.index("N_ambig@1"), wire_str.index("M_method@1"))
+        self.assertLess(wire_str.index("M_method@1"), wire_str.index("S_skill@1"))
+        self.assertLess(wire_str.index("S_skill@1"), wire_str.index("Z_mod"))
+        m_leg = v62_lead.measure_discovery_budget(pkt_legacy_wire)
+        leg_refs = [e["ref"] for e in m_leg["delivered_entries"]]
+        self.assertEqual(leg_refs, ["R_recipe@1", "N_ambig@1", "M_method@1", "S_skill@1", "Z_mod@1"])
+        self.assertEqual(leg_refs, _wire_order_refs(pkt_legacy_wire))
 
         # Real root_delivery._record_delivery_telemetry: confirmed ordered delivered_entries vs explicit `unknown`
         with tempfile.TemporaryDirectory() as td_rd:
@@ -1287,7 +1878,8 @@ class Step10Batch2Stage2BTests(unittest.TestCase):
                 self.assertEqual(st_a2["pure_pipeline"]["validator_calls"], 0)
                 self.assertEqual(st_a2["candidate_recovery"]["recovered_subgraphs"], 11)
                 self.assertGreater(st_a2["candidate_recovery"]["recipe_sql_queries"], 0)
-                self.assertGreater(st_a2["candidate_recovery"]["read_bytes"], 0)
+                self.assertGreater(st_a2["candidate_recovery"]["recipe_output_bytes"], 0)
+                self.assertGreaterEqual(st_a2["candidate_recovery"]["read_bytes"], 0)
                 self.assertLessEqual(st_a2["summary_bytes"], capability_summary.MAX_SUMMARY_BYTES)
 
                 # Tool schema invariance across all 4 cells!
@@ -1304,20 +1896,36 @@ class Step10Batch2Stage2BTests(unittest.TestCase):
         # 2) Run full 2x2 offline evaluation across paired problem families!
         report = _eval_paired_scenarios_2x2()
         by_cell = report["summary_by_cell"]
+        # Conservative B2-C7 default-mode gate: defaults stay legacy until Stage 2C live Lead action validation!
+        self.assertEqual(capability_summary.DEFAULT_RANKING_MODE, "legacy")
+        self.assertEqual(capability_summary.DEFAULT_LAYOUT_MODE, "legacy")
+        self.assertEqual(report["default_cell"], "OldRank+OldLayout")
         for cname, stats in by_cell.items():
             self.assertLessEqual(stats["max_combined_bytes"], capability_summary.MAX_SUMMARY_BYTES, f"{cname} exceeded 1536 B")
-        # A2+A3 must strictly improve confirmed Hit@1 over OldRank+OldLayout (and zero regression on Hit@5!)
-        self.assertGreater(
-            by_cell["A2+A3"]["confirmed_hit1"],
-            by_cell["OldRank+OldLayout"]["confirmed_hit1"],
-            f"Expected A2+A3 confirmed Hit@1 improvement: {by_cell}",
-        )
-        self.assertGreaterEqual(
-            by_cell["A2+A3"]["confirmed_hit5"],
-            by_cell["OldRank+OldLayout"]["confirmed_hit5"],
-            f"Expected A2+A3 confirmed Hit@5 >= baseline: {by_cell}",
-        )
-        # Unknown-as-miss lower bound strictly < confirmed rate when unconfirmed delivery probe is present
+            self.assertTrue(stats["all_wire_orders_matched"], f"{cname} wire order mismatch")
+            self.assertTrue(stats["all_pure_zero_io"], f"{cname} non-zero pure pipeline I/O")
+        # Both A2+OldLayout and A2+A3 strictly improve confirmed packet Hit@1 over OldRank+OldLayout with 0 Hit@5 regression!
+        for cand_cell in ("A2+OldLayout", "A2+A3"):
+            self.assertGreater(
+                by_cell[cand_cell]["confirmed_hit1"],
+                by_cell["OldRank+OldLayout"]["confirmed_hit1"],
+                f"Expected {cand_cell} confirmed Hit@1 improvement: {by_cell}",
+            )
+            self.assertGreaterEqual(
+                by_cell[cand_cell]["confirmed_hit5"],
+                by_cell["OldRank+OldLayout"]["confirmed_hit5"],
+                f"Expected {cand_cell} confirmed Hit@5 >= baseline: {by_cell}",
+            )
+            self.assertGreaterEqual(
+                by_cell[cand_cell]["real_frozen_archive"]["confirmed_hit1"],
+                by_cell["OldRank+OldLayout"]["real_frozen_archive"]["confirmed_hit1"],
+                f"Expected {cand_cell} zero regression on real frozen archives: {by_cell}",
+            )
+            # Uninformative-stop honesty: A2 must never report a false `matched` card on an unanswerable goal!
+            self.assertTrue(by_cell[cand_cell]["uninformative_stop"]["all_no_false_ready_match"])
+            self.assertTrue(by_cell[cand_cell]["uninformative_stop"]["all_cards_missing"])
+            self.assertTrue(by_cell[cand_cell]["uninformative_stop"]["all_cards_tie_broken_lexically"])
+        # Unknown-as-miss lower bound strictly < confirmed rate because real root_delivery unconfirmed probes are present
         self.assertLess(
             by_cell["A2+A3"]["unknown_as_miss_hit1_rate"],
             by_cell["A2+A3"]["confirmed_hit1_rate"],

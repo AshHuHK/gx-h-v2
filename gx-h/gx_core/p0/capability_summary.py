@@ -38,11 +38,13 @@ from . import (
 
 MAX_SUMMARY_BYTES = 1536
 
-# Controlled by Stage 2B.2 (B2-C7) 2x2 offline evaluation gate:
-# - A2 ranking flipped on by default after proving confirmed Hit@1 gain with 0 regressions across all suites.
-# - A3 unified layout remains explicitly selectable (`layout_mode="a3"` / `discovery_layout_mode="a3"`)
-#   preserving 100% backwards compatibility with frozen Batch 1 / legacy card consumers until live Lead validation.
-DEFAULT_RANKING_MODE = "a2"
+# Controlled by Stage 2B.2 (B2-C7) conservative default-mode gate:
+# - Offline 2x2 proves confirmed packet-ranking & budget gains, while real Lead first-discriminating-action
+#   confirmation belongs to Stage 2C live Lead validation. Per B2-C7 and R01 review consensus, keep both
+#   defaults on "legacy" until live Lead validation confirms action-level improvement; both "a2" ranking
+#   and "a3" unified layout are fully wired and explicitly selectable via `ranking_mode`/`layout_mode`
+#   or `inputs["discovery_ranking_mode"]`/`inputs["discovery_layout_mode"]`.
+DEFAULT_RANKING_MODE = "legacy"
 DEFAULT_LAYOUT_MODE = "legacy"
 
 _MATERIAL_STATE_RANK = {
@@ -70,12 +72,14 @@ _COST_CLASS_SCALE = {
     "hpc": 3,
 }
 
+# Exact `ids.canonical_json` (`sort_keys=True`) wire key order so `iter_summary_cards`
+# and `delivered_entries` always match the true first-occurrence order in sent brief text.
 _LEGACY_CARD_SECTIONS: tuple[tuple[str, str], ...] = (
-    ("top_ready_methods", "method"),
-    ("needs_exact_provider", "method"),
-    ("top_skills", "skill"),
     ("compatible_recipes", "recipe"),
+    ("needs_exact_provider", "method"),
     ("top_modules", "module"),
+    ("top_ready_methods", "method"),
+    ("top_skills", "skill"),
 )
 
 
@@ -374,6 +378,26 @@ def normalize_visible_materials(brief: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _is_structured_output_id(text: str, raw_goal: str) -> bool:
+    """Distinguish structured output/metric identifiers from fallback raw goal prose."""
+    if not text or text == raw_goal or "\n" in text:
+        return False
+    if any(p in text for p in (". ", "; ", "?", "!", "。", "，", "；", "？", "！")):
+        return False
+    if not any(ch.isspace() for ch in text):
+        return True
+    return len(text.split()) <= 4
+
+
+def _slot_needs_binding_reason(spec: dict[str, Any]) -> str | None:
+    """Identify slots requiring runtime binding/lookup/condition checks even when compiled optional=True."""
+    if spec.get("authorized_lookup") or spec.get("origin") in ("authorized_lookup", "sibling_job_output"):
+        return "authorized_lookup_slot"
+    if spec.get("conditional_required") or spec.get("required_when"):
+        return "conditional_required_slot"
+    return None
+
+
 def extract_discovery_signals(
     brief: dict[str, Any],
     *,
@@ -401,8 +425,8 @@ def extract_discovery_signals(
                 continue
             ro_s = ro.strip()
             # catalog_survey.describe falls back to placing the full raw goal prose inside required_outputs;
-            # only treat compact structured output/metric identifiers as explicit output-contract requirements.
-            if ro_s == raw_goal_stripped or "\n" in ro_s or len(ro_s) > 80:
+            # accept any single-token structured identifier (regardless of length) or short label, rejecting prose.
+            if not _is_structured_output_id(ro_s, raw_goal_stripped):
                 continue
             req_outputs.add(catalog_index._fold(ro_s))
             disc_parts.append(ro_s)
@@ -662,28 +686,28 @@ def evaluate_material_fit(
             slot_reasons.append({"slot": slot, "state": state, "reason": reason})
 
     if kind == "method":
-        roles = catalog_index._input_roles(row)
+        roles = list(catalog_index._input_roles(row))
         raw_specs = row.get("input_slot_specs") or ()
-        spec_by_role = {
-            s["role"]: s for s in raw_specs if isinstance(s, dict) and isinstance(s.get("role"), str)
-        }
+        spec_by_role: dict[str, dict[str, Any]] = {}
+        for s in raw_specs:
+            if isinstance(s, dict) and isinstance(s.get("role"), str):
+                spec_by_role[s["role"]] = s
+                if s["role"] not in roles:
+                    roles.append(s["role"])
         optional_set = {
-            s["role"] for s in raw_specs if isinstance(s, dict) and s.get("optional") and isinstance(s.get("role"), str)
+            r for r, s in spec_by_role.items() if s.get("optional")
         } | set(row.get("optional_input_roles") or ())
         input_ot_map = row.get("input_object_types") if isinstance(row.get("input_object_types"), dict) else {}
-        required_roles = [r for r in roles if r not in optional_set]
 
-        for r in required_roles:
+        for r in roles:
             spec = spec_by_role.get(r) or {}
-            # Never falsely mark authorized_lookup / sibling_job_output / conditional_required slots ready.
-            if (
-                spec.get("authorized_lookup")
-                or spec.get("origin") in ("authorized_lookup", "sibling_job_output")
-            ):
-                _record(r, "needs_binding", "authorized_lookup_slot")
+            # Check authorized_lookup / sibling_job_output / conditional_required BEFORE skipping ordinary
+            # optional slots, because contract compilation marks authorized_lookup slots optional=True.
+            nb_reason = _slot_needs_binding_reason(spec)
+            if nb_reason is not None:
+                _record(r, "needs_binding", nb_reason)
                 continue
-            if spec.get("conditional_required") or spec.get("required_when"):
-                _record(r, "needs_binding", "conditional_required_slot")
+            if r in optional_set:
                 continue
 
             exp_ot = input_ot_map.get(r) or spec.get("object_type")
@@ -732,14 +756,6 @@ def evaluate_material_fit(
                     _record(r, "needs_binding", "basename_match_needs_role_binding")
             else:
                 _record(r, "missing", "object_type_incompatible" if had_ot_incompat else "missing_required_role")
-
-        # Also check conditional-required optional slots (never falsely marked matched).
-        for s in raw_specs:
-            if not isinstance(s, dict):
-                continue
-            r = s.get("role")
-            if isinstance(r, str) and r in optional_set and (s.get("conditional_required") or s.get("required_when")):
-                _record(r, "needs_binding", "conditional_required_slot")
 
         # Grouped inputs: deduplicated count across visible materials + object_type compatibility.
         grouped = row.get("grouped_inputs") if isinstance(row.get("grouped_inputs"), dict) else None
@@ -877,11 +893,21 @@ def _explicit_hit_level(row: dict[str, Any], signals: dict[str, Any], *, current
                 return 2
     if catalog_index._exact_alias_match(row, signals.get("goal_text") or "", signals.get("goal_words") or (), current=current):
         return 1
+    canon = catalog_index._fold(str(row.get("canonical_method_id") or ""))
+    ref_stems = {
+        part
+        for src in (base, canon)
+        for part in re.split(r"[-_/.\s]+", src)
+        if len(part) >= 2 and part not in catalog_index._GENERIC_TERMS
+    }
     for phrase in catalog_index._declared_phrases(row, ("aliases", "names")):
-        # Require a specific multi-character / compound alias so generic 3-letter format words
-        # inside long prose sentences never masquerade as explicit method selection.
+        # Structural specificity: a short alias is specific if it equals a non-generic stem
+        # of this row's own reference/canonical_method_id (e.g. `af3` on `af3-fold@3`), or is a
+        # compound/multi-word phrase, or >=6 ASCII / >=4 non-ASCII chars. Generic format words
+        # like `pdb` that are not a stem of the row's own reference remain filtered out.
         is_specific_alias = (
-            (" " in phrase or "-" in phrase or "_" in phrase)
+            (phrase in ref_stems)
+            or (" " in phrase or "-" in phrase or "_" in phrase)
             or (len(phrase) >= 6 and phrase.isascii())
             or (not phrase.isascii() and len(phrase) >= 4)
         )
@@ -1285,31 +1311,51 @@ def _owner_provider(entry: dict[str, Any]) -> str | None:
     return None
 
 
+def _owner_provider_sha(entry: dict[str, Any]) -> str | None:
+    sha = entry.get("provider_sha256")
+    if isinstance(sha, str) and sha:
+        return sha
+    plugin = entry.get("plugin")
+    if isinstance(plugin, dict) and isinstance(plugin.get("sha256"), str) and plugin["sha256"]:
+        return plugin["sha256"]
+    return None
+
+
 def _resolve_no_catalog_module_methods(
     conn: sqlite3.Connection,
     run_id: str,
     scope: str,
     brief: dict[str, Any],
     active: list[dict[str, Any]],
+    inputs: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Resolve granted module methods by exact authorized `(cap, digest, provider)` pin.
 
-    Never uses last-write-wins by `capability_version`; reversing installed-provider order
-    across dual-provider `(cap, digest)` pairs yields identical action and identity.
+    Reuses `catalog_index._deployment_present` for provider/sha256/deployment-file verification.
+    When an explicit provider pin is present and missing/mismatched, preserves the pinned
+    provider's identity with `status="pinned_deployment_missing", execution_granted=False`
+    (never silently falling back to another installed provider).
     """
     grant_by_cap: dict[str, list[dict[str, Any]]] = {}
-    for row in active:
-        if isinstance(row, dict) and row.get("capability_version"):
-            grant_by_cap.setdefault(row["capability_version"], []).append(row)
+    seen_grants: set[tuple[str, str | None, str | None, str | None]] = set()
+    all_grant_rows: list[dict[str, Any]] = [r for r in active if isinstance(r, dict)]
     try:
-        for row in module_methods.catalog(conn, run_id, scope):
-            if isinstance(row, dict) and row.get("capability_version"):
-                grant_by_cap.setdefault(row["capability_version"], []).append(row)
+        all_grant_rows.extend(r for r in module_methods.catalog(conn, run_id, scope) if isinstance(r, dict))
     except Exception:
         pass
+    for row in all_grant_rows:
+        cap_k = row.get("capability_version")
+        if not cap_k:
+            continue
+        gkey = (str(cap_k), row.get("portable_sha256"), _owner_provider(row), _owner_provider_sha(row))
+        if gkey in seen_grants:
+            continue
+        seen_grants.add(gkey)
+        grant_by_cap.setdefault(str(cap_k), []).append(row)
 
-    def _index_installed(rows: Any) -> tuple[dict, dict, dict]:
+    def _index_installed(rows: Any) -> tuple[dict, dict, dict, dict]:
         by_pin: dict[tuple[str, str | None, str | None], dict[str, Any]] = {}
+        by_cap_prov: dict[tuple[str, str], list[dict[str, Any]]] = {}
         by_cap_digest: dict[tuple[str, str], list[dict[str, Any]]] = {}
         by_cap: dict[str, list[dict[str, Any]]] = {}
         sorted_rows = sorted(
@@ -1325,64 +1371,118 @@ def _resolve_no_catalog_module_methods(
             dig = m.get("portable_sha256")
             prov = m.get("provider")
             by_pin[(cap, dig, prov)] = m
+            if prov:
+                by_cap_prov.setdefault((cap, prov), []).append(m)
             if dig:
                 by_cap_digest.setdefault((cap, dig), []).append(m)
             by_cap.setdefault(cap, []).append(m)
-        return by_pin, by_cap_digest, by_cap
+        return by_pin, by_cap_prov, by_cap_digest, by_cap
 
-    by_pin, by_cap_digest, by_cap = _index_installed(catalog_index.installed_methods(registered_only=True))
+    by_pin, by_cap_prov, by_cap_digest, by_cap = _index_installed(catalog_index.installed_methods(registered_only=True))
     cap_entries = list(brief.get("capabilities") or ())
 
-    def _pin_for_entry(cap_entry: Any) -> tuple[str, str | None, str | None]:
+    def _pin_for_entry(cap_entry: Any) -> tuple[str, str | None, str | None, str | None, dict[str, Any] | None]:
         if isinstance(cap_entry, dict):
             cap = str(cap_entry.get("capability_version") or cap_entry.get("reference") or "")
             dig = cap_entry.get("portable_sha256") or cap_entry.get("digest")
             prov = _owner_provider(cap_entry)
+            prov_sha = _owner_provider_sha(cap_entry)
         else:
-            cap, dig, prov = str(cap_entry or ""), None, None
-        if cap and (dig is None or prov is None):
-            grants = grant_by_cap.get(cap) or ()
-            if len(grants) == 1:
-                dig = dig or grants[0].get("portable_sha256")
-                prov = prov or _owner_provider(grants[0])
-            elif grants and dig is not None:
+            cap, dig, prov, prov_sha = str(cap_entry or ""), None, None, None
+        grant_row: dict[str, Any] | None = None
+        grants = grant_by_cap.get(cap) or ()
+        if cap and grants:
+            if prov is not None:
+                matched = [
+                    g for g in grants
+                    if _owner_provider(g) == prov and (dig is None or g.get("portable_sha256") == dig)
+                ]
+                if len(matched) == 1:
+                    grant_row = matched[0]
+            elif dig is not None:
                 matched = [g for g in grants if g.get("portable_sha256") == dig]
                 if len(matched) == 1:
-                    prov = prov or _owner_provider(matched[0])
-        return cap, dig, prov
+                    grant_row = matched[0]
+            elif len(grants) == 1:
+                grant_row = grants[0]
+            if grant_row is not None:
+                dig = dig or grant_row.get("portable_sha256")
+                prov = prov or _owner_provider(grant_row)
+                prov_sha = prov_sha or _owner_provider_sha(grant_row)
+        return cap, dig, prov, prov_sha, grant_row
 
     pins = [_pin_for_entry(e) for e in cap_entries]
     needs_archived = any(
         cap
         and (
-            (prov is not None and (cap, dig, prov) not in by_pin)
+            (prov is not None and dig is not None and (cap, dig, prov) not in by_pin)
+            or (prov is not None and dig is None and (cap, prov) not in by_cap_prov)
             or (prov is None and dig is not None and (cap, dig) not in by_cap_digest)
             or (prov is None and dig is None and cap not in by_cap)
         )
-        for cap, dig, prov in pins
+        for cap, dig, prov, _psha, _gr in pins
     )
     if needs_archived:
-        by_pin, by_cap_digest, by_cap = _index_installed(catalog_index.installed_methods(registered_only=False))
+        by_pin, by_cap_prov, by_cap_digest, by_cap = _index_installed(catalog_index.installed_methods(registered_only=False))
+
+    check_files = bool(inputs is not None and harness_policy.enabled(inputs))
+    file_cache: dict[str, bool] = {}
+
+    def _missing_row(cap_entry: Any, grant_row: dict[str, Any] | None, cap: str, dig: str | None, prov: str | None) -> dict[str, Any]:
+        if isinstance(grant_row, dict) and grant_row.get("capability_version"):
+            base = v62_catalog._public_card(grant_row, metric_contract=True)
+        elif isinstance(cap_entry, dict):
+            base = dict(cap_entry)
+        else:
+            base = {}
+        return {
+            **base,
+            "kind": "method",
+            "reference": cap,
+            "capability_version": cap,
+            "digest": dig,
+            "provider": prov,
+            "status": "pinned_deployment_missing",
+            "execution_granted": False,
+            "installation_status": "unavailable",
+        }
 
     method_rows: list[dict[str, Any]] = []
-    for cap_entry, (cap, dig, prov) in zip(cap_entries, pins, strict=True):
+    for cap_entry, (cap, dig, prov, prov_sha, grant_row) in zip(cap_entries, pins, strict=True):
         if not cap:
             continue
-        exact_card = by_pin.get((cap, dig, prov)) if prov is not None else None
-        if exact_card is not None:
-            method_rows.append({
-                **exact_card,
-                "kind": "method",
-                "reference": cap,
-                "capability_version": cap,
-                "digest": exact_card.get("portable_sha256") or dig,
-                "provider": exact_card.get("provider") or prov,
-                "status": "available",
-                "execution_granted": True,
-                "installation_status": "installed",
-            })
+        if prov is not None:
+            # Explicit provider pin: verify exact provider + package sha256 + deployment files.
+            # NEVER fall through to another installed provider when pinned provider is absent/mismatched.
+            if dig is not None:
+                exact_card = by_pin.get((cap, dig, prov))
+            else:
+                prov_matches = by_cap_prov.get((cap, prov), [])
+                exact_card = prov_matches[0] if len(prov_matches) == 1 else None
+            exp_sha = prov_sha if prov_sha is not None else catalog_index._UNSET
+            if catalog_index._deployment_present(
+                exact_card,
+                provider=prov,
+                expected_provider_sha256=exp_sha,
+                check_files=check_files,
+                file_cache=file_cache,
+            ):
+                method_rows.append({
+                    **exact_card,
+                    "kind": "method",
+                    "reference": cap,
+                    "capability_version": cap,
+                    "digest": exact_card.get("portable_sha256") or dig,
+                    "provider": exact_card.get("provider") or prov,
+                    "status": "available",
+                    "execution_granted": True,
+                    "installation_status": "installed",
+                })
+            else:
+                method_rows.append(_missing_row(cap_entry, grant_row, cap, dig, prov))
             continue
-        # No exact provider pin on grant: check installed providers matching (cap, digest) or cap
+
+        # No explicit provider pin on grant: unique fallback or sorted dual-provider disambiguation.
         matches = (
             by_cap_digest.get((cap, dig), [])
             if dig is not None
@@ -1390,17 +1490,27 @@ def _resolve_no_catalog_module_methods(
         )
         if len(matches) == 1:
             card = matches[0]
-            method_rows.append({
-                **card,
-                "kind": "method",
-                "reference": cap,
-                "capability_version": cap,
-                "digest": card.get("portable_sha256") or dig,
-                "provider": card.get("provider"),
-                "status": "available",
-                "execution_granted": True,
-                "installation_status": "installed",
-            })
+            exp_sha = prov_sha if prov_sha is not None else catalog_index._UNSET
+            if catalog_index._deployment_present(
+                card,
+                provider=card.get("provider"),
+                expected_provider_sha256=exp_sha,
+                check_files=check_files,
+                file_cache=file_cache,
+            ):
+                method_rows.append({
+                    **card,
+                    "kind": "method",
+                    "reference": cap,
+                    "capability_version": cap,
+                    "digest": card.get("portable_sha256") or dig,
+                    "provider": card.get("provider"),
+                    "status": "available",
+                    "execution_granted": True,
+                    "installation_status": "installed",
+                })
+            else:
+                method_rows.append(_missing_row(cap_entry, grant_row, cap, dig, card.get("provider")))
         elif len(matches) > 1:
             # Dual-provider ambiguity without an explicit provider pin: NEVER last-write-wins!
             for card in matches:
@@ -1416,18 +1526,7 @@ def _resolve_no_catalog_module_methods(
                     "installation_status": "installed",
                 })
         else:
-            fallback = cap_entry if isinstance(cap_entry, dict) else {}
-            method_rows.append({
-                **fallback,
-                "kind": "method",
-                "reference": cap,
-                "capability_version": cap,
-                "digest": dig,
-                "provider": prov,
-                "status": "available",
-                "execution_granted": False,
-                "installation_status": "catalog_only",
-            })
+            method_rows.append(_missing_row(cap_entry, grant_row, cap, dig, None))
     return method_rows
 
 
@@ -1692,14 +1791,67 @@ def build_summary(
     eff_layout = layout_mode or inputs.get("discovery_layout_mode") or DEFAULT_LAYOUT_MODE
 
     sql_counter = [0]
+    read_bytes_counter = [0]
+    validator_counter = [0]
     tracing_enabled = stats_out is not None
-    if tracing_enabled:
-        def _trace_cb(_sql: str) -> None:
-            sql_counter[0] += 1
-        conn.set_trace_callback(_trace_cb)
-
+    _orig_art_read = None
+    _orig_path_rb = None
+    _orig_path_rt = None
+    _orig_invoke = None
+    _orig_val_staged = None
+    _in_art_read = [0]
     t_collect_start = time.perf_counter()
     try:
+        if tracing_enabled:
+            from ..artifacts import ArtifactService as _ArtSvc
+            from . import v6_method_context as _vmc
+
+            def _trace_cb(_sql: str) -> None:
+                sql_counter[0] += 1
+            conn.set_trace_callback(_trace_cb)
+
+            _orig_art_read = _ArtSvc.read_bytes
+            _orig_path_rb = Path.read_bytes
+            _orig_path_rt = Path.read_text
+            _orig_invoke = _vmc.invoke
+            _orig_val_staged = capability_contract.validate_staged_entries
+
+            def _wrap_art_read(self_svc, artifact_ref, *a, **kw):
+                _in_art_read[0] += 1
+                try:
+                    data = _orig_art_read(self_svc, artifact_ref, *a, **kw)
+                finally:
+                    _in_art_read[0] -= 1
+                read_bytes_counter[0] += len(data)
+                return data
+
+            def _wrap_path_rb(self_p, *a, **kw):
+                data = _orig_path_rb(self_p, *a, **kw)
+                if _in_art_read[0] == 0:
+                    read_bytes_counter[0] += len(data)
+                return data
+
+            def _wrap_path_rt(self_p, *a, **kw):
+                txt = _orig_path_rt(self_p, *a, **kw)
+                if _in_art_read[0] == 0:
+                    read_bytes_counter[0] += len(txt.encode("utf-8"))
+                return txt
+
+            def _wrap_invoke(*a, **kw):
+                validator_counter[0] += 1
+                return _orig_invoke(*a, **kw)
+
+            def _wrap_val_staged(*a, **kw):
+                validator_counter[0] += 1
+                return _orig_val_staged(*a, **kw)
+
+            _ArtSvc.read_bytes = _wrap_art_read  # type: ignore[assignment]
+            Path.read_bytes = _wrap_path_rb  # type: ignore[assignment]
+            Path.read_text = _wrap_path_rt  # type: ignore[assignment]
+            _vmc.invoke = _wrap_invoke  # type: ignore[assignment]
+            capability_contract.validate_staged_entries = _wrap_val_staged  # type: ignore[assignment]
+            t_collect_start = time.perf_counter()
+
         snap = catalog_index._snapshot()
         is_module = scope.startswith("module:")
         cur_seq = brief.get("snapshot_head_seq") if isinstance(brief, dict) else None
@@ -1799,7 +1951,7 @@ def build_summary(
 
         # Exact pin resolution for modules without gx_query_catalog grant (zero last-write-wins).
         if is_module and "gx_query_catalog" not in (brief.get("allowed_tools") or ()):
-            method_rows = _resolve_no_catalog_module_methods(conn, run_id, scope, brief, active)
+            method_rows = _resolve_no_catalog_module_methods(conn, run_id, scope, brief, active, inputs=inputs)
         else:
             method_rows = list(
                 catalog_index._method_rows(
@@ -1906,23 +2058,18 @@ def build_summary(
         }
         recipe_rows: list[dict[str, Any]] = []
         recovered_subgraphs = 0
-        recipe_read_bytes = 0
+        recipe_output_bytes = 0
         for rec in raw_recipe_rows:
             r_copy = dict(rec, kind="recipe")
             if r_copy.get("candidate_only"):
                 recovered_subgraphs += 1
             if tracing_enabled:
-                recipe_read_bytes += _byte_size(rec)
+                recipe_output_bytes += _byte_size(rec)
             auth_lookup_roles: list[str] = []
             rec_ext_inputs = set(r_copy.get("inputs").keys()) if isinstance(r_copy.get("inputs"), dict) else set()
             for step_cap in (r_copy.get("methods") or {}).values():
                 for sp in installed_specs_by_cap.get(step_cap, ()):
-                    if isinstance(sp, dict) and (
-                        sp.get("authorized_lookup")
-                        or sp.get("origin") in ("authorized_lookup", "sibling_job_output")
-                        or sp.get("conditional_required")
-                        or sp.get("required_when")
-                    ):
+                    if isinstance(sp, dict) and _slot_needs_binding_reason(sp) is not None:
                         rname = sp.get("role")
                         if isinstance(rname, str) and rname and rname not in rec_ext_inputs and rname not in auth_lookup_roles:
                             auth_lookup_roles.append(rname)
@@ -2008,11 +2155,15 @@ def build_summary(
 
         t_collect_ms = (time.perf_counter() - t_collect_start) * 1000.0
         sql_collect_total = sql_counter[0]
+        read_bytes_collect = read_bytes_counter[0]
+        validators_collect = validator_counter[0]
 
         # ------------------------------------------------------------------
         # PHASE B: STRICTLY PURE PIPELINE (zero SQL, zero file reads, zero validators)
         # ------------------------------------------------------------------
         sql_before_pure = sql_counter[0]
+        read_bytes_before_pure = read_bytes_counter[0]
+        validators_before_pure = validator_counter[0]
         t_pure_start = time.perf_counter()
 
         visible_materials = normalize_visible_materials(brief)
@@ -2190,20 +2341,24 @@ def build_summary(
 
         t_pure_ms = (time.perf_counter() - t_pure_start) * 1000.0
         sql_pure = sql_counter[0] - sql_before_pure
+        read_bytes_pure = read_bytes_counter[0] - read_bytes_before_pure
+        validators_pure = validator_counter[0] - validators_before_pure
 
         if stats_out is not None:
             stats_out["candidate_recovery"] = {
                 "sql_queries": sql_collect_total,
                 "recipe_sql_queries": sql_recipes,
-                "read_bytes": recipe_read_bytes,
+                "read_bytes": read_bytes_collect,
+                "recipe_output_bytes": recipe_output_bytes,
+                "validator_calls": validators_collect,
                 "recovered_subgraphs": recovered_subgraphs,
                 "elapsed_ms": round(t_collect_ms, 3),
                 "recipe_elapsed_ms": round(t_rec_ms, 3),
             }
             stats_out["pure_pipeline"] = {
                 "sql_queries": sql_pure,
-                "read_bytes": 0,
-                "validator_calls": 0,
+                "read_bytes": read_bytes_pure,
+                "validator_calls": validators_pure,
                 "elapsed_ms": round(t_pure_ms, 3),
             }
             stats_out["ranking_mode"] = eff_ranking
@@ -2214,3 +2369,11 @@ def build_summary(
     finally:
         if tracing_enabled:
             conn.set_trace_callback(None)
+            if _orig_art_read is not None:
+                from ..artifacts import ArtifactService as _ArtSvc
+                from . import v6_method_context as _vmc
+                _ArtSvc.read_bytes = _orig_art_read  # type: ignore[assignment]
+                Path.read_bytes = _orig_path_rb  # type: ignore[assignment]
+                Path.read_text = _orig_path_rt  # type: ignore[assignment]
+                _vmc.invoke = _orig_invoke  # type: ignore[assignment]
+                capability_contract.validate_staged_entries = _orig_val_staged  # type: ignore[assignment]

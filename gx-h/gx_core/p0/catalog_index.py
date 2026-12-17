@@ -1239,6 +1239,35 @@ def _detail_dispatch_preview(conn, run_id, scope, row, version_facts, *, scope_i
     }
 
 
+_UNSET = object()
+
+
+def _deployment_present(
+    card,
+    *,
+    provider=None,
+    expected_provider_sha256=_UNSET,
+    check_files=False,
+    file_cache=None,
+) -> bool:
+    """Verify pinned provider card presence, provider_sha256 match, and on-disk deployment files."""
+    if card is None:
+        return False
+    if provider and expected_provider_sha256 is not _UNSET and expected_provider_sha256 != card.get("provider_sha256"):
+        return False
+    if check_files:
+        paths = list(card.get("_deployment_files", ()))
+        if provider and "@" in provider:
+            name, version = provider.rsplit("@", 1)
+            paths.append(f"plugins/installed/{name}/{version}/gx_plugin.json")
+        cache = file_cache if file_cache is not None else {}
+        for path in paths:
+            if path not in cache:
+                cache[path] = (config.HARNESS_ROOT / path).is_file()
+        return all(cache[p] for p in paths)
+    return True
+
+
 def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None, provider=None,
                  bans_override=None, options_override=None):
     scope = brief["scope"]
@@ -1295,17 +1324,16 @@ def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None, pr
             continue
         key = (cap, digest, provider)
         granted = key in active and (allowed is None or cap in allowed)
-        present = key in installed and (not granted or not provider or
-                                        active[key]["plugin"]["sha256"] == card.get("provider_sha256"))
-        if present and harness_policy.enabled(inputs):
-            paths = list(card.get("_deployment_files", ()))
-            if provider:
-                name, version = provider.rsplit("@", 1)
-                paths.append(f"plugins/installed/{name}/{version}/gx_plugin.json")
-            for path in paths:
-                if path not in files:
-                    files[path] = (config.HARNESS_ROOT / path).is_file()
-            present = all(files[p] for p in paths)
+        present = (
+            key in installed
+            and _deployment_present(
+                card,
+                provider=provider,
+                expected_provider_sha256=(active[key]["plugin"]["sha256"] if (granted and provider) else _UNSET),
+                check_files=harness_policy.enabled(inputs),
+                file_cache=files,
+            )
+        )
         opt = options.get(cap, {})
         selectable = (opt.get("digest") == digest and opt.get("provider", provider) == provider
                       and opt.get("provider_digest", card.get("provider_sha256")) == card.get("provider_sha256"))

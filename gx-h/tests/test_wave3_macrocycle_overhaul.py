@@ -138,7 +138,7 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
             fold_res = catalog_index.query(conn, run_id, brief, {"kind": "method", "query": fq, "limit": 25}, inputs)
             fold_refs = [item["reference"] for item in fold_res.get("items", [])]
             self.assertTrue(fold_refs and fold_refs[0] == "colabfold-af2-fold@3", f"Query {fq!r} top5={fold_refs[:5]}")
-            for other in ("protenix-20250630-fold-msa@2", "af3-fold@2", "protenix-v2-fold@1"):
+            for other in ("protenix-20250630-fold-msa@2", "af3-fold@3", "protenix-v2-fold@2"):
                 if other in fold_refs:
                     self.assertLess(
                         fold_refs.index("colabfold-af2-fold@3"),
@@ -161,7 +161,7 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
         # Verify large protein weight advantage of ColabFold + MMseqs2 over AF3
         snap_by_cap = {m["capability_version"]: m for m in catalog_index._snapshot().methods}
         self.assertGreaterEqual(
-            snap_by_cap["colabfold-af2-fold@2"]["selection_weight"] - snap_by_cap["af3-fold@2"]["selection_weight"],
+            snap_by_cap["colabfold-af2-fold@2"]["selection_weight"] - snap_by_cap["af3-fold@3"]["selection_weight"],
             70,
         )
         self.assertGreaterEqual(
@@ -169,7 +169,7 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
             70,
         )
         self.assertLess(snap_by_cap["af3-msa-template-search@3"]["selection_weight"], 50)
-        self.assertLess(snap_by_cap["af3-fold@2"]["selection_weight"], 50)
+        self.assertLess(snap_by_cap["af3-fold@3"]["selection_weight"], 50)
         self.assertLess(snap_by_cap["af3-macrocycle-cofold-eval@3"]["selection_weight"], 50)
 
         # Exact model queries must STILL preserve exact-model ranking #1

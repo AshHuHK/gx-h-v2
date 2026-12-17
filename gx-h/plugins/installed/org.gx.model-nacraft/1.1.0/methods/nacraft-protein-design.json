@@ -1,0 +1,315 @@
+{
+  "entry_script": "job-scripts/nacraft_protein_design.py",
+  "manifest": {
+    "capability_id": "nacraft-protein-design",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-nacraft",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure={in.structure?}",
+        "--target-spec={in.target_spec?}",
+        "--msa-data={in.msa_data?}",
+        "--structure-lib",
+        "{harness}/gx_libs",
+        "--nacraft-repo",
+        "{data.0}",
+        "--weights-dir",
+        "{data.1}",
+        "--mode",
+        "{param.mode}",
+        "--length",
+        "{param.length}",
+        "--target-chain={param.target_chain}",
+        "--target-entities={param.target_entities}",
+        "--negative-target-entities={param.negative_target_entities}",
+        "--init-seq={param.init_seq}",
+        "--similarity-strength",
+        "{param.similarity_strength}",
+        "--contact-target-asym-id",
+        "{param.contact_target_asym_id}",
+        "--anti-contact-target-asym-id",
+        "{param.anti_contact_target_asym_id}",
+        "--contact-strength",
+        "{param.contact_strength}",
+        "--anti-contact-strength",
+        "{param.anti_contact_strength}",
+        "--contact-loss",
+        "{param.contact_loss}",
+        "--helix-bias-strength",
+        "{param.helix_bias_strength}",
+        "--sheet-bias-strength",
+        "{param.sheet_bias_strength}",
+        "--conf-change-strength",
+        "{param.conf_change_strength}",
+        "--radius-gyr-strength",
+        "{param.radius_gyr_strength}",
+        "--early-stopping",
+        "{param.early_stopping}",
+        "--recycles",
+        "{param.recycles}",
+        "--num-designs",
+        "{param.num_designs}",
+        "--refold-samples",
+        "{param.refold_samples}",
+        "--redesign-seqs",
+        "{param.redesign_seqs}",
+        "--redesign-temperature",
+        "{param.redesign_temperature}",
+        "--seed",
+        "{param.seed}",
+        "--out",
+        "{out.dir}"
+      ],
+      "launch_env": {
+        "MPLBACKEND": "Agg",
+        "HF_HUB_OFFLINE": "1",
+        "WANDB_MODE": "disabled"
+      }
+    },
+    "parameter_defaults": {
+      "mode": "de_novo",
+      "length": 65,
+      "target_chain": "",
+      "target_entities": "",
+      "negative_target_entities": "",
+      "init_seq": "",
+      "similarity_strength": 0.3,
+      "contact_target_asym_id": 0,
+      "anti_contact_target_asym_id": 0,
+      "contact_strength": 1.0,
+      "anti_contact_strength": 1.0,
+      "contact_loss": "true",
+      "helix_bias_strength": 0.0,
+      "sheet_bias_strength": 0.0,
+      "conf_change_strength": 1.0,
+      "radius_gyr_strength": 0.0,
+      "early_stopping": "true",
+      "recycles": 0,
+      "num_designs": 1,
+      "refold_samples": 5,
+      "redesign_seqs": 0,
+      "redesign_temperature": 0.1,
+      "seed": 1
+    },
+    "method_card": {
+      "family": "protein_design",
+      "objective": "Design all-atom protein binders, motif scaffolds, target-selective binders, or two-state conformational switches against protein, nucleic acid, or small-molecule (CCD/SMILES) targets using OTeam-AI4S/NACraft strictly offline on SSD GPU.",
+      "mechanism": "Shares the `gx-nacraft` environment, SHA-256-verified Boltz-1 0.4.1 assets, and thin GX adapter with `nacraft-aptamer-design@2` while exposing protein-specific modes (`de_novo`, `similarity_guided`, `target_selective`, `motif_scaffold`, `conf_change`) and secondary-structure bias losses (`helix_bias_strength`, `sheet_bias_strength`, `conf_change_strength`). Optionally runs seeded multistate tied LigandMPNN redesign (`redesign_seqs > 0`, reusing station LigandMPNN weights) with recorded parent state structures. Publishes `model_identity={architecture_family:'boltz1', stage_role:'generation'}` in `gx.candidate_cohort/4` and complete-entity AF3/Protenix handoff request JSONs per candidate and state via shared `PEP 660 `gx_bio_entity` (Gemmi 0.7.5 + NumPy, content-digest pinned in `exec_key`) and verified by independent plugin `org.gx.bio-verifier@3.0.0` (`org.gx.bio.structure_verifier/3`); every published CIF/PDB file binds its own `(member_id, structure_sha256)` while ONLY the primary member per `evaluation_id` carries `raw_measurements` (format copies omit `raw_measurements`)`. Parameter syntax (all 3 views): use `length` (int >= 4), `mode` ('de_novo'|'similarity_guided'|'target_selective'|'motif_scaffold'|'conf_change'), `target_entities` as '' (when supplying target_spec/structure) or semicolon-separated string e.g. 'ligand:B:ATP' or 'protein:B:MKV...' (NEVER a JSON list), string booleans `early_stopping`/`contact_loss` ('true'|'false'), `num_designs` (int >= 1), `seed` (int). Verified by unified org.gx.bio-verifier@3.0.0 (org.gx.bio.structure_verifier/3).",
+      "estimator": "Records denominators (designs_requested, primary_designs_completed, total_candidates, distinct_sequences), Boltz-1 self-assessment metrics (self_assessment=true, NOT orthogonal validation), heavy-atom interface observations, per-stage MSA accounting, and complete required-entity handoff manifests in design-summary.json and candidate-cohort.json.",
+      "training_data_lineage": "Uses upstream OTeam-AI4S/NACraft@2f77c827aa4e77ae7108b21518b76310ec3ae0ff (MIT) with bundled gradient-compatible Boltz-1 0.4.1 (`boltz1_conf.ckpt` sha256 fea245d912c570ec117b2277c2719f312a6fc109c07b6f6ef741690ee775c2f5; `ccd.pkl` sha256 2d3b2f03a3c5665944adba51e33263511e51b21c9cd05d902f9c4b7c1e58d2f4) and optional station LigandMPNN weights. No local retraining.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "Optional target complex PDB/mmCIF or motif PDB/mmCIF (required in mode=motif_scaffold). May be omitted when target_entities is supplied directly.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seed",
+            "reproducibility": "Explicit positive seeds (>=1) set Python/NumPy/PyTorch RNGs per design and any tied LigandMPNN redesign pass."
+          },
+          "measured_runtime": "Measured on this station's H800 (2026-12-11, single Boltz-1 load 49.0 s / +2,987 MiB): protein de novo 48 aa vs Top7 92 aa (early_stopping=true, 118 steps, 1 refold sample): 250.09 s opt + 6.51 s refold = 256.60 s, torch peak 5,057 MiB / device delta 6,855 MiB (boltz1_self_iptm=0.9151). Larger proteins or multistate modes have not been exhaustively timed and scale within the 1200 s GPU wall limit."
+        },
+        "target_spec": {
+          "accepts": "Optional gx.target_spec/1 or gx.target_spec/2 JSON supplying target_id and target chain roles. TargetSpec residue hotspots are recorded as NOT applied to upstream chain-level LigandContactLoss gradients."
+        },
+        "msa_data": {
+          "accepts": "Optional data.json produced by af3-msa-template-search@3. Used for Boltz-1 post-refolding (matched protein targets) and embedded into downstream af3-request.json; optimization itself runs single-sequence."
+        },
+        "gx.science_handoff/1": {
+          "port_purposes": {
+            "structure": "general_downstream",
+            "target_spec": "audit_readonly",
+            "msa_data": "audit_readonly",
+            "default": "general_downstream"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-nacraft/1.1.0/job-scripts/nacraft_protein_design.py",
+      "sha256": "7e0ffd88d856e1821f0c852817c7b0acf8194a36bc65e8289544f646700ba5c2"
+    },
+    "licence": "GX release source. OTeam-AI4S/NACraft (MIT) and bundled Boltz-1 (MIT) are invoked offline from the station code mount.",
+    "licence_basis": "OTeam-AI4S/NACraft (MIT) and Boltz-1 released weights are used offline on this station under upstream MIT terms.",
+    "resources": {
+      "cpu_threads": 4,
+      "wall_seconds": 1200,
+      "memory_mib": 32768,
+      "gpu": {
+        "scope": "generative_protein_design",
+        "memory_mib": 12288
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-weights/boltz1/boltz1_conf.ckpt",
+        "sha256": "fea245d912c570ec117b2277c2719f312a6fc109c07b6f6ef741690ee775c2f5",
+        "bytes": 3595352714,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of official Boltz-1 confidence checkpoint downloaded from huggingface.co/boltz-community/boltz-1."
+      },
+      {
+        "path": "{harness}/var/science-weights/boltz1/ccd.pkl",
+        "sha256": "2d3b2f03a3c5665944adba51e33263511e51b21c9cd05d902f9c4b7c1e58d2f4",
+        "bytes": 345859128,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of official Boltz-1 CCD dictionary pickle downloaded from huggingface.co/boltz-community/boltz-1."
+      }
+    ],
+    "required_data": [
+      "{harness}/var/science-code/nacraft",
+      "{harness}/var/science-weights/boltz1"
+    ],
+    "outputs": [
+      {
+        "name": "design-summary.json",
+        "kind": "file:model_execution",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "msa_data"
+        ],
+        "metric_specs": {
+          "primary_designs_completed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/primary_designs_completed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "mode": "/mode",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "total_candidates": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/total_candidates",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "mode": "/mode",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          },
+          "max_boltz1_self_confidence_score": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/summary_stats/max_boltz1_self_confidence_score",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "mode": "/mode",
+              "request": "/request_sha256",
+              "capability": "/schema"
+            }
+          }
+        }
+      },
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "msa_data"
+        ]
+      },
+      {
+        "name": "top-candidate.cif",
+        "kind": "file:mmcif_structure",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "msa_data"
+        ]
+      },
+      {
+        "name": "structures",
+        "kind": "dir:mmcif_structure",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "msa_data"
+        ]
+      },
+      {
+        "name": "traces",
+        "kind": "dir:feature_bundle",
+        "required": false,
+        "nature": "observed",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "msa_data"
+        ]
+      },
+      {
+        "name": "handoff-requests",
+        "kind": "dir:feature_bundle",
+        "required": false,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "msa_data"
+        ]
+      },
+      {
+        "name": "af3-request.json",
+        "kind": "file:json_report",
+        "required": false,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "msa_data"
+        ]
+      },
+      {
+        "name": "protenix-request.json",
+        "kind": "file:json_report",
+        "required": false,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "msa_data"
+        ]
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "msa_data"
+        ]
+      }
+    ],
+    "limitations": "Requires an NVIDIA CUDA GPU under the station's generative_protein_design scope (12288 MiB reservation based on H800 measured peaks of 3,897-6,855 MiB delta). Upstream NACraft LigandContactLoss operates at chain (asym_id) granularity. Optimization runs in single-sequence mode; supplied msa_data feeds Boltz-1 post-refolding (when unambiguous for upstream sequence-keyed lookup) and af3-request.json only. Boltz-1 self-refold metrics are generator self-assessments (architecture_family='boltz1'), NOT cross-architecture validation; verify selected candidates independently with non-Boltz structure predictors (e.g. AF3, Protenix, or ColabFold/AF2). Single-state protein sequence redesign should prefer standalone mpnn-sequence-design@3; built-in redesign_seqs > 0 is intended for multistate tied redesign. mode=motif_scaffold and mode=conf_change have not been run end-to-end on GPU on this station (motif_scaffold loss indexing is CPU contract-verified against locked NACraft/main.py). Key parameter check: `length` (not `aptamer_length`); `target_entities` must be a string (e.g. 'ligand:B:ATP' or ''), never a JSON list; boolean switches are strings 'true'/'false'.",
+    "applicable_domain": {
+      "gx.method_contract/1": {
+        "verifier": {
+          "id": "org.gx.bio.structure_verifier/3",
+          "digest": "77ed9de0d8d6ddfa7c1c430c8766f2954623798932fa5a3e2b7ab7f013a7f9e9"
+        }
+      }
+    }
+  }
+}

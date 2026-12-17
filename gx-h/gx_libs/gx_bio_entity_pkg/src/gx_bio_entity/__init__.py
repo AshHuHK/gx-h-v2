@@ -44,6 +44,7 @@ from .topology import (
 )
 from .geometry import (
     check_receptor_conservation,
+    compute_all_atom_geometry,
     compute_interface_metrics,
     compute_receptor_aligned_rmsd,
     kabsch_align,
@@ -111,6 +112,7 @@ __all__ = [
     "compute_member_entity_digest",
     "kabsch_align",
     "compute_receptor_aligned_rmsd",
+    "compute_all_atom_geometry",
     "compute_interface_metrics",
     "check_receptor_conservation",
     "index_af3_search",

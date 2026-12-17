@@ -1281,14 +1281,16 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
     def test_09_publish_time_plugin_verify_checks_declared_verifier_closure(self):
         from gx_core.plugins import cli as plugin_cli
 
-        # Direct single-source check on all 4 new Phase 5B unified plugins + NACraft + RFDpoly
+        # Direct single-source check on all 4 Phase 5B unified plugins + 4 Step 9 Stage 2 v3-verified plugins
         all_new = [
             ("org.gx.macrocycle-stage1-filter", "1.7.0"),
             ("org.gx.model-af3", "1.3.0"),
             ("org.gx.model-protenix", "1.4.0"),
             ("org.gx.macrocycle-rfpeptides", "1.2.0"),
-            ("org.gx.model-nacraft", "1.0.0"),
-            ("org.gx.model-rfdpoly", "1.1.0"),
+            ("org.gx.model-nacraft", "1.1.0"),
+            ("org.gx.model-rfdpoly", "1.2.0"),
+            ("org.gx.model-af3", "1.4.0"),
+            ("org.gx.model-protenix", "1.5.0"),
         ]
         reg = plugin_loader.bootstrap(selected=all_new)
         self.assertEqual(reg.failures, {})

@@ -270,13 +270,33 @@ def verify_staged_job(
     evaluation_criteria: Mapping[str, Any] | None = None,
     criteria_sha256: str = "",
     reference_structure_path: str | Path | None = None,
+    request_doc: Any = None,
     contract_schemas: Mapping[str, Any] | None = None,
     pkg_digest_helper: Mapping[str, Any] | None = None,
     verifier_mode: str = "v1",
     verifier_id: str | None = None,
     operator_version: str | None = None,
 ) -> dict[str, Any]:
-    is_v2 = str(verifier_mode).strip().lower() == "v2"
+    mode = str(verifier_mode).strip().lower()
+    if mode == "v3":
+        from .verify_v3 import verify_staged_job_v3
+
+        return verify_staged_job_v3(
+            job_id=job_id,
+            run_id=run_id,
+            capability=capability,
+            staged_files=staged_files,
+            target_spec=target_spec,
+            evaluation_criteria=evaluation_criteria,
+            criteria_sha256=criteria_sha256,
+            reference_structure_path=reference_structure_path,
+            request_doc=request_doc,
+            contract_schemas=contract_schemas,
+            pkg_digest_helper=pkg_digest_helper,
+            verifier_id=verifier_id,
+            operator_version=operator_version,
+        )
+    is_v2 = mode == "v2"
     eff_verifier_id = verifier_id or (VERIFIER_ID_V2 if is_v2 else VERIFIER_ID_V1)
     lib_sha, digest_spec = _compute_library_digest(pkg_digest_helper)
     eff_operator_version = (
@@ -690,6 +710,7 @@ def main() -> int:
         evaluation_criteria=req.get("evaluation_criteria"),
         criteria_sha256=str(req.get("criteria_sha256") or ""),
         reference_structure_path=req.get("reference_structure_path"),
+        request_doc=req.get("request_doc"),
         contract_schemas=req.get("contract_schemas"),
         pkg_digest_helper=req.get("pkg_digest_helper"),
         verifier_mode=str(req.get("verifier_mode") or "v1"),

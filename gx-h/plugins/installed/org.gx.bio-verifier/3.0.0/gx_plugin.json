@@ -1,0 +1,17 @@
+{
+  "id": "org.gx.bio-verifier",
+  "version": "3.0.0",
+  "api_version": "1.0",
+  "kind": "evaluator",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [
+    {
+      "id": "org.gx.bio.structure_verifier/3",
+      "contract": "verifier",
+      "version": "3.0"
+    }
+  ],
+  "description": "Option 2B unified all-modality structural-biology OutputVerifier (dual adapter: gx.candidate_cohort/4 and native structure/inference outputs -> single EntityBundle core; declared-only roles; producer-identity deduplication; top-level steric/discrepancy/collision observation summaries) powered by PEP 660 gx_bio_entity + Gemmi."
+}

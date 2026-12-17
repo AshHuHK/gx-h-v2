@@ -404,42 +404,48 @@
       ]
     },
     "rfdpoly-rna-aptamer-design": {
-      "candidate_newer_version": "rfdpoly-rna-aptamer-design@1",
+      "candidate_newer_version": "rfdpoly-rna-aptamer-design@3",
+      "default_when_flag_off": "rfdpoly-rna-aptamer-design@3",
       "compatibility_confirmed": true,
-      "default_when_flag_off": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "RFDpoly RNA aptamer backbone and sequence co-design using shared Gemmi polymer parsing, native optional structure/target_spec inputs, strict gx.candidate_cohort/4, and deterministic AF3/Protenix handoff requests.",
+      "verification_summary": "RFDpoly RNA aptamer backbone and sequence co-design verified by unified Option 2B plugin org.gx.bio-verifier@3.0.0.",
       "verified_versions": [
+        "rfdpoly-rna-aptamer-design@3",
+        "rfdpoly-rna-aptamer-design@2",
         "rfdpoly-rna-aptamer-design@1"
       ]
     },
     "nampnn-rna-sequence-design": {
-      "candidate_newer_version": "nampnn-rna-sequence-design@1",
+      "candidate_newer_version": "nampnn-rna-sequence-design@3",
+      "default_when_flag_off": "nampnn-rna-sequence-design@3",
       "compatibility_confirmed": true,
-      "default_when_flag_off": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "NA-MPNN RNA inverse folding and ViennaRNA 2D QC with shared Gemmi polymer parsing, per-member backbone coordinate SHA-256 binding in gx.candidate_cohort/4, and deterministic AF3/Protenix handoff requests.",
+      "verification_summary": "NA-MPNN RNA inverse folding and ViennaRNA 2D QC verified by unified Option 2B plugin org.gx.bio-verifier@3.0.0.",
       "verified_versions": [
+        "nampnn-rna-sequence-design@3",
+        "nampnn-rna-sequence-design@2",
         "nampnn-rna-sequence-design@1"
       ]
     },
     "nacraft-aptamer-design": {
-      "candidate_newer_version": "nacraft-aptamer-design@1",
+      "candidate_newer_version": "nacraft-aptamer-design@2",
+      "default_when_flag_off": "nacraft-aptamer-design@2",
       "compatibility_confirmed": true,
-      "default_when_flag_off": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "NACraft all-atom RNA/DNA aptamer design powered by PEP 660 gx_bio_entity (Gemmi 0.7.5) and verified by independent plugin org.gx.bio-verifier@1.0.0.",
+      "verification_summary": "NACraft all-atom RNA/DNA aptamer design powered by PEP 660 gx_bio_entity and verified by unified Option 2B plugin org.gx.bio-verifier@3.0.0 (deduplicated multi-representation clashes & discrepancies, 3-view parameter syntax).",
       "verified_versions": [
+        "nacraft-aptamer-design@2",
         "nacraft-aptamer-design@1"
       ]
     },
     "nacraft-protein-design": {
-      "candidate_newer_version": "nacraft-protein-design@1",
+      "candidate_newer_version": "nacraft-protein-design@2",
+      "default_when_flag_off": "nacraft-protein-design@2",
       "compatibility_confirmed": true,
-      "default_when_flag_off": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "NACraft all-atom protein binder/scaffold/switch design powered by PEP 660 gx_bio_entity and verified by independent plugin org.gx.bio-verifier@1.0.0.",
+      "verification_summary": "NACraft all-atom protein binder/scaffold/switch design powered by PEP 660 gx_bio_entity and verified by unified Option 2B plugin org.gx.bio-verifier@3.0.0.",
       "verified_versions": [
+        "nacraft-protein-design@2",
         "nacraft-protein-design@1"
       ]
     },
@@ -509,6 +515,17 @@
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
       "verification_summary": "Unified ColabDesign / AfCycDesign cyclic macrocycle generator over PEP 660 gx_bio_entity + Gemmi (co-loaded cleanly alongside protein design)."
+    },
+    "protenix-v2-fold": {
+      "candidate_newer_version": "protenix-v2-fold@2",
+      "default_when_flag_off": "protenix-v2-fold@2",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "General Protenix v2 all-atom folding verified natively via Option 2B org.gx.bio-verifier@3.0.0 against frozen admission request entities without forcing candidate-cohort.json or fabricating binder roles.",
+      "verified_versions": [
+        "protenix-v2-fold@2",
+        "protenix-v2-fold@1"
+      ]
     }
   }
 }

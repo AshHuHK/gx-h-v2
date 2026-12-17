@@ -365,10 +365,6 @@
       "sha256": "bd6c007cfe848ce0e1434f307472899ff1b9542794dc2c26d49d36c380c9430c"
     },
     {
-      "path": "org.gx.model-rfdpoly/1.0.0",
-      "sha256": "32bb68587ea1d6f4e1d0806a5813820735fa6cfd241f3667afee8f9446dd27db"
-    },
-    {
       "path": "org.gx.bio-verifier/1.0.0",
       "sha256": "ae595a7fe3bcdc7f1d0b2a3fb7d9a64396d7238cf69aa7fd6bfea001c634b607"
     },
@@ -377,16 +373,8 @@
       "sha256": "5ba25ac6f9f8627b4d348237715987cb2d77d82929eff55420600f2afe6cce42"
     },
     {
-      "path": "org.gx.model-nacraft/1.0.0",
-      "sha256": "55e8d84403e23ca95f6ba977a2d005751c00ec9e9491b193df2973a96257890e"
-    },
-    {
       "path": "org.gx.knowledge.rna-aptamer-design-playbook/1.0.0",
       "sha256": "00abe9f16d11b69a3d5954ec623115eb416354f21cb4161ce0734f4ca57c8adf"
-    },
-    {
-      "path": "org.gx.model-rfdpoly/1.1.0",
-      "sha256": "de21261f1d091b11ebb56f6bc5c1c31def79528bd0120b4b16975df7875c2d98"
     },
     {
       "path": "org.gx.macrocycle-stage1-filter/1.7.0",
@@ -463,6 +451,26 @@
     {
       "path": "org.gx.meter-energy-audit/1.0.0",
       "sha256": "2de9d77f0f0fd47bc0a3db42ef903a433f93f453672ba9d6377f801130bca1d6"
+    },
+    {
+      "path": "org.gx.bio-verifier/3.0.0",
+      "sha256": "77ed9de0d8d6ddfa7c1c430c8766f2954623798932fa5a3e2b7ab7f013a7f9e9"
+    },
+    {
+      "path": "org.gx.model-nacraft/1.1.0",
+      "sha256": "45f5dd0a873cccc281edba20e98851f27c2c94fdd104fbab1bd1e8bedfd9b9a1"
+    },
+    {
+      "path": "org.gx.model-rfdpoly/1.2.0",
+      "sha256": "031eb1191e819781af8cb7cea91700df80b16f2d68e36726de68938000975941"
+    },
+    {
+      "path": "org.gx.model-af3/1.4.0",
+      "sha256": "0ed1d4f219e9e4a3fa47b4dec5b960baf866489c2f5e69ef397003dc52943409"
+    },
+    {
+      "path": "org.gx.model-protenix/1.5.0",
+      "sha256": "84453f9ffb522d4852d93f91797ea882735ea2db1e616ec14a701505237e4e31"
     }
   ],
   "archived_methods": {
@@ -486,7 +494,8 @@
       "enzyme-panel-build@1"
     ],
     "org.gx.model-af3/1.2.0": [
-      "af3-macrocycle-cofold-eval@2"
+      "af3-macrocycle-cofold-eval@2",
+      "af3-fold@2"
     ],
     "org.gx.yeast-enzyme-evidence/1.0.1": [
       "yeast-enzyme-mcp@2",
@@ -495,6 +504,9 @@
     ],
     "org.gx.model-colabdesign/2.0.0": [
       "colabdesign-macrocycle-design@1"
+    ],
+    "org.gx.model-protenix/1.0.0": [
+      "protenix-v2-fold@1"
     ]
   },
   "archived_plugins": [
@@ -813,6 +825,18 @@
     {
       "path": "org.gx.model-af2-macrocycle/1.0.3",
       "sha256": "18b9b23042e57cb37bfef7b00118e64f3d77113e3cfc09d41e43a12d249a63fb"
+    },
+    {
+      "path": "org.gx.model-rfdpoly/1.0.0",
+      "sha256": "32bb68587ea1d6f4e1d0806a5813820735fa6cfd241f3667afee8f9446dd27db"
+    },
+    {
+      "path": "org.gx.model-nacraft/1.0.0",
+      "sha256": "55e8d84403e23ca95f6ba977a2d005751c00ec9e9491b193df2973a96257890e"
+    },
+    {
+      "path": "org.gx.model-rfdpoly/1.1.0",
+      "sha256": "de21261f1d091b11ebb56f6bc5c1c31def79528bd0120b4b16975df7875c2d98"
     }
   ],
   "packages": [
@@ -1087,7 +1111,6 @@
         "af3-fold@1"
       ],
       "org.gx.model-protenix@1.0.0": [
-        "protenix-v2-fold@1",
         "protenix-20250630-fold@1",
         "protenix-v2-fold-msa@1"
       ],
@@ -1096,7 +1119,6 @@
         "mapped-structure-agreement@1"
       ],
       "org.gx.model-af3@1.2.0": [
-        "af3-fold@2",
         "af3-msa-template-search@3"
       ],
       "org.gx.model-protenix@1.2.0": [
@@ -1131,6 +1153,12 @@
       ],
       "org.gx.macrocycle-cofold-eval@1.4.0": [
         "macrocycle-boltz2-cofold-eval@8"
+      ],
+      "org.gx.model-af3@1.4.0": [
+        "af3-fold@3"
+      ],
+      "org.gx.model-protenix@1.5.0": [
+        "protenix-v2-fold@2"
       ]
     },
     "enzyme_stability": {
@@ -1256,9 +1284,6 @@
       "org.gx.eval-cards.macrocycle@1.3.1": [
         "eval-protein-binder-standard@5"
       ],
-      "org.gx.model-nacraft@1.0.0": [
-        "nacraft-protein-design@1"
-      ],
       "org.gx.macrocycle-rfpeptides@1.2.0": [
         "rfpeptides-macrocycle-design@3"
       ],
@@ -1283,27 +1308,34 @@
       ],
       "org.gx.model-colabdesign@2.1.0": [
         "colabdesign-macrocycle-design@2"
+      ],
+      "org.gx.model-nacraft@1.1.0": [
+        "nacraft-protein-design@2"
       ]
     },
     "rna_aptamer_design": {
-      "org.gx.model-rfdpoly@1.0.0": [
-        "rfdpoly-rna-aptamer-design@1",
-        "nampnn-rna-sequence-design@1"
-      ],
       "org.gx.model-af3@1.2.0": [
-        "af3-fold@2",
         "af3-msa-template-search@3"
       ],
       "org.gx.model-protenix@1.0.0": [
-        "protenix-v2-fold@1",
         "protenix-v2-fold-msa@1",
         "protenix-20250630-fold@1"
       ],
-      "org.gx.model-nacraft@1.0.0": [
-        "nacraft-aptamer-design@1"
-      ],
       "org.gx.model-protenix@1.2.1": [
         "protenix-20250630-fold-msa@2"
+      ],
+      "org.gx.model-nacraft@1.1.0": [
+        "nacraft-aptamer-design@2"
+      ],
+      "org.gx.model-rfdpoly@1.2.0": [
+        "rfdpoly-rna-aptamer-design@3",
+        "nampnn-rna-sequence-design@3"
+      ],
+      "org.gx.model-af3@1.4.0": [
+        "af3-fold@3"
+      ],
+      "org.gx.model-protenix@1.5.0": [
+        "protenix-v2-fold@2"
       ]
     },
     "meter_energy": {
@@ -1337,7 +1369,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 3,
-    "invalidation_key": "b84c02d76508f1d9f5ab1be21a7f0669c81cfd635108e022627e07212450ada2",
-    "sha256": "7e0bab1d3e4990f532fcb0a6f8acd60f1bc3dbc923ce26b9474625d28a45df82"
+    "invalidation_key": "3d18bbe89d793c398254391f02509cc7326c63e20e11521aa3780c37c653ca53",
+    "sha256": "b8baee042ca66e0277dc3b564f1e937e46117b5769e6856a9543e526fbf60945"
   }
 }

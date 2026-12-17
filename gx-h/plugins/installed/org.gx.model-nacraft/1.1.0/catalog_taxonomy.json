@@ -1,0 +1,115 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "nacraft-aptamer-design@2": {
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "generation",
+        "binder_design",
+        "sequence_design",
+        "multistate_design",
+        "motif_scaffolding"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "nucleic_acid_engineering",
+          "domain_zh": "核酸工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "nacraft_all_atom_nucleic_acid_aptamer_design",
+          "task_zh": "NACraft 全原子 RNA/DNA 适体设计（从头/相似性引导/正负靶标反选）"
+        }
+      ],
+      "object_tags": [
+        "rna",
+        "dna",
+        "aptamer",
+        "rna_aptamer",
+        "dna_aptamer",
+        "nacraft",
+        "boltz1",
+        "all_atom",
+        "target_selective",
+        "counter_selection",
+        "similarity_guided",
+        "RNA适体",
+        "RNA适配体",
+        "RNA适体设计",
+        "RNA适配体设计",
+        "DNA适体",
+        "全原子设计",
+        "靶标反选",
+        "选择性适体"
+      ],
+      "produces": {
+        "entity_type": "designed_nucleic_acid_aptamer_structure_and_sequence",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "designed_entity": "rna_or_dna_aptamer",
+        "evaluated_entity": "protein_ligand_or_nucleic_acid_target",
+        "fixed_receptor": true
+      },
+      "optional_input_roles": [
+        "structure",
+        "target_spec",
+        "msa_data"
+      ]
+    },
+    "nacraft-protein-design@2": {
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "generation",
+        "binder_design",
+        "sequence_design",
+        "multistate_design",
+        "motif_scaffolding"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "de_novo_design",
+          "activity_zh": "从头设计",
+          "task": "nacraft_all_atom_protein_design",
+          "task_zh": "NACraft 全原子蛋白结合子与多态构象设计"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "protein_binder",
+        "nacraft",
+        "boltz1",
+        "all_atom",
+        "multistate",
+        "conformational_switch",
+        "motif_scaffolding",
+        "蛋白设计",
+        "全原子蛋白设计",
+        "蛋白结合子"
+      ],
+      "produces": {
+        "entity_type": "designed_protein_structure_and_sequence",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "designed_entity": "protein_binder_or_scaffold",
+        "evaluated_entity": "protein_ligand_or_nucleic_acid_target",
+        "fixed_receptor": true
+      },
+      "optional_input_roles": [
+        "structure",
+        "target_spec",
+        "msa_data"
+      ]
+    }
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "af3-fold@3": {
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "structure_prediction"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_prediction",
+          "activity_zh": "结构预测",
+          "task": "protein_complex_folding",
+          "task_zh": "蛋白、核酸与小分子复合物全原子折叠预测"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "enzyme",
+        "酶",
+        "protein_complex",
+        "rna",
+        "dna",
+        "ligand",
+        "aptamer",
+        "nucleic_acid",
+        "af3",
+        "alphafold3",
+        "共折叠",
+        "复折叠",
+        "结构预测"
+      ],
+      "produces": {
+        "entity_type": "predicted_structure"
+      },
+      "acts_on": {
+        "designed_entity": null,
+        "evaluated_entity": "biomolecular_structure"
+      },
+      "selection_weight": 35,
+      "selection_tier": "orthogonal_fallback",
+      "optional_input_roles": [
+        "msa_features"
+      ]
+    }
+  }
+}

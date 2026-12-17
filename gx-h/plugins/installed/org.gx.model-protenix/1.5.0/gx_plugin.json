@@ -1,0 +1,34 @@
+{
+  "id": "org.gx.model-protenix",
+  "version": "1.5.0",
+  "api_version": "1.0",
+  "kind": "tool_provider",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [
+    {
+      "id": "org.gx.bio-verifier",
+      "version": "3.0.0"
+    }
+  ],
+  "labels": {
+    "gx_capability_collections": "fold_orthogonal,rna_aptamer_design",
+    "gx_catalog_aliases": "Protenix,Protenix v2,protenix-v2,Protenix折叠,Protenix复折叠,正交复折叠,正交復折疊",
+    "gx_capability_tags": "protenix,protenix_v2,co_folding,structure_prediction,orthogonal_structure_validation,rna_aptamer_design,protein_complex",
+    "gx_capability_tags_zh": "Protenix折叠,复折叠,正交复折叠,共折叠,结构预测,核酸配体复合物折叠",
+    "gx_science_io": "Protenix request JSON (+ optional msa_a3m) -> inference.json + structures/<entry>/seed_<S>/*.cif (verified natively by org.gx.bio-verifier@3.0.0)"
+  },
+  "extensions": [
+    {
+      "id": "protenix-v2-fold-v2",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "protenix-v2-fold-v2-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    }
+  ],
+  "description": "Independent Protenix v2 all-atom structure prediction (protenix-v2-fold@2) verified natively by unified org.gx.bio-verifier@3.0.0 without forcing candidate-cohort.json."
+}

@@ -297,19 +297,19 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         self.assertIsNone(refusal)
         self.assertEqual(rec["resolution_source"], "explicit_pin")
 
-        # Paired undeclared multi-version family (af3-fold): broad search shows highest applicable @2
+        # Paired undeclared multi-version family (af3-fold): broad search shows highest applicable @3
         # as the single family representative, while single-card lookup of @1 MUST NOT fabricate a
         # default or superseded claim when authoritative version_routing returns selection_required.
         af3_list = v62_catalog.query(conn, run_id, brief, {"kind": "method", "query": "af3-fold", "limit": 10})
         af3_refs = [it["reference"] for it in af3_list["items"] if it["reference"].startswith("af3-fold@")]
-        self.assertEqual(af3_refs, ["af3-fold@2"])
+        self.assertEqual(af3_refs, ["af3-fold@3"])
         af3_v1 = v62_catalog.query(conn, run_id, brief, {"kind": "method", "reference": "af3-fold@1"})
         self.assertNotIn("version_status", af3_v1)
         self.assertNotIn("family_default_version", af3_v1)
         self.assertNotIn("verified_default_version", af3_v1)
         af3_scope = {
             "enabled": set(),
-            "selectable": {"af3-fold@1", "af3-fold@2"},
+            "selectable": {"af3-fold@1", "af3-fold@3"},
             "disabled": set(),
             "is_banned": lambda _c: False,
         }

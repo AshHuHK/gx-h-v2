@@ -236,3 +236,85 @@ def check_receptor_conservation(selection: BoundSelection) -> dict[str, Any]:
         "total_receptor_mutations": total_mutations if measured_polymer_receptors else 0,
         "receptors": rows,
     }
+
+
+def compute_all_atom_geometry(
+    bundle: Any,
+    *,
+    clash_cutoff_angstrom: float = 2.0,
+    contact_cutoff_angstrom: float = 5.0,
+) -> dict[str, Any]:
+    """Role-agnostic, water-clean all-atom inter-entity geometry directly over an EntityBundle.
+
+    Works identically across monomers, apo polymers, homomultimers, nucleic-acid/ligand complexes,
+    protein/small-molecule complexes, and cyclic macrocycles without assuming any binder/target roles.
+    For single-entity structures (monomers), inter-entity distances and clashes are honestly `None`.
+    """
+    instances = [
+        inst for inst in getattr(bundle, "instances", ())
+        if getattr(inst, "heavy_coords", None) is not None and inst.heavy_coords.shape[0] > 0
+    ]
+    c_cut2 = float(clash_cutoff_angstrom) ** 2
+    t_cut2 = float(contact_cutoff_angstrom) ** 2
+
+    pairs: list[dict[str, Any]] = []
+    global_min_d2 = float("inf")
+    total_clashes = 0
+    total_contacts = 0
+    chunk = 512
+
+    for i in range(len(instances)):
+        inst_a = instances[i]
+        pts_a = inst_a.heavy_coords
+        for j in range(i + 1, len(instances)):
+            inst_b = instances[j]
+            pts_b = inst_b.heavy_coords
+            pair_min_d2 = float("inf")
+            pair_clashes = 0
+            pair_contacts = 0
+            for start in range(0, pts_a.shape[0], chunk):
+                sub = pts_a[start : start + chunk]
+                diff = sub[:, None, :] - pts_b[None, :, :]
+                d2 = np.einsum("ijk,ijk->ij", diff, diff)
+                cur_min = float(d2.min())
+                if cur_min < pair_min_d2:
+                    pair_min_d2 = cur_min
+                pair_clashes += int(np.count_nonzero(d2 < c_cut2))
+                pair_contacts += int(np.count_nonzero(d2 < t_cut2))
+            if pair_min_d2 < global_min_d2:
+                global_min_d2 = pair_min_d2
+            total_clashes += pair_clashes
+            total_contacts += pair_contacts
+            pairs.append({
+                "entity_a": inst_a.instance_key,
+                "chain_a": inst_a.auth_asym_id,
+                "kind_a": inst_a.polymer_type or inst_a.entity_kind,
+                "entity_b": inst_b.instance_key,
+                "chain_b": inst_b.auth_asym_id,
+                "kind_b": inst_b.polymer_type or inst_b.entity_kind,
+                "min_heavy_atom_dist_A": round(float(np.sqrt(pair_min_d2)), 4) if np.isfinite(pair_min_d2) else None,
+                "severe_clash_count": pair_clashes,
+                "heavy_atom_pairs_lt_5A": pair_contacts,
+            })
+
+    has_pairs = len(pairs) > 0
+    covalent_inter = sum(
+        1 for c in getattr(bundle, "connections", ())
+        if str(getattr(c, "chain1", "")) != str(getattr(c, "chain2", ""))
+    )
+    return {
+        "instance_count": len(getattr(bundle, "instances", ())),
+        "polymer_count": len(bundle.polymers()) if hasattr(bundle, "polymers") else 0,
+        "ligand_count": len(bundle.ligands()) if hasattr(bundle, "ligands") else 0,
+        "total_heavy_atoms": int(sum(inst.heavy_coords.shape[0] for inst in instances)),
+        "water_count": int(getattr(bundle, "water_count", 0) or 0),
+        "non_finite_atoms": int(getattr(bundle, "non_finite_atom_count", 0) or 0),
+        "covalent_inter_chain_connections": covalent_inter,
+        "inter_entity_pair_count": len(pairs),
+        "min_heavy_atom_dist_A": round(float(np.sqrt(global_min_d2)), 4) if (has_pairs and np.isfinite(global_min_d2)) else None,
+        "severe_clash_count": total_clashes if has_pairs else None,
+        "heavy_atom_pairs_lt_5A": total_contacts if has_pairs else None,
+        "clash_cutoff_angstrom": float(clash_cutoff_angstrom),
+        "contact_cutoff_angstrom": float(contact_cutoff_angstrom),
+        "inter_entity_pairs": pairs,
+    }

@@ -257,11 +257,13 @@ class Step4BioScienceLayerTests(unittest.TestCase):
             )
             self.assertNotEqual(p_miss["status"], "HEALTHY")
 
-        # 3. Plugin bootstrap auto-resolves org.gx.bio-verifier@1.0.0 with pinned verifier_digest
+        # 3. Archived historical pins STILL auto-resolve org.gx.bio-verifier@1.0.0 with pinned verifier_digest
+        from gx_core.plugins.catalog import Pin
+        rfd10_dir = GXH_ROOT / "plugins/installed/org.gx.model-rfdpoly/1.0.0"
         reg = loader.bootstrap(selected=[
-            ("org.gx.model-nacraft", "1.0.0"),
-            ("org.gx.model-rfdpoly", "1.1.0"),
-            ("org.gx.model-rfdpoly", "1.0.0"),
+            Pin("org.gx.model-nacraft", "1.0.0", package_digest(NACRAFT_DIR)),
+            Pin("org.gx.model-rfdpoly", "1.1.0", package_digest(RFDPOLY11_DIR)),
+            Pin("org.gx.model-rfdpoly", "1.0.0", package_digest(rfd10_dir)),
             ("org.gx.knowledge.rna-aptamer-design-playbook", "1.0.0"),
         ])
         by_id_ver = {(p.pin.id, p.pin.version): p for p in reg.plugins.values()}

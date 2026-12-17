@@ -1,0 +1,34 @@
+{
+  "id": "org.gx.model-af3",
+  "version": "1.4.0",
+  "api_version": "1.0",
+  "kind": "tool_provider",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [
+    {
+      "id": "org.gx.bio-verifier",
+      "version": "3.0.0"
+    }
+  ],
+  "labels": {
+    "gx_capability_collections": "fold_orthogonal,rna_aptamer_design",
+    "gx_catalog_aliases": "AF3,AlphaFold3,AlphaFold 3,AF3折叠,AF3复折叠,正交复折叠,正交復折疊,RNA复合物折叠",
+    "gx_capability_tags": "af3,alphafold3,co_folding,structure_prediction,orthogonal_structure_validation,rna_aptamer_design,protein_complex",
+    "gx_capability_tags_zh": "AF3折叠,复折叠,正交复折叠,共折叠,结构预测,核酸配体复合物折叠",
+    "gx_science_io": "AF3 request JSON -> inference.json + structures/*.cif + TERMS_OF_USE.md (verified natively by org.gx.bio-verifier@3.0.0)"
+  },
+  "extensions": [
+    {
+      "id": "af3-fold-v3",
+      "contract": "capability",
+      "version": "3.0"
+    },
+    {
+      "id": "af3-fold-v3-binding",
+      "contract": "goal_method",
+      "version": "3.0"
+    }
+  ],
+  "description": "Station-bound AlphaFold 3 general all-atom structure prediction (af3-fold@3) verified natively by unified org.gx.bio-verifier@3.0.0 without forcing candidate-cohort.json."
+}

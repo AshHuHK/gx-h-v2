@@ -681,10 +681,12 @@ class VerificationState:
         }
 
     def to_envelope_dict(self) -> dict[str, Any]:
+        obs = self.summary.get("observations_summary") if isinstance(self.summary, Mapping) else None
         return {
             **self._common_fields(),
             "overall_scientific_verdict": self.overall_verdict,
             "receipt_artifact_ref": self.receipt_artifact_ref,
+            **({"observations_summary": obs} if isinstance(obs, Mapping) else {}),
         }
 
     def to_report_record_kwargs(self) -> dict[str, Any]:
@@ -712,6 +714,9 @@ class VerificationState:
                 "blocked_member_count": self.blocked_member_count,
                 "retracted": bool(self.retracted),
             }
+            obs = self.summary.get("observations_summary") if isinstance(self.summary, Mapping) else None
+            if isinstance(obs, Mapping):
+                rec["observations_summary"] = obs
             return {"sci_verification_receipt": rec}
         skip_doc: dict[str, Any] = {
             "applicable": False,

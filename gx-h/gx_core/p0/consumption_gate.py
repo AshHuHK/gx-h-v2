@@ -519,6 +519,8 @@ def record_receipt_and_eligibility(
             for item in members
             if (item.get("downstream_purpose") or PURPOSE_GENERAL) == PURPOSE_GENERAL and item.get("eligibility_status") in BLOCKED_STATUSES
         ),
+        **({"observations_summary": receipt_doc["observations_summary"]}
+           if isinstance(receipt_doc.get("observations_summary"), Mapping) else {}),
     }
     # The receipt this one replaces stays readable at the cursors that saw it.
     columns = ", ".join(_RECEIPT_COLUMNS)

@@ -1,0 +1,44 @@
+{
+  "id": "org.gx.model-nacraft",
+  "version": "1.1.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [
+    {
+      "id": "org.gx.bio-verifier",
+      "version": "3.0.0"
+    }
+  ],
+  "labels": {
+    "gx_capability_collections": "rna_aptamer_design,nucleic_acid_design,protein_design",
+    "gx_catalog_aliases": "NACraft,NA-Craft,全原子适体设计,RNA适体设计,RNA适配体设计,DNA适体设计,核酸适体设计,靶标反选设计,正负靶标选择性设计,相似性引导适体设计,Boltz1梯度设计,rna_aptamer_design",
+    "gx_capability_tags": "nacraft,boltz1_hallucination,all_atom_design,rna_aptamer_design,dna_aptamer_design,nucleic_acid_design,target_selective_design,similarity_guided_design,protein_binder_design,multistate_design",
+    "gx_capability_tags_zh": "NACraft,全原子设计,RNA适体设计,RNA适配体设计,DNA适体设计,靶标选择性反选,相似性引导设计,多态设计,蛋白结合子设计,Boltz1反传优化",
+    "gx_science_io": "PDB/mmCIF or sequence/entity spec (+ gx.target_spec/1|2?, + af3 data.json?) -> top-candidate.cif + structures/*.cif + candidate-cohort.json + design-summary.json + af3-request.json + protenix-request.json"
+  },
+  "extensions": [
+    {
+      "id": "nacraft-aptamer-design",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "nacraft-aptamer-design-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    },
+    {
+      "id": "nacraft-protein-design",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "nacraft-protein-design-binding",
+      "contract": "goal_method",
+      "version": "2.0"
+    }
+  ],
+  "description": "Offline SSD GPU OTeam-AI4S/NACraft plugin (bundled gradient-compatible Boltz-1 0.4.1 distogram backpropagation + Boltz-1 all-atom refolding + optional multistate tied NA-MPNN/LigandMPNN redesign) for programmatic RNA/DNA aptamer design (de novo, similarity-guided, target-selective, motif scaffolding) and protein design. Verified by unified org.gx.bio-verifier@3.0.0."
+}

@@ -56,6 +56,7 @@ _FORBIDDEN_IMPORT_FROM: dict[str, frozenset[str]] = {
     "builtins": _FORBIDDEN_HOST_GLOBALS,
 }
 _DYNAMIC_MODULES = frozenset({"importlib", "runpy", "pkgutil"})
+_RESERVED_CLI_FLAGS = frozenset({"out", "help"})
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
@@ -110,11 +111,11 @@ def analyze_draft_script(
         role = roles[0]
         slot_roles.append(role)
         flag = role.replace("_", "-")
-        if flag == "out":
+        if flag in _RESERVED_CLI_FLAGS:
             blockers.append({
                 "line": 0,
                 "symbol": role,
-                "reason": "cli_option_name_collision_with_out",
+                "reason": f"cli_option_name_collision_with_{flag}",
             })
         elif flag in seen_cli_flags:
             blockers.append({
@@ -489,17 +490,16 @@ def promote_draft(
         )
         role_map_lines = ", ".join(f"{r!r}: str(getattr(args, {r!r}).resolve())" for r in roles)
         hoisted_futures, indented_body, orig_strs = _strip_leading_futures_and_indent(script_code)
-        all_futures = sorted(set(hoisted_futures) | {"annotations"})
-        future_header = "\n".join(f"from __future__ import {feat}" for feat in all_futures)
+        future_block = ("".join(f"from __future__ import {feat}\n" for feat in hoisted_futures) + "\n") if hoisted_futures else ""
         src = (
             f'"""Promoted 1A plugin source from verified project draft {verified_draft["draft_id"]}."""\n'
-            f"{future_header}\n\n"
+            f"{future_block}"
             f"import argparse\n"
             f"from pathlib import Path\n\n"
             f"GX_METHOD_SPEC = {pprint.pformat(spec_dict, indent=4, width=100, sort_dicts=False)}\n\n\n"
-            f"def _run_transform(INPUT_PATH_BY_ROLE: dict[str, str], OUTPUT_PATH: str) -> None:\n"
+            f"def _run_transform(INPUT_PATH_BY_ROLE, OUTPUT_PATH):\n"
             f"{indented_body}\n\n"
-            f"def main() -> None:\n"
+            f"def main():\n"
             f"    parser = argparse.ArgumentParser(description='Promoted GX method CLI')\n"
             f"{arg_lines}\n"
             f"    parser.add_argument('--out', required=True, type=Path)\n"

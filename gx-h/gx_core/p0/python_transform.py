@@ -934,7 +934,7 @@ def _script_pkg_digests(code: str, domain_packs: dict[str, Any]) -> dict[str, st
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "getattr" and len(n.args) >= 2 and isinstance(n.args[1], ast.Constant) and n.args[1].value in dyn:
             return None
         tops = [a.name.split(".", 1)[0] for a in n.names] if isinstance(n, ast.Import) else ([n.module.split(".", 1)[0]] if isinstance(n, ast.ImportFrom) and n.module else ())
-        if any(t in dyn for t in tops) or (isinstance(n, ast.Name) and n.id in dyn) or (isinstance(n, ast.Attribute) and n.attr in dyn):
+        if any(t in dyn for t in tops) or (isinstance(n, ast.ImportFrom) and any(a.name in dyn or a.name == "*" for a in n.names)) or (isinstance(n, ast.Name) and n.id in dyn) or (isinstance(n, ast.Attribute) and n.attr in dyn):
             return None
         mods.update(t for t in tops if t not in stdlib)
     if not mods:

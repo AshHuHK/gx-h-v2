@@ -861,19 +861,24 @@ class TestStage2C2aProjectDraftsAndTier2(unittest.TestCase):
                 self.assertIsNone(python_transform._script_pkg_digests("m = __import__('json')\n", empty_packs))
                 self.assertIsNone(python_transform._script_pkg_digests("import importlib\n", empty_packs))
                 self.assertIsNone(python_transform._script_pkg_digests("getattr(__builtins__, '__import__')('json')\n", empty_packs))
+                self.assertIsNone(python_transform._script_pkg_digests("from builtins import __import__ as load_module\nload_module('pint')\n", empty_packs))
                 self.assertIsNone(python_transform._script_pkg_digests("def broken(:\n", empty_packs))
                 with patch.object(pkg_digest, "compute_distribution_digest", return_value=None):
                     self.assertIsNone(python_transform._script_pkg_digests("import gx_bio_entity\n", empty_packs))
-                # Unverified-dependency scripts STILL run cleanly one-shot (no task limits!), but NEVER silently reuse same operation_key!
-                dyn_code = "import json\nm = __import__('math')\nopen(OUTPUT_PATH,'w').write(json.dumps({'r': m.sqrt(9)}))\n"
-                r_dyn1 = sc.call(sc.lead, python_transform.TOOL_NAME, {
-                    "inputs": [sc.materials[0]], "code": dyn_code, "output_filename": "dyn1.json", "operation_key": "op-dyn-1",
-                }, "call-dyn-1")
-                self.assertFalse(r_dyn1.get("reused"))
-                with self.assertRaises(IdempotencyConflict):
-                    sc.call(sc.lead, python_transform.TOOL_NAME, {
-                        "inputs": [sc.materials[0]], "code": dyn_code, "output_filename": "dyn1.json", "operation_key": "op-dyn-1",
-                    }, "call-dyn-2-no-silent-reuse")
+                # Unverified-dependency scripts (both direct `__import__` AND aliased `from builtins import __import__ as load_module`)
+                # STILL run cleanly one-shot (no task limits!), but NEVER silently reuse same operation_key!
+                for idx_dyn, dyn_code in enumerate((
+                    "import json\nm = __import__('math')\nopen(OUTPUT_PATH,'w').write(json.dumps({'r': m.sqrt(9)}))\n",
+                    "import json\nfrom builtins import __import__ as load_module\nm = load_module('math')\nopen(OUTPUT_PATH,'w').write(json.dumps({'r': m.sqrt(16)}))\n",
+                )):
+                    r_dyn1 = sc.call(sc.lead, python_transform.TOOL_NAME, {
+                        "inputs": [sc.materials[0]], "code": dyn_code, "output_filename": f"dyn{idx_dyn}.json", "operation_key": f"op-dyn-{idx_dyn}",
+                    }, f"call-dyn-{idx_dyn}-a")
+                    self.assertFalse(r_dyn1.get("reused"))
+                    with self.assertRaises(IdempotencyConflict):
+                        sc.call(sc.lead, python_transform.TOOL_NAME, {
+                            "inputs": [sc.materials[0]], "code": dyn_code, "output_filename": f"dyn{idx_dyn}.json", "operation_key": f"op-dyn-{idx_dyn}",
+                        }, f"call-dyn-{idx_dyn}-b-no-silent-reuse")
                 # Content change in a normal installed or editable package invalidates idempotency!
                 r_pkg1 = sc.call(sc.lead, python_transform.TOOL_NAME, {
                     "inputs": [sc.materials[0]], "code": "import json, pint\nopen(OUTPUT_PATH,'w').write(json.dumps({'p': str(pint.UnitRegistry().meter)}))\n",
@@ -1049,13 +1054,57 @@ class TestStage2C2aProjectDraftsAndTier2(unittest.TestCase):
                 self.assertFalse(audit_env["clean"])
                 self.assertTrue(any(b["symbol"] == "os.getenv" for b in audit_env["blocking_reasons"]), audit_env)
 
-                # (c) Input role named `out` (collides with `--out`) MUST be rejected into MANUAL_ADAPTER_REQUIRED!
-                audit_out_role = draft_promoter.analyze_draft_script(
-                    "open(OUTPUT_PATH, 'w').write(open(INPUT_PATH_BY_ROLE['out']).read())\n",
-                    [{"roles": ["out"], "object_type": None}],
+                # (c) Input role named `out` OR `help` (collides with `--out` / `--help`) MUST be rejected into MANUAL_ADAPTER_REQUIRED!
+                for reserved_role in ("out", "help"):
+                    audit_res_role = draft_promoter.analyze_draft_script(
+                        f"open(OUTPUT_PATH, 'w').write(open(INPUT_PATH_BY_ROLE[{reserved_role!r}]).read())\n",
+                        [{"roles": [reserved_role], "object_type": None}],
+                    )
+                    self.assertFalse(audit_res_role["clean"])
+                    self.assertTrue(
+                        any(b["reason"] == f"cli_option_name_collision_with_{reserved_role}" for b in audit_res_role["blocking_reasons"]),
+                        audit_res_role,
+                    )
+
+                # (d) Codex R02 Item 1: script WITHOUT `from __future__ import annotations` relying on live dataclass `f.type is float`
+                #     MUST preserve non-future semantics (`5.0`, NOT `0` from unwanted injected `annotations`!)
+                dc_script = (
+                    "from pathlib import Path\n"
+                    "from dataclasses import dataclass, fields\n"
+                    "@dataclass\n"
+                    "class Row:\n"
+                    "    v: float\n"
+                    'x = float(Path(INPUT_PATH_BY_ROLE["signal"]).read_text())\n'
+                    "r = Row(x)\n"
+                    "Path(OUTPUT_PATH).write_text(str(sum(getattr(r, f.name) for f in fields(Row) if f.type is float)))\n"
                 )
-                self.assertFalse(audit_out_role["clean"])
-                self.assertTrue(any(b["reason"] == "cli_option_name_collision_with_out" for b in audit_out_role["blocking_reasons"]), audit_out_role)
+                dc_body = {
+                    "schema": project_drafts.SCHEMA, "draft_id": "draft_dataclass_nofuture",
+                    "source_project": d_clean["source_project"], "source_run_id": d_clean["source_run_id"],
+                    "source_goal_version": d_clean["source_goal_version"], "source_closed_event": d_clean["source_closed_event"],
+                    "source_transform_id": d_clean["source_transform_id"], "source_artifact_ref": d_clean["source_artifact_ref"],
+                    "script_sha256": hashlib.sha256(dc_script.encode("utf-8")).hexdigest(),
+                    "declared_input_slots": [{"roles": ["signal"], "object_type": None}],
+                    "output_filename": "dc_sum.txt", "media_type": "text/plain",
+                }
+                dc_body["source_identity_sha256"] = project_drafts.source_identity(dc_body)
+                dc_doc = project_drafts.validate_draft({**dc_body, "draft_sha256": ids.sha256_of_obj(dc_body)})
+                dc_manifest = _write_json(td_path / "draft_dc_nofuture.json", dc_doc)
+                with patch.object(project_drafts, "verify_grant", return_value=(dc_doc, dc_script)):
+                    rep_dc = draft_promoter.promote_draft(conn, dc_manifest, td_path / "scaffold_dc_nofuture")
+                self.assertEqual(rep_dc["status"], "SCAFFOLDED_1A")
+                dc_gen_src = Path(rep_dc["spec_path"]).read_text(encoding="utf-8")
+                self.assertNotIn("from __future__ import annotations", dc_gen_src)
+                thin_compiler.compile_package(Path(rep_dc["spec_path"]), td_path / "compiled_dc_pkg")
+                dc_in = td_path / "dc_in.txt"
+                dc_in.write_text("5", encoding="utf-8")
+                dc_out = td_path / "dc_cli_out"
+                p_dc = subprocess.run(
+                    [sys.executable, "-I", "-B", rep_dc["spec_path"], "--signal", str(dc_in), "--out", str(dc_out)],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(p_dc.returncode, 0, p_dc.stderr)
+                self.assertEqual((dc_out / "dc_sum.txt").read_text(encoding="utf-8"), "5.0")
 
             # 3) Four-Zero, zero-parallel-runtime, and Claude 2C.2b R02 §6 cumulative gx_core budget gate!
             self.assertEqual(contracts.contract_digest()["__combined__"], EXPECTED_CONTRACT_DIGEST)
@@ -1091,7 +1140,8 @@ class TestStage2C2aProjectDraftsAndTier2(unittest.TestCase):
             for uf in untracked:
                 ins += len((ROOT / uf).read_text(encoding="utf-8").splitlines())
             self.assertLessEqual(cap_sum_net, 0, f"capability_summary.py net growth must be <= 0, got {cap_sum_net}")
-            self.assertLessEqual(ins - dels, 600, f"Cumulative gx_core net growth {ins - dels} exceeds +600 hard cap!")
+            # Route 1 enforced machine gate (Claude R02 §5): gx_core frozen at +595 (<= +600 hard cap, 2C.3 net <= 0)!
+            self.assertLessEqual(ins - dels, 595, f"Cumulative gx_core net growth {ins - dels} exceeds frozen +595 cap!")
 
 
 if __name__ == "__main__":

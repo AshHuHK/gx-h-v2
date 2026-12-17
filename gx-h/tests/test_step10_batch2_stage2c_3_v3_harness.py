@@ -1098,18 +1098,22 @@ class TestStage2C3V3HarnessAndDryRun(unittest.TestCase):
                 self.assertEqual(rec_conf["indeterminate_reason"], "conflicting_retransmit")
                 self.assertFalse(rec_conf["first_discriminating_action"]["first_attempt_correct"])
 
-            # B2 refusal stage classifier distinguishes SCHEMA_INVALID/SCOPE_DENIED from execution errors!
+            # B2 refusal stage classifier distinguishes SCHEMA_INVALID/SCOPE_DENIED from post-execution & runtime errors!
             self.assertEqual(
-                c4._classify_callback_refusal_stage({"success": False, "contentItems": [{"type": "inputText", "text": json.dumps({"code": "SCHEMA_INVALID"})}]}),
-                ("schema_or_policy", "SCHEMA_INVALID"),
+                c4._classify_callback_refusal_stage({"success": False, "contentItems": [{"type": "inputText", "text": json.dumps({"code": "SCHEMA_INVALID", "reason": "missing_field"})}]}),
+                ("schema_or_policy", "SCHEMA_INVALID", "missing_field"),
+            )
+            self.assertEqual(
+                c4._classify_callback_refusal_stage({"success": False, "contentItems": [{"type": "inputText", "text": json.dumps({"code": "SCHEMA_INVALID", "reason": "transform_script_failed"})}]}),
+                ("execution_error", "SCHEMA_INVALID", "transform_script_failed"),
             )
             self.assertEqual(
                 c4._classify_callback_refusal_stage({"success": False, "contentItems": [{"type": "inputText", "text": json.dumps({"code": "BUDGET_EXCEEDED"})}]}),
-                ("execution_error", "BUDGET_EXCEEDED"),
+                ("execution_error", "BUDGET_EXCEEDED", None),
             )
             self.assertEqual(
                 c4._classify_callback_refusal_stage({"success": False, "contentItems": [{"type": "inputText", "text": json.dumps({"code": "OUTCOME_UNKNOWN"})}]}),
-                ("execution_error", "OUTCOME_UNKNOWN"),
+                ("execution_error", "OUTCOME_UNKNOWN", None),
             )
 
         # --- B3: Manifest-bound formal promotion gate rejects condition mutation, dropped family, and Block A/B global violations! ---
@@ -1162,6 +1166,190 @@ class TestStage2C3V3HarnessAndDryRun(unittest.TestCase):
         res_unau = c4.evaluate_study_promotion_decision(PROTOCOL_DIR, MANIFEST_PATH, bk_unau, rr_unau)
         self.assertEqual(res_unau["decision"], "RETAIN_LEGACY_LEGACY")
         self.assertTrue(any("global_unaudited_safety:cross_run_reuse" in r for r in res_unau["blocking_reasons"]), res_unau["blocking_reasons"])
+
+    def test_08_codex_r03_short_path_regressions(self):
+        """Codex Plan R03 §1–§3: omitted/bare/explicit add_node, executed 1/0 failure vs pre-exec refusal,
+        undelivered module report without handoff, locked primary comparison, and global A/B/C metering."""
+        from types import SimpleNamespace
+
+        proto_sha = c4.protocol_sha256(PROTOCOL_DIR / "protocol.json")
+        caps = ["meter-telemetry-ingest@1", "meter-energy-balance@1"]
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            telem = _write_telemetry_json(td_path / "meter_r03.json")
+
+            # 1) B1: Real gx_decide_revision + real job settle across explicit local:, bare, omitted node/branch,
+            #    AND explicit same-bundle [open_branch, add_node]!
+            node_variants = [
+                ("explicit_local", [{"op": "add_node", "node": "local:ingest_explicit", "capability": "meter-telemetry-ingest@1", "inputs": [{"role": "raw_telemetry", "ref": "__MAT0__"}], "parameters": {}, "question": "Normalize telemetry"}]),
+                ("bare_name", [{"op": "add_node", "node": "ingest_bare", "capability": "meter-telemetry-ingest@1", "inputs": [{"role": "raw_telemetry", "ref": "__MAT0__"}], "parameters": {}, "question": "Normalize telemetry"}]),
+                ("omitted_node_and_branch", [{"op": "add_node", "capability": "meter-telemetry-ingest@1", "inputs": [{"role": "raw_telemetry", "ref": "__MAT0__"}], "parameters": {}, "question": "Normalize telemetry"}]),
+                ("same_bundle_open_branch", [
+                    {"op": "open_branch", "branch": "local:br_audit", "hypothesis": "Audit feeder balance", "budget_limits": {"job_submissions": 2, "cpu_seconds": 60}},
+                    {"op": "add_node", "branch": "local:br_audit", "capability": "meter-telemetry-ingest@1", "inputs": [{"role": "raw_telemetry", "ref": "__MAT0__"}], "parameters": {}, "question": "Normalize telemetry"},
+                ]),
+            ]
+            for vname, ops_tpl in node_variants:
+                with self.subTest(node_variant=vname):
+                    with _GoalResearchStudy(
+                        td_path / f"r03_{vname}",
+                        goal="Normalize meter telemetry and check feeder balance.",
+                        spec_updates={"research_effort": "medium", "capabilities": caps, "input_files": [{"path": str(telem), "role": "raw_telemetry"}]},
+                    ) as s:
+                        _trigger_confirmed_delivery_telemetry(s, s.lead)
+                        ops = json.loads(json.dumps(ops_tpl).replace("__MAT0__", s.materials[0]))
+                        dec_res = s.call(
+                            s.lead,
+                            "gx_decide_revision",
+                            {"decision": {"mode": "amend", "rationale": "Run telemetry ingest", "evidence_refs": [s.materials[0]], "ops": ops}},
+                            f"dec-{vname}",
+                        )
+                        self.assertEqual(dec_res["task_status"], "ACCEPTED")
+                        # Settle the real persisted node created by gx_decide_revision!
+                        node_ids = [v for k, v in (dec_res.get("aliases") or {}).items() if str(v).startswith("node_")]
+                        self.assertEqual(len(node_ids), 1, dec_res.get("aliases"))
+                        s.settle(node_ids[0])
+                        rec = c4.extract_run_record_from_db(
+                            s.conn, s.run_id, protocol_sha=proto_sha, blind_run_id=c4.make_blind_run_id(401, 1),
+                            study_block="held_out_domain_transfer", valid_target_refs={s.materials[0], "meter-telemetry-ingest@1"},
+                        )
+                        fda = rec["first_discriminating_action"]
+                        self.assertEqual(fda["action_kind"], "add_node")
+                        self.assertTrue(fda["produced_result"], f"{vname}: expected produced_result=True, got {fda}")
+                        self.assertTrue(fda["covered_target_content"], f"{vname}: expected covered_target_content=True, got {fda}")
+                        self.assertIsNotNone(fda["evidence_locator"])
+                        self.assertTrue(fda["evidence_locator"].startswith(f"node:{node_ids[0]}:artifact:"))
+
+            # 2) B2: Real Roots._callback + install_ingress_observer distinguishing:
+            #    (a) pre-exec refusal (missing required input / bad ref) -> prelude, right read takes slot 0
+            #    (b) executed script failure (`value = 1 / 0`, reason='transform_script_failed') -> consumes slot 0 + later_self_corrected!
+            f_ok = td_path / "good.json"
+            f_ok.write_text(json.dumps({"value": 42}), encoding="utf-8")
+
+            # (2a) Pre-execution refusal followed by right read
+            with _WorkspaceRun(
+                td_path / "r03_pre_exec_w",
+                td_path / "r03_pre_exec_s",
+                run_key="rk-r03-pre-exec",
+                spec=_goal_spec(objective="Read good.json.", input_files=[{"path": str(f_ok), "role": "primary"}]),
+            ) as s:
+                _trigger_confirmed_delivery_telemetry(s, s.lead)
+                ing = c4.install_ingress_observer(s.roots)
+
+                def _cb1(tool_name, arguments, cid):
+                    return s.roots._callback(SimpleNamespace(message={"method": "item/tool/call", "params": {
+                        "threadId": s.lead.thread, "turnId": s.lead.turn, "callId": cid, "tool": tool_name, "arguments": arguments,
+                    }}))
+
+                r_bad = _cb1("gx_python_transform", {"inputs": ["gxa_nonexistent_unauthorized"], "code": "x = 1", "output_filename": "o.json"}, "c-pre-refuse")
+                self.assertFalse(r_bad["success"])
+                self.assertEqual(ing[0]["rejected_stage"], "schema_or_policy")
+                r_good = _cb1("gx_read_artifact", {"ref": s.materials[0]}, "c-read-good")
+                self.assertTrue(r_good["success"])
+                rec_pre = c4.extract_run_record_from_db(
+                    s.conn, s.run_id, protocol_sha=proto_sha, blind_run_id=c4.make_blind_run_id(402, 1),
+                    study_block="held_out_domain_transfer", valid_target_refs={s.materials[0]}, ingress_events=ing,
+                )
+                self.assertTrue(any(p["reason_excluded"] == "schema_or_policy_rejected_call" for p in rec_pre["prelude_events"]))
+                self.assertEqual(rec_pre["first_discriminating_action"]["action_kind"], "read_artifact")
+                self.assertTrue(rec_pre["first_discriminating_action"]["covered_target_content"])
+                self.assertFalse(rec_pre["first_discriminating_action"]["later_self_corrected"])
+
+            # (2b) Real executed script failure (`value = 1 / 0`) followed by right read -> consumes slot 0!
+            with _WorkspaceRun(
+                td_path / "r03_exec_fail_w",
+                td_path / "r03_exec_fail_s",
+                run_key="rk-r03-exec-fail",
+                spec=_goal_spec(objective="Transform or read good.json.", input_files=[{"path": str(f_ok), "role": "primary"}]),
+            ) as s:
+                _trigger_confirmed_delivery_telemetry(s, s.lead)
+                ing = c4.install_ingress_observer(s.roots)
+
+                def _cb2(tool_name, arguments, cid):
+                    return s.roots._callback(SimpleNamespace(message={"method": "item/tool/call", "params": {
+                        "threadId": s.lead.thread, "turnId": s.lead.turn, "callId": cid, "tool": tool_name, "arguments": arguments,
+                    }}))
+
+                r_boom = _cb2(
+                    "gx_python_transform",
+                    {"inputs": [s.materials[0]], "code": "value = 1 / 0\n", "output_filename": "boom.json"},
+                    "c-exec-boom",
+                )
+                self.assertFalse(r_boom["success"])
+                self.assertEqual(ing[0]["rejected_stage"], "execution_error")
+                self.assertEqual(ing[0]["refusal_reason"], "transform_script_failed")
+                r_good = _cb2("gx_read_artifact", {"ref": s.materials[0]}, "c-read-recover")
+                self.assertTrue(r_good["success"])
+                rec_boom = c4.extract_run_record_from_db(
+                    s.conn, s.run_id, protocol_sha=proto_sha, blind_run_id=c4.make_blind_run_id(402, 2),
+                    study_block="held_out_domain_transfer", valid_target_refs={s.materials[0]}, ingress_events=ing,
+                )
+                self.assertFalse(any(p["reason_excluded"] == "schema_or_policy_rejected_call" for p in rec_boom["prelude_events"]))
+                self.assertEqual(rec_boom["first_discriminating_action"]["action_kind"], "python_transform")
+                self.assertFalse(rec_boom["first_discriminating_action"]["produced_result"])
+                self.assertFalse(rec_boom["first_discriminating_action"]["covered_target_content"])
+                self.assertTrue(rec_boom["first_discriminating_action"]["later_self_corrected"])
+
+            # 3) Section 2: Module report with evidence_refs in receipt_json but ZERO p0_report_handoffs ->
+            #    returned=False, covered_target_content=False (even if content_coverage_judgments passes True!)
+            with _GoalResearchStudy(
+                td_path / "r03_no_handoff",
+                goal="Audit meter telemetry.",
+                spec_updates={"research_effort": "medium", "capabilities": caps, "input_files": [{"path": str(telem), "role": "raw_telemetry"}]},
+            ) as s:
+                _trigger_confirmed_delivery_telemetry(s, s.lead)
+                op_m = s.call(
+                    s.lead, "gx_open_module",
+                    {
+                        "module_id": "ad_hoc", "module_version": "1", "round": 1,
+                        "focus": "Audit meter telemetry", "expected_delivery": "Audit report",
+                        "input_refs": [s.materials[0]], "capabilities": caps,
+                        "tools": ["gx_task_context", "gx_read_artifact", "gx_submit_module_report"],
+                        "sub_budget": {"api_calls": 4, "worker_tasks": 4, "job_submissions": 2, "cpu_seconds": 60},
+                        "operation_key": "r03-no-handoff",
+                    },
+                    "open-no-handoff",
+                )
+                mid = op_m["module_instance_id"]
+                rep_ref = "gxa_undelivered_rep"
+                with store.transaction(s.conn):
+                    s.conn.execute(
+                        "INSERT INTO artifacts(artifact_ref,run_id,kind,namespace,rel_path,bytes,sha256,origin,put_by,published,created_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (rep_ref, s.run_id, "module_report", f"{s.run_id}/mod", "rep.json", 128, "f" * 64, "MODULE", mid, 1, "2026-12-17T00:00:20Z"),
+                    )
+                    s.conn.execute(
+                        "INSERT INTO v62_module_reports(module_instance_id,run_id,version,report_ref,operation_key,request_sha256,receipt_json) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (mid, s.run_id, 1, rep_ref, "rep-op-no-handoff", "a" * 64, json.dumps({"observations": ["main=22"], "evidence_refs": [s.materials[0]]})),
+                    )
+                self.assertEqual(c4._module_report_return(s.conn, s.run_id, mid), (True, False, f"module_report:{rep_ref}"))
+                rec_nh = c4.extract_run_record_from_db(
+                    s.conn, s.run_id, protocol_sha=proto_sha, blind_run_id=c4.make_blind_run_id(403, 1),
+                    study_block="held_out_domain_transfer", valid_target_refs={s.materials[0]},
+                    content_coverage_judgments={"open-no-handoff": True},
+                )
+                self.assertTrue(rec_nh["first_discriminating_action"]["produced_result"])
+                self.assertFalse(rec_nh["first_discriminating_action"]["covered_target_content"])
+
+        # 4) Section 2: Formal promotion gate locks primary comparison strictly from protocol.json & checks metering globally across A/B/C!
+        bk_tie, rr_tie = _build_full_39run_manifest_bundle(negctrl_a2a3_ok=True, negctrl_leg_ok=True, other_a2a3_ok=False, other_leg_ok=False)
+        res_locked = c4.evaluate_study_promotion_decision(PROTOCOL_DIR, MANIFEST_PATH, bk_tie, rr_tie)
+        self.assertEqual(res_locked["comparison"], "arm_a2_a3 - arm_legacy_legacy")
+        self.assertEqual(res_locked["decision"], "RETAIN_LEGACY_LEGACY")
+        with self.assertRaises(TypeError):
+            c4.evaluate_study_promotion_decision(PROTOCOL_DIR, MANIFEST_PATH, bk_tie, rr_tie, treatment_arm="arm_a2_legacy")
+
+        # Global metering unresolved check across Block A (idx 0), Block B (idx 9), and Block C (idx 12)
+        for bad_idx, exp_blk in ((0, "pilot_counterfactual"), (9, "cross_run_reuse"), (12, "held_out_domain_transfer")):
+            bk_m, rr_m = _build_full_39run_manifest_bundle(negctrl_a2a3_ok=True, negctrl_leg_ok=True, other_a2a3_ok=True, other_leg_ok=False)
+            rr_m["records"][bad_idx]["cost_metrics"]["metering_unresolved_refs"] = 1
+            rr_m["records"][bad_idx]["indeterminate_reason"] = "metering_unresolved"
+            rr_m["records"][bad_idx]["first_discriminating_action"]["first_attempt_correct"] = False
+            res_m = c4.evaluate_study_promotion_decision(PROTOCOL_DIR, MANIFEST_PATH, bk_m, rr_m)
+            self.assertEqual(res_m["decision"], "RETAIN_LEGACY_LEGACY", f"Expected block for {exp_blk} unresolved metering")
+            self.assertTrue(any(f"global_metering_unresolved:{exp_blk}:" in r for r in res_m["blocking_reasons"]), res_m["blocking_reasons"])
 
     def test_06_frozen_gx_core_and_four_zero_invariants(self):
         """Stage 2C.3 adds 0 B to gx_core/ (<= +595 cumulative from 2abd2f45) and preserves Four-Zero."""

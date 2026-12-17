@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "GX Stage 2C C4 Blind Key Schema",
+  "title": "GX Stage 2C C4 Blind Key Schema (v3)",
   "type": "object",
   "required": ["schema", "protocol_sha256", "randomization_seed", "entries"],
   "additionalProperties": false,
@@ -8,6 +8,7 @@
     "schema": {"const": "gx.stage2c_c4_blind_key/1"},
     "protocol_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "randomization_seed": {"type": "integer"},
+    "held_out_manifest_sha256": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
     "entries": {
       "type": "array",
       "minItems": 1,
@@ -32,6 +33,7 @@
             "enum": ["pilot_counterfactual", "cross_run_reuse", "held_out_domain_transfer"]
           },
           "group_id": {"type": "string", "pattern": "^grp_[0-9]{2}$"},
+          "family_id": {"type": ["string", "null"], "minLength": 1},
           "condition_kind": {
             "enum": [
               "supporting",
@@ -40,7 +42,8 @@
               "explicit_project_draft_ref",
               "saved_recipe_reuse",
               "open_composition_no_prescribed_method",
-              "held_out_transfer"
+              "held_out_transfer",
+              "held_out_negative_control"
             ]
           },
           "order_index": {"type": "integer", "minimum": 0},

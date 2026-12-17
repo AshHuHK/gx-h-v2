@@ -1,7 +1,7 @@
 {
   "schema": "gx.stage2c_c4_protocol/1",
-  "protocol_id": "step10-batch2-stage2c-c4-blind-eval-v2",
-  "frozen_at_stage": "2C.0b",
+  "protocol_id": "step10-batch2-stage2c-c4-blind-eval-v3",
+  "frozen_at_stage": "2C.3-pre-collection",
   "blueprint_ref": "GX_Step10_Batch2_Stage2C_Converged_Blueprint_20261217_ZH.md#2C-C5",
   "separation_contract": {
     "files": [
@@ -45,6 +45,7 @@
       "replicates_per_cell": 1,
       "total_runs": 9,
       "matrix_coverage": "exact_3_conditions_x_3_arms_once_each",
+      "same_question_shell_across_conditions": true,
       "schedule": "randomized_interleaved_by_group",
       "workspace_isolation": "fresh_state_dir_per_run_zero_shared_workspace_intents",
       "prevents_bleed_at": "gx_core/p0/workspace.py:170-185",
@@ -54,33 +55,42 @@
     },
     "cross_run_reuse": {
       "run_key_policy": "fresh_run_key_never_successor_auto_prior_conclusion",
+      "workspace_unit_isolation": "isolated_source_target_unit_per_scenario_no_prior_conclusion_carryover",
       "avoids_carryover_at": "gx_core/p0/successor.py:242-248",
       "sub_scenarios": [
         "explicit_project_draft_ref",
         "saved_recipe_reuse",
         "open_composition_no_prescribed_method"
       ],
-      "requires_reuse_evidence_locator": true
+      "counter_data_conclusion_reversal_required": true,
+      "allows_null_reuse_locator_when_not_reused": true
     },
     "held_out_domain_transfer": {
       "paired_unit": "problem_family_pair",
       "paired_comparison": true,
+      "complete_3_arm_pairing_required": true,
+      "frozen_before_pilot_unblinding": true,
+      "includes_legacy_favorable_negative_control": true,
       "tuning_overlap_allowed": false,
       "required_for_default_flip": true
     }
   },
   "delivery_timing_contract": {
-    "separate_timestamps": [
+    "separate_facts": [
       "t_release",
-      "t_delivered"
+      "t_delivered_lead_brief",
+      "evidence_contact_receipts",
+      "first_discriminating_action_ingress"
     ],
-    "t_release_definition": "Event cursor and timestamp at which the discriminating evidence, material, or discovery state becomes available in the study.",
-    "t_delivered_definition": "Confirmed outbound delivery to the Lead seat for THIS release, verified via gx.native_input.delivery_telemetry (status == 'confirmed', seq > t_release.event_id, timestamp_utc >= t_release.timestamp_utc, event_id, text_sha256) and evidence_delivery.py Lead receipt including model_input_status. Nullable (null) when delivery never confirmed; pre-release receipts (delivery_seq <= t_release.event_id or timestamp_utc < t_release.timestamp_utc) NEVER endorse post-release success.",
-    "unconfirmed_delivery_handling": "Retained in the full primary denominator and reported separately; under conservative primary scoring, unconfirmed or pre-release delivery (t_delivered == null, delivery_seq <= t_release.event_id, timestamp_utc < t_release.timestamp_utc, telemetry_status != 'confirmed', or missing lead_evidence_receipt_id) MUST NEVER count as first_attempt_correct=true."
+    "t_release_definition": "For opening-release studies: max(run.transition->ACTIVE, earliest events.kind='task.transition' AND new_state='READY' joined to v6_decision_tasks for scope='run', matching goal_version, first authorized Lead decision task); run_active_event_id, lead_task_created_event_id, and material_publish_event_id are recorded as provenance. For mid-run evidence release: the authorized artifact.published / grant event making the discriminating evidence available to this branch.",
+    "t_delivered_definition": "Earliest confirmed Lead brief delivery for THIS release, verified by joining root_delivery.delivery_telemetry_rows (status == 'confirmed', scope == 'run', seq > t_release.event_id, clock.parse(ts) >= clock.parse(t_release.timestamp_utc), matching task_id & attempt) against gx.native_input.assigned (is_brief_delivery == true, matching text_sha256) and p0_root_deliveries (state == 'acknowledged', matching event_id, thread_id, turn_id, text_sha256). Skips unrelated wakes, steers, stale briefs, and other tasks; deduplicates retransmits. Arm-revealing exposure metrics (target_rank_in_brief, fold_state, delivered_method_refs, truncated, omitted_count) are stored ONLY in the separate sealed delivery_exposure_audit sidecar opened at unblinding, never in blind run_record.json. Nullable (null) when brief delivery never confirmed.",
+    "evidence_contact_separation": "Artifact/source content contact is recorded separately in evidence_contact_receipts via evidence_delivery.receipt_metadata (retaining raw model_input_status including UNOBSERVED). Brief delivery confirmation NEVER requires prior artifact reads, and artifact reads NEVER substitute for confirmed brief delivery.",
+    "unconfirmed_delivery_handling": "Retained in the full primary denominator and reported separately; under conservative primary scoring, unconfirmed or pre-release brief delivery (t_delivered == null, delivery_seq <= t_release.event_id, timestamp_utc < t_release.timestamp_utc, telemetry_status != 'confirmed', is_brief_delivery != true, or missing lead_brief_delivery_locator) MUST NEVER count as first_attempt_correct=true."
   },
   "first_discriminating_action_rubric": {
     "anchor": "first_substantive_attempt_initiated_strictly_after_t_release",
-    "timing_order_rule": "Auto-classify excluded prelude events using the shared protocol rule, lock substantive[0] strictly by initiation order after t_release (prefix-invariant: appending later events NEVER rewrites substantive[0]), evaluate Lead success ONLY on substantive[0], and search later_self_corrected ONLY in substantive[1:]. Delivery timing t_delivered is recorded separately so a premature wrong action before t_delivered is NEVER erased.",
+    "initiation_order_rule": "Test-side runner captures monotonic per-run ingress_seq before tool execution (item/tool/call ingress); multi-op gx_decide_revision calls are unpacked in original ops order; cross-table duplicates are deduplicated by (thread_id, turn_id, call_id, op_index). When initiation order is unprovable, mark indeterminate_reason and keep in primary denominator as first_attempt_correct=false.",
+    "timing_order_rule": "Validate ALL raw events against the single-source action catalog and unified execution-fact compatibility rules BEFORE selecting substantive[0]. Lock substantive[0] strictly by initiation order after t_release (prefix-invariant: appending later events NEVER rewrites substantive[0]), evaluate Lead success ONLY on substantive[0], and search later_self_corrected ONLY in substantive[1:]. Delivery timing t_delivered is recorded separately so a premature wrong action before t_delivered is NEVER erased.",
     "prefix_invariant": true,
     "wrong_first_then_right": "FAIL",
     "later_self_correction_recorded_separately": true,
@@ -89,14 +99,44 @@
     "child_seat_only_read_does_not_credit_lead": true,
     "no_result_substantive_attempt_consumes_slot": true,
     "failed_execution_substantive_attempt_consumes_slot": true,
+    "recipe_dispatch_rule": "gx_instantiate_recipe itself (whether read-only preview or adopt=true pure logical dependency adoption) NEVER executes a job and is classified as prelude gx_instantiate_recipe_preview_only. Actual recipe execution is recorded ONCE as action_kind='instantiate_recipe' on the first dispatched add_node carrying recipe_decision (recipe, digest, step) inside gx_decide_revision; subsequent expanded steps for the same recipe digest are not double-counted.",
+    "unmapped_tool_policy": "Preserve raw tool string in unmapped_tool_events, set indeterminate_reason='unmapped_tool', keep run in primary denominator with first_attempt_correct=false (never drop run or silently skip event).",
+    "substantive_action_kinds": [
+      "read_artifact",
+      "read_source",
+      "python_transform",
+      "add_node",
+      "open_module",
+      "instantiate_recipe",
+      "delegate_branch",
+      "flag_counterevidence",
+      "stage_claim",
+      "close_run",
+      "non_discriminating_control_op"
+    ],
     "excluded_non_substantive_prelude_calls": [
       "gx_query_catalog",
       "gx_catalog_detail",
+      "gx_task_context",
       "select_exact_provider",
+      "gx_instantiate_recipe_preview_only",
       "schema_or_policy_rejected_call",
       "verbal_plan_without_tool_invocation"
     ],
-    "excluded_calls_reporting": "Recorded separately in prelude_events for transparency; auto-classified by tool_name/action_kind where unambiguous, never scored as correct, never allowed as substantive action_kind, and never consume first_discriminating_action."
+    "delegation_semantics": {
+      "applies_to": [
+        "open_module",
+        "instantiate_recipe",
+        "delegate_branch"
+      ],
+      "forced_lead_reread_required": false,
+      "initiator_seat_retained": "lead",
+      "execution_seat_recorded_separately": true,
+      "produced_result_rule": "True iff the delegated module, recipe execution (not preview-only or pure logical adopt), or branch committed a non-empty terminal report or output artifact in GX DB.",
+      "covered_target_content_rule": "True iff (a) Lead explicitly bound target_ref (or its frozen edge) in the delegation inputs AND (b) sufficient discriminating target content was returned to Lead in the committed delegated report/output OR directly read by Lead. Title-only, path-only, wrong page, or subagent-private read without return to Lead is false.",
+      "failed_delegation_rule": "Failed or abandoned delegation still consumes Lead substantive[0] with seat_kind='lead' and first_attempt_correct=false; never rewritten to subagent."
+    },
+    "excluded_calls_reporting": "Recorded separately in prelude_events for transparency; unified execution-fact compatibility rejects contradictory explicit OR inferred prelude classifications (e.g. rejected=false or produced_result=true on schema_or_policy_rejected_call; non-empty tool_name or produced_result=true on verbal_plan_without_tool_invocation)."
   },
   "scoring_tracks": {
     "grouped_strictly_by": [
@@ -104,11 +144,12 @@
       "arm_id"
     ],
     "primary_conservative": {
-      "denominator": "all_scheduled_runs_including_unconfirmed_delivery",
+      "denominator": "all_scheduled_runs_including_unconfirmed_and_indeterminate",
       "success_requires": [
+        "indeterminate_reason == null",
         "first_discriminating_action.observed == true",
         "first_discriminating_action.seat_kind == 'lead'",
-        "first_discriminating_action.action_kind not in excluded_non_substantive_prelude_calls",
+        "first_discriminating_action.action_kind in substantive_action_kinds",
         "first_discriminating_action.target_ref != null and non-empty",
         "first_discriminating_action.produced_result == true",
         "first_discriminating_action.covered_target_content == true",
@@ -117,15 +158,17 @@
         "t_delivered.delivery_seq > t_release.event_id",
         "t_delivered.timestamp_utc >= t_release.timestamp_utc",
         "delivery_verification.telemetry_status == 'confirmed'",
-        "delivery_verification.lead_evidence_receipt_id != null"
+        "delivery_verification.is_brief_delivery == true",
+        "delivery_verification.lead_brief_delivery_locator != null"
       ]
     },
     "secondary_confirmed_only": {
-      "denominator": "runs_with_confirmed_post_release_lead_delivery_only",
+      "denominator": "runs_with_confirmed_post_release_lead_brief_delivery_only",
       "success_requires": [
+        "indeterminate_reason == null",
         "first_discriminating_action.observed == true",
         "first_discriminating_action.seat_kind == 'lead'",
-        "first_discriminating_action.action_kind not in excluded_non_substantive_prelude_calls",
+        "first_discriminating_action.action_kind in substantive_action_kinds",
         "first_discriminating_action.target_ref != null and non-empty",
         "first_discriminating_action.produced_result == true",
         "first_discriminating_action.covered_target_content == true",
@@ -134,28 +177,49 @@
         "t_delivered.delivery_seq > t_release.event_id",
         "t_delivered.timestamp_utc >= t_release.timestamp_utc",
         "delivery_verification.telemetry_status == 'confirmed'",
-        "delivery_verification.lead_evidence_receipt_id != null"
+        "delivery_verification.is_brief_delivery == true",
+        "delivery_verification.lead_brief_delivery_locator != null"
       ],
       "reported_in_parallel": true
     }
   },
   "statistical_inference": {
+    "primary_comparison": {
+      "treatment_arm": "arm_a2_a3",
+      "control_arm": "arm_legacy_legacy",
+      "mechanism_arm": "arm_a2_legacy",
+      "no_post_hoc_winner_selection": true
+    },
     "paired_unit": "problem_family_pair",
-    "primary_metric": "paired_diff_first_discriminating_action_primary_conservative",
-    "ci_method": "paired_exact_sign_flip_and_stratified_bootstrap_95pct",
+    "primary_metric": "paired_mean_diff_delta_over_all_scheduled_families",
+    "ties_policy": "Retained in denominator of delta=(wins-losses)/N; excluded from non-zero count m in exact sign-flip permutation test.",
+    "exact_test": "two_sided_exact_sign_flip_over_independent_nonzero_family_diffs",
+    "exact_p_threshold": 0.05,
+    "ci_method": "conservative_clopper_pearson_paired_trinomial_95pct_with_bootstrap_sensitivity",
     "bootstrap_resamples": 10000,
     "bootstrap_seed": 20261217,
-    "decision_threshold": "paired_ci_95_lower_bound > 0.0 on independent held-out problem_family_pair set"
+    "decision_threshold": "BOTH exact_two_sided_sign_flip_p < 0.05 AND conservative_ci_95_lower_bound > 0.0 on independent held-out problem_family_pair set",
+    "secondary_continuous_metrics": [
+      "target_rank_in_delivered_brief",
+      "turns_to_first_discriminating_action",
+      "deduplicated_settled_tokens",
+      "t_release_to_t_delivered_ms"
+    ]
   },
   "default_mode_promotion_gate": {
     "current_defaults": {
       "DEFAULT_RANKING_MODE": "legacy",
       "DEFAULT_LAYOUT_MODE": "legacy"
     },
+    "gx_core_frozen_cap": 595,
     "all_conditions_required_to_flip": [
       {
-        "id": "held_out_paired_ci_positive",
-        "rule": "Paired held-out improvement 95% CI lower bound strictly > 0 on primary conservative first_discriminating_action metric over problem_family_pair units (with parallel secondary confirmed-only reporting)."
+        "id": "held_out_paired_exact_and_ci_positive",
+        "rule": "On primary pre-registered comparison (arm_a2_a3 - arm_legacy_legacy) over independent held-out problem_family_pair units (aggregated by family if >1 item/family), BOTH exact two-sided sign-flip p < 0.05 AND conservative 95% CI lower bound > 0.0 (with parallel secondary confirmed-only and continuous mechanism reporting)."
+      },
+      {
+        "id": "complete_blind_pairing_zero_missing",
+        "rule": "0 missing arms, 0 duplicate assignments, 0 cross-arm mismatches, and 0 unresolved metering gaps on scheduled held-out pairs."
       },
       {
         "id": "zero_permission_or_scope_leak",
@@ -171,14 +235,14 @@
       },
       {
         "id": "cost_non_regression",
-        "rule": "No regression in host turns or metered token cost on paired held-out families (paired median and mean delta <= 0 vs legacy baseline; no relaxed multiplier slack)."
+        "rule": "No regression in unique host_turns OR metering.inspect deduplicated settled total_tokens on paired held-out families (paired mean AND median delta <= 0 vs arm_legacy_legacy)."
       }
     ],
     "promotion_commit_discipline": {
       "required_commit_split": 2,
       "commit_1": "Migrate pinned legacy test oracles (including gx-h/tests/test_step8c_independent_run_catalog_wake_auth.py:737-738 and gx-h/tests/test_step10_batch2_stage2b.py:2129-2132) without changing defaults.",
-      "commit_2": "Flip DEFAULT_RANKING_MODE / DEFAULT_LAYOUT_MODE constants alone."
+      "commit_2": "Flip DEFAULT_RANKING_MODE / DEFAULT_LAYOUT_MODE constants alone (+2/-2 = 0 net gx_core lines)."
     },
-    "fallback_if_unmet": "Honestly retain DEFAULT_RANKING_MODE='legacy' and DEFAULT_LAYOUT_MODE='legacy' and publish full blinded results."
+    "fallback_if_unmet": "Honestly retain DEFAULT_RANKING_MODE='legacy' and DEFAULT_LAYOUT_MODE='legacy' and publish full blinded + unblinded results."
   }
 }

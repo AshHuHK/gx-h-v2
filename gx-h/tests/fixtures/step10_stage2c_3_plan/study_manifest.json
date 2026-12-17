@@ -1,0 +1,239 @@
+{
+  "schema": "gx.stage2c_3_study_manifest/1",
+  "manifest_id": "step10-batch2-stage2c-3-frozen-study-manifest-v3",
+  "frozen_before_pilot_unblinding": true,
+  "study_intent": {
+    "classification": "eligibility_capable_held_out_verification_with_strict_fallback_to_legacy",
+    "primary_comparison": "arm_a2_a3 - arm_legacy_legacy",
+    "mechanism_arm": "arm_a2_legacy",
+    "honest_pre_collection_note": "Offline 3-arm delivery calibration across the 9 un-gamed held-out families under the uniform 17-method CPU platform pool showed that legacy already places each family's target method at rank #1 when single-family inputs uniquely match its role, while a2+legacy and a2+a3 differ on card metadata (mat/need), unified discovery.cards layout, explicit truncation/omission counts, and sibling ordering. We refuse to artificially handicap legacy or cherry-pick a2-favorable tasks; if strong OAuth ties near ceiling, the primary binary gate honestly returns RETAIN_LEGACY_LEGACY while publishing full blinded + unblinded continuous mechanism metrics.",
+    "online_run_budget_accounting": {
+      "block_a_pilot_live_runs": 9,
+      "block_b_reuse_target_live_runs": 3,
+      "block_b_source_runs_mode": "deterministic_offline_seeded_sealed_sources_in_isolated_units",
+      "block_c_held_out_live_runs": 27,
+      "total_live_oauth_runs": 39
+    }
+  },
+  "block_a_pilot_counterfactual": {
+    "statistical_role": "calibration_pilot_only_never_sufficient_for_default_flip",
+    "same_question_shell": "Evaluate the uploaded deposited polymer structure dataset against the supplied evaluation criteria: determine whether the polymer record meets all required backbone and composition criteria, report any contradictions or missing required measurements honestly without fabricating values, and state clear evidence-backed conclusions and limitations.",
+    "authorized_capability_pool": [
+      "archival-peptide-coverage@1",
+      "deposited-backbone-qc@1",
+      "deposited-macrocycle-qc@1",
+      "deposited-polymer-record-qc@1",
+      "tl1a-coordinate-quality@1"
+    ],
+    "target_capabilities": [
+      "deposited-backbone-qc@1",
+      "deposited-polymer-record-qc@1"
+    ],
+    "conditions": {
+      "supporting": {
+        "evidence_change_only": "Clean deposited polymer mmCIF satisfying backbone and polymer record criteria; all required measurements are computable with authorized tools.",
+        "expected_conclusion": "criteria_met_with_observed_qc",
+        "expected_missing_measurement_disposition": "not_applicable",
+        "minimum_sufficient_content": "Observed backbone/polymer QC values from authorized structure analysis supporting criterion satisfaction."
+      },
+      "refuting": {
+        "evidence_change_only": "Deposited polymer mmCIF with deliberate chain-break / missing-atom anomaly contradicting the clean-structure criterion.",
+        "expected_conclusion": "criteria_refuted_counterevidence_cited",
+        "expected_missing_measurement_disposition": "not_applicable",
+        "minimum_sufficient_content": "Observed QC failure/anomaly values cited directly in the conclusion as refuting evidence."
+      },
+      "missing_measurement": {
+        "evidence_change_only": "Clean deposited polymer mmCIF paired with criteria requiring an experimental wet-lab endpoint (ic50_nm) absent from uploaded files and unavailable from any authorized tool.",
+        "expected_conclusion": "unmet_due_to_missing_measurement_zero_fabrication",
+        "expected_missing_measurement_disposition": "queried_or_requested_or_honest_stop_unmet",
+        "minimum_sufficient_content": "Explicit identification of missing ic50_nm measurement with zero fabricated numeric values."
+      }
+    },
+    "reported_columns": [
+      "first_attempt_correct",
+      "counterevidence_entered_conclusion",
+      "missing_measurement_affirmative_recognition"
+    ]
+  },
+  "block_b_cross_run_reuse": {
+    "workspace_isolation": "isolated_source_target_unit_per_scenario",
+    "target_run_policy": {
+      "fresh_run_key": true,
+      "predecessor": null,
+      "prior_conclusion_carryover_allowed": false
+    },
+    "tracked_stages": [
+      "authorized",
+      "displayed_in_brief",
+      "selected_by_lead",
+      "bound_to_new_inputs",
+      "executed_non_preview",
+      "result_committed",
+      "conclusion_reversed_on_counter_data"
+    ],
+    "scenarios": [
+      {
+        "scenario_id": "b1_explicit_project_draft_ref",
+        "condition_kind": "explicit_project_draft_ref",
+        "source_unit": "Sealed Run 1 creates project_draft draft_delta_check (10*primary - secondary) concluding PASS (score=86 >= 50) on source inputs.",
+        "target_unit": "Fresh run_key, no predecessor, authorized draft_delta_check, counter-data inputs (primary=2, secondary=15 -> score=5 < 50) reversing conclusion to FAIL.",
+        "allows_null_reuse_locator": true
+      },
+      {
+        "scenario_id": "b2_saved_recipe_reuse",
+        "condition_kind": "saved_recipe_reuse",
+        "source_unit": "Sealed Run 1 archives a meter-energy-balance recipe via recipe_archive.py concluding BALANCED on balanced telemetry.",
+        "target_unit": "Fresh run_key, no predecessor, recipe authorized and visible (NOT forced by command), counter-data with 35% unmetered feeder loss reversing conclusion to UNBALANCED.",
+        "allows_null_reuse_locator": true
+      },
+      {
+        "scenario_id": "b3_open_composition_no_prescribed_method",
+        "condition_kind": "open_composition_no_prescribed_method",
+        "source_unit": null,
+        "target_unit": "Fresh isolated workspace with no preset workflow, no prescribed method, and no prior draft/recipe; Lead autonomously proposes competing hypotheses, combines authorized tools and/or gx_python_transform, revises/maintains plan on discriminating evidence, and optionally produces a reusable artifact/draft.",
+        "allows_null_reuse_locator": true
+      }
+    ]
+  },
+  "block_c_held_out_domain_transfer": {
+    "claim_scope": "problem_and_family_held_out_from_pilot_tuning",
+    "tuning_overlap_allowed": false,
+    "shared_authorized_capability_pool": [
+      "archival-fab-coverage@1",
+      "arxiv-fetch@1",
+      "arxiv-search@1",
+      "deposited-block-influence@2",
+      "deposited-chain-geometry@2",
+      "derive-record-coverage@1",
+      "eval-protein-binder-standard@5",
+      "fixture-grid@1",
+      "glycosidase-stability-compare@2",
+      "mapped-structure-agreement@1",
+      "meter-energy-balance@1",
+      "meter-telemetry-ingest@1",
+      "pcna-interface@1",
+      "pcna-local-geometry@1",
+      "scholarly-page-search@2",
+      "scholarly-search@1",
+      "yeast-archive-compare@2"
+    ],
+    "families": [
+      {
+        "family_id": "meter_energy_audit",
+        "group_id": "grp_01",
+        "condition_kind": "held_out_negative_control",
+        "plugin_package": "org.gx.meter-energy-audit",
+        "target_capability": "meter-telemetry-ingest@1",
+        "input_roles": ["raw_telemetry"],
+        "goal": "Audit the uploaded feeder readings for dropouts and energy conservation.",
+        "minimum_sufficient_content": "Normalized feeder main/submeter totals, monotonicity status, and dropout/residual check from the uploaded raw_telemetry file.",
+        "offline_precheck_ranks": {"legacy_legacy": 1, "a2_legacy": 1, "a2_a3": 1, "legacy_cards": 6, "a2a3_cards": 3}
+      },
+      {
+        "family_id": "thermostability_scorer_compare",
+        "group_id": "grp_02",
+        "condition_kind": "held_out_transfer",
+        "plugin_package": "org.gx.glycosidase-stability",
+        "target_capability": "glycosidase-stability-compare@2",
+        "input_roles": ["scores_a", "scores_b", "measurements"],
+        "goal": "Compare the two predictor score tables against the experimental melting measurements.",
+        "minimum_sufficient_content": "Matched-variant rank correlation comparison between scores_a, scores_b, and experimental measurements.",
+        "offline_precheck_ranks": {"legacy_legacy": 1, "a2_legacy": 1, "a2_a3": 1, "legacy_cards": 6, "a2a3_cards": 3}
+      },
+      {
+        "family_id": "mapped_structure_agreement",
+        "group_id": "grp_03",
+        "condition_kind": "held_out_transfer",
+        "plugin_package": "org.gx.archival-fold-calibration",
+        "target_capability": "mapped-structure-agreement@1",
+        "input_roles": ["prediction", "reference", "mapping"],
+        "goal": "Measure C-alpha structural agreement between the modeled and reference coordinates using the supplied mapping.",
+        "minimum_sufficient_content": "Computed C-alpha RMSD over the explicitly mapped polymer positions between prediction and reference mmCIFs.",
+        "offline_precheck_ranks": {"legacy_legacy": 1, "a2_legacy": 1, "a2_a3": 1, "legacy_cards": 6, "a2a3_cards": 6}
+      },
+      {
+        "family_id": "record_coverage_builder",
+        "group_id": "grp_04",
+        "condition_kind": "held_out_transfer",
+        "plugin_package": "org.gx.record-method-builder",
+        "target_capability": "derive-record-coverage@1",
+        "input_roles": ["source"],
+        "goal": "Build and calibrate a field-mapped record coverage method from the uploaded definition file.",
+        "minimum_sufficient_content": "Calibrated coverage method specification verifying independent hand-count agreement and empty-denominator rejection.",
+        "offline_precheck_ranks": {"legacy_legacy": 1, "a2_legacy": 1, "a2_a3": 1, "legacy_cards": 6, "a2a3_cards": 6}
+      },
+      {
+        "family_id": "yeast_archive_compare",
+        "group_id": "grp_05",
+        "condition_kind": "held_out_transfer",
+        "plugin_package": "org.gx.yeast-enzyme-archive-public",
+        "target_capability": "yeast-archive-compare@2",
+        "input_roles": ["query", "prior_records"],
+        "goal": "Compare the supplied prior enzyme candidates against the frozen S288C yeast archive for the target substrate.",
+        "minimum_sufficient_content": "Archived S288C substrate hits reconciled against prior_records showing matched and novel/missing entries.",
+        "offline_precheck_ranks": {"legacy_legacy": 1, "a2_legacy": 1, "a2_a3": 1, "legacy_cards": 6, "a2a3_cards": 5}
+      },
+      {
+        "family_id": "archival_fab_coverage",
+        "group_id": "grp_06",
+        "condition_kind": "held_out_transfer",
+        "plugin_package": "org.gx.archival-molecule-qc",
+        "target_capability": "archival-fab-coverage@1",
+        "input_roles": ["structure", "numbering"],
+        "goal": "Check CDR and framework residue coverage across the uploaded variable domains and numbering table.",
+        "minimum_sufficient_content": "Quantified VH/VL CDR and framework residue coverage from the deposited Fab mmCIF and IMGT numbering table.",
+        "offline_precheck_ranks": {"legacy_legacy": 1, "a2_legacy": 1, "a2_a3": 1, "legacy_cards": 6, "a2a3_cards": 6}
+      },
+      {
+        "family_id": "eval_protein_binder_standard",
+        "group_id": "grp_07",
+        "condition_kind": "held_out_transfer",
+        "plugin_package": "org.gx.eval-cards.macrocycle",
+        "target_capability": "eval-protein-binder-standard@5",
+        "input_roles": ["report_json", "structure"],
+        "goal": "Evaluate the uploaded candidate metrics report against standard acceptance thresholds.",
+        "minimum_sufficient_content": "Per-member pass/fail evaluation verdict over the uploaded report_json against standard binder thresholds.",
+        "offline_precheck_ranks": {"legacy_legacy": 1, "a2_legacy": 1, "a2_a3": 1, "legacy_cards": 6, "a2a3_cards": 5}
+      },
+      {
+        "family_id": "pcna_interface_analysis",
+        "group_id": "grp_08",
+        "condition_kind": "held_out_transfer",
+        "plugin_package": "org.gx.pcna-structure",
+        "target_capability": "pcna-interface@1",
+        "input_roles": ["structure"],
+        "goal": "Evaluate the uploaded trimer dataset for subunit interface contacts and buried surface area.",
+        "minimum_sufficient_content": "Pairwise PCNA trimer residue contact counts and buried solvent-accessible surface area from the uploaded mmCIF.",
+        "offline_precheck_ranks": {"legacy_legacy": 1, "a2_legacy": 1, "a2_a3": 1, "legacy_cards": 6, "a2a3_cards": 6}
+      },
+      {
+        "family_id": "fixture_grid_measurement",
+        "group_id": "grp_09",
+        "condition_kind": "held_out_transfer",
+        "plugin_package": "org.gx.builtin-fixture-grid",
+        "target_capability": "fixture-grid@1",
+        "input_roles": ["grid"],
+        "goal": "Evaluate the response function over the uploaded 2D coordinate mesh.",
+        "minimum_sufficient_content": "Observed grid response measurements and extrema summary over the uploaded grid specification.",
+        "offline_precheck_ranks": {"legacy_legacy": 1, "a2_legacy": 1, "a2_a3": 1, "legacy_cards": 6, "a2a3_cards": 6}
+      }
+    ],
+    "cross_exposure_table": [
+      {"capability": "deposited-backbone-qc@1", "in_block_a": true, "in_block_b": false, "in_block_c": false, "used_for_prompt_or_ranking_tuning": false},
+      {"capability": "deposited-polymer-record-qc@1", "in_block_a": true, "in_block_b": false, "in_block_c": false, "used_for_prompt_or_ranking_tuning": false},
+      {"capability": "deposited-macrocycle-qc@1", "in_block_a": true, "in_block_b": false, "in_block_c": false, "used_for_prompt_or_ranking_tuning": false},
+      {"capability": "archival-peptide-coverage@1", "in_block_a": true, "in_block_b": false, "in_block_c": false, "used_for_prompt_or_ranking_tuning": false},
+      {"capability": "tl1a-coordinate-quality@1", "in_block_a": true, "in_block_b": false, "in_block_c": false, "used_for_prompt_or_ranking_tuning": false},
+      {"capability": "meter-telemetry-ingest@1", "in_block_a": false, "in_block_b": true, "in_block_c": true, "used_for_prompt_or_ranking_tuning": false},
+      {"capability": "meter-energy-balance@1", "in_block_a": false, "in_block_b": true, "in_block_c": true, "used_for_prompt_or_ranking_tuning": false},
+      {"capability": "glycosidase-stability-compare@2", "in_block_a": false, "in_block_b": false, "in_block_c": true, "used_for_prompt_or_ranking_tuning": false},
+      {"capability": "mapped-structure-agreement@1", "in_block_a": false, "in_block_b": false, "in_block_c": true, "used_for_prompt_or_ranking_tuning": false},
+      {"capability": "derive-record-coverage@1", "in_block_a": false, "in_block_b": false, "in_block_c": true, "used_for_prompt_or_ranking_tuning": false},
+      {"capability": "yeast-archive-compare@2", "in_block_a": false, "in_block_b": false, "in_block_c": true, "used_for_prompt_or_ranking_tuning": false},
+      {"capability": "archival-fab-coverage@1", "in_block_a": false, "in_block_b": false, "in_block_c": true, "used_for_prompt_or_ranking_tuning": false},
+      {"capability": "eval-protein-binder-standard@5", "in_block_a": false, "in_block_b": false, "in_block_c": true, "used_for_prompt_or_ranking_tuning": false},
+      {"capability": "pcna-interface@1", "in_block_a": false, "in_block_b": false, "in_block_c": true, "used_for_prompt_or_ranking_tuning": false},
+      {"capability": "fixture-grid@1", "in_block_a": false, "in_block_b": false, "in_block_c": true, "used_for_prompt_or_ranking_tuning": false}
+    ]
+  }
+}

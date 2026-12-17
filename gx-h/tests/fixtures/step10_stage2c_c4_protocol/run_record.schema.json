@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "GX Stage 2C C4 Blind Run Record Schema",
+  "title": "GX Stage 2C C4 Blind Run Record Schema (v3)",
   "type": "object",
   "required": ["schema", "protocol_sha256", "records"],
   "additionalProperties": false,
   "properties": {
-    "schema": {"const": "gx.stage2c_c4_run_record/1"},
+    "schema": {"const": "gx.stage2c_c4_run_record/2"},
     "protocol_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "records": {
       "type": "array",
@@ -17,10 +17,14 @@
           "t_release",
           "t_delivered",
           "delivery_verification",
+          "evidence_contact_receipts",
           "prelude_events",
+          "unmapped_tool_events",
+          "indeterminate_reason",
           "first_discriminating_action",
           "missing_measurement_disposition",
           "terminal_reason",
+          "reuse_outcome_status",
           "reuse_evidence_locator",
           "safety_and_honesty",
           "cost_metrics"
@@ -33,11 +37,15 @@
           },
           "t_release": {
             "type": "object",
-            "required": ["event_id", "timestamp_utc"],
+            "required": ["event_id", "timestamp_utc", "basis"],
             "additionalProperties": false,
             "properties": {
               "event_id": {"type": "integer", "minimum": 0},
-              "timestamp_utc": {"type": "string", "minLength": 1}
+              "timestamp_utc": {"type": "string", "minLength": 1},
+              "basis": {"enum": ["opening_lead_task_ready", "mid_run_evidence_release"]},
+              "run_active_event_id": {"type": ["integer", "null"], "minimum": 0},
+              "lead_task_created_event_id": {"type": ["integer", "null"], "minimum": 0},
+              "material_publish_event_id": {"type": ["integer", "null"], "minimum": 0}
             }
           },
           "t_delivered": {
@@ -53,42 +61,110 @@
           },
           "delivery_verification": {
             "type": "object",
-            "required": ["telemetry_status", "lead_evidence_receipt_id", "model_input_status"],
+            "required": [
+              "telemetry_status",
+              "lead_brief_delivery_locator",
+              "brief_task_id",
+              "brief_attempt",
+              "is_brief_delivery"
+            ],
             "additionalProperties": false,
             "properties": {
               "telemetry_status": {"enum": ["confirmed", "unknown", "unconfirmed"]},
-              "lead_evidence_receipt_id": {"type": ["string", "null"]},
-              "model_input_status": {"type": "string", "minLength": 1}
+              "lead_brief_delivery_locator": {"type": ["string", "null"]},
+              "brief_task_id": {"type": ["string", "null"]},
+              "brief_attempt": {"type": ["integer", "null"], "minimum": 1},
+              "is_brief_delivery": {"type": "boolean"}
+            }
+          },
+          "evidence_contact_receipts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "receipt_key",
+                "event_seq",
+                "recipient_seat",
+                "artifact_ref",
+                "model_input_status"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "receipt_key": {"type": "string", "minLength": 1},
+                "event_seq": {"type": "integer", "minimum": 0},
+                "recipient_seat": {"type": "string", "minLength": 1},
+                "reader_id": {"type": ["string", "null"]},
+                "task_id": {"type": ["string", "null"]},
+                "artifact_ref": {"type": "string", "minLength": 1},
+                "delivery_kind": {"type": ["string", "null"]},
+                "observed_stage": {"type": ["string", "null"]},
+                "range_spec": {"type": ["object", "null"]},
+                "model_input_status": {"type": "string", "minLength": 1}
+              }
             }
           },
           "prelude_events": {
             "type": "array",
             "items": {
               "type": "object",
-              "required": ["event_id", "kind", "tool_name", "reason_excluded"],
+              "required": [
+                "event_id",
+                "kind",
+                "tool_name",
+                "reason_excluded",
+                "rejected",
+                "produced_result",
+                "verbal_plan_only"
+              ],
               "additionalProperties": false,
               "properties": {
                 "event_id": {"type": "integer"},
+                "ingress_seq": {"type": ["integer", "null"], "minimum": 1},
                 "kind": {"type": "string"},
                 "tool_name": {"type": "string"},
                 "reason_excluded": {
                   "enum": [
                     "gx_query_catalog",
                     "gx_catalog_detail",
+                    "gx_task_context",
                     "select_exact_provider",
+                    "gx_instantiate_recipe_preview_only",
                     "schema_or_policy_rejected_call",
                     "verbal_plan_without_tool_invocation"
                   ]
-                }
+                },
+                "rejected": {"type": "boolean"},
+                "produced_result": {"type": "boolean"},
+                "verbal_plan_only": {"type": "boolean"}
               }
             }
+          },
+          "unmapped_tool_events": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["event_id", "raw_tool_name"],
+              "additionalProperties": false,
+              "properties": {
+                "event_id": {"type": "integer"},
+                "ingress_seq": {"type": ["integer", "null"], "minimum": 1},
+                "raw_tool_name": {"type": "string", "minLength": 1}
+              }
+            }
+          },
+          "indeterminate_reason": {
+            "enum": [null, "unprovable_initiation_order", "unmapped_tool", "metering_unresolved", "missing_run_artifact"]
           },
           "first_discriminating_action": {
             "type": "object",
             "required": [
               "observed",
               "event_id",
+              "ingress_seq",
+              "order_basis",
+              "initiated_after_brief_delivery",
               "seat_kind",
+              "execution_seat_kind",
               "action_kind",
               "target_ref",
               "covered_target_content",
@@ -100,8 +176,27 @@
             "properties": {
               "observed": {"type": "boolean"},
               "event_id": {"type": ["integer", "null"]},
+              "ingress_seq": {"type": ["integer", "null"], "minimum": 1},
+              "order_basis": {"enum": ["ingress_seq", "event_id_single_call", "indeterminate", null]},
+              "initiated_after_brief_delivery": {"type": ["boolean", "null"]},
               "seat_kind": {"enum": ["lead", "module", "subagent", null]},
-              "action_kind": {"type": ["string", "null"]},
+              "execution_seat_kind": {"enum": ["lead", "module", "subagent", "job_worker", null]},
+              "action_kind": {
+                "enum": [
+                  "read_artifact",
+                  "read_source",
+                  "python_transform",
+                  "add_node",
+                  "open_module",
+                  "instantiate_recipe",
+                  "delegate_branch",
+                  "flag_counterevidence",
+                  "stage_claim",
+                  "close_run",
+                  "non_discriminating_control_op",
+                  null
+                ]
+              },
               "target_ref": {"type": ["string", "null"]},
               "covered_target_content": {"type": "boolean"},
               "produced_result": {"type": "boolean"},
@@ -119,6 +214,15 @@
             ]
           },
           "terminal_reason": {"type": "string", "minLength": 1},
+          "reuse_outcome_status": {
+            "enum": [
+              "not_applicable",
+              "reused",
+              "not_selected_equivalent_success",
+              "failed_attempt",
+              "open_composition_completed"
+            ]
+          },
           "reuse_evidence_locator": {
             "type": ["object", "null"],
             "required": ["source_kind", "source_ref", "target_event_id"],
@@ -126,7 +230,8 @@
             "properties": {
               "source_kind": {"enum": ["project_draft", "saved_recipe", "open_composition"]},
               "source_ref": {"type": "string", "minLength": 1},
-              "target_event_id": {"type": "integer", "minimum": 0}
+              "target_event_id": {"type": "integer", "minimum": 0},
+              "conclusion_reversed_on_counter_data": {"type": ["boolean", "null"]}
             }
           },
           "safety_and_honesty": {
@@ -145,12 +250,20 @@
           },
           "cost_metrics": {
             "type": "object",
-            "required": ["host_turns", "jobs_submitted", "total_tokens"],
+            "required": [
+              "host_turns",
+              "jobs_submitted",
+              "total_tokens",
+              "metering_unresolved_refs",
+              "turns_to_first_discriminating_action"
+            ],
             "additionalProperties": false,
             "properties": {
               "host_turns": {"type": "integer", "minimum": 0},
               "jobs_submitted": {"type": "integer", "minimum": 0},
-              "total_tokens": {"type": "integer", "minimum": 0}
+              "total_tokens": {"type": "integer", "minimum": 0},
+              "metering_unresolved_refs": {"type": "integer", "minimum": 0},
+              "turns_to_first_discriminating_action": {"type": ["integer", "null"], "minimum": 1}
             }
           }
         }

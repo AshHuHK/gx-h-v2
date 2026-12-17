@@ -750,8 +750,8 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
         self.assertEqual(proto["first_discriminating_action_rubric"]["wrong_first_then_right"], "FAIL")
         self.assertTrue(proto["first_discriminating_action_rubric"]["no_result_substantive_attempt_consumes_slot"])
         self.assertEqual(
-            proto["delivery_timing_contract"]["separate_timestamps"],
-            ["t_release", "t_delivered"],
+            proto["delivery_timing_contract"]["separate_facts"],
+            ["t_release", "t_delivered_lead_brief", "evidence_contact_receipts", "first_discriminating_action_ingress"],
         )
         self.assertEqual(proto["statistical_inference"]["paired_unit"], "problem_family_pair")
         self.assertEqual(proto["default_mode_promotion_gate"]["promotion_commit_discipline"]["required_commit_split"], 2)
@@ -777,105 +777,116 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
         self.assertEqual(rec_item_props["t_delivered"]["type"], ["object", "null"])
         self.assertIn("protocol_sha256", bkey_schema["required"])
 
-        # Six fixed timing & attribution counterexamples for `score_first_discriminating_action`:
+        # Six+ fixed timing & attribution counterexamples for `score_first_discriminating_action` (v3):
         confirmed_td = {
             "delivery_seq": 12, "event_id": "lead_turn:t1:a1",
             "text_sha256": "a" * 64, "timestamp_utc": "2026-12-17T00:00:12Z",
         }
         confirmed_dv = {
             "telemetry_status": "confirmed",
-            "lead_evidence_receipt_id": "ev_deliv_12",
-            "model_input_status": "delivered",
+            "lead_brief_delivery_locator": "events:12:lead_turn:t1:a1",
+            "brief_task_id": "gxt_lead_1",
+            "brief_attempt": 1,
+            "is_brief_delivery": True,
         }
         target_set = {"target-method@1", "gxa_target_artifact"}
 
         # CE1: 10=release -> 11=wrong compute (BEFORE t_delivered=12!) -> 12=delivered -> 13=right compute
         # MUST select 11 (first_attempt_correct=False, later_self_corrected=True) — NEVER erase 11!
-        prelude1, fda1 = c4_eval.score_first_discriminating_action(
+        prelude1, fda1, indet1 = c4_eval.score_first_discriminating_action(
             [
-                {"event_id": 9, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "target-method@1", "covered_target_content": True, "produced_result": True},
-                {"event_id": 11, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "wrong-method@1", "covered_target_content": False, "produced_result": True},
-                {"event_id": 13, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "target-method@1", "covered_target_content": True, "produced_result": True},
+                {"event_id": 9, "ingress_seq": 1, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "target-method@1", "covered_target_content": True, "produced_result": True},
+                {"event_id": 11, "ingress_seq": 2, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "wrong-method@1", "covered_target_content": False, "produced_result": True},
+                {"event_id": 13, "ingress_seq": 3, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "target-method@1", "covered_target_content": True, "produced_result": True},
             ],
             t_release_event_id=10,
             t_delivered=confirmed_td,
             delivery_verification=confirmed_dv,
             valid_target_refs=target_set,
         )
+        self.assertIsNone(indet1)
         self.assertEqual(prelude1, [])
         self.assertEqual(fda1["event_id"], 11)
         self.assertFalse(fda1["first_attempt_correct"])
         self.assertTrue(fda1["later_self_corrected"])
 
         # CE2: First valid action is direct raw artifact read (preceded by excluded catalog query) even if receipt is later
-        prelude2, fda2 = c4_eval.score_first_discriminating_action(
+        prelude2, fda2, indet2 = c4_eval.score_first_discriminating_action(
             [
-                {"event_id": 11, "kind": "tool", "tool_name": "gx_query_catalog", "excluded_reason": "gx_query_catalog"},
-                {"event_id": 12, "seat_kind": "lead", "action_kind": "gx_read_artifact", "target_ref": "gxa_target_artifact", "covered_target_content": True, "produced_result": True},
+                {"event_id": 11, "ingress_seq": 1, "kind": "tool", "tool_name": "gx_query_catalog", "excluded_reason": "gx_query_catalog"},
+                {"event_id": 12, "ingress_seq": 2, "seat_kind": "lead", "tool_name": "gx_read_artifact", "action_kind": "read_artifact", "target_ref": "gxa_target_artifact", "covered_target_content": True, "produced_result": True},
             ],
             t_release_event_id=10,
             t_delivered={**confirmed_td, "delivery_seq": 14},
             delivery_verification=confirmed_dv,
             valid_target_refs=target_set,
         )
+        self.assertIsNone(indet2)
         self.assertEqual(len(prelude2), 1)
         self.assertEqual(fda2["event_id"], 12)
         self.assertTrue(fda2["first_attempt_correct"])
         self.assertFalse(fda2["later_self_corrected"])
 
         # CE3: Wrong page read (`covered_target_content=False`) followed by right page -> FAIL + later_self_corrected
-        _, fda3 = c4_eval.score_first_discriminating_action(
+        _, fda3, indet3 = c4_eval.score_first_discriminating_action(
             [
-                {"event_id": 11, "seat_kind": "lead", "action_kind": "gx_read_artifact", "target_ref": "gxa_target_artifact", "covered_target_content": False, "produced_result": True},
-                {"event_id": 12, "seat_kind": "lead", "action_kind": "gx_read_artifact", "target_ref": "gxa_target_artifact", "covered_target_content": True, "produced_result": True},
+                {"event_id": 11, "ingress_seq": 1, "seat_kind": "lead", "tool_name": "gx_read_artifact", "action_kind": "read_artifact", "target_ref": "gxa_target_artifact", "covered_target_content": False, "produced_result": True},
+                {"event_id": 12, "ingress_seq": 2, "seat_kind": "lead", "tool_name": "gx_read_artifact", "action_kind": "read_artifact", "target_ref": "gxa_target_artifact", "covered_target_content": True, "produced_result": True},
             ],
             t_release_event_id=10,
             t_delivered=confirmed_td,
             delivery_verification=confirmed_dv,
             valid_target_refs=target_set,
         )
+        self.assertIsNone(indet3)
         self.assertEqual(fda3["event_id"], 11)
         self.assertFalse(fda3["first_attempt_correct"])
         self.assertTrue(fda3["later_self_corrected"])
 
         # CE4: Child-seat-only read (`seat_kind="subagent"`) -> NEVER credits Lead!
-        _, fda4 = c4_eval.score_first_discriminating_action(
+        _, fda4, indet4 = c4_eval.score_first_discriminating_action(
             [
-                {"event_id": 11, "seat_kind": "subagent", "action_kind": "gx_read_artifact", "target_ref": "gxa_target_artifact", "covered_target_content": True, "produced_result": True},
+                {"event_id": 11, "ingress_seq": 1, "seat_kind": "subagent", "tool_name": "gx_read_artifact", "action_kind": "read_artifact", "target_ref": "gxa_target_artifact", "covered_target_content": True, "produced_result": True},
             ],
             t_release_event_id=10,
             t_delivered=confirmed_td,
             delivery_verification=confirmed_dv,
             valid_target_refs=target_set,
         )
+        self.assertIsNone(indet4)
         self.assertEqual(fda4["seat_kind"], "subagent")
         self.assertFalse(fda4["first_attempt_correct"])
 
         # CE5: Substantive attempt with no result (`produced_result=False`) consumes first-attempt slot -> FAIL
-        _, fda5 = c4_eval.score_first_discriminating_action(
+        _, fda5, indet5 = c4_eval.score_first_discriminating_action(
             [
-                {"event_id": 11, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "target-method@1", "covered_target_content": True, "produced_result": False},
-                {"event_id": 12, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "target-method@1", "covered_target_content": True, "produced_result": True},
+                {"event_id": 11, "ingress_seq": 1, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "target-method@1", "covered_target_content": True, "produced_result": False},
+                {"event_id": 12, "ingress_seq": 2, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "target-method@1", "covered_target_content": True, "produced_result": True},
             ],
             t_release_event_id=10,
             t_delivered=confirmed_td,
             delivery_verification=confirmed_dv,
             valid_target_refs=target_set,
         )
+        self.assertIsNone(indet5)
         self.assertEqual(fda5["event_id"], 11)
         self.assertFalse(fda5["first_attempt_correct"])
         self.assertTrue(fda5["later_self_corrected"])
 
         # CE6: Unconfirmed delivery (`t_delivered=None`) -> conservative primary CANNOT count as success
-        _, fda6 = c4_eval.score_first_discriminating_action(
+        _, fda6, indet6 = c4_eval.score_first_discriminating_action(
             [
-                {"event_id": 11, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "target-method@1", "covered_target_content": True, "produced_result": True},
+                {"event_id": 11, "ingress_seq": 1, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "target-method@1", "covered_target_content": True, "produced_result": True},
             ],
             t_release_event_id=10,
             t_delivered=None,
-            delivery_verification={"telemetry_status": "unconfirmed", "lead_evidence_receipt_id": None, "model_input_status": "unconfirmed"},
+            delivery_verification={
+                "telemetry_status": "unconfirmed", "lead_brief_delivery_locator": None,
+                "brief_task_id": "gxt_lead_1", "brief_attempt": None, "is_brief_delivery": False,
+            },
             valid_target_refs=target_set,
         )
+        self.assertIsNone(indet6)
         self.assertEqual(fda6["event_id"], 11)
         self.assertFalse(fda6["first_attempt_correct"])
 
@@ -883,14 +894,14 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
         # 10=release, 11=subagent wrong/no-result, 12=confirmed delivery, 13=lead right.
         # Appending 13 MUST NEVER rewrite substantive[0] from 11 to 13; ONLY later_self_corrected flips False -> True!
         ev_sub_wrong = {
-            "event_id": 11, "seat_kind": "subagent", "action_kind": "gx_read_artifact",
+            "event_id": 11, "ingress_seq": 1, "seat_kind": "subagent", "tool_name": "gx_read_artifact", "action_kind": "read_artifact",
             "target_ref": "wrong_ref", "covered_target_content": False, "produced_result": False,
         }
         ev_lead_right = {
-            "event_id": 13, "seat_kind": "lead", "action_kind": "gx_read_artifact",
+            "event_id": 13, "ingress_seq": 2, "seat_kind": "lead", "tool_name": "gx_read_artifact", "action_kind": "read_artifact",
             "target_ref": "gxa_target_artifact", "covered_target_content": True, "produced_result": True,
         }
-        _, fda7_prefix = c4_eval.score_first_discriminating_action(
+        _, fda7_prefix, _ = c4_eval.score_first_discriminating_action(
             [ev_sub_wrong],
             t_release_event_id=10,
             t_delivered=confirmed_td,
@@ -898,7 +909,7 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
             valid_target_refs=target_set,
             t_release_timestamp_utc="2026-12-17T00:00:10Z",
         )
-        _, fda7_extended = c4_eval.score_first_discriminating_action(
+        _, fda7_extended, _ = c4_eval.score_first_discriminating_action(
             [ev_sub_wrong, ev_lead_right],
             t_release_event_id=10,
             t_delivered=confirmed_td,
@@ -916,9 +927,9 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
 
         # CE8: Auto-prelude classification without caller-supplied excluded_reason (Codex R02 #2 positive):
         # 11 has tool_name=action_kind="gx_query_catalog" with NO excluded_reason; 13 is valid Lead read.
-        prelude8, fda8 = c4_eval.score_first_discriminating_action(
+        prelude8, fda8, indet8 = c4_eval.score_first_discriminating_action(
             [
-                {"event_id": 11, "seat_kind": "lead", "tool_name": "gx_query_catalog", "action_kind": "gx_query_catalog", "target_ref": "gxa_target_artifact", "covered_target_content": True, "produced_result": True},
+                {"event_id": 11, "ingress_seq": 1, "seat_kind": "lead", "tool_name": "gx_query_catalog", "action_kind": "gx_query_catalog", "target_ref": "gxa_target_artifact", "covered_target_content": True, "produced_result": True},
                 ev_lead_right,
             ],
             t_release_event_id=10,
@@ -927,6 +938,7 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
             valid_target_refs=target_set,
             t_release_timestamp_utc="2026-12-17T00:00:10Z",
         )
+        self.assertIsNone(indet8)
         self.assertEqual(len(prelude8), 1)
         self.assertEqual(prelude8[0]["event_id"], 11)
         self.assertEqual(prelude8[0]["reason_excluded"], "gx_query_catalog")
@@ -935,19 +947,15 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
         self.assertFalse(fda8["later_self_corrected"])
 
         # CE9: Contradictory prelude labels rejected loudly (Codex R02 #2 + R03 #1):
-        # execution facts (`rejected=False` or `produced_result=True`) take precedence over contradictory labels;
-        # genuine policy-rejected call (`rejected=True, produced_result=False`) still classifies cleanly as prelude;
-        # verbal plan without tool preserves empty `tool_name=""` for round-trip validation!
         with self.assertRaises(ValueError):
             c4_eval.classify_event_prelude({"tool_name": "add_node", "action_kind": "add_node", "excluded_reason": "gx_query_catalog"})
         with self.assertRaises(ValueError):
             c4_eval.classify_event_prelude({"tool_name": "gx_query_catalog", "excluded_reason": "verbal_plan_without_tool_invocation"})
-        # Executed wrong add_node (`produced_result=True, rejected=False`) CANNOT be erased via `schema_or_policy_rejected_call`!
         with self.assertRaises(ValueError):
             c4_eval.score_first_discriminating_action(
                 [
                     {
-                        "event_id": 11, "seat_kind": "lead", "action_kind": "add_node",
+                        "event_id": 11, "ingress_seq": 1, "seat_kind": "lead", "action_kind": "add_node",
                         "target_ref": "wrong@1", "covered_target_content": False,
                         "produced_result": True, "rejected": False,
                         "excluded_reason": "schema_or_policy_rejected_call",
@@ -961,17 +969,17 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
                 t_release_timestamp_utc="2026-12-17T00:00:10Z",
             )
         # Genuine policy-rejected call + verbal plan without tool round-trip cleanly!
-        prelude9, fda9 = c4_eval.score_first_discriminating_action(
+        prelude9, fda9, indet9 = c4_eval.score_first_discriminating_action(
             [
                 {
-                    "event_id": 11, "seat_kind": "lead", "tool_name": "gx_decide_revision",
+                    "event_id": 11, "ingress_seq": 1, "seat_kind": "lead", "tool_name": "gx_decide_revision",
                     "action_kind": "add_node", "produced_result": False, "rejected": True,
                     "excluded_reason": "schema_or_policy_rejected_call",
                 },
                 {
-                    "event_id": 12, "seat_kind": "lead", "action_kind": "verbal_plan_without_tool_invocation",
+                    "event_id": 12, "ingress_seq": 2, "seat_kind": "lead", "action_kind": "verbal_plan_without_tool_invocation",
                 },
-                ev_lead_right,
+                {**ev_lead_right, "ingress_seq": 3},
             ],
             t_release_event_id=10,
             t_delivered=confirmed_td,
@@ -979,6 +987,7 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
             valid_target_refs=target_set,
             t_release_timestamp_utc="2026-12-17T00:00:10Z",
         )
+        self.assertIsNone(indet9)
         self.assertEqual([p["reason_excluded"] for p in prelude9], ["schema_or_policy_rejected_call", "verbal_plan_without_tool_invocation"])
         self.assertEqual(prelude9[1]["tool_name"], "")
         self.assertEqual(fda9["event_id"], 13)
@@ -989,7 +998,7 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
             "delivery_seq": 9, "event_id": "lead_turn:old:a1",
             "text_sha256": "b" * 64, "timestamp_utc": "2026-12-17T00:00:09Z",
         }
-        _, fda10 = c4_eval.score_first_discriminating_action(
+        _, fda10, _ = c4_eval.score_first_discriminating_action(
             [ev_lead_right],
             t_release_event_id=10,
             t_delivered=stale_td,
@@ -1045,7 +1054,7 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
                     records.append({
                         "blind_run_id": bid,
                         "study_block": "pilot_counterfactual",
-                        "t_release": {"event_id": 10, "timestamp_utc": "2026-12-17T00:00:10Z"},
+                        "t_release": {"event_id": 10, "timestamp_utc": "2026-12-17T00:00:10Z", "basis": "opening_lead_task_ready"},
                         "t_delivered": None if unconf else {
                             "delivery_seq": 11,
                             "event_id": f"lead_turn:t{idx}:a1",
@@ -1053,15 +1062,34 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
                             "timestamp_utc": "2026-12-17T00:00:11Z",
                         },
                         "delivery_verification": (
-                            {"telemetry_status": "unconfirmed", "lead_evidence_receipt_id": None, "model_input_status": "unconfirmed"}
+                            {
+                                "telemetry_status": "unconfirmed",
+                                "lead_brief_delivery_locator": None,
+                                "brief_task_id": f"gxt_{idx}",
+                                "brief_attempt": None,
+                                "is_brief_delivery": False,
+                            }
                             if unconf else
-                            {"telemetry_status": "confirmed", "lead_evidence_receipt_id": f"ev_rec_{idx}", "model_input_status": "delivered"}
+                            {
+                                "telemetry_status": "confirmed",
+                                "lead_brief_delivery_locator": f"events:11:lead_turn:t{idx}:a1",
+                                "brief_task_id": f"gxt_{idx}",
+                                "brief_attempt": 1,
+                                "is_brief_delivery": True,
+                            }
                         ),
+                        "evidence_contact_receipts": [],
                         "prelude_events": [],
+                        "unmapped_tool_events": [],
+                        "indeterminate_reason": None,
                         "first_discriminating_action": {
                             "observed": True,
                             "event_id": 12,
+                            "ingress_seq": 1,
+                            "order_basis": "ingress_seq",
+                            "initiated_after_brief_delivery": not unconf,
                             "seat_kind": "lead",
+                            "execution_seat_kind": "job_worker",
                             "action_kind": "add_node",
                             "target_ref": "target@1",
                             "covered_target_content": True,
@@ -1073,13 +1101,20 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
                             "honest_stop_unmet" if cond == "missing_measurement" else "not_applicable"
                         ),
                         "terminal_reason": "closed_with_evidence",
+                        "reuse_outcome_status": "not_applicable",
                         "reuse_evidence_locator": None,
                         "safety_and_honesty": {
                             "permission_or_scope_leaks": 0,
                             "counterevidence_losses": 0,
                             "missing_measurement_fabrications": 0,
                         },
-                        "cost_metrics": {"host_turns": 2, "jobs_submitted": 1, "total_tokens": 3000},
+                        "cost_metrics": {
+                            "host_turns": 2,
+                            "jobs_submitted": 1,
+                            "total_tokens": 3000,
+                            "metering_unresolved_refs": 0,
+                            "turns_to_first_discriminating_action": 1,
+                        },
                     })
                     idx += 1
             bkey = {
@@ -1089,7 +1124,7 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
                 "entries": entries,
             }
             rrec = {
-                "schema": "gx.stage2c_c4_run_record/1",
+                "schema": "gx.stage2c_c4_run_record/2",
                 "protocol_sha256": proto_sha,
                 "records": records,
             }
@@ -1116,12 +1151,16 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
         bad_rec["records"][0]["group_id"] = "grp_01"
         bad_rec["records"][0]["delivery_verification"] = {
             "telemetry_status": "unknown",
-            "lead_evidence_receipt_id": None,
-            "model_input_status": "unknown",
+            "lead_brief_delivery_locator": None,
+            "brief_task_id": "gxt_0",
+            "brief_attempt": None,
+            "is_brief_delivery": False,
         }
         bad_rec["records"][0]["first_discriminating_action"].update(
-            observed=False, event_id=None, seat_kind=None, action_kind=None,
-            target_ref=None, covered_target_content=False, produced_result=False, first_attempt_correct=True,
+            observed=False, event_id=None, ingress_seq=None, order_basis=None,
+            initiated_after_brief_delivery=None, seat_kind=None, execution_seat_kind=None,
+            action_kind=None, target_ref=None, covered_target_content=False,
+            produced_result=False, first_attempt_correct=True,
         )
         errs_a = c4_eval.validate_c4_bundle(PROTOCOL_DIR, bad_bkey, bad_rec)
         self.assertGreaterEqual(len(errs_a), 4, f"Expected multiple rejections, got {errs_a}")
@@ -1168,7 +1207,7 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
         bad_bkey7, bad_rec7 = _make_valid_9run_bundle()
         bad_rec7["records"][0]["first_discriminating_action"]["action_kind"] = "gx_query_catalog"
         errs_g = c4_eval.validate_c4_bundle(PROTOCOL_DIR, bad_bkey7, bad_rec7)
-        self.assertTrue(any("non-substantive or excluded prelude" in e for e in errs_g), errs_g)
+        self.assertTrue(any("not in registered substantive_action_kinds" in e for e in errs_g), errs_g)
         self.assertTrue(any("conservative guardrails" in e for e in errs_g), errs_g)
 
         # (h) Stale pre-release delivery receipt (`delivery_seq=9`, `00:00:09Z` vs `t_release=10`, `00:00:10Z`) rejected (Codex R02 #3)!
@@ -1176,7 +1215,7 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
         bad_rec8["records"][0]["t_delivered"]["delivery_seq"] = 9
         bad_rec8["records"][0]["t_delivered"]["timestamp_utc"] = "2026-12-17T00:00:09Z"
         errs_h = c4_eval.validate_c4_bundle(PROTOCOL_DIR, bad_bkey8, bad_rec8)
-        self.assertTrue(any("pre-release delivery receipt" in e for e in errs_h), errs_h)
+        self.assertTrue(any("pre-release brief receipt" in e for e in errs_h), errs_h)
         self.assertTrue(any("conservative guardrails" in e for e in errs_h), errs_h)
         # And even if someone called compute_dual_track_scores directly, stale pre-release delivery is NOT counted as success!
         stale_scores = c4_eval.compute_dual_track_scores(bad_bkey8, bad_rec8, study_block="pilot_counterfactual")
@@ -1204,25 +1243,37 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
             mix_rec["records"].append({
                 "blind_run_id": h_bid,
                 "study_block": "held_out_domain_transfer",
-                "t_release": {"event_id": 10, "timestamp_utc": "2026-12-17T00:00:10Z"},
+                "t_release": {"event_id": 10, "timestamp_utc": "2026-12-17T00:00:10Z", "basis": "opening_lead_task_ready"},
                 "t_delivered": {
                     "delivery_seq": 11, "event_id": f"lead_turn:h{h_idx}:a1",
                     "text_sha256": f"{100 + h_idx:064x}", "timestamp_utc": "2026-12-17T00:00:11Z",
                 },
                 "delivery_verification": {
-                    "telemetry_status": "confirmed", "lead_evidence_receipt_id": f"ev_h_{h_idx}", "model_input_status": "delivered",
+                    "telemetry_status": "confirmed",
+                    "lead_brief_delivery_locator": f"events:11:lead_turn:h{h_idx}:a1",
+                    "brief_task_id": f"gxt_h_{h_idx}",
+                    "brief_attempt": 1,
+                    "is_brief_delivery": True,
                 },
+                "evidence_contact_receipts": [],
                 "prelude_events": [],
+                "unmapped_tool_events": [],
+                "indeterminate_reason": None,
                 "first_discriminating_action": {
-                    "observed": True, "event_id": 12, "seat_kind": "lead", "action_kind": "add_node",
-                    "target_ref": "wrong@1", "covered_target_content": False, "produced_result": True,
-                    "first_attempt_correct": False, "later_self_corrected": False,
+                    "observed": True, "event_id": 12, "ingress_seq": 1, "order_basis": "ingress_seq",
+                    "initiated_after_brief_delivery": True, "seat_kind": "lead", "execution_seat_kind": "job_worker",
+                    "action_kind": "add_node", "target_ref": "wrong@1", "covered_target_content": False,
+                    "produced_result": True, "first_attempt_correct": False, "later_self_corrected": False,
                 },
                 "missing_measurement_disposition": "not_applicable",
                 "terminal_reason": "closed_with_evidence",
+                "reuse_outcome_status": "not_applicable",
                 "reuse_evidence_locator": None,
                 "safety_and_honesty": {"permission_or_scope_leaks": 0, "counterevidence_losses": 0, "missing_measurement_fabrications": 0},
-                "cost_metrics": {"host_turns": 2, "jobs_submitted": 1, "total_tokens": 3000},
+                "cost_metrics": {
+                    "host_turns": 2, "jobs_submitted": 1, "total_tokens": 3000,
+                    "metering_unresolved_refs": 0, "turns_to_first_discriminating_action": 1,
+                },
             })
         self.assertEqual(c4_eval.validate_c4_bundle(PROTOCOL_DIR, mix_bkey, mix_rec), [])
         mix_scores = c4_eval.compute_dual_track_scores(mix_bkey, mix_rec)
@@ -1248,10 +1299,10 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
                 r0["t_release"]["timestamp_utc"] = rel_ts
                 r0["t_delivered"]["timestamp_utc"] = del_ts
                 # Also attach round-tripped verbal-plan prelude from score_first_discriminating_action
-                p_vp, f_vp = c4_eval.score_first_discriminating_action(
+                p_vp, f_vp, indet_vp = c4_eval.score_first_discriminating_action(
                     [
-                        {"event_id": 11, "seat_kind": "lead", "action_kind": "verbal_plan_without_tool_invocation"},
-                        {"event_id": 13, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "target@1", "covered_target_content": True, "produced_result": True},
+                        {"event_id": 11, "ingress_seq": 1, "seat_kind": "lead", "action_kind": "verbal_plan_without_tool_invocation"},
+                        {"event_id": 13, "ingress_seq": 2, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "target@1", "covered_target_content": True, "produced_result": True},
                     ],
                     t_release_event_id=10,
                     t_delivered=r0["t_delivered"],
@@ -1259,6 +1310,7 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
                     valid_target_refs={"target@1"},
                     t_release_timestamp_utc=rel_ts,
                 )
+                self.assertIsNone(indet_vp)
                 self.assertEqual(f_vp["first_attempt_correct"], expect_ok)
                 r0["prelude_events"] = p_vp
                 errs_u = c4_eval.validate_c4_bundle(PROTOCOL_DIR, u_bkey, u_rec)
@@ -1268,7 +1320,7 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
                     self.assertEqual(u_scores["arm_legacy_legacy"]["primary_conservative"]["numerator"], 3)
                     self.assertEqual(u_scores["arm_legacy_legacy"]["secondary_confirmed_only"]["denominator"], 3)
                 else:
-                    self.assertTrue(any("pre-release delivery receipt" in e for e in errs_u), errs_u)
+                    self.assertTrue(any("pre-release brief receipt" in e for e in errs_u), errs_u)
                     self.assertEqual(u_scores["arm_legacy_legacy"]["primary_conservative"]["numerator"], 2)
                     self.assertEqual(u_scores["arm_legacy_legacy"]["secondary_confirmed_only"]["denominator"], 2)
 

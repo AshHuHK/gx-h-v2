@@ -33,9 +33,29 @@ def _subscriptions(conn, member):
         value = json.loads(row["payload_json"])
         name = value["topic"]
         if row["kind"] == SUBSCRIBE:
-            result[name] = {"high_water":value["high_water"], "cursor":0}
+            result[name] = {
+                "high_water": value["high_water"],
+                "cursor": 0,
+                "active_hints": None,
+                "ever_delivered": set(),
+                "batch": None,
+            }
         else:
-            result[name]["cursor"] = value["cursor"]
+            sub = result[name]
+            sub["cursor"] = value["cursor"]
+            if "active_hint_ids" in value and isinstance(value["active_hint_ids"], list):
+                active = set(value["active_hint_ids"])
+                sub["active_hints"] = active
+                sub["ever_delivered"].update(active)
+            if "batch_end_cursor" in value:
+                sub["batch"] = {
+                    "start_cursor": value["batch_start_cursor"],
+                    "end_cursor": value["batch_end_cursor"],
+                    "page_index": int(value.get("batch_page_index", 1)),
+                    "replay": bool(value.get("batch_replay", False)),
+                }
+            else:
+                sub["batch"] = None
     return result
 
 
@@ -67,54 +87,284 @@ def _retired(messages):
         parents = message["parent_hint_ids"]
         # Replacing the author's old wording inherits its scientific grounds, not its
         # superseded revision. Withdrawing any of those grounds retires derived work.
-        dependencies[message["hint_id"]] = (dependencies[message["replaces"]]
-            if message.get("replaces") else parents)
+        rep = message.get("replaces")
+        dependencies[message["hint_id"]] = (
+            dependencies[rep] if rep and rep in dependencies else parents
+        )
         if retired.intersection(dependencies[message["hint_id"]]):
             retired.add(message["hint_id"])
     return retired
 
 
-def _project(messages, visible, cursor, reader=None, replay=False, *, fold_cross_topic=False):
-    """Present effective interpretations and distinguish repeated forwards from new work."""
+def _chain_roots(messages):
+    """Map each hint_id to the root of its `replaces` chain (never via origin_hint_ids)."""
+    by_id = {m["hint_id"]: m for m in messages}
+    roots = {}
+    for message in messages:
+        hid = message["hint_id"]
+        cur = message
+        seen = {hid}
+        while cur.get("replaces") and cur["replaces"] in by_id:
+            nxt_id = cur["replaces"]
+            if nxt_id in seen:
+                break
+            seen.add(nxt_id)
+            if nxt_id in roots:
+                cur = by_id[roots[nxt_id]]
+                break
+            cur = by_id[nxt_id]
+        roots[hid] = cur["hint_id"]
+    return roots
+
+
+def _effective_view(messages, visible, reader=None, *, fold_cross_topic=False, roots=None):
+    """Compute the reader's effective visible entries at the cut represented by `messages`."""
     retired = _retired(messages)
-    by_id = {m["hint_id"]:m for m in messages}
+    if roots is None:
+        roots = _chain_roots(messages)
     forwards = {}
     forwarded_origin = {}
-    result = []
+    entries = []
     for message in messages:
-        if message["action"] == "withdrawn":
-            prior = by_id[message["replaces"]]
-            if (not replay and prior["event_id"] <= cursor < message["event_id"]
-                    and set(prior["visibility_refs"]) <= visible):
-                result.append({k:message[k] for k in ("event_id", "topic", "action", "replaces")})
+        if message["action"] in ("withdrawn", "retract"):
             continue
         if message["action"] == "forward" and (not message.get("forwarded_from_topic") or fold_cross_topic):
             if message["hint_id"] not in retired and set(message["visibility_refs"]) <= visible:
                 parent = message["parent_hint_ids"][0]
-                original = forwarded_origin.get(parent,parent)
+                original = forwarded_origin.get(parent, parent)
                 forwarded_origin[message["hint_id"]] = original
                 forwards.setdefault(original, []).append(message)
             continue
-        if message["event_id"] <= cursor or message["sender_scope"] == reader or message["hint_id"] in retired:
+        if message["sender_scope"] == reader or message["hint_id"] in retired:
             continue
         if not set(message["visibility_refs"]) <= visible:
-            # A narrower correction must still invalidate an earlier public reading.
-            previous = by_id.get(message.get("replaces"))
-            while previous and not set(previous["visibility_refs"]) <= visible:
-                previous = by_id.get(previous.get("replaces"))
-            if (not replay and previous and set(previous["visibility_refs"]) <= visible
-                    and previous["event_id"] <= cursor):
-                result.append({"event_id":message["event_id"], "topic":previous["topic"], "action":"withdrawn",
-                               "replaces":previous["hint_id"]})
             continue
-        if message["action"] != "retract" or not replay:
-            result.append(_view(message))
-    for entry in result:
-        if entry.get("hint_id") in forwards:
+        entries.append(_view(message))
+    by_root = {}
+    for entry in entries:
+        if entry["hint_id"] in forwards:
             chain = forwards[entry["hint_id"]]
             entry["forwarded_by"] = [m["sender_scope"] for m in chain]
             entry["forward_hint_ids"] = [m["hint_id"] for m in chain]
-    return result
+        by_root[roots[entry["hint_id"]]] = entry
+    return entries, by_root
+
+
+def _retiring_event_id(messages, target_hint_id, *, default):
+    """Find the event_id in `messages` whose replacement/retraction retired `target_hint_id`."""
+    retired = set()
+    dependencies = {}
+    for message in messages:
+        rep = message.get("replaces")
+        if rep:
+            retired.add(rep)
+        parents = message["parent_hint_ids"]
+        dependencies[message["hint_id"]] = (
+            dependencies[rep] if rep and rep in dependencies else parents
+        )
+        if retired.intersection(dependencies[message["hint_id"]]):
+            retired.add(message["hint_id"])
+        # Re-check transitive dependents already registered when an upstream ancestor retires.
+        changed = True
+        while changed:
+            changed = False
+            for hid, deps in dependencies.items():
+                if hid not in retired and retired.intersection(deps):
+                    retired.add(hid)
+                    changed = True
+        if target_hint_id in retired:
+            return message["event_id"]
+    return default
+
+
+def _diff_views(
+    messages_h,
+    held_by_root,
+    effective_h_by_root,
+    visible,
+    reader,
+    *,
+    head_event_id=0,
+    by_id=None,
+    roots=None,
+):
+    """Compute minimal per-chain incremental transitions transforming `held_by_root` into `effective_h_by_root`."""
+    if by_id is None:
+        by_id = {m["hint_id"]: m for m in messages_h}
+    if roots is None:
+        roots = _chain_roots(messages_h)
+    retired_h = _retired(messages_h)
+    chain_msgs = {}
+    for message in messages_h:
+        chain_msgs.setdefault(roots[message["hint_id"]], []).append(message)
+    entries = []
+    narrowed_ids = set()
+    for root in set(held_by_root) | set(effective_h_by_root):
+        old_raw = held_by_root.get(root)
+        new_view = effective_h_by_root.get(root)
+        if old_raw is None and new_view is None:
+            continue
+        if old_raw is None and new_view is not None:
+            entry = dict(new_view)
+            rep_id = entry.get("replaces")
+            if rep_id is not None:
+                rep_msg = by_id.get(rep_id)
+                if rep_msg is None or not set(rep_msg["visibility_refs"]) <= visible:
+                    entry.pop("replaces", None)
+                    if entry.get("parent_hint_ids") == [rep_id]:
+                        entry["parent_hint_ids"] = []
+            entries.append(entry)
+            continue
+        if old_raw is not None and new_view is not None:
+            if old_raw["hint_id"] == new_view["hint_id"]:
+                continue
+            entry = dict(new_view)
+            orig_replaces = entry.get("replaces")
+            if orig_replaces != old_raw["hint_id"]:
+                # Multi-hop replacement: project an atomic replacement targeting the reader's
+                # held revision without mutating raw events or leaking hidden intermediates.
+                entry["replaces"] = old_raw["hint_id"]
+                chain_ids = {m["hint_id"] for m in chain_msgs.get(root, ())}
+                raw_parents = list(entry.get("parent_hint_ids") or ())
+                if raw_parents == [orig_replaces]:
+                    entry["parent_hint_ids"] = [old_raw["hint_id"]]
+                elif raw_parents:
+                    remapped = []
+                    for pid in raw_parents:
+                        mapped = (
+                            old_raw["hint_id"]
+                            if pid in chain_ids and pid != old_raw["hint_id"]
+                            else pid
+                        )
+                        if mapped not in remapped:
+                            remapped.append(mapped)
+                    entry["parent_hint_ids"] = remapped
+            entries.append(entry)
+            continue
+        # old_raw is not None and new_view is None: held revision disappeared at H.
+        c_msgs = chain_msgs.get(root, ())
+        last = c_msgs[-1] if c_msgs else old_raw
+        if (last["action"] == "retract"
+                and last.get("replaces") == old_raw["hint_id"]
+                and set(last["visibility_refs"]) <= visible
+                and last["sender_scope"] != reader):
+            entries.append(_view(last))
+            continue
+        if last["hint_id"] != old_raw["hint_id"]:
+            ev_id = last["event_id"]
+        elif old_raw["hint_id"] in retired_h:
+            ev_id = _retiring_event_id(
+                messages_h, old_raw["hint_id"], default=max(head_event_id, old_raw["event_id"])
+            )
+        else:
+            # Permission narrowing with no superseding topic message.
+            ev_id = max(head_event_id, old_raw["event_id"])
+            narrowed_ids.add(old_raw["hint_id"])
+        entries.append({
+            "event_id": ev_id,
+            "topic": old_raw["topic"],
+            "action": "withdrawn",
+            "replaces": old_raw["hint_id"],
+        })
+    entries.sort(key=lambda e: (
+        e["event_id"],
+        0 if e["action"] in ("withdrawn", "retract") else 1,
+        e.get("hint_id") or e.get("replaces") or "",
+    ))
+    return entries, narrowed_ids
+
+
+def _apply_entries(held_by_root, entries, by_id, roots):
+    """Apply a page of projected delta entries to the reader's held state."""
+    updated = dict(held_by_root)
+    for entry in entries:
+        if entry.get("action") in ("withdrawn", "retract"):
+            target = entry.get("replaces")
+            if target:
+                updated.pop(roots.get(target, target), None)
+        else:
+            hid = entry.get("hint_id")
+            if hid and hid in by_id:
+                updated[roots.get(hid, hid)] = by_id[hid]
+    return updated
+
+
+def _held_for_topic(messages, topic, sub, visible, reader):
+    """Reconstruct the reader's held active messages for `topic` from subscription state."""
+    by_id = {m["hint_id"]: m for m in messages}
+    roots = _chain_roots(messages)
+    if sub["active_hints"] is not None:
+        held = {}
+        for hid in sub["active_hints"]:
+            msg = by_id.get(hid)
+            if msg is not None and msg["topic"] == topic:
+                held[roots[hid]] = msg
+        return held
+    cursor = sub["cursor"]
+    if cursor <= 0:
+        return {}
+    if cursor < sub["high_water"]:
+        msgs_hw = [m for m in messages if m["event_id"] <= sub["high_water"]]
+        _, eff_hw = _effective_view(msgs_hw, visible, reader)
+        return {
+            root: by_id[entry["hint_id"]]
+            for root, entry in eff_hw.items()
+            if entry["topic"] == topic and entry["event_id"] <= cursor
+        }
+    msgs_c = [m for m in messages if m["event_id"] <= cursor]
+    _, eff_c = _effective_view(msgs_c, visible, reader)
+    return {
+        root: by_id[entry["hint_id"]]
+        for root, entry in eff_c.items()
+        if entry["topic"] == topic
+    }
+
+
+def _topic_delta(messages, topic, held_by_root, visible, reader, *, through=None):
+    """Project global Goal messages up to `through`, diff against `held_by_root`, then filter to `topic`."""
+    msgs_h = [m for m in messages if m["event_id"] <= through] if through is not None else list(messages)
+    by_id = {m["hint_id"]: m for m in msgs_h}
+    roots = _chain_roots(msgs_h)
+    _, eff_h_all = _effective_view(msgs_h, visible, reader, roots=roots)
+    eff_h_topic = {root: entry for root, entry in eff_h_all.items() if entry["topic"] == topic}
+    head_eid = through if through is not None else max((m["event_id"] for m in msgs_h), default=0)
+    return _diff_views(
+        msgs_h,
+        held_by_root,
+        eff_h_topic,
+        visible,
+        reader,
+        head_event_id=head_eid,
+        by_id=by_id,
+        roots=roots,
+    )
+
+
+def _project(messages, visible, cursor, reader=None, replay=False, *, fold_cross_topic=False):
+    """Present effective interpretations (replay) or per-chain diff from `cursor` to head."""
+    if replay:
+        entries, _ = _effective_view(messages, visible, reader, fold_cross_topic=fold_cross_topic)
+        if cursor > 0:
+            return [e for e in entries if e["event_id"] > cursor]
+        return entries
+    by_id = {m["hint_id"]: m for m in messages}
+    roots = _chain_roots(messages)
+    msgs_c = [m for m in messages if m["event_id"] <= cursor]
+    _, eff_c = _effective_view(msgs_c, visible, reader, fold_cross_topic=fold_cross_topic)
+    held_by_root = {roots[entry["hint_id"]]: by_id[entry["hint_id"]] for entry in eff_c.values()}
+    _, eff_h = _effective_view(messages, visible, reader, fold_cross_topic=fold_cross_topic, roots=roots)
+    head_eid = max((m["event_id"] for m in messages), default=cursor)
+    delta, _ = _diff_views(
+        messages,
+        held_by_root,
+        eff_h,
+        visible,
+        reader,
+        head_event_id=head_eid,
+        by_id=by_id,
+        roots=roots,
+    )
+    return delta
 
 
 def _permitted_parent(messages, hint_id, visible):
@@ -302,21 +552,76 @@ def lead_preview(
 
 
 def _page(conn, member, topic, sub, messages, visible, *, consume):
-    rows = [m for m in messages if m["topic"] == topic]
-    replay = sub["cursor"] < sub["high_water"]
-    if replay:
-        rows = [m for m in rows if m["event_id"] <= sub["high_water"]]
-    entries = _project(rows,visible,sub["cursor"],member["scope"],replay=replay)
-    more = len(entries) > PAGE_SIZE
-    entries = entries[:PAGE_SIZE]
-    through = sub["high_water"] if replay else max((m["event_id"] for m in rows),default=sub["cursor"])
-    cursor = entries[-1]["event_id"] if more else max(through,sub["cursor"])
-    if consume and cursor != sub["cursor"]:
-        _append(conn,"GX",member,CONSUMED,member["scope"],{"topic":topic,"cursor":cursor})
-    later = replay and bool(_project([m for m in messages if m["topic"] == topic],visible,
-                                      sub["high_water"],member["scope"]))
-    return {"topic":topic,"high_water":sub["high_water"],"cursor":cursor,"entries":entries,
-            "has_more":more or later}
+    reader = member["scope"]
+    batch = sub.get("batch")
+    if batch is not None:
+        batch_start = batch["start_cursor"]
+        batch_end = batch["end_cursor"]
+        replay = bool(batch.get("replay", False))
+    elif sub["cursor"] < sub["high_water"]:
+        batch_start = sub["cursor"]
+        batch_end = sub["high_water"]
+        replay = True
+    else:
+        batch_start = sub["cursor"]
+        max_all = max((m["event_id"] for m in messages), default=0)
+        batch_end = max(sub["cursor"], max_all)
+        replay = False
+    msgs_h = [m for m in messages if m["event_id"] <= batch_end]
+    by_id_h = {m["hint_id"]: m for m in msgs_h}
+    roots_h = _chain_roots(msgs_h)
+    held = _held_for_topic(msgs_h, topic, sub, visible, reader)
+    remaining, _ = _topic_delta(msgs_h, topic, held, visible, reader, through=batch_end)
+    more = len(remaining) > PAGE_SIZE
+    entries = remaining[:PAGE_SIZE]
+    new_held = _apply_entries(held, entries, by_id_h, roots_h)
+    new_active_ids = sorted(m["hint_id"] for m in new_held.values())
+    old_active_ids = sorted(sub["active_hints"]) if sub["active_hints"] is not None else None
+    if more:
+        last_eid = entries[-1]["event_id"]
+        cursor = min(batch_end, last_eid) if replay else max(sub["cursor"], min(batch_end, last_eid))
+        next_page_index = (batch["page_index"] + 1) if batch is not None else 1
+        consumed_payload = {
+            "topic": topic,
+            "cursor": cursor,
+            "active_hint_ids": new_active_ids,
+            "batch_start_cursor": batch_start,
+            "batch_end_cursor": batch_end,
+            "batch_page_index": next_page_index,
+            "batch_replay": replay,
+        }
+    else:
+        if entries or replay or batch is not None:
+            cursor = max(batch_end, sub["cursor"])
+        else:
+            max_topic = max((m["event_id"] for m in msgs_h if m["topic"] == topic), default=sub["cursor"])
+            cursor = max(max_topic, sub["cursor"])
+        consumed_payload = {
+            "topic": topic,
+            "cursor": cursor,
+            "active_hint_ids": new_active_ids,
+        }
+    state_changed = (
+        cursor != sub["cursor"]
+        or batch is not None
+        or more
+        or old_active_ids is None
+        or new_active_ids != old_active_ids
+    )
+    if consume and state_changed:
+        _append(conn, "GX", member, CONSUMED, member["scope"], consumed_payload)
+    if more:
+        has_more = True
+    else:
+        later_delta, _ = _topic_delta(messages, topic, new_held, visible, reader, through=None)
+        has_more = bool(later_delta)
+    return {
+        "topic": topic,
+        "high_water": sub["high_water"],
+        "cursor": cursor,
+        "entries": entries,
+        "has_more": has_more,
+    }
 
 
 def context(conn, member):
@@ -349,9 +654,19 @@ def check_receipt(conn, member, tool, answer):
     visible = visible_refs(conn,member)
     messages = _messages(conn,member["run_id"],member["goal_version"])
     required = {m["hint_id"]: set(m["visibility_refs"]) for m in messages}
+    subs = _subscriptions(conn, member)
     pages = [answer] if topic_receipt else answer["research_topics"]
     for page in pages:
+        sub = subs.get(page.get("topic")) if isinstance(page, dict) else None
+        delivered = sub["ever_delivered"] if sub else set()
         for entry in page["entries"]:
+            if (entry.get("action") == "withdrawn"
+                    and set(entry) <= {"event_id", "topic", "action", "replaces"}
+                    and isinstance(entry.get("replaces"), str)
+                    and entry["replaces"] in required):
+                if required[entry["replaces"]] <= visible or entry["replaces"] in delivered:
+                    continue
+                raise ScopeDenied("The original receipt contains material outside the current grant")
             hint = entry.get("hint_id",entry.get("replaces"))
             hints = [hint,*entry.get("forward_hint_ids",[])]
             if any(i not in required or not required[i] <= visible for i in hints):
@@ -371,18 +686,20 @@ def pending(conn, member, *, after=0):
     """A scoped wake can advance a researcher while its own independent Jobs are in flight."""
     if isolated(member):
         return False
-    subs = _subscriptions(conn,member)
-    for name,sub in subs.items():
-        cursor = max(after, sub["cursor"])
-        changed = conn.execute("""SELECT 1 FROM events WHERE subject_kind='research_topic'
-            AND subject_id=? AND event_id>? AND run_id=? AND kind=?
-            AND json_extract(payload_json,'$.goal_version')=? LIMIT 1""",
-            (name, cursor, member["run_id"], MESSAGE, member["goal_version"])).fetchone()
-        if not changed:
+    subs = _subscriptions(conn, member)
+    if not subs:
+        return False
+    messages = _messages(conn, member["run_id"], member["goal_version"])
+    visible = visible_refs(conn, member)
+    reader = member["scope"]
+    for name, sub in subs.items():
+        held = _held_for_topic(messages, name, sub, visible, reader)
+        delta, narrowed_ids = _topic_delta(messages, name, held, visible, reader, through=None)
+        if not delta:
             continue
-        # Corrections and withdrawals need the earlier lineage only after a new event.
-        messages = _messages(conn,member["run_id"],member["goal_version"],name)
-        if _project(messages,visible_refs(conn,member),cursor,member["scope"]):
+        if narrowed_ids:
+            return True
+        if after <= 0 or any(entry["event_id"] > after for entry in delta):
             return True
     return False
 
@@ -391,13 +708,15 @@ def _wake(conn, sender, message):
     from . import v62_modules, v6_goal
     peers = conn.execute("""SELECT * FROM v62_modules WHERE run_id=? AND goal_version=?
         AND status='OPEN' AND scope!=?""",(sender["run_id"],sender["goal_version"],message["sender_scope"])).fetchall()
-    messages = _messages(conn,sender["run_id"],sender["goal_version"],message["topic"])
+    messages = _messages(conn,sender["run_id"],sender["goal_version"])
     for peer in peers:
         sub = _subscriptions(conn,peer).get(message["topic"])
         if isolated(peer) or not sub:
             continue
-        if not any(m["event_id"] == message["event_id"] for m in
-                   _project(messages,visible_refs(conn,peer),sub["cursor"],peer["scope"])):
+        visible = visible_refs(conn, peer)
+        held = _held_for_topic(messages, message["topic"], sub, visible, peer["scope"])
+        delta, _ = _topic_delta(messages, message["topic"], held, visible, peer["scope"], through=None)
+        if not any(m["event_id"] == message["event_id"] for m in delta):
             continue
         task = v62_modules._task(conn,peer)
         if not task or task["status"] not in v6_goal.ACTIVE_TASKS or not task["lease_id"]:
@@ -423,10 +742,12 @@ def notice_due(conn, payload):
         return False
     # A newer update or a native context read can supersede an unsent notice. No text
     # or material identity crosses the host boundary in a wake-up, even if a grant changes.
-    for name,sub in _subscriptions(conn,peer).items():
-        messages = _messages(conn,peer["run_id"],peer["goal_version"],name)
-        visible = _project(messages,visible_refs(conn,peer),sub["cursor"],peer["scope"])
-        if visible and visible[-1]["event_id"] == payload["event_id"]:
+    messages = _messages(conn, peer["run_id"], peer["goal_version"])
+    visible = visible_refs(conn, peer)
+    for name, sub in _subscriptions(conn, peer).items():
+        held = _held_for_topic(messages, name, sub, visible, peer["scope"])
+        delta, _ = _topic_delta(messages, name, held, visible, peer["scope"], through=None)
+        if delta and delta[-1]["event_id"] == payload["event_id"]:
             return True
     return False
 
@@ -442,7 +763,8 @@ def send(conn, member, args, native):
     if not isinstance(action,str) or action not in choices:
         raise SchemaInvalid("Choose a research topic action: subscribe, publish, forward, correct, retract or history")
     visible = visible_refs(conn,member)
-    messages = _messages(conn,member["run_id"],member["goal_version"],topic)
+    all_messages = _messages(conn,member["run_id"],member["goal_version"])
+    messages = [m for m in all_messages if m["topic"] == topic]
     if action == "history":
         parents = args.get("parent_hint_ids")
         if (set(args) != {"action","topic","parent_hint_ids"} or not isinstance(parents,list)
@@ -459,7 +781,7 @@ def send(conn, member, args, native):
         for message in messages:
             if message.get("replaces") in chain:
                 chain.add(message["hint_id"])
-        retired = _retired(messages)
+        retired = _retired(all_messages)
         return {"topic":topic,"entries":[{**_view(m),"current":m["hint_id"] not in retired
                 and m["action"] not in ("retract","withdrawn")} for m in messages if m["hint_id"] in chain
                 and set(m["visibility_refs"]) <= visible]}
@@ -471,9 +793,15 @@ def send(conn, member, args, native):
         if initial:
             high = conn.execute("SELECT coalesce(max(event_id),0) FROM events WHERE run_id=?",
                                 (member["run_id"],)).fetchone()[0]
-            sub = {"high_water":high,"cursor":0}
+            sub = {
+                "high_water": high,
+                "cursor": 0,
+                "active_hints": None,
+                "ever_delivered": set(),
+                "batch": None,
+            }
             _append(conn,native["threadId"],member,SUBSCRIBE,member["scope"],{"topic":topic,"high_water":high})
-        return _page(conn,member,topic,sub,messages,visible,consume=True)
+        return _page(conn,member,topic,sub,all_messages,visible,consume=True)
 
     fields = {"action","topic","parent_hint_ids"}
     if action in ("publish","correct"):

@@ -22,8 +22,9 @@ for _p in (str(HARNESS_ROOT), str(REPO_ROOT)):
 from gx_core import config, contracts
 from gx_core.artifacts import ArtifactService
 from gx_core.capabilities import contract as capability_contract, manifest as manifest_mod, shipped
-from gx_core.errors import IdempotencyConflict, SchemaInvalid
-from gx_core.p0 import catalog_index, python_transform, v62_catalog
+from gx_core.errors import IdempotencyConflict, SchemaInvalid, ScopeDenied
+from gx_core.p0 import catalog_index, python_transform, research_topics, v62_catalog
+from gx_core.persistence import store
 from gx_core.plugins import goal as goal_plugins, static_catalog_index
 from acceptance.harness_refactor.modules.research_study import ResearchStudy
 from tests.test_step10_batch1_a0_a1_c_b1 import (
@@ -512,6 +513,431 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
                     self.assertAlmostEqual(res_dp["formal_metric_verification"]["recomputed_summary"]["scaled_val"], 25.0)
                 finally:
                     python_transform.unregister_formal_metric_provider("geochem.verifier/1.0.0")
+
+    def test_03_b2_c9_research_topics_multihop_withdrawal_and_narrowing(self) -> None:
+        """B2-C9: multi-hop withdrawal, hidden intermediate privacy, zero-message permission narrowing, fixed (C,H,P) pagination, and hard view equation."""
+        def _apply_client_entries(client_state: dict[str, dict], entries: list[dict]) -> dict[str, dict]:
+            """Independent client-side state reducer: applies delivered page entries purely by hint_id & replaces."""
+            state = dict(client_state)
+            for entry in entries:
+                action = entry.get("action")
+                if action in ("withdrawn", "retract"):
+                    target = entry.get("replaces")
+                    self.assertIn(target, state, f"Orphan withdrawal/retract for unknown {target!r}: {entry}")
+                    del state[target]
+                else:
+                    if entry.get("replaces") in state:
+                        del state[entry["replaces"]]
+                    state[entry["hint_id"]] = entry
+            return state
+
+        # ------------------------------------------------------------------
+        # 1) Direct in-memory `_project` falsification (Codex R01 exact probe)
+        # ------------------------------------------------------------------
+        def _msg(eid: int, hid: str, action: str, *, topic: str = "t1", sender: str = "author",
+                 replaces: str | None = None, parents: list[str] | None = None,
+                 vis: list[str] | None = None, interp: str | None = None,
+                 origins: list[str] | None = None) -> dict:
+            m = {
+                "event_id": eid, "topic": topic, "hint_id": hid, "action": action,
+                "sender_scope": sender, "parent_hint_ids": list(parents or []),
+                "origin_hint_id": (origins[0] if origins and len(origins) == 1 else (hid if not origins else None)),
+                "origin_hint_ids": list(origins or [hid]),
+                "source_refs": list(vis or []), "original_source_refs": list(vis or []),
+                "originals": [], "question": None, "interpretation": interp,
+                "visibility_refs": list(vis or []), "goal_version": 1,
+            }
+            if replaces is not None:
+                m["replaces"] = replaces
+            return m
+
+        # 1a) h1 -> h2 (correct h1) -> h3 (retract h2), reader cursor=1 -> minimal withdrawal of h1!
+        msgs_retract = [
+            _msg(1, "h1", "publish", interp="v1"),
+            _msg(2, "h2", "correct", replaces="h1", parents=["h1"], origins=["h1"], interp="v2"),
+            _msg(3, "h3", "retract", replaces="h2", parents=["h2"], origins=["h1"]),
+        ]
+        delta_ret = research_topics._project(msgs_retract, set(), 1, reader="reader")
+        self.assertEqual(delta_ret, [{"event_id": 3, "topic": "t1", "action": "withdrawn", "replaces": "h1"}])
+        self.assertEqual(_apply_client_entries({"h1": msgs_retract[0]}, delta_ret), {})
+        # Raw event log untouched: h3 still has replaces="h2"
+        self.assertEqual(msgs_retract[2]["replaces"], "h2")
+
+        # 1b) h1 -> h2 (correct h1) -> h3 (system withdrawn h2), reader cursor=1 -> minimal withdrawal of h1!
+        msgs_sys = [
+            _msg(1, "h1", "publish", interp="v1"),
+            _msg(2, "h2", "correct", replaces="h1", parents=["h1"], origins=["h1"], interp="v2"),
+            _msg(3, "h3", "withdrawn", sender="GX", replaces="h2", parents=["h2"], origins=["h1"]),
+        ]
+        delta_sys = research_topics._project(msgs_sys, set(), 1, reader="reader")
+        self.assertEqual(delta_sys, [{"event_id": 3, "topic": "t1", "action": "withdrawn", "replaces": "h1"}])
+
+        # 1c) h1 (public) -> h2 (PRIVATE, replaces h1) -> h3 (public, replaces h2): atomic replacement, ZERO h2 leak!
+        msgs_hidden_mid = [
+            _msg(1, "h1", "publish", vis=["pub"], interp="v1"),
+            _msg(2, "h2", "correct", replaces="h1", parents=["h1"], origins=["h1"], vis=["pub", "secret"], interp="SECRET TEXT"),
+            _msg(3, "h3", "correct", replaces="h2", parents=["h2"], origins=["h1"], vis=["pub"], interp="v3 public"),
+        ]
+        delta_mid = research_topics._project(msgs_hidden_mid, {"pub"}, 1, reader="reader")
+        self.assertEqual(len(delta_mid), 1)
+        self.assertEqual(delta_mid[0]["hint_id"], "h3")
+        self.assertEqual(delta_mid[0]["replaces"], "h1")
+        self.assertEqual(delta_mid[0]["parent_hint_ids"], ["h1"])
+        self.assertNotIn("h2", json.dumps(delta_mid))
+        self.assertNotIn("SECRET TEXT", json.dumps(delta_mid))
+        self.assertEqual(msgs_hidden_mid[2]["replaces"], "h2")  # raw event preserved
+        applied_mid = _apply_client_entries({"h1": msgs_hidden_mid[0]}, delta_mid)
+        self.assertEqual(set(applied_mid), {"h3"})
+
+        # 1d) Never-visible before C -> ZERO orphan retraction!
+        msgs_never_vis = [
+            _msg(1, "p1", "publish", vis=["secret"], interp="hidden"),
+            _msg(2, "p2", "retract", replaces="p1", parents=["p1"], origins=["p1"], vis=["secret"]),
+            _msg(3, "q1", "publish", vis=["pub"], interp="after cursor"),
+            _msg(4, "q2", "retract", replaces="q1", parents=["q1"], origins=["q1"], vis=["pub"]),
+        ]
+        self.assertEqual(research_topics._project(msgs_never_vis, {"pub"}, 1, reader="reader"), [])
+
+        # ------------------------------------------------------------------
+        # 2) End-to-end SQLite Study: multi-hop, pure permission narrowing,
+        #    fixed (C, H, P) pagination + concurrent post-H writes + cold restart,
+        #    sibling independence, mid-batch narrowing, and cross-topic 2-hop withdrawal
+        # ------------------------------------------------------------------
+        from gx_core.p0 import cli, harness_policy, v62_modules
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "topics_study"
+            work.mkdir()
+            mat_a = work / "station_a.txt"
+            mat_b = work / "station_b.txt"
+            mat_a.write_text("Station A reading = 12.4\n", encoding="utf-8")
+            mat_b.write_text("Station B reading = 18.9\n", encoding="utf-8")
+            with ResearchStudy(
+                work,
+                spec_updates={
+                    "research_effort": "deep",
+                    "capabilities": [],
+                    "research_modules": ["ad_hoc@1"],
+                    "input_files": [
+                        {"path": str(mat_a), "role": "material"},
+                        {"path": str(mat_b), "role": "material"},
+                    ],
+                },
+            ) as s:
+                ref_a, ref_b = s.materials
+                seq = [0]
+
+                def _open(name: str, refs: list[str]):
+                    args = s.open_args(name, inputs=refs, caps=[], limits={"api_calls": 4, "worker_tasks": 3, "tokens": 4000})
+                    args.update(module_id="ad_hoc", expected_delivery="Inspect station readings.")
+                    opened = s.call(s.lead, "gx_open_module", args, f"open-{name}")
+                    return s.bind(opened["task_id"])
+
+                def _hint(actor, topic: str, action: str, **kwargs):
+                    seq[0] += 1
+                    key = f"h-{seq[0]}"
+                    return s.call(
+                        actor,
+                        "gx_send_research_hint",
+                        {"operation_key": key, "topic": topic, "action": action, **kwargs},
+                        key,
+                    )
+
+                def _ctx(actor, call_id: str | None = None):
+                    if call_id is None:
+                        seq[0] += 1
+                        call_id = f"ctx-{seq[0]}"
+                    return s.call(actor, "gx_task_context", {}, call_id)
+
+                def _mod_row(actor):
+                    return s.conn.execute(
+                        "SELECT * FROM v62_modules WHERE run_id=? AND scope=?",
+                        (s.run_id, actor.scope),
+                    ).fetchone()
+
+                author = _open("author", [ref_a, ref_b])
+                reader = _open("reader", [ref_a, ref_b])
+                reader_unread = _open("unread", [ref_a, ref_b])
+                helper = _open("helper", [ref_a, ref_b])
+
+                # 2a) Subscribe reader & reader_unread to "narrow-topic"
+                _hint(reader, "narrow-topic", "subscribe")
+                _hint(reader_unread, "narrow-topic", "subscribe")
+                n_msg = _hint(
+                    author, "narrow-topic", "publish",
+                    interpretation="Private station A anomaly = 99.1",
+                    source_refs=[ref_a],
+                )
+                # reader consumes n_msg (saving call_id for later replay check); reader_unread does NOT!
+                r_got = _ctx(reader, "read-n-msg")
+                r_page = next(p for p in r_got["research_topics"] if p["topic"] == "narrow-topic")
+                self.assertEqual([e["hint_id"] for e in r_page["entries"]], [n_msg["hint_id"]])
+                r_narrow_state = _apply_client_entries({}, r_page["entries"])
+                self.assertFalse(research_topics.pending(s.conn, _mod_row(reader)))
+                self.assertTrue(research_topics.pending(s.conn, _mod_row(reader_unread)))
+
+                # PURE PERMISSION NARROWING with ZERO new topic messages!
+                # Drop ref_a from both reader and reader_unread (leaving only {ref_b}).
+                max_ev_before_narrow = s.conn.execute(
+                    "SELECT coalesce(max(event_id), 0) FROM events WHERE run_id=?", (s.run_id,)
+                ).fetchone()[0]
+                orig_visible = research_topics.visible_refs
+
+                def _narrowed_visible(conn, member):
+                    if member["scope"] in (reader.scope, reader_unread.scope):
+                        return {ref_b}
+                    return orig_visible(conn, member)
+
+                with patch.object(research_topics, "visible_refs", side_effect=_narrowed_visible):
+                    # Reader who RECEIVED n_msg MUST have pending() == True even with after=max_ev!
+                    self.assertTrue(research_topics.pending(s.conn, _mod_row(reader), after=0))
+                    self.assertTrue(research_topics.pending(s.conn, _mod_row(reader), after=max_ev_before_narrow))
+                    # Unread subscriber who NEVER received n_msg MUST have pending() == False (ZERO notification)!
+                    self.assertFalse(research_topics.pending(s.conn, _mod_row(reader_unread), after=0))
+                    self.assertFalse(research_topics.pending(s.conn, _mod_row(reader_unread), after=max_ev_before_narrow))
+
+                    # Replaying old content-bearing receipt "read-n-msg" MUST raise ScopeDenied (never leaks old text)!
+                    with self.assertRaises(ScopeDenied):
+                        _ctx(reader, "read-n-msg")
+
+                    # Reader fetches minimal withdrawal under new call_id
+                    w_resp = _ctx(reader, "withdraw-after-narrow")
+                    w_page = next(p for p in w_resp["research_topics"] if p["topic"] == "narrow-topic")
+                    self.assertEqual(len(w_page["entries"]), 1)
+                    w_entry = w_page["entries"][0]
+                    self.assertEqual(w_entry["action"], "withdrawn")
+                    self.assertEqual(w_entry["replaces"], n_msg["hint_id"])
+                    self.assertEqual(set(w_entry), {"event_id", "topic", "action", "replaces"})
+                    self.assertNotIn("99.1", json.dumps(w_resp))
+                    r_narrow_state = _apply_client_entries(r_narrow_state, w_page["entries"])
+                    self.assertEqual(r_narrow_state, {})
+
+                    # Idempotent retry of the minimal withdrawal receipt succeeds without leaking content!
+                    self.assertEqual(_ctx(reader, "withdraw-after-narrow"), w_resp)
+
+                    # No further pending wake & empty follow-up read for reader; zero entries for reader_unread!
+                    self.assertFalse(research_topics.pending(s.conn, _mod_row(reader), after=0))
+                    self.assertEqual(
+                        next(p for p in _ctx(reader)["research_topics"] if p["topic"] == "narrow-topic")["entries"],
+                        [],
+                    )
+                    self.assertEqual(
+                        next(p for p in _ctx(reader_unread)["research_topics"] if p["topic"] == "narrow-topic")["entries"],
+                        [],
+                    )
+
+                # 2b) Fixed (C, H, P) pagination + multi-hop retract/replace + sibling branch independence
+                #     + concurrent post-H writes + cold SQLite restart + HARD INVARIANT EQUATION!
+                _hint(reader, "batch-topic", "subscribe")
+                base = _hint(author, "batch-topic", "publish", interpretation="shared base", source_refs=[ref_b])
+                h1 = _hint(author, "batch-topic", "publish", interpretation="h1 initial", source_refs=[ref_b])
+                k1 = _hint(author, "batch-topic", "publish", interpretation="k1 initial", source_refs=[ref_b])
+                # Two independent sibling branches sharing the exact same origin_hint_ids=[base]
+                sib1 = _hint(author, "batch-topic", "publish", interpretation="sibling 1 v1", parent_hint_ids=[base["hint_id"]], source_refs=[ref_b])
+                sib2 = _hint(helper, "batch-topic", "publish", interpretation="sibling 2 untouched", parent_hint_ids=[base["hint_id"]], source_refs=[ref_b])
+                self.assertEqual(sib1["origin_hint_ids"], [base["hint_id"]])
+                self.assertEqual(sib2["origin_hint_ids"], [base["hint_id"]])
+
+                # Reader consumes initial baseline -> state(C)
+                init_page = next(p for p in _ctx(reader)["research_topics"] if p["topic"] == "batch-topic")
+                state_c = _apply_client_entries({}, init_page["entries"])
+                self.assertEqual(set(state_c), {base["hint_id"], h1["hint_id"], k1["hint_id"], sib1["hint_id"], sib2["hint_id"]})
+                cursor_c = init_page["cursor"]
+
+                # Now accumulate a multi-hop batch (C, H]:
+                # - h1 -> h2 (correct) -> h3 (retract)
+                h2 = _hint(author, "batch-topic", "correct", parent_hint_ids=[h1["hint_id"]], interpretation="h2 intermediate", source_refs=[ref_b])
+                h3 = _hint(author, "batch-topic", "retract", parent_hint_ids=[h2["hint_id"]])
+                # - k1 -> k2 (correct) -> k3 (correct)
+                k2 = _hint(author, "batch-topic", "correct", parent_hint_ids=[k1["hint_id"]], interpretation="k2 intermediate", source_refs=[ref_b])
+                k3 = _hint(author, "batch-topic", "correct", parent_hint_ids=[k2["hint_id"]], interpretation="k3 final", source_refs=[ref_b])
+                # - sib1 corrected to sib1_v2 (sib2 MUST stay untouched!)
+                sib1_v2 = _hint(author, "batch-topic", "correct", parent_hint_ids=[sib1["hint_id"]], interpretation="sibling 1 v2", source_refs=[ref_b])
+                # - new message n1 published
+                n1 = _hint(author, "batch-topic", "publish", interpretation="new n1 inside H", source_refs=[ref_b])
+                head_h = n1["event_id"]
+
+                # Verify raw SQLite event preserves original h3.replaces == h2 and k3.replaces == k2!
+                raw_h3 = json.loads(s.conn.execute(
+                    "SELECT payload_json FROM events WHERE run_id=? AND event_id=?", (s.run_id, h3["event_id"])
+                ).fetchone()[0])
+                raw_k3 = json.loads(s.conn.execute(
+                    "SELECT payload_json FROM events WHERE run_id=? AND event_id=?", (s.run_id, k3["event_id"])
+                ).fetchone()[0])
+                self.assertEqual(raw_h3["replaces"], h2["hint_id"])
+                self.assertEqual(raw_k3["replaces"], k2["hint_id"])
+
+                # Compute exact ground-truth effective_view(H) for batch-topic!
+                all_msgs_at_h = [
+                    m for m in research_topics._messages(s.conn, s.run_id, 1)
+                    if m["event_id"] <= head_h
+                ]
+                eff_h_list, _ = research_topics._effective_view(all_msgs_at_h, {ref_a, ref_b}, reader=reader.scope)
+                eff_h_ids = {e["hint_id"] for e in eff_h_list if e["topic"] == "batch-topic"}
+                self.assertEqual(eff_h_ids, {base["hint_id"], k3["hint_id"], sib1_v2["hint_id"], sib2["hint_id"], n1["hint_id"]})
+
+                # Page through batch (C, H] with PAGE_SIZE=1, injecting post-H writes AFTER Page 1!
+                batch1_entries: list[dict] = []
+                after_h_pub = None
+                after_h_ret_n1 = None
+                with patch.object(research_topics, "PAGE_SIZE", 1):
+                    for step in range(10):
+                        pg = next(p for p in _ctx(reader)["research_topics"] if p["topic"] == "batch-topic")
+                        batch1_entries.extend(pg["entries"])
+                        if step == 0:
+                            # Verify CONSUMED recorded fixed batch window (C, H, P=1)!
+                            last_c = json.loads(s.conn.execute(
+                                "SELECT payload_json FROM events WHERE run_id=? AND kind=? AND subject_id=? ORDER BY event_id DESC LIMIT 1",
+                                (s.run_id, research_topics.CONSUMED, reader.scope),
+                            ).fetchone()[0])
+                            self.assertEqual(last_c["batch_start_cursor"], cursor_c)
+                            self.assertEqual(last_c["batch_end_cursor"], head_h)
+                            self.assertEqual(last_c["batch_page_index"], 1)
+                            # Inject concurrent post-H writes while batch (C, H] is mid-flight!
+                            after_h_pub = _hint(author, "batch-topic", "publish", interpretation="post-H arrival", source_refs=[ref_b])
+                            after_h_ret_n1 = _hint(author, "batch-topic", "retract", parent_hint_ids=[n1["hint_id"]])
+                        if pg["cursor"] >= head_h:
+                            # Final page of batch (C, H] MUST report has_more=True because post-H writes exist!
+                            self.assertEqual(pg["cursor"], head_h)
+                            self.assertTrue(pg["has_more"])
+                            break
+                    else:
+                        self.fail("Fixed batch (C, H] did not terminate within 10 pages")
+
+                # Neither h2 nor k2 nor post-H arrivals leaked into batch (C, H]!
+                batch1_json = json.dumps(batch1_entries)
+                self.assertNotIn(h2["hint_id"], batch1_json)
+                self.assertNotIn(k2["hint_id"], batch1_json)
+                self.assertNotIn(after_h_pub["hint_id"], batch1_json)
+                # HARD EQUATION #1: state(C) + apply(all pages in (C, H]) == effective_view(H)
+                state_after_h = _apply_client_entries(state_c, batch1_entries)
+                self.assertEqual(set(state_after_h), eff_h_ids)
+                # Sibling 2 stayed completely untouched while sibling 1 moved to sib1_v2!
+                self.assertEqual(state_after_h[sib2["hint_id"]]["interpretation"], "sibling 2 untouched")
+                self.assertEqual(state_after_h[k3["hint_id"]]["replaces"], k1["hint_id"])
+
+                # Cold SQLite restart, then drain batch 2 (H, H2]!
+                s.stack.close()
+                with ResearchStudy(work, reopen=True) as cold:
+                    s_cold = cold
+                    for actor in (author, reader, reader_unread, helper):
+                        s_cold.roots.active_turns[actor.thread] = actor.turn
+                    batch2_entries: list[dict] = []
+                    with patch.object(research_topics, "PAGE_SIZE", 1):
+                        for _ in range(6):
+                            seq[0] += 1
+                            pg2 = next(
+                                p for p in s_cold.call(reader, "gx_task_context", {}, f"cold-{seq[0]}")["research_topics"]
+                                if p["topic"] == "batch-topic"
+                            )
+                            batch2_entries.extend(pg2["entries"])
+                            if not pg2["has_more"]:
+                                break
+                    head_h2 = after_h_ret_n1["event_id"]
+                    all_msgs_h2 = [
+                        m for m in research_topics._messages(s_cold.conn, s_cold.run_id, 1)
+                        if m["event_id"] <= head_h2
+                    ]
+                    eff_h2_list, _ = research_topics._effective_view(all_msgs_h2, {ref_a, ref_b}, reader=reader.scope)
+                    eff_h2_ids = {e["hint_id"] for e in eff_h2_list if e["topic"] == "batch-topic"}
+                    # HARD EQUATION #2 after cold restart:
+                    state_after_h2 = _apply_client_entries(state_after_h, batch2_entries)
+                    self.assertEqual(set(state_after_h2), eff_h2_ids)
+                    self.assertIn(after_h_pub["hint_id"], state_after_h2)
+                    self.assertNotIn(n1["hint_id"], state_after_h2)
+
+                    # 2c) Cross-topic 2-hop dependent withdrawal (`x1` in alpha <- `d1` -> `d2` in beta, reader holds `d1`,
+                    #     then `x1` retracted in alpha -> reader's beta page withdraws `d1` without leaking `d2`!)
+                    def _cold_hint(actor, topic: str, action: str, **kwargs):
+                        seq[0] += 1
+                        key = f"ch-{seq[0]}"
+                        return s_cold.call(
+                            actor, "gx_send_research_hint",
+                            {"operation_key": key, "topic": topic, "action": action, **kwargs}, key,
+                        )
+
+                    _cold_hint(reader, "beta-dep", "subscribe")
+                    x1 = _cold_hint(author, "alpha-src", "publish", interpretation="upstream alpha", source_refs=[ref_b])
+                    d1 = _cold_hint(helper, "beta-dep", "publish", interpretation="beta dep v1", parent_hint_ids=[x1["hint_id"]], source_refs=[ref_b])
+                    seq[0] += 1
+                    beta_init = next(
+                        p for p in s_cold.call(reader, "gx_task_context", {}, f"beta-init-{seq[0]}")["research_topics"]
+                        if p["topic"] == "beta-dep"
+                    )
+                    beta_state = _apply_client_entries({}, beta_init["entries"])
+                    self.assertEqual(set(beta_state), {d1["hint_id"]})
+                    # helper revises d1 -> d2 in beta-dep (reader does not read yet), then author retracts x1 in alpha-src!
+                    d2 = _cold_hint(helper, "beta-dep", "correct", parent_hint_ids=[d1["hint_id"]], interpretation="beta dep v2", source_refs=[ref_b])
+                    _cold_hint(author, "alpha-src", "retract", parent_hint_ids=[x1["hint_id"]])
+                    seq[0] += 1
+                    beta_after = next(
+                        p for p in s_cold.call(reader, "gx_task_context", {}, f"beta-after-{seq[0]}")["research_topics"]
+                        if p["topic"] == "beta-dep"
+                    )
+                    self.assertEqual(len(beta_after["entries"]), 1)
+                    self.assertEqual(beta_after["entries"][0]["action"], "withdrawn")
+                    self.assertEqual(beta_after["entries"][0]["replaces"], d1["hint_id"])
+                    self.assertNotIn(d2["hint_id"], json.dumps(beta_after))
+                    self.assertEqual(_apply_client_entries(beta_state, beta_after["entries"]), {})
+
+                    # 2d) Mid-batch permission narrowing (Page 1 delivers ref_a item; before Page 2 ref_a is revoked;
+                    #     Page 2+ delivers remaining public item AND withdraws the Page 1 ref_a item!)
+                    _cold_hint(reader, "mid-narrow", "subscribe")
+                    m_priv = _cold_hint(author, "mid-narrow", "publish", interpretation="needs ref_a", source_refs=[ref_a])
+                    m_pub = _cold_hint(author, "mid-narrow", "publish", interpretation="needs ref_b", source_refs=[ref_b])
+                    mid_state: dict[str, dict] = {}
+                    with patch.object(research_topics, "PAGE_SIZE", 1):
+                        seq[0] += 1
+                        p1 = next(
+                            p for p in s_cold.call(reader, "gx_task_context", {}, f"mid-p1-{seq[0]}")["research_topics"]
+                            if p["topic"] == "mid-narrow"
+                        )
+                        self.assertEqual([e["hint_id"] for e in p1["entries"]], [m_priv["hint_id"]])
+                        self.assertTrue(p1["has_more"])
+                        mid_state = _apply_client_entries(mid_state, p1["entries"])
+                        with patch.object(research_topics, "visible_refs", side_effect=_narrowed_visible):
+                            for _ in range(4):
+                                seq[0] += 1
+                                pk = next(
+                                    p for p in s_cold.call(reader, "gx_task_context", {}, f"mid-pk-{seq[0]}")["research_topics"]
+                                    if p["topic"] == "mid-narrow"
+                                )
+                                mid_state = _apply_client_entries(mid_state, pk["entries"])
+                                if not pk["has_more"]:
+                                    break
+                    self.assertEqual(set(mid_state), {m_pub["hint_id"]})
+
+                    # 2e) _wake & notice_due coalescing across multi-hop h1 -> h2 -> h3(retract)
+                    _cold_hint(reader, "wake-mh", "subscribe")
+                    w1 = _cold_hint(author, "wake-mh", "publish", interpretation="wake v1", source_refs=[ref_b])
+                    seq[0] += 1
+                    w_init = next(
+                        p for p in s_cold.call(reader, "gx_task_context", {}, f"wake-init-{seq[0]}")["research_topics"]
+                        if p["topic"] == "wake-mh"
+                    )
+                    self.assertEqual([e["hint_id"] for e in w_init["entries"]], [w1["hint_id"]])
+                    w2 = _cold_hint(author, "wake-mh", "correct", parent_hint_ids=[w1["hint_id"]], interpretation="wake v2", source_refs=[ref_b])
+                    w3 = _cold_hint(author, "wake-mh", "retract", parent_hint_ids=[w2["hint_id"]])
+                    outbox_rows = [
+                        json.loads(r[0])
+                        for r in s_cold.conn.execute(
+                            "SELECT payload_json FROM outbox WHERE topic=? AND json_extract(payload_json,'$.scope')=? ORDER BY rowid",
+                            (research_topics.NOTICE, reader.scope),
+                        ).fetchall()
+                    ]
+                    w2_notices = [p for p in outbox_rows if p["event_id"] == w2["event_id"]]
+                    w3_notices = [p for p in outbox_rows if p["event_id"] == w3["event_id"]]
+                    self.assertTrue(w2_notices and w3_notices, "Expected wake notices enqueued for w2 and w3")
+                    # w2 notice MUST be superseded (notice_due == False), while w3 notice MUST be due (True)!
+                    self.assertFalse(research_topics.notice_due(s_cold.conn, w2_notices[-1]))
+                    self.assertTrue(research_topics.notice_due(s_cold.conn, w3_notices[-1]))
+                    # And after reader consumes the minimal withdrawal of w1, w3 notice becomes False too!
+                    seq[0] += 1
+                    w_done = next(
+                        p for p in s_cold.call(reader, "gx_task_context", {}, f"wake-done-{seq[0]}")["research_topics"]
+                        if p["topic"] == "wake-mh"
+                    )
+                    self.assertEqual(w_done["entries"], [{"event_id": w3["event_id"], "topic": "wake-mh", "action": "withdrawn", "replaces": w1["hint_id"]}])
+                    self.assertFalse(research_topics.notice_due(s_cold.conn, w3_notices[-1]))
 
 
 if __name__ == "__main__":

@@ -259,9 +259,9 @@ def build_summary(
         # Reconstruct ALL 4 Run-level authorization channels strictly as of event_id <= cur_seq:
         # 1) capability_views.EVENT (falling back to immutable runs.inputs.capability_catalog before first change,
         #    NEVER mutable v6_goals.capabilities_json),
-        # 2) static run-start pi_disabled_capabilities (immutable from run admission),
-        # 3) pi_method_scope.EVENT <= cur_seq,
-        # 4) intent.BAN_TYPES <= cur_seq (immune to both future bans AND future revocations).
+        # 2) static run-start pi_disabled_capabilities & pi_method_scope.ceiling(..., through_event=cur_seq),
+        # 3) capability_views.active_options(..., through_event=cur_seq) (PINNED <= cur_seq, bound options only),
+        # 4) intent.active_items_as_of(..., cur_seq, intent.BAN_TYPES) (local v6.intent.changed / intent.committed <= cur_seq).
         cv_row = conn.execute(
             "SELECT payload_json FROM events WHERE run_id=? AND kind=? AND event_id<=? "
             "ORDER BY event_id DESC LIMIT 1",
@@ -293,24 +293,17 @@ def build_summary(
                 (run_id, capability_views.EVENT, int(cur_seq), int(cur_seq)),
             )
         }
-        static_pi_dis = set(pi_method_scope.pi_disabled_capabilities(conn, run_id))
-        pi_ev_row = conn.execute(
-            "SELECT payload_json FROM events WHERE run_id=? AND kind=? AND event_id<=? "
-            "ORDER BY event_id DESC LIMIT 1",
-            (run_id, pi_method_scope.EVENT, int(cur_seq)),
-        ).fetchone()
-        allowed_at_cur = None
-        if pi_ev_row is not None:
-            try:
-                pi_doc = json.loads(pi_ev_row[0] or "{}")
-                if isinstance(pi_doc, dict) and isinstance(pi_doc.get("allowed_methods"), list):
-                    allowed_at_cur = set(pi_doc["allowed_methods"])
-            except Exception:
-                allowed_at_cur = None
+        brief_gv = brief.get("goal_version") if isinstance(brief, dict) else None
+        static_pi_dis = pi_method_scope.pi_disabled_capabilities(conn, run_id)
+        allowed_at_cur = pi_method_scope.ceiling(
+            conn, run_id, through_event=int(cur_seq), goal_version=brief_gv,
+        )
         as_of_bans = intent.active_items_as_of(conn, run_id, int(cur_seq), intent.BAN_TYPES)
 
         def _as_of_banned(cap: str) -> bool:
-            if cap in static_pi_dis or (allowed_at_cur is not None and cap not in allowed_at_cur):
+            if pi_method_scope._matches_disabled(cap, static_pi_dis):
+                return True
+            if allowed_at_cur is not None and cap not in allowed_at_cur:
                 return True
             if "@" not in cap:
                 return any(cap in (r["value"].get("forbidden_capabilities") or ()) for r in as_of_bans.values())
@@ -323,7 +316,9 @@ def build_summary(
             and row.get("capability_version") in as_of_enabled
             and as_of_pins.get(row["capability_version"]) == row.get("portable_sha256")
         ]
-        raw_options = capability_views.bound_options(conn, run_id, inputs)
+        raw_options = capability_views.active_options(
+            conn, run_id, inputs, through_event=int(cur_seq), goal_version=brief_gv,
+        )
         as_of_selectable = {
             c: pin for c, pin in raw_options.items()
             if c not in as_of_enabled and c not in as_of_disabled and not _as_of_banned(c)
@@ -375,22 +370,6 @@ def build_summary(
                 options_override=as_of_selectable if is_historical else None,
             )
         )
-        if is_historical and scope_info is not None:
-            as_of_en = scope_info["enabled"]
-            as_of_dis = scope_info["disabled"]
-            as_of_sel = scope_info["selectable"]
-            adjusted_rows = []
-            for r in method_rows:
-                ref = r["reference"]
-                if ref in as_of_en:
-                    adjusted_rows.append({**r, "status": "available", "execution_granted": True})
-                elif ref in as_of_dis or scope_info["is_banned"](ref):
-                    adjusted_rows.append({**r, "status": "disabled", "execution_granted": False})
-                elif ref in as_of_sel:
-                    adjusted_rows.append({**r, "status": "selectable", "execution_granted": False})
-                else:
-                    adjusted_rows.append({**r, "execution_granted": False})
-            method_rows = adjusted_rows
     envs: dict[str, Any] = {}
     installed_methods = {m["capability_version"] for m in snap.methods}
     authorized_rows = [
@@ -598,24 +577,9 @@ def build_summary(
                 final_states.pop(cap, None)
                 final_states[cap] = "disabled"
         if is_historical:
-            # Static run-start PI disables (immutable from Run admission) only; never apply
-            # live scope_info or post-cur_seq PI method-scope events.
-            disabled_pi = set(pi_method_scope.pi_disabled_capabilities(conn, run_id))
-            pi_ev = conn.execute(
-                "SELECT payload_json FROM events WHERE run_id=? AND kind=? AND event_id<=? "
-                "ORDER BY event_id DESC LIMIT 1",
-                (run_id, pi_method_scope.EVENT, int(cur_seq)),
-            ).fetchone()
-            allowed_at_cur = None
-            if pi_ev is not None:
-                try:
-                    pi_doc = json.loads(pi_ev[0] or "{}")
-                    if isinstance(pi_doc, dict) and isinstance(pi_doc.get("allowed_methods"), list):
-                        allowed_at_cur = set(pi_doc["allowed_methods"])
-                except Exception:
-                    allowed_at_cur = None
+            disabled_pi = set(static_pi_dis)
             for cap in list(final_states):
-                if cap in disabled_pi or (allowed_at_cur is not None and cap not in allowed_at_cur):
+                if _as_of_banned(cap):
                     final_states[cap] = "pi_disabled"
         else:
             disabled_pi = set(pi_method_scope.pi_disabled_capabilities(conn, run_id))

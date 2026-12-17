@@ -176,18 +176,33 @@ def _has_working_plan_table(conn):
     ).fetchone() is not None
 
 
-def _state(conn, run_id):
-    row = conn.execute(
-        """SELECT g.goal, g.goal_version, json_extract(r.inputs_json,'$.inputs.pi_method_groups') groups,
-                  json_extract(r.inputs_json,'$.inputs.method_scope_policy') scope_policy,
-                  json_extract(r.inputs_json,'$.inputs.p0_spec.method_scope_policy') spec_policy,
-                  json_extract(r.inputs_json,'$.inputs.pi_disabled_capabilities') pi_disabled,
-                  json_extract(r.inputs_json,'$.inputs.p0_spec.disabled_capabilities') spec_disabled,
-                  json_extract(r.inputs_json,'$.inputs.p0_spec.paused_capabilities') spec_paused,
-                  (SELECT e.payload_json FROM events e WHERE e.run_id=g.run_id AND e.kind=?
-                   ORDER BY e.event_id DESC LIMIT 1) record
-           FROM v6_goals g JOIN runs r USING(run_id) WHERE g.run_id=?""", (EVENT, run_id)
-    ).fetchone()
+def _state(conn, run_id, *, through_event=None):
+    if through_event is not None:
+        row = conn.execute(
+            """SELECT g.goal, g.goal_version, json_extract(r.inputs_json,'$.inputs.pi_method_groups') groups,
+                      json_extract(r.inputs_json,'$.inputs.method_scope_policy') scope_policy,
+                      json_extract(r.inputs_json,'$.inputs.p0_spec.method_scope_policy') spec_policy,
+                      json_extract(r.inputs_json,'$.inputs.pi_disabled_capabilities') pi_disabled,
+                      json_extract(r.inputs_json,'$.inputs.p0_spec.disabled_capabilities') spec_disabled,
+                      json_extract(r.inputs_json,'$.inputs.p0_spec.paused_capabilities') spec_paused,
+                      (SELECT e.payload_json FROM events e WHERE e.run_id=g.run_id AND e.kind=?
+                       AND e.event_id<=? ORDER BY e.event_id DESC LIMIT 1) record
+               FROM v6_goals g JOIN runs r USING(run_id) WHERE g.run_id=?""",
+            (EVENT, int(through_event), run_id),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            """SELECT g.goal, g.goal_version, json_extract(r.inputs_json,'$.inputs.pi_method_groups') groups,
+                      json_extract(r.inputs_json,'$.inputs.method_scope_policy') scope_policy,
+                      json_extract(r.inputs_json,'$.inputs.p0_spec.method_scope_policy') spec_policy,
+                      json_extract(r.inputs_json,'$.inputs.pi_disabled_capabilities') pi_disabled,
+                      json_extract(r.inputs_json,'$.inputs.p0_spec.disabled_capabilities') spec_disabled,
+                      json_extract(r.inputs_json,'$.inputs.p0_spec.paused_capabilities') spec_paused,
+                      (SELECT e.payload_json FROM events e WHERE e.run_id=g.run_id AND e.kind=?
+                       ORDER BY e.event_id DESC LIMIT 1) record
+               FROM v6_goals g JOIN runs r USING(run_id) WHERE g.run_id=?""",
+            (EVENT, run_id),
+        ).fetchone()
     if row is None or row["groups"] is None:
         return None
     return row, json.loads(row["groups"]), json.loads(row["record"]) if row["record"] else {}
@@ -377,8 +392,8 @@ def advisory_for_capabilities(conn, run_id, capabilities):
     return advisories
 
 
-def ceiling(conn, run_id):
-    state = _state(conn, run_id)
+def ceiling(conn, run_id, *, through_event=None, goal_version=None):
+    state = _state(conn, run_id, through_event=through_event)
     if state is None:
         disabled = pi_disabled_capabilities(conn, run_id)
         return None if not disabled else None
@@ -390,7 +405,8 @@ def ceiling(conn, run_id):
         if not disabled:
             return universe
         return {ref for ref in universe if not _matches_disabled(ref, disabled)}
-    return set(last["allowed_methods"]) if row["goal_version"] == last.get("goal_version") else set()
+    effective_gv = row["goal_version"] if goal_version is None else goal_version
+    return set(last["allowed_methods"]) if effective_gv == last.get("goal_version") else set()
 
 
 def guidance(conn, run_id):

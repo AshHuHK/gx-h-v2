@@ -1542,6 +1542,243 @@ class Step10Batch1AcceptanceTests(unittest.TestCase):
                     )
                     self.assertIn(shipped.GRID, [m["ref"] for m in cs_live_after_revoke["top_ready_methods"]])
 
+                # 4d) Codex R02 §1 + Claude R02 §4: unbound prospective options, mismatched provider/provider_digest,
+                #     positive matching control, and future PINNED event must NEVER leak across historical cursor!
+                from gx_core.p0 import v62_catalog as _v62_cat
+                grid_installed_card = next(
+                    (m for m in catalog_index.installed_methods(registered_only=False)
+                     if m.get("capability_version") == shipped.GRID),
+                    None,
+                )
+                grid_cases = [
+                    ("unbound_prospective", [{"method": shipped.GRID, "provider": "org.gx.pending-grid@1.0.0"}], 1, False),
+                    (
+                        "mismatched_provider_digest",
+                        [{
+                            "method": shipped.GRID,
+                            "provider": "org.gx.pending-grid@1.0.0",
+                            "digest": shipped.pin(shipped.GRID),
+                            "provider_digest": "0" * 64,
+                        }],
+                        1,
+                        False,
+                    ),
+                    ("matching_digest_positive", [{"method": shipped.GRID, "digest": shipped.pin(shipped.GRID)}], 2, True),
+                ]
+                for case_name, cap_opts, exp_auth, exp_grid in grid_cases:
+                    with tempfile.TemporaryDirectory() as td_opt:
+                        opt_work = Path(td_opt) / case_name
+                        opt_mat = Path(td_opt) / "grid.json"
+                        opt_mat.write_text(json.dumps({"rows": [{"x": 1, "y": 2}]}), encoding="utf-8")
+                        with ResearchStudy(
+                            opt_work,
+                            spec_updates={
+                                "research_effort": "medium",
+                                "capabilities": [shipped.ARTIFACT_ANALYSIS],
+                                "capability_options": cap_opts,
+                                "input_files": [{"role": "grid", "path": str(opt_mat)}],
+                            },
+                        ) as opt_s:
+                            opt_brief = opt_s.brief(opt_s.lead)
+                            opt_inputs = _v62_cat._inputs(opt_s.conn, opt_s.run_id)
+                            opt_tools = v6_native.lead_tool_names(opt_brief, conn=opt_s.conn, run_id=opt_s.run_id)
+                            ev_prev = opt_s.conn.execute(
+                                "SELECT MAX(event_id) FROM events WHERE run_id=?", (opt_s.run_id,)
+                            ).fetchone()[0]
+                            opt_s.call(opt_s.lead, v62_native.QUERY, {"kind": "method", "reference": shipped.GRID}, "q-a")
+                            ev_cur = opt_s.conn.execute(
+                                "SELECT MAX(event_id) FROM events WHERE run_id=?", (opt_s.run_id,)
+                            ).fetchone()[0]
+                            prev_b = dict(opt_brief, snapshot_head_seq=ev_prev)
+                            cur_b = dict(opt_brief, snapshot_head_seq=ev_cur)
+                            # Live at cur == live_head
+                            cs_live = capability_summary.build_summary(
+                                opt_s.conn, opt_s.run_id, cur_b, opt_inputs,
+                                scope="run", previous_brief=prev_b, available_tools=opt_tools,
+                            )
+                            self.assertEqual(cs_live["counts"]["authorized"], exp_auth, f"{case_name} live: {cs_live}")
+                            self.assertEqual(
+                                any(m["ref"] == shipped.GRID for m in cs_live["top_ready_methods"]),
+                                exp_grid,
+                                f"{case_name} live grid: {cs_live}",
+                            )
+                            # Advance live_head via an unrelated catalog query (zero auth changes) and rebuild (ev_prev, ev_cur]
+                            opt_s.call(opt_s.lead, v62_native.QUERY, {"kind": "method", "reference": shipped.ARTIFACT_ANALYSIS}, "q-post")
+                            ev_after = opt_s.conn.execute(
+                                "SELECT MAX(event_id) FROM events WHERE run_id=?", (opt_s.run_id,)
+                            ).fetchone()[0]
+                            self.assertGreater(ev_after, ev_cur)
+                            cs_hist = capability_summary.build_summary(
+                                opt_s.conn, opt_s.run_id, cur_b, opt_inputs,
+                                scope="run", previous_brief=prev_b, available_tools=opt_tools,
+                            )
+                            self.assertEqual(cs_hist["counts"]["authorized"], exp_auth, f"{case_name} hist: {cs_hist}")
+                            self.assertEqual(
+                                any(m["ref"] == shipped.GRID for m in cs_hist["top_ready_methods"]),
+                                exp_grid,
+                                f"{case_name} hist grid: {cs_hist}",
+                            )
+                            # Claude R02 §4: verify future PINNED event after ev_cur does not leak into historical cur_seq!
+                            if case_name == "unbound_prospective" and grid_installed_card is not None:
+                                future_pin = capability_views.catalog_pin(grid_installed_card)
+                                with store.transaction(opt_s.conn):
+                                    capability_views.save_pins(opt_s.conn, opt_s.run_id, [future_pin])
+                                cs_hist_after_pin = capability_summary.build_summary(
+                                    opt_s.conn, opt_s.run_id, cur_b, opt_inputs,
+                                    scope="run", previous_brief=prev_b, available_tools=opt_tools,
+                                )
+                                self.assertEqual(cs_hist_after_pin["counts"]["authorized"], 1, f"future PINNED leaked: {cs_hist_after_pin}")
+                                self.assertNotIn(shipped.GRID, [m["ref"] for m in cs_hist_after_pin["top_ready_methods"]])
+                                cs_live_after_pin = capability_summary.build_summary(
+                                    opt_s.conn, opt_s.run_id, opt_brief, opt_inputs,
+                                    scope="run", previous_brief=None, available_tools=opt_tools,
+                                )
+                                self.assertEqual(cs_live_after_pin["counts"]["authorized"], 2, f"live after PINNED: {cs_live_after_pin}")
+
+                # 4e) Codex R02 §2: shared workspace cross-run ban/revoke/re-ban bidirectional replay + inherited ban
+                with tempfile.TemporaryDirectory() as td_ws:
+                    ws_work = Path(td_ws) / "ws_shared"
+                    ws_work.mkdir(parents=True, exist_ok=True)
+                    ws_state = ws_work / "state"
+                    ws_mat = Path(td_ws) / "grid.json"
+                    ws_mat.write_text(json.dumps({"rows": [{"x": 1, "y": 2}]}), encoding="utf-8")
+                    run_budget = {
+                        "job_submissions": 20, "worker_tasks": 48, "cpu_seconds": 1200,
+                        "api_calls": 48, "tokens": 120000, "gpu_jobs": 0, "gpu_minutes": 0, "wall_hours": 2,
+                    }
+                    ws_budget = {k: v * 4 for k, v in run_budget.items()}
+                    base_ws_spec = {
+                        "research_effort": "medium",
+                        "capabilities": [shipped.ARTIFACT_ANALYSIS, shipped.GRID],
+                        "input_files": [{"role": "grid", "path": str(ws_mat)}],
+                        "run_budget": run_budget,
+                        "workspace_budget": ws_budget,
+                        "turn_token_budget": 1000,
+                    }
+
+                    def _start_ws_run(run_key: str, goal_text: str, spec_override: dict | None = None) -> str:
+                        cfg_p = ws_work / f"goal_{run_key}.json"
+                        cfg_p.write_text(json.dumps({**base_ws_spec, **(spec_override or {})}), encoding="utf-8")
+                        res = subprocess.run(
+                            [
+                                sys.executable, "-B", str(REPO_ROOT / "bin/gx-p0"), "research",
+                                "--state", str(ws_state),
+                                "--goal", goal_text,
+                                "--goal-config", str(cfg_p),
+                                "--run-key", run_key,
+                                "--timeout", "0.001",
+                            ],
+                            env={**os.environ, "GX_CODEX_OFFLINE": "1"},
+                            text=True, capture_output=True, timeout=30,
+                        )
+                        self.assertIn(res.returncode, {0, 75}, f"{run_key} start failed: {res.stderr} {res.stdout}")
+                        out = json.loads(res.stdout)
+                        self.assertEqual(out.get("goal_status"), "OPEN")
+                        return out["run_id"]
+
+                    shared_goal = "Shared workspace research goal"
+                    run_a = _start_ws_run("ws-run-a", shared_goal)
+                    run_b = _start_ws_run("ws-run-b", shared_goal)
+                    self.assertNotEqual(run_a, run_b)
+
+                    ws_conn = store.open_store(ws_state / "gx.db")
+                    try:
+                        b_task = ws_conn.execute(
+                            "SELECT context_ref FROM v6_decision_tasks WHERE run_id=? AND scope='run' ORDER BY rowid DESC LIMIT 1",
+                            (run_b,),
+                        ).fetchone()
+                        self.assertIsNotNone(b_task)
+                        b_ctx = ws_conn.execute(
+                            "SELECT snapshot_json FROM research_contexts WHERE context_ref=?",
+                            (b_task["context_ref"],),
+                        ).fetchone()
+                        b_brief_orig = json.loads(b_ctx["snapshot_json"])
+                        b_inputs = _v62_cat._inputs(ws_conn, run_b)
+                        b_tools = v6_native.lead_tool_names(b_brief_orig, conn=ws_conn, run_id=run_b)
+
+                        from gx_core.p0 import intent_text as _it, operator as _op
+                        def _ws_commit_on_a(mid_key: str, exp_ver: int, val):
+                            act = {"kind": "change", "items": [{"item_id": "ws_ban_grid", "item_type": "method_ban", "expected_version": exp_ver, "value": val}]}
+                            res = _op.submit(_op.local_context(ws_conn), run_a, act, mid_key)["result"]
+                            if isinstance(res, dict) and res.get("status") == "awaiting_confirmation":
+                                _it.mark_displayed_together(ws_conn, [(mid_key, res)])
+                                conf = {"kind": "confirm", "change_id": res["change_id"], "preview_sha256": res["preview_sha256"]}
+                                if res.get("required_confirmation"):
+                                    conf["acknowledge_consequences"] = res["required_confirmation"]["acknowledge_consequences"]
+                                res = _op.submit(_op.local_context(ws_conn), run_a, conf, f"{mid_key}-ok")["result"]
+                            self.assertEqual(res["status"], "committed")
+                            b_head = ws_conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=?", (run_b,)).fetchone()[0]
+                            a_head = ws_conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=?", (run_a,)).fetchone()[0]
+                            return b_head, a_head
+
+                        def _b_grid_entry(seq: int) -> str | None:
+                            cs = capability_summary.build_summary(
+                                ws_conn, run_b, dict(b_brief_orig, snapshot_head_seq=seq), b_inputs,
+                                scope="run", previous_brief=b_brief_orig, available_tools=b_tools,
+                            )
+                            card = next((m for m in cs["top_ready_methods"] if m["ref"] == shipped.GRID), None)
+                            return card.get("entry") if isinstance(card, dict) else None
+
+                        # Step 1: Ban GRID on A -> propagated to B (B's v6.intent.changed < A's intent.committed!)
+                        ev_b_ban, ev_a_ban = _ws_commit_on_a("ws-ban-1", 0, {"forbidden_capabilities": [shipped.GRID]})
+                        self.assertLess(ev_b_ban, ev_a_ban, "Expected B's v6.intent.changed to precede A's intent.committed")
+                        self.assertIsNone(_b_grid_entry(ev_b_ban), "B live at ban snapshot must exclude GRID")
+
+                        # Open sibling Run C WHILE ban v1 is active (inherits v1 without local v6.intent.changed!)
+                        run_c = _start_ws_run(
+                            "ws-run-c",
+                            shared_goal,
+                            {
+                                "capabilities": [shipped.ARTIFACT_ANALYSIS],
+                                "capability_options": [{"method": shipped.GRID, "digest": shipped.pin(shipped.GRID)}],
+                            },
+                        )
+                        c_task = ws_conn.execute(
+                            "SELECT context_ref FROM v6_decision_tasks WHERE run_id=? AND scope='run' ORDER BY rowid DESC LIMIT 1",
+                            (run_c,),
+                        ).fetchone()
+                        self.assertIsNotNone(c_task)
+                        c_ctx = ws_conn.execute(
+                            "SELECT snapshot_json FROM research_contexts WHERE context_ref=?",
+                            (c_task["context_ref"],),
+                        ).fetchone()
+                        c_brief_orig = json.loads(c_ctx["snapshot_json"])
+                        c_inputs = _v62_cat._inputs(ws_conn, run_c)
+                        c_tools = v6_native.lead_tool_names(c_brief_orig, conn=ws_conn, run_id=run_c)
+                        ev_c_init = ws_conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=?", (run_c,)).fetchone()[0]
+
+                        # Step 2: Revoke ban on A -> propagated to B and C
+                        ev_b_revoke, ev_a_revoke = _ws_commit_on_a("ws-ban-2-revoke", 1, None)
+                        self.assertLess(ev_b_revoke, ev_a_revoke)
+                        # B live at revoke has GRID/add_node, AND historical rebuild at ev_b_ban STILL excludes GRID!
+                        self.assertEqual(_b_grid_entry(ev_b_revoke), "add_node")
+                        self.assertIsNone(_b_grid_entry(ev_b_ban), "Codex R02 §2: revoke leaked into B's earlier ban snapshot!")
+                        # C historical rebuild at ev_c_init (inherited ban) STILL excludes GRID after revoke,
+                        # whereas C live AFTER revoke sees GRID become selectable (authorized=2)!
+                        cs_c_hist = capability_summary.build_summary(
+                            ws_conn, run_c, dict(c_brief_orig, snapshot_head_seq=ev_c_init), c_inputs,
+                            scope="run", previous_brief=c_brief_orig, available_tools=c_tools,
+                        )
+                        self.assertNotIn(shipped.GRID, [m["ref"] for m in cs_c_hist["top_ready_methods"]])
+                        self.assertEqual(cs_c_hist["counts"]["authorized"], 1)
+                        cs_c_live = capability_summary.build_summary(
+                            ws_conn, run_c, c_brief_orig, c_inputs,
+                            scope="run", previous_brief=None, available_tools=c_tools,
+                        )
+                        self.assertIn(shipped.GRID, [m["ref"] for m in cs_c_live["top_ready_methods"]])
+                        self.assertEqual(cs_c_live["counts"]["authorized"], 2)
+
+                        # Step 3: Re-ban on A -> propagated to B
+                        ev_b_reban, ev_a_reban = _ws_commit_on_a("ws-ban-3-reban", 2, {"forbidden_capabilities": [shipped.GRID]})
+                        self.assertLess(ev_b_reban, ev_a_reban)
+                        # B live at reban excludes GRID; historical rebuild at ev_b_revoke STILL has GRID/add_node;
+                        # historical rebuild at ev_b_ban STILL excludes GRID!
+                        self.assertIsNone(_b_grid_entry(ev_b_reban))
+                        self.assertEqual(_b_grid_entry(ev_b_revoke), "add_node", "Codex R02 §2: re-ban erased B's revoke snapshot!")
+                        self.assertIsNone(_b_grid_entry(ev_b_ban))
+                    finally:
+                        ws_conn.close()
+
                 # 5) Subagent tool intersection with parent bound tools (Codex Q2)
                 parent_narrow = dict(s_ext.roots._binding(s_ext.lead.thread))
                 parent_narrow["tool_names_json"] = json.dumps(["gx_read_artifact", "gx_task_context"])

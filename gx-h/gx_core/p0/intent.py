@@ -83,23 +83,36 @@ current_items = active_items
 
 
 def active_items_as_of(conn, run_id, through_event, item_types=None):
-    """Return active intent items strictly as of event_id <= through_event (zero future leakage)."""
+    """Return active intent items strictly as of event_id <= through_event (zero future leakage).
+
+    For versions delivered to this Run via ``v6.intent.changed`` (including workspace-propagated
+    changes whose originating Run's ``intent.committed`` has a strictly higher ``event_id``),
+    visibility is bounded by this Run's own ``v6.intent.changed`` ``event_id``. For versions
+    without a local ``v6.intent.changed`` (initial bootstrap, workspace inheritance at Run start,
+    or non-v6 Runs), visibility falls back to ``intent.committed`` ``event_id <= through_event``.
+    """
     if through_event is None:
         return active_items(conn, run_id, item_types)
     cutoff = int(through_event)
-    sql = """SELECT v.* FROM p0_intent_versions v
-             WHERE v.run_id=?
-               AND (
-                   v.change_id IS NULL
-                   OR NOT EXISTS (
-                       SELECT 1 FROM events e WHERE e.kind='intent.committed' AND e.subject_id=v.change_id
-                   )
-                   OR EXISTS (
-                       SELECT 1 FROM events e
-                       WHERE e.kind='intent.committed' AND e.subject_id=v.change_id AND e.event_id<=?
-                   )
-               )"""
-    params = [run_id, cutoff]
+    local_changed: dict[tuple[str, int], int] = {}
+    for ev_id, payload_json in conn.execute(
+        "SELECT event_id, payload_json FROM events WHERE run_id=? AND kind='v6.intent.changed' "
+        "ORDER BY event_id ASC",
+        (run_id,),
+    ):
+        try:
+            payload = json.loads(payload_json or "{}")
+        except Exception:
+            continue
+        for entry in payload.get("items") or ():
+            if isinstance(entry, dict) and entry.get("item_id") is not None and entry.get("version") is not None:
+                local_changed.setdefault((str(entry["item_id"]), int(entry["version"])), int(ev_id))
+    sql = """SELECT v.*,
+                    (SELECT MIN(e.event_id) FROM events e
+                     WHERE e.kind='intent.committed' AND e.subject_id=v.change_id) AS committed_event_id
+             FROM p0_intent_versions v
+             WHERE v.run_id=?"""
+    params = [run_id]
     if item_types is not None:
         types = [item_types] if isinstance(item_types, str) else list(item_types)
         if not types:
@@ -108,7 +121,14 @@ def active_items_as_of(conn, run_id, through_event, item_types=None):
         params.extend(types)
     latest_by_item = {}
     for row in conn.execute(sql + " ORDER BY v.item_id, v.version ASC", params):
-        latest_by_item[row["item_id"]] = row
+        key = (row["item_id"], int(row["version"]))
+        if key in local_changed:
+            visible = local_changed[key] <= cutoff
+        else:
+            committed_ev = row["committed_event_id"]
+            visible = row["change_id"] is None or committed_ev is None or int(committed_ev) <= cutoff
+        if visible:
+            latest_by_item[row["item_id"]] = row
     return {
         item_id: _item(row)
         for item_id, row in latest_by_item.items()

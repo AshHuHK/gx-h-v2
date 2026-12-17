@@ -90,16 +90,26 @@ def goal_options(inputs):
     return options(inputs.get("method_scope", inputs.get("p0_spec", {})))
 
 
-def _saved_pins(conn, rid):
-    return {row[0]:json.loads(row[1]) for row in conn.execute(
-        "SELECT subject_id,payload_json FROM events WHERE run_id=? AND kind=?", (rid, PINNED))}
+def _saved_pins(conn, rid, *, through_event=None):
+    if through_event is not None:
+        rows = conn.execute(
+            "SELECT subject_id,payload_json FROM events WHERE run_id=? AND kind=? AND event_id<=? "
+            "ORDER BY event_id ASC",
+            (rid, PINNED, int(through_event)),
+        )
+    else:
+        rows = conn.execute(
+            "SELECT subject_id,payload_json FROM events WHERE run_id=? AND kind=? ORDER BY event_id ASC",
+            (rid, PINNED),
+        )
+    return {row[0]: json.loads(row[1]) for row in rows}
 
 
-def bound_options(conn, rid, inputs):
+def bound_options(conn, rid, inputs, *, through_event=None):
     """Overlay the first verified installation on the operator's prospective choices."""
     choices = goal_options(inputs)
     if any("digest" not in choice for choice in choices.values()):
-        choices.update(_saved_pins(conn, rid))
+        choices.update(_saved_pins(conn, rid, through_event=through_event))
     return choices
 
 
@@ -145,10 +155,10 @@ def save_pins(conn, rid, pins):
                            subject_id=ref, payload=pin)
 
 
-def active_options(conn, rid, inputs):
+def active_options(conn, rid, inputs, *, through_event=None, goal_version=None):
     from . import pi_method_scope
-    choices = bound_options(conn, rid, inputs)
-    allowed = pi_method_scope.ceiling(conn, rid)
+    choices = bound_options(conn, rid, inputs, through_event=through_event)
+    allowed = pi_method_scope.ceiling(conn, rid, through_event=through_event, goal_version=goal_version)
     return {ref: pin for ref, pin in choices.items() if "digest" in pin and (allowed is None or ref in allowed)}
 
 

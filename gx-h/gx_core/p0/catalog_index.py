@@ -1601,7 +1601,11 @@ def _project_entry_action(
                 "action": "read_only",
                 "reason": _unbound_reason(),
             }
-        if cap in scope_info["selectable"] and row.get("installation_status", "installed") == "installed":
+        if (
+            cap in scope_info["selectable"]
+            and status == "selectable"
+            and row.get("installation_status", "installed") == "installed"
+        ):
             if modern and can_decide:
                 return {
                     "plugin_category": plugin_cat,

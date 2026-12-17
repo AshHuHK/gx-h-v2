@@ -153,6 +153,22 @@ def package_taxonomy_problems(loaded_pkg: Any, *, strict_method_keys: bool = Fal
                     problems.append(f"{label}: catalog_taxonomy.json methods[{cap_ref!r}].{tag_key} must be list[str]")
         if strict_method_keys:
             problems.extend(package_taxonomy_warnings(loaded_pkg))
+    from ..capabilities import contract as capability_contract
+    for ref in loaded_pkg.contributions.capabilities:
+        if "@" in ref and "/" not in ref:
+            continue
+        try:
+            doc = json.loads(loaded_pkg.read_file(ref).decode("utf-8"))
+            m = doc.get("manifest") if isinstance(doc, Mapping) else None
+            if isinstance(m, Mapping):
+                cap = f"{m['capability_id']}@{m['version']}"
+                gm = loaded_pkg.contributions.goal_methods.get(cap)
+                if gm and gm.project is not None and capability_contract.manifest_summary_projection(m) is not None:
+                    problems.append(
+                        f"{label}: {cap} cannot declare both goal_methods.project() and manifest summary_projection"
+                    )
+        except Exception:
+            pass
     return problems
 
 

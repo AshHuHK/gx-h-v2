@@ -1357,7 +1357,7 @@ def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None, pr
                 "views", "plugin_category", "taxonomy_paths", "object_tags", "resource_form",
                 "implementation_mode", "step_purposes", "produces", "acts_on",
                 "taxonomy_source", "input_slot_specs", "input_object_types", "grouped_item_object_type",
-                "grouped_inputs", "default_route",
+                "grouped_inputs", "parameter_specs", "default_route",
                 "selection_weight", "selection_tier", "optional_input_roles",
                 "eval_card", "workflow_card",
             ):
@@ -2096,6 +2096,12 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             slot_specs = row.get("input_slot_specs") or []
             opt_set = {s["role"] for s in slot_specs if isinstance(s, dict) and s.get("optional")}
             p_defaults = dict(spec.get("parameter_defaults") or {}) if isinstance(spec, dict) else {}
+            if not p_defaults and isinstance(spec, dict) and isinstance(spec.get("parameter_specs"), dict):
+                p_defaults = {
+                    k: v["default"]
+                    for k, v in spec["parameter_specs"].items()
+                    if isinstance(v, dict) and "default" in v
+                }
             refs = {role: f"<{'optional_' if role in opt_set else ''}artifact_ref:{role}>" for role in roles}
             grouped = row.get("grouped_inputs") if isinstance(row.get("grouped_inputs"), dict) else None
             if grouped:
@@ -2132,6 +2138,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         for k in (
             "views", "plugin_category", "plugin_category_zh", "taxonomy_paths", "object_tags", "produces", "acts_on",
             "input_slot_specs", "input_object_types", "grouped_item_object_type", "grouped_inputs",
+            "parameter_specs",
             "resource_form", "implementation_mode", "step_purposes",
             "executable_workflow", "linked_knowledge", "runnable_entry", "entry_action",
             "selection_weight", "selection_tier", "default_route", "eval_card", "workflow_card",

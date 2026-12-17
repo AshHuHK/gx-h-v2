@@ -76,6 +76,7 @@ def card_from_bundle(bundle, pin, *, capability_version=None, metric_contract=Fa
         "inputs": manifest.ordered_input_roles(method),
         "outputs": capability_contract.project_manifest_outputs(method),
         "limitations": method.get("limitations"),
+        **({"parameter_defaults": dict(method["parameter_defaults"])} if method.get("parameter_defaults") else {}),
         **manifest.cost_card(method["resources"]),
     }, metric_contract=metric_contract)
 
@@ -332,6 +333,9 @@ def _public_card(row, *, metric_contract=False):
         card["input_object_types"] = in_types
     if grouped_ot is not None:
         card["grouped_item_object_type"] = grouped_ot
+    param_sig = capability_contract.project_parameter_specs(row)
+    if param_sig:
+        card["parameter_specs"] = param_sig
     out_types = capability_contract.manifest_output_object_types(row)
     raw_outputs = row.get("outputs") or ()
     # Compiled outputs take authoritative precedence over any legacy/custom output_summary.

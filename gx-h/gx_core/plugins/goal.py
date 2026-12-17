@@ -227,6 +227,11 @@ def for_start(ctx, requested, references, *, module_catalog=None, required_provi
             descriptor["input_object_types"] = in_types
         if grouped_ot is not None:
             descriptor["grouped_item_object_type"] = grouped_ot
+        param_sig = capability_contract.project_parameter_specs(method)
+        if param_sig:
+            descriptor["parameter_specs"] = param_sig
+            if method.get("parameter_defaults"):
+                descriptor["parameter_defaults"] = dict(method["parameter_defaults"])
         if method.get("applicable_domain"):
             descriptor["applicable_domain"] = method["applicable_domain"]
         if module_catalog:

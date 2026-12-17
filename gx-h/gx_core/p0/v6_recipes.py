@@ -1194,6 +1194,11 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
                 cons_rec = {"step": step["slot"], "capability": cap, "role": role_r}
                 if cons_rec not in cons_list:
                     cons_list.append(cons_rec)
+        if step_manifest is not None and capability_contract.manifest_parameter_specs(step_manifest) is not None:
+            capability_contract.validate_declared_parameters(
+                step_manifest,
+                capabilities.effective_parameters(step_manifest, step["parameters"]),
+            )
         # Reuse the consuming method's existing provider.validate hook on bound external inputs
         # (both already-activated AND authorized selectable methods via read-only preview binding;
         # tracks coverage per consumer edge so one validated step never masks another unvalidated step).

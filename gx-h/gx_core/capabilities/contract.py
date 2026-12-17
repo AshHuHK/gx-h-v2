@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+import math
 import re
 from typing import Any
 
@@ -27,8 +28,15 @@ CONTRACT_RESERVED_KEYS: frozenset[str] = frozenset({
     "limitations",
     "applicable_domain",
     "parameter_defaults",
+    "parameter_specs",
     "input_slot_specs",
     "grouped_inputs",
+})
+
+PARAM_SPEC_TYPES: frozenset[str] = frozenset({"str", "int", "float"})
+_PARAM_SPEC_FIELDS: frozenset[str] = frozenset({"type", "choices", "min", "max", "description"})
+_SUMMARY_PROJECTION_FIELDS: frozenset[str] = frozenset({
+    "match_schema_prefix", "copy_keys", "pluck_lists", "first_item_fields", "static_fields",
 })
 
 # Domain-agnostic object_type syntax: `<namespace>.<name>/<major>` (e.g. `meter.time_series/1`).
@@ -440,6 +448,131 @@ def manifest_verifier_decl(method_manifest: Mapping[str, Any]) -> dict[str, str 
     return None
 
 
+def manifest_parameter_specs(method_manifest: Mapping[str, Any]) -> dict[str, dict[str, Any]] | None:
+    raw = manifest_contract_decl(method_manifest).get("parameter_specs") if isinstance(method_manifest, Mapping) else None
+    return dict(raw) if isinstance(raw, Mapping) else None
+
+
+def manifest_summary_projection(method_manifest: Mapping[str, Any]) -> dict[str, Any] | None:
+    raw = manifest_contract_decl(method_manifest).get("summary_projection") if isinstance(method_manifest, Mapping) else None
+    return dict(raw) if isinstance(raw, Mapping) else None
+
+
+def _is_typed_param_value(ptype: str, value: Any) -> bool:
+    return (
+        (ptype == "str" and type(value) is str)
+        or (ptype == "int" and type(value) is int)
+        or (ptype == "float" and type(value) in (int, float) and math.isfinite(value))
+    )
+
+
+def _choice_matches(ptype: str, value: Any, choice: Any) -> bool:
+    if not (_is_typed_param_value(ptype, value) and _is_typed_param_value(ptype, choice)):
+        return False
+    return float(value) == float(choice) if ptype == "float" else (type(value) is type(choice) and value == choice)
+
+
+def validate_declared_parameters(
+    method_manifest: Mapping[str, Any],
+    supplied: Mapping[str, Any],
+    *,
+    allow_pending_keys: Sequence[str] | frozenset[str] = (),
+) -> None:
+    """Validate effective parameter values against declared parameter_specs (no-op when undeclared)."""
+    specs = manifest_parameter_specs(method_manifest)
+    if not specs:
+        return
+    cap = (
+        manifest_mod.capability_version(method_manifest)
+        if "capability_id" in method_manifest and "version" in method_manifest
+        else str(method_manifest.get("capability_version") or "capability")
+    )
+    if isinstance(method_manifest.get("entry"), Mapping) and isinstance(method_manifest["entry"].get("argv_template"), list):
+        declared = set(manifest_mod.parameter_names(method_manifest))
+        undeclared = sorted(set(supplied) - declared)
+        if undeclared:
+            raise SchemaInvalid(
+                f"parameter(s) {undeclared} are not declared by {cap}; its template declares {sorted(declared)}",
+                details={"reason": "invalid_parameter", "undeclared": undeclared, "declared": sorted(declared), "capability": cap},
+            )
+    pending = frozenset(allow_pending_keys)
+    for pname in sorted(specs):
+        if pname in pending or not isinstance(specs[pname], Mapping):
+            continue
+        pspec = specs[pname]
+        if pname not in supplied:
+            raise SchemaInvalid(
+                f"missing required parameter {pname!r} for {cap}",
+                details={"reason": "invalid_parameter", "parameter": pname, "capability": cap},
+            )
+        val, ptype = supplied[pname], pspec.get("type")
+        if ptype not in PARAM_SPEC_TYPES or not _is_typed_param_value(ptype, val):
+            raise SchemaInvalid(
+                f"parameter {pname!r} for {cap} must be {ptype!r}, got {type(val).__name__}",
+                details={"reason": "invalid_parameter", "parameter": pname, "capability": cap, "expected_type": ptype},
+            )
+        if "choices" in pspec and not any(_choice_matches(ptype, val, c) for c in pspec["choices"]):
+            raise SchemaInvalid(
+                f"parameter {pname!r} for {cap} must be one of {list(pspec['choices'])}, got {val!r}",
+                details={"reason": "invalid_parameter", "parameter": pname, "capability": cap, "choices": list(pspec["choices"])},
+            )
+        if "min" in pspec and val < pspec["min"]:
+            raise SchemaInvalid(
+                f"parameter {pname!r} for {cap} must be >= {pspec['min']}, got {val!r}",
+                details={"reason": "invalid_parameter", "parameter": pname, "capability": cap, "min": pspec["min"]},
+            )
+        if "max" in pspec and val > pspec["max"]:
+            raise SchemaInvalid(
+                f"parameter {pname!r} for {cap} must be <= {pspec['max']}, got {val!r}",
+                details={"reason": "invalid_parameter", "parameter": pname, "capability": cap, "max": pspec["max"]},
+            )
+
+
+def project_parameter_specs(manifest_or_row: Mapping[str, Any]) -> dict[str, dict[str, Any]] | None:
+    """Project stable public parameter signatures (idempotent across _public_card re-reads)."""
+    if not isinstance(manifest_or_row, Mapping):
+        return None
+    specs = manifest_parameter_specs(manifest_or_row)
+    from_manifest = specs is not None
+    source = specs if from_manifest else manifest_or_row.get("parameter_specs")
+    if not isinstance(source, Mapping) or not source:
+        return None
+    defaults = manifest_or_row.get("parameter_defaults") if isinstance(manifest_or_row.get("parameter_defaults"), Mapping) else {}
+    out: dict[str, dict[str, Any]] = {}
+    for pname in sorted(source):
+        ps = source[pname]
+        if not isinstance(ps, Mapping) or ps.get("type") not in PARAM_SPEC_TYPES:
+            continue
+        has_def = (pname in defaults) if from_manifest else ("default" in ps)
+        item: dict[str, Any] = {"type": ps["type"], "required": (not has_def) if from_manifest else bool(ps.get("required", not has_def))}
+        if has_def:
+            item["default"] = defaults[pname] if from_manifest else ps["default"]
+        for k in ("choices", "min", "max", "description"):
+            if k in ps:
+                item[k] = list(ps[k]) if k == "choices" else ps[k]
+        out[pname] = item
+    return out or None
+
+
+def apply_summary_projection(method_manifest: Mapping[str, Any], content: Any) -> Any:
+    """Apply shallow 5-operation declarative JSON summary_projection (pass-through when unmatched)."""
+    proj = manifest_summary_projection(method_manifest)
+    if not proj or not isinstance(content, Mapping):
+        return content
+    prefix = proj.get("match_schema_prefix")
+    if isinstance(prefix, str) and not str(content.get("schema") or "").startswith(prefix):
+        return content
+    out: dict[str, Any] = {k: content.get(k) for k in (proj.get("copy_keys") or ())}
+    for dst, spec in (proj.get("pluck_lists") or {}).items():
+        items = content.get(spec["source"])
+        out[dst] = [it.get(spec["field"]) for it in (items or ()) if isinstance(it, Mapping)] if isinstance(items, list) else []
+    for dst, spec in (proj.get("first_item_fields") or {}).items():
+        items = content.get(spec["source"])
+        out[dst] = items[0].get(spec["field"]) if isinstance(items, list) and items and isinstance(items[0], Mapping) else None
+    out.update(proj.get("static_fields") or {})
+    return out
+
+
 def method_contract_problems(
     document: Mapping[str, Any],
     *,
@@ -480,6 +613,8 @@ def method_contract_problems(
         "verifier",
         "runtime_dependencies",
         "disable_cross_node_reuse",
+        "parameter_specs",
+        "summary_projection",
     }
     for path, block in locations:
         if not isinstance(block, Mapping):
@@ -594,6 +729,67 @@ def method_contract_problems(
                         found.append(
                             f"{path}.runtime_dependencies.source_digest_key: {skey!r} is reserved for host dependency digests"
                         )
+        if "parameter_specs" in block:
+            pspecs = block["parameter_specs"]
+            declared_params = set(manifest_mod.parameter_names(document))
+            defaults_map = document.get("parameter_defaults") if isinstance(document.get("parameter_defaults"), Mapping) else {}
+            if not isinstance(pspecs, Mapping):
+                found.append(f"{path}.parameter_specs: expected an object")
+            else:
+                for pname, pcfg in pspecs.items():
+                    pre_n = len(found)
+                    if not isinstance(pname, str) or pname not in declared_params:
+                        found.append(f"{path}.parameter_specs.{pname}: unknown parameter (not in argv_template)")
+                        continue
+                    if not isinstance(pcfg, Mapping):
+                        found.append(f"{path}.parameter_specs.{pname}: expected an object")
+                        continue
+                    found.extend(f"{path}.parameter_specs.{pname}.{k}: unknown field" for k in sorted(set(pcfg) - _PARAM_SPEC_FIELDS))
+                    ptype = pcfg.get("type")
+                    if ptype not in PARAM_SPEC_TYPES:
+                        found.append(f"{path}.parameter_specs.{pname}.type: must be one of {sorted(PARAM_SPEC_TYPES)}, got {ptype!r}")
+                        continue
+                    for b in ("min", "max"):
+                        if b in pcfg and (ptype not in ("int", "float") or not _is_typed_param_value(ptype, pcfg[b])):
+                            found.append(f"{path}.parameter_specs.{pname}.{b}: invalid {ptype} bound {pcfg[b]!r}")
+                    if "min" in pcfg and "max" in pcfg and len(found) == pre_n and pcfg["min"] > pcfg["max"]:
+                        found.append(f"{path}.parameter_specs.{pname}: min ({pcfg['min']}) > max ({pcfg['max']})")
+                    if "choices" in pcfg:
+                        ch = pcfg["choices"]
+                        if not isinstance(ch, list) or not ch or not all(_is_typed_param_value(ptype, x) for x in ch) or len({(type(x).__name__, x) for x in ch}) != len(ch):
+                            found.append(f"{path}.parameter_specs.{pname}.choices: expected non-empty list of unique {ptype}")
+                        elif len(found) == pre_n and (("min" in pcfg and any(x < pcfg["min"] for x in ch)) or ("max" in pcfg and any(x > pcfg["max"] for x in ch))):
+                            found.append(f"{path}.parameter_specs.{pname}.choices: choice outside [min, max]")
+                    if "description" in pcfg and (type(pcfg["description"]) is not str or not pcfg["description"].strip()):
+                        found.append(f"{path}.parameter_specs.{pname}.description: expected non-empty string")
+                    if pname in defaults_map and len(found) == pre_n:
+                        try:
+                            validate_declared_parameters({"capability_version": "manifest", "applicable_domain": {METHOD_CONTRACT_KEY: {"parameter_specs": {pname: pcfg}}}}, {pname: defaults_map[pname]})
+                        except SchemaInvalid as exc:
+                            found.append(f"{path}.parameter_specs.{pname}: parameter_defaults invalid ({exc.message})")
+        if "summary_projection" in block:
+            sp = block["summary_projection"]
+            if not isinstance(sp, Mapping) or not sp:
+                found.append(f"{path}.summary_projection: expected a non-empty object")
+            else:
+                found.extend(f"{path}.summary_projection.{k}: unknown field" for k in sorted(set(sp) - _SUMMARY_PROJECTION_FIELDS))
+                if "match_schema_prefix" in sp and (type(sp["match_schema_prefix"]) is not str or not sp["match_schema_prefix"].strip()):
+                    found.append(f"{path}.summary_projection.match_schema_prefix: expected non-empty string")
+                if "copy_keys" in sp and (not isinstance(sp["copy_keys"], list) or not all(type(k) is str and k for k in sp["copy_keys"]) or len(sp["copy_keys"]) != len(set(sp["copy_keys"]))):
+                    found.append(f"{path}.summary_projection.copy_keys: expected list of distinct non-empty strings")
+                for op in ("pluck_lists", "first_item_fields"):
+                    if op in sp:
+                        if not isinstance(sp[op], Mapping):
+                            found.append(f"{path}.summary_projection.{op}: expected an object")
+                        else:
+                            for dk, cfg in sp[op].items():
+                                if type(dk) is not str or not dk or not isinstance(cfg, Mapping) or set(cfg) != {"source", "field"} or not all(type(cfg[k]) is str and cfg[k] for k in ("source", "field")):
+                                    found.append(f"{path}.summary_projection.{op}.{dk}: expected {{'source': str, 'field': str}}")
+                if "static_fields" in sp and (
+                    not isinstance(sp["static_fields"], Mapping)
+                    or any(type(k) is not str or not k or (v is not None and not isinstance(v, (str, int, float, bool))) or (type(v) is float and not math.isfinite(v)) for k, v in sp["static_fields"].items())
+                ):
+                    found.append(f"{path}.summary_projection.static_fields: expected mapping of scalar literals")
     return found
 
 

@@ -119,7 +119,8 @@ def _content(capability: Mapping[str, Any], artifacts: Any, input_manifest_ref: 
         elif not found["input"]:
             work = staging / "work"
             work.mkdir()
-            reply = adapter_mod.call(parser, "validate_inputs", [staged, dict(parameters)], work_dir=work)
+            eff_params = manifest_mod.effective_parameters(capability["bundle"]["manifest"], dict(parameters))
+            reply = adapter_mod.call(parser, "validate_inputs", [staged, eff_params], work_dir=work)
             if reply.missing_function:
                 found["adapter_unknown"] = f"the adapter {parser['path']} defines no validate_inputs"
             elif not reply.ok:

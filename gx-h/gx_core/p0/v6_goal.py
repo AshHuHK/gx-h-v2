@@ -8,7 +8,10 @@ from ..artifacts.tabular import parsed_content_type
 from .. import budgets
 from ..artifacts import ArtifactService
 from ..domain import clock, ids, machines
-from ..errors import ArtifactHashMismatch, ArtifactNotFound, SchemaInvalid, StaleRevision, VersionImmutable
+from ..errors import (
+    ArtifactHashMismatch, ArtifactNotFound, CapabilityNotApproved, ContentHashMismatch,
+    SchemaInvalid, StaleRevision, VersionImmutable,
+)
 from ..persistence import records, store
 from . import capability_wait, catalog_survey, harness_policy, intent, module_methods, research_dialogue, research_window
 
@@ -1032,7 +1035,7 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                     content = ArtifactService(conn).read_json(ref, expected_sha256=p.get("sha256") or meta["sha256"])
                     job = (
                         conn.execute(
-                            """SELECT j.capability_id,j.capability_version,n.spec_json FROM jobs j
+                            """SELECT j.capability_id,j.capability_version,n.spec_json,j.submit_intent_json FROM jobs j
                                LEFT JOIN v6_nodes n ON n.run_id=j.run_id AND n.node_id=?
                                WHERE j.job_id=? AND j.run_id=?""",
                             (p.get("node_id",row["subject_id"]), p.get("job_id"), rid),
@@ -1042,12 +1045,32 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                     )
                     if job:
                         binding = module_methods.for_spec(conn, rid, json.loads(job[2])) if job[2] else None
-                        provider = goal_plugins.method(conn, rid, f"{job[0]}@{job[1]}", historical=True,
-                                                       module_binding=binding)
+                        provider = None
+                        provider_err = None
+                        try:
+                            provider = goal_plugins.method(
+                                conn, rid, f"{job[0]}@{job[1]}", historical=True, module_binding=binding,
+                            )
+                        except VersionImmutable as exc:
+                            provider_err = exc
                         if provider and provider.project:
                             content = provider.project(content)
+                        else:
+                            intent_doc = json.loads(job[3]) if job[3] else {}
+                            manifest_sha = intent_doc.get("manifest_sha256") if isinstance(intent_doc, dict) else None
+                            if isinstance(manifest_sha, str) and manifest_sha:
+                                from ..capabilities import contract as capability_contract, registry as cap_registry
+                                bundle = cap_registry.load_bundle(conn, job[0], job[1], expected_sha256=manifest_sha)
+                                if capability_contract.manifest_summary_projection(bundle["manifest"]) is not None:
+                                    content = capability_contract.apply_summary_projection(bundle["manifest"], content)
+                                    provider_err = None
+                            if provider_err is not None:
+                                raise provider_err
                     facts["observation"] = content
-                except (ArtifactHashMismatch, ArtifactNotFound, OSError, SchemaInvalid, VersionImmutable) as exc:
+                except (
+                    ArtifactHashMismatch, ArtifactNotFound, CapabilityNotApproved, ContentHashMismatch,
+                    OSError, SchemaInvalid, VersionImmutable,
+                ) as exc:
                     if not current_policy:
                         raise
                     facts["unavailable"] = {"reason": getattr(exc, "code", "IO_ERROR"),

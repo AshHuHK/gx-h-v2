@@ -763,6 +763,10 @@ def is_numeric_parameter(manifest: Mapping[str, Any], name: str) -> bool:
             continue
         spec = decl.get(name)
         if not isinstance(spec, Mapping):
+            mc_decl = decl.get("gx.method_contract/1")
+            ps = mc_decl.get("parameter_specs") if isinstance(mc_decl, Mapping) else None
+            spec = ps.get(name) if isinstance(ps, Mapping) else None
+        if not isinstance(spec, Mapping):
             continue
         declared_type = spec.get("type")
         if isinstance(declared_type, str) and declared_type.strip().lower() in _NUMERIC_TYPES:
@@ -919,6 +923,7 @@ def launch_plan(
     gpu_memory_mib: int | None = None,
     argv_template: Sequence[str] | None = None,
     resource_limits: Mapping[str, Any] | None = None,
+    validate_parameter_specs: bool = True,
 ) -> LaunchPlan:
     """Resolve a bundle's launch recipe against an environment and one job's values.
 
@@ -938,6 +943,9 @@ def launch_plan(
             f"its template declares {sorted(declared)}",
             details={"undeclared": undeclared, "declared": sorted(declared)},
         )
+    if validate_parameter_specs:
+        from . import contract as capability_contract
+        capability_contract.validate_declared_parameters(manifest, supplied)
 
     values: dict[str, str] = _base_values()
     if env.prefix:

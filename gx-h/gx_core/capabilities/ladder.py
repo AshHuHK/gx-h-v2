@@ -255,6 +255,7 @@ def probe_entrypoint(conn: sqlite3.Connection, view: Mapping[str, Any], work_dir
     plan = manifest_mod.launch_plan(
         view["bundle"], env_view, argv_template=argv, out_dir=str(work_dir),
         home_dir=str(work_dir), tmp_dir=str(work_dir),
+        validate_parameter_specs=False,
     )
     run = procs.run_bounded(plan.argv, timeout=float(timeout), env=plan.env, cwd=plan.cwd)
     text = (run.get("stdout") or "") + "\n" + (run.get("stderr") or "")

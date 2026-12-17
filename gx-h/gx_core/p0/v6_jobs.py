@@ -402,6 +402,13 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
                 "correction": "Set inputs=[] for this capability.",
             },
         )
+    if capability_contract.manifest_parameter_specs(method) is not None:
+        try:
+            capability_contract.validate_declared_parameters(method, parameters)
+        except SchemaInvalid as exc:
+            exc.details.setdefault("capability", capability)
+            v6_method_context.annotate_parameters(exc, method, parameters)
+            raise
     if provider and provider.validate:
         ctx = v6_method_context.MethodContext(conn, run_id, spec["inputs"])
         try:
@@ -1109,10 +1116,12 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
 
             wrapped = capability_contract.wrap_legacy_hooks(mc, SimpleNamespace(validate=None, bind=_traced_bind))
             bound_named, params = wrapped(ctx, caller_edges, params, run_validate=False)
+            capability_contract.validate_declared_parameters(declared, manifest.effective_parameters(declared, params))
             bound = {role: raw_bound.get(role, bound_named[role].ref) for role in _ordered_roles(declared, bound_named)}
             edge_origins = {role: bound_named[role].origin for role in bound}
         else:
             bound, params = v6_method_context.invoke(provider.bind, ctx, cap, list(ctx.inputs), params, _gx_stage="bind")
+            capability_contract.validate_declared_parameters(declared, manifest.effective_parameters(declared, params))
             bound = {role: bound[role] for role in _ordered_roles(declared, bound)}
             orig_refs = {str(r) for r in refs}
             pos_role_list = (

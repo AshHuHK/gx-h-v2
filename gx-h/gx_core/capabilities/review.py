@@ -67,6 +67,7 @@ def _launch(view: dict[str, Any], conn: sqlite3.Connection) -> dict[str, Any]:
             parameters={name: f"<param.{name}>" for name in launch["parameters"]},
             gpu_device="<leased device>" if manifest["resources"].get("gpu") else None,
             gpu_memory_mib=(manifest["resources"].get("gpu") or {}).get("memory_mib"),
+            validate_parameter_specs=False,
         )
         launch.update(resolved_argv=plan.argv, resolved_cwd=plan.cwd, environment=plan.env,
                       environment_status=env["status"], environment_probed_at=env["probed_at"],

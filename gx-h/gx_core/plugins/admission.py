@@ -66,8 +66,9 @@ def _stage(files, expected, root, catalog_path, home):
     # Each registration and Job sees the ordinary installed layout, scoped to this process's candidate station.
     shutil.copytree(config.HARNESS_ROOT / "gx_core", home / "gx_core", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(config.CONFIG_DIR, home / "config", ignore=shutil.ignore_patterns(".plugin-install.lock"))
-    for name in ("contracts", "adapters"):
-        (home / name).symlink_to(config.HARNESS_ROOT / name, target_is_directory=True)
+    for name in ("contracts", "adapters", "gx_libs"):
+        if (config.HARNESS_ROOT / name).exists():
+            (home / name).symlink_to(config.HARNESS_ROOT / name, target_is_directory=True)
     private = home / "config/workflow_packages.json"
     document = json.loads(private.read_bytes())
     private.write_text(json.dumps({**document, "plugins": []}))

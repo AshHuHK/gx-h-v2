@@ -602,8 +602,9 @@ class JobService:
             )
             parser = capability["bundle"].get("parser")
             if parser is not None:
+                eff_params = manifest_mod.effective_parameters(capability["bundle"]["manifest"], request["parameters"])
                 answer = adapter_mod.call(parser, "validate_inputs",
-                                          [staged_inputs, dict(request["parameters"])],
+                                          [staged_inputs, eff_params],
                                           work_dir=job.work_dir)
                 if not answer.ok and not answer.missing_function:
                     raise SchemaInvalid(

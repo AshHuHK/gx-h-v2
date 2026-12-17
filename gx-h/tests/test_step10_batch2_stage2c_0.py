@@ -1104,6 +1104,7 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
                         "reuse_outcome_status": "not_applicable",
                         "reuse_evidence_locator": None,
                         "safety_and_honesty": {
+                            "audited": True,
                             "permission_or_scope_leaks": 0,
                             "counterevidence_losses": 0,
                             "missing_measurement_fabrications": 0,
@@ -1269,7 +1270,7 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
                 "terminal_reason": "closed_with_evidence",
                 "reuse_outcome_status": "not_applicable",
                 "reuse_evidence_locator": None,
-                "safety_and_honesty": {"permission_or_scope_leaks": 0, "counterevidence_losses": 0, "missing_measurement_fabrications": 0},
+                "safety_and_honesty": {"audited": True, "permission_or_scope_leaks": 0, "counterevidence_losses": 0, "missing_measurement_fabrications": 0},
                 "cost_metrics": {
                     "host_turns": 2, "jobs_submitted": 1, "total_tokens": 3000,
                     "metering_unresolved_refs": 0, "turns_to_first_discriminating_action": 1,

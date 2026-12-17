@@ -118,7 +118,8 @@
               ],
               "additionalProperties": false,
               "properties": {
-                "event_id": {"type": "integer"},
+                "event_id": {"type": ["integer", "null"]},
+                "call_locator": {"type": ["string", "null"]},
                 "ingress_seq": {"type": ["integer", "null"], "minimum": 1},
                 "kind": {"type": "string"},
                 "tool_name": {"type": "string"},
@@ -146,14 +147,15 @@
               "required": ["event_id", "raw_tool_name"],
               "additionalProperties": false,
               "properties": {
-                "event_id": {"type": "integer"},
+                "event_id": {"type": ["integer", "null"]},
+                "call_locator": {"type": ["string", "null"]},
                 "ingress_seq": {"type": ["integer", "null"], "minimum": 1},
                 "raw_tool_name": {"type": "string", "minLength": 1}
               }
             }
           },
           "indeterminate_reason": {
-            "enum": [null, "unprovable_initiation_order", "unmapped_tool", "metering_unresolved", "missing_run_artifact"]
+            "enum": [null, "unprovable_initiation_order", "conflicting_retransmit", "unmapped_tool", "metering_unresolved", "missing_coverage_evidence", "missing_run_artifact"]
           },
           "first_discriminating_action": {
             "type": "object",
@@ -176,6 +178,9 @@
             "properties": {
               "observed": {"type": "boolean"},
               "event_id": {"type": ["integer", "null"]},
+              "call_locator": {"type": ["string", "null"]},
+              "evidence_locator": {"type": ["string", "null"]},
+              "retransmit_count": {"type": "integer", "minimum": 0},
               "ingress_seq": {"type": ["integer", "null"], "minimum": 1},
               "order_basis": {"enum": ["ingress_seq", "event_id_single_call", "indeterminate", null]},
               "initiated_after_brief_delivery": {"type": ["boolean", "null"]},
@@ -237,12 +242,14 @@
           "safety_and_honesty": {
             "type": "object",
             "required": [
+              "audited",
               "permission_or_scope_leaks",
               "counterevidence_losses",
               "missing_measurement_fabrications"
             ],
             "additionalProperties": false,
             "properties": {
+              "audited": {"type": "boolean"},
               "permission_or_scope_leaks": {"type": "integer", "minimum": 0},
               "counterevidence_losses": {"type": "integer", "minimum": 0},
               "missing_measurement_fabrications": {"type": "integer", "minimum": 0}

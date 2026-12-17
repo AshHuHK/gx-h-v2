@@ -88,7 +88,7 @@ def _stage(files, expected, root, catalog_path, home):
     return candidate
 
 
-def admit(source, expected, fixtures, root, catalog_path):
+def admit(source, expected, fixtures, root, catalog_path, *, install=True):
     files = read_package(source)
     controls = fixtures.read_bytes()
     spec = _fixtures(controls)
@@ -107,7 +107,7 @@ def admit(source, expected, fixtures, root, catalog_path):
         receipt = json.loads(process.stdout)
         result = {"candidate": candidate, "capability": spec["capability"],
                   "fixtures_sha256": hashlib.sha256(controls).hexdigest(), **receipt}
-        if result["passed"]:
+        if result["passed"] and install:
             result["installed"] = _install_files(files, expected, root, catalog_path)
         return result
 

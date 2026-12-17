@@ -557,6 +557,101 @@ def group_decision_tools(tools, decision_names):
          "tools": direct}]
 
 
+def _has_visible_recipes_for_brief(conn, run_id, brief, modern):
+    has_saved_recipes = bool(
+        conn is not None and conn.execute(f"""SELECT 1 FROM {recipe_archive.RECORDS} WHERE
+            (json_extract(definition_json,'$.schema') != 'gx.research-recipe/3' OR ?)
+            AND (json_extract(definition_json,'$.schema') != 'gx.research-recipe/4' OR ?) LIMIT 1""",
+            (modern, (brief or {}).get("harness_policy") == harness_policy.VERSION)).fetchone()
+    )
+    if has_saved_recipes:
+        return True
+    snap_seq = (brief or {}).get("snapshot_head_seq")
+    return bool(
+        conn is not None
+        and run_id
+        and modern
+        and v6_recipes.visible_candidates(
+            conn,
+            run_id,
+            as_of_seq=int(snap_seq) if type(snap_seq) is int else None,
+            limit=1,
+        )
+    )
+
+
+def _lead_core_tool_flags(brief, *, conn=None, run_id=None):
+    """Single source of truth for Run Lead core tool availability shared by lead_tool_names & tool_specs."""
+    if not isinstance(brief, dict) or brief.get("scope", "run") != "run":
+        return None
+    modern = harness_policy.enabled(brief)
+    view = brief.get("capability_view") or {}
+    version = brief.get("evidence_policy")
+    live_v621 = (version == v621_policy.VERSION)
+    return {
+        "modern": modern,
+        "close": _offers_run_close(brief),
+        "delegate": bool(brief.get("branch_delegation", True) and has_open_branch(brief, modern)),
+        "select": bool(view.get("option_count") or view.get("available_options") or view.get("options_after_pi_interpretation")),
+        "watch": bool(live_v621 and modern),
+        "save_recipe": bool(live_v621 and has_recipe_source(brief, modern)),
+        "recipes": bool(live_v621 and _has_visible_recipes_for_brief(conn, run_id, brief, modern)),
+    }
+
+
+def lead_tool_names(brief, *, conn=None, run_id=None):
+    """Pure Run Lead core tool-name projection matching tool_specs without plugin bootstrap."""
+    flags = _lead_core_tool_flags(brief, conn=conn, run_id=run_id)
+    if flags is None:
+        return frozenset()
+    names = {"gx_read_artifact", "gx_task_context", DECIDE, STAGE}
+    if flags["close"]:
+        names.add(CLOSE)
+    if flags["delegate"]:
+        names.add(v6_delegation.TOOL["name"])
+    if flags["select"]:
+        names.add("gx_select_capability")
+    names.update(t["name"] for t in v62_native.lead_tools(brief))
+    if flags["watch"]:
+        names.add(v6_recipes.WATCH)
+    if flags["save_recipe"]:
+        names.add(v6_recipes.SAVE)
+    if flags["recipes"]:
+        names.add(v62_native.QUERY)
+        names.add(v6_recipes.INSTANTIATE)
+    if flags["modern"]:
+        names.update({research_closeout.LINK, "gx_python_transform", "gx_flag_counterevidence"})
+    return frozenset(names)
+
+
+def catalog_query_packet(conn, row):
+    """Return a catalog-query brief copy, restoring folded fields from the task snapshot only when needed.
+
+    Ordinary unfolded module packets do zero extra `research_contexts` queries. Folded packets
+    (`full_brief_ref` present) restore `catalog_discovery`, `materials`, `nodes` (for redacted-module
+    health exclusion), and `snapshot_head_seq` without mutating the stored Root brief.
+    """
+    packet = dict(brief(row))
+    if not row.get("task_id"):
+        return packet
+    is_folded = bool(packet.get("full_brief_ref"))
+    missing_run_head = (packet.get("scope", "run") == "run" and "snapshot_head_seq" not in packet)
+    if not (is_folded or missing_run_head):
+        return packet
+    ctx_row = conn.execute(
+        "SELECT c.snapshot_json FROM research_contexts c "
+        "JOIN v6_decision_tasks t USING(context_ref) WHERE t.task_id=?",
+        (row["task_id"],),
+    ).fetchone()
+    if ctx_row is None:
+        return packet
+    full_snap = json.loads(ctx_row[0])
+    for key in ("catalog_discovery", "materials", "nodes", "snapshot_head_seq"):
+        if key in full_snap and (is_folded or key not in packet):
+            packet[key] = full_snap[key]
+    return packet
+
+
 def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
     """Select grants when freezing the Root. Resume reuses its persisted tool names."""
     if brief and brief.get("evidence_policy") in v621_policy.LIVE_SCIENCE:
@@ -616,50 +711,28 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
         claim["inputSchema"]["properties"]["evidence_check"] = v6_claims.evidence_check_spec(
             brief.get("harness_policy") == harness_policy.VERSION)
     catalog.extend((_research_decision_tool(decision, brief), claim))
-    if _offers_run_close(brief):
+    flags = _lead_core_tool_flags(brief, conn=conn, run_id=run_id)
+    if flags["close"] if flags is not None else _offers_run_close(brief):
         catalog.append(_close_tool())
-    if brief is None or (brief.get("scope", "run") == "run" and brief.get("branch_delegation", True) and
-                         has_open_branch(brief, harness_policy.enabled(brief))):
+    if brief is None or (flags is not None and flags["delegate"]):
         catalog.append(v6_delegation.TOOL)
     if conn is not None:
         extras = goal_plugins.tools(conn, run_id)
     else:
         extras = goal_plugins.tools_for_catalog((brief or {}).get("capabilities", []))
     catalog.extend(tool.as_spec() for tool in extras.values())
-    view = (brief or {}).get("capability_view", {})
-    if (brief or {}).get("scope") == "run" and (
-            view.get("option_count") or view.get("available_options") or view.get("options_after_pi_interpretation")):
+    if flags is not None and flags["select"]:
         catalog.append(contracts.native_goal_tool_spec("gx_select_capability"))
     lead_menu = v62_native.lead_tools(brief or {})
     if _run_has_seat_rules(conn, run_id):
         lead_menu = [_open_tool_with_seat(t) if t["name"] == v62_native.OPEN else t for t in lead_menu]
     catalog.extend(lead_menu)
-    if brief and brief.get("scope", "run") == "run" and version == v621_policy.VERSION:
-        modern = harness_policy.enabled(brief)
-        if modern:
+    if flags is not None:
+        if flags["watch"]:
             catalog.append(contracts.native_goal_tool_spec(v6_recipes.WATCH))
-        if has_recipe_source(brief, modern):
+        if flags["save_recipe"]:
             catalog.append(_save_recipe_tool(brief))
-        has_saved_recipes = bool(
-            conn is not None and conn.execute(f"""SELECT 1 FROM {recipe_archive.RECORDS} WHERE
-                (json_extract(definition_json,'$.schema') != 'gx.research-recipe/3' OR ?)
-                AND (json_extract(definition_json,'$.schema') != 'gx.research-recipe/4' OR ?) LIMIT 1""",
-                (modern, brief.get("harness_policy") == harness_policy.VERSION)).fetchone()
-        )
-        snap_seq = brief.get("snapshot_head_seq")
-        has_candidate_recipes = bool(
-            not has_saved_recipes
-            and conn is not None
-            and run_id
-            and modern
-            and v6_recipes.visible_candidates(
-                conn,
-                run_id,
-                as_of_seq=int(snap_seq) if type(snap_seq) is int else None,
-                limit=1,
-            )
-        )
-        if has_saved_recipes or has_candidate_recipes:
+        if flags["recipes"]:
             if not any(tool["name"] == v62_native.QUERY for tool in catalog):
                 catalog.append(v62_native.query_tool(brief))
             catalog.append(_instantiate_tool(brief))
@@ -1034,6 +1107,7 @@ def _call(roots, p, original=None):
             from . import catalog_resources
             for name in catalog_resources.REFERENCE_FILES:
                 catalog_resources.reference_index(name)
+    prepared = None
     if tool == "gx_select_capability":
         from . import capability_views
         packet = brief(row)
@@ -1182,15 +1256,7 @@ def _call(roots, p, original=None):
             from . import cross_run_rsi, upgrade_flags
             rsi_pol = upgrade_flags.rsi_rollout_policy(roots.conn, roots.run_id)
             if rsi_pol.get("enabled") and rsi_pol.get("site_db_path"):
-                pkt_pre = brief(row)
-                if pkt_pre.get("catalog_discovery") and pkt_pre.get("full_brief_ref"):
-                    snap_row = roots.conn.execute(
-                        "SELECT c.snapshot_json FROM research_contexts c "
-                        "JOIN v6_decision_tasks t USING(context_ref) WHERE t.task_id=?",
-                        (row["task_id"],),
-                    ).fetchone()
-                    if snap_row is not None:
-                        pkt_pre = {**pkt_pre, "catalog_discovery": json.loads(snap_row[0]).get("catalog_discovery")}
+                pkt_pre = catalog_query_packet(roots.conn, row)
                 mats_pre = (
                     (pkt_pre.get("catalog_discovery") or {}).get("available_inputs")
                     or pkt_pre.get("materials")
@@ -1230,25 +1296,25 @@ def _call(roots, p, original=None):
             pre_rsi_hints = []
             pre_rsi_meta = None
 
-    if (tool in (v62_native.OPEN, v62_native.REPORT)
-            and not isinstance(prepared, dict) and roots.active_turns.get(thread) != turn):
-        raise ScopeDenied("A new delegation or report requires the active official Root turn")
-
-    adoptions = []
-    recipe_action = (
-        (tool == v62_native.OPEN and str(args.get("operation_key") or "").startswith("recipe-"))
-        or (tool == DECIDE and any(op.get("recipe_decision") for op in args["decision"].get("ops", [])))
-        or (tool == v6_recipes.INSTANTIATE and args.get("adopt"))
-    )
-    if recipe_action and harness_policy.current(roots.conn, roots.run_id):
-        from . import recipe_instances
-        version = brief(row)["goal_version"]
-        if tool == v6_recipes.INSTANTIATE:
-            adoptions = [recipe_instances.prepare(roots.conn, roots.run_id, version, args)]
-        elif tool == v62_native.OPEN or not v62_native.module_scope(brief(row)):
-            adoptions = recipe_instances.pending_adoptions(roots.conn,roots.run_id,version,tool,args)
-
     try:
+        if (tool in (v62_native.OPEN, v62_native.REPORT)
+                and not isinstance(prepared, dict) and roots.active_turns.get(thread) != turn):
+            raise ScopeDenied("A new delegation or report requires the active official Root turn")
+
+        adoptions = []
+        recipe_action = (
+            (tool == v62_native.OPEN and str(args.get("operation_key") or "").startswith("recipe-"))
+            or (tool == DECIDE and any(op.get("recipe_decision") for op in args["decision"].get("ops", [])))
+            or (tool == v6_recipes.INSTANTIATE and args.get("adopt"))
+        )
+        if recipe_action and harness_policy.current(roots.conn, roots.run_id):
+            from . import recipe_instances
+            version = brief(row)["goal_version"]
+            if tool == v6_recipes.INSTANTIATE:
+                adoptions = [recipe_instances.prepare(roots.conn, roots.run_id, version, args)]
+            elif tool == v62_native.OPEN or not v62_native.module_scope(brief(row)):
+                adoptions = recipe_instances.pending_adoptions(roots.conn,roots.run_id,version,tool,args)
+
         with store.transaction(roots.conn, transaction_owner="ScientificLead", operation="native_receipt", run_id=roots.run_id):
             # A second connection may have landed the same official call during preparation.
             existing = roots.conn.execute("SELECT * FROM p0_root_calls WHERE thread_id=? AND call_id=?",
@@ -1309,17 +1375,9 @@ def _call(roots, p, original=None):
             elif tool == v62_native.QUERY:
                 from . import catalog_survey, v62_catalog
                 binding = require_binding(roots.conn, roots.run_id, thread)
-                packet = brief(binding)
+                packet = catalog_query_packet(roots.conn, binding)
                 bound_tools = frozenset(json.loads(binding["tool_names_json"] or "[]"))
                 can_instantiate = v6_recipes.INSTANTIATE in bound_tools
-                if packet.get("full_brief_ref") and (packet.get("catalog_discovery") or "snapshot_head_seq" not in packet):
-                    snapshot, = roots.conn.execute("SELECT c.snapshot_json FROM research_contexts c "
-                        "JOIN v6_decision_tasks t USING(context_ref) WHERE t.task_id=?", (row["task_id"],)).fetchone()
-                    full_snap = json.loads(snapshot)
-                    if packet.get("catalog_discovery") and "catalog_discovery" in full_snap:
-                        packet["catalog_discovery"] = full_snap["catalog_discovery"]
-                    if "snapshot_head_seq" not in packet and full_snap.get("snapshot_head_seq") is not None:
-                        packet["snapshot_head_seq"] = full_snap["snapshot_head_seq"]
                 from . import pi_method_scope
                 wp_policy = pi_method_scope.is_working_plan_policy(roots.conn, roots.run_id)
                 interpret = "pi_method_scope" in args
@@ -1539,6 +1597,11 @@ def _call(roots, p, original=None):
         if tool == DECIDE and not v621_policy.science_execution(roots.conn, roots.run_id):
             remember_refusal(roots, p, request_sha, exc)
         raise
+    finally:
+        staged_defs = [prep for _, _, prep in getattr(prepared, "prepared_recipe_defs", ())]
+        if staged_defs:
+            from ..artifacts import ArtifactService
+            ArtifactService.cleanup_prepared(staged_defs)
 
 
 v62_native.register_tools(call)

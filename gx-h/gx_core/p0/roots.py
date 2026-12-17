@@ -2806,6 +2806,10 @@ class Roots:
             raise ScopeDenied("the parent root does not expose this tool")
         return meter, parent
 
+    def _native_child_tools(self, parent):
+        parent_tools = frozenset(spec["name"] for spec in self._tools_for(parent))
+        return frozenset(self._SUBAGENT_TOOL_POLICIES) & parent_tools
+
     def _child_query_catalog(self, tid, turn, call_id, args, _meter, parent, pool_id, denied_args):
         from .. import schema
         from . import catalog_index, catalog_resources, catalog_survey, v62_catalog
@@ -2823,9 +2827,9 @@ class Roots:
             answer = v62_catalog.query(
                 self.conn,
                 self.run_id,
-                v6_native.brief(parent),
+                v6_native.catalog_query_packet(self.conn, parent),
                 args,
-                available_tools=frozenset(self._SUBAGENT_TOOL_POLICIES),
+                available_tools=self._native_child_tools(parent),
             )
             self._record_child_tool_read(tid, turn, call_id, "gx_query_catalog", parent)
             return answer
@@ -2860,6 +2864,23 @@ class Roots:
             answer = hooks_for_run(self.conn, self.run_id).build_task_context(self.conn, self.run_id, parent["task_id"], parent["attempt"])
         else:
             raise SchemaInvalid("gx_task_context accepts no arguments in this scope")
+        if isinstance(answer, dict):
+            child_tools = self._native_child_tools(parent)
+            patched = None
+            if isinstance(answer.get("capability_summary"), dict):
+                from . import capability_summary
+                patched = dict(answer) if patched is None else patched
+                patched["capability_summary"] = capability_summary.project_summary_for_tools(
+                    answer["capability_summary"], child_tools
+                )
+            if isinstance(answer.get("decision_delta"), dict):
+                from . import v62_rounds
+                patched = dict(answer) if patched is None else patched
+                patched["decision_delta"] = v62_rounds.filter_decision_delta_for_tools(
+                    answer["decision_delta"], child_tools
+                )
+            if patched is not None:
+                answer = patched
         self._record_child_tool_read(tid, turn, call_id, "gx_task_context", parent)
         return answer
 

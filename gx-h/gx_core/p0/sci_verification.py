@@ -29,16 +29,25 @@ import sqlite3
 from typing import Any, Mapping, Sequence
 import zlib
 
-import gx_struct_math as sm
-from gx_struct_math import conformer
-from gx_struct_math.parser import _extract_cif_loops, _parse_int
-
 from .. import config
 from ..artifacts import ArtifactService
 from ..domain import ids
 from ..errors import GxError
 from ..jobs.verification import RECEIPT_SCHEMA, LegacyAssessment, NotApplicable, OutputVerifier
 from . import consumption_gate, handoff_adapters
+
+# Legacy structural verifier operator version pinned without eagerly importing `gx_struct_math`.
+# Plain non-structural CPU methods short-circuit in `should_run_scientific_verification` with
+# zero `gx_struct_math` import; structural methods load `gx_struct_math` lazily and fail closed
+# to UNASSESSED (never NotApplicable) if the dependency is missing.
+_LEGACY_OPERATOR_VERSION = "gx_struct_math/1.1.0"
+
+
+def _load_struct_math():
+    import gx_struct_math as sm
+    from gx_struct_math import conformer
+    from gx_struct_math.parser import _extract_cif_loops, _parse_int
+    return sm, conformer, _extract_cif_loops, _parse_int
 
 
 # Observable telemetry counters for offline fast-path & benchmark audits
@@ -94,7 +103,7 @@ def _coordinate_output(name, kind):
 
 def settlement_verifier() -> OutputVerifier:
     """The backend chooses the verifier independently of the submitted outputs."""
-    return OutputVerifier(sm.OPERATOR_VERSION, _verify_for_settlement)
+    return OutputVerifier(_LEGACY_OPERATOR_VERSION, _verify_for_settlement)
 
 
 def _verify_for_settlement(*, raw_outputs, documents_out, manifest_doc, **job):
@@ -307,6 +316,7 @@ def _closure_atoms(closure):
 def _deposited_chain_pairs(coordinates: Path | bytes, named_atoms=()):
     # The ordinary parser provides historical fallback names for absent columns. Dual
     # declarations require the literal identifiers on the original atoms of the measured model.
+    _, _, _extract_cif_loops, _parse_int = _load_struct_math()
     raw = coordinates.read_bytes() if isinstance(coordinates, Path) else coordinates
     if raw.startswith(b"\x1f\x8b"):
         try:
@@ -389,6 +399,7 @@ def _unassessed_closure_readings(spec, cohort, coordinates, structure_sha):
 
 
 def _extract_target_intent(target_spec: Mapping[str, Any] | None) -> dict[str, Any]:
+    sm, _, _, _ = _load_struct_math()
     target_spec = target_spec if isinstance(target_spec, Mapping) else {}
     roles = sm.target_chain_roles(target_spec)
     hotspots = list(target_spec.get("hotspot_residues") or target_spec.get("hotspots") or ())
@@ -961,6 +972,7 @@ def _collect_layer2_model_actual_read(
 
 
 def _previous_scope_corrections(conn, assets, run_id, job_id, structures, rows):
+    sm, _, _, _ = _load_struct_math()
     if not conn or not consumption_gate._has_table(conn, "p0_sci_verification_receipts"):
         return
     previous = conn.execute(
@@ -1028,6 +1040,7 @@ def verify_staged_job_outputs(
     """
     if conn is not None and conn.in_transaction:
         raise RuntimeError("Scientific verification and coordinate recomputation MUST run outside SQLite write transactions")
+    sm, conformer, _, _ = _load_struct_math()
 
     # ── Layer 1: Frozen Intent ──────────────────────────────────────────────────
     assets = ArtifactService(conn) if conn is not None else None

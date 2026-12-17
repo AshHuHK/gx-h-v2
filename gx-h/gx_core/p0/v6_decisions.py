@@ -92,6 +92,7 @@ class Prepared:
     claim_lineage_snapshot: dict | None = None
     precomputed_read_process_refs: frozenset | None = None
     diagnostic_help_request: dict | None = None
+    prepared_recipe_defs: tuple = ()
 
 
 def authority(conn, *, run_id, task_id, lease_id, thread_id, turn_id):
@@ -807,6 +808,35 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     watch_refs = {w["subject_ref"] for w in decision.get("reconsider_when", ())
                   if w["subject_ref"].startswith("gxa_")} - refs
     watch_citations = v62_sources.decision_citations(conn, task, lease_id, thread_id, turn_id, watch_refs)
+    # Resolve any unarchived dynamic candidate recipes referenced by `add_node.recipe_decision`
+    # using the task's preview snapshot cursor (`snapshot_head_seq`) so prepare & preview agree.
+    candidate_definitions: dict[tuple[str, str], dict] = {}
+    candidate_sources: dict[tuple[str, str], str] = {}
+    if any(isinstance(op, dict) and op.get("op") == "add_node" and "recipe_decision" in op for op in decision.get("ops", ())):
+        from . import recipe_archive, v6_recipes
+        snap_seq = json.loads(task["snapshot_json"] or "{}").get("snapshot_head_seq")
+        as_of_seq = int(snap_seq) if type(snap_seq) is int else None
+        for op in decision.get("ops", ()):
+            if not isinstance(op, dict) or op.get("op") != "add_node" or "recipe_decision" not in op:
+                continue
+            marker = op["recipe_decision"]
+            if not isinstance(marker, dict):
+                continue
+            r_ref, r_dig = marker.get("recipe"), marker.get("digest")
+            if not isinstance(r_ref, str) or not isinstance(r_dig, str) or (r_ref, r_dig) in candidate_definitions:
+                continue
+            archived = conn.execute(
+                f"SELECT 1 FROM {recipe_archive.RECORDS} WHERE reference=? AND digest=?",
+                (r_ref, r_dig),
+            ).fetchone()
+            if archived is not None:
+                continue
+            cand = v6_recipes.find_visible_candidate(
+                conn, run_id, reference=r_ref, digest=r_dig, as_of_seq=as_of_seq,
+            )
+            if cand is not None:
+                candidate_definitions[(r_ref, r_dig)] = cand["definition"]
+                candidate_sources[(r_ref, r_dig)] = cand["source_run"]
     try:
         graph, ops, aliases, watches = v6_graph.compile_graph(
             conn,
@@ -821,6 +851,8 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             node_role_orders=node_role_orders,
             node_input_edges=node_input_edges,
             event_cursor=task["event_cursor"],
+            candidate_definitions=candidate_definitions or None,
+            target_version=(base["version"] + 1 if base else 1),
         )
     except SchemaInvalid as exc:
         if scope_info is not None:
@@ -953,13 +985,50 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             # The immutable task contains the base grant. Freeze only additional
             # same-seat grants available at adoption, before any later transforms.
             request = dict(request, binding_extra_refs=extra)
+    prepared_recipe_defs = []
+    if candidate_definitions:
+        from . import v6_recipes
+        arts = ArtifactService(conn)
+        staged_keys = set()
+        try:
+            for item in ops:
+                spec = item["spec"]
+                if spec.get("op") != "add_node" or "recipe_decision" not in spec:
+                    continue
+                marker = spec["recipe_decision"]
+                key = (marker["recipe"], marker["digest"])
+                if key not in candidate_definitions or key in staged_keys:
+                    continue
+                staged_keys.add(key)
+                defn = candidate_definitions[key]
+                prep_pub = arts.stage_bytes(
+                    namespace=run_id,
+                    rel_path=f"adopted-recipes/{key[1]}.json",
+                    kind=v6_recipes.ADOPTED_RECIPE_ARTIFACT_KIND,
+                    data=ids.canonical_json(defn).encode("utf-8"),
+                    run_id=run_id,
+                    task_id=task_id,
+                    media_type="application/json",
+                    expected_sha256=key[1],
+                    actor="backend",
+                    origin="BACKEND",
+                    provenance={
+                        "recipe": key[0],
+                        "digest": key[1],
+                        "source_run": candidate_sources.get(key),
+                    },
+                )
+                prepared_recipe_defs.append((key[0], key[1], prep_pub))
+        except Exception:
+            ArtifactService.cleanup_prepared([p for _, _, p in prepared_recipe_defs])
+            raise
     return Prepared(request, thread_id, turn_id, call_id, manifest, ids.canonical_json(graph), result, ops,
                     aliases, watches, funding, terms, config_pin, cap_pins, costs, dependencies, inventory,
                     comparison, selected, observed_prompt, quantity_progress, governing_adoptions,
                     pending_selections, env_notices, tuple(requested_named_slots),
                     tuple(resolved_routing_receipts), closeout_evidence_table, closeout_presentation_zh,
                     formal_readings, formal_reading_audit, claim_lineage, claim_lineage_snapshot,
-                    precomputed_read_process_refs, diagnostic_help_request)
+                    precomputed_read_process_refs, diagnostic_help_request, tuple(prepared_recipe_defs))
 
 
 def _probe_node_environments(conn, run_id, ops, *, pending_bindings=None, visible_refs=()):
@@ -1801,6 +1870,15 @@ def commit(conn, plan):
     from . import v6_claims
     if isinstance(plan, dict):  # Historical receipt returned by prepare.
         return plan
+    staged_recipe_pubs = [prep for _, _, prep in getattr(plan, "prepared_recipe_defs", ())]
+    try:
+        return _commit_prepared(conn, plan, v6_claims)
+    finally:
+        if staged_recipe_pubs:
+            ArtifactService.cleanup_prepared(staged_recipe_pubs)
+
+
+def _commit_prepared(conn, plan, v6_claims):
     request = plan.request
     run_id, task_id, lease_id = request["run_id"], request["decision_task_id"], request["lease_id"]
     with store.transaction(conn, transaction_owner="V6Decision", operation="adopt_revision", run_id=run_id):
@@ -1933,6 +2011,7 @@ def commit(conn, plan):
         decision_ref, = delivery.register_manifest(ArtifactService(conn), plan.manifest, actor=plan.thread_id,
                                                    evidence_origin=document_origin(decision["evidence_refs"]))
         atomic_selected = None
+        module_events: dict[str, Any] = {}
         if plan.pending_selections is not None:
             from . import atomic_select
             atomic_selected = atomic_select.commit_selections(
@@ -1944,17 +2023,38 @@ def commit(conn, plan):
                 actor=plan.thread_id,
                 decision_ref=decision_ref,
             )
-            if atomic_selected["module_events"]:
-                graph_doc = json.loads(plan.graph_json)
-                resolved_ops = []
-                for item in plan.resolved_ops:
-                    spec = dict(item["spec"])
-                    if spec["op"] == "add_node" and spec["capability"] in atomic_selected["module_events"]:
-                        ev = atomic_selected["module_events"][spec["capability"]]
+            module_events = atomic_selected["module_events"] or {}
+        installed_recipe_refs: dict[tuple[str, str], str] = {}
+        if getattr(plan, "prepared_recipe_defs", ()):
+            arts = ArtifactService(conn)
+            for r_ref, r_dig, prep_pub in plan.prepared_recipe_defs:
+                pub = arts.install_prepared(prep_pub)
+                installed_recipe_refs[(r_ref, r_dig)] = pub.artifact_ref
+        if module_events or installed_recipe_refs:
+            graph_doc = json.loads(plan.graph_json)
+            resolved_ops = []
+            changed_graph = False
+            for item in plan.resolved_ops:
+                spec = dict(item["spec"])
+                if spec["op"] == "add_node":
+                    node_doc = graph_doc.get("nodes", {}).get(spec["node"])
+                    if spec["capability"] in module_events:
+                        ev = module_events[spec["capability"]]
                         spec["module_method_event"] = ev
-                        if spec["node"] in graph_doc.get("nodes", {}):
-                            graph_doc["nodes"][spec["node"]]["module_method_event"] = ev
-                    resolved_ops.append({**item, "spec": spec})
+                        if node_doc is not None:
+                            node_doc["module_method_event"] = ev
+                        changed_graph = True
+                    if installed_recipe_refs and isinstance(spec.get("recipe_decision"), dict):
+                        mk = dict(spec["recipe_decision"])
+                        art_ref = installed_recipe_refs.get((mk.get("recipe"), mk.get("digest")))
+                        if art_ref:
+                            mk["definition_artifact_ref"] = art_ref
+                            spec["recipe_decision"] = mk
+                            if node_doc is not None:
+                                node_doc["recipe_decision"] = dict(mk)
+                            changed_graph = True
+                resolved_ops.append({**item, "spec": spec})
+            if changed_graph:
                 new_graph_json = ids.canonical_json(graph_doc)
                 new_result_head = (
                     dict(version=graph_doc["version"], sha256=ids.sha256_of_obj(graph_doc))

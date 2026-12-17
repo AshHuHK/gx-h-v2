@@ -447,12 +447,88 @@ def save(conn, run_id, arguments):
     return publish(conn, run_id, *prepare(conn, run_id, arguments))
 
 
+ADOPTED_RECIPE_ARTIFACT_KIND = "adopted_recipe_definition"
+
+
+def _read_adopted_definition(conn, marker, *, historical_run_id=None):
+    """Read and integrity-check a run-pinned immutable adopted recipe definition artifact.
+
+    Never checks live catalog authorization and NEVER falls back to `recipe_archive.RECORDS`
+    when a pinned `definition_artifact_ref` is missing, corrupt, or mismatched.
+    """
+    art_ref = marker.get("definition_artifact_ref")
+    if not isinstance(art_ref, str) or not art_ref:
+        raise SchemaInvalid(
+            "Pinned adopted recipe definition_artifact_ref must be a nonempty artifact reference",
+            details={"reason": "adopted_recipe_artifact_invalid_ref", "artifact_ref": art_ref},
+        )
+    row = conn.execute(
+        "SELECT artifact_ref, run_id, kind, origin, sha256 FROM artifacts WHERE artifact_ref=?",
+        (art_ref,),
+    ).fetchone()
+    if row is None:
+        raise SchemaInvalid(
+            f"Pinned adopted recipe definition artifact is missing: {art_ref}",
+            details={"reason": "adopted_recipe_artifact_missing", "artifact_ref": art_ref},
+        )
+    if historical_run_id is not None and row["run_id"] != historical_run_id:
+        raise SchemaInvalid(
+            "Pinned adopted recipe definition artifact belongs to a different Run",
+            details={"reason": "adopted_recipe_artifact_wrong_run", "artifact_ref": art_ref},
+        )
+    if row["origin"] != "BACKEND" or row["kind"] != ADOPTED_RECIPE_ARTIFACT_KIND:
+        raise SchemaInvalid(
+            "Pinned adopted recipe definition artifact has invalid provenance or kind",
+            details={
+                "reason": "adopted_recipe_artifact_invalid_origin",
+                "artifact_ref": art_ref,
+                "origin": row["origin"],
+                "kind": row["kind"],
+            },
+        )
+    expected_digest = str(marker.get("digest") or "")
+    try:
+        raw = ArtifactService(conn).read_bytes(art_ref, expected_sha256=expected_digest or None)
+        definition = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise SchemaInvalid(
+            f"Pinned adopted recipe definition artifact could not be read or failed integrity check: {exc}",
+            details={"reason": "adopted_recipe_artifact_corrupt", "artifact_ref": art_ref},
+        ) from exc
+    if not isinstance(definition, dict):
+        raise SchemaInvalid(
+            "Pinned adopted recipe definition artifact is not a JSON object",
+            details={"reason": "adopted_recipe_artifact_corrupt", "artifact_ref": art_ref},
+        )
+    actual_digest = ids.sha256_of_obj(definition)
+    if actual_digest != expected_digest or definition.get("reference") != marker.get("recipe"):
+        raise SchemaInvalid(
+            "Pinned adopted recipe definition artifact does not match marker identity or digest",
+            details={
+                "reason": "adopted_recipe_artifact_mismatch",
+                "artifact_ref": art_ref,
+                "expected_digest": expected_digest,
+                "actual_digest": actual_digest,
+            },
+        )
+    return definition
+
+
 def decision_for(conn, spec, *, run_id=None, with_material_history=False, with_definition=False,
-                 pending_bindings=None):
+                 pending_bindings=None, candidate_definitions=None, historical_run_id=None):
     marker = spec["recipe_decision"]
-    row = conn.execute(f"SELECT definition_json FROM {recipe_archive.RECORDS} WHERE reference=? AND digest=?",
-                       (marker["recipe"], marker["digest"])).fetchone()
-    definition = json.loads(row[0]) if row else {}
+    if "definition_artifact_ref" in marker and run_id is None:
+        # Pinned historical binding: presence of key fails closed (empty/non-str NEVER falls back).
+        definition = _read_adopted_definition(conn, marker, historical_run_id=historical_run_id)
+    else:
+        row = conn.execute(f"SELECT definition_json FROM {recipe_archive.RECORDS} WHERE reference=? AND digest=?",
+                           (marker["recipe"], marker["digest"])).fetchone()
+        if row is not None:
+            definition = json.loads(row[0])
+        elif isinstance(candidate_definitions, dict) and (marker["recipe"], marker["digest"]) in candidate_definitions:
+            definition = candidate_definitions[(marker["recipe"], marker["digest"])]
+        else:
+            definition = {}
     point = definition.get("decision_point")
     step = next((s for s in definition.get("steps", ()) if s["slot"] == marker["step"]), None)
     staged = definition.get("schema") == recipe_stages.SCHEMA
@@ -491,7 +567,7 @@ def decision_for(conn, spec, *, run_id=None, with_material_history=False, with_d
 
 
 def settled_decision(conn, run_id, node, spec):
-    point = decision_for(conn, spec, with_material_history=True)
+    point = decision_for(conn, spec, historical_run_id=run_id, with_material_history=True)
     if point is None:
         return None  # A macro watches its joined evidence at the registered decision point.
     if "evaluation_material" in point and (grade := recipe_holdout.admitted(conn, node["node_id"])):
@@ -603,15 +679,24 @@ def _compatible_slot_meta(item, expected, *, assets=None, ref=None):
     return False, None
 
 
-CANDIDATE_PROJECTION_VERSION = "gx.recipe_candidates/1"
+CANDIDATE_PROJECTION_VERSION = "gx.recipe_candidates/2"
 
 
-def visible_candidates(conn, run_id, *, as_of_seq: int | None = None, limit: int = 8):
+def visible_candidates(
+    conn,
+    run_id,
+    *,
+    as_of_seq: int | None = None,
+    limit: int | None = None,
+    target_reference: str | None = None,
+    target_digest: str | None = None,
+):
     """On-demand projection of portable completed subgraphs from authorized CLOSED prior runs of the same project.
 
     Never auto-publishes, never leaks prior-run conclusions or raw materials, never exposes runs outside
     the current project's authorization scope, and strictly enforces causal ordering (source run closed
-    at or before the target task's snapshot cursor).
+    at or before the target task's snapshot cursor). Scans eligible closed runs until `limit` candidates
+    are collected (or the exact `target_reference` is resolved) instead of truncating by run count upfront.
     """
     from . import harness_policy
     if conn is None or not run_id or not harness_policy.active(conn, run_id):
@@ -636,7 +721,6 @@ def visible_candidates(conn, run_id, *, as_of_seq: int | None = None, limit: int
     from ..capabilities import contract as capability_contract
     seen_digests = set(saved_digests)
     candidates = []
-    eligible_runs_checked = 0
     for prow in prior_runs:
         prev_rid = prow["run_id"]
         if target_cursor is not None:
@@ -652,9 +736,6 @@ def visible_candidates(conn, run_id, *, as_of_seq: int | None = None, limit: int
             continue
         if p_inputs.get("historical_replay"):
             continue
-        eligible_runs_checked += 1
-        if eligible_runs_checked > 10:
-            break
         mod_branches = {
             r[0] for r in conn.execute(
                 "SELECT branch_id FROM v62_modules WHERE run_id=? AND branch_id IS NOT NULL", (prev_rid,)
@@ -813,7 +894,7 @@ def visible_candidates(conn, run_id, *, as_of_seq: int | None = None, limit: int
             card = _card(definition["reference"], digest, definition)
             card["candidate_only"] = True
             card["source_run_id"] = prev_rid
-            candidates.append({
+            entry = {
                 "card": card,
                 "reference": definition["reference"],
                 "digest": digest,
@@ -821,10 +902,35 @@ def visible_candidates(conn, run_id, *, as_of_seq: int | None = None, limit: int
                 "sources": sources,
                 "source_run": prev_rid,
                 "imported": 0,
-            })
-            if len(candidates) >= limit:
+            }
+            if target_reference is not None:
+                if definition["reference"] == target_reference and (target_digest is None or digest == target_digest):
+                    return [entry]
+                continue
+            candidates.append(entry)
+            if limit is not None and len(candidates) >= limit:
                 return candidates
     return candidates
+
+
+def find_visible_candidate(
+    conn,
+    run_id,
+    *,
+    reference: str,
+    digest: str | None = None,
+    as_of_seq: int | None = None,
+):
+    """Resolve one exact unarchived dynamic candidate across the full authorized closed-run pool."""
+    hits = visible_candidates(
+        conn,
+        run_id,
+        as_of_seq=as_of_seq,
+        limit=None,
+        target_reference=reference,
+        target_digest=digest,
+    )
+    return hits[0] if hits else None
 
 
 def _preview_method_resolution(conn, run_id, cap, *, selectable_scope=None):
@@ -912,18 +1018,23 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
     row = recipe_archive.record(conn, reference)
     candidate_entry = None
     if row is None:
-        for cand in visible_candidates(conn, run_id, as_of_seq=as_of_seq):
-            if cand["reference"] == reference and cand["digest"] == arguments.get("digest"):
-                candidate_entry = cand
-                row = {
-                    "reference": cand["reference"],
-                    "digest": cand["digest"],
-                    "definition_json": ids.canonical_json(cand["definition"]),
-                    "source_run": cand["source_run"],
-                    "sources_json": ids.canonical_json(cand["sources"]),
-                    "imported": 0,
-                }
-                break
+        cand = find_visible_candidate(
+            conn,
+            run_id,
+            reference=reference,
+            digest=arguments.get("digest"),
+            as_of_seq=as_of_seq,
+        )
+        if cand is not None:
+            candidate_entry = cand
+            row = {
+                "reference": cand["reference"],
+                "digest": cand["digest"],
+                "definition_json": ids.canonical_json(cand["definition"]),
+                "source_run": cand["source_run"],
+                "sources_json": ids.canonical_json(cand["sources"]),
+                "imported": 0,
+            }
     if not row or arguments["digest"] != row["digest"]:
         raise SchemaInvalid("Recipe reference or digest does not match the saved workflow",
                             details={"field": "recipe", "reason": "recipe_not_found"})
@@ -1144,7 +1255,13 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
                        if not preview_only_closure and (staged or definition.get("macro") or (point and point["step"] == step["slot"])) else {}),
                     **({"input_ports": ports} if ports else {})})
         if gate := step.get("evidence_gate"):
-            ops[-1]["evidence_gate"] = {"producer_node": alias[gate["producer_step"]], "producer_version": 1,
+            next_graph_ver = int(
+                conn.execute(
+                    "SELECT COALESCE(MAX(version), 0) + 1 FROM v6_graph_versions WHERE run_id=?",
+                    (run_id,),
+                ).fetchone()[0]
+            )
+            ops[-1]["evidence_gate"] = {"producer_node": alias[gate["producer_step"]], "producer_version": next_graph_ver,
                 "source_ref": bindings[gate["source_input"]], **{k:gate[k] for k in ("output_name","pointer","equals","require_lead_review","source_role")}}
     for name in bindings:
         slot_edges = [e for e in all_consumer_edges if e[0] == name]

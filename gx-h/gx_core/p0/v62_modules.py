@@ -149,7 +149,7 @@ def _operations(conn, row):
     return operation_receipts(conn, row["run_id"], row["module_instance_id"])
 
 
-def visible_refs(conn, row, *, verified_jobs=None, specifications=None):
+def visible_refs(conn, row, *, verified_jobs=None, specifications=None, through_event: int | None = None):
     from . import module_hierarchy, pi_materials, python_transform, v621_assignment
     grant = json.loads(row["grant_json"])
     refs = list(grant["input_refs"])
@@ -158,7 +158,7 @@ def visible_refs(conn, row, *, verified_jobs=None, specifications=None):
     refs.extend(spec["artifact_ref"] for spec in specifications)
     refs.extend(grant.get("guidance_attachment_refs", ()))
     refs.extend(m["artifact_ref"] for m in v621_assignment.for_module(conn, row))
-    refs.extend(python_transform.scope_refs(conn, row["run_id"], row["scope"]))
+    refs.extend(python_transform.scope_refs(conn, row["run_id"], row["scope"], through_event=through_event))
     refs.extend(module_hierarchy.delivered_child_refs(conn, row["run_id"], row["module_instance_id"]))
     from . import v62_reports
     refs.extend(v62_reports.flagged_counterevidence_refs(conn, row["run_id"], scope=row["scope"]))
@@ -438,7 +438,7 @@ def _brief(conn, row, nodes, proofs, *, observation_review=None):
         "operations": operations,
         "observations": [n for n in nodes if n["result_ref"]],
         **({"specifications": specs} if specs else {}),
-        "evidence_refs": visible_refs(conn, row, verified_jobs=proofs, specifications=specs),
+        "evidence_refs": visible_refs(conn, row, verified_jobs=proofs, specifications=specs, through_event=module_head),
     }
     if observation_review:
         from . import observation_equivalence
@@ -502,7 +502,8 @@ def _brief(conn, row, nodes, proofs, *, observation_review=None):
         run_row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (row["run_id"],)).fetchone()
         run_inputs = json.loads(run_row[0])["inputs"] if run_row else {}
         brief_dict["capability_summary"] = capability_summary.build_summary(
-            conn, row["run_id"], brief_dict, run_inputs, scope=row["scope"]
+            conn, row["run_id"], brief_dict, run_inputs, scope=row["scope"],
+            available_tools=frozenset(brief_dict.get("allowed_tools") or ()),
         )
     return brief_dict
 

@@ -1,9 +1,107 @@
 """Lead visibility and delivery size for a Goal with research modules."""
 from collections import Counter
+from copy import deepcopy
+import json
 
 from ..artifacts import ArtifactService, document_origin
 from ..domain import ids
 from ..persistence import store
+
+
+def measure_discovery_budget(packet: dict) -> dict:
+    """Measure delivered first-screen discovery bytes, ordered refs/actions, and fold state using `_size`."""
+    if not isinstance(packet, dict):
+        return {
+            "fold_state": "omitted",
+            "module_catalog_bytes": 0,
+            "capability_summary_bytes": 0,
+            "combined_bytes": 0,
+            "delivered_method_refs": [],
+            "delivered_skill_refs": [],
+            "delivered_recipe_refs": [],
+            "delivered_module_refs": [],
+            "delivered_actions": {},
+        }
+    mod_cat = packet.get("module_catalog")
+    cap_sum = packet.get("capability_summary")
+    mod_bytes = _size(mod_cat) if mod_cat is not None else 0
+    cap_bytes = _size(cap_sum) if cap_sum is not None else 0
+
+    method_refs: list[str] = []
+    skill_refs: list[str] = []
+    recipe_refs: list[str] = []
+    module_refs: list[str] = []
+    actions: dict[str, str] = {}
+
+    if isinstance(mod_cat, list):
+        for item in mod_cat:
+            if isinstance(item, dict):
+                mid = item.get("module_id")
+                mver = item.get("module_version") if item.get("module_version") is not None else item.get("version")
+                if mid:
+                    module_refs.append(f"{mid}@{mver}" if mver is not None else str(mid))
+
+    if not isinstance(cap_sum, dict) or not cap_sum:
+        fold_state = "omitted"
+    else:
+        for item in cap_sum.get("top_ready_methods") or ():
+            if isinstance(item, dict) and item.get("ref"):
+                ref = str(item["ref"])
+                method_refs.append(ref)
+                if item.get("entry"):
+                    actions[ref] = str(item["entry"])
+        for item in cap_sum.get("top_skills") or ():
+            if isinstance(item, dict) and item.get("ref"):
+                ref = str(item["ref"])
+                skill_refs.append(ref)
+                if item.get("entry"):
+                    actions[ref] = str(item["entry"])
+        for item in cap_sum.get("compatible_recipes") or ():
+            if isinstance(item, dict) and item.get("ref"):
+                ref = str(item["ref"])
+                recipe_refs.append(ref)
+                if item.get("entry"):
+                    actions[ref] = str(item["entry"])
+        has_cards = bool(
+            "top_ready_methods" in cap_sum
+            or "top_skills" in cap_sum
+            or "compatible_recipes" in cap_sum
+        )
+        fold_state = "full_cards" if has_cards else "entry_only"
+
+    return {
+        "fold_state": fold_state,
+        "module_catalog_bytes": mod_bytes,
+        "capability_summary_bytes": cap_bytes,
+        "combined_bytes": mod_bytes + cap_bytes,
+        "delivered_method_refs": method_refs,
+        "delivered_skill_refs": skill_refs,
+        "delivered_recipe_refs": recipe_refs,
+        "delivered_module_refs": module_refs,
+        "delivered_actions": actions,
+    }
+
+
+def measure_delivery_text(text: str) -> dict | None:
+    """Parse an outbound PREFIX-encoded delivery payload and return its discovery telemetry without mutating it."""
+    from . import v6_native
+    if not isinstance(text, str) or not text.startswith(v6_native.PREFIX):
+        return None
+    try:
+        doc = json.loads(text[len(v6_native.PREFIX):])
+    except ValueError:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    metrics = measure_discovery_budget(doc)
+    metrics["scope"] = str(doc.get("scope") or "run")
+    if metrics["fold_state"] == "entry_only":
+        metrics["pack_omit_reason"] = "budget_folded_to_entry_only"
+    elif metrics["fold_state"] == "omitted":
+        metrics["pack_omit_reason"] = (
+            "budget_omitted" if doc.get("full_brief_ref") else "no_capability_summary_in_brief"
+        )
+    return metrics
 
 
 def internal_event(row, branches):
@@ -524,7 +622,8 @@ def deliver(conn, brief, limit, *, staged=None):
     from .v6_native import PREFIX, has_open_branch, has_recipe_source
     room = limit - len(PREFIX.encode("utf-8"))
     if _size(brief) <= room:
-        return brief, brief
+        # Always return an isolated copy so downstream packet formatting never mutates the full snapshot.
+        return brief, deepcopy(brief)
     raw = ids.canonical_json(brief)
     sha = ids.sha256_of_obj(brief)
     publication = dict(
@@ -571,6 +670,9 @@ def deliver(conn, brief, limit, *, staged=None):
         packet["branch_delegation"] = False
     packet.update(goal=_excerpt(brief["goal"], 512), full_brief_ref=ref, read_with="gx_read_artifact",
                   module_catalog_available=bool(brief.get("module_catalog_available") or brief.get("module_catalog")),
+                  catalog_discovery_available=bool(
+                      brief.get("catalog_discovery_available") or brief.get("catalog_discovery")
+                  ),
                   **({"source_tools": brief["source_tools"]} if brief.get("source_tools") else {}),
                   budget=brief["budget"], previous_decision=None, evidence_refs=[ref],
                   trigger={k: brief["trigger"][k] for k in ("since_cursor", "through_cursor")})

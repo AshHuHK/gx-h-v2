@@ -1242,10 +1242,27 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
         or new_topic_findings or new_failed_nodes or new_succeeded_nodes or new_observations
     )
     allowed_tools = snap.get("allowed_tools")
+    scope_str = str(snap.get("scope") or "run")
+    has_explicit_tools = isinstance(allowed_tools, (list, tuple, set, frozenset))
     can_open_module = (
         "gx_open_module" in allowed_tools
-        if isinstance(allowed_tools, (list, tuple, set))
+        if has_explicit_tools
         else bool(snap.get("module_catalog") or snap.get("module_catalog_available"))
+    )
+    can_decide = (
+        "gx_decide_revision" in allowed_tools
+        if has_explicit_tools
+        else (scope_str == "run")
+    )
+    can_close = (
+        "gx_close_run" in allowed_tools
+        if has_explicit_tools
+        else (scope_str == "run")
+    )
+    can_report = (
+        "gx_submit_module_report" in allowed_tools
+        if has_explicit_tools
+        else scope_str.startswith("module:")
     )
     succeeded_count = sum(1 for n in settled_nodes if n.get("status") in ("SUCCEEDED", "REUSED"))
     failed_count = sum(1 for n in settled_nodes if n.get("status") == "FAILED")
@@ -1301,9 +1318,15 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
                 if item.get("kind") in ("node_failed", "observation_added", "module_report", "join_ready")
             ]
         offer_refs = _vis_refs([r for item in trigger_items for r in item.get("evidence_refs", ())])
-        options = ["revise_branch_or_method_via_gx_decide_revision", "close_with_evidence_backed_conclusion_via_gx_close_run"]
+        options = []
+        if can_decide:
+            options.append("revise_branch_or_method_via_gx_decide_revision")
         if can_open_module:
-            options.insert(1, "delegate_targeted_check_via_gx_open_module")
+            options.append("delegate_targeted_check_via_gx_open_module")
+        if can_close:
+            options.append("close_with_evidence_backed_conclusion_via_gx_close_run")
+        if not options and can_report:
+            options.append("report_findings_and_gaps_via_gx_submit_module_report")
         remaining_budget_dims = {}
         if failed_only:
             budget = snap.get("budget") if isinstance(snap.get("budget"), dict) else {}
@@ -1337,8 +1360,11 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             "options": options,
             "reason": (
                 "Adverse independent verification, counterevidence, or execution failure arrived; unaffected verified work remains reusable (check independent verdicts and purpose eligibility before relying on outputs)."
-                if succeeded_count else
-                "Settled work failed or adverse evidence arrived; revise strategy or close with bounded conclusion."
+                if succeeded_count else (
+                    "Settled work failed or adverse evidence arrived; revise strategy or close with bounded conclusion."
+                    if (can_decide or can_close) else
+                    "Settled work failed or adverse evidence arrived; document findings and gaps."
+                )
             ),
         })
     elif has_new_evidence and (explicit_gaps or len(open_competing) >= 2):
@@ -1353,9 +1379,15 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             reasons.append(f"{len(explicit_gaps)} explicit open gap(s) recorded")
         if new_resolved_joins:
             reasons.append(f"{len(new_resolved_joins)} evidence join(s) resolved")
-        options = ["discriminate_or_refine_via_gx_decide_revision", "close_preserving_uncertainty_via_gx_close_run"]
+        options = []
+        if can_decide:
+            options.append("discriminate_or_refine_via_gx_decide_revision")
         if can_open_module:
-            options.insert(1, "open_comparison_or_hypothesis_module_via_gx_open_module")
+            options.append("open_comparison_or_hypothesis_module_via_gx_open_module")
+        if can_close:
+            options.append("close_preserving_uncertainty_via_gx_close_run")
+        if not options and can_report:
+            options.append("report_open_gaps_and_competing_explanations_via_gx_submit_module_report")
         comp_ids = list(dict.fromkeys([*affected_hids, *(h["id"] for h in open_competing if h.get("id"))]))[:6]
         generative_offers.append({
             "kind": "discriminate_or_expand", "non_blocking": True,
@@ -1396,6 +1428,40 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             "has_actionable_delta": bool(changed_items or generative_offers),
         },
     }
+
+
+_OFFER_OPTION_REQUIRED_TOOL: dict[str, str] = {
+    "revise_branch_or_method_via_gx_decide_revision": "gx_decide_revision",
+    "delegate_targeted_check_via_gx_open_module": "gx_open_module",
+    "close_with_evidence_backed_conclusion_via_gx_close_run": "gx_close_run",
+    "report_findings_and_gaps_via_gx_submit_module_report": "gx_submit_module_report",
+    "discriminate_or_refine_via_gx_decide_revision": "gx_decide_revision",
+    "open_comparison_or_hypothesis_module_via_gx_open_module": "gx_open_module",
+    "close_preserving_uncertainty_via_gx_close_run": "gx_close_run",
+    "report_open_gaps_and_competing_explanations_via_gx_submit_module_report": "gx_submit_module_report",
+}
+
+
+def filter_decision_delta_for_tools(delta, available_tools):
+    """Return a copy of decision_delta with generative_offers options filtered to bound tools."""
+    from copy import deepcopy
+    if not isinstance(delta, dict):
+        return delta
+    out = deepcopy(delta)
+    offers = out.get("generative_offers")
+    if not isinstance(offers, list):
+        return out
+    tools = frozenset(available_tools) if available_tools is not None else frozenset()
+    for offer in offers:
+        if not isinstance(offer, dict) or not isinstance(offer.get("options"), list):
+            continue
+        filtered = []
+        for opt in offer["options"]:
+            req = _OFFER_OPTION_REQUIRED_TOOL.get(str(opt))
+            if req is None or req in tools:
+                filtered.append(opt)
+        offer["options"] = filtered
+    return out
 
 
 def _extract_delivered_delta(brief_text):

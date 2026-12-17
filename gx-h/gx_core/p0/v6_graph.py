@@ -209,13 +209,18 @@ def _resolve_branch_hypotheses(
 
 def compile_graph(conn, request, previous, visible_refs, capabilities, *, module=None, module_jobs=None,
                   pending_bindings=None, watch_citations=(), node_role_orders=None, node_input_edges=None,
-                  event_cursor=None):
+                  event_cursor=None, candidate_definitions=None, target_version=None):
     from . import v6_jobs
 
     scope, run_id = request["scope"], request["run_id"]
     decision = request["decision"]
     aliases = _aliases(decision["ops"], [run_id, request["context_ref"], request["idempotency_key"]])
     graph = json.loads(previous) if previous else {"branches": {}, "nodes": {}, "closed": False}
+    next_version = (
+        int(target_version)
+        if target_version is not None
+        else (int(graph.get("version") or 0) + 1 if previous else 1)
+    )
     branches, nodes = graph["branches"], graph["nodes"]
     own_branch = module["branch_id"] if module is not None else scope.removeprefix("branch:")
     if module is not None:
@@ -245,7 +250,12 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
             if scope != "run":
                 raise ScopeDenied("Only the Run Lead may commission a reusable Lead decision point")
             _, definition = v6_recipes.decision_for(
-                conn, spec, run_id=run_id, with_definition=True, pending_bindings=pending_bindings
+                conn,
+                spec,
+                run_id=run_id,
+                with_definition=True,
+                pending_bindings=pending_bindings,
+                candidate_definitions=candidate_definitions,
             )
             if definition["schema"] == v6_recipes.recipe_stages.SCHEMA:
                 staged_definitions[spec["node"]] = definition
@@ -253,7 +263,10 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
             gate = dict(spec["evidence_gate"])
             if ("output_name" in gate or "source_role" in gate) and not harness_policy.current(conn, run_id):
                 raise ScopeDenied("This archived Goal has no named filter output contract")
-            gate["producer_node"] = aliases.get(gate["producer_node"], gate["producer_node"])
+            raw_producer = gate["producer_node"]
+            gate["producer_node"] = aliases.get(raw_producer, raw_producer)
+            if raw_producer in aliases and gate.get("producer_version") in (1, next_version):
+                gate["producer_version"] = next_version
             if gate["source_ref"] not in visible_refs or gate["producer_node"] not in spec["depends_on"]:
                 raise ScopeDenied("A conditional Job needs a visible source and a declared producing dependency")
             spec["evidence_gate"] = gate
@@ -361,10 +374,15 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
             raise
         if spec["node"] in staged_definitions:
             from . import recipe_stages
-            recipe_stages.verify_commission(conn, run_id, staged_definitions[spec["node"]], spec, nodes)
+            recipe_stages.verify_commission(
+                conn, run_id, staged_definitions[spec["node"]], spec, nodes, target_version=next_version
+            )
         nodes[spec["node"]] = dict(spec, state="ACTIVE")
         if module_jobs is not None:
             module_jobs.append((spec, minimum))
+    if staged_definitions:
+        from . import recipe_stages
+        recipe_stages.verify_instance_slot_consistency(list(staged_definitions), staged_definitions, nodes)
     for node, spec in nodes.items():
         if spec["state"] == "ACTIVE" and branches[spec["branch"]]["state"] == "OPEN":
             for dep in spec["depends_on"]:

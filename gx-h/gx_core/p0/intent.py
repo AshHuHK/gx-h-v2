@@ -82,6 +82,40 @@ def active_items(conn, run_id, item_types=None):
 current_items = active_items
 
 
+def active_items_as_of(conn, run_id, through_event, item_types=None):
+    """Return active intent items strictly as of event_id <= through_event (zero future leakage)."""
+    if through_event is None:
+        return active_items(conn, run_id, item_types)
+    cutoff = int(through_event)
+    sql = """SELECT v.* FROM p0_intent_versions v
+             WHERE v.run_id=?
+               AND (
+                   v.change_id IS NULL
+                   OR NOT EXISTS (
+                       SELECT 1 FROM events e WHERE e.kind='intent.committed' AND e.subject_id=v.change_id
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM events e
+                       WHERE e.kind='intent.committed' AND e.subject_id=v.change_id AND e.event_id<=?
+                   )
+               )"""
+    params = [run_id, cutoff]
+    if item_types is not None:
+        types = [item_types] if isinstance(item_types, str) else list(item_types)
+        if not types:
+            return {}
+        sql += " AND v.item_type IN (" + ",".join("?" for _ in types) + ")"
+        params.extend(types)
+    latest_by_item = {}
+    for row in conn.execute(sql + " ORDER BY v.item_id, v.version ASC", params):
+        latest_by_item[row["item_id"]] = row
+    return {
+        item_id: _item(row)
+        for item_id, row in latest_by_item.items()
+        if row["status"] == "active"
+    }
+
+
 def snapshot(conn, run_id, object_type, object_id):
     rows = conn.execute("""
         SELECT v.*, d.role FROM p0_intent_dependencies d JOIN p0_intent_versions v

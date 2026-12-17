@@ -160,8 +160,11 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
             offset = page["next_offset"]
         self.assertEqual(len(all_paged_refs), q_broad["total"])
 
-        # Exact single-card lookup retains full detail fields.
-        detail = v62_catalog.query(conn, run_id, brief, {"reference": "macrocycle-boltz2-cofold-eval@8"})
+        # Exact single-card lookup retains full detail fields (with bound Run Lead tools).
+        detail = v62_catalog.query(
+            conn, run_id, brief, {"reference": "macrocycle-boltz2-cofold-eval@8"},
+            available_tools={"gx_query_catalog", "gx_decide_revision", "gx_select_capability"},
+        )
         self.assertEqual(detail["reference"], "macrocycle-boltz2-cofold-eval@8")
         self.assertEqual(detail["version_status"], "verified_default")
         self.assertIn("input_coverage", detail)

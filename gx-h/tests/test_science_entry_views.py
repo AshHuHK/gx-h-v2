@@ -23,9 +23,14 @@ class MethodCards(unittest.TestCase):
         tax = {k: card[k] for k in ("capability_version", "provider", "portable_sha256", "provider_sha256")}
         tax.update(optional_input_roles=["control"])
         (config.CONFIG_DIR / "method_card_taxonomy.json").write_text(json.dumps({"entries": [tax]}))
-        brief = v6_native.brief(dict(self.db.execute("SELECT * FROM p0_roots").fetchone()))
+        root_row = dict(self.db.execute("SELECT * FROM p0_roots").fetchone())
+        brief = v6_native.brief(root_row)
+        bound_tools = v6_native.lead_tool_names(brief, conn=self.db, run_id=self.run)
         inputs = json.loads(self.db.execute("SELECT inputs_json FROM runs").fetchone()[0])["inputs"]
-        result = catalog_index.query(self.db, self.run, brief, {"kind": "method", "reference": ops.COMPARE}, inputs)
+        result = catalog_index.query(
+            self.db, self.run, brief, {"kind": "method", "reference": ops.COMPARE}, inputs,
+            available_tools=bound_tools,
+        )
         with self.assertRaises(SchemaInvalid) as err:
             ops.v6_decisions.adopt(self.db, **self.call, decision=ops.draft(ops.node([dict(role="readings", ref=self.a)])))
         self.assertEqual(err.exception.details["field"], "ops[0].inputs")
@@ -127,9 +132,14 @@ class MethodCards(unittest.TestCase):
             tax.update(optional_input_roles=["reference"])
             (config.CONFIG_DIR / "method_card_taxonomy.json").write_text(json.dumps({"entries": [tax]}))
             catalog_index._installed.cache_clear()
-            brief = v6_native.brief(dict(self.db.execute("SELECT * FROM p0_roots").fetchone()))
+            root_row = dict(self.db.execute("SELECT * FROM p0_roots").fetchone())
+            brief = v6_native.brief(root_row)
+            bound_tools = v6_native.lead_tool_names(brief, conn=self.db, run_id=self.run)
             inputs = json.loads(self.db.execute("SELECT inputs_json FROM runs").fetchone()[0])["inputs"]
-            result = catalog_index.query(self.db, self.run, brief, {"kind": "method", "reference": ops.COMPARE}, inputs)
+            result = catalog_index.query(
+                self.db, self.run, brief, {"kind": "method", "reference": ops.COMPARE}, inputs,
+                available_tools=bound_tools,
+            )
             with self.assertRaises(SchemaInvalid) as err:
                 ops.v6_decisions.adopt(
                     self.db, **self.call,

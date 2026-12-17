@@ -272,25 +272,57 @@ def _reuse_script(conn, task, thread_id, ref, inputs, actor_kind):
 
 
 def scope_refs(conn, run_id: str, scope: str, *, through_event: int | None = None) -> list[str]:
-    """Return all derived_transform artifact_refs created within ``scope`` (and released to Lead when scope=='run')."""
+    """Return all derived_transform artifact_refs created within ``scope`` (and released to Lead when scope=='run').
+
+    When ``through_event`` is provided, enforces BOTH artifact publication event ``<= through_event``
+    AND (for module-scoped transforms read by Lead) module report release visibility via
+    ``v62_reports.released_rows(conn, run_id, through_event)`` (preserving L0 consultation inline delivery).
+    """
     if not conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_derived_transforms'"
     ).fetchone():
         return []
+    has_events = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone())
+    pub_clause = (
+        " AND EXISTS (SELECT 1 FROM events e WHERE e.run_id=t.run_id AND e.kind='artifact.published' "
+        "AND e.subject_id=t.artifact_ref AND e.event_id<=?)"
+        if (through_event is not None and has_events)
+        else ""
+    )
     if scope == "run":
-        # Lead sees run-scoped transforms plus transforms created in modules whose reports are released.
+        released_scopes = set()
+        has_reports = bool(
+            conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v62_module_reports'").fetchone()
+        )
+        if has_reports:
+            from . import v62_reports
+            cursor = int(through_event) if through_event is not None else None
+            released_mids = {r["module_instance_id"] for r in v62_reports.released_rows(conn, run_id, cursor)}
+            if released_mids:
+                placeholders = ",".join("?" for _ in released_mids)
+                released_scopes = {
+                    r[0]
+                    for r in conn.execute(
+                        f"SELECT scope FROM v62_modules WHERE run_id=? AND module_instance_id IN ({placeholders})",
+                        (run_id, *sorted(released_mids)),
+                    ).fetchall()
+                }
+        params: list[Any] = [run_id]
+        if pub_clause:
+            params.append(int(through_event))
         rows = conn.execute(
-            "SELECT DISTINCT t.artifact_ref FROM p0_derived_transforms t "
-            "WHERE t.run_id=? AND (t.scope='run' OR EXISTS ("
-            "  SELECT 1 FROM v62_modules m JOIN v62_module_reports r USING(module_instance_id) "
-            "  WHERE m.run_id=t.run_id AND m.scope=t.scope"
-            ")) ORDER BY t.rowid",
-            (run_id,),
+            f"SELECT DISTINCT t.artifact_ref, t.scope FROM p0_derived_transforms t "
+            f"WHERE t.run_id=?{pub_clause} ORDER BY t.rowid",
+            params,
         ).fetchall()
+        return [r[0] for r in rows if r[1] == "run" or r[1] in released_scopes]
     else:
+        params = [run_id, scope]
+        if pub_clause:
+            params.append(int(through_event))
         rows = conn.execute(
-            "SELECT artifact_ref FROM p0_derived_transforms WHERE run_id=? AND scope=? ORDER BY rowid",
-            (run_id, scope),
+            f"SELECT t.artifact_ref FROM p0_derived_transforms t WHERE t.run_id=? AND t.scope=?{pub_clause} ORDER BY t.rowid",
+            params,
         ).fetchall()
     return [row[0] for row in rows]
 

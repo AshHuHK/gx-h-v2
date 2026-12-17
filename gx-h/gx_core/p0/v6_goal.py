@@ -1400,7 +1400,7 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
         incidents = fault_triage.brief_incidents(conn, rid)
         if incidents:
             brief["fault_incidents"] = incidents
-        xform_refs = python_transform.scope_refs(conn, rid, "run")
+        xform_refs = python_transform.scope_refs(conn, rid, "run", through_event=cursor)
         if xform_refs:
             brief["evidence_refs"] = list(dict.fromkeys([*brief["evidence_refs"], *xform_refs]))
             if harness_policy.named_method_inputs(brief):
@@ -1434,6 +1434,7 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
     prev_brief = None
     if data["inputs"].get("discovery_policy") == catalog_survey.POLICY:
         brief.setdefault("research_effort", "quick")
+        brief["catalog_discovery_available"] = True
         brief["catalog_discovery"] = catalog_survey.describe(conn, brief, prior, observed_inputs,
                                                             catalog_sources=catalog_sources)
         from . import capability_summary, pi_method_scope
@@ -1449,8 +1450,11 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                         prev_brief = json.loads(prev_row[0])
                     except ValueError:
                         prev_brief = None
+            from . import v6_native
+            lead_bound_tools = v6_native.lead_tool_names(brief, conn=conn, run_id=rid)
             brief["capability_summary"] = capability_summary.build_summary(
-                conn, rid, brief, data["inputs"], scope="run", previous_brief=prev_brief
+                conn, rid, brief, data["inputs"], scope="run", previous_brief=prev_brief,
+                available_tools=lead_bound_tools,
             )
             ledger = capability_summary.visibility_ledger(conn, rid)
             brief["catalog_discovery"]["shown_in_brief"] = True

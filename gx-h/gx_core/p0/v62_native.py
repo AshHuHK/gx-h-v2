@@ -154,29 +154,83 @@ def module_instructions(brief, *, native_v2_available=None, pool_id=None, seat_c
                             "Continue with another read when has_more is true.")
     if "gx_read_artifact" in tools:
         instructions.append("Inspect sources through gx_read_artifact. Use operation_key to reuse a completed inspection.")
+    cap_sum = brief.get("capability_summary") if isinstance(brief.get("capability_summary"), dict) else None
+    top_methods = (cap_sum.get("top_ready_methods") or ()) if cap_sum is not None else ()
+    card_entries = {str(m.get("entry") or "") for m in top_methods if isinstance(m, dict)}
+    auth_count = (cap_sum.get("counts") or {}).get("authorized") if cap_sum is not None else None
+    no_authorized_methods = (cap_sum is not None and auth_count == 0)
+    if card_entries:
+        has_direct_card = "add_node" in card_entries
+        has_select_card = "gx_select_capability" in card_entries
+    else:
+        has_direct_card = bool(brief.get("capabilities"))
+        has_select_card = bool("gx_select_capability" in tools and not has_direct_card and not no_authorized_methods)
+    can_decide = "gx_decide_revision" in tools
+    can_select = "gx_select_capability" in tools
     if QUERY in tools:
         if brief.get("harness_policy") == harness_policy.VERSION:
+            if not can_decide:
+                if can_select and not no_authorized_methods:
+                    exec_clause = (
+                        "Inspect literature/codebases or select eligible methods using gx_select_capability and "
+                        "report recommended methods to the Run Lead (direct compute execution is not bound in this seat). "
+                    )
+                else:
+                    exec_clause = (
+                        "Inspect literature, codebases, and scoped catalog cards and report verified findings or "
+                        "recommended methods to the Run Lead (direct compute execution is not bound in this seat). "
+                    )
+            elif no_authorized_methods:
+                exec_clause = (
+                    "Inspect literature, codebases, and scoped catalog cards and report findings or gaps "
+                    "(no authorized compute methods are currently in scope). "
+                )
+            elif has_select_card and has_direct_card:
+                exec_clause = (
+                    "Choose freely whether to read literature/codebases first, run ready methods directly, "
+                    "or select explicit-select methods with gx_select_capability as shown on each card. "
+                )
+            elif has_select_card and not has_direct_card:
+                exec_clause = (
+                    "Choose freely whether to read literature/codebases first or select an eligible method with "
+                    "gx_select_capability before running it. "
+                )
+            else:
+                exec_clause = "Choose freely whether to read literature/codebases first or run ready methods directly. "
             instructions.append("You may inspect capability_summary or first search your scoped catalog with gx_query_catalog "
                                 "for reusable Skills/Playbooks, databases, methods, or shareable workspace recipes "
-                                "(which you may suggest to the Run Lead for gx_instantiate_recipe). Choose freely "
-                                "whether to read literature/codebases first or run ready methods directly. Cite exact "
+                                "(which you may suggest to the Run Lead for gx_instantiate_recipe). "
+                                + exec_clause
+                                + "Cite exact "
                                 "knowledge_only card source_refs and identify missing outputs or reference_only "
                                 "resources in your report. Reuse applicable earlier results when inputs and method match.")
         if brief.get("catalog_access") == "public_methods":
             instructions.append("Use gx_query_catalog to survey public method cards. An exact method query returns a citeable source_ref.")
         else:
             instructions.append("Use gx_query_catalog for details of a granted method.")
-    if "gx_select_capability" in tools:
+    if can_select:
+        follow_clause = (
+            "You can commission its Job in this turn or revisit the choice as new observations arrive."
+            if can_decide
+            else "Record the selection or revisit the choice as new observations arrive; report recommended compute runs to the Run Lead."
+        )
         instructions.append("Decide which evidence your question still needs. Existing findings can suffice. "
                             "If another method would help, gx_query_catalog shows eligible options and "
                             "gx_select_capability binds one to this assignment using module_method_revision "
-                            "(initially 0). You can commission its Job in this turn or revisit the choice "
-                            "as new observations arrive.")
-    if "gx_decide_revision" in tools:
-        wording = ("For a computation you choose, use" if "gx_select_capability" in tools else "Use")
+                            "(initially 0). " + follow_clause)
+    if can_decide:
+        wording = ("For a computation you choose, use" if can_select else "Use")
+        if no_authorized_methods:
+            bind_note = "(no authorized compute methods are currently in scope)"
+        elif has_select_card and has_direct_card:
+            bind_note = "(follow each card's entry: enabled/auto-select methods bind directly; explicit-select methods require gx_select_capability first)"
+        elif has_select_card and not has_direct_card:
+            bind_note = "(select an eligible method via gx_select_capability first before submitting add_node)"
+        else:
+            bind_note = "(unambiguous eligible methods bind atomically without a separate selection turn)"
         instructions.append(wording + " gx_decide_revision to add a bounded Job to your assigned branch "
-                            "using an authorized capability and inputs (unambiguous eligible methods bind "
-                            "atomically without a separate selection turn). A following decision can use the confirmed output.")
+                            "using an authorized capability and inputs " + bind_note
+                            + ". A following decision can use the confirmed output.")
     if "gx_python_transform" in tools:
         instructions.append("Use gx_python_transform when a method needs a structured input format derived from "
                             "your visible materials; its returned artifact_ref is immediately usable in the same turn.")
@@ -210,9 +264,13 @@ def module_instructions(brief, *, native_v2_available=None, pool_id=None, seat_c
                             "and give gaps and next steps. Only the Run Lead closes the Run.")
     from . import v621_policy
     if brief.get("evidence_policy") == v621_policy.VERSION:
-        instructions.append("You may ask the PI a specific scientific question in a decision's pi_questions. "
-                            "Explain your disposition of delivered PI suggestions in the decision or final report "
-                            "using pi_dispositions with feedback_id, outcome and reason.")
+        if "gx_decide_revision" in tools:
+            instructions.append("You may ask the PI a specific scientific question in a decision's pi_questions. "
+                                "Explain your disposition of delivered PI suggestions in the decision or final report "
+                                "using pi_dispositions with feedback_id, outcome and reason.")
+        else:
+            instructions.append("Explain your disposition of delivered PI suggestions in your final report "
+                                "using pi_dispositions with feedback_id, outcome and reason.")
     if brief.get("evidence_policy") in v621_policy.TYPED:
         instructions.append("Select verified readings with metric_refs containing artifact_ref and metric_id, "
                             "or cite {{metric:id}} in a finding. Put interpretations, hypotheses and unverified "
@@ -291,7 +349,14 @@ def query_tool(brief):
         from . import pi_quantities
         spec["inputSchema"]["properties"]["pi_quantities"] = pi_quantities.FIELD
         spec["description"] += " In your opening overview declare each explicit PI count from the Goal; omission records no count declared by the Lead."
-    if not (brief.get("catalog_discovery") or brief.get("researcher_handoff")):
+    from . import harness_policy as _hp
+    has_discovery = bool(
+        brief.get("catalog_discovery")
+        or brief.get("catalog_discovery_available")
+        or brief.get("researcher_handoff")
+        or _hp.enabled(brief)
+    )
+    if not has_discovery:
         from . import catalog_taxonomy
         fields = spec["inputSchema"]["properties"]
         fields["kind"]["enum"].remove("all")
@@ -468,7 +533,7 @@ def lead_tools(brief):
         return []
     from . import harness_policy
     if not harness_policy.enabled(brief) and brief.get("research_effort") not in ("medium", "deep"):
-        return [query_tool(brief)] if brief.get("catalog_discovery") else []
+        return [query_tool(brief)] if (brief.get("catalog_discovery") or brief.get("catalog_discovery_available")) else []
     names = []
     if brief.get("module_catalog") or brief.get("module_catalog_available"):
         names.extend((OPEN, CANCEL))

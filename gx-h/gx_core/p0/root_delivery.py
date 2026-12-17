@@ -206,6 +206,35 @@ def _recorded_usage(path, thread_id, turn_id, session_id, owner_turn, start, *, 
     return None
 
 
+def delivery_telemetry_rows(
+    conn,
+    run_id: str,
+    *,
+    event_id: str | None = None,
+    task_id: str | None = None,
+    scope: str | None = None,
+) -> list[dict]:
+    """Read confirmed/unknown out-of-band capability delivery telemetry recorded for a Run."""
+    rows = conn.execute(
+        "SELECT event_id AS seq, subject_id, actor, payload_json, ts FROM events "
+        "WHERE run_id=? AND kind='gx.native_input.delivery_telemetry' ORDER BY event_id ASC",
+        (run_id,),
+    ).fetchall()
+    out = []
+    for r in rows:
+        payload = store.loads(r, "payload_json")
+        if not isinstance(payload, dict):
+            continue
+        if event_id is not None and payload.get("event_id") != event_id:
+            continue
+        if task_id is not None and payload.get("task_id") != task_id:
+            continue
+        if scope is not None and payload.get("scope") != scope:
+            continue
+        out.append({"seq": r["seq"], "ts": r["ts"], **payload})
+    return out
+
+
 class RootDelivery:
     def __init__(self, roots):
         self.roots = roots
@@ -694,13 +723,39 @@ class RootDelivery:
             if active and binding.get("task_id") and event_id.startswith("resume:"):
                 raise HoldActive("the worker already has an active Codex turn")
             if not row:
+                text_sha = _digest(text)
                 self.conn.execute("INSERT INTO p0_root_deliveries(run_id,event_id,thread_id,client_id,text_sha256,"
                                   "human,interrupt,state) VALUES(?,?,?,?,?,?,?,'ready')",
-                                  (self.run_id, event_id, thread_id, client_id, _digest(text), human, interrupt))
-                if binding.get("task_id") and not interrupt and not active:
+                                  (self.run_id, event_id, thread_id, client_id, text_sha, human, interrupt))
+                is_non_brief_event = (
+                    str(event_id).startswith(("resume:", "wake:", "human:"))
+                    or bool(human)
+                    or bool(interrupt)
+                )
+                if not is_non_brief_event:
+                    from . import v62_lead
+                    pack_meta = v62_lead.measure_delivery_text(text)
+                else:
+                    pack_meta = None
+                is_brief_delivery = bool(pack_meta is not None)
+                if binding.get("task_id") and not interrupt and (not active or is_brief_delivery):
+                    assign_payload = {
+                        "task_id": binding["task_id"],
+                        "pool_id": self._pool(thread_id),
+                        "attempt": binding.get("attempt"),
+                        "thread_id": thread_id,
+                        "text_sha256": text_sha,
+                        "is_brief_delivery": is_brief_delivery,
+                    }
+                    if pack_meta is not None:
+                        assign_payload["scope"] = pack_meta["scope"]
+                        assign_payload["pack_fold_state"] = pack_meta["fold_state"]
+                        assign_payload["pack_combined_bytes"] = pack_meta["combined_bytes"]
+                        if pack_meta.get("pack_omit_reason"):
+                            assign_payload["pack_omit_reason"] = pack_meta["pack_omit_reason"]
                     store.append_event(self.conn, run_id=self.run_id, kind="gx.native_input.assigned",
                         subject_kind="native_input", subject_id=event_id, actor=thread_id,
-                        payload={"task_id":binding["task_id"],"pool_id":self._pool(thread_id)})
+                        payload=assign_payload)
             method = "turn/interrupt" if interrupt else "turn/steer" if active else "turn/start"
             if not interrupt:
                 budgets.require_native_metering(self.conn, self.run_id)
@@ -736,6 +791,8 @@ class RootDelivery:
         binding = self.roots._binding(row["thread_id"])
         from . import v623_exposure
         v623_exposure.brief_ack(self.conn, binding, row)
+        if row["method"] in ("turn/start", "turn/steer"):
+            self._record_delivery_telemetry(row, binding, turn_id)
         if row["method"] == "turn/start" and binding:
             from . import seat_routing, v6_native
             if v6_native.assigned(binding) and (binding.get("brief") or "").startswith(v6_native.PREFIX):
@@ -772,6 +829,145 @@ class RootDelivery:
                                 brief_sha256=row["text_sha256"],
                             )
         self._settle(row["thread_id"], turn_id)
+
+    def _record_delivery_telemetry(self, row, binding, turn_id):
+        """Idempotently record out-of-band confirmed capability delivery telemetry for BOTH run & module scopes.
+
+        Keyed strictly to `(run_id, event_id)` + `text_sha256`; never injects bytes into the model packet,
+        never reverse-infers prior deliveries from a rebound latest Root, and explicitly logs `unknown`
+        on missing assignment, missing binding, Root rebind, thread mismatch, or digest mismatch instead of
+        silently skipping. Ordinary mid-turn steers (corrections, transport steers, resumes, wakes) have no
+        brief assignment and are never counted in the first-screen denominator.
+        """
+        from . import v62_lead, v6_native
+
+        already = self.conn.execute(
+            "SELECT 1 FROM events WHERE run_id=? AND kind='gx.native_input.delivery_telemetry' "
+            "AND subject_kind='native_input' AND subject_id=? LIMIT 1",
+            (self.run_id, row["event_id"]),
+        ).fetchone()
+        if already is not None:
+            return
+
+        if bool(row["human"]) or bool(row["interrupt"]):
+            return
+
+        assign_row = self.conn.execute(
+            "SELECT payload_json FROM events WHERE run_id=? AND kind='gx.native_input.assigned' "
+            "AND subject_kind='native_input' AND subject_id=? ORDER BY event_id ASC LIMIT 1",
+            (self.run_id, row["event_id"]),
+        ).fetchone()
+        assigned = store.loads(assign_row, "payload_json") if assign_row is not None else None
+        ev_id_str = str(row["event_id"])
+        delivered_via = "steer" if row["method"] == "turn/steer" else "turn_start"
+
+        if isinstance(assigned, dict):
+            if assigned.get("is_brief_delivery") is not True:
+                return
+            frozen_task_id = assigned.get("task_id")
+            frozen_attempt = assigned.get("attempt")
+            frozen_thread_id = assigned.get("thread_id")
+            frozen_scope = assigned.get("scope")
+            omit_reason = assigned.get("pack_omit_reason")
+        else:
+            # Missing assigned record: only confirmed first-turn delivery IDs belong to the
+            # first-screen denominator. Never reverse-infer task/attempt/confirmed from live binding.
+            if not ev_id_str.startswith(("start:", "lead_turn:", "module_turn:", "guidance:")):
+                return
+            store.append_event(
+                self.conn,
+                run_id=self.run_id,
+                kind="gx.native_input.delivery_telemetry",
+                actor=row["thread_id"],
+                subject_kind="native_input",
+                subject_id=row["event_id"],
+                payload={
+                    "status": "unknown",
+                    "fold_state": "unknown",
+                    "reason": "assigned_missing",
+                    "delivered_via": delivered_via,
+                    "event_id": row["event_id"],
+                    "task_id": None,
+                    "attempt": None,
+                    "scope": None,
+                    "thread_id": row["thread_id"],
+                    "turn_id": turn_id,
+                    "text_sha256": row["text_sha256"],
+                },
+            )
+            return
+
+        has_prefix_binding = bool(
+            binding and v6_native.assigned(binding) and (binding.get("brief") or "").startswith(v6_native.PREFIX)
+        )
+        mismatch_reason = None
+        if not has_prefix_binding:
+            mismatch_reason = "binding_missing"
+        elif frozen_thread_id is not None and row["thread_id"] != frozen_thread_id:
+            mismatch_reason = "thread_mismatch"
+        elif (
+            (frozen_task_id is not None and binding.get("task_id") != frozen_task_id)
+            or (frozen_attempt is not None and binding.get("attempt") != frozen_attempt)
+        ):
+            mismatch_reason = "root_rebound"
+        elif _digest(binding["brief"]) != row["text_sha256"]:
+            mismatch_reason = "digest_mismatch"
+
+        if mismatch_reason is not None:
+            store.append_event(
+                self.conn,
+                run_id=self.run_id,
+                kind="gx.native_input.delivery_telemetry",
+                actor=row["thread_id"],
+                subject_kind="native_input",
+                subject_id=row["event_id"],
+                payload={
+                    "status": "unknown",
+                    "fold_state": "unknown",
+                    "reason": mismatch_reason,
+                    "delivered_via": delivered_via,
+                    "event_id": row["event_id"],
+                    "task_id": frozen_task_id,
+                    "attempt": frozen_attempt,
+                    "scope": frozen_scope,
+                    "thread_id": row["thread_id"],
+                    "turn_id": turn_id,
+                    "text_sha256": row["text_sha256"],
+                },
+            )
+            return
+
+        brief_doc = v6_native.brief(binding)
+        metrics = v62_lead.measure_discovery_budget(brief_doc)
+        scope = str(brief_doc.get("scope") or frozen_scope or "run")
+        if omit_reason is None and metrics["fold_state"] != "full_cards":
+            omit_reason = (
+                "budget_folded_to_entry_only"
+                if metrics["fold_state"] == "entry_only"
+                else ("budget_omitted" if brief_doc.get("full_brief_ref") else "no_capability_summary_in_brief")
+            )
+        payload = {
+            "status": "confirmed",
+            "delivered_via": delivered_via,
+            "event_id": row["event_id"],
+            "task_id": frozen_task_id,
+            "attempt": frozen_attempt,
+            "scope": scope,
+            "thread_id": row["thread_id"],
+            "turn_id": turn_id,
+            "text_sha256": row["text_sha256"],
+            **metrics,
+            **({"omit_reason": omit_reason} if omit_reason and metrics["fold_state"] != "full_cards" else {}),
+        }
+        store.append_event(
+            self.conn,
+            run_id=self.run_id,
+            kind="gx.native_input.delivery_telemetry",
+            actor=row["thread_id"],
+            subject_kind="native_input",
+            subject_id=row["event_id"],
+            payload=payload,
+        )
 
     def _settle(self, thread_id, turn_id):
         metering.reconcile_turn(self.conn, thread_id, turn_id)

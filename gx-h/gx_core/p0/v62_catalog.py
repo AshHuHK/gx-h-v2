@@ -684,8 +684,8 @@ def project(conn, run_id, brief):
             **({"explicit_module_calls": True} if settings.get("explicit_module_calls") else {}),
             **({"ad_hoc_delegation": True} if catalog.get("ad_hoc_delegation") else {}),
             **({"branch_delegation": False} if catalog.get("branch_delegation") is False else {}),
-            **({"module_catalog_view": module_view, "module_catalog_available": True}
-               if module_view["mode"] == "categories" else {}),
+            **({"module_catalog_available": True} if (modules or module_view["mode"] == "categories") else {}),
+            **({"module_catalog_view": module_view} if module_view["mode"] == "categories" else {}),
             **({"source_tools": catalog["source_tools"]} if catalog.get("source_tools") else {})}
 
 

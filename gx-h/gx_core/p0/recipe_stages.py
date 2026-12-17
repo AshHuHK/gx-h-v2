@@ -180,17 +180,9 @@ def bound_ops(conn, run_id, doc, digest, args, answer):
     answer.pop("submission",None)
 
 
-def step_input_match(step, spec, *, conn=None, parents=None, bindings=None, nodes=None):
-    """Single canonical matcher for a saved recipe step's ordered inputs, roles, origins, and ports.
-
-    Shared by verify_commission (adoption) and v6_macro_recipes._bound_nodes (resume/rebind).
-    - Saved named step (`input_role_order` present): enforces exact role and edge-origin alignment.
-    - Saved positional step (`input_role_order` absent): positional-to-positional keeps historical
-      compatibility; a named candidate matches ONLY when its explicit role order equals the exact
-      positional role sequence provable from the pinned capability manifest (zero silent role drift).
-    """
-    from ..capabilities import contract as capability_contract, registry
-    from . import v6_jobs
+def _aligned_step_inputs(step, spec):
+    """Align saved recipe step input declarations with resolved spec input edges."""
+    from ..capabilities import contract as capability_contract
 
     edges = capability_contract.spec_input_edges(spec)
     saved_inputs = step["inputs"]
@@ -208,6 +200,151 @@ def step_input_match(step, spec, *, conn=None, parents=None, bindings=None, node
             saved_roles = [saved_roles[i] for i in keep]
             if saved_origins is not None:
                 saved_origins = [saved_origins[i] for i in keep]
+    return saved_inputs, edges, actual_roles, saved_roles, saved_origins
+
+
+def _collect_ancestor_bindings(step, spec, steps, parents, nodes):
+    """Collect material slot bindings strictly along an evaluation step's connected predecessors."""
+    bindings = {}
+    slot_owner = {}
+
+    def _record_step(cur_step, cur_spec, cur_slot):
+        cur_saved, cur_edges, _, _, _ = _aligned_step_inputs(cur_step, cur_spec)
+        for p, edge in zip(cur_saved, cur_edges):
+            if "input" not in p:
+                continue
+            slot_name = p["input"]
+            ref = edge.ref
+            if slot_name in bindings and bindings[slot_name] != ref:
+                raise SchemaInvalid(
+                    "The adopted stages bind one material slot to different originals",
+                    details={
+                        "reason": "recipe_slot_binding_conflict",
+                        "slot": slot_name,
+                        "step": step["slot"],
+                        "conflict_step": slot_owner[slot_name] if cur_slot == step["slot"] else cur_slot,
+                        "expected_ref": ref if cur_slot != step["slot"] else bindings[slot_name],
+                        "got_ref": bindings[slot_name] if cur_slot != step["slot"] else ref,
+                        "correction": (
+                            "Bind the same named material slot to the same artifact across connected steps "
+                            "of this adopted recipe instance, or omit recipe_decision to adapt the workflow explicitly."
+                        ),
+                    },
+                )
+            bindings[slot_name] = ref
+            slot_owner[slot_name] = cur_slot
+
+    _record_step(step, spec, step["slot"])
+    work = list(parents.values())
+    seen = set()
+    while work:
+        parent = work.pop()
+        if parent in seen:
+            continue
+        seen.add(parent)
+        participant = nodes[parent]
+        p_slot = participant["recipe_decision"]["step"]
+        _record_step(steps[p_slot], participant, p_slot)
+        work.extend(participant["depends_on"])
+    return bindings
+
+
+def verify_instance_slot_consistency(touched_nodes, definitions_by_node, nodes):
+    """Check named material slot consistency across the full undirected connected component of each touched instance.
+
+    Partitions adopted instances solely by real declared recipe dependency edges sharing `(recipe, digest)`,
+    so sibling branches in a forked DAG (`A -> B, A -> C`) and cross-decision appends (`{A, B}` then `{C}`)
+    must bind shared named material slots consistently, while independent instances of the same recipe
+    remain completely free to bind different materials.
+    """
+    checked = set()
+    for start_nid in touched_nodes:
+        if start_nid in checked or start_nid not in nodes:
+            continue
+        definition = definitions_by_node[start_nid]
+        steps = {s["slot"]: s for s in definition["steps"]}
+        step_order = {s["slot"]: idx for idx, s in enumerate(definition["steps"])}
+        mark = nodes[start_nid].get("recipe_decision") or {}
+        key = (mark.get("recipe"), mark.get("digest"))
+
+        # Collect all nodes in `nodes` belonging to the same (recipe, digest) and link ONLY real recipe edges.
+        same_recipe = {
+            nid: spec
+            for nid, spec in nodes.items()
+            if isinstance(spec.get("recipe_decision"), dict)
+            and (spec["recipe_decision"].get("recipe"), spec["recipe_decision"].get("digest")) == key
+            and spec["recipe_decision"].get("step") in steps
+        }
+        adj = {nid: set() for nid in same_recipe}
+        for nid, spec in same_recipe.items():
+            cur_slot = spec["recipe_decision"]["step"]
+            declared_deps = set(steps[cur_slot].get("depends_on") or ())
+            for dep in spec.get("depends_on") or ():
+                if dep in same_recipe and same_recipe[dep]["recipe_decision"]["step"] in declared_deps:
+                    adj[nid].add(dep)
+                    adj[dep].add(nid)
+
+        comp = set()
+        queue = [start_nid]
+        while queue:
+            cur = queue.pop()
+            if cur in comp:
+                continue
+            comp.add(cur)
+            queue.extend(adj.get(cur, ()) - comp)
+        checked.update(comp)
+
+        bindings = {}
+        slot_owner = {}
+        ordered_comp = sorted(
+            comp,
+            key=lambda nid: (
+                step_order.get(same_recipe[nid]["recipe_decision"]["step"], 0),
+                nid,
+            ),
+        )
+        for nid in ordered_comp:
+            cur_spec = same_recipe[nid]
+            cur_slot = cur_spec["recipe_decision"]["step"]
+            cur_saved, cur_edges, _, _, _ = _aligned_step_inputs(steps[cur_slot], cur_spec)
+            for p, edge in zip(cur_saved, cur_edges):
+                if "input" not in p:
+                    continue
+                slot_name = p["input"]
+                ref = edge.ref
+                if slot_name in bindings and bindings[slot_name] != ref:
+                    raise SchemaInvalid(
+                        "The adopted stages bind one material slot to different originals",
+                        details={
+                            "reason": "recipe_slot_binding_conflict",
+                            "slot": slot_name,
+                            "step": cur_slot,
+                            "conflict_step": slot_owner[slot_name],
+                            "expected_ref": bindings[slot_name],
+                            "got_ref": ref,
+                            "correction": (
+                                "Bind the same named material slot to the same artifact across connected steps "
+                                "of this adopted recipe instance, or omit recipe_decision to adapt the workflow explicitly."
+                            ),
+                        },
+                    )
+                bindings[slot_name] = ref
+                slot_owner[slot_name] = cur_slot
+
+
+def step_input_match(step, spec, *, conn=None, parents=None, bindings=None, nodes=None):
+    """Single canonical matcher for a saved recipe step's ordered inputs, roles, origins, and ports.
+
+    Shared by verify_commission (adoption) and v6_macro_recipes._bound_nodes (resume/rebind).
+    - Saved named step (`input_role_order` present): enforces exact role and edge-origin alignment.
+    - Saved positional step (`input_role_order` absent): positional-to-positional keeps historical
+      compatibility; a named candidate matches ONLY when its explicit role order equals the exact
+      positional role sequence provable from the pinned capability manifest (zero silent role drift).
+    """
+    from ..capabilities import registry
+    from . import v6_jobs
+
+    saved_inputs, edges, actual_roles, saved_roles, saved_origins = _aligned_step_inputs(step, spec)
     if len(edges) != len(saved_inputs):
         return False, "The adopted stage must use the saved dependency and input slots", {}
     if saved_roles is not None:
@@ -295,7 +432,7 @@ def step_input_match(step, spec, *, conn=None, parents=None, bindings=None, node
     return True, None, {}
 
 
-def verify_commission(conn, run_id, definition, spec, nodes):
+def verify_commission(conn, run_id, definition, spec, nodes, *, target_version=1):
     """A citation to an immutable recipe carries its actual procedure on native submission."""
     if evaluation := definition.get("evaluation"):
         recipe_holdout.check_ports(definition, evaluation)
@@ -324,7 +461,7 @@ def verify_commission(conn, run_id, definition, spec, nodes):
         existing = conn.execute("SELECT version FROM v6_nodes WHERE run_id=? AND node_id=?", (run_id,producer)).fetchone()
         if not sources or len(set(sources)) != 1:
             raise SchemaInvalid("Bind the portable filter to one attributable source input")
-        expected = {"producer_node":producer,"producer_version":existing[0] if existing else 1,
+        expected = {"producer_node":producer,"producer_version":existing[0] if existing else int(target_version),
                     "source_ref":sources[0],**{k:template[k] for k in ("pointer","equals","require_lead_review","output_name","source_role")}}
         if ids.canonical_json(gate) != ids.canonical_json(expected):
             raise SchemaInvalid("The adopted filter must preserve the typed value, named producer output and material role")
@@ -333,24 +470,7 @@ def verify_commission(conn, run_id, definition, spec, nodes):
         return
     if not spec.get("independent_repeat"):
         raise SchemaInvalid("A held-out evaluation requires a fresh independent Job")
-    held = evaluation["holdout_input"]
-    bindings = {p["input"]:spec["inputs"][i] for i,p in enumerate(step["inputs"]) if "input" in p}
-    # Inspect this evaluation's connected predecessors, including disjoint material names.
-    work = list(parents.values())
-    seen = set()
-    while work:
-        parent = work.pop()
-        if parent in seen:
-            continue
-        seen.add(parent)
-        participant = nodes[parent]
-        source_step = steps[participant["recipe_decision"]["step"]]
-        for i,p in enumerate(source_step["inputs"]):
-            if "input" in p:
-                if p["input"] in bindings and bindings[p["input"]] != participant["inputs"][i]:
-                    raise SchemaInvalid("The adopted stages bind one material slot to different originals")
-                bindings[p["input"]] = participant["inputs"][i]
-        work.extend(participant["depends_on"])
+    bindings = _collect_ancestor_bindings(step, spec, steps, parents, nodes)
     check_holdout(conn, evaluation, bindings)
 
 

@@ -116,7 +116,7 @@ def reference_rows(kind, occupied, *, files=REFERENCE_FILES):
 
 
 def rows_for_kind(conn, run_id, brief, kind, methods, choices, *, current_reading=False, include_references=True,
-                  scope_info=None):
+                  scope_info=None, recipe_limit: int | None = None):
     from . import atomic_select, harness_policy, v62_catalog, v6_macro_recipes, v6_recipes
     from ..errors import ScopeDenied, VersionImmutable
     from ..plugins import development
@@ -132,7 +132,10 @@ def rows_for_kind(conn, run_id, brief, kind, methods, choices, *, current_readin
             all_recipe_cards.extend(
                 c["card"]
                 for c in v6_recipes.visible_candidates(
-                    conn, run_id, as_of_seq=int(snap_seq) if type(snap_seq) is int else None
+                    conn,
+                    run_id,
+                    as_of_seq=int(snap_seq) if type(snap_seq) is int else None,
+                    limit=recipe_limit,
                 )
             )
         if all_recipe_cards:

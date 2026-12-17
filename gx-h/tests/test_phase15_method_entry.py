@@ -109,10 +109,12 @@ class MethodEntry(unittest.TestCase):
 
     def test_catalogue_dispatch_example_has_named_roles_from_manifest(self):
         ops.RequestIdentity.start(self)
-        brief = v6_native.brief(dict(self.db.execute("SELECT * FROM p0_roots").fetchone()))
+        root_row = dict(self.db.execute("SELECT * FROM p0_roots").fetchone())
+        brief = v6_native.brief(root_row)
+        bound_tools = v6_native.lead_tool_names(brief, conn=self.db, run_id=self.run)
         inputs = json.loads(self.db.execute("SELECT inputs_json FROM runs").fetchone()[0])["inputs"]
         args = {"kind": "method", "reference": ops.COMPARE}
-        result = catalog_index.query(self.db, self.run, brief, args, inputs)
+        result = catalog_index.query(self.db, self.run, brief, args, inputs, available_tools=bound_tools)
         self.assertEqual(result["dispatch_example"]["inputs"], [
             {"role": "readings", "ref": "<artifact_ref:readings>"},
             {"role": "control", "ref": "<optional_artifact_ref:control>"}])

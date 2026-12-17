@@ -1118,11 +1118,15 @@ def _detail_dispatch_preview(conn, run_id, scope, row, version_facts, *, scope_i
     }
 
 
-def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None, provider=None):
+def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None, provider=None,
+                 bans_override=None, options_override=None):
     scope = brief["scope"]
     survey = False
     allowed = None
-    options = capability_views.active_options(conn, run_id, inputs) if scope == "run" else {}
+    if scope == "run":
+        options = options_override if options_override is not None else capability_views.active_options(conn, run_id, inputs)
+    else:
+        options = {}
     if scope != "run":
         from . import v62_modules
         record = v62_modules.require_active(conn, run_id, scope)
@@ -1159,7 +1163,7 @@ def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None, pr
         if key not in cards:
             cards[key] = v62_catalog._public_card(row, metric_contract=True)
     variants = Counter((cap, digest) for cap, digest, _ in cards)
-    bans = intent.active_items(conn, run_id, intent.BAN_TYPES)
+    bans = bans_override if bans_override is not None else intent.active_items(conn, run_id, intent.BAN_TYPES)
     files = {}
     for (cap, digest, provider), card in cards.items():
         # Runs opened before bilingual discovery retain their original text and ranking.
@@ -1440,9 +1444,13 @@ def _project_entry_action(
     status = row.get("status")
     plugin_cat = row.get("plugin_category")
     tools = frozenset(available_tools) if available_tools is not None else None
+    tools_unknown = tools is None
 
     def _has_tool(name):
-        return True if tools is None else (name in tools)
+        return False if tools is None else (name in tools)
+
+    def _unbound_reason():
+        return "tool_binding_unknown" if tools_unknown else "tool_not_bound"
 
     if kind == "skill" or row.get("resource_form") == "knowledge_guide":
         return {
@@ -1481,18 +1489,18 @@ def _project_entry_action(
                 "entry": "suggest_to_lead_for_gx_instantiate_recipe",
                 "reason": "module_cannot_instantiate_recipe",
             }
-        reason = "tool_not_bound" if (scope == "run" and status == "available") else str(status or "unavailable")
+        reason = _unbound_reason() if (scope == "run" and status in ("available", "preview_only")) else str(status or "unavailable")
         return {
             "plugin_category": plugin_cat,
             "callable": False,
-            "action": "read_only" if status == "reference_only" else "unavailable",
+            "action": "read_only" if (status == "reference_only" or reason == "tool_binding_unknown") else "unavailable",
             "reason": reason,
         }
 
     if kind == "module":
         mid = row.get("module_id")
         mver = row.get("version")
-        can_open = _has_tool("gx_open_module") and (scope == "run" or tools is not None)
+        can_open = _has_tool("gx_open_module")
         callable_now = bool(can_open and status == "available")
         action_doc = {
             "plugin_category": plugin_cat,
@@ -1517,19 +1525,18 @@ def _project_entry_action(
                         action_doc["continuation"] = "prior_completed_instances"
                         action_doc["completed_instance_ids"] = list(inst["finalized"])
         else:
-            action_doc["reason"] = "tool_not_bound" if status == "available" else str(status or "unavailable")
+            action_doc["reason"] = _unbound_reason() if status == "available" else str(status or "unavailable")
         return action_doc
 
     if kind == "research" and isinstance(row.get("handler"), str):
         handler = row["handler"]
         callable_now = status == "available" and _has_tool(handler)
+        reason = _unbound_reason() if status == "available" else str(status or "unavailable")
         return {
             "plugin_category": plugin_cat,
             "callable": callable_now,
-            "action": "invoke_tool" if callable_now else "unavailable",
-            **({"entry_tool": handler} if callable_now else {
-                "reason": "tool_not_bound" if status == "available" else str(status or "unavailable")
-            }),
+            "action": "invoke_tool" if callable_now else ("read_only" if reason == "tool_binding_unknown" else "unavailable"),
+            **({"entry_tool": handler} if callable_now else {"reason": reason}),
         }
 
     if status == "pinned_deployment_missing":
@@ -1592,7 +1599,7 @@ def _project_entry_action(
                 "plugin_category": plugin_cat,
                 "callable": False,
                 "action": "read_only",
-                "reason": "tool_not_bound",
+                "reason": _unbound_reason(),
             }
         if cap in scope_info["selectable"] and row.get("installation_status", "installed") == "installed":
             if modern and can_decide:
@@ -1620,7 +1627,7 @@ def _project_entry_action(
                 "plugin_category": plugin_cat,
                 "callable": False,
                 "action": "read_only",
-                "reason": "tool_not_bound",
+                "reason": _unbound_reason(),
             }
         if status == "selectable" and row.get("installation_status", "installed") == "installed":
             # In scope's explicit method_choices (atomic auto-select is disallowed by authorized_scope).
@@ -1638,7 +1645,7 @@ def _project_entry_action(
                 "plugin_category": plugin_cat,
                 "callable": False,
                 "action": "read_only",
-                "reason": "tool_not_bound",
+                "reason": _unbound_reason(),
             }
         return {
             "plugin_category": plugin_cat,
@@ -1674,7 +1681,7 @@ def _project_entry_action(
             "plugin_category": plugin_cat,
             "callable": False,
             "action": "read_only",
-            "reason": "tool_not_bound",
+            "reason": _unbound_reason(),
         }
     if status == "available" and row.get("execution_granted") and row.get("installation_status", "installed") == "installed":
         if can_decide:
@@ -1689,7 +1696,7 @@ def _project_entry_action(
             "plugin_category": plugin_cat,
             "callable": False,
             "action": "read_only",
-            "reason": "tool_not_bound",
+            "reason": _unbound_reason(),
         }
     return {
         "plugin_category": plugin_cat,
@@ -1802,8 +1809,17 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         )
     from . import atomic_select
     scope_info = atomic_select.scope_for_run(conn, run_id, scope=scope)
-    # Explicit kind="method" queries never display recipes; skip dynamic candidate projection.
-    resource_kinds = ("skill", "research", "database") if kind == "method" else ("skill", "recipe", "research", "database")
+    # Narrow resource scanning to the requested kind so non-recipe queries never scan closed runs.
+    if kind == "all":
+        resource_kinds = ("skill", "recipe", "research", "database")
+    elif kind == "recipe":
+        resource_kinds = ("recipe",)
+    elif kind == "skill":
+        resource_kinds = ("skill",)
+    elif kind == "module":
+        resource_kinds = ()
+    else:
+        resource_kinds = ("skill", "research", "database")
     for resource_kind in resource_kinds:
         records = catalog_resources.rows_for_kind(
             conn, run_id, brief, resource_kind,
@@ -1825,9 +1841,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         references, unavailable_assets = catalog_resources.reference_rows("all" if scope == "run" else "method", occupied)
         base_rows.extend(references)
 
-    can_open_modules = (available_tools is None and scope == "run") or (
-        available_tools is not None and "gx_open_module" in available_tools
-    )
+    can_open_modules = bool(available_tools is not None and "gx_open_module" in available_tools)
     through_cursor = (brief.get("trigger") or {}).get("through_cursor")
     module_instances = (
         _module_instances_index(conn, run_id, brief.get("goal_version"), scope=scope, through_cursor=through_cursor)
@@ -1916,7 +1930,14 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 status=row.get("status"),
             )
         dispatch_example = None
-        if current and row["kind"] == "method" and row.get("status") in ("available", "selectable"):
+        entry_action = row.get("entry_action") if isinstance(row.get("entry_action"), dict) else {}
+        if (
+            current
+            and row["kind"] == "method"
+            and row.get("status") in ("available", "selectable")
+            and entry_action.get("callable") is True
+            and entry_action.get("action") in ("execute", "select_then_execute", "select_capability_first")
+        ):
             roles = _input_roles(row)
             slot_specs = row.get("input_slot_specs") or []
             opt_set = {s["role"] for s in slot_specs if isinstance(s, dict) and s.get("optional")}
@@ -1935,7 +1956,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                         used_roles.add(grole)
                         refs[grole] = f"<grouped_artifact_ref:{grole}>"
                         added += 1
-            dispatch_example = {
+            add_node_example = {
                 "op": "add_node",
                 "capability": row["reference"],
                 "inputs": ([{"role": role, "ref": ref} for role, ref in refs.items()]
@@ -1943,6 +1964,16 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 "parameters": p_defaults,
                 "question": "<scientific question>",
             }
+            if entry_action.get("action") == "select_capability_first":
+                step1_args = dict(entry_action.get("exact_target") or {"action": "enable", "method": row["reference"]})
+                dispatch_example = {
+                    "tool": "gx_select_capability",
+                    "arguments": step1_args,
+                }
+                if available_tools is not None and "gx_decide_revision" in available_tools:
+                    dispatch_example["after_selection"] = add_node_example
+            else:
+                dispatch_example = add_node_example
         extra_meta = {"entry": row["entry"]} if row["kind"] == "recipe" and "entry" in row else {}
         for k in (
             "views", "plugin_category", "plugin_category_zh", "taxonomy_paths", "object_tags", "produces", "acts_on",

@@ -884,6 +884,7 @@ class RootDelivery:
                 payload={
                     "status": "unknown",
                     "fold_state": "unknown",
+                    "delivered_entries": "unknown",
                     "reason": "assigned_missing",
                     "delivered_via": delivered_via,
                     "event_id": row["event_id"],
@@ -924,6 +925,7 @@ class RootDelivery:
                 payload={
                     "status": "unknown",
                     "fold_state": "unknown",
+                    "delivered_entries": "unknown",
                     "reason": mismatch_reason,
                     "delivered_via": delivered_via,
                     "event_id": row["event_id"],

@@ -43,11 +43,11 @@ def _version_order(value):
     return (base, tuple(parts), value)
 
 
-_SCOPE_PRIORITY = {"available": 0, "selectable": 1, "catalog_only": 2}
+_SCOPE_PRIORITY = {"available": 0, "selectable": 1, "needs_exact_provider": 2, "catalog_only": 3}
 
 
 def _scope_priority(row) -> int:
-    return _SCOPE_PRIORITY.get(row.get("status"), 3)
+    return _SCOPE_PRIORITY.get(row.get("status"), 4)
 
 
 def _family_id(reference: str) -> str:
@@ -117,6 +117,7 @@ def _family_representative_key(
         if ((alias_match is not None or item is not None) and not policy["declared"])
         else False
     )
+    score_rank = -int(match_score) if (match_score is not None and match_score > 0) else 0
     return (
         not exact,
         usable_tier,
@@ -126,6 +127,7 @@ def _family_representative_key(
         unmatched,
         _routing_tier(ref, policy),
         undeclared_alias_miss,
+        score_rank,
         _version_order(ref),
         scope_pri,
         _version_order(row.get("provider") or ""),
@@ -863,7 +865,7 @@ def _fields(row):
     return {key: _text(row[key]) for key in (
         "reference", "canonical_method_id", "provider", "title", "names", "aliases",
         "capability_tags", "gx_capability_tags", "gx_capability_tags_zh", "collections",
-        "object_tags", "taxonomy_paths",
+        "object_tags", "taxonomy_paths", "research_roles",
         "category", "focuses", "purpose", "method", "inputs", "outputs",
         "limitations", "kind", "description", "related_methods", "methods",
         "tools", "source", "cost_class", "units", "id_alignment", "missing_values", "version",
@@ -872,10 +874,129 @@ def _fields(row):
     ) if row.get(key)}
 
 
+_POSITIVE_SCALAR_OR_LIST_KEYS = (
+    "reference", "canonical_method_id", "provider", "module_id",
+    "title", "names", "aliases",
+    "capability_tags", "gx_capability_tags", "gx_capability_tags_zh", "collections",
+    "object_tags", "taxonomy_paths", "research_roles",
+    "category", "focuses", "kind",
+    "purpose", "description", "units", "step_purposes", "tools",
+)
+
+
+def _positive_output_tokens(outputs) -> list[str]:
+    """Extract strictly positive declared output names/kinds/object_types/metric_spec keys."""
+    tokens: list[str] = []
+    if isinstance(outputs, dict):
+        for slot, items in outputs.items():
+            if isinstance(slot, str) and slot:
+                tokens.append(slot)
+            if isinstance(items, (list, tuple)):
+                tokens.extend(_positive_output_tokens(items))
+        return tokens
+    if not isinstance(outputs, (list, tuple)):
+        return tokens
+    for out in outputs:
+        if isinstance(out, str) and out:
+            tokens.append(out)
+        elif isinstance(out, dict):
+            for k in ("name", "kind", "object_type", "nature"):
+                v = out.get(k)
+                if isinstance(v, str) and v:
+                    tokens.append(v)
+            ms = out.get("metric_specs")
+            if isinstance(ms, dict):
+                tokens.extend(k for k in ms if isinstance(k, str) and k)
+    return tokens
+
+
+def _positive_fields(row) -> dict[str, str]:
+    """Strict positive field-path whitelist for automatic ranking.
+
+    Explicitly assigns weight 0 to `limitations`, `missing_values`, `unknown_curation_fields`,
+    warnings, historical failures, `execution_health`, and whole-dict `method`/`eval_card`/`workflow_card`.
+    """
+    out: dict[str, str] = {}
+    for key in _POSITIVE_SCALAR_OR_LIST_KEYS:
+        val = row.get(key)
+        if val:
+            txt = _text(val)
+            if txt:
+                out[key] = txt
+    # Strictly whitelisted positive sub-keys of `method` (NEVER method.limitations / caveats / warnings).
+    method_val = row.get("method")
+    if isinstance(method_val, str) and method_val.strip():
+        out.setdefault("purpose", _text(method_val))
+    elif isinstance(method_val, dict):
+        method_parts = [
+            method_val[k]
+            for k in ("objective", "family", "summary")
+            if isinstance(method_val.get(k), str) and method_val[k].strip()
+        ]
+        if method_parts:
+            txt = _text(method_parts)
+            if txt:
+                out["method_positive"] = txt
+    # Declared input roles + declared input object_types only.
+    in_parts: list[str] = []
+    roles = _input_roles(row)
+    if roles:
+        in_parts.extend(r for r in roles if isinstance(r, str) and r)
+    if isinstance(row.get("input_roles"), (list, tuple)):
+        in_parts.extend(r for r in row["input_roles"] if isinstance(r, str) and r)
+    if isinstance(row.get("input_object_types"), dict):
+        in_parts.extend(v for v in row["input_object_types"].values() if isinstance(v, str) and v)
+    if isinstance(row.get("grouped_item_object_type"), str) and row["grouped_item_object_type"]:
+        in_parts.append(row["grouped_item_object_type"])
+    if in_parts:
+        txt = _text(in_parts)
+        if txt:
+            out["inputs"] = txt
+    # Declared outputs, produces, acts_on (positive keys/values only), and recipe step refs.
+    out_parts = _positive_output_tokens(row.get("outputs"))
+    if isinstance(row.get("produces"), (list, tuple)):
+        out_parts.extend(p for p in row["produces"] if isinstance(p, str) and p)
+    elif isinstance(row.get("produces"), str) and row["produces"]:
+        out_parts.append(row["produces"])
+    if isinstance(row.get("acts_on"), dict):
+        for k, v in row["acts_on"].items():
+            if v is True and isinstance(k, str) and k:
+                out_parts.append(k)
+            elif isinstance(v, str) and v:
+                out_parts.append(v)
+            elif isinstance(v, (list, tuple)):
+                out_parts.extend(x for x in v if isinstance(x, str) and x)
+    elif isinstance(row.get("acts_on"), (list, tuple)):
+        out_parts.extend(x for x in row["acts_on"] if isinstance(x, str) and x)
+    if out_parts:
+        txt = _text(out_parts)
+        if txt:
+            out["outputs"] = txt
+    # Recipe step capability names (positive workflow structure only).
+    if row.get("kind") == "recipe" and isinstance(row.get("methods"), dict):
+        step_refs = [v for v in row["methods"].values() if isinstance(v, str) and v]
+        if step_refs:
+            out["methods"] = _text(step_refs)
+    return out
+
+
+def _positive_match_score(row, words, query_text="", *, weak_terms=()):
+    """Compute positive-whitelist (score, hit_count, hits) for automatic ranking."""
+    if not words:
+        return 0, 0, {}
+    pfields = _positive_fields(row)
+    hits = _match(pfields, words, whole_token_ascii=True)
+    if not hits:
+        return 0, 0, {}
+    score = _match_score(row, pfields, words, query_text, hits, weak_terms=weak_terms)
+    return score, len(hits), hits
+
+
 _EXACT_NAME_FIELDS = frozenset({"reference", "canonical_method_id", "provider"})
 _TAG_ALIAS_FIELDS = frozenset({
     "aliases", "names", "title", "capability_tags", "gx_capability_tags",
     "gx_capability_tags_zh", "collections", "object_tags", "taxonomy_paths", "focuses", "category",
+    "research_roles",
 })
 
 
@@ -2073,7 +2194,8 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             continue
         fields = _fields(row)
         matches = _match(fields, words)
-        context_matches = _match(fields, context_words, whole_token_ascii=True)
+        pos_fields = _positive_fields(row)
+        context_matches = _match(fields if words else pos_fields, context_words, whole_token_ascii=True)
         exact = bool(query_text) and _fold(query_text) == fields["reference"]
         if words and not matches and not exact:
             continue
@@ -2099,7 +2221,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         summary = {key: row[key] for key in (
             "reference", "kind", "category", "plugin_category", "plugin_category_zh", "status", "digest", "provider",
             "cost_class", "module_id", "version", "canonical_method_id",
-            "domain", "use", "proposal_ref", "views",
+            "domain", "use", "proposal_ref", "views", "research_roles",
             "executable_workflow", "linked_knowledge", "runnable_entry", "entry_action",
             "selection_weight", "selection_tier", "default_route",
         ) if key in row}
@@ -2158,7 +2280,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         match_score = _match_score(row, fields, words, query_text, score_hits, weak_terms=non_split_subsumed)
         weak_only = bool(words and matches and non_split_subsumed and set(matches).issubset(non_split_subsumed))
         context_score = (
-            _match_score(row, fields, context_words, "", context_matches)
+            _match_score(row, pos_fields, context_words, "", context_matches)
             if (not words and context_words and context_matches)
             else 0
         )
@@ -2174,7 +2296,10 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
     # Collapse to one canonical representative per family before ranking & pagination, reusing
     # version_routing defaults/fallbacks/quarantine and current-scope usability.
     candidates = select_family_representatives(
-        candidates, routing_families=routing_families, row_of=lambda c: c["row"]
+        candidates,
+        routing_families=routing_families,
+        row_of=lambda c: c["row"],
+        match_score_of=lambda c: c["match_score"] if words else c["context_score"],
     )
     matched_before_view = select_family_representatives(
         matched_before_view, routing_families=routing_families
@@ -2183,7 +2308,8 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
     for item in candidates:
         row = item["row"]
         quarantined = _is_quarantined_reference(row["reference"], routing_families)
-        sel_weight = int(row.get("selection_weight") or 50)
+        raw_weight = row.get("selection_weight")
+        sel_weight = int(raw_weight) if raw_weight is not None else 50
         priority_bonus = (
             (sel_weight - 50) * 0.6
             if (not item["missing"] and item["domain_fit"] != "unsupported")

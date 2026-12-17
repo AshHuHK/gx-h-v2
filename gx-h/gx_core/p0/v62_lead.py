@@ -9,7 +9,7 @@ from ..persistence import store
 
 
 def measure_discovery_budget(packet: dict) -> dict:
-    """Measure delivered first-screen discovery bytes, ordered refs/actions, and fold state using `_size`."""
+    """Measure delivered first-screen discovery bytes, ordered entries/actions, and fold state using `_size`."""
     if not isinstance(packet, dict):
         return {
             "fold_state": "omitted",
@@ -21,7 +21,10 @@ def measure_discovery_budget(packet: dict) -> dict:
             "delivered_recipe_refs": [],
             "delivered_module_refs": [],
             "delivered_actions": {},
+            "delivered_entries": [],
         }
+    from . import capability_summary as _cs
+
     mod_cat = packet.get("module_catalog")
     cap_sum = packet.get("capability_summary")
     mod_bytes = _size(mod_cat) if mod_cat is not None else 0
@@ -32,6 +35,40 @@ def measure_discovery_budget(packet: dict) -> dict:
     recipe_refs: list[str] = []
     module_refs: list[str] = []
     actions: dict[str, str] = {}
+    delivered_entries: list[dict] = []
+    seen_module_refs: set[str] = set()
+
+    if not isinstance(cap_sum, dict) or not cap_sum:
+        fold_state = "omitted"
+    else:
+        for kind, item in _cs.iter_summary_cards(cap_sum):
+            ref = item.get("ref") or item.get("reference")
+            if not ref:
+                continue
+            ref_s = str(ref)
+            action_val = item.get("action") or item.get("entry")
+            entry_val = item.get("entry") or item.get("action")
+            if entry_val:
+                actions[ref_s] = str(entry_val)
+            if kind == "method":
+                method_refs.append(ref_s)
+            elif kind == "skill":
+                skill_refs.append(ref_s)
+            elif kind == "recipe":
+                recipe_refs.append(ref_s)
+            elif kind == "module":
+                module_refs.append(ref_s)
+                seen_module_refs.add(ref_s)
+            rec = {
+                "kind": kind,
+                "ref": ref_s,
+                **({"provider": str(item["provider"])} if item.get("provider") else {}),
+                **({"digest": str(item["digest"])} if item.get("digest") else {}),
+                "action": str(action_val) if action_val else "unknown",
+                "material_state": str(item.get("mat") or item.get("material_state") or "unknown"),
+            }
+            delivered_entries.append(rec)
+        fold_state = "full_cards" if _cs.summary_has_cards(cap_sum) else "entry_only"
 
     if isinstance(mod_cat, list):
         for item in mod_cat:
@@ -39,35 +76,16 @@ def measure_discovery_budget(packet: dict) -> dict:
                 mid = item.get("module_id")
                 mver = item.get("module_version") if item.get("module_version") is not None else item.get("version")
                 if mid:
-                    module_refs.append(f"{mid}@{mver}" if mver is not None else str(mid))
-
-    if not isinstance(cap_sum, dict) or not cap_sum:
-        fold_state = "omitted"
-    else:
-        for item in cap_sum.get("top_ready_methods") or ():
-            if isinstance(item, dict) and item.get("ref"):
-                ref = str(item["ref"])
-                method_refs.append(ref)
-                if item.get("entry"):
-                    actions[ref] = str(item["entry"])
-        for item in cap_sum.get("top_skills") or ():
-            if isinstance(item, dict) and item.get("ref"):
-                ref = str(item["ref"])
-                skill_refs.append(ref)
-                if item.get("entry"):
-                    actions[ref] = str(item["entry"])
-        for item in cap_sum.get("compatible_recipes") or ():
-            if isinstance(item, dict) and item.get("ref"):
-                ref = str(item["ref"])
-                recipe_refs.append(ref)
-                if item.get("entry"):
-                    actions[ref] = str(item["entry"])
-        has_cards = bool(
-            "top_ready_methods" in cap_sum
-            or "top_skills" in cap_sum
-            or "compatible_recipes" in cap_sum
-        )
-        fold_state = "full_cards" if has_cards else "entry_only"
+                    mref = f"{mid}@{mver}" if mver is not None else str(mid)
+                    if mref not in seen_module_refs:
+                        module_refs.append(mref)
+                        seen_module_refs.add(mref)
+                        delivered_entries.append({
+                            "kind": "module",
+                            "ref": mref,
+                            "action": "gx_open_module",
+                            "material_state": "unknown",
+                        })
 
     return {
         "fold_state": fold_state,
@@ -79,6 +97,7 @@ def measure_discovery_budget(packet: dict) -> dict:
         "delivered_recipe_refs": recipe_refs,
         "delivered_module_refs": module_refs,
         "delivered_actions": actions,
+        "delivered_entries": delivered_entries,
     }
 
 
@@ -1333,17 +1352,9 @@ def deliver(conn, brief, limit, *, staged=None):
 
     has_brief_cs = bool(brief.get("capability_summary"))
     cs_in_pkt = packet.get("capability_summary") if isinstance(packet.get("capability_summary"), dict) else None
-    cs_has_cards = bool(
-        cs_in_pkt is not None
-        and (
-            isinstance(cs_in_pkt.get("discovery"), dict)
-            or "top_ready_methods" in cs_in_pkt
-            or "top_skills" in cs_in_pkt
-            or "compatible_recipes" in cs_in_pkt
-        )
-    )
-    cs_is_unified = bool(cs_in_pkt is not None and isinstance(cs_in_pkt.get("discovery"), dict))
     from . import capability_summary as _cs_cap
+    cs_has_cards = _cs_cap.summary_has_cards(cs_in_pkt)
+    cs_is_unified = bool(cs_in_pkt is not None and isinstance(cs_in_pkt.get("discovery"), dict))
     for key in ("module_catalog", "materials", "capabilities", "branches", "nodes", "claims", "observations"):
         if key == "module_catalog" and has_brief_cs:
             # Never double-append module_catalog when discovery yielded, folded to entry_only,

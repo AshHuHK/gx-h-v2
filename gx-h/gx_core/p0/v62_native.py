@@ -154,14 +154,18 @@ def module_instructions(brief, *, native_v2_available=None, pool_id=None, seat_c
                             "Continue with another read when has_more is true.")
     if "gx_read_artifact" in tools:
         instructions.append("Inspect sources through gx_read_artifact. Use operation_key to reuse a completed inspection.")
+    from . import capability_summary as _cs
     cap_sum = brief.get("capability_summary") if isinstance(brief.get("capability_summary"), dict) else None
-    top_methods = (cap_sum.get("top_ready_methods") or ()) if cap_sum is not None else ()
-    card_entries = {str(m.get("entry") or "") for m in top_methods if isinstance(m, dict)}
+    method_cards = [
+        card for kind, card in _cs.iter_summary_cards(cap_sum)
+        if kind == "method"
+    ] if cap_sum is not None else []
+    card_entries = {str(m.get("entry") or "") for m in method_cards if m.get("entry")}
     auth_count = (cap_sum.get("counts") or {}).get("authorized") if cap_sum is not None else None
     no_authorized_methods = (cap_sum is not None and auth_count == 0)
     if card_entries:
         has_direct_card = "add_node" in card_entries
-        has_select_card = "gx_select_capability" in card_entries
+        has_select_card = bool(card_entries & {"gx_select_capability", "select_exact_provider"})
     else:
         has_direct_card = bool(brief.get("capabilities"))
         has_select_card = bool("gx_select_capability" in tools and not has_direct_card and not no_authorized_methods)

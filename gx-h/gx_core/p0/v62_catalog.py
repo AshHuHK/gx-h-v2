@@ -162,7 +162,9 @@ def for_start(spec):
         else:
             pins = sorted(goal._load([closure_or_pin]).plugins, key=lambda p: (p.id, p.version, p.digest))
             closure_docs = [goal._document(p) for p in pins]
-        modules.append({**{k: declaration[k] for k in _COMMON}, "plugin": dict(plugin_doc),
+        modules.append({**{k: declaration[k] for k in _COMMON},
+                        **({"research_roles": list(declaration["research_roles"])} if declaration.get("research_roles") else {}),
+                        "plugin": dict(plugin_doc),
                         "provider_closure": closure_docs,
                         "declaration_sha256": decl_sha or ids.sha256_of_obj(declaration)})
     options = capability_views.options(spec)
@@ -648,7 +650,8 @@ def effective_methods(conn, run_id, grant, *, methods=None):
 
 
 def _module_summary(row):
-    return {k: row[k] for k in _COMMON}
+    return {**{k: row[k] for k in _COMMON},
+            **({"research_roles": list(row["research_roles"])} if row.get("research_roles") else {})}
 
 
 def _method_summary(row):

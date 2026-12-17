@@ -1432,13 +1432,15 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
         brief["evidence_refs"] = list(dict.fromkeys(brief["evidence_refs"]))
     v62_lead.describe_refresh(conn, brief, events)
     prev_brief = None
+    has_working_plan_discovery = False
     if data["inputs"].get("discovery_policy") == catalog_survey.POLICY:
         brief.setdefault("research_effort", "quick")
         brief["catalog_discovery_available"] = True
         brief["catalog_discovery"] = catalog_survey.describe(conn, brief, prior, observed_inputs,
                                                             catalog_sources=catalog_sources)
-        from . import capability_summary, pi_method_scope
-        if pi_method_scope.is_working_plan_policy(conn, rid):
+        from . import pi_method_scope
+        has_working_plan_discovery = pi_method_scope.is_working_plan_policy(conn, rid)
+        if has_working_plan_discovery:
             prior_ctx = prior["context_ref"] if prior is not None and "context_ref" in prior.keys() else None
             if prior_ctx:
                 prev_row = conn.execute(
@@ -1450,16 +1452,6 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                         prev_brief = json.loads(prev_row[0])
                     except ValueError:
                         prev_brief = None
-            from . import v6_native
-            lead_bound_tools = v6_native.lead_tool_names(brief, conn=conn, run_id=rid)
-            brief["capability_summary"] = capability_summary.build_summary(
-                conn, rid, brief, data["inputs"], scope="run", previous_brief=prev_brief,
-                available_tools=lead_bound_tools,
-            )
-            ledger = capability_summary.visibility_ledger(conn, rid)
-            brief["catalog_discovery"]["shown_in_brief"] = True
-            brief["catalog_discovery"]["queried_explicitly"] = ledger["queried_explicitly"]
-            brief["effort_guidance"] = effort_guidance_for(brief.get("research_effort"))
     try:
         from . import design_charter
         archive_path = design_charter.default_site_archive_path(conn)
@@ -1623,6 +1615,28 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
     )
     # Build pinned_handoff_header ONCE at the end reusing the exact ranked hypothesis projection.
     v62_lead.attach_pinned_handoff_header(conn, brief, cursor, hypothesis_section=ranked_hyp)
+    # Build capability_summary at the end of _brief so A2 reads same-snapshot scientific_assessments,
+    # verification verdicts, untruncated raw_hyp, decision_delta, and open_gaps with zero extra SQL
+    # and strictly unchanged through_cursor / snapshot_head_seq semantics.
+    if has_working_plan_discovery:
+        from . import capability_summary, v6_native
+        lead_bound_tools = v6_native.lead_tool_names(brief, conn=conn, run_id=rid)
+        open_gaps = (
+            (brief.get("research_progress") or {}).get("open_gaps")
+            if isinstance(brief.get("research_progress"), dict)
+            else ()
+        )
+        brief["capability_summary"] = capability_summary.build_summary(
+            conn, rid, brief, data["inputs"], scope="run", previous_brief=prev_brief,
+            available_tools=lead_bound_tools,
+            raw_hypotheses=raw_hyp,
+            decision_delta=delta,
+            open_gaps=open_gaps,
+        )
+        ledger = capability_summary.visibility_ledger(conn, rid)
+        brief["catalog_discovery"]["shown_in_brief"] = True
+        brief["catalog_discovery"]["queried_explicitly"] = ledger["queried_explicitly"]
+        brief["effort_guidance"] = effort_guidance_for(brief.get("research_effort"))
     return brief
 
 

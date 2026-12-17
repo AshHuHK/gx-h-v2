@@ -1061,17 +1061,21 @@ def prepare(
         out_dir.mkdir(mode=0o700)
         home_dir.mkdir(mode=0o700)
 
-        used_aliases: set[str] = set()
-        for idx, (meta, data) in enumerate(raw_inputs):
+        sanitized_bases: list[str] = []
+        for idx, (meta, _data) in enumerate(raw_inputs):
             base = Path(meta.get("rel_path") or f"input_{idx}").name
             if not base or base in (".", "..") or "/" in base or "\\" in base or ".." in base:
                 base = f"input_{idx}"
+            sanitized_bases.append(base)
+        real_bases = set(sanitized_bases)
+        used_aliases: set[str] = set()
+        for idx, ((meta, data), base) in enumerate(zip(raw_inputs, sanitized_bases, strict=True)):
             alias = base
             if alias in used_aliases:
                 alias = f"{idx}_{base}"
-                if alias in used_aliases:
+                if alias in used_aliases or alias in real_bases:
                     slot_n = idx
-                    while f"slot{slot_n}_{base}" in used_aliases:
+                    while f"slot{slot_n}_{base}" in used_aliases or f"slot{slot_n}_{base}" in real_bases:
                         slot_n += 1
                     alias = f"slot{slot_n}_{base}"
             used_aliases.add(alias)

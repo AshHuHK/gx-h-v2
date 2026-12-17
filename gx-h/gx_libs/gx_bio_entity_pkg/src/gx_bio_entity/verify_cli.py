@@ -281,7 +281,7 @@ def verify_staged_job(
     lib_sha, digest_spec = _compute_library_digest(pkg_digest_helper)
     eff_operator_version = (
         operator_version
-        or (f"org.gx.bio-verifier/2.0.0" if is_v2 else f"org.gx.bio-verifier/1.0.0+{gbe.OPERATOR_VERSION}+sha256:{lib_sha[:16]}")
+        or ("org.gx.bio-verifier/2.0.0" if is_v2 else f"org.gx.bio-verifier/1.0.0+{gbe.OPERATOR_VERSION}")
     )
 
     cohort_name, cohort_path, cohort_sha = _find_staged(staged_files, "candidate-cohort.json")

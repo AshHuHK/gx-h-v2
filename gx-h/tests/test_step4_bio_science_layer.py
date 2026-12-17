@@ -591,7 +591,9 @@ class Step4BioScienceLayerTests(unittest.TestCase):
             lib_sha = receipt.get("verifier_library_sha256")
             self.assertEqual(lib_sha, p_venv["package_content_sha256"]["gx-bio-entity"])
             self.assertEqual(receipt["layer1_frozen_intent"]["verifier_library_sha256"], lib_sha)
-            self.assertIn(lib_sha[:16], receipt["operator_version"])
+            # Step 9 Stage 1: v1 operator_version matches frozen plugin.py constant (lib_sha stays in verifier_library_sha256)
+            self.assertEqual(receipt["operator_version"], bv.operator_version)
+            self.assertNotIn(lib_sha[:16], receipt["operator_version"])
             status_by_file = {
                 r["output_name"]: r["eligibility_status"]
                 for r in receipt["consumption_eligibility"]
@@ -639,7 +641,8 @@ class Step4BioScienceLayerTests(unittest.TestCase):
             summary = json.loads(rec_row["summary_json"])
             self.assertEqual(summary["eligible_member_count"], 2)
             self.assertEqual(summary["blocked_member_count"], 2)
-            self.assertIn(lib_sha[:16], rec_row["operator_version"])
+            self.assertEqual(rec_row["operator_version"], bv.operator_version)
+            self.assertNotIn(lib_sha[:16], rec_row["operator_version"])
             conn.close()
 
             # Also verify atomic top-candidate sync clears stale requests when rank-1 changes to requestless winner!

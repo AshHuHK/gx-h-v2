@@ -1546,7 +1546,7 @@ v62_native.register_tools(call)
 
 def _explain_wait_refusal(row, decision, error):
     field = error.details.get("field", "")
-    invalid_watch = re.fullmatch(r"reconsider_when\[\d+\](?:\.event)?", field)
+    invalid_watch = re.fullmatch(r"reconsider_when\[\d+\](?:\.(?:event|subject_ref))?", field)
     empty_amend = field == "mode" and decision.get("mode") == "amend" and decision.get("ops") == []
     if not (empty_amend or invalid_watch):
         return

@@ -60,6 +60,19 @@ def short_consultation_guidance(*, use_native_subagent: bool, can_open_module: b
 
 
 MATERIAL_INPUT_FIELDS = frozenset({"path", "role", "sha256", "acquisition", "media_type"})
+_DISCOVERY_RANKING_MODES = frozenset({"legacy", "a2"})
+_DISCOVERY_LAYOUT_MODES = frozenset({"legacy", "a3"})
+
+
+def _validate_discovery_modes(spec):
+    if "discovery_ranking_mode" in spec:
+        val = spec["discovery_ranking_mode"]
+        if type(val) is not str or val not in _DISCOVERY_RANKING_MODES:
+            raise SchemaInvalid("discovery_ranking_mode must be 'legacy' or 'a2'")
+    if "discovery_layout_mode" in spec:
+        val = spec["discovery_layout_mode"]
+        if type(val) is not str or val not in _DISCOVERY_LAYOUT_MODES:
+            raise SchemaInvalid("discovery_layout_mode must be 'legacy' or 'a3'")
 
 
 def cli_spec(args):
@@ -94,10 +107,13 @@ def cli_spec(args):
         "disabled_capabilities",
         "paused_capabilities",
         "feature_flags",
+        "discovery_ranking_mode",
+        "discovery_layout_mode",
     }
     if not isinstance(raw, dict) or set(raw) - allowed:
         raise SchemaInvalid("Goal config accepts only " + ", ".join(sorted(allowed)))
     spec = {"project": "gx-research", **raw, "mode": "goal", "objective": args.goal}
+    _validate_discovery_modes(spec)
     if getattr(args, "historical_replay", False):
         spec["historical_replay"] = True
     files = raw.get("input_files", [])
@@ -154,6 +170,7 @@ def start(conn, spec, *, run_key, current):
 
     if "research_window" in spec:
         research_window.validate(spec["research_window"])
+    _validate_discovery_modes(spec)
     if "closing_terms" in spec:
         from . import research_closeout
         if not harness_policy.enabled(spec):
@@ -185,6 +202,16 @@ def start(conn, spec, *, run_key, current):
             from . import v621_policy
             if v621_policy.for_start(spec) != prior["inputs"].get("evidence_policy", v621_policy.LEGACY):
                 raise VersionImmutable("This run key already fixed its evidence policy")
+        prior_spec = prior["inputs"].get("p0_spec") or {}
+        for mode_key, mode_label in (
+            ("discovery_ranking_mode", "discovery ranking mode"),
+            ("discovery_layout_mode", "discovery layout mode"),
+        ):
+            prior_eff = prior["inputs"].get(mode_key, "legacy")
+            if mode_key in spec and spec[mode_key] != prior_eff:
+                raise VersionImmutable(f"This run key already fixed its {mode_label}")
+            if mode_key in prior_spec and mode_key not in spec:
+                raise VersionImmutable(f"This run key already fixed its {mode_label}")
         if any(a["sha256"] != b["sha256"] for a, b in zip(files, prior["files"])):
             raise VersionImmutable("This run key granted different material bytes; supply a new run key")
         return snapshot(conn, current["run_id"])
@@ -256,6 +283,15 @@ def start(conn, spec, *, run_key, current):
         inputs["report_export_policy"] = "gx.report_export/2"
     if spec.get("historical_replay"):
         inputs["study_class"] = "historical_replay"
+    from . import capability_summary as _cap_summary
+    if "discovery_ranking_mode" in spec:
+        inputs["discovery_ranking_mode"] = spec["discovery_ranking_mode"]
+    elif not spec.get("historical_replay"):
+        inputs["discovery_ranking_mode"] = _cap_summary.DEFAULT_RANKING_MODE
+    if "discovery_layout_mode" in spec:
+        inputs["discovery_layout_mode"] = spec["discovery_layout_mode"]
+    elif not spec.get("historical_replay"):
+        inputs["discovery_layout_mode"] = _cap_summary.DEFAULT_LAYOUT_MODE
     if research_catalog is not None:
         inputs["research_catalog"] = research_catalog
         inputs["research_evidence_version"] = "gx.research.v6.2b.1"

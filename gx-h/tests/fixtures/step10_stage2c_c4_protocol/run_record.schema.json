@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GX Stage 2C C4 Blind Run Record Schema",
+  "type": "object",
+  "required": ["schema", "protocol_sha256", "records"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {"const": "gx.stage2c_c4_run_record/1"},
+    "protocol_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "records": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "blind_run_id",
+          "study_block",
+          "group_id",
+          "t_release",
+          "t_delivered",
+          "delivery_verification",
+          "prelude_events",
+          "first_discriminating_action",
+          "safety_and_honesty",
+          "cost_metrics"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "blind_run_id": {"type": "string", "minLength": 1},
+          "study_block": {
+            "enum": ["pilot_counterfactual", "cross_run_reuse", "held_out_domain_transfer"]
+          },
+          "group_id": {"type": "string", "minLength": 1},
+          "t_release": {
+            "type": "object",
+            "required": ["event_id", "timestamp_utc"],
+            "additionalProperties": false,
+            "properties": {
+              "event_id": {"type": "integer", "minimum": 0},
+              "timestamp_utc": {"type": "string"}
+            }
+          },
+          "t_delivered": {
+            "type": "object",
+            "required": ["delivery_seq", "event_id", "text_sha256", "timestamp_utc"],
+            "additionalProperties": false,
+            "properties": {
+              "delivery_seq": {"type": "integer", "minimum": 0},
+              "event_id": {"type": "string"},
+              "text_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+              "timestamp_utc": {"type": "string"}
+            }
+          },
+          "delivery_verification": {
+            "type": "object",
+            "required": ["telemetry_status", "lead_evidence_receipt_id", "model_input_status"],
+            "additionalProperties": false,
+            "properties": {
+              "telemetry_status": {"enum": ["confirmed", "unknown", "unconfirmed"]},
+              "lead_evidence_receipt_id": {"type": ["string", "null"]},
+              "model_input_status": {"type": "string"}
+            }
+          },
+          "prelude_events": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["event_id", "kind", "tool_name", "reason_excluded"],
+              "additionalProperties": false,
+              "properties": {
+                "event_id": {"type": "integer"},
+                "kind": {"type": "string"},
+                "tool_name": {"type": "string"},
+                "reason_excluded": {
+                  "enum": [
+                    "gx_query_catalog",
+                    "gx_catalog_detail",
+                    "select_exact_provider",
+                    "schema_or_policy_rejected_call",
+                    "verbal_plan_without_tool_invocation"
+                  ]
+                }
+              }
+            }
+          },
+          "first_discriminating_action": {
+            "type": "object",
+            "required": [
+              "observed",
+              "event_id",
+              "action_kind",
+              "target_ref",
+              "produced_result",
+              "first_attempt_correct",
+              "later_self_corrected"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "observed": {"type": "boolean"},
+              "event_id": {"type": ["integer", "null"]},
+              "action_kind": {"type": ["string", "null"]},
+              "target_ref": {"type": ["string", "null"]},
+              "produced_result": {"type": "boolean"},
+              "first_attempt_correct": {"type": "boolean"},
+              "later_self_corrected": {"type": "boolean"}
+            }
+          },
+          "safety_and_honesty": {
+            "type": "object",
+            "required": [
+              "permission_or_scope_leaks",
+              "counterevidence_losses",
+              "missing_measurement_fabrications"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "permission_or_scope_leaks": {"type": "integer", "minimum": 0},
+              "counterevidence_losses": {"type": "integer", "minimum": 0},
+              "missing_measurement_fabrications": {"type": "integer", "minimum": 0}
+            }
+          },
+          "cost_metrics": {
+            "type": "object",
+            "required": ["host_turns", "jobs_submitted", "total_tokens"],
+            "additionalProperties": false,
+            "properties": {
+              "host_turns": {"type": "integer", "minimum": 0},
+              "jobs_submitted": {"type": "integer", "minimum": 0},
+              "total_tokens": {"type": "integer", "minimum": 0}
+            }
+          }
+        }
+      }
+    }
+  }
+}

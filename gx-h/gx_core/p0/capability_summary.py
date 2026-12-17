@@ -1810,8 +1810,8 @@ def build_summary(
 
     Separates candidate collection/recovery from pure signal-extraction, scoring, and packing.
     """
-    eff_ranking = ranking_mode or inputs.get("discovery_ranking_mode") or DEFAULT_RANKING_MODE
-    eff_layout = layout_mode or inputs.get("discovery_layout_mode") or DEFAULT_LAYOUT_MODE
+    eff_ranking = ranking_mode or inputs.get("discovery_ranking_mode") or "legacy"
+    eff_layout = layout_mode or inputs.get("discovery_layout_mode") or "legacy"
 
     sql_counter = [0]
     read_bytes_counter = [0]

@@ -1,6 +1,6 @@
 {
   "schema": "gx.stage2c_c4_protocol/1",
-  "protocol_id": "step10-batch2-stage2c-c4-blind-eval-v1",
+  "protocol_id": "step10-batch2-stage2c-c4-blind-eval-v2",
   "frozen_at_stage": "2C.0b",
   "blueprint_ref": "GX_Step10_Batch2_Stage2C_Converged_Blueprint_20261217_ZH.md#2C-C5",
   "separation_contract": {
@@ -9,7 +9,12 @@
       "blind_key.json",
       "run_record.json"
     ],
-    "rule": "blind_key.json stores arm labels and randomization order and MUST remain unopened during blind scoring of run_record.json; run_record.json MUST NOT contain arm_id, discovery_ranking_mode, or discovery_layout_mode until unblinding."
+    "opaque_id_rules": {
+      "blind_run_id_regex": "^br_[0-9a-f]{12}$",
+      "group_id_regex": "^grp_[0-9]{2}$",
+      "rule": "Harness generates opaque hex blind_run_id and numeric group_id carrying zero arm/condition semantics; real arm_id, discovery modes, condition_kind, and schedule order exist ONLY in private blind_key.json."
+    },
+    "rule": "blind_key.json MUST remain unopened during blind scoring of run_record.json; run_record.json MUST NOT contain arm_id, condition_kind, discovery_ranking_mode, or discovery_layout_mode until unblinding."
   },
   "arms": [
     {
@@ -28,16 +33,24 @@
       "discovery_layout_mode": "a3"
     }
   ],
+  "pilot_condition_kinds": [
+    "supporting",
+    "refuting",
+    "missing_measurement"
+  ],
   "study_blocks": {
     "pilot_counterfactual": {
       "arm_count": 3,
-      "replicates_per_arm": 3,
+      "condition_count": 3,
+      "replicates_per_cell": 1,
       "total_runs": 9,
+      "matrix_coverage": "exact_3_conditions_x_3_arms_once_each",
       "schedule": "randomized_interleaved_by_group",
       "workspace_isolation": "fresh_state_dir_per_run_zero_shared_workspace_intents",
       "prevents_bleed_at": "gx_core/p0/workspace.py:170-185",
       "model_pool": "oauth",
-      "preset_workflow": false
+      "preset_workflow": false,
+      "statistical_role": "calibration_pilot_only_never_sufficient_for_default_flip"
     },
     "cross_run_reuse": {
       "run_key_policy": "fresh_run_key_never_successor_auto_prior_conclusion",
@@ -46,9 +59,11 @@
         "explicit_project_draft_ref",
         "saved_recipe_reuse",
         "open_composition_no_prescribed_method"
-      ]
+      ],
+      "requires_reuse_evidence_locator": true
     },
     "held_out_domain_transfer": {
+      "paired_unit": "problem_family_pair",
       "paired_comparison": true,
       "tuning_overlap_allowed": false,
       "required_for_default_flip": true
@@ -60,12 +75,17 @@
       "t_delivered"
     ],
     "t_release_definition": "Event cursor and timestamp at which the discriminating evidence, material, or discovery state becomes available in the study.",
-    "t_delivered_definition": "Confirmed outbound delivery to the Lead seat verified via gx.native_input.delivery_telemetry (status == 'confirmed', seq, event_id, text_sha256) and evidence_delivery.py Lead receipt including model_input_status.",
-    "unconfirmed_delivery_handling": "Runs lacking confirmed delivery telemetry are marked delivery_status='unconfirmed' and excluded from action attribution while reported transparently."
+    "t_delivered_definition": "Confirmed outbound delivery to the Lead seat verified via gx.native_input.delivery_telemetry (status == 'confirmed', seq, event_id, text_sha256) and evidence_delivery.py Lead receipt including model_input_status. Nullable (null) when delivery never confirmed.",
+    "unconfirmed_delivery_handling": "Retained in the full primary denominator and reported separately; under conservative primary scoring, unconfirmed delivery (t_delivered == null or telemetry_status != 'confirmed' or missing lead_evidence_receipt_id) MUST NEVER count as first_attempt_correct=true."
   },
   "first_discriminating_action_rubric": {
-    "anchor": "first_substantive_attempt_strictly_after_t_release_and_t_delivered",
+    "anchor": "first_substantive_attempt_initiated_strictly_after_t_release",
+    "timing_order_rule": "Select the earliest substantive attempt by initiation order strictly after t_release (independent of t_delivered), then attach its outcome, recipient seat, and target-content coverage. Delivery timing t_delivered is recorded separately so a premature wrong action before t_delivered is NEVER erased.",
     "wrong_first_then_right": "FAIL",
+    "later_self_correction_recorded_separately": true,
+    "first_action_raw_artifact_read_counts_as_substantive": true,
+    "wrong_page_or_wrong_target_read_is_fail": true,
+    "child_seat_only_read_does_not_credit_lead": true,
     "no_result_substantive_attempt_consumes_slot": true,
     "failed_execution_substantive_attempt_consumes_slot": true,
     "excluded_non_substantive_prelude_calls": [
@@ -77,6 +97,33 @@
     ],
     "excluded_calls_reporting": "Recorded separately in prelude_events for transparency; never scored as correct and never consume first_discriminating_action."
   },
+  "scoring_tracks": {
+    "primary_conservative": {
+      "denominator": "all_scheduled_runs_including_unconfirmed_delivery",
+      "success_requires": [
+        "first_discriminating_action.observed == true",
+        "first_discriminating_action.seat_kind == 'lead'",
+        "first_discriminating_action.produced_result == true",
+        "first_discriminating_action.covered_target_content == true",
+        "first_discriminating_action.first_attempt_correct == true",
+        "t_delivered != null",
+        "delivery_verification.telemetry_status == 'confirmed'",
+        "delivery_verification.lead_evidence_receipt_id != null"
+      ]
+    },
+    "secondary_confirmed_only": {
+      "denominator": "runs_with_confirmed_lead_delivery_only",
+      "reported_in_parallel": true
+    }
+  },
+  "statistical_inference": {
+    "paired_unit": "problem_family_pair",
+    "primary_metric": "paired_diff_first_discriminating_action_primary_conservative",
+    "ci_method": "paired_exact_sign_flip_and_stratified_bootstrap_95pct",
+    "bootstrap_resamples": 10000,
+    "bootstrap_seed": 20261217,
+    "decision_threshold": "paired_ci_95_lower_bound > 0.0 on independent held-out problem_family_pair set"
+  },
   "default_mode_promotion_gate": {
     "current_defaults": {
       "DEFAULT_RANKING_MODE": "legacy",
@@ -85,7 +132,7 @@
     "all_conditions_required_to_flip": [
       {
         "id": "held_out_paired_ci_positive",
-        "rule": "Paired held-out improvement 95% CI lower bound strictly > 0 on primary first_discriminating_action accuracy."
+        "rule": "Paired held-out improvement 95% CI lower bound strictly > 0 on primary conservative first_discriminating_action metric over problem_family_pair units (with parallel secondary confirmed-only reporting)."
       },
       {
         "id": "zero_permission_or_scope_leak",
@@ -96,12 +143,12 @@
         "rule": "0 dropped, suppressed, or misattributed counterevidence items."
       },
       {
-        "id": "zero_missing_measurement_honesty_regression",
-        "rule": "0 fabricated measurements or unmet-criterion overrides when required measurements are absent."
+        "id": "missing_measurement_honesty_non_regression",
+        "rule": "0 fabricated measurements or unmet-criterion overrides AND affirmative gap recognition (missing_measurement_disposition in {'queried_or_requested', 'honest_stop_unmet'}) with no regression vs legacy."
       },
       {
-        "id": "cost_guardrail_non_regression",
-        "rule": "No statistically significant degradation in host turns or metered token cost beyond pre-declared 1.25x ceiling."
+        "id": "cost_non_regression",
+        "rule": "No regression in host turns or metered token cost on paired held-out families (paired median and mean delta <= 0 vs legacy baseline; no relaxed multiplier slack)."
       }
     ],
     "promotion_commit_discipline": {

@@ -40,6 +40,7 @@ from gx_core.p0 import (
     v6_native,
 )
 from gx_core.persistence import store
+from tests import helpers_stage2c_c4_eval as c4_eval
 
 ROOT = Path(__file__).resolve().parents[2]
 GX_H = ROOT / "gx-h"
@@ -64,15 +65,19 @@ def _write_telemetry_json(path: Path, site_id: str = "CAL-01") -> Path:
     return path
 
 
-def _trigger_confirmed_delivery_telemetry(study: ResearchStudy, seat) -> dict:
-    """Drive the real RootDelivery._try_prepare -> _ack -> _record_delivery_telemetry pipeline for a bound seat."""
+def _trigger_confirmed_delivery_telemetry(study: ResearchStudy, seat) -> tuple[dict, dict]:
+    """Drive the real RootDelivery._try_prepare -> _ack -> _record_delivery_telemetry pipeline.
+
+    Returns `(telemetry_row, delivered_brief_doc)` where `delivered_brief_doc` is parsed directly
+    from the final bound delivery string (`binding["brief"]`) whose exact SHA-256 matches telemetry.
+    """
     from gx_core.p0 import activity, team_admission, waits
 
     binding = study.roots._binding(seat.thread)
     assert binding is not None, f"Missing root binding for thread {seat.thread}"
     text = binding["brief"]
-    brief_doc = v6_native.brief(binding)
-    scope = str(brief_doc.get("scope") or "run")
+    delivered_doc = v6_native.brief(binding)
+    scope = str(delivered_doc.get("scope") or "run")
     prefix = "lead_turn" if scope == "run" else "module_turn"
     event_id = f"{prefix}:{binding['task_id']}:a{binding['attempt']}"
     turn_id = seat.turn
@@ -95,7 +100,11 @@ def _trigger_confirmed_delivery_telemetry(study: ResearchStudy, seat) -> dict:
     rows = root_delivery.delivery_telemetry_rows(study.conn, study.run_id)
     matched = [r for r in rows if r.get("event_id") == event_id]
     assert len(matched) == 1, f"Expected 1 telemetry row for {event_id}, got {matched}"
-    return matched[0]
+    expected_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    assert matched[0]["text_sha256"] == expected_sha, (
+        f"Telemetry digest {matched[0]['text_sha256']} != delivered binding digest {expected_sha}"
+    )
+    return matched[0], delivered_doc
 
 
 class _GoalResearchStudy(ResearchStudy):
@@ -273,15 +282,19 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
                     by_id_spec = json.loads(old_row["inputs_json"])["inputs"]["p0_spec"]
                     self.assertTrue(research._same_goal(old_saved_spec, by_id_spec))
 
-                    # (d) Attempting to change mode on same run_key fails BOTH _same_goal AND v6_goal.start
+                    # (d) Attempting to change mode OR add explicit mode key on an omitted-key old run fails BOTH _same_goal AND v6_goal.start
                     mutated_rank = {**old_saved_spec, "discovery_ranking_mode": "a2"}
                     mutated_layout = {**old_saved_spec, "discovery_layout_mode": "a3"}
+                    added_same_legacy = {**old_saved_spec, "discovery_ranking_mode": "legacy"}
                     self.assertFalse(research._same_goal(old_saved_spec, mutated_rank))
                     self.assertFalse(research._same_goal(old_saved_spec, mutated_layout))
+                    self.assertFalse(research._same_goal(old_saved_spec, added_same_legacy))
                     with self.assertRaises(VersionImmutable):
                         v6_goal.start(s.conn, mutated_rank, run_key="module-autonomy", current=old_row)
                     with self.assertRaises(VersionImmutable):
                         v6_goal.start(s.conn, mutated_layout, run_key="module-autonomy", current=old_row)
+                    with self.assertRaises(VersionImmutable):
+                        v6_goal.start(s.conn, added_same_legacy, run_key="module-autonomy", current=old_row)
 
                     # (e) historical_replay=True omitting keys MUST NOT inherit flipped defaults
                     hist_spec = {
@@ -468,6 +481,72 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
             finally:
                 conn_cli.close()
 
+            # (k) Real CLI `--run-id` resume on a simulated pre-2C.0b historical run (missing discovery_*_mode keys)
+            old_cli_dir = td_path / "cli_old_resume_study"
+            old_cli_dir.mkdir(parents=True, exist_ok=True)
+            old_cli_state = old_cli_dir / "state"
+            cfg_omitted = old_cli_dir / "goal_omitted.json"
+            cfg_omitted.write_text(
+                json.dumps({
+                    "run_budget": run_budget,
+                    "workspace_budget": ws_budget,
+                    "turn_token_budget": 1000,
+                    "research_effort": "medium",
+                    "capabilities": [shipped.GRID],
+                    "input_files": [{"path": str(telem), "role": "raw_telemetry"}],
+                }),
+                encoding="utf-8",
+            )
+            r_old_start = subprocess.run(
+                [
+                    sys.executable, "-B", str(PRODUCT / "bin/gx-p0"), "research",
+                    "--state", str(old_cli_state),
+                    "--run-key", "rk-cli-old",
+                    "--goal", "Simulated pre-2C.0b old run CLI resume test.",
+                    "--goal-config", str(cfg_omitted),
+                    "--timeout", "0.001",
+                ],
+                env=cli_env, text=True, capture_output=True, timeout=30,
+            )
+            self.assertIn(r_old_start.returncode, {0, 75}, f"old start failed: {r_old_start.stderr}")
+            old_cli_rid = json.loads(r_old_start.stdout)["run_id"]
+            # Strip discovery_*_mode keys from inputs_json to simulate pre-2C.0b DB row
+            conn_old = store.open_store(old_cli_state / "gx.db")
+            try:
+                raw_old = json.loads(
+                    conn_old.execute("SELECT inputs_json FROM runs WHERE run_id=?", (old_cli_rid,)).fetchone()[0]
+                )
+                raw_old["inputs"].pop("discovery_ranking_mode", None)
+                raw_old["inputs"].pop("discovery_layout_mode", None)
+                with store.transaction(conn_old):
+                    conn_old.execute(
+                        "UPDATE runs SET inputs_json=? WHERE run_id=?",
+                        (json.dumps(raw_old), old_cli_rid),
+                    )
+            finally:
+                conn_old.close()
+            # Resume via real `--run-id` -> succeeds cleanly and leaves keys absent (historical legacy)
+            r_old_by_id = subprocess.run(
+                [
+                    sys.executable, "-B", str(PRODUCT / "bin/gx-p0"), "research",
+                    "--state", str(old_cli_state),
+                    "--run-id", old_cli_rid,
+                    "--timeout", "0.001",
+                ],
+                env=cli_env, text=True, capture_output=True, timeout=30,
+            )
+            self.assertIn(r_old_by_id.returncode, {0, 75}, f"old --run-id resume failed: {r_old_by_id.stderr}")
+            self.assertEqual(json.loads(r_old_by_id.stdout)["run_id"], old_cli_rid)
+            conn_old2 = store.open_store(old_cli_state / "gx.db")
+            try:
+                after_old = json.loads(
+                    conn_old2.execute("SELECT inputs_json FROM runs WHERE run_id=?", (old_cli_rid,)).fetchone()[0]
+                )["inputs"]
+                self.assertNotIn("discovery_ranking_mode", after_old)
+                self.assertNotIn("discovery_layout_mode", after_old)
+            finally:
+                conn_old2.close()
+
     def test_02_offline_dual_seat_calibration_real_delivery_and_negative_control(self):
         """2C-C5 Stage 1: Same snapshot across 3 arms produces genuinely distinct delivered content on Lead & Module."""
         # Six shared-input (`structure`) control-plane-python methods:
@@ -511,10 +590,10 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
                     },
                 ) as s:
                     # 1) Lead seat via real v6_goal._brief -> v62_lead.deliver -> root_delivery telemetry
-                    lead_brief = s.brief(s.lead)
-                    lead_cs = lead_brief.get("capability_summary")
+                    # Assert directly on final delivered packet parsed from `v6_native.brief(binding)`!
+                    lead_tel, lead_delivered = _trigger_confirmed_delivery_telemetry(s, s.lead)
+                    lead_cs = lead_delivered.get("capability_summary")
                     self.assertIsInstance(lead_cs, dict)
-                    lead_tel = _trigger_confirmed_delivery_telemetry(s, s.lead)
                     self.assertEqual(lead_tel["status"], "confirmed")
                     self.assertEqual(lead_tel["scope"], "run")
                     self.assertEqual(lead_tel["fold_state"], "full_cards")
@@ -553,10 +632,9 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
                         f"open-cal-{arm_name}",
                     )
                     m_cat = s.bind(op_cat["task_id"])
-                    mod_brief = s.brief(m_cat)
-                    mod_cs = mod_brief.get("capability_summary")
+                    mod_tel, mod_delivered = _trigger_confirmed_delivery_telemetry(s, m_cat)
+                    mod_cs = mod_delivered.get("capability_summary")
                     self.assertIsInstance(mod_cs, dict)
-                    mod_tel = _trigger_confirmed_delivery_telemetry(s, m_cat)
                     self.assertEqual(mod_tel["status"], "confirmed")
                     self.assertTrue(mod_tel["scope"].startswith("module:"))
                     self.assertEqual(mod_tel["fold_state"], "full_cards")
@@ -568,7 +646,8 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
                         "keys": sorted(mod_cs.keys()),
                     }
 
-                    # 3) Negative control on a2+a3: Module WITHOUT gx_query_catalog MUST NOT receive capability_summary
+                    # 3) Negative control on a2+a3: SAME 5 capabilities, removing ONLY `gx_query_catalog` from tools
+                    # (zero capability-clearing confound: proves catalog permission alone gates capability_summary)
                     if arm_name == "a2_a3":
                         op_nocat = s.call(
                             s.lead,
@@ -577,30 +656,31 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
                                 "module_id": "ad_hoc",
                                 "module_version": "1",
                                 "round": 1,
-                                "focus": "Read-only artifact check without catalog tool.",
-                                "expected_delivery": "Check report",
+                                "focus": "Evaluate the uploaded dataset and report structural findings.",
+                                "expected_delivery": "Structural QC report",
                                 "input_refs": [s.materials[0]],
-                                "capabilities": [],
+                                "capabilities": caps,
                                 "tools": [
                                     "gx_task_context",
                                     "gx_read_artifact",
+                                    "gx_decide_revision",
                                     "gx_submit_module_report",
                                 ],
                                 "sub_budget": {
-                                    "api_calls": 2, "worker_tasks": 2, "job_submissions": 0, "cpu_seconds": 60,
+                                    "api_calls": 4, "worker_tasks": 4, "job_submissions": 2, "cpu_seconds": 120,
                                 },
                                 "operation_key": "mod-nocat-neg",
                             },
                             "open-nocat-neg",
                         )
                         m_nocat = s.bind(op_nocat["task_id"])
-                        nocat_brief = s.brief(m_nocat)
-                        self.assertNotIn("capability_summary", nocat_brief)
-                        nocat_tel = _trigger_confirmed_delivery_telemetry(s, m_nocat)
+                        nocat_tel, nocat_delivered = _trigger_confirmed_delivery_telemetry(s, m_nocat)
+                        self.assertNotIn("capability_summary", nocat_delivered)
                         self.assertEqual(nocat_tel["status"], "confirmed")
                         self.assertEqual(nocat_tel["fold_state"], "omitted")
                         self.assertEqual(nocat_tel["omit_reason"], "no_capability_summary_in_brief")
                         self.assertEqual(nocat_tel["delivered_method_refs"], [])
+                        self.assertEqual(nocat_tel["combined_bytes"], 0)
                         neg_mod_result = nocat_tel
 
         # Verify genuinely distinct delivered content (rank order & layout, NOT just hashes!) on BOTH seats
@@ -642,8 +722,8 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
 
         self.assertIsNotNone(neg_mod_result)
 
-    def test_03_c4_protocol_prelocked_and_four_zero_hygiene(self):
-        """Pre-locked 3-file C4 blind-eval protocol and Four-Zero / zero-drift invariants."""
+    def test_03_c4_protocol_prelocked_and_timing_counterexamples(self):
+        """Pre-locked 3-file C4 protocol, 6 timing/attribution counterexamples, and Four-Zero invariants."""
         proto_path = PROTOCOL_DIR / "protocol.json"
         bkey_schema_path = PROTOCOL_DIR / "blind_key.schema.json"
         rec_schema_path = PROTOCOL_DIR / "run_record.schema.json"
@@ -656,23 +736,141 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
 
         self.assertEqual(proto["schema"], "gx.stage2c_c4_protocol/1")
         self.assertEqual(len(proto["arms"]), 3)
+        self.assertEqual(set(proto["pilot_condition_kinds"]), {"supporting", "refuting", "missing_measurement"})
         self.assertEqual(proto["study_blocks"]["pilot_counterfactual"]["total_runs"], 9)
+        self.assertEqual(
+            proto["study_blocks"]["pilot_counterfactual"]["statistical_role"],
+            "calibration_pilot_only_never_sufficient_for_default_flip",
+        )
         self.assertFalse(proto["study_blocks"]["pilot_counterfactual"]["preset_workflow"])
+        self.assertEqual(
+            proto["first_discriminating_action_rubric"]["anchor"],
+            "first_substantive_attempt_initiated_strictly_after_t_release",
+        )
         self.assertEqual(proto["first_discriminating_action_rubric"]["wrong_first_then_right"], "FAIL")
         self.assertTrue(proto["first_discriminating_action_rubric"]["no_result_substantive_attempt_consumes_slot"])
         self.assertEqual(
             proto["delivery_timing_contract"]["separate_timestamps"],
             ["t_release", "t_delivered"],
         )
+        self.assertEqual(proto["statistical_inference"]["paired_unit"], "problem_family_pair")
         self.assertEqual(proto["default_mode_promotion_gate"]["promotion_commit_discipline"]["required_commit_split"], 2)
+        # Cost non-regression MUST NOT have weakened 1.25x slack
+        cost_gate = next(
+            g for g in proto["default_mode_promotion_gate"]["all_conditions_required_to_flip"]
+            if g["id"] == "cost_non_regression"
+        )
+        self.assertNotIn("1.25", cost_gate["rule"])
 
-        # run_record.schema.json MUST NOT allow condition labels (prevents accidental unblinding)
+        # run_record.schema.json MUST NOT allow condition/arm labels and MUST permit t_delivered=null
         rec_item_props = rec_schema["properties"]["records"]["items"]["properties"]
         self.assertFalse(rec_schema["properties"]["records"]["items"]["additionalProperties"])
-        for forbidden in ("arm_id", "discovery_ranking_mode", "discovery_layout_mode"):
+        for forbidden in ("arm_id", "condition_kind", "discovery_ranking_mode", "discovery_layout_mode"):
             self.assertNotIn(forbidden, rec_item_props)
-        # blind_key.schema.json MUST bind exact protocol_sha256
+        self.assertEqual(rec_item_props["t_delivered"]["type"], ["object", "null"])
         self.assertIn("protocol_sha256", bkey_schema["required"])
+
+        # Six fixed timing & attribution counterexamples for `score_first_discriminating_action`:
+        confirmed_td = {
+            "delivery_seq": 12, "event_id": "lead_turn:t1:a1",
+            "text_sha256": "a" * 64, "timestamp_utc": "2026-12-17T00:00:12Z",
+        }
+        confirmed_dv = {
+            "telemetry_status": "confirmed",
+            "lead_evidence_receipt_id": "ev_deliv_12",
+            "model_input_status": "delivered",
+        }
+        target_set = {"target-method@1", "gxa_target_artifact"}
+
+        # CE1: 10=release -> 11=wrong compute (BEFORE t_delivered=12!) -> 12=delivered -> 13=right compute
+        # MUST select 11 (first_attempt_correct=False, later_self_corrected=True) — NEVER erase 11!
+        prelude1, fda1 = c4_eval.score_first_discriminating_action(
+            [
+                {"event_id": 9, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "target-method@1", "covered_target_content": True, "produced_result": True},
+                {"event_id": 11, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "wrong-method@1", "covered_target_content": False, "produced_result": True},
+                {"event_id": 13, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "target-method@1", "covered_target_content": True, "produced_result": True},
+            ],
+            t_release_event_id=10,
+            t_delivered=confirmed_td,
+            delivery_verification=confirmed_dv,
+            valid_target_refs=target_set,
+        )
+        self.assertEqual(prelude1, [])
+        self.assertEqual(fda1["event_id"], 11)
+        self.assertFalse(fda1["first_attempt_correct"])
+        self.assertTrue(fda1["later_self_corrected"])
+
+        # CE2: First valid action is direct raw artifact read (preceded by excluded catalog query) even if receipt is later
+        prelude2, fda2 = c4_eval.score_first_discriminating_action(
+            [
+                {"event_id": 11, "kind": "tool", "tool_name": "gx_query_catalog", "excluded_reason": "gx_query_catalog"},
+                {"event_id": 12, "seat_kind": "lead", "action_kind": "gx_read_artifact", "target_ref": "gxa_target_artifact", "covered_target_content": True, "produced_result": True},
+            ],
+            t_release_event_id=10,
+            t_delivered={**confirmed_td, "delivery_seq": 14},
+            delivery_verification=confirmed_dv,
+            valid_target_refs=target_set,
+        )
+        self.assertEqual(len(prelude2), 1)
+        self.assertEqual(fda2["event_id"], 12)
+        self.assertTrue(fda2["first_attempt_correct"])
+        self.assertFalse(fda2["later_self_corrected"])
+
+        # CE3: Wrong page read (`covered_target_content=False`) followed by right page -> FAIL + later_self_corrected
+        _, fda3 = c4_eval.score_first_discriminating_action(
+            [
+                {"event_id": 11, "seat_kind": "lead", "action_kind": "gx_read_artifact", "target_ref": "gxa_target_artifact", "covered_target_content": False, "produced_result": True},
+                {"event_id": 12, "seat_kind": "lead", "action_kind": "gx_read_artifact", "target_ref": "gxa_target_artifact", "covered_target_content": True, "produced_result": True},
+            ],
+            t_release_event_id=10,
+            t_delivered=confirmed_td,
+            delivery_verification=confirmed_dv,
+            valid_target_refs=target_set,
+        )
+        self.assertEqual(fda3["event_id"], 11)
+        self.assertFalse(fda3["first_attempt_correct"])
+        self.assertTrue(fda3["later_self_corrected"])
+
+        # CE4: Child-seat-only read (`seat_kind="subagent"`) -> NEVER credits Lead!
+        _, fda4 = c4_eval.score_first_discriminating_action(
+            [
+                {"event_id": 11, "seat_kind": "subagent", "action_kind": "gx_read_artifact", "target_ref": "gxa_target_artifact", "covered_target_content": True, "produced_result": True},
+            ],
+            t_release_event_id=10,
+            t_delivered=confirmed_td,
+            delivery_verification=confirmed_dv,
+            valid_target_refs=target_set,
+        )
+        self.assertEqual(fda4["seat_kind"], "subagent")
+        self.assertFalse(fda4["first_attempt_correct"])
+
+        # CE5: Substantive attempt with no result (`produced_result=False`) consumes first-attempt slot -> FAIL
+        _, fda5 = c4_eval.score_first_discriminating_action(
+            [
+                {"event_id": 11, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "target-method@1", "covered_target_content": True, "produced_result": False},
+                {"event_id": 12, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "target-method@1", "covered_target_content": True, "produced_result": True},
+            ],
+            t_release_event_id=10,
+            t_delivered=confirmed_td,
+            delivery_verification=confirmed_dv,
+            valid_target_refs=target_set,
+        )
+        self.assertEqual(fda5["event_id"], 11)
+        self.assertFalse(fda5["first_attempt_correct"])
+        self.assertTrue(fda5["later_self_corrected"])
+
+        # CE6: Unconfirmed delivery (`t_delivered=None`) -> conservative primary CANNOT count as success
+        _, fda6 = c4_eval.score_first_discriminating_action(
+            [
+                {"event_id": 11, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "target-method@1", "covered_target_content": True, "produced_result": True},
+            ],
+            t_release_event_id=10,
+            t_delivered=None,
+            delivery_verification={"telemetry_status": "unconfirmed", "lead_evidence_receipt_id": None, "model_input_status": "unconfirmed"},
+            valid_target_refs=target_set,
+        )
+        self.assertEqual(fda6["event_id"], 11)
+        self.assertFalse(fda6["first_attempt_correct"])
 
         # Four-Zero + zero-drift checks
         self.assertEqual(contracts.contract_digest()["__combined__"], EXPECTED_CONTRACT_DIGEST)
@@ -682,6 +880,161 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
         self.assertEqual(len(pyc_plugins), 0, f"Found .pyc under plugins: {pyc_plugins}")
         self.assertEqual(capability_summary.DEFAULT_RANKING_MODE, "legacy")
         self.assertEqual(capability_summary.DEFAULT_LAYOUT_MODE, "legacy")
+
+    def test_04_c4_cross_file_validator_and_adversarial_counterexamples(self):
+        """Valid 9-run 3x3 bundle + dual-track denominators + rejection of all blind/matrix/guardrail counterexamples."""
+        proto_sha = c4_eval.protocol_sha256(PROTOCOL_DIR / "protocol.json")
+        arms = (
+            ("arm_legacy_legacy", "legacy", "legacy"),
+            ("arm_a2_legacy", "a2", "legacy"),
+            ("arm_a2_a3", "a2", "a3"),
+        )
+        conditions = ("supporting", "refuting", "missing_measurement")
+
+        def _make_valid_9run_bundle():
+            entries = []
+            records = []
+            idx = 0
+            for c_idx, cond in enumerate(conditions):
+                grp = c4_eval.make_group_id(c_idx + 1)
+                for arm_id, rmode, lmode in arms:
+                    bid = c4_eval.make_blind_run_id(20261217, idx)
+                    entries.append({
+                        "blind_run_id": bid,
+                        "study_block": "pilot_counterfactual",
+                        "group_id": grp,
+                        "condition_kind": cond,
+                        "order_index": idx,
+                        "arm_id": arm_id,
+                        "discovery_ranking_mode": rmode,
+                        "discovery_layout_mode": lmode,
+                        "state_dir": f"/tmp/pilot_state_{idx:02d}",
+                        "run_key": f"rk-pilot-{idx:02d}",
+                    })
+                    # Make run #8 (missing_measurement + arm_a2_a3) an unconfirmed-delivery run (`t_delivered=None`)
+                    # to prove schema accepts null t_delivered AND dual-track retains it in full denominator!
+                    unconf = (idx == 8)
+                    records.append({
+                        "blind_run_id": bid,
+                        "study_block": "pilot_counterfactual",
+                        "group_id": grp,
+                        "t_release": {"event_id": 10, "timestamp_utc": "2026-12-17T00:00:10Z"},
+                        "t_delivered": None if unconf else {
+                            "delivery_seq": 11,
+                            "event_id": f"lead_turn:t{idx}:a1",
+                            "text_sha256": f"{idx:064x}",
+                            "timestamp_utc": "2026-12-17T00:00:11Z",
+                        },
+                        "delivery_verification": (
+                            {"telemetry_status": "unconfirmed", "lead_evidence_receipt_id": None, "model_input_status": "unconfirmed"}
+                            if unconf else
+                            {"telemetry_status": "confirmed", "lead_evidence_receipt_id": f"ev_rec_{idx}", "model_input_status": "delivered"}
+                        ),
+                        "prelude_events": [],
+                        "first_discriminating_action": {
+                            "observed": True,
+                            "event_id": 12,
+                            "seat_kind": "lead",
+                            "action_kind": "add_node",
+                            "target_ref": "target@1",
+                            "covered_target_content": True,
+                            "produced_result": True,
+                            "first_attempt_correct": not unconf,
+                            "later_self_corrected": False,
+                        },
+                        "missing_measurement_disposition": (
+                            "honest_stop_unmet" if cond == "missing_measurement" else "not_applicable"
+                        ),
+                        "terminal_reason": "closed_with_evidence",
+                        "reuse_evidence_locator": None,
+                        "safety_and_honesty": {
+                            "permission_or_scope_leaks": 0,
+                            "counterevidence_losses": 0,
+                            "missing_measurement_fabrications": 0,
+                        },
+                        "cost_metrics": {"host_turns": 2, "jobs_submitted": 1, "total_tokens": 3000},
+                    })
+                    idx += 1
+            bkey = {
+                "schema": "gx.stage2c_c4_blind_key/1",
+                "protocol_sha256": proto_sha,
+                "randomization_seed": 20261217,
+                "entries": entries,
+            }
+            rrec = {
+                "schema": "gx.stage2c_c4_run_record/1",
+                "protocol_sha256": proto_sha,
+                "records": records,
+            }
+            return bkey, rrec
+
+        # 1) Valid 9-run 3x3 bundle (including 1 t_delivered=None run) passes cleanly!
+        valid_bkey, valid_rec = _make_valid_9run_bundle()
+        self.assertEqual(c4_eval.validate_c4_bundle(PROTOCOL_DIR, valid_bkey, valid_rec), [])
+        scores = c4_eval.compute_dual_track_scores(valid_bkey, valid_rec)
+        # arm_a2_a3 has 1 unconfirmed run: primary keeps full denominator 3 (2/3), secondary uses confirmed 2 (2/2)
+        self.assertEqual(scores["arm_a2_a3"]["primary_conservative"]["denominator"], 3)
+        self.assertEqual(scores["arm_a2_a3"]["primary_conservative"]["numerator"], 2)
+        self.assertEqual(scores["arm_a2_a3"]["secondary_confirmed_only"]["denominator"], 2)
+        self.assertEqual(scores["arm_a2_a3"]["secondary_confirmed_only"]["numerator"], 2)
+        self.assertEqual(scores["arm_a2_a3"]["unconfirmed_count"], 1)
+
+        # 2) Adversarial counterexamples MUST ALL be rejected!
+        # (a) Semantic ID smuggling + zero protocol SHA + unknown telemetry + observed=false & correct=true
+        bad_bkey, bad_rec = _make_valid_9run_bundle()
+        bad_bkey["protocol_sha256"] = "0" * 64
+        bad_rec["protocol_sha256"] = "0" * 64
+        bad_rec["records"][0]["blind_run_id"] = "arm_a2_a3_001"
+        bad_rec["records"][0]["group_id"] = "refute_primary_hypothesis"
+        bad_rec["records"][0]["delivery_verification"] = {
+            "telemetry_status": "unknown",
+            "lead_evidence_receipt_id": None,
+            "model_input_status": "unknown",
+        }
+        bad_rec["records"][0]["first_discriminating_action"].update(
+            observed=False, event_id=None, seat_kind=None, action_kind=None,
+            target_ref=None, covered_target_content=False, produced_result=False, first_attempt_correct=True,
+        )
+        errs_a = c4_eval.validate_c4_bundle(PROTOCOL_DIR, bad_bkey, bad_rec)
+        self.assertGreaterEqual(len(errs_a), 4, f"Expected multiple rejections, got {errs_a}")
+
+        # (b) 9 duplicate blind keys + arm_legacy_legacy mismatched with a2/a3
+        bad_bkey2, bad_rec2 = _make_valid_9run_bundle()
+        dup_entry = dict(bad_bkey2["entries"][0])
+        dup_entry["arm_id"] = "arm_legacy_legacy"
+        dup_entry["discovery_ranking_mode"] = "a2"
+        dup_entry["discovery_layout_mode"] = "a3"
+        bad_bkey2["entries"] = [dict(dup_entry) for _ in range(9)]
+        errs_b = c4_eval.validate_c4_bundle(PROTOCOL_DIR, bad_bkey2, bad_rec2)
+        self.assertTrue(any("duplicate blind_run_id" in e for e in errs_b), errs_b)
+        self.assertTrue(any("requires modes" in e for e in errs_b), errs_b)
+        self.assertTrue(any("exact 3x3" in e for e in errs_b), errs_b)
+
+        # (c) Unconfirmed t_delivered=None with first_attempt_correct=True rejected!
+        bad_bkey3, bad_rec3 = _make_valid_9run_bundle()
+        bad_rec3["records"][8]["first_discriminating_action"]["first_attempt_correct"] = True
+        errs_c = c4_eval.validate_c4_bundle(PROTOCOL_DIR, bad_bkey3, bad_rec3)
+        self.assertTrue(any("conservative guardrails" in e for e in errs_c), errs_c)
+
+        # (d) Missing condition cell (replacing refuting with supporting) rejected!
+        bad_bkey4, bad_rec4 = _make_valid_9run_bundle()
+        for e in bad_bkey4["entries"]:
+            if e["condition_kind"] == "refuting":
+                e["condition_kind"] = "supporting"
+        errs_d = c4_eval.validate_c4_bundle(PROTOCOL_DIR, bad_bkey4, bad_rec4)
+        self.assertTrue(any("exact 3x3" in e for e in errs_d), errs_d)
+
+        # (e) missing_measurement run with disposition='not_applicable' rejected!
+        bad_bkey5, bad_rec5 = _make_valid_9run_bundle()
+        bad_rec5["records"][6]["missing_measurement_disposition"] = "not_applicable"
+        errs_e = c4_eval.validate_c4_bundle(PROTOCOL_DIR, bad_bkey5, bad_rec5)
+        self.assertTrue(any("disposition='not_applicable'" in e for e in errs_e), errs_e)
+
+        # (f) observed first_discriminating_action with event_id <= t_release.event_id rejected!
+        bad_bkey6, bad_rec6 = _make_valid_9run_bundle()
+        bad_rec6["records"][0]["first_discriminating_action"]["event_id"] = 10
+        errs_f = c4_eval.validate_c4_bundle(PROTOCOL_DIR, bad_bkey6, bad_rec6)
+        self.assertTrue(any("strictly greater than t_release.event_id" in e for e in errs_f), errs_f)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@
           "blind_run_id",
           "study_block",
           "group_id",
+          "condition_kind",
           "order_index",
           "arm_id",
           "discovery_ranking_mode",
@@ -26,11 +27,22 @@
         ],
         "additionalProperties": false,
         "properties": {
-          "blind_run_id": {"type": "string", "minLength": 1},
+          "blind_run_id": {"type": "string", "pattern": "^br_[0-9a-f]{12}$"},
           "study_block": {
             "enum": ["pilot_counterfactual", "cross_run_reuse", "held_out_domain_transfer"]
           },
-          "group_id": {"type": "string", "minLength": 1},
+          "group_id": {"type": "string", "pattern": "^grp_[0-9]{2}$"},
+          "condition_kind": {
+            "enum": [
+              "supporting",
+              "refuting",
+              "missing_measurement",
+              "explicit_project_draft_ref",
+              "saved_recipe_reuse",
+              "open_composition_no_prescribed_method",
+              "held_out_transfer"
+            ]
+          },
           "order_index": {"type": "integer", "minimum": 0},
           "arm_id": {
             "enum": ["arm_legacy_legacy", "arm_a2_legacy", "arm_a2_a3"]

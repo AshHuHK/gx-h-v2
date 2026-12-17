@@ -207,10 +207,9 @@ def start(conn, spec, *, run_key, current):
             ("discovery_ranking_mode", "discovery ranking mode"),
             ("discovery_layout_mode", "discovery layout mode"),
         ):
-            prior_eff = prior["inputs"].get(mode_key, "legacy")
-            if mode_key in spec and spec[mode_key] != prior_eff:
+            if (mode_key in spec) != (mode_key in prior_spec):
                 raise VersionImmutable(f"This run key already fixed its {mode_label}")
-            if mode_key in prior_spec and mode_key not in spec:
+            if mode_key in spec and spec[mode_key] != prior["inputs"].get(mode_key, "legacy"):
                 raise VersionImmutable(f"This run key already fixed its {mode_label}")
         if any(a["sha256"] != b["sha256"] for a, b in zip(files, prior["files"])):
             raise VersionImmutable("This run key granted different material bytes; supply a new run key")

@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import venv
 
 import gemmi
 
@@ -41,6 +42,8 @@ from gx_bio_entity import (
     ALTLOC_POLICY,
     DEPOSITED_VIEW_SCHEMA,
     DepositedEntryView,
+    FieldValue,
+    SourceLocation,
     load_deposited_mmcif,
 )
 
@@ -172,17 +175,113 @@ class TestStage2C2bSharedBioMmcifView(unittest.TestCase):
         with self.assertRaises(TypeError):
             view_edge.chains[0].positions[0].model1_primary_atoms["CA"] = (0.0, 0.0, 0.0)  # type: ignore[index]
 
-        # Explicit provenance distinguishing missing ('.') vs unknown ('?') vs hydrogen_isotope!
-        skip_reasons = {s.reason for s in view_edge.skipped_records}
-        self.assertIn("hydrogen_isotope", skip_reasons)
-        self.assertIn("unknown", skip_reasons)
-        # On edge CIF, _struct_conn has '.' for ptnr2_alt_id ("missing") and '?' for pdbx_ptnr1_PDB_ins_code ("unknown")!
+        # Explicit cell-level provenance on unmodified GXEDGE1: EVERY SkippedRecord binds 1-to-1 to its exact cell & status!
+        skipped_map = {
+            (s.source.category, s.source.row_index, s.source.column): s.reason
+            for s in view_edge.skipped_records
+        }
+        self.assertEqual(
+            skipped_map,
+            {
+                ("_atom_site", 10, "type_symbol"): "hydrogen_isotope",
+                ("_atom_site", 11, "type_symbol"): "hydrogen_isotope",
+                ("_atom_site", 16, "occupancy"): "missing",
+                ("_atom_site", 16, "Cartn_x"): "unknown",
+                ("_atom_site", 16, "Cartn_y"): "unknown",
+                ("_atom_site", 16, "Cartn_z"): "unknown",
+            },
+        )
+        self.assertEqual(view_edge.backbone_summary()["skipped_atom_records"], 3)
+        # On edge CIF, _struct_conn has '.' for ptnr2_alt_id ("missing"), '?' for pdbx_ptnr1_PDB_ins_code ("unknown"),
+        # and explicit present '1_555' for symmetry with exact row_index and column provenance.
         disulf_conn = next(c for c in view_edge.connections if c.conn_id == "disulf1")
-        self.assertEqual(disulf_conn.partner1.label_alt_id.status, "present")
-        self.assertEqual(disulf_conn.partner1.label_alt_id.value, "A")
-        self.assertEqual(disulf_conn.partner2.label_alt_id.status, "missing")
-        self.assertEqual(disulf_conn.partner1.pdb_ins_code.status, "unknown")
-        self.assertEqual(disulf_conn.source.category, "_struct_conn")
+        self.assertEqual(disulf_conn.partner1.label_alt_id, FieldValue("present", "A", SourceLocation("_struct_conn", 1, "pdbx_ptnr1_label_alt_id")))
+        self.assertEqual(disulf_conn.partner2.label_alt_id, FieldValue("missing", None, SourceLocation("_struct_conn", 1, "pdbx_ptnr2_label_alt_id")))
+        self.assertEqual(disulf_conn.partner1.pdb_ins_code, FieldValue("unknown", None, SourceLocation("_struct_conn", 1, "pdbx_ptnr1_PDB_ins_code")))
+        self.assertEqual(disulf_conn.partner1.symmetry, FieldValue("present", "1_555", SourceLocation("_struct_conn", 1, "ptnr1_symmetry")))
+        self.assertEqual(disulf_conn.source, SourceLocation("_struct_conn", 1, "id"))
+        # _chem_comp.type preserves exact row_index and status!
+        self.assertEqual(view_edge.chem_comp_types["GLY"], FieldValue("present", "peptide linking", SourceLocation("_chem_comp", 0, "type")))
+        self.assertEqual(view_edge.chem_comp_types["CYS"], FieldValue("present", "L-peptide linking", SourceLocation("_chem_comp", 1, "type")))
+        self.assertEqual(view_edge.chem_comp_types["ALA"], FieldValue("present", "L-peptide linking", SourceLocation("_chem_comp", 2, "type")))
+
+        # Codex R01 B1 & B2 semantic invariance + cell-status controls on mutated in-temp copies of GXEDGE1
+        edge_text = edge_cif.read_text(encoding="utf-8")
+        base_bb = {k: v for k, v in view_edge.backbone_summary().items() if k != "input_sha256"}
+        base_mc = {k: v for k, v in view_edge.macrocycle_summary().items() if k != "input_sha256"}
+        base_pr = {k: v for k, v in view_edge.polymer_record_summary().items() if k != "input_sha256"}
+        with tempfile.TemporaryDirectory() as td_mut:
+            mut_dir = Path(td_mut)
+            # B1: bare A vs single-quoted 'A' vs double-quoted "A" (both same-table and cross-table!)
+            variants = {
+                "single_quote_atom": edge_text.replace("ATOM 9  S  SG  A CYS", "ATOM 9  S  SG  'A' CYS", 1),
+                "double_quote_atom": edge_text.replace("ATOM 9  S  SG  A CYS", 'ATOM 9  S  SG  "A" CYS', 1),
+                "cross_table_mixed_quotes": (
+                    edge_text.replace("ATOM 9  S  SG  A CYS", 'ATOM 9  S  SG  "A" CYS', 1)
+                    .replace("2.030 A .", "2.030 'A' .", 1)
+                ),
+            }
+            for vname, vtext in variants.items():
+                vp = mut_dir / f"{vname}.cif"
+                vp.write_text(vtext, encoding="utf-8")
+                vv = load_deposited_mmcif(vp)
+                self.assertNotEqual(vv.input_sha256, view_edge.input_sha256)
+                self.assertEqual(vv.chains[0].positions[1].named_alt_ids, ("A", "B"), vname)
+                self.assertEqual(vv.chains[0].positions[1].model1_atom_alts["SG"], ("A", "B"), vname)
+                vpr = vv.polymer_record_summary()
+                self.assertEqual(vpr["disulfides"][0]["partners"][0]["model_1_atom_alt_ids"], ["A", "B"], vname)
+                self.assertTrue(vpr["disulfides"][0]["partners"][0]["model_1_atom_observed"], vname)
+                self.assertEqual({k: v for k, v in vv.backbone_summary().items() if k != "input_sha256"}, base_bb, vname)
+                self.assertEqual({k: v for k, v in vv.macrocycle_summary().items() if k != "input_sha256"}, base_mc, vname)
+                self.assertEqual({k: v for k, v in vpr.items() if k != "input_sha256"}, base_pr, vname)
+
+            # B1 duplicate alt_id across quote styles ('A' duplicating A on same atom) MUST raise ValueError!
+            dup_alt = mut_dir / "dup_alt_quote.cif"
+            dup_alt.write_text(
+                edge_text.replace(
+                    "ATOM 10 S  SG  B CYS A 1 2 ?  4.750  4.100  0.500 0.40 12.0 2 CYS A SG  1",
+                    "ATOM 10 S  SG 'A' CYS A 1 2 ?  4.750  4.100  0.500 0.40 12.0 2 CYS A SG  1",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Duplicate model-1 atom site"):
+                load_deposited_mmcif(dup_alt)
+
+            # B2 Spot 2: _chem_comp.type '.' -> missing(row 0), '?' -> unknown(row 1), deleted row -> missing(row None)
+            cc_mut = mut_dir / "chem_comp_states.cif"
+            cc_mut.write_text(
+                edge_text.replace("GLY 'peptide linking'", "GLY .", 1)
+                .replace("CYS 'L-peptide linking'", "CYS ?", 1)
+                .replace("ALA 'L-peptide linking'\n", "", 1),
+                encoding="utf-8",
+            )
+            vcc = load_deposited_mmcif(cc_mut)
+            self.assertEqual(vcc.chains[0].positions[0].comp_type, FieldValue("missing", None, SourceLocation("_chem_comp", 0, "type")))
+            self.assertEqual(vcc.chains[0].positions[1].comp_type, FieldValue("unknown", None, SourceLocation("_chem_comp", 1, "type")))
+            self.assertEqual(vcc.chains[0].positions[2].comp_type, FieldValue("missing", None, SourceLocation("_chem_comp", None, "type")))
+
+            # B2 Spot 3: _struct_conn symmetry '.' (missing) vs '?' (unknown) vs quoted "'1_555'" (present)
+            for sym_tok, exp_status, exp_val, exp_closure in (
+                ("'1_555'", "present", "1_555", 1),
+                (".", "missing", None, 0),
+                ("?", "unknown", None, 0),
+            ):
+                sp = mut_dir / f"sym_{exp_status}.cif"
+                sp.write_text(
+                    edge_text.replace(
+                        "covale1 COVALE A 4 CYS C 1_555 A 4",
+                        f"covale1 COVALE A 4 CYS C {sym_tok} A 4",
+                        1,
+                    ),
+                    encoding="utf-8",
+                )
+                vs = load_deposited_mmcif(sp)
+                c0 = next(c for c in vs.connections if c.conn_id == "covale1")
+                self.assertEqual(c0.partner1.symmetry, FieldValue(exp_status, exp_val, SourceLocation("_struct_conn", 0, "ptnr1_symmetry")))
+                smc = vs.macrocycle_summary()
+                self.assertEqual(smc["declared_closure"], exp_closure, sym_tok)
+                self.assertEqual(smc["closure_link_ids"], ["covale1"] if exp_closure else [], sym_tok)
 
         # Multi-chain 2RE9 single-chain summary reports explicit out_of_scope unless chain_id is specified
         view_2re9 = load_deposited_mmcif(ROOT / entries["2RE9.cif"]["path"])
@@ -207,6 +306,17 @@ class TestStage2C2bSharedBioMmcifView(unittest.TestCase):
                 self.assertEqual(pr["alt_positions"], gt["alt_positions"])
                 self.assertEqual([d["id"] for d in pr["disulfides"]], gt["disulfide_ids"])
                 self.assertEqual(pr["disulfide_records"], len(gt["disulfide_ids"]))
+                observed_alt_detail = {
+                    f"{ch['label_asym_id']}:{pos['label_seq_id']}": pos["named_alt_ids"]
+                    for ch in pr["chains"]
+                    for pos in ch["positions"]
+                    if pos["named_alt_ids"]
+                }
+                self.assertEqual(observed_alt_detail, gt["named_alt_detail"])
+                for dis in pr["disulfides"]:
+                    for ptnr in dis["partners"]:
+                        if "model_1_atom_observed" in ptnr:
+                            self.assertTrue(ptnr["model_1_atom_observed"], (name, dis["id"], ptnr))
 
                 # Single-chain backbone summary matches ground truth (including 1CLL where @1 crashed & GXEDGE1 where @1 crashed!)
                 if len(gt["chains"]) == 1:
@@ -269,6 +379,58 @@ class TestStage2C2bSharedBioMmcifView(unittest.TestCase):
             )
             cll_path = ROOT / truth["1CLL.cif"]["path"]
             edge_path = BASELINE_DIR / "edge_polypeptide_altloc_tritium_covale.cif"
+            expected_deposited_file = str((GX_H / "gx_libs" / "gx_bio_entity_pkg" / "src" / "gx_bio_entity" / "deposited_mmcif.py").resolve())
+            expected_sys_prefix = str(Path(sys.prefix).resolve())
+
+            # Real negative control: build an isolated venv carrying the EXACT archived bc97f4bc gx-bio-entity==1.0.0 source!
+            old_venv_dir = td_path / "archived_v1_venv"
+            venv.create(old_venv_dir, symlinks=True, with_pip=False)
+            old_py = old_venv_dir / "bin" / "python"
+            py_ver_dir = f"python{sys.version_info.major}.{sys.version_info.minor}"
+            old_site = old_venv_dir / "lib" / py_ver_dir / "site-packages"
+            live_site = Path(sys.prefix) / "lib" / py_ver_dir / "site-packages"
+            # Symlink gemmi & numpy (plus dist-info) into isolated archived venv WITHOUT gx-bio-entity 1.1.0!
+            for item in live_site.iterdir():
+                if item.name.startswith(("gemmi", "numpy")):
+                    (old_site / item.name).symlink_to(item, target_is_directory=item.is_dir())
+            # Materialize exact archived bc97f4bc gx_bio_entity==1.0.0 package!
+            old_pkg_src = td_path / "archived_gx_bio_entity_src"
+            base_commit = baseline["baseline_git_commit"]
+            for rel in baseline["gx_bio_entity_file_sha256"]:
+                if rel.startswith("gx_bio_entity/"):
+                    git_rel = f"gx-h/gx_libs/gx_bio_entity_pkg/src/{rel}"
+                    raw = subprocess.check_output(
+                        ["git", "--no-optional-locks", "show", f"{base_commit}:{git_rel}"],
+                        cwd=str(ROOT),
+                    )
+                    dst = old_pkg_src / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(raw)
+            (old_site / "gx_bio_entity.pth").write_text(str(old_pkg_src) + "\n", encoding="utf-8")
+            old_di = old_site / "gx_bio_entity-1.0.0.dist-info"
+            old_di.mkdir()
+            (old_di / "METADATA").write_text("Metadata-Version: 2.1\nName: gx-bio-entity\nVersion: 1.0.0\n", encoding="utf-8")
+            (old_di / "INSTALLER").write_text("gx-local\n", encoding="utf-8")
+            (old_di / "top_level.txt").write_text("gx_bio_entity\n", encoding="utf-8")
+            (old_di / "direct_url.json").write_text(
+                json.dumps({"url": old_pkg_src.parent.as_uri(), "dir_info": {"editable": True}}) + "\n",
+                encoding="utf-8",
+            )
+            # Confirm archived 1.0.0 interpreter genuinely lacks load_deposited_mmcif AND reproduces archived digest!
+            old_imp = subprocess.run(
+                [str(old_py), "-I", "-B", "-c", "from gx_bio_entity import load_deposited_mmcif"],
+                cwd=str(td_path), capture_output=True, text=True, timeout=30,
+            )
+            self.assertNotEqual(old_imp.returncode, 0)
+            self.assertIn("ImportError", old_imp.stderr)
+            old_probe_sha = Runner._observe_runtime_dependencies({
+                "python_executable": str(old_py),
+                "digest_module": str(GX_H / "gx_core" / "capabilities" / "pkg_digest.py"),
+                "packages": ["gx-bio-entity"],
+                "requirements": ["gemmi", "numpy", "gx-bio-entity"],
+            })
+            self.assertEqual(old_probe_sha["dists"]["gx-bio-entity"], "1.0.0")
+            self.assertEqual(old_probe_sha["package_content_sha256"]["gx-bio-entity"], archived_dist_sha)
 
             probe = f"""
 import json, math
@@ -365,33 +527,44 @@ with _Bench2Study(work) as s:
     obs_edge_pr = obs_by_node[dec["aliases"]["local:edge_pr"]]
     assert obs_edge_pr["declared_positions"] == 4 and obs_edge_pr["observed_positions"] == 4 and obs_edge_pr["disulfide_records"] == 1, obs_edge_pr
 
-    # Verify host runner.py:747/864/929 start/end dual observation + worker_observation on real settled Jobs!
-    for alias in ("local:cll_bb", "local:edge_pr"):
+    # Verify host runner.py:747/864/929 start/end dual observation + worker_observation on ALL 5 settled Jobs!
+    for alias in ("local:cll_bb", "local:cll_pr", "local:edge_bb", "local:edge_mc", "local:edge_pr"):
         jid = settled[alias]["job_id"]
         outcome = json.loads(s.conn.execute("SELECT outcome_json FROM jobs WHERE job_id=?", (jid,)).fetchone()[0])
         rt = outcome.get("runtime_dependencies") or {{}}
         at_launch = rt.get("at_launch") or {{}}
         at_finish = rt.get("at_finish") or {{}}
         worker_obs = rt.get("worker_observation") or {{}}
-        assert at_launch.get("dists", {{}}).get("gemmi") == "0.7.5", at_launch
-        assert at_launch.get("dists", {{}}).get("numpy") == "1.26.4", at_launch
-        assert at_launch.get("dists", {{}}).get("gx-bio-entity") == "1.0.0", at_launch
-        assert at_launch.get("package_content_sha256", {{}}).get("gx-bio-entity") == {live_dist_sha!r}, at_launch
-        assert at_finish.get("package_content_sha256", {{}}).get("gx-bio-entity") == {live_dist_sha!r}, at_finish
+        assert at_launch.get("dists", {{}}).get("gemmi") == "0.7.5", (alias, at_launch)
+        assert at_launch.get("dists", {{}}).get("numpy") == "1.26.4", (alias, at_launch)
+        assert at_launch.get("dists", {{}}).get("gx-bio-entity") == "1.1.0", (alias, at_launch)
+        assert at_finish.get("dists", {{}}).get("gx-bio-entity") == "1.1.0", (alias, at_finish)
+        assert at_launch.get("package_content_sha256", {{}}).get("gx-bio-entity") == {live_dist_sha!r}, (alias, at_launch)
+        assert at_finish.get("package_content_sha256", {{}}).get("gx-bio-entity") == {live_dist_sha!r}, (alias, at_finish)
         assert at_launch["package_content_sha256"]["gx-bio-entity"] != {archived_dist_sha!r}
-        assert not rt.get("mutated_during_execution"), rt
-        assert worker_obs.get("gemmi_version") == "0.7.5", worker_obs
-        assert Path(worker_obs["python_executable"]).resolve() == Path(at_launch["executable"]).resolve(), (worker_obs, at_launch)
-        assert "gx_bio_entity/deposited_mmcif.py" in worker_obs.get("gx_bio_entity_file", ""), worker_obs
+        assert not rt.get("mutated_during_execution"), (alias, rt)
+        assert worker_obs.get("gemmi_version") == "0.7.5", (alias, worker_obs)
+        assert worker_obs.get("gx_bio_entity_version") == "1.1.0", (alias, worker_obs)
+        assert Path(worker_obs["sys_prefix"]).resolve() == Path({expected_sys_prefix!r}).resolve(), (alias, worker_obs)
+        assert Path(worker_obs["python_executable"]).absolute() == Path(at_launch["executable"]).absolute(), (alias, worker_obs, at_launch)
+        assert Path(worker_obs["gx_bio_entity_file"]).resolve() == Path({expected_deposited_file!r}).resolve(), (alias, worker_obs)
 
-    # Claude T-6: Missing declared runtime dependency MUST refuse PRE-LAUNCH (EnvNotReady, 0 jobs created, 0 compute)!
+    # Real archived bc97f4bc (gx-bio-entity==1.0.0) pre-launch negative control: @2 requires >=1.1.0 -> EnvNotReady!
+    try:
+        v6_method_context.dependencies(s.conn, s.run_id, "deposited-backbone-qc@2", {str(old_py)!r})
+        raise AssertionError("Expected EnvNotReady when probing archived bc97f4bc gx-bio-entity==1.0.0 against @2 (>=1.1.0)")
+    except EnvNotReady as exc:
+        assert "release requirements" in exc.message, exc.message
+        assert "gx-bio-entity" in exc.message or "gx-bio-entity" in str(exc.details), (exc.message, exc.details)
+
+    # Claude T-6: Missing declared runtime dependency MUST refuse PRE-LAUNCH (EnvNotReady, 0 jobs created, exact wait reason)!
     jobs_before = s.conn.execute("SELECT COUNT(*) FROM jobs WHERE run_id=?", (s.run_id,)).fetchone()[0]
     try:
         v6_method_context.dependencies(s.conn, s.run_id, "missing-dep-probe@2", {os.path.abspath(sys.executable)!r})
         raise AssertionError("Expected EnvNotReady for missing declared runtime_dependency")
     except EnvNotReady as exc:
         assert "release requirements" in exc.message, exc.message
-    # Also verify via Lead add_node + v6_jobs.advance: fails pre-launch with 0 jobs created in jobs table!
+    # Also verify via Lead add_node + v6_jobs.advance: parks node with exact ENV_NOT_READY wait reason and 0 jobs created!
     dec_bad = s.call(lead, v6_native.DECIDE, {{"decision": {{
         "rationale": "Attempt job whose declared runtime_dependency is absent.",
         "evidence_refs": [s.materials[1]],
@@ -401,12 +574,19 @@ with _Bench2Study(work) as s:
             "question": "Should refuse pre-launch on missing runtime dependency",
         }}],
     }}}}, "dec-missing-dep")
+    bad_nid = dec_bad["aliases"]["local:n_bad_dep"]
     try:
         v6_jobs.advance(s.conn, s.run_id)
     except EnvNotReady:
         pass
     jobs_after = s.conn.execute("SELECT COUNT(*) FROM jobs WHERE run_id=?", (s.run_id,)).fetchone()[0]
     assert jobs_after == jobs_before, f"Missing dependency created a job row! before={{jobs_before}} after={{jobs_after}}"
+    bad_node = s.conn.execute("SELECT status, job_id FROM v6_nodes WHERE node_id=?", (bad_nid,)).fetchone()
+    assert bad_node is not None and bad_node["status"] == "PENDING" and bad_node["job_id"] is None, dict(bad_node)
+    wait_row = s.conn.execute("SELECT wait_json FROM v6_node_waits WHERE node_id=?", (bad_nid,)).fetchone()
+    assert wait_row is not None, "Expected v6_node_waits record for EnvNotReady node"
+    wait_doc = json.loads(wait_row[0])
+    assert wait_doc.get("code") == "ENV_NOT_READY" and "release requirements" in (wait_doc.get("message") or ""), wait_doc
 
 print("BENCH2_V2_JOBS_RUNTIME_DEPS_AND_T6_OK")
 """
@@ -644,16 +824,11 @@ print("ISO_AUTH_DENY_MAP_OK")
             self.assertEqual(p3.returncode, 0, p3.stderr + p3.stdout)
             self.assertIn("ISO_AUTH_DENY_MAP_OK", p3.stdout)
 
-        # (f) Four-Zero + ZERO gx_core diff invariants on production repo!
+        # (f) Four-Zero behavioral invariants (commit-range 0 B gx_core/ proof is verified by stage gate, not permanent working-tree diff)
         self.assertEqual(contracts.contract_digest()["__combined__"], EXPECTED_CONTRACT_DIGEST)
         static_idx = GX_H / "config" / "static_catalog_index.json"
         self.assertEqual(hashlib.sha256(static_idx.read_bytes()).hexdigest(), EXPECTED_STATIC_INDEX_SHA256)
         self.assertEqual(len(list((GX_H / "plugins").rglob("*.pyc"))), 0)
-        core_diff = subprocess.check_output(
-            ["git", "--no-optional-locks", "diff", "bc97f4bc", "--", "gx-h/gx_core"],
-            cwd=str(ROOT),
-        )
-        self.assertEqual(len(core_diff), 0, "Stage 2C.2b MUST have 0 bytes diff in gx_core/!")
 
 
 if __name__ == "__main__":

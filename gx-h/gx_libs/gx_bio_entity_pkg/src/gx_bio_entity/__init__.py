@@ -15,7 +15,7 @@ Legacy `gx_libs/gx_struct_math` remains 100% byte-frozen for archived historical
 """
 from __future__ import annotations
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 OPERATOR_VERSION = "gx.bio_entity/1.0.0"
 UNIFIED_API_VERSION = "2.0.0"
 

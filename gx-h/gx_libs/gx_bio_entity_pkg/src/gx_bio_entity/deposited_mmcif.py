@@ -81,7 +81,9 @@ class DepositedPosition:
     observed: bool
     atom_site_author: Mapping[str, str] | None
     named_alt_ids: tuple[str, ...]
-    # Model-1 observed alt_id tuples keyed by atom_id (MappingProxyType[str, tuple[str, ...]])
+    # Model-1 observed alt_id FieldValues keyed by atom_id (preserving status & SourceLocation)
+    model1_atom_alt_records: Mapping[str, tuple[FieldValue, ...]]
+    # Model-1 observed decoded alt_id strings keyed by atom_id (MappingProxyType[str, tuple[str, ...]])
     model1_atom_alts: Mapping[str, tuple[str, ...]]
     # Model-1 primary heavy-atom coordinates keyed by atom_id (MappingProxyType[str, tuple[float, float, float]])
     model1_primary_atoms: Mapping[str, tuple[float, float, float]]
@@ -110,7 +112,7 @@ class DepositedConnectionPartner:
     label_seq_id: int | None
     label_comp_id: str
     label_atom_id: str
-    symmetry: str
+    symmetry: FieldValue
     auth_asym_id: str
     auth_seq_id: str
     label_alt_id: FieldValue
@@ -148,7 +150,7 @@ class DepositedEntryView:
     chains: tuple[DepositedChain, ...]
     connections: tuple[DepositedConnection, ...]
     struct_conn_present: bool
-    chem_comp_types: Mapping[str, str]
+    chem_comp_types: Mapping[str, FieldValue]
     # Per-model primary heavy-atom coordinates: MappingProxyType[int, MappingProxyType[tuple[str, int, str], tuple[float, float, float]]]
     model_primary_atoms: Mapping[int, Mapping[tuple[str, int, str], tuple[float, float, float]]]
     skipped_records: tuple[SkippedRecord, ...]
@@ -212,7 +214,11 @@ class DepositedEntryView:
             "complete_backbones": complete_bb,
             "missing_label_positions": sorted(set(declared_seqs) - observed_seqs),
             "ca_radius_of_gyration_A": ca_rg,
-            "skipped_atom_records": len(self.skipped_records),
+            "skipped_atom_records": len({
+                (s.source.category, s.source.row_index)
+                for s in self.skipped_records
+                if s.source.category == "_atom_site"
+            }),
         }
 
     def macrocycle_summary(self, *, chain_id: str | None = None, max_residues: int = 64) -> dict[str, Any]:
@@ -233,8 +239,10 @@ class DepositedEntryView:
             conn.conn_id
             for conn in self.connections
             if conn.conn_type == "covale"
-            and conn.partner1.symmetry == "1_555"
-            and conn.partner2.symmetry == "1_555"
+            and conn.partner1.symmetry.status == "present"
+            and conn.partner1.symmetry.value == "1_555"
+            and conn.partner2.symmetry.status == "present"
+            and conn.partner2.symmetry.value == "1_555"
             and {
                 (conn.partner1.label_asym_id, conn.partner1.label_seq_id, conn.partner1.label_comp_id, conn.partner1.label_atom_id),
                 (conn.partner2.label_asym_id, conn.partner2.label_seq_id, conn.partner2.label_comp_id, conn.partner2.label_atom_id),
@@ -315,6 +323,7 @@ class DepositedEntryView:
                     "comp_id": p.mon_id,
                     "type": p.comp_type.value,
                     "type_status": p.comp_type.status,
+                    "type_source": p.comp_type.source.to_dict(),
                 }
                 for p in ch.positions
             ],
@@ -348,7 +357,9 @@ class DepositedEntryView:
                     "label_seq_id": str(ptnr.label_seq_id) if ptnr.label_seq_id is not None else None,
                     "label_comp_id": ptnr.label_comp_id,
                     "label_atom_id": ptnr.label_atom_id,
-                    "symmetry": ptnr.symmetry,
+                    "symmetry": ptnr.symmetry.value,
+                    "symmetry_status": ptnr.symmetry.status,
+                    "symmetry_source": ptnr.symmetry.source.to_dict(),
                     "auth_asym_id": ptnr.auth_asym_id,
                     "auth_seq_id": ptnr.auth_seq_id,
                     "label_alt_id": ptnr.label_alt_id.value,
@@ -363,12 +374,16 @@ class DepositedEntryView:
                             f"Connection {conn.conn_id} disagrees with polymer position "
                             f"({ptnr.label_asym_id}, {ptnr.label_seq_id})"
                         )
+                    alt_recs = pos.model1_atom_alt_records.get(ptnr.label_atom_id, ())
                     alts = pos.model1_atom_alts.get(ptnr.label_atom_id, ())
                     pdict["model_1_atom_alt_ids"] = list(alts)
                     if ptnr.label_alt_id.status != "present":
-                        pdict["model_1_atom_observed"] = bool(alts)
+                        pdict["model_1_atom_observed"] = bool(alt_recs)
                     else:
-                        pdict["model_1_atom_observed"] = ptnr.label_alt_id.value in alts
+                        pdict["model_1_atom_observed"] = any(
+                            rec.status == "present" and rec.value == ptnr.label_alt_id.value
+                            for rec in alt_recs
+                        )
                 partners_out.append(pdict)
             disulf_out.append({
                 "id": conn.conn_id,
@@ -430,6 +445,7 @@ def runtime_observation_payload() -> dict[str, Any]:
     return {
         "schema": "gx.worker_runtime_observation/1",
         "python_executable": sys.executable,
+        "sys_prefix": sys.prefix,
         "python_version": ".".join(map(str, sys.version_info[:3])),
         "gx_bio_entity_version": VERSION,
         "gx_bio_entity_file": str(Path(__file__).resolve()),
@@ -517,11 +533,13 @@ def load_deposited_mmcif(path: str | Path) -> DepositedEntryView:
         elif fv.status == "unknown" and exptl_status == "missing":
             exptl_status = "unknown"
 
-    # Chemical component types
-    chem_types: dict[str, str] = {}
-    for cid_tok, ctype_tok in _table_rows(block, "_chem_comp.", ["id", "type"]):
-        if cid_tok not in (None, ".", "?") and ctype_tok not in (None, ".", "?"):
-            chem_types[gemmi.cif.as_string(cid_tok)] = gemmi.cif.as_string(ctype_tok)
+    # Chemical component types (preserve exact status & row_index for every declared _chem_comp row)
+    chem_types: dict[str, FieldValue] = {}
+    for r_i, (cid_tok, ctype_tok) in enumerate(_table_rows(block, "_chem_comp.", ["id", "type"])):
+        cid_fv = _classify_token(cid_tok, category="_chem_comp", row_index=r_i, column="id")
+        if cid_fv.status != "present":
+            continue
+        chem_types[str(cid_fv.value)] = _classify_token(ctype_tok, category="_chem_comp", row_index=r_i, column="type")
 
     # Polypeptide entities (case-insensitive polypeptide* — matches bare "polypeptide", "polypeptide(L)", "polypeptide(D)")
     poly_entities: dict[str, str] = {}
@@ -591,8 +609,9 @@ def load_deposited_mmcif(path: str | Path) -> DepositedEntryView:
     skipped: list[SkippedRecord] = []
     # Per model -> (chain, seq, atom) -> (rank, xyz)
     model_primary_raw: dict[int, dict[tuple[str, int, str], tuple[tuple[int, float, str], tuple[float, float, float]]]] = defaultdict(dict)
-    # Model 1 per (chain, seq) -> atom -> set[alt_token] (preserving '.'/'?' as raw token for model_1_atom_alt_ids parity)
-    m1_sites: dict[tuple[str, int], dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    # Model 1 per (chain, seq) -> atom -> {(status, decoded_val): FieldValue}
+    m1_sites: dict[tuple[str, int], dict[str, dict[tuple[str, str | None], FieldValue]]] = defaultdict(lambda: defaultdict(dict))
+    m1_author_keys: dict[tuple[str, int], tuple[tuple[str, str | None], tuple[str, str | None], tuple[str, str | None]]] = {}
     m1_authors: dict[tuple[str, int], tuple[str, str, str]] = {}
 
     for r_i, row in enumerate(_table_rows(block, "_atom_site.", atom_cols)):
@@ -610,15 +629,28 @@ def load_deposited_mmcif(path: str | Path) -> DepositedEntryView:
         if el in _HYDROGEN_ELEMENTS:
             skipped.append(SkippedRecord(reason="hydrogen_isotope", detail=f"element={el}", source=SourceLocation("_atom_site", r_i, "type_symbol")))
             continue
-        if any(t in (None, ".", "?") for t in (m_tok, s_tok, comp_tok, an_tok, occ_tok, x_tok, y_tok, z_tok)):
-            miss_col = next(
-                col for col, t in zip(
-                    ("pdbx_PDB_model_num", "label_seq_id", "label_comp_id", "label_atom_id", "occupancy", "Cartn_x", "Cartn_y", "Cartn_z"),
-                    (m_tok, s_tok, comp_tok, an_tok, occ_tok, x_tok, y_tok, z_tok),
-                ) if t in (None, ".", "?")
-            )
-            reason = "unknown" if any(t == "?" for t in (occ_tok, x_tok, y_tok, z_tok)) else "missing"
-            skipped.append(SkippedRecord(reason=reason, detail=f"non-numeric/null {miss_col}", source=SourceLocation("_atom_site", r_i, miss_col)))
+        req_cells = (
+            ("pdbx_PDB_model_num", m_tok),
+            ("label_seq_id", s_tok),
+            ("label_comp_id", comp_tok),
+            ("label_atom_id", an_tok),
+            ("occupancy", occ_tok),
+            ("Cartn_x", x_tok),
+            ("Cartn_y", y_tok),
+            ("Cartn_z", z_tok),
+        )
+        bad_fvs = [
+            _classify_token(tok, category="_atom_site", row_index=r_i, column=col)
+            for col, tok in req_cells
+            if tok in (None, ".", "?")
+        ]
+        if bad_fvs:
+            for fv in bad_fvs:
+                skipped.append(SkippedRecord(
+                    reason=fv.status,
+                    detail=f"{fv.source.column} is {fv.status}",
+                    source=fv.source,
+                ))
             continue
         occ = float(gemmi.cif.as_string(occ_tok))
         xyz = (float(gemmi.cif.as_string(x_tok)), float(gemmi.cif.as_string(y_tok)), float(gemmi.cif.as_string(z_tok)))
@@ -634,23 +666,33 @@ def load_deposited_mmcif(path: str | Path) -> DepositedEntryView:
         expected_comp = entity_seq.get((eid, seq_i), (None, -1))[0]
         if expected_comp != comp:
             raise ValueError(f"Coordinate residue {comp!r} disagrees with declared polymer ({eid}, {seq_i})={expected_comp!r}")
-        alt_raw = alt_tok if alt_tok is not None else "."
-        alt_clean = "" if alt_raw in (".", "?") else gemmi.cif.as_string(alt_raw)
+        alt_fv = _classify_token(alt_tok, category="_atom_site", row_index=r_i, column="label_alt_id")
+        alt_clean = str(alt_fv.value) if alt_fv.status == "present" else ""
         rank = (0 if alt_clean == "" else 1, -occ, alt_clean)
         cur = model_primary_raw[m_num].get((cid, seq_i, aname))
         if cur is None or rank < cur[0]:
             model_primary_raw[m_num][(cid, seq_i, aname)] = (rank, xyz)
         if m_num == 1:
             key = (cid, seq_i)
-            if alt_raw in m1_sites[key][aname]:
-                raise ValueError(f"Duplicate model-1 atom site {key}, {aname}, {alt_raw}")
-            m1_sites[key][aname].add(alt_raw)
-            a_asym = gemmi.cif.as_string(a_asym_tok) if a_asym_tok not in (None, ".", "?") else (a_asym_tok or ".")
-            a_seq = gemmi.cif.as_string(a_seq_tok) if a_seq_tok not in (None, ".", "?") else (a_seq_tok or ".")
-            a_ins = a_ins_tok if a_ins_tok in (".", "?") else (gemmi.cif.as_string(a_ins_tok) if a_ins_tok is not None else ".")
-            author = (a_asym, a_seq, a_ins)
-            if m1_authors.setdefault(key, author) != author:
+            alt_key = (alt_fv.status, alt_fv.value)
+            if alt_key in m1_sites[key][aname]:
+                raise ValueError(f"Duplicate model-1 atom site {key}, {aname}, {alt_key}")
+            m1_sites[key][aname][alt_key] = alt_fv
+            fv_a_asym = _classify_token(a_asym_tok, category="_atom_site", row_index=r_i, column="auth_asym_id")
+            fv_a_seq = _classify_token(a_seq_tok, category="_atom_site", row_index=r_i, column="auth_seq_id")
+            fv_a_ins = _classify_token(a_ins_tok, category="_atom_site", row_index=r_i, column="pdbx_PDB_ins_code")
+            author_key = (
+                (fv_a_asym.status, fv_a_asym.value),
+                (fv_a_seq.status, fv_a_seq.value),
+                (fv_a_ins.status, fv_a_ins.value),
+            )
+            if m1_author_keys.setdefault(key, author_key) != author_key:
                 raise ValueError(f"Inconsistent author mapping within observed position {key}")
+            m1_authors[key] = (
+                str(fv_a_asym.value) if fv_a_asym.status == "present" else ("." if fv_a_asym.status == "missing" else "?"),
+                str(fv_a_seq.value) if fv_a_seq.status == "present" else ("." if fv_a_seq.status == "missing" else "?"),
+                str(fv_a_ins.value) if fv_a_ins.status == "present" else ("." if fv_a_ins.status == "missing" else "?"),
+            )
 
     if 1 not in model_primary_raw:
         raise ValueError(f"missing: no model 1 polymer coordinates in entry {entry_id}")
@@ -659,6 +701,19 @@ def load_deposited_mmcif(path: str | Path) -> DepositedEntryView:
         m: MappingProxyType({k: pt for k, (_rank, pt) in sorted(atoms.items())})
         for m, atoms in sorted(model_primary_raw.items())
     })
+    m1_by_pos: dict[tuple[str, int], dict[str, tuple[float, float, float]]] = defaultdict(dict)
+    for (c2, s2, an), pt in frozen_models[1].items():
+        m1_by_pos[(c2, s2)][an] = pt
+
+    def _alt_sort_key(fv: FieldValue) -> tuple[int, str]:
+        if fv.status == "present":
+            return (0, str(fv.value))
+        return (1 if fv.status == "missing" else 2, "")
+
+    def _alt_display(fv: FieldValue) -> str:
+        if fv.status == "present":
+            return str(fv.value)
+        return "." if fv.status == "missing" else "?"
 
     # Build frozen DepositedChain objects
     chains_out: list[DepositedChain] = []
@@ -683,10 +738,9 @@ def load_deposited_mmcif(path: str | Path) -> DepositedEntryView:
                 fv_pdb_num = FieldValue("missing", None, loc_m)
                 fv_auth_num = FieldValue("missing", None, loc_m)
                 fv_ins = FieldValue("missing", None, loc_m)
-            ct = chem_types.get(mon)
-            fv_ct = FieldValue(
-                "present" if ct is not None else "missing",
-                ct,
+            fv_ct = chem_types.get(mon) or FieldValue(
+                "missing",
+                None,
                 SourceLocation("_chem_comp", None, "type"),
             )
             observed = key in m1_authors
@@ -699,14 +753,21 @@ def load_deposited_mmcif(path: str | Path) -> DepositedEntryView:
                 if observed else None
             )
             site_dict = m1_sites.get(key, {})
-            all_alts = {alt for alts in site_dict.values() for alt in alts}
-            named_alts = tuple(sorted(alt for alt in all_alts if alt not in (".", "?")))
-            m1_atom_alts = MappingProxyType({an: tuple(sorted(alts)) for an, alts in sorted(site_dict.items())})
-            m1_prim = MappingProxyType({
-                an: frozen_models[1][(cid, seq_i, an)]
-                for (c2, s2, an) in frozen_models[1]
-                if c2 == cid and s2 == seq_i
+            named_alts = tuple(sorted({
+                str(fv.value)
+                for alts in site_dict.values()
+                for fv in alts.values()
+                if fv.status == "present"
+            }))
+            m1_atom_alt_recs = MappingProxyType({
+                an: tuple(sorted(alts.values(), key=_alt_sort_key))
+                for an, alts in sorted(site_dict.items())
             })
+            m1_atom_alts = MappingProxyType({
+                an: tuple(_alt_display(fv) for fv in recs)
+                for an, recs in m1_atom_alt_recs.items()
+            })
+            m1_prim = MappingProxyType(dict(m1_by_pos.get(key, {})))
             pos_list.append(DepositedPosition(
                 label_asym_id=cid,
                 entity_id=eid,
@@ -720,6 +781,7 @@ def load_deposited_mmcif(path: str | Path) -> DepositedEntryView:
                 observed=observed,
                 atom_site_author=author_map,
                 named_alt_ids=named_alts,
+                model1_atom_alt_records=m1_atom_alt_recs,
                 model1_atom_alts=m1_atom_alts,
                 model1_primary_atoms=m1_prim,
                 source=SourceLocation("_entity_poly_seq", seq_row_i, "num"),
@@ -757,7 +819,7 @@ def load_deposited_mmcif(path: str | Path) -> DepositedEntryView:
             p_seq = int(gemmi.cif.as_string(row[offset + 1])) if row[offset + 1] not in (None, ".", "?") else None
             p_comp = gemmi.cif.as_string(row[offset + 2]) if row[offset + 2] not in (None, ".", "?") else ""
             p_atom = gemmi.cif.as_string(row[offset + 3]) if row[offset + 3] not in (None, ".", "?") else ""
-            p_sym = gemmi.cif.as_string(row[offset + 4]) if row[offset + 4] not in (None, ".", "?") else "1_555"
+            p_sym = _classify_token(row[offset + 4], category="_struct_conn", row_index=r_i, column=f"{pfx}_symmetry")
             p_a_asym = gemmi.cif.as_string(row[offset + 5]) if row[offset + 5] not in (None, ".", "?") else ""
             p_a_seq = gemmi.cif.as_string(row[offset + 6]) if row[offset + 6] not in (None, ".", "?") else ""
             return DepositedConnectionPartner(

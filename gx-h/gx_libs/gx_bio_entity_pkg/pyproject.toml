@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gx-bio-entity"
-version = "1.0.0"
+version = "1.1.0"
 description = "Gemmi 0.7.5 + NumPy single-source molecular entity, selection, geometry, and cohort foundation for GX."
 requires-python = ">=3.10"
 dependencies = ["gemmi>=0.7.0", "numpy>=1.24"]

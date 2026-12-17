@@ -36,7 +36,7 @@ GX_METHOD_SPEC = {
             },
             "contract": {
                 "runtime_dependencies": {
-                    "requirements": {"gemmi": ">=0.7", "numpy": ">=1.26", "gx-bio-entity": ">=1.0.0"},
+                    "requirements": {"gemmi": ">=0.7", "numpy": ">=1.26", "gx-bio-entity": ">=1.1.0"},
                     "content_digest_packages": ["gx-bio-entity"],
                 },
                 "summary_projection": {
@@ -82,7 +82,7 @@ GX_METHOD_SPEC = {
             },
             "contract": {
                 "runtime_dependencies": {
-                    "requirements": {"gemmi": ">=0.7", "numpy": ">=1.26", "gx-bio-entity": ">=1.0.0"},
+                    "requirements": {"gemmi": ">=0.7", "numpy": ">=1.26", "gx-bio-entity": ">=1.1.0"},
                     "content_digest_packages": ["gx-bio-entity"],
                 },
                 "summary_projection": {

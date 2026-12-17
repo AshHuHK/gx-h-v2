@@ -128,10 +128,14 @@ class TestStage2C1ThinCompilerAndContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
 
-            # 1) Signed numeric literals permitted (-10.0, +5), duplicate/non-literal/bool-unary rejected
+            # 1) Signed numeric literals permitted (-10.0, +5), function-local GX_METHOD_SPEC ignored,
+            #    while module-scope conditional/augmented/delete/duplicate/non-literal/bool-unary are rejected!
             good_py = td_path / "good_signed.py"
             good_py.write_text(
-                "GX_METHOD_SPEC = {'a': -10.0, 'b': +5, 'c': [-1.2, 0, True, None]}\n",
+                "GX_METHOD_SPEC = {'a': -10.0, 'b': +5, 'c': [-1.2, 0, True, None]}\n"
+                "def helper():\n"
+                "    GX_METHOD_SPEC = {'local_only': 999}\n"
+                "    return GX_METHOD_SPEC\n",
                 encoding="utf-8",
             )
             parsed = thin_compiler.extract_method_spec(good_py)
@@ -141,6 +145,9 @@ class TestStage2C1ThinCompilerAndContracts(unittest.TestCase):
                 "missing_spec": "X = 1\n",
                 "duplicate_top_level": "GX_METHOD_SPEC = {'a': 1}\nGX_METHOD_SPEC = {'a': 2}\n",
                 "duplicate_top_level_ann": "GX_METHOD_SPEC: dict = {'a': 1}\nGX_METHOD_SPEC = {'a': 2}\n",
+                "conditional_rebinding": "GX_METHOD_SPEC = {'a': 1}\nif True:\n    GX_METHOD_SPEC = {'a': 2}\n",
+                "augmented_rebinding": "GX_METHOD_SPEC = {'a': 1}\nGX_METHOD_SPEC += {'b': 2}\n",
+                "delete_rebinding": "GX_METHOD_SPEC = {'a': 1}\ndel GX_METHOD_SPEC\n",
                 "duplicate_dict_key": "GX_METHOD_SPEC = {'a': 1, 'a': 2}\n",
                 "nested_duplicate_dict_key": "GX_METHOD_SPEC = {'outer': {'x': 1, 'x': 2}}\n",
                 "call_expr": "GX_METHOD_SPEC = {'a': __import__('os').system('echo bad')}\n",
@@ -156,6 +163,69 @@ class TestStage2C1ThinCompilerAndContracts(unittest.TestCase):
                     p.write_text(code, encoding="utf-8")
                     with self.assertRaises(ValueError):
                         thin_compiler.extract_method_spec(p)
+
+            # 1b) Codex B2: summary_projection forbids cross-op target key collisions while allowing same-source -> distinct targets!
+            meter_m = json.loads((METER_GOLDEN / "methods" / "meter-telemetry-ingest.json").read_text(encoding="utf-8"))["manifest"]
+            dup_copy_static = json.loads(json.dumps(meter_m))
+            dup_copy_static["applicable_domain"]["gx.method_contract/1"] = {
+                "summary_projection": {
+                    "copy_keys": ["status"],
+                    "static_fields": {"status": "OK"},
+                }
+            }
+            probs_cs = capability_contract.method_contract_problems(dup_copy_static)
+            self.assertTrue(any("duplicate target key 'status'" in p and "copy_keys" in p and "static_fields" in p for p in probs_cs), probs_cs)
+
+            dup_pluck_first = json.loads(json.dumps(meter_m))
+            dup_pluck_first["applicable_domain"]["gx.method_contract/1"] = {
+                "summary_projection": {
+                    "pluck_lists": {"id_out": {"source": "items", "field": "id"}},
+                    "first_item_fields": {"id_out": {"source": "items", "field": "id"}},
+                }
+            }
+            probs_pf = capability_contract.method_contract_problems(dup_pluck_first)
+            self.assertTrue(any("duplicate target key 'id_out'" in p and "pluck_lists" in p and "first_item_fields" in p for p in probs_pf), probs_pf)
+
+            ok_same_src_diff_dst = json.loads(json.dumps(meter_m))
+            ok_same_src_diff_dst["applicable_domain"]["gx.method_contract/1"] = {
+                "summary_projection": {
+                    "copy_keys": ["status"],
+                    "pluck_lists": {"all_ids": {"source": "items", "field": "id"}},
+                    "first_item_fields": {"first_id": {"source": "items", "field": "id"}},
+                    "static_fields": {"read_with": "gx_read_artifact"},
+                }
+            }
+            self.assertEqual(capability_contract.method_contract_problems(ok_same_src_diff_dst), [])
+
+            # 1c) Codex B4: compiler refuses non-empty / existing-file / source-ancestor out_dir without deleting a single byte!
+            iso_src_dir = td_path / "author_workspace"
+            iso_src_dir.mkdir()
+            src_copy = iso_src_dir / "sensor_drift_calibration.py"
+            src_copy.write_bytes(SENSOR_SCRIPT.read_bytes())
+            sibling_file = iso_src_dir / "unrelated_notes.txt"
+            sibling_file.write_bytes(b"KEEP_ME_INTACT\n")
+            for bad_out, exc_cls in (
+                (iso_src_dir, ValueError),           # source parent dir
+                (td_path, ValueError),               # source ancestor dir
+                (src_copy, ValueError),              # source file itself
+                (sibling_file, FileExistsError),     # existing file
+            ):
+                with self.subTest(protected_out=str(bad_out)):
+                    with self.assertRaises(exc_cls):
+                        thin_compiler.compile_package(src_copy, bad_out)
+            non_empty_out = td_path / "non_empty_out"
+            non_empty_out.mkdir()
+            (non_empty_out / "keep.txt").write_bytes(b"STILL_HERE\n")
+            with self.assertRaises(FileExistsError):
+                thin_compiler.compile_package(src_copy, non_empty_out)
+            self.assertEqual(src_copy.read_bytes(), SENSOR_SCRIPT.read_bytes())
+            self.assertEqual(sibling_file.read_bytes(), b"KEEP_ME_INTACT\n")
+            self.assertEqual((non_empty_out / "keep.txt").read_bytes(), b"STILL_HERE\n")
+            # Empty existing dir IS permitted
+            empty_out = td_path / "empty_existing_out"
+            empty_out.mkdir()
+            res_empty = thin_compiler.compile_package(src_copy, empty_out)
+            self.assertEqual(res_empty["id"], "org.gx.sensor-drift-calibration")
 
             # 2) Compile-time parameter_specs strict type whitelist (Claude R04 §6 #4: reject bool/boolean/flaot)
             base_sensor = SENSOR_SCRIPT.read_text(encoding="utf-8")
@@ -203,6 +273,37 @@ class TestStage2C1ThinCompilerAndContracts(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx_err:
                 thin_compiler.compile_package(multi_conflict, td_path / "out_conflict")
             self.assertIn("project()", str(ctx_err.exception))
+
+            # Mixed-migration package: Method A keeps project() while Method B uses summary_projection (per-capability check allows!)
+            mixed_hooks = td_path / "mixed_hooks.py"
+            mixed_hooks.write_text(
+                "def project(content):\n    return content\n"
+                "def register(ctx):\n"
+                "    ctx.capabilities.add_manifest('methods/method-a.json')\n"
+                "    ctx.capabilities.add_manifest('methods/method-b.json')\n"
+                "    ctx.goal_methods.register('method-a@1', project=project)\n",
+                encoding="utf-8",
+            )
+            mixed_spec = td_path / "mixed_spec.py"
+            mixed_spec.write_text(
+                "GX_METHOD_SPEC = {\n"
+                "  'package': {'id': 'org.gx.mixed-mig', 'version': '1.0.0', 'description': 'mixed', 'plugin_py': 'mixed_hooks.py'},\n"
+                "  'methods': [\n"
+                "    {'capability_id': 'method-a', 'version': '1', 'script': 'algo.py', 'args': ['{in.raw_readings}', '{out.dir}'],\n"
+                "     'outputs': [{'name': 'out.json', 'kind': 'file:json_report', 'required': True, 'nature': 'analysis', 'source_roles': ['raw_readings']}],\n"
+                "     'method_card': {'family': 'f', 'mechanism': 'm', 'objective': 'o', 'estimator': 'e', 'training_data_lineage': 'n'},\n"
+                "     'limitations': 'none'},\n"
+                "    {'capability_id': 'method-b', 'version': '1', 'script': 'algo.py', 'args': ['{in.raw_readings}', '{out.dir}'],\n"
+                "     'outputs': [{'name': 'out.json', 'kind': 'file:json_report', 'required': True, 'nature': 'analysis', 'source_roles': ['raw_readings']}],\n"
+                "     'method_card': {'family': 'f', 'mechanism': 'm', 'objective': 'o', 'estimator': 'e', 'training_data_lineage': 'n'},\n"
+                "     'contract': {'summary_projection': {'copy_keys': ['a']}},\n"
+                "     'limitations': 'none'},\n"
+                "  ],\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            mixed_res = thin_compiler.compile_package(mixed_spec, td_path / "out_mixed")
+            self.assertEqual(mixed_res["capabilities"], ["method-a@1", "method-b@1"])
 
             # Also verify `catalog_invariants.package_taxonomy_problems` catches dual project() + summary_projection
             fake_loaded = SimpleNamespace(
@@ -516,8 +617,10 @@ from gx_core import config
 from gx_core.plugins import catalog as plugin_catalog, catalog_invariants, loader, static_catalog_index
 from gx_core.p0 import catalog_index
 
+import gx_core
 config.HARNESS_ROOT = Path({str(iso_home)!r})
 config.CONFIG_DIR = Path({str(iso_home / 'config')!r})
+assert Path(gx_core.__file__).resolve().is_relative_to(Path({str(iso_home)!r}).resolve()), gx_core.__file__
 if hasattr(catalog_index, '_clear_cache'):
     catalog_index._clear_cache()
 
@@ -541,7 +644,8 @@ rep = catalog_invariants.release_catalog_report(config_dir=config.CONFIG_DIR, in
 assert rep["ok"], rep["problems"]
 print("ZERO_EXEC_PIPELINE_OK")
 """
-            p_zero = subprocess.run([sys.executable, "-B", "-c", probe_zero_exec], env=env_sent, text=True, capture_output=True, timeout=60)
+            env_sent_iso = {**env_sent, "PYTHONPATH": f"{iso_home}:{ROOT}"}
+            p_zero = subprocess.run([sys.executable, "-B", "-c", probe_zero_exec], cwd=str(td_path), env=env_sent_iso, text=True, capture_output=True, timeout=60)
             self.assertEqual(p_zero.returncode, 0, p_zero.stderr + p_zero.stdout)
             self.assertIn("ZERO_EXEC_PIPELINE_OK", p_zero.stdout)
             self.assertFalse(sentinel_file.exists(), "Sentinel fired during index/query/verify-catalog!")
@@ -645,9 +749,27 @@ print("ZERO_EXEC_PIPELINE_OK")
             inv_pkg_dir = td_path / "sensor_inv_pkg"
             inv_info = thin_compiler.compile_package(inv_script, inv_pkg_dir)
 
+            # Build deterministic variant for Codex B1 real `calibration_scope` reuse (`referenced`) vs 3.0 / True refusal parity
+            det_script = td_path / "sensor_drift_det.py"
+            det_src = (
+                orig_src
+                .replace('"id": "org.gx.sensor-drift-calibration"', '"id": "org.gx.sensor-drift-det"')
+                .replace('"capability_id": "sensor-drift-calibration"', '"capability_id": "sensor-drift-det"')
+                .replace(
+                    '"training_data_lineage": "none (deterministic analytical calibration)",',
+                    '"training_data_lineage": "none (deterministic analytical calibration)",\n'
+                    '        "applicable_domain": {"randomness": {"mode": "deterministic"}},',
+                    1,
+                )
+            )
+            self.assertIn('"randomness": {"mode": "deterministic"}', det_src)
+            det_script.write_text(det_src, encoding="utf-8")
+            det_pkg_dir = td_path / "sensor_det_pkg"
+            det_info = thin_compiler.compile_package(det_script, det_pkg_dir)
+
             lead_home, lead_inst, lead_wp = _build_isolated_station(
                 td_path / "iso_lead",
-                [(pkg_dir, pkg_sha), (inv_pkg_dir, inv_info["sha256"])],
+                [(pkg_dir, pkg_sha), (inv_pkg_dir, inv_info["sha256"]), (det_pkg_dir, det_info["sha256"])],
             )
             lead_env = {**os.environ, "GX_CODEX_OFFLINE": "1", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": f"{lead_home}:{ROOT}"}
             lead_direct = f"""
@@ -661,8 +783,11 @@ from gx_core.persistence import store
 from acceptance.v622.test_close import SurveyedStudy
 from acceptance.v62a.interleavings_fixture import branch as make_branch_op
 
+import gx_core
 config.HARNESS_ROOT = Path({str(lead_home)!r})
 config.CONFIG_DIR = Path({str(lead_home / 'config')!r})
+assert Path(gx_core.__file__).resolve().is_relative_to(Path({str(lead_home)!r}).resolve()), gx_core.__file__
+assert config.HARNESS_ROOT.resolve() == Path({str(lead_home)!r}).resolve()
 
 class _IsoStudy(SurveyedStudy):
     def _start_goal(self):
@@ -677,7 +802,7 @@ class _IsoStudy(SurveyedStudy):
             "run_budget": budget,
             "workspace_budget": budget,
             "turn_token_budget": 1000,
-            "capabilities": ["sensor-drift-calibration@1", "sensor-drift-inverse@1"],
+            "capabilities": ["sensor-drift-calibration@1", "sensor-drift-inverse@1", "sensor-drift-det@1"],
             "input_files": [
                 {{"path": {str(SENSOR_DIR / 'cal_table.json')!r}, "role": "calibration_table"}},
                 {{"path": {str(SENSOR_DIR / 'raw_readings_pos.json')!r}, "role": "raw_readings"}},
@@ -797,14 +922,40 @@ with _IsoStudy(work) as s:
     assert det_mod["spec"]["parameter_specs"] == det["spec"]["parameter_specs"]
     lead = s.lead
 
-    # v6_recipes pure-declarative parameter_specs preflight: save recipe with independent calibration step (n1) + science step (n2), then instantiate with valid & illegal calibration_parameters!
+    # v6_recipes pure-declarative parameter_specs preflight + Codex B1 3-path calibration reuse/rerun/direct bind parity (3 vs 3.0 and 1 vs True)!
     from gx_core.p0 import v6_recipes
-    rec_saved = v6_recipes.save(s.conn, s.run_id, {{
-        "title": "Sensor Drift Calibration",
-        "recipe_id": "sensor_drift_cal",
+    # Run settled deterministic nodes with window_size=3 and window_size=1 so calibration reuse genuinely returns `status == 'referenced'`!
+    d_det = s.call(lead, v6_native.DECIDE, {{"decision": {{
+        "rationale": "Run deterministic window_size=3 and window_size=1 baselines for calibration reuse parity.",
+        "evidence_refs": [s.materials[1]],
+        "ops": [
+            {{
+                "op": "add_node", "branch": d1["aliases"]["local:b1"], "node": "local:n_det3",
+                "capability": "sensor-drift-det@1",
+                "inputs": [{{"role": "raw_readings", "ref": s.materials[1]}}],
+                "parameters": {{"baseline_offset": -1.2, "window_size": 3, "mode": "linear"}},
+                "question": "Deterministic window 3 calibration baseline",
+            }},
+            {{
+                "op": "add_node", "branch": d1["aliases"]["local:b1"], "node": "local:n_det1",
+                "capability": "sensor-drift-det@1",
+                "inputs": [{{"role": "raw_readings", "ref": s.materials[1]}}],
+                "parameters": {{"baseline_offset": -1.2, "window_size": 1, "mode": "linear"}},
+                "question": "Deterministic window 1 calibration baseline",
+            }},
+        ],
+    }}}}, "dec-det-cal")
+    assert s.settle(d_det["aliases"]["local:n_det3"])["status"] == "SUCCEEDED"
+    assert s.settle(d_det["aliases"]["local:n_det1"])["status"] == "SUCCEEDED"
+    s.advance()
+    lead = s.next_actor("run")
+
+    rec_w3 = v6_recipes.save(s.conn, s.run_id, {{
+        "title": "Sensor Drift Calibration W3",
+        "recipe_id": "sensor_drift_cal_w3",
         "version": "1",
         "nodes": [
-            {{"slot": "cal", "node_id": d1["aliases"]["local:n1"]}},
+            {{"slot": "cal", "node_id": d_det["aliases"]["local:n_det3"]}},
             {{"slot": "sci", "node_id": d2["aliases"]["local:n2"]}},
         ],
         "inputs": [
@@ -813,30 +964,88 @@ with _IsoStudy(work) as s:
         ],
         "calibration": {{"step": "cal", "scope": "bench1b_cal"}},
     }})
-    # Valid instantiate succeeds
-    rec_ref = rec_saved.get("reference") or rec_saved.get("recipe")
-    inst_ok = v6_recipes.instantiate(s.conn, s.run_id, {{
-        "recipe": rec_ref,
-        "digest": rec_saved["digest"],
-        "branch": "local:b_rec",
-        "prefix": "rec_ok",
-        "inputs": {{"cal_table": s.materials[0], "raw_readings": s.materials[1]}},
-        "calibration_parameters": {{"baseline_offset": -1.2}},
+    rec_w1 = v6_recipes.save(s.conn, s.run_id, {{
+        "title": "Sensor Drift Calibration W1",
+        "recipe_id": "sensor_drift_cal_w1",
+        "version": "1",
+        "nodes": [
+            {{"slot": "cal", "node_id": d_det["aliases"]["local:n_det1"]}},
+            {{"slot": "sci", "node_id": d2["aliases"]["local:n2"]}},
+        ],
+        "inputs": [
+            {{"name": "cal_table", "artifact_ref": s.materials[0]}},
+            {{"name": "raw_readings", "artifact_ref": s.materials[1]}},
+        ],
+        "calibration": {{"step": "cal", "scope": "bench1b_cal_w1"}},
     }})
-    assert len(inst_ok["ops"]) >= 1
-    # Illegal calibration_parameters refused with BYTE-IDENTICAL message as launch_plan!
+    ref_w3, ref_w1 = rec_w3["reference"], rec_w1["reference"]
+
+    # 1) Legitimate calibration hit (int 3 & int 1) -> ZERO recomputation (`status == 'referenced'`)!
+    hit_w3 = v6_recipes.instantiate(s.conn, s.run_id, {{
+        "recipe": ref_w3, "digest": rec_w3["digest"], "branch": "local:b_hit3", "prefix": "hit3",
+        "inputs": {{"cal_table": s.materials[0], "raw_readings": s.materials[1]}},
+        "calibration_scope": "bench1b_cal",
+        "calibration_parameters": {{"baseline_offset": -1.2, "window_size": 3, "mode": "linear"}},
+    }})
+    assert hit_w3["calibration"]["status"] == "referenced", hit_w3["calibration"]
+    hit_w1 = v6_recipes.instantiate(s.conn, s.run_id, {{
+        "recipe": ref_w1, "digest": rec_w1["digest"], "branch": "local:b_hit1", "prefix": "hit1",
+        "inputs": {{"cal_table": s.materials[0], "raw_readings": s.materials[1]}},
+        "calibration_scope": "bench1b_cal_w1",
+        "calibration_parameters": {{"baseline_offset": -1.2, "window_size": 1, "mode": "linear"}},
+    }})
+    assert hit_w1["calibration"]["status"] == "referenced", hit_w1["calibration"]
+
+    # 2) B1 3-way parity: float 3.0 & bool True MUST fail with BYTE-IDENTICAL message across:
+    #    (a) calibration_scope reuse path, (b) calibration_scope rerun path, AND (c) direct v6_jobs.bind_inputs (no custom bind)!
+    cap_view = v6_jobs.authorized_method(s.conn, s.run_id, {{"capability": "sensor-drift-det@1"}})[0]
+    for bad_val, exp_msg, rec_obj, match_scope in (
+        (3.0, "parameter 'window_size' for sensor-drift-det@1 must be 'int', got float", rec_w3, "bench1b_cal"),
+        (True, "parameter 'window_size' for sensor-drift-det@1 must be 'int', got bool", rec_w1, "bench1b_cal_w1"),
+    ):
+        # (a) Reuse-match scope
+        try:
+            v6_recipes.instantiate(s.conn, s.run_id, {{
+                "recipe": rec_obj["reference"], "digest": rec_obj["digest"], "branch": "local:b_reuse_bad", "prefix": "rb",
+                "inputs": {{"cal_table": s.materials[0], "raw_readings": s.materials[1]}},
+                "calibration_scope": match_scope,
+                "calibration_parameters": {{"baseline_offset": -1.2, "window_size": bad_val, "mode": "linear"}},
+            }})
+            raise AssertionError(f"Reuse path failed to reject window_size={{bad_val!r}}")
+        except SchemaInvalid as exc:
+            assert exc.message == exp_msg, (exc.message, exp_msg)
+        # (b) Rerun scope
+        try:
+            v6_recipes.instantiate(s.conn, s.run_id, {{
+                "recipe": rec_obj["reference"], "digest": rec_obj["digest"], "branch": "local:b_rerun_bad", "prefix": "rr",
+                "inputs": {{"cal_table": s.materials[0], "raw_readings": s.materials[1]}},
+                "calibration_scope": "different_scope_rerun",
+                "calibration_parameters": {{"baseline_offset": -1.2, "window_size": bad_val, "mode": "linear"}},
+            }})
+            raise AssertionError(f"Rerun path failed to reject window_size={{bad_val!r}}")
+        except SchemaInvalid as exc:
+            assert exc.message == exp_msg, (exc.message, exp_msg)
+        # (c) Direct v6_jobs.bind_inputs (pure-declarative default bind path)
+        try:
+            v6_jobs.bind_inputs(
+                s.conn, s.run_id, "sensor-drift-det@1", cap_view,
+                [s.materials[1]], {{"baseline_offset": -1.2, "window_size": bad_val, "mode": "linear"}},
+                writable=False, input_role_order=["raw_readings"],
+            )
+            raise AssertionError(f"Direct bind_inputs failed to reject window_size={{bad_val!r}}")
+        except SchemaInvalid as exc:
+            assert exc.message == exp_msg, (exc.message, exp_msg)
+
+    # Also out-of-range calibration_parameters refused with byte-identical message!
     try:
         v6_recipes.instantiate(s.conn, s.run_id, {{
-            "recipe": rec_ref,
-            "digest": rec_saved["digest"],
-            "branch": "local:b_rec_bad",
-            "prefix": "rec_bad",
+            "recipe": ref_w3, "digest": rec_w3["digest"], "branch": "local:b_rec_bad", "prefix": "rec_bad",
             "inputs": {{"cal_table": s.materials[0], "raw_readings": s.materials[1]}},
             "calibration_parameters": {{"baseline_offset": 999.0}},
         }})
         raise AssertionError("Expected v6_recipes.instantiate to refuse out-of-range baseline_offset=999.0")
     except SchemaInvalid as exc:
-        assert exc.message == "parameter 'baseline_offset' for sensor-drift-calibration@1 must be <= 50.0, got 999.0", exc.message
+        assert exc.message == "parameter 'baseline_offset' for sensor-drift-det@1 must be <= 50.0, got 999.0", exc.message
 
     # State 3: Missing required raw_readings -> REFUSED
     try:
@@ -885,7 +1094,7 @@ with _IsoStudy(work) as s:
 
 print("BENCHMARK_1B_LEAD_5STATE_OK")
 """
-            p_lead = subprocess.run([sys.executable, "-B", "-c", lead_direct], env=lead_env, text=True, capture_output=True, timeout=60)
+            p_lead = subprocess.run([sys.executable, "-B", "-c", lead_direct], cwd=str(td_path), env=lead_env, text=True, capture_output=True, timeout=60)
             self.assertEqual(p_lead.returncode, 0, p_lead.stderr + p_lead.stdout)
             self.assertIn("BENCHMARK_1B_LEAD_5STATE_OK", p_lead.stdout)
 
@@ -925,24 +1134,39 @@ print("BENCHMARK_1B_LEAD_5STATE_OK")
             }
             (pkg150 / "methods" / "rosetta-interface-filter.json").write_text(ids.canonical_json(m150) + "\n", encoding="utf-8")
 
-            # Thin plugin.py: keeps ONLY cross-input anti-spoofing validate/bind + describe; ZERO project() and ZERO _parameters!
+            # Thin plugin.py (Codex B3): preserves FULL cross-input anti-spoofing + 3rd-input object-type check from 1.4.0,
+            # removing ONLY _parameters (replaced by declarative parameter_specs) and project() (replaced by summary_projection)!
             (pkg150 / "plugin.py").write_text(
-                '"""Isolated Benchmark 3 candidate (`rosetta-interface-filter@6`): 0 project(), declarative summary_projection & parameter_specs."""\n'
+                '"""Isolated Benchmark 3 candidate (`rosetta-interface-filter@6`): 0 project(), 0 _parameters(), full cross-input type guard."""\n'
                 'METHOD = "rosetta-interface-filter@6"\n'
                 'def describe(capability):\n'
+                '    if capability != METHOD:\n'
+                '        raise ValueError(f"Unknown capability {capability!r}")\n'
                 '    return {"required_governed_roles": ["target_spec"]}\n'
                 'def _check_cohort_binding(ctx, refs, params, *, producers=None):\n'
                 '    prods = producers or {}\n'
                 '    if params.get("scoring_role", "derived_candidate") == "derived_candidate":\n'
                 '        if len(refs) != 3:\n'
-                '            raise ValueError("missing_candidate_cohort")\n'
+                '            raise ValueError(\n'
+                '                "missing_candidate_cohort: scoring_role=\'derived_candidate\' requires 3 inputs "\n'
+                '                "[structure, target_spec, candidate_cohort]; use scoring_role=\'baseline_control\' for baseline scoring."\n'
+                '            )\n'
                 '        if refs[2] == refs[1]:\n'
-                '            raise ValueError("candidate_cohort_spoof_blocked")\n'
+                '            raise ValueError("candidate_cohort_spoof_blocked: cannot alias target_spec as candidate_cohort")\n'
+                '        if isinstance(refs[2], str) and refs[2] not in prods:\n'
+                '            try:\n'
+                '                doc = ctx.read_json(refs[2])\n'
+                '            except Exception:\n'
+                '                doc = None\n'
+                '            if isinstance(doc, dict) and str(doc.get("schema") or "").startswith("gx.target_spec/"):\n'
+                '                raise ValueError("candidate_cohort_spoof_blocked: 3rd input is gx.target_spec/* rather than gx.candidate_cohort/*")\n'
                 'def validate(ctx, capability, inputs, parameters, *, producers):\n'
                 '    if len(inputs) not in (2, 3):\n'
-                '        raise ValueError("Supply 2 or 3 inputs")\n'
+                '        raise ValueError("Supply [structure, target_spec, candidate_cohort] (or [structure, target_spec] for baseline_control)")\n'
                 '    _check_cohort_binding(ctx, inputs, parameters, producers=producers)\n'
                 'def bind(ctx, capability, refs, parameters):\n'
+                '    if len(refs) not in (2, 3):\n'
+                '        raise ValueError("Supply 3 inputs [structure, target_spec, candidate_cohort] (or 2 for baseline_control)")\n'
                 '    _check_cohort_binding(ctx, refs, parameters)\n'
                 '    if len(refs) == 2:\n'
                 '        return {"structure": refs[0], "target_spec": refs[1]}, dict(parameters)\n'
@@ -999,8 +1223,10 @@ from gx_core.p0 import capability_views, cli, harness_policy, operator, v6_goal
 from gx_core.persistence import records, store
 from gx_core.plugins import catalog as plugin_catalog, goal as goal_plugins, loader as plugin_loader
 
+import gx_core
 config.HARNESS_ROOT = Path({str(iso_home)!r})
 config.CONFIG_DIR = Path({str(iso_home / 'config')!r})
+assert Path(gx_core.__file__).resolve().is_relative_to(Path({str(iso_home)!r}).resolve()), gx_core.__file__
 
 cohort_payload = {{
     "schema": "gx.candidate_cohort/4",
@@ -1033,8 +1259,40 @@ try:
     p140 = reg.get("org.gx.biophys-filter", "1.4.0")
     p150 = reg.get("org.gx.biophys-filter", "1.5.0")
     # Confirm 1.4.0 has hand-written project() while 1.5.0 has ZERO project()!
-    assert p140.contributions.goal_methods["rosetta-interface-filter@5"].project is not None
-    assert p150.contributions.goal_methods["rosetta-interface-filter@6"].project is None
+    gm140 = p140.contributions.goal_methods["rosetta-interface-filter@5"]
+    gm150 = p150.contributions.goal_methods["rosetta-interface-filter@6"]
+    assert gm140.project is not None
+    assert gm150.project is None
+
+    # Codex B3: Paired cross-input parity between @1.4.0 and @1.5.0 across BOTH validate() and bind():
+    # (1) same-ref alias, (2) distinct-ref wrong-type (2nd target_spec as 3rd input), (3) distinct-ref valid candidate_cohort!
+    _docs = {{
+        "gxa_target_1": {{"schema": "gx.target_spec/1", "target_id": "T1"}},
+        "gxa_target_2": {{"schema": "gx.target_spec/1", "target_id": "T2"}},
+        "gxa_cohort_1": cohort_payload,
+    }}
+    _mock_ctx = type("_MockCtx", (), {{"read_json": staticmethod(lambda ref: _docs[ref])}})()
+    _base_params = {{"filter_set": "default", "relax_repeats": 1, "candidate_id": "c1", "scoring_role": "derived_candidate"}}
+    for bad_refs, label in (
+        (["gxa_struct_1", "gxa_target_1", "gxa_target_1"], "same_ref_alias"),
+        (["gxa_struct_1", "gxa_target_1", "gxa_target_2"], "distinct_ref_wrong_type"),
+    ):
+        for gm, cap_name in ((gm140, "rosetta-interface-filter@5"), (gm150, "rosetta-interface-filter@6")):
+            for fn_name in ("validate", "bind"):
+                try:
+                    if fn_name == "validate":
+                        gm.validate(_mock_ctx, cap_name, bad_refs, dict(_base_params), producers={{}})
+                    else:
+                        gm.bind(_mock_ctx, cap_name, bad_refs, dict(_base_params))
+                    raise AssertionError(f"{{cap_name}} {{fn_name}} failed to reject {{label}}")
+                except ValueError as exc:
+                    assert "candidate_cohort_spoof_blocked" in str(exc), (cap_name, fn_name, label, exc)
+    valid_refs = ["gxa_struct_1", "gxa_target_1", "gxa_cohort_1"]
+    for gm, cap_name in ((gm140, "rosetta-interface-filter@5"), (gm150, "rosetta-interface-filter@6")):
+        gm.validate(_mock_ctx, cap_name, valid_refs, dict(_base_params), producers={{}})
+        b_map, b_par = gm.bind(_mock_ctx, cap_name, valid_refs, dict(_base_params))
+        assert b_map == {{"structure": "gxa_struct_1", "target_spec": "gxa_target_1", "candidate_cohort": "gxa_cohort_1"}}
+        assert b_par["scoring_role"] == "derived_candidate"
 
     # Register both bundles in gx.db assets table cleanly (exact canonical content_ref + submit_asset lifecycle)
     def _register_bundle_asset(pkg, cap_ref):
@@ -1168,7 +1426,7 @@ finally:
 print("BENCHMARK_3_PHASE1_OK")
 """
             b3_env = {**os.environ, "GX_CODEX_OFFLINE": "1", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": f"{iso_home}:{ROOT}"}
-            p_b3 = subprocess.run([sys.executable, "-B", "-c", b3_probe], env=b3_env, text=True, capture_output=True, timeout=60)
+            p_b3 = subprocess.run([sys.executable, "-B", "-c", b3_probe], cwd=str(td_path), env=b3_env, text=True, capture_output=True, timeout=60)
             self.assertEqual(p_b3.returncode, 0, p_b3.stderr + p_b3.stdout)
             self.assertIn("BENCHMARK_3_PHASE1_OK", p_b3.stdout)
 
@@ -1182,8 +1440,10 @@ from gx_core.domain import ids
 from gx_core.p0 import v6_goal
 from gx_core.persistence import store
 
+import gx_core
 config.HARNESS_ROOT = Path({str(iso_home)!r})
 config.CONFIG_DIR = Path({str(iso_home / 'config')!r})
+assert Path(gx_core.__file__).resolve().is_relative_to(Path({str(iso_home)!r}).resolve()), gx_core.__file__
 state = Path({str(td_path / 'b3_state')!r})
 meta = json.loads((state / "b3_meta.json").read_text(encoding="utf-8"))
 conn = store.open_store(state / "gx.db")
@@ -1201,7 +1461,7 @@ finally:
     conn.close()
 print("BENCHMARK_3_COLD_HOST_ISOLATION_OK")
 """
-            p_b3_cold = subprocess.run([sys.executable, "-B", "-c", b3_cold_probe], env=b3_env, text=True, capture_output=True, timeout=60)
+            p_b3_cold = subprocess.run([sys.executable, "-B", "-c", b3_cold_probe], cwd=str(td_path), env=b3_env, text=True, capture_output=True, timeout=60)
             self.assertEqual(p_b3_cold.returncode, 0, p_b3_cold.stderr + p_b3_cold.stdout)
             self.assertIn("BENCHMARK_3_COLD_HOST_ISOLATION_OK", p_b3_cold.stdout)
 

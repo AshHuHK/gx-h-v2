@@ -51,8 +51,7 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
     )
     comp = actions.add_parser("compile", help="Compile a pure-AST GX_METHOD_SPEC source into a native plugin package")
     comp.add_argument("source", type=Path, help="Python file containing one top-level GX_METHOD_SPEC literal")
-    comp.add_argument("--out", required=True, type=Path, help="Output package directory")
-    comp.add_argument("--force", action="store_true", help="Overwrite non-empty output directory")
+    comp.add_argument("--out", required=True, type=Path, help="New or empty output package directory")
     group.set_defaults(deployment_handler=run)
 
 
@@ -455,7 +454,7 @@ def run(args):
         result = {"plugins": json.loads(catalog.read_bytes()).get("plugins", [])}
     elif args.action == "compile":
         from gx_libs.gx_plugin_build.thin_compiler import compile_package
-        result = compile_package(args.source, args.out, force=bool(getattr(args, "force", False)))
+        result = compile_package(args.source, args.out)
     elif args.action == "verify-catalog":
         from . import catalog_invariants, static_catalog_index
         write_idx = bool(getattr(args, "write_index", False))

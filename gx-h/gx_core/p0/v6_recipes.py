@@ -1127,6 +1127,12 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
         step = next(item for item in steps if item["slot"] == slot)
         if grants.get(step["capability"]) != step["method_digest"]:
             raise ScopeDenied("The target Goal must have the pinned calibration method")
+        from ..capabilities import contract as capability_contract
+        cal_manifest, _, _ = _preview_method_resolution(conn, run_id, step["capability"], selectable_scope=selectable_scope)
+        if cal_manifest is not None and capability_contract.manifest_parameter_specs(cal_manifest) is not None:
+            capability_contract.validate_declared_parameters(
+                cal_manifest, capabilities.effective_parameters(cal_manifest, step["parameters"]),
+            )
         source = json.loads(row["sources_json"])[slot]
         if (not row["imported"] and not repeat and arguments.get("calibration_scope") == calibration["scope"]
                 and _calibration_match(conn, run_id, step, bindings, source)):

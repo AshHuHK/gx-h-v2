@@ -69,21 +69,71 @@ def _eval_pure_literal(node: ast.AST, *, where: str = SPEC_SYMBOL) -> Any:
     raise ValueError(f"{where}: non-literal expression {type(node).__name__} is forbidden")
 
 
+def _iter_target_names(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        out: list[str] = []
+        for elt in target.elts:
+            out.extend(_iter_target_names(elt))
+        return out
+    if isinstance(target, ast.Starred):
+        return _iter_target_names(target.value)
+    return []
+
+
+def _scan_module_scope_bindings(stmts: list[ast.stmt], *, top_level: bool, matches: list[ast.AST], errors: list[str]) -> None:
+    """Walk module-scope statements (excluding def/class/lambda) to reject conditional/augmented rebinding."""
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if SPEC_SYMBOL in _iter_target_names(target):
+                    if top_level and isinstance(target, ast.Name):
+                        matches.append(stmt.value)
+                    else:
+                        errors.append(f"non-top-level or unpacked {SPEC_SYMBOL} assignment")
+        elif isinstance(stmt, ast.AnnAssign):
+            if SPEC_SYMBOL in _iter_target_names(stmt.target):
+                if not top_level or not isinstance(stmt.target, ast.Name):
+                    errors.append(f"non-top-level {SPEC_SYMBOL} annotated assignment")
+                elif stmt.value is None:
+                    errors.append(f"{SPEC_SYMBOL} annotation lacks a literal value")
+                else:
+                    matches.append(stmt.value)
+        elif isinstance(stmt, ast.AugAssign):
+            if SPEC_SYMBOL in _iter_target_names(stmt.target):
+                errors.append(f"augmented assignment to {SPEC_SYMBOL} is forbidden")
+        elif isinstance(stmt, ast.Delete):
+            if any(SPEC_SYMBOL in _iter_target_names(t) for t in stmt.targets):
+                errors.append(f"deleting {SPEC_SYMBOL} at module scope is forbidden")
+        else:
+            # Check module-scope expressions for walrus rebinding (ignoring nested scopes)
+            for child in ast.iter_child_nodes(stmt):
+                if isinstance(child, ast.NamedExpr) and isinstance(child.target, ast.Name) and child.target.id == SPEC_SYMBOL:
+                    errors.append(f"walrus rebinding of {SPEC_SYMBOL} at module scope is forbidden")
+            for attr in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, attr, None)
+                if isinstance(sub, list):
+                    _scan_module_scope_bindings(sub, top_level=False, matches=matches, errors=errors)
+            for handler in getattr(stmt, "handlers", None) or ():
+                if isinstance(handler, ast.ExceptHandler):
+                    _scan_module_scope_bindings(handler.body, top_level=False, matches=matches, errors=errors)
+            for case in getattr(stmt, "cases", None) or ():
+                if isinstance(getattr(case, "body", None), list):
+                    _scan_module_scope_bindings(case.body, top_level=False, matches=matches, errors=errors)
+
+
 def extract_method_spec(source_path: Path) -> dict[str, Any]:
     """Read `GX_METHOD_SPEC` from `source_path` using full-AST inspection with zero code execution."""
     src = Path(source_path).read_text(encoding="utf-8")
     tree = ast.parse(src, filename=str(source_path))
     matches: list[ast.AST] = []
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == SPEC_SYMBOL:
-                    matches.append(node.value)
-        elif isinstance(node, ast.AnnAssign):
-            if isinstance(node.target, ast.Name) and node.target.id == SPEC_SYMBOL:
-                if node.value is None:
-                    raise ValueError(f"{SPEC_SYMBOL} annotation lacks a literal value")
-                matches.append(node.value)
+    errors: list[str] = []
+    _scan_module_scope_bindings(tree.body, top_level=True, matches=matches, errors=errors)
+    if errors:
+        raise ValueError(f"Invalid module-scope {SPEC_SYMBOL} binding in {source_path.name}: {'; '.join(errors)}")
     if not matches:
         raise ValueError(f"Top-level {SPEC_SYMBOL} assignment not found in {source_path.name}")
     if len(matches) > 1:
@@ -153,35 +203,47 @@ def _canonical_json_bytes(doc: Any) -> bytes:
 
 
 def _validate_no_project_hook_conflict(method_manifests: list[dict[str, Any]], hooks_source: Path | None) -> None:
+    """Align compile-time mutual exclusion with catalog_invariants: reject per-capability project() + summary_projection."""
     if hooks_source is None:
         return
     tree = ast.parse(hooks_source.read_text(encoding="utf-8"), filename=str(hooks_source))
-    has_project_fn = any(
-        isinstance(n, ast.FunctionDef) and n.name == "project"
-        for n in tree.body
-    )
-    has_project_kw = any(
-        isinstance(n, ast.keyword) and n.arg == "project"
-        for n in ast.walk(tree)
-    )
-    if has_project_fn or has_project_kw:
-        for m in method_manifests:
-            if capability_contract.manifest_summary_projection(m) is not None:
-                cap = f"{m['capability_id']}@{m['version']}"
+    str_consts: dict[str, str] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                str_consts[stmt.targets[0].id] = stmt.value.value
+    project_caps: set[str] = set()
+    unresolved_project = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        proj_kw = next((kw for kw in node.keywords if kw.arg == "project"), None)
+        if proj_kw is None or (isinstance(proj_kw.value, ast.Constant) and proj_kw.value.value is None):
+            continue
+        cap_node = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "capability"), None)
+        if isinstance(cap_node, ast.Constant) and isinstance(cap_node.value, str):
+            project_caps.add(cap_node.value)
+        elif isinstance(cap_node, ast.Name) and cap_node.id in str_consts:
+            project_caps.add(str_consts[cap_node.id])
+        else:
+            unresolved_project = True
+    for m in method_manifests:
+        if capability_contract.manifest_summary_projection(m) is not None:
+            cap = f"{m['capability_id']}@{m['version']}"
+            if unresolved_project or cap in project_caps:
                 raise ValueError(f"{cap}: cannot declare both plugin project() hook and manifest summary_projection")
 
 
 def compile_package(
     source_path: Path,
     out_dir: Path,
-    *,
-    force: bool = False,
 ) -> dict[str, Any]:
     """Compile a single-source `GX_METHOD_SPEC` Python file into a standard native GX plugin package."""
     src_path = Path(source_path).resolve()
     if not src_path.is_file():
         raise FileNotFoundError(f"Source spec file not found: {src_path}")
     src_dir = src_path.parent
+    protected_sources: list[Path] = [src_path]
     spec = extract_method_spec(src_path)
 
     # Normalize single-method co-located shorthand vs explicit multi-method `{package, methods}` form
@@ -240,6 +302,7 @@ def compile_package(
                 raise FileNotFoundError(f"{where}.script not found: {script_rel}")
             if standalone_spec and script_src == src_path:
                 raise ValueError(f"{where}.script must not reference the standalone declaration file itself")
+            protected_sources.append(script_src)
             script_bytes = script_src.read_bytes()
             entry_rel = _check_rel_posix(raw_m.get("entry_script") or script_rel, where=f"{where}.entry_script")
         else:
@@ -342,6 +405,7 @@ def compile_package(
     if custom_plugin_rel is not None:
         custom_plugin_rel = _check_rel_posix(custom_plugin_rel, where="package.plugin_py")
         hooks_src = (src_dir / custom_plugin_rel).resolve()
+        protected_sources.append(hooks_src)
         _validate_no_project_hook_conflict(compiled_manifests, hooks_src)
         files["plugin.py"] = hooks_src.read_bytes()
     else:
@@ -374,13 +438,16 @@ def compile_package(
             "methods": taxonomy_methods,
         })
 
-    # Write compiled package cleanly into out_dir (never leaves stray spec/cache files)
+    # Write compiled package ONLY into a new or empty output directory, never overlapping any source path/ancestor
     dest = Path(out_dir).resolve()
-    if dest.exists() and any(dest.iterdir()):
-        if not force:
-            raise FileExistsError(f"Output directory is not empty: {dest} (pass --force to overwrite)")
-        import shutil
-        shutil.rmtree(dest)
+    for spath in protected_sources:
+        if dest == spath or dest == spath.parent or dest in spath.parents:
+            raise ValueError(f"Refusing to write compiled package into source directory or ancestor: {dest}")
+    if dest.exists():
+        if not dest.is_dir():
+            raise FileExistsError(f"Output path exists and is not a directory: {dest}")
+        if any(dest.iterdir()):
+            raise FileExistsError(f"Output directory must be new or empty: {dest}")
     dest.mkdir(parents=True, exist_ok=True)
     for rel, data in sorted(files.items()):
         target = dest / rel

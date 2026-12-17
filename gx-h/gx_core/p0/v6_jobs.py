@@ -1116,12 +1116,10 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
 
             wrapped = capability_contract.wrap_legacy_hooks(mc, SimpleNamespace(validate=None, bind=_traced_bind))
             bound_named, params = wrapped(ctx, caller_edges, params, run_validate=False)
-            capability_contract.validate_declared_parameters(declared, manifest.effective_parameters(declared, params))
             bound = {role: raw_bound.get(role, bound_named[role].ref) for role in _ordered_roles(declared, bound_named)}
             edge_origins = {role: bound_named[role].origin for role in bound}
         else:
             bound, params = v6_method_context.invoke(provider.bind, ctx, cap, list(ctx.inputs), params, _gx_stage="bind")
-            capability_contract.validate_declared_parameters(declared, manifest.effective_parameters(declared, params))
             bound = {role: bound[role] for role in _ordered_roles(declared, bound)}
             orig_refs = {str(r) for r in refs}
             pos_role_list = (
@@ -1195,6 +1193,7 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
             bound = {role: v6_method_context.InputReference(refs[index], index)
                      for index, role in enumerate(_roles(declared, len(refs), input_role_order))}
             edge_origins = {role: "explicit" for role in bound}
+    capability_contract.validate_declared_parameters(declared, manifest.effective_parameters(declared, params))
     eff_roles, eff_refs = _explicit_bound_ports(declared, bound, edge_origins)
     if eff_roles:
         _forbid_derived_on_prediction_ports(conn, run_id, cap, declared, eff_roles, eff_refs, {})

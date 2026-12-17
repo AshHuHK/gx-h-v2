@@ -496,6 +496,7 @@ def validate_declared_parameters(
                 details={"reason": "invalid_parameter", "undeclared": undeclared, "declared": sorted(declared), "capability": cap},
             )
     pending = frozenset(allow_pending_keys)
+    # Non-Mapping spec entries are already rejected at load/manifest time by method_contract_problems (loader.py:94, manifest.py:325).
     for pname in sorted(specs):
         if pname in pending or not isinstance(specs[pname], Mapping):
             continue
@@ -775,8 +776,18 @@ def method_contract_problems(
                 found.extend(f"{path}.summary_projection.{k}: unknown field" for k in sorted(set(sp) - _SUMMARY_PROJECTION_FIELDS))
                 if "match_schema_prefix" in sp and (type(sp["match_schema_prefix"]) is not str or not sp["match_schema_prefix"].strip()):
                     found.append(f"{path}.summary_projection.match_schema_prefix: expected non-empty string")
-                if "copy_keys" in sp and (not isinstance(sp["copy_keys"], list) or not all(type(k) is str and k for k in sp["copy_keys"]) or len(sp["copy_keys"]) != len(set(sp["copy_keys"]))):
-                    found.append(f"{path}.summary_projection.copy_keys: expected list of distinct non-empty strings")
+                owners: dict[str, str] = {}
+                def _claim(dk: str, src_op: str) -> None:
+                    if dk in owners:
+                        found.append(f"{path}.summary_projection: duplicate target key {dk!r} written by both {owners[dk]} and {src_op}")
+                    else:
+                        owners[dk] = src_op
+                if "copy_keys" in sp:
+                    if not isinstance(sp["copy_keys"], list) or not all(type(k) is str and k for k in sp["copy_keys"]) or len(sp["copy_keys"]) != len(set(sp["copy_keys"])):
+                        found.append(f"{path}.summary_projection.copy_keys: expected list of distinct non-empty strings")
+                    else:
+                        for dk in sp["copy_keys"]:
+                            _claim(dk, "copy_keys")
                 for op in ("pluck_lists", "first_item_fields"):
                     if op in sp:
                         if not isinstance(sp[op], Mapping):
@@ -785,11 +796,17 @@ def method_contract_problems(
                             for dk, cfg in sp[op].items():
                                 if type(dk) is not str or not dk or not isinstance(cfg, Mapping) or set(cfg) != {"source", "field"} or not all(type(cfg[k]) is str and cfg[k] for k in ("source", "field")):
                                     found.append(f"{path}.summary_projection.{op}.{dk}: expected {{'source': str, 'field': str}}")
-                if "static_fields" in sp and (
-                    not isinstance(sp["static_fields"], Mapping)
-                    or any(type(k) is not str or not k or (v is not None and not isinstance(v, (str, int, float, bool))) or (type(v) is float and not math.isfinite(v)) for k, v in sp["static_fields"].items())
-                ):
-                    found.append(f"{path}.summary_projection.static_fields: expected mapping of scalar literals")
+                                else:
+                                    _claim(dk, op)
+                if "static_fields" in sp:
+                    if (
+                        not isinstance(sp["static_fields"], Mapping)
+                        or any(type(k) is not str or not k or (v is not None and not isinstance(v, (str, int, float, bool))) or (type(v) is float and not math.isfinite(v)) for k, v in sp["static_fields"].items())
+                    ):
+                        found.append(f"{path}.summary_projection.static_fields: expected mapping of scalar literals")
+                    else:
+                        for dk in sp["static_fields"]:
+                            _claim(dk, "static_fields")
     return found
 
 

@@ -762,10 +762,17 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
         )
         self.assertNotIn("1.25", cost_gate["rule"])
 
-        # run_record.schema.json MUST NOT allow condition/arm labels and MUST permit t_delivered=null
+        # Both primary_conservative and secondary_confirmed_only MUST lock identical `success_requires` in protocol.json (Claude F1)
+        self.assertEqual(
+            proto["scoring_tracks"]["primary_conservative"]["success_requires"],
+            proto["scoring_tracks"]["secondary_confirmed_only"]["success_requires"],
+        )
+        self.assertGreaterEqual(len(proto["scoring_tracks"]["secondary_confirmed_only"]["success_requires"]), 10)
+
+        # run_record.schema.json MUST NOT allow condition/arm/group partition labels (Claude F2) and MUST permit t_delivered=null
         rec_item_props = rec_schema["properties"]["records"]["items"]["properties"]
         self.assertFalse(rec_schema["properties"]["records"]["items"]["additionalProperties"])
-        for forbidden in ("arm_id", "condition_kind", "discovery_ranking_mode", "discovery_layout_mode"):
+        for forbidden in ("group_id", "arm_id", "condition_kind", "discovery_ranking_mode", "discovery_layout_mode"):
             self.assertNotIn(forbidden, rec_item_props)
         self.assertEqual(rec_item_props["t_delivered"]["type"], ["object", "null"])
         self.assertIn("protocol_sha256", bkey_schema["required"])
@@ -927,11 +934,55 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
         self.assertTrue(fda8["first_attempt_correct"])
         self.assertFalse(fda8["later_self_corrected"])
 
-        # CE9: Contradictory prelude label rejected loudly (Codex R02 #2 negative)
+        # CE9: Contradictory prelude labels rejected loudly (Codex R02 #2 + R03 #1):
+        # execution facts (`rejected=False` or `produced_result=True`) take precedence over contradictory labels;
+        # genuine policy-rejected call (`rejected=True, produced_result=False`) still classifies cleanly as prelude;
+        # verbal plan without tool preserves empty `tool_name=""` for round-trip validation!
         with self.assertRaises(ValueError):
             c4_eval.classify_event_prelude({"tool_name": "add_node", "action_kind": "add_node", "excluded_reason": "gx_query_catalog"})
         with self.assertRaises(ValueError):
             c4_eval.classify_event_prelude({"tool_name": "gx_query_catalog", "excluded_reason": "verbal_plan_without_tool_invocation"})
+        # Executed wrong add_node (`produced_result=True, rejected=False`) CANNOT be erased via `schema_or_policy_rejected_call`!
+        with self.assertRaises(ValueError):
+            c4_eval.score_first_discriminating_action(
+                [
+                    {
+                        "event_id": 11, "seat_kind": "lead", "action_kind": "add_node",
+                        "target_ref": "wrong@1", "covered_target_content": False,
+                        "produced_result": True, "rejected": False,
+                        "excluded_reason": "schema_or_policy_rejected_call",
+                    },
+                    ev_lead_right,
+                ],
+                t_release_event_id=10,
+                t_delivered=confirmed_td,
+                delivery_verification=confirmed_dv,
+                valid_target_refs=target_set,
+                t_release_timestamp_utc="2026-12-17T00:00:10Z",
+            )
+        # Genuine policy-rejected call + verbal plan without tool round-trip cleanly!
+        prelude9, fda9 = c4_eval.score_first_discriminating_action(
+            [
+                {
+                    "event_id": 11, "seat_kind": "lead", "tool_name": "gx_decide_revision",
+                    "action_kind": "add_node", "produced_result": False, "rejected": True,
+                    "excluded_reason": "schema_or_policy_rejected_call",
+                },
+                {
+                    "event_id": 12, "seat_kind": "lead", "action_kind": "verbal_plan_without_tool_invocation",
+                },
+                ev_lead_right,
+            ],
+            t_release_event_id=10,
+            t_delivered=confirmed_td,
+            delivery_verification=confirmed_dv,
+            valid_target_refs=target_set,
+            t_release_timestamp_utc="2026-12-17T00:00:10Z",
+        )
+        self.assertEqual([p["reason_excluded"] for p in prelude9], ["schema_or_policy_rejected_call", "verbal_plan_without_tool_invocation"])
+        self.assertEqual(prelude9[1]["tool_name"], "")
+        self.assertEqual(fda9["event_id"], 13)
+        self.assertTrue(fda9["first_attempt_correct"])
 
         # CE10: Stale pre-release delivery receipt (seq=9 < release=10, ts=00:00:09Z < 00:00:10Z) MUST NOT confirm success!
         stale_td = {
@@ -994,7 +1045,6 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
                     records.append({
                         "blind_run_id": bid,
                         "study_block": "pilot_counterfactual",
-                        "group_id": grp,
                         "t_release": {"event_id": 10, "timestamp_utc": "2026-12-17T00:00:10Z"},
                         "t_delivered": None if unconf else {
                             "delivery_seq": 11,
@@ -1058,12 +1108,12 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
         self.assertEqual(scores["arm_a2_a3"]["unconfirmed_count"], 1)
 
         # 2) Adversarial counterexamples MUST ALL be rejected!
-        # (a) Semantic ID smuggling + zero protocol SHA + unknown telemetry + observed=false & correct=true
+        # (a) Semantic ID smuggling + forbidden group_id partition leakage (Claude F2) + zero protocol SHA + unknown telemetry + observed=false & correct=true
         bad_bkey, bad_rec = _make_valid_9run_bundle()
         bad_bkey["protocol_sha256"] = "0" * 64
         bad_rec["protocol_sha256"] = "0" * 64
         bad_rec["records"][0]["blind_run_id"] = "arm_a2_a3_001"
-        bad_rec["records"][0]["group_id"] = "refute_primary_hypothesis"
+        bad_rec["records"][0]["group_id"] = "grp_01"
         bad_rec["records"][0]["delivery_verification"] = {
             "telemetry_status": "unknown",
             "lead_evidence_receipt_id": None,
@@ -1154,7 +1204,6 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
             mix_rec["records"].append({
                 "blind_run_id": h_bid,
                 "study_block": "held_out_domain_transfer",
-                "group_id": c4_eval.make_group_id(50),
                 "t_release": {"event_id": 10, "timestamp_utc": "2026-12-17T00:00:10Z"},
                 "t_delivered": {
                     "delivery_seq": 11, "event_id": f"lead_turn:h{h_idx}:a1",
@@ -1181,6 +1230,47 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
         self.assertEqual(mix_scores["pilot_counterfactual"]["arm_legacy_legacy"]["primary_conservative"]["denominator"], 3)
         self.assertEqual(mix_scores["held_out_domain_transfer"]["arm_legacy_legacy"]["primary_conservative"]["numerator"], 0)
         self.assertEqual(mix_scores["held_out_domain_transfer"]["arm_legacy_legacy"]["primary_conservative"]["denominator"], 1)
+
+        # (j) Whole-second vs millisecond UTC precision timing matrix (Codex R03 #2) + verbal-plan prelude round-trip:
+        # Fixed seq: release=10, delivered=11, action=13. Compare parsed UTC instants via `clock.parse`:
+        #   1) release 00:00:10.500Z vs delivered 00:00:10Z     -> STALE (NOT confirmed, validator rejects, legacy 2/3 & 2/2)
+        #   2) release 00:00:10Z     vs delivered 00:00:10.500Z -> CONFIRMED (validator passes, legacy 3/3 & 3/3)
+        #   3) release 00:00:10Z     vs delivered 00:00:10.000Z -> CONFIRMED (equal instant allowed, validator passes, 3/3 & 3/3)
+        utc_cases = [
+            ("2026-12-17T00:00:10.500Z", "2026-12-17T00:00:10Z", False),
+            ("2026-12-17T00:00:10Z", "2026-12-17T00:00:10.500Z", True),
+            ("2026-12-17T00:00:10Z", "2026-12-17T00:00:10.000Z", True),
+        ]
+        for rel_ts, del_ts, expect_ok in utc_cases:
+            with self.subTest(rel_ts=rel_ts, del_ts=del_ts, expect_ok=expect_ok):
+                u_bkey, u_rec = _make_valid_9run_bundle()
+                r0 = u_rec["records"][0]
+                r0["t_release"]["timestamp_utc"] = rel_ts
+                r0["t_delivered"]["timestamp_utc"] = del_ts
+                # Also attach round-tripped verbal-plan prelude from score_first_discriminating_action
+                p_vp, f_vp = c4_eval.score_first_discriminating_action(
+                    [
+                        {"event_id": 11, "seat_kind": "lead", "action_kind": "verbal_plan_without_tool_invocation"},
+                        {"event_id": 13, "seat_kind": "lead", "action_kind": "add_node", "target_ref": "target@1", "covered_target_content": True, "produced_result": True},
+                    ],
+                    t_release_event_id=10,
+                    t_delivered=r0["t_delivered"],
+                    delivery_verification=r0["delivery_verification"],
+                    valid_target_refs={"target@1"},
+                    t_release_timestamp_utc=rel_ts,
+                )
+                self.assertEqual(f_vp["first_attempt_correct"], expect_ok)
+                r0["prelude_events"] = p_vp
+                errs_u = c4_eval.validate_c4_bundle(PROTOCOL_DIR, u_bkey, u_rec)
+                u_scores = c4_eval.compute_dual_track_scores(u_bkey, u_rec, study_block="pilot_counterfactual")
+                if expect_ok:
+                    self.assertEqual(errs_u, [], f"Expected valid for {rel_ts} -> {del_ts}, got {errs_u}")
+                    self.assertEqual(u_scores["arm_legacy_legacy"]["primary_conservative"]["numerator"], 3)
+                    self.assertEqual(u_scores["arm_legacy_legacy"]["secondary_confirmed_only"]["denominator"], 3)
+                else:
+                    self.assertTrue(any("pre-release delivery receipt" in e for e in errs_u), errs_u)
+                    self.assertEqual(u_scores["arm_legacy_legacy"]["primary_conservative"]["numerator"], 2)
+                    self.assertEqual(u_scores["arm_legacy_legacy"]["secondary_confirmed_only"]["denominator"], 2)
 
 
 if __name__ == "__main__":

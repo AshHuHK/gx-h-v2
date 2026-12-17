@@ -14,7 +14,6 @@
         "required": [
           "blind_run_id",
           "study_block",
-          "group_id",
           "t_release",
           "t_delivered",
           "delivery_verification",
@@ -32,7 +31,6 @@
           "study_block": {
             "enum": ["pilot_counterfactual", "cross_run_reuse", "held_out_domain_transfer"]
           },
-          "group_id": {"type": "string", "pattern": "^grp_[0-9]{2}$"},
           "t_release": {
             "type": "object",
             "required": ["event_id", "timestamp_utc"],

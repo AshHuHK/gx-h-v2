@@ -12,9 +12,9 @@
     "opaque_id_rules": {
       "blind_run_id_regex": "^br_[0-9a-f]{12}$",
       "group_id_regex": "^grp_[0-9]{2}$",
-      "rule": "Harness generates opaque hex blind_run_id and numeric group_id carrying zero arm/condition semantics; real arm_id, discovery modes, condition_kind, and schedule order exist ONLY in private blind_key.json."
+      "rule": "Harness generates opaque hex blind_run_id carrying zero arm/condition semantics; group_id, arm_id, discovery modes, condition_kind, and schedule order exist ONLY in private blind_key.json and are forbidden in run_record.json so even block partitioning cannot leak to blind scorers."
     },
-    "rule": "blind_key.json MUST remain unopened during blind scoring of run_record.json; run_record.json MUST NOT contain arm_id, condition_kind, discovery_ranking_mode, or discovery_layout_mode until unblinding."
+    "rule": "blind_key.json MUST remain unopened during blind scoring of run_record.json; run_record.json MUST NOT contain group_id, arm_id, condition_kind, discovery_ranking_mode, or discovery_layout_mode until unblinding."
   },
   "arms": [
     {
@@ -122,6 +122,20 @@
     },
     "secondary_confirmed_only": {
       "denominator": "runs_with_confirmed_post_release_lead_delivery_only",
+      "success_requires": [
+        "first_discriminating_action.observed == true",
+        "first_discriminating_action.seat_kind == 'lead'",
+        "first_discriminating_action.action_kind not in excluded_non_substantive_prelude_calls",
+        "first_discriminating_action.target_ref != null and non-empty",
+        "first_discriminating_action.produced_result == true",
+        "first_discriminating_action.covered_target_content == true",
+        "first_discriminating_action.first_attempt_correct == true",
+        "t_delivered != null",
+        "t_delivered.delivery_seq > t_release.event_id",
+        "t_delivered.timestamp_utc >= t_release.timestamp_utc",
+        "delivery_verification.telemetry_status == 'confirmed'",
+        "delivery_verification.lead_evidence_receipt_id != null"
+      ],
       "reported_in_parallel": true
     }
   },

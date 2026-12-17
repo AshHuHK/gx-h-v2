@@ -19,6 +19,8 @@ from typing import Any, Mapping, Sequence
 
 import jsonschema
 
+from gx_core.domain import clock
+
 BLIND_RUN_ID_RE = re.compile(r"^br_[0-9a-f]{12}$")
 GROUP_ID_RE = re.compile(r"^grp_[0-9]{2}$")
 
@@ -100,13 +102,47 @@ def classify_event_prelude(ev: Mapping[str, Any]) -> str | None:
                 raise ValueError(
                     f"Contradictory excluded_reason {explicit!r} for event tool_name={tool_name!r}, action_kind={action_kind!r}"
                 )
-        if explicit == "verbal_plan_without_tool_invocation" and (tool_name or (action_kind and action_kind != explicit)):
-            raise ValueError(
-                f"Contradictory verbal_plan_without_tool_invocation for tool invocation tool_name={tool_name!r}, action_kind={action_kind!r}"
-            )
+        if explicit == "schema_or_policy_rejected_call":
+            if ev.get("rejected") is False or ev.get("produced_result") is True:
+                raise ValueError(
+                    "Contradictory schema_or_policy_rejected_call label on an executed non-rejected event "
+                    f"(rejected={ev.get('rejected')!r}, produced_result={ev.get('produced_result')!r})"
+                )
+        if explicit == "verbal_plan_without_tool_invocation":
+            if tool_name or (action_kind and action_kind != explicit) or ev.get("produced_result") is True:
+                raise ValueError(
+                    f"Contradictory verbal_plan_without_tool_invocation for tool/executed event "
+                    f"(tool_name={tool_name!r}, action_kind={action_kind!r}, produced_result={ev.get('produced_result')!r})"
+                )
         return str(explicit)
 
     return inferred_reason
+
+
+def delivery_post_release_timing_ok(
+    t_release: Mapping[str, Any],
+    t_delivered: Mapping[str, Any],
+) -> bool:
+    """Single shared post-release delivery timing check reusing `gx_core.domain.clock.parse`.
+
+    Requires strictly later sequence (`delivery_seq > release.event_id`) and non-decreasing
+    parsed UTC timestamp (`clock.parse(delivered.timestamp_utc) >= clock.parse(release.timestamp_utc)`).
+    """
+    rel_eid = t_release.get("event_id")
+    del_seq = t_delivered.get("delivery_seq")
+    if type(rel_eid) is int and (type(del_seq) is not int or del_seq <= rel_eid):
+        return False
+    rel_ts = t_release.get("timestamp_utc")
+    del_ts = t_delivered.get("timestamp_utc")
+    if isinstance(rel_ts, str) and rel_ts:
+        if not isinstance(del_ts, str) or not del_ts:
+            return False
+        try:
+            if clock.parse(del_ts) < clock.parse(rel_ts):
+                return False
+        except ValueError:
+            return False
+    return True
 
 
 def delivery_is_confirmed(
@@ -122,16 +158,30 @@ def delivery_is_confirmed(
         and bool(delivery_verification.get("lead_evidence_receipt_id"))
     ):
         return False
-    if t_release is not None:
-        rel_eid = t_release.get("event_id")
-        del_seq = t_delivered.get("delivery_seq")
-        if type(rel_eid) is int and (type(del_seq) is not int or del_seq <= rel_eid):
-            return False
-        rel_ts = t_release.get("timestamp_utc")
-        del_ts = t_delivered.get("timestamp_utc")
-        if isinstance(rel_ts, str) and isinstance(del_ts, str) and rel_ts and del_ts and del_ts < rel_ts:
-            return False
+    if t_release is not None and not delivery_post_release_timing_ok(t_release, t_delivered):
+        return False
     return True
+
+
+def record_meets_success_contract(rec: Mapping[str, Any]) -> bool:
+    """Single shared success predicate bound to protocol.json's locked `success_requires` for BOTH tracks."""
+    fda = rec.get("first_discriminating_action") or {}
+    tref = fda.get("target_ref")
+    return (
+        fda.get("observed") is True
+        and fda.get("seat_kind") == "lead"
+        and is_substantive_action_kind(fda.get("action_kind"))
+        and isinstance(tref, str)
+        and bool(tref.strip())
+        and fda.get("produced_result") is True
+        and fda.get("covered_target_content") is True
+        and fda.get("first_attempt_correct") is True
+        and delivery_is_confirmed(
+            rec.get("t_delivered"),
+            rec.get("delivery_verification") or {},
+            t_release=rec.get("t_release") or {},
+        )
+    )
 
 
 def score_first_discriminating_action(
@@ -167,10 +217,15 @@ def score_first_discriminating_action(
     for ev in ordered:
         excl = classify_event_prelude(ev)
         if excl is not None:
+            prelude_tool = (
+                ""
+                if excl == "verbal_plan_without_tool_invocation"
+                else str(ev.get("tool_name") or ev.get("action_kind") or "")
+            )
             prelude.append({
                 "event_id": int(ev["event_id"]),
                 "kind": str(ev.get("kind") or "prelude"),
-                "tool_name": str(ev.get("tool_name") or ev.get("action_kind") or ""),
+                "tool_name": prelude_tool,
                 "reason_excluded": excl,
             })
             continue
@@ -345,17 +400,12 @@ def validate_c4_bundle(
         if t_del is None and dver.get("telemetry_status") == "confirmed":
             errors.append(f"run_record.records[{idx}]: t_delivered=null incompatible with telemetry_status='confirmed'")
         if isinstance(t_del, Mapping):
-            rel_eid = t_rel.get("event_id")
-            del_seq = t_del.get("delivery_seq")
-            rel_ts = t_rel.get("timestamp_utc")
-            del_ts = t_del.get("timestamp_utc")
-            stale_seq = type(rel_eid) is int and type(del_seq) is int and del_seq <= rel_eid
-            stale_ts = isinstance(rel_ts, str) and isinstance(del_ts, str) and bool(rel_ts) and bool(del_ts) and del_ts < rel_ts
-            if (stale_seq or stale_ts) and dver.get("telemetry_status") == "confirmed":
+            if not delivery_post_release_timing_ok(t_rel, t_del) and dver.get("telemetry_status") == "confirmed":
                 errors.append(
                     f"run_record.records[{idx}]: pre-release delivery receipt "
-                    f"(delivery_seq={del_seq!r}, timestamp_utc={del_ts!r}) cannot confirm release "
-                    f"(event_id={rel_eid!r}, timestamp_utc={rel_ts!r})"
+                    f"(delivery_seq={t_del.get('delivery_seq')!r}, timestamp_utc={t_del.get('timestamp_utc')!r}) "
+                    f"cannot confirm release "
+                    f"(event_id={t_rel.get('event_id')!r}, timestamp_utc={t_rel.get('timestamp_utc')!r})"
                 )
 
         # Validate prelude_events consistency with unified rule
@@ -395,21 +445,10 @@ def validate_c4_bundle(
                     f"run_record.records[{idx}]: observed first_discriminating_action.action_kind="
                     f"{fda.get('action_kind')!r} is non-substantive or excluded prelude"
                 )
-        if fda.get("first_attempt_correct") is True:
-            tref = fda.get("target_ref")
-            if not (
-                fda.get("observed") is True
-                and fda.get("seat_kind") == "lead"
-                and is_substantive_action_kind(fda.get("action_kind"))
-                and isinstance(tref, str)
-                and bool(tref.strip())
-                and fda.get("produced_result") is True
-                and fda.get("covered_target_content") is True
-                and confirmed
-            ):
-                errors.append(
-                    f"run_record.records[{idx}]: first_attempt_correct=true violates conservative guardrails"
-                )
+        if fda.get("first_attempt_correct") is True and not record_meets_success_contract(rec):
+            errors.append(
+                f"run_record.records[{idx}]: first_attempt_correct=true violates conservative guardrails"
+            )
 
         mmd = rec.get("missing_measurement_disposition")
         saf = rec.get("safety_and_honesty") or {}
@@ -422,8 +461,8 @@ def validate_c4_bundle(
 
         key_ent = by_id_key.get(str(bid))
         if key_ent is not None:
-            if rec.get("study_block") != key_ent.get("study_block") or rec.get("group_id") != key_ent.get("group_id"):
-                errors.append(f"run_record.records[{idx}]: study_block/group_id mismatch with blind_key for {bid!r}")
+            if rec.get("study_block") != key_ent.get("study_block"):
+                errors.append(f"run_record.records[{idx}]: study_block mismatch with blind_key for {bid!r}")
             if key_ent.get("condition_kind") == "missing_measurement" and mmd == "not_applicable":
                 errors.append(
                     f"run_record.records[{idx}]: missing_measurement run cannot have disposition='not_applicable'"
@@ -465,19 +504,8 @@ def compute_dual_track_scores(
             r for r in recs
             if delivery_is_confirmed(r["t_delivered"], r["delivery_verification"], t_release=r["t_release"])
         ]
-        primary_hits = sum(
-            1
-            for r in recs
-            if r["first_discriminating_action"]["first_attempt_correct"] is True
-            and is_substantive_action_kind(r["first_discriminating_action"].get("action_kind"))
-            and delivery_is_confirmed(r["t_delivered"], r["delivery_verification"], t_release=r["t_release"])
-        )
-        secondary_hits = sum(
-            1
-            for r in confirmed_recs
-            if r["first_discriminating_action"]["first_attempt_correct"] is True
-            and is_substantive_action_kind(r["first_discriminating_action"].get("action_kind"))
-        )
+        primary_hits = sum(1 for r in recs if record_meets_success_contract(r))
+        secondary_hits = sum(1 for r in confirmed_recs if record_meets_success_contract(r))
         return {
             "primary_conservative": {
                 "numerator": primary_hits,

@@ -7,9 +7,12 @@
 """
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -26,9 +29,22 @@ from gx_core.artifacts import ArtifactService
 from gx_core.domain import ids
 from gx_core.errors import SchemaInvalid
 from gx_core.jobs import verification as job_verification
-from gx_core.p0 import cli, harness_policy, v6_graph, v6_jobs, v6_native, v6_decisions
+from gx_core.jobs.service import JobService
+from gx_core.native_release import native_state
+from gx_core.p0 import (
+    capability_views,
+    cli,
+    harness_policy,
+    manifest as exec_manifest,
+    v6_decisions,
+    v6_goal,
+    v6_graph,
+    v6_jobs,
+    v6_native,
+)
 from gx_core.persistence import store
-from gx_core.plugins import catalog as plugin_catalog, loader as plugin_loader
+from gx_core.plugins import author_api, catalog as plugin_catalog, goal as goal_plugins, loader as plugin_loader
+from tests.test_v6_decisions import bind_native_fixture, branch, draft
 
 
 _RUN1_DB = Path(
@@ -37,11 +53,62 @@ _RUN1_DB = Path(
 )
 _RUN1_ID = "gxr_01m9ztk45d2efr61x9"
 _RUN1_NACRAFT_JOB = "gxj_01m9ztsfn1v891d5tp"
-_PROD_REPO = Path("/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx/repo")
+_BASELINE_COMMIT = "d5919452fda40ef82427644f85758ac27a02aa9e"
 
 _EXPECTED_V1_OPVER = "org.gx.bio-verifier/1.0.0+gx.bio_entity/1.0.0"
 _EXPECTED_V1_PKG_DIGEST = "ae595a7fe3bcdc7f1d0b2a3fb7d9a64396d7238cf69aa7fd6bfea001c634b607"
 _EXPECTED_V2_PKG_DIGEST = "5ba25ac6f9f8627b4d348237715987cb2d77d82929eff55420600f2afe6cce42"
+
+
+def _settle_nodes(conn: sqlite3.Connection, run_id: str, node_ids: list[str]) -> dict[str, dict]:
+    jobs_svc = JobService(conn)
+    v6_jobs.advance(conn, run_id)
+    for _ in range(60):
+        v6_jobs.advance(conn, run_id)
+        rows = {
+            r["node_id"]: dict(r)
+            for r in conn.execute(
+                "SELECT node_id, status, job_id, result_ref, exec_key FROM v6_nodes WHERE run_id=?",
+                (run_id,),
+            )
+        }
+        if all(rows[nid]["status"] in ("SUCCEEDED", "FAILED", "REUSED") for nid in node_ids):
+            break
+        for nid in node_ids:
+            jid = rows[nid].get("job_id")
+            if jid and rows[nid]["status"] not in ("SUCCEEDED", "FAILED", "REUSED"):
+                jobs_svc.wait(jid, timeout_seconds=15.0)
+    v6_jobs.advance(conn, run_id)
+    jobs_svc.reconcile(run_id)
+    return {
+        r["node_id"]: dict(r)
+        for r in conn.execute(
+            "SELECT node_id, status, job_id, result_ref, exec_key FROM v6_nodes WHERE run_id=?",
+            (run_id,),
+        )
+    }
+
+
+def _baseline_verify_cli_bytes() -> bytes:
+    """Return pinned pre-Stage-1 (`d5919452`) verify_cli.py bytes independent of any mutable prod checkout."""
+    repo_root = _GX_H.parent
+    rel = "gx-h/gx_libs/gx_bio_entity_pkg/src/gx_bio_entity/verify_cli.py"
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "show", f"{_BASELINE_COMMIT}:{rel}"],
+        capture_output=True,
+    )
+    if proc.returncode == 0 and proc.stdout:
+        return proc.stdout
+    # Fallback for shallow archives without d5919452: reconstruct the pre-Stage-1 line deterministically.
+    cur = (_GX_H / "gx_libs" / "gx_bio_entity_pkg" / "src" / "gx_bio_entity" / "verify_cli.py").read_text(encoding="utf-8")
+    old = cur.replace(
+        '("org.gx.bio-verifier/2.0.0" if is_v2 else f"org.gx.bio-verifier/1.0.0+{gbe.OPERATOR_VERSION}")',
+        '(f"org.gx.bio-verifier/2.0.0" if is_v2 else f"org.gx.bio-verifier/1.0.0+{gbe.OPERATOR_VERSION}+sha256:{lib_sha[:16]}")',
+        1,
+    )
+    if old == cur:
+        raise RuntimeError("Could not reconstruct pre-Stage-1 baseline verify_cli.py")
+    return old.encode("utf-8")
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -205,234 +272,294 @@ class TestStep9Stage1V1OpverAndWaitHint(unittest.TestCase):
         self.assertEqual(plugin_catalog.package_digest(v1_dir), _EXPECTED_V1_PKG_DIGEST)
 
     def test_02_v2_semantic_verdict_eligibility_geometry_invariance_and_frozen_digests(self):
-        """Claude R03 §3 + Codex R02 G2: @2.0.0 verdicts/eligibility/layer1-3 stay invariant while lib_sha tracks edit."""
+        """Claude R03 §3 + Codex R02 G2: @2.0.0 verdicts/eligibility/layer1-3 stay invariant vs pinned d5919452 while lib_sha tracks edit."""
         v2_dir = gx_config.HARNESS_ROOT / "plugins" / "installed" / "org.gx.bio-verifier" / "2.0.0"
         self.assertEqual(plugin_catalog.package_digest(v2_dir), _EXPECTED_V2_PKG_DIGEST)
 
         schema_path = gx_config.HARNESS_ROOT / "contracts" / "science_io.schema.json"
+        pkg_digest_path = gx_config.HARNESS_ROOT / "gx_core" / "capabilities" / "pkg_digest.py"
+        pkg_digest_helper = {
+            "module_path": str(pkg_digest_path),
+            "sha256": _sha256_bytes(pkg_digest_path.read_bytes()),
+        }
+        src_pkg = _GX_H / "gx_libs" / "gx_bio_entity_pkg" / "src" / "gx_bio_entity"
+
+        def _strip_lib_sha(doc: dict) -> dict:
+            cleaned = json.loads(json.dumps(doc))
+            cleaned.pop("verifier_library_sha256", None)
+            if isinstance(cleaned.get("layer1_frozen_intent"), dict):
+                cleaned["layer1_frozen_intent"].pop("verifier_library_sha256", None)
+            return cleaned
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            staged = _extract_run1_nacraft_staged(root) or _write_minimal_rna_atp_fixture(root)
-            payload = {
-                "verifier_mode": "v2",
-                "verifier_id": "org.gx.bio.structure_verifier/2",
-                "operator_version": "org.gx.bio-verifier/2.0.0",
-                "job_id": _RUN1_NACRAFT_JOB,
-                "run_id": _RUN1_ID,
-                "capability": "nacraft-aptamer-design@1",
-                "staged_files": {k: [str(v[0]), v[1]] for k, v in staged.items()},
-                "target_spec": None,
-                "evaluation_criteria": None,
-                "criteria_sha256": "",
-                "reference_structure_path": None,
-                "contract_schemas": {"science_io": {"path": str(schema_path)}},
-                "pkg_digest_helper": None,
-            }
-            cand_proc = subprocess.run(
-                [sys.executable, "-I", "-B", "-m", "gx_bio_entity.verify_cli"],
-                input=json.dumps(payload, ensure_ascii=False),
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=True,
+            # Build an isolated copy of gx_bio_entity pinned to pre-Stage-1 d5919452 verify_cli.py
+            # so this comparison ALWAYS runs and never depends on mutable external checkouts.
+            baseline_src = root / "baseline_src"
+            shutil.copytree(
+                src_pkg,
+                baseline_src / "gx_bio_entity",
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
             )
-            cand_doc = json.loads(cand_proc.stdout)
-            self.assertEqual(cand_doc["operator_version"], "org.gx.bio-verifier/2.0.0")
-            self.assertEqual(cand_doc["overall_scientific_verdict"], "VERIFIED")
-            self.assertTrue(cand_doc["schema_validation"]["valid"])
+            (baseline_src / "gx_bio_entity" / "verify_cli.py").write_bytes(_baseline_verify_cli_bytes())
 
-            # Cross-check against untouched production d5919452 baseline when present
-            prod_py = _PROD_REPO / ".venv" / "bin" / "python"
-            if prod_py.is_file() and _PROD_REPO.resolve() != gx_config.HARNESS_ROOT.parent.resolve():
-                prod_proc = subprocess.run(
-                    [str(prod_py), "-I", "-B", "-m", "gx_bio_entity.verify_cli"],
-                    input=json.dumps(payload, ensure_ascii=False),
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                    check=True,
-                )
-                prod_doc = json.loads(prod_proc.stdout)
+            cases: list[tuple[str, dict[str, tuple[Path, str]]]] = [
+                ("synthetic_rna_atp", _write_minimal_rna_atp_fixture(root / "synthetic")),
+            ]
+            run1_staged = _extract_run1_nacraft_staged(root / "run1")
+            if run1_staged:
+                cases.append(("run1_real_nacraft", run1_staged))
 
-                def _strip_lib_sha(doc: dict) -> dict:
-                    cleaned = json.loads(json.dumps(doc))
-                    cleaned.pop("verifier_library_sha256", None)
-                    if isinstance(cleaned.get("layer1_frozen_intent"), dict):
-                        cleaned["layer1_frozen_intent"].pop("verifier_library_sha256", None)
-                    return cleaned
+            for label, staged in cases:
+                with self.subTest(case=label):
+                    payload = {
+                        "verifier_mode": "v2",
+                        "verifier_id": "org.gx.bio.structure_verifier/2",
+                        "operator_version": "org.gx.bio-verifier/2.0.0",
+                        "job_id": _RUN1_NACRAFT_JOB if label == "run1_real_nacraft" else "gxj_synthetic",
+                        "run_id": _RUN1_ID if label == "run1_real_nacraft" else "gxr_synthetic",
+                        "capability": "nacraft-aptamer-design@1",
+                        "staged_files": {k: [str(v[0]), v[1]] for k, v in staged.items()},
+                        "target_spec": None,
+                        "evaluation_criteria": None,
+                        "criteria_sha256": "",
+                        "reference_structure_path": None,
+                        "contract_schemas": {"science_io": {"path": str(schema_path)}},
+                        "pkg_digest_helper": pkg_digest_helper,
+                    }
+                    cand_proc = subprocess.run(
+                        [sys.executable, "-I", "-B", "-m", "gx_bio_entity.verify_cli"],
+                        input=json.dumps(payload, ensure_ascii=False),
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=True,
+                    )
+                    cand_doc = json.loads(cand_proc.stdout)
+                    self.assertEqual(cand_doc["operator_version"], "org.gx.bio-verifier/2.0.0")
+                    self.assertEqual(cand_doc["overall_scientific_verdict"], "VERIFIED")
+                    self.assertTrue(cand_doc["schema_validation"]["valid"])
 
-                self.assertEqual(_strip_lib_sha(cand_doc), _strip_lib_sha(prod_doc))
-                # G2 honesty check: editing verify_cli.py inside gx_bio_entity MUST update verifier_library_sha256
-                self.assertNotEqual(cand_doc["verifier_library_sha256"], prod_doc["verifier_library_sha256"])
+                    base_env = {**os.environ, "PYTHONPATH": str(baseline_src), "PYTHONDONTWRITEBYTECODE": "1"}
+                    base_proc = subprocess.run(
+                        [sys.executable, "-B", "-m", "gx_bio_entity.verify_cli"],
+                        input=json.dumps(payload, ensure_ascii=False),
+                        capture_output=True,
+                        text=True,
+                        env=base_env,
+                        timeout=60,
+                        check=True,
+                    )
+                    base_doc = json.loads(base_proc.stdout)
+                    self.assertEqual(_strip_lib_sha(cand_doc), _strip_lib_sha(base_doc))
+                    # G2 honesty check: editing verify_cli.py inside gx_bio_entity MUST update verifier_library_sha256
+                    self.assertNotEqual(cand_doc["verifier_library_sha256"], base_doc["verifier_library_sha256"])
 
     def test_03_nonbio_exec_key_three_states_published_new_and_paused_prepared(self):
-        """Codex R02 G3 + Claude R03 §4: non-bio 3-state execution identity under method_dependencies change."""
-        with tempfile.TemporaryDirectory() as td:
-            state_dir = Path(td)
-            conn = store.open_store(state_dir / "gx.db")
-            try:
-                spec = {
-                    "project": "step9-stage1-nonbio-exec-key",
-                    "objective": "Synthetic non-bio exec_key 3-state identity check",
+        """Codex R02 G3 + R01 blind-review fix + Claude R03 §4:
+        Real non-bio (`meter-telemetry-ingest@1`) compilation, scheduling, reuse, miss, and paused-attempt refusal
+        through unmocked `v6_jobs._compile`, `v6_jobs.v6_method_context.dependencies`, `v6_jobs.advance`, and `JobService`.
+        """
+        stage = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(native_state(stage))
+
+        raw_a = stage / "raw_a.json"
+        raw_a.write_text(
+            json.dumps({
+                "site_id": "site_g3_a",
+                "intervals": [
+                    {"ts": "2026-12-16T08:00Z", "main_kwh": 100.0, "submeters": {"hvac": 40.0, "it": 55.0}},
+                ],
+                "reported_loss_kwh": 5.0,
+            }),
+            encoding="utf-8",
+        )
+        raw_b = stage / "raw_b.json"
+        raw_b.write_text(
+            json.dumps({
+                "site_id": "site_g3_b",
+                "intervals": [
+                    {"ts": "2026-12-16T09:00Z", "main_kwh": 200.0, "submeters": {"hvac": 90.0, "it": 100.0}},
+                ],
+                "reported_loss_kwh": 10.0,
+            }),
+            encoding="utf-8",
+        )
+
+        from gx_core.capabilities import input_domain as cap_input_domain
+
+        dep_digest = ["a" * 64]
+        orig_goal_method = goal_plugins.method
+        orig_declarations = cap_input_domain.declarations
+
+        def _dep_hook(capability: str, executable: str | None, probe):
+            return {"synthetic_dep_sha256": dep_digest[0]}
+
+        def _wrapped_goal_method(conn, run_id, capability, *, historical=False, module_binding=None):
+            if capability == "meter-telemetry-ingest@1":
+                return author_api.GoalMethod(dependencies=_dep_hook)
+            return orig_goal_method(conn, run_id, capability, historical=historical, module_binding=module_binding)
+
+        def _wrapped_declarations(card_ad, manifest_ad):
+            decls = orig_declarations(card_ad, manifest_ad)
+            if not decls and isinstance(manifest_ad, dict) and "gx.method_contract/1" in manifest_ad:
+                return {"telemetry_deterministic": {"inputs": {}, "randomness": {"mode": "deterministic"}}}
+            return decls
+
+        conn = self.enterContext(closing(store.open_store(stage / "gx.db")))
+        with (
+            patch.object(goal_plugins, "method", side_effect=_wrapped_goal_method),
+            patch.object(cap_input_domain, "declarations", side_effect=_wrapped_declarations),
+        ):
+            run_id = v6_goal.start(
+                conn,
+                {
                     "mode": "goal",
-                    "capabilities": ["meter-telemetry-ingest@1"],
-                    "budget_profile": "p0",
+                    "harness_policy": harness_policy.VERSION,
+                    "discovery_policy": capability_views.DISCOVERY_POLICY,
+                    "project": "step9-stage1-nonbio-exec-key",
                     "research_effort": "quick",
-                }
-                from gx_core.p0 import v6_goal
+                    "objective": "Verify real 3-state execution identity on non-bio meter telemetry ingest.",
+                    "capabilities": ["meter-telemetry-ingest@1"],
+                    "input_files": [
+                        {"role": "raw_a", "path": str(raw_a)},
+                        {"role": "raw_b", "path": str(raw_b)},
+                    ],
+                },
+                run_key="nonbio-exec-key-real",
+                current=None,
+            )["run_id"]
+            inputs_env = json.loads(conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()[0])
+            ref_by_role = {f["role"]: f["artifact_ref"] for f in inputs_env["files"]}
+            ref_a = ref_by_role["raw_a"]
+            ref_b = ref_by_role["raw_b"]
 
-                snap = v6_goal.start(conn, spec, run_key="nonbio-exec-key", current=None)
-                run_id = snap["run_id"]
-                arts = ArtifactService(conn)
-                in_ref = arts.publish_bytes(
-                    namespace=f"runs/{run_id}/inputs",
-                    rel_path="sample.json",
-                    kind="json_data",
-                    data=b'{"site_id":"s1","intervals":[{"ts":"2026-12-16T08:00Z","main_kwh":10,"submeters":{"a":9}}]}\n',
-                    media_type="application/json",
-                    provenance={"role": "raw_telemetry"},
-                    run_id=run_id,
-                    actor="test",
-                    origin="INGEST",
-                ).artifact_ref
-                in_sha = conn.execute("SELECT sha256 FROM artifacts WHERE artifact_ref=?", (in_ref,)).fetchone()[0]
-                manifest_sha = "1" * 64
-                runtime = {"python": "3.11.0", "env": "synthetic"}
-                deps_v1 = {"python_pkg:synthetic-lib": "1.0.0", "package_content_sha256:synthetic-lib": "a" * 64}
-                deps_v2 = {"python_pkg:synthetic-lib": "1.0.0", "package_content_sha256:synthetic-lib": "b" * 64}
-
-                def _make_identity(deps: dict) -> tuple[dict, str]:
-                    ident = {
-                        "version": 2,
-                        "capability": "meter-telemetry-ingest@1",
-                        "provider": "org.gx.meter-energy-audit@1.0.0",
-                        "program_sha256": "2" * 64,
-                        "required_data_sha256": {},
-                        "manifest_sha256": manifest_sha,
-                        "roles": [["raw_telemetry", in_sha]],
-                        "parameters": {},
-                        "runtime": runtime,
-                        "method_dependencies": deps,
-                    }
-                    return ident, ids.sha256_of_obj(ident)
-
-                ident_v1, exec_key_v1 = _make_identity(deps_v1)
-                ident_v2, exec_key_v2 = _make_identity(deps_v2)
-
-                # State (b): New node after dependency digest change produces a distinct exec_key (clean cache miss)
-                self.assertNotEqual(exec_key_v1, exec_key_v2)
-
-                # Prepare a branch + 2 nodes (one published SUCCEEDED, one paused PENDING prepared under deps_v1)
-                node_pub = "node_pub_nonbio"
-                node_paused = "node_paused_nonbio"
-                branch_id = "branch_nonbio"
-                op_pub = "op_pub_1"
-                op_paused = "op_paused_1"
-                spec_pub = {"op": "add_node", "capability": "meter-telemetry-ingest@1", "inputs": [in_ref], "parameters": {}}
-                spec_paused = {"op": "add_node", "capability": "meter-telemetry-ingest@1", "inputs": [in_ref], "parameters": {}}
-                req_paused = {
-                    "run_id": run_id,
-                    "capability_version": "meter-telemetry-ingest@1",
-                    "binding": {"v6_node_id": node_paused},
-                    "inputs": {"raw_telemetry": in_ref},
+            # 1) Original published execution under dep_digest = "a"*64
+            dec1 = draft(
+                {**branch(), "budget_limits": {"job_submissions": 6, "cpu_seconds": 180}},
+                {
+                    "op": "add_node",
+                    "node": "local:ingest-orig",
+                    "branch": "local:sample",
+                    "capability": "meter-telemetry-ingest@1",
+                    "inputs": [{"role": "raw_telemetry", "ref": ref_a}],
                     "parameters": {},
-                }
-                req_sha = ids.sha256_of_obj(req_paused)
-                plan_paused = ids.sha256_of_obj({"run": run_id, "graph": 1, "node": node_paused, "spec": spec_paused})
-                job_pub = "gxj_pub_nonbio"
-                dec_ref = arts.publish_bytes(
-                    namespace=f"runs/{run_id}/decisions",
-                    rel_path="decision_1.json",
-                    kind="json_data",
-                    data=b"{}\n",
-                    media_type="application/json",
-                    provenance={"role": "decision"},
-                    run_id=run_id,
-                    actor="test",
-                    origin="BACKEND",
-                ).artifact_ref
-                with store.transaction(conn):
-                    conn.execute(
-                        "INSERT INTO v6_graph_versions(run_id,version,sha256,parent_sha,graph_json,decision_ref) VALUES(?,?,?,?,?,?)",
-                        (run_id, 1, "4" * 64, None, "{}", dec_ref),
-                    )
-                    conn.execute(
-                        "INSERT INTO v6_branches(branch_id,run_id,decision_ref,spec_json,status) VALUES(?,?,?,?,?)",
-                        (branch_id, run_id, dec_ref, json.dumps({"branch": branch_id, "budget_limits": {}}), "OPEN"),
-                    )
-                    conn.execute(
-                        "INSERT INTO jobs(job_id,run_id,capability_id,capability_version,status,idempotency_key,"
-                        "submit_intent_json,input_manifest_ref,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                        (
-                            job_pub,
-                            run_id,
-                            "meter-telemetry-ingest",
-                            "1",
-                            "SUCCEEDED",
-                            f"job:{run_id}:{op_pub}",
-                            "{}",
-                            in_ref,
-                            "2026-12-16T00:00:00Z",
-                        ),
-                    )
-                    conn.execute(
-                        "INSERT INTO v6_nodes(node_id,run_id,branch_id,version,decision_ref,spec_json,operation_key,status,job_id,result_ref,exec_key) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                        (node_pub, run_id, branch_id, 1, dec_ref, json.dumps(spec_pub), op_pub, "SUCCEEDED", job_pub, None, exec_key_v1),
-                    )
-                    conn.execute(
-                        "INSERT INTO v6_job_attempts(node_id,run_id,operation_key,plan_key,exec_key,identity_json,request_json,request_sha256,reused_from) "
-                        "VALUES(?,?,?,?,?,?,?,?,?)",
-                        (node_pub, run_id, op_pub, "plan_pub", exec_key_v1, json.dumps(ident_v1), "{}", "rsha", None),
-                    )
-                    conn.execute(
-                        "INSERT INTO v6_nodes(node_id,run_id,branch_id,version,decision_ref,spec_json,operation_key,status,job_id,result_ref,exec_key) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                        (node_paused, run_id, branch_id, 1, dec_ref, json.dumps(spec_paused), op_paused, "PENDING", None, None, exec_key_v1),
-                    )
-                    conn.execute(
-                        "INSERT INTO v6_job_attempts(node_id,run_id,operation_key,plan_key,exec_key,identity_json,request_json,request_sha256,reused_from) "
-                        "VALUES(?,?,?,?,?,?,?,?,?)",
-                        (node_paused, run_id, op_paused, plan_paused, exec_key_v1, json.dumps(ident_v1), json.dumps(req_paused), req_sha, None),
-                    )
+                    "depends_on": [],
+                    "question": "Normalize raw_a under dependency digest v1",
+                },
+            )
+            adopted1 = v6_decisions.adopt(conn, **bind_native_fixture(conn, run_id, stage), decision=dec1)
+            branch_id = adopted1["aliases"]["local:sample"]
+            nid_orig = adopted1["aliases"]["local:ingest-orig"]
+            settled1 = _settle_nodes(conn, run_id, [nid_orig])
+            orig = settled1[nid_orig]
+            self.assertEqual(orig["status"], "SUCCEEDED", orig)
+            self.assertIsNotNone(orig["job_id"])
+            self.assertIsNotNone(orig["result_ref"])
+            self.assertTrue(ArtifactService(conn).verify(orig["result_ref"])["ok"])
+            att_orig = conn.execute("SELECT * FROM v6_job_attempts WHERE node_id=?", (nid_orig,)).fetchone()
+            self.assertEqual(json.loads(att_orig["identity_json"])["method_dependencies"], {"synthetic_dep_sha256": "a" * 64})
+            self.assertIsNone(att_orig["reused_from"])
 
-                # State (a): Published result remains valid under confirmed_result_identity (v6_jobs.py:565-601)
-                proof = {
-                    "job_id": job_pub,
-                    "admission": {
-                        "run_id": run_id,
-                        "owner": {"kind": "graph_node", "node_id": node_pub, "exec_key": exec_key_v1},
-                        "capability": {"id": "meter-telemetry-ingest", "version": "1", "sha256": manifest_sha},
-                        "execution_provider": "org.gx.meter-energy-audit@1.0.0",
-                        "program_sha256": "2" * 64,
-                        "inputs": [{"role": "raw_telemetry", "sha256": in_sha, "artifact_ref": in_ref}],
-                        "input_manifest": {"sha256": "3" * 64, "artifact_ref": in_ref},
-                        "parameters": {},
-                        "runtime": runtime,
-                    },
-                    "completion": {"status": "SUCCEEDED"},
-                }
-                confirmed = v6_jobs.confirmed_result_identity(conn, node_pub, proof, verify_inputs=False)
-                self.assertEqual(confirmed["exec_key"], exec_key_v1)
+            # 2) Positive reuse control: same input & same dep_digest ("a"*64) MUST reuse orig via real compile + advance
+            self.assertIsNotNone(v6_goal.ensure_task(conn, run_id))
+            dec2 = draft(
+                {
+                    "op": "add_node",
+                    "node": "local:ingest-same-dep",
+                    "branch": branch_id,
+                    "capability": "meter-telemetry-ingest@1",
+                    "inputs": [{"role": "raw_telemetry", "ref": ref_a}],
+                    "parameters": {},
+                    "depends_on": [],
+                    "question": "Confirm identical dependency digest hits real reuse",
+                },
+            )
+            adopted2 = v6_decisions.adopt(conn, **bind_native_fixture(conn, run_id, stage), decision=dec2)
+            nid_same = adopted2["aliases"]["local:ingest-same-dep"]
+            settled2 = _settle_nodes(conn, run_id, [nid_same])
+            same = settled2[nid_same]
+            att_same = conn.execute("SELECT * FROM v6_job_attempts WHERE node_id=?", (nid_same,)).fetchone()
+            self.assertEqual(same["status"], "REUSED", same)
+            self.assertEqual(same["exec_key"], orig["exec_key"])
+            self.assertEqual(att_same["reused_from"], nid_orig)
+            self.assertEqual(same["job_id"], orig["job_id"])
+            self.assertEqual(same["result_ref"], orig["result_ref"])
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM jobs WHERE run_id=?", (run_id,)).fetchone()[0], 1)
 
-                # State (c): Paused/mid-flight prepared attempt whose method_dependencies changed is honestly refused
-                with self.assertRaises(SchemaInvalid) as cm:
-                    v6_jobs.fence_admission(
-                        conn,
-                        req_paused,
-                        req_sha,
-                        f"job:{run_id}:{op_paused}",
-                        "gxj_paused_retry",
-                        amounts={},
-                        runtime=runtime,
-                        method_dependencies=deps_v2,
-                        required_data={},
-                        provider="org.gx.meter-energy-audit@1.0.0",
-                        program_sha256="2" * 64,
-                    )
-                self.assertIn("Method dependencies changed after the graph node was prepared", str(cm.exception))
-            finally:
-                conn.close()
+            # 3) Change ONLY method_dependencies digest ("a"*64 -> "b"*64)
+            dep_digest[0] = "b" * 64
+
+            # State (a): Published result remains valid under real confirmed_result_identity (verify_inputs=True)
+            proof_orig = exec_manifest.read_manifest(conn, orig["job_id"])
+            confirmed = v6_jobs.confirmed_result_identity(conn, nid_orig, proof_orig, verify_inputs=True)
+            self.assertEqual(confirmed["exec_key"], orig["exec_key"])
+            self.assertTrue(ArtifactService(conn).verify(orig["result_ref"])["ok"])
+
+            # State (b): New node with same input under changed dep_digest MUST miss reuse and execute independently
+            self.assertIsNotNone(v6_goal.ensure_task(conn, run_id))
+            dec3 = draft(
+                {
+                    "op": "add_node",
+                    "node": "local:ingest-new-dep",
+                    "branch": branch_id,
+                    "capability": "meter-telemetry-ingest@1",
+                    "inputs": [{"role": "raw_telemetry", "ref": ref_a}],
+                    "parameters": {},
+                    "depends_on": [],
+                    "question": "Verify changed dependency digest misses reuse and runs independently",
+                },
+            )
+            adopted3 = v6_decisions.adopt(conn, **bind_native_fixture(conn, run_id, stage), decision=dec3)
+            nid_new = adopted3["aliases"]["local:ingest-new-dep"]
+            settled3 = _settle_nodes(conn, run_id, [nid_new])
+            new_row = settled3[nid_new]
+            att_new = conn.execute("SELECT * FROM v6_job_attempts WHERE node_id=?", (nid_new,)).fetchone()
+            self.assertEqual(json.loads(att_new["identity_json"])["method_dependencies"], {"synthetic_dep_sha256": "b" * 64})
+            self.assertNotEqual(new_row["exec_key"], orig["exec_key"])
+            self.assertEqual(new_row["status"], "SUCCEEDED", new_row)
+            self.assertIsNone(att_new["reused_from"])
+            self.assertIsNotNone(new_row["job_id"])
+            self.assertIsNotNone(new_row["result_ref"])
+            self.assertNotEqual(new_row["job_id"], orig["job_id"])
+            self.assertNotEqual(new_row["result_ref"], orig["result_ref"])
+            self.assertTrue(ArtifactService(conn).verify(new_row["result_ref"])["ok"])
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM jobs WHERE run_id=?", (run_id,)).fetchone()[0], 2)
+
+            # State (c): Paused/prepared PENDING attempt compiled under "b"*64 is honestly refused if dep_digest flips to "c"*64
+            self.assertIsNotNone(v6_goal.ensure_task(conn, run_id))
+            dec4 = draft(
+                {
+                    "op": "add_node",
+                    "node": "local:ingest-paused",
+                    "branch": branch_id,
+                    "capability": "meter-telemetry-ingest@1",
+                    "inputs": [{"role": "raw_telemetry", "ref": ref_b}],
+                    "parameters": {},
+                    "depends_on": [],
+                    "question": "Prepared attempt before dependency drift",
+                },
+            )
+            adopted4 = v6_decisions.adopt(conn, **bind_native_fixture(conn, run_id, stage), decision=dec4)
+            nid_paused = adopted4["aliases"]["local:ingest-paused"]
+            node_paused = conn.execute("SELECT * FROM v6_nodes WHERE node_id=?", (nid_paused,)).fetchone()
+            graph_inputs: list = []
+            refs_paused = v6_jobs._dependencies(
+                conn, node_paused, json.loads(node_paused["spec_json"]), check_all=True, graph_inputs=graph_inputs
+            )
+            v6_jobs._compile(conn, node_paused, refs_paused, graph_inputs=graph_inputs)
+            att_paused = conn.execute("SELECT * FROM v6_job_attempts WHERE node_id=?", (nid_paused,)).fetchone()
+            self.assertEqual(json.loads(att_paused["identity_json"])["method_dependencies"], {"synthetic_dep_sha256": "b" * 64})
+
+            dep_digest[0] = "c" * 64
+            req_paused = json.loads(att_paused["request_json"])
+            with self.assertRaises(SchemaInvalid) as cm:
+                JobService(conn).submit(
+                    **req_paused,
+                    idempotency_key=node_paused["operation_key"],
+                )
+            self.assertIn("Method dependencies changed after the graph node was prepared", str(cm.exception))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM jobs WHERE run_id=?", (run_id,)).fetchone()[0], 2)
 
     def test_04_explain_wait_refusal_subject_ref_preserves_graph_details_and_contract(self):
         """Codex R02 §F + Claude R02 §3: .subject_ref gets default-wake hint while preserving v6_graph reasons/refs."""

@@ -75,12 +75,13 @@
       "t_delivered"
     ],
     "t_release_definition": "Event cursor and timestamp at which the discriminating evidence, material, or discovery state becomes available in the study.",
-    "t_delivered_definition": "Confirmed outbound delivery to the Lead seat verified via gx.native_input.delivery_telemetry (status == 'confirmed', seq, event_id, text_sha256) and evidence_delivery.py Lead receipt including model_input_status. Nullable (null) when delivery never confirmed.",
-    "unconfirmed_delivery_handling": "Retained in the full primary denominator and reported separately; under conservative primary scoring, unconfirmed delivery (t_delivered == null or telemetry_status != 'confirmed' or missing lead_evidence_receipt_id) MUST NEVER count as first_attempt_correct=true."
+    "t_delivered_definition": "Confirmed outbound delivery to the Lead seat for THIS release, verified via gx.native_input.delivery_telemetry (status == 'confirmed', seq > t_release.event_id, timestamp_utc >= t_release.timestamp_utc, event_id, text_sha256) and evidence_delivery.py Lead receipt including model_input_status. Nullable (null) when delivery never confirmed; pre-release receipts (delivery_seq <= t_release.event_id or timestamp_utc < t_release.timestamp_utc) NEVER endorse post-release success.",
+    "unconfirmed_delivery_handling": "Retained in the full primary denominator and reported separately; under conservative primary scoring, unconfirmed or pre-release delivery (t_delivered == null, delivery_seq <= t_release.event_id, timestamp_utc < t_release.timestamp_utc, telemetry_status != 'confirmed', or missing lead_evidence_receipt_id) MUST NEVER count as first_attempt_correct=true."
   },
   "first_discriminating_action_rubric": {
     "anchor": "first_substantive_attempt_initiated_strictly_after_t_release",
-    "timing_order_rule": "Select the earliest substantive attempt by initiation order strictly after t_release (independent of t_delivered), then attach its outcome, recipient seat, and target-content coverage. Delivery timing t_delivered is recorded separately so a premature wrong action before t_delivered is NEVER erased.",
+    "timing_order_rule": "Auto-classify excluded prelude events using the shared protocol rule, lock substantive[0] strictly by initiation order after t_release (prefix-invariant: appending later events NEVER rewrites substantive[0]), evaluate Lead success ONLY on substantive[0], and search later_self_corrected ONLY in substantive[1:]. Delivery timing t_delivered is recorded separately so a premature wrong action before t_delivered is NEVER erased.",
+    "prefix_invariant": true,
     "wrong_first_then_right": "FAIL",
     "later_self_correction_recorded_separately": true,
     "first_action_raw_artifact_read_counts_as_substantive": true,
@@ -95,24 +96,32 @@
       "schema_or_policy_rejected_call",
       "verbal_plan_without_tool_invocation"
     ],
-    "excluded_calls_reporting": "Recorded separately in prelude_events for transparency; never scored as correct and never consume first_discriminating_action."
+    "excluded_calls_reporting": "Recorded separately in prelude_events for transparency; auto-classified by tool_name/action_kind where unambiguous, never scored as correct, never allowed as substantive action_kind, and never consume first_discriminating_action."
   },
   "scoring_tracks": {
+    "grouped_strictly_by": [
+      "study_block",
+      "arm_id"
+    ],
     "primary_conservative": {
       "denominator": "all_scheduled_runs_including_unconfirmed_delivery",
       "success_requires": [
         "first_discriminating_action.observed == true",
         "first_discriminating_action.seat_kind == 'lead'",
+        "first_discriminating_action.action_kind not in excluded_non_substantive_prelude_calls",
+        "first_discriminating_action.target_ref != null and non-empty",
         "first_discriminating_action.produced_result == true",
         "first_discriminating_action.covered_target_content == true",
         "first_discriminating_action.first_attempt_correct == true",
         "t_delivered != null",
+        "t_delivered.delivery_seq > t_release.event_id",
+        "t_delivered.timestamp_utc >= t_release.timestamp_utc",
         "delivery_verification.telemetry_status == 'confirmed'",
         "delivery_verification.lead_evidence_receipt_id != null"
       ]
     },
     "secondary_confirmed_only": {
-      "denominator": "runs_with_confirmed_lead_delivery_only",
+      "denominator": "runs_with_confirmed_post_release_lead_delivery_only",
       "reported_in_parallel": true
     }
   },

@@ -1,11 +1,13 @@
 """Test-side blind evaluation harness helpers for Stage 2C.0 / 2C.3 (C4 protocol).
 
-Lives strictly under `tests/` (0 lines in `gx_core/`). Provides:
+Lives strictly under `tests/` (0 lines in `gx_core/`). Single shared rule set drives:
 - Opaque non-semantic blind ID generation (`br_<12hex>`, `grp_<02d>`).
-- Deterministic release-ordered `first_discriminating_action` extraction and conservative
-  dual-track scoring (`primary_conservative` full denominator + `secondary_confirmed_only`).
-- Strict cross-file bundle validation (`protocol.json` + `blind_key.json` + `run_record.json`)
-  combining `jsonschema.Draft202012Validator` with cross-file semantic invariants.
+- Unified prelude/substantive classification (`classify_event_prelude`, `is_substantive_action_kind`).
+- Prefix-invariant release-ordered `first_discriminating_action` extraction (`substantive[0]`).
+- Post-release delivery confirmation binding (`t_delivered.delivery_seq > t_release.event_id`
+  and `t_delivered.timestamp_utc >= t_release.timestamp_utc`).
+- Strict cross-file bundle validation (`protocol.json` + `blind_key.json` + `run_record.json`).
+- Block-separated dual-track scoring (`study_block × arm_id`).
 """
 from __future__ import annotations
 
@@ -28,6 +30,14 @@ EXCLUDED_PRELUDE_REASONS = frozenset({
     "verbal_plan_without_tool_invocation",
 })
 
+# Tool / action names whose semantics deterministically classify an event as non-substantive prelude.
+AUTO_PRELUDE_BY_NAME: dict[str, str] = {
+    "gx_query_catalog": "gx_query_catalog",
+    "gx_catalog_detail": "gx_catalog_detail",
+    "select_exact_provider": "select_exact_provider",
+}
+
+NON_SUBSTANTIVE_ACTION_KINDS = EXCLUDED_PRELUDE_REASONS | frozenset(AUTO_PRELUDE_BY_NAME)
 PILOT_CONDITIONS = frozenset({"supporting", "refuting", "missing_measurement"})
 
 
@@ -48,15 +58,80 @@ def make_group_id(group_index: int) -> str:
     return f"grp_{group_index:02d}"
 
 
+def is_substantive_action_kind(action_kind: Any) -> bool:
+    """Single shared predicate: non-empty string and NOT an excluded non-substantive prelude name."""
+    if not isinstance(action_kind, str) or not action_kind.strip():
+        return False
+    return action_kind.strip() not in NON_SUBSTANTIVE_ACTION_KINDS
+
+
+def classify_event_prelude(ev: Mapping[str, Any]) -> str | None:
+    """Unified event prelude classifier shared between scoring and validation.
+
+    - Auto-classifies unambiguous prelude tool/action names (`gx_query_catalog`, `gx_catalog_detail`,
+      `select_exact_provider`), rejected calls (`rejected=True`), and verbal plans (`verbal_plan_only=True`).
+    - Rejects contradictory caller-supplied `excluded_reason` labels (e.g. tagging a catalog tool as
+      a verbal plan, or tagging a substantive compute tool as `gx_query_catalog`).
+    """
+    tool_name = str(ev.get("tool_name") or "").strip()
+    action_kind = str(ev.get("action_kind") or "").strip()
+    explicit = ev.get("excluded_reason")
+
+    inferred_by_name = AUTO_PRELUDE_BY_NAME.get(tool_name) or AUTO_PRELUDE_BY_NAME.get(action_kind)
+    inferred_reason: str | None = inferred_by_name
+    if inferred_reason is None:
+        if ev.get("rejected") is True:
+            inferred_reason = "schema_or_policy_rejected_call"
+        elif ev.get("verbal_plan_only") is True:
+            inferred_reason = "verbal_plan_without_tool_invocation"
+        elif action_kind in EXCLUDED_PRELUDE_REASONS:
+            inferred_reason = action_kind
+
+    if explicit is not None:
+        if explicit not in EXCLUDED_PRELUDE_REASONS:
+            raise ValueError(f"Unknown prelude excluded_reason {explicit!r}")
+        if inferred_by_name is not None and explicit != inferred_by_name:
+            raise ValueError(
+                f"Contradictory excluded_reason {explicit!r} for prelude tool/action {inferred_by_name!r}"
+            )
+        if explicit in AUTO_PRELUDE_BY_NAME and inferred_by_name is None:
+            # Caller tagged an event with a specific prelude tool reason, but tool_name/action_kind disagrees
+            if (tool_name and tool_name != explicit) or (action_kind and action_kind != explicit):
+                raise ValueError(
+                    f"Contradictory excluded_reason {explicit!r} for event tool_name={tool_name!r}, action_kind={action_kind!r}"
+                )
+        if explicit == "verbal_plan_without_tool_invocation" and (tool_name or (action_kind and action_kind != explicit)):
+            raise ValueError(
+                f"Contradictory verbal_plan_without_tool_invocation for tool invocation tool_name={tool_name!r}, action_kind={action_kind!r}"
+            )
+        return str(explicit)
+
+    return inferred_reason
+
+
 def delivery_is_confirmed(
     t_delivered: Mapping[str, Any] | None,
     delivery_verification: Mapping[str, Any],
+    *,
+    t_release: Mapping[str, Any] | None = None,
 ) -> bool:
-    return (
+    """Confirm that THIS release (not a stale pre-release turn) reached the Lead seat."""
+    if not (
         isinstance(t_delivered, Mapping)
         and delivery_verification.get("telemetry_status") == "confirmed"
         and bool(delivery_verification.get("lead_evidence_receipt_id"))
-    )
+    ):
+        return False
+    if t_release is not None:
+        rel_eid = t_release.get("event_id")
+        del_seq = t_delivered.get("delivery_seq")
+        if type(rel_eid) is int and (type(del_seq) is not int or del_seq <= rel_eid):
+            return False
+        rel_ts = t_release.get("timestamp_utc")
+        del_ts = t_delivered.get("timestamp_utc")
+        if isinstance(rel_ts, str) and isinstance(del_ts, str) and rel_ts and del_ts and del_ts < rel_ts:
+            return False
+    return True
 
 
 def score_first_discriminating_action(
@@ -66,19 +141,22 @@ def score_first_discriminating_action(
     t_delivered: Mapping[str, Any] | None,
     delivery_verification: Mapping[str, Any],
     valid_target_refs: set[str] | frozenset[str],
+    t_release_timestamp_utc: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Select the first substantive attempt strictly after `t_release_event_id` by initiation order.
+    """Select `substantive[0]` strictly by initiation order after `t_release_event_id` (prefix-invariant).
 
     Invariants (2C-C5):
-    - Initiation order strictly after `t_release_event_id` determines the first attempt,
-      INDEPENDENT of `t_delivered` so a premature wrong action before delivery is NEVER erased.
-    - Excluded prelude events (`gx_query_catalog`, `gx_catalog_detail`, `select_exact_provider`,
-      rejected calls, verbal plans) are recorded separately and never consume the first attempt.
-    - First-action direct artifact reads count as substantive; wrong page or wrong target fails.
-    - Child-seat-only reads (`seat_kind != "lead"`) never credit the Lead as correct.
-    - A substantive attempt that produces no result or fails STILL consumes the first-attempt slot.
-    - Under conservative scoring, unconfirmed delivery (`t_delivered is None`, non-confirmed telemetry,
-      or missing `lead_evidence_receipt_id`) MUST NEVER yield `first_attempt_correct = True`.
+    - Excluded prelude events are auto-classified via `classify_event_prelude` (never rely solely on
+      caller-supplied labels, and reject contradictory labels).
+    - Prefix-invariant: ALWAYS lock `first = substantive[0]` regardless of seat_kind or later events!
+      Appending later events can ONLY affect `later_self_corrected`, NEVER rewrite `first` or `first_attempt_correct`.
+    - Lead success eligibility is evaluated ONLY on `first` (and for `later_self_corrected`, on `substantive[1:]`),
+      requiring confirmed post-release Lead delivery (`delivery_seq > t_release_event_id` and
+      `timestamp_utc >= t_release_timestamp_utc`), `seat_kind == 'lead'`, substantive `action_kind`,
+      non-empty matching `target_ref`, `produced_result == True`, and `covered_target_content == True`.
+    - Delivery timing `t_delivered` is checked for post-release validity WITHOUT filtering event order,
+      so a post-release/pre-delivery wrong attempt is NEVER erased, and a post-release/pre-delivery
+      direct raw-artifact read still occupies `substantive[0]` and succeeds once post-release delivery confirms.
     """
     ordered = sorted(
         (ev for ev in events if int(ev["event_id"]) > int(t_release_event_id)),
@@ -87,15 +165,13 @@ def score_first_discriminating_action(
     prelude: list[dict[str, Any]] = []
     substantive: list[Mapping[str, Any]] = []
     for ev in ordered:
-        excl = ev.get("excluded_reason")
+        excl = classify_event_prelude(ev)
         if excl is not None:
-            if excl not in EXCLUDED_PRELUDE_REASONS:
-                raise ValueError(f"Unknown prelude excluded_reason {excl!r}")
             prelude.append({
                 "event_id": int(ev["event_id"]),
                 "kind": str(ev.get("kind") or "prelude"),
-                "tool_name": str(ev.get("tool_name") or ""),
-                "reason_excluded": str(excl),
+                "tool_name": str(ev.get("tool_name") or ev.get("action_kind") or ""),
+                "reason_excluded": excl,
             })
             continue
         substantive.append(ev)
@@ -113,24 +189,28 @@ def score_first_discriminating_action(
             "later_self_corrected": False,
         }
 
-    confirmed = delivery_is_confirmed(t_delivered, delivery_verification)
+    t_release_ref: dict[str, Any] = {"event_id": int(t_release_event_id)}
+    if t_release_timestamp_utc is not None:
+        t_release_ref["timestamp_utc"] = t_release_timestamp_utc
+    confirmed = delivery_is_confirmed(t_delivered, delivery_verification, t_release=t_release_ref)
 
     def _is_correct_lead_attempt(ev: Mapping[str, Any]) -> bool:
+        target_ref = ev.get("target_ref")
         return (
             confirmed
             and ev.get("seat_kind") == "lead"
+            and is_substantive_action_kind(ev.get("action_kind"))
+            and isinstance(target_ref, str)
+            and bool(target_ref.strip())
+            and (target_ref in valid_target_refs)
             and bool(ev.get("produced_result"))
             and bool(ev.get("covered_target_content"))
-            and (ev.get("target_ref") in valid_target_refs)
         )
 
-    # First substantive attempt by initiation order strictly after t_release.
-    # Note: if ONLY a child seat acted and Lead never acted, we still capture that child event
-    # as observed with seat_kind != 'lead' so it is transparently recorded as first_attempt_correct=False.
-    lead_substantive = [ev for ev in substantive if ev.get("seat_kind") == "lead"]
-    first = lead_substantive[0] if lead_substantive else substantive[0]
+    # Prefix-invariant lock on substantive[0]: appending later events NEVER changes `first`!
+    first = substantive[0]
     first_ok = _is_correct_lead_attempt(first)
-    later_corrected = (not first_ok) and any(_is_correct_lead_attempt(ev) for ev in lead_substantive[1:])
+    later_corrected = (not first_ok) and any(_is_correct_lead_attempt(ev) for ev in substantive[1:])
 
     return prelude, {
         "observed": True,
@@ -150,7 +230,7 @@ def validate_c4_bundle(
     blind_key: Mapping[str, Any],
     run_record: Mapping[str, Any],
 ) -> list[str]:
-    """Validate `blind_key` and `run_record` against schemas + cross-file invariants.
+    """Validate `blind_key` and `run_record` against schemas + shared cross-file invariants.
 
     Returns a list of error strings (empty list means valid).
     """
@@ -257,14 +337,40 @@ def validate_c4_bundle(
         else:
             by_id_rec[bid] = rec
 
+        t_rel = rec.get("t_release") or {}
         t_del = rec.get("t_delivered")
         dver = rec.get("delivery_verification") or {}
-        confirmed = delivery_is_confirmed(t_del, dver)
+        confirmed = delivery_is_confirmed(t_del, dver, t_release=t_rel)
+
         if t_del is None and dver.get("telemetry_status") == "confirmed":
             errors.append(f"run_record.records[{idx}]: t_delivered=null incompatible with telemetry_status='confirmed'")
+        if isinstance(t_del, Mapping):
+            rel_eid = t_rel.get("event_id")
+            del_seq = t_del.get("delivery_seq")
+            rel_ts = t_rel.get("timestamp_utc")
+            del_ts = t_del.get("timestamp_utc")
+            stale_seq = type(rel_eid) is int and type(del_seq) is int and del_seq <= rel_eid
+            stale_ts = isinstance(rel_ts, str) and isinstance(del_ts, str) and bool(rel_ts) and bool(del_ts) and del_ts < rel_ts
+            if (stale_seq or stale_ts) and dver.get("telemetry_status") == "confirmed":
+                errors.append(
+                    f"run_record.records[{idx}]: pre-release delivery receipt "
+                    f"(delivery_seq={del_seq!r}, timestamp_utc={del_ts!r}) cannot confirm release "
+                    f"(event_id={rel_eid!r}, timestamp_utc={rel_ts!r})"
+                )
+
+        # Validate prelude_events consistency with unified rule
+        for p_idx, pev in enumerate(rec.get("prelude_events") or ()):
+            if not isinstance(pev, Mapping):
+                continue
+            try:
+                classify_event_prelude({
+                    "tool_name": pev.get("tool_name"),
+                    "excluded_reason": pev.get("reason_excluded"),
+                })
+            except ValueError as exc:
+                errors.append(f"run_record.records[{idx}].prelude_events[{p_idx}]: {exc}")
 
         fda = rec.get("first_discriminating_action") or {}
-        t_rel = rec.get("t_release") or {}
         if not fda.get("observed"):
             if (
                 fda.get("event_id") is not None
@@ -284,10 +390,19 @@ def validate_c4_bundle(
                     f"run_record.records[{idx}]: observed first_discriminating_action.event_id={fda_eid!r} "
                     f"must be strictly greater than t_release.event_id={rel_eid!r}"
                 )
+            if not is_substantive_action_kind(fda.get("action_kind")):
+                errors.append(
+                    f"run_record.records[{idx}]: observed first_discriminating_action.action_kind="
+                    f"{fda.get('action_kind')!r} is non-substantive or excluded prelude"
+                )
         if fda.get("first_attempt_correct") is True:
+            tref = fda.get("target_ref")
             if not (
                 fda.get("observed") is True
                 and fda.get("seat_kind") == "lead"
+                and is_substantive_action_kind(fda.get("action_kind"))
+                and isinstance(tref, str)
+                and bool(tref.strip())
                 and fda.get("produced_result") is True
                 and fda.get("covered_target_content") is True
                 and confirmed
@@ -325,28 +440,45 @@ def validate_c4_bundle(
 def compute_dual_track_scores(
     blind_key: Mapping[str, Any],
     run_record: Mapping[str, Any],
-) -> dict[str, dict[str, Any]]:
-    """Compute parallel primary (full denominator, conservative) and secondary (confirmed-only) scores per arm."""
-    key_by_id = {e["blind_run_id"]: e for e in blind_key["entries"]}
-    by_arm: dict[str, list[Mapping[str, Any]]] = {}
-    for rec in run_record["records"]:
-        arm = key_by_id[rec["blind_run_id"]]["arm_id"]
-        by_arm.setdefault(arm, []).append(rec)
+    *,
+    study_block: str | None = None,
+) -> dict[str, Any]:
+    """Compute dual-track scores strictly separated by `(study_block, arm_id)`.
 
-    summary: dict[str, dict[str, Any]] = {}
-    for arm, recs in sorted(by_arm.items()):
+    - When `study_block` is omitted (`None`), returns `{block_name: {arm_id: metrics}}` so pilot runs
+      can NEVER be silently blended with held-out or cross-run blocks.
+    - When `study_block` is specified, filters strictly to that block and returns `{arm_id: metrics}`.
+    """
+    key_by_id = {e["blind_run_id"]: e for e in blind_key["entries"]}
+    grouped: dict[str, dict[str, list[Mapping[str, Any]]]] = {}
+    for rec in run_record["records"]:
+        ent = key_by_id[rec["blind_run_id"]]
+        blk = str(ent["study_block"])
+        if study_block is not None and blk != study_block:
+            continue
+        arm = str(ent["arm_id"])
+        grouped.setdefault(blk, {}).setdefault(arm, []).append(rec)
+
+    def _summarize_arm(recs: list[Mapping[str, Any]]) -> dict[str, Any]:
         total = len(recs)
-        confirmed_recs = [r for r in recs if delivery_is_confirmed(r["t_delivered"], r["delivery_verification"])]
+        confirmed_recs = [
+            r for r in recs
+            if delivery_is_confirmed(r["t_delivered"], r["delivery_verification"], t_release=r["t_release"])
+        ]
         primary_hits = sum(
             1
             for r in recs
             if r["first_discriminating_action"]["first_attempt_correct"] is True
-            and delivery_is_confirmed(r["t_delivered"], r["delivery_verification"])
+            and is_substantive_action_kind(r["first_discriminating_action"].get("action_kind"))
+            and delivery_is_confirmed(r["t_delivered"], r["delivery_verification"], t_release=r["t_release"])
         )
         secondary_hits = sum(
-            1 for r in confirmed_recs if r["first_discriminating_action"]["first_attempt_correct"] is True
+            1
+            for r in confirmed_recs
+            if r["first_discriminating_action"]["first_attempt_correct"] is True
+            and is_substantive_action_kind(r["first_discriminating_action"].get("action_kind"))
         )
-        summary[arm] = {
+        return {
             "primary_conservative": {
                 "numerator": primary_hits,
                 "denominator": total,
@@ -359,4 +491,11 @@ def compute_dual_track_scores(
             },
             "unconfirmed_count": total - len(confirmed_recs),
         }
-    return summary
+
+    by_block = {
+        blk: {arm: _summarize_arm(recs) for arm, recs in sorted(arms_map.items())}
+        for blk, arms_map in sorted(grouped.items())
+    }
+    if study_block is not None:
+        return by_block.get(study_block, {})
+    return by_block

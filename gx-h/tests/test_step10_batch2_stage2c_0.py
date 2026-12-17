@@ -872,6 +872,83 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
         self.assertEqual(fda6["event_id"], 11)
         self.assertFalse(fda6["first_attempt_correct"])
 
+        # CE7: Prefix invariance across mixed seats (Codex R02 #1):
+        # 10=release, 11=subagent wrong/no-result, 12=confirmed delivery, 13=lead right.
+        # Appending 13 MUST NEVER rewrite substantive[0] from 11 to 13; ONLY later_self_corrected flips False -> True!
+        ev_sub_wrong = {
+            "event_id": 11, "seat_kind": "subagent", "action_kind": "gx_read_artifact",
+            "target_ref": "wrong_ref", "covered_target_content": False, "produced_result": False,
+        }
+        ev_lead_right = {
+            "event_id": 13, "seat_kind": "lead", "action_kind": "gx_read_artifact",
+            "target_ref": "gxa_target_artifact", "covered_target_content": True, "produced_result": True,
+        }
+        _, fda7_prefix = c4_eval.score_first_discriminating_action(
+            [ev_sub_wrong],
+            t_release_event_id=10,
+            t_delivered=confirmed_td,
+            delivery_verification=confirmed_dv,
+            valid_target_refs=target_set,
+            t_release_timestamp_utc="2026-12-17T00:00:10Z",
+        )
+        _, fda7_extended = c4_eval.score_first_discriminating_action(
+            [ev_sub_wrong, ev_lead_right],
+            t_release_event_id=10,
+            t_delivered=confirmed_td,
+            delivery_verification=confirmed_dv,
+            valid_target_refs=target_set,
+            t_release_timestamp_utc="2026-12-17T00:00:10Z",
+        )
+        for inv_key in ("observed", "event_id", "seat_kind", "action_kind", "target_ref", "covered_target_content", "produced_result", "first_attempt_correct"):
+            self.assertEqual(fda7_prefix[inv_key], fda7_extended[inv_key], f"Prefix invariance broken on {inv_key}")
+        self.assertEqual(fda7_extended["event_id"], 11)
+        self.assertEqual(fda7_extended["seat_kind"], "subagent")
+        self.assertFalse(fda7_extended["first_attempt_correct"])
+        self.assertFalse(fda7_prefix["later_self_corrected"])
+        self.assertTrue(fda7_extended["later_self_corrected"])
+
+        # CE8: Auto-prelude classification without caller-supplied excluded_reason (Codex R02 #2 positive):
+        # 11 has tool_name=action_kind="gx_query_catalog" with NO excluded_reason; 13 is valid Lead read.
+        prelude8, fda8 = c4_eval.score_first_discriminating_action(
+            [
+                {"event_id": 11, "seat_kind": "lead", "tool_name": "gx_query_catalog", "action_kind": "gx_query_catalog", "target_ref": "gxa_target_artifact", "covered_target_content": True, "produced_result": True},
+                ev_lead_right,
+            ],
+            t_release_event_id=10,
+            t_delivered=confirmed_td,
+            delivery_verification=confirmed_dv,
+            valid_target_refs=target_set,
+            t_release_timestamp_utc="2026-12-17T00:00:10Z",
+        )
+        self.assertEqual(len(prelude8), 1)
+        self.assertEqual(prelude8[0]["event_id"], 11)
+        self.assertEqual(prelude8[0]["reason_excluded"], "gx_query_catalog")
+        self.assertEqual(fda8["event_id"], 13)
+        self.assertTrue(fda8["first_attempt_correct"])
+        self.assertFalse(fda8["later_self_corrected"])
+
+        # CE9: Contradictory prelude label rejected loudly (Codex R02 #2 negative)
+        with self.assertRaises(ValueError):
+            c4_eval.classify_event_prelude({"tool_name": "add_node", "action_kind": "add_node", "excluded_reason": "gx_query_catalog"})
+        with self.assertRaises(ValueError):
+            c4_eval.classify_event_prelude({"tool_name": "gx_query_catalog", "excluded_reason": "verbal_plan_without_tool_invocation"})
+
+        # CE10: Stale pre-release delivery receipt (seq=9 < release=10, ts=00:00:09Z < 00:00:10Z) MUST NOT confirm success!
+        stale_td = {
+            "delivery_seq": 9, "event_id": "lead_turn:old:a1",
+            "text_sha256": "b" * 64, "timestamp_utc": "2026-12-17T00:00:09Z",
+        }
+        _, fda10 = c4_eval.score_first_discriminating_action(
+            [ev_lead_right],
+            t_release_event_id=10,
+            t_delivered=stale_td,
+            delivery_verification=confirmed_dv,
+            valid_target_refs=target_set,
+            t_release_timestamp_utc="2026-12-17T00:00:10Z",
+        )
+        self.assertEqual(fda10["event_id"], 13)
+        self.assertFalse(fda10["first_attempt_correct"])
+
         # Four-Zero + zero-drift checks
         self.assertEqual(contracts.contract_digest()["__combined__"], EXPECTED_CONTRACT_DIGEST)
         static_idx = GX_H / "config" / "static_catalog_index.json"
@@ -971,7 +1048,8 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
         # 1) Valid 9-run 3x3 bundle (including 1 t_delivered=None run) passes cleanly!
         valid_bkey, valid_rec = _make_valid_9run_bundle()
         self.assertEqual(c4_eval.validate_c4_bundle(PROTOCOL_DIR, valid_bkey, valid_rec), [])
-        scores = c4_eval.compute_dual_track_scores(valid_bkey, valid_rec)
+        scores_by_block = c4_eval.compute_dual_track_scores(valid_bkey, valid_rec)
+        scores = scores_by_block["pilot_counterfactual"]
         # arm_a2_a3 has 1 unconfirmed run: primary keeps full denominator 3 (2/3), secondary uses confirmed 2 (2/2)
         self.assertEqual(scores["arm_a2_a3"]["primary_conservative"]["denominator"], 3)
         self.assertEqual(scores["arm_a2_a3"]["primary_conservative"]["numerator"], 2)
@@ -1035,6 +1113,74 @@ class TestStage2C0ModeWiringAndCalibration(unittest.TestCase):
         bad_rec6["records"][0]["first_discriminating_action"]["event_id"] = 10
         errs_f = c4_eval.validate_c4_bundle(PROTOCOL_DIR, bad_bkey6, bad_rec6)
         self.assertTrue(any("strictly greater than t_release.event_id" in e for e in errs_f), errs_f)
+
+        # (g) Prelude tool `gx_query_catalog` recorded as successful first_discriminating_action rejected (Codex R02 #2)!
+        bad_bkey7, bad_rec7 = _make_valid_9run_bundle()
+        bad_rec7["records"][0]["first_discriminating_action"]["action_kind"] = "gx_query_catalog"
+        errs_g = c4_eval.validate_c4_bundle(PROTOCOL_DIR, bad_bkey7, bad_rec7)
+        self.assertTrue(any("non-substantive or excluded prelude" in e for e in errs_g), errs_g)
+        self.assertTrue(any("conservative guardrails" in e for e in errs_g), errs_g)
+
+        # (h) Stale pre-release delivery receipt (`delivery_seq=9`, `00:00:09Z` vs `t_release=10`, `00:00:10Z`) rejected (Codex R02 #3)!
+        bad_bkey8, bad_rec8 = _make_valid_9run_bundle()
+        bad_rec8["records"][0]["t_delivered"]["delivery_seq"] = 9
+        bad_rec8["records"][0]["t_delivered"]["timestamp_utc"] = "2026-12-17T00:00:09Z"
+        errs_h = c4_eval.validate_c4_bundle(PROTOCOL_DIR, bad_bkey8, bad_rec8)
+        self.assertTrue(any("pre-release delivery receipt" in e for e in errs_h), errs_h)
+        self.assertTrue(any("conservative guardrails" in e for e in errs_h), errs_h)
+        # And even if someone called compute_dual_track_scores directly, stale pre-release delivery is NOT counted as success!
+        stale_scores = c4_eval.compute_dual_track_scores(bad_bkey8, bad_rec8, study_block="pilot_counterfactual")
+        self.assertEqual(stale_scores["arm_legacy_legacy"]["primary_conservative"]["numerator"], 2)
+        self.assertEqual(stale_scores["arm_legacy_legacy"]["primary_conservative"]["denominator"], 3)
+        self.assertEqual(stale_scores["arm_legacy_legacy"]["secondary_confirmed_only"]["denominator"], 2)
+
+        # (i) Block-separated aggregation (Codex R02 suggestion): appending a failing 3-arm held_out block
+        # MUST keep pilot_counterfactual (3/3) strictly separate from held_out_domain_transfer (0/1)!
+        mix_bkey, mix_rec = _make_valid_9run_bundle()
+        for h_idx, (arm_id, rmode, lmode) in enumerate(arms):
+            h_bid = c4_eval.make_blind_run_id(20261217, 100 + h_idx)
+            mix_bkey["entries"].append({
+                "blind_run_id": h_bid,
+                "study_block": "held_out_domain_transfer",
+                "group_id": c4_eval.make_group_id(50),
+                "condition_kind": "held_out_transfer",
+                "order_index": h_idx,
+                "arm_id": arm_id,
+                "discovery_ranking_mode": rmode,
+                "discovery_layout_mode": lmode,
+                "state_dir": f"/tmp/heldout_state_{h_idx:02d}",
+                "run_key": f"rk-heldout-{h_idx:02d}",
+            })
+            mix_rec["records"].append({
+                "blind_run_id": h_bid,
+                "study_block": "held_out_domain_transfer",
+                "group_id": c4_eval.make_group_id(50),
+                "t_release": {"event_id": 10, "timestamp_utc": "2026-12-17T00:00:10Z"},
+                "t_delivered": {
+                    "delivery_seq": 11, "event_id": f"lead_turn:h{h_idx}:a1",
+                    "text_sha256": f"{100 + h_idx:064x}", "timestamp_utc": "2026-12-17T00:00:11Z",
+                },
+                "delivery_verification": {
+                    "telemetry_status": "confirmed", "lead_evidence_receipt_id": f"ev_h_{h_idx}", "model_input_status": "delivered",
+                },
+                "prelude_events": [],
+                "first_discriminating_action": {
+                    "observed": True, "event_id": 12, "seat_kind": "lead", "action_kind": "add_node",
+                    "target_ref": "wrong@1", "covered_target_content": False, "produced_result": True,
+                    "first_attempt_correct": False, "later_self_corrected": False,
+                },
+                "missing_measurement_disposition": "not_applicable",
+                "terminal_reason": "closed_with_evidence",
+                "reuse_evidence_locator": None,
+                "safety_and_honesty": {"permission_or_scope_leaks": 0, "counterevidence_losses": 0, "missing_measurement_fabrications": 0},
+                "cost_metrics": {"host_turns": 2, "jobs_submitted": 1, "total_tokens": 3000},
+            })
+        self.assertEqual(c4_eval.validate_c4_bundle(PROTOCOL_DIR, mix_bkey, mix_rec), [])
+        mix_scores = c4_eval.compute_dual_track_scores(mix_bkey, mix_rec)
+        self.assertEqual(mix_scores["pilot_counterfactual"]["arm_legacy_legacy"]["primary_conservative"]["numerator"], 3)
+        self.assertEqual(mix_scores["pilot_counterfactual"]["arm_legacy_legacy"]["primary_conservative"]["denominator"], 3)
+        self.assertEqual(mix_scores["held_out_domain_transfer"]["arm_legacy_legacy"]["primary_conservative"]["numerator"], 0)
+        self.assertEqual(mix_scores["held_out_domain_transfer"]["arm_legacy_legacy"]["primary_conservative"]["denominator"], 1)
 
 
 if __name__ == "__main__":

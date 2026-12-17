@@ -1,15 +1,15 @@
 """Isolated subprocess CLI for formal metric verification via gx_struct_math.
 
-Invoked as ``python -I -B -m gx_struct_math.formal_verify`` with a JSON payload on stdin;
-writes canonical JSON ``{"operator_version": ..., "recomputed": ...}`` to stdout.
-Keeps domain math out of the gx_core host process.
+Lives under `gx_libs/_packs/gx_struct_math` outside the frozen `gx_libs/gx_struct_math`
+algorithm tree so the Step 5 frozen gate (`git diff b4fa0133 -- gx-h/gx_libs/gx_struct_math == ""`)
+stays 0 bytes. Invoked via `python -I -B`; keeps domain math out of the gx_core host process.
 """
 from __future__ import annotations
 
 import json
 import sys
 
-from . import OPERATOR_VERSION, REGISTERED_OPERATORS
+from gx_struct_math import OPERATOR_VERSION, REGISTERED_OPERATORS
 
 
 def main() -> int:

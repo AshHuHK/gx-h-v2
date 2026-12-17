@@ -1207,7 +1207,8 @@ def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None, pr
             for tax_key in (
                 "views", "plugin_category", "taxonomy_paths", "object_tags", "resource_form",
                 "implementation_mode", "step_purposes", "produces", "acts_on",
-                "taxonomy_source", "input_slot_specs", "grouped_inputs", "default_route",
+                "taxonomy_source", "input_slot_specs", "input_object_types", "grouped_item_object_type",
+                "grouped_inputs", "default_route",
                 "selection_weight", "selection_tier", "optional_input_roles",
                 "eval_card", "workflow_card",
             ):
@@ -1981,7 +1982,8 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         extra_meta = {"entry": row["entry"]} if row["kind"] == "recipe" and "entry" in row else {}
         for k in (
             "views", "plugin_category", "plugin_category_zh", "taxonomy_paths", "object_tags", "produces", "acts_on",
-            "input_slot_specs", "grouped_inputs", "resource_form", "implementation_mode", "step_purposes",
+            "input_slot_specs", "input_object_types", "grouped_item_object_type", "grouped_inputs",
+            "resource_form", "implementation_mode", "step_purposes",
             "executable_workflow", "linked_knowledge", "runnable_entry", "entry_action",
             "selection_weight", "selection_tier", "default_route", "eval_card", "workflow_card",
         ):
@@ -2116,6 +2118,10 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         roles = _input_roles(row)
         if roles:
             summary["input_roles"] = roles
+        if row.get("input_object_types"):
+            summary["input_object_types"] = row["input_object_types"]
+        if row.get("grouped_item_object_type"):
+            summary["grouped_item_object_type"] = row["grouped_item_object_type"]
         if required:
             summary.update(required_outputs_missing=missing, output_fit="partial_or_missing" if missing else "declared",
                            matching_output_evidence=matched_outputs)

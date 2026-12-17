@@ -149,10 +149,16 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
         card_v1 = v62_catalog.card_from_bundle(bundle_v1, dig_v1, metric_contract=True)
         self.assertEqual(card_v1["outputs"][0]["name"], first_out)
         self.assertEqual(card_v1["outputs"][0]["object_type"], "geochem.balance_report/1")
+        self.assertEqual(card_v1.get("input_object_types"), {first_role: "geochem.telemetry_series/1"})
+        self.assertNotIn("gx.method_contract/1", card_v1.get("applicable_domain") or {})
         for out_item in card_v1["outputs"][1:]:
             self.assertNotIn("object_type", out_item)
         sum_v1 = v62_catalog._method_summary(card_v1)
         self.assertEqual(sum_v1["outputs"][0]["object_type"], "geochem.balance_report/1")
+        self.assertEqual(sum_v1.get("input_object_types"), {first_role: "geochem.telemetry_series/1"})
+        self.assertNotIn("input_object_types", legacy_card)
+        self.assertNotIn("grouped_item_object_type", legacy_card)
+        self.assertNotIn("input_object_types", v62_catalog._method_summary(legacy_card))
 
         # Changing output object_type /1 -> /2 MUST change portable_digest while keeping outer schema valid!
         typed_v2 = deepcopy(typed_v1)
@@ -194,13 +200,18 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
         rogue_extra = {
             "output_summary": [{"name": "alternate.json", "kind": "file:json"}],
             "outputs": [{"name": "alternate.json", "kind": "file:json"}],
+            "input_object_types": {first_role: "spoof.type/99"},
+            "grouped_item_object_type": "spoof.group/99",
             "advisory_note": "kept",
         }
+        descriptor["input_object_types"] = {first_role: "geochem.telemetry_series/1"}
         descriptor.update({k: v for k, v in rogue_extra.items() if k not in capability_contract.CONTRACT_RESERVED_KEYS})
         self.assertEqual(descriptor["advisory_note"], "kept")
         self.assertEqual(descriptor["outputs"][0]["name"], first_out)
         self.assertEqual(descriptor["output_summary"][0]["name"], first_out)
         self.assertEqual(descriptor["output_summary"][0]["object_type"], "geochem.balance_report/1")
+        self.assertEqual(descriptor["input_object_types"], {first_role: "geochem.telemetry_series/1"})
+        self.assertNotIn("grouped_item_object_type", descriptor)
         # Even if a legacy dict somehow had a stale output_summary, _public_card & _method_summary prefer compiled outputs!
         tampered_row = {**descriptor, "output_summary": [{"name": "alternate.json", "kind": "file:json"}]}
         self.assertEqual(v62_catalog._public_card(tampered_row)["outputs"][0]["name"], first_out)
@@ -299,6 +310,28 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
             self.assertTrue(geo_slot["required"])
             geo_out = next(o for o in geo_row["outputs"] if o["name"] == first_out)
             self.assertEqual(geo_out["object_type"], "geochem.isotope_ratio/1")
+            # Codex R01 #3: public cards, cold-read choice cards, and summaries MUST expose input major version!
+            self.assertEqual(geo_row.get("input_object_types"), {first_role: "geochem.sample_spectra/1"})
+            pub_geo = v62_catalog._public_card(geo_row, metric_contract=False)
+            self.assertEqual(pub_geo.get("input_object_types"), {first_role: "geochem.sample_spectra/1"})
+            self.assertNotIn("gx.method_contract/1", pub_geo.get("applicable_domain") or {})
+            choices_geo = v62_catalog._choice_cards_from_index(
+                cold_doc,
+                {
+                    "geochem-isotope-ratio@1": {
+                        "digest": geo_row["portable_sha256"],
+                        "provider": geo_row["provider"],
+                    }
+                },
+            )
+            self.assertEqual(len(choices_geo), 1)
+            self.assertEqual(choices_geo[0].get("input_object_types"), {first_role: "geochem.sample_spectra/1"})
+            self.assertEqual(choices_geo[0]["outputs"][0]["object_type"], "geochem.isotope_ratio/1")
+            self.assertNotIn("gx.method_contract/1", choices_geo[0].get("applicable_domain") or {})
+            self.assertEqual(
+                v62_catalog._method_summary(geo_row).get("input_object_types"),
+                {first_role: "geochem.sample_spectra/1"},
+            )
 
     def test_02_b2_c4_python_transform_decoupled_strict_subset_domain_mount_and_roles(self) -> None:
         """B2-C4: strict <36/<8 subset ratchet, zero gx_struct_math in python_transform, disabled-lib cold start, roles & object_type."""
@@ -312,6 +345,12 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
         self.assertLess(len(actual_lits), len(FROZEN_8_COND_LITERALS))
         pt_src = (HARNESS_ROOT / "gx_core/p0/python_transform.py").read_text(encoding="utf-8")
         self.assertNotIn("gx_struct_math", pt_src, "gx_core/p0/python_transform.py must contain ZERO gx_struct_math references")
+        # Claude R01 C1: frozen gx_struct_math directory MUST stay 0 bytes changed vs b4fa0133!
+        diff_sm = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "diff", "b4fa0133", "--", "gx-h/gx_libs/gx_struct_math"],
+            text=True,
+        )
+        self.assertEqual(diff_sm, "", "Frozen gx_libs/gx_struct_math MUST remain 0 bytes changed vs b4fa0133")
 
         with tempfile.TemporaryDirectory() as td:
             work = Path(td) / "pt_study"
@@ -513,6 +552,177 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
                     self.assertAlmostEqual(res_dp["formal_metric_verification"]["recomputed_summary"]["scaled_val"], 25.0)
                 finally:
                     python_transform.unregister_formal_metric_provider("geochem.verifier/1.0.0")
+
+                # 6) Codex R01 #1a: control-filename (`_gx_input_roles.json`) AND 3-file fallback collision
+                #    (`2_data.csv`, `data.csv`, `data.csv`) MUST stage into distinct slot paths with exact SHAs!
+                ctrl_dir = Path(td) / "ctrl_col"
+                tri_dir0 = Path(td) / "tri0"
+                tri_dir1 = Path(td) / "tri1"
+                tri_dir2 = Path(td) / "tri2"
+                for d in (ctrl_dir, tri_dir0, tri_dir1, tri_dir2):
+                    d.mkdir()
+                p_ctrl = ctrl_dir / "_gx_input_roles.json"
+                p_ctrl.write_text(json.dumps({"value": 7}), encoding="utf-8")
+                p_t0 = tri_dir0 / "2_data.csv"
+                p_t1 = tri_dir1 / "data.csv"
+                p_t2 = tri_dir2 / "data.csv"
+                p_t0.write_text("col\n100\n", encoding="utf-8")
+                p_t1.write_text("col\n200\n", encoding="utf-8")
+                p_t2.write_text("col\n300\n", encoding="utf-8")
+                with ResearchStudy(
+                    Path(td) / "pt_collision_study",
+                    spec_updates={
+                        "research_effort": "quick",
+                        "capabilities": [],
+                        "input_files": [
+                            {"path": str(p_ctrl), "role": "material"},
+                            {"path": str(p_t0), "role": "material"},
+                            {"path": str(p_t1), "role": "material"},
+                            {"path": str(p_t2), "role": "material"},
+                        ],
+                    },
+                ) as s_col:
+                    r_ctrl, r_t0, r_t1, r_t2 = s_col.materials
+                    # 6a) `_gx_input_roles.json` as input + input_roles={"raw": 0}
+                    res_ctrl = s_col.call(
+                        s_col.lead,
+                        "gx_python_transform",
+                        {
+                            "inputs": [r_ctrl],
+                            "input_roles": {"raw": 0},
+                            "code": (
+                                "import hashlib, json, os\n"
+                                "raw_bytes = open(INPUT_PATH_BY_ROLE['raw'], 'rb').read()\n"
+                                "doc = json.loads(raw_bytes.decode('utf-8'))\n"
+                                "assert doc == {'value': 7}, f'unexpected content: {doc}'\n"
+                                "assert os.path.basename(INPUT_PATH_BY_ROLE['raw']) == '_gx_input_roles.json'\n"
+                                "assert INPUT_PATH_BY_ROLE['raw'] != os.environ['GX_INPUT_ROLES_JSON']\n"
+                                "json.dump({'sha': hashlib.sha256(raw_bytes).hexdigest(), 'val': doc['value']}, open(OUTPUT_PATH, 'w'))\n"
+                            ),
+                            "output_filename": "ctrl_ok.json",
+                        },
+                        "pt-2a-ctrl-collision",
+                    )
+                    ctrl_out = json.loads(ArtifactService(s_col.conn).read_bytes(res_ctrl["artifact_ref"]))
+                    self.assertEqual(ctrl_out["val"], 7)
+                    self.assertEqual(ctrl_out["sha"], hashlib.sha256(p_ctrl.read_bytes()).hexdigest())
+
+                    # 6b) 3-file basename collision: `2_data.csv`, `data.csv`, `data.csv`
+                    res_tri = s_col.call(
+                        s_col.lead,
+                        "gx_python_transform",
+                        {
+                            "inputs": [r_t0, r_t1, r_t2],
+                            "input_roles": {"first": 0, "second": 1, "third": 2, "dup_first": r_t0},
+                            "code": (
+                                "import hashlib, json\n"
+                                "paths = [INPUT_PATH_BY_ROLE[k] for k in ('first', 'second', 'third')]\n"
+                                "assert len(set(paths)) == 3, f'path collision: {paths}'\n"
+                                "assert INPUT_PATH_BY_ROLE['dup_first'] == INPUT_PATH_BY_ROLE['first']\n"
+                                "shas = {k: hashlib.sha256(open(INPUT_PATH_BY_ROLE[k], 'rb').read()).hexdigest() for k in ('first', 'second', 'third', 'dup_first')}\n"
+                                "json.dump(shas, open(OUTPUT_PATH, 'w'))\n"
+                            ),
+                            "output_filename": "tri_ok.json",
+                        },
+                        "pt-2a-tri-collision",
+                    )
+                    tri_out = json.loads(ArtifactService(s_col.conn).read_bytes(res_tri["artifact_ref"]))
+                    self.assertEqual(tri_out["first"], hashlib.sha256(p_t0.read_bytes()).hexdigest())
+                    self.assertEqual(tri_out["dup_first"], tri_out["first"])
+                    self.assertEqual(tri_out["second"], hashlib.sha256(p_t1.read_bytes()).hexdigest())
+                    self.assertEqual(tri_out["third"], hashlib.sha256(p_t2.read_bytes()).hexdigest())
+
+                # 7) Codex R01 #1b: strict required-field formal comparator (array mismatch, recomputed missing, unsupported type)
+                def _recompute_array(op_name, in_path, ref_path, params):
+                    mode = params.get("mode", "full")
+                    if mode == "missing_field":
+                        return {"n": 2}
+                    if mode == "unsupported_type":
+                        return {"n": 2, "values": {11, 22}}
+                    return {"n": 2, "values": [11, 22]}
+
+                python_transform.register_formal_metric_provider(
+                    "geochem.array_check/1.0.0",
+                    operators={"vec_check": {"required_fields": ["n", "values"]}},
+                    recompute=_recompute_array,
+                )
+                try:
+                    # 7a) Matching array succeeds and verifies BOTH required fields
+                    res_arr_ok = s.call(
+                        s.lead,
+                        "gx_python_transform",
+                        {
+                            "inputs": [ref_a],
+                            "code": (
+                                "import json\n"
+                                "json.dump({'schema':'gx.formal_metric_submission/1','operator_name':'vec_check',"
+                                "'operator_version':'geochem.array_check/1.0.0',"
+                                f"'input_ref':{ref_a!r},'params':{{'mode':'full'}},'result':{{'n':2,'values':[11,22]}}}}, open(OUTPUT_PATH,'w'))\n"
+                            ),
+                            "output_filename": "arr_ok.json",
+                        },
+                        "pt-2a-arr-ok",
+                    )
+                    self.assertEqual(res_arr_ok["formal_metric_verification"]["verified_fields"], ["n", "values"])
+
+                    # 7b) Mismatched required array MUST fail (never silently skipped!)
+                    with self.assertRaises(SchemaInvalid) as ctx_arr_bad:
+                        s.call(
+                            s.lead,
+                            "gx_python_transform",
+                            {
+                                "inputs": [ref_a],
+                                "code": (
+                                    "import json\n"
+                                    "json.dump({'schema':'gx.formal_metric_submission/1','operator_name':'vec_check',"
+                                    "'operator_version':'geochem.array_check/1.0.0',"
+                                    f"'input_ref':{ref_a!r},'params':{{'mode':'full'}},'result':{{'n':2,'values':[80,90]}}}}, open(OUTPUT_PATH,'w'))\n"
+                                ),
+                                "output_filename": "arr_bad.json",
+                            },
+                            "pt-2a-arr-bad",
+                        )
+                    self.assertEqual(ctx_arr_bad.exception.details["reason"], "formal_metric_recomputation_mismatch")
+
+                    # 7c) Recomputed missing required field MUST fail closed!
+                    with self.assertRaises(SchemaInvalid) as ctx_rec_miss:
+                        s.call(
+                            s.lead,
+                            "gx_python_transform",
+                            {
+                                "inputs": [ref_a],
+                                "code": (
+                                    "import json\n"
+                                    "json.dump({'schema':'gx.formal_metric_submission/1','operator_name':'vec_check',"
+                                    "'operator_version':'geochem.array_check/1.0.0',"
+                                    f"'input_ref':{ref_a!r},'params':{{'mode':'missing_field'}},'result':{{'n':2,'values':[11,22]}}}}, open(OUTPUT_PATH,'w'))\n"
+                                ),
+                                "output_filename": "arr_miss.json",
+                            },
+                            "pt-2a-arr-miss",
+                        )
+                    self.assertEqual(ctx_rec_miss.exception.details["reason"], "formal_metric_recomputed_missing_required_fields")
+
+                    # 7d) Unsupported comparison type in required field MUST fail closed!
+                    with self.assertRaises(SchemaInvalid) as ctx_unsup:
+                        s.call(
+                            s.lead,
+                            "gx_python_transform",
+                            {
+                                "inputs": [ref_a],
+                                "code": (
+                                    "import json\n"
+                                    "json.dump({'schema':'gx.formal_metric_submission/1','operator_name':'vec_check',"
+                                    "'operator_version':'geochem.array_check/1.0.0',"
+                                    f"'input_ref':{ref_a!r},'params':{{'mode':'unsupported_type'}},'result':{{'n':2,'values':[11,22]}}}}, open(OUTPUT_PATH,'w'))\n"
+                                ),
+                                "output_filename": "arr_unsup.json",
+                            },
+                            "pt-2a-arr-unsup",
+                        )
+                    self.assertEqual(ctx_unsup.exception.details["reason"], "formal_metric_unsupported_field_type")
+                finally:
+                    python_transform.unregister_formal_metric_provider("geochem.array_check/1.0.0")
 
     def test_03_b2_c9_research_topics_multihop_withdrawal_and_narrowing(self) -> None:
         """B2-C9: multi-hop withdrawal, hidden intermediate privacy, zero-message permission narrowing, fixed (C,H,P) pagination, and hard view equation."""

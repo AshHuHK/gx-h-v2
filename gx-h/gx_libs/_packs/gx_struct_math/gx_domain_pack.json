@@ -2,11 +2,12 @@
   "schema": "gx.domain_pack/1",
   "pack_id": "gx_struct_math",
   "namespace": "bio",
-  "pythonpath": [".."],
+  "pythonpath": ["../.."],
   "formal_metric_providers": [
     {
       "operator_version": "gx_struct_math/1.1.0",
-      "module": "gx_struct_math.formal_verify",
+      "module": "formal_verify",
+      "pythonpath": ["."],
       "operators": {
         "receptor_aligned_ligand_rmsd": {
           "required_fields": ["ligand_rmsd_angstrom"]

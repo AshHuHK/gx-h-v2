@@ -425,20 +425,48 @@ def _domain_packs_disabled() -> bool:
 def _discover_domain_packs(libs_root: Path | None = None) -> dict[str, Any]:
     """Discover host-approved read-only domain library mounts and formal metric providers under `gx_libs`.
 
+    Supports both external pack descriptors in `gx_libs/_packs/<pack>/gx_domain_pack.json`
+    (keeping frozen algorithm trees untouched at 0-byte diff) and co-located `gx_libs/<pack>/gx_domain_pack.json`.
     Never mounts `gx_core` and never imports domain modules into the `gx_core` host process.
     """
     pythonpaths: list[str] = []
     seen_dirs: set[str] = set()
     providers: dict[str, dict[str, Any]] = dict(_REGISTERED_FORMAL_PROVIDERS)
     pack_digests: list[list[str]] = []
+    seen_packs: set[str] = set()
+
+    def _resolve_confined_dirs(owner_dir: Path, rel_items: Any, base_resolved: Path) -> list[str]:
+        out: list[str] = []
+        for rel in rel_items or ():
+            if not isinstance(rel, str) or not rel.strip():
+                continue
+            cand = (owner_dir / rel).resolve()
+            try:
+                cand.relative_to(base_resolved)
+            except ValueError:
+                continue
+            if cand.is_dir():
+                cstr = str(cand)
+                if cstr not in out:
+                    out.append(cstr)
+        return out
 
     if not _domain_packs_disabled():
         base = libs_root if libs_root is not None else (config.HARNESS_ROOT / "gx_libs")
         if base.is_dir() and not base.is_symlink():
             base_resolved = base.resolve()
+            candidate_dirs: list[Path] = []
+            packs_dir = base / "_packs"
+            if packs_dir.is_dir() and not packs_dir.is_symlink():
+                for child in sorted(packs_dir.iterdir(), key=lambda p: p.name):
+                    if child.is_dir() and not child.is_symlink():
+                        candidate_dirs.append(child)
             for child in sorted(base.iterdir(), key=lambda p: p.name):
-                if not child.is_dir() or child.is_symlink():
+                if child.name == "_packs" or not child.is_dir() or child.is_symlink():
                     continue
+                candidate_dirs.append(child)
+
+            for child in candidate_dirs:
                 manifest_file = child / "gx_domain_pack.json"
                 if not manifest_file.is_file() or manifest_file.is_symlink():
                     continue
@@ -450,21 +478,14 @@ def _discover_domain_packs(libs_root: Path | None = None) -> dict[str, Any]:
                 if not isinstance(doc, dict) or doc.get("schema") != DOMAIN_PACK_SCHEMA:
                     continue
                 pack_id = str(doc.get("pack_id") or child.name).strip()
-                pack_paths: list[str] = []
-                for rel in doc.get("pythonpath") or ():
-                    if not isinstance(rel, str) or not rel.strip():
-                        continue
-                    cand = (child / rel).resolve()
-                    try:
-                        cand.relative_to(base_resolved)
-                    except ValueError:
-                        continue
-                    if cand.is_dir():
-                        cstr = str(cand)
-                        pack_paths.append(cstr)
-                        if cstr not in seen_dirs:
-                            seen_dirs.add(cstr)
-                            pythonpaths.append(cstr)
+                if pack_id in seen_packs:
+                    continue
+                seen_packs.add(pack_id)
+                pack_paths = _resolve_confined_dirs(child, doc.get("pythonpath"), base_resolved)
+                for cstr in pack_paths:
+                    if cstr not in seen_dirs:
+                        seen_dirs.add(cstr)
+                        pythonpaths.append(cstr)
                 pack_digests.append([pack_id, hashlib.sha256(raw_bytes).hexdigest()])
                 for prov in doc.get("formal_metric_providers") or ():
                     if not isinstance(prov, dict):
@@ -485,12 +506,14 @@ def _discover_domain_packs(libs_root: Path | None = None) -> dict[str, Any]:
                         for k, v in ops_raw.items()
                         if isinstance(k, str) and k.strip() and isinstance(v, dict)
                     }
+                    prov_extra = _resolve_confined_dirs(child, prov.get("pythonpath"), base_resolved)
+                    prov_paths = list(dict.fromkeys([*prov_extra, *pack_paths]))
                     if ops_clean and op_ver not in providers:
                         providers[op_ver] = {
                             "operator_version": op_ver,
                             "operators": ops_clean,
                             "module": mod_name,
-                            "pythonpaths": tuple(pack_paths),
+                            "pythonpaths": tuple(prov_paths),
                             "recompute": None,
                         }
 
@@ -745,52 +768,84 @@ def _verify_formal_metric_submission(
             details={"reason": "formal_metric_recomputation_error", "operator_name": op_name},
         ) from exc
 
-    # Enforce provider-declared required output fields
-    req_fields = provider["operators"][op_name].get("required_fields", ())
+    # Enforce provider-declared required output fields on BOTH submission and independent recomputation.
+    req_fields = tuple(provider["operators"][op_name].get("required_fields") or ())
     missing_req = [f for f in req_fields if f not in claimed_result]
     if missing_req:
         raise SchemaInvalid(
             f"Formal metric submission for {op_name} is missing required output field(s): {missing_req}",
             details={"reason": "formal_metric_missing_required_fields", "operator_name": op_name, "missing": missing_req},
         )
+    missing_recomputed = [f for f in req_fields if f not in recomputed]
+    if missing_recomputed:
+        raise SchemaInvalid(
+            f"Formal metric independent recomputation for {op_name} is missing required output field(s): {missing_recomputed}",
+            details={
+                "reason": "formal_metric_recomputed_missing_required_fields",
+                "operator_name": op_name,
+                "missing": missing_recomputed,
+            },
+        )
 
-    mismatches: list[dict[str, Any]] = []
-    verified_fields: list[str] = []
-    for k, claimed_val in claimed_result.items():
-        if k not in recomputed:
-            continue
-        truth_val = recomputed[k]
+    def _compare_formal_value(field_path: str, claimed_val: Any, truth_val: Any) -> bool:
+        supported_types = (bool, int, float, str, type(None), list, tuple, dict)
+        if not isinstance(truth_val, supported_types) or not isinstance(claimed_val, supported_types):
+            raise SchemaInvalid(
+                f"Formal metric field {field_path!r} uses unsupported comparison type",
+                details={
+                    "reason": "formal_metric_unsupported_field_type",
+                    "field": field_path,
+                    "operator_name": op_name,
+                    "claimed_type": type(claimed_val).__name__,
+                    "recomputed_type": type(truth_val).__name__,
+                },
+            )
         if isinstance(claimed_val, float) and not math.isfinite(claimed_val):
             raise SchemaInvalid(
-                f"Formal metric submission field {k!r} contains non-finite value {claimed_val!r}",
-                details={"reason": "formal_metric_non_finite_value", "field": k, "operator_name": op_name},
+                f"Formal metric submission field {field_path!r} contains non-finite value {claimed_val!r}",
+                details={"reason": "formal_metric_non_finite_value", "field": field_path, "operator_name": op_name},
             )
         if isinstance(truth_val, float) and not math.isfinite(truth_val):
             raise SchemaInvalid(
-                f"Formal metric recomputation field {k!r} produced non-finite value {truth_val!r}",
-                details={"reason": "formal_metric_non_finite_recomputation", "field": k, "operator_name": op_name},
+                f"Formal metric recomputation field {field_path!r} produced non-finite value {truth_val!r}",
+                details={"reason": "formal_metric_non_finite_recomputation", "field": field_path, "operator_name": op_name},
             )
         if isinstance(truth_val, bool) or isinstance(claimed_val, bool):
-            if claimed_val is not truth_val:
-                mismatches.append({"field": k, "claimed": claimed_val, "recomputed": truth_val})
-            else:
-                verified_fields.append(k)
-        elif isinstance(truth_val, (int, float)) and isinstance(claimed_val, (int, float)):
-            if abs(float(claimed_val) - float(truth_val)) > 1e-6:
-                mismatches.append({"field": k, "claimed": claimed_val, "recomputed": truth_val})
-            else:
-                verified_fields.append(k)
-        elif isinstance(truth_val, (str, type(None))):
-            if claimed_val != truth_val:
-                mismatches.append({"field": k, "claimed": claimed_val, "recomputed": truth_val})
-            else:
-                verified_fields.append(k)
-        elif isinstance(truth_val, (int, float)) and claimed_val is None:
-            mismatches.append({"field": k, "claimed": None, "recomputed": truth_val})
-        elif isinstance(truth_val, (int, float)) or isinstance(claimed_val, (int, float)):
+            return type(claimed_val) is bool and type(truth_val) is bool and claimed_val is truth_val
+        if isinstance(truth_val, (int, float)) and isinstance(claimed_val, (int, float)):
+            return abs(float(claimed_val) - float(truth_val)) <= 1e-6
+        if truth_val is None or claimed_val is None:
+            return claimed_val is None and truth_val is None
+        if isinstance(truth_val, str) and isinstance(claimed_val, str):
+            return claimed_val == truth_val
+        if isinstance(truth_val, (list, tuple)) and isinstance(claimed_val, (list, tuple)):
+            if len(claimed_val) != len(truth_val):
+                return False
+            return all(
+                _compare_formal_value(f"{field_path}[{i}]", cv, tv)
+                for i, (cv, tv) in enumerate(zip(claimed_val, truth_val))
+            )
+        if isinstance(truth_val, dict) and isinstance(claimed_val, dict):
+            if set(claimed_val) != set(truth_val):
+                return False
+            return all(
+                _compare_formal_value(f"{field_path}.{dk}", claimed_val[dk], truth_val[dk])
+                for dk in truth_val
+            )
+        return False
+
+    mismatches: list[dict[str, Any]] = []
+    verified_fields: list[str] = []
+    fields_to_check = list(dict.fromkeys([*req_fields, *(k for k in claimed_result if k in recomputed)]))
+    for k in fields_to_check:
+        claimed_val = claimed_result[k]
+        truth_val = recomputed[k]
+        if _compare_formal_value(k, claimed_val, truth_val):
+            verified_fields.append(k)
+        else:
             mismatches.append({"field": k, "claimed": claimed_val, "recomputed": truth_val})
 
-    if not verified_fields:
+    if not verified_fields or any(f not in verified_fields for f in req_fields if not mismatches):
         raise SchemaInvalid(
             "Formal metric submission claimed result contains zero verifiable fields from the registered operator",
             details={"reason": "formal_metric_no_verifiable_fields", "operator_name": op_name},
@@ -992,19 +1047,21 @@ def prepare(
         root = Path(tmp_root)
         root.chmod(0o700)
         in_dir = root / "in"
+        meta_dir = root / "meta"
         out_dir = root / "out"
         home_dir = root / "tmp"
         in_dir.mkdir(mode=0o700)
+        meta_dir.mkdir(mode=0o700)
         out_dir.mkdir(mode=0o700)
         home_dir.mkdir(mode=0o700)
 
-        used_names: set[str] = set()
         for idx, (meta, data) in enumerate(raw_inputs):
             base = Path(meta.get("rel_path") or f"input_{idx}").name
-            if not base or base in used_names or "/" in base or ".." in base:
-                base = f"{idx}_{base or 'input'}"
-            used_names.add(base)
-            target = in_dir / base
+            if not base or base in (".", "..") or "/" in base or "\\" in base or ".." in base:
+                base = f"input_{idx}"
+            slot_dir = in_dir / f"slot_{idx}"
+            slot_dir.mkdir(mode=0o700)
+            target = slot_dir / base
             target.write_bytes(data)
             target.chmod(0o444)
             src_ot = input_object_types.get(meta["artifact_ref"])
@@ -1022,13 +1079,13 @@ def prepare(
                     **({"object_type": src_ot} if src_ot else {}),
                 }
             )
-        manifest_path = in_dir / "_gx_inputs_manifest.json"
+        manifest_path = meta_dir / "inputs_manifest.json"
         manifest_path.write_text(json.dumps(staged_meta, indent=2), encoding="utf-8")
         manifest_path.chmod(0o444)
 
         roles_env: dict[str, str] = {}
         if input_roles:
-            roles_path = in_dir / "_gx_input_roles.json"
+            roles_path = meta_dir / "input_roles.json"
             roles_path.write_text(json.dumps(input_roles, indent=2), encoding="utf-8")
             roles_path.chmod(0o444)
             roles_env["GX_INPUT_ROLES_JSON"] = str(roles_path)

@@ -319,6 +319,11 @@ def _public_card(row, *, metric_contract=False):
         card["applicable_domain"] = domains["provider"]
     from ..capabilities import contract as capability_contract
     card["inputs"] = [item for item in row.get("inputs", ()) if isinstance(item, str)]
+    in_types, grouped_ot = capability_contract.project_input_object_types(row)
+    if in_types:
+        card["input_object_types"] = in_types
+    if grouped_ot is not None:
+        card["grouped_item_object_type"] = grouped_ot
     out_types = capability_contract.manifest_output_object_types(row)
     raw_outputs = row.get("outputs") or ()
     # Compiled outputs take authoritative precedence over any legacy/custom output_summary.
@@ -645,8 +650,9 @@ def _method_summary(row):
     method = row.get("method") or {}
     card = method if isinstance(method, dict) else {}
     out_types = capability_contract.manifest_output_object_types(row)
+    in_types, grouped_ot = capability_contract.project_input_object_types(row)
     raw_outputs = row.get("outputs")
-    source_outputs = raw_outputs if raw_outputs is not None else (row.get("output_summary") or ())
+    source_outputs = raw_outputs if raw_outputs else (row.get("output_summary") or ())
     outputs = capability_contract.project_output_summary(
         source_outputs, output_object_types=out_types,
     )
@@ -654,6 +660,8 @@ def _method_summary(row):
             "category": row.get("family", card.get("family", "uncategorized")),
             "purpose": method if isinstance(method, str) else card.get("objective", ""),
             "cost_class": row.get("cost_class", "unspecified"), "outputs": outputs,
+            **({"input_object_types": in_types} if in_types else {}),
+            **({"grouped_item_object_type": grouped_ot} if grouped_ot is not None else {}),
             **({"paid_api_calls": row["paid_api_calls"]} if row.get("paid_api_calls") else {})}
 
 

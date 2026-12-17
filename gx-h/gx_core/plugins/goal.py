@@ -220,8 +220,13 @@ def for_start(ctx, requested, references, *, module_catalog=None, required_provi
         from ..capabilities import contract as capability_contract
         projected_outputs = capability_contract.project_manifest_outputs(method)
         output_types = capability_contract.manifest_output_object_types(method)
+        in_types, grouped_ot = capability_contract.project_input_object_types(method)
         descriptor = {"method": method.get("method_card"), "inputs": manifest.ordered_input_roles(method),
                       "outputs": projected_outputs, "limitations": method.get("limitations")}
+        if in_types:
+            descriptor["input_object_types"] = in_types
+        if grouped_ot is not None:
+            descriptor["grouped_item_object_type"] = grouped_ot
         if method.get("applicable_domain"):
             descriptor["applicable_domain"] = method["applicable_domain"]
         if module_catalog:

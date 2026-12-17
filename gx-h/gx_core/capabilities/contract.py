@@ -19,6 +19,8 @@ from . import manifest as manifest_mod
 # governance or prose annotations, never overwrite any of these keys.
 CONTRACT_RESERVED_KEYS: frozenset[str] = frozenset({
     "inputs",
+    "input_object_types",
+    "grouped_item_object_type",
     "outputs",
     "output_summary",
     "method",
@@ -290,6 +292,60 @@ def manifest_grouped_item_object_type(method_manifest: Mapping[str, Any]) -> str
     if isinstance(ot, str) and OBJECT_TYPE_RE.fullmatch(ot):
         return ot
     return None
+
+
+def project_input_object_types(method_or_row: Mapping[str, Any]) -> tuple[dict[str, str], str | None]:
+    """Derive minimal public input object_type projection from compiled slots or manifest.
+
+    Returns `(input_object_types, grouped_item_object_type)` containing ONLY declared semantic
+    types in declared input role order. Omits undeclared roles/cards and never leaks private
+    contract internals (`verifier`, `runtime_dependencies`, etc.).
+    """
+    if not isinstance(method_or_row, Mapping):
+        return {}, None
+    ordered_roles = [r for r in (method_or_row.get("inputs") or ()) if isinstance(r, str)]
+    in_types: dict[str, str] = {}
+    grouped_ot: str | None = None
+
+    slot_specs = method_or_row.get("input_slot_specs")
+    if isinstance(slot_specs, Sequence) and not isinstance(slot_specs, (str, bytes)):
+        for slot in slot_specs:
+            if not isinstance(slot, Mapping):
+                continue
+            role = slot.get("role")
+            ot = slot.get("object_type")
+            if isinstance(role, str) and isinstance(ot, str) and OBJECT_TYPE_RE.fullmatch(ot):
+                in_types[role] = ot
+    grouped = method_or_row.get("grouped_inputs")
+    if isinstance(grouped, Mapping):
+        got = grouped.get("item_object_type")
+        if isinstance(got, str) and OBJECT_TYPE_RE.fullmatch(got):
+            grouped_ot = got
+
+    if not in_types:
+        raw_in = manifest_input_object_types(method_or_row)
+        if raw_in:
+            for role in ordered_roles:
+                if role in raw_in:
+                    in_types[role] = raw_in[role]
+            for role, ot in raw_in.items():
+                if role not in in_types:
+                    in_types[role] = ot
+    if grouped_ot is None:
+        grouped_ot = manifest_grouped_item_object_type(method_or_row)
+
+    if not in_types:
+        pre = method_or_row.get("input_object_types")
+        if isinstance(pre, Mapping):
+            for role, ot in pre.items():
+                if isinstance(role, str) and isinstance(ot, str) and OBJECT_TYPE_RE.fullmatch(ot):
+                    in_types[role] = ot
+    if grouped_ot is None:
+        pre_g = method_or_row.get("grouped_item_object_type")
+        if isinstance(pre_g, str) and OBJECT_TYPE_RE.fullmatch(pre_g):
+            grouped_ot = pre_g
+
+    return in_types, grouped_ot
 
 
 def project_output_summary(

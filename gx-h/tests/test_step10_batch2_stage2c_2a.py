@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import ast
 import hashlib
 import json
 import os
@@ -543,6 +544,13 @@ class TestStage2C2aProjectDraftsAndTier2(unittest.TestCase):
             state, d_dual = ws["state"], ws["d_dual"]
             m_a = _write_json(ws["mat_dir"] / "q_a.json", {"value": 5})
             m_b = _write_json(ws["mat_dir"] / "q_b.json", {"value": 2})
+            # Ordinary scientific JSON containing keys that collide with platform control names (Codex R01 B1)!
+            m_tricky = _write_json(ws["mat_dir"] / "ordinary_tricky.json", {
+                "draft_ref": "chapter-3",
+                "project_drafts": 2,
+                "ref": "gxa_unrelated_user_field",
+                "value": 99,
+            })
 
             # Record table count BEFORE any revocation (must remain 0 new tables!)
             with closing(store.open_store(state / "gx.db")) as conn:
@@ -573,7 +581,7 @@ class TestStage2C2aProjectDraftsAndTier2(unittest.TestCase):
             # 2) Run sibling run_sib & open run_online (executes draft, reads context & artifact), PLUS seal run_sealed!
             spec_sib = _goal_spec(
                 objective=_PROJ_OBJECTIVE,
-                input_files=[{"path": str(m_a), "role": "a"}, {"path": str(m_b), "role": "b"}],
+                input_files=[{"path": str(m_a), "role": "a"}, {"path": str(m_b), "role": "b"}, {"path": str(m_tricky), "role": "ordinary"}],
                 project_drafts_entries=[d_dual],
             )
             spec_sealed = _goal_spec(
@@ -613,6 +621,21 @@ class TestStage2C2aProjectDraftsAndTier2(unittest.TestCase):
                 self.assertEqual([d["draft_id"] for d in ctx_sib["project_drafts"]], ["draft_dual_role"])
                 read_sib = s_sib.call(s_sib.lead, "gx_read_artifact", {"ref": r_sib["artifact_ref"]}, "c-sib-read")
                 self.assertEqual(read_sib["score"], 48)
+                # Codex R01 B1: ordinary JSON containing `draft_ref`, `project_drafts`, `ref` MUST succeed on first read,
+                # cached same-call_id reread, AND `_send_saved_turn` (both before and after revoking d_dual)!
+                ord_ref = s_sib.materials[2]
+                ord_expected = {"draft_ref": "chapter-3", "project_drafts": 2, "ref": "gxa_unrelated_user_field", "value": 99}
+                self.assertEqual(s_sib.call(s_sib.lead, "gx_read_artifact", {"ref": ord_ref}, "c-ord-read"), ord_expected)
+                self.assertEqual(s_sib.call(s_sib.lead, "gx_read_artifact", {"ref": ord_ref}, "c-ord-read"), ord_expected)
+                # Also verify an ordinary non-draft transform output whose JSON payload literally puts the revoked artifact ref in `ref`/`draft_ref`!
+                r_ord_xform = s_sib.call(s_sib.lead, python_transform.TOOL_NAME, {
+                    "inputs": [ord_ref],
+                    "code": f"import json\nopen(OUTPUT_PATH,'w').write(json.dumps({{'draft_ref':'chapter-3','project_drafts':2,'ref':{r_sib['artifact_ref']!r}}}))\n",
+                    "output_filename": "ord_payload.json",
+                }, "c-ord-xform")
+                ord_x_expected = {"draft_ref": "chapter-3", "project_drafts": 2, "ref": r_sib["artifact_ref"]}
+                self.assertEqual(s_sib.call(s_sib.lead, "gx_read_artifact", {"ref": r_ord_xform["artifact_ref"]}, "c-ord-x-read"), ord_x_expected)
+                self.assertEqual(s_sib.call(s_sib.lead, "gx_read_artifact", {"ref": r_ord_xform["artifact_ref"]}, "c-ord-x-read"), ord_x_expected)
 
                 # Queue `queued-revoked` BEFORE global revocation, THEN globally revoke via `bin/gx-p0 draft revoke`!
                 q_rev = coordinator.queue_start(s_sib.conn, "queued-revoked", spec_q_rev)
@@ -674,6 +697,18 @@ class TestStage2C2aProjectDraftsAndTier2(unittest.TestCase):
                     s_sib.call(s_sib.lead, "gx_read_artifact", {"ref": r_sib["artifact_ref"]}, "c-sib-read-fresh")
                 fresh_ctx = s_sib.call(s_sib.lead, "gx_task_context", {}, "c-sib-ctx-fresh")
                 self.assertNotIn("project_drafts", fresh_ctx)
+                # Codex R01 B1 post-revocation equivalence: ordinary JSON with control-named keys STILL succeeds across
+                # first read, cached same-call_id reread, and `_send_saved_turn` (NEVER confused with platform receipts)!
+                self.assertEqual(s_sib.call(s_sib.lead, "gx_read_artifact", {"ref": ord_ref}, "c-ord-read"), ord_expected)
+                self.assertEqual(s_sib.call(s_sib.lead, "gx_read_artifact", {"ref": r_ord_xform["artifact_ref"]}, "c-ord-x-read"), ord_x_expected)
+                self.assertEqual(s_sib.call(s_sib.lead, "gx_read_artifact", {"ref": r_ord_xform["artifact_ref"]}, "c-ord-x-read-new"), ord_x_expected)
+                with patch.object(s_sib.roots.delivery, "deliver", return_value={"ok": True, "turn_id": "turn-rec-1"}) as m_deliv, \
+                        patch.object(s_sib.roots.delivery, "_get", return_value={"state": "pending", "thread_id": s_sib.lead.thread}):
+                    s_sib.roots._send_saved_turn(lead_binding, s_sib.lead.turn, ["c-ord-read", "c-ord-x-read"], terminal=True)
+                    self.assertEqual(m_deliv.call_count, 1)
+                    delivered_text = m_deliv.call_args[0][1]
+                    self.assertIn("chapter-3", delivered_text)
+                    self.assertIn(r_sib["artifact_ref"], delivered_text)
 
                 # 7) Cold archive audit (`as_of = sealed_head_seq` + sealed `research_report.export`) MUST stay BYTE-IDENTICAL!
                 g_hist, _code_hist = project_drafts.verify_run_draft(
@@ -739,11 +774,57 @@ class TestStage2C2aProjectDraftsAndTier2(unittest.TestCase):
                 ).fetchone()[0]
                 self.assertEqual(xform_rows, 1, "Two concurrent connections with same operation_key must publish ONCE!")
 
-                # 2) Conflicting content on SAME operation_key -> IdempotencyConflict, still 1 row!
+                # 2) Conflicting content on SAME operation_key (including formal_metric_submission!) -> IdempotencyConflict, still 1 row!
                 with self.assertRaises(IdempotencyConflict):
                     sc.call(sc.lead, python_transform.TOOL_NAME, {**common_args, "output_filename": "other.json"}, "race-c3-conflict")
                 with self.assertRaises(IdempotencyConflict):
                     sc.call(sc.lead, python_transform.TOOL_NAME, {**common_args, "media_type": "text/plain"}, "race-c4-media")
+                # Codex R01 B3a: adding formal_metric_submission to an existing non-verified operation_key MUST conflict (NOT reuse unverified result!)
+                with self.assertRaises(IdempotencyConflict):
+                    sc.call(sc.lead, python_transform.TOOL_NAME, {
+                        **common_args,
+                        "formal_metric_submission": {"operator": "dummy", "operator_version": "1", "input_ref": sc.materials[0]},
+                    }, "race-c5-formal-added")
+                # Codex R01 B3a: prepare() cache-hit MUST still re-check _match_idempotent inside commit() transaction!
+                prep_hit = python_transform.prepare(
+                    sc.conn, run_id=sc.run_id, task_id=sc.lead.task_id, lease_id=sc.lead.lease_id,
+                    thread_id=sc.lead.thread, turn_id=sc.lead.turn, call_id="race-c6-intx-recheck",
+                    args=common_args,
+                )
+                self.assertTrue(prep_hit["reused"])
+                with self.assertRaises(IdempotencyConflict):
+                    python_transform.commit(sc.conn, {**prep_hit, "req_sig": {**prep_hit["req_sig"], "output_filename": "tampered.json"}})
+                # Codex R01 B3a: identical retry on a row WITH formal_metric_verification restores formal_metric_verification,
+                # while altering formal_metric_submission raises IdempotencyConflict!
+                fm_sub1 = {"operator": "demo_op", "operator_version": "demo/1", "input_ref": sc.materials[0]}
+                fm_sub2 = {"operator": "demo_op_v2", "operator_version": "demo/1", "input_ref": sc.materials[0]}
+                fm_verif = {"verified": True, "operator": "demo_op", "operator_version": "demo/1"}
+                with patch.object(python_transform, "_verify_formal_metric_submission", return_value=fm_verif):
+                    r_fm1 = sc.call(sc.lead, python_transform.TOOL_NAME, {
+                        "inputs": [sc.materials[0]],
+                        "code": "import json\nopen(OUTPUT_PATH,'w').write(json.dumps({'v':1}))\n",
+                        "output_filename": "fm_out.json",
+                        "operation_key": "op-fm-verify",
+                        "formal_metric_submission": fm_sub1,
+                    }, "call-fm-1")
+                    self.assertEqual(r_fm1.get("formal_metric_verification"), fm_verif)
+                    r_fm2 = sc.call(sc.lead, python_transform.TOOL_NAME, {
+                        "inputs": [sc.materials[0]],
+                        "code": "import json\nopen(OUTPUT_PATH,'w').write(json.dumps({'v':1}))\n",
+                        "output_filename": "fm_out.json",
+                        "operation_key": "op-fm-verify",
+                        "formal_metric_submission": fm_sub1,
+                    }, "call-fm-2")
+                    self.assertTrue(r_fm2.get("reused"))
+                    self.assertEqual(r_fm2.get("formal_metric_verification"), fm_verif)
+                    with self.assertRaises(IdempotencyConflict):
+                        sc.call(sc.lead, python_transform.TOOL_NAME, {
+                            "inputs": [sc.materials[0]],
+                            "code": "import json\nopen(OUTPUT_PATH,'w').write(json.dumps({'v':1}))\n",
+                            "output_filename": "fm_out.json",
+                            "operation_key": "op-fm-verify",
+                            "formal_metric_submission": fm_sub2,
+                        }, "call-fm-3-changed")
                 self.assertEqual(
                     sc.conn.execute("SELECT COUNT(*) FROM p0_derived_transforms WHERE run_id=? AND operation_key=?",
                                     (sc.run_id, "shared-conc-op-key")).fetchone()[0], 1
@@ -766,16 +847,45 @@ class TestStage2C2aProjectDraftsAndTier2(unittest.TestCase):
                 art_count_after = sc.conn.execute("SELECT COUNT(*) FROM artifacts WHERE run_id=?", (sc.run_id,)).fetchone()[0]
                 self.assertEqual(art_count_after, art_count_before)
 
-                # 4) Fail-closed AST `_script_pkg_digests` (T-2 & T-3)
+                # 4) Fail-closed 3-state AST `_script_pkg_digests` (Codex R01 B3b + Claude R01 §4):
+                #    `{}` verified pure stdlib (incl. benign `getattr`), `{k: sha}` verified installed/editable, `None` unverified!
                 empty_packs = {"pythonpaths": (), "providers": {}, "digest": "d" * 64}
-                self.assertEqual(python_transform._script_pkg_digests("import json, math\nx = math.sqrt(4)\n", empty_packs), {})
+                self.assertEqual(python_transform._script_pkg_digests("import json, math\nx = getattr(math, 'sqrt')(4)\n", empty_packs), {})
+                # Normal non-editable installed distribution (`pint`) AND editable distribution (`gx-bio-entity`) both produce real 64-hex digests!
+                pint_digs = python_transform._script_pkg_digests("import pint\n", empty_packs)
+                self.assertEqual(pint_digs, {"dist:Pint": pkg_digest.compute_distribution_digest("Pint")} if "dist:Pint" in (pint_digs or {}) else {"dist:pint": pkg_digest.compute_distribution_digest("pint")})
+                self.assertTrue(all(len(v) == 64 for v in pint_digs.values()))
                 bio_digs = python_transform._script_pkg_digests("import gx_bio_entity\n", empty_packs)
                 self.assertEqual(bio_digs.get("dist:gx-bio-entity"), pkg_digest.compute_distribution_digest("gx-bio-entity"))
-                dyn_digs = python_transform._script_pkg_digests("m = __import__('json')\n", empty_packs)
-                self.assertNotEqual(dyn_digs, {})
-                self.assertIn("__dynamic__", dyn_digs)
-                syn_digs = python_transform._script_pkg_digests("def broken(:\n", empty_packs)
-                self.assertNotEqual(syn_digs, {})
+                # Dynamic imports, syntax errors, `getattr(__builtins__, "__import__")`, and unreadable digests MUST return `None` (unverified)!
+                self.assertIsNone(python_transform._script_pkg_digests("m = __import__('json')\n", empty_packs))
+                self.assertIsNone(python_transform._script_pkg_digests("import importlib\n", empty_packs))
+                self.assertIsNone(python_transform._script_pkg_digests("getattr(__builtins__, '__import__')('json')\n", empty_packs))
+                self.assertIsNone(python_transform._script_pkg_digests("def broken(:\n", empty_packs))
+                with patch.object(pkg_digest, "compute_distribution_digest", return_value=None):
+                    self.assertIsNone(python_transform._script_pkg_digests("import gx_bio_entity\n", empty_packs))
+                # Unverified-dependency scripts STILL run cleanly one-shot (no task limits!), but NEVER silently reuse same operation_key!
+                dyn_code = "import json\nm = __import__('math')\nopen(OUTPUT_PATH,'w').write(json.dumps({'r': m.sqrt(9)}))\n"
+                r_dyn1 = sc.call(sc.lead, python_transform.TOOL_NAME, {
+                    "inputs": [sc.materials[0]], "code": dyn_code, "output_filename": "dyn1.json", "operation_key": "op-dyn-1",
+                }, "call-dyn-1")
+                self.assertFalse(r_dyn1.get("reused"))
+                with self.assertRaises(IdempotencyConflict):
+                    sc.call(sc.lead, python_transform.TOOL_NAME, {
+                        "inputs": [sc.materials[0]], "code": dyn_code, "output_filename": "dyn1.json", "operation_key": "op-dyn-1",
+                    }, "call-dyn-2-no-silent-reuse")
+                # Content change in a normal installed or editable package invalidates idempotency!
+                r_pkg1 = sc.call(sc.lead, python_transform.TOOL_NAME, {
+                    "inputs": [sc.materials[0]], "code": "import json, pint\nopen(OUTPUT_PATH,'w').write(json.dumps({'p': str(pint.UnitRegistry().meter)}))\n",
+                    "output_filename": "pkg_norm.json", "operation_key": "op-norm-pkg",
+                }, "call-norm-1")
+                self.assertFalse(r_pkg1.get("reused"))
+                with patch.object(pkg_digest, "compute_distribution_digest", return_value="f" * 64):
+                    with self.assertRaises(IdempotencyConflict):
+                        sc.call(sc.lead, python_transform.TOOL_NAME, {
+                            "inputs": [sc.materials[0]], "code": "import json, pint\nopen(OUTPUT_PATH,'w').write(json.dumps({'p': str(pint.UnitRegistry().meter)}))\n",
+                            "output_filename": "pkg_norm.json", "operation_key": "op-norm-pkg",
+                        }, "call-norm-2-changed")
 
                 # Simulated mid-run dependency mutation (start digest != end digest) -> ScopeDenied!
                 seq_digs = iter([{"dist:gx-bio-entity": "a" * 64}, {"dist:gx-bio-entity": "b" * 64}])
@@ -885,6 +995,67 @@ class TestStage2C2aProjectDraftsAndTier2(unittest.TestCase):
                 reasons_dual = {b["reason"] for b in rep_dual["blocking_reasons"]}
                 self.assertIn("multi_role_aliased_slot", reasons_dual)
                 self.assertIn("host_global_or_metadata_dependency", reasons_dual)
+
+                # Codex R01 B2 counterexamples:
+                # (a) `from __future__ import annotations` + multiline string `"""line1\nline2"""` MUST compile cleanly
+                #     AND preserve exact `'line1\nline2'` literal (NOT `'line1\n    line2'`) AND produce exact output!
+                b2_script = (
+                    "from __future__ import annotations\n"
+                    "from pathlib import Path\n"
+                    'x = Path(INPUT_PATH_BY_ROLE["signal"]).read_text()\n'
+                    'Path(OUTPUT_PATH).write_text(x + """line1\n'
+                    'line2""")\n'
+                )
+                b2_doc_body = {
+                    "schema": project_drafts.SCHEMA, "draft_id": "draft_future_multiline",
+                    "source_project": d_clean["source_project"], "source_run_id": d_clean["source_run_id"],
+                    "source_goal_version": d_clean["source_goal_version"], "source_closed_event": d_clean["source_closed_event"],
+                    "source_transform_id": d_clean["source_transform_id"], "source_artifact_ref": d_clean["source_artifact_ref"],
+                    "script_sha256": hashlib.sha256(b2_script.encode("utf-8")).hexdigest(),
+                    "declared_input_slots": [{"roles": ["signal"], "object_type": None}],
+                    "output_filename": "multiline_out.txt", "media_type": "text/plain",
+                }
+                b2_doc_body["source_identity_sha256"] = project_drafts.source_identity(b2_doc_body)
+                b2_doc = project_drafts.validate_draft({**b2_doc_body, "draft_sha256": ids.sha256_of_obj(b2_doc_body)})
+                b2_manifest = _write_json(td_path / "draft_b2_multiline.json", b2_doc)
+                with patch.object(project_drafts, "verify_grant", return_value=(b2_doc, b2_script)):
+                    rep_b2 = draft_promoter.promote_draft(conn, b2_manifest, td_path / "scaffold_b2_multiline")
+                self.assertEqual(rep_b2["status"], "SCAFFOLDED_1A")
+                gen_src = Path(rep_b2["spec_path"]).read_text(encoding="utf-8")
+                compile(gen_src, rep_b2["spec_path"], "exec")
+                gen_tree = ast.parse(gen_src)
+                run_fn = next(n for n in gen_tree.body if isinstance(n, ast.FunctionDef) and n.name == "_run_transform")
+                str_lits = [n.value for n in ast.walk(run_fn) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+                self.assertIn("line1\nline2", str_lits)
+                self.assertNotIn("line1\n    line2", str_lits)
+                # Compile via unmodified frozen thin_compiler & execute CLI to confirm runtime output exactness!
+                thin_compiler.compile_package(Path(rep_b2["spec_path"]), td_path / "compiled_b2_pkg")
+                sig_in = td_path / "sig_in.txt"
+                sig_in.write_text("HDR:", encoding="utf-8")
+                b2_run_out = td_path / "b2_cli_out"
+                p_b2 = subprocess.run(
+                    [sys.executable, "-I", "-B", rep_b2["spec_path"], "--signal", str(sig_in), "--out", str(b2_run_out)],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(p_b2.returncode, 0, p_b2.stderr)
+                self.assertEqual((b2_run_out / "multiline_out.txt").read_text(encoding="utf-8"), "HDR:line1\nline2")
+
+                # (b) `from os import getenv as env` MUST be rejected into MANUAL_ADAPTER_REQUIRED!
+                audit_env = draft_promoter.analyze_draft_script(
+                    "from os import getenv as env\n"
+                    "open(OUTPUT_PATH, 'w').write(open(INPUT_PATH_BY_ROLE['signal']).read() + str(env('HOME')))\n",
+                    [{"roles": ["signal"], "object_type": None}],
+                )
+                self.assertFalse(audit_env["clean"])
+                self.assertTrue(any(b["symbol"] == "os.getenv" for b in audit_env["blocking_reasons"]), audit_env)
+
+                # (c) Input role named `out` (collides with `--out`) MUST be rejected into MANUAL_ADAPTER_REQUIRED!
+                audit_out_role = draft_promoter.analyze_draft_script(
+                    "open(OUTPUT_PATH, 'w').write(open(INPUT_PATH_BY_ROLE['out']).read())\n",
+                    [{"roles": ["out"], "object_type": None}],
+                )
+                self.assertFalse(audit_out_role["clean"])
+                self.assertTrue(any(b["reason"] == "cli_option_name_collision_with_out" for b in audit_out_role["blocking_reasons"]), audit_out_role)
 
             # 3) Four-Zero, zero-parallel-runtime, and Claude 2C.2b R02 §6 cumulative gx_core budget gate!
             self.assertEqual(contracts.contract_digest()["__combined__"], EXPECTED_CONTRACT_DIGEST)

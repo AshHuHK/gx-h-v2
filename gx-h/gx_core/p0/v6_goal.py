@@ -250,9 +250,8 @@ def start(conn, spec, *, run_key, current):
     if "prospective_opening" in spec:
         from . import v6_prospective
         v6_prospective.validate_opening(spec, public)
-    inputs = {"p0": True, "mode": "goal", "p0_spec": {**spec, **({"project_drafts": draft_grants} if draft_grants is not None else {})}, "capability_catalog": public}
-    if draft_grants is not None:
-        inputs["project_drafts"] = draft_grants
+    draft_extra = {"project_drafts": draft_grants} if draft_grants is not None else {}
+    inputs = {"p0": True, "mode": "goal", "p0_spec": {**spec, **draft_extra}, "capability_catalog": public, **draft_extra}
     if harness_policy.enabled(spec):
         inputs["harness_policy"] = spec["harness_policy"]
     if spec.get("harness_policy") == harness_policy.VERSION and method_scope is not None:

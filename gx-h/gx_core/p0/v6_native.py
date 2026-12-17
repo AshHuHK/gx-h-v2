@@ -949,7 +949,7 @@ def record_call(conn, p):
 def _replay_saved(roots, tool, receipt, turn, request_sha):
     res = saved_result(receipt, turn, request_sha)
     from . import project_drafts
-    project_drafts.check_live_receipt(roots.conn, roots.run_id, res)
+    project_drafts.check_live_receipt(roots.conn, roots.run_id, tool, res)
     return res
 
 

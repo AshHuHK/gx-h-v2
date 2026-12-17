@@ -921,31 +921,34 @@ def _allowed_input_refs(conn, task, lease_id: str, thread_id: str, turn_id: str,
     return refs
 
 
-def _script_pkg_digests(code: str, domain_packs: dict[str, Any]) -> dict[str, str]:
-    """Fail-closed reader fingerprints (outside tx); `{}` iff AST proves zero third-party/dynamic imports."""
+def _script_pkg_digests(code: str, domain_packs: dict[str, Any]) -> dict[str, str] | None:
+    """Fail-closed reader fingerprints (outside tx): `{}` pure stdlib, `{k: sha}` verified, `None` unverified."""
     from ..capabilities import pkg_digest
     stdlib, dyn = sys.stdlib_module_names | {"builtins"}, frozenset({"__import__", "importlib", "exec", "eval", "compile", "runpy", "pkgutil"})
-    mods, dynamic = set(), False
     try:
         nodes = list(ast.walk(ast.parse(code)))
     except SyntaxError:
-        nodes, dynamic = (), True
+        return None
+    mods: set[str] = set()
     for n in nodes:
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "getattr" and len(n.args) >= 2 and isinstance(n.args[1], ast.Constant) and n.args[1].value in dyn:
+            return None
         tops = [a.name.split(".", 1)[0] for a in n.names] if isinstance(n, ast.Import) else ([n.module.split(".", 1)[0]] if isinstance(n, ast.ImportFrom) and n.module else ())
-        dynamic = dynamic or any(t in dyn for t in tops) or (isinstance(n, ast.Name) and n.id in dyn) or (isinstance(n, ast.Attribute) and n.attr in dyn)
-        mods.update(t for t in tops if t not in stdlib and t not in dyn)
-    if not mods and not dynamic:
+        if any(t in dyn for t in tops) or (isinstance(n, ast.Name) and n.id in dyn) or (isinstance(n, ast.Attribute) and n.attr in dyn):
+            return None
+        mods.update(t for t in tops if t not in stdlib)
+    if not mods:
         return {}
     digests, pkg_map = {}, _im.packages_distributions()
     for mod in sorted(mods):
         if dists := sorted(set(pkg_map.get(mod) or ())):
-            digests.update({f"dist:{d}": pkg_digest.compute_distribution_digest(d) or "unreadable" for d in dists})
+            entries = [(f"dist:{d}", pkg_digest.compute_distribution_digest(d)) for d in dists]
         else:
             pairs = [p for base in (domain_packs.get("pythonpaths") or ()) for p in (pkg_digest._walk_tree(os.path.join(base, mod), mod + "/") if os.path.isdir(os.path.join(base, mod)) else ([(f"{mod}.py", os.path.join(base, f"{mod}.py"))] if os.path.isfile(os.path.join(base, f"{mod}.py")) else []))]
-            digests[f"pack:{mod}"] = (pkg_digest.hash_file_pairs(pairs) if pairs else pkg_digest.compute_distribution_digest(mod)) or f"unmapped:{domain_packs.get('digest', '')}"
-    if dynamic:
-        digests["__dynamic__"] = str(domain_packs.get("digest") or "1")
-        digests.update({f"dist:{n}": pkg_digest.compute_distribution_digest(n) or "unreadable" for dist in _im.distributions() if (n := (dist.metadata.get("Name") or "").strip()) and '"editable": true' in (dist.read_text("direct_url.json") or "")})
+            entries = [(f"pack:{mod}", pkg_digest.hash_file_pairs(pairs) if pairs else pkg_digest.compute_distribution_digest(mod))]
+        if any(not sha for _, sha in entries):
+            return None
+        digests.update(entries)
     return digests
 
 def _bind_draft_inputs(slots, input_refs, input_roles, input_object_types):
@@ -965,16 +968,20 @@ def _bind_draft_inputs(slots, input_refs, input_roles, input_object_types):
             raise SchemaInvalid(f"Slot {i} requires object_type {slot['object_type']!r}", details={"field": "inputs", "slot": i})
     return ordered, {r: {"index": i, "artifact_ref": ordered[i]} for i, s in enumerate(slots) for r in s["roles"]}
 
+_SIG_KEYS = ("parent_artifact_refs", "reuse_code_from", "draft_ref", "draft_sha256", "script_sha256", "output_filename", "media_type", "input_roles", "object_type", "reader_package_digests", "formal_metric_submission_sha256")
+
 def _match_idempotent(conn, run_id: str, scope: str, op_key: str, req_sig: dict[str, Any]) -> dict[str, Any] | None:
     row = conn.execute("SELECT t.*, a.provenance_json FROM p0_derived_transforms t JOIN artifacts a ON a.artifact_ref=t.artifact_ref WHERE t.run_id=? AND t.scope=? AND t.operation_key=? LIMIT 1", (run_id, scope, op_key)).fetchone()
     if row is None:
         return None
     prov = json.loads(row["provenance_json"]) if row["provenance_json"] else {}
-    sig = {"parent_artifact_refs": json.loads(row["parent_refs_json"]), "reuse_code_from": prov.get("reuse_code_from"), "draft_ref": prov.get("draft_ref"), "draft_sha256": prov.get("draft_sha256"), "script_sha256": row["script_sha256"], "output_filename": row["output_filename"], "media_type": row["media_type"], "input_roles": prov.get("input_roles") or {}, "output_object_type": prov.get("object_type"), "reader_package_digests": prov.get("reader_package_digests") or {}}
-    if sig != req_sig:
-        raise IdempotencyConflict("operation_key was already used for a different gx_python_transform request", details={"operation_key": op_key})
+    raw_pkg = prov.get("reader_package_digests", {})
+    row_view = {**prov, "parent_artifact_refs": json.loads(row["parent_refs_json"]), "script_sha256": row["script_sha256"], "output_filename": row["output_filename"], "media_type": row["media_type"], "input_roles": prov.get("input_roles") or {}, "reader_package_digests": raw_pkg if isinstance(raw_pkg, dict) else None}
+    sig = {k: row_view.get(k) for k in _SIG_KEYS}
+    if sig["reader_package_digests"] is None or req_sig["reader_package_digests"] is None or sig != req_sig:
+        raise IdempotencyConflict("operation_key was already used for a different or unverifiable gx_python_transform request", details={"operation_key": op_key})
     src = {k: prov[k] for k in ("reuse_code_from", "draft_ref", "draft_sha256", "source_identity_sha256") if prov.get(k)}
-    return {"transform_id": row["transform_id"], "artifact_ref": row["artifact_ref"], "sha256": row["artifact_sha256"], "bytes": row["bytes"], "media_type": row["media_type"], "output_filename": row["output_filename"], "artifact_class": ARTIFACT_CLASS, "kind": ARTIFACT_KIND, "parent_artifact_refs": sig["parent_artifact_refs"], "parent_sha256s": json.loads(row["parent_sha256s_json"]), "script_sha256": row["script_sha256"], **({"input_roles": sig["input_roles"]} if sig["input_roles"] else {}), **({"object_type": sig["output_object_type"]} if sig["output_object_type"] else {}), **src, "reused": True}
+    return {"transform_id": row["transform_id"], "artifact_ref": row["artifact_ref"], "sha256": row["artifact_sha256"], "bytes": row["bytes"], "media_type": row["media_type"], "output_filename": row["output_filename"], "artifact_class": ARTIFACT_CLASS, "kind": ARTIFACT_KIND, "parent_artifact_refs": sig["parent_artifact_refs"], "parent_sha256s": json.loads(row["parent_sha256s_json"]), "script_sha256": row["script_sha256"], **({"input_roles": sig["input_roles"]} if sig["input_roles"] else {}), **({"object_type": sig["object_type"]} if sig["object_type"] else {}), **({"formal_metric_verification": prov["formal_metric_verification"]} if prov.get("formal_metric_verification") else {}), **src, "reused": True}
 
 
 def prepare(
@@ -1061,9 +1068,10 @@ def prepare(
     else:
         code = args["code"]
     script_sha, pkg_start = hashlib.sha256(code.encode("utf-8")).hexdigest(), _script_pkg_digests(code, domain_packs)
-    req_sig = {"parent_artifact_refs": input_refs, "reuse_code_from": method_ref, "draft_ref": draft_ref, "draft_sha256": source.get("draft_sha256"), "script_sha256": script_sha, "output_filename": output_filename, "media_type": media_type, "input_roles": input_roles, "output_object_type": output_object_type, "reader_package_digests": pkg_start}
-    if op_key and (hit := _match_idempotent(conn, run_id, scope, op_key, req_sig)) is not None:
-        return {"reused": True, "run_id": run_id, "scope": scope, "operation_key": op_key, "draft_ref": draft_ref, "draft_sha256": source.get("draft_sha256"), "req_sig": req_sig, "result": hit}
+    formal_sub_sha = ids.sha256_of_obj(args["formal_metric_submission"]) if args.get("formal_metric_submission") is not None else None
+    req_sig = {"parent_artifact_refs": input_refs, "reuse_code_from": method_ref, "draft_ref": draft_ref, "draft_sha256": source.get("draft_sha256"), "script_sha256": script_sha, "output_filename": output_filename, "media_type": media_type, "input_roles": input_roles, "object_type": output_object_type, "reader_package_digests": pkg_start, "formal_metric_submission_sha256": formal_sub_sha}
+    if op_key and _match_idempotent(conn, run_id, scope, op_key, req_sig) is not None:
+        return {"reused": True, "run_id": run_id, "scope": scope, "operation_key": op_key, "draft_ref": draft_ref, "draft_sha256": source.get("draft_sha256"), "req_sig": req_sig}
 
     assets = ArtifactService(conn)
     staged_meta = []
@@ -1258,7 +1266,7 @@ def prepare(
             parent_sha256s=parent_sha256s,
             providers=domain_packs["providers"],
         )
-    if _script_pkg_digests(code, domain_packs) != pkg_start:
+    if pkg_start is not None and _script_pkg_digests(code, domain_packs) != pkg_start:
         raise ScopeDenied("Script dependency content changed during transform execution", details={"reason": "transform_dependency_mutated"})
 
     return {
@@ -1284,7 +1292,6 @@ def prepare(
         "input_roles": input_roles,
         "output_object_type": output_object_type,
         "domain_packs_digest": domain_packs["digest"],
-        "reader_package_digests": pkg_start,
         "req_sig": req_sig,
         "script_sha256": script_sha,
         **source,
@@ -1297,15 +1304,14 @@ def prepare(
 
 def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
     """Persist the derived_transform artifact and provenance inside the native receipt transaction."""
-    run_id = prepared["run_id"]
+    run_id, scope = prepared["run_id"], prepared["scope"]
     if prepared.get("draft_ref"):
         from . import project_drafts
         project_drafts.verify_run_draft(conn, run_id, prepared["draft_ref"], expected_sha256=prepared.get("draft_sha256"))
-    if prepared.get("reused"):
-        return prepared["result"]
-    scope = prepared["scope"]
     if prepared.get("operation_key") and (hit := _match_idempotent(conn, run_id, scope, prepared["operation_key"], prepared["req_sig"])) is not None:
         return hit
+    if prepared.get("reused"):
+        raise IdempotencyConflict("Cached transform record disappeared before commit", details={"operation_key": prepared.get("operation_key")})
     actor_kind = prepared.get("actor_kind") or "root"
     eff_thread = prepared.get("actor_thread_id") or prepared["thread_id"]
     eff_turn = prepared.get("actor_turn_id") or prepared["turn_id"]
@@ -1335,7 +1341,8 @@ def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
         **({"input_roles": prepared["input_roles"]} if prepared.get("input_roles") else {}),
         **({"object_type": prepared["output_object_type"]} if prepared.get("output_object_type") else {}),
         **({"domain_packs_digest": prepared["domain_packs_digest"]} if prepared.get("domain_packs_digest") else {}),
-        **({"reader_package_digests": prepared["reader_package_digests"]} if prepared.get("reader_package_digests") else {}),
+        **({"reader_package_digests": "unverified" if rpd is None else rpd} if (rpd := prepared["req_sig"]["reader_package_digests"]) is None or rpd else {}),
+        **({"formal_metric_submission_sha256": fss} if (fss := prepared["req_sig"]["formal_metric_submission_sha256"]) else {}),
         "script_sha256": prepared["script_sha256"],
         **source,
         "output_filename": prepared["output_filename"],

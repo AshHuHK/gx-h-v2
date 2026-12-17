@@ -2390,7 +2390,7 @@ class Roots:
             if saved:
                 from . import project_drafts
                 res = json.loads(saved[0])
-                project_drafts.check_live_receipt(self.conn, self.run_id, res, call_key=(thread, turn, call_id))
+                project_drafts.check_live_receipt(self.conn, self.run_id, None, res, call_key=(thread, turn, call_id))
                 receipts.append({"call_id":call_id, "result":res})
         target = "start" if terminal else "steer"
         # Older lease handoffs stored bare failed call IDs. Retain their original
@@ -3078,9 +3078,8 @@ class Roots:
                     if tool == "gx_read_artifact":
                         self._artifact_access(row, args["ref"])
                     cached = json.loads(receipt["result_json"])
-                    if tool in ("gx_task_context", "gx_read_artifact"):
-                        from . import project_drafts
-                        project_drafts.check_live_receipt(self.conn, self.run_id, cached, artifact_ref=args.get("ref") if tool == "gx_read_artifact" else None)
+                    from . import project_drafts
+                    project_drafts.check_live_receipt(self.conn, self.run_id, tool, cached, artifact_ref=args.get("ref") if tool == "gx_read_artifact" else None)
                     return cached
                 self.heartbeats.observed(tid, turn)
                 from . import research_handoff
@@ -3330,9 +3329,8 @@ class Roots:
             result, inline_json = self._artifact_body(allowed, ref, offset)
             from .v6_goal import _is_json_artifact
             paged_index = offset is None and not inline_json and _is_json_artifact(allowed)
-        if isinstance(ref, str) and ref:
-            from . import project_drafts
-            project_drafts.check_live_receipt(self.conn, self.run_id, None, artifact_ref=ref)
+        from . import project_drafts
+        project_drafts.check_live_receipt(self.conn, self.run_id, "gx_read_artifact", None, artifact_ref=ref)
         if cite_inputs and not compute.is_analysis_data(self.conn, ref):
             # An input index grants the same structural references whichever view was delivered.
             cited = ArtifactService(self.conn).read_json(ref) if paged_index else result

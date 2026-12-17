@@ -104,18 +104,18 @@ def admit_grants(conn, spec: dict[str, Any], *, base: Path | None = None, verify
     out, seen = [], set()
     for e in entries:
         if isinstance(e, dict) and e.get("schema") == SCHEMA:
-            doc = validate_draft(e, expected_sha256=e.get("draft_sha256"))
+            raw_doc, exp_sha = e, e.get("draft_sha256")
         elif isinstance(e, dict) and set(e) == {"path", "sha256"} and isinstance(e["path"], str) and isinstance(e["sha256"], str) and _HEX64.fullmatch(e["sha256"]):
             p = ((base / e["path"]) if base is not None else Path(e["path"])).resolve()
             if service._forbidden(p) is not None or not p.is_file():
                 raise SchemaInvalid("Project draft path is outside allowed scope or missing")
             try:
-                raw_doc = json.loads(p.read_text(encoding="utf-8"))
+                raw_doc, exp_sha = json.loads(p.read_text(encoding="utf-8")), e["sha256"]
             except ValueError as exc:
                 raise SchemaInvalid(f"Invalid project draft JSON: {exc}") from exc
-            doc = validate_draft(raw_doc, expected_sha256=e["sha256"])
         else:
             raise SchemaInvalid("project_drafts entries must be {path, sha256} or canonical draft manifests")
+        doc = validate_draft(raw_doc, expected_sha256=exp_sha)
         if doc["draft_id"] in seen:
             raise SchemaInvalid(f"Duplicate draft_id {doc['draft_id']!r} in project_drafts")
         seen.add(doc["draft_id"])
@@ -138,19 +138,19 @@ def verify_run_draft(conn, run_id: str, draft_id: str, *, expected_sha256: str |
 def live_summaries(conn, run_id: str) -> list[dict[str, Any]]:
     return [{k: g[k] for k in _SUMMARY_KEYS if k in g} for g in run_grants(conn, run_id)[1] if not is_revoked(conn, g["source_identity_sha256"], run_id)]
 
-def check_live_receipt(conn, run_id: str, result: Any, *, artifact_ref: str | None = None, call_key: tuple[str, str, str] | None = None) -> None:
+def check_live_receipt(conn, run_id: str, tool: str | None, result: Any, *, artifact_ref: str | None = None, call_key: tuple[str, str, str] | None = None) -> None:
     if not run_grants(conn, run_id)[1]:
         return
-    if isinstance(result, dict):
-        if result.get("draft_ref"):
-            verify_run_draft(conn, run_id, result["draft_ref"], expected_sha256=result.get("draft_sha256"))
-        if any(isinstance(i, dict) and i.get("source_identity_sha256") and is_revoked(conn, i["source_identity_sha256"], run_id) for i in (result.get("project_drafts") or ())):
+    if tool is None and call_key is not None and (nc := conn.execute("SELECT json_extract(request_json,'$.tool'), json_extract(request_json,'$.arguments.ref') FROM p0_v6_native_calls WHERE thread_id=? AND turn_id=? AND call_id=?", call_key).fetchone()):
+        tool, artifact_ref = nc[0], artifact_ref or nc[1]
+    if tool == "gx_python_transform" and isinstance(result, dict) and result.get("draft_ref"):
+        verify_run_draft(conn, run_id, result["draft_ref"], expected_sha256=result.get("draft_sha256"))
+    elif tool == "gx_task_context" and isinstance(result, dict) and isinstance(result.get("project_drafts"), list):
+        if any(isinstance(i, dict) and i.get("source_identity_sha256") and is_revoked(conn, i["source_identity_sha256"], run_id) for i in result["project_drafts"]):
             raise ScopeDenied("Cached context references a revoked project draft", details={"reason": "project_draft_revoked"})
-    ref = artifact_ref or ((result.get("ref") or result.get("artifact_ref")) if isinstance(result, dict) and "transform_id" not in result else None)
-    if not ref and call_key is not None and (nc := conn.execute("SELECT json_extract(request_json,'$.arguments.ref') FROM p0_v6_native_calls WHERE thread_id=? AND turn_id=? AND call_id=?", call_key).fetchone()):
-        ref = nc[0]
-    if isinstance(ref, str) and ref and (row := conn.execute("SELECT json_extract(provenance_json,'$.source_identity_sha256') FROM artifacts WHERE run_id=? AND artifact_ref=?", (run_id, ref)).fetchone()) and row[0] and is_revoked(conn, row[0], run_id):
-        raise ScopeDenied("Read belongs to a revoked project draft", details={"reason": "project_draft_revoked"})
+    elif tool == "gx_read_artifact" and isinstance(artifact_ref, str) and artifact_ref:
+        if (row := conn.execute("SELECT json_extract(provenance_json,'$.source_identity_sha256') FROM artifacts WHERE run_id=? AND artifact_ref=?", (run_id, artifact_ref)).fetchone()) and row[0] and is_revoked(conn, row[0], run_id):
+            raise ScopeDenied("Read belongs to a revoked project draft", details={"reason": "project_draft_revoked"})
 
 def add_command(commands) -> None:
     actions = commands.add_parser("draft", help="Export or revoke workspace project transform drafts").add_subparsers(dest="action", required=True)

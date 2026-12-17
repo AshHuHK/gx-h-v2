@@ -31,7 +31,172 @@ MAX_SUMMARY_BYTES = 1536
 
 
 def _byte_size(obj: Any) -> int:
-    return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+    return len(ids.canonical_json(obj).encode("utf-8"))
+
+
+def _entry_only_summary(summary: dict[str, Any], *, omitted_count: int = 0) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        k: summary[k]
+        for k in ("scope", "counts", "entries", "folding_non_blocking")
+        if k in summary
+    }
+    if omitted_count > 0:
+        out["truncated"] = True
+        out["omitted_count"] = omitted_count
+    return out
+
+
+def _shrink_entries_prose(entries: dict[str, Any]) -> dict[str, str]:
+    short: dict[str, str] = {}
+    for k, v in entries.items():
+        s = str(v or "")
+        head = s.split("(", 1)[0].split(";", 1)[0].strip()
+        short[k] = head or s[:32]
+    return short
+
+
+def _compact_card_prose(card: dict[str, Any], limit: int | None) -> bool:
+    """Shorten optional descriptive prose on a card without ever truncating its `ref`."""
+    changed = False
+    for field in ("purpose", "title", "note"):
+        val = card.get(field)
+        if not isinstance(val, str):
+            continue
+        if limit is None:
+            card.pop(field, None)
+            changed = True
+        elif len(val) > limit:
+            card[field] = val[: max(1, limit - 1)].rstrip() + "…"
+            changed = True
+    return changed
+
+
+def fit_summary_to_budget(
+    summary: dict[str, Any],
+    max_bytes: int = MAX_SUMMARY_BYTES,
+) -> dict[str, Any]:
+    """Fit a capability summary strictly within `max_bytes` using canonical_json UTF-8 bytes.
+
+    Degradation order (never truncates `ref`):
+      1. Shrink optional prose fields (`purpose`, `title`, `note`) -> drop prose.
+      2. Drop tail cards by existing score order (all the way to 0 if required, never early-breaking),
+         recording `truncated: true` and `omitted_count` directly on the truncated container.
+      3. Fold to `entry_only` when 0 cards fit within budget.
+      4. Compact verbose `entries` prose if even `entry_only` exceeds tight `max_bytes`.
+    """
+    from copy import deepcopy
+
+    out = deepcopy(summary)
+    if _byte_size(out) <= max_bytes:
+        return out
+
+    is_unified = isinstance(out.get("discovery"), dict) and isinstance(out["discovery"].get("cards"), list)
+    if is_unified:
+        container = out["discovery"]
+        cards: list[dict[str, Any]] = container["cards"]
+        omitted = int(container.get("omitted_count") or 0)
+        # Stage 1: shrink optional prose only (never touch `ref`)
+        for prose_limit in (40, 20, None):
+            if _byte_size(out) <= max_bytes:
+                return out
+            changed = False
+            for card in cards:
+                if isinstance(card, dict) and _compact_card_prose(card, prose_limit):
+                    changed = True
+            if changed and _byte_size(out) <= max_bytes:
+                return out
+        # Stage 2: drop tail cards in reverse score order, then trim changed_items tail
+        while _byte_size(out) > max_bytes:
+            if cards:
+                cards.pop()
+                omitted += 1
+                container["truncated"] = True
+                container["omitted_count"] = omitted
+                if not cards:
+                    break
+            elif isinstance(out.get("changed_items"), list) and out["changed_items"]:
+                out["changed_items"].pop()
+                if not out["changed_items"]:
+                    out.pop("changed_items", None)
+            else:
+                break
+        if _byte_size(out) <= max_bytes and cards:
+            return out
+        # Stage 3: fold cleanly to entry_only (never leave an empty cards=[] masquerading as full_cards)
+        total_omitted = omitted + len(cards)
+        out = _entry_only_summary(out, omitted_count=total_omitted)
+    else:
+        omitted = int(out.get("omitted_count") or 0)
+        list_keys = ("top_ready_methods", "needs_exact_provider", "top_skills", "compatible_recipes", "top_modules")
+        # Stage 1: shrink optional prose only (never touch `ref`)
+        for prose_limit in (40, 20, None):
+            if _byte_size(out) <= max_bytes:
+                return out
+            changed = False
+            for key in list_keys:
+                for card in out.get(key) or ():
+                    if isinstance(card, dict) and _compact_card_prose(card, prose_limit):
+                        changed = True
+            if changed and _byte_size(out) <= max_bytes:
+                return out
+        # Stage 2: drop tail cards all the way to 0 (no early break while still over budget!)
+        def _total_cards() -> int:
+            return sum(len(out.get(k) or ()) for k in list_keys if isinstance(out.get(k), list))
+
+        while _byte_size(out) > max_bytes:
+            if len(out.get("top_ready_methods") or ()) > 3:
+                out["top_ready_methods"].pop()
+                omitted += 1
+            elif len(out.get("top_skills") or ()) > 1:
+                out["top_skills"].pop()
+                omitted += 1
+            elif len(out.get("compatible_recipes") or ()) > 1:
+                out["compatible_recipes"].pop()
+                omitted += 1
+            elif len(out.get("needs_exact_provider") or ()) > 1:
+                out["needs_exact_provider"].pop()
+                omitted += 1
+            elif len(out.get("top_modules") or ()) > 1:
+                out["top_modules"].pop()
+                omitted += 1
+            elif isinstance(out.get("changed_items"), list) and out["changed_items"]:
+                out["changed_items"].pop()
+                if not out["changed_items"]:
+                    out.pop("changed_items", None)
+            elif out.get("top_skills"):
+                out["top_skills"].pop()
+                omitted += 1
+            elif out.get("compatible_recipes"):
+                out["compatible_recipes"].pop()
+                omitted += 1
+            elif out.get("needs_exact_provider"):
+                out["needs_exact_provider"].pop()
+                omitted += 1
+            elif out.get("top_modules"):
+                out["top_modules"].pop()
+                omitted += 1
+            elif out.get("top_ready_methods"):
+                out["top_ready_methods"].pop()
+                omitted += 1
+            else:
+                break
+            if omitted > 0:
+                out["truncated"] = True
+                out["omitted_count"] = omitted
+        if _byte_size(out) <= max_bytes and _total_cards() > 0:
+            return out
+        # Stage 3: fold cleanly to entry_only
+        out = _entry_only_summary(out, omitted_count=omitted + _total_cards())
+
+    if _byte_size(out) <= max_bytes:
+        return out
+    # Stage 4: compact verbose entries prose while preserving tool names
+    if isinstance(out.get("entries"), dict) and out["entries"]:
+        out["entries"] = _shrink_entries_prose(out["entries"])
+    if _byte_size(out) > max_bytes:
+        out.pop("truncated", None)
+        out.pop("omitted_count", None)
+    return out
 
 
 def _goal_text(brief: dict[str, Any], *, focus_text: str = "") -> str:
@@ -676,18 +841,5 @@ def build_summary(
         "folding_non_blocking": True,
     }
 
-    # Guarantee compact size <= MAX_SUMMARY_BYTES (~1-1.5 KB)
-    while _byte_size(summary) > MAX_SUMMARY_BYTES:
-        if len(summary["top_ready_methods"]) > 3:
-            summary["top_ready_methods"].pop()
-        elif len(summary["top_skills"]) > 1:
-            summary["top_skills"].pop()
-        elif len(summary["compatible_recipes"]) > 1:
-            summary["compatible_recipes"].pop()
-        elif summary.get("changed_items") and len(summary["changed_items"]) > 1:
-            summary["changed_items"].pop()
-        elif len(summary["top_ready_methods"]) > 1:
-            summary["top_ready_methods"].pop()
-        else:
-            break
-    return summary
+    # Guarantee compact size <= MAX_SUMMARY_BYTES (~1.5 KB) using canonical_json UTF-8 bytes.
+    return fit_summary_to_budget(summary, MAX_SUMMARY_BYTES)

@@ -1119,6 +1119,136 @@ class Step10Batch2Stage2BTests(unittest.TestCase):
                 self.assertIn("substantive_counterevidence", pkt_tight)
                 self.assertLessEqual(v62_lead.measure_discovery_budget(pkt_tight)["combined_bytes"], capability_summary.MAX_SUMMARY_BYTES)
 
+                # Codex R02 #1: unified 1,536 B discovery cap MUST hold across ALL 5 summary shapes
+                # (missing/None, empty {}, entry_only, normal legacy cards, A3 unified cards)
+                # on BOTH fast path (65536) AND paginated path (4096)!
+                static_doc = json.loads((HARNESS_ROOT / "config" / "static_catalog_index.json").read_text(encoding="utf-8"))
+                real_mods = [
+                    v62_catalog._module_summary(row["declaration"])
+                    for row in static_doc.get("research_modules", [])
+                    if isinstance(row, dict)
+                    and str(row.get("version")) == "1"
+                    and "deep" in ((row.get("declaration") or {}).get("efforts") or ())
+                    and not (row.get("declaration") or {}).get("method_profiles")
+                ]
+                self.assertGreater(v62_lead._size(real_mods), capability_summary.MAX_SUMMARY_BYTES)
+                legacy_cs_5 = {
+                    "scope": "run",
+                    "counts": {"authorized": 2},
+                    "top_ready_methods": [{"ref": "calc-0@1", "entry": "add_node", "cost": "local_cpu"}],
+                    "top_skills": [],
+                    "compatible_recipes": [],
+                    "entries": {"compute": "add_node"},
+                    "folding_non_blocking": True,
+                }
+                entry_only_cs_5 = {
+                    "scope": "run",
+                    "counts": {"authorized": 2},
+                    "entries": {"compute": "add_node"},
+                    "folding_non_blocking": True,
+                }
+                a3_cs_5 = {
+                    "scope": "run",
+                    "counts": {"authorized": 2, "modules": len(real_mods)},
+                    "discovery": {
+                        "cards": [
+                            {"kind": "method", "ref": "calc-0@1", "entry": "add_node", "mat": "matched"},
+                            {"kind": "module", "ref": f"{real_mods[0]['module_id']}@{real_mods[0]['version']}", "entry": "gx_open_module", "mat": "matched"},
+                        ],
+                    },
+                    "entries": {"compute": "add_node", "modules": "gx_open_module"},
+                    "folding_non_blocking": True,
+                }
+                five_shapes = [
+                    ("no_summary", None),
+                    ("empty_summary", {}),
+                    ("entry_only", entry_only_cs_5),
+                    ("legacy_cards", legacy_cs_5),
+                    ("a3_unified", a3_cs_5),
+                ]
+                for shape_name, cs_val in five_shapes:
+                    for limit_val, goal_len in ((65536, 4900), (4096, 4900)):
+                        b_mod = {
+                            "scope": "run",
+                            "run_id": s.run_id,
+                            "head": 1,
+                            "research_effort": "deep",
+                            "goal_version": 1,
+                            "goal": "G" * goal_len,
+                            "budget": {},
+                            "trigger": {"since_cursor": 0, "through_cursor": 15},
+                            "evidence_refs": [],
+                            "module_catalog": deepcopy(real_mods),
+                            "module_catalog_available": True,
+                        }
+                        if cs_val is not None:
+                            b_mod["capability_summary"] = deepcopy(cs_val)
+                        with store.transaction(s.conn):
+                            full_m, pkt_m = v62_lead.deliver(s.conn, b_mod, limit_val)
+                        mb = v62_lead.measure_discovery_budget(pkt_m)
+                        self.assertLessEqual(
+                            mb["combined_bytes"],
+                            capability_summary.MAX_SUMMARY_BYTES,
+                            f"Codex R02 #1 breached 1536 B on shape={shape_name} limit={limit_val}: {mb}",
+                        )
+                        self.assertTrue(pkt_m["module_catalog_available"])
+                        self.assertEqual(len(full_m["module_catalog"]), len(real_mods))
+                        if limit_val == 4096:
+                            self.assertIn("full_brief_ref", pkt_m)
+
+                # Codex R02 #2: pairwise check — recommendation cards MUST NOT evict an open WAITING research_join (Q1)!
+                base_q1_brief = {
+                    "scope": "run",
+                    "run_id": s.run_id,
+                    "head": 1,
+                    "research_effort": "deep",
+                    "goal_version": 1,
+                    "goal": "G" * 4900,
+                    "budget": {},
+                    "trigger": {"since_cursor": 10, "through_cursor": 15},
+                    "evidence_refs": [],
+                    "harness_policy": harness_policy.VERSION,
+                    "catalog_discovery": {"shown_in_brief": True, "available_inputs": [], "required_outputs": []},
+                    "research_joins": [
+                        {
+                            "key": "test",
+                            "state": "WAITING",
+                            "question": "Was the gauge calibrated before the readings?",
+                            "question_id": "Q1",
+                            "outcome_event": None,
+                            "registration_event": 5,
+                        },
+                    ],
+                    "scientific_assessments": [
+                        {"candidate": f"id-{i}", "dimension": "calibration", "metric_id": "reading", "status": "met", "value": 1, "unit": "ratio"}
+                        for i in range(21)
+                    ],
+                }
+                six_card_cs = {
+                    "scope": "run",
+                    "counts": {"authorized": 6},
+                    "entries": {"compute": "add_node"},
+                    "top_ready_methods": [
+                        {"ref": f"calc-{i}@1", "entry": "add_node", "cost": "local_cpu", "in": ["data"]}
+                        for i in range(6)
+                    ],
+                    "top_skills": [],
+                    "compatible_recipes": [],
+                    "folding_non_blocking": True,
+                }
+                with store.transaction(s.conn):
+                    _, pkt_no_cs = v62_lead.deliver(s.conn, deepcopy(base_q1_brief), 4096)
+                    _, pkt_with_cs = v62_lead.deliver(
+                        s.conn, {**deepcopy(base_q1_brief), "capability_summary": deepcopy(six_card_cs)}, 4096,
+                    )
+                for label, pkt_q in (("without_cs", pkt_no_cs), ("with_6card_cs", pkt_with_cs)):
+                    joins_out = pkt_q.get("research_joins") or []
+                    q1_rows = [j for j in joins_out if j.get("question_id") == "Q1"]
+                    self.assertEqual(len(q1_rows), 1, f"WAITING join Q1 evicted in {label}: {joins_out}")
+                    self.assertEqual(q1_rows[0]["state"], "WAITING")
+                    self.assertEqual(q1_rows[0]["question"], "Was the gauge calibrated before the readings?")
+                    self.assertLessEqual(v62_lead.measure_discovery_budget(pkt_q)["combined_bytes"], capability_summary.MAX_SUMMARY_BYTES)
+
     # ------------------------------------------------------------------ 2B.1 B2-C5
     def test_02_b2_c5_brief_shift_whitelist_lexicographic_weights_providers_and_4state_fit(self):
         """2B.1 B2-C5: brief shift key parity, positive whitelist, family mag, weight=0, needs_exact_provider, 3 dual-provider pairs, 4-state fit."""
@@ -1213,8 +1343,9 @@ class Step10Batch2Stage2BTests(unittest.TestCase):
                 {"artifact_ref": "gxa_3", "role": "r2_other", "name": "dir2/dup.csv"},
                 {"artifact_ref": "gxa_4", "role": "r3", "name": "r3.json", "object_type": "acme.wrong/2"},
                 # Duplicate artifact_ref in raw materials must NOT double-count grouped inputs!
-                {"artifact_ref": "gxa_g1", "role": "input_1", "name": "g1.json"},
-                {"artifact_ref": "gxa_g1", "role": "input_1", "name": "g1.json"},
+                # Use valid `manifest.GROUPED_ROLE` (`input_A`, not invalid `input_1`).
+                {"artifact_ref": "gxa_g1", "role": "input_A", "name": "g1.json"},
+                {"artifact_ref": "gxa_g1", "role": "input_A", "name": "g1.json"},
             ],
         })
         # 5-slot method: r1 matched, r2 duplicate-basename -> ambiguous, r3 ot incompatible -> missing,
@@ -1346,14 +1477,113 @@ class Step10Batch2Stage2BTests(unittest.TestCase):
             for ar in auth_roles:
                 self.assertIn(ar, real_fit["needs_binding_slots"])
 
-        # Claude R01 §6(a)-(b): structural reference-stem alias specificity + structural required_outputs filter
+        # Codex R02 #3: grouped_inputs separates valid `manifest.GROUPED_ROLE` (`input_A`) from
+        # type-compatible non-grouped roles (`station`) / missing role, reads `item_object_type` from
+        # compiled `grouped_inputs_summary()`, and deduplicates repeated same `artifact_ref`!
+        compiled_grp = capability_contract.compile_contract(
+            {
+                "capability_id": "grouped-meter-check",
+                "version": 1,
+                "inputs": ["telemetry_series", "meter_spec"],
+                "entry": {"argv_template": ["--ts={in.telemetry_series}", "--spec={in.meter_spec}", "--extra", "{inputs.json}"]},
+                "applicable_domain": {
+                    capability_contract.METHOD_CONTRACT_KEY: {
+                        "input_slots": {"telemetry_series": {"object_type": "meter.time_series/1"}},
+                        "grouped_item_object_type": "meter.observation/2",
+                    },
+                },
+            }
+        )
+        grp_summary = compiled_grp.grouped_inputs_summary()
+        self.assertIsNotNone(grp_summary)
+        self.assertEqual(grp_summary["item_object_type"], "meter.observation/2")
+        m_grp = _make_method_row(
+            "grouped-meter-check@1",
+            inputs=["telemetry_series", "meter_spec"],
+            input_slot_specs=compiled_grp.catalog_slot_specs(),
+            input_object_types={"telemetry_series": "meter.time_series/1"},
+            grouped_inputs=grp_summary,  # Notice: only `item_object_type` inside `grouped_inputs`!
+        )
+        base_fixed = [
+            {"artifact_ref": "gxa_ts", "role": "telemetry_series", "name": "ts.json", "object_type": "meter.time_series/1"},
+            {"artifact_ref": "gxa_sp", "role": "meter_spec", "name": "spec.json"},
+        ]
+        # (a) Valid grouped role `input_A` with matching `meter.observation/2` -> matched, cost (0, 0)
+        mats_valid_grp = capability_summary.normalize_visible_materials({
+            "materials": [*base_fixed, {"artifact_ref": "gxa_obs1", "role": "input_A", "name": "obs1.json", "object_type": "meter.observation/2"}],
+        })
+        fit_grp_ok = capability_summary.evaluate_material_fit(m_grp, mats_valid_grp)
+        self.assertEqual(fit_grp_ok["state"], "matched")
+        self.assertEqual(fit_grp_ok["cost"], (0, 0))
+        # (b) Invalid grouped role `station` with compatible `meter.observation/2` -> needs_binding (NEVER matched!)
+        mats_station_grp = capability_summary.normalize_visible_materials({
+            "materials": [*base_fixed, {"artifact_ref": "gxa_obs1", "role": "station", "name": "obs1.json", "object_type": "meter.observation/2"}],
+        })
+        fit_grp_station = capability_summary.evaluate_material_fit(m_grp, mats_station_grp)
+        self.assertEqual(fit_grp_station["state"], "needs_binding")
+        self.assertIn("grouped_inputs", fit_grp_station["needs_binding_slots"])
+        # (c) Missing role (`role=None`) with compatible `meter.observation/2` -> needs_binding
+        mats_norole_grp = capability_summary.normalize_visible_materials({
+            "materials": [*base_fixed, {"artifact_ref": "gxa_obs1", "name": "obs1.json", "object_type": "meter.observation/2"}],
+        })
+        self.assertEqual(capability_summary.evaluate_material_fit(m_grp, mats_norole_grp)["state"], "needs_binding")
+        # (d) Valid grouped role `input_A` with undeclared `object_type=None` -> needs_binding (`unverified_grouped_object_type`)
+        mats_untyped_grp = capability_summary.normalize_visible_materials({
+            "materials": [*base_fixed, {"artifact_ref": "gxa_obs1", "role": "input_A", "name": "obs1.json"}],
+        })
+        self.assertEqual(capability_summary.evaluate_material_fit(m_grp, mats_untyped_grp)["state"], "needs_binding")
+        # (e) Same artifact_ref repeated twice on `input_A` when min_count=2 -> deduplicated to 1 -> missing!
+        m_grp2 = {**m_grp, "grouped_inputs": {**grp_summary, "min_count": 2}}
+        mats_dup_ref = capability_summary.normalize_visible_materials({
+            "materials": [
+                *base_fixed,
+                {"artifact_ref": "gxa_obs1", "role": "input_A", "name": "obs1.json", "object_type": "meter.observation/2"},
+                {"artifact_ref": "gxa_obs1", "role": "input_A", "name": "obs1.json", "object_type": "meter.observation/2"},
+            ],
+        })
+        fit_grp_dup = capability_summary.evaluate_material_fit(m_grp2, mats_dup_ref)
+        self.assertEqual(fit_grp_dup["state"], "missing")
+        self.assertIn("grouped_inputs", fit_grp_dup["missing_slots"])
+
+        # Claude R01 §6(a)-(b) + Claude R02 §6.1/§6.2: structural reference-stem specificity,
+        # `mcp` system term filtered via `_GENERIC_TERMS`, `capability_version` fallback, and structural required_outputs
         af3_row = next(m for m in static_doc["active_methods"] if m.get("capability_version") == "af3-fold@3")
         af3_row_card = {**af3_row, "kind": "method", "reference": "af3-fold@3"}
         sig_af3 = capability_summary.extract_discovery_signals({"goal": "use af3 to fold this target and report pae"})
         self.assertEqual(capability_summary._explicit_hit_level(af3_row_card, sig_af3), 1)
+        # Static-index shape (only `capability_version`, no `reference` key) works identically (Claude R02 §6.2)!
+        af3_static_only = {k: v for k, v in af3_row.items() if k != "reference"}
+        self.assertEqual(capability_summary._explicit_hit_level(af3_static_only, sig_af3), 1)
+        self.assertEqual(
+            capability_summary._explicit_hit_level(
+                af3_static_only,
+                capability_summary.extract_discovery_signals({"goal": "run af3-fold@3 directly"}),
+            ),
+            2,
+        )
+        # System keyword `mcp` in `_GENERIC_TERMS` never triggers false positive on `yeast-enzyme-mcp` (Claude R02 §6.1)!
+        mcp_row = _make_method_row("yeast-enzyme-mcp@1", purpose="Query yeast enzyme MCP", aliases=["mcp"])
+        sig_mcp = capability_summary.extract_discovery_signals({"goal": "list the available mcp tools for this run"})
+        self.assertEqual(capability_summary._explicit_hit_level(mcp_row, sig_mcp), 0)
         pdb_alias_row = _make_method_row("pcna-archive-fetch@1", purpose="Fetch archive files", aliases=["pdb"])
         sig_pdb = capability_summary.extract_discovery_signals({"goal": "Design cyclic peptide binders from PDB 9HGD structure."})
         self.assertEqual(capability_summary._explicit_hit_level(pdb_alias_row, sig_pdb), 0)
+        # Codex R02 §4 non-blocking: query-only seat separates clarification `reason` from `read_only` action/entry
+        amb_row = _make_method_row("ambig-cap@1", status="needs_exact_provider", provider="org.gx.p1@1.0.0", digest="d1111111")
+        ro_disambig_card = capability_summary._build_compact_card(
+            {"row": amb_row, "material_fit": capability_summary.evaluate_material_fit(amb_row, [])},
+            scope="run",
+            bound_tools=frozenset({"gx_query_catalog"}),
+            can_instantiate_recipe=False,
+            current=True,
+            scope_info=None,
+            dep_state_by_key={},
+            layout_mode="a3",
+            ranking_mode="a2",
+        )
+        self.assertEqual(ro_disambig_card["entry"], "read_only")
+        self.assertEqual(ro_disambig_card["action"], "read_only")
+        self.assertEqual(ro_disambig_card["reason"], "needs_exact_provider")
         long_output_id = "org.acme.geochem.isotope_analysis/strontium_87_86_drift_calibration_residual_series_v2.json"
         self.assertGreater(len(long_output_id), 80)
         sig_ro = capability_summary.extract_discovery_signals({

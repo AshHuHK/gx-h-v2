@@ -631,6 +631,61 @@ def _trim_decision_delta(packet, room):
     packet.pop("decision_delta", None)
 
 
+def _cap_module_catalog(items, *, cs_bytes: int, cap_limit: int, accept_fn=None) -> list:
+    """Keep leading `module_catalog` entries within `cs_bytes + _size(kept) <= cap_limit` (and optional `accept_fn`)."""
+    kept: list = []
+    for mod_item in items:
+        if cs_bytes + _size(kept + [mod_item]) > cap_limit:
+            break
+        if accept_fn is not None and not accept_fn(mod_item):
+            break
+        kept.append(mod_item)
+    return kept
+
+
+def _fit_fast_discovery_area(out_pkt: dict) -> None:
+    """Enforce the unified 1,536 B discovery ceiling on the fast path across all 5 capability_summary shapes.
+
+    Covers: (1) missing/None summary, (2) empty `{}` summary, (3) `entry_only` summary,
+    (4) legacy card summary, and (5) A3 unified summary containing modules.
+    """
+    from . import capability_summary as _cs
+
+    cap_limit = _cs.MAX_SUMMARY_BYTES
+    raw_cs = out_pkt.get("capability_summary")
+    has_cs_dict = isinstance(raw_cs, dict)
+    has_nonempty_cs = has_cs_dict and bool(raw_cs)
+    has_mod_list = isinstance(out_pkt.get("module_catalog"), list)
+    has_mods = has_mod_list and bool(out_pkt["module_catalog"])
+    if not has_nonempty_cs and not has_mods:
+        return
+    if has_mods:
+        out_pkt["module_catalog_available"] = True
+
+    base_mod_overhead = _size([]) if has_mod_list else 0
+    if has_nonempty_cs and _size(raw_cs) + base_mod_overhead > cap_limit:
+        raw_cs = _cs.fit_summary_to_budget(raw_cs, max(0, cap_limit - base_mod_overhead))
+        out_pkt["capability_summary"] = raw_cs
+
+    cs_is_unified = has_nonempty_cs and isinstance(raw_cs.get("discovery"), dict)
+    cs_has_cards = _cs.summary_has_cards(raw_cs) if has_nonempty_cs else False
+    if has_mods:
+        if cs_is_unified or (has_nonempty_cs and not cs_has_cards):
+            out_pkt["module_catalog"] = []
+        else:
+            cs_sz = _size(raw_cs) if has_cs_dict else 0
+            out_pkt["module_catalog"] = _cap_module_catalog(
+                out_pkt["module_catalog"], cs_bytes=cs_sz, cap_limit=cap_limit,
+            )
+
+    if has_nonempty_cs:
+        mod_sz = _size(out_pkt["module_catalog"]) if out_pkt.get("module_catalog") is not None else 0
+        if _size(out_pkt["capability_summary"]) + mod_sz > cap_limit:
+            out_pkt["capability_summary"] = _cs.fit_summary_to_budget(
+                out_pkt["capability_summary"], max(0, cap_limit - mod_sz),
+            )
+
+
 def deliver(conn, brief, limit, *, staged=None):
     """Keep the authoritative scope intact when a large frozen packet needs pagination.
 
@@ -643,26 +698,7 @@ def deliver(conn, brief, limit, *, staged=None):
     if _size(brief) <= room:
         # Always return an isolated copy so downstream packet formatting never mutates the full snapshot.
         out_pkt = deepcopy(brief)
-        if isinstance(out_pkt.get("capability_summary"), dict):
-            from . import capability_summary as _cs
-            cap_limit = _cs.MAX_SUMMARY_BYTES
-            cap_sum = out_pkt["capability_summary"]
-            if isinstance(out_pkt.get("module_catalog"), list) and out_pkt["module_catalog"]:
-                out_pkt["module_catalog_available"] = True
-                if isinstance(cap_sum.get("discovery"), dict):
-                    out_pkt["module_catalog"] = []
-                elif _size(cap_sum) + _size(out_pkt["module_catalog"]) > cap_limit:
-                    kept_mods: list = []
-                    cs_sz = _size(cap_sum)
-                    for mod_item in out_pkt["module_catalog"]:
-                        if cs_sz + _size(kept_mods + [mod_item]) <= cap_limit:
-                            kept_mods.append(mod_item)
-                        else:
-                            break
-                    out_pkt["module_catalog"] = kept_mods
-            mod_sz = _size(out_pkt["module_catalog"]) if out_pkt.get("module_catalog") is not None else 0
-            if _size(cap_sum) + mod_sz > cap_limit:
-                out_pkt["capability_summary"] = _cs.fit_summary_to_budget(cap_sum, max(0, cap_limit - mod_sz))
+        _fit_fast_discovery_area(out_pkt)
         return brief, out_pkt
     raw = ids.canonical_json(brief)
     sha = ids.sha256_of_obj(brief)
@@ -1272,21 +1308,26 @@ def deliver(conn, brief, limit, *, staged=None):
                 allowance -= _size(item) + 1
                 if allowance < 0 or not append(key, item, owner=projected):
                     break
+    if brief.get("research_joins"):
+        # Unresolved/WAITING research questions MUST precede discovery cards so recommendations
+        # never evict an open question under tight packet budgets.
+        rev_joins = list(reversed(brief["research_joins"]))
+        waiting_joins = [r for r in rev_joins if str(r.get("state") or "").upper() == "WAITING"]
+        other_joins = [r for r in rev_joins if str(r.get("state") or "").upper() != "WAITING"]
+        for row in (*waiting_joins, *other_joins):
+            summary = {k: row[k] for k in ("key", "state", "question", "outcome_event", "question_id") if k in row}
+            if row.get("outcome"):
+                summary.update({k: row["outcome"][k] for k in ("needed", "satisfied_count", "still_possible_count")})
+            if not append("research_joins", summary):
+                break
     # Discovery area (capped at 1,536 B including module_catalog) ALWAYS yields to
-    # counterevidence, open questions, dialogue, adverse reports, handoffs, and open gaps.
+    # counterevidence, open questions/joins, dialogue, adverse reports, handoffs, and open gaps.
     if brief.get("capability_summary"):
         _pack_capability_summary()
     if brief.get("effort_guidance") and "effort_guidance" not in packet:
         packet["effort_guidance"] = brief["effort_guidance"]
         if _size(packet) > room:
             packet.pop("effort_guidance", None)
-    if brief.get("research_joins"):
-        for row in reversed(brief["research_joins"]):
-            summary = {k: row[k] for k in ("key", "state", "question", "outcome_event", "question_id") if k in row}
-            if row.get("outcome"):
-                summary.update({k: row["outcome"][k] for k in ("needed", "satisfied_count", "still_possible_count")})
-            if not append("research_joins", summary):
-                break
     for item in brief.get("core_materials", []):
         facts = {k:item[k] for k in ("question", "question_id", "goal_version", "material_id", "ref", "state") if k in item}
         # Preserve the ref and the observed incomplete status under a tight
@@ -1356,17 +1397,19 @@ def deliver(conn, brief, limit, *, staged=None):
     cs_has_cards = _cs_cap.summary_has_cards(cs_in_pkt)
     cs_is_unified = bool(cs_in_pkt is not None and isinstance(cs_in_pkt.get("discovery"), dict))
     for key in ("module_catalog", "materials", "capabilities", "branches", "nodes", "claims", "observations"):
-        if key == "module_catalog" and has_brief_cs:
-            # Never double-append module_catalog when discovery yielded, folded to entry_only,
-            # or already packs modules in unified discovery; otherwise enforce the 1,536 B ceiling.
-            if not cs_has_cards or cs_is_unified:
+        if key == "module_catalog":
+            # Enforce the unified 1,536 B discovery ceiling unconditionally — EVEN when
+            # capability_summary is absent or empty (cs_bytes=0) — and never double-append
+            # when discovery yielded, folded to entry_only, or already packs modules in A3.
+            if has_brief_cs and (not cs_has_cards or cs_is_unified):
                 continue
-            cs_bytes = _size(cs_in_pkt)
-            for item in brief.get("module_catalog", []):
-                if cs_bytes + _size(packet["module_catalog"] + [item]) > _cs_cap.MAX_SUMMARY_BYTES:
-                    break
-                if not append("module_catalog", item):
-                    break
+            cs_bytes = _size(cs_in_pkt) if cs_in_pkt is not None else 0
+            _cap_module_catalog(
+                brief.get("module_catalog", []),
+                cs_bytes=cs_bytes,
+                cap_limit=_cs_cap.MAX_SUMMARY_BYTES,
+                accept_fn=lambda item: append("module_catalog", item),
+            )
             continue
         if key == "claims" and predictions:
             # Keep complete proofs when they fit together. A prefix depends on

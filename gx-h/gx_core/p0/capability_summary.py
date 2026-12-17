@@ -379,7 +379,7 @@ def normalize_visible_materials(brief: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _is_structured_output_id(text: str, raw_goal: str) -> bool:
-    """Distinguish structured output/metric identifiers from fallback raw goal prose."""
+    """Accept single-token identifiers of any length or short (<=4-word) punctuation-free labels; reject raw goal echoes and prose sentences."""
     if not text or text == raw_goal or "\n" in text:
         return False
     if any(p in text for p in (". ", "; ", "?", "!", "。", "，", "；", "？", "！")):
@@ -757,28 +757,45 @@ def evaluate_material_fit(
             else:
                 _record(r, "missing", "object_type_incompatible" if had_ot_incompat else "missing_required_role")
 
-        # Grouped inputs: deduplicated count across visible materials + object_type compatibility.
+        # Grouped inputs: separate valid grouped-role bindings (`manifest.GROUPED_ROLE`) from
+        # object_type-only candidates that still require binding to a valid grouped role.
         grouped = row.get("grouped_inputs") if isinstance(row.get("grouped_inputs"), dict) else None
         if grouped is not None:
             min_count = int(grouped.get("min_count", 1))
-            grouped_ot = row.get("grouped_item_object_type") or grouped.get("object_type")
+            grouped_ot = (
+                row.get("grouped_item_object_type")
+                or grouped.get("item_object_type")
+                or grouped.get("object_type")
+            )
             fixed_set = set(roles)
-            grouped_unique: dict[str, dict[str, Any]] = {}
+            bound_grouped: dict[str, dict[str, Any]] = {}
+            ot_only_grouped: dict[str, dict[str, Any]] = {}
             for m in visible_materials:
                 compat = capability_contract.object_types_compatible(m.get("object_type"), grouped_ot)
                 if compat is False:
                     continue
                 role_s = m.get("role") or ""
                 is_grouped_role = bool(role_s and role_s not in fixed_set and manifest.GROUPED_ROLE.fullmatch(role_s))
-                is_ot_match = bool(grouped_ot is not None and compat is True and role_s not in fixed_set)
-                if is_grouped_role or is_ot_match:
-                    grouped_unique[m["key"]] = m
-            if len(grouped_unique) < min_count:
-                _record("grouped_inputs", "missing", f"missing_grouped_inputs:{min_count - len(grouped_unique)}")
-            elif any(m.get("basename_collision") for m in grouped_unique.values()):
+                if is_grouped_role:
+                    bound_grouped[m["key"]] = m
+                    ot_only_grouped.pop(m["key"], None)
+                elif grouped_ot is not None and compat is True and role_s not in fixed_set and m["key"] not in bound_grouped:
+                    ot_only_grouped[m["key"]] = m
+            total_avail = len(bound_grouped) + len(ot_only_grouped)
+            if total_avail < min_count:
+                _record("grouped_inputs", "missing", f"missing_grouped_inputs:{min_count - total_avail}")
+            elif len(bound_grouped) < min_count:
+                combined_vals = (*bound_grouped.values(), *ot_only_grouped.values())
+                if any(m.get("basename_collision") for m in combined_vals):
+                    _record("grouped_inputs", "ambiguous_material", "duplicate_basename_grouped_materials")
+                else:
+                    _record("grouped_inputs", "needs_binding", "grouped_object_type_needs_role_binding")
+            elif any(m.get("basename_collision") for m in bound_grouped.values()):
                 _record("grouped_inputs", "ambiguous_material", "duplicate_basename_grouped_materials")
-            elif grouped_ot is not None and any(m.get("object_type") is None for m in grouped_unique.values()):
+            elif grouped_ot is not None and any(m.get("object_type") is None for m in bound_grouped.values()):
                 _record("grouped_inputs", "needs_binding", "unverified_grouped_object_type")
+            else:
+                _record("grouped_inputs", "matched", "grouped_matched")
 
     elif kind == "recipe":
         auth_roles = row.get("_step_authorized_lookup_roles") or row.get("authorized_lookup_roles") or ()
@@ -884,7 +901,7 @@ def _explicit_hit_level(row: dict[str, Any], signals: dict[str, Any], *, current
     exp_folded = signals.get("explicit_folded") or ""
     if not exp_folded:
         return 0
-    ref = catalog_index._fold(str(row.get("reference") or ""))
+    ref = catalog_index._fold(str(row.get("reference") or row.get("capability_version") or ""))
     base = ref.rsplit("@", 1)[0] if "@" in ref else ref
     for token in (ref, base, catalog_index._fold(str(row.get("canonical_method_id") or ""))):
         is_specific = len(token) >= 6 or ("-" in token) or ("_" in token) or ("@" in token)
@@ -1227,6 +1244,8 @@ def project_summary_for_tools(
                 if not can_select:
                     item["action"] = "read_only"
             elif entry in ("gx_select_capability", "select_exact_provider") and not can_select:
+                if item.get("action") == "select_exact_provider":
+                    item["reason"] = "needs_exact_provider"
                 item["entry"] = "read_only"
                 item.pop("rev", None)
                 item["action"] = "read_only"
@@ -1599,15 +1618,19 @@ def _build_compact_card(
             roles = catalog_index._input_roles(r)
             card["in"] = roles
         if ea.get("action") == "select_exact_provider":
-            card["action"] = "select_exact_provider"
             if r.get("provider"):
                 card["provider"] = r["provider"]
             if r.get("digest"):
                 card["digest"] = str(r["digest"])[:16]
             if "selection_tool" in ea:
+                card["action"] = "select_exact_provider"
                 card["entry"] = "gx_select_capability"
             elif bound_tools is not None:
+                card["reason"] = "needs_exact_provider"
+                card["action"] = "read_only"
                 card["entry"] = "read_only"
+            else:
+                card["reason"] = "needs_exact_provider"
         elif ea.get("callable") is True and ea.get("action") in ("execute", "select_then_execute"):
             card["entry"] = "add_node"
         elif ea.get("callable") is True and ea.get("action") == "select_capability_first":

@@ -780,7 +780,7 @@ _GENERIC_TERMS = frozenset(_fold(t) for t in (
     "design", "method", "model", "analysis", "structure", "protein", "data", "search",
     "tool", "filter", "eval", "check", "prep", "score", "run", "prediction", "validation",
     "generation", "screening", "qc", "source", "sources", "record", "records",
-    "spec", "specs",
+    "spec", "specs", "mcp",
 ))
 # Non-ASCII alias compounds decomposable into a known concept plus generic suffix
 # (e.g. "环肽设计" = "环肽" + "设计") so phrases like "环肽靶点的设计" keep compound recall

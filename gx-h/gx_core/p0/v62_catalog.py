@@ -65,6 +65,7 @@ def profile_outputs_from_manifest(outputs):
 
 def card_from_bundle(bundle, pin, *, capability_version=None, metric_contract=False):
     """Single canonical method-card projection from a verified bundle dict and portable digest."""
+    from ..capabilities import contract as capability_contract
     method = bundle["manifest"]
     cap = capability_version or manifest.capability_version(method)
     return _public_card({
@@ -73,7 +74,7 @@ def card_from_bundle(bundle, pin, *, capability_version=None, metric_contract=Fa
         "applicable_domain": method.get("applicable_domain"),
         "method": method["method_card"],
         "inputs": manifest.ordered_input_roles(method),
-        "outputs": method["outputs"],
+        "outputs": capability_contract.project_manifest_outputs(method),
         "limitations": method.get("limitations"),
         **manifest.cost_card(method["resources"]),
     }, metric_contract=metric_contract)
@@ -316,12 +317,17 @@ def _public_card(row, *, metric_contract=False):
         card["method"]["applicable_domain"] = domains["method"]
     if "provider" in domains:
         card["applicable_domain"] = domains["provider"]
+    from ..capabilities import contract as capability_contract
     card["inputs"] = [item for item in row.get("inputs", ()) if isinstance(item, str)]
-    card["outputs"] = [{k: item[k] for k in ("name", "kind", "nature") if isinstance(item.get(k), str)}
-                       if isinstance(item, dict) else {"name": item}
-                       for item in (row.get("output_summary") or row.get("outputs") or ()) if isinstance(item, (str, dict))]
+    out_types = capability_contract.manifest_output_object_types(row)
+    raw_outputs = row.get("outputs") or ()
+    # Compiled outputs take authoritative precedence over any legacy/custom output_summary.
+    source_outputs = raw_outputs if raw_outputs else (row.get("output_summary") or ())
+    card["outputs"] = capability_contract.project_output_summary(
+        source_outputs, output_object_types=out_types,
+    )
     if metric_contract:
-        definitions = {item["name"]: item for item in row.get("outputs", ()) if isinstance(item, dict)}
+        definitions = {item["name"]: item for item in raw_outputs if isinstance(item, dict)}
         for output in card["outputs"]:
             declared = definitions.get(output["name"], {})
             if declared.get("metric_specs"):
@@ -635,12 +641,15 @@ def _module_summary(row):
 
 
 def _method_summary(row):
+    from ..capabilities import contract as capability_contract
     method = row.get("method") or {}
     card = method if isinstance(method, dict) else {}
-    outputs = row.get("output_summary")
-    if outputs is None:
-        outputs = [{k: v for k, v in item.items() if k in ("name", "kind", "nature")}
-                   if isinstance(item, dict) else {"name": item} for item in row.get("outputs", [])]
+    out_types = capability_contract.manifest_output_object_types(row)
+    raw_outputs = row.get("outputs")
+    source_outputs = raw_outputs if raw_outputs is not None else (row.get("output_summary") or ())
+    outputs = capability_contract.project_output_summary(
+        source_outputs, output_object_types=out_types,
+    )
     return {"capability_version": row["capability_version"],
             "category": row.get("family", card.get("family", "uncategorized")),
             "purpose": method if isinstance(method, str) else card.get("objective", ""),

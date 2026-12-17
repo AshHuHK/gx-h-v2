@@ -217,22 +217,25 @@ def for_start(ctx, requested, references, *, module_catalog=None, required_provi
                 raise SchemaInvalid(f"No registered Goal provider for the installed asset {cap}")
         view = registry.candidate(ctx.conn, cap)
         method = view["manifest"]
+        from ..capabilities import contract as capability_contract
+        projected_outputs = capability_contract.project_manifest_outputs(method)
+        output_types = capability_contract.manifest_output_object_types(method)
         descriptor = {"method": method.get("method_card"), "inputs": manifest.ordered_input_roles(method),
-                      "outputs": method["outputs"], "limitations": method.get("limitations")}
+                      "outputs": projected_outputs, "limitations": method.get("limitations")}
         if method.get("applicable_domain"):
             descriptor["applicable_domain"] = method["applicable_domain"]
         if module_catalog:
             descriptor.update(manifest.cost_card(method["resources"]))
             descriptor["family"] = method["method_card"]["family"]
-            descriptor["output_summary"] = [{k: v for k, v in item.items() if k in ("name", "kind", "nature")}
-                                            for item in method["outputs"]]
+            descriptor["output_summary"] = capability_contract.project_output_summary(
+                method["outputs"], output_object_types=output_types,
+            )
         provider = {}
         if package:
             hooks = package.contributions.goal_methods.get(cap)
             if hooks and hooks.describe:
-                from ..capabilities.contract import CONTRACT_RESERVED_KEYS
                 extra = hooks.describe(cap) or {}
-                descriptor.update({k: v for k, v in extra.items() if k not in CONTRACT_RESERVED_KEYS})
+                descriptor.update({k: v for k, v in extra.items() if k not in capability_contract.CONTRACT_RESERVED_KEYS})
             root_pkg = loaded.plugins.get(package.pin, package) if loaded else package
             reachable = dependency_closure(loaded.plugins.values(), root_pkg) if loaded else [package]
             provider_pins = sorted({p.pin for p in reachable}, key=lambda p: (p.id, p.version))

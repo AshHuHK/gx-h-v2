@@ -393,6 +393,9 @@ def _render(task: Mapping[str, Any], attempt: int, sections: list[CompiledSectio
     lines.extend(section.manifest_line() for section in sections)
     if skipped:
         lines.append("- sections that do not apply to this task: " + ", ".join(f"`{name}`" for name in skipped))
+    # Signpost: stamps the live installed contract_digest() (called via orchestration/seams.py:34
+    # late binding), NOT a historical run record; any future batch modifying `contracts/` must
+    # audit archive re-export parity and in-flight run contract pin compatibility first.
     lines.append(f"- contract sha256 {contracts.contract_digest()['__combined__']}")
     return "\n".join(lines).rstrip("\n") + "\n"
 

@@ -21,19 +21,16 @@ from typing import Any
 
 from .. import config, schema
 from ..artifacts.service import ArtifactService, credentials_in
+from ..capabilities import contract as capability_contract
 from ..domain import clock, ids
 from ..errors import IdempotencyConflict, SchemaInvalid, ScopeDenied
 from ..persistence import store
-
-try:
-    import gx_struct_math as _sm
-except Exception:  # pragma: no cover
-    _sm = None
 
 TOOL_NAME = "gx_python_transform"
 ARTIFACT_KIND = "derived_transform"
 ARTIFACT_CLASS = "derived_transform"
 FORMAL_METRIC_SCHEMA = "gx.formal_metric_submission/1"
+DOMAIN_PACK_SCHEMA = "gx.domain_pack/1"
 EVENT_COMPLETED = "v625.transform.completed"
 
 TIMEOUT_SECONDS = 60
@@ -41,6 +38,10 @@ MAX_OUTPUT_BYTES = 16 * 1024 * 1024  # 16 MiB
 MAX_CODE_CHARS = 32_768
 MAX_INPUT_COUNT = 32
 MAX_STDIO_CHARS = 4096
+
+_ROLE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+_MODULE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_REGISTERED_FORMAL_PROVIDERS: dict[str, dict[str, Any]] = {}
 
 ALLOWED_EXTENSIONS: dict[str, str] = {
     ".json": "application/json",
@@ -71,10 +72,13 @@ import resource
 import socket
 import sys
 
-_sm_dir = os.environ.get("GX_STRUCT_MATH_DIR", "").strip()
-if _sm_dir and os.path.isdir(_sm_dir) and _sm_dir not in sys.path:
-    # Expose ONLY the standalone pure-math library directory (`gx_libs`), NEVER `gx_core`.
-    sys.path.insert(0, _sm_dir)
+_domain_dirs = os.environ.get("GX_DOMAIN_LIB_DIRS", "").strip()
+if _domain_dirs:
+    # Expose ONLY host-approved read-only domain library directories (`gx_libs`), NEVER `gx_core`.
+    for _dir in reversed(_domain_dirs.split(os.pathsep)):
+        _dir = _dir.strip()
+        if _dir and os.path.isdir(_dir) and _dir not in sys.path:
+            sys.path.insert(0, _dir)
 
 def _block_net(*args, **kwargs):
     raise PermissionError("Outbound network access is disabled inside gx_python_transform")
@@ -107,6 +111,18 @@ _input_by_name = {}
 for _item in _inputs:
     _input_by_name.setdefault(_item["filename"], _item["path"])
 
+_input_by_role = {}
+_input_path_by_role = {}
+_roles_path = os.environ.get("GX_INPUT_ROLES_JSON", "").strip()
+if _roles_path and os.path.isfile(_roles_path):
+    with open(_roles_path, "r", encoding="utf-8") as _rfh:
+        _role_map = json.load(_rfh)
+    for _role, _spec in _role_map.items():
+        _idx = _spec["index"]
+        if 0 <= _idx < len(_inputs):
+            _input_by_role[_role] = _inputs[_idx]
+            _input_path_by_role[_role] = _inputs[_idx]["path"]
+
 _code_path = sys.argv[1]
 with open(_code_path, "r", encoding="utf-8") as _cfh:
     _user_code = _cfh.read()
@@ -117,6 +133,8 @@ _ns = {
     "INPUTS": _inputs,
     "INPUT_MAP": _input_map,
     "INPUT_BY_NAME": _input_by_name,
+    "INPUT_BY_ROLE": _input_by_role,
+    "INPUT_PATH_BY_ROLE": _input_path_by_role,
     "INPUT_DIR": os.environ["GX_INPUT_DIR"],
     "OUTPUT_DIR": os.environ["GX_OUTPUT_DIR"],
     "OUTPUT_PATH": os.environ["GX_OUTPUT_PATH"],
@@ -131,10 +149,10 @@ def tool_spec(*, allow_reuse=False) -> dict[str, Any]:
         "name": TOOL_NAME,
         "description": (
             "Run offline Python on visible read-only copies (60s, 16 MiB). Write OUTPUT_PATH. "
-            "Use INPUTS[i]['path'] in supplied order for portable code. Each input has artifact_ref, "
-            "path, filename, media_type, kind, sha256. Also INPUT_MAP (ref to path), INPUT_BY_NAME "
-            "(filename to path), INPUT_DIR, OUTPUT_DIR and gx_struct_math. Returns an immediately usable "
-            "derived_transform artifact_ref, sha256 and provenance, not prediction evidence. "
+            "Use INPUTS[i]['path'] or INPUT_PATH_BY_ROLE[role] for portable code (avoiding filename collisions). "
+            "Each input has index, artifact_ref, path, filename, media_type, kind, sha256 (and object_type when declared). "
+            "Also INPUT_MAP, INPUT_BY_NAME, INPUT_BY_ROLE, INPUT_DIR, OUTPUT_DIR and mounted read-only domain libraries. "
+            "Returns an immediately usable derived_transform artifact_ref, sha256 and provenance, not prediction evidence. "
             "Registered formal metrics are independently recomputed."
         ),
         "inputSchema": {
@@ -149,6 +167,13 @@ def tool_spec(*, allow_reuse=False) -> dict[str, Any]:
                     "items": {"type": "string", "minLength": 1},
                     "description": "Ordered visible refs. Include the specification ref for a PI objective or adopted clause.",
                 },
+                "input_roles": {
+                    "type": "object",
+                    "description": (
+                        "Optional mapping of named input roles to 0-based index in inputs or exact artifact_ref in inputs. "
+                        "Two distinct roles may point to the same physical artifact_ref."
+                    ),
+                },
                 "code": {
                     "type": "string",
                     "minLength": 1,
@@ -162,6 +187,15 @@ def tool_spec(*, allow_reuse=False) -> dict[str, Any]:
                     "description": (
                         "Output basename ending in "
                         + ", ".join(sorted(ALLOWED_EXTENSIONS))
+                    ),
+                },
+                "output_object_type": {
+                    "type": "string",
+                    "minLength": 5,
+                    "maxLength": 128,
+                    "description": (
+                        "Optional semantic object_type '<namespace>.<name>/<major>' tag on the derived_transform output. "
+                        "Never elevates derived_transform into prediction Job evidence."
                     ),
                 },
                 "description": {
@@ -185,7 +219,7 @@ def tool_spec(*, allow_reuse=False) -> dict[str, Any]:
                 "formal_metric_submission": {
                     "type": "object",
                     "description": (
-                        "Optional formal metric verification envelope naming a registered gx_struct_math "
+                        "Optional formal metric verification envelope naming a registered domain-pack "
                         "operator, operator_version, input_ref, optional reference_ref, params, and entity/atom mapping."
                     ),
                 },
@@ -354,20 +388,209 @@ def is_derived_transform(conn, run_id: str, artifact_ref: str) -> bool:
     return bool(row and row["kind"] == ARTIFACT_KIND)
 
 
-def _gx_struct_math_dir() -> str:
-    cand = config.HARNESS_ROOT / "gx_libs"
-    if (cand / "gx_struct_math").is_dir():
-        return str(cand.resolve())
-    return ""
+def register_formal_metric_provider(
+    operator_version: str,
+    *,
+    operators: dict[str, dict[str, Any]],
+    recompute: Any,
+) -> None:
+    """Register an in-process formal metric verification provider (for plugins or isolated tests)."""
+    if not isinstance(operator_version, str) or not operator_version.strip():
+        raise SchemaInvalid("operator_version must be a non-empty string")
+    if not isinstance(operators, dict) or not operators or not callable(recompute):
+        raise SchemaInvalid("formal metric provider requires non-empty operators map and callable recompute")
+    _REGISTERED_FORMAL_PROVIDERS[operator_version.strip()] = {
+        "operator_version": operator_version.strip(),
+        "operators": {
+            str(k): {"required_fields": tuple(str(f) for f in (v.get("required_fields") or ()))}
+            for k, v in operators.items()
+            if isinstance(k, str) and k.strip() and isinstance(v, dict)
+        },
+        "recompute": recompute,
+        "pythonpaths": (),
+        "module": None,
+    }
 
 
-_REQUIRED_OPERATOR_FIELDS: dict[str, tuple[str, ...]] = {
-    "receptor_aligned_ligand_rmsd": ("ligand_rmsd_angstrom",),
-    "check_chirality": ("verdict", "inverted_centers"),
-    "check_specified_closure": ("verdict",),
-    "check_clashes_and_hotspots": ("cross_interface_severe_clash_count",),
-    "check_receptor_conservation": ("conserved", "mutation_count"),
-}
+def unregister_formal_metric_provider(operator_version: str) -> None:
+    """Remove a previously registered in-process formal metric provider."""
+    _REGISTERED_FORMAL_PROVIDERS.pop(operator_version, None)
+
+
+def _domain_packs_disabled() -> bool:
+    raw = os.environ.get("GX_DISABLE_DOMAIN_PACKS", "").strip().lower()
+    return raw in ("1", "true", "yes")
+
+
+def _discover_domain_packs(libs_root: Path | None = None) -> dict[str, Any]:
+    """Discover host-approved read-only domain library mounts and formal metric providers under `gx_libs`.
+
+    Never mounts `gx_core` and never imports domain modules into the `gx_core` host process.
+    """
+    pythonpaths: list[str] = []
+    seen_dirs: set[str] = set()
+    providers: dict[str, dict[str, Any]] = dict(_REGISTERED_FORMAL_PROVIDERS)
+    pack_digests: list[list[str]] = []
+
+    if not _domain_packs_disabled():
+        base = libs_root if libs_root is not None else (config.HARNESS_ROOT / "gx_libs")
+        if base.is_dir() and not base.is_symlink():
+            base_resolved = base.resolve()
+            for child in sorted(base.iterdir(), key=lambda p: p.name):
+                if not child.is_dir() or child.is_symlink():
+                    continue
+                manifest_file = child / "gx_domain_pack.json"
+                if not manifest_file.is_file() or manifest_file.is_symlink():
+                    continue
+                try:
+                    raw_bytes = manifest_file.read_bytes()
+                    doc = json.loads(raw_bytes.decode("utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(doc, dict) or doc.get("schema") != DOMAIN_PACK_SCHEMA:
+                    continue
+                pack_id = str(doc.get("pack_id") or child.name).strip()
+                pack_paths: list[str] = []
+                for rel in doc.get("pythonpath") or ():
+                    if not isinstance(rel, str) or not rel.strip():
+                        continue
+                    cand = (child / rel).resolve()
+                    try:
+                        cand.relative_to(base_resolved)
+                    except ValueError:
+                        continue
+                    if cand.is_dir():
+                        cstr = str(cand)
+                        pack_paths.append(cstr)
+                        if cstr not in seen_dirs:
+                            seen_dirs.add(cstr)
+                            pythonpaths.append(cstr)
+                pack_digests.append([pack_id, hashlib.sha256(raw_bytes).hexdigest()])
+                for prov in doc.get("formal_metric_providers") or ():
+                    if not isinstance(prov, dict):
+                        continue
+                    op_ver = str(prov.get("operator_version") or "").strip()
+                    mod_name = str(prov.get("module") or "").strip()
+                    ops_raw = prov.get("operators")
+                    if (
+                        not op_ver
+                        or not mod_name
+                        or not _MODULE_NAME_RE.fullmatch(mod_name)
+                        or not isinstance(ops_raw, dict)
+                        or not ops_raw
+                    ):
+                        continue
+                    ops_clean = {
+                        str(k): {"required_fields": tuple(str(f) for f in (v.get("required_fields") or ()))}
+                        for k, v in ops_raw.items()
+                        if isinstance(k, str) and k.strip() and isinstance(v, dict)
+                    }
+                    if ops_clean and op_ver not in providers:
+                        providers[op_ver] = {
+                            "operator_version": op_ver,
+                            "operators": ops_clean,
+                            "module": mod_name,
+                            "pythonpaths": tuple(pack_paths),
+                            "recompute": None,
+                        }
+
+    return {
+        "pythonpaths": tuple(pythonpaths),
+        "providers": providers,
+        "digest": ids.sha256_of_obj(pack_digests),
+    }
+
+
+def _run_subprocess_formal_provider(
+    provider: dict[str, Any],
+    *,
+    operator_name: str,
+    operator_version: str,
+    input_path: str,
+    reference_path: str | None,
+    params: dict[str, Any],
+) -> dict[str, Any]:
+    """Execute a domain-pack formal verifier strictly in an isolated `python -I -B` subprocess."""
+    mod_name = provider["module"]
+    pypaths = [p for p in provider.get("pythonpaths") or () if os.path.isdir(p)]
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1",
+    }
+    req_payload = json.dumps(
+        {
+            "operator_name": operator_name,
+            "operator_version": operator_version,
+            "input_path": input_path,
+            "reference_path": reference_path,
+            "params": params,
+        },
+        ensure_ascii=False,
+    )
+    bootstrap = (
+        "import json, runpy, sys\n"
+        "for _p in reversed(json.loads(sys.argv[1])):\n"
+        "    if _p not in sys.path:\n"
+        "        sys.path.insert(0, _p)\n"
+        "runpy.run_module(sys.argv[2], run_name='__main__', alter_sys=True)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", bootstrap, json.dumps(pypaths), mod_name],
+        input=req_payload,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT_SECONDS,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout).strip()[:400] or f"exit {proc.returncode}")
+    doc = _parse_strict_json(proc.stdout, context=f"formal metric provider {mod_name}")
+    if not isinstance(doc, dict) or not isinstance(doc.get("recomputed"), dict):
+        raise RuntimeError(f"formal metric provider {mod_name} returned invalid response envelope")
+    return doc["recomputed"]
+
+
+def _resolve_input_roles(
+    raw_roles: Any,
+    input_refs: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Validate optional role -> (index | artifact_ref) bindings against ordered physical `inputs`."""
+    if raw_roles is None:
+        return {}
+    if not isinstance(raw_roles, dict):
+        raise SchemaInvalid(
+            "input_roles must be a JSON object mapping role names to input indices or bound artifact_refs",
+            details={"field": "input_roles"},
+        )
+    ref_to_idx = {ref: idx for idx, ref in enumerate(input_refs)}
+    resolved: dict[str, dict[str, Any]] = {}
+    for role in sorted(raw_roles):
+        if not isinstance(role, str) or not _ROLE_NAME_RE.fullmatch(role):
+            raise SchemaInvalid(
+                f"Invalid input role name {role!r}",
+                details={"field": "input_roles", "role": role},
+            )
+        target = raw_roles[role]
+        if type(target) is int:
+            if not (0 <= target < len(input_refs)):
+                raise SchemaInvalid(
+                    f"input_roles.{role} index {target} out of range for {len(input_refs)} input(s)",
+                    details={"field": "input_roles", "role": role, "index": target},
+                )
+            idx = target
+        elif isinstance(target, str) and target in ref_to_idx:
+            idx = ref_to_idx[target]
+        else:
+            raise SchemaInvalid(
+                f"input_roles.{role} must reference a valid 0-based index or artifact_ref in inputs",
+                details={"field": "input_roles", "role": role, "target": target},
+            )
+        resolved[role] = {"index": idx, "artifact_ref": input_refs[idx]}
+    return resolved
 
 
 def _reject_nonstandard_json_constant(token: str) -> Any:
@@ -411,8 +634,9 @@ def _verify_formal_metric_submission(
     parsed_output: Any,
     staged_paths_by_ref: dict[str, Path],
     parent_sha256s: dict[str, str],
+    providers: dict[str, dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Validate and independently recompute a formal metric submission via `gx_struct_math`.
+    """Validate and independently recompute a formal metric submission via a registered provider.
 
     Checks input SHA, reference SHA, entity/atom mapping, operator_version, and exact agreement
     between claimed values and independent recomputation; refuses any tampered or mismatched value.
@@ -435,23 +659,27 @@ def _verify_formal_metric_submission(
             )
     if envelope is None:
         return None
-    if _sm is None:
+    if not providers:
         raise SchemaInvalid(
-            "gx_struct_math is unavailable for formal metric verification",
+            "No formal metric verification provider is available",
             details={"reason": "formal_metric_library_unavailable"},
         )
 
     op_name = str(envelope.get("operator_name") or "").strip()
     op_ver = str(envelope.get("operator_version") or "").strip()
-    if op_name not in _sm.REGISTERED_OPERATORS:
+    all_ops = sorted({name for p in providers.values() for name in p["operators"]})
+    if op_name not in all_ops:
         raise SchemaInvalid(
-            f"Unregistered formal metric operator {op_name!r}; allowed: {sorted(_sm.REGISTERED_OPERATORS)}",
+            f"Unregistered formal metric operator {op_name!r}; allowed: {all_ops}",
             details={"reason": "formal_metric_unknown_operator", "operator_name": op_name},
         )
-    if op_ver != _sm.OPERATOR_VERSION:
+    provider = providers.get(op_ver)
+    if provider is None or op_name not in provider["operators"]:
+        expected_versions = sorted(v for v, p in providers.items() if op_name in p["operators"])
+        expected_v = expected_versions[0] if len(expected_versions) == 1 else expected_versions
         raise SchemaInvalid(
-            f"Formal metric operator_version mismatch: got {op_ver!r}, expected {_sm.OPERATOR_VERSION!r}",
-            details={"reason": "formal_metric_operator_version_mismatch", "expected": _sm.OPERATOR_VERSION, "got": op_ver},
+            f"Formal metric operator_version mismatch: got {op_ver!r}, expected {expected_v!r}",
+            details={"reason": "formal_metric_operator_version_mismatch", "expected": expected_v, "got": op_ver},
         )
 
     in_ref = str(envelope.get("input_ref") or "").strip()
@@ -499,17 +727,26 @@ def _verify_formal_metric_submission(
         )
 
     # Independent authoritative recomputation on the exact immutable staged input files
-    op_fn = _sm.REGISTERED_OPERATORS[op_name]
     try:
-        recomputed = op_fn(str(staged_paths_by_ref[in_ref]), ref_path_str, params)
+        if callable(provider.get("recompute")):
+            recomputed = provider["recompute"](op_name, str(staged_paths_by_ref[in_ref]), ref_path_str, params)
+        else:
+            recomputed = _run_subprocess_formal_provider(
+                provider,
+                operator_name=op_name,
+                operator_version=op_ver,
+                input_path=str(staged_paths_by_ref[in_ref]),
+                reference_path=ref_path_str,
+                params=params,
+            )
     except Exception as exc:
         raise SchemaInvalid(
             f"Formal metric independent recomputation failed for {op_name}: {exc}",
             details={"reason": "formal_metric_recomputation_error", "operator_name": op_name},
         ) from exc
 
-    # Enforce operator-declared required output fields
-    req_fields = _REQUIRED_OPERATOR_FIELDS.get(op_name, ())
+    # Enforce provider-declared required output fields
+    req_fields = provider["operators"][op_name].get("required_fields", ())
     missing_req = [f for f in req_fields if f not in claimed_result]
     if missing_req:
         raise SchemaInvalid(
@@ -564,7 +801,7 @@ def _verify_formal_metric_submission(
             details={
                 "reason": "formal_metric_recomputation_mismatch",
                 "operator_name": op_name,
-                "operator_version": _sm.OPERATOR_VERSION,
+                "operator_version": op_ver,
                 "mismatches": mismatches,
             },
         )
@@ -572,7 +809,7 @@ def _verify_formal_metric_submission(
     return {
         "verified": True,
         "operator_name": op_name,
-        "operator_version": _sm.OPERATOR_VERSION,
+        "operator_version": op_ver,
         "input_ref": in_ref,
         "input_sha256": actual_in_sha,
         "reference_ref": ref_ref,
@@ -645,7 +882,19 @@ def prepare(
         raise SchemaInvalid("Supply exactly one of code or reuse_code_from.", details={"field": "code"})
     method_ref = args.get("reuse_code_from")
     input_refs = list(args["inputs"])
+    if len(set(input_refs)) != len(input_refs):
+        raise SchemaInvalid(
+            "inputs must list distinct physical artifact_refs; use input_roles to bind multiple roles to the same artifact_ref",
+            details={"field": "inputs", "reason": "duplicate_physical_input_ref"},
+        )
+    input_roles = _resolve_input_roles(args.get("input_roles"), input_refs)
+    output_object_type = (
+        capability_contract.validate_object_type(args["output_object_type"], where="output_object_type")
+        if "output_object_type" in args and args["output_object_type"] is not None
+        else None
+    )
     op_key = args.get("operation_key")
+    domain_packs = _discover_domain_packs()
 
     from . import v6_decisions
     _, task, _, _, module = v6_decisions._authority(
@@ -673,17 +922,24 @@ def prepare(
     # Idempotent reuse by operation_key within (run_id, scope)
     if op_key:
         existing = conn.execute(
-            """SELECT t.*, json_extract(a.provenance_json,'$.reuse_code_from') AS method_ref
+            """SELECT t.*,
+                      json_extract(a.provenance_json,'$.reuse_code_from') AS method_ref,
+                      json_extract(a.provenance_json,'$.input_roles') AS existing_roles_json,
+                      json_extract(a.provenance_json,'$.object_type') AS existing_object_type
                FROM p0_derived_transforms t JOIN artifacts a ON a.artifact_ref=t.artifact_ref
                WHERE t.run_id=? AND t.scope=? AND t.operation_key=? LIMIT 1""",
             (run_id, scope, op_key),
         ).fetchone()
         if existing is not None:
+            existing_roles = json.loads(existing["existing_roles_json"]) if existing["existing_roles_json"] else {}
+            existing_ot = existing["existing_object_type"]
             if (
                 json.loads(existing["parent_refs_json"]) != input_refs
                 or existing["method_ref"] != method_ref
                 or existing["script_sha256"] != script_sha
                 or existing["output_filename"] != output_filename
+                or existing_roles != input_roles
+                or existing_ot != output_object_type
             ):
                 raise IdempotencyConflict(
                     "operation_key was already used for a different gx_python_transform request",
@@ -703,12 +959,24 @@ def prepare(
                     "parent_artifact_refs": json.loads(existing["parent_refs_json"]),
                     "parent_sha256s": json.loads(existing["parent_sha256s_json"]),
                     "script_sha256": existing["script_sha256"],
+                    **({"input_roles": existing_roles} if existing_roles else {}),
+                    **({"object_type": existing_ot} if existing_ot else {}),
                     **source,
                     "reused": True,
                 },
             }
 
     assets = ArtifactService(conn)
+    input_object_types: dict[str, str] = {}
+    if input_refs:
+        marks = ",".join("?" for _ in input_refs)
+        for row in conn.execute(
+            f"SELECT artifact_ref, json_extract(provenance_json,'$.object_type') AS ot "
+            f"FROM artifacts WHERE run_id=? AND artifact_ref IN ({marks})",
+            (run_id, *input_refs),
+        ):
+            if isinstance(row["ot"], str) and row["ot"]:
+                input_object_types[row["artifact_ref"]] = row["ot"]
     staged_meta = []
     parent_sha256s: dict[str, str] = {}
     raw_inputs: list[tuple[dict[str, Any], bytes]] = []
@@ -739,8 +1007,10 @@ def prepare(
             target = in_dir / base
             target.write_bytes(data)
             target.chmod(0o444)
+            src_ot = input_object_types.get(meta["artifact_ref"])
             staged_meta.append(
                 {
+                    "index": idx,
                     "artifact_ref": meta["artifact_ref"],
                     "path": str(target),
                     "filename": base,
@@ -749,11 +1019,19 @@ def prepare(
                     "kind": meta.get("kind") or "",
                     "sha256": meta["sha256"],
                     "bytes": len(data),
+                    **({"object_type": src_ot} if src_ot else {}),
                 }
             )
         manifest_path = in_dir / "_gx_inputs_manifest.json"
         manifest_path.write_text(json.dumps(staged_meta, indent=2), encoding="utf-8")
         manifest_path.chmod(0o444)
+
+        roles_env: dict[str, str] = {}
+        if input_roles:
+            roles_path = in_dir / "_gx_input_roles.json"
+            roles_path.write_text(json.dumps(input_roles, indent=2), encoding="utf-8")
+            roles_path.chmod(0o444)
+            roles_env["GX_INPUT_ROLES_JSON"] = str(roles_path)
 
         user_script = root / "_user_transform.py"
         user_script.write_text(code, encoding="utf-8")
@@ -764,6 +1042,7 @@ def prepare(
         runner_script.chmod(0o444)
 
         expected_out = out_dir / output_filename
+        domain_lib_dirs = os.pathsep.join(domain_packs["pythonpaths"])
         clean_env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "LANG": "C.UTF-8",
@@ -776,7 +1055,8 @@ def prepare(
             "GX_INPUT_DIR": str(in_dir),
             "GX_OUTPUT_DIR": str(out_dir),
             "GX_OUTPUT_PATH": str(expected_out),
-            **({"GX_STRUCT_MATH_DIR": sm_dir} if (sm_dir := _gx_struct_math_dir()) else {}),
+            **roles_env,
+            **({"GX_DOMAIN_LIB_DIRS": domain_lib_dirs} if domain_lib_dirs else {}),
         }
 
         try:
@@ -871,6 +1151,7 @@ def prepare(
             parsed_output=parsed_json_out,
             staged_paths_by_ref=staged_paths_by_ref,
             parent_sha256s=parent_sha256s,
+            providers=domain_packs["providers"],
         )
 
     return {
@@ -893,6 +1174,9 @@ def prepare(
         "description": args.get("description") or "",
         "parent_artifact_refs": input_refs,
         "parent_sha256s": parent_sha256s,
+        "input_roles": input_roles,
+        "output_object_type": output_object_type,
+        "domain_packs_digest": domain_packs["digest"],
         "script_sha256": script_sha,
         **source,
         "data": out_bytes,
@@ -934,6 +1218,9 @@ def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
            if actor_kind == "native_subagent" else {}),
         "parent_artifact_refs": prepared["parent_artifact_refs"],
         "parent_sha256s": prepared["parent_sha256s"],
+        **({"input_roles": prepared["input_roles"]} if prepared.get("input_roles") else {}),
+        **({"object_type": prepared["output_object_type"]} if prepared.get("output_object_type") else {}),
+        **({"domain_packs_digest": prepared["domain_packs_digest"]} if prepared.get("domain_packs_digest") else {}),
         "script_sha256": prepared["script_sha256"],
         **source,
         "output_filename": prepared["output_filename"],
@@ -1001,6 +1288,8 @@ def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
         "bytes": len(prepared["data"]),
         "parent_artifact_refs": prepared["parent_artifact_refs"],
         "parent_sha256s": prepared["parent_sha256s"],
+        **({"input_roles": prepared["input_roles"]} if prepared.get("input_roles") else {}),
+        **({"object_type": prepared["output_object_type"]} if prepared.get("output_object_type") else {}),
         "script_sha256": prepared["script_sha256"],
         **source,
         **({"formal_metric_verification": prepared["formal_metric_verification"]}
@@ -1031,6 +1320,8 @@ def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
         "kind": ARTIFACT_KIND,
         "parent_artifact_refs": prepared["parent_artifact_refs"],
         "parent_sha256s": prepared["parent_sha256s"],
+        **({"input_roles": prepared["input_roles"]} if prepared.get("input_roles") else {}),
+        **({"object_type": prepared["output_object_type"]} if prepared.get("output_object_type") else {}),
         "script_sha256": prepared["script_sha256"],
         **source,
         **({"formal_metric_verification": prepared["formal_metric_verification"]}

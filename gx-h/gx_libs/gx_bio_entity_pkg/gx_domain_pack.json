@@ -1,0 +1,6 @@
+{
+  "schema": "gx.domain_pack/1",
+  "pack_id": "gx_bio_entity",
+  "namespace": "bio",
+  "pythonpath": ["src"]
+}

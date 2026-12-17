@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+import re
 from typing import Any
 
 from ..errors import SchemaInvalid
@@ -19,6 +20,7 @@ from . import manifest as manifest_mod
 CONTRACT_RESERVED_KEYS: frozenset[str] = frozenset({
     "inputs",
     "outputs",
+    "output_summary",
     "method",
     "limitations",
     "applicable_domain",
@@ -26,6 +28,35 @@ CONTRACT_RESERVED_KEYS: frozenset[str] = frozenset({
     "input_slot_specs",
     "grouped_inputs",
 })
+
+# Domain-agnostic object_type syntax: `<namespace>.<name>/<major>` (e.g. `meter.time_series/1`).
+# Core defines syntax and major-version compatibility algebra ONLY; domain packs own vocabularies.
+OBJECT_TYPE_RE = re.compile(r"^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*/[1-9][0-9]*$")
+
+
+def parse_object_type(value: Any, *, where: str = "object_type") -> tuple[str, str, int]:
+    """Validate and parse a `<namespace>.<name>/<major>` semantic object type."""
+    if not isinstance(value, str) or not OBJECT_TYPE_RE.fullmatch(value):
+        raise SchemaInvalid(
+            f"{where}: invalid object_type {value!r}; expected '<namespace>.<name>/<major>' (e.g. 'meter.time_series/1')",
+            details={"reason": "invalid_object_type", "field": where, "value": value},
+        )
+    ns_name, major_s = value.rsplit("/", 1)
+    namespace, name = ns_name.split(".", 1)
+    return namespace, name, int(major_s)
+
+
+def validate_object_type(value: Any, *, where: str = "object_type") -> str:
+    """Return canonical validated object_type string or raise SchemaInvalid."""
+    parse_object_type(value, where=where)
+    return str(value)
+
+
+def object_types_compatible(producer: str | None, consumer: str | None) -> bool | None:
+    """Major-version compatibility algebra: same namespace, name, and major -> True; undeclared -> None."""
+    if producer is None or consumer is None:
+        return None
+    return parse_object_type(producer) == parse_object_type(consumer)
 
 HOST_RESERVED_DEPENDENCY_KEYS = frozenset({"package_content_digest_spec"})
 HOST_CONTENT_DIGEST_PREFIX = "package_content_sha256:"
@@ -60,6 +91,7 @@ class InputSlot:
     argv_optional: bool
     default_from: str | None = None
     authorized_lookup: bool = False
+    object_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +101,7 @@ class GroupedInputSpec:
     max_total_bytes: int = 1_048_576
     max_fixed_bytes: int = 16_384
     ordered_array: bool = False
+    item_object_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +119,7 @@ class OutputSlot:
     name: str
     kind: str
     optional: bool = False
+    object_type: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,17 +193,25 @@ class MethodContract:
                 item["default_from"] = slot.default_from
             if slot.authorized_lookup:
                 item["authorized_lookup"] = True
+            if slot.object_type is not None:
+                item["object_type"] = slot.object_type
             specs.append(item)
         return specs
 
     def grouped_inputs_summary(self) -> dict[str, Any] | None:
         if self.grouped_inputs is None:
             return None
-        return {
+        out: dict[str, Any] = {
             "min_count": self.grouped_inputs.min_count,
             "max_count": self.grouped_inputs.max_count,
             "ordered_array": self.grouped_inputs.ordered_array,
         }
+        if self.grouped_inputs.item_object_type is not None:
+            out["item_object_type"] = self.grouped_inputs.item_object_type
+        return out
+
+    def output_object_types(self) -> dict[str, str]:
+        return {slot.name: slot.object_type for slot in self.outputs if slot.object_type is not None}
 
 
 METHOD_CONTRACT_KEY = "gx.method_contract/1"
@@ -209,6 +251,93 @@ def _manifest_slot_rules(method_manifest: Mapping[str, Any]) -> dict[str, SlotDe
                 authorized_lookup=auth_lookup,
             )
     return rules
+
+
+def manifest_input_object_types(method_manifest: Mapping[str, Any]) -> dict[str, str]:
+    """Read optional input slot semantic object_type declarations under gx.method_contract/1.input_slots."""
+    decl = manifest_contract_decl(method_manifest)
+    raw = decl.get("input_slots")
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for role, cfg in raw.items():
+        if isinstance(role, str) and isinstance(cfg, Mapping):
+            ot = cfg.get("object_type")
+            if isinstance(ot, str) and OBJECT_TYPE_RE.fullmatch(ot):
+                out[role] = ot
+    return out
+
+
+def manifest_output_object_types(method_manifest: Mapping[str, Any]) -> dict[str, str]:
+    """Read optional output slot semantic object_type declarations under gx.method_contract/1.output_slots."""
+    decl = manifest_contract_decl(method_manifest)
+    raw = decl.get("output_slots")
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for name, cfg in raw.items():
+        if isinstance(name, str) and isinstance(cfg, Mapping):
+            ot = cfg.get("object_type")
+            if isinstance(ot, str) and OBJECT_TYPE_RE.fullmatch(ot):
+                out[name] = ot
+    return out
+
+
+def manifest_grouped_item_object_type(method_manifest: Mapping[str, Any]) -> str | None:
+    """Read optional homogeneous grouped-input item object_type under gx.method_contract/1."""
+    decl = manifest_contract_decl(method_manifest)
+    ot = decl.get("grouped_item_object_type")
+    if isinstance(ot, str) and OBJECT_TYPE_RE.fullmatch(ot):
+        return ot
+    return None
+
+
+def project_output_summary(
+    outputs: Sequence[Any],
+    *,
+    output_object_types: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Single canonical summary projection for outputs preserving declared order.
+
+    Omits `object_type` strictly when undeclared (never backfills null on legacy bundles).
+    """
+    types_map = output_object_types or {}
+    projected: list[dict[str, Any]] = []
+    for item in outputs or ():
+        if isinstance(item, Mapping):
+            entry = {k: item[k] for k in ("name", "kind", "nature") if isinstance(item.get(k), str)}
+            name = entry.get("name")
+            ot = types_map.get(name) if isinstance(name, str) else None
+            if ot is None and isinstance(item.get("object_type"), str) and OBJECT_TYPE_RE.fullmatch(item["object_type"]):
+                ot = item["object_type"]
+            if ot is not None:
+                entry["object_type"] = ot
+            projected.append(entry)
+        elif isinstance(item, str):
+            entry = {"name": item}
+            if item in types_map:
+                entry["object_type"] = types_map[item]
+            projected.append(entry)
+    return projected
+
+
+def project_manifest_outputs(method_manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Copy manifest outputs preserving order and attaching declared output_slots object_type only when present."""
+    types_map = manifest_output_object_types(method_manifest)
+    raw_outputs = method_manifest.get("outputs") or ()
+    if not types_map:
+        return [dict(item) if isinstance(item, Mapping) else item for item in raw_outputs]
+    out: list[dict[str, Any]] = []
+    for item in raw_outputs:
+        if isinstance(item, Mapping):
+            copy_item = dict(item)
+            name = copy_item.get("name")
+            if isinstance(name, str) and name in types_map:
+                copy_item["object_type"] = types_map[name]
+            out.append(copy_item)
+        else:
+            out.append(item)
+    return out
 
 
 def manifest_runtime_dependencies_decl(method_manifest: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -282,7 +411,20 @@ def method_contract_problems(
     if not isinstance(argv, list) or not all(isinstance(token, str) for token in argv):
         return [*found, f"applicable_domain.{METHOD_CONTRACT_KEY}: resolving input roles requires manifest.entry.argv_template (array of strings)"]
     roles = set(manifest_mod.ordered_input_roles(document))
-    allowed_keys = {"input_slots", "inputs_json_format", "verifier", "runtime_dependencies", "disable_cross_node_reuse"}
+    declared_output_names = {
+        item["name"]
+        for item in (document.get("outputs") or ())
+        if isinstance(item, Mapping) and isinstance(item.get("name"), str)
+    }
+    allowed_keys = {
+        "input_slots",
+        "output_slots",
+        "grouped_item_object_type",
+        "inputs_json_format",
+        "verifier",
+        "runtime_dependencies",
+        "disable_cross_node_reuse",
+    }
     for path, block in locations:
         if not isinstance(block, Mapping):
             found.append(f"{path}: expected an object")
@@ -295,6 +437,14 @@ def method_contract_problems(
             fmt = block["inputs_json_format"]
             if fmt not in ("object", "ordered_array"):
                 found.append(f"{path}.inputs_json_format: expected 'object' or 'ordered_array', got {fmt!r}")
+        if "grouped_item_object_type" in block:
+            got = block["grouped_item_object_type"]
+            if "{inputs.json}" not in argv:
+                found.append(f"{path}.grouped_item_object_type: requires '{{inputs.json}}' in argv_template")
+            if not isinstance(got, str) or not OBJECT_TYPE_RE.fullmatch(got):
+                found.append(
+                    f"{path}.grouped_item_object_type: invalid object_type {got!r}; expected '<namespace>.<name>/<major>'"
+                )
         if "input_slots" in block:
             slots = block["input_slots"]
             if not isinstance(slots, Mapping):
@@ -307,7 +457,7 @@ def method_contract_problems(
                     if not isinstance(cfg, Mapping):
                         found.append(f"{path}.input_slots.{role}: expected an object")
                         continue
-                    for extra in sorted(set(cfg) - {"default_from", "authorized_lookup"}):
+                    for extra in sorted(set(cfg) - {"default_from", "authorized_lookup", "object_type"}):
                         found.append(f"{path}.input_slots.{role}.{extra}: unknown field")
                     if "default_from" in cfg:
                         src = cfg["default_from"]
@@ -319,6 +469,32 @@ def method_contract_problems(
                             found.append(f"{path}.input_slots.{role}.authorized_lookup: expected a boolean")
                         elif auth and has_custom_bind is False:
                             found.append(f"{path}.input_slots.{role}.authorized_lookup: requires a plugin bind hook")
+                    if "object_type" in cfg:
+                        ot = cfg["object_type"]
+                        if not isinstance(ot, str) or not OBJECT_TYPE_RE.fullmatch(ot):
+                            found.append(
+                                f"{path}.input_slots.{role}.object_type: invalid object_type {ot!r}; expected '<namespace>.<name>/<major>'"
+                            )
+        if "output_slots" in block:
+            out_slots = block["output_slots"]
+            if not isinstance(out_slots, Mapping):
+                found.append(f"{path}.output_slots: expected an object")
+            else:
+                for oname, ocfg in out_slots.items():
+                    if not isinstance(oname, str) or oname not in declared_output_names:
+                        found.append(f"{path}.output_slots.{oname}: unknown output name")
+                        continue
+                    if not isinstance(ocfg, Mapping):
+                        found.append(f"{path}.output_slots.{oname}: expected an object")
+                        continue
+                    for extra in sorted(set(ocfg) - {"object_type"}):
+                        found.append(f"{path}.output_slots.{oname}.{extra}: unknown field")
+                    if "object_type" in ocfg:
+                        ot = ocfg["object_type"]
+                        if not isinstance(ot, str) or not OBJECT_TYPE_RE.fullmatch(ot):
+                            found.append(
+                                f"{path}.output_slots.{oname}.object_type: invalid object_type {ot!r}; expected '<namespace>.<name>/<major>'"
+                            )
         if "verifier" in block:
             raw_v = block["verifier"]
             if isinstance(raw_v, str):
@@ -401,6 +577,9 @@ def compile_contract(
         resolved_rules.update(slot_rules)
     resolved_rules.update(_manifest_slot_rules(method_manifest))
 
+    input_object_types = manifest_input_object_types(method_manifest)
+    output_object_types = manifest_output_object_types(method_manifest)
+
     fixed_slots: list[InputSlot] = []
     for idx, role in enumerate(ordered_roles):
         is_argv_opt = role in argv_opt
@@ -420,13 +599,17 @@ def compile_contract(
                 argv_optional=is_argv_opt,
                 default_from=default_from,
                 authorized_lookup=auth_lookup,
+                object_type=input_object_types.get(role),
             )
         )
 
     grouped: GroupedInputSpec | None = None
     if "{inputs.json}" in argv_template:
         ordered_array = manifest_inputs_json_format(method_manifest) == "ordered_array"
-        grouped = GroupedInputSpec(ordered_array=ordered_array)
+        grouped = GroupedInputSpec(
+            ordered_array=ordered_array,
+            item_object_type=manifest_grouped_item_object_type(method_manifest),
+        )
 
     defaults = method_manifest.get("parameter_defaults") or {}
     params: list[ParameterSpec] = []
@@ -453,6 +636,7 @@ def compile_contract(
                     name=out["name"],
                     kind=str(out.get("kind") or "artifact"),
                     optional=is_opt,
+                    object_type=output_object_types.get(out["name"]),
                 )
             )
 

@@ -1,5 +1,6 @@
 """Topic exchange between native researchers. The GX event log owns messages and read cursors."""
 import json
+import sqlite3
 
 from ..domain import ids
 from ..errors import SchemaInvalid, ScopeDenied
@@ -47,6 +48,8 @@ def _subscriptions(conn, member):
                 active = set(value["active_hint_ids"])
                 sub["active_hints"] = active
                 sub["ever_delivered"].update(active)
+            if "cleared_hint_ids" in value and isinstance(value["cleared_hint_ids"], list):
+                sub["ever_delivered"].update(value["cleared_hint_ids"])
             if "batch_end_cursor" in value:
                 sub["batch"] = {
                     "start_cursor": value["batch_start_cursor"],
@@ -257,8 +260,9 @@ def _diff_views(
                 messages_h, old_raw["hint_id"], default=max(head_event_id, old_raw["event_id"])
             )
         else:
-            # Permission narrowing with no superseding topic message.
-            ev_id = max(head_event_id, old_raw["event_id"])
+            # Permission narrowing with no superseding topic message: keep the item's own
+            # event_id rather than borrowing an unrelated global head from other topics.
+            ev_id = old_raw["event_id"]
             narrowed_ids.add(old_raw["hint_id"])
         entries.append({
             "event_id": ev_id,
@@ -289,35 +293,181 @@ def _apply_entries(held_by_root, entries, by_id, roots):
     return updated
 
 
-def _held_for_topic(messages, topic, sub, visible, reader):
-    """Reconstruct the reader's held active messages for `topic` from subscription state."""
+def _delivered_from_receipts(conn, member, topic, by_id, roots):
+    """Recover proven delivered hints for a legacy cursor from committed delivery receipts."""
+    if conn is None or member is None:
+        return {}, set(), False
+    try:
+        rows = conn.execute(
+            """SELECT c.result_json
+               FROM p0_root_calls c
+               JOIN p0_roots r ON r.thread_id = c.thread_id
+               JOIN v6_decision_tasks dt ON dt.run_id = r.run_id AND dt.task_id = r.task_id
+               WHERE r.run_id = ? AND dt.scope = ? AND dt.goal_version = ?
+               ORDER BY c.rowid""",
+            (member["run_id"], member["scope"], member["goal_version"]),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}, set(), False
+    held = {}
+    ever_delivered = set()
+    found = False
+    for row in rows:
+        try:
+            body = json.loads(row["result_json"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(body, dict):
+            continue
+        pages = []
+        if (body.get("topic") == topic
+                and isinstance(body.get("entries"), list)
+                and "cursor" in body
+                and "high_water" in body):
+            pages.append(body)
+        elif isinstance(body.get("research_topics"), list):
+            for pg in body["research_topics"]:
+                if (isinstance(pg, dict)
+                        and pg.get("topic") == topic
+                        and isinstance(pg.get("entries"), list)
+                        and "cursor" in pg):
+                    pages.append(pg)
+        for pg in pages:
+            found = True
+            entries = pg["entries"]
+            for entry in entries:
+                if isinstance(entry, dict) and isinstance(entry.get("hint_id"), str):
+                    ever_delivered.add(entry["hint_id"])
+            held = _apply_entries(held, entries, by_id, roots)
+    return held, ever_delivered, found
+
+
+def _held_state_for_topic(conn, member, messages, topic, sub, visible):
+    """Reconstruct `(held_by_root, ever_delivered, needs_refresh)` for `topic`.
+
+    - Modern subscriptions (`active_hints` recorded on `CONSUMED`) use exact persisted state.
+    - Legacy pre-Stage-2A.2 subscriptions (`active_hints is None` with `cursor > 0`) recover
+      proven delivered hints from committed delivery receipts first; if no receipts exist to
+      prove prior private delivery, only strictly public (`visibility_refs == []`) items are
+      assumed held and private IDs are NEVER guessed from today's grant.
+    """
     by_id = {m["hint_id"]: m for m in messages}
     roots = _chain_roots(messages)
+    reader = member["scope"] if member is not None else None
     if sub["active_hints"] is not None:
         held = {}
         for hid in sub["active_hints"]:
             msg = by_id.get(hid)
             if msg is not None and msg["topic"] == topic:
                 held[roots[hid]] = msg
-        return held
+        return held, set(sub["ever_delivered"]), False
     cursor = sub["cursor"]
     if cursor <= 0:
-        return {}
-    if cursor < sub["high_water"]:
-        msgs_hw = [m for m in messages if m["event_id"] <= sub["high_water"]]
-        _, eff_hw = _effective_view(msgs_hw, visible, reader)
-        return {
-            root: by_id[entry["hint_id"]]
-            for root, entry in eff_hw.items()
-            if entry["topic"] == topic and entry["event_id"] <= cursor
-        }
-    msgs_c = [m for m in messages if m["event_id"] <= cursor]
-    _, eff_c = _effective_view(msgs_c, visible, reader)
-    return {
+        return {}, set(sub["ever_delivered"]), False
+    proven_held, proven_ever, found_receipts = _delivered_from_receipts(conn, member, topic, by_id, roots)
+    if found_receipts:
+        return proven_held, set(sub["ever_delivered"]) | proven_ever, False
+    # Unproven legacy cursor (no committed receipts available): never guess private hint_ids.
+    cutoff = sub["high_water"] if cursor < sub["high_water"] else cursor
+    msgs_cut = [m for m in messages if m["event_id"] <= cutoff]
+    _, eff_pub = _effective_view(msgs_cut, set(), reader)
+    public_held = {
         root: by_id[entry["hint_id"]]
-        for root, entry in eff_c.items()
-        if entry["topic"] == topic
+        for root, entry in eff_pub.items()
+        if entry["topic"] == topic and entry["event_id"] <= cursor
     }
+    has_unproven_private = any(
+        m["topic"] == topic
+        and m["event_id"] <= cursor
+        and m["sender_scope"] != reader
+        and bool(m["visibility_refs"])
+        for m in messages
+    )
+    return public_held, set(sub["ever_delivered"]), has_unproven_private
+
+
+def _active_window_end(sub):
+    """Return pinned upper bound H of an unfinished batch or initial replay, else None (live)."""
+    batch = sub.get("batch")
+    if batch is not None:
+        return batch["end_cursor"]
+    if sub["cursor"] < sub["high_water"]:
+        return sub["high_water"]
+    return None
+
+
+def _real_delta_event_ids(delta, narrowed_ids):
+    """Event IDs of real event-backed delta items (excluding synthetic narrowing withdrawals)."""
+    return {
+        entry["event_id"]
+        for entry in delta
+        if not (entry.get("action") == "withdrawn" and entry.get("replaces") in narrowed_ids)
+    }
+
+
+def _reader_topic_state(conn, member, messages, topic, sub, visible):
+    """Single unified reader state for `_page`, `pending`, `_wake`, and `notice_due`.
+
+    Respects any unfinished fixed batch window `H` before advancing to post-`H` changes.
+    """
+    reader = member["scope"]
+    window_end = _active_window_end(sub)
+    msgs_w = [m for m in messages if m["event_id"] <= window_end] if window_end is not None else list(messages)
+    by_id_w = {m["hint_id"]: m for m in msgs_w}
+    roots_w = _chain_roots(msgs_w)
+    held, ever_delivered, needs_refresh = _held_state_for_topic(conn, member, msgs_w, topic, sub, visible)
+    delta_w, narrowed_w = _topic_delta(msgs_w, topic, held, visible, reader, through=window_end)
+    if window_end is not None:
+        held_after_w = _apply_entries(held, delta_w, by_id_w, roots_w)
+        later_delta, later_narrowed = _topic_delta(messages, topic, held_after_w, visible, reader, through=None)
+    else:
+        later_delta, later_narrowed = [], set()
+    return {
+        "window_end": window_end,
+        "msgs_w": msgs_w,
+        "by_id_w": by_id_w,
+        "roots_w": roots_w,
+        "held": held,
+        "ever_delivered": ever_delivered,
+        "needs_refresh": needs_refresh,
+        "delta_w": delta_w,
+        "narrowed_w": narrowed_w,
+        "later_delta": later_delta,
+        "later_narrowed": later_narrowed,
+    }
+
+
+def _pending_notice_event_ids(conn, payload):
+    """Return unconsumed outbox NOTICE event_ids queued for this exact task and lease."""
+    try:
+        rows = conn.execute(
+            """SELECT payload_json FROM outbox
+               WHERE topic = ? AND consumed_at IS NULL
+                 AND json_extract(payload_json, '$.run_id') = ?
+                 AND json_extract(payload_json, '$.goal_version') = ?
+                 AND json_extract(payload_json, '$.scope') = ?
+                 AND json_extract(payload_json, '$.task_id') = ?
+                 AND json_extract(payload_json, '$.lease_id') = ?""",
+            (
+                NOTICE,
+                payload["run_id"],
+                payload["goal_version"],
+                payload["scope"],
+                payload["task_id"],
+                payload["lease_id"],
+            ),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return set()
+    eids = set()
+    for row in rows:
+        try:
+            doc = json.loads(row["payload_json"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(doc, dict) and type(doc.get("event_id")) is int:
+            eids.add(doc["event_id"])
+    return eids
 
 
 def _topic_delta(messages, topic, held_by_root, visible, reader, *, through=None):
@@ -554,6 +704,8 @@ def lead_preview(
 def _page(conn, member, topic, sub, messages, visible, *, consume):
     reader = member["scope"]
     batch = sub.get("batch")
+    state = _reader_topic_state(conn, member, messages, topic, sub, visible)
+    window_end = state["window_end"]
     if batch is not None:
         batch_start = batch["start_cursor"]
         batch_end = batch["end_cursor"]
@@ -567,15 +719,20 @@ def _page(conn, member, topic, sub, messages, visible, *, consume):
         max_all = max((m["event_id"] for m in messages), default=0)
         batch_end = max(sub["cursor"], max_all)
         replay = False
-    msgs_h = [m for m in messages if m["event_id"] <= batch_end]
-    by_id_h = {m["hint_id"]: m for m in msgs_h}
-    roots_h = _chain_roots(msgs_h)
-    held = _held_for_topic(msgs_h, topic, sub, visible, reader)
-    remaining, _ = _topic_delta(msgs_h, topic, held, visible, reader, through=batch_end)
+    msgs_h = state["msgs_w"]
+    by_id_h = state["by_id_w"]
+    roots_h = state["roots_w"]
+    held = state["held"]
+    remaining = state["delta_w"]
     more = len(remaining) > PAGE_SIZE
     entries = remaining[:PAGE_SIZE]
     new_held = _apply_entries(held, entries, by_id_h, roots_h)
     new_active_ids = sorted(m["hint_id"] for m in new_held.values())
+    cleared_ids = sorted({
+        entry["replaces"]
+        for entry in entries
+        if entry.get("action") in ("withdrawn", "retract") and isinstance(entry.get("replaces"), str)
+    })
     old_active_ids = sorted(sub["active_hints"]) if sub["active_hints"] is not None else None
     if more:
         last_eid = entries[-1]["event_id"]
@@ -585,6 +742,7 @@ def _page(conn, member, topic, sub, messages, visible, *, consume):
             "topic": topic,
             "cursor": cursor,
             "active_hint_ids": new_active_ids,
+            **({"cleared_hint_ids": cleared_ids} if cleared_ids else {}),
             "batch_start_cursor": batch_start,
             "batch_end_cursor": batch_end,
             "batch_page_index": next_page_index,
@@ -600,6 +758,7 @@ def _page(conn, member, topic, sub, messages, visible, *, consume):
             "topic": topic,
             "cursor": cursor,
             "active_hint_ids": new_active_ids,
+            **({"cleared_hint_ids": cleared_ids} if cleared_ids else {}),
         }
     state_changed = (
         cursor != sub["cursor"]
@@ -612,9 +771,11 @@ def _page(conn, member, topic, sub, messages, visible, *, consume):
         _append(conn, "GX", member, CONSUMED, member["scope"], consumed_payload)
     if more:
         has_more = True
-    else:
+    elif window_end is not None:
         later_delta, _ = _topic_delta(messages, topic, new_held, visible, reader, through=None)
         has_more = bool(later_delta)
+    else:
+        has_more = False
     return {
         "topic": topic,
         "high_water": sub["high_water"],
@@ -657,8 +818,14 @@ def check_receipt(conn, member, tool, answer):
     subs = _subscriptions(conn, member)
     pages = [answer] if topic_receipt else answer["research_topics"]
     for page in pages:
-        sub = subs.get(page.get("topic")) if isinstance(page, dict) else None
-        delivered = sub["ever_delivered"] if sub else set()
+        topic_name = page.get("topic") if isinstance(page, dict) else None
+        sub = subs.get(topic_name) if isinstance(topic_name, str) else None
+        delivered = set(sub["ever_delivered"]) if sub else set()
+        if sub is not None and sub["active_hints"] is None and isinstance(topic_name, str):
+            by_id = {m["hint_id"]: m for m in messages}
+            roots = _chain_roots(messages)
+            _, proven_ever, _ = _delivered_from_receipts(conn, member, topic_name, by_id, roots)
+            delivered.update(proven_ever)
         for entry in page["entries"]:
             if (entry.get("action") == "withdrawn"
                     and set(entry) <= {"event_id", "topic", "action", "replaces"}
@@ -691,15 +858,17 @@ def pending(conn, member, *, after=0):
         return False
     messages = _messages(conn, member["run_id"], member["goal_version"])
     visible = visible_refs(conn, member)
-    reader = member["scope"]
     for name, sub in subs.items():
-        held = _held_for_topic(messages, name, sub, visible, reader)
-        delta, narrowed_ids = _topic_delta(messages, name, held, visible, reader, through=None)
-        if not delta:
-            continue
-        if narrowed_ids:
+        state = _reader_topic_state(conn, member, messages, name, sub, visible)
+        if state["needs_refresh"]:
             return True
-        if after <= 0 or any(entry["event_id"] > after for entry in delta):
+        if state["narrowed_w"] or state["later_narrowed"]:
+            return True
+        delta_w = state["delta_w"]
+        later_delta = state["later_delta"]
+        if delta_w and (after <= 0 or any(entry["event_id"] > after for entry in delta_w)):
+            return True
+        if later_delta and (after <= 0 or any(entry["event_id"] > after for entry in later_delta)):
             return True
     return False
 
@@ -714,9 +883,12 @@ def _wake(conn, sender, message):
         if isolated(peer) or not sub:
             continue
         visible = visible_refs(conn, peer)
-        held = _held_for_topic(messages, message["topic"], sub, visible, peer["scope"])
-        delta, _ = _topic_delta(messages, message["topic"], held, visible, peer["scope"], through=None)
-        if not any(m["event_id"] == message["event_id"] for m in delta):
+        state = _reader_topic_state(conn, peer, messages, message["topic"], sub, visible)
+        real_eids = (
+            _real_delta_event_ids(state["delta_w"], state["narrowed_w"])
+            | _real_delta_event_ids(state["later_delta"], state["later_narrowed"])
+        )
+        if message["event_id"] not in real_eids:
             continue
         task = v62_modules._task(conn,peer)
         if not task or task["status"] not in v6_goal.ACTIVE_TASKS or not task["lease_id"]:
@@ -740,15 +912,24 @@ def notice_due(conn, payload):
         return False
     if task["status"] not in v6_goal.ACTIVE_TASKS:
         return False
-    # A newer update or a native context read can supersede an unsent notice. No text
-    # or material identity crosses the host boundary in a wake-up, even if a grant changes.
+    # A newer real notice for the same active lease or a native context read can supersede
+    # an unsent notice. Synthetic narrowing refreshes and unrelated topics never cancel it.
     messages = _messages(conn, peer["run_id"], peer["goal_version"])
     visible = visible_refs(conn, peer)
+    queued_eids = _pending_notice_event_ids(conn, payload)
+    target_eid = payload["event_id"]
     for name, sub in _subscriptions(conn, peer).items():
-        held = _held_for_topic(messages, name, sub, visible, peer["scope"])
-        delta, _ = _topic_delta(messages, name, held, visible, peer["scope"], through=None)
-        if delta and delta[-1]["event_id"] == payload["event_id"]:
-            return True
+        state = _reader_topic_state(conn, peer, messages, name, sub, visible)
+        real_eids = (
+            _real_delta_event_ids(state["delta_w"], state["narrowed_w"])
+            | _real_delta_event_ids(state["later_delta"], state["later_narrowed"])
+        )
+        if target_eid not in real_eids:
+            continue
+        superseding = (real_eids & queued_eids) if queued_eids else real_eids
+        if any(other > target_eid for other in superseding):
+            return False
+        return True
     return False
 
 

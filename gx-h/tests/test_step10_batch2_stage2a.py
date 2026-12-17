@@ -868,6 +868,7 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
                 reader = _open("reader", [ref_a, ref_b])
                 reader_unread = _open("unread", [ref_a, ref_b])
                 helper = _open("helper", [ref_a, ref_b])
+                leg_unread = _open("leg-unread-mod", [ref_a, ref_b])
 
                 # 2a) Subscribe reader & reader_unread to "narrow-topic"
                 _hint(reader, "narrow-topic", "subscribe")
@@ -1029,7 +1030,7 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
                 s.stack.close()
                 with ResearchStudy(work, reopen=True) as cold:
                     s_cold = cold
-                    for actor in (author, reader, reader_unread, helper):
+                    for actor in (author, reader, reader_unread, helper, leg_unread):
                         s_cold.roots.active_turns[actor.thread] = actor.turn
                     batch2_entries: list[dict] = []
                     with patch.object(research_topics, "PAGE_SIZE", 1):
@@ -1148,6 +1149,194 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
                     )
                     self.assertEqual(w_done["entries"], [{"event_id": w3["event_id"], "topic": "wake-mh", "action": "withdrawn", "replaces": w1["hint_id"]}])
                     self.assertFalse(research_topics.notice_due(s_cold.conn, w3_notices[-1]))
+
+                    # 2f) Codex R01 #2a: unrelated private write in unsubscribed topic U MUST NOT cancel
+                    #     a valid public wake notice in subscribed topic T when permission narrows!
+                    _cold_hint(reader, "t-public", "subscribe")
+                    a_priv = _cold_hint(author, "t-public", "publish", interpretation="needs ref_a in T", source_refs=[ref_a])
+                    seq[0] += 1
+                    t_init = next(
+                        p for p in s_cold.call(reader, "gx_task_context", {}, f"t-init-{seq[0]}")["research_topics"]
+                        if p["topic"] == "t-public"
+                    )
+                    self.assertEqual([e["hint_id"] for e in t_init["entries"]], [a_priv["hint_id"]])
+                    b_pub = _cold_hint(author, "t-public", "publish", interpretation="public b in T", source_refs=[ref_b])
+                    b_notices = [
+                        json.loads(r[0])
+                        for r in s_cold.conn.execute(
+                            "SELECT payload_json FROM outbox WHERE topic=? AND consumed_at IS NULL AND json_extract(payload_json,'$.scope')=? AND json_extract(payload_json,'$.event_id')=?",
+                            (research_topics.NOTICE, reader.scope, b_pub["event_id"]),
+                        ).fetchall()
+                    ]
+                    self.assertTrue(b_notices, "Expected wake notice for b_pub in T")
+                    b_notice = b_notices[-1]
+                    reader_row = s_cold.conn.execute(
+                        "SELECT * FROM v62_modules WHERE run_id=? AND scope=?", (s_cold.run_id, reader.scope)
+                    ).fetchone()
+                    with patch.object(research_topics, "visible_refs", side_effect=_narrowed_visible):
+                        self.assertTrue(research_topics.pending(s_cold.conn, reader_row, after=0))
+                        self.assertTrue(research_topics.notice_due(s_cold.conn, b_notice))
+                        # Write an unrelated PRIVATE message into unsubscribed topic U!
+                        _cold_hint(author, "u-unsubscribed", "publish", interpretation="private U noise", source_refs=[ref_a])
+                        # Pending AND notice_due(b_pub) MUST remain True!
+                        self.assertTrue(research_topics.pending(s_cold.conn, reader_row, after=0))
+                        self.assertTrue(research_topics.notice_due(s_cold.conn, b_notice))
+                        seq[0] += 1
+                        t_after = next(
+                            p for p in s_cold.call(reader, "gx_task_context", {}, f"t-after-{seq[0]}")["research_topics"]
+                            if p["topic"] == "t-public"
+                        )
+                        self.assertEqual(
+                            {(e["action"], e.get("hint_id") or e.get("replaces")) for e in t_after["entries"]},
+                            {("withdrawn", a_priv["hint_id"]), ("publish", b_pub["hint_id"])},
+                        )
+                        self.assertFalse(research_topics.pending(s_cold.conn, reader_row, after=0))
+                        self.assertFalse(research_topics.notice_due(s_cold.conn, b_notice))
+
+                    # 2g) Codex R01 #2b: unfinished fixed batch H (17 msgs, PAGE_SIZE=16, #17 retracted after H)
+                    #     keeps pending(), _page(), and has_more 100% consistent!
+                    _cold_hint(reader, "batch-17", "subscribe")
+                    msgs_17 = [
+                        _cold_hint(author, "batch-17", "publish", interpretation=f"item {i}", source_refs=[ref_b])
+                        for i in range(17)
+                    ]
+                    seq[0] += 1
+                    p17_1 = next(
+                        p for p in s_cold.call(reader, "gx_task_context", {}, f"b17-p1-{seq[0]}")["research_topics"]
+                        if p["topic"] == "batch-17"
+                    )
+                    self.assertEqual(len(p17_1["entries"]), 16)
+                    self.assertTrue(p17_1["has_more"])
+                    # Retract #17 AFTER batch H was pinned by Page 1!
+                    _cold_hint(author, "batch-17", "retract", parent_hint_ids=[msgs_17[16]["hint_id"]])
+                    # pending(after=0) MUST stay True while batch H still has #17 undelivered!
+                    self.assertTrue(research_topics.pending(s_cold.conn, reader_row, after=0))
+                    seq[0] += 1
+                    p17_2 = next(
+                        p for p in s_cold.call(reader, "gx_task_context", {}, f"b17-p2-{seq[0]}")["research_topics"]
+                        if p["topic"] == "batch-17"
+                    )
+                    self.assertEqual([e["hint_id"] for e in p17_2["entries"]], [msgs_17[16]["hint_id"]])
+                    self.assertTrue(p17_2["has_more"])
+                    self.assertTrue(research_topics.pending(s_cold.conn, reader_row, after=0))
+                    seq[0] += 1
+                    p17_3 = next(
+                        p for p in s_cold.call(reader, "gx_task_context", {}, f"b17-p3-{seq[0]}")["research_topics"]
+                        if p["topic"] == "batch-17"
+                    )
+                    self.assertEqual(len(p17_3["entries"]), 1)
+                    self.assertEqual(p17_3["entries"][0]["action"], "retract")
+                    self.assertEqual(p17_3["entries"][0]["replaces"], msgs_17[16]["hint_id"])
+                    self.assertFalse(p17_3["has_more"])
+                    self.assertFalse(research_topics.pending(s_cold.conn, reader_row, after=0))
+
+                    # 2h) Codex R01 #2c: legacy 5729af74 CONSUMED (no active_hint_ids) recovery from committed
+                    #     receipts (read + revoke A; unread + gain A + retract) AND unproven bare legacy fallback!
+                    #     2h-i: Legacy reader WITH committed receipt that delivered leg_h1, upgraded, then A revoked
+                    _cold_hint(reader, "legacy-read", "subscribe")
+                    leg_h1 = _cold_hint(author, "legacy-read", "publish", interpretation="legacy secret h1", source_refs=[ref_a])
+                    seq[0] += 1
+                    leg_read_call = f"leg-read-{seq[0]}"
+                    leg_p = next(
+                        p for p in s_cold.call(reader, "gx_task_context", {}, leg_read_call)["research_topics"]
+                        if p["topic"] == "legacy-read"
+                    )
+                    self.assertEqual([e["hint_id"] for e in leg_p["entries"]], [leg_h1["hint_id"]])
+                    # Downgrade CONSUMED events on legacy-read to 5729af74 shape (topic + cursor ONLY)
+                    with store.transaction(s_cold.conn, transaction_owner="test", operation="sim_legacy_consumed", run_id=s_cold.run_id) as tx:
+                        for row in tx.execute(
+                            "SELECT event_id, payload_json FROM events WHERE run_id=? AND kind=? AND subject_id=? AND json_extract(payload_json,'$.topic')=?",
+                            (s_cold.run_id, research_topics.CONSUMED, reader.scope, "legacy-read"),
+                        ).fetchall():
+                            pl = json.loads(row["payload_json"])
+                            legacy_pl = {"goal_version": pl["goal_version"], "topic": pl["topic"], "cursor": pl["cursor"]}
+                            tx.execute("UPDATE events SET payload_json=? WHERE event_id=?", (json.dumps(legacy_pl), row["event_id"]))
+                    with patch.object(research_topics, "visible_refs", side_effect=_narrowed_visible):
+                        # Must recover leg_h1 from committed p0_root_calls receipt -> pending=True & withdraw!
+                        self.assertTrue(research_topics.pending(s_cold.conn, reader_row, after=0))
+                        with self.assertRaises(ScopeDenied):
+                            s_cold.call(reader, "gx_task_context", {}, leg_read_call)
+                        seq[0] += 1
+                        leg_w_call = f"leg-withdraw-{seq[0]}"
+                        leg_w_resp = s_cold.call(reader, "gx_task_context", {}, leg_w_call)
+                        leg_w_pg = next(p for p in leg_w_resp["research_topics"] if p["topic"] == "legacy-read")
+                        self.assertEqual(len(leg_w_pg["entries"]), 1)
+                        self.assertEqual(leg_w_pg["entries"][0]["action"], "withdrawn")
+                        self.assertEqual(leg_w_pg["entries"][0]["replaces"], leg_h1["hint_id"])
+                        self.assertEqual(s_cold.call(reader, "gx_task_context", {}, leg_w_call), leg_w_resp)
+                        self.assertFalse(research_topics.pending(s_cold.conn, reader_row, after=0))
+
+                    #     2h-ii: Reverse legacy case — dedicated fresh reader had NO A when cursor passed leg_h2
+                    #            (empty committed receipt), upgraded, then gained A after author retracted leg_h2
+                    #            -> ZERO pending wake and ZERO orphan withdrawal!
+                    unread_row = s_cold.conn.execute(
+                        "SELECT * FROM v62_modules WHERE run_id=? AND scope=?", (s_cold.run_id, leg_unread.scope)
+                    ).fetchone()
+
+                    def _narrow_leg_unread(conn, member):
+                        if member["scope"] == leg_unread.scope:
+                            return {ref_b}
+                        return orig_visible(conn, member)
+
+                    with patch.object(research_topics, "visible_refs", side_effect=_narrow_leg_unread):
+                        _cold_hint(leg_unread, "legacy-unread", "subscribe")
+                        leg_h2 = _cold_hint(author, "legacy-unread", "publish", interpretation="invisible to unread", source_refs=[ref_a])
+                        seq[0] += 1
+                        lu_pg = next(
+                            p for p in s_cold.call(leg_unread, "gx_task_context", {}, f"lu-empty-{seq[0]}")["research_topics"]
+                            if p["topic"] == "legacy-unread"
+                        )
+                        self.assertEqual(lu_pg["entries"], [])
+                    # Downgrade CONSUMED for legacy-unread to 5729af74 shape
+                    with store.transaction(s_cold.conn, transaction_owner="test", operation="sim_legacy_unread", run_id=s_cold.run_id) as tx:
+                        for row in tx.execute(
+                            "SELECT event_id, payload_json FROM events WHERE run_id=? AND kind=? AND subject_id=? AND json_extract(payload_json,'$.topic')=?",
+                            (s_cold.run_id, research_topics.CONSUMED, leg_unread.scope, "legacy-unread"),
+                        ).fetchall():
+                            pl = json.loads(row["payload_json"])
+                            legacy_pl = {"goal_version": pl["goal_version"], "topic": pl["topic"], "cursor": pl["cursor"]}
+                            tx.execute("UPDATE events SET payload_json=? WHERE event_id=?", (json.dumps(legacy_pl), row["event_id"]))
+                    # Now leg_unread HAS ref_a (default grant) AND author retracts leg_h2 before reader reads!
+                    _cold_hint(author, "legacy-unread", "retract", parent_hint_ids=[leg_h2["hint_id"]])
+                    self.assertFalse(research_topics.pending(s_cold.conn, unread_row, after=0))
+                    seq[0] += 1
+                    lu_after = next(
+                        p for p in s_cold.call(leg_unread, "gx_task_context", {}, f"lu-after-{seq[0]}")["research_topics"]
+                        if p["topic"] == "legacy-unread"
+                    )
+                    self.assertEqual(lu_after["entries"], [])
+
+                    #     2h-iii: Bare unproven legacy CONSUMED (ZERO p0_root_calls receipts): never guesses private IDs!
+                    #     (a) Gain A + retract bare_priv -> ZERO orphan withdrawal!
+                    bare_priv = _cold_hint(author, "legacy-bare", "publish", interpretation="bare private", source_refs=[ref_a])
+                    with store.transaction(s_cold.conn, transaction_owner="test", operation="sim_bare_legacy", run_id=s_cold.run_id) as tx:
+                        research_topics._append(tx, "GX", unread_row, research_topics.SUBSCRIBE, unread_row["scope"], {"topic": "legacy-bare", "high_water": bare_priv["event_id"]})
+                        research_topics._append(tx, "GX", unread_row, research_topics.CONSUMED, unread_row["scope"], {"topic": "legacy-bare", "cursor": bare_priv["event_id"]})
+                    _cold_hint(author, "legacy-bare", "retract", parent_hint_ids=[bare_priv["hint_id"]])
+                    seq[0] += 1
+                    bare_pg = next(
+                        p for p in s_cold.call(leg_unread, "gx_task_context", {}, f"bare-after-{seq[0]}")["research_topics"]
+                        if p["topic"] == "legacy-bare"
+                    )
+                    self.assertEqual(bare_pg["entries"], [])
+                    self.assertFalse(research_topics.pending(s_cold.conn, unread_row, after=0))
+
+                    #     (b) Bare unproven legacy CONSUMED + revoke A -> asks for one topic refresh without guessing
+                    #         any private hint_id, then settles pending=False!
+                    bare_priv2 = _cold_hint(author, "legacy-bare-revoke", "publish", interpretation="bare private 2", source_refs=[ref_a])
+                    with store.transaction(s_cold.conn, transaction_owner="test", operation="sim_bare_legacy_2", run_id=s_cold.run_id) as tx:
+                        research_topics._append(tx, "GX", unread_row, research_topics.SUBSCRIBE, unread_row["scope"], {"topic": "legacy-bare-revoke", "high_water": bare_priv2["event_id"]})
+                        research_topics._append(tx, "GX", unread_row, research_topics.CONSUMED, unread_row["scope"], {"topic": "legacy-bare-revoke", "cursor": bare_priv2["event_id"]})
+                    with patch.object(research_topics, "visible_refs", side_effect=_narrow_leg_unread):
+                        self.assertTrue(research_topics.pending(s_cold.conn, unread_row, after=0))
+                        seq[0] += 1
+                        bare_pg2 = next(
+                            p for p in s_cold.call(leg_unread, "gx_task_context", {}, f"bare-rev-{seq[0]}")["research_topics"]
+                            if p["topic"] == "legacy-bare-revoke"
+                        )
+                        self.assertEqual(bare_pg2["entries"], [])
+                        self.assertNotIn(bare_priv2["hint_id"], json.dumps(bare_pg2))
+                        self.assertFalse(research_topics.pending(s_cold.conn, unread_row, after=0))
 
 
 if __name__ == "__main__":

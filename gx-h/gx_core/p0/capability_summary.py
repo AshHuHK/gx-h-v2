@@ -38,8 +38,11 @@ from . import (
 
 MAX_SUMMARY_BYTES = 1536
 
-# Controlled by Stage 2B.2 (B2-C7) 2x2 offline evaluation gate; explicit overrides remain selectable.
-DEFAULT_RANKING_MODE = "legacy"
+# Controlled by Stage 2B.2 (B2-C7) 2x2 offline evaluation gate:
+# - A2 ranking flipped on by default after proving confirmed Hit@1 gain with 0 regressions across all suites.
+# - A3 unified layout remains explicitly selectable (`layout_mode="a3"` / `discovery_layout_mode="a3"`)
+#   preserving 100% backwards compatibility with frozen Batch 1 / legacy card consumers until live Lead validation.
+DEFAULT_RANKING_MODE = "a2"
 DEFAULT_LAYOUT_MODE = "legacy"
 
 _MATERIAL_STATE_RANK = {
@@ -390,12 +393,19 @@ def extract_discovery_signals(
     disc_parts: list[str] = []
     explicit_parts: list[str] = [goal_text]
 
+    raw_goal_stripped = str(brief.get("goal") or "").strip()
     if isinstance(brief.get("catalog_discovery"), dict):
         cd = brief["catalog_discovery"]
         for ro in cd.get("required_outputs") or ():
-            if isinstance(ro, str) and ro.strip():
-                req_outputs.add(catalog_index._fold(ro.strip()))
-                disc_parts.append(ro)
+            if not isinstance(ro, str) or not ro.strip():
+                continue
+            ro_s = ro.strip()
+            # catalog_survey.describe falls back to placing the full raw goal prose inside required_outputs;
+            # only treat compact structured output/metric identifiers as explicit output-contract requirements.
+            if ro_s == raw_goal_stripped or "\n" in ro_s or len(ro_s) > 80:
+                continue
+            req_outputs.add(catalog_index._fold(ro_s))
+            disc_parts.append(ro_s)
         if cd.get("pi_update"):
             disc_parts.append(str(cd["pi_update"]))
             explicit_parts.append(str(cd["pi_update"]))
@@ -549,6 +559,14 @@ def extract_discovery_signals(
     disc_text = " ".join(p for p in disc_parts if p)
     disc_words = tuple(catalog_index._words(disc_text, mask_subsumed=True)) if disc_text else ()
     disc_words = tuple(w for w in disc_words if not w.isdigit())
+    has_round_disc_signals = bool(disc_words)
+    # On opening turns without round-2+ delta/gaps/hypotheses/counterevidence yet,
+    # the opening goal statement IS the discriminating context (scored strictly over _positive_fields).
+    # Once round-2+ discriminating signals exist, they govern discriminating_relevance directly so
+    # evidence reversals supersede stale opening text.
+    if not has_round_disc_signals and goal_words:
+        disc_text = goal_text
+        disc_words = goal_words
     explicit_text = " ".join(p for p in explicit_parts if p)
     visible_ots = frozenset(m["object_type"] for m in mats if m.get("object_type"))
 
@@ -559,6 +577,7 @@ def extract_discovery_signals(
         "explicit_folded": catalog_index._fold(explicit_text),
         "discriminating_text": disc_text,
         "discriminating_words": disc_words,
+        "has_round_disc_signals": has_round_disc_signals,
         "required_outputs": frozenset(req_outputs),
         "needed_roles": frozenset(needed_roles),
         "visible_object_types": visible_ots,
@@ -628,6 +647,7 @@ def evaluate_material_fit(
     missing_slots: list[str] = []
     ambiguous_slots: list[str] = []
     needs_binding_slots: list[str] = []
+    matched_slots: list[str] = []
 
     def _record(slot: str, state: str, reason: str) -> None:
         if state == "missing":
@@ -636,6 +656,8 @@ def evaluate_material_fit(
             ambiguous_slots.append(slot)
         elif state == "needs_binding":
             needs_binding_slots.append(slot)
+        elif state == "matched":
+            matched_slots.append(slot)
         if state != "matched":
             slot_reasons.append({"slot": slot, "state": state, "reason": reason})
 
@@ -774,20 +796,22 @@ def evaluate_material_fit(
 
     if missing_slots:
         primary = "missing"
-        issue_count = len(missing_slots)
+        cost = (_MATERIAL_STATE_RANK[primary], len(missing_slots))
     elif ambiguous_slots:
         primary = "ambiguous_material"
-        issue_count = len(ambiguous_slots)
+        cost = (_MATERIAL_STATE_RANK[primary], len(ambiguous_slots))
     elif needs_binding_slots:
         primary = "needs_binding"
-        issue_count = len(needs_binding_slots)
+        cost = (_MATERIAL_STATE_RANK[primary], len(needs_binding_slots))
     else:
         primary = "matched"
-        issue_count = 0
+        # Distinguish genuinely material-matched required slots (0, 0) from 0-required-slot cards (0, 1).
+        cost = (0, 0 if matched_slots else 1)
 
     return {
         "state": primary,
-        "cost": (_MATERIAL_STATE_RANK[primary], issue_count),
+        "cost": cost,
+        "matched_slot_count": len(matched_slots),
         "missing_slots": missing_slots,
         "ambiguous_slots": ambiguous_slots,
         "needs_binding_slots": needs_binding_slots,
@@ -840,20 +864,28 @@ def _score_row(
 
 
 def _explicit_hit_level(row: dict[str, Any], signals: dict[str, Any], *, current: bool = True) -> int:
-    """Return 2 for explicit reference/id mention, 1 for explicit positive alias match, else 0."""
+    """Return 2 for explicit reference/id mention, 1 for specific positive alias match, else 0."""
     exp_folded = signals.get("explicit_folded") or ""
     if not exp_folded:
         return 0
     ref = catalog_index._fold(str(row.get("reference") or ""))
     base = ref.rsplit("@", 1)[0] if "@" in ref else ref
     for token in (ref, base, catalog_index._fold(str(row.get("canonical_method_id") or ""))):
-        if len(token) >= 3 and token not in catalog_index._GENERIC_TERMS:
+        is_specific = len(token) >= 6 or ("-" in token) or ("_" in token) or ("@" in token)
+        if is_specific and token not in catalog_index._GENERIC_TERMS:
             if catalog_index._whole_token_in(token, exp_folded):
                 return 2
     if catalog_index._exact_alias_match(row, signals.get("goal_text") or "", signals.get("goal_words") or (), current=current):
         return 1
     for phrase in catalog_index._declared_phrases(row, ("aliases", "names")):
-        if len(phrase) >= 3 and phrase not in catalog_index._GENERIC_TERMS:
+        # Require a specific multi-character / compound alias so generic 3-letter format words
+        # inside long prose sentences never masquerade as explicit method selection.
+        is_specific_alias = (
+            (" " in phrase or "-" in phrase or "_" in phrase)
+            or (len(phrase) >= 6 and phrase.isascii())
+            or (not phrase.isascii() and len(phrase) >= 4)
+        )
+        if is_specific_alias and phrase not in catalog_index._GENERIC_TERMS:
             if catalog_index._whole_token_in(phrase, exp_folded):
                 return 1
     return 0
@@ -922,10 +954,15 @@ def _routing_preference(
     *,
     routing_families: dict[str, Any] | None = None,
     dep_state: str | None = None,
-) -> tuple[int, int, int]:
+) -> tuple[int, int]:
+    """Cross-family routing preference: strictly quarantined + scope readiness tier.
+
+    Intra-family `_routing_tier` (verified_default vs fallback vs undeclared) stays strictly
+    inside `select_family_representatives` so declared families never outrank undeclared
+    families across unrelated domains on zero-relevance ties.
+    """
     ref = str(row.get("reference") or "")
-    policy = catalog_index._family_routing_policy(catalog_index._family_id(ref), routing_families)
-    quarantined = 1 if ref in policy["quarantined"] else 0
+    quarantined = 1 if catalog_index._is_quarantined_reference(ref, routing_families) else 0
     status = str(row.get("status") or "")
     if status == "available" and dep_state != "unprobed_auto":
         exec_tier = 0
@@ -935,7 +972,7 @@ def _routing_preference(
         exec_tier = 2
     else:
         exec_tier = 3
-    return (quarantined, exec_tier, catalog_index._routing_tier(ref, policy))
+    return (quarantined, exec_tier)
 
 
 def score_discovery_candidate(
@@ -976,6 +1013,22 @@ def score_discovery_candidate(
     pos_score, pos_hits, _ = catalog_index._positive_match_score(
         row, signals.get("goal_words") or (), signals.get("goal_text") or "",
     )
+    # Tiered discriminating relevance (strictly per-card, domain-agnostic):
+    # - Tier 2: matches active discriminating signals (or opening positive goal signal >= 5)
+    # - Tier 1: non-generic positive goal relevance (>= 5) when round-2+ signals did not hit directly
+    # - Tier 0: zero or generic-only (<= 4) noise — never leaps over relevant cards solely via 0 required inputs
+    if signals.get("has_round_disc_signals"):
+        if disc_score >= 5:
+            disc_rel = (-2, -disc_score)
+        elif pos_score >= 5:
+            disc_rel = (-1, 0)
+        else:
+            disc_rel = (0, 0)
+    else:
+        if disc_score >= 5:
+            disc_rel = (-2, -disc_score)
+        else:
+            disc_rel = (0, 0)
     routing_pref = _routing_preference(row, routing_families=routing_families, dep_state=dep_state)
     weight = _declared_weight(row)
     cost = _same_scale_cost(row)
@@ -983,7 +1036,7 @@ def score_discovery_candidate(
     return (
         -explicit_hit,
         -gap_fit,
-        -disc_score,
+        disc_rel,
         material_fit["cost"],
         (-pos_score, -pos_hits),
         routing_pref,

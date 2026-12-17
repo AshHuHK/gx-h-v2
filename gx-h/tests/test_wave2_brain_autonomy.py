@@ -2077,10 +2077,10 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
             lead = s1.next_actor("run")
             brief = s1.brief(lead)
 
-            # 1) Compact capability_summary present, <= 1536 bytes, with 4 distinct status counts!
+            # 1) Compact capability_summary present, <= 1536 canonical_json UTF-8 bytes, with 4 distinct status counts!
             cs = brief.get("capability_summary")
             self.assertIsInstance(cs, dict)
-            self.assertLessEqual(len(json.dumps(cs, ensure_ascii=False).encode("utf-8")), 1536)
+            self.assertLessEqual(capability_summary._byte_size(cs), 1536)
             counts = cs["counts"]
             for key in ("installed", "discoverable", "authorized", "dependency_ready", "knowledge_skills", "reference_only", "compatible_recipes"):
                 self.assertIn(key, counts)

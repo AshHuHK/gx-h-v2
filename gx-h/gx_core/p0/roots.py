@@ -2388,7 +2388,10 @@ class Roots:
             saved = self.conn.execute("SELECT result_json FROM p0_root_calls WHERE thread_id=? "
                                       "AND turn_id=? AND call_id=?", (thread,turn,call_id)).fetchone()
             if saved:
-                receipts.append({"call_id":call_id, "result":json.loads(saved[0])})
+                from . import project_drafts
+                res = json.loads(saved[0])
+                project_drafts.check_live_receipt(self.conn, self.run_id, res, call_key=(thread, turn, call_id))
+                receipts.append({"call_id":call_id, "result":res})
         target = "start" if terminal else "steer"
         # Older lease handoffs stored bare failed call IDs. Retain their original
         # idempotency key if that message was already submitted before upgrade.
@@ -2926,7 +2929,7 @@ class Roots:
 
     _SUBAGENT_TOOL_POLICIES = {
         "gx_query_catalog": ("read_only", frozenset({"pi_method_scope", "working_plan", "pi_quantities"}), False, _child_query_catalog, "subagent_readonly_catalog"),
-        "gx_python_transform": ("append_under_parent", frozenset(), False, _child_python_transform, "subagent_argument_not_allowed"),
+        "gx_python_transform": ("append_under_parent", frozenset({"draft_ref"}), False, _child_python_transform, "subagent_argument_not_allowed"),
         "gx_read_artifact": ("read_only", frozenset(), True, _child_read_artifact, "subagent_argument_not_allowed"),
         "gx_task_context": ("read_only", frozenset(), True, _child_task_context, "subagent_argument_not_allowed"),
         "gx_read_source": ("read_only", frozenset(), True, _child_read_source, "subagent_argument_not_allowed"),
@@ -3074,7 +3077,11 @@ class Roots:
                             return research_topics.check_receipt(self.conn,instance,tool,json.loads(receipt["result_json"]))
                     if tool == "gx_read_artifact":
                         self._artifact_access(row, args["ref"])
-                    return json.loads(receipt["result_json"])
+                    cached = json.loads(receipt["result_json"])
+                    if tool in ("gx_task_context", "gx_read_artifact"):
+                        from . import project_drafts
+                        project_drafts.check_live_receipt(self.conn, self.run_id, cached, artifact_ref=args.get("ref") if tool == "gx_read_artifact" else None)
+                    return cached
                 self.heartbeats.observed(tid, turn)
                 from . import research_handoff
                 if module and tool in ("gx_task_context", "gx_read_artifact", research_handoff.HINT):
@@ -3097,6 +3104,10 @@ class Roots:
                 elif lead and tool == "gx_task_context" and (not args or (
                         packet.get("scope","run") == "run" and harness_policy.enabled(packet))):
                     answer = v6_native.current_context(self.conn, row, topic_page=args)
+                    if isinstance(answer, dict) and packet.get("scope", "run") == "run":
+                        from . import project_drafts
+                        if drafts := project_drafts.live_summaries(self.conn, self.run_id):
+                            answer = {**answer, "project_drafts": drafts}
                 elif tool == "gx_task_context" and not args:
                     answer = hooks_for_run(self.conn, self.run_id).build_task_context(
                         self.conn, self.run_id, row["task_id"], row["attempt"])
@@ -3319,6 +3330,9 @@ class Roots:
             result, inline_json = self._artifact_body(allowed, ref, offset)
             from .v6_goal import _is_json_artifact
             paged_index = offset is None and not inline_json and _is_json_artifact(allowed)
+        if isinstance(ref, str) and ref:
+            from . import project_drafts
+            project_drafts.check_live_receipt(self.conn, self.run_id, None, artifact_ref=ref)
         if cite_inputs and not compute.is_analysis_data(self.conn, ref):
             # An input index grants the same structural references whichever view was delivered.
             cited = ArtifactService(self.conn).read_json(ref) if paged_index else result

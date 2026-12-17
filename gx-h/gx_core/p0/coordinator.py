@@ -39,6 +39,9 @@ def queue_start(conn, run_key, spec, *, brain_mode=None, model_profile=None):
     if brain_mode is not None and brain_mode not in profiles.BRAIN_MODES:
         raise ValueError(f"Unknown brain mode {brain_mode!r}")
     profile_text = str(Path(model_profile).expanduser().resolve()) if model_profile is not None else None
+    if "project_drafts" in spec:
+        from . import project_drafts
+        spec = {**spec, "project_drafts": project_drafts.admit_grants(conn, spec, verify_live=True)}
     key = _start_key(run_key)
     with store.transaction(conn):
         previous = conn.execute("SELECT * FROM outbox WHERE idempotency_key=?", (key,)).fetchone()

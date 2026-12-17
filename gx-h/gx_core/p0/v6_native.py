@@ -738,10 +738,10 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
             catalog.append(_instantiate_tool(brief))
 
     if harness_policy.enabled(brief):
-        from . import python_transform, v62_reports
+        from . import project_drafts, python_transform, v62_reports
         catalog.append(contracts.native_goal_tool_spec(research_closeout.LINK))
         if (brief or {}).get("scope", "run") == "run":
-            catalog.append(python_transform.tool_spec(allow_reuse=harness_policy.named_method_inputs(brief)))
+            catalog.append(python_transform.tool_spec(allow_reuse=harness_policy.named_method_inputs(brief), allow_draft_ref=bool(conn is not None and project_drafts.run_grants(conn, run_id)[1])))
             catalog.append(v62_reports.flag_counterevidence_tool_spec())
     return catalog
 
@@ -946,6 +946,13 @@ def record_call(conn, p):
                  (p["threadId"], p["callId"], p["turnId"], ids.canonical_json(request)))
 
 
+def _replay_saved(roots, tool, receipt, turn, request_sha):
+    res = saved_result(receipt, turn, request_sha)
+    from . import project_drafts
+    project_drafts.check_live_receipt(roots.conn, roots.run_id, res)
+    return res
+
+
 def saved_result(receipt, turn, request_sha):
     if receipt["turn_id"] != turn or receipt["request_sha"] != request_sha:
         raise ScopeDenied("Conflicting research callback identifier")
@@ -1035,7 +1042,7 @@ def _call(roots, p, original=None):
             v62_native.authorize_source(roots, row, p)
         elif v62_native.module_scope(packet):
             v62_native.authorize_read(roots.conn, row, packet, tool, turn)
-        return saved_result(receipt, turn, request_sha)
+        return _replay_saved(roots, tool, receipt, turn, request_sha)
 
     from . import research_window
     window = research_window.for_run(roots.conn, roots.run_id)
@@ -1320,7 +1327,7 @@ def _call(roots, p, original=None):
             existing = roots.conn.execute("SELECT * FROM p0_root_calls WHERE thread_id=? AND call_id=?",
                                           (thread, call_id)).fetchone()
             if existing:
-                return saved_result(existing, turn, request_sha)
+                return _replay_saved(roots, tool, existing, turn, request_sha)
             research_window.require_completion(window)
             if tool == DECIDE:
                 answer = v6_decisions.commit(roots.conn, prepared)

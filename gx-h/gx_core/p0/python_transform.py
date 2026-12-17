@@ -8,8 +8,10 @@ ports that require a real scientific model Job output.
 """
 from __future__ import annotations
 
+import ast
 from fractions import Fraction
 import hashlib
+import importlib.metadata as _im
 import json
 import math
 import os
@@ -144,7 +146,7 @@ exec(compile(_user_code, "<gx_python_transform>", "exec"), _ns, _ns)
 '''
 
 
-def tool_spec(*, allow_reuse=False) -> dict[str, Any]:
+def tool_spec(*, allow_reuse=False, allow_draft_ref=False) -> dict[str, Any]:
     spec = {
         "type": "function",
         "name": TOOL_NAME,
@@ -235,6 +237,9 @@ def tool_spec(*, allow_reuse=False) -> dict[str, Any]:
             "type": "string", "minLength": 1,
             "description": "Prior accepted Lead output ref in analysis_methods. Bind new inputs in the same order.",
         }
+    if allow_draft_ref:
+        spec["inputSchema"]["required"] = [r for r in spec["inputSchema"]["required"] if r != "code"]
+        spec["inputSchema"]["properties"]["draft_ref"] = {"type": "string", "minLength": 1, "description": "Granted draft_id from gx_task_context.project_drafts (code XOR reuse_code_from XOR draft_ref)."}
     return spec
 
 
@@ -916,6 +921,62 @@ def _allowed_input_refs(conn, task, lease_id: str, thread_id: str, turn_id: str,
     return refs
 
 
+def _script_pkg_digests(code: str, domain_packs: dict[str, Any]) -> dict[str, str]:
+    """Fail-closed reader fingerprints (outside tx); `{}` iff AST proves zero third-party/dynamic imports."""
+    from ..capabilities import pkg_digest
+    stdlib, dyn = sys.stdlib_module_names | {"builtins"}, frozenset({"__import__", "importlib", "exec", "eval", "compile", "runpy", "pkgutil"})
+    mods, dynamic = set(), False
+    try:
+        nodes = list(ast.walk(ast.parse(code)))
+    except SyntaxError:
+        nodes, dynamic = (), True
+    for n in nodes:
+        tops = [a.name.split(".", 1)[0] for a in n.names] if isinstance(n, ast.Import) else ([n.module.split(".", 1)[0]] if isinstance(n, ast.ImportFrom) and n.module else ())
+        dynamic = dynamic or any(t in dyn for t in tops) or (isinstance(n, ast.Name) and n.id in dyn) or (isinstance(n, ast.Attribute) and n.attr in dyn)
+        mods.update(t for t in tops if t not in stdlib and t not in dyn)
+    if not mods and not dynamic:
+        return {}
+    digests, pkg_map = {}, _im.packages_distributions()
+    for mod in sorted(mods):
+        if dists := sorted(set(pkg_map.get(mod) or ())):
+            digests.update({f"dist:{d}": pkg_digest.compute_distribution_digest(d) or "unreadable" for d in dists})
+        else:
+            pairs = [p for base in (domain_packs.get("pythonpaths") or ()) for p in (pkg_digest._walk_tree(os.path.join(base, mod), mod + "/") if os.path.isdir(os.path.join(base, mod)) else ([(f"{mod}.py", os.path.join(base, f"{mod}.py"))] if os.path.isfile(os.path.join(base, f"{mod}.py")) else []))]
+            digests[f"pack:{mod}"] = (pkg_digest.hash_file_pairs(pairs) if pairs else pkg_digest.compute_distribution_digest(mod)) or f"unmapped:{domain_packs.get('digest', '')}"
+    if dynamic:
+        digests["__dynamic__"] = str(domain_packs.get("digest") or "1")
+        digests.update({f"dist:{n}": pkg_digest.compute_distribution_digest(n) or "unreadable" for dist in _im.distributions() if (n := (dist.metadata.get("Name") or "").strip()) and '"editable": true' in (dist.read_text("direct_url.json") or "")})
+    return digests
+
+def _bind_draft_inputs(slots, input_refs, input_roles, input_object_types):
+    if len(input_refs) != len(slots) or set(input_roles) != {r for s in slots for r in s["roles"]}:
+        raise SchemaInvalid("Bind exact declared draft input slots and roles", details={"field": "inputs"})
+    chosen, claimed = [None] * len(slots), set()
+    for i, slot in enumerate(slots):
+        if slot["roles"]:
+            refs = {input_roles[r]["artifact_ref"] for r in slot["roles"]}
+            if len(refs) != 1 or (ref := next(iter(refs))) in claimed:
+                raise SchemaInvalid("Co-located slot roles must share one unique physical input", details={"field": "input_roles"})
+            claimed.add(ref); chosen[i] = ref
+    rem = iter([r for r in input_refs if r not in claimed])
+    ordered = [r if r is not None else next(rem) for r in chosen]
+    for i, slot in enumerate(slots):
+        if slot["object_type"] is not None and input_object_types.get(ordered[i]) != slot["object_type"]:
+            raise SchemaInvalid(f"Slot {i} requires object_type {slot['object_type']!r}", details={"field": "inputs", "slot": i})
+    return ordered, {r: {"index": i, "artifact_ref": ordered[i]} for i, s in enumerate(slots) for r in s["roles"]}
+
+def _match_idempotent(conn, run_id: str, scope: str, op_key: str, req_sig: dict[str, Any]) -> dict[str, Any] | None:
+    row = conn.execute("SELECT t.*, a.provenance_json FROM p0_derived_transforms t JOIN artifacts a ON a.artifact_ref=t.artifact_ref WHERE t.run_id=? AND t.scope=? AND t.operation_key=? LIMIT 1", (run_id, scope, op_key)).fetchone()
+    if row is None:
+        return None
+    prov = json.loads(row["provenance_json"]) if row["provenance_json"] else {}
+    sig = {"parent_artifact_refs": json.loads(row["parent_refs_json"]), "reuse_code_from": prov.get("reuse_code_from"), "draft_ref": prov.get("draft_ref"), "draft_sha256": prov.get("draft_sha256"), "script_sha256": row["script_sha256"], "output_filename": row["output_filename"], "media_type": row["media_type"], "input_roles": prov.get("input_roles") or {}, "output_object_type": prov.get("object_type"), "reader_package_digests": prov.get("reader_package_digests") or {}}
+    if sig != req_sig:
+        raise IdempotencyConflict("operation_key was already used for a different gx_python_transform request", details={"operation_key": op_key})
+    src = {k: prov[k] for k in ("reuse_code_from", "draft_ref", "draft_sha256", "source_identity_sha256") if prov.get(k)}
+    return {"transform_id": row["transform_id"], "artifact_ref": row["artifact_ref"], "sha256": row["artifact_sha256"], "bytes": row["bytes"], "media_type": row["media_type"], "output_filename": row["output_filename"], "artifact_class": ARTIFACT_CLASS, "kind": ARTIFACT_KIND, "parent_artifact_refs": sig["parent_artifact_refs"], "parent_sha256s": json.loads(row["parent_sha256s_json"]), "script_sha256": row["script_sha256"], **({"input_roles": sig["input_roles"]} if sig["input_roles"] else {}), **({"object_type": sig["output_object_type"]} if sig["output_object_type"] else {}), **src, "reused": True}
+
+
 def prepare(
     conn,
     *,
@@ -934,14 +995,15 @@ def prepare(
     """Validate authorization and execute the isolated Python transform outside the SQLite writer."""
     if conn.in_transaction:
         raise RuntimeError("Run gx_python_transform outside the SQLite writer")
-    failures = schema.validate(args, tool_spec(allow_reuse=True)["inputSchema"])
+    failures = schema.validate(args, tool_spec(allow_reuse=True, allow_draft_ref=True)["inputSchema"])
     if failures:
         raise SchemaInvalid("Invalid arguments to gx_python_transform: " + ", ".join(failures))
     output_filename, inferred_media = _validate_output_filename(args["output_filename"])
     media_type = args.get("media_type") or inferred_media
-    if ("code" in args) == ("reuse_code_from" in args) or not (args.get("code") or args.get("reuse_code_from")):
-        raise SchemaInvalid("Supply exactly one of code or reuse_code_from.", details={"field": "code"})
-    method_ref = args.get("reuse_code_from")
+    code_sources = [k for k in ("code", "reuse_code_from", "draft_ref") if args.get(k) is not None]
+    if len(code_sources) != 1 or not args.get(code_sources[0]):
+        raise SchemaInvalid("Supply exactly one of code, reuse_code_from, or draft_ref.", details={"field": "code"})
+    method_ref, draft_ref = args.get("reuse_code_from"), args.get("draft_ref")
     input_refs = list(args["inputs"])
     if len(set(input_refs)) != len(input_refs):
         raise SchemaInvalid(
@@ -975,59 +1037,6 @@ def prepare(
             details={"field": "inputs", "denied_refs": denied},
         )
 
-    code = (_reuse_script(conn, task, thread_id, method_ref, input_refs, actor_kind)
-            if method_ref else args["code"])
-    script_sha = hashlib.sha256(code.encode("utf-8")).hexdigest()
-    source = {"reuse_code_from": method_ref} if method_ref else {}
-
-    # Idempotent reuse by operation_key within (run_id, scope)
-    if op_key:
-        existing = conn.execute(
-            """SELECT t.*,
-                      json_extract(a.provenance_json,'$.reuse_code_from') AS method_ref,
-                      json_extract(a.provenance_json,'$.input_roles') AS existing_roles_json,
-                      json_extract(a.provenance_json,'$.object_type') AS existing_object_type
-               FROM p0_derived_transforms t JOIN artifacts a ON a.artifact_ref=t.artifact_ref
-               WHERE t.run_id=? AND t.scope=? AND t.operation_key=? LIMIT 1""",
-            (run_id, scope, op_key),
-        ).fetchone()
-        if existing is not None:
-            existing_roles = json.loads(existing["existing_roles_json"]) if existing["existing_roles_json"] else {}
-            existing_ot = existing["existing_object_type"]
-            if (
-                json.loads(existing["parent_refs_json"]) != input_refs
-                or existing["method_ref"] != method_ref
-                or existing["script_sha256"] != script_sha
-                or existing["output_filename"] != output_filename
-                or existing_roles != input_roles
-                or existing_ot != output_object_type
-            ):
-                raise IdempotencyConflict(
-                    "operation_key was already used for a different gx_python_transform request",
-                    details={"operation_key": op_key},
-                )
-            return {
-                "reused": True,
-                "result": {
-                    "transform_id": existing["transform_id"],
-                    "artifact_ref": existing["artifact_ref"],
-                    "sha256": existing["artifact_sha256"],
-                    "bytes": existing["bytes"],
-                    "media_type": existing["media_type"],
-                    "output_filename": existing["output_filename"],
-                    "artifact_class": ARTIFACT_CLASS,
-                    "kind": ARTIFACT_KIND,
-                    "parent_artifact_refs": json.loads(existing["parent_refs_json"]),
-                    "parent_sha256s": json.loads(existing["parent_sha256s_json"]),
-                    "script_sha256": existing["script_sha256"],
-                    **({"input_roles": existing_roles} if existing_roles else {}),
-                    **({"object_type": existing_ot} if existing_ot else {}),
-                    **source,
-                    "reused": True,
-                },
-            }
-
-    assets = ArtifactService(conn)
     input_object_types: dict[str, str] = {}
     if input_refs:
         marks = ",".join("?" for _ in input_refs)
@@ -1038,6 +1047,25 @@ def prepare(
         ):
             if isinstance(row["ot"], str) and row["ot"]:
                 input_object_types[row["artifact_ref"]] = row["ot"]
+
+    source: dict[str, Any] = {}
+    if draft_ref:
+        from . import harness_policy, project_drafts, v621_policy
+        if actor_kind != "root" or scope != "run" or not harness_policy.current(conn, run_id) or not v621_policy.science_execution(conn, run_id):
+            raise ScopeDenied("draft_ref is restricted to the direct Run Lead on current-policy studies", details={"field": "draft_ref"})
+        grant, code = project_drafts.verify_run_draft(conn, run_id, draft_ref)
+        input_refs, input_roles = _bind_draft_inputs(grant["declared_input_slots"], input_refs, input_roles, input_object_types)
+        source = {"draft_ref": draft_ref, "draft_sha256": grant["draft_sha256"], "source_identity_sha256": grant["source_identity_sha256"]}
+    elif method_ref:
+        code, source = _reuse_script(conn, task, thread_id, method_ref, input_refs, actor_kind), {"reuse_code_from": method_ref}
+    else:
+        code = args["code"]
+    script_sha, pkg_start = hashlib.sha256(code.encode("utf-8")).hexdigest(), _script_pkg_digests(code, domain_packs)
+    req_sig = {"parent_artifact_refs": input_refs, "reuse_code_from": method_ref, "draft_ref": draft_ref, "draft_sha256": source.get("draft_sha256"), "script_sha256": script_sha, "output_filename": output_filename, "media_type": media_type, "input_roles": input_roles, "output_object_type": output_object_type, "reader_package_digests": pkg_start}
+    if op_key and (hit := _match_idempotent(conn, run_id, scope, op_key, req_sig)) is not None:
+        return {"reused": True, "run_id": run_id, "scope": scope, "operation_key": op_key, "draft_ref": draft_ref, "draft_sha256": source.get("draft_sha256"), "req_sig": req_sig, "result": hit}
+
+    assets = ArtifactService(conn)
     staged_meta = []
     parent_sha256s: dict[str, str] = {}
     raw_inputs: list[tuple[dict[str, Any], bytes]] = []
@@ -1230,6 +1258,8 @@ def prepare(
             parent_sha256s=parent_sha256s,
             providers=domain_packs["providers"],
         )
+    if _script_pkg_digests(code, domain_packs) != pkg_start:
+        raise ScopeDenied("Script dependency content changed during transform execution", details={"reason": "transform_dependency_mutated"})
 
     return {
         "reused": False,
@@ -1254,6 +1284,8 @@ def prepare(
         "input_roles": input_roles,
         "output_object_type": output_object_type,
         "domain_packs_digest": domain_packs["digest"],
+        "reader_package_digests": pkg_start,
+        "req_sig": req_sig,
         "script_sha256": script_sha,
         **source,
         "data": out_bytes,
@@ -1265,10 +1297,15 @@ def prepare(
 
 def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
     """Persist the derived_transform artifact and provenance inside the native receipt transaction."""
+    run_id = prepared["run_id"]
+    if prepared.get("draft_ref"):
+        from . import project_drafts
+        project_drafts.verify_run_draft(conn, run_id, prepared["draft_ref"], expected_sha256=prepared.get("draft_sha256"))
     if prepared.get("reused"):
         return prepared["result"]
-    run_id = prepared["run_id"]
     scope = prepared["scope"]
+    if prepared.get("operation_key") and (hit := _match_idempotent(conn, run_id, scope, prepared["operation_key"], prepared["req_sig"])) is not None:
+        return hit
     actor_kind = prepared.get("actor_kind") or "root"
     eff_thread = prepared.get("actor_thread_id") or prepared["thread_id"]
     eff_turn = prepared.get("actor_turn_id") or prepared["turn_id"]
@@ -1276,7 +1313,7 @@ def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
     transform_id = "xform_" + ids.sha256_of_obj([
         run_id, scope, eff_thread, eff_turn, eff_call,
     ])[:24]
-    source = {}
+    source = {k: prepared[k] for k in ("draft_ref", "draft_sha256", "source_identity_sha256") if prepared.get(k)}
     if ref := prepared.get("reuse_code_from"):
         from . import derived_handoff
         derived_handoff.require_origins(conn, run_id, [ref], recipient=eff_thread)
@@ -1298,6 +1335,7 @@ def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
         **({"input_roles": prepared["input_roles"]} if prepared.get("input_roles") else {}),
         **({"object_type": prepared["output_object_type"]} if prepared.get("output_object_type") else {}),
         **({"domain_packs_digest": prepared["domain_packs_digest"]} if prepared.get("domain_packs_digest") else {}),
+        **({"reader_package_digests": prepared["reader_package_digests"]} if prepared.get("reader_package_digests") else {}),
         "script_sha256": prepared["script_sha256"],
         **source,
         "output_filename": prepared["output_filename"],

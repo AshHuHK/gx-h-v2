@@ -1,0 +1,8 @@
+{
+  "sensor_id": "THERM-A1",
+  "readings": [
+    {"channel_id": "ch_main", "raw_value": 10.0},
+    {"channel_id": "ch_aux", "raw_value": 20.0},
+    {"channel_id": "ch_main", "raw_value": 30.0}
+  ]
+}

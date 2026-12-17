@@ -1,0 +1,6 @@
+{
+  "sensor_id": "BROKEN",
+  "readings": [
+    {"channel_id": "ch_bad", "raw_value": "not-a-number"}
+  ]
+}

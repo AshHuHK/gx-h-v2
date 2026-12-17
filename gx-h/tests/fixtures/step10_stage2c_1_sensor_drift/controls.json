@@ -1,0 +1,95 @@
+{
+  "schema": "gx.plugin-fixtures/1",
+  "capability": "sensor-drift-calibration@1",
+  "cases": [
+    {
+      "id": "pos_diagnostics_with_table_and_negative_offset",
+      "control": "positive",
+      "inputs": {
+        "calibration_table": "cal_table.json",
+        "raw_readings": "raw_readings_pos.json"
+      },
+      "parameters": {
+        "baseline_offset": -1.2,
+        "window_size": 3,
+        "mode": "linear"
+      },
+      "output": "drift-diagnostics.json",
+      "checks": [
+        {"pointer": "/sample_count", "expected": 3, "abs_tol": 0},
+        {"pointer": "/mean_drift", "expected": 1.3, "abs_tol": 1e-6},
+        {"pointer": "/max_abs_drift", "expected": 2.3, "abs_tol": 1e-6},
+        {"pointer": "/calibration_applied_flag", "expected": 1, "abs_tol": 0}
+      ]
+    },
+    {
+      "id": "neg_diagnostics_no_table_offset_only",
+      "control": "negative",
+      "inputs": {
+        "raw_readings": "raw_readings_neg.json"
+      },
+      "parameters": {
+        "baseline_offset": -1.2,
+        "window_size": 2,
+        "mode": "offset_only"
+      },
+      "output": "drift-diagnostics.json",
+      "checks": [
+        {"pointer": "/sample_count", "expected": 2, "abs_tol": 0},
+        {"pointer": "/mean_drift", "expected": -1.2, "abs_tol": 1e-6},
+        {"pointer": "/max_abs_drift", "expected": 1.2, "abs_tol": 1e-6},
+        {"pointer": "/calibration_applied_flag", "expected": 0, "abs_tol": 0}
+      ]
+    },
+    {
+      "id": "pos_calibrated_series_with_table",
+      "control": "positive",
+      "inputs": {
+        "calibration_table": "cal_table.json",
+        "raw_readings": "raw_readings_pos.json"
+      },
+      "parameters": {
+        "baseline_offset": -1.2,
+        "window_size": 3,
+        "mode": "linear"
+      },
+      "output": "calibrated-readings.json",
+      "checks": [
+        {"pointer": "/calibrated_values/0/value", "expected": 10.3, "abs_tol": 1e-6},
+        {"pointer": "/mean_calibrated", "expected": 21.3, "abs_tol": 1e-6}
+      ]
+    },
+    {
+      "id": "neg_calibrated_series_no_table",
+      "control": "negative",
+      "inputs": {
+        "raw_readings": "raw_readings_neg.json"
+      },
+      "parameters": {
+        "baseline_offset": -1.2,
+        "window_size": 2,
+        "mode": "offset_only"
+      },
+      "output": "calibrated-readings.json",
+      "checks": [
+        {"pointer": "/calibrated_values/0/value", "expected": 3.8, "abs_tol": 1e-6},
+        {"pointer": "/mean_calibrated", "expected": 8.8, "abs_tol": 1e-6}
+      ]
+    },
+    {
+      "id": "err_malformed_readings_nonzero_exit",
+      "control": "error",
+      "inputs": {
+        "raw_readings": "raw_readings_malformed.json"
+      },
+      "parameters": {
+        "baseline_offset": -1.2,
+        "window_size": 2,
+        "mode": "linear"
+      },
+      "expected_error": {
+        "stderr_contains": "MALFORMED_SENSOR_READINGS"
+      }
+    }
+  ]
+}

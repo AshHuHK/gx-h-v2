@@ -1,0 +1,7 @@
+{
+  "sensor_id": "THERM-B2",
+  "readings": [
+    {"channel_id": "ch_zero", "raw_value": 5.0},
+    {"channel_id": "ch_zero", "raw_value": 15.0}
+  ]
+}

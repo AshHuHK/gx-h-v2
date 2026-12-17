@@ -125,9 +125,15 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
         first_out = raw_manifest["outputs"][0]["name"]
 
         typed_v1 = deepcopy(raw_manifest)
-        typed_v1.setdefault("applicable_domain", {})["gx.method_contract/1"] = {
-            "input_slots": {first_role: {"object_type": "geochem.telemetry_series/1"}},
-            "output_slots": {first_out: {"object_type": "geochem.balance_report/1"}},
+        # Include mixed gx.science-domain/1 + gx.method_contract/1 (with private verifier!) per Codex R02 #3
+        typed_v1["applicable_domain"] = {
+            "schema": "gx.science-domain/1",
+            "inputs": {first_role: {"media_types": ["application/json"]}},
+            "gx.method_contract/1": {
+                "verifier": {"id": "secret_internal_verifier"},
+                "input_slots": {first_role: {"object_type": "geochem.telemetry_series/1"}},
+                "output_slots": {first_out: {"object_type": "geochem.balance_report/1"}},
+            },
         }
         bundle_v1 = _make_bundle(typed_v1)
         self.assertEqual(manifest_mod.bundle_problems(bundle_v1), [])
@@ -145,12 +151,16 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
             if other["role"] != first_role:
                 self.assertNotIn("object_type", other)
 
-        # Single-source output projection across card_from_bundle, _public_card, _method_summary
+        # Single-source output & input projection across card_from_bundle, _public_card, _method_summary:
+        # preserves scientific input constraints while strictly stripping internal gx.method_contract/1!
         card_v1 = v62_catalog.card_from_bundle(bundle_v1, dig_v1, metric_contract=True)
         self.assertEqual(card_v1["outputs"][0]["name"], first_out)
         self.assertEqual(card_v1["outputs"][0]["object_type"], "geochem.balance_report/1")
         self.assertEqual(card_v1.get("input_object_types"), {first_role: "geochem.telemetry_series/1"})
+        self.assertEqual((card_v1.get("applicable_domain") or {}).get("schema"), "gx.science-domain/1")
+        self.assertEqual((card_v1.get("applicable_domain") or {}).get("inputs"), {first_role: {"media_types": ["application/json"]}})
         self.assertNotIn("gx.method_contract/1", card_v1.get("applicable_domain") or {})
+        self.assertNotIn("secret_internal_verifier", json.dumps(card_v1))
         for out_item in card_v1["outputs"][1:]:
             self.assertNotIn("object_type", out_item)
         sum_v1 = v62_catalog._method_summary(card_v1)
@@ -258,10 +268,13 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
                 if isinstance(out_item, dict) and "source_roles" in out_item:
                     out_item["source_roles"] = [first_role]
             geo_manifest["applicable_domain"] = {
+                "schema": "gx.science-domain/1",
+                "inputs": {first_role: {"media_types": ["application/json"]}},
                 "gx.method_contract/1": {
+                    "verifier": {"id": "secret_geo_verifier"},
                     "input_slots": {first_role: {"object_type": "geochem.sample_spectra/1"}},
                     "output_slots": {first_out: {"object_type": "geochem.isotope_ratio/1"}},
-                }
+                },
             }
             (pkg_dir / "methods/geochem-ratio.json").write_text(
                 json.dumps({"manifest": geo_manifest, "entry_script": "scripts/run.py"}, indent=2),
@@ -310,11 +323,16 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
             self.assertTrue(geo_slot["required"])
             geo_out = next(o for o in geo_row["outputs"] if o["name"] == first_out)
             self.assertEqual(geo_out["object_type"], "geochem.isotope_ratio/1")
-            # Codex R01 #3: public cards, cold-read choice cards, and summaries MUST expose input major version!
+            # Codex R01 #3 & R02 #3: public cards, cold-read choice cards, and summaries MUST expose input major version
+            # and scientific input rules while NEVER leaking internal gx.method_contract/1 (verifier, etc.)!
             self.assertEqual(geo_row.get("input_object_types"), {first_role: "geochem.sample_spectra/1"})
+            self.assertNotIn("gx.method_contract/1", geo_row.get("applicable_domain") or {})
+            self.assertNotIn("secret_geo_verifier", json.dumps(geo_row))
             pub_geo = v62_catalog._public_card(geo_row, metric_contract=False)
             self.assertEqual(pub_geo.get("input_object_types"), {first_role: "geochem.sample_spectra/1"})
+            self.assertEqual((pub_geo.get("applicable_domain") or {}).get("schema"), "gx.science-domain/1")
             self.assertNotIn("gx.method_contract/1", pub_geo.get("applicable_domain") or {})
+            self.assertNotIn("secret_geo_verifier", json.dumps(pub_geo))
             choices_geo = v62_catalog._choice_cards_from_index(
                 cold_doc,
                 {
@@ -327,7 +345,9 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
             self.assertEqual(len(choices_geo), 1)
             self.assertEqual(choices_geo[0].get("input_object_types"), {first_role: "geochem.sample_spectra/1"})
             self.assertEqual(choices_geo[0]["outputs"][0]["object_type"], "geochem.isotope_ratio/1")
+            self.assertEqual((choices_geo[0].get("applicable_domain") or {}).get("schema"), "gx.science-domain/1")
             self.assertNotIn("gx.method_contract/1", choices_geo[0].get("applicable_domain") or {})
+            self.assertNotIn("secret_geo_verifier", json.dumps(choices_geo[0]))
             self.assertEqual(
                 v62_catalog._method_summary(geo_row).get("input_object_types"),
                 {first_role: "geochem.sample_spectra/1"},
@@ -607,7 +627,8 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
                     self.assertEqual(ctrl_out["val"], 7)
                     self.assertEqual(ctrl_out["sha"], hashlib.sha256(p_ctrl.read_bytes()).hexdigest())
 
-                    # 6b) 3-file basename collision: `2_data.csv`, `data.csv`, `data.csv`
+                    # 6b) Codex R01 #1a + R02 #1: 3-file basename collision (`2_data.csv`, `data.csv`, `data.csv`)
+                    #     AND legacy dual same-basename INPUT_BY_NAME read (`a/data.csv`=10, `b/data.csv`=25 -> sum=35)!
                     res_tri = s_col.call(
                         s_col.lead,
                         "gx_python_transform",
@@ -619,7 +640,12 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
                                 "paths = [INPUT_PATH_BY_ROLE[k] for k in ('first', 'second', 'third')]\n"
                                 "assert len(set(paths)) == 3, f'path collision: {paths}'\n"
                                 "assert INPUT_PATH_BY_ROLE['dup_first'] == INPUT_PATH_BY_ROLE['first']\n"
+                                "assert len(INPUT_BY_NAME) == 3, f'INPUT_BY_NAME collapsed aliases: {list(INPUT_BY_NAME)}'\n"
+                                "by_name_shas = [hashlib.sha256(open(INPUT_BY_NAME[x['filename']], 'rb').read()).hexdigest() for x in INPUTS]\n"
+                                "by_idx_shas = [hashlib.sha256(open(x['path'], 'rb').read()).hexdigest() for x in INPUTS]\n"
+                                "assert by_name_shas == by_idx_shas, f'by_name != by_idx: {by_name_shas} vs {by_idx_shas}'\n"
                                 "shas = {k: hashlib.sha256(open(INPUT_PATH_BY_ROLE[k], 'rb').read()).hexdigest() for k in ('first', 'second', 'third', 'dup_first')}\n"
+                                "shas['by_name_shas'] = by_name_shas\n"
                                 "json.dump(shas, open(OUTPUT_PATH, 'w'))\n"
                             ),
                             "output_filename": "tri_ok.json",
@@ -631,6 +657,26 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
                     self.assertEqual(tri_out["dup_first"], tri_out["first"])
                     self.assertEqual(tri_out["second"], hashlib.sha256(p_t1.read_bytes()).hexdigest())
                     self.assertEqual(tri_out["third"], hashlib.sha256(p_t2.read_bytes()).hexdigest())
+                    self.assertEqual(tri_out["by_name_shas"], [tri_out["first"], tri_out["second"], tri_out["third"]])
+
+                    # 6c) Legacy INPUT_BY_NAME sum on two identical-basename inputs (`data.csv` & `data.csv`)
+                    res_legacy_name = s_col.call(
+                        s_col.lead,
+                        "gx_python_transform",
+                        {
+                            "inputs": [r_t1, r_t2],
+                            "code": (
+                                "import json\n"
+                                "vals_seq = [int(open(INPUT_BY_NAME[x['filename']]).read().splitlines()[1]) for x in INPUTS]\n"
+                                "vals_map = sum(int(open(v).read().splitlines()[1]) for v in INPUT_BY_NAME.values())\n"
+                                "json.dump({'vals_seq': vals_seq, 'vals_map': vals_map}, open(OUTPUT_PATH, 'w'))\n"
+                            ),
+                            "output_filename": "legacy_name.json",
+                        },
+                        "pt-2a-legacy-by-name",
+                    )
+                    leg_doc = json.loads(ArtifactService(s_col.conn).read_bytes(res_legacy_name["artifact_ref"]))
+                    self.assertEqual(leg_doc, {"vals_seq": [200, 300], "vals_map": 500})
 
                 # 7) Codex R01 #1b: strict required-field formal comparator (array mismatch, recomputed missing, unsupported type)
                 def _recompute_array(op_name, in_path, ref_path, params):
@@ -721,6 +767,144 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
                             "pt-2a-arr-unsup",
                         )
                     self.assertEqual(ctx_unsup.exception.details["reason"], "formal_metric_unsupported_field_type")
+
+                    # 7e) Codex R02 #2: exact integer comparison (>2**53 nanosecond timestamps), nested dicts, and mixed int/float precision!
+                    def _recompute_precision(op_name, in_path, ref_path, params):
+                        kind = params["kind"]
+                        if kind == "ns_arr":
+                            return {"ticks": [1700000000000000000]}
+                        if kind == "pow53":
+                            return {"ticks": [2**53]}
+                        if kind == "nested":
+                            return {"meta": {"ts": 1700000000000000000, "ok": True}}
+                        if kind == "mixed_big":
+                            return {"ticks": [float(2**53)]}
+                        if kind == "mixed_small":
+                            return {"ticks": [10.0, 10.0000005]}
+                        raise ValueError(kind)
+
+                    python_transform.register_formal_metric_provider(
+                        "geochem.precision/1.0.0",
+                        operators={
+                            "ticks_op": {"required_fields": ["ticks"]},
+                            "nested_op": {"required_fields": ["meta"]},
+                        },
+                        recompute=_recompute_precision,
+                    )
+                    try:
+                        # Different nanosecond ints in array MUST reject!
+                        with self.assertRaises(SchemaInvalid) as ctx_ns_bad:
+                            s.call(
+                                s.lead, "gx_python_transform",
+                                {
+                                    "inputs": [ref_a],
+                                    "code": (
+                                        "import json\n"
+                                        "json.dump({'schema':'gx.formal_metric_submission/1','operator_name':'ticks_op',"
+                                        "'operator_version':'geochem.precision/1.0.0',"
+                                        f"'input_ref':{ref_a!r},'params':{{'kind':'ns_arr'}},"
+                                        "'result':{'ticks':[1700000000000000001]}}, open(OUTPUT_PATH,'w'))\n"
+                                    ),
+                                    "output_filename": "ns_bad.json",
+                                },
+                                "pt-2a-ns-bad",
+                            )
+                        self.assertEqual(ctx_ns_bad.exception.details["reason"], "formal_metric_recomputation_mismatch")
+
+                        # Exact nanosecond int match MUST succeed!
+                        res_ns_ok = s.call(
+                            s.lead, "gx_python_transform",
+                            {
+                                "inputs": [ref_a],
+                                "code": (
+                                    "import json\n"
+                                    "json.dump({'schema':'gx.formal_metric_submission/1','operator_name':'ticks_op',"
+                                    "'operator_version':'geochem.precision/1.0.0',"
+                                    f"'input_ref':{ref_a!r},'params':{{'kind':'ns_arr'}},"
+                                    "'result':{'ticks':[1700000000000000000]}}, open(OUTPUT_PATH,'w'))\n"
+                                ),
+                                "output_filename": "ns_ok.json",
+                            },
+                            "pt-2a-ns-ok",
+                        )
+                        self.assertTrue(res_ns_ok["formal_metric_verification"]["verified"])
+
+                        # 2**53 vs 2**53+1 MUST reject!
+                        with self.assertRaises(SchemaInvalid) as ctx_p53:
+                            s.call(
+                                s.lead, "gx_python_transform",
+                                {
+                                    "inputs": [ref_a],
+                                    "code": (
+                                        "import json\n"
+                                        "json.dump({'schema':'gx.formal_metric_submission/1','operator_name':'ticks_op',"
+                                        "'operator_version':'geochem.precision/1.0.0',"
+                                        f"'input_ref':{ref_a!r},'params':{{'kind':'pow53'}},"
+                                        f"'result':{{'ticks':[{2**53 + 1}]}}}}, open(OUTPUT_PATH,'w'))\n"
+                                    ),
+                                    "output_filename": "p53_bad.json",
+                                },
+                                "pt-2a-p53-bad",
+                            )
+                        self.assertEqual(ctx_p53.exception.details["reason"], "formal_metric_recomputation_mismatch")
+
+                        # Nested dict large int mismatch MUST reject!
+                        with self.assertRaises(SchemaInvalid) as ctx_nested:
+                            s.call(
+                                s.lead, "gx_python_transform",
+                                {
+                                    "inputs": [ref_a],
+                                    "code": (
+                                        "import json\n"
+                                        "json.dump({'schema':'gx.formal_metric_submission/1','operator_name':'nested_op',"
+                                        "'operator_version':'geochem.precision/1.0.0',"
+                                        f"'input_ref':{ref_a!r},'params':{{'kind':'nested'}},"
+                                        "'result':{'meta':{'ts':1700000000000000001,'ok':True}}}, open(OUTPUT_PATH,'w'))\n"
+                                    ),
+                                    "output_filename": "nested_bad.json",
+                                },
+                                "pt-2a-nested-bad",
+                            )
+                        self.assertEqual(ctx_nested.exception.details["reason"], "formal_metric_recomputation_mismatch")
+
+                        # Mixed int (2**53+1) vs float(2**53) MUST reject (preserves exact integer precision)!
+                        with self.assertRaises(SchemaInvalid) as ctx_mix_big:
+                            s.call(
+                                s.lead, "gx_python_transform",
+                                {
+                                    "inputs": [ref_a],
+                                    "code": (
+                                        "import json\n"
+                                        "json.dump({'schema':'gx.formal_metric_submission/1','operator_name':'ticks_op',"
+                                        "'operator_version':'geochem.precision/1.0.0',"
+                                        f"'input_ref':{ref_a!r},'params':{{'kind':'mixed_big'}},"
+                                        f"'result':{{'ticks':[{2**53 + 1}]}}}}, open(OUTPUT_PATH,'w'))\n"
+                                    ),
+                                    "output_filename": "mix_big_bad.json",
+                                },
+                                "pt-2a-mix-big-bad",
+                            )
+                        self.assertEqual(ctx_mix_big.exception.details["reason"], "formal_metric_recomputation_mismatch")
+
+                        # Mixed int vs float within 1e-6 tolerance MUST succeed!
+                        res_mix_ok = s.call(
+                            s.lead, "gx_python_transform",
+                            {
+                                "inputs": [ref_a],
+                                "code": (
+                                    "import json\n"
+                                    "json.dump({'schema':'gx.formal_metric_submission/1','operator_name':'ticks_op',"
+                                    "'operator_version':'geochem.precision/1.0.0',"
+                                    f"'input_ref':{ref_a!r},'params':{{'kind':'mixed_small'}},"
+                                    "'result':{'ticks':[10, 10]}}, open(OUTPUT_PATH,'w'))\n"
+                                ),
+                                "output_filename": "mix_ok.json",
+                            },
+                            "pt-2a-mix-ok",
+                        )
+                        self.assertTrue(res_mix_ok["formal_metric_verification"]["verified"])
+                    finally:
+                        python_transform.unregister_formal_metric_provider("geochem.precision/1.0.0")
                 finally:
                     python_transform.unregister_formal_metric_provider("geochem.array_check/1.0.0")
 
@@ -1337,6 +1521,77 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
                         self.assertEqual(bare_pg2["entries"], [])
                         self.assertNotIn(bare_priv2["hint_id"], json.dumps(bare_pg2))
                         self.assertFalse(research_topics.pending(s_cold.conn, unread_row, after=0))
+
+                    # 2i) Codex R02 #4: Driver snapshot + post-H publish + retract race MUST NOT drop in-flight wake!
+                    #     1. Empty subscribe -> publish 17 -> read Page 1 (16 items, H=m17, #17 unread, notice 19 pending).
+                    #     2. Driver snapshots pending outbox rows BEFORE x@21 arrives.
+                    #     3. x@21 arrives -> notice 19 yields to pending notice 21 -> driver completes 19 (0 deliveries).
+                    #     4. Before next poll, unread x@21 is retracted!
+                    #     5. Next poll processes notice 21 -> re-checks live unread state -> #17 still unread ->
+                    #        delivers EXACTLY 1 wake! After Page 2 consumes #17 -> 0 further wakes!
+                    _cold_hint(reader, "race-17", "subscribe")
+                    race_msgs = [
+                        _cold_hint(author, "race-17", "publish", interpretation=f"race {i}", source_refs=[ref_b])
+                        for i in range(17)
+                    ]
+                    # Clear earlier unrelated outbox rows for reader so we observe ONLY this race's exact delivery count.
+                    with store.transaction(s_cold.conn, transaction_owner="test", operation="clear_prior_notices", run_id=s_cold.run_id) as tx:
+                        tx.execute(
+                            "UPDATE outbox SET consumed_at='2026-01-01T00:00:00Z', consumer='test' "
+                            "WHERE topic=? AND consumed_at IS NULL AND json_extract(payload_json,'$.scope')=? "
+                            "AND json_extract(payload_json,'$.event_id') < ?",
+                            (research_topics.NOTICE, reader.scope, race_msgs[16]["event_id"]),
+                        )
+                    seq[0] += 1
+                    r17_p1 = next(
+                        p for p in s_cold.call(reader, "gx_task_context", {}, f"r17-p1-{seq[0]}")["research_topics"]
+                        if p["topic"] == "race-17"
+                    )
+                    self.assertEqual(len(r17_p1["entries"]), 16)
+                    self.assertTrue(r17_p1["has_more"])
+                    # Step 1: Driver snapshots pending outbox rows containing notice for #17!
+                    snap_pass1 = s_cold.conn.execute(
+                        "SELECT outbox_id, payload_json FROM outbox WHERE topic=? AND consumed_at IS NULL "
+                        "AND json_extract(payload_json,'$.scope')=? ORDER BY outbox_id",
+                        (research_topics.NOTICE, reader.scope),
+                    ).fetchall()
+                    self.assertEqual(len(snap_pass1), 1)
+                    # Step 2: Before notice_due(19) runs, independent x@21 is published in race-17!
+                    x_post = _cold_hint(author, "race-17", "publish", interpretation="post-H x", source_refs=[ref_b])
+                    delivered_count = 0
+                    # Step 3: Driver runs pass 1 on snap_pass1 (only row 19)
+                    for row in snap_pass1:
+                        pl = json.loads(row["payload_json"])
+                        if research_topics.notice_due(s_cold.conn, pl):
+                            delivered_count += 1
+                        with store.transaction(s_cold.conn, transaction_owner="test", operation="complete_pass1", run_id=s_cold.run_id) as tx:
+                            store.complete_outbox(tx, row["outbox_id"], "test-driver")
+                    # Step 4: Before pass 2 runs, unread x_post is RETRACTED!
+                    _cold_hint(author, "race-17", "retract", parent_hint_ids=[x_post["hint_id"]])
+                    # Step 5: Driver runs pass 2 on remaining pending outbox rows!
+                    snap_pass2 = s_cold.conn.execute(
+                        "SELECT outbox_id, payload_json FROM outbox WHERE topic=? AND consumed_at IS NULL "
+                        "AND json_extract(payload_json,'$.scope')=? ORDER BY outbox_id",
+                        (research_topics.NOTICE, reader.scope),
+                    ).fetchall()
+                    self.assertTrue(snap_pass2, "Successor outbox notice must still be pending for pass 2")
+                    for row in snap_pass2:
+                        pl = json.loads(row["payload_json"])
+                        if research_topics.notice_due(s_cold.conn, pl):
+                            delivered_count += 1
+                        with store.transaction(s_cold.conn, transaction_owner="test", operation="complete_pass2", run_id=s_cold.run_id) as tx:
+                            store.complete_outbox(tx, row["outbox_id"], "test-driver")
+                    self.assertEqual(delivered_count, 1, f"Expected exactly 1 coalesced wake for unread #17, got {delivered_count}")
+                    # Step 6: Reader drains Page 2 (#17), batch closes, no more unread and no further wakes!
+                    seq[0] += 1
+                    r17_p2 = next(
+                        p for p in s_cold.call(reader, "gx_task_context", {}, f"r17-p2-{seq[0]}")["research_topics"]
+                        if p["topic"] == "race-17"
+                    )
+                    self.assertEqual([e["hint_id"] for e in r17_p2["entries"]], [race_msgs[16]["hint_id"]])
+                    self.assertFalse(r17_p2["has_more"])
+                    self.assertFalse(research_topics.pending(s_cold.conn, reader_row, after=0))
+                    self.assertFalse(research_topics.notice_due(s_cold.conn, json.loads(snap_pass2[-1]["payload_json"])))
 
 
 if __name__ == "__main__":

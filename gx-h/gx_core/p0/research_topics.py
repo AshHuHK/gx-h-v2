@@ -912,24 +912,37 @@ def notice_due(conn, payload):
         return False
     if task["status"] not in v6_goal.ACTIVE_TASKS:
         return False
-    # A newer real notice for the same active lease or a native context read can supersede
-    # an unsent notice. Synthetic narrowing refreshes and unrelated topics never cancel it.
+    # Coalesce wakes per active lease using actual unread state: only yield an older
+    # notice to a strictly newer pending outbox notice for the same active lease (which
+    # will re-check live unread state when processed, even if its own message was retracted).
     messages = _messages(conn, peer["run_id"], peer["goal_version"])
     visible = visible_refs(conn, peer)
     queued_eids = _pending_notice_event_ids(conn, payload)
     target_eid = payload["event_id"]
-    for name, sub in _subscriptions(conn, peer).items():
-        state = _reader_topic_state(conn, peer, messages, name, sub, visible)
-        real_eids = (
-            _real_delta_event_ids(state["delta_w"], state["narrowed_w"])
-            | _real_delta_event_ids(state["later_delta"], state["later_narrowed"])
-        )
-        if target_eid not in real_eids:
-            continue
-        superseding = (real_eids & queued_eids) if queued_eids else real_eids
-        if any(other > target_eid for other in superseding):
-            return False
-        return True
+    subs = _subscriptions(conn, peer)
+    states = {
+        name: _reader_topic_state(conn, peer, messages, name, sub, visible)
+        for name, sub in subs.items()
+    }
+    has_any_unread = any(
+        st["delta_w"] or st["later_delta"] or st["narrowed_w"] or st["later_narrowed"] or st["needs_refresh"]
+        for st in states.values()
+    )
+    if not has_any_unread:
+        return False
+    if target_eid in queued_eids:
+        return not any(other > target_eid for other in queued_eids)
+    if any(other > target_eid for other in queued_eids):
+        return False
+    # Fallback when outbox is bypassed/mocked: keep in-window fixed-batch notices independent
+    # of out-of-window later events.
+    for st in states.values():
+        real_w = _real_delta_event_ids(st["delta_w"], st["narrowed_w"])
+        real_later = _real_delta_event_ids(st["later_delta"], st["later_narrowed"])
+        if target_eid in real_w:
+            return not any(other > target_eid for other in real_w)
+        if target_eid in real_later:
+            return not any(other > target_eid for other in real_later)
     return False
 
 

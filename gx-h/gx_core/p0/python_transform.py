@@ -8,6 +8,7 @@ ports that require a real scientific model Job output.
 """
 from __future__ import annotations
 
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -812,8 +813,13 @@ def _verify_formal_metric_submission(
             )
         if isinstance(truth_val, bool) or isinstance(claimed_val, bool):
             return type(claimed_val) is bool and type(truth_val) is bool and claimed_val is truth_val
+        if type(truth_val) is int and type(claimed_val) is int:
+            return claimed_val == truth_val
         if isinstance(truth_val, (int, float)) and isinstance(claimed_val, (int, float)):
-            return abs(float(claimed_val) - float(truth_val)) <= 1e-6
+            if type(truth_val) is float and type(claimed_val) is float:
+                return abs(claimed_val - truth_val) <= 1e-6
+            # Preserve exact integer precision (>2**53) on mixed int/float comparisons.
+            return abs(Fraction(claimed_val) - Fraction(truth_val)) <= Fraction(1, 1_000_000)
         if truth_val is None or claimed_val is None:
             return claimed_val is None and truth_val is None
         if isinstance(truth_val, str) and isinstance(claimed_val, str):
@@ -845,11 +851,6 @@ def _verify_formal_metric_submission(
         else:
             mismatches.append({"field": k, "claimed": claimed_val, "recomputed": truth_val})
 
-    if not verified_fields or any(f not in verified_fields for f in req_fields if not mismatches):
-        raise SchemaInvalid(
-            "Formal metric submission claimed result contains zero verifiable fields from the registered operator",
-            details={"reason": "formal_metric_no_verifiable_fields", "operator_name": op_name},
-        )
     if mismatches:
         raise SchemaInvalid(
             f"Formal metric submission tampered or mismatched independent recomputation ({len(mismatches)} field(s))",
@@ -859,6 +860,11 @@ def _verify_formal_metric_submission(
                 "operator_version": op_ver,
                 "mismatches": mismatches,
             },
+        )
+    if not verified_fields or any(f not in verified_fields for f in req_fields):
+        raise SchemaInvalid(
+            "Formal metric submission claimed result contains zero verifiable fields from the registered operator",
+            details={"reason": "formal_metric_no_verifiable_fields", "operator_name": op_name},
         )
 
     return {
@@ -1055,10 +1061,20 @@ def prepare(
         out_dir.mkdir(mode=0o700)
         home_dir.mkdir(mode=0o700)
 
+        used_aliases: set[str] = set()
         for idx, (meta, data) in enumerate(raw_inputs):
             base = Path(meta.get("rel_path") or f"input_{idx}").name
             if not base or base in (".", "..") or "/" in base or "\\" in base or ".." in base:
                 base = f"input_{idx}"
+            alias = base
+            if alias in used_aliases:
+                alias = f"{idx}_{base}"
+                if alias in used_aliases:
+                    slot_n = idx
+                    while f"slot{slot_n}_{base}" in used_aliases:
+                        slot_n += 1
+                    alias = f"slot{slot_n}_{base}"
+            used_aliases.add(alias)
             slot_dir = in_dir / f"slot_{idx}"
             slot_dir.mkdir(mode=0o700)
             target = slot_dir / base
@@ -1070,7 +1086,7 @@ def prepare(
                     "index": idx,
                     "artifact_ref": meta["artifact_ref"],
                     "path": str(target),
-                    "filename": base,
+                    "filename": alias,
                     "rel_path": meta.get("rel_path") or base,
                     "media_type": meta.get("media_type") or "",
                     "kind": meta.get("kind") or "",

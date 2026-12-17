@@ -313,10 +313,16 @@ def _public_card(row, *, metric_contract=False):
     if type(row.get("paid_api_calls")) is int and row["paid_api_calls"] > 0:
         card["paid_api_calls"] = row["paid_api_calls"]
     card["method"] = method if isinstance(method, (dict, str)) else {}
+    # Public cards never expose internal gx.method_contract/1 declarations (verifier,
+    # runtime_dependencies, raw slot definitions), even inside a mixed gx.science-domain/1 block.
     if "method" in domains:
-        card["method"]["applicable_domain"] = domains["method"]
+        pub_m = {k: v for k, v in domains["method"].items() if k != input_domain.METHOD_CONTRACT}
+        if pub_m:
+            card["method"]["applicable_domain"] = pub_m
     if "provider" in domains:
-        card["applicable_domain"] = domains["provider"]
+        pub_p = {k: v for k, v in domains["provider"].items() if k != input_domain.METHOD_CONTRACT}
+        if pub_p:
+            card["applicable_domain"] = pub_p
     from ..capabilities import contract as capability_contract
     card["inputs"] = [item for item in row.get("inputs", ()) if isinstance(item, str)]
     in_types, grouped_ot = capability_contract.project_input_object_types(row)

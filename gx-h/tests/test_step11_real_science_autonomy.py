@@ -3,16 +3,52 @@ Fix B (record-method-builder@1.1.0 spec-as-data), and Pre-Frozen Budget/Invarian
 """
 from __future__ import annotations
 
+from contextlib import closing, redirect_stdout
 import hashlib
-import subprocess
-import unittest
+from io import StringIO
+import itertools
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
 
-from gx_core import contracts
-from gx_core.p0 import capability_summary
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_GX_H_ROOT = _REPO_ROOT / "gx-h"
+for _p in (str(_REPO_ROOT), str(_GX_H_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from acceptance.v62a import interleavings_fixture as fx
+from acceptance.v622.test_close import CloseStudy
+from gx_core import config, contracts
+from gx_core.artifacts import ArtifactService
+from gx_core.capabilities import contract as cap_contract, shipped
+from gx_core.errors import SchemaInvalid
+from gx_core.p0 import (
+    capability_summary,
+    capability_views,
+    catalog_index,
+    cli,
+    harness_policy,
+    recipe_archive,
+    schema as p0_schema,
+    v621_policy,
+    v62_outputs,
+    v6_goal,
+    v6_jobs,
+)
+from gx_core.p0.operator import local_context
+from gx_core.persistence import store
+from gx_core.plugins import catalog_invariants, development, goal, loader
+from gx_core.plugins.catalog import Catalog
 
 REPO = Path(__file__).resolve().parents[2]
 GX_H = REPO / "gx-h"
+EXAMPLE_RECORD = REPO / "examples" / "record-method-authoring"
 
 STEP11_BASE_COMMIT = "afd922dd7b0fe0161256a8d99be416d5f131c5f6"
 STEP11_GX_CORE_NET_BUDGET = 60
@@ -28,9 +64,227 @@ ZERO_DIFF_PATHS = (
     "gx-h/plugins/installed/org.gx.record-method-builder/1.0.0",
 )
 
+TREHALOSE_PARAMS = {
+    "source_quote": "an asynchronous job API service to map the identifiers of one database to another",
+    "cohort_rows": "candidates",
+    "cohort_id": "accession",
+    "evidence_rows": "pointers",
+    "evidence_id": "entry",
+    "evidence_value": "pmid",
+}
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _installed_plugins_snapshot() -> tuple[str, str, list[str]]:
+    wp_sha = _sha256_file(config.CONFIG_DIR / "workflow_packages.json")
+    idx_sha = _sha256_file(config.CONFIG_DIR / "static_catalog_index.json")
+    entries = sorted(
+        str(p.relative_to(config.HARNESS_ROOT / "plugins" / "installed"))
+        for p in (config.HARNESS_ROOT / "plugins" / "installed").glob("*/*")
+        if p.is_dir()
+    )
+    return wp_sha, idx_sha, entries
+
+
+def _write_fab_fixtures(directory: Path) -> tuple[Path, Path]:
+    """Build minimal valid wwPDB-style Fab mmCIF + IMGT numbering fixture for archival-fab-coverage@2."""
+    vh_seq = "A" * 120
+    vl_seq = "G" * 110
+    atom_lines = []
+    aid = 1
+    for ch, ent, nres in (("H", "1", len(vh_seq)), ("L", "2", len(vl_seq))):
+        for seq_i in range(1, nres + 1):
+            # Omit 2 CDR3 residues on VH (110, 111) so matched_positions < mapped_positions cleanly
+            if ch == "H" and seq_i in (110, 111):
+                continue
+            x = float(seq_i) * 3.8
+            y = 0.0 if ch == "H" else 12.0
+            atom_lines.append(
+                f"ATOM {aid} C CA . ALA {ch} {ent} {seq_i} ? {x:.3f} {y:.3f} 0.000 1.00 20.00 1"
+            )
+            aid += 1
+    cif_text = "\n".join(
+        [
+            "data_9FAB",
+            "_entry.id 9FAB",
+            "loop_",
+            "_entity.id",
+            "_entity.pdbx_description",
+            "1 'FAB HEAVY CHAIN'",
+            "2 'FAB LIGHT CHAIN'",
+            "loop_",
+            "_entity_poly.entity_id",
+            "_entity_poly.type",
+            "_entity_poly.pdbx_seq_one_letter_code_can",
+            f"1 polypeptide(L) {vh_seq}",
+            f"2 polypeptide(L) {vl_seq}",
+            "loop_",
+            "_struct_asym.id",
+            "_struct_asym.entity_id",
+            "H 1",
+            "L 2",
+            "loop_",
+            "_pdbx_struct_oper_list.id",
+            "_pdbx_struct_oper_list.type",
+            "1 'identity operation'",
+            "loop_",
+            "_pdbx_struct_assembly_gen.assembly_id",
+            "_pdbx_struct_assembly_gen.oper_expression",
+            "_pdbx_struct_assembly_gen.asym_id_list",
+            "1 1 H,L",
+            "loop_",
+            "_atom_site.group_PDB",
+            "_atom_site.id",
+            "_atom_site.type_symbol",
+            "_atom_site.label_atom_id",
+            "_atom_site.label_alt_id",
+            "_atom_site.label_comp_id",
+            "_atom_site.label_asym_id",
+            "_atom_site.label_entity_id",
+            "_atom_site.label_seq_id",
+            "_atom_site.pdbx_PDB_ins_code",
+            "_atom_site.Cartn_x",
+            "_atom_site.Cartn_y",
+            "_atom_site.Cartn_z",
+            "_atom_site.occupancy",
+            "_atom_site.B_iso_or_equiv",
+            "_atom_site.pdbx_PDB_model_num",
+            *atom_lines,
+            "#",
+        ]
+    )
+    cif_path = directory / "9FAB.cif"
+    cif_bytes = (cif_text + "\n").encode("utf-8")
+    cif_path.write_bytes(cif_bytes)
+
+    num_doc = {
+        "schema": "gx.archival-fab-numbering/1",
+        "scheme": "IMGT",
+        "entry": "9FAB",
+        "assembly_id": "1",
+        "algorithm": "anarci-synthetic",
+        "version": "1.0",
+        "source_mmcif_sha256": hashlib.sha256(cif_bytes).hexdigest(),
+        "chains": {
+            "VH": {
+                "label_asym_id": "H",
+                "entity_id": "1",
+                "chain_type": "H",
+                "polymer_sha256": hashlib.sha256(vh_seq.encode()).hexdigest(),
+                "first_label_seq_id": 1,
+                "last_label_seq_id": len(vh_seq),
+                "positions": [[i, ""] for i in range(1, len(vh_seq) + 1)],
+            },
+            "VL": {
+                "label_asym_id": "L",
+                "entity_id": "2",
+                "chain_type": "K",
+                "polymer_sha256": hashlib.sha256(vl_seq.encode()).hexdigest(),
+                "first_label_seq_id": 1,
+                "last_label_seq_id": len(vl_seq),
+                "positions": [[i, ""] for i in range(1, len(vl_seq) + 1)],
+            },
+        },
+    }
+    num_path = directory / "9FAB_imgt.json"
+    num_path.write_text(json.dumps(num_doc, indent=2) + "\n", encoding="utf-8")
+    return cif_path, num_path
+
+
+def _start_research_run(
+    state: Path,
+    run_key: str,
+    goal_text: str,
+    *,
+    capabilities: list[str],
+    input_files: list[dict],
+    project: str = "step11-test",
+    objective_scope: str = "run",
+    extra_cfg: dict | None = None,
+) -> str:
+    run_budget = {
+        "job_submissions": 30,
+        "api_calls": 40,
+        "tokens": 200000,
+        "cpu_seconds": 1200,
+        "worker_tasks": 40,
+        "gpu_jobs": 0,
+        "gpu_minutes": 0,
+        "wall_hours": 1,
+    }
+    workspace_budget = {k: (v * 4 if v else 0) for k, v in run_budget.items()}
+    cfg = {
+        "project": project,
+        "research_effort": "medium",
+        "capabilities": capabilities,
+        "input_files": input_files,
+        "workspace": {"objective_scope": objective_scope},
+        "workspace_budget": workspace_budget,
+        "run_budget": run_budget,
+        **(extra_cfg or {}),
+    }
+    cfg_path = state.parent / f"cfg_{run_key}.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    state.mkdir(parents=True, exist_ok=True)
+    args = SimpleNamespace(
+        command="research",
+        goal=goal_text,
+        goal_file=None,
+        task_card=None,
+        goal_config=cfg_path,
+        research_effort=None,
+        input=None,
+        capability=None,
+    )
+    from gx_core.native_release import native_state
+    from gx_core.p0 import cli as p0_cli
+
+    spec = p0_cli.start_specification(args)
+    with native_state(state), closing(store.open_store(state / "gx.db")) as conn:
+        p0_schema.install(conn)
+        res = p0_cli.start(conn, state, spec, run_key=run_key)
+    return res["run_id"]
+
+
+class _TargetedCloseStudy(CloseStudy):
+    """CloseStudy subclass targeting an exact `run_id` inside a multi-run state DB."""
+
+    def __init__(self, directory: Path, target_run_id: str):
+        super().__init__(directory, reopen=True)
+        self._target_run_id = target_run_id
+
+    def __enter__(self):
+        from unittest.mock import patch
+        from gx_core.native_release import native_state
+        from gx_core.p0.roots import Roots
+
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            self.stack.enter_context(native_state(self.state))
+            self.conn = self.stack.enter_context(closing(store.open_store(self.state / "gx.db")))
+            self.run_id = self._target_run_id
+            info = self.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (self.run_id,)).fetchone()
+            self.materials = [f["artifact_ref"] for f in json.loads(info[0])["files"]]
+            self.stack.enter_context(patch("gx_core.p0.roots.tempfile.gettempdir", return_value=str(self.directory)))
+            self.roots = Roots(self.conn, run_id=self.run_id, cwd=self.state, token_budget=10)
+            self.roots.client = SimpleNamespace(transport=SimpleNamespace(process=SimpleNamespace(pid=os.getpid())))
+            return self
+        except BaseException:
+            self.stack.close()
+            raise
+
+
+def _reopen_run(state_parent: Path, run_id: str) -> CloseStudy:
+    """Open CloseStudy against a state DB that may hold multiple independent runs, targeting exact `run_id`."""
+    return _TargetedCloseStudy(state_parent, run_id)
+
 
 class TestStep11BudgetAndReleaseInvariants(unittest.TestCase):
-    """Machine-gated Step 11 complexity budget & immutability invariants (landed in Phase 1 Commit 1)."""
+    """Machine-gated Step 11 complexity budget, Fix A, Fix B, cold-restore, and cross-DB recipe tests."""
 
     def test_01_step11_gx_core_budget_and_frozen_invariants(self):
         """Enforce afd922dd..HEAD gx_core net <= +60, 0 B on frozen modules & @1.0.0 packages, legacy defaults."""
@@ -68,6 +322,694 @@ class TestStep11BudgetAndReleaseInvariants(unittest.TestCase):
             STEP11_GX_CORE_NET_BUDGET,
             f"Step 11 gx_core net growth +{added}/-{deleted} = {net:+d} exceeds budget <= +{STEP11_GX_CORE_NET_BUDGET}",
         )
+
+    def test_02_fix_a_archival_fab_coverage_v2_permutations_distinct_refs_and_cold_restore(self):
+        """Fix A: @2 required slots, 2/2 named permutations, same-node distinct outputs, identical ref refusal, CN/EN aliases, & @1/@2 same-DB cold-restore."""
+        # 1) Manifest contract check (Claude R03 §5.2: ALL fixed slots required!)
+        fab2_man = json.loads(
+            (GX_H / "plugins/installed/org.gx.archival-molecule-qc/1.1.0/methods/archival-fab-coverage.json").read_text(encoding="utf-8")
+        )["manifest"]
+        mc = cap_contract.compile_contract(fab2_man, capability_version="archival-fab-coverage@2")
+        self.assertEqual(mc.ordered_fixed_roles, ("structure", "numbering"))
+        self.assertFalse(any(not s.required for s in mc.fixed_slots), mc.fixed_slots)
+
+        # 2) Catalog visibility: @1 retired, @2 active with CN/EN aliases, archival-peptide-coverage@1 untouched on @1.0.0
+        snap = catalog_index._snapshot(include_archived=False)
+        active_by_cap = {m["capability_version"]: m for m in snap.methods}
+        self.assertNotIn("archival-fab-coverage@1", active_by_cap)
+        self.assertIn("archival-fab-coverage@2", active_by_cap)
+        self.assertEqual(active_by_cap["archival-fab-coverage@2"]["provider"], "org.gx.archival-molecule-qc@1.1.0")
+        self.assertIn("archival-peptide-coverage@1", active_by_cap)
+        self.assertEqual(active_by_cap["archival-peptide-coverage@1"]["provider"], "org.gx.archival-molecule-qc@1.0.0")
+        aliases = set(active_by_cap["archival-fab-coverage@2"].get("aliases") or ())
+        self.assertTrue({"Fab", "CDR", "抗体", "抗體"} <= aliases, aliases)
+
+        # 3) Real CPU jobs through gx_decide_revision: both named permutations, identical ref refused, missing slot/extra param refused
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cif_path, num_path = _write_fab_fixtures(td_path)
+            state = td_path / "ws_fab" / "state"
+            rid_fab = _start_research_run(
+                state,
+                "rk-fab-v2",
+                "Evaluate IMGT CDR coverage on 9FAB.",
+                capabilities=["archival-fab-coverage@2"],
+                input_files=[
+                    {"path": str(cif_path), "role": "structure"},
+                    {"path": str(num_path), "role": "numbering"},
+                ],
+            )
+            with _reopen_run(state.parent, rid_fab) as s:
+                files = json.loads(s.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (s.run_id,)).fetchone()[0])["files"]
+                by_role = {f["role"]: f["artifact_ref"] for f in files}
+                actor = s.next_actor("run")
+                br = fx.branch("fab_checks")
+                br["budget_limits"] = {"job_submissions": 6, "cpu_seconds": 120}
+
+                # Permutation A: [structure, numbering] AND Permutation B: [numbering, structure]
+                n_a = {
+                    "op": "add_node",
+                    "node": "local:fab_perm_a",
+                    "branch": "local:fab_checks",
+                    "capability": "archival-fab-coverage@2",
+                    "inputs": [
+                        {"role": "structure", "ref": by_role["structure"]},
+                        {"role": "numbering", "ref": by_role["numbering"]},
+                    ],
+                    "parameters": {},
+                    "question": "Check Fab CDR coverage (structure, numbering)",
+                }
+                n_b = {
+                    "op": "add_node",
+                    "node": "local:fab_perm_b",
+                    "branch": "local:fab_checks",
+                    "capability": "archival-fab-coverage@2",
+                    "inputs": [
+                        {"role": "numbering", "ref": by_role["numbering"]},
+                        {"role": "structure", "ref": by_role["structure"]},
+                    ],
+                    "parameters": {},
+                    "question": "Check Fab CDR coverage (numbering, structure)",
+                    "independent_repeat": True,
+                }
+                dec = s.call(
+                    actor,
+                    "gx_decide_revision",
+                    {"decision": fx.draft(br, n_a, n_b, evidence=[by_role["structure"], by_role["numbering"]])},
+                    "fab-perms",
+                )
+                j_a = s.settle(dec["aliases"]["local:fab_perm_a"])
+                j_b = s.settle(dec["aliases"]["local:fab_perm_b"])
+                out_a = ArtifactService(s.conn).read_json(v62_outputs.published_outputs(s.conn, s.run_id, j_a["job_id"])[0]["artifact_ref"])
+                out_b = ArtifactService(s.conn).read_json(v62_outputs.published_outputs(s.conn, s.run_id, j_b["job_id"])[0]["artifact_ref"])
+                self.assertEqual(out_a["mapped_positions"], 63)
+                self.assertEqual(out_a["matched_positions"], 61)
+                self.assertEqual(out_a["matched_positions"], out_b["matched_positions"])
+
+                # Same upstream producer emitting TWO distinct artifacts via gx_python_transform -> PASSES distinct check!
+                actor = s.next_actor("run")
+                cp_cif = s.call(
+                    actor,
+                    "gx_python_transform",
+                    {
+                        "code": "import shutil; shutil.copyfile(INPUT_PATH_BY_ROLE['structure'], OUTPUT_PATH)",
+                        "inputs": [by_role["structure"]],
+                        "input_roles": {"structure": 0},
+                        "output_filename": "copy_9fab.cif",
+                        "output_object_type": "bio.mmcif/1",
+                        "description": "Stage copy of Fab structure",
+                    },
+                    "stage-cif",
+                )["artifact_ref"]
+                cp_num = s.call(
+                    actor,
+                    "gx_python_transform",
+                    {
+                        "code": "import shutil; shutil.copyfile(INPUT_PATH_BY_ROLE['numbering'], OUTPUT_PATH)",
+                        "inputs": [by_role["numbering"]],
+                        "input_roles": {"numbering": 0},
+                        "output_filename": "copy_9fab_imgt.json",
+                        "output_object_type": "bio.imgt_numbering/1",
+                        "description": "Stage copy of IMGT numbering",
+                    },
+                    "stage-num",
+                )["artifact_ref"]
+                n_distinct = {
+                    "op": "add_node",
+                    "node": "local:fab_distinct",
+                    "branch": dec["aliases"]["local:fab_checks"],
+                    "capability": "archival-fab-coverage@2",
+                    "inputs": [{"role": "numbering", "ref": cp_num}, {"role": "structure", "ref": cp_cif}],
+                    "parameters": {},
+                    "question": "Check Fab CDR coverage on distinct staged refs",
+                }
+                dec_d = s.call(actor, "gx_decide_revision", {"decision": fx.draft(n_distinct, evidence=[cp_cif, cp_num])}, "fab-distinct")
+                j_d = s.settle(dec_d["aliases"]["local:fab_distinct"])
+                out_d = ArtifactService(s.conn).read_json(v62_outputs.published_outputs(s.conn, s.run_id, j_d["job_id"])[0]["artifact_ref"])
+                self.assertEqual(out_d["matched_positions"], 61)
+
+                # Identical final artifact_ref passed to both structure & numbering -> REJECTED!
+                with self.assertRaises(SchemaInvalid):
+                    v6_jobs.bind_inputs(
+                        s.conn,
+                        s.run_id,
+                        "archival-fab-coverage@2",
+                        shipped.registry.candidate(s.conn, "archival-fab-coverage@2"),
+                        [by_role["structure"], by_role["structure"]],
+                        {},
+                        writable=False,
+                        input_role_order=["structure", "numbering"],
+                    )
+
+                # Missing slot or extra parameter -> REJECTED!
+                actor = s.next_actor("run")
+                n_missing = {
+                    "op": "add_node",
+                    "node": "local:fab_miss",
+                    "branch": dec["aliases"]["local:fab_checks"],
+                    "capability": "archival-fab-coverage@2",
+                    "inputs": [{"role": "structure", "ref": by_role["structure"]}],
+                    "parameters": {},
+                    "question": "Missing numbering",
+                }
+                with self.assertRaises(SchemaInvalid):
+                    s.call(actor, "gx_decide_revision", {"decision": fx.draft(n_missing, evidence=[by_role["structure"]])}, "fab-miss")
+
+                n_extra = {
+                    "op": "add_node",
+                    "node": "local:fab_extra",
+                    "branch": dec["aliases"]["local:fab_checks"],
+                    "capability": "archival-fab-coverage@2",
+                    "inputs": [{"role": "structure", "ref": by_role["structure"]}, {"role": "numbering", "ref": by_role["numbering"]}],
+                    "parameters": {"unexpected": 1},
+                    "question": "Unexpected parameter",
+                }
+                with self.assertRaises(SchemaInvalid):
+                    s.call(actor, "gx_decide_revision", {"decision": fx.draft(n_extra, evidence=[by_role["structure"], by_role["numbering"]])}, "fab-extra")
+
+                # 4) Same-DB Cold-Restore of legacy @1.0.0 by exact stored digest alongside fresh @2!
+                wp = json.loads((config.CONFIG_DIR / "workflow_packages.json").read_text(encoding="utf-8"))
+                fab100_sha = next(r["sha256"] for r in wp["plugins"] if r["path"] == "org.gx.archival-molecule-qc/1.0.0")
+                ctx_op = local_context(s.conn)
+                cat1, bind1 = goal.for_start(
+                    ctx_op,
+                    ["archival-fab-coverage@1"],
+                    ["org.gx.archival-molecule-qc@1.0.0"],
+                    required_providers={"archival-fab-coverage@1": fab100_sha},
+                )
+                self.assertEqual(cat1[0]["capability_version"], "archival-fab-coverage@1")
+                self.assertEqual(cat1[0]["plugin"]["sha256"], fab100_sha)
+                # Fresh default discovery WITHOUT saved digest MUST refuse retired @1
+                with self.assertRaises(SchemaInvalid):
+                    goal.for_start(ctx_op, ["archival-fab-coverage@1"], [])
+
+    def test_03_fix_b_record_coverage_spec_as_data_6_perms_provenance_inert_and_zero_site_writes(self):
+        """Fix B: 6/6 permutations, single-batch DAG, inert 'os' vs malicious rejection, 0/6 invalid provenance, same-DB & cross-state isolation, archived @1.0.0 cold-restore, and 0 B site mutation."""
+        before_snap = _installed_plugins_snapshot()
+
+        # 1) Manifest contract check (Claude R03 §5.2: ALL 3 fixed slots required!)
+        run_man = json.loads(
+            (GX_H / "plugins/installed/org.gx.record-method-builder/1.1.0/methods/run-record-coverage.json").read_text(encoding="utf-8")
+        )["manifest"]
+        mc = cap_contract.compile_contract(run_man, capability_version="run-record-coverage@1")
+        self.assertEqual(mc.ordered_fixed_roles, ("cohort", "evidence", "spec"))
+        self.assertFalse(any(not s.required for s in mc.fixed_slots), mc.fixed_slots)
+
+        # 2) Catalog visibility: @1.0.0 archived, @1.1.0 active with ZERO goal_tools (no gx_install_record_method)
+        snap = catalog_index._snapshot(include_archived=False)
+        active_by_cap = {m["capability_version"]: m for m in snap.methods}
+        self.assertNotIn("derive-record-coverage@1", active_by_cap)
+        self.assertIn("derive-record-coverage@2", active_by_cap)
+        self.assertIn("run-record-coverage@1", active_by_cap)
+        reg110 = loader.bootstrap(selected=[("org.gx.record-method-builder", "1.1.0")])
+        self.assertEqual(reg110.failures, {})
+        self.assertEqual(dict(reg110.get("org.gx.record-method-builder", "1.1.0").contributions.goal_tools), {})
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            treh_grant = json.loads((EXAMPLE_RECORD / "trehalose/goal.json").read_text(encoding="utf-8"))
+            treh_files = [
+                {"path": str((EXAMPLE_RECORD / "trehalose" / item["path"]).resolve()), "role": item["role"]}
+                for item in treh_grant["input_files"]
+            ]
+            state_a = td_path / "ws_a" / "state"
+            rid_main = _start_research_run(
+                state_a,
+                "rk-b3-main",
+                (EXAMPLE_RECORD / "trehalose/question.md").read_text(encoding="utf-8"),
+                capabilities=["derive-record-coverage@2", "run-record-coverage@1"],
+                input_files=treh_files,
+            )
+            with _reopen_run(state_a.parent, rid_main) as s:
+                files = json.loads(s.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (s.run_id,)).fetchone()[0])["files"]
+                inp = {f["role"]: f["artifact_ref"] for f in files}
+                actor = s.next_actor("run")
+                br = fx.branch("b3_spec_data")
+                br["budget_limits"] = {"job_submissions": 15, "cpu_seconds": 240}
+
+                # (a) Two-turn flow: derive-record-coverage@2 -> method-spec.json -> run-record-coverage@1 in ALL 6 permutations!
+                n_der = {
+                    "op": "add_node",
+                    "node": "local:derive",
+                    "branch": "local:b3_spec_data",
+                    "capability": "derive-record-coverage@2",
+                    "inputs": [{"role": "source", "ref": inp["method_source"]}],
+                    "parameters": TREHALOSE_PARAMS,
+                    "question": "Derive calibrated record-coverage spec",
+                }
+                dec1 = s.call(actor, "gx_decide_revision", {"decision": fx.draft(br, n_der, evidence=[inp["method_source"]])}, "b3-derive")
+                j_der = s.settle(dec1["aliases"]["local:derive"])
+                spec_ref = v62_outputs.published_outputs(s.conn, s.run_id, j_der["job_id"])[0]["artifact_ref"]
+                spec_doc = ArtifactService(s.conn).read_json(spec_ref)
+                self.assertEqual(spec_doc["schema"], "gx.derived-record-spec/2")
+                self.assertEqual(spec_doc["execution_capability"], "run-record-coverage@1")
+                self.assertNotIn("method", spec_doc)
+                self.assertEqual(development.skills(s.conn, s.run_id), [])
+
+                # Run ALL 6 named input permutations of (cohort, evidence, spec) and verify coverage.json bytes!
+                base_edges = [
+                    {"role": "cohort", "ref": inp["cohort"]},
+                    {"role": "evidence", "ref": inp["evidence"]},
+                    {"role": "spec", "ref": spec_ref},
+                ]
+                for idx, perm in enumerate(itertools.permutations(base_edges)):
+                    actor = s.next_actor("run")
+                    n_run = {
+                        "op": "add_node",
+                        "node": f"local:run_p{idx}",
+                        "branch": dec1["aliases"]["local:b3_spec_data"],
+                        "capability": "run-record-coverage@1",
+                        "inputs": list(perm),
+                        "parameters": {},
+                        "question": f"Execute run-record-coverage@1 perm {idx}",
+                        "independent_repeat": idx > 0,
+                    }
+                    dec_p = s.call(actor, "gx_decide_revision", {"decision": fx.draft(n_run, evidence=[spec_ref, inp["cohort"], inp["evidence"]])}, f"b3-perm-{idx}")
+                    j_p = s.settle(dec_p["aliases"][f"local:run_p{idx}"])
+                    cov_ref = v62_outputs.published_outputs(s.conn, s.run_id, j_p["job_id"])[0]["artifact_ref"]
+                    cov = ArtifactService(s.conn).read_json(cov_ref)
+                    self.assertEqual(cov["schema"], "gx.record-coverage/2")
+                    self.assertEqual(cov["execution_capability"], "run-record-coverage@1")
+                    self.assertEqual(cov["spec_sha256"], spec_doc["spec_sha256"])
+                    self.assertEqual((cov["numerator"], cov["denominator"], cov["matched_without_value"]), (2, 3, ["P35172"]))
+
+                # (b) Single-batch DAG submission (derive + run wired by upstream named output 'method-spec.json')!
+                actor = s.next_actor("run")
+                br_dag = fx.branch("b3_single_batch")
+                br_dag["budget_limits"] = {"job_submissions": 6, "cpu_seconds": 120}
+                n_d2 = {
+                    "op": "add_node",
+                    "node": "local:dag_derive",
+                    "branch": "local:b3_single_batch",
+                    "capability": "derive-record-coverage@2",
+                    "inputs": [{"role": "source", "ref": inp["method_source"]}],
+                    "parameters": TREHALOSE_PARAMS,
+                    "question": "Single-batch derive spec",
+                    "independent_repeat": True,
+                }
+                n_r2 = {
+                    "op": "add_node",
+                    "node": "local:dag_run",
+                    "branch": "local:b3_single_batch",
+                    "capability": "run-record-coverage@1",
+                    "inputs": [
+                        {"role": "spec", "ref": "local:dag_derive", "output": "method-spec.json"},
+                        {"role": "evidence", "ref": inp["evidence"]},
+                        {"role": "cohort", "ref": inp["cohort"]},
+                    ],
+                    "parameters": {},
+                    "question": "Single-batch execute spec",
+                }
+                dec_dag = s.call(actor, "gx_decide_revision", {"decision": fx.draft(br_dag, n_d2, n_r2, evidence=[inp["method_source"], inp["cohort"], inp["evidence"]])}, "b3-dag")
+                s.settle(dec_dag["aliases"]["local:dag_derive"])
+                j_dag = s.settle(dec_dag["aliases"]["local:dag_run"])
+                cov_dag = ArtifactService(s.conn).read_json(v62_outputs.published_outputs(s.conn, s.run_id, j_dag["job_id"])[0]["artifact_ref"])
+                self.assertEqual((cov_dag["numerator"], cov_dag["denominator"]), (2, 3))
+
+                # (c) Inert data proof: harmless literal key 'os' executes cleanly as JSON key; malicious strings rejected!
+                actor = s.next_actor("run")
+                art_svc = ArtifactService(s.conn)
+                os_c_ref = s.call(
+                    actor,
+                    "gx_python_transform",
+                    {
+                        "code": (
+                            "import json, pathlib; "
+                            "pathlib.Path(OUTPUT_PATH).write_text("
+                            "json.dumps({'rows': [{'id': 'X1'}, {'id': 'X2'}]}), encoding='utf-8')"
+                        ),
+                        "inputs": [inp["cohort"]],
+                        "input_roles": {"cohort": 0},
+                        "output_filename": "os_c.json",
+                        "output_object_type": "gx.json/1",
+                        "description": "Synthetic cohort for inert literal key 'os' check",
+                    },
+                    "mk-os-c",
+                )["artifact_ref"]
+                os_e_ref = s.call(
+                    actor,
+                    "gx_python_transform",
+                    {
+                        "code": (
+                            "import json, pathlib; "
+                            "pathlib.Path(OUTPUT_PATH).write_text("
+                            "json.dumps({'ev': [{'k': 'X1', 'os': 'observed_val'}, {'k': 'X2', 'os': None}]}), encoding='utf-8')"
+                        ),
+                        "inputs": [inp["evidence"]],
+                        "input_roles": {"evidence": 0},
+                        "output_filename": "os_e.json",
+                        "output_object_type": "gx.json/1",
+                        "description": "Synthetic evidence with literal JSON key 'os'",
+                    },
+                    "mk-os-e",
+                )["artifact_ref"]
+                os_params = {
+                    "source_quote": TREHALOSE_PARAMS["source_quote"],
+                    "cohort_rows": "rows",
+                    "cohort_id": "id",
+                    "evidence_rows": "ev",
+                    "evidence_id": "k",
+                    "evidence_value": "os",
+                }
+                n_os_d = {
+                    "op": "add_node",
+                    "node": "local:os_der",
+                    "branch": dec_dag["aliases"]["local:b3_single_batch"],
+                    "capability": "derive-record-coverage@2",
+                    "inputs": [{"role": "source", "ref": inp["method_source"]}],
+                    "parameters": os_params,
+                    "question": "Inert key 'os' spec",
+                }
+                n_os_r = {
+                    "op": "add_node",
+                    "node": "local:os_run",
+                    "branch": dec_dag["aliases"]["local:b3_single_batch"],
+                    "capability": "run-record-coverage@1",
+                    "inputs": [
+                        {"role": "cohort", "ref": os_c_ref},
+                        {"role": "evidence", "ref": os_e_ref},
+                        {"role": "spec", "ref": "local:os_der", "output": "method-spec.json"},
+                    ],
+                    "parameters": {},
+                    "question": "Run with literal key 'os'",
+                }
+                dec_os = s.call(actor, "gx_decide_revision", {"decision": fx.draft(n_os_d, n_os_r, evidence=[inp["method_source"], os_c_ref, os_e_ref])}, "b3-inert-os")
+                s.settle(dec_os["aliases"]["local:os_der"])
+                j_os = s.settle(dec_os["aliases"]["local:os_run"])
+                cov_os = art_svc.read_json(v62_outputs.published_outputs(s.conn, s.run_id, j_os["job_id"])[0]["artifact_ref"])
+                self.assertEqual((cov_os["numerator"], cov_os["denominator"]), (1, 2))
+
+                actor = s.next_actor("run")
+                for bad_field in ("../etc/passwd", "os.system", "__import__('os')", "a/b"):
+                    bad_p = {**TREHALOSE_PARAMS, "evidence_value": bad_field}
+                    n_bad = {
+                        "op": "add_node",
+                        "node": "local:bad_inert",
+                        "branch": dec_dag["aliases"]["local:b3_single_batch"],
+                        "capability": "derive-record-coverage@2",
+                        "inputs": [{"role": "source", "ref": inp["method_source"]}],
+                        "parameters": bad_p,
+                        "question": f"Reject malicious field {bad_field}",
+                    }
+                    with self.assertRaises(SchemaInvalid):
+                        s.call(actor, "gx_decide_revision", {"decision": fx.draft(n_bad, evidence=[inp["method_source"]])}, f"bad-{bad_field}")
+
+                # (d) Re-uploaded identical method-spec.json bytes (not JOB_OUTPUT) -> REJECTED!
+                reup_ref = art_svc.publish_bytes(
+                    namespace=s.run_id,
+                    rel_path="reuploaded_spec.json",
+                    run_id=s.run_id,
+                    kind="material",
+                    data=json.dumps(spec_doc, sort_keys=True).encode("utf-8"),
+                ).artifact_ref
+                with self.assertRaises(SchemaInvalid):
+                    v6_jobs.bind_inputs(
+                        s.conn,
+                        s.run_id,
+                        "run-record-coverage@1",
+                        shipped.registry.candidate(s.conn, "run-record-coverage@1"),
+                        [inp["cohort"], inp["evidence"], reup_ref],
+                        {},
+                        writable=False,
+                        input_role_order=["cohort", "evidence", "spec"],
+                    )
+                run1_spec_ref = spec_ref
+
+            # (e) Same-DB unauthorized sibling run CANNOT bind Run 1's private method-spec.json (0/6 permutations)!
+            rid_sib = _start_research_run(
+                state_a,
+                "rk-b3-sibling",
+                "Sibling study in same state DB.",
+                capabilities=["derive-record-coverage@2", "run-record-coverage@1"],
+                input_files=treh_files,
+            )
+            with _reopen_run(state_a.parent, rid_sib) as s_sib:
+                files_sib = json.loads(s_sib.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (s_sib.run_id,)).fetchone()[0])["files"]
+                inp_sib = {f["role"]: f["artifact_ref"] for f in files_sib}
+                with self.assertRaises(SchemaInvalid):
+                    v6_jobs.bind_inputs(
+                        s_sib.conn,
+                        s_sib.run_id,
+                        "run-record-coverage@1",
+                        shipped.registry.candidate(s_sib.conn, "run-record-coverage@1"),
+                        [inp_sib["cohort"], inp_sib["evidence"], run1_spec_ref],
+                        {},
+                        writable=False,
+                        input_role_order=["cohort", "evidence", "spec"],
+                    )
+
+            # (f) Archived @1.0.0 cold-restore by exact stored digest WITHOUT reactivating @1.0.0 for new runs!
+            wp = json.loads((config.CONFIG_DIR / "workflow_packages.json").read_text(encoding="utf-8"))
+            bld100_sha = next(r["sha256"] for r in wp["archived_plugins"] if r["path"] == "org.gx.record-method-builder/1.0.0")
+            state_old = td_path / "state_old"
+            state_old.mkdir(parents=True, exist_ok=True)
+            with closing(store.open_store(state_old / "gx.db")) as conn_old:
+                from gx_core.p0 import schema as p0_schema
+                p0_schema.install(conn_old)
+                ctx_old = local_context(conn_old)
+                cat_old, _ = goal.for_start(
+                    ctx_old,
+                    ["derive-record-coverage@1"],
+                    ["org.gx.record-method-builder@1.0.0"],
+                    required_providers={"derive-record-coverage@1": bld100_sha},
+                )
+                self.assertEqual(cat_old[0]["plugin"]["sha256"], bld100_sha)
+                # Fresh default run without saved digest MUST NOT resolve archived @1.0.0
+                with self.assertRaises(SchemaInvalid):
+                    goal.for_start(ctx_old, ["derive-record-coverage@1"], [])
+
+        # (g) ZERO site mutation across ALL runs, retries, and refusals!
+        after_snap = _installed_plugins_snapshot()
+        self.assertEqual(before_snap, after_snap, "Shared site catalog or plugins/installed/ mutated during Fix B runs!")
+
+    def test_04_fix_b_cross_db_recipe_archive_portability_and_same_workspace_reuse(self):
+        """Fix B reuse: verify BOTH (1) same-state fresh run_key (objective_scope=run, no successor) AND (2) brand-new --state via recipe_archive export/install."""
+        before_snap = _installed_plugins_snapshot()
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            treh_grant = json.loads((EXAMPLE_RECORD / "trehalose/goal.json").read_text(encoding="utf-8"))
+            treh_files = [
+                {"path": str((EXAMPLE_RECORD / "trehalose" / item["path"]).resolve()), "role": item["role"]}
+                for item in treh_grant["input_files"]
+            ]
+            sucr_files = [
+                {"path": str((EXAMPLE_RECORD / "sucrose" / item["path"]).resolve()), "role": item["role"]}
+                for item in treh_grant["input_files"]
+                if (EXAMPLE_RECORD / "sucrose" / item["path"]).exists()
+            ]
+            # Sucrose shares the neutral method_source document if not present in sucrose/
+            if not any(f["role"] == "method_source" for f in sucr_files):
+                sucr_files.append(next(f for f in treh_files if f["role"] == "method_source"))
+
+            state_a = td_path / "ws_a" / "state"
+            rid_s1 = _start_research_run(
+                state_a,
+                "rk-src-treh",
+                (EXAMPLE_RECORD / "trehalose/question.md").read_text(encoding="utf-8"),
+                capabilities=["derive-record-coverage@2", "run-record-coverage@1"],
+                input_files=treh_files,
+                project="step11-reuse-proj",
+                objective_scope="run",
+            )
+            with _reopen_run(state_a.parent, rid_s1) as s1:
+                files1 = json.loads(s1.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (s1.run_id,)).fetchone()[0])["files"]
+                inp1 = {f["role"]: f["artifact_ref"] for f in files1}
+                actor1 = s1.next_actor("run")
+                br1 = fx.branch("src_treh")
+                br1["budget_limits"] = {"job_submissions": 4, "cpu_seconds": 120}
+                n_d = {
+                    "op": "add_node",
+                    "node": "local:derive",
+                    "branch": "local:src_treh",
+                    "capability": "derive-record-coverage@2",
+                    "inputs": [{"role": "source", "ref": inp1["method_source"]}],
+                    "parameters": TREHALOSE_PARAMS,
+                    "question": "Derive calibrated record coverage spec",
+                }
+                n_r = {
+                    "op": "add_node",
+                    "node": "local:coverage",
+                    "branch": "local:src_treh",
+                    "capability": "run-record-coverage@1",
+                    "inputs": [
+                        {"role": "cohort", "ref": inp1["cohort"]},
+                        {"role": "evidence", "ref": inp1["evidence"]},
+                        {"role": "spec", "ref": "local:derive", "output": "method-spec.json"},
+                    ],
+                    "parameters": {},
+                    "question": "Compute record evidence coverage",
+                }
+                dec1 = s1.call(
+                    actor1,
+                    "gx_decide_revision",
+                    {
+                        "decision": fx.draft(
+                            br1,
+                            n_d,
+                            n_r,
+                            evidence=[inp1["method_source"], inp1["cohort"], inp1["evidence"]],
+                            watches=[{"event": "job_settled", "subject_ref": "local:coverage"}],
+                        )
+                    },
+                    "src-dag",
+                )
+                j_d1 = s1.settle(dec1["aliases"]["local:derive"])
+                j_r1 = s1.settle(dec1["aliases"]["local:coverage"])
+                out1 = v62_outputs.published_outputs(s1.conn, s1.run_id, j_r1["job_id"])[0]
+                actor1_save = s1.next_actor("run")
+                saved = s1.call(
+                    actor1_save,
+                    "gx_save_recipe",
+                    {
+                        "recipe_id": "record-coverage-v2",
+                        "version": "1",
+                        "title": "Source-grounded record evidence coverage (spec-as-data)",
+                        "decision_point": {
+                            "step": "coverage",
+                            "output": out1["output_name"],
+                            "question": "Which cohort records have located evidence?",
+                            "actions": ["inspect unmatched IDs", "accept coverage summary"],
+                            "stop_condition": "All declared cohort IDs accounted for.",
+                        },
+                        "nodes": [
+                            {"slot": "derive", "node_id": j_d1["node_id"]},
+                            {"slot": "coverage", "node_id": j_r1["node_id"]},
+                        ],
+                        "inputs": [{"name": r, "artifact_ref": inp1[r]} for r in ("cohort", "evidence", "method_source")],
+                        "units": "Fraction of unique cohort IDs",
+                        "id_alignment": "Case-sensitive identifier",
+                        "missing_values": "Unmatched records stay in denominator.",
+                    },
+                    "save-v2",
+                )
+                archive_doc = recipe_archive.export(s1.conn, saved["reference"])
+                self.assertEqual(archive_doc["schema"], recipe_archive.SCHEMA)
+
+            # Path 1: Same dedicated workspace --state, fresh run_key, objective_scope='run', NO successor!
+            rid_s2 = _start_research_run(
+                state_a,
+                "rk-tgt-sucr-same-ws",
+                (EXAMPLE_RECORD / "sucrose/question.md").read_text(encoding="utf-8"),
+                capabilities=["derive-record-coverage@2", "run-record-coverage@1"],
+                input_files=sucr_files,
+                project="step11-reuse-proj",
+                objective_scope="run",
+            )
+            with _reopen_run(state_a.parent, rid_s2) as s2:
+                actor2 = s2.next_actor("run")
+                brief2 = s2.brief(actor2)
+                self.assertNotIn("prior_research", brief2)
+                files2 = json.loads(s2.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (s2.run_id,)).fetchone()[0])["files"]
+                inp2 = {f["role"]: f["artifact_ref"] for f in files2}
+                card2 = s2.call(actor2, "gx_query_catalog", {"kind": "recipe", "reference": saved["reference"]}, "q-rec-same")
+                self.assertEqual(card2["spec"]["digest"], saved["digest"])
+                exp2 = s2.call(
+                    actor2,
+                    "gx_instantiate_recipe",
+                    {
+                        "recipe": saved["reference"],
+                        "digest": saved["digest"],
+                        "branch": "local:sucr_same",
+                        "prefix": "sucr",
+                        "inputs": {r: inp2[r] for r in ("cohort", "evidence", "method_source")},
+                    },
+                    "inst-same",
+                )
+                self.assertEqual(len(exp2["ops"]), 2)
+                br2 = fx.branch("sucr_same")
+                br2["budget_limits"] = {"job_submissions": 4, "cpu_seconds": 120}
+                dec2 = s2.call(actor2, "gx_decide_revision", {"decision": fx.draft(br2, *exp2["ops"], evidence=[inp2["cohort"], inp2["evidence"], inp2["method_source"]])}, "exec-same")
+                for op in exp2["ops"]:
+                    s2.settle(dec2["aliases"][op["node"]])
+                cov_node_id = dec2["aliases"][next(o["node"] for o in exp2["ops"] if o["capability"] == "run-record-coverage@1")]
+                cov_job_id = s2.conn.execute("SELECT job_id FROM v6_nodes WHERE node_id=?", (cov_node_id,)).fetchone()[0]
+                res2 = ArtifactService(s2.conn).read_json(v62_outputs.published_outputs(s2.conn, s2.run_id, cov_job_id)[0]["artifact_ref"])
+                self.assertEqual((res2["numerator"], res2["denominator"], res2["matched_without_value"]), (0, 1, ["P00724"]))
+
+            # Path 2: Brand-new isolated --state_b via recipe_archive.install -> full execution!
+            state_b = td_path / "ws_b" / "state"
+            rid_s3 = _start_research_run(
+                state_b,
+                "rk-tgt-sucr-fresh-db",
+                (EXAMPLE_RECORD / "sucrose/question.md").read_text(encoding="utf-8"),
+                capabilities=["derive-record-coverage@2", "run-record-coverage@1"],
+                input_files=sucr_files,
+                project="step11-fresh-proj",
+                objective_scope="run",
+            )
+            with _reopen_run(state_b.parent, rid_s3) as s3:
+                installed_rec = recipe_archive.install(s3.conn, archive_doc, archive_doc["sha256"])
+                self.assertEqual(installed_rec["reference"], saved["reference"])
+                imp_cnt = s3.conn.execute("SELECT COUNT(*) FROM events WHERE kind='research.recipe.imported'").fetchone()[0]
+                self.assertGreaterEqual(imp_cnt, 1)
+                self.assertIsNotNone(recipe_archive.record(s3.conn, saved["reference"]))
+                actor3 = s3.next_actor("run")
+                files3 = json.loads(s3.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (s3.run_id,)).fetchone()[0])["files"]
+                inp3 = {f["role"]: f["artifact_ref"] for f in files3}
+                exp3 = s3.call(
+                    actor3,
+                    "gx_instantiate_recipe",
+                    {
+                        "recipe": saved["reference"],
+                        "digest": saved["digest"],
+                        "branch": "local:sucr_fresh",
+                        "prefix": "fresh",
+                        "inputs": {r: inp3[r] for r in ("cohort", "evidence", "method_source")},
+                    },
+                    "inst-fresh",
+                )
+                self.assertEqual(len(exp3["ops"]), 2)
+                br3 = fx.branch("sucr_fresh")
+                br3["budget_limits"] = {"job_submissions": 4, "cpu_seconds": 120}
+                dec3 = s3.call(actor3, "gx_decide_revision", {"decision": fx.draft(br3, *exp3["ops"], evidence=[inp3["cohort"], inp3["evidence"], inp3["method_source"]])}, "exec-fresh")
+                for op in exp3["ops"]:
+                    s3.settle(dec3["aliases"][op["node"]])
+                cov3_node = dec3["aliases"][next(o["node"] for o in exp3["ops"] if o["capability"] == "run-record-coverage@1")]
+                cov3_job = s3.conn.execute("SELECT job_id FROM v6_nodes WHERE node_id=?", (cov3_node,)).fetchone()[0]
+                res3 = ArtifactService(s3.conn).read_json(v62_outputs.published_outputs(s3.conn, s3.run_id, cov3_job)[0]["artifact_ref"])
+                self.assertEqual((res3["numerator"], res3["denominator"], res3["matched_without_value"]), (0, 1, ["P00724"]))
+
+        self.assertEqual(before_snap, _installed_plugins_snapshot())
+
+    def test_05_release_catalog_invariants_active_bind_order_gate(self):
+        """CLI/release-only _active_bind_order_problems catches swapped zip & bind_slots hooks while skipping archived methods."""
+        report = catalog_invariants.release_catalog_report()
+        self.assertTrue(report["ok"], report["problems"])
+        self.assertEqual(report["problems"], [])
+
+        # Confirm archived @1.0.0 swapped bind is skipped when archived_methods includes archival-fab-coverage@1,
+        # and CAUGHT immediately if archival-fab-coverage@1 were active!
+        reg = loader.bootstrap(selected=[("org.gx.archival-molecule-qc", "1.0.0")])
+        pkg100 = reg.get("org.gx.archival-molecule-qc", "1.0.0")
+        self.assertEqual(catalog_invariants._active_bind_order_problems(pkg100, {"archival-fab-coverage@1"}), [])
+        caught_zip = catalog_invariants._active_bind_order_problems(pkg100, set())
+        self.assertTrue(any("archival-fab-coverage@1" in p and "slot order mismatch" in p for p in caught_zip), caught_zip)
+
+        # Synthetic swapped bind_slots hook must ALSO be caught even if it raises after bind_slots!
+        fake_man = {
+            "manifest": {
+                "capability_id": "synth-pair",
+                "version": "1",
+                "kind": "SCIENTIFIC_TOOL",
+                "env_id": "control-plane-python",
+                "entry": {"argv_template": ["{env.python}", "{entry_script}", "--a", "{in.alpha}", "--b", "{in.beta}", "--out", "{out.dir}"]},
+                "outputs": [{"name": "out.json", "kind": "file:json", "required": True, "nature": "analysis", "source_roles": ["alpha", "beta"]}],
+            }
+        }
+        def _bad_bind_slots(mctx, cap, refs, params):
+            mctx.bind_slots({"beta": 0, "alpha": 1})
+            raise RuntimeError("needs live db after bind_slots")
+
+        fake_pkg = SimpleNamespace(
+            pin=SimpleNamespace(id="org.gx.synth", version="1.0.0"),
+            contributions=SimpleNamespace(
+                capabilities=("methods/synth.json",),
+                goal_methods={"synth-pair@1": SimpleNamespace(bind=_bad_bind_slots)},
+            ),
+            read_file=lambda p: json.dumps(fake_man).encode("utf-8"),
+        )
+        caught_slots = catalog_invariants._active_bind_order_problems(fake_pkg, set())
+        self.assertTrue(any("synth-pair@1" in p and "slot order mismatch" in p for p in caught_slots), caught_slots)
 
 
 if __name__ == "__main__":

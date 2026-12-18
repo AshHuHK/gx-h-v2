@@ -151,10 +151,22 @@ def _authority(conn, *, run_id, task_id, lease_id, thread_id, turn_id):
 
 def _input_refs(conn, task):
     from . import pi_materials, python_transform
-    rid, scope = task["run_id"], task["scope"]
-    refs = set(store.loads(task, "visible_refs_json")) | set(python_transform.scope_refs(conn, rid, scope))
-    if scope.startswith("module:"):
-        refs.update(s["artifact_ref"] for s in pi_materials.specifications(conn, rid, task["goal_version"], scope))
+    refs = python_transform.task_input_refs(conn, task)
+    if task["scope"].startswith("module:"):
+        refs.update(s["artifact_ref"] for s in pi_materials.specifications(conn, task["run_id"], task["goal_version"], task["scope"]))
+    return refs
+
+
+def _selected_op_input_refs(resolved_ops) -> list[str]:
+    refs: list[str] = []
+    for item in resolved_ops:
+        spec = item["spec"]
+        if spec.get("op") != "add_node":
+            continue
+        refs.extend(ref for ref in (spec.get("inputs") or ()) if isinstance(ref, str))
+        gate = spec.get("evidence_gate")
+        if isinstance(gate, dict) and isinstance(gate.get("source_ref"), str):
+            refs.append(gate["source_ref"])
     return refs
 
 
@@ -876,6 +888,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                 exc = prerequisites.attach_non_prerequisite_syntax(
                     decision, exc, scope_info, original_decision=original_decision, source_indices=source_indices)
         raise exc
+    python_transform.require_no_retracted_transforms(conn, run_id, _selected_op_input_refs(ops), recipient=thread_id)
     governing_adoptions = _prepare_governing_adoptions(
         conn, run_id=run_id, task=task, module=module, decision=decision, aliases=aliases, ops=ops
     )
@@ -1998,6 +2011,10 @@ def _commit_prepared(conn, plan, v6_claims):
         v6_routes.recheck_bindings(conn, request, plan.resolved_ops)
         _check_bans(conn, run_id, plan.resolved_ops,
                     references=request.get("observation_pins", {}).get("references", ()))
+        from . import python_transform
+        python_transform.require_no_retracted_transforms(
+            conn, run_id, _selected_op_input_refs(plan.resolved_ops), recipient=plan.thread_id
+        )
         closeout_evidence_record = None
         if close_context is not None:
             from . import pi_method_scope, research_closeout

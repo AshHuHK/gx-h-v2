@@ -311,6 +311,58 @@ def _reuse_script(conn, task, thread_id, ref, inputs, actor_kind):
     return row["script"]
 
 
+def task_input_refs(conn, task) -> set[str]:
+    """Return frozen task visible_refs_json plus published derived_transforms committed in this task."""
+    refs = set(json.loads(task["visible_refs_json"]))
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_derived_transforms'"
+    ).fetchone():
+        return refs
+    rows = conn.execute(
+        """SELECT t.artifact_ref
+           FROM p0_derived_transforms t
+           JOIN artifacts a
+             ON a.run_id=t.run_id AND a.task_id=t.task_id AND a.artifact_ref=t.artifact_ref
+           WHERE t.run_id=? AND t.scope=? AND t.task_id=?
+             AND a.published=1 AND a.kind=? AND a.sha256=t.artifact_sha256
+             AND json_extract(a.provenance_json,'$.pi_private_branch') IS NULL
+           ORDER BY t.rowid""",
+        (task["run_id"], task["scope"], task["task_id"], ARTIFACT_KIND),
+    ).fetchall()
+    refs.update(r[0] for r in rows)
+    return refs
+
+
+def require_no_retracted_transforms(conn, run_id: str, refs, *, recipient: str = "LEAD") -> None:
+    """Reject selected derived_transform artifacts whose direct or indirect parent source is retracted.
+
+    Uses a fresh EvidenceQuery.current snapshot at each call site and rejects ONLY SOURCE_RETRACTED,
+    so zero-parent pure computations (ORIGIN_UNPROVEN) stay usable for computation while formal
+    provenance/handoff paths continue enforcing derived_handoff.require_origins.
+    """
+    unique_refs = list(dict.fromkeys(r for r in (refs or ()) if isinstance(r, str) and r))
+    if not unique_refs:
+        return
+    marks = ",".join("?" for _ in unique_refs)
+    transform_refs = [
+        r[0]
+        for r in conn.execute(
+            f"SELECT artifact_ref FROM artifacts WHERE run_id=? AND kind=? AND artifact_ref IN ({marks})",
+            (run_id, ARTIFACT_KIND, *unique_refs),
+        ).fetchall()
+    ]
+    if not transform_refs:
+        return
+    from . import v62_sources
+    query = v62_sources.EvidenceQuery.current(conn, run_id, recipient)
+    for ref in transform_refs:
+        if query.source(ref).reason_code == "SOURCE_RETRACTED":
+            raise ScopeDenied(
+                f"Derived transform {ref} depends on a retracted source and cannot be used",
+                details={"reason": "derived_origin_retracted", "artifact_ref": ref},
+            )
+
+
 def scope_refs(conn, run_id: str, scope: str, *, through_event: int | None = None) -> list[str]:
     """Return all derived_transform artifact_refs created within ``scope`` (and released to Lead when scope=='run').
 
@@ -902,12 +954,11 @@ def _validate_output_filename(name: str) -> tuple[str, str]:
 
 def _allowed_input_refs(conn, task, lease_id: str, thread_id: str, turn_id: str, module) -> set[str]:
     from . import v6_claims, v62_modules, v62_sources
-    rid, tid, scope = task["run_id"], task["task_id"], task["scope"]
-    refs = set(json.loads(task["visible_refs_json"]))
-    refs.update(v6_claims.evaluation_refs(conn, rid, tid, lease_id, thread_id, turn_id))
-    refs.update(scope_refs(conn, rid, scope))
+    rid, tid = task["run_id"], task["task_id"]
+    base = task_input_refs(conn, task)
+    extra: set[str] = set(v6_claims.evaluation_refs(conn, rid, tid, lease_id, thread_id, turn_id))
     if module is not None:
-        refs.update(v62_modules.visible_refs(conn, module))
+        extra.update(v62_modules.visible_refs(conn, module, through_event=task["event_cursor"]))
     # Also include any source artifacts delivered on this turn.
     extra_candidates = {
         r[0]
@@ -917,8 +968,19 @@ def _allowed_input_refs(conn, task, lease_id: str, thread_id: str, turn_id: str,
         )
     }
     if extra_candidates:
-        refs.update(v62_sources.decision_citations(conn, task, lease_id, thread_id, turn_id, extra_candidates))
-    return refs
+        extra.update(v62_sources.decision_citations(conn, task, lease_id, thread_id, turn_id, extra_candidates))
+    delta = extra - base
+    if delta:
+        marks = ",".join("?" for _ in delta)
+        transform_delta = {
+            r[0]
+            for r in conn.execute(
+                f"SELECT artifact_ref FROM artifacts WHERE run_id=? AND kind=? AND artifact_ref IN ({marks})",
+                (rid, ARTIFACT_KIND, *sorted(delta)),
+            ).fetchall()
+        }
+        delta -= transform_delta
+    return base | delta
 
 
 def _script_pkg_digests(code: str, domain_packs: dict[str, Any]) -> dict[str, str] | None:
@@ -1043,6 +1105,7 @@ def prepare(
             f"gx_python_transform input artifact(s) outside authorized visibility: {', '.join(denied)}",
             details={"field": "inputs", "denied_refs": denied},
         )
+    require_no_retracted_transforms(conn, run_id, input_refs, recipient=actor_thread_id or thread_id)
 
     input_object_types: dict[str, str] = {}
     if input_refs:
@@ -1071,7 +1134,7 @@ def prepare(
     formal_sub_sha = ids.sha256_of_obj(args["formal_metric_submission"]) if args.get("formal_metric_submission") is not None else None
     req_sig = {"parent_artifact_refs": input_refs, "reuse_code_from": method_ref, "draft_ref": draft_ref, "draft_sha256": source.get("draft_sha256"), "script_sha256": script_sha, "output_filename": output_filename, "media_type": media_type, "input_roles": input_roles, "object_type": output_object_type, "reader_package_digests": pkg_start, "formal_metric_submission_sha256": formal_sub_sha}
     if op_key and _match_idempotent(conn, run_id, scope, op_key, req_sig) is not None:
-        return {"reused": True, "run_id": run_id, "scope": scope, "operation_key": op_key, "draft_ref": draft_ref, "draft_sha256": source.get("draft_sha256"), "req_sig": req_sig}
+        return {"reused": True, "run_id": run_id, "scope": scope, "operation_key": op_key, "draft_ref": draft_ref, "draft_sha256": source.get("draft_sha256"), "req_sig": req_sig, "thread_id": thread_id, "actor_thread_id": actor_thread_id}
 
     assets = ArtifactService(conn)
     staged_meta = []
@@ -1305,6 +1368,13 @@ def prepare(
 def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
     """Persist the derived_transform artifact and provenance inside the native receipt transaction."""
     run_id, scope = prepared["run_id"], prepared["scope"]
+    eff_thread = prepared.get("actor_thread_id") or prepared.get("thread_id") or "LEAD"
+    require_no_retracted_transforms(
+        conn,
+        run_id,
+        (prepared.get("req_sig") or {}).get("parent_artifact_refs") or prepared.get("parent_artifact_refs") or (),
+        recipient=eff_thread,
+    )
     if prepared.get("draft_ref"):
         from . import project_drafts
         project_drafts.verify_run_draft(conn, run_id, prepared["draft_ref"], expected_sha256=prepared.get("draft_sha256"))
@@ -1313,7 +1383,6 @@ def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
     if prepared.get("reused"):
         raise IdempotencyConflict("Cached transform record disappeared before commit", details={"operation_key": prepared.get("operation_key")})
     actor_kind = prepared.get("actor_kind") or "root"
-    eff_thread = prepared.get("actor_thread_id") or prepared["thread_id"]
     eff_turn = prepared.get("actor_turn_id") or prepared["turn_id"]
     eff_call = prepared.get("actor_call_id") or prepared["call_id"]
     transform_id = "xform_" + ids.sha256_of_obj([

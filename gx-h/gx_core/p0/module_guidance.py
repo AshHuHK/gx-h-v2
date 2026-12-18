@@ -569,8 +569,7 @@ def reply_module(
         )
 
     if attachment_refs:
-        lead_visible = set(json.loads(task["visible_refs_json"]))
-        lead_visible.update(python_transform.scope_refs(conn, run_id, "run"))
+        lead_visible = python_transform.task_input_refs(conn, task)
         missing = [r for r in attachment_refs if r not in lead_visible]
         if missing:
             cited = v62_sources.decision_citations(conn, task, lease_id, thread_id, turn_id, set(missing))
@@ -580,6 +579,7 @@ def reply_module(
                     f"gx_reply_module attachment_refs outside Run Lead visibility: {', '.join(still_missing)}",
                     details={"field": "attachment_refs", "denied_refs": still_missing},
                 )
+        python_transform.require_no_retracted_transforms(conn, run_id, attachment_refs, recipient=thread_id)
         recipe_holdout.check_adopted_module(conn, run_id, module["open_key"], mid, attachment_refs)
         private = pi_materials.private_originals(conn, run_id)
         if private.intersection(attachment_refs):

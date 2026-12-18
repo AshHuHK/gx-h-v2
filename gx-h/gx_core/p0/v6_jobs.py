@@ -2253,6 +2253,10 @@ def _run_node(conn, node, service, window):
         refs = _dependencies(conn, node, spec, check_all=True, graph_inputs=graph_inputs)
     evidence = None
     if spec.get("evidence_gate"):
+        from . import python_transform
+        python_transform.require_no_retracted_transforms(
+            conn, node["run_id"], [spec["evidence_gate"]["source_ref"]], recipient="LEAD"
+        )
         try:
             evidence = v62_evidence.require_ready(conn, node, spec)
         except v62_evidence.ConditionFalse as error:
@@ -2269,17 +2273,28 @@ def _run_node(conn, node, service, window):
         if conflict := observation_equivalence.reference_conflict(conn, node["run_id"], spec, reference):
             raise SchemaInvalid("The original observation is no longer confirmed", details={"reason": conflict})
     attempt = conn.execute("SELECT * FROM v6_job_attempts WHERE node_id=?", (node["node_id"],)).fetchone()
+    bound_edges = None
     if attempt:
         # A parked request retains its real role assignments, and the use of each port, across restarts.
         # Recheck these uses on the pinned inputs just as fresh compilation does.
         stored = json.loads(attempt["request_json"])
-        for edge in _requested_edges(conn, stored, graph_inputs):
+        bound_edges = _requested_edges(conn, stored, graph_inputs)
+        for edge in bound_edges:
             _check_bound_edge(conn, node["run_id"], spec["capability"], InputEdge(**edge),
                               member_id=(spec.get("parameters") or {}).get("parent_member_id"))
     else:
         _compile(conn, node, refs, graph_inputs=graph_inputs)
         attempt = conn.execute("SELECT * FROM v6_job_attempts WHERE node_id=?", (node["node_id"],)).fetchone()
     request = json.loads(attempt["request_json"])
+    from . import python_transform
+    edges = bound_edges if bound_edges is not None else _requested_edges(conn, request, graph_inputs)
+    bound_refs = [
+        ref
+        for edge in edges
+        for ref in (edge.get("source_artifact_ref"), edge.get("artifact_ref"))
+        if isinstance(ref, str) and ref
+    ]
+    python_transform.require_no_retracted_transforms(conn, node["run_id"], bound_refs, recipient="LEAD")
     # A parked node should not restage a Job workspace while its Lead is still deciding.
     _prospective(conn, request)
     identity = json.loads(attempt["identity_json"])

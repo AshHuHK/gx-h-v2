@@ -1394,14 +1394,14 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
 
 
 def authorize(conn, identity, tool, args):
-    from . import v6_decisions
+    from . import python_transform, v6_decisions
     _, task, _, _ = v6_decisions.authority(conn, **{k: v for k, v in identity.items() if k != "call_id"})
     if task["scope"] != "run":
         raise ScopeDenied("Only the Goal Lead can publish or instantiate a workspace recipe")
-    visible = set(json.loads(task["visible_refs_json"]))
     if tool == WATCH:
         return task
     if tool == SAVE:
+        visible = set(json.loads(task["visible_refs_json"]))
         if "macro" in args:
             from . import harness_policy, v6_macro_recipes
             if not harness_policy.active(conn, identity["run_id"]):
@@ -1414,7 +1414,10 @@ def authorize(conn, identity, tool, args):
             raise ScopeDenied("Recipe steps must be completed and visible in this Lead brief")
         refs = [row["artifact_ref"] for row in args["inputs"]]
     else:
+        visible = python_transform.task_input_refs(conn, task)
         refs = list(args["inputs"].values())
     if any(not isinstance(ref, str) or ref not in visible for ref in refs):
         raise ScopeDenied("Recipe inputs must be visible in this Lead brief")
+    if tool != SAVE:
+        python_transform.require_no_retracted_transforms(conn, task["run_id"], refs, recipient=identity["thread_id"])
     return task

@@ -73,6 +73,7 @@ from gx_core.p0 import (
     v6_delegation,
     v6_native,
     v6_recipes,
+    v62_catalog,
     v62_lead,
     v62_native,
     v62_sources,
@@ -459,29 +460,76 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
         self.assertFalse(hasattr(capability_summary, "_goal_words"))
 
     def test_03_commit_c_candidate_cards_tight_budget_1025_scan_and_short_title_guard(self):
-        """Commit C: candidate_only unblurring, 1,025-budget zero-loss scan, fold priority, short-title & 24-case parity."""
+        """Commit C: post-fit candidate_only unblurring, 1,025-budget scan, fold priority, 24-case & R02/R03 delivery parity."""
         specs, materials, old_sum, modules = _study2_like_fixture()
-        new_recipes = [
-            capability_summary._build_compact_card(
-                {"row": sp, "material_fit": capability_summary.evaluate_material_fit(sp, materials)},
-                scope="run",
-                bound_tools=frozenset({"gx_instantiate_recipe", "gx_query_catalog", "gx_decide_revision"}),
-                can_instantiate_recipe=True,
-                current=True,
-                scope_info=None,
-                dep_state_by_key={},
-                layout_mode="legacy",
-                ranking_mode="legacy",
-            )
-            for sp in specs
-        ]
+        bound_lead = frozenset({"gx_instantiate_recipe", "gx_query_catalog", "gx_decide_revision"})
+
+        def _make_recipe_items(rows):
+            return [
+                {"row": sp, "material_fit": capability_summary.evaluate_material_fit(sp, materials)}
+                for sp in rows
+            ]
+
+        def _pack_legacy_fixture(base_s, rows, max_bytes=1536):
+            items = _make_recipe_items(rows)
+            raw = deepcopy(base_s)
+            raw["compatible_recipes"] = [
+                capability_summary._build_compact_card(
+                    it,
+                    scope="run",
+                    bound_tools=bound_lead,
+                    can_instantiate_recipe=True,
+                    current=True,
+                    scope_info=None,
+                    dep_state_by_key={},
+                    layout_mode="legacy",
+                    ranking_mode="legacy",
+                )
+                for it in items
+            ]
+            fitted = capability_summary.fit_summary_to_budget(raw, max_bytes)
+            if isinstance(fitted.get("compatible_recipes"), list):
+                fitted["compatible_recipes"] = capability_summary._compact_candidate_recipes_in_budget(
+                    fitted["compatible_recipes"], items,
+                )
+            return fitted
+
+        # 1. Production pack_discovery_summary path + exact Study 2 card savings (556 -> 508 B, 48 B saved)
+        rec_items = _make_recipe_items(specs)
+        packed_prod = capability_summary.pack_discovery_summary(
+            scope="run",
+            status_counts=old_sum["counts"],
+            entries=old_sum["entries"],
+            changed_items=[],
+            ranked_methods=[
+                {
+                    "row": {"kind": "method", "reference": "derive-record-coverage@2", "cost_class": "local_cpu", "inputs": {"source": {}}, "status": "available"},
+                    "material_fit": {"state": "matched"},
+                },
+                {
+                    "row": {"kind": "method", "reference": "run-record-coverage@1", "cost_class": "local_cpu", "inputs": {"cohort": {}, "evidence": {}, "spec": {}}, "status": "available"},
+                    "material_fit": {"state": "matched"},
+                },
+            ],
+            ranked_skills=[
+                {"row": {"kind": "skill", "reference": s["ref"], "use": "knowledge_only"}, "material_fit": {"state": "matched"}}
+                for s in old_sum["top_skills"]
+            ],
+            ranked_recipes=rec_items,
+            bound_tools=bound_lead,
+            can_instantiate_recipe=True,
+            current=True,
+            layout_mode="legacy",
+            ranking_mode="legacy",
+            max_bytes=1536,
+        )
+        new_recipes = packed_prod["compatible_recipes"]
         self.assertEqual(capability_summary._byte_size(new_recipes), 508)
         self.assertEqual([c["slots"] for c in new_recipes], [5, 3, 3])
         self.assertTrue(all(c.get("candidate_only") is True and "title" not in c for c in new_recipes))
         self.assertEqual([c["mat"] for c in new_recipes], ["ambiguous_material"] * 3)
 
-        new_sum = deepcopy(old_sum)
-        new_sum["compatible_recipes"] = new_recipes
+        new_sum = _pack_legacy_fixture(old_sum, specs, 1536)
         self.assertEqual(capability_summary._byte_size(old_sum) - capability_summary._byte_size(new_sum), 48)
 
         old_rec_mats = [e["material_state"] for e in v62_lead.measure_discovery_budget({"capability_summary": old_sum})["delivered_entries"] if e["kind"] == "recipe"]
@@ -489,7 +537,7 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
         self.assertEqual(old_rec_mats, ["unknown", "unknown", "unknown"])
         self.assertEqual(new_rec_mats, ["ambiguous_material", "ambiguous_material", "ambiguous_material"])
 
-        # Explicit fold priority: mat -> slots -> candidate_only LAST
+        # 2. Explicit Stage 1 fold priority on tight re-fitting (e.g. pagination): mat -> slots -> candidate_only LAST
         full_sz = capability_summary._byte_size(new_sum)
         f_mat = capability_summary.fit_summary_to_budget(new_sum, full_sz - 20)
         self.assertEqual(len(f_mat["compatible_recipes"]), 3)
@@ -504,7 +552,7 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
         self.assertEqual(len(f_all["top_skills"]), 3)
         self.assertTrue(all("candidate_only" not in c and "ref" in c for c in f_all["compatible_recipes"]))
 
-        # Exhaustive 1,025-point tight-budget scan (512..1,536 B) across 4 views
+        # 3. Exhaustive 1,025-point tight-budget scan (512..1,536 B) across 4 views
         views = [
             ("summary_only", old_sum, new_sum, []),
             ("summary+modules", old_sum, new_sum, modules),
@@ -528,37 +576,40 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
                 self.assertLessEqual(capability_summary._byte_size(fn), b, f"{label} exceeded {b}")
                 o_mods = v62_lead._cap_module_catalog(mods, cs_bytes=capability_summary._byte_size(fo), cap_limit=b) if (mods and capability_summary.summary_has_cards(fo)) else []
                 n_mods = v62_lead._cap_module_catalog(mods, cs_bytes=capability_summary._byte_size(fn), cap_limit=b) if (mods and capability_summary.summary_has_cards(fn)) else []
-                o_refs = [e["ref"] for e in v62_lead.measure_discovery_budget({"capability_summary": fo, "module_catalog": o_mods})["delivered_entries"]]
-                n_refs = [e["ref"] for e in v62_lead.measure_discovery_budget({"capability_summary": fn, "module_catalog": n_mods})["delivered_entries"]]
+                o_refs = [(e["kind"], e["ref"], e.get("action")) for e in v62_lead.measure_discovery_budget({"capability_summary": fo, "module_catalog": o_mods})["delivered_entries"]]
+                n_refs = [(e["kind"], e["ref"], e.get("action")) for e in v62_lead.measure_discovery_budget({"capability_summary": fn, "module_catalog": n_mods})["delivered_entries"]]
                 it = iter(n_refs)
-                self.assertTrue(all(r in it for r in o_refs), f"{label} budget={b} lost/reordered refs")
+                self.assertTrue(all(r in it for r in o_refs), f"{label} budget={b} lost/reordered refs/actions")
                 self.assertGreaterEqual(
                     len(fn.get("compatible_recipes") or ()),
                     len(fo.get("compatible_recipes") or ()),
                     f"{label} budget={b} lost surviving candidate_only card",
                 )
 
-        # Codex R03 short-title joint-budget counterexample (1,324 B summary + 211 B module = 1,535 B <= 1,536 B)
+        # 4. Short-title guard (mid-length keeps candidate_only+mat, drops slots; tiny 2-char title keeps original card)
         short_sp = deepcopy(specs[0])
         short_sp["reference"] = "prior-workflow-candidate-instrument-series-11111111@v-11111111"
         short_sp["title"] = "Prior workflow candidate: instrument-series@1"
         short_sp["inputs"] = {"series": short_sp["inputs"]["cohort"]}
         short_old = {"ref": short_sp["reference"], "title": short_sp["title"], "entry": "gx_instantiate_recipe"}
-        short_new = capability_summary._build_compact_card(
-            {"row": short_sp, "material_fit": {"state": "ambiguous_material"}},
-            scope="run",
-            bound_tools=frozenset({"gx_instantiate_recipe"}),
-            can_instantiate_recipe=True,
-            current=True,
-            scope_info=None,
-            dep_state_by_key={},
-            layout_mode="legacy",
-            ranking_mode="legacy",
-        )
+        short_new = capability_summary._compact_candidate_recipes_in_budget(
+            [deepcopy(short_old)],
+            [{"row": short_sp, "material_fit": {"state": "ambiguous_material"}}],
+        )[0]
         self.assertLessEqual(capability_summary._byte_size(short_new), capability_summary._byte_size(short_old))
         self.assertTrue(short_new.get("candidate_only") is True)
         self.assertEqual(short_new.get("mat"), "ambiguous_material")
         self.assertNotIn("slots", short_new)
+
+        tiny_sp = deepcopy(short_sp)
+        tiny_sp["reference"] = "r1@1"
+        tiny_sp["title"] = "r1"
+        tiny_old = {"ref": "r1@1", "title": "r1", "entry": "gx_instantiate_recipe"}
+        tiny_new = capability_summary._compact_candidate_recipes_in_budget(
+            [deepcopy(tiny_old)],
+            [{"row": tiny_sp, "material_fit": {"state": "matched"}}],
+        )[0]
+        self.assertEqual(tiny_new, tiny_old)
 
         joint_mod = deepcopy(modules[0])
         while capability_summary._byte_size([joint_mod]) < 211:
@@ -581,7 +632,7 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
             1536,
         )
 
-        # Full 24-case cross-product: (3 candidates + 3 derived human-titled saved) x 2 rankings x 2 layouts = 24
+        # 5. Full 24-case cross-product through pack_discovery_summary: (3 candidates + 3 saved) x 2 rankings x 2 layouts = 24
         saved_rows = []
         for idx, sp in enumerate(specs, 1):
             srow = deepcopy(sp)
@@ -594,20 +645,25 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
         unchanged = 0
         for row in [*specs, *saved_rows]:
             mfit = capability_summary.evaluate_material_fit(row, materials)
+            item = {"row": row, "material_fit": mfit}
             for rk in ("legacy", "a2"):
                 for ly in ("legacy", "a3"):
                     total_cases += 1
-                    card = capability_summary._build_compact_card(
-                        {"row": row, "material_fit": mfit},
+                    packed = capability_summary.pack_discovery_summary(
                         scope="run",
+                        status_counts={"compatible_recipes": 1},
+                        entries={"recipes": "gx_instantiate_recipe"},
+                        changed_items=[],
+                        ranked_unified=[item] if ly == "a3" else None,
+                        ranked_recipes=[item] if ly == "legacy" else None,
                         bound_tools=frozenset({"gx_instantiate_recipe"}),
                         can_instantiate_recipe=True,
                         current=True,
-                        scope_info=None,
-                        dep_state_by_key={},
                         layout_mode=ly,
                         ranking_mode=rk,
+                        max_bytes=1536,
                     )
+                    card = packed["discovery"]["cards"][0] if ly == "a3" else packed["compatible_recipes"][0]
                     if bool(row.get("candidate_only")) and rk == "legacy" and ly == "legacy":
                         self.assertNotIn("title", card)
                         self.assertTrue(card.get("candidate_only") is True)
@@ -622,9 +678,7 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
         self.assertEqual(changed, 3)
         self.assertEqual(unchanged, 21)
 
-        # Codex Final R02 §1 mixed-recipe regression A: 1 auto candidate + 2 long UTF-8 saved recipes at 1,536 B
-        # Old 1,540 B summary triggered prose(40) -> 1,324 B and delivered data_inventory@1 (total 1,535 B).
-        # New 1,524 B summary MUST also deliver data_inventory@1 without dropping any method/skill/recipe card!
+        # 6. Codex R02 §1 mixed-recipe regression A: 1 auto candidate + 2 long UTF-8 saved recipes at 1,536 B
         sp_utf8 = deepcopy(specs)
         for idx, (rref, ch, ltr) in enumerate([("aaa@1", "甲", "A"), ("bbb@1", "乙", "B")], 1):
             sp_utf8[idx].pop("candidate_only", None)
@@ -635,64 +689,139 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
             _legacy_recipe_card(sp, capability_summary.evaluate_material_fit(sp, materials), layout_mode="legacy", ranking_mode="legacy")
             for sp in sp_utf8
         ]
-        new_utf8_sum = deepcopy(old_sum)
-        new_utf8_sum["compatible_recipes"] = [
-            capability_summary._build_compact_card(
-                {"row": sp, "material_fit": capability_summary.evaluate_material_fit(sp, materials)},
-                scope="run",
-                bound_tools=frozenset({"gx_instantiate_recipe", "gx_query_catalog", "gx_decide_revision"}),
-                can_instantiate_recipe=True,
-                current=True,
-                scope_info=None,
-                dep_state_by_key={},
-                layout_mode="legacy",
-                ranking_mode="legacy",
-            )
-            for sp in sp_utf8
-        ]
         old_utf8_fitted = capability_summary.fit_summary_to_budget(old_utf8_sum, 1536)
         _, pkt_old_utf8 = v62_lead.deliver(None, {"capability_summary": old_utf8_fitted, "module_catalog": deepcopy(modules)}, 100000)
         mb_old_utf8 = v62_lead.measure_discovery_budget(pkt_old_utf8)
         self.assertEqual(mb_old_utf8["delivered_module_refs"], ["data_inventory@1"])
 
-        new_utf8_fitted = capability_summary.fit_summary_to_budget(new_utf8_sum, 1536)
+        new_utf8_fitted = _pack_legacy_fixture(old_sum, sp_utf8, 1536)
         _, pkt_new_utf8 = v62_lead.deliver(None, {"capability_summary": new_utf8_fitted, "module_catalog": deepcopy(modules)}, 100000)
         mb_new_utf8 = v62_lead.measure_discovery_budget(pkt_new_utf8)
         self.assertEqual(mb_new_utf8["delivered_module_refs"], ["data_inventory@1"])
         self.assertEqual(
-            [e["ref"] for e in mb_new_utf8["delivered_entries"]],
-            [e["ref"] for e in mb_old_utf8["delivered_entries"]],
+            [(e["kind"], e["ref"], e.get("action")) for e in mb_new_utf8["delivered_entries"]],
+            [(e["kind"], e["ref"], e.get("action")) for e in mb_old_utf8["delivered_entries"]],
         )
+        self.assertLessEqual(mb_new_utf8["combined_bytes"], mb_old_utf8["combined_bytes"])
         self.assertLessEqual(mb_new_utf8["combined_bytes"], 1536)
+        utf8_cand0 = pkt_new_utf8["capability_summary"]["compatible_recipes"][0]
+        self.assertTrue(utf8_cand0.get("candidate_only") is True and utf8_cand0.get("mat") == "ambiguous_material")
 
-        # Codex Final R02 §1 mixed-recipe regression B: 2 auto candidates + 1 short-titled saved recipe at 1,200 B
-        # Candidate optional mat folds BEFORE dropping human short title "Curated coverage"!
+        # 7. Codex R02 §1 mixed-recipe regression B: 2 auto candidates + 1 short-titled saved recipe at 1,200 B
         sp_mixed_short = deepcopy(specs)
         sp_mixed_short[2].pop("candidate_only", None)
         sp_mixed_short[2]["reference"] = "benchmark@1"
         sp_mixed_short[2]["title"] = "Curated coverage"
-        mixed_short_sum = deepcopy(old_sum)
-        mixed_short_sum["compatible_recipes"] = [
-            capability_summary._build_compact_card(
-                {"row": sp, "material_fit": capability_summary.evaluate_material_fit(sp, materials)},
-                scope="run",
-                bound_tools=frozenset({"gx_instantiate_recipe", "gx_query_catalog", "gx_decide_revision"}),
-                can_instantiate_recipe=True,
-                current=True,
-                scope_info=None,
-                dep_state_by_key={},
-                layout_mode="legacy",
-                ranking_mode="legacy",
-            )
-            for sp in sp_mixed_short
-        ]
-        fitted_mixed_short = capability_summary.fit_summary_to_budget(mixed_short_sum, 1200)
+        fitted_mixed_short = _pack_legacy_fixture(old_sum, sp_mixed_short, 1200)
         self.assertLessEqual(capability_summary._byte_size(fitted_mixed_short), 1200)
         bench_card = next(c for c in fitted_mixed_short["compatible_recipes"] if c["ref"] == "benchmark@1")
         self.assertEqual(bench_card.get("title"), "Curated coverage")
         cand_cards = [c for c in fitted_mixed_short["compatible_recipes"] if c["ref"] != "benchmark@1"]
         self.assertEqual(len(cand_cards), 2)
-        self.assertTrue(all(c.get("candidate_only") is True and "slots" in c and "mat" not in c for c in cand_cards))
+        self.assertTrue(all(c.get("candidate_only") is True and "slots" in c for c in cand_cards))
+
+        # 8. Codex R03 §1: Human-only recipes must NEVER sacrifice human titles to squeeze in a previously-unshown module
+        static_idx = json.loads((_GX_H_ROOT / "config" / "static_catalog_index.json").read_text(encoding="utf-8"))
+        rm_by_ref = {
+            f"{(m.get('declaration') or m).get('module_id')}@{(m.get('declaration') or m).get('version')}": (m.get("declaration") or m)
+            for m in static_idx["research_modules"]
+        }
+        disc_mod = v62_catalog._module_summary(rm_by_ref["discriminating_experiment@1"])
+        human_only_rows = [
+            {
+                "kind": "recipe",
+                "reference": f"curated-sabio-coverage-validation-run-final-{i}@1",
+                "title": f"Curated SABIO coverage check #{i}",
+                "status": "available",
+                "inputs": {"source": {}},
+            }
+            for i in (1, 2, 3)
+        ]
+        human_old_cs = deepcopy(old_sum)
+        human_old_cs["compatible_recipes"] = [
+            {"ref": r["reference"], "title": r["title"], "entry": "gx_instantiate_recipe"}
+            for r in human_only_rows
+        ]
+        human_new_cs = _pack_legacy_fixture(old_sum, human_only_rows, 1536)
+        _, pkt_h_old = v62_lead.deliver(None, {"capability_summary": human_old_cs, "module_catalog": [deepcopy(disc_mod)]}, 100000)
+        _, pkt_h_new = v62_lead.deliver(None, {"capability_summary": human_new_cs, "module_catalog": [deepcopy(disc_mod)]}, 100000)
+        self.assertEqual(pkt_h_new, pkt_h_old)
+        self.assertEqual(v62_lead.measure_discovery_budget(pkt_h_new)["delivered_module_refs"], [])
+        self.assertEqual(
+            [c.get("title") for c in pkt_h_new["capability_summary"]["compatible_recipes"]],
+            [f"Curated SABIO coverage check #{i}" for i in (1, 2, 3)],
+        )
+
+        # 9. Codex R03 §2: Study 2 three auto-candidates + 211 B module keep mat="ambiguous_material" on BOTH direct & paginated deliver
+        s2_brief_old = {
+            "run_id": "gxr_step13_s2_check",
+            "scope": "run",
+            "goal_version": 1,
+            "goal": "Study 2 coverage analysis on fresh site dataset.",
+            "head": "gxcx_step13_s2",
+            "research_effort": "standard",
+            "budget": {"tokens": 100000, "job_submissions": 20},
+            "trigger": {"since_cursor": 0, "through_cursor": 571},
+            "evidence_refs": [],
+            "materials": [],
+            "capabilities": [],
+            "branches": [],
+            "nodes": [],
+            "claims": [],
+            "capability_summary": deepcopy(old_sum),
+            "module_catalog": [deepcopy(joint_mod)],
+            "observations": [{"artifact_ref": f"gxa_obs_{i}", "summary": "x" * 160} for i in range(40)],
+        }
+        s2_brief_new = deepcopy(s2_brief_old)
+        s2_brief_new["capability_summary"] = deepcopy(new_sum)
+
+        class _MemArtSvc:
+            def __init__(self, _conn):
+                pass
+            def stage_bytes(self, **kw):
+                return {"staged": kw["expected_sha256"]}
+
+        orig_art_svc = v62_lead.ArtifactService
+        v62_lead.ArtifactService = _MemArtSvc
+        try:
+            for pkt_limit, expect_paged in ((65536, False), (6144, True)):
+                _, po = v62_lead.deliver(None, deepcopy(s2_brief_old), pkt_limit, staged=[])
+                _, pn = v62_lead.deliver(None, deepcopy(s2_brief_new), pkt_limit, staged=[])
+                self.assertEqual("full_brief_ref" in pn, expect_paged)
+                mo = v62_lead.measure_discovery_budget(po)
+                mn = v62_lead.measure_discovery_budget(pn)
+                self.assertEqual(
+                    [(e["kind"], e["ref"], e.get("action")) for e in mn["delivered_entries"]],
+                    [(e["kind"], e["ref"], e.get("action")) for e in mo["delivered_entries"]],
+                )
+                self.assertEqual(mn["delivered_module_refs"], [])
+                self.assertLessEqual(mn["combined_bytes"], mo["combined_bytes"])
+                self.assertEqual(
+                    [e["material_state"] for e in mn["delivered_entries"] if e["kind"] == "recipe"],
+                    ["ambiguous_material"] * 3,
+                )
+        finally:
+            v62_lead.ArtifactService = orig_art_svc
+
+        # 10. Codex R03 §3: Empty `{}` capability_summary counts its 2 serialized bytes (5 modules, 1,291 B <= 1,536 B)
+        mod_order = [
+            "arxiv_investigation@1",
+            "data_inventory@1",
+            "discriminating_experiment@1",
+            "publication_discovery@1",
+            "hypothesis_space@1",
+            "scholarly_investigation@1",
+        ]
+        mods6 = [v62_catalog._module_summary(rm_by_ref[k]) for k in mod_order]
+        self.assertEqual(capability_summary._byte_size(mods6), 1536)
+        _, pkt_empty_cs = v62_lead.deliver(None, {"capability_summary": {}, "module_catalog": deepcopy(mods6)}, 65536)
+        mb_empty_cs = v62_lead.measure_discovery_budget(pkt_empty_cs)
+        self.assertEqual(len(pkt_empty_cs["module_catalog"]), 5)
+        self.assertEqual(mb_empty_cs["combined_bytes"], 1291)
+        self.assertLessEqual(mb_empty_cs["combined_bytes"], 1536)
+        _, pkt_no_cs = v62_lead.deliver(None, {"module_catalog": deepcopy(mods6)}, 65536)
+        self.assertEqual(len(pkt_no_cs["module_catalog"]), 6)
+        self.assertEqual(v62_lead.measure_discovery_budget(pkt_no_cs)["combined_bytes"], 1536)
 
     def test_04_three_dimension_orthogonality_creation_maturity_evidence(self):
         """3-Dimension Orthogonality on a SINGLE shared DB with real independent verifier & non-empty ReportView."""

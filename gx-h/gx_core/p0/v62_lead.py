@@ -643,29 +643,6 @@ def _cap_module_catalog(items, *, cs_bytes: int, cap_limit: int, accept_fn=None)
     return kept
 
 
-def _fit_modules_with_optional_summary_compaction(
-    raw_cs: dict | None,
-    mods: list,
-    *,
-    cap_limit: int,
-) -> tuple[dict | None, list]:
-    """Fit leading modules within cap_limit; if none fit, fold optional summary prose/hints only (never drop cards)."""
-    cs_sz = _size(raw_cs) if isinstance(raw_cs, dict) else 0
-    kept = _cap_module_catalog(mods, cs_bytes=cs_sz, cap_limit=cap_limit)
-    if kept or not mods or not isinstance(raw_cs, dict):
-        return raw_cs, kept
-    from . import capability_summary as _cs
-    first_mod_sz = _size([mods[0]])
-    if first_mod_sz > cap_limit:
-        return raw_cs, kept
-    opt_cs = _cs.compact_optional_hints(raw_cs, cap_limit - first_mod_sz)
-    if _size(opt_cs) < cs_sz and _size(opt_cs) + first_mod_sz <= cap_limit:
-        kept_opt = _cap_module_catalog(mods, cs_bytes=_size(opt_cs), cap_limit=cap_limit)
-        if kept_opt:
-            return opt_cs, kept_opt
-    return raw_cs, kept
-
-
 def _fit_fast_discovery_area(out_pkt: dict) -> None:
     """Enforce the unified 1,536 B discovery ceiling on the fast path across all 5 capability_summary shapes.
 
@@ -696,15 +673,10 @@ def _fit_fast_discovery_area(out_pkt: dict) -> None:
         if cs_is_unified or (has_nonempty_cs and not cs_has_cards):
             out_pkt["module_catalog"] = []
         else:
-            fitted_cs, kept_mods = _fit_modules_with_optional_summary_compaction(
-                raw_cs if has_nonempty_cs else None,
-                out_pkt["module_catalog"],
-                cap_limit=cap_limit,
+            cs_sz = _size(raw_cs) if has_cs_dict else 0
+            out_pkt["module_catalog"] = _cap_module_catalog(
+                out_pkt["module_catalog"], cs_bytes=cs_sz, cap_limit=cap_limit,
             )
-            if has_nonempty_cs and fitted_cs is not None:
-                raw_cs = fitted_cs
-                out_pkt["capability_summary"] = raw_cs
-            out_pkt["module_catalog"] = kept_mods
 
     if has_nonempty_cs:
         mod_sz = _size(out_pkt["module_catalog"]) if out_pkt.get("module_catalog") is not None else 0
@@ -1431,30 +1403,13 @@ def deliver(conn, brief, limit, *, staged=None):
             # when discovery yielded, folded to entry_only, or already packs modules in A3.
             if has_brief_cs and (not cs_has_cards or cs_is_unified):
                 continue
-            mods_all = brief.get("module_catalog", [])
             cs_bytes = _size(cs_in_pkt) if cs_in_pkt is not None else 0
-            kept = _cap_module_catalog(
-                mods_all,
+            _cap_module_catalog(
+                brief.get("module_catalog", []),
                 cs_bytes=cs_bytes,
                 cap_limit=_cs_cap.MAX_SUMMARY_BYTES,
                 accept_fn=lambda item: append("module_catalog", item),
             )
-            if not kept and mods_all and cs_in_pkt is not None:
-                opt_cs, preview_mods = _fit_modules_with_optional_summary_compaction(
-                    cs_in_pkt, mods_all, cap_limit=_cs_cap.MAX_SUMMARY_BYTES,
-                )
-                if preview_mods and opt_cs is not cs_in_pkt:
-                    packet["capability_summary"] = opt_cs
-                    kept_opt = _cap_module_catalog(
-                        mods_all,
-                        cs_bytes=_size(opt_cs),
-                        cap_limit=_cs_cap.MAX_SUMMARY_BYTES,
-                        accept_fn=lambda item: append("module_catalog", item),
-                    )
-                    if kept_opt:
-                        cs_in_pkt = opt_cs
-                    else:
-                        packet["capability_summary"] = cs_in_pkt
             continue
         if key == "claims" and predictions:
             # Keep complete proofs when they fit together. A prefix depends on

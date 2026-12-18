@@ -201,17 +201,6 @@ def _compact_legacy_optional_stage1(out: dict[str, Any], max_bytes: int) -> bool
     return _byte_size(out) <= max_bytes
 
 
-def compact_optional_hints(summary: dict[str, Any], max_bytes: int) -> dict[str, Any]:
-    """Compact optional prose/candidate hints only (Stage 1); never drops any card."""
-    out = deepcopy(summary)
-    if _byte_size(out) <= max_bytes:
-        return out
-    if isinstance(out.get("discovery"), dict) and isinstance(out["discovery"].get("cards"), list):
-        return out
-    _compact_legacy_optional_stage1(out, max_bytes)
-    return out
-
-
 def fit_summary_to_budget(
     summary: dict[str, Any],
     max_bytes: int = MAX_SUMMARY_BYTES,
@@ -1696,28 +1685,11 @@ def _build_compact_card(
             modern=current,
             scope_info=scope_info,
         )
-        if r.get("candidate_only") and not show_mat:
-            card = {
-                **({"kind": "recipe"} if unified else {}),
-                "ref": ref,
-                "candidate_only": True,
-            }
-            if isinstance(r.get("inputs"), dict):
-                card["slots"] = len(r["inputs"])
-            mat_state = mfit.get("state") if isinstance(mfit, dict) else None
-            if mat_state:
-                card["mat"] = mat_state
-            replaced_cap = _byte_size({"ref": ref, "title": str(r.get("title") or ref)[:64]})
-            for drop_key in ("slots", "mat", "candidate_only"):
-                if _byte_size(card) <= replaced_cap:
-                    break
-                card.pop(drop_key, None)
-        else:
-            card = {
-                **({"kind": "recipe"} if unified else {}),
-                "ref": ref,
-                "title": str(r.get("title") or ref)[:64],
-            }
+        card = {
+            **({"kind": "recipe"} if unified else {}),
+            "ref": ref,
+            "title": str(r.get("title") or ref)[:64],
+        }
         if ea.get("callable") is True and ea.get("action") in ("preview_then_adopt", "preview_only"):
             card["entry"] = v6_recipes.INSTANTIATE
         elif ea.get("action") == "suggest_to_lead":
@@ -1759,6 +1731,37 @@ def _build_compact_card(
     if item_rec.get("tie_broken_lexically") is True:
         card["tie_broken_lexically"] = True
     return card
+
+
+def _compact_candidate_recipes_in_budget(
+    cards: list[dict[str, Any]],
+    recipe_items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Replace auto-candidate titles with compact hints strictly within each surviving card's fitted byte budget."""
+    out: list[dict[str, Any]] = []
+    for idx, card in enumerate(cards):
+        it = recipe_items[idx] if idx < len(recipe_items) else None
+        r = (it.get("row") or {}) if isinstance(it, dict) else {}
+        if not (isinstance(card, dict) and r.get("candidate_only") and "title" in card and str(r.get("reference") or "") == str(card.get("ref") or "")):
+            out.append(card)
+            continue
+        budget = _byte_size(card)
+        compact = {k: v for k, v in card.items() if k != "title"}
+        compact["candidate_only"] = True
+        if _byte_size(compact) > budget:
+            out.append(card)
+            continue
+        mfit = it.get("material_fit") if isinstance(it, dict) else None
+        for key, val in (
+            ("mat", mfit.get("state") if isinstance(mfit, dict) else None),
+            ("slots", len(r["inputs"]) if isinstance(r.get("inputs"), dict) else None),
+        ):
+            if val is not None:
+                trial = {**compact, key: val}
+                if _byte_size(trial) <= budget:
+                    compact = trial
+        out.append(compact)
+    return out
 
 
 def pack_discovery_summary(
@@ -1830,7 +1833,12 @@ def pack_discovery_summary(
         "entries": entries,
         "folding_non_blocking": True,
     }
-    return fit_summary_to_budget(summary, max_bytes)
+    fitted = fit_summary_to_budget(summary, max_bytes)
+    if ranking_mode != "a2" and isinstance(fitted.get("compatible_recipes"), list):
+        fitted["compatible_recipes"] = _compact_candidate_recipes_in_budget(
+            fitted["compatible_recipes"], recipes_all[:3],
+        )
+    return fitted
 
 
 # ---------------------------------------------------------------------------

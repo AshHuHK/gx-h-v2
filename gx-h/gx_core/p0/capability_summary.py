@@ -226,6 +226,18 @@ def fit_summary_to_budget(
                         changed = True
             if changed and _byte_size(out) <= max_bytes:
                 return out
+        # Stage 1b: before dropping any card under tight budgets, fold optional default candidate_only
+        # hints in reverse discriminative order: mat -> slots -> candidate_only last.
+        for hint_field in ("mat", "slots", "candidate_only"):
+            if _byte_size(out) <= max_bytes:
+                return out
+            changed = False
+            for card in out.get("compatible_recipes") or ():
+                if isinstance(card, dict) and card.get("candidate_only") is True and hint_field in card:
+                    card.pop(hint_field, None)
+                    changed = True
+            if changed and _byte_size(out) <= max_bytes:
+                return out
         # Stage 2: drop tail cards all the way to 0 (no early break while still over budget!)
         def _total_cards() -> int:
             return sum(len(out.get(k) or ()) for k in list_keys if isinstance(out.get(k), list))
@@ -1652,11 +1664,28 @@ def _build_compact_card(
             modern=current,
             scope_info=scope_info,
         )
-        card = {
-            **({"kind": "recipe"} if unified else {}),
-            "ref": ref,
-            "title": str(r.get("title") or ref)[:64],
-        }
+        if r.get("candidate_only") and not show_mat:
+            card = {
+                **({"kind": "recipe"} if unified else {}),
+                "ref": ref,
+                "candidate_only": True,
+            }
+            if isinstance(r.get("inputs"), dict):
+                card["slots"] = len(r["inputs"])
+            mat_state = mfit.get("state") if isinstance(mfit, dict) else None
+            if mat_state:
+                card["mat"] = mat_state
+            replaced_cap = _byte_size({"ref": ref, "title": str(r.get("title") or ref)[:64]})
+            for drop_key in ("slots", "mat", "candidate_only"):
+                if _byte_size(card) <= replaced_cap:
+                    break
+                card.pop(drop_key, None)
+        else:
+            card = {
+                **({"kind": "recipe"} if unified else {}),
+                "ref": ref,
+                "title": str(r.get("title") or ref)[:64],
+            }
         if ea.get("callable") is True and ea.get("action") in ("preview_then_adopt", "preview_only"):
             card["entry"] = v6_recipes.INSTANTIATE
         elif ea.get("action") == "suggest_to_lead":

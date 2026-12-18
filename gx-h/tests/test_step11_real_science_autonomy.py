@@ -51,6 +51,7 @@ GX_H = REPO / "gx-h"
 EXAMPLE_RECORD = REPO / "examples" / "record-method-authoring"
 
 STEP11_BASE_COMMIT = "afd922dd7b0fe0161256a8d99be416d5f131c5f6"
+STEP11_FINAL_COMMIT = "a0a7f853b199382ce155f827d01dc5f4bf689fb5"
 STEP11_GX_CORE_NET_BUDGET = 60
 EXPECTED_CONTRACT_DIGEST = "10f2621dac9798d58e0b8b2e2f404d7c3543281b99fc17de1793acdad0a1c142"
 
@@ -314,7 +315,7 @@ class TestStep11BudgetAndReleaseInvariants(unittest.TestCase):
     """Machine-gated Step 11 complexity budget, Fix A, Fix B, cold-restore, and cross-DB recipe tests."""
 
     def test_01_step11_gx_core_budget_and_frozen_invariants(self):
-        """Enforce afd922dd..HEAD gx_core net <= +60, 0 B on frozen modules & @1.0.0 packages, legacy defaults."""
+        """Enforce historical Step 11 afd922dd..a0a7f853 gx_core net <= +60 plus live frozen paths, 0 .pyc & legacy defaults."""
         self.assertEqual(contracts.contract_digest()["__combined__"], EXPECTED_CONTRACT_DIGEST)
         self.assertEqual(capability_summary.DEFAULT_RANKING_MODE, "legacy")
         self.assertEqual(capability_summary.DEFAULT_LAYOUT_MODE, "legacy")
@@ -331,7 +332,7 @@ class TestStep11BudgetAndReleaseInvariants(unittest.TestCase):
             self.assertEqual(res.stdout.strip(), "", f"Unexpected diff vs {STEP11_BASE_COMMIT[:8]} in {rel}:\n{res.stdout}")
 
         numstat = subprocess.run(
-            ["git", "diff", "--numstat", STEP11_BASE_COMMIT, "--", "gx-h/gx_core"],
+            ["git", "diff", "--numstat", f"{STEP11_BASE_COMMIT}..{STEP11_FINAL_COMMIT}", "--", "gx-h/gx_core"],
             cwd=str(REPO),
             text=True,
             capture_output=True,

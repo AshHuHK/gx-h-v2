@@ -1031,8 +1031,22 @@ def extract_run_record_from_db(
             (run_id,),
         ).fetchall()
     }
+    module_threads = {
+        r["thread_id"]
+        for r in conn.execute("SELECT thread_id FROM p0_roots WHERE run_id=?", (run_id,)).fetchall()
+        if r["thread_id"] not in lead_threads
+    }
+
+    def _seat_for_thread(tid: str) -> str:
+        if tid in lead_threads:
+            return "lead"
+        if tid in module_threads:
+            return "module"
+        return "subagent"
+
     raw_events: list[dict[str, Any]] = []
     unmapped_events: list[dict[str, Any]] = []
+    unattributable_substantive = False
     rel_eid = int(t_release["event_id"])
     rows = conn.execute(
         "SELECT n.rowid AS nrow, n.thread_id, n.turn_id, n.call_id, n.request_json, c.result_json "
@@ -1302,22 +1316,226 @@ def extract_run_record_from_db(
             "rejected": is_pre_rejected,
         })
 
-    # Include ingress calls that failed BEFORE committing to p0_v6_native_calls:
+    # 4b) Include non-root child / subagent DB activity (v6.child.artifact_read, v6.child.source_read,
+    #     v6.child.tool_read, v62.counterevidence.flagged, and child p0_derived_transforms) deduplicated by
+    #     `(thread_id, turn_id, call_id, 0)` and joined to `ingress_seq` so cross-seat ordering is exact!
+    #     Note: `v62.counterevidence.flagged` records `actor_thread_id` + `call_id` (and `parent_turn_id`, not
+    #     the actor's own `turn_id`), so resolve via `(actor_thread_id, call_id)` when `turn_id` is absent!
+    ingress_by_tid_cid: dict[tuple[str, str], tuple[tuple[str, str, str, int], dict[str, Any]]] = {}
+    for ik, iv in ingress_by_key.items():
+        if ik[3] == 0:
+            ingress_by_tid_cid.setdefault((ik[0], ik[2]), (ik, iv))
+    seen_tid_cid: set[tuple[str, str]] = {(k[0], k[2]) for k in seen_calls}
+
+    child_ev_rows = conn.execute(
+        "SELECT event_id, kind, actor, subject_id, payload_json FROM events "
+        "WHERE run_id=? AND kind IN ('v6.child.artifact_read', 'v6.child.source_read', 'v6.child.tool_read', 'v62.counterevidence.flagged') "
+        "ORDER BY event_id ASC",
+        (run_id,),
+    ).fetchall()
+    subagent_receipts_by_call: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    for cr in contact_receipts:
+        if cr.get("recipient_seat") == "SUBAGENT" and cr.get("reader_id"):
+            rkey_parts = str(cr.get("receipt_key") or "").split(":")
+            if len(rkey_parts) >= 3:
+                subagent_receipts_by_call[(str(cr["reader_id"]), rkey_parts[1], rkey_parts[2], str(cr["artifact_ref"]))] = cr
+    for cev in child_ev_rows:
+        try:
+            cpay = json.loads(cev["payload_json"]) if cev["payload_json"] else {}
+        except ValueError:
+            cpay = {}
+        if not isinstance(cpay, dict):
+            cpay = {}
+        ctid = str(cpay.get("actor_thread_id") or cpay.get("thread_id") or cev["actor"] or "")
+        cturn = str(cpay.get("turn_id") or "")
+        ccid = str(cpay.get("call_id") or "")
+        if not ccid:
+            continue
+        if not cturn and (ctid, ccid) in seen_tid_cid:
+            continue
+        if not cturn and (ctid, ccid) in ingress_by_tid_cid:
+            ck0, ie = ingress_by_tid_cid[(ctid, ccid)]
+            cturn = ck0[1]
+        else:
+            ck0 = (ctid, cturn, ccid, 0)
+            ie = ingress_by_key.get(ck0)
+        if ck0 in seen_calls:
+            continue
+        seen_calls.add(ck0)
+        seen_tid_cid.add((ctid, ccid))
+        cloc = f"{ctid}:{cturn}:{ccid}:0"
+        turn_by_locator[cloc] = (ctid, cturn)
+        ceid = int(cev["event_id"])
+        turn_by_eid[ceid] = (ctid, cturn)
+        cseat = _seat_for_thread(ctid)
+        ckind = str(cev["kind"])
+        subj = str(cev["subject_id"] or "").strip() or None
+        judged = _lookup_coverage_judgment(content_coverage_judgments, call_locator=cloc, call_id=ccid, op_index=0)
+        if ckind == "v6.child.tool_read":
+            ctool = str(cpay.get("tool") or subj or "")
+            mapped = NATIVE_TOOL_ACTION_MAP.get(ctool)
+            if mapped is None:
+                unmapped_events.append({
+                    "event_id": ceid,
+                    "call_locator": cloc,
+                    "ingress_seq": int(ie["ingress_seq"]) if (ie and type(ie.get("ingress_seq")) is int) else None,
+                    "raw_tool_name": ctool or "<empty>",
+                })
+                continue
+            ccat, cact = mapped
+            if ccat == "prelude":
+                raw_events.append({
+                    "event_id": ceid,
+                    "call_locator": cloc,
+                    "post_release_proven": is_opening_release,
+                    "retransmit_count": retransmits_by_key.get(ck0, 0),
+                    "op_index": 0,
+                    "ingress_seq": int(ie["ingress_seq"]) if (ie and type(ie.get("ingress_seq")) is int) else None,
+                    "db_highwater_event_id": int(ie["db_highwater_event_id"]) if (ie and type(ie.get("db_highwater_event_id")) is int) else None,
+                    "tool_name": ctool,
+                    "action_kind": cact,
+                    "seat_kind": cseat,
+                    "target_ref": None,
+                    "produced_result": False,
+                    "covered_target_content": False,
+                    "preview_only": (ctool == "gx_instantiate_recipe"),
+                    "rejected": False,
+                })
+            else:
+                raw_events.append({
+                    "event_id": ceid,
+                    "call_locator": cloc,
+                    "post_release_proven": is_opening_release,
+                    "evidence_locator": f"child_tool:{ctool}:{ceid}",
+                    "retransmit_count": retransmits_by_key.get(ck0, 0),
+                    "op_index": 0,
+                    "ingress_seq": int(ie["ingress_seq"]) if (ie and type(ie.get("ingress_seq")) is int) else None,
+                    "db_highwater_event_id": int(ie["db_highwater_event_id"]) if (ie and type(ie.get("db_highwater_event_id")) is int) else None,
+                    "tool_name": ctool,
+                    "action_kind": cact,
+                    "seat_kind": cseat,
+                    "execution_seat_kind": cseat,
+                    "target_ref": subj,
+                    "produced_result": True,
+                    "covered_target_content": bool(subj in valid_target_refs and (judged if judged is not None else False)),
+                    "rejected": False,
+                })
+            continue
+        if ckind == "v6.child.artifact_read":
+            ctool, cact = "gx_read_artifact", "read_artifact"
+            arow = conn.execute("SELECT bytes FROM artifacts WHERE run_id=? AND artifact_ref=?", (run_id, subj)).fetchone() if subj else None
+            prod = bool(arow is not None and int(arow["bytes"] or 0) > 0)
+            ev_loc = f"child_read_artifact:{subj}:event={ceid}" if subj else None
+            if judged is not None:
+                cov = bool(prod and subj in valid_target_refs and judged)
+            else:
+                rcpt = subagent_receipts_by_call.get((ctid, cturn, ccid, str(subj or "")))
+                rspec = rcpt.get("range_spec") if isinstance(rcpt, Mapping) else None
+                if isinstance(rspec, Mapping) and "offset" in rspec:
+                    off = int(rspec.get("offset") or 0)
+                    tot_b = int(arow["bytes"] or 0) if arow is not None else 0
+                    ret_b = int(rspec.get("returned_bytes") or rspec.get("length") or tot_b)
+                    cov = bool(prod and subj in valid_target_refs and off == 0 and tot_b > 0 and ret_b >= tot_b and not rspec.get("truncated"))
+                else:
+                    cov = bool(prod and subj in valid_target_refs)
+        elif ckind == "v6.child.source_read":
+            ctool, cact = "gx_read_source", "read_source"
+            prod = bool(subj)
+            ev_loc = f"child_read_source:{subj}:event={ceid}" if subj else None
+            cov = bool(prod and subj in valid_target_refs and (judged if judged is not None else True))
+        else:  # v62.counterevidence.flagged
+            ctool, cact = "gx_flag_counterevidence", "flag_counterevidence"
+            prod = bool(subj)
+            ev_loc = f"counterevidence_flag:{subj}:event={ceid}" if subj else None
+            cov = False
+        raw_events.append({
+            "event_id": ceid,
+            "call_locator": cloc,
+            "post_release_proven": is_opening_release,
+            "evidence_locator": ev_loc,
+            "retransmit_count": retransmits_by_key.get(ck0, 0),
+            "op_index": 0,
+            "ingress_seq": int(ie["ingress_seq"]) if (ie and type(ie.get("ingress_seq")) is int) else None,
+            "db_highwater_event_id": int(ie["db_highwater_event_id"]) if (ie and type(ie.get("db_highwater_event_id")) is int) else None,
+            "tool_name": ctool,
+            "action_kind": cact,
+            "seat_kind": cseat,
+            "execution_seat_kind": cseat,
+            "target_ref": subj,
+            "produced_result": prod,
+            "covered_target_content": cov,
+            "rejected": False,
+        })
+
+    # Child / non-root `gx_python_transform` calls persisted in `p0_derived_transforms` (not in `p0_v6_native_calls`)
+    tx_ev_by_art = {
+        str(r["subject_id"]): int(r["event_id"])
+        for r in conn.execute(
+            "SELECT event_id, subject_id FROM events WHERE run_id=? AND kind='v625.transform.completed' ORDER BY event_id ASC",
+            (run_id,),
+        ).fetchall()
+    }
+    for dt in conn.execute(
+        "SELECT thread_id, turn_id, call_id, artifact_ref, parent_refs_json, bytes FROM p0_derived_transforms WHERE run_id=? ORDER BY rowid ASC",
+        (run_id,),
+    ).fetchall():
+        dtid, dturn, dcid = str(dt["thread_id"] or ""), str(dt["turn_id"] or ""), str(dt["call_id"] or "")
+        dk0 = (dtid, dturn, dcid, 0)
+        if not dcid or dk0 in seen_calls:
+            continue
+        seen_calls.add(dk0)
+        cloc = f"{dtid}:{dturn}:{dcid}:0"
+        turn_by_locator[cloc] = (dtid, dturn)
+        aref = str(dt["artifact_ref"] or "").strip() or None
+        deid = tx_ev_by_art.get(aref) if aref else None
+        if deid is not None:
+            turn_by_eid[deid] = (dtid, dturn)
+        ie = ingress_by_key.get(dk0)
+        dseat = _seat_for_thread(dtid)
+        try:
+            prefs = json.loads(dt["parent_refs_json"]) if dt["parent_refs_json"] else []
+        except ValueError:
+            prefs = []
+        in_refs = _extract_ref_strings(prefs)
+        tref = next((x for x in in_refs if x in valid_target_refs), (in_refs[0] if in_refs else None))
+        prod = bool(aref and int(dt["bytes"] or 0) > 0)
+        judged = _lookup_coverage_judgment(content_coverage_judgments, call_locator=cloc, call_id=dcid, op_index=0)
+        cov = bool(prod and tref in valid_target_refs and (judged if judged is not None else True))
+        raw_events.append({
+            "event_id": deid,
+            "call_locator": cloc,
+            "post_release_proven": is_opening_release,
+            "evidence_locator": f"transform_artifact:{aref}" if aref else None,
+            "retransmit_count": retransmits_by_key.get(dk0, 0),
+            "op_index": 0,
+            "ingress_seq": int(ie["ingress_seq"]) if (ie and type(ie.get("ingress_seq")) is int) else None,
+            "db_highwater_event_id": int(ie["db_highwater_event_id"]) if (ie and type(ie.get("db_highwater_event_id")) is int) else None,
+            "tool_name": "gx_python_transform",
+            "action_kind": "python_transform",
+            "seat_kind": dseat,
+            "execution_seat_kind": dseat,
+            "target_ref": tref,
+            "produced_result": prod,
+            "covered_target_content": cov,
+            "rejected": False,
+        })
+
+    # 4c) Include remaining ingress calls not yet accounted for in root/child DB tables:
     # - schema_or_policy -> excluded prelude (schema_or_policy_rejected_call)
     # - execution_error  -> substantive failed attempt consuming slot 0!
+    # - non-rejected prelude -> excluded prelude
+    # - non-rejected substantive without DB attribution -> fail-closed indeterminate (missing_coverage_evidence)!
     if ingress_events:
         for k, ie in ingress_by_key.items():
             if k in seen_calls:
                 continue
-            stage = ie.get("rejected_stage")
-            if stage not in ("schema_or_policy", "execution_error"):
-                continue
             seen_calls.add(k)
+            stage = ie.get("rejected_stage")
             cloc = f"{k[0]}:{k[1]}:{k[2]}:{k[3]}"
             turn_by_locator[cloc] = (k[0], k[1])
             hw = int(ie.get("db_highwater_event_id") or rel_eid)
             tool = str(ie.get("tool") or "")
-            seat_kind = "lead" if k[0] in lead_threads else "module"
+            seat_kind = _seat_for_thread(k[0])
             if stage == "schema_or_policy":
                 raw_events.append({
                     "event_id": None,
@@ -1333,7 +1551,7 @@ def extract_run_record_from_db(
                     "produced_result": False,
                     "verbal_plan_only": False,
                 })
-            else:
+            elif stage == "execution_error":
                 mapped = NATIVE_TOOL_ACTION_MAP.get(tool)
                 if mapped is None:
                     unmapped_events.append({
@@ -1359,6 +1577,54 @@ def extract_run_record_from_db(
                     "covered_target_content": False,
                     "rejected": False,
                 })
+            else:
+                mapped = NATIVE_TOOL_ACTION_MAP.get(tool)
+                if mapped is None:
+                    unmapped_events.append({
+                        "event_id": None,
+                        "call_locator": cloc,
+                        "ingress_seq": int(ie["ingress_seq"]) if type(ie.get("ingress_seq")) is int else None,
+                        "raw_tool_name": tool or "<empty>",
+                    })
+                    continue
+                cat, kind = mapped
+                if cat == "prelude":
+                    raw_events.append({
+                        "event_id": None,
+                        "call_locator": cloc,
+                        "retransmit_count": retransmits_by_key.get(k, 0),
+                        "op_index": k[3],
+                        "ingress_seq": int(ie["ingress_seq"]) if type(ie.get("ingress_seq")) is int else None,
+                        "db_highwater_event_id": hw,
+                        "tool_name": tool,
+                        "action_kind": kind,
+                        "seat_kind": seat_kind,
+                        "target_ref": None,
+                        "produced_result": False,
+                        "covered_target_content": False,
+                        "preview_only": (tool == "gx_instantiate_recipe"),
+                        "rejected": False,
+                    })
+                else:
+                    cand_ev = {
+                        "event_id": None,
+                        "call_locator": cloc,
+                        "retransmit_count": retransmits_by_key.get(k, 0),
+                        "op_index": k[3],
+                        "ingress_seq": int(ie["ingress_seq"]) if type(ie.get("ingress_seq")) is int else None,
+                        "db_highwater_event_id": hw,
+                        "tool_name": tool,
+                        "action_kind": kind,
+                        "seat_kind": seat_kind,
+                        "execution_seat_kind": seat_kind,
+                        "target_ref": None,
+                        "produced_result": False,
+                        "covered_target_content": False,
+                        "rejected": False,
+                    }
+                    raw_events.append(cand_ev)
+                    if _is_post_release_event(cand_ev, rel_eid):
+                        unattributable_substantive = True
 
     prelude, fda, indet = score_first_discriminating_action(
         raw_events,
@@ -1373,6 +1639,9 @@ def extract_run_record_from_db(
         fda["first_attempt_correct"] = False
     if unmapped_events and indet is None:
         indet = "unmapped_tool"
+        fda["first_attempt_correct"] = False
+    if unattributable_substantive and indet is None:
+        indet = "missing_coverage_evidence"
         fda["first_attempt_correct"] = False
 
     # 5) Cost metrics via official metering.inspect (deduplicated settled tokens, unique turns & jobs!)

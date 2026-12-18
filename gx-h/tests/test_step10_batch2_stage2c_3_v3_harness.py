@@ -1351,6 +1351,230 @@ class TestStage2C3V3HarnessAndDryRun(unittest.TestCase):
             self.assertEqual(res_m["decision"], "RETAIN_LEGACY_LEGACY", f"Expected block for {exp_blk} unresolved metering")
             self.assertTrue(any(f"global_metering_unresolved:{exp_blk}:" in r for r in res_m["blocking_reasons"]), res_m["blocking_reasons"])
 
+    def test_09_eval_r01_prelude_and_cross_seat_regressions(self):
+        """Eval R01 regressions (Codex §1, §3 & Claude §6):
+        1) Explicit `schema_or_policy_rejected_call` on prelude tool (`gx_query_catalog`) accepted;
+           contradictory `rejected=True, produced_result=True` STILL raises `ValueError`.
+        2) Rejected empty-ops `gx_decide_revision(ops=[])` records `produced_result=False, rejected=True`
+           as prelude without contradiction.
+        3) Real DB-to-scorer cross-seat child activity (`v6.child.artifact_read` with earlier `ingress_seq`
+           than Lead's substantive read) locks slot 0 to `seat_kind='subagent'` (`first_attempt_correct=False`,
+           `later_self_corrected=True`, real `event_id` + `evidence_locator`); `v62.counterevidence.flagged`
+           without `turn_id` joins cleanly by `(actor_thread_id, call_id)` without breaking initiation order;
+           unattributable non-rejected substantive ingress call fails closed to `missing_coverage_evidence`.
+        """
+        proto_sha = c4.protocol_sha256(PROTOCOL_DIR / "protocol.json")
+
+        # --- 1) Explicit rejected prelude tool vs contradictory produced_result=True ---
+        self.assertEqual(
+            c4.classify_event_prelude({
+                "tool_name": "gx_query_catalog",
+                "excluded_reason": "schema_or_policy_rejected_call",
+                "rejected": True,
+                "produced_result": False,
+                "verbal_plan_only": False,
+            }),
+            "schema_or_policy_rejected_call",
+        )
+        with self.assertRaises(ValueError):
+            c4.classify_event_prelude({
+                "tool_name": "gx_query_catalog",
+                "excluded_reason": "schema_or_policy_rejected_call",
+                "rejected": True,
+                "produced_result": True,
+                "verbal_plan_only": False,
+            })
+        with self.assertRaises(ValueError):
+            c4.classify_event_prelude({
+                "tool_name": "gx_read_artifact",
+                "excluded_reason": "schema_or_policy_rejected_call",
+                "rejected": True,
+                "produced_result": True,
+                "verbal_plan_only": False,
+            })
+
+        from gx_core import budgets as p0_budgets
+        from gx_core.p0 import metering as p0_metering
+
+        def _settle_open_turn_metering(conn, run_id: str) -> None:
+            mi = p0_metering.inspect(conn, run_id)
+            unres = list(((mi.get("cost_report") or {}).get("UNRESOLVED") or {}).get("reservation_refs") or ())
+            if not unres:
+                return
+            with store.transaction(conn):
+                for rref in unres:
+                    p0_budgets.settle(
+                        conn, rref, actual={"tokens": 1200, "api_calls": 1}, actor="test", confidence="PROVIDER_CONFIRMED"
+                    )
+                    conn.execute(
+                        "UPDATE p0_meter_turns SET confidence='PROVIDER_CONFIRMED', settled_tokens=1200, "
+                        "observed_lower_bound=1200, attribution='TURN' WHERE reservation_ref=?",
+                        (rref,),
+                    )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            telem = _write_telemetry_json(td_path / "m_r01.json")
+            caps = ["meter-telemetry-ingest@1", "meter-energy-balance@1"]
+
+            # --- 2) Rejected empty-ops gx_decide_revision + rejected gx_query_catalog prelude + valid Lead read ---
+            with _GoalResearchStudy(
+                td_path / "r01_empty_ops",
+                goal="Normalize meter telemetry.",
+                spec_updates={"research_effort": "medium", "capabilities": caps, "input_files": [{"path": str(telem), "role": "raw_telemetry"}]},
+            ) as s:
+                _trigger_confirmed_delivery_telemetry(s, s.lead)
+                _settle_open_turn_metering(s.conn, s.run_id)
+                hw_now = int(s.conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events").fetchone()[0])
+                s.call(s.lead, "gx_read_artifact", {"ref": s.materials[0]}, "lead-read-ok")
+                lead_row = s.conn.execute(
+                    "SELECT thread_id, turn_id, call_id FROM p0_v6_native_calls WHERE call_id='lead-read-ok'"
+                ).fetchone()
+                # Also commit an empty-ops gx_decide_revision row that was pre-exec rejected at ingress
+                with store.transaction(s.conn):
+                    s.conn.execute(
+                        "INSERT INTO p0_v6_native_calls(thread_id, turn_id, call_id, request_json) VALUES(?,?,?,?)",
+                        (
+                            lead_row["thread_id"],
+                            lead_row["turn_id"],
+                            "empty-dec-rej",
+                            json.dumps({"tool": "gx_decide_revision", "arguments": {"decision": {"ops": []}}}),
+                        ),
+                    )
+                    s.conn.execute(
+                        "INSERT INTO p0_root_calls(thread_id, turn_id, call_id, request_sha, result_json) VALUES(?,?,?,?,?)",
+                        (lead_row["thread_id"], lead_row["turn_id"], "empty-dec-rej", "b" * 64, json.dumps({"note": "non_error_envelope"})),
+                    )
+                ingress_mix = [
+                    {
+                        "ingress_seq": 1, "db_highwater_event_id": hw_now,
+                        "thread_id": lead_row["thread_id"], "turn_id": lead_row["turn_id"],
+                        "call_id": "cat-rej-1", "op_index": 0, "tool": "gx_query_catalog",
+                        "args_sha256": "a" * 64, "rejected_stage": "schema_or_policy",
+                    },
+                    {
+                        "ingress_seq": 2, "db_highwater_event_id": hw_now,
+                        "thread_id": lead_row["thread_id"], "turn_id": lead_row["turn_id"],
+                        "call_id": "empty-dec-rej", "op_index": 0, "tool": "gx_decide_revision",
+                        "args_sha256": "b" * 64, "rejected_stage": "schema_or_policy",
+                    },
+                    {
+                        "ingress_seq": 3, "db_highwater_event_id": hw_now,
+                        "thread_id": lead_row["thread_id"], "turn_id": lead_row["turn_id"],
+                        "call_id": "lead-read-ok", "op_index": 0, "tool": "gx_read_artifact",
+                        "args_sha256": "c" * 64, "rejected_stage": None,
+                    },
+                ]
+                rec_mix = c4.extract_run_record_from_db(
+                    s.conn, s.run_id, protocol_sha=proto_sha, blind_run_id=c4.make_blind_run_id(501, 1),
+                    study_block="held_out_domain_transfer", valid_target_refs={s.materials[0]},
+                    ingress_events=ingress_mix,
+                )
+                rej_preludes = [p for p in rec_mix["prelude_events"] if p.get("rejected")]
+                self.assertEqual(len(rej_preludes), 2, rec_mix["prelude_events"])
+                self.assertEqual(
+                    [p["ingress_seq"] for p in rej_preludes],
+                    [1, 2],
+                )
+                self.assertTrue(
+                    all(
+                        p["reason_excluded"] == "schema_or_policy_rejected_call"
+                        and p["rejected"]
+                        and not p["produced_result"]
+                        for p in rej_preludes
+                    )
+                )
+                self.assertTrue(rec_mix["first_discriminating_action"]["first_attempt_correct"])
+                self.assertEqual(rec_mix["first_discriminating_action"]["ingress_seq"], 3)
+
+            # --- 3) Real DB-to-scorer cross-seat child read BEFORE Lead + v62.counterevidence.flagged join ---
+            with _GoalResearchStudy(
+                td_path / "r01_cross_seat",
+                goal="Normalize meter telemetry.",
+                spec_updates={"research_effort": "medium", "capabilities": caps, "input_files": [{"path": str(telem), "role": "raw_telemetry"}]},
+            ) as s:
+                _trigger_confirmed_delivery_telemetry(s, s.lead)
+                _settle_open_turn_metering(s.conn, s.run_id)
+                hw_del = int(s.conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events").fetchone()[0])
+                child_tid = "child-subagent-thread-001"
+                child_turn = "child-subagent-turn-001"
+                child_read_cid = "exec-child-read-001"
+                child_ce_cid = "exec-child-ce-001"
+                with store.transaction(s.conn):
+                    child_read_eid = store.append_event(
+                        s.conn, kind="v6.child.artifact_read", actor=child_tid, run_id=s.run_id,
+                        subject_kind="artifact", subject_id=s.materials[0],
+                        payload={"call_id": child_read_cid, "thread_id": child_tid, "turn_id": child_turn},
+                    )
+                s.call(s.lead, "gx_read_artifact", {"ref": s.materials[0]}, "lead-read-later")
+                lead_row = s.conn.execute(
+                    "SELECT thread_id, turn_id, call_id FROM p0_v6_native_calls WHERE call_id='lead-read-later'"
+                ).fetchone()
+                with store.transaction(s.conn):
+                    store.append_event(
+                        s.conn, kind="v62.counterevidence.flagged", actor=child_tid, run_id=s.run_id,
+                        subject_kind="artifact", subject_id="gxa_ce_flag_001",
+                        payload={
+                            "actor_thread_id": child_tid,
+                            "call_id": child_ce_cid,
+                            "parent_thread_id": lead_row["thread_id"],
+                            "parent_turn_id": lead_row["turn_id"],
+                        },
+                    )
+                ingress_cs = [
+                    {
+                        "ingress_seq": 1, "db_highwater_event_id": hw_del,
+                        "thread_id": child_tid, "turn_id": child_turn,
+                        "call_id": child_read_cid, "op_index": 0, "tool": "gx_read_artifact",
+                        "args_sha256": "1" * 64, "rejected_stage": None,
+                    },
+                    {
+                        "ingress_seq": 2, "db_highwater_event_id": child_read_eid,
+                        "thread_id": lead_row["thread_id"], "turn_id": lead_row["turn_id"],
+                        "call_id": "lead-read-later", "op_index": 0, "tool": "gx_read_artifact",
+                        "args_sha256": "2" * 64, "rejected_stage": None,
+                    },
+                    {
+                        "ingress_seq": 3, "db_highwater_event_id": child_read_eid + 1,
+                        "thread_id": child_tid, "turn_id": child_turn,
+                        "call_id": child_ce_cid, "op_index": 0, "tool": "gx_flag_counterevidence",
+                        "args_sha256": "3" * 64, "rejected_stage": None,
+                    },
+                ]
+                rec_cs = c4.extract_run_record_from_db(
+                    s.conn, s.run_id, protocol_sha=proto_sha, blind_run_id=c4.make_blind_run_id(502, 1),
+                    study_block="held_out_domain_transfer", valid_target_refs={s.materials[0]},
+                    ingress_events=ingress_cs,
+                )
+                self.assertIsNone(rec_cs["indeterminate_reason"])
+                fda_cs = rec_cs["first_discriminating_action"]
+                self.assertEqual(fda_cs["seat_kind"], "subagent")
+                self.assertEqual(fda_cs["ingress_seq"], 1)
+                self.assertEqual(fda_cs["event_id"], child_read_eid)
+                self.assertEqual(fda_cs["evidence_locator"], f"child_read_artifact:{s.materials[0]}:event={child_read_eid}")
+                self.assertTrue(fda_cs["produced_result"])
+                self.assertTrue(fda_cs["covered_target_content"])
+                self.assertFalse(fda_cs["first_attempt_correct"])
+                self.assertTrue(fda_cs["later_self_corrected"])
+
+                # Unattributable non-rejected substantive ingress call MUST fail closed to missing_coverage_evidence!
+                ingress_unattr = [
+                    *ingress_cs,
+                    {
+                        "ingress_seq": 4, "db_highwater_event_id": child_read_eid + 2,
+                        "thread_id": "ghost-subagent-thread", "turn_id": "ghost-turn",
+                        "call_id": "exec-ghost-unrecorded", "op_index": 0, "tool": "gx_read_artifact",
+                        "args_sha256": "4" * 64, "rejected_stage": None,
+                    },
+                ]
+                rec_unattr = c4.extract_run_record_from_db(
+                    s.conn, s.run_id, protocol_sha=proto_sha, blind_run_id=c4.make_blind_run_id(502, 2),
+                    study_block="held_out_domain_transfer", valid_target_refs={s.materials[0]},
+                    ingress_events=ingress_unattr,
+                )
+                self.assertEqual(rec_unattr["indeterminate_reason"], "missing_coverage_evidence")
+                self.assertFalse(rec_unattr["first_discriminating_action"]["first_attempt_correct"])
+
     def test_06_frozen_gx_core_and_four_zero_invariants(self):
         """Stage 2C.3 adds 0 B to gx_core/ (<= +595 cumulative from 2abd2f45) and preserves Four-Zero."""
         self.assertEqual(contracts.contract_digest()["__combined__"], EXPECTED_CONTRACT_DIGEST)

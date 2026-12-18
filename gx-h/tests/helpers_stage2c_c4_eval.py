@@ -230,7 +230,12 @@ def classify_event_prelude(ev: Mapping[str, Any]) -> str | None:
     if len(candidates) > 1:
         if explicit is not None and explicit in candidates and candidates <= {str(explicit), "schema_or_policy_rejected_call"} and rejected is True:
             reason = str(explicit)
-        elif candidates == {tool_prelude, "schema_or_policy_rejected_call"} and rejected is True and explicit is None:
+        elif (
+            tool_prelude is not None
+            and candidates == {tool_prelude, "schema_or_policy_rejected_call"}
+            and rejected is True
+            and explicit in (None, "schema_or_policy_rejected_call")
+        ):
             reason = "schema_or_policy_rejected_call"
         else:
             raise ValueError(f"Conflicting prelude classifications {sorted(candidates)} for event {dict(ev)!r}")
@@ -1081,6 +1086,7 @@ def extract_run_record_from_db(
                     seen_calls.add(k0)
                     cloc = f"{r['thread_id']}:{r['turn_id']}:{r['call_id']}:0"
                     turn_by_locator[cloc] = (r["thread_id"], r["turn_id"])
+                    is_pre_rejected0 = bool(ie0 and ie0.get("rejected_stage") == "schema_or_policy")
                     raw_events.append({
                         "event_id": base_eid,
                         "call_locator": cloc,
@@ -1094,9 +1100,9 @@ def extract_run_record_from_db(
                         "action_kind": "non_discriminating_control_op",
                         "seat_kind": seat_kind,
                         "target_ref": None,
-                        "produced_result": not _is_error_result_payload(res),
+                        "produced_result": (not is_pre_rejected0) and (not _is_error_result_payload(res)),
                         "covered_target_content": False,
-                        "rejected": bool(ie0 and ie0.get("rejected_stage") == "schema_or_policy"),
+                        "rejected": is_pre_rejected0,
                     })
                 continue
             for op_i, op in enumerate(ops):

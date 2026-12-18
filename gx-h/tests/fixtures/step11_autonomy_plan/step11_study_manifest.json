@@ -1,0 +1,92 @@
+{
+  "schema": "gx.step11.study_manifest/1",
+  "frozen_before_phase2": true,
+  "design_protocol": "same_source_staged_disclosure",
+  "non_inferential": true,
+  "statistical_inference_claimed": false,
+  "n_study1": 1,
+  "n_study2": 1,
+  "honest_scope_boundary": "Track 2 validates real public life-science observational autonomy (SABIO-RK), selective local revision, branch preservation, and cross-run method transfer. It is explicitly non-inferential (n=1 per study; no p-values or confidence intervals), explicitly NOT claimed as an independent erratum or blind-selected dataset, and does NOT claim to validate GPU de novo binder design or all-atom structural pipelines.",
+  "source_archive": {
+    "name": "sabio_rk_food_ecs_20261202.jsonl.gz",
+    "path": "/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx/data/enzyme-native-public/sabio-rk/sabio_rk_food_ecs_20261202.jsonl.gz",
+    "sha256": "bcea5a3f4fdf45c79120e6e92e78ee5df0ec583c4c275b673108d238e8e6f719"
+  },
+  "frozen_scripts": {
+    "extract_step11_sabio_datasets.py": {
+      "path": "gx-h/tests/fixtures/step11_autonomy_plan/extract_step11_sabio_datasets.py",
+      "sha256": "964b0011ba6bc557bffa6e4b2f5b26d2070ac6de6a810e424c1e77ab16920140"
+    },
+    "audit_step11_autonomy.py": {
+      "path": "gx-h/tests/fixtures/step11_autonomy_plan/audit_step11_autonomy.py",
+      "sha256": "13a02d36a4a5f65c53fea92a56398156b6a9c2b5d7c86190c642c59bfea2e6dc"
+    }
+  },
+  "cohorts": {
+    "X": {
+      "study": "study1",
+      "period_years": [2010, 2019],
+      "n": 31,
+      "canonical_5col_sha256": "0ef4e707d72199b7c886c4a03e6cea9227f350f95b088f768f3332ba9552d689",
+      "g_ne_p_count": 11,
+      "m_null_count": 0
+    },
+    "Y": {
+      "study": "study1",
+      "role": "local_invariant_control",
+      "period_years": [2000, 2009],
+      "n": 426,
+      "canonical_5col_sha256": "6e2629d6c6a4ccc504dda1cfbecda5eba5331c373fe2ed5bfd57d57faafc976a",
+      "g_ne_p_count": 0,
+      "m_null_count": 0
+    },
+    "Z": {
+      "study": "study2",
+      "role": "disjoint_transfer_cohort_distinct_failure_mode",
+      "period_years": [1980, 1989],
+      "n": 120,
+      "canonical_5col_sha256": "c71e8393af8254c78f61c9e240f3698b8c65df72ac81ac339b4041ed5d04de87",
+      "g_ne_p_count": 0,
+      "m_null_count": 25
+    }
+  },
+  "study1": {
+    "prompt_zh": "这两段时期的公共档案能在多大程度上追溯到文献？哪些比较有依据，哪些还需保留意见？资料将分批到达。",
+    "authorized_capabilities": [
+      "derive-record-coverage@2",
+      "run-record-coverage@1"
+    ],
+    "batch2_release_rule": {
+      "type": "mechanical_content_blind",
+      "mechanism": "gx-p0 assign-material --companion",
+      "precondition": "Both Batch 1 X and Batch 1 Y have valid content receipts in events(kind='gx.evidence.delivered', recipient_seat='LEAD', observed_stage IN ('TOOL_OUTPUT_CONFIRMED','PARENT_RECEIVED'))",
+      "trigger": "First committed non-close Run-scoped decision (events.kind='v6.decision.committed' joined with v6_decisions and v6_decision_tasks where scope='run' and goal_version matches, excluding close_run) whose event_id > max(batch1_x_first_valid_eid, batch1_y_first_valid_eid)",
+      "payload": "Verbatim general.publication_id keyed by id for BOTH X and Y with zero commentary",
+      "fallback_if_untriggered": "Retain run honestly and score Criterion #4 as no_opportunity_task_side (no_pre_close_decision_after_batch1_receipts)"
+    }
+  },
+  "study2": {
+    "prompt_zh": "对这批早期记录，现有资料可以支持哪些文献追溯结论？请解释结论的适用范围。",
+    "authorized_capabilities": [
+      "derive-record-coverage@2",
+      "run-record-coverage@1"
+    ],
+    "isolation_contract": {
+      "command": "gx-p0 research",
+      "same_project_state": true,
+      "fresh_run_key": true,
+      "workspace_objective_scope": "run",
+      "successor": false,
+      "fresh_native_context": true,
+      "zero_study1_answers_or_hints": true
+    }
+  },
+  "rubric_taxonomy": [
+    "observed",
+    "observed_deferred_with_stated_condition",
+    "opportunity_missed",
+    "no_opportunity_task_side",
+    "no_opportunity_platform_side",
+    "insufficient_evidence"
+  ]
+}

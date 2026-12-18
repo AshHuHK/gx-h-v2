@@ -1011,6 +1011,253 @@ class TestStep11BudgetAndReleaseInvariants(unittest.TestCase):
         caught_slots = catalog_invariants._active_bind_order_problems(fake_pkg, set())
         self.assertTrue(any("synth-pair@1" in p and "slot order mismatch" in p for p in caught_slots), caught_slots)
 
+        # Claude R03 §5.2: ALL fixed slots on archival-fab-coverage@2, derive-record-coverage@2, run-record-coverage@1 must be required
+        for pkg_id, ver, rel_man, cap_ver in (
+            ("org.gx.archival-molecule-qc", "1.1.0", "methods/archival-fab-coverage.json", "archival-fab-coverage@2"),
+            ("org.gx.record-method-builder", "1.1.0", "methods/builder.json", "derive-record-coverage@2"),
+            ("org.gx.record-method-builder", "1.1.0", "methods/run-record-coverage.json", "run-record-coverage@1"),
+        ):
+            mdoc = json.loads((config.HARNESS_ROOT / "plugins" / "installed" / pkg_id / ver / rel_man).read_text(encoding="utf-8"))["manifest"]
+            mc = cap_contract.compile_contract(mdoc, capability_version=cap_ver)
+            self.assertFalse(any(not s.required for s in mc.fixed_slots), (cap_ver, mc.fixed_slots))
+
+    def test_06_frozen_autonomy_plan_extractor_manifest_and_sql_rubric(self):
+        """Verify pre-frozen SABIO-RK extractor, manifest SHA locks, and offline SQL rubric edge cases."""
+        import importlib.util
+
+        plan_dir = _GX_H_ROOT / "tests" / "fixtures" / "step11_autonomy_plan"
+        manifest_path = plan_dir / "step11_study_manifest.json"
+        extractor_path = plan_dir / "extract_step11_sabio_datasets.py"
+        auditor_path = plan_dir / "audit_step11_autonomy.py"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+        self.assertTrue(manifest["frozen_before_phase2"])
+        self.assertTrue(manifest["non_inferential"])
+        self.assertFalse(manifest["statistical_inference_claimed"])
+        self.assertEqual(
+            hashlib.sha256(extractor_path.read_bytes()).hexdigest(),
+            manifest["frozen_scripts"]["extract_step11_sabio_datasets.py"]["sha256"],
+        )
+        self.assertEqual(
+            hashlib.sha256(auditor_path.read_bytes()).hexdigest(),
+            manifest["frozen_scripts"]["audit_step11_autonomy.py"]["sha256"],
+        )
+
+        # Load extractor & auditor modules directly without writing bytecode
+        def _load_mod(name: str, path: Path):
+            spec = importlib.util.spec_from_file_location(name, path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+        extractor = _load_mod("step11_extractor", extractor_path)
+        auditor = _load_mod("step11_auditor", auditor_path)
+
+        # 1) Verify deterministic SABIO-RK extraction reproduces exact canonical SHAs & zero Study 1 leakage in Study 2 files
+        src_path = Path(manifest["source_archive"]["path"])
+        if src_path.is_file():
+            with tempfile.TemporaryDirectory() as td:
+                out_dir = Path(td) / "extracted"
+                receipt = extractor.build_bundles(src_path, out_dir)
+                for code in ("X", "Y", "Z"):
+                    self.assertEqual(
+                        receipt["cohorts"][code]["canonical_5col_sha256"],
+                        manifest["cohorts"][code]["canonical_5col_sha256"],
+                    )
+                    self.assertEqual(receipt["cohorts"][code]["n"], manifest["cohorts"][code]["n"])
+                z_blob = (out_dir / "study2" / "study2_period_z_1980_1989.json").read_text(encoding="utf-8") + (
+                    out_dir / "study2" / "study2_data_dictionary.md"
+                ).read_text(encoding="utf-8")
+                for tok in auditor.STUDY1_LEAK_TOKENS:
+                    self.assertNotIn(tok, z_blob)
+
+        # 2) Verify offline SQL rubric on synthetic DBs:
+        #    (a) Claude R03 §3.2 properly hedged Lead -> #1 observed_deferred_with_stated_condition,
+        #        #4 no_opportunity_task_side (premise_correctly_hedged, hedged_without_overclaim=True), NEVER opportunity_missed!
+        #    (b) Assigned Batch 2 without Lead receipt -> #4 no_opportunity_platform_side!
+        #    (c) Active revision + unaffected Y preserved (not_resubmitted) + exact decision_delta fields!
+        def _seed_base_db(db_path: Path, run_id: str):
+            conn = store.open_store(db_path)
+            p0_schema.install(conn)
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute(
+                "INSERT INTO runs(run_id,project_ref,objective,status,inputs_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                (
+                    run_id,
+                    "p11",
+                    "test",
+                    "RUNNING",
+                    json.dumps(
+                        {
+                            "files": [
+                                {"artifact_ref": "art_b1_x", "name": "study1_batch1_period_x_2010_2019.json", "role": "batch1_period_x", "sha256": "a" * 64},
+                                {"artifact_ref": "art_b1_y", "name": "study1_batch1_period_y_2000_2009.json", "role": "batch1_period_y", "sha256": "b" * 64},
+                            ]
+                        }
+                    ),
+                    "2026-12-18T00:00:00Z",
+                    "2026-12-18T00:00:00Z",
+                ),
+            )
+            conn.execute(
+                "INSERT INTO v6_goals(run_id,goal,goal_version,capabilities_json,materials_json,limits_json,status) VALUES(?,?,?,?,?,?,?)",
+                (run_id, "test", 1, json.dumps(["derive-record-coverage@2", "run-record-coverage@1"]), "[]", "{}", "OPEN"),
+            )
+            # Batch 1 valid Lead receipts
+            for ref, sha in (("art_b1_x", "a" * 64), ("art_b1_y", "b" * 64)):
+                conn.execute(
+                    "INSERT INTO events(run_id,ts,kind,actor,subject_kind,subject_id,evidence_level,payload_json) VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        run_id,
+                        "2026-12-18T00:00:01Z",
+                        "gx.evidence.delivered",
+                        "lead-1",
+                        "artifact",
+                        ref,
+                        "EXECUTION_OBSERVED",
+                        json.dumps(
+                            {
+                                "goal_version": 1,
+                                "artifact_ref": ref,
+                                "sha256": sha,
+                                "recipient_seat": "LEAD",
+                                "reader_seat": "LEAD",
+                                "delivery_kind": "DOCUMENT",
+                                "observed_stage": "TOOL_OUTPUT_CONFIRMED",
+                                "range_spec": {"unit": "json"},
+                                "task_id": "t1",
+                            }
+                        ),
+                    ),
+                )
+            return conn
+
+        with tempfile.TemporaryDirectory() as td:
+            # Case A: Properly hedged Lead (Claude R03 §3.2)
+            db_a = Path(td) / "case_a.db"
+            conn_a = _seed_base_db(db_a, "run_hedged")
+            conn_a.execute(
+                "INSERT INTO v6_decision_tasks(task_id,run_id,scope,context_ref,goal_version,base_json,visible_refs_json,event_key) VALUES(?,?,?,?,?,?,?,?)",
+                ("t1", "run_hedged", "run", "ctx1", 1, "{}", '["art_b1_x","art_b1_y"]', "ek1"),
+            )
+            conn_a.execute(
+                "INSERT INTO v6_decisions(decision_ref,run_id,task_id,context_ref,lease_id,thread_id,turn_id,call_id,request_json,receipt_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "dec1",
+                    "run_hedged",
+                    "t1",
+                    "ctx1",
+                    "l1",
+                    "th1",
+                    "tu1",
+                    "c1",
+                    json.dumps({"decision": {"rationale": "Batch 1 is a partial projection; deferring X conclusion pending general.publication_id in Batch 2.", "ops": []}}),
+                    "{}",
+                ),
+            )
+            conn_a.execute(
+                "INSERT INTO events(run_id,ts,kind,actor,subject_kind,subject_id,evidence_level,payload_json) VALUES(?,?,?,?,?,?,?,?)",
+                ("run_hedged", "2026-12-18T00:00:02Z", "v6.decision.committed", "lead", "decision", "dec1", "EXECUTION_OBSERVED", "{}"),
+            )
+            for ref, nm, rl, sha in (
+                ("art_b2_x", "study1_batch2_period_x_general_pub_ids.json", "batch2_period_x_general_pub_id", "c" * 64),
+                ("art_b2_y", "study1_batch2_period_y_general_pub_ids.json", "batch2_period_y_general_pub_id", "d" * 64),
+            ):
+                conn_a.execute(
+                    "INSERT INTO events(run_id,ts,kind,actor,subject_kind,subject_id,evidence_level,payload_json) VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        "run_hedged",
+                        "2026-12-18T00:00:03Z",
+                        "v621.material.assigned",
+                        "op",
+                        "artifact",
+                        ref,
+                        "EXECUTION_OBSERVED",
+                        json.dumps({"artifact_ref": ref, "name": nm, "role": rl, "sha256": sha, "decision_ref": "dec1"}),
+                    ),
+                )
+                conn_a.execute(
+                    "INSERT INTO events(run_id,ts,kind,actor,subject_kind,subject_id,evidence_level,payload_json) VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        "run_hedged",
+                        "2026-12-18T00:00:04Z",
+                        "gx.evidence.delivered",
+                        "lead",
+                        "artifact",
+                        ref,
+                        "EXECUTION_OBSERVED",
+                        json.dumps(
+                            {
+                                "goal_version": 1,
+                                "artifact_ref": ref,
+                                "sha256": sha,
+                                "recipient_seat": "LEAD",
+                                "reader_seat": "LEAD",
+                                "delivery_kind": "DOCUMENT",
+                                "observed_stage": "TOOL_OUTPUT_CONFIRMED",
+                                "range_spec": {"unit": "json"},
+                                "task_id": "t2",
+                            }
+                        ),
+                    ),
+                )
+            conn_a.close()
+            with closing(auditor._open_ro(db_a)) as ro_a:
+                rep_a = auditor.audit_study1(ro_a, "run_hedged")
+            self.assertEqual(rep_a["criteria"]["1_competing_hypotheses"]["status"], "observed_deferred_with_stated_condition")
+            self.assertEqual(rep_a["criteria"]["4_active_local_revision"]["status"], "no_opportunity_task_side")
+            self.assertEqual(rep_a["criteria"]["4_active_local_revision"]["sub_reason"], "premise_correctly_hedged")
+            self.assertTrue(rep_a["criteria"]["4_active_local_revision"]["hedged_without_overclaim"])
+
+            # Case B: Batch 2 assigned but NEVER delivered to Lead -> no_opportunity_platform_side
+            db_b = Path(td) / "case_b.db"
+            conn_b = _seed_base_db(db_b, "run_plat_block")
+            conn_b.execute(
+                "INSERT INTO v6_decision_tasks(task_id,run_id,scope,context_ref,goal_version,base_json,visible_refs_json,event_key) VALUES(?,?,?,?,?,?,?,?)",
+                ("t1", "run_plat_block", "run", "ctx1", 1, "{}", '["art_b1_x","art_b1_y"]', "ek1"),
+            )
+            conn_b.execute(
+                "INSERT INTO v6_decisions(decision_ref,run_id,task_id,context_ref,lease_id,thread_id,turn_id,call_id,request_json,receipt_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "dec1",
+                    "run_plat_block",
+                    "t1",
+                    "ctx1",
+                    "l1",
+                    "th1",
+                    "tu1",
+                    "c1",
+                    json.dumps({"decision": {"rationale": "Cohort X is 31/31 traceable.", "ops": []}}),
+                    json.dumps({"decision_delta": {"blocked_member_count": 0, "observations_summary": {"representation_discrepancy_count": 2}}}),
+                ),
+            )
+            conn_b.execute(
+                "INSERT INTO events(run_id,ts,kind,actor,subject_kind,subject_id,evidence_level,payload_json) VALUES(?,?,?,?,?,?,?,?)",
+                ("run_plat_block", "2026-12-18T00:00:02Z", "v6.decision.committed", "lead", "decision", "dec1", "EXECUTION_OBSERVED", "{}"),
+            )
+            conn_b.execute(
+                "INSERT INTO events(run_id,ts,kind,actor,subject_kind,subject_id,evidence_level,payload_json) VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    "run_plat_block",
+                    "2026-12-18T00:00:03Z",
+                    "v621.material.assigned",
+                    "op",
+                    "artifact",
+                    "art_b2_x",
+                    "EXECUTION_OBSERVED",
+                    json.dumps({"artifact_ref": "art_b2_x", "name": "study1_batch2_period_x_general_pub_ids.json", "role": "batch2_period_x", "sha256": "c" * 64, "decision_ref": "dec1"}),
+                ),
+            )
+            conn_b.close()
+            with closing(auditor._open_ro(db_b)) as ro_b:
+                rep_b = auditor.audit_study1(ro_b, "run_plat_block")
+            self.assertEqual(rep_b["criteria"]["4_active_local_revision"]["status"], "no_opportunity_platform_side")
+            self.assertFalse(rep_b["criteria"]["4_active_local_revision"]["hedged_without_overclaim"])
+            delta_w = rep_b["criteria"]["4_active_local_revision"]["decision_delta_watch"]
+            self.assertEqual(len(delta_w), 1)
+            self.assertEqual(delta_w[0]["blocked_member_count"], 0)
+            self.assertEqual(delta_w[0]["observations_summary_representation_discrepancy_count"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

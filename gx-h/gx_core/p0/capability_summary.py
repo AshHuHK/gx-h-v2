@@ -161,6 +161,57 @@ def _compact_card_prose(card: dict[str, Any], limit: int | None) -> bool:
     return changed
 
 
+def _compact_legacy_optional_stage1(out: dict[str, Any], max_bytes: int) -> bool:
+    """Shrink optional prose & default candidate_only hints without ever dropping a card.
+
+    Interleaved order preserves short human titles ahead of dropping auto-candidate details,
+    while keeping `candidate_only` alive until last right before any card would be dropped:
+      prose(40) -> candidate mat -> prose(20) -> candidate slots -> drop prose -> candidate_only.
+    """
+    list_keys = tuple(sec for sec, _ in _LEGACY_CARD_SECTIONS)
+
+    def _shrink_prose(limit: int | None) -> bool:
+        changed = False
+        for key in list_keys:
+            for card in out.get(key) or ():
+                if isinstance(card, dict) and _compact_card_prose(card, limit):
+                    changed = True
+        return changed
+
+    def _fold_candidate_hint(hint_field: str) -> bool:
+        changed = False
+        for card in out.get("compatible_recipes") or ():
+            if isinstance(card, dict) and card.get("candidate_only") is True and hint_field in card:
+                card.pop(hint_field, None)
+                changed = True
+        return changed
+
+    for step in (
+        lambda: _shrink_prose(40),
+        lambda: _fold_candidate_hint("mat"),
+        lambda: _shrink_prose(20),
+        lambda: _fold_candidate_hint("slots"),
+        lambda: _shrink_prose(None),
+        lambda: _fold_candidate_hint("candidate_only"),
+    ):
+        if _byte_size(out) <= max_bytes:
+            return True
+        if step() and _byte_size(out) <= max_bytes:
+            return True
+    return _byte_size(out) <= max_bytes
+
+
+def compact_optional_hints(summary: dict[str, Any], max_bytes: int) -> dict[str, Any]:
+    """Compact optional prose/candidate hints only (Stage 1); never drops any card."""
+    out = deepcopy(summary)
+    if _byte_size(out) <= max_bytes:
+        return out
+    if isinstance(out.get("discovery"), dict) and isinstance(out["discovery"].get("cards"), list):
+        return out
+    _compact_legacy_optional_stage1(out, max_bytes)
+    return out
+
+
 def fit_summary_to_budget(
     summary: dict[str, Any],
     max_bytes: int = MAX_SUMMARY_BYTES,
@@ -168,7 +219,8 @@ def fit_summary_to_budget(
     """Fit a capability summary strictly within `max_bytes` using canonical_json UTF-8 bytes.
 
     Degradation order (never truncates `ref`):
-      1. Shrink optional prose fields (`purpose`, `title`, `note`) -> drop prose.
+      1. Shrink optional prose fields (`purpose`, `title`, `note`) -> drop prose
+         (interleaved with default `candidate_only` hints: `mat` -> `slots` -> `candidate_only` last).
       2. Drop tail cards in reverse score order (all the way to 0 if required, never early-breaking),
          recording `truncated: true` and `omitted_count` directly on the truncated container.
       3. Fold to `entry_only` when 0 cards fit within budget.
@@ -215,29 +267,9 @@ def fit_summary_to_budget(
     else:
         omitted = int(out.get("omitted_count") or 0)
         list_keys = tuple(sec for sec, _ in _LEGACY_CARD_SECTIONS)
-        # Stage 1: shrink optional prose only (never touch `ref`)
-        for prose_limit in (40, 20, None):
-            if _byte_size(out) <= max_bytes:
-                return out
-            changed = False
-            for key in list_keys:
-                for card in out.get(key) or ():
-                    if isinstance(card, dict) and _compact_card_prose(card, prose_limit):
-                        changed = True
-            if changed and _byte_size(out) <= max_bytes:
-                return out
-        # Stage 1b: before dropping any card under tight budgets, fold optional default candidate_only
-        # hints in reverse discriminative order: mat -> slots -> candidate_only last.
-        for hint_field in ("mat", "slots", "candidate_only"):
-            if _byte_size(out) <= max_bytes:
-                return out
-            changed = False
-            for card in out.get("compatible_recipes") or ():
-                if isinstance(card, dict) and card.get("candidate_only") is True and hint_field in card:
-                    card.pop(hint_field, None)
-                    changed = True
-            if changed and _byte_size(out) <= max_bytes:
-                return out
+        # Stage 1: shrink optional prose & default candidate_only hints only (never touch `ref` or drop cards)
+        if _compact_legacy_optional_stage1(out, max_bytes):
+            return out
         # Stage 2: drop tail cards all the way to 0 (no early break while still over budget!)
         def _total_cards() -> int:
             return sum(len(out.get(k) or ()) for k in list_keys if isinstance(out.get(k), list))

@@ -55,6 +55,7 @@ for _p in (str(_REPO_ROOT), str(_GX_H_ROOT)):
 from acceptance.harness_refactor.modules.research_study import ResearchStudy
 from acceptance.v62a.interleavings_fixture import PRODUCT, draft
 from gx_core import contracts
+from gx_core.artifacts import ArtifactService
 from gx_core.domain import clock, ids
 from gx_core.errors import SchemaInvalid, ScopeDenied
 from gx_core.p0 import (
@@ -67,8 +68,8 @@ from gx_core.p0 import (
     prerequisites,
     project_drafts,
     python_transform,
-    report_view,
     roots,
+    v6_claims,
     v6_delegation,
     v6_native,
     v6_recipes,
@@ -200,82 +201,19 @@ def _root_origins(conn, run_id: str, artifact_refs: list[str]) -> set[str]:
     return roots_found
 
 
-def _build_nonempty_report_view(
-    conn,
-    run_id: str,
-    *,
-    as_of_seq: int,
-    decision_ref: str,
-    claim_ref: str,
-    claim_statement: str,
-    output_ref: str,
-    source_ref: str,
-) -> report_view.ReportView:
-    """Build a cursor-exact, non-empty ReportView bound to real settled output & adopted claim."""
-    out_row = conn.execute(
-        "SELECT sha256 FROM artifacts WHERE run_id=? AND artifact_ref=?",
-        (run_id, output_ref),
-    ).fetchone()
-    src_row = conn.execute(
-        "SELECT sha256 FROM artifacts WHERE run_id=? AND artifact_ref=?",
-        (run_id, source_ref),
-    ).fetchone()
-    sections = report_view.EvidenceSections(
-        scope_id=run_id,
-        as_of_seq=as_of_seq,
-        rule_version="gx.evidence/6.2.4",
-        interpretation=report_view.Interpretation(
-            decision_ref=decision_ref,
-            conclusion=claim_statement,
-            rationale="Meter energy balance verified on Site SB telemetry.",
-            limitations=[],
-        ),
-        references=[
-            report_view.Reference(
-                source_ref=source_ref,
-                source_sha256=str(src_row["sha256"]),
-                delivery_kind="DOCUMENT",
-                status="ELIGIBLE",
-                reason_code="DELIVERED_ORIGINAL",
-                reader_seat="run",
-                recipient_seat="run",
-                event_seq=as_of_seq,
-            ),
-            report_view.Reference(
-                source_ref=output_ref,
-                source_sha256=str(out_row["sha256"]),
-                delivery_kind="DOCUMENT",
-                status="ELIGIBLE",
-                reason_code="VERIFIED_JOB_OUTPUT",
-                reader_seat="run",
-                recipient_seat="run",
-                event_seq=as_of_seq,
-            ),
-        ],
-        claims=[
-            report_view.ClaimLink(
-                claim=claim_statement,
-                source_ref=output_ref,
-                source_sha256=str(out_row["sha256"]),
-                record_ref=claim_ref,
-                locator="balance.json#conservation_residual_kwh",
-                direction="insufficient",
-                verdict="VERIFIED",
-            )
-        ],
-        formal_summary=claim_statement,
-        metrics=[
-            report_view.Reading(
-                metric_id="conservation_residual_kwh",
-                value=0.0,
-                display="0.0 kWh",
-                unit="kWh",
-                source_ref=output_ref,
-                cite=f"{output_ref}#conservation_residual_kwh",
-            )
-        ],
-    )
-    return report_view.ReportView(sections=sections, record={"run_id": run_id})
+def _read_real_evidence_snapshot(conn, run_id: str, *, as_of_seq: int, output_ref: str, claim_ref: str) -> dict:
+    """Read real persisted Execution, Verification, Observation (balance.json), and Judgment (v6_claims) from DB/CAS."""
+    layers = object_envelope.project_evidence_layers(conn, run_id, as_of_seq=as_of_seq)
+    obs_doc = ArtifactService(conn).read_json(output_ref)
+    claim_rev = v6_claims.read_revision(conn, run_id, claim_ref)
+    current_claims = v6_claims.current(conn, run_id)
+    return {
+        "execution": layers.execution,
+        "verification": layers.verification,
+        "observation_doc": obs_doc,
+        "claim_rev": claim_rev,
+        "current_claims": current_claims,
+    }
 
 
 def _study2_like_fixture():
@@ -684,6 +622,78 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
         self.assertEqual(changed, 3)
         self.assertEqual(unchanged, 21)
 
+        # Codex Final R02 §1 mixed-recipe regression A: 1 auto candidate + 2 long UTF-8 saved recipes at 1,536 B
+        # Old 1,540 B summary triggered prose(40) -> 1,324 B and delivered data_inventory@1 (total 1,535 B).
+        # New 1,524 B summary MUST also deliver data_inventory@1 without dropping any method/skill/recipe card!
+        sp_utf8 = deepcopy(specs)
+        for idx, (rref, ch, ltr) in enumerate([("aaa@1", "甲", "A"), ("bbb@1", "乙", "B")], 1):
+            sp_utf8[idx].pop("candidate_only", None)
+            sp_utf8[idx]["reference"] = rref
+            sp_utf8[idx]["title"] = ch * 35 + ltr * 4 + "🔬" * 25
+        old_utf8_sum = deepcopy(old_sum)
+        old_utf8_sum["compatible_recipes"] = [
+            _legacy_recipe_card(sp, capability_summary.evaluate_material_fit(sp, materials), layout_mode="legacy", ranking_mode="legacy")
+            for sp in sp_utf8
+        ]
+        new_utf8_sum = deepcopy(old_sum)
+        new_utf8_sum["compatible_recipes"] = [
+            capability_summary._build_compact_card(
+                {"row": sp, "material_fit": capability_summary.evaluate_material_fit(sp, materials)},
+                scope="run",
+                bound_tools=frozenset({"gx_instantiate_recipe", "gx_query_catalog", "gx_decide_revision"}),
+                can_instantiate_recipe=True,
+                current=True,
+                scope_info=None,
+                dep_state_by_key={},
+                layout_mode="legacy",
+                ranking_mode="legacy",
+            )
+            for sp in sp_utf8
+        ]
+        old_utf8_fitted = capability_summary.fit_summary_to_budget(old_utf8_sum, 1536)
+        _, pkt_old_utf8 = v62_lead.deliver(None, {"capability_summary": old_utf8_fitted, "module_catalog": deepcopy(modules)}, 100000)
+        mb_old_utf8 = v62_lead.measure_discovery_budget(pkt_old_utf8)
+        self.assertEqual(mb_old_utf8["delivered_module_refs"], ["data_inventory@1"])
+
+        new_utf8_fitted = capability_summary.fit_summary_to_budget(new_utf8_sum, 1536)
+        _, pkt_new_utf8 = v62_lead.deliver(None, {"capability_summary": new_utf8_fitted, "module_catalog": deepcopy(modules)}, 100000)
+        mb_new_utf8 = v62_lead.measure_discovery_budget(pkt_new_utf8)
+        self.assertEqual(mb_new_utf8["delivered_module_refs"], ["data_inventory@1"])
+        self.assertEqual(
+            [e["ref"] for e in mb_new_utf8["delivered_entries"]],
+            [e["ref"] for e in mb_old_utf8["delivered_entries"]],
+        )
+        self.assertLessEqual(mb_new_utf8["combined_bytes"], 1536)
+
+        # Codex Final R02 §1 mixed-recipe regression B: 2 auto candidates + 1 short-titled saved recipe at 1,200 B
+        # Candidate optional mat folds BEFORE dropping human short title "Curated coverage"!
+        sp_mixed_short = deepcopy(specs)
+        sp_mixed_short[2].pop("candidate_only", None)
+        sp_mixed_short[2]["reference"] = "benchmark@1"
+        sp_mixed_short[2]["title"] = "Curated coverage"
+        mixed_short_sum = deepcopy(old_sum)
+        mixed_short_sum["compatible_recipes"] = [
+            capability_summary._build_compact_card(
+                {"row": sp, "material_fit": capability_summary.evaluate_material_fit(sp, materials)},
+                scope="run",
+                bound_tools=frozenset({"gx_instantiate_recipe", "gx_query_catalog", "gx_decide_revision"}),
+                can_instantiate_recipe=True,
+                current=True,
+                scope_info=None,
+                dep_state_by_key={},
+                layout_mode="legacy",
+                ranking_mode="legacy",
+            )
+            for sp in sp_mixed_short
+        ]
+        fitted_mixed_short = capability_summary.fit_summary_to_budget(mixed_short_sum, 1200)
+        self.assertLessEqual(capability_summary._byte_size(fitted_mixed_short), 1200)
+        bench_card = next(c for c in fitted_mixed_short["compatible_recipes"] if c["ref"] == "benchmark@1")
+        self.assertEqual(bench_card.get("title"), "Curated coverage")
+        cand_cards = [c for c in fitted_mixed_short["compatible_recipes"] if c["ref"] != "benchmark@1"]
+        self.assertEqual(len(cand_cards), 2)
+        self.assertTrue(all(c.get("candidate_only") is True and "slots" in c and "mat" not in c for c in cand_cards))
+
     def test_04_three_dimension_orthogonality_creation_maturity_evidence(self):
         """3-Dimension Orthogonality on a SINGLE shared DB with real independent verifier & non-empty ReportView."""
         with tempfile.TemporaryDirectory(prefix="gx_step13_3dim_") as tmp:
@@ -808,29 +818,27 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
                 )
                 lead = s.next_actor("run")
 
-                # Build NON-EMPTY cursor-exact ReportView BEFORE Maturity upgrade & check ALL 4 layers!
+                # Snapshot REAL persisted 4-layer Evidence (Execution/Verification from DB, Observation from balance.json,
+                # Judgment from v6_claims.read_revision & v6_claims.current) BEFORE Maturity upgrade!
                 seq_before_save = int(s.conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=?", (s.run_id,)).fetchone()[0])
-                view_before_save = _build_nonempty_report_view(
-                    s.conn,
-                    s.run_id,
-                    as_of_seq=seq_before_save,
-                    decision_ref=dec_adopt["decision_ref"],
-                    claim_ref=claim_ref,
-                    claim_statement=claim_text,
-                    output_ref=bal_ok_ref,
-                    source_ref=raw_b,
+                snap_before_save = _read_real_evidence_snapshot(
+                    s.conn, s.run_id, as_of_seq=seq_before_save, output_ref=bal_ok_ref, claim_ref=claim_ref,
                 )
-                layers_before = object_envelope.project_evidence_layers(s.conn, s.run_id, view=view_before_save)
-                self.assertGreaterEqual(layers_before.execution.succeeded_count, 2)
-                self.assertEqual(layers_before.verification.verified_count, 1)
-                self.assertEqual(layers_before.verification.contradicted_count, 0)
-                self.assertFalse(layers_before.verification.has_execution_verification_divergence)
-                self.assertTrue(layers_before.observation.readings)
-                self.assertEqual(layers_before.observation.readings[0].source_ref, bal_ok_ref)
-                self.assertTrue(layers_before.judgment.claims)
-                self.assertEqual(layers_before.judgment.claims[0].claim, claim_text)
+                self.assertGreaterEqual(snap_before_save["execution"].succeeded_count, 2)
+                self.assertEqual(snap_before_save["verification"].verified_count, 1)
+                self.assertEqual(snap_before_save["verification"].contradicted_count, 0)
+                self.assertFalse(snap_before_save["verification"].has_execution_verification_divergence)
+                self.assertEqual(snap_before_save["observation_doc"]["site_id"], "SB")
+                self.assertEqual(snap_before_save["observation_doc"]["status"], "conserved")
+                self.assertEqual(snap_before_save["observation_doc"]["conservation_residual_kwh"], 0.0)
+                self.assertIsNotNone(snap_before_save["claim_rev"])
+                self.assertEqual(snap_before_save["claim_rev"]["statement"], claim_text)
+                self.assertIn(bal_ok_ref, snap_before_save["claim_rev"]["evidence_refs"])
+                self.assertIn(raw_b, snap_before_save["claim_rev"]["evidence_refs"])
+                self.assertEqual(len(snap_before_save["current_claims"]), 1)
+                self.assertEqual(snap_before_save["current_claims"][0]["statement"], claim_text)
 
-                # 2) Maturity upgrade #1 (gx_save_recipe) MUST NOT alter ANY of the 4 non-empty Evidence layers!
+                # 2) Maturity upgrade #1 (gx_save_recipe) MUST NOT alter ANY real persisted Evidence layer!
                 saved = s.call(
                     lead,
                     v6_recipes.SAVE,
@@ -848,26 +856,10 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
                 )
                 self.assertEqual(saved["reference"], "step13-meter-rec@1")
                 seq_after_save = int(s.conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=?", (s.run_id,)).fetchone()[0])
-                view_after_save = _build_nonempty_report_view(
-                    s.conn,
-                    s.run_id,
-                    as_of_seq=seq_after_save,
-                    decision_ref=dec_adopt["decision_ref"],
-                    claim_ref=claim_ref,
-                    claim_statement=claim_text,
-                    output_ref=bal_ok_ref,
-                    source_ref=raw_b,
+                snap_after_save = _read_real_evidence_snapshot(
+                    s.conn, s.run_id, as_of_seq=seq_after_save, output_ref=bal_ok_ref, claim_ref=claim_ref,
                 )
-                layers_after_save = object_envelope.project_evidence_layers(s.conn, s.run_id, view=view_after_save)
-                # Compare ALL 4 non-empty Evidence layers business content (cursor moves on save, content must NOT upgrade!)
-                self.assertEqual(layers_before.execution, layers_after_save.execution)
-                self.assertEqual(layers_before.verification, layers_after_save.verification)
-                self.assertEqual(layers_before.observation.readings, layers_after_save.observation.readings)
-                self.assertEqual(
-                    [(r.source_ref, r.source_sha256, r.status, r.reason_code) for r in layers_before.observation.eligible_references],
-                    [(r.source_ref, r.source_sha256, r.status, r.reason_code) for r in layers_after_save.observation.eligible_references],
-                )
-                self.assertEqual(layers_before.judgment, layers_after_save.judgment)
+                self.assertEqual(snap_before_save, snap_after_save)
 
                 # Advance Lead once so gx_instantiate_recipe is bound in frozen tool_names_json
                 s.call(lead, v6_native.DECIDE, {"decision": draft(_make_branch("b_post", budget_jobs=1))}, "d-post")
@@ -1038,8 +1030,17 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
                             output_name="balance.json",
                         )
 
-                # Retract raw_b -> x_copy_b becomes SOURCE_RETRACTED and formal/transform gates refuse it
+                # Snapshot historical pre-retraction cursor BEFORE retracting raw_b (separates history vs current!)
+                seq_pre_retract = int(s.conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=?", (s.run_id,)).fetchone()[0])
+                hist_before_retract = object_envelope.project_evidence_layers(s.conn, s.run_id, as_of_seq=seq_pre_retract)
+
+                # Retract raw_b -> x_copy_b becomes SOURCE_RETRACTED and formal/transform gates refuse it;
+                # historical cursor snapshot stays immutable while live EvidenceQuery flips to SOURCE_RETRACTED!
                 _retract_source_artifact(s.conn, s.run_id, raw_b)
+                self.assertEqual(
+                    object_envelope.project_evidence_layers(s.conn, s.run_id, as_of_seq=seq_pre_retract),
+                    hist_before_retract,
+                )
                 self.assertEqual(
                     v62_sources.EvidenceQuery.current(s.conn, s.run_id, lead.thread).source(x_copy_b).reason_code,
                     "SOURCE_RETRACTED",
@@ -1057,8 +1058,8 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
                 with self.assertRaises(ScopeDenied):
                     project_drafts.export_draft(s.conn, s.run_id, x_copy_a)
 
-                # 6) Close Study 1 cleanly -> export closed-run project_draft (Maturity upgrade #2) ->
-                #    verify closed 4-layer Evidence unchanged!
+                # 6) Close Study 1 cleanly -> export closed-run project_draft on non-retracted x_copy_a (Maturity upgrade #2)
+                #    -> independently re-read real DB/CAS Evidence snapshot & x_copy_a provenance BEFORE vs AFTER export!
                 s.call(
                     lead,
                     v6_native.CLOSE,
@@ -1076,21 +1077,19 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
                     "CLOSED",
                 )
                 seq_closed = int(s.conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=?", (s.run_id,)).fetchone()[0])
-                view_closed = _build_nonempty_report_view(
-                    s.conn,
-                    s.run_id,
-                    as_of_seq=seq_closed,
-                    decision_ref=dec_adopt["decision_ref"],
-                    claim_ref=claim_ref,
-                    claim_statement=claim_text,
-                    output_ref=bal_ok_ref,
-                    source_ref=raw_a,
+                snap_before_draft = _read_real_evidence_snapshot(
+                    s.conn, s.run_id, as_of_seq=seq_closed, output_ref=bal_ok_ref, claim_ref=claim_ref,
                 )
-                layers_before_draft = object_envelope.project_evidence_layers(s.conn, s.run_id, view=view_closed)
+                ev_copy_a_before = v62_sources.EvidenceQuery.current(s.conn, s.run_id, lead.thread).source(x_copy_a)
                 draft_doc = project_drafts.export_draft(s.conn, s.run_id, x_copy_a, draft_id="step13_copy_a")
                 self.assertEqual(draft_doc["draft_id"], "step13_copy_a")
-                layers_after_draft = object_envelope.project_evidence_layers(s.conn, s.run_id, view=view_closed)
-                self.assertEqual(layers_before_draft, layers_after_draft)
+                seq_after_draft = int(s.conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=?", (s.run_id,)).fetchone()[0])
+                snap_after_draft = _read_real_evidence_snapshot(
+                    s.conn, s.run_id, as_of_seq=seq_after_draft, output_ref=bal_ok_ref, claim_ref=claim_ref,
+                )
+                ev_copy_a_after = v62_sources.EvidenceQuery.current(s.conn, s.run_id, lead.thread).source(x_copy_a)
+                self.assertEqual(snap_before_draft, snap_after_draft)
+                self.assertEqual(ev_copy_a_before, ev_copy_a_after)
                 run1_id = s.run_id
 
             # 7) Launch Study 2 in the EXACT SAME shared state DB (ws/state/gx.db) with fresh material f_c!
@@ -1132,12 +1131,12 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
                 self.assertEqual({r["run_id"] for r in proj_rows}, {run1_id, run2_id})
                 self.assertEqual({r["project_ref"] for r in proj_rows}, {"step13-3dim-proj"})
 
-                # Study 1 has its identifiable claim persisted in the shared DB
-                s1_claims_found = conn_shared.execute(
-                    "SELECT COUNT(*) FROM events WHERE run_id=? AND payload_json LIKE ?",
-                    (run1_id, f"%{claim_text}%"),
-                ).fetchone()[0]
-                self.assertGreaterEqual(s1_claims_found, 1)
+                # Study 1 has its real adopted claim & evidence bindings persisted in the shared DB (via v6_claims API!)
+                s1_claims = v6_claims.current(conn_shared, run1_id)
+                self.assertEqual(len(s1_claims), 1)
+                self.assertEqual(s1_claims[0]["statement"], claim_text)
+                self.assertIn(bal_ok_ref, s1_claims[0]["evidence_refs"])
+                self.assertIsNotNone(v6_claims.read_revision(conn_shared, run1_id, claim_ref))
 
                 # Study 2 CAN discover Study 1's reusable workflow (saved recipe + candidate_only subgraphs)
                 saved_refs = {c["reference"] for c in v6_recipes.cards(conn_shared)}
@@ -1147,16 +1146,16 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
                 self.assertTrue(all(c["card"].get("candidate_only") is True for c in cands_for_s2))
                 self.assertTrue(all(c["source_run"] == run1_id for c in cands_for_s2))
 
-                # Study 2 NEVER inherits Study 1's identifiable claim/conclusion into its own events or 4-layer Judgment!
+                # Study 2 NEVER inherits Study 1's claim via v6_claims.current/read_revision, events, or candidate cards!
+                self.assertEqual(v6_claims.current(conn_shared, run2_id), [])
+                self.assertIsNone(v6_claims.read_revision(conn_shared, run2_id, claim_ref))
                 s2_leak = conn_shared.execute(
                     "SELECT COUNT(*) FROM events WHERE run_id=? AND payload_json LIKE ?",
                     (run2_id, f"%{claim_text}%"),
                 ).fetchone()[0]
                 self.assertEqual(s2_leak, 0)
                 s2_layers = object_envelope.project_evidence_layers(conn_shared, run2_id)
-                self.assertEqual(s2_layers.judgment.claims, [])
                 self.assertEqual(s2_layers.execution.succeeded_count, 0)
-                # Ensure no Study 1 claim text appears in candidate recipe cards visible to Study 2
                 self.assertNotIn(claim_text, json.dumps([c["card"] for c in cands_for_s2]))
             finally:
                 conn_shared.close()

@@ -1715,149 +1715,63 @@ def _project_entry_action(
     cap = row["reference"]
     can_decide = _has_tool("gx_decide_revision")
     can_select = _has_tool("gx_select_capability")
+    installed = row.get("installation_status", "installed") == "installed"
+
+    def _method_action(callable_now: bool, action: str, **extra):
+        return {"plugin_category": plugin_cat, "callable": callable_now, "action": action, **extra}
 
     if scope_info is not None:
         if scope_info["is_banned"](cap):
-            return {
-                "plugin_category": plugin_cat,
-                "callable": False,
-                "action": "unavailable",
-                "reason": "banned",
-            }
+            return _method_action(False, "unavailable", reason="banned")
         if cap in scope_info["disabled"]:
-            return {
-                "plugin_category": plugin_cat,
-                "callable": False,
-                "action": "unavailable",
-                "reason": "explicitly_disabled",
-            }
-        if (
-            cap in scope_info["enabled"]
-            and status == "available"
-            and row.get("execution_granted")
-            and row.get("installation_status", "installed") == "installed"
-        ):
-            if can_decide:
-                return {
-                    "plugin_category": plugin_cat,
-                    "callable": True,
-                    "action": "execute",
-                    "entry_tool": "gx_decide_revision",
-                    "exact_target": {"op": "add_node", "capability": cap},
-                }
-            return {
-                "plugin_category": plugin_cat,
-                "callable": False,
-                "action": "read_only",
-                "reason": _unbound_reason(),
-            }
-        if (
-            cap in scope_info["selectable"]
-            and status == "selectable"
-            and row.get("installation_status", "installed") == "installed"
-        ):
-            if modern and can_decide:
-                return {
-                    "plugin_category": plugin_cat,
-                    "callable": True,
-                    "action": "select_then_execute",
-                    "requires_selection": True,
-                    "atomic_select_via": "gx_decide_revision",
-                    **({"selection_tool": "gx_select_capability"} if can_select else {}),
-                    "entry_tool": "gx_decide_revision",
-                    "exact_target": {"op": "add_node", "capability": cap},
-                }
-            if can_select:
-                return {
-                    "plugin_category": plugin_cat,
-                    "callable": True,
-                    "action": "select_capability_first",
-                    "requires_selection": True,
-                    "entry_tool": "gx_select_capability",
-                    "selection_tool": "gx_select_capability",
-                    "exact_target": {"action": "enable", "method": cap, "revision": scope_info["revision"]},
-                }
-            return {
-                "plugin_category": plugin_cat,
-                "callable": False,
-                "action": "read_only",
-                "reason": _unbound_reason(),
-            }
-        if status == "selectable" and row.get("installation_status", "installed") == "installed":
-            # In scope's explicit method_choices (atomic auto-select is disallowed by authorized_scope).
-            if can_select:
-                return {
-                    "plugin_category": plugin_cat,
-                    "callable": True,
-                    "action": "select_capability_first",
-                    "requires_selection": True,
-                    "entry_tool": "gx_select_capability",
-                    "selection_tool": "gx_select_capability",
-                    "exact_target": {"action": "enable", "method": cap, "revision": scope_info["revision"]},
-                }
-            return {
-                "plugin_category": plugin_cat,
-                "callable": False,
-                "action": "read_only",
-                "reason": _unbound_reason(),
-            }
-        return {
-            "plugin_category": plugin_cat,
-            "callable": False,
-            "action": "unavailable",
-            "reason": "outside_scope",
-        }
+            return _method_action(False, "unavailable", reason="explicitly_disabled")
 
-    # Offline fallback when invoked without a live Run goal / authorized_scope
-    if status == "selectable":
-        if modern and can_decide:
-            return {
-                "plugin_category": plugin_cat,
-                "callable": True,
-                "action": "select_then_execute",
-                "requires_selection": True,
-                "atomic_select_via": "gx_decide_revision",
-                **({"selection_tool": "gx_select_capability"} if can_select else {}),
-                "entry_tool": "gx_decide_revision",
-                "exact_target": {"op": "add_node", "capability": cap},
-            }
-        if can_select:
-            return {
-                "plugin_category": plugin_cat,
-                "callable": True,
-                "action": "select_capability_first",
-                "requires_selection": True,
-                "entry_tool": "gx_select_capability",
-                "selection_tool": "gx_select_capability",
-                "exact_target": {"action": "enable", "method": cap},
-            }
-        return {
-            "plugin_category": plugin_cat,
-            "callable": False,
-            "action": "read_only",
-            "reason": _unbound_reason(),
-        }
-    if status == "available" and row.get("execution_granted") and row.get("installation_status", "installed") == "installed":
+    if (
+        status == "available"
+        and row.get("execution_granted")
+        and installed
+        and (scope_info is None or cap in scope_info["enabled"])
+    ):
         if can_decide:
-            return {
-                "plugin_category": plugin_cat,
-                "callable": True,
-                "action": "execute",
-                "entry_tool": "gx_decide_revision",
-                "exact_target": {"op": "add_node", "capability": cap},
-            }
-        return {
-            "plugin_category": plugin_cat,
-            "callable": False,
-            "action": "read_only",
-            "reason": _unbound_reason(),
-        }
-    return {
-        "plugin_category": plugin_cat,
-        "callable": False,
-        "action": "unavailable",
-        "reason": str(status or "not_granted"),
-    }
+            return _method_action(
+                True,
+                "execute",
+                entry_tool="gx_decide_revision",
+                exact_target={"op": "add_node", "capability": cap},
+            )
+        return _method_action(False, "read_only", reason=_unbound_reason())
+
+    if status == "selectable" and (scope_info is None or installed):
+        allow_atomic = scope_info is None or cap in scope_info["selectable"]
+        if allow_atomic and modern and can_decide:
+            return _method_action(
+                True,
+                "select_then_execute",
+                requires_selection=True,
+                atomic_select_via="gx_decide_revision",
+                **({"selection_tool": "gx_select_capability"} if can_select else {}),
+                entry_tool="gx_decide_revision",
+                exact_target={"op": "add_node", "capability": cap},
+            )
+        if can_select:
+            target = {"action": "enable", "method": cap}
+            if scope_info is not None:
+                target["revision"] = scope_info["revision"]
+            return _method_action(
+                True,
+                "select_capability_first",
+                requires_selection=True,
+                entry_tool="gx_select_capability",
+                selection_tool="gx_select_capability",
+                exact_target=target,
+            )
+        return _method_action(False, "read_only", reason=_unbound_reason())
+
+    return _method_action(
+        False,
+        "unavailable",
+        reason="outside_scope" if scope_info is not None else str(status or "not_granted"),
+    )
 
 
 def _annotate_row_views_and_workflow(

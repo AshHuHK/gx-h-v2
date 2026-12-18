@@ -637,7 +637,7 @@ with tempfile.TemporaryDirectory() as tmp:
         self.assertEqual(len(db_mk - db_pc), 0)
 
         # The two formerly misclassified evaluation cards must NOT get keyword-appended "database"!
-        for eval_cap in ("archival-fab-coverage@1", "archival-peptide-coverage@1"):
+        for eval_cap in ("archival-fab-coverage@2", "archival-peptide-coverage@1"):
             card = next(m for m in snap.methods if m["capability_version"] == eval_cap)
             self.assertEqual(card["views"], ["evaluation"])
             self.assertEqual(card["plugin_category"], "small_module")

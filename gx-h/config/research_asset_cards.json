@@ -39,7 +39,7 @@
       "outputs": [
         "method note"
       ],
-      "related_methods": "derive-record-coverage@1 covers record-coverage methods"
+      "related_methods": "derive-record-coverage@2 and run-record-coverage@1 cover record-coverage methods"
     },
     {
       "reference": "paper-to-agent@legacy",
@@ -60,7 +60,7 @@
       "outputs": [
         "tool specification"
       ],
-      "related_methods": "derive-record-coverage@1 covers record-coverage methods"
+      "related_methods": "derive-record-coverage@2 and run-record-coverage@1 cover record-coverage methods"
     },
     {
       "reference": "reading-package@legacy",

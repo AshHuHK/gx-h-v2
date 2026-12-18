@@ -81,10 +81,6 @@
       "sha256": "cb22fa0ee07e98c1d3bd64d1ea7c990b745aec880455a036cb146403e7f1b4f4"
     },
     {
-      "path": "org.gx.record-method-builder/1.0.0",
-      "sha256": "bd50dc3cce08e0c33689458b06b075b67857f4c4e20ee985fe56f6a5a6ac9eaf"
-    },
-    {
       "path": "org.gx.yeast-enzyme-evidence/1.0.1",
       "sha256": "339353651824251a87d12821b08b664b70745e10c6e0dd4190c0492b05c6a01a"
     },
@@ -471,6 +467,14 @@
     {
       "path": "org.gx.model-protenix/1.5.0",
       "sha256": "84453f9ffb522d4852d93f91797ea882735ea2db1e616ec14a701505237e4e31"
+    },
+    {
+      "path": "org.gx.archival-molecule-qc/1.1.0",
+      "sha256": "d448477ad19bea56045402014e88ee73daa8c47816165e58000bd0da5718d524"
+    },
+    {
+      "path": "org.gx.record-method-builder/1.1.0",
+      "sha256": "c423a781d49832a8c13c762d6574b143d21779638894f4b248d21892649aa734"
     }
   ],
   "archived_methods": {
@@ -507,6 +511,9 @@
     ],
     "org.gx.model-protenix/1.0.0": [
       "protenix-v2-fold@1"
+    ],
+    "org.gx.archival-molecule-qc/1.0.0": [
+      "archival-fab-coverage@1"
     ]
   },
   "archived_plugins": [
@@ -837,6 +844,10 @@
     {
       "path": "org.gx.model-rfdpoly/1.1.0",
       "sha256": "de21261f1d091b11ebb56f6bc5c1c31def79528bd0120b4b16975df7875c2d98"
+    },
+    {
+      "path": "org.gx.record-method-builder/1.0.0",
+      "sha256": "bd50dc3cce08e0c33689458b06b075b67857f4c4e20ee985fe56f6a5a6ac9eaf"
     }
   ],
   "packages": [
@@ -1006,7 +1017,6 @@
         "mapped-structure-agreement@1"
       ],
       "org.gx.archival-molecule-qc@1.0.0": [
-        "archival-fab-coverage@1",
         "archival-peptide-coverage@1"
       ],
       "org.gx.pcna-structure@1.0.0": [
@@ -1018,6 +1028,9 @@
       ],
       "org.gx.natural-food-fold@1.1.0": [
         "natural-food-fold@2"
+      ],
+      "org.gx.archival-molecule-qc@1.1.0": [
+        "archival-fab-coverage@2"
       ]
     },
     "macrocycle_design": {
@@ -1369,7 +1382,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 4,
-    "invalidation_key": "15b0a81d36e0f5473f69b87262abf606374bdfaab224d9cfc7204cf966c5e548",
-    "sha256": "a21ebaa824b10160273278f9120151e19b480b17551ce3efd5f3f1c296917c8d"
+    "invalidation_key": "d05e4203a4a93a755d7235f07b48cac0fd1730706a6424b2001d5c2cfad7c855",
+    "sha256": "a01890a9f0da317a8eb0941534169f7b8d499a4f5ce4a052aea2beda238394c5"
   }
 }

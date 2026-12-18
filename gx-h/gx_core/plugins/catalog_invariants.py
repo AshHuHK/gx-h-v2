@@ -12,6 +12,7 @@ import re
 from typing import Any
 
 from .. import config
+from ..capabilities import contract as cap_contract
 from ..p0 import capability_views, catalog_taxonomy
 from . import loader, static_catalog_index
 from .catalog import Catalog, Pin
@@ -20,6 +21,46 @@ PLUGIN_TAXONOMY_SCHEMA = "gx.plugin_catalog_taxonomy/1"
 VALID_MANIFEST_KINDS = frozenset({"bundle", "workflow", "knowledge", "evaluator", "tool_provider"})
 BUILTIN_COLLECTIONS = frozenset({"public_sources", "public_databases", "cpu_analysis", "archived_structure"})
 LEGACY_ROUTING_SPLIT_KEYS = frozenset({"verified_default_version", "verified_fallback_versions"})
+
+
+class _IndexedRef(str):
+    def __new__(cls, val: str, idx: int):
+        obj = super().__new__(cls, val)
+        obj.input_index = idx
+        return obj
+
+
+def _active_bind_order_problems(loaded_pkg: Any, archived_methods: set[str]) -> list[str]:
+    """Release-time check catching active non-archived bind hooks whose slot order disagrees with the manifest contract."""
+    problems: list[str] = []
+    manifests = {}
+    for ref in loaded_pkg.contributions.capabilities:
+        if isinstance(ref, str) and ref.endswith(".json"):
+            man = (json.loads(loaded_pkg.read_file(ref)) or {}).get("manifest")
+            if isinstance(man, Mapping) and "capability_id" in man and "version" in man:
+                manifests[f"{man['capability_id']}@{man['version']}"] = man
+    prov = f"{loaded_pkg.pin.id}@{loaded_pkg.pin.version}"
+    for cap_ver, gm in sorted((loaded_pkg.contributions.goal_methods or {}).items()):
+        man = None if (cap_ver in archived_methods or getattr(gm, "bind", None) is None) else manifests.get(cap_ver)
+        if not man:
+            continue
+        slots = [s.role for s in cap_contract.compile_contract(man, capability_version=cap_ver).fixed_slots if not s.authorized_lookup]
+        if len(slots) < 2:
+            continue
+        dummy = [_IndexedRef(f"gxa_probe_{i}_{r}", i) for i, r in enumerate(slots)]
+        selected: dict[str, Any] = {}
+        probe = type("_P", (), {"inputs": dummy, "selected_slots": selected, "bind_slots": lambda self, p: selected.update({r: dummy[i] for r, i in p.items()}) or dict(selected)})()
+        bound: Mapping[str, Any] | None = None
+        try:
+            res = gm.bind(probe, cap_ver, dummy, {})
+            cand = res[0] if isinstance(res, tuple) else res
+            bound = cand if isinstance(cand, Mapping) else None
+        except Exception:
+            bound = selected or None
+        for role, val in (bound or {}).items():
+            if role in slots and getattr(val, "input_index", None) not in (None, slots.index(role)):
+                problems.append(f"{prov} ({cap_ver}): bind() slot order mismatch for role {role!r} (manifest {slots.index(role)}, bind {val.input_index})")
+    return problems
 
 
 def _declared_capability_refs(loaded_pkg: Any) -> set[str]:
@@ -291,8 +332,9 @@ def release_catalog_report(
             )
             if is_strict:
                 checked_strict_pkgs.append(rel_path)
-            # Validate raw taxonomy + kind invariants for every active package
+            # Validate raw taxonomy + kind + active bind-slot order invariants for every active package
             problems.extend(package_taxonomy_problems(loaded, strict_method_keys=is_strict))
+            problems.extend(_active_bind_order_problems(loaded, arch_set))
             if not is_strict:
                 advisories.extend(package_taxonomy_warnings(loaded))
 

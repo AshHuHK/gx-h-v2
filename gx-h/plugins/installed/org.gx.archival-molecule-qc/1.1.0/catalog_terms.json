@@ -1,0 +1,29 @@
+{
+  "archival-fab-coverage@2": {
+    "names": {
+      "en": "Deposited Fab CDR coverage",
+      "zh-Hant": "抗體片段互補決定區座標覆蓋",
+      "zh-Hans": "抗体片段互补决定区坐标覆盖"
+    },
+    "aliases": [
+      "抗體",
+      "抗体",
+      "抗原結合片段",
+      "抗原结合片段",
+      "重鏈",
+      "轻链",
+      "輕鏈",
+      "重轻链",
+      "互補決定區",
+      "互补决定区",
+      "座標覆蓋",
+      "坐标覆盖",
+      "antibody",
+      "Fab",
+      "CDR",
+      "IMGT",
+      "heavy chain",
+      "light chain"
+    ]
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "derive-record-coverage@2": {
+    "names": {
+      "en": "Build a calibrated record-coverage specification",
+      "zh-Hant": "依來源校準條目覆蓋規格",
+      "zh-Hans": "依来源校准条目覆盖规格"
+    },
+    "aliases": [
+      "條目覆蓋",
+      "条目覆盖",
+      "建立方法",
+      "建立工具",
+      "record coverage",
+      "record coverage specification"
+    ]
+  },
+  "run-record-coverage@1": {
+    "names": {
+      "en": "Execute calibrated record-coverage analysis",
+      "zh-Hant": "執行校準後條目覆蓋分析",
+      "zh-Hans": "执行校准后条目覆盖分析"
+    },
+    "aliases": [
+      "條目覆蓋執行",
+      "条目覆盖执行",
+      "run record coverage",
+      "record coverage",
+      "evidence coverage"
+    ]
+  }
+}

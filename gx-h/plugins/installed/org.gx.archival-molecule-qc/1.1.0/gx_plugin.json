@@ -1,0 +1,26 @@
+{
+  "id": "org.gx.archival-molecule-qc",
+  "version": "1.1.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "archived_structure",
+    "gx_catalog_terms": "catalog_terms.json"
+  },
+  "extensions": [
+    {
+      "id": "archival-fab-coverage",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "archival-molecule-quality-control",
+      "contract": "goal_method",
+      "version": "1.1"
+    }
+  ],
+  "description": "Measure documented IMGT CDR coordinate coverage in paired archived Fab structures with declarative named input binding."
+}

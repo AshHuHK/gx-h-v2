@@ -7977,6 +7977,41 @@
         ],
         "id": "macrocycle-design-playbook@2.3.0"
       }
+    },
+    {
+      "capability_version": "archival-fab-coverage@2",
+      "provider": "org.gx.archival-molecule-qc@1.1.0",
+      "portable_sha256": "23b6167e577b6be8fe55f6fbdeb1cb6c1e7be20ceb3debd8babc4f94a97cb845",
+      "provider_sha256": "d448477ad19bea56045402014e88ee73daa8c47816165e58000bd0da5718d524",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "structure_qc",
+        "calibration"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "deposited_structure_qc",
+          "task_zh": "实验结构质控与校准"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "deposited_structure"
+      ],
+      "produces": {
+        "entity_type": "structure_qc_report"
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_structure"
+      }
     }
   ]
 }

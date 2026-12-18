@@ -13,7 +13,7 @@ class ArchivedAnalysis(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, Scenario(Path(directory), spec_updates=policy) as case:
             for index, (ref, inputs, filename) in enumerate([
                 ("archival-peptide-coverage@1", ["structure"], "peptide-qc.json"),
-                ("archival-fab-coverage@1", ["numbering","structure"], "fab_coverage.json")
+                ("archival-fab-coverage@2", ["structure", "numbering"], "fab_coverage.json")
             ]):
                 card = case.call(case.lead, "gx_query_catalog", {"kind":"method", "reference":ref}, "read-"+str(index))
                 self.assertEqual(card["spec"]["inputs"], inputs)

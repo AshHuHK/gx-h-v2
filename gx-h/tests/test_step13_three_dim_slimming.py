@@ -38,21 +38,26 @@ for _p in (str(_REPO_ROOT), str(_GX_H_ROOT)):
 
 from acceptance.harness_refactor.modules.research_study import ResearchStudy
 from acceptance.v62a.interleavings_fixture import draft
+from gx_core import contracts
 from gx_core.domain import clock, ids
 from gx_core.errors import SchemaInvalid, ScopeDenied
 from gx_core.p0 import (
     capability_summary,
     catalog_index,
     derived_handoff,
+    harness_policy,
     object_envelope,
     prerequisites,
     project_drafts,
     python_transform,
+    roots,
+    v6_delegation,
     v6_native,
     v6_recipes,
     v62_lead,
     v62_native,
     v62_sources,
+    v621_policy,
     v624_operations,
 )
 from gx_core.persistence import store
@@ -61,6 +66,10 @@ from gx_core.plugins import goal as goal_plugins
 # Captured directly from unmodified gx/repo@07925a31a2ab3295d0f97c46914b80e04634d3ad
 PRE_REFACTOR_5040_SORTED_SHA256 = "25bca90054dd59bccb662fe3b519c8c8caa8ef62038b86ec4682b82187ab0c50"
 PRE_REFACTOR_5040_ORDERED_SHA256 = "e5b80178694bc2fdde49612a9bb931e76e0a9c47fcd0623713aa135e98625270"
+PRE_COMMIT_D_OAUTH_STRUCT_SHA256 = "c462bf1c588912f993e8011bef81d140cd82793e390377f6e11b8affc0f39a54"
+PRE_COMMIT_D_KIMI_STRUCT_SHA256 = "881bf16c45229f0c539add469e3cb975a176c83be194b15d742b9b6e25f596a0"
+PRE_COMMIT_D_OAUTH_CANON_BYTES = 41251
+PRE_COMMIT_D_KIMI_CANON_BYTES = 41976
 METER_CAP = "meter-telemetry-ingest@1"
 
 
@@ -724,6 +733,73 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
                         (s2.run_id,),
                     ).fetchone()[0]
                     self.assertEqual(s2_claims, 0)
+
+    def test_05_commit_d_tool_descriptions_structure_invariance_and_savings(self):
+        """Commit D: description-only slimming keeps OAuth & Kimi tool structure 100% identical while saving >1 KB."""
+
+        def _strip_desc(obj):
+            if isinstance(obj, dict):
+                return {k: _strip_desc(v) for k, v in obj.items() if k != "description"}
+            if isinstance(obj, list):
+                return [_strip_desc(x) for x in obj]
+            return obj
+
+        brief = {
+            "scope": "run",
+            "harness_policy": harness_policy.VERSION,
+            "evidence_policy": v621_policy.VERSION,
+            "research_evidence_version": "6.2",
+            "working_plan_policy": "gx.working_plan/1",
+            "catalog_policy": "gx.catalog/1",
+            "research_effort": "deep",
+            "module_catalog_available": True,
+            "ad_hoc_delegation": True,
+            "explicit_module_calls": True,
+            "module_templates": ["data_inventory@1", "hypothesis_space@1", "discriminating_experiment@1"],
+            "source_tools": list(v62_native.SOURCE_TOOLS),
+        }
+        base_specs = list(v6_native.tool_specs(roots.WORKER_TOOLS, brief))
+        present = {t["name"] for t in base_specs}
+        for extra in (
+            v6_delegation.TOOL,
+            contracts.native_goal_tool_spec("gx_select_capability"),
+            contracts.native_goal_tool_spec(v6_recipes.WATCH),
+            v6_native._save_recipe_tool(brief),
+            v6_native._instantiate_tool(brief),
+        ):
+            if extra["name"] not in present:
+                base_specs.append(extra)
+                present.add(extra["name"])
+
+        kimi_specs = [
+            v6_native._open_tool_with_seat(t) if t["name"] == v62_native.OPEN else t
+            for t in base_specs
+        ]
+
+        for label, sp, expected_sha, old_bytes in (
+            ("oauth", base_specs, PRE_COMMIT_D_OAUTH_STRUCT_SHA256, PRE_COMMIT_D_OAUTH_CANON_BYTES),
+            ("kimi_seated", kimi_specs, PRE_COMMIT_D_KIMI_STRUCT_SHA256, PRE_COMMIT_D_KIMI_CANON_BYTES),
+        ):
+            self.assertEqual(len(sp), 21, label)
+            struct_bytes = json.dumps(_strip_desc(sp), sort_keys=False, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            self.assertEqual(hashlib.sha256(struct_bytes).hexdigest(), expected_sha, f"{label} structural drift")
+            canon_bytes = len(json.dumps(sp, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+            self.assertGreaterEqual(old_bytes - canon_bytes, 1000, f"{label} expected >=1 KB canonical savings")
+
+        # Verify all critical semantic cues survive prose deduplication
+        by_name = {t["name"]: t for t in base_specs}
+        for cue in ("endpoint_offset=0", "next_endpoint_offset", "endpoint_view='compact'", "metric_common", "undelivered"):
+            self.assertIn(cue, by_name["gx_read_artifact"]["description"])
+        for cue in ("before_topic_event", "snapshot_head_seq", "refresh_topics=true"):
+            self.assertIn(cue, by_name["gx_task_context"]["description"])
+        self.assertIn("{{material_scope}}", by_name["gx_stage_claim"]["inputSchema"]["properties"]["scope"]["description"])
+        for cue in ("previous_claim_ref", "decision.evidence_refs", "claim_refs"):
+            self.assertIn(cue, by_name["gx_stage_claim"]["description"])
+        for cue in ("delivery_completed", "report_received", "output_ref"):
+            self.assertIn(cue, by_name["gx_stage_claim"]["inputSchema"]["properties"]["evidence_check"]["description"])
+        for cue in ("{question, expected_output, input_refs}", "ad_hoc@1", "zero quotas"):
+            self.assertIn(cue, by_name["gx_open_module"]["description"])
+        self.assertIn("explicit 0", by_name["gx_open_module"]["inputSchema"]["properties"]["sub_budget"]["properties"]["api_calls"]["description"])
 
 
 if __name__ == "__main__":

@@ -43,11 +43,8 @@ def evidence_tool(name, version):
             schema = spec["inputSchema"]
             schema["required"].remove("scope")
             schema["properties"]["scope"]["description"] = (
-                "With a predicted method, omit scope or use {{material_scope}} to bind the common verified "
-                "acquisition applicability of the originals in prediction.data_refs. Method settings and data "
-                "references separately bind the measurement. Preserve scientific descriptions in statement and "
-                "limitations. Supply scope for a different population, additional eligibility requirements, "
-                "or a claim without a predicted method.")
+                "With a predicted method, omit or pass {{material_scope}} to bind common acquisition scope of "
+                "prediction.data_refs (keep details in statement/limitations). Supply explicitly otherwise.")
         return spec
     spec = contracts.native_goal_tool_spec(name)
     spec = deepcopy(spec)
@@ -484,19 +481,17 @@ def open_tool(brief):
     fields["question"] = {
         "type": "string",
         "minLength": 1,
-        "description": "Minimalist delegation question (maps to focus). Use with expected_output and input_refs.",
+        "description": "Delegation question (maps to focus).",
     }
     fields["expected_output"] = {
         "type": "string",
         "minLength": 1,
-        "description": "Minimalist expected deliverable (maps to expected_delivery). Use with question and input_refs.",
+        "description": "Expected deliverable (maps to expected_delivery).",
     }
     minimal_hint = (
-        " Minimal 3-field call: {question, expected_output, input_refs} — opens an ad_hoc@1 custom seat when "
-        "ad_hoc delegation is enabled (or the sole granted module otherwise), deriving round, deterministic "
-        "operation_key, and working sub_budget while reserving Run Lead closeout headroom. To open a named "
-        "catalog module (e.g. data_inventory or method_workflow_survey), pass module_id (module_version "
-        "auto-resolves when unique in this Run's grant). Full explicit calls and explicit zero quotas remain supported."
+        " Minimal call: {question, expected_output, input_refs} (opens ad_hoc@1 when enabled, else sole granted "
+        "module; derives round/operation_key/sub_budget). Named catalog modules resolve unique module_version; "
+        "explicit calls and zero quotas remain supported."
     )
     if not harness_policy.enabled(brief):
         return {
@@ -507,27 +502,25 @@ def open_tool(brief):
     if brief.get("explicit_module_calls"):
         fields["sub_budget"] = {**fields["sub_budget"], "properties": {
             "api_calls": {"type": "integer", "minimum": 0, "description":
-                "Set the number of native researcher turns. Explicit zero requests a GX handback "
-                "with no researcher turn. A deterministic Job can run via add_node with zero model calls."}},
-            "description": "Include an explicit api_calls allocation in this module's resource ceilings."}
+                "Native researcher turns; explicit 0 hands back with no turn (deterministic Jobs run via add_node)."}},
+            "description": "Explicit api_calls ceiling for this module."}
     if brief.get("ad_hoc_delegation"):
         fields["module_id"] = {**fields["module_id"], "description":
-            "Installed module identity, or ad_hoc for a researcher with this focus and delivery (version 1)."}
+            "Installed module_id, or 'ad_hoc' (version 1) for custom."}
     fields.update(
-        researcher={"type": "string", "minLength": 1, "description": "Responsible researcher or role for this assignment."},
-        deliverable_stage={"type": "string", "minLength": 1, "description": "Deliverable stage owned by this sub-Lead (e.g. design, compute, evaluation, review, or another declared stage)."},
-        consultation_kind={"enum": ["consultation", "critical_dependency"], "description": "Set 'consultation' from Run Lead (L0, zero-nesting without a shell L1) or Stage Lead (L1 -> L2) for a zero-GPU lightweight short-answer lookup whose ordinary completion delivers inline and does not block Run closeout."},
+        researcher={"type": "string", "minLength": 1, "description": "Responsible role/researcher."},
+        deliverable_stage={"type": "string", "minLength": 1, "description": "Stage owned by sub-Lead (e.g. design/compute/eval)."},
+        consultation_kind={"enum": ["consultation", "critical_dependency"], "description": "'consultation' (L0 or L1->L2): zero-GPU inline lookup that does not block closeout; else 'critical_dependency'."},
         method_choices={"type": "array", "uniqueItems": True, "items": {"type":"string", "minLength":1},
-                        "description":"Optional ceiling on the methods this instance may select. Inherits its eligible choices when omitted."},
-        communication={"enum":["shared", "isolated"], "description":"Use isolated for a blind assessment without peer messages."},
-        route_intent={"type":"string", "minLength":1, "description":"Existing open route intent this assignment serves."},
+                        "description":"Optional selectable method ceiling (inherits if omitted)."},
+        communication={"enum":["shared", "isolated"], "description":"'isolated' blocks peer messages (blind)."},
+        route_intent={"type":"string", "minLength":1, "description":"Open route intent served."},
         predecessor_module_instance_id={"type": "string", "minLength": 1,
-                                        "description": "Optional finalized predecessor module_instance_id to inherit report context and same-pool affinity."},
+                                        "description": "Finalized predecessor ID to inherit report/pool affinity."},
         budget_estimates={"type": "object", "additionalProperties": {"type": "number", "minimum": 0},
-                          "description": "Optional non-binding compute estimates; omit sub_budget compute lines to reserve on-demand from the Run root pool."})
+                          "description": "Non-binding compute estimates; omit to draw from Run pool."})
     description = spec["description"] + minimal_hint + (
-        " You can commission a researcher with module_id ad_hoc, module_version 1, your own focus, "
-        "expected_delivery and sub_budget. capabilities may be empty; the researcher can select their own eligible methods."
+        " With ad_hoc@1, capabilities may be empty so the researcher selects eligible methods."
         if brief.get("ad_hoc_delegation") else "")
     return {**spec, "description": description, "inputSchema": {**spec["inputSchema"], "required": ["input_refs"], "properties": fields}}
 

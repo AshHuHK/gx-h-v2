@@ -30,9 +30,8 @@ REQUIRED = tuple(tool_spec()["inputSchema"]["required"])
 
 
 EVIDENCE_CHECK = {
-    "description": ("Optional factual grade. A body-method check cites its original and paragraph read receipt. "
-                    "A model execution cites its actual named prediction. A model evaluation also cites "
-                    "the comparison output and observed reference. Scientific direction is graded separately."),
+    "description": ("Optional factual grade: body_method_checked cites original+receipt; model_executed cites "
+                    "named prediction; model_evaluation_checked adds comparison+reference. Direction graded separately."),
     "type": "object",
     "additionalProperties": False,
     "required": ["grade", "source_ref"],
@@ -48,9 +47,8 @@ def evidence_check_spec(current=False):
         return EVIDENCE_CHECK
     fields = EVIDENCE_CHECK["properties"]
     return {**EVIDENCE_CHECK, "description": EVIDENCE_CHECK["description"] +
-            " delivery_completed cites a commissioned report and the actual named outputs of its required "
-            "ports. Without a named output or a committed port this attests only report_received. For a "
-            "specific output include output_ref. Prediction or evaluation requires its own Job grade.",
+            " delivery_completed cites report + required port outputs (else report_received); pass output_ref "
+            "for a specific output. Predictions/evals need their own Job grade.",
             "properties": {**fields, "grade":{"enum":[*fields["grade"]["enum"], "delivery_completed"]},
                            "module_instance_id":fields["source_ref"], "output_ref":fields["source_ref"]}}
 

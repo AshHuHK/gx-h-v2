@@ -661,10 +661,8 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
                 tool["inputSchema"]["properties"]["endpoint_offset"] = {"type":"integer", "minimum":0}
                 tool["inputSchema"]["properties"]["endpoint_view"] = {"type":"string", "enum":["compact"]}
                 tool["description"] += (
-                    " For verified endpoints pass endpoint_offset=0 and follow next_endpoint_offset. Cite source ref#key."
-                    " Default rows may be rounded and omit details. For exact values add endpoint_view='compact'"
-                    " on each page. Merge metric_common with metric_parts[i] for endpoint_rows[i]."
-                    " A gap is undelivered. Leave it unresolved and explicitly request the next offset if needed.")
+                    " Verified endpoints: pass endpoint_offset=0, follow next_endpoint_offset, cite ref#key; add "
+                    "endpoint_view='compact' for exact unrounded rows (merge metric_common+metric_parts[i]). Gaps are undelivered.")
     if brief and v62_native.module_scope(brief):
         decision = _legacy_goal_tools()[0]
         if brief.get("evidence_policy") == v621_policy.VERSION:
@@ -687,9 +685,8 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
         context = next((spec for spec in catalog if spec["name"] == "gx_task_context"),None)
         if context:
             context["description"] += (
-                " Read the current peer findings, including folded forwards and original sources. "
-                "For earlier findings pass before_topic_event with snapshot_head_seq from the prior page token "
-                "(optionally research_topic); pass refresh_topics=true to start a fresh snapshot page."
+                " Reads peer findings (folded forwards + originals). For earlier pages pass before_topic_event + "
+                "snapshot_head_seq (opt. research_topic); refresh_topics=true resets."
             )
             context["inputSchema"]["properties"].update(
                 before_topic_event={"type": "integer", "minimum": 1},
@@ -705,9 +702,9 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
         claim = deepcopy(claim)
         if brief.get("scope") == "run" and harness_policy.named_method_inputs(brief):
             claim["description"] = (
-                "Read and cite originals and new analysis. Derived work alone cannot establish formal support. "
-                "Put exploratory values in tables or rationale, rules in criteria. Revise via previous_claim_ref. "
-                "Adopt via decision.evidence_refs with grounds and claim_ref, or close with claim_refs and evidence_refs.")
+                "Cite originals and new analysis (derived work alone cannot establish formal support). "
+                "Exploratory values in rationale/tables, rules in criteria. Revise via previous_claim_ref; "
+                "adopt via decision.evidence_refs+claim_ref or close with claim_refs+evidence_refs.")
         claim["inputSchema"]["properties"]["evidence_check"] = v6_claims.evidence_check_spec(
             brief.get("harness_policy") == harness_policy.VERSION)
     catalog.extend((_research_decision_tool(decision, brief), claim))

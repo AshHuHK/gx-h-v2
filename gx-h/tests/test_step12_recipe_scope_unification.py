@@ -982,9 +982,9 @@ class TestStep12RecipeScopeUnification(unittest.TestCase):
                 )
                 nid0 = d0["aliases"]["local:n0"]
                 self.assertEqual(s.settle(nid0)["status"], "SUCCEEDED")
-                lead_frozen = s.next_actor("run")
+                lead_saver = s.next_actor("run")
                 saved = s.call(
-                    lead_frozen,
+                    lead_saver,
                     v6_recipes.SAVE,
                     {
                         "recipe_id": "mod-rec", "version": "1", "title": "Mod test recipe",
@@ -994,6 +994,24 @@ class TestStep12RecipeScopeUnification(unittest.TestCase):
                     },
                     "save-m",
                 )
+                # End the SAVE turn and bind a fresh Lead whose frozen tool_names_json genuinely includes gx_instantiate_recipe!
+                s.call(lead_saver, v6_native.DECIDE, {"decision": draft(_make_branch("b_post_save_m"))}, "d-post-save-m")
+                lead_frozen = s.next_actor("run")
+                frozen_tools = json.loads(s.roots._binding(lead_frozen.thread)["tool_names_json"])
+                self.assertIn(v6_recipes.INSTANTIATE, frozen_tools)
+
+                # Positive control on lead_frozen with valid visible material BEFORE opening M1 / testing x_mod:
+                ctrl_inst = s.call(
+                    lead_frozen,
+                    v6_recipes.INSTANTIATE,
+                    {
+                        "recipe": saved["reference"], "digest": saved["digest"],
+                        "branch": "local:b_mod_ctrl", "prefix": "pmodctrl",
+                        "inputs": {"raw_telemetry": s.materials[0]},
+                    },
+                    "lead-inst-ctrl",
+                )
+                self.assertEqual(len(ctrl_inst["ops"]), 1)
 
                 # Open module M1 (produces transform + releases report AFTER lead_frozen's cursor) and M2 (guidance)
                 m1_open = s.call(
@@ -1049,17 +1067,20 @@ class TestStep12RecipeScopeUnification(unittest.TestCase):
                         {"inputs": [x_mod], "code": _transform_telemetry_code(scale=1.0), "output_filename": "launder.json"},
                         "lead-launder-denied",
                     )
-                with self.assertRaises(ScopeDenied):
-                    s.call(
-                        lead_frozen,
-                        v6_recipes.INSTANTIATE,
-                        {
-                            "recipe": saved["reference"], "digest": saved["digest"],
-                            "branch": "local:b_mod_deny", "prefix": "pmodd",
-                            "inputs": {"raw_telemetry": x_mod},
-                        },
-                        "lead-inst-denied",
-                    )
+                with patch.object(v6_recipes, "authorize", wraps=v6_recipes.authorize) as auth_spy:
+                    with self.assertRaises(ScopeDenied) as inst_deny_err:
+                        s.call(
+                            lead_frozen,
+                            v6_recipes.INSTANTIATE,
+                            {
+                                "recipe": saved["reference"], "digest": saved["digest"],
+                                "branch": "local:b_mod_deny", "prefix": "pmodd",
+                                "inputs": {"raw_telemetry": x_mod},
+                            },
+                            "lead-inst-denied",
+                        )
+                self.assertGreaterEqual(auth_spy.call_count, 1, "Must enter v6_recipes.authorize rather than failing on tool grant")
+                self.assertIn("Recipe inputs must be visible", str(inst_deny_err.exception))
                 with self.assertRaises(ScopeDenied):
                     s.call(
                         lead_frozen,
@@ -1132,6 +1153,7 @@ class TestStep12RecipeScopeUnification(unittest.TestCase):
                 )
 
                 # Part B (Codex R02 §1): Module-side _allowed_input_refs with operation_receipts counterexample!
+                # Open M3 BEFORE lead_next consumes its turn with DECIDE below.
                 m3_open = s.call(
                     lead_next,
                     v62_native.OPEN,
@@ -1145,6 +1167,25 @@ class TestStep12RecipeScopeUnification(unittest.TestCase):
                     },
                     "open-m3",
                 )
+                # Complete the 4th refreshed Lead gate (DECIDE) with inst_after["ops"] and verify adopted node binds x_mod!
+                dec_after = s.call(
+                    lead_next,
+                    v6_native.DECIDE,
+                    {
+                        "decision": {
+                            "rationale": "Adopt refreshed module transform via instantiated recipe ops.",
+                            "evidence_refs": [s.materials[0], x_mod],
+                            "ops": [_make_branch("b_mod_ok"), *inst_after["ops"]],
+                        }
+                    },
+                    "lead-dec-ok",
+                )
+                nid_after = dec_after["aliases"][inst_after["ops"][0]["node"]]
+                adopted_spec = json.loads(
+                    s.conn.execute("SELECT spec_json FROM v6_nodes WHERE node_id=?", (nid_after,)).fetchone()[0]
+                )
+                self.assertIn(x_mod, adopted_spec["inputs"])
+                self.assertEqual(s.settle(nid_after)["status"], "SUCCEEDED")
                 m3 = s.bind(m3_open["task_id"])
                 m3_mid = m3_open["module_instance_id"]
                 m3_row = s.roots._binding(m3.thread)
@@ -1506,6 +1547,28 @@ class TestStep12RecipeScopeUnification(unittest.TestCase):
                             f"rep-r-{tag}",
                         )
                     self.assertEqual(e3.exception.details.get("reason"), "derived_origin_retracted")
+                    with self.assertRaises(ScopeDenied) as e4:
+                        s.call(
+                            lead_r,
+                            v6_native.DECIDE,
+                            {
+                                "decision": {
+                                    "rationale": f"Pre-prepare retracted decide ({tag})",
+                                    "evidence_refs": [s.materials[1]],
+                                    "ops": [
+                                        _make_branch(f"b_rd_{tag}"),
+                                        {
+                                            "op": "add_node", "branch": f"local:b_rd_{tag}", "node": f"local:n_rd_{tag}",
+                                            "capability": METER_CAP,
+                                            "inputs": [{"role": "raw_telemetry", "ref": bad_ref}],
+                                            "parameters": {}, "question": "Should refuse pre-prepare",
+                                        },
+                                    ],
+                                }
+                            },
+                            f"dec-r-{tag}",
+                        )
+                    self.assertEqual(e4.exception.details.get("reason"), "derived_origin_retracted")
 
                 # Unrelated valid transform x_valid in the EXACT SAME task is NOT poisoned!
                 inst_ok = s.call(
@@ -1767,17 +1830,13 @@ class TestStep12RecipeScopeUnification(unittest.TestCase):
                         self.assertEqual(nrow["status"], "FAILED", f"{nid_bad} should FAIL after parent retraction")
                         self.assertIsNone(nrow["job_id"], f"{nid_bad} must NOT submit a Job")
                         inc = s.conn.execute(
-                            "SELECT failure_code FROM p0_fault_incidents WHERE run_id=? AND (first_node_id=? OR latest_node_id=?) ORDER BY rowid DESC LIMIT 1",
-                            (s.run_id, nid_bad, nid_bad),
+                            "SELECT failure_code FROM p0_fault_incidents i WHERE i.run_id=? "
+                            "AND EXISTS (SELECT 1 FROM json_each(i.affected_node_ids_json) a WHERE a.value=?) "
+                            "ORDER BY i.rowid DESC LIMIT 1",
+                            (s.run_id, nid_bad),
                         ).fetchone()
-                        if inc is not None:
-                            self.assertEqual(inc[0], "derived_origin_retracted")
-                        else:
-                            ev = s.conn.execute(
-                                "SELECT reason FROM events WHERE run_id=? AND subject_id=? AND kind='v6.node.settled' ORDER BY event_id DESC LIMIT 1",
-                                (s.run_id, nid_bad),
-                            ).fetchone()
-                            self.assertIn("retracted", (ev[0] or "").lower())
+                        self.assertIsNotNone(inc, f"Missing p0_fault_incidents record for {nid_bad}")
+                        self.assertEqual(inc[0], "derived_origin_retracted")
 
         # Part B (Codex R03): evidence_gate.source_ref retraction BEFORE v62_evidence.require_ready
         # (covers BOTH condition-true & condition-false branches + valid un-retracted control + unrelated node!)
@@ -1889,11 +1948,13 @@ class TestStep12RecipeScopeUnification(unittest.TestCase):
                             self.assertEqual(nr["status"], "FAILED")
                             self.assertIsNone(nr["job_id"])
                             inc = s.conn.execute(
-                                "SELECT failure_code FROM p0_fault_incidents WHERE run_id=? AND (first_node_id=? OR latest_node_id=?) ORDER BY rowid DESC LIMIT 1",
-                                (s.run_id, nid_g, nid_g),
+                                "SELECT failure_code FROM p0_fault_incidents i WHERE i.run_id=? "
+                                "AND EXISTS (SELECT 1 FROM json_each(i.affected_node_ids_json) a WHERE a.value=?) "
+                                "ORDER BY i.rowid DESC LIMIT 1",
+                                (s.run_id, nid_g),
                             ).fetchone()
-                            if inc is not None:
-                                self.assertEqual(inc[0], "derived_origin_retracted")
+                            self.assertIsNotNone(inc, f"Missing p0_fault_incidents record for {nid_g}")
+                            self.assertEqual(inc[0], "derived_origin_retracted")
                         self.assertEqual(s.settle(n_other)["status"], "SUCCEEDED")
                     else:
                         self.assertEqual(s.settle(n_true)["status"], "SUCCEEDED")

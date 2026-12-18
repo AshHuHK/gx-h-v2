@@ -35,7 +35,7 @@ from ..domain import clock, ids
 from ..errors import SchemaInvalid
 from ..jobs.service import JobService
 from ..persistence import store
-from . import atomic_select, budget_pool, catalog_index, python_transform
+from . import atomic_select, budget_pool, catalog_index, python_transform, v624_operations
 
 EVENT_MISSING = "v625.prerequisite.missing"
 EVENT_BLOCKED = "v625.prerequisite.blocked"
@@ -82,25 +82,7 @@ _OP_ALIASES = {
     "close": "close_run",
 }
 
-_ADD_NODE_FIELD_ALIASES = {
-    "capability_id": "capability",
-    "method": "capability",
-    "method_id": "capability",
-    "tool": "capability",
-    "params": "parameters",
-    "args": "parameters",
-    "arguments": "parameters",
-    "input_refs": "inputs",
-    "input_artifacts": "inputs",
-    "input": "inputs",
-    "files": "inputs",
-    "branch_id": "branch",
-    "node_id": "node",
-    "deps": "depends_on",
-    "dependencies": "depends_on",
-    "scientific_question": "question",
-    "purpose": "question",
-}
+_ADD_NODE_FIELD_ALIASES = v624_operations.ADD_NODE_FIELD_ALIASES
 
 _INLINE_DATA_FIELDS = frozenset({
     "data", "payload", "inline_inputs", "input_data", "input_values", "request", "body", "content",

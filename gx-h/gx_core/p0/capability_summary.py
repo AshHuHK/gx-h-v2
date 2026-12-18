@@ -303,19 +303,6 @@ def _goal_text(brief: dict[str, Any], *, focus_text: str = "") -> str:
     return " ".join(p for p in parts if p)
 
 
-def _goal_words(brief: dict[str, Any], *, focus_text: str = "") -> tuple[str, ...]:
-    avail = []
-    if isinstance(brief.get("catalog_discovery"), dict):
-        avail.extend(brief["catalog_discovery"].get("available_inputs") or ())
-    if not avail:
-        avail.extend(brief.get("materials") or ())
-    ctx = {
-        "question": _goal_text(brief, focus_text=focus_text),
-        "available_inputs": avail,
-    }
-    return tuple(catalog_index._context_words(ctx))
-
-
 def normalize_visible_materials(brief: dict[str, Any]) -> list[dict[str, Any]]:
     """Purely normalize & deduplicate visible materials from in-memory brief fields."""
     raw_items: list[dict[str, Any]] = []

@@ -3,6 +3,7 @@ from collections import Counter
 from copy import deepcopy
 import json
 import re
+from types import MappingProxyType
 
 from .. import config
 from ..capabilities import manifest, registry
@@ -65,7 +66,7 @@ _OP_NAME_ALIASES = {
     "close-run": "close_run",
 }
 
-_ADD_NODE_FIELD_ALIASES = {
+ADD_NODE_FIELD_ALIASES = MappingProxyType({
     "capability_id": "capability",
     "method": "capability",
     "method_id": "capability",
@@ -83,7 +84,8 @@ _ADD_NODE_FIELD_ALIASES = {
     "dependencies": "depends_on",
     "scientific_question": "question",
     "purpose": "question",
-}
+})
+_ADD_NODE_FIELD_ALIASES = ADD_NODE_FIELD_ALIASES
 
 _OTHER_OP_FIELD_ALIASES = {
     "open_branch": {"branch_id": "branch"},

@@ -2180,7 +2180,9 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 **({"installation_status": row["installation_status"],
                     "environment_readiness": env_readiness,
                     "input_coverage": _input_status(row, materials, facts, allow_dynamic_validator=allow_dyn_detail)}
-                   if row["kind"] == "method" else {}),
+                   if row["kind"] == "method" else
+                   {"input_coverage": _input_status(row, materials, facts, allow_dynamic_validator=False)}
+                   if row["kind"] == "recipe" else {}),
                 **({"dispatch_example": dispatch_example} if dispatch_example is not None else {}),
                 **({"dispatch_preview": dispatch_preview} if dispatch_preview is not None else {}),
                 **({"rsi_hints": rsi_hints} if rsi_hints else {}),

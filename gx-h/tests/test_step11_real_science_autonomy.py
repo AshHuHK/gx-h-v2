@@ -78,15 +78,42 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _installed_plugins_snapshot() -> tuple[str, str, list[str]]:
-    wp_sha = _sha256_file(config.CONFIG_DIR / "workflow_packages.json")
-    idx_sha = _sha256_file(config.CONFIG_DIR / "static_catalog_index.json")
-    entries = sorted(
-        str(p.relative_to(config.HARNESS_ROOT / "plugins" / "installed"))
-        for p in (config.HARNESS_ROOT / "plugins" / "installed").glob("*/*")
-        if p.is_dir()
-    )
-    return wp_sha, idx_sha, entries
+def _installed_plugins_snapshot() -> dict[str, str]:
+    """Hash EVERY file under plugins/installed/ plus workflow_packages.json & static_catalog_index.json."""
+    snap: dict[str, str] = {}
+    root = config.HARNESS_ROOT / "plugins" / "installed"
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            snap[str(p.relative_to(config.HARNESS_ROOT))] = _sha256_file(p)
+    for rel in ("config/workflow_packages.json", "config/static_catalog_index.json"):
+        snap[rel] = _sha256_file(config.HARNESS_ROOT / rel)
+    return snap
+
+
+def _make_preretirement_config_copy(dst_dir: Path) -> Path:
+    """Create a temporary pre-retirement copy of gx-h/config where @1.0.0 Fab & Builder were still active."""
+    import shutil
+
+    shutil.copytree(config.CONFIG_DIR, dst_dir)
+    # Remove static_catalog_index.json so discovery reads the temporary workflow_packages.json directly
+    idx = dst_dir / "static_catalog_index.json"
+    if idx.exists():
+        idx.unlink()
+    wp_path = dst_dir / "workflow_packages.json"
+    wp = json.loads(wp_path.read_text(encoding="utf-8"))
+    # Re-activate archival-fab-coverage@1 on org.gx.archival-molecule-qc/1.0.0
+    am = wp.get("archived_methods") or {}
+    am.pop("org.gx.archival-molecule-qc/1.0.0", None)
+    wp["archived_methods"] = am
+    # Move org.gx.record-method-builder/1.0.0 back into active plugins (temporarily removing 1.1.0 to simulate pre-Step11)
+    ap = wp.get("archived_plugins") or []
+    bld100 = next(r for r in ap if r.get("path") == "org.gx.record-method-builder/1.0.0")
+    wp["archived_plugins"] = [r for r in ap if r.get("path") != "org.gx.record-method-builder/1.0.0"]
+    wp["plugins"] = [
+        r for r in wp["plugins"] if r.get("path") not in ("org.gx.archival-molecule-qc/1.1.0", "org.gx.record-method-builder/1.1.0")
+    ] + [bld100]
+    wp_path.write_text(json.dumps(wp, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return dst_dir
 
 
 def _write_fab_fixtures(directory: Path) -> tuple[Path, Path]:
@@ -406,56 +433,150 @@ class TestStep11BudgetAndReleaseInvariants(unittest.TestCase):
                 self.assertEqual(out_a["matched_positions"], 61)
                 self.assertEqual(out_a["matched_positions"], out_b["matched_positions"])
 
-                # Same upstream producer emitting TWO distinct artifacts via gx_python_transform -> PASSES distinct check!
-                actor = s.next_actor("run")
-                cp_cif = s.call(
-                    actor,
-                    "gx_python_transform",
-                    {
-                        "code": "import shutil; shutil.copyfile(INPUT_PATH_BY_ROLE['structure'], OUTPUT_PATH)",
-                        "inputs": [by_role["structure"]],
-                        "input_roles": {"structure": 0},
-                        "output_filename": "copy_9fab.cif",
-                        "output_object_type": "bio.mmcif/1",
-                        "description": "Stage copy of Fab structure",
-                    },
-                    "stage-cif",
-                )["artifact_ref"]
-                cp_num = s.call(
-                    actor,
-                    "gx_python_transform",
-                    {
-                        "code": "import shutil; shutil.copyfile(INPUT_PATH_BY_ROLE['numbering'], OUTPUT_PATH)",
-                        "inputs": [by_role["numbering"]],
-                        "input_roles": {"numbering": 0},
-                        "output_filename": "copy_9fab_imgt.json",
-                        "output_object_type": "bio.imgt_numbering/1",
-                        "description": "Stage copy of IMGT numbering",
-                    },
-                    "stage-num",
-                )["artifact_ref"]
-                n_distinct = {
-                    "op": "add_node",
-                    "node": "local:fab_distinct",
-                    "branch": dec["aliases"]["local:fab_checks"],
-                    "capability": "archival-fab-coverage@2",
-                    "inputs": [{"role": "numbering", "ref": cp_num}, {"role": "structure", "ref": cp_cif}],
-                    "parameters": {},
-                    "question": "Check Fab CDR coverage on distinct staged refs",
-                }
-                dec_d = s.call(actor, "gx_decide_revision", {"decision": fx.draft(n_distinct, evidence=[cp_cif, cp_num])}, "fab-distinct")
-                j_d = s.settle(dec_d["aliases"]["local:fab_distinct"])
-                out_d = ArtifactService(s.conn).read_json(v62_outputs.published_outputs(s.conn, s.run_id, j_d["job_id"])[0]["artifact_ref"])
-                self.assertEqual(out_d["matched_positions"], 61)
+                # True SINGLE upstream producer node emitting TWO distinct named outputs (structure.cif & numbering.json)
+                # resolved via real v6_jobs._dependencies -> v6_jobs.bind_inputs (Codex R01 §3)!
+                from gx_core.domain import ids as gx_ids
 
-                # Identical final artifact_ref passed to both structure & numbering -> REJECTED!
+                art_svc = ArtifactService(s.conn)
+                up_job_id = "gxj_step11_single_up_pair"
+                up_node_id = "node_step11_single_up_pair"
+                cif_raw = cif_path.read_bytes()
+                num_raw = num_path.read_bytes()
+                up_cif = art_svc.publish_bytes(
+                    namespace=s.run_id,
+                    rel_path=f"jobs/{up_job_id}/structure.cif",
+                    run_id=s.run_id,
+                    job_id=up_job_id,
+                    kind="job_output",
+                    origin="JOB_OUTPUT",
+                    data=cif_raw,
+                    media_type="text/plain",
+                    provenance={"output_name": "structure.cif", "capability": "synthetic-fab-pair@1"},
+                )
+                up_num = art_svc.publish_bytes(
+                    namespace=s.run_id,
+                    rel_path=f"jobs/{up_job_id}/numbering.json",
+                    run_id=s.run_id,
+                    job_id=up_job_id,
+                    kind="job_output",
+                    origin="JOB_OUTPUT",
+                    data=num_raw,
+                    media_type="application/json",
+                    provenance={"output_name": "numbering.json", "capability": "synthetic-fab-pair@1"},
+                )
+                up_runtime = {"env_id": "control-plane-python", "python_version": "3.11", "manifest_sha256": "0" * 64}
+                up_identity = {
+                    "version": 1,
+                    "capability": "synthetic-fab-pair@1",
+                    "manifest_sha256": "1" * 64,
+                    "roles": [],
+                    "parameters": {},
+                    "runtime": up_runtime,
+                    "module_provider": None,
+                }
+                up_exec_key = gx_ids.sha256_of_obj(up_identity)
+                adm_doc = {
+                    "job_id": up_job_id,
+                    "run_id": s.run_id,
+                    "owner": {"kind": "graph_node", "node_id": up_node_id, "exec_key": up_exec_key},
+                    "capability": {"id": "synthetic-fab-pair", "version": "1", "sha256": "1" * 64},
+                    "inputs": [],
+                    "input_manifest": {"sha256": "0" * 64},
+                    "parameters": {},
+                    "runtime": up_runtime,
+                    "declared_outputs": [
+                        {"name": "structure.cif", "kind": "file:text", "required": True},
+                        {"name": "numbering.json", "kind": "file:json", "required": True},
+                    ],
+                }
+                adm_sha = gx_ids.sha256_of_obj(adm_doc)
+                comp_doc = {
+                    "schema": "gx.execution.completion/1",
+                    "job_id": up_job_id,
+                    "admission_sha256": adm_sha,
+                    "status": "SUCCEEDED",
+                    "logs": [],
+                    "outputs": [
+                        {"output_name": "structure.cif", "artifact_ref": up_cif.artifact_ref, "sha256": up_cif.sha256, "runner_sha256": up_cif.sha256, "bytes": len(cif_raw), "kind": "job_output"},
+                        {"output_name": "numbering.json", "artifact_ref": up_num.artifact_ref, "sha256": up_num.sha256, "runner_sha256": up_num.sha256, "bytes": len(num_raw), "kind": "job_output"},
+                    ],
+                }
+                comp_sha = gx_ids.sha256_of_obj(comp_doc)
+                s.conn.execute("PRAGMA foreign_keys=OFF")
+                try:
+                    s.conn.execute(
+                        "INSERT INTO jobs(job_id,run_id,path_id,step_index,job_attempt,capability_id,capability_version,env_id,status,idempotency_key,submit_intent_json,input_manifest_ref,created_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (up_job_id, s.run_id, dec["aliases"]["local:fab_checks"], 1, 1, "synthetic-fab-pair", "1", "control-plane-python", "SUCCEEDED", "ik_up_pair", "{}", up_cif.artifact_ref, "2026-12-18T00:00:00Z"),
+                    )
+                    s.conn.execute(
+                        "INSERT INTO p0_execution_manifests(job_id,admission_json,admission_sha256,completion_json,completion_sha256) VALUES(?,?,?,?,?)",
+                        (up_job_id, json.dumps(adm_doc), adm_sha, json.dumps(comp_doc), comp_sha),
+                    )
+                    s.conn.execute(
+                        "INSERT INTO v6_nodes(node_id,run_id,branch_id,version,decision_ref,spec_json,operation_key,status,job_id,result_ref,exec_key) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (up_node_id, s.run_id, dec["aliases"]["local:fab_checks"], 1, dec["decision_ref"], json.dumps({"capability": "synthetic-fab-pair@1", "inputs": []}), "op_up_pair", "SUCCEEDED", up_job_id, up_cif.artifact_ref, up_exec_key),
+                    )
+                    s.conn.execute(
+                        "INSERT INTO v6_job_attempts(node_id,run_id,operation_key,plan_key,exec_key,identity_json,request_json,request_sha256,reused_from) "
+                        "VALUES(?,?,?,?,?,?,?,?,?)",
+                        (up_node_id, s.run_id, "op_up_pair", "pk_up_pair", up_exec_key, json.dumps(up_identity), "{}", "2" * 64, None),
+                    )
+                finally:
+                    s.conn.execute("PRAGMA foreign_keys=ON")
+
+                # Resolve TWO distinct named outputs from the SAME upstream node_id!
+                spec_distinct = {
+                    "capability": "archival-fab-coverage@2",
+                    "depends_on": [up_node_id],
+                    "inputs": [up_node_id, up_node_id],
+                    "input_role_order": ["numbering", "structure"],
+                    "input_ports": [
+                        {"index": 0, "output": "numbering.json"},
+                        {"index": 1, "output": "structure.cif"},
+                    ],
+                }
+                consumer_distinct = {"node_id": "node_consumer_distinct", "run_id": s.run_id}
+                edges_distinct: list[dict] = []
+                resolved_distinct = v6_jobs._dependencies(s.conn, consumer_distinct, spec_distinct, graph_inputs=edges_distinct)
+                self.assertEqual(resolved_distinct, [up_num.artifact_ref, up_cif.artifact_ref])
+                self.assertEqual([e["upstream_node_id"] for e in edges_distinct], [up_node_id, up_node_id])
+                self.assertEqual([e["upstream_output_name"] for e in edges_distinct], ["numbering.json", "structure.cif"])
+                bound_distinct, _ = v6_jobs.bind_inputs(
+                    s.conn,
+                    s.run_id,
+                    "archival-fab-coverage@2",
+                    shipped.registry.candidate(s.conn, "archival-fab-coverage@2"),
+                    resolved_distinct,
+                    {},
+                    writable=False,
+                    input_role_order=["numbering", "structure"],
+                )
+                self.assertEqual(str(bound_distinct["structure"]), up_cif.artifact_ref)
+                self.assertEqual(str(bound_distinct["numbering"]), up_num.artifact_ref)
+
+                # Same upstream node_id wiring the IDENTICAL named output to both slots -> REJECTED!
+                spec_same = {
+                    "capability": "archival-fab-coverage@2",
+                    "depends_on": [up_node_id],
+                    "inputs": [up_node_id, up_node_id],
+                    "input_role_order": ["structure", "numbering"],
+                    "input_ports": [
+                        {"index": 0, "output": "structure.cif"},
+                        {"index": 1, "output": "structure.cif"},
+                    ],
+                }
+                consumer_same = {"node_id": "node_consumer_same", "run_id": s.run_id}
+                resolved_same = v6_jobs._dependencies(s.conn, consumer_same, spec_same)
+                self.assertEqual(resolved_same, [up_cif.artifact_ref, up_cif.artifact_ref])
                 with self.assertRaises(SchemaInvalid):
                     v6_jobs.bind_inputs(
                         s.conn,
                         s.run_id,
                         "archival-fab-coverage@2",
                         shipped.registry.candidate(s.conn, "archival-fab-coverage@2"),
-                        [by_role["structure"], by_role["structure"]],
+                        resolved_same,
                         {},
                         writable=False,
                         input_role_order=["structure", "numbering"],
@@ -487,21 +608,78 @@ class TestStep11BudgetAndReleaseInvariants(unittest.TestCase):
                 with self.assertRaises(SchemaInvalid):
                     s.call(actor, "gx_decide_revision", {"decision": fx.draft(n_extra, evidence=[by_role["structure"], by_role["numbering"]])}, "fab-extra")
 
-                # 4) Same-DB Cold-Restore of legacy @1.0.0 by exact stored digest alongside fresh @2!
-                wp = json.loads((config.CONFIG_DIR / "workflow_packages.json").read_text(encoding="utf-8"))
-                fab100_sha = next(r["sha256"] for r in wp["plugins"] if r["path"] == "org.gx.archival-molecule-qc/1.0.0")
-                ctx_op = local_context(s.conn)
-                cat1, bind1 = goal.for_start(
-                    ctx_op,
-                    ["archival-fab-coverage@1"],
-                    ["org.gx.archival-molecule-qc@1.0.0"],
-                    required_providers={"archival-fab-coverage@1": fab100_sha},
+            # 4) REAL Persisted Same-DB Cold-Restore of legacy @1.0.0 Run (close connection, reopen under candidate config,
+            #    restore from the run's OWN persisted DB record & settle real CPU job; fresh sibling run in SAME DB refuses @1!)
+            from unittest.mock import patch
+
+            old_cfg = _make_preretirement_config_copy(td_path / "old_cfg_fab")
+            state_cold = td_path / "ws_fab_cold" / "state"
+            with patch.object(config, "CONFIG_DIR", old_cfg):
+                goal._restore.cache_clear()
+                goal._effective_provider.cache_clear()
+                rid_old_fab = _start_research_run(
+                    state_cold,
+                    "rk-legacy-fab-v1",
+                    "Legacy persisted archival-fab-coverage@1 run before retirement.",
+                    capabilities=["archival-fab-coverage@1"],
+                    input_files=[
+                        {"path": str(cif_path), "role": "structure"},
+                        {"path": str(num_path), "role": "numbering"},
+                    ],
                 )
-                self.assertEqual(cat1[0]["capability_version"], "archival-fab-coverage@1")
-                self.assertEqual(cat1[0]["plugin"]["sha256"], fab100_sha)
-                # Fresh default discovery WITHOUT saved digest MUST refuse retired @1
-                with self.assertRaises(SchemaInvalid):
-                    goal.for_start(ctx_op, ["archival-fab-coverage@1"], [])
+            # Connection is closed and config.CONFIG_DIR is restored to the REAL candidate catalog!
+            goal._restore.cache_clear()
+            goal._effective_provider.cache_clear()
+            with _reopen_run(state_cold.parent, rid_old_fab) as s_old:
+                # Cold-restore purely from rid_old_fab's persisted DB record (ZERO hand-passed SHA from workflow_packages.json!)
+                restored_m = goal.method(s_old.conn, rid_old_fab, "archival-fab-coverage@1")
+                self.assertIsNotNone(restored_m)
+                saved_cat = goal.catalog(s_old.conn, rid_old_fab)
+                self.assertEqual(saved_cat[0]["plugin"]["id"], "org.gx.archival-molecule-qc")
+                self.assertEqual(saved_cat[0]["plugin"]["version"], "1.0.0")
+                old_files = json.loads(s_old.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (rid_old_fab,)).fetchone()[0])["files"]
+                old_by_role = {f["role"]: f["artifact_ref"] for f in old_files}
+                # Verify real execution under cold-restored @1.0.0 (using its legacy swapped order [numbering, structure])
+                old_actor = s_old.next_actor("run")
+                old_br = fx.branch("legacy_v1_cold")
+                old_br["budget_limits"] = {"job_submissions": 2, "cpu_seconds": 60}
+                old_n = {
+                    "op": "add_node",
+                    "node": "local:legacy_fab_job",
+                    "branch": "local:legacy_v1_cold",
+                    "capability": "archival-fab-coverage@1",
+                    "inputs": [old_by_role["numbering"], old_by_role["structure"]],
+                    "parameters": {},
+                    "question": "Cold-restored legacy @1 Fab coverage",
+                }
+                dec_old = s_old.call(old_actor, "gx_decide_revision", {"decision": fx.draft(old_br, old_n, evidence=[old_by_role["structure"], old_by_role["numbering"]])}, "cold-v1")
+                j_old = s_old.settle(dec_old["aliases"]["local:legacy_fab_job"])
+                out_old = ArtifactService(s_old.conn).read_json(v62_outputs.published_outputs(s_old.conn, rid_old_fab, j_old["job_id"])[0]["artifact_ref"])
+                self.assertEqual(out_old["matched_positions"], 61)
+            # In the EXACT SAME DB under candidate config, a brand-new run MUST NOT auto-resolve retired archival-fab-coverage@1!
+            with self.assertRaises(SchemaInvalid):
+                _start_research_run(
+                    state_cold,
+                    "rk-new-retired-fab-v1",
+                    "Fresh run requesting retired archival-fab-coverage@1.",
+                    capabilities=["archival-fab-coverage@1"],
+                    input_files=[
+                        {"path": str(cif_path), "role": "structure"},
+                        {"path": str(num_path), "role": "numbering"},
+                    ],
+                )
+            # While a fresh @2 run in the EXACT SAME DB admits cleanly!
+            rid_new_v2 = _start_research_run(
+                state_cold,
+                "rk-new-fab-v2-same-db",
+                "Fresh run requesting active archival-fab-coverage@2 in same DB.",
+                capabilities=["archival-fab-coverage@2"],
+                input_files=[
+                    {"path": str(cif_path), "role": "structure"},
+                    {"path": str(num_path), "role": "numbering"},
+                ],
+            )
+            self.assertNotEqual(rid_new_v2, rid_old_fab)
 
     def test_03_fix_b_record_coverage_spec_as_data_6_perms_provenance_inert_and_zero_site_writes(self):
         """Fix B: 6/6 permutations, single-batch DAG, inert 'os' vs malicious rejection, 0/6 invalid provenance, same-DB & cross-state isolation, archived @1.0.0 cold-restore, and 0 B site mutation."""
@@ -714,25 +892,30 @@ class TestStep11BudgetAndReleaseInvariants(unittest.TestCase):
                     with self.assertRaises(SchemaInvalid):
                         s.call(actor, "gx_decide_revision", {"decision": fx.draft(n_bad, evidence=[inp["method_source"]])}, f"bad-{bad_field}")
 
-                # (d) Re-uploaded identical method-spec.json bytes (not JOB_OUTPUT) -> REJECTED!
-                reup_ref = art_svc.publish_bytes(
+                # (d) Exact raw-byte re-upload of method-spec.json (identical SHA-256, not JOB_OUTPUT) -> REJECTED across 6/6 permutations!
+                orig_spec_bytes = art_svc.read_bytes(spec_ref)
+                orig_spec_sha = art_svc.describe(spec_ref)["sha256"]
+                reup_art = art_svc.publish_bytes(
                     namespace=s.run_id,
                     rel_path="reuploaded_spec.json",
                     run_id=s.run_id,
                     kind="material",
-                    data=json.dumps(spec_doc, sort_keys=True).encode("utf-8"),
-                ).artifact_ref
-                with self.assertRaises(SchemaInvalid):
-                    v6_jobs.bind_inputs(
-                        s.conn,
-                        s.run_id,
-                        "run-record-coverage@1",
-                        shipped.registry.candidate(s.conn, "run-record-coverage@1"),
-                        [inp["cohort"], inp["evidence"], reup_ref],
-                        {},
-                        writable=False,
-                        input_role_order=["cohort", "evidence", "spec"],
-                    )
+                    data=orig_spec_bytes,
+                )
+                self.assertEqual(reup_art.sha256, orig_spec_sha)
+                reup_ref = reup_art.artifact_ref
+                for perm_pairs in itertools.permutations((("cohort", inp["cohort"]), ("evidence", inp["evidence"]), ("spec", reup_ref))):
+                    with self.assertRaises(SchemaInvalid):
+                        v6_jobs.bind_inputs(
+                            s.conn,
+                            s.run_id,
+                            "run-record-coverage@1",
+                            shipped.registry.candidate(s.conn, "run-record-coverage@1"),
+                            [ref for _, ref in perm_pairs],
+                            {},
+                            writable=False,
+                            input_role_order=[role for role, _ in perm_pairs],
+                        )
                 run1_spec_ref = spec_ref
 
             # (e) Same-DB unauthorized sibling run CANNOT bind Run 1's private method-spec.json (0/6 permutations)!
@@ -746,37 +929,69 @@ class TestStep11BudgetAndReleaseInvariants(unittest.TestCase):
             with _reopen_run(state_a.parent, rid_sib) as s_sib:
                 files_sib = json.loads(s_sib.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (s_sib.run_id,)).fetchone()[0])["files"]
                 inp_sib = {f["role"]: f["artifact_ref"] for f in files_sib}
-                with self.assertRaises(SchemaInvalid):
-                    v6_jobs.bind_inputs(
-                        s_sib.conn,
-                        s_sib.run_id,
-                        "run-record-coverage@1",
-                        shipped.registry.candidate(s_sib.conn, "run-record-coverage@1"),
-                        [inp_sib["cohort"], inp_sib["evidence"], run1_spec_ref],
-                        {},
-                        writable=False,
-                        input_role_order=["cohort", "evidence", "spec"],
-                    )
+                for perm_pairs in itertools.permutations((("cohort", inp_sib["cohort"]), ("evidence", inp_sib["evidence"]), ("spec", run1_spec_ref))):
+                    with self.assertRaises(SchemaInvalid):
+                        v6_jobs.bind_inputs(
+                            s_sib.conn,
+                            s_sib.run_id,
+                            "run-record-coverage@1",
+                            shipped.registry.candidate(s_sib.conn, "run-record-coverage@1"),
+                            [ref for _, ref in perm_pairs],
+                            {},
+                            writable=False,
+                            input_role_order=[role for role, _ in perm_pairs],
+                        )
 
-            # (f) Archived @1.0.0 cold-restore by exact stored digest WITHOUT reactivating @1.0.0 for new runs!
-            wp = json.loads((config.CONFIG_DIR / "workflow_packages.json").read_text(encoding="utf-8"))
-            bld100_sha = next(r["sha256"] for r in wp["archived_plugins"] if r["path"] == "org.gx.record-method-builder/1.0.0")
-            state_old = td_path / "state_old"
-            state_old.mkdir(parents=True, exist_ok=True)
-            with closing(store.open_store(state_old / "gx.db")) as conn_old:
-                from gx_core.p0 import schema as p0_schema
-                p0_schema.install(conn_old)
-                ctx_old = local_context(conn_old)
-                cat_old, _ = goal.for_start(
-                    ctx_old,
-                    ["derive-record-coverage@1"],
-                    ["org.gx.record-method-builder@1.0.0"],
-                    required_providers={"derive-record-coverage@1": bld100_sha},
+            # (f) REAL Persisted Archived @1.0.0 Cold-Restore (close connection, reopen under candidate config,
+            #     restore from persisted DB record & execute derive-record-coverage@1; fresh sibling run in SAME DB refuses @1!)
+            from unittest.mock import patch
+
+            old_cfg_b = _make_preretirement_config_copy(td_path / "old_cfg_bld")
+            state_old = td_path / "ws_bld_old" / "state"
+            with patch.object(config, "CONFIG_DIR", old_cfg_b):
+                goal._restore.cache_clear()
+                goal._effective_provider.cache_clear()
+                rid_old_bld = _start_research_run(
+                    state_old,
+                    "rk-legacy-bld-v1",
+                    "Legacy persisted derive-record-coverage@1 run before archiving @1.0.0.",
+                    capabilities=["derive-record-coverage@1"],
+                    input_files=treh_files,
                 )
-                self.assertEqual(cat_old[0]["plugin"]["sha256"], bld100_sha)
-                # Fresh default run without saved digest MUST NOT resolve archived @1.0.0
-                with self.assertRaises(SchemaInvalid):
-                    goal.for_start(ctx_old, ["derive-record-coverage@1"], [])
+            goal._restore.cache_clear()
+            goal._effective_provider.cache_clear()
+            with _reopen_run(state_old.parent, rid_old_bld) as s_old:
+                saved_cat_b = goal.catalog(s_old.conn, rid_old_bld)
+                self.assertEqual(saved_cat_b[0]["plugin"]["id"], "org.gx.record-method-builder")
+                self.assertEqual(saved_cat_b[0]["plugin"]["version"], "1.0.0")
+                self.assertIsNotNone(goal.method(s_old.conn, rid_old_bld, "derive-record-coverage@1"))
+                old_files_b = json.loads(s_old.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (rid_old_bld,)).fetchone()[0])["files"]
+                old_inp_b = {f["role"]: f["artifact_ref"] for f in old_files_b}
+                old_actor_b = s_old.next_actor("run")
+                old_br_b = fx.branch("legacy_bld_cold")
+                old_br_b["budget_limits"] = {"job_submissions": 2, "cpu_seconds": 60}
+                old_n_b = {
+                    "op": "add_node",
+                    "node": "local:legacy_derive_v1",
+                    "branch": "local:legacy_bld_cold",
+                    "capability": "derive-record-coverage@1",
+                    "inputs": [{"role": "source", "ref": old_inp_b["method_source"]}],
+                    "parameters": TREHALOSE_PARAMS,
+                    "question": "Cold-restored legacy @1 derive-record-coverage",
+                }
+                dec_old_b = s_old.call(old_actor_b, "gx_decide_revision", {"decision": fx.draft(old_br_b, old_n_b, evidence=[old_inp_b["method_source"]])}, "cold-bld-v1")
+                j_old_b = s_old.settle(dec_old_b["aliases"]["local:legacy_derive_v1"])
+                old_spec_doc = ArtifactService(s_old.conn).read_json(v62_outputs.published_outputs(s_old.conn, rid_old_bld, j_old_b["job_id"])[0]["artifact_ref"])
+                self.assertEqual(old_spec_doc["schema"], "gx.derived-record-method/1")
+            # In the EXACT SAME DB under candidate config, a brand-new run MUST NOT resolve archived derive-record-coverage@1!
+            with self.assertRaises(SchemaInvalid):
+                _start_research_run(
+                    state_old,
+                    "rk-new-archived-bld-v1",
+                    "Fresh run requesting archived derive-record-coverage@1.",
+                    capabilities=["derive-record-coverage@1"],
+                    input_files=treh_files,
+                )
 
         # (g) ZERO site mutation across ALL runs, retries, and refusals!
         after_snap = _installed_plugins_snapshot()
@@ -903,6 +1118,9 @@ class TestStep11BudgetAndReleaseInvariants(unittest.TestCase):
                 inp2 = {f["role"]: f["artifact_ref"] for f in files2}
                 card2 = s2.call(actor2, "gx_query_catalog", {"kind": "recipe", "reference": saved["reference"]}, "q-rec-same")
                 self.assertEqual(card2["spec"]["digest"], saved["digest"])
+                self.assertIn("input_coverage", card2)
+                self.assertEqual(card2["input_coverage"]["status"], "role_names_match")
+                self.assertEqual(card2["input_coverage"]["missing_required_roles"], [])
                 exp2 = s2.call(
                     actor2,
                     "gx_instantiate_recipe",
@@ -1010,6 +1228,68 @@ class TestStep11BudgetAndReleaseInvariants(unittest.TestCase):
         )
         caught_slots = catalog_invariants._active_bind_order_problems(fake_pkg, set())
         self.assertTrue(any("synth-pair@1" in p and "slot order mismatch" in p for p in caught_slots), caught_slots)
+
+        # Codex R01 §2: bind() converting _IndexedRef to plain str (both bind_slots AND zip) MUST be caught in release
+        # check AND match runtime wrap_legacy_hooks, while correct-order str(v) passes BOTH!
+        mc_synth = cap_contract.compile_contract(fake_man["manifest"], capability_version="synth-pair@1")
+        edges_synth = (
+            cap_contract.NamedInputEdge(role="alpha", ref="gxa_a", seq=0, origin="explicit"),
+            cap_contract.NamedInputEdge(role="beta", ref="gxa_b", seq=1, origin="explicit"),
+        )
+
+        def _make_fake_pkg(fn):
+            return SimpleNamespace(
+                pin=SimpleNamespace(id="org.gx.synth", version="1.0.0"),
+                contributions=SimpleNamespace(
+                    capabilities=("methods/synth.json",),
+                    goal_methods={"synth-pair@1": SimpleNamespace(bind=fn)},
+                ),
+                read_file=lambda p: json.dumps(fake_man).encode("utf-8"),
+            )
+
+        def _make_runtime_ctx():
+            # Minimal MethodContext-compatible object for wrap_legacy_hooks
+            class _MiniCtx:
+                def __init__(self):
+                    self.inputs = ["gxa_a", "gxa_b"]
+
+                def bind_slots(self, pos):
+                    return {r: catalog_invariants._IndexedRef(self.inputs[i], i) for r, i in pos.items()}
+
+            return _MiniCtx()
+
+        # Case 1: swapped bind_slots + str(v) -> caught by BOTH release check and runtime wrap_legacy_hooks
+        def _swapped_bind_slots_str(mctx, cap, refs, params):
+            chosen = mctx.bind_slots({"beta": 0, "alpha": 1})
+            return {k: str(v) for k, v in chosen.items()}, {}
+
+        rel_p1 = catalog_invariants._active_bind_order_problems(_make_fake_pkg(_swapped_bind_slots_str), set())
+        self.assertTrue(any("synth-pair@1" in p and "slot order mismatch" in p for p in rel_p1), rel_p1)
+        w1 = cap_contract.wrap_legacy_hooks(mc_synth, SimpleNamespace(validate=None, bind=_swapped_bind_slots_str))
+        with self.assertRaises(SchemaInvalid) as cm1:
+            w1(_make_runtime_ctx(), edges_synth, {}, run_validate=False)
+        self.assertIn("explicit_input", str(cm1.exception.details.get("reason", "")))
+
+        # Case 2: swapped dict(zip(("beta", "alpha"), map(str, refs))) -> caught by BOTH release check and runtime
+        def _swapped_zip_str(mctx, cap, refs, params):
+            return dict(zip(("beta", "alpha"), map(str, refs))), {}
+
+        rel_p2 = catalog_invariants._active_bind_order_problems(_make_fake_pkg(_swapped_zip_str), set())
+        self.assertTrue(any("synth-pair@1" in p and "slot order mismatch" in p for p in rel_p2), rel_p2)
+        w2 = cap_contract.wrap_legacy_hooks(mc_synth, SimpleNamespace(validate=None, bind=_swapped_zip_str))
+        with self.assertRaises(SchemaInvalid) as cm2:
+            w2(_make_runtime_ctx(), edges_synth, {}, run_validate=False)
+        self.assertIn("explicit_input", str(cm2.exception.details.get("reason", "")))
+
+        # Case 3: correct-order str(v) -> passes BOTH release check and runtime wrap_legacy_hooks!
+        def _good_bind_slots_str(mctx, cap, refs, params):
+            chosen = mctx.bind_slots({"alpha": 0, "beta": 1})
+            return {k: str(v) for k, v in chosen.items()}, {}
+
+        self.assertEqual(catalog_invariants._active_bind_order_problems(_make_fake_pkg(_good_bind_slots_str), set()), [])
+        w3 = cap_contract.wrap_legacy_hooks(mc_synth, SimpleNamespace(validate=None, bind=_good_bind_slots_str))
+        b3, _ = w3(_make_runtime_ctx(), edges_synth, {}, run_validate=False)
+        self.assertEqual((b3["alpha"].ref, b3["beta"].ref), ("gxa_a", "gxa_b"))
 
         # Claude R03 §5.2: ALL fixed slots on archival-fab-coverage@2, derive-record-coverage@2, run-record-coverage@1 must be required
         for pkg_id, ver, rel_man, cap_ver in (
@@ -1257,6 +1537,145 @@ class TestStep11BudgetAndReleaseInvariants(unittest.TestCase):
             self.assertEqual(len(delta_w), 1)
             self.assertEqual(delta_w[0]["blocked_member_count"], 0)
             self.assertEqual(delta_w[0]["observations_summary_representation_discrepancy_count"], 2)
+
+            # 3) Codex R01 §1: Verify recipe detail input_coverage exposes missing_required_roles BEFORE gx_instantiate_recipe
+            row_recipe = {
+                "kind": "recipe",
+                "reference": "prior-workflow-candidate-demo@v-1",
+                "inputs": ["source", "cohort", "evidence", "cohort-2", "evidence-2"],
+                "status": "available",
+            }
+            cov_miss = catalog_index._input_status(
+                row_recipe,
+                [{"role": "cohort_period_z"}, {"role": "method_source"}],
+                {},
+                allow_dynamic_validator=False,
+            )
+            self.assertEqual(cov_miss["status"], "needs_mapping")
+            self.assertEqual(cov_miss["missing_required_roles"], ["source", "cohort", "evidence", "cohort-2", "evidence-2"])
+
+            # 4) Codex R01 §1: Verify versioned supplemental read-only audit v2 on BOTH offline cases:
+            #    (i) 6/6 gx_instantiate_recipe refused in p0_response_tools + 6/6 manual jobs succeed -> NOT exact reuse!
+            #    (ii) accepted instantiation + rebinding + committed matching ops + settled node + cited output -> exact_reuse_verified=True!
+            auditor_v2 = _load_mod("step11_auditor_v2", plan_dir / "audit_step11_autonomy_v2_erratum.py")
+
+            # Case (i): Instantiation 6/6 refused in p0_response_tools, manual jobs succeed
+            db_ref = Path(td) / "case_v2_refused.db"
+            conn_ref = _seed_base_db(db_ref, "run_s2_refused")
+            brief_json = json.dumps(
+                {
+                    "capability_summary": {
+                        "compatible_recipes": [
+                            {"ref": "prior-workflow-candidate-demo@v-1", "entry": "gx_instantiate_recipe", "title": "demo"}
+                        ]
+                    }
+                }
+            )
+            conn_ref.execute(
+                "INSERT INTO p0_roots(root_key,run_id,task_id,attempt,lease_id,thread_id,cwd,role,model,effort,brief,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("rk1", "run_s2_refused", "t1", 1, "l1", "th_ref", "/tmp", "planner", "m", "medium", "GX research brief\n" + brief_json, "IDLE"),
+            )
+            for idx, (outc, reas) in enumerate(
+                [("SCOPE_DENIED", None)] * 3 + [("SCHEMA_INVALID", "input_contract_mismatch")] * 3
+            ):
+                conn_ref.execute(
+                    "INSERT INTO p0_response_tools(run_id,thread_id,turn_id,call_id,source,tool,outcome,diagnostic_json) VALUES(?,?,?,?,?,?,?,?)",
+                    ("run_s2_refused", "th_ref", "tu1", f"c_ref_{idx}", "GX", "gx_instantiate_recipe", outc, json.dumps({"reason": reas, "field": "inputs" if reas else None})),
+                )
+            conn_ref.execute(
+                "INSERT INTO v6_nodes(node_id,run_id,branch_id,version,decision_ref,spec_json,operation_key,status,job_id,result_ref,exec_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ("node_manual_1", "run_s2_refused", "br1", 1, "dec_m1", json.dumps({"capability": "run-record-coverage@1", "inputs": ["art_z"]}), "op1", "SUCCEEDED", "job_m1", "art_res_m1", "ek1"),
+            )
+            conn_ref.close()
+            with closing(auditor_v2._open_ro(db_ref)) as ro_ref:
+                rep_ref = auditor_v2.audit_run_supplemental(ro_ref, "run_s2_refused", v1_mod=auditor)
+            self.assertEqual(rep_ref["explicit_saved_or_imported_recipes"]["status"], "no_opportunity_task_side")
+            self.assertEqual(rep_ref["automatic_candidate_funnel"]["surfaced_count"], 1)
+            self.assertEqual(rep_ref["automatic_candidate_funnel"]["instantiation_attempts"], 6)
+            self.assertEqual(rep_ref["automatic_candidate_funnel"]["instantiation_refusals"], 6)
+            self.assertEqual(rep_ref["automatic_candidate_funnel"]["instantiation_successes"], 0)
+            self.assertEqual(rep_ref["automatic_candidate_funnel"]["outcome"], "instantiation_refused_manual_rebuild_succeeded")
+            self.assertFalse(rep_ref["exact_reuse_chain"]["exact_reuse_verified"])
+
+            # Case (ii): Accepted instantiation -> target input rebinding -> committed ops -> settled node -> cited in decision
+            db_ok = Path(td) / "case_v2_reused.db"
+            conn_ok = _seed_base_db(db_ok, "run_s2_reused")
+            conn_ok.execute(
+                "INSERT INTO v6_saved_recipes(reference,digest,definition_json,source_run,sources_json) VALUES(?,?,?,?,?)",
+                ("rec-cov@1", "f" * 64, json.dumps({"reference": "rec-cov@1", "title": "cov"}), "run_s1_src", "{}"),
+            )
+            conn_ok.execute(
+                "INSERT INTO p0_roots(root_key,run_id,task_id,attempt,lease_id,thread_id,cwd,role,model,effort,brief,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("rk1", "run_s2_reused", "t1", 1, "l1", "th_ok", "/tmp", "planner", "m", "medium", "GX research brief\n" + brief_json, "IDLE"),
+            )
+            inst_args = {"recipe": "rec-cov@1", "digest": "f" * 64, "branch": "local:b", "prefix": "p", "inputs": {"cohort": "art_z_coh"}}
+            inst_res = {"ops": [{"op": "add_node", "node": "local:p_cov", "branch": "local:b", "capability": "run-record-coverage@1", "inputs": ["art_z_coh"]}]}
+            conn_ok.execute(
+                "INSERT INTO p0_response_tools(run_id,thread_id,turn_id,call_id,source,tool,outcome,diagnostic_json) VALUES(?,?,?,?,?,?,?,?)",
+                ("run_s2_reused", "th_ok", "tu1", "c_inst_ok", "GX", "gx_instantiate_recipe", "SUCCESS", "{}"),
+            )
+            conn_ok.execute(
+                "INSERT INTO p0_v6_native_calls(thread_id,call_id,turn_id,request_json) VALUES(?,?,?,?)",
+                ("th_ok", "c_inst_ok", "tu1", json.dumps({"tool": "gx_instantiate_recipe", "arguments": inst_args})),
+            )
+            conn_ok.execute(
+                "INSERT INTO p0_root_calls(thread_id,call_id,turn_id,request_sha,result_json) VALUES(?,?,?,?,?)",
+                ("th_ok", "c_inst_ok", "tu1", "0" * 64, json.dumps(inst_res)),
+            )
+            conn_ok.execute(
+                "INSERT INTO v6_decision_tasks(task_id,run_id,scope,context_ref,goal_version,base_json,visible_refs_json,event_key) VALUES(?,?,?,?,?,?,?,?)",
+                ("t1", "run_s2_reused", "run", "ctx1", 1, "{}", '["art_z_coh","art_cov_out"]', "ek1"),
+            )
+            conn_ok.execute(
+                "INSERT INTO v6_decision_tasks(task_id,run_id,scope,context_ref,goal_version,base_json,visible_refs_json,event_key) VALUES(?,?,?,?,?,?,?,?)",
+                ("t2", "run_s2_reused", "run", "ctx2", 1, "{}", '["art_z_coh","art_cov_out"]', "ek2"),
+            )
+            conn_ok.execute(
+                "INSERT INTO v6_decisions(decision_ref,run_id,task_id,context_ref,lease_id,thread_id,turn_id,call_id,request_json,receipt_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "dec_ok_1",
+                    "run_s2_reused",
+                    "t1",
+                    "ctx1",
+                    "l1",
+                    "th_ok",
+                    "tu1",
+                    "c_dec1",
+                    json.dumps({"decision": {"ops": inst_res["ops"], "evidence_refs": ["art_z_coh"]}}),
+                    "{}",
+                ),
+            )
+            conn_ok.execute(
+                "INSERT INTO v6_decisions(decision_ref,run_id,task_id,context_ref,lease_id,thread_id,turn_id,call_id,request_json,receipt_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "dec_ok_2",
+                    "run_s2_reused",
+                    "t2",
+                    "ctx2",
+                    "l2",
+                    "th_ok",
+                    "tu2",
+                    "c_dec2",
+                    json.dumps({"decision": {"ops": [{"op": "close_run"}], "evidence_refs": ["art_cov_out"], "rationale": "Adopted coverage output art_cov_out"}}),
+                    "{}",
+                ),
+            )
+            for eid_ts, dref in (("2026-12-18T00:00:05Z", "dec_ok_1"), ("2026-12-18T00:00:06Z", "dec_ok_2")):
+                conn_ok.execute(
+                    "INSERT INTO events(run_id,ts,kind,actor,subject_kind,subject_id,evidence_level,payload_json) VALUES(?,?,?,?,?,?,?,?)",
+                    ("run_s2_reused", eid_ts, "v6.decision.committed", "lead", "decision", dref, "EXECUTION_OBSERVED", "{}"),
+                )
+            conn_ok.execute(
+                "INSERT INTO v6_nodes(node_id,run_id,branch_id,version,decision_ref,spec_json,operation_key,status,job_id,result_ref,exec_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ("node_reused_1", "run_s2_reused", "br1", 1, "dec_ok_1", json.dumps({"capability": "run-record-coverage@1", "inputs": ["art_z_coh"]}), "op1", "SUCCEEDED", "job_ok_1", "art_cov_out", "ek1"),
+            )
+            conn_ok.close()
+            with closing(auditor_v2._open_ro(db_ok)) as ro_ok:
+                rep_ok = auditor_v2.audit_run_supplemental(ro_ok, "run_s2_reused", v1_mod=auditor)
+            self.assertEqual(rep_ok["explicit_saved_or_imported_recipes"]["status"], "observed")
+            self.assertTrue(rep_ok["exact_reuse_chain"]["exact_reuse_verified"])
+            self.assertEqual(rep_ok["automatic_candidate_funnel"]["outcome"], "exact_reuse_verified")
+            self.assertEqual(rep_ok["exact_reuse_chain"]["verified_chains"][0]["cited_output_refs"], ["art_cov_out"])
 
 
 if __name__ == "__main__":

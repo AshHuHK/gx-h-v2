@@ -48,6 +48,7 @@ def _active_bind_order_problems(loaded_pkg: Any, archived_methods: set[str]) -> 
         if len(slots) < 2:
             continue
         dummy = [_IndexedRef(f"gxa_probe_{i}_{r}", i) for i, r in enumerate(slots)]
+        probe_idx = {str(ref): i for i, ref in enumerate(dummy)}
         selected: dict[str, Any] = {}
         probe = type("_P", (), {"inputs": dummy, "selected_slots": selected, "bind_slots": lambda self, p: selected.update({r: dummy[i] for r, i in p.items()}) or dict(selected)})()
         bound: Mapping[str, Any] | None = None
@@ -56,10 +57,18 @@ def _active_bind_order_problems(loaded_pkg: Any, archived_methods: set[str]) -> 
             cand = res[0] if isinstance(res, tuple) else res
             bound = cand if isinstance(cand, Mapping) else None
         except Exception:
-            bound = selected or None
-        for role, val in (bound or {}).items():
-            if role in slots and getattr(val, "input_index", None) not in (None, slots.index(role)):
-                problems.append(f"{prov} ({cap_ver}): bind() slot order mismatch for role {role!r} (manifest {slots.index(role)}, bind {val.input_index})")
+            bound = None
+        seen_bad: set[tuple[str, int]] = set()
+        for mapping in (selected, bound or {}):
+            for role, val in mapping.items():
+                if role not in slots:
+                    continue
+                idx = getattr(val, "input_index", None)
+                if idx is None and isinstance(val, str):
+                    idx = probe_idx.get(val)
+                if idx is not None and idx != slots.index(role) and (role, idx) not in seen_bad:
+                    seen_bad.add((role, idx))
+                    problems.append(f"{prov} ({cap_ver}): bind() slot order mismatch for role {role!r} (manifest {slots.index(role)}, bind {idx})")
     return problems
 
 

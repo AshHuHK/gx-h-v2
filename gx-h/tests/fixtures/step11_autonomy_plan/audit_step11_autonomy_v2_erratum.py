@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""Versioned supplemental read-only audit (v2 erratum) for Step 11 real-science autonomy.
+"""Versioned supplemental read-only audit (v2.1 erratum) for Step 11 real-science autonomy.
 
 Preserves the pre-frozen v1 `audit_step11_autonomy.py` (`13a02d36...`) and its frozen
-v1 report (`5282f12a...`) 100% immutable, while adding Codex R01 §1 & Claude R01 §4-5
+v1 report (`5282f12a...`) 100% immutable, while adding Codex R01/R02 & Claude R01/R02
 supplemental diagnostics:
-  1. Complete GX tool-attempt population from `p0_response_tools` (joined by
-     `(thread_id, turn_id, call_id)` to `p0_v6_native_calls` and `p0_root_calls`),
-     surfacing refused tool calls that never enter `p0_v6_native_calls`.
-  2. Honest separation of explicit saved/imported recipes (`recipe_archive.RECORDS`)
+  1. Complete GX tool-attempt population from `p0_response_tools` (`source='GX'`
+     deduplicating MODEL-stream twin rows of the same `(thread, turn, call)`), joined
+     by `(thread_id, turn_id, call_id)` to `p0_v6_native_calls` and `p0_root_calls`.
+  2. Strict separation of explicit saved/imported recipes (`recipe_archive.RECORDS`)
      vs platform-surfaced automatic workflow candidates (`p0_roots.brief#compatible_recipes`),
-     reporting the full funnel: surfaced -> inspected -> instantiation attempts ->
-     refusals (by code/reason) -> instantiation successes -> manual rebuild.
-  3. Strict end-to-end exact-reuse chain verification (`recipe/digest` -> accepted
-     `gx_instantiate_recipe` -> target input rebinding -> committed matching ops ->
-     settled `v6_nodes` -> output cited in decision/claim), eliminating false positives
-     when instantiation fails and independent jobs succeed.
+     with ZERO cross-crediting between the two categories.
+  3. Strict per-recipe step-by-step exact-reuse chain verification (v2.1):
+     - Rejects `preview_only=True` instantiations.
+     - Maps each proposed `add_node` step 1-to-1 to a committed decision op + its
+       committed `receipt.aliases` -> `v6_nodes.node_id`, checking exact `capability`,
+       exact `parameters`, exact normalized `inputs`, exact `depends_on`, and
+       `v6_nodes.status IN ('SUCCEEDED', 'REUSED')`.
+     - Requires final output citation strictly inside a closing decision (`close_run`)
+       or an adopted claim (`v6.claim.adopted`), never intermediate input-only decisions.
   4. Scoped leakage reporting (7 pre-frozen Study 1 content tokens + Study 1 artifact refs
      vs benign `source_run_id` provenance metadata).
 """
@@ -58,7 +61,7 @@ def _open_ro(db_path: Path) -> sqlite3.Connection:
 
 
 def _tool_attempts(conn: sqlite3.Connection, run_id: str) -> list[dict]:
-    """Read complete GX tool-attempt population from p0_response_tools, joined to accepted calls/results."""
+    """Read complete GX tool-attempt population from p0_response_tools (source='GX'), joined to accepted calls/results."""
     rows = conn.execute(
         """
         SELECT rt.rowid AS seq_rowid, rt.thread_id, rt.turn_id, rt.call_id, rt.tool,
@@ -117,34 +120,71 @@ def _surfaced_brief_candidates(conn: sqlite3.Connection, run_id: str) -> list[st
     return found
 
 
+def _norm_inputs(inputs: Any, aliases: dict[str, str]) -> list[Any]:
+    """Normalize add_node inputs (strings or {role, ref, output} objects) resolving local node aliases."""
+    out: list[Any] = []
+    for item in inputs or ():
+        if isinstance(item, str):
+            out.append(aliases.get(item, item))
+        elif isinstance(item, dict):
+            ref = item.get("ref")
+            norm_item = {**item}
+            if isinstance(ref, str):
+                norm_item["ref"] = aliases.get(ref, ref)
+            out.append(norm_item)
+        else:
+            out.append(item)
+    return out
+
+
+def _norm_depends(deps: Any, aliases: dict[str, str]) -> list[str]:
+    return sorted(aliases.get(str(d), str(d)) for d in (deps or ()))
+
+
+def _step_matches(p_op: dict, d_op: dict, aliases: dict[str, str]) -> bool:
+    if p_op.get("capability") != d_op.get("capability"):
+        return False
+    if (p_op.get("parameters") or {}) != (d_op.get("parameters") or {}):
+        return False
+    if _norm_inputs(p_op.get("inputs"), aliases) != _norm_inputs(d_op.get("inputs"), aliases):
+        return False
+    if _norm_depends(p_op.get("depends_on"), aliases) != _norm_depends(d_op.get("depends_on"), aliases):
+        return False
+    if (p_op.get("input_ports") or []) != (d_op.get("input_ports") or []):
+        return False
+    return True
+
+
 def _verify_exact_reuse_chain(
     conn: sqlite3.Connection,
     run_id: str,
     goal_version: int,
     instantiation_attempts: list[dict],
     v1_mod: Any,
+    *,
+    explicit_keys: set[tuple[str, str]],
+    surfaced_candidate_refs: set[str],
 ) -> dict:
-    """Strictly trace accepted gx_instantiate_recipe -> committed ops -> settled nodes -> cited output."""
+    """Strictly trace per-recipe accepted non-preview gx_instantiate_recipe -> step-by-step
+    committed ops (via receipt.aliases, exact parameters/inputs/depends_on) -> settled v6_nodes
+    -> final citation strictly in close_run or v6.claim.adopted (never intermediate-only).
+    """
     decisions = v1_mod._committed_run_decisions(conn, run_id, goal_version)
     claims = v1_mod._claim_records(conn, run_id)
-    nodes = conn.execute(
+    nodes_by_id: dict[str, dict] = {}
+    for n in conn.execute(
         "SELECT node_id, decision_ref, spec_json, status, job_id, result_ref FROM v6_nodes WHERE run_id=? ORDER BY rowid",
         (run_id,),
-    ).fetchall()
-    nodes_by_dec: dict[str, list[dict]] = {}
-    for n in nodes:
-        nodes_by_dec.setdefault(n["decision_ref"], []).append(
-            {
-                "node_id": n["node_id"],
-                "decision_ref": n["decision_ref"],
-                "status": n["status"],
-                "job_id": n["job_id"],
-                "result_ref": n["result_ref"],
-                "spec": _loads(n["spec_json"], {}) or {},
-            }
-        )
+    ).fetchall():
+        nodes_by_id[n["node_id"]] = {
+            "node_id": n["node_id"],
+            "decision_ref": n["decision_ref"],
+            "status": n["status"],
+            "job_id": n["job_id"],
+            "result_ref": n["result_ref"],
+            "spec": _loads(n["spec_json"], {}) or {},
+        }
 
-    # Also build map job_id -> published output artifact refs
     pub_outputs: dict[str, set[str]] = {}
     for r in conn.execute(
         "SELECT job_id, artifact_ref FROM artifacts WHERE run_id=? AND job_id IS NOT NULL AND published=1",
@@ -152,10 +192,26 @@ def _verify_exact_reuse_chain(
     ).fetchall():
         pub_outputs.setdefault(r["job_id"], set()).add(r["artifact_ref"])
 
-    final_citation_blob = "\n".join(
-        [json.dumps(d["decision"], ensure_ascii=False) for d in decisions]
-        + [c["text_blob"] for c in claims]
-    )
+    # Strictly final citations ONLY: closing decisions (is_close_run) + adopted claims (v6.claim.adopted).
+    closing_decisions = [d for d in decisions if d["is_close_run"]]
+    adopted_claims = [c for c in claims if c["kind"] == "v6.claim.adopted"]
+    final_citation_refs: set[str] = set()
+    final_citation_blobs: list[str] = []
+    for cd in closing_decisions:
+        dec = cd["decision"]
+        for ref in dec.get("evidence_refs") or ():
+            if isinstance(ref, str):
+                final_citation_refs.add(ref)
+        for mref in dec.get("metric_refs") or ():
+            if isinstance(mref, str):
+                final_citation_refs.add(mref.partition("#")[0])
+        final_citation_blobs.append(json.dumps(dec, ensure_ascii=False))
+    for ac in adopted_claims:
+        for ref in ac.get("evidence_refs") or ():
+            if isinstance(ref, str):
+                final_citation_refs.add(ref)
+        final_citation_blobs.append(ac["text_blob"])
+    final_citation_text = "\n".join(final_citation_blobs)
 
     accepted_instantiations = [
         a
@@ -168,42 +224,100 @@ def _verify_exact_reuse_chain(
     ]
 
     verified_chains = []
+    rejected_or_incomplete_chains = []
+
     for inst in accepted_instantiations:
         args = inst["accepted_arguments"]
-        res_ops = inst["accepted_result"]["ops"]
-        expected_caps = [o.get("capability") for o in res_ops if isinstance(o, dict) and o.get("capability")]
-        rebound_inputs = set(v for v in (args.get("inputs") or {}).values() if isinstance(v, str))
-        if not expected_caps or not rebound_inputs:
+        res = inst["accepted_result"]
+        recipe_ref = args.get("recipe")
+        recipe_digest = args.get("digest")
+        if res.get("preview_only") is True:
+            rejected_or_incomplete_chains.append(
+                {"recipe": recipe_ref, "digest": recipe_digest, "call_id": inst["call_id"], "reason": "preview_only"}
+            )
+            continue
+        # Confirm response identity matches request if response declares recipe/digest
+        if res.get("recipe") is not None and res.get("recipe") != recipe_ref:
+            rejected_or_incomplete_chains.append(
+                {"recipe": recipe_ref, "digest": recipe_digest, "call_id": inst["call_id"], "reason": "response_recipe_mismatch"}
+            )
+            continue
+        if res.get("digest") is not None and res.get("digest") != recipe_digest:
+            rejected_or_incomplete_chains.append(
+                {"recipe": recipe_ref, "digest": recipe_digest, "call_id": inst["call_id"], "reason": "response_digest_mismatch"}
+            )
             continue
 
-        # Find a committed decision whose add_node ops match the instantiated capabilities & rebound inputs
-        matched_nodes = []
+        proposed_ops = [o for o in res["ops"] if isinstance(o, dict) and o.get("op") == "add_node"]
+        rebound_inputs = set(v for v in (args.get("inputs") or {}).values() if isinstance(v, str))
+        if not proposed_ops or not rebound_inputs:
+            rejected_or_incomplete_chains.append(
+                {"recipe": recipe_ref, "digest": recipe_digest, "call_id": inst["call_id"], "reason": "empty_ops_or_inputs"}
+            )
+            continue
+
+        # Classify source category strictly without cross-crediting!
+        if (recipe_ref, recipe_digest) in explicit_keys:
+            source_category = "explicit_saved_or_imported"
+        elif recipe_ref in surfaced_candidate_refs:
+            source_category = "automatic_candidate"
+        else:
+            source_category = "unclassified_other"
+
         matched_dec_ref = None
+        matched_nodes: list[dict] = []
+
         for d in decisions:
             dec_ops = [o for o in (d["decision"].get("ops") or ()) if isinstance(o, dict) and o.get("op") == "add_node"]
-            dec_caps = [o.get("capability") for o in dec_ops]
-            dec_inputs = set()
-            for o in dec_ops:
-                for inp in o.get("inputs") or ():
-                    if isinstance(inp, str):
-                        dec_inputs.add(inp)
-                    elif isinstance(inp, dict) and isinstance(inp.get("ref"), str):
-                        dec_inputs.add(inp["ref"])
-            if all(cap in dec_caps for cap in expected_caps) and rebound_inputs.issubset(dec_inputs):
-                d_nodes = nodes_by_dec.get(d["decision_ref"], [])
-                settled = [
-                    dn for dn in d_nodes
-                    if dn["status"] in ("SUCCEEDED", "REUSED") and dn["spec"].get("capability") in expected_caps
-                ]
-                if len(settled) >= len(expected_caps):
-                    matched_dec_ref = d["decision_ref"]
-                    matched_nodes = settled
+            aliases = d.get("receipt", {}).get("aliases") if isinstance(d.get("receipt"), dict) else None
+            if not isinstance(aliases, dict) or not dec_ops:
+                continue
+            used_dec_indices: set[int] = set()
+            step_nodes: list[dict] = []
+            all_steps_matched = True
+            for p_op in proposed_ops:
+                found_step = False
+                for idx, d_op in enumerate(dec_ops):
+                    if idx in used_dec_indices:
+                        continue
+                    if not _step_matches(p_op, d_op, aliases):
+                        continue
+                    local_id = d_op.get("node")
+                    actual_node_id = aliases.get(local_id) if isinstance(local_id, str) else None
+                    n_row = nodes_by_id.get(actual_node_id) if actual_node_id else None
+                    if (
+                        n_row is None
+                        or n_row["decision_ref"] != d["decision_ref"]
+                        or n_row["status"] not in ("SUCCEEDED", "REUSED")
+                        or n_row["spec"].get("capability") != p_op.get("capability")
+                    ):
+                        continue
+                    used_dec_indices.add(idx)
+                    step_nodes.append(n_row)
+                    found_step = True
                     break
+                if not found_step:
+                    all_steps_matched = False
+                    break
+            if all_steps_matched and len(step_nodes) == len(proposed_ops):
+                matched_dec_ref = d["decision_ref"]
+                matched_nodes = step_nodes
+                break
 
         if not matched_nodes:
+            rejected_or_incomplete_chains.append(
+                {
+                    "recipe": recipe_ref,
+                    "digest": recipe_digest,
+                    "source_category": source_category,
+                    "call_id": inst["call_id"],
+                    "reason": "no_step_exact_committed_and_settled_match",
+                }
+            )
             continue
 
-        cited_refs = []
+        # Check final conclusion citation STRICTLY against close_run or v6.claim.adopted
+        cited_refs: list[str] = []
         for mn in matched_nodes:
             cand_refs = set()
             if mn["result_ref"]:
@@ -211,26 +325,46 @@ def _verify_exact_reuse_chain(
             if mn["job_id"]:
                 cand_refs.update(pub_outputs.get(mn["job_id"], ()))
             for cref in sorted(cand_refs):
-                if cref in final_citation_blob:
+                if cref in final_citation_refs or cref in final_citation_text:
                     cited_refs.append(cref)
 
-        if cited_refs:
-            verified_chains.append(
+        if not cited_refs:
+            rejected_or_incomplete_chains.append(
                 {
-                    "recipe": args.get("recipe"),
-                    "digest": args.get("digest"),
-                    "instantiation_call_id": inst["call_id"],
-                    "rebound_inputs": sorted(rebound_inputs),
+                    "recipe": recipe_ref,
+                    "digest": recipe_digest,
+                    "source_category": source_category,
+                    "call_id": inst["call_id"],
                     "committed_decision_ref": matched_dec_ref,
                     "settled_node_ids": [mn["node_id"] for mn in matched_nodes],
-                    "cited_output_refs": sorted(set(cited_refs)),
+                    "reason": "not_cited_in_close_run_or_adopted_claim",
                 }
             )
+            continue
+
+        verified_chains.append(
+            {
+                "recipe": recipe_ref,
+                "digest": recipe_digest,
+                "source_category": source_category,
+                "instantiation_call_id": inst["call_id"],
+                "rebound_inputs": sorted(rebound_inputs),
+                "committed_decision_ref": matched_dec_ref,
+                "settled_node_ids": [mn["node_id"] for mn in matched_nodes],
+                "cited_output_refs": sorted(set(cited_refs)),
+            }
+        )
+
+    explicit_chains = [c for c in verified_chains if c["source_category"] == "explicit_saved_or_imported"]
+    candidate_chains = [c for c in verified_chains if c["source_category"] == "automatic_candidate"]
 
     return {
         "accepted_instantiation_count": len(accepted_instantiations),
         "exact_reuse_verified": len(verified_chains) > 0,
+        "explicit_exact_reuse_verified": len(explicit_chains) > 0,
+        "candidate_exact_reuse_verified": len(candidate_chains) > 0,
         "verified_chains": verified_chains,
+        "unverified_or_rejected_proposals": rejected_or_incomplete_chains,
     }
 
 
@@ -265,6 +399,7 @@ def audit_run_supplemental(
         for r in conn.execute(f"SELECT * FROM {v1_mod.RECIPE_RECORDS_SQL}").fetchall()
         if r["source_run"] != run_id
     ]
+    explicit_keys = {(r["reference"], r["digest"]) for r in prior_explicit}
     surfaced_candidates = _surfaced_brief_candidates(conn, run_id)
     inspected_candidates = []
     for a in attempts:
@@ -277,8 +412,6 @@ def audit_run_supplemental(
     inst_refusals = [a for a in inst_attempts if a["outcome"] not in ("SUCCESS", "ACCEPTED")]
     inst_successes = [a for a in inst_attempts if a["outcome"] in ("SUCCESS", "ACCEPTED")]
 
-    # Include synthetic/test cases where p0_v6_native_calls has an accepted instantiation directly
-    # (when p0_response_tools is absent or unpopulated in unit-test harness fixtures)
     if not inst_attempts:
         run_threads = {
             r[0]
@@ -308,7 +441,15 @@ def audit_run_supplemental(
                 inst_attempts.append(entry)
                 inst_successes.append(entry)
 
-    chain = _verify_exact_reuse_chain(conn, run_id, goal_version, inst_attempts, v1_mod)
+    chain = _verify_exact_reuse_chain(
+        conn,
+        run_id,
+        goal_version,
+        inst_attempts,
+        v1_mod,
+        explicit_keys=explicit_keys,
+        surfaced_candidate_refs=set(surfaced_candidates),
+    )
 
     settled_nodes = conn.execute(
         "SELECT COUNT(*) FROM v6_nodes WHERE run_id=? AND status IN ('SUCCEEDED', 'REUSED')",
@@ -319,27 +460,35 @@ def audit_run_supplemental(
         (run_id,),
     ).fetchone()[0]
 
+    # Strict category-isolated scoring (ZERO cross-crediting between explicit recipes and automatic candidates!)
     if not prior_explicit:
         explicit_recipe_status = "no_opportunity_task_side"
-    elif chain["exact_reuse_verified"]:
+    elif chain["explicit_exact_reuse_verified"]:
         explicit_recipe_status = "observed"
     else:
         explicit_recipe_status = "opportunity_missed"
 
-    if chain["exact_reuse_verified"]:
+    # Separate candidate instantiation attempts from explicit-only instantiation attempts when possible
+    cand_inst_successes = [
+        a for a in inst_successes
+        if (a.get("accepted_arguments") or {}).get("recipe") in set(surfaced_candidates)
+        and ((a.get("accepted_arguments") or {}).get("recipe"), (a.get("accepted_arguments") or {}).get("digest")) not in explicit_keys
+    ]
+    if chain["candidate_exact_reuse_verified"]:
         candidate_outcome = "exact_reuse_verified"
-    elif surfaced_candidates and inst_attempts and not inst_successes and settled_nodes > 0:
+    elif surfaced_candidates and inst_refusals and not cand_inst_successes and settled_nodes > 0:
         candidate_outcome = "instantiation_refused_manual_rebuild_succeeded"
-    elif surfaced_candidates and inst_attempts and not inst_successes:
+    elif surfaced_candidates and inst_refusals and not cand_inst_successes:
         candidate_outcome = "instantiation_refused_no_settled_nodes"
-    elif surfaced_candidates and inspected_candidates and not inst_attempts:
+    elif surfaced_candidates and cand_inst_successes:
+        candidate_outcome = "instantiated_without_verified_final_reuse_chain"
+    elif surfaced_candidates and inspected_candidates:
         candidate_outcome = "inspected_not_instantiated"
     elif surfaced_candidates:
         candidate_outcome = "surfaced_only"
     else:
         candidate_outcome = "no_candidates_surfaced"
 
-    # Scoped leakage scan separating content tokens vs benign source_run_id lineage metadata
     benign_lineage_hits = []
     if study1_run_id:
         for r in conn.execute("SELECT root_key, brief FROM p0_roots WHERE run_id=?", (run_id,)).fetchall():
@@ -351,6 +500,8 @@ def audit_run_supplemental(
         "goal_status": goal_row["status"],
         "tool_attempt_population": {
             "source_table": "p0_response_tools",
+            "source_filter": "GX",
+            "source_filter_note": "MODEL-sourced rows are the model-stream duplicate of the same (thread,turn,call); counting both double-counts.",
             "total_gx_attempts": len(attempts),
             "non_success_count": len(non_success),
             "by_tool_and_outcome": by_tool_outcome,
@@ -368,6 +519,7 @@ def audit_run_supplemental(
         },
         "explicit_saved_or_imported_recipes": {
             "status": explicit_recipe_status,
+            "exact_reuse_verified": chain["explicit_exact_reuse_verified"],
             "prior_count": len(prior_explicit),
             "records": prior_explicit,
         },
@@ -383,7 +535,8 @@ def audit_run_supplemental(
                 {"rowid": a["rowid"], "outcome": a["outcome"], "reason": a["reason"], "field": a["field"]}
                 for a in inst_refusals
             ],
-            "instantiation_successes": len(inst_successes),
+            "instantiation_successes": len(cand_inst_successes),
+            "exact_reuse_verified": chain["candidate_exact_reuse_verified"],
             "settled_node_count": settled_nodes,
             "failed_node_count": failed_nodes,
             "outcome": candidate_outcome,
@@ -411,7 +564,7 @@ def main(argv: list[str] | None = None) -> int:
 
     v1 = _load_v1()
     report: dict[str, Any] = {
-        "schema": "gx.step11.autonomy_supplemental_audit/2",
+        "schema": "gx.step11.autonomy_supplemental_audit/2.1",
         "erratum_for_frozen_v1_sha256": hashlib.sha256(FROZEN_V1_PATH.read_bytes()).hexdigest(),
         "v2_script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "non_inferential": True,

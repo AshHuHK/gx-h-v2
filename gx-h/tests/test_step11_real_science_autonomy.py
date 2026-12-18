@@ -1121,6 +1121,27 @@ class TestStep11BudgetAndReleaseInvariants(unittest.TestCase):
                 self.assertIn("input_coverage", card2)
                 self.assertEqual(card2["input_coverage"]["status"], "role_names_match")
                 self.assertEqual(card2["input_coverage"]["missing_required_roles"], [])
+
+            # Claude R02 §2: Non-vacuous live gx_query_catalog(kind="recipe") input_coverage when target run lacks a required role!
+            rid_s2_missing = _start_research_run(
+                state_a,
+                "rk-tgt-sucr-missing-role",
+                "Inspect saved recipe when target run omits required evidence role.",
+                capabilities=["derive-record-coverage@2", "run-record-coverage@1"],
+                input_files=[f for f in sucr_files if f["role"] != "evidence"],
+                project="step11-reuse-proj",
+                objective_scope="run",
+            )
+            with _reopen_run(state_a.parent, rid_s2_missing) as s2m:
+                actor2m = s2m.next_actor("run")
+                card_miss = s2m.call(actor2m, "gx_query_catalog", {"kind": "recipe", "reference": saved["reference"]}, "q-rec-miss")
+                self.assertEqual(card_miss["input_coverage"]["status"], "needs_mapping")
+                self.assertIn("evidence", card_miss["input_coverage"]["missing_required_roles"])
+
+            with _reopen_run(state_a.parent, rid_s2) as s2:
+                actor2 = s2.next_actor("run")
+                files2 = json.loads(s2.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (s2.run_id,)).fetchone()[0])["files"]
+                inp2 = {f["role"]: f["artifact_ref"] for f in files2}
                 exp2 = s2.call(
                     actor2,
                     "gx_instantiate_recipe",
@@ -1597,7 +1618,13 @@ class TestStep11BudgetAndReleaseInvariants(unittest.TestCase):
             self.assertEqual(rep_ref["automatic_candidate_funnel"]["outcome"], "instantiation_refused_manual_rebuild_succeeded")
             self.assertFalse(rep_ref["exact_reuse_chain"]["exact_reuse_verified"])
 
-            # Case (ii): Accepted instantiation -> target input rebinding -> committed ops -> settled node -> cited in decision
+            # Case (ii): Accepted explicit recipe instantiation -> step-exact committed ops + aliases -> settled node -> cited in close_run
+            # PLUS Codex R02 §1-2 counterfactual controls:
+            #   (a) explicit rec-cov@1 reuse MUST NOT cross-credit surfaced automatic candidate prior-workflow-candidate-demo@v-1!
+            #   (b) changed step parameters -> exact_reuse_verified == False!
+            #   (c) preview_only=True -> exact_reuse_verified == False!
+            #   (d) intermediate-only reference (not cited in close_run / v6.claim.adopted) -> exact_reuse_verified == False!
+            #   (e) automatic candidate exact reuse MUST NOT cross-credit an unused explicit recipe!
             db_ok = Path(td) / "case_v2_reused.db"
             conn_ok = _seed_base_db(db_ok, "run_s2_reused")
             conn_ok.execute(
@@ -1609,7 +1636,8 @@ class TestStep11BudgetAndReleaseInvariants(unittest.TestCase):
                 ("rk1", "run_s2_reused", "t1", 1, "l1", "th_ok", "/tmp", "planner", "m", "medium", "GX research brief\n" + brief_json, "IDLE"),
             )
             inst_args = {"recipe": "rec-cov@1", "digest": "f" * 64, "branch": "local:b", "prefix": "p", "inputs": {"cohort": "art_z_coh"}}
-            inst_res = {"ops": [{"op": "add_node", "node": "local:p_cov", "branch": "local:b", "capability": "run-record-coverage@1", "inputs": ["art_z_coh"]}]}
+            inst_ops = [{"op": "add_node", "node": "local:p_cov", "branch": "local:b", "capability": "run-record-coverage@1", "inputs": ["art_z_coh"], "parameters": {"cohort_id": "entry_key"}}]
+            inst_res = {"recipe": "rec-cov@1", "digest": "f" * 64, "ops": inst_ops}
             conn_ok.execute(
                 "INSERT INTO p0_response_tools(run_id,thread_id,turn_id,call_id,source,tool,outcome,diagnostic_json) VALUES(?,?,?,?,?,?,?,?)",
                 ("run_s2_reused", "th_ok", "tu1", "c_inst_ok", "GX", "gx_instantiate_recipe", "SUCCESS", "{}"),
@@ -1641,8 +1669,8 @@ class TestStep11BudgetAndReleaseInvariants(unittest.TestCase):
                     "th_ok",
                     "tu1",
                     "c_dec1",
-                    json.dumps({"decision": {"ops": inst_res["ops"], "evidence_refs": ["art_z_coh"]}}),
-                    "{}",
+                    json.dumps({"decision": {"ops": inst_ops, "evidence_refs": ["art_z_coh"]}}),
+                    json.dumps({"aliases": {"local:p_cov": "node_reused_1"}}),
                 ),
             )
             conn_ok.execute(
@@ -1672,10 +1700,112 @@ class TestStep11BudgetAndReleaseInvariants(unittest.TestCase):
             conn_ok.close()
             with closing(auditor_v2._open_ro(db_ok)) as ro_ok:
                 rep_ok = auditor_v2.audit_run_supplemental(ro_ok, "run_s2_reused", v1_mod=auditor)
-            self.assertEqual(rep_ok["explicit_saved_or_imported_recipes"]["status"], "observed")
-            self.assertTrue(rep_ok["exact_reuse_chain"]["exact_reuse_verified"])
-            self.assertEqual(rep_ok["automatic_candidate_funnel"]["outcome"], "exact_reuse_verified")
-            self.assertEqual(rep_ok["exact_reuse_chain"]["verified_chains"][0]["cited_output_refs"], ["art_cov_out"])
+                self.assertEqual(rep_ok["tool_attempt_population"]["source_filter"], "GX")
+                # Explicit recipe verified; surfaced automatic candidate NOT cross-credited!
+                self.assertEqual(rep_ok["explicit_saved_or_imported_recipes"]["status"], "observed")
+                self.assertTrue(rep_ok["explicit_saved_or_imported_recipes"]["exact_reuse_verified"])
+                self.assertFalse(rep_ok["automatic_candidate_funnel"]["exact_reuse_verified"])
+                self.assertEqual(rep_ok["automatic_candidate_funnel"]["outcome"], "surfaced_only")
+                self.assertEqual(rep_ok["exact_reuse_chain"]["verified_chains"][0]["cited_output_refs"], ["art_cov_out"])
+
+                # Counterfactual (b): Different parameter (publication_key vs committed entry_key) -> exact_reuse_verified=False!
+                bad_param_inst = [{
+                    "rowid": 1, "thread_id": "th_ok", "turn_id": "tu1", "call_id": "c_cf_param",
+                    "tool": "gx_instantiate_recipe", "outcome": "SUCCESS", "reason": None, "field": None, "rejected_shape": None,
+                    "accepted_arguments": inst_args,
+                    "accepted_result": {
+                        "recipe": "rec-cov@1", "digest": "f" * 64,
+                        "ops": [{**inst_ops[0], "parameters": {"cohort_id": "publication_key"}}],
+                    },
+                }]
+                ch_param = auditor_v2._verify_exact_reuse_chain(
+                    ro_ok, "run_s2_reused", 1, bad_param_inst, auditor,
+                    explicit_keys={("rec-cov@1", "f" * 64)}, surfaced_candidate_refs={"prior-workflow-candidate-demo@v-1"},
+                )
+                self.assertFalse(ch_param["exact_reuse_verified"])
+                self.assertEqual(ch_param["unverified_or_rejected_proposals"][0]["reason"], "no_step_exact_committed_and_settled_match")
+
+                # Counterfactual (c): preview_only=True with identical ops -> exact_reuse_verified=False!
+                prev_inst = [{
+                    "rowid": 2, "thread_id": "th_ok", "turn_id": "tu1", "call_id": "c_cf_prev",
+                    "tool": "gx_instantiate_recipe", "outcome": "SUCCESS", "reason": None, "field": None, "rejected_shape": None,
+                    "accepted_arguments": inst_args,
+                    "accepted_result": {"recipe": "rec-cov@1", "digest": "f" * 64, "preview_only": True, "ops": inst_ops},
+                }]
+                ch_prev = auditor_v2._verify_exact_reuse_chain(
+                    ro_ok, "run_s2_reused", 1, prev_inst, auditor,
+                    explicit_keys={("rec-cov@1", "f" * 64)}, surfaced_candidate_refs={"prior-workflow-candidate-demo@v-1"},
+                )
+                self.assertFalse(ch_prev["exact_reuse_verified"])
+                self.assertEqual(ch_prev["unverified_or_rejected_proposals"][0]["reason"], "preview_only")
+
+                # Counterfactual (e): Automatic candidate exact reuse MUST NOT cross-credit unused explicit recipe!
+                cand_inst = [{
+                    "rowid": 3, "thread_id": "th_ok", "turn_id": "tu1", "call_id": "c_cf_cand",
+                    "tool": "gx_instantiate_recipe", "outcome": "SUCCESS", "reason": None, "field": None, "rejected_shape": None,
+                    "accepted_arguments": {**inst_args, "recipe": "prior-workflow-candidate-demo@v-1", "digest": "e" * 64},
+                    "accepted_result": {"recipe": "prior-workflow-candidate-demo@v-1", "digest": "e" * 64, "ops": inst_ops},
+                }]
+                ch_cand = auditor_v2._verify_exact_reuse_chain(
+                    ro_ok, "run_s2_reused", 1, cand_inst, auditor,
+                    explicit_keys={("rec-cov@1", "f" * 64)}, surfaced_candidate_refs={"prior-workflow-candidate-demo@v-1"},
+                )
+                self.assertTrue(ch_cand["candidate_exact_reuse_verified"])
+                self.assertFalse(ch_cand["explicit_exact_reuse_verified"])
+
+            # Counterfactual (d): Intermediate-only citation (output cited in non-close dec_mid, NOT in close_run / v6.claim.adopted) -> False!
+            db_mid = Path(td) / "case_v2_mid_only.db"
+            conn_mid = _seed_base_db(db_mid, "run_s2_mid")
+            conn_mid.execute(
+                "INSERT INTO v6_saved_recipes(reference,digest,definition_json,source_run,sources_json) VALUES(?,?,?,?,?)",
+                ("rec-cov@1", "f" * 64, json.dumps({"reference": "rec-cov@1", "title": "cov"}), "run_s1_src", "{}"),
+            )
+            conn_mid.execute(
+                "INSERT INTO p0_roots(root_key,run_id,task_id,attempt,lease_id,thread_id,cwd,role,model,effort,brief,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("rk1", "run_s2_mid", "t1", 1, "l1", "th_mid", "/tmp", "planner", "m", "medium", "GX research brief\n{}", "IDLE"),
+            )
+            conn_mid.execute(
+                "INSERT INTO p0_response_tools(run_id,thread_id,turn_id,call_id,source,tool,outcome,diagnostic_json) VALUES(?,?,?,?,?,?,?,?)",
+                ("run_s2_mid", "th_mid", "tu1", "c_inst_mid", "GX", "gx_instantiate_recipe", "SUCCESS", "{}"),
+            )
+            conn_mid.execute(
+                "INSERT INTO p0_v6_native_calls(thread_id,call_id,turn_id,request_json) VALUES(?,?,?,?)",
+                ("th_mid", "c_inst_mid", "tu1", json.dumps({"tool": "gx_instantiate_recipe", "arguments": inst_args})),
+            )
+            conn_mid.execute(
+                "INSERT INTO p0_root_calls(thread_id,call_id,turn_id,request_sha,result_json) VALUES(?,?,?,?,?)",
+                ("th_mid", "c_inst_mid", "tu1", "0" * 64, json.dumps(inst_res)),
+            )
+            for tid, dref, dec_body, rcpt in (
+                ("t1", "dec_m1", {"ops": inst_ops, "evidence_refs": ["art_z_coh"]}, {"aliases": {"local:p_cov": "node_m1"}}),
+                ("t2", "dec_m2", {"ops": [], "evidence_refs": ["art_cov_out"], "rationale": "Intermediate step read art_cov_out"}, {}),
+                ("t3", "dec_m3", {"ops": [{"op": "close_run"}], "evidence_refs": ["art_z_coh"], "rationale": "Closed without citing reused output"}, {}),
+            ):
+                conn_mid.execute(
+                    "INSERT INTO v6_decision_tasks(task_id,run_id,scope,context_ref,goal_version,base_json,visible_refs_json,event_key) VALUES(?,?,?,?,?,?,?,?)",
+                    (tid, "run_s2_mid", "run", f"ctx_{tid}", 1, "{}", '["art_z_coh","art_cov_out"]', f"ek_{tid}"),
+                )
+                conn_mid.execute(
+                    "INSERT INTO v6_decisions(decision_ref,run_id,task_id,context_ref,lease_id,thread_id,turn_id,call_id,request_json,receipt_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (dref, "run_s2_mid", tid, f"ctx_{tid}", f"l_{tid}", "th_mid", f"tu_{tid}", f"c_{tid}", json.dumps({"decision": dec_body}), json.dumps(rcpt)),
+                )
+                conn_mid.execute(
+                    "INSERT INTO events(run_id,ts,kind,actor,subject_kind,subject_id,evidence_level,payload_json) VALUES(?,?,?,?,?,?,?,?)",
+                    ("run_s2_mid", "2026-12-18T00:00:05Z", "v6.decision.committed", "lead", "decision", dref, "EXECUTION_OBSERVED", "{}"),
+                )
+            conn_mid.execute(
+                "INSERT INTO v6_nodes(node_id,run_id,branch_id,version,decision_ref,spec_json,operation_key,status,job_id,result_ref,exec_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ("node_m1", "run_s2_mid", "br1", 1, "dec_m1", json.dumps({"capability": "run-record-coverage@1", "inputs": ["art_z_coh"]}), "op1", "SUCCEEDED", "job_m1", "art_cov_out", "ek1"),
+            )
+            conn_mid.close()
+            with closing(auditor_v2._open_ro(db_mid)) as ro_mid:
+                rep_mid = auditor_v2.audit_run_supplemental(ro_mid, "run_s2_mid", v1_mod=auditor)
+            self.assertFalse(rep_mid["exact_reuse_chain"]["exact_reuse_verified"])
+            self.assertEqual(rep_mid["explicit_saved_or_imported_recipes"]["status"], "opportunity_missed")
+            self.assertEqual(
+                rep_mid["exact_reuse_chain"]["unverified_or_rejected_proposals"][0]["reason"],
+                "not_cited_in_close_run_or_adopted_claim",
+            )
 
 
 if __name__ == "__main__":

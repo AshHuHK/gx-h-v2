@@ -25,3 +25,13 @@ This versioned erratum accompanies `audit_step11_autonomy_v2_erratum.py` to reco
 
 4. **Data Dictionary Storage-Type Erratum for `publication.pubmed_id` (Codex R01 §3):**
    - `extract_step11_sabio_datasets.py:194,287` described `publication.pubmed_id` as `(integer or null)` in the markdown data dictionaries, whereas raw SABIO-RK stores non-null `publication.pubmed_id` values as **JSON strings** (`552` strings and `25` nulls across X/Y/Z; the raw JSON arrays themselves preserved the exact verbatim string/null types). Frozen files and DBs remain immutable; future data dictionaries must distinguish JSON storage type (`string or null`) from numeric PMID identifier semantics.
+
+---
+
+## R02 Addendum (v2.1 Supplemental Audit — Codex R02 §1–§2 + Claude R02 §5)
+
+- **Strict per-recipe step-by-step attribution (`gx.step11.autonomy_supplemental_audit/2.1`)**:
+  - `audit_step11_autonomy_v2_erratum.py` rejects `preview_only=True` proposals, matches every proposed `add_node` step 1-to-1 against committed decision `ops` and `receipt.aliases -> v6_nodes.node_id` (verifying exact `capability`, `parameters`, normalized `inputs`, `depends_on`, `input_ports`, and `SUCCEEDED`/`REUSED` status), restricts final citation checks strictly to `close_run` decisions or `v6.claim.adopted` claims (never intermediate input-only decisions), and isolates `explicit_exact_reuse_verified` from `candidate_exact_reuse_verified` with zero cross-crediting.
+  - `tool_attempt_population` now explicitly records `"source_filter": "GX"` with deduplication rationale explaining why `MODEL`-sourced twin rows of the same `(thread, turn, call)` are excluded (`114` Study 1 / `51` Study 2 GX calls).
+- **Exact Evidence-Boundary Summary**: Across the 6 blueprint criteria on the frozen Phase 2 runs: **3 directly observed** (`#2`, `#3`, `#4`), **1 explicitly deferred with stated condition** (`#1 observed_deferred_with_stated_condition`), and **2 `no_opportunity_task_side`** (`#5` excluded by frozen trigger rule; `#6` zero explicit saved/imported recipes, while Study 2's 3 platform-surfaced automatic candidates were inspected, attempted 6 times, refused 6/6, and followed by autonomous manual rebuild with 6/6 settled jobs).
+

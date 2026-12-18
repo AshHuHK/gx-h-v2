@@ -518,7 +518,7 @@ def open_tool(brief):
         predecessor_module_instance_id={"type": "string", "minLength": 1,
                                         "description": "Finalized predecessor ID to inherit report/pool affinity."},
         budget_estimates={"type": "object", "additionalProperties": {"type": "number", "minimum": 0},
-                          "description": "Non-binding compute estimates; omit to draw from Run pool."})
+                          "description": "Estimates only. Omit eligible sub_budget compute keys to pool. Explicit 0 caps usage at zero."})
     description = spec["description"] + minimal_hint + (
         " With ad_hoc@1, capabilities may be empty so the researcher selects eligible methods."
         if brief.get("ad_hoc_delegation") else "")

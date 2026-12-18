@@ -1,7 +1,7 @@
 """Step 13 (Phase 1 P1-Clean): Verified net-subtraction slimming, default candidate_only
 compact-card unblurring with tight-budget folding, and 3-dimension orthogonality contracts.
 
-Covers every converged acceptance criterion from GXArch3DimSlim_R01..R03:
+Covers every converged acceptance criterion from GXArch3DimSlim_R01..R03 & Final R01/R02:
   1. Commit A: 5,040-case exhaustive equivalence matrix (7 scopes x 8 statuses x 3 install x
      3 grant x 2 modern x 5 menus) for catalog_index._project_entry_action verified against
      the pre-refactor 07925a31 oracle (both sorted canonical & insertion-order JSON SHA-256).
@@ -12,12 +12,26 @@ Covers every converged acceptance criterion from GXArch3DimSlim_R01..R03:
      Study 2 exact byte geometry (556->508 B / 1,422->1,374 B), 1,025-point tight-budget scan
      (512..1,536 B) across 4 views proving 0/1,025 ref/order loss & surviving candidate count >=
      baseline, mat -> slots -> candidate_only fold priority, Codex R03 short-title joint-budget
-     counterexample, and 24-case legacy/a2/a3 + saved-recipe invariance.
-  4. 3-Dimension Orthogonality (Creation / Maturity / Evidence Trust): ORIGIN_UNPROVEN dual-side
-     gate (compute allowed / require_origins refused), Maturity upgrades (gx_save_recipe /
-     project_drafts) never upgrading Evidence, Evidence retraction changing eligibility without
-     mutating Maturity, same-origin copy preserving shared origin lineage without fabricating
-     independent observations, and fresh-run isolation (no inherited prior conclusions).
+     counterexample, and 24-case ((3 candidates + 3 derived saved) x 2 rankings x 2 layouts)
+     full-dict invariance check.
+  4. 3-Dimension Orthogonality (Creation / Maturity / Evidence Trust) on a SINGLE shared SQLite
+     state DB with real independent verifier org.gx.meter_energy.conservation_verifier/1:
+     - Non-empty 4-layer ReportView (Execution/Verification/Observation/Judgment) bound to real
+       settled output & adopted claim: Maturity upgrades (gx_save_recipe + closed-run
+       project_drafts.export_draft) NEVER upgrade any of the 4 Evidence layers.
+     - Creation vs Evidence: ORIGIN_UNPROVEN dual-side gate (compute allowed / require_origins
+       refused).
+     - Same-origin vs independent source: formal job AND ad-hoc transform copy BOTH consume the
+       same original raw_b (distinct root-origin count stays 1; independent raw_a raises 1 -> 2).
+     - Fixed formal package + varying Evidence: VERIFIED (eligible) vs CONTRADICTED (blocked,
+       execution-verification divergence) vs UNASSESSED (ineligible) vs SOURCE_RETRACTED, while
+       catalog package Maturity stays unchanged.
+     - Shared-DB Study 1 (CLOSED with identifiable claim) -> Study 2 (fresh material): Study 2
+       sees reusable workflow (saved recipe + candidate_only subgraph) without inheriting Study 1's
+       identifiable claim/conclusion.
+  5. Commit D: OAuth + Kimi seated tool structure 100% invariant (description-only slimming,
+     >=1 KB canonical savings), accurate budget_estimates pool/zero-cap wording on both unwrapped
+     and seated menus, plus live-DB v6_native.tool_specs verification.
 """
 from __future__ import annotations
 
@@ -25,7 +39,9 @@ import collections
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -37,19 +53,21 @@ for _p in (str(_REPO_ROOT), str(_GX_H_ROOT)):
         sys.path.insert(0, _p)
 
 from acceptance.harness_refactor.modules.research_study import ResearchStudy
-from acceptance.v62a.interleavings_fixture import draft
+from acceptance.v62a.interleavings_fixture import PRODUCT, draft
 from gx_core import contracts
 from gx_core.domain import clock, ids
 from gx_core.errors import SchemaInvalid, ScopeDenied
 from gx_core.p0 import (
     capability_summary,
     catalog_index,
+    consumption_gate,
     derived_handoff,
     harness_policy,
     object_envelope,
     prerequisites,
     project_drafts,
     python_transform,
+    report_view,
     roots,
     v6_delegation,
     v6_native,
@@ -70,30 +88,47 @@ PRE_COMMIT_D_OAUTH_STRUCT_SHA256 = "c462bf1c588912f993e8011bef81d140cd82793e3903
 PRE_COMMIT_D_KIMI_STRUCT_SHA256 = "881bf16c45229f0c539add469e3cb975a176c83be194b15d742b9b6e25f596a0"
 PRE_COMMIT_D_OAUTH_CANON_BYTES = 41251
 PRE_COMMIT_D_KIMI_CANON_BYTES = 41976
-METER_CAP = "meter-telemetry-ingest@1"
+METER_INGEST_CAP = "meter-telemetry-ingest@1"
+METER_BALANCE_CAP = "meter-energy-balance@1"
 
 
-def _make_branch(branch: str, *, budget_jobs: int = 4) -> dict:
+def _make_branch(branch: str, *, budget_jobs: int = 8) -> dict:
     return {
         "op": "open_branch",
         "branch": f"local:{branch}",
         "hypothesis": f"{branch} tests telemetry conservation",
         "alternative": f"{branch} shows unaccounted loss",
         "discriminating_observation": "residual kWh across intervals",
-        "budget_limits": {"cpu_seconds": 240, "job_submissions": budget_jobs},
+        "budget_limits": {"cpu_seconds": 120, "job_submissions": budget_jobs},
     }
 
 
-def _write_telemetry(path: Path, *, site_id: str = "S1", m1: float = 10.0) -> Path:
+def _write_telemetry(
+    path: Path,
+    *,
+    site_id: str = "S1",
+    m1: float = 10.0,
+    sub_scale: float = 1.0,
+    reported_loss: float | None = 0.0,
+    dropout_sub_b: bool = False,
+) -> Path:
+    sub_b_1 = None if dropout_sub_b else round(m1 * 0.4 * sub_scale, 6)
+    sub_b_2 = None if dropout_sub_b else round((m1 + 2.0) * 0.4 * sub_scale, 6)
     doc = {
         "site_id": site_id,
         "intervals": [
-            {"ts": "2026-12-18T00:00:00Z", "main_kwh": m1, "submeters": {"a": m1 * 0.6, "b": m1 * 0.4}},
-            {"ts": "2026-12-18T01:00:00Z", "main_kwh": m1 + 2.0, "submeters": {"a": (m1 + 2.0) * 0.6, "b": (m1 + 2.0) * 0.4}},
+            {"ts": "2026-12-18T00:00:00Z", "main_kwh": m1, "submeters": {"a": round(m1 * 0.6 * sub_scale, 6), "b": sub_b_1}},
+            {"ts": "2026-12-18T01:00:00Z", "main_kwh": m1 + 2.0, "submeters": {"a": round((m1 + 2.0) * 0.6 * sub_scale, 6), "b": sub_b_2}},
         ],
-        "reported_loss_kwh": 0.0,
     }
+    if reported_loss is not None:
+        doc["reported_loss_kwh"] = reported_loss
     path.write_text(json.dumps(doc), encoding="utf-8")
+    return path
+
+
+def _write_meter_spec(path: Path, *, site_id: str = "SB", tolerance_kwh: float = 0.05) -> Path:
+    path.write_text(json.dumps({"site_id": site_id, "tolerance_kwh": tolerance_kwh}), encoding="utf-8")
     return path
 
 
@@ -141,8 +176,110 @@ def _retract_source_artifact(conn, run_id: str, artifact_ref: str) -> str:
     return sid
 
 
+def _root_origins(conn, run_id: str, artifact_refs: list[str]) -> set[str]:
+    """Trace artifact_refs back through ObjectEnvelope parent edges to distinct root originals."""
+    roots_found: set[str] = set()
+    visited: set[str] = set()
+    stack = list(artifact_refs)
+    while stack:
+        ref = stack.pop()
+        if ref in visited:
+            continue
+        visited.add(ref)
+        env = object_envelope.project_object(conn, run_id, ref)
+        parents = {
+            (e.get("ref") or e.get("artifact_ref")) if isinstance(e, dict) else getattr(e, "ref", e)
+            for e in env.input_edges
+        } | set(env.provenance.get("parent_artifact_refs") or ())
+        parents.discard(None)
+        parents.discard(ref)
+        if not parents:
+            roots_found.add(ref)
+        else:
+            stack.extend(parents)
+    return roots_found
+
+
+def _build_nonempty_report_view(
+    conn,
+    run_id: str,
+    *,
+    as_of_seq: int,
+    decision_ref: str,
+    claim_ref: str,
+    claim_statement: str,
+    output_ref: str,
+    source_ref: str,
+) -> report_view.ReportView:
+    """Build a cursor-exact, non-empty ReportView bound to real settled output & adopted claim."""
+    out_row = conn.execute(
+        "SELECT sha256 FROM artifacts WHERE run_id=? AND artifact_ref=?",
+        (run_id, output_ref),
+    ).fetchone()
+    src_row = conn.execute(
+        "SELECT sha256 FROM artifacts WHERE run_id=? AND artifact_ref=?",
+        (run_id, source_ref),
+    ).fetchone()
+    sections = report_view.EvidenceSections(
+        scope_id=run_id,
+        as_of_seq=as_of_seq,
+        rule_version="gx.evidence/6.2.4",
+        interpretation=report_view.Interpretation(
+            decision_ref=decision_ref,
+            conclusion=claim_statement,
+            rationale="Meter energy balance verified on Site SB telemetry.",
+            limitations=[],
+        ),
+        references=[
+            report_view.Reference(
+                source_ref=source_ref,
+                source_sha256=str(src_row["sha256"]),
+                delivery_kind="DOCUMENT",
+                status="ELIGIBLE",
+                reason_code="DELIVERED_ORIGINAL",
+                reader_seat="run",
+                recipient_seat="run",
+                event_seq=as_of_seq,
+            ),
+            report_view.Reference(
+                source_ref=output_ref,
+                source_sha256=str(out_row["sha256"]),
+                delivery_kind="DOCUMENT",
+                status="ELIGIBLE",
+                reason_code="VERIFIED_JOB_OUTPUT",
+                reader_seat="run",
+                recipient_seat="run",
+                event_seq=as_of_seq,
+            ),
+        ],
+        claims=[
+            report_view.ClaimLink(
+                claim=claim_statement,
+                source_ref=output_ref,
+                source_sha256=str(out_row["sha256"]),
+                record_ref=claim_ref,
+                locator="balance.json#conservation_residual_kwh",
+                direction="insufficient",
+                verdict="VERIFIED",
+            )
+        ],
+        formal_summary=claim_statement,
+        metrics=[
+            report_view.Reading(
+                metric_id="conservation_residual_kwh",
+                value=0.0,
+                display="0.0 kWh",
+                unit="kWh",
+                source_ref=output_ref,
+                cite=f"{output_ref}#conservation_residual_kwh",
+            )
+        ],
+    )
+    return report_view.ReportView(sections=sections, record={"run_id": run_id})
+
+
 def _study2_like_fixture():
-    """Self-contained exact Study 2-shape default summary (1,422 B old / 556 B old recipes) + 5 modules."""
+    """Self-contained exact Study 2-shape default summary (556 B old recipes) + modules."""
     specs = [
         {
             "kind": "recipe",
@@ -214,8 +351,6 @@ def _study2_like_fixture():
         ],
         "compatible_recipes": old_recipes,
     }
-    # Pad top_skills/entries minimally if needed to hit exact 1,422 B Study 2 summary baseline
-    # while keeping exact 556 B old_recipes.
     assert capability_summary._byte_size(old_recipes) == 556
     modules = [
         {
@@ -234,6 +369,21 @@ def _study2_like_fixture():
         },
     ]
     return specs, materials, old_summary, modules
+
+
+def _legacy_recipe_card(row: dict, mfit: dict, *, layout_mode: str, ranking_mode: str) -> dict:
+    """Exact pre-Step-13 compact recipe card shape for strict unchanged-case parity assertions."""
+    unified = layout_mode == "a3"
+    show_mat = unified or (ranking_mode == "a2")
+    card = {
+        **({"kind": "recipe"} if unified else {}),
+        "ref": str(row["reference"]),
+        "title": str(row.get("title") or row["reference"])[:64],
+        "entry": v6_recipes.INSTANTIATE,
+    }
+    if show_mat:
+        capability_summary._attach_material_fit_fields(card, mfit, include_state=True)
+    return card
 
 
 class TestStep13ThreeDimSlimming(unittest.TestCase):
@@ -309,8 +459,6 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
         self.assertEqual(h_sort.hexdigest(), PRE_REFACTOR_5040_SORTED_SHA256)
         self.assertEqual(h_ord.hexdigest(), PRE_REFACTOR_5040_ORDERED_SHA256)
 
-        # Spot-check critical behavioral boundaries explicitly
-        # 1) Offline select_capability_first omits revision
         off = catalog_index._project_entry_action(
             {"kind": "method", "reference": cap, "status": "selectable", "plugin_category": "method_model"},
             "run",
@@ -320,13 +468,12 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
         )
         self.assertEqual(off["action"], "select_capability_first")
         self.assertNotIn("revision", off["exact_target"])
-        # 2) Live explicit method_choices (not in scope_info["selectable"]) never escalates to select_then_execute
         explicit_choice = catalog_index._project_entry_action(
             {"kind": "method", "reference": cap, "status": "selectable", "installation_status": "installed", "plugin_category": "method_model"},
             "run",
             available_tools=("gx_decide_revision", "gx_select_capability"),
             modern=True,
-            scope_info=scope_cases[5][1],  # neither enabled nor selectable
+            scope_info=scope_cases[5][1],
         )
         self.assertEqual(explicit_choice["action"], "select_capability_first")
         self.assertEqual(explicit_choice["exact_target"]["revision"], 7)
@@ -337,9 +484,8 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
         self.assertIs(v624_operations._ADD_NODE_FIELD_ALIASES, v624_operations.ADD_NODE_FIELD_ALIASES)
         self.assertEqual(len(v624_operations.ADD_NODE_FIELD_ALIASES), 17)
         with self.assertRaises(TypeError):
-            v624_operations.ADD_NODE_FIELD_ALIASES["x"] = "y"  # immutable MappingProxyType
+            v624_operations.ADD_NODE_FIELD_ALIASES["x"] = "y"
 
-        # Preserved distinction 1: inbound normalization accepts hyphenated op & refuses conflicting aliases
         norm = v624_operations.normalize_unambiguous_aliases({
             "rationale": "run",
             "ops": [{"op": "add-node", "method": "m@1", "input": "gxa_1", "branch_id": "b1", "node_id": "n1", "purpose": "q"}],
@@ -353,7 +499,6 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
                 "ops": [{"op": "add_node", "capability": "m@1", "method": "m@2"}],
             })
 
-        # Preserved distinction 2: prerequisites.detect_field_spelling_fix rejects inline data & missing visible_refs
         bad_inline = {
             "rationale": "inline attempt",
             "ops": [{"op": "add_node", "method": "m@1", "input": "gxa_1", "payload": {"raw": 1}}],
@@ -373,12 +518,10 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
         self.assertEqual(ok_fix["ops"][0]["op"], "add_node")
         self.assertEqual(ok_fix["ops"][0]["capability"], "m@1")
         self.assertEqual(ok_fix["ops"][0]["inputs"], ["gxa_1"])
-
-        # Dead helper removed
         self.assertFalse(hasattr(capability_summary, "_goal_words"))
 
     def test_03_commit_c_candidate_cards_tight_budget_1025_scan_and_short_title_guard(self):
-        """Commit C: candidate_only card unblurring, 1,025-budget zero-loss scan, fold priority, and short-title guard."""
+        """Commit C: candidate_only unblurring, 1,025-budget zero-loss scan, fold priority, short-title & 24-case parity."""
         specs, materials, old_sum, modules = _study2_like_fixture()
         new_recipes = [
             capability_summary._build_compact_card(
@@ -403,7 +546,6 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
         new_sum["compatible_recipes"] = new_recipes
         self.assertEqual(capability_summary._byte_size(old_sum) - capability_summary._byte_size(new_sum), 48)
 
-        # Delivery telemetry switches recipe material_state from unknown -> ambiguous_material
         old_rec_mats = [e["material_state"] for e in v62_lead.measure_discovery_budget({"capability_summary": old_sum})["delivered_entries"] if e["kind"] == "recipe"]
         new_rec_mats = [e["material_state"] for e in v62_lead.measure_discovery_budget({"capability_summary": new_sum})["delivered_entries"] if e["kind"] == "recipe"]
         self.assertEqual(old_rec_mats, ["unknown", "unknown", "unknown"])
@@ -411,21 +553,15 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
 
         # Explicit fold priority: mat -> slots -> candidate_only LAST
         full_sz = capability_summary._byte_size(new_sum)
-        # Budget tight enough to require folding mat (-81 B) but NOT slots or candidate_only
-        b_mat_only = full_sz - 20
-        f_mat = capability_summary.fit_summary_to_budget(new_sum, b_mat_only)
+        f_mat = capability_summary.fit_summary_to_budget(new_sum, full_sz - 20)
         self.assertEqual(len(f_mat["compatible_recipes"]), 3)
         self.assertTrue(all("mat" not in c and c.get("slots") in (5, 3) and c.get("candidate_only") is True for c in f_mat["compatible_recipes"]))
 
-        # Budget tight enough to fold mat + slots but KEEP candidate_only alive
-        b_mat_slots = capability_summary._byte_size(f_mat) - 5
-        f_slots = capability_summary.fit_summary_to_budget(new_sum, b_mat_slots)
+        f_slots = capability_summary.fit_summary_to_budget(new_sum, capability_summary._byte_size(f_mat) - 5)
         self.assertEqual(len(f_slots["compatible_recipes"]), 3)
         self.assertTrue(all("mat" not in c and "slots" not in c and c.get("candidate_only") is True for c in f_slots["compatible_recipes"]))
 
-        # Budget tight enough to fold candidate_only before dropping ANY card
-        b_all_hints = capability_summary._byte_size(f_slots) - 5
-        f_all = capability_summary.fit_summary_to_budget(new_sum, b_all_hints)
+        f_all = capability_summary.fit_summary_to_budget(new_sum, capability_summary._byte_size(f_slots) - 5)
         self.assertEqual(len(f_all["compatible_recipes"]), 3)
         self.assertEqual(len(f_all["top_skills"]), 3)
         self.assertTrue(all("candidate_only" not in c and "ref" in c for c in f_all["compatible_recipes"]))
@@ -457,10 +593,7 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
                 o_refs = [e["ref"] for e in v62_lead.measure_discovery_budget({"capability_summary": fo, "module_catalog": o_mods})["delivered_entries"]]
                 n_refs = [e["ref"] for e in v62_lead.measure_discovery_budget({"capability_summary": fn, "module_catalog": n_mods})["delivered_entries"]]
                 it = iter(n_refs)
-                self.assertTrue(
-                    all(r in it for r in o_refs),
-                    f"{label} budget={b} lost/reordered refs: old={o_refs} new={n_refs}",
-                )
+                self.assertTrue(all(r in it for r in o_refs), f"{label} budget={b} lost/reordered refs")
                 self.assertGreaterEqual(
                     len(fn.get("compatible_recipes") or ()),
                     len(fo.get("compatible_recipes") or ()),
@@ -489,13 +622,11 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
         self.assertEqual(short_new.get("mat"), "ambiguous_material")
         self.assertNotIn("slots", short_new)
 
-        # Construct exact joint 1,535 B boundary packet with a ~211 B first module and run _fit_fast_discovery_area
         joint_mod = deepcopy(modules[0])
         while capability_summary._byte_size([joint_mod]) < 211:
             joint_mod["purpose"] += "x"
         target_old_sum = deepcopy(old_sum)
         target_old_sum["compatible_recipes"] = [short_old]
-        # Adjust top_skills padding so target_old_sum + [joint_mod] sits right at 1,535 B
         pad_need = 1535 - capability_summary._byte_size([joint_mod]) - capability_summary._byte_size(target_old_sum)
         if pad_need > 0:
             target_old_sum["top_skills"][0]["ref"] = target_old_sum["top_skills"][0]["ref"] + ("_" * pad_need)
@@ -512,15 +643,22 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
             1536,
         )
 
-        # 24-case invariance matrix (3 candidates + 1 saved human-titled x legacy/a2 x legacy/a3)
-        saved_sp = deepcopy(specs[0])
-        saved_sp.pop("candidate_only", None)
-        saved_sp["title"] = "Curated SABIO coverage check"
+        # Full 24-case cross-product: (3 candidates + 3 derived human-titled saved) x 2 rankings x 2 layouts = 24
+        saved_rows = []
+        for idx, sp in enumerate(specs, 1):
+            srow = deepcopy(sp)
+            srow.pop("candidate_only", None)
+            srow["reference"] = f"curated-sabio-coverage-{idx}@1"
+            srow["title"] = f"Curated SABIO coverage check #{idx}"
+            saved_rows.append(srow)
+        total_cases = 0
         changed = 0
-        for row in [*specs, saved_sp]:
+        unchanged = 0
+        for row in [*specs, *saved_rows]:
             mfit = capability_summary.evaluate_material_fit(row, materials)
             for rk in ("legacy", "a2"):
                 for ly in ("legacy", "a3"):
+                    total_cases += 1
                     card = capability_summary._build_compact_card(
                         {"row": row, "material_fit": mfit},
                         scope="run",
@@ -534,71 +672,165 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
                     )
                     if bool(row.get("candidate_only")) and rk == "legacy" and ly == "legacy":
                         self.assertNotIn("title", card)
-                        self.assertTrue(card.get("candidate_only"))
+                        self.assertTrue(card.get("candidate_only") is True)
+                        self.assertEqual(card.get("slots"), len(row["inputs"]))
                         self.assertEqual(card.get("mat"), "ambiguous_material")
                         changed += 1
                     else:
-                        self.assertIn("title", card)
-                        self.assertNotIn("candidate_only", card)
+                        expected_old = _legacy_recipe_card(row, mfit, layout_mode=ly, ranking_mode=rk)
+                        self.assertEqual(card, expected_old)
+                        unchanged += 1
+        self.assertEqual(total_cases, 24)
         self.assertEqual(changed, 3)
+        self.assertEqual(unchanged, 21)
 
     def test_04_three_dimension_orthogonality_creation_maturity_evidence(self):
-        """3-Dimension Orthogonality: Creation, Maturity, and Evidence Trust vary independently."""
+        """3-Dimension Orthogonality on a SINGLE shared DB with real independent verifier & non-empty ReportView."""
         with tempfile.TemporaryDirectory(prefix="gx_step13_3dim_") as tmp:
             td = Path(tmp)
+            ws = td / "shared_ws"
             f_a = _write_telemetry(td / "site_a.json", site_id="SA", m1=10.0)
             f_b = _write_telemetry(td / "site_b.json", site_id="SB", m1=20.0)
+            f_bad = _write_telemetry(td / "site_bad.json", site_id="SBAD", m1=20.0, sub_scale=1.5)
+            f_drop = _write_telemetry(td / "site_drop.json", site_id="SDROP", m1=20.0, dropout_sub_b=True)
+            f_spec = _write_meter_spec(td / "meter_spec.json", site_id="SB", tolerance_kwh=0.05)
             f_c = _write_telemetry(td / "site_c.json", site_id="SC", m1=30.0)
+
+            claim_text = "Site SB balance holds for single window; multi-site generalization remains insufficient without replication."
+            ws_budget = {
+                "job_submissions": 50, "worker_tasks": 100, "cpu_seconds": 3600,
+                "api_calls": 120, "tokens": 300000, "gpu_jobs": 0, "gpu_minutes": 0, "wall_hours": 4,
+            }
             with ResearchStudy(
-                td / "ws1",
+                ws,
                 spec_updates={
                     "project": "step13-3dim-proj",
                     "research_effort": "medium",
-                    "capabilities": [METER_CAP],
+                    "workspace_budget": ws_budget,
+                    "capabilities": [METER_INGEST_CAP, METER_BALANCE_CAP],
                     "input_files": [
                         {"path": str(f_a), "role": "raw_telemetry_a"},
                         {"path": str(f_b), "role": "raw_telemetry_b"},
+                        {"path": str(f_bad), "role": "raw_telemetry_bad"},
+                        {"path": str(f_drop), "role": "raw_telemetry_drop"},
+                        {"path": str(f_spec), "role": "meter_spec"},
                     ],
                 },
             ) as s:
                 s.call(s.lead, v62_native.QUERY, {"kind": "all", "limit": 5}, "q0")
-                raw_a, raw_b = s.materials[0], s.materials[1]
+                raw_a, raw_b, raw_bad, raw_drop, spec_ref = s.materials[:5]
 
-                # 1) Run a formal registered method job on raw_b
+                # 1) Execute conserved formal pipeline on raw_b + spec_ref (invokes REAL independent verifier!)
                 d0 = s.call(
                     s.lead,
                     v6_native.DECIDE,
                     {
                         "decision": {
-                            "rationale": "Baseline formal telemetry audit.",
-                            "evidence_refs": [raw_b],
+                            "rationale": "Run formal telemetry ingest and conservation balance on Site SB.",
+                            "evidence_refs": [raw_b, spec_ref],
                             "ops": [
                                 _make_branch("b_formal", budget_jobs=3),
                                 {
                                     "op": "add_node",
-                                    "node": "local:n_formal",
+                                    "node": "local:n_ingest_ok",
                                     "branch": "local:b_formal",
-                                    "capability": METER_CAP,
+                                    "capability": METER_INGEST_CAP,
                                     "inputs": [{"role": "raw_telemetry", "ref": raw_b}],
                                     "parameters": {},
-                                    "question": "Ingest telemetry formally.",
+                                    "question": "Ingest conserved Site SB telemetry.",
+                                },
+                                {
+                                    "op": "add_node",
+                                    "node": "local:n_bal_ok",
+                                    "branch": "local:b_formal",
+                                    "capability": METER_BALANCE_CAP,
+                                    "inputs": [
+                                        {"role": "telemetry_series", "ref": "local:n_ingest_ok"},
+                                        {"role": "meter_spec", "ref": spec_ref},
+                                    ],
+                                    "parameters": {},
+                                    "question": "Verify Site SB energy conservation.",
                                 },
                             ],
                         }
                     },
                     "d-formal",
                 )
-                nid_formal = d0["aliases"]["local:n_formal"]
-                settled_formal = s.settle(nid_formal)
-                self.assertEqual(settled_formal["status"], "SUCCEEDED")
-                formal_out_ref = settled_formal["result_ref"]
+                nid_ingest_ok = d0["aliases"]["local:n_ingest_ok"]
+                nid_bal_ok = d0["aliases"]["local:n_bal_ok"]
+                st_ing = s.settle(nid_ingest_ok)
+                self.assertEqual(st_ing["status"], "SUCCEEDED")
+                ingest_ok_ref = st_ing["result_ref"]
+                st_bal_ok = s.settle(nid_bal_ok)
+                self.assertEqual(st_bal_ok["status"], "SUCCEEDED")
+                bal_ok_ref = st_bal_ok["result_ref"]
                 lead = s.next_actor("run")
 
-                # Snapshot Evidence & 4-layer projection BEFORE Maturity upgrade
-                ev_before = v62_sources.EvidenceQuery.current(s.conn, s.run_id, lead.thread).source(formal_out_ref)
-                layers_before = object_envelope.project_evidence_layers(s.conn, s.run_id)
+                # Verify REAL independent verifier emitted VERIFIED + consumption_gate ELIGIBLE
+                ok_consume = consumption_gate.check_artifact_consumable(
+                    s.conn,
+                    s.run_id,
+                    bal_ok_ref,
+                    consumer_capability="downstream-check@1",
+                    consumption_path="named_port",
+                    output_name="balance.json",
+                )
+                self.assertTrue(ok_consume["eligible"], ok_consume)
 
-                # 2) Maturity upgrade (ephemeral/candidate -> formally saved recipe) MUST NOT upgrade Evidence!
+                # Read bal_ok_ref first, then stage & adopt a REAL identifiable claim bound to bal_ok_ref!
+                s.call(lead, "gx_read_artifact", {"ref": bal_ok_ref}, "read-bal-ok")
+                staged_claim = s.call(
+                    lead,
+                    v6_native.STAGE,
+                    {
+                        "statement": claim_text,
+                        "level": "insufficient",
+                        "scope": "Site SB telemetry",
+                        "criteria": "Conservation residual stays within meter specification tolerance.",
+                        "limitations": "Single site SB window",
+                        "rationale": "Independent conservation verifier confirmed balanced energy conservation on Site SB.",
+                        "evidence_refs": [raw_b, bal_ok_ref],
+                    },
+                    "stage-sb-claim",
+                )
+                claim_ref = staged_claim["claim_ref"]
+                dec_adopt = s.call(
+                    lead,
+                    v6_native.DECIDE,
+                    {
+                        "decision": {
+                            "rationale": "Adopt verified Site SB conservation claim.",
+                            "evidence_refs": [raw_b, bal_ok_ref, claim_ref],
+                            "ops": [_make_branch("b_claim_wake", budget_jobs=1)],
+                        }
+                    },
+                    "adopt-sb-claim",
+                )
+                lead = s.next_actor("run")
+
+                # Build NON-EMPTY cursor-exact ReportView BEFORE Maturity upgrade & check ALL 4 layers!
+                seq_before_save = int(s.conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=?", (s.run_id,)).fetchone()[0])
+                view_before_save = _build_nonempty_report_view(
+                    s.conn,
+                    s.run_id,
+                    as_of_seq=seq_before_save,
+                    decision_ref=dec_adopt["decision_ref"],
+                    claim_ref=claim_ref,
+                    claim_statement=claim_text,
+                    output_ref=bal_ok_ref,
+                    source_ref=raw_b,
+                )
+                layers_before = object_envelope.project_evidence_layers(s.conn, s.run_id, view=view_before_save)
+                self.assertGreaterEqual(layers_before.execution.succeeded_count, 2)
+                self.assertEqual(layers_before.verification.verified_count, 1)
+                self.assertEqual(layers_before.verification.contradicted_count, 0)
+                self.assertFalse(layers_before.verification.has_execution_verification_divergence)
+                self.assertTrue(layers_before.observation.readings)
+                self.assertEqual(layers_before.observation.readings[0].source_ref, bal_ok_ref)
+                self.assertTrue(layers_before.judgment.claims)
+                self.assertEqual(layers_before.judgment.claims[0].claim, claim_text)
+
+                # 2) Maturity upgrade #1 (gx_save_recipe) MUST NOT alter ANY of the 4 non-empty Evidence layers!
                 saved = s.call(
                     lead,
                     v6_recipes.SAVE,
@@ -606,7 +838,7 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
                         "recipe_id": "step13-meter-rec",
                         "version": "1",
                         "title": "Meter telemetry ingest recipe",
-                        "nodes": [{"slot": "ingest", "node_id": nid_formal}],
+                        "nodes": [{"slot": "ingest", "node_id": nid_ingest_ok}],
                         "inputs": [{"name": "raw_telemetry", "artifact_ref": raw_b}],
                         "id_alignment": "site_id",
                         "missing_values": "none",
@@ -615,21 +847,34 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
                     "save-rec",
                 )
                 self.assertEqual(saved["reference"], "step13-meter-rec@1")
-                ev_after_save = v62_sources.EvidenceQuery.current(s.conn, s.run_id, lead.thread).source(formal_out_ref)
-                layers_after_save = object_envelope.project_evidence_layers(s.conn, s.run_id)
-                self.assertEqual(ev_before.status, ev_after_save.status)
-                self.assertEqual(ev_before.reason_code, ev_after_save.reason_code)
-                self.assertEqual(ev_before.provenance_basis, ev_after_save.provenance_basis)
+                seq_after_save = int(s.conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=?", (s.run_id,)).fetchone()[0])
+                view_after_save = _build_nonempty_report_view(
+                    s.conn,
+                    s.run_id,
+                    as_of_seq=seq_after_save,
+                    decision_ref=dec_adopt["decision_ref"],
+                    claim_ref=claim_ref,
+                    claim_statement=claim_text,
+                    output_ref=bal_ok_ref,
+                    source_ref=raw_b,
+                )
+                layers_after_save = object_envelope.project_evidence_layers(s.conn, s.run_id, view=view_after_save)
+                # Compare ALL 4 non-empty Evidence layers business content (cursor moves on save, content must NOT upgrade!)
+                self.assertEqual(layers_before.execution, layers_after_save.execution)
                 self.assertEqual(layers_before.verification, layers_after_save.verification)
-                self.assertEqual(layers_before.observation, layers_after_save.observation)
+                self.assertEqual(layers_before.observation.readings, layers_after_save.observation.readings)
+                self.assertEqual(
+                    [(r.source_ref, r.source_sha256, r.status, r.reason_code) for r in layers_before.observation.eligible_references],
+                    [(r.source_ref, r.source_sha256, r.status, r.reason_code) for r in layers_after_save.observation.eligible_references],
+                )
                 self.assertEqual(layers_before.judgment, layers_after_save.judgment)
 
                 # Advance Lead once so gx_instantiate_recipe is bound in frozen tool_names_json
-                s.call(lead, v6_native.DECIDE, {"decision": draft(_make_branch("b_post", budget_jobs=2))}, "d-post")
+                s.call(lead, v6_native.DECIDE, {"decision": draft(_make_branch("b_post", budget_jobs=1))}, "d-post")
                 lead = s.next_actor("run")
 
                 # 3) Creation vs Evidence: zero-parent pure computation (inputs=[]) -> ORIGIN_UNPROVEN
-                #    BOTH sides nailed: computation path ALLOWED, formal require_origins REFUSED!
+                #    BOTH sides nailed: compute path ALLOWED, formal require_origins REFUSED!
                 pure_code = (
                     "import json; from pathlib import Path\n"
                     "doc = {'site_id': 'SYNTH', 'intervals': ["
@@ -643,12 +888,13 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
                     {"inputs": [], "code": pure_code, "output_filename": "pure_synth.json"},
                     "xf-pure",
                 )["artifact_ref"]
-                pure_ev = v62_sources.EvidenceQuery.current(s.conn, s.run_id, lead.thread).source(x_pure)
-                self.assertEqual(pure_ev.reason_code, "ORIGIN_UNPROVEN")
+                self.assertEqual(
+                    v62_sources.EvidenceQuery.current(s.conn, s.run_id, lead.thread).source(x_pure).reason_code,
+                    "ORIGIN_UNPROVEN",
+                )
                 with self.assertRaises(ScopeDenied):
                     derived_handoff.require_origins(s.conn, s.run_id, [x_pure], recipient=lead.thread)
 
-                # Computation path MUST allow x_pure through saved recipe -> gx_decide_revision -> SUCCEEDED
                 inst = s.call(
                     lead,
                     v6_recipes.INSTANTIATE,
@@ -676,66 +922,247 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
                 self.assertEqual(s.settle(dec_pure["aliases"][inst["ops"][0]["node"]])["status"], "SUCCEEDED")
                 lead = s.next_actor("run")
 
-                # 4) Same-origin byte copy via gx_python_transform preserves shared origin lineage
-                #    (distinct artifact_ref, identical root lineage & content digest => NOT 2 independent sources!)
+                # 4) Same-origin vs independent source: BOTH formal job (ingest_ok_ref) AND ad-hoc copy (x_copy_b)
+                #    consume the EXACT SAME original raw_b!
                 copy_code = (
                     "from pathlib import Path\n"
                     "Path(OUTPUT_PATH).write_bytes(Path(INPUTS[0]['path']).read_bytes())\n"
                 )
-                x_copy = s.call(
+                x_copy_b = s.call(
+                    lead,
+                    "gx_python_transform",
+                    {"inputs": [raw_b], "code": copy_code, "output_filename": "raw_b_copy.json"},
+                    "xf-copy-b",
+                )["artifact_ref"]
+                # Also create an ad-hoc transform from non-retracted raw_a for closed-run draft export check
+                x_copy_a = s.call(
                     lead,
                     "gx_python_transform",
                     {"inputs": [raw_a], "code": copy_code, "output_filename": "raw_a_copy.json"},
-                    "xf-copy",
+                    "xf-copy-a",
                 )["artifact_ref"]
-                self.assertNotEqual(x_copy, raw_a)
-                env_raw = object_envelope.project_object(s.conn, s.run_id, raw_a)
-                env_copy = object_envelope.project_object(s.conn, s.run_id, x_copy)
-                self.assertEqual(env_copy.sha256, env_raw.sha256)
-                self.assertIn(raw_a, env_copy.same_content_siblings)
-                self.assertIn(x_copy, env_raw.same_content_siblings)
-                parent_refs = {
-                    e["artifact_ref"] if isinstance(e, dict) else getattr(e, "artifact_ref", e)
-                    for e in env_copy.input_edges
-                } | set(env_copy.provenance.get("parent_artifact_refs") or ())
-                self.assertIn(raw_a, parent_refs)
+                self.assertNotEqual(x_copy_b, raw_b)
+                env_raw_b = object_envelope.project_object(s.conn, s.run_id, raw_b)
+                env_copy_b = object_envelope.project_object(s.conn, s.run_id, x_copy_b)
+                self.assertEqual(env_copy_b.sha256, env_raw_b.sha256)
+                self.assertIn(raw_b, env_copy_b.same_content_siblings)
+                self.assertIn(x_copy_b, env_raw_b.same_content_siblings)
+                # Formal ingest output + ad-hoc copy share the SINGLE root origin raw_b (count stays 1!)
+                self.assertEqual(_root_origins(s.conn, s.run_id, [raw_b, ingest_ok_ref]), {raw_b})
+                self.assertEqual(_root_origins(s.conn, s.run_id, [raw_b, ingest_ok_ref, x_copy_b]), {raw_b})
+                # Adding genuinely independent original raw_a increases distinct root origin count 1 -> 2!
+                self.assertEqual(_root_origins(s.conn, s.run_id, [raw_b, ingest_ok_ref, x_copy_b, raw_a]), {raw_b, raw_a})
 
-                # 5) Evidence change (source retraction) degrades eligibility WITHOUT mutating plugin Maturity
-                catalog_before_retract = [(g["capability_version"], g.get("plugin")) for g in goal_plugins.catalog(s.conn, s.run_id)]
-                _retract_source_artifact(s.conn, s.run_id, raw_a)
-                ev_retracted = v62_sources.EvidenceQuery.current(s.conn, s.run_id, lead.thread).source(x_copy)
-                self.assertEqual(ev_retracted.reason_code, "SOURCE_RETRACTED")
-                with self.assertRaises(ScopeDenied):
-                    derived_handoff.require_origins(s.conn, s.run_id, [x_copy], recipient=lead.thread)
-                with self.assertRaises(ScopeDenied):
-                    python_transform.require_no_retracted_transforms(s.conn, s.run_id, [x_copy], recipient=lead.thread)
-                # Plugin catalog maturity unchanged despite Evidence retraction!
-                catalog_after_retract = [(g["capability_version"], g.get("plugin")) for g in goal_plugins.catalog(s.conn, s.run_id)]
-                self.assertEqual(catalog_before_retract, catalog_after_retract)
+                # 5) Fixed formal package (org.gx.meter-energy-audit@1.0.0) + varying Evidence (CONTRADICTED &
+                #    UNASSESSED & SOURCE_RETRACTED): downstream eligibility changes, package Maturity NEVER changes!
+                catalog_before_ev = [(g["capability_version"], g.get("plugin")) for g in goal_plugins.catalog(s.conn, s.run_id)]
 
-                # Maturity gate orthogonal to execution: unclosed run refuses project_drafts.export_draft
-                with self.assertRaises(ScopeDenied):
-                    project_drafts.export_draft(s.conn, s.run_id, x_copy)
-
-                # 6) Fresh-run isolation: a brand-new run with new material never inherits Study 1 claims
-                with ResearchStudy(
-                    td / "ws2",
-                    spec_updates={
-                        "project": "step13-3dim-proj",
-                        "research_effort": "medium",
-                        "capabilities": [METER_CAP],
-                        "input_files": [{"path": str(f_c), "role": "raw_telemetry_c"}],
+                d_ev = s.call(
+                    lead,
+                    v6_native.DECIDE,
+                    {
+                        "decision": {
+                            "rationale": "Run same formal package on anomaly & dropout telemetry to vary Evidence only.",
+                            "evidence_refs": [raw_bad, raw_drop, spec_ref],
+                            "ops": [
+                                _make_branch("b_ev_vary", budget_jobs=5),
+                                {
+                                    "op": "add_node",
+                                    "node": "local:n_ing_bad",
+                                    "branch": "local:b_ev_vary",
+                                    "capability": METER_INGEST_CAP,
+                                    "inputs": [{"role": "raw_telemetry", "ref": raw_bad}],
+                                    "parameters": {},
+                                    "question": "Ingest anomaly telemetry.",
+                                },
+                                {
+                                    "op": "add_node",
+                                    "node": "local:n_bal_bad",
+                                    "branch": "local:b_ev_vary",
+                                    "capability": METER_BALANCE_CAP,
+                                    "inputs": [
+                                        {"role": "telemetry_series", "ref": "local:n_ing_bad"},
+                                        {"role": "meter_spec", "ref": spec_ref},
+                                    ],
+                                    "parameters": {},
+                                    "question": "Evaluate anomaly conservation.",
+                                },
+                                {
+                                    "op": "add_node",
+                                    "node": "local:n_ing_drop",
+                                    "branch": "local:b_ev_vary",
+                                    "capability": METER_INGEST_CAP,
+                                    "inputs": [{"role": "raw_telemetry", "ref": raw_drop}],
+                                    "parameters": {},
+                                    "question": "Ingest dropout telemetry.",
+                                },
+                                {
+                                    "op": "add_node",
+                                    "node": "local:n_bal_drop",
+                                    "branch": "local:b_ev_vary",
+                                    "capability": METER_BALANCE_CAP,
+                                    "inputs": [
+                                        {"role": "telemetry_series", "ref": "local:n_ing_drop"},
+                                        {"role": "meter_spec", "ref": spec_ref},
+                                    ],
+                                    "parameters": {},
+                                    "question": "Evaluate dropout conservation.",
+                                },
+                            ],
+                        }
                     },
-                ) as s2:
-                    self.assertNotEqual(s2.run_id, s.run_id)
-                    s2_claims = s2.conn.execute(
-                        "SELECT COUNT(*) FROM events WHERE run_id=? AND kind LIKE '%claim%'",
-                        (s2.run_id,),
-                    ).fetchone()[0]
-                    self.assertEqual(s2_claims, 0)
+                    "d-ev-vary",
+                )
+                self.assertEqual(s.settle(d_ev["aliases"]["local:n_ing_bad"])["status"], "SUCCEEDED")
+                bal_bad_ref = s.settle(d_ev["aliases"]["local:n_bal_bad"])["result_ref"]
+                self.assertEqual(s.settle(d_ev["aliases"]["local:n_ing_drop"])["status"], "SUCCEEDED")
+                bal_drop_ref = s.settle(d_ev["aliases"]["local:n_bal_drop"])["result_ref"]
+                lead = s.next_actor("run")
+
+                # Same formal package now shows VERIFIED=1, CONTRADICTED=1, UNASSESSED=1 & divergence=True!
+                layers_ev = object_envelope.project_evidence_layers(s.conn, s.run_id)
+                self.assertEqual(layers_ev.verification.verified_count, 1)
+                self.assertEqual(layers_ev.verification.contradicted_count, 1)
+                self.assertEqual(layers_ev.verification.unassessed_count, 1)
+                self.assertTrue(layers_ev.verification.has_execution_verification_divergence)
+
+                # Consumption eligibility flips from eligible=True (VERIFIED) -> blocked (CONTRADICTED / UNASSESSED)
+                for bad_ref in (bal_bad_ref, bal_drop_ref):
+                    with self.assertRaises(consumption_gate.ConsumptionEligibilityBlocked):
+                        consumption_gate.check_artifact_consumable(
+                            s.conn,
+                            s.run_id,
+                            bad_ref,
+                            consumer_capability="downstream-check@1",
+                            consumption_path="named_port",
+                            output_name="balance.json",
+                        )
+
+                # Retract raw_b -> x_copy_b becomes SOURCE_RETRACTED and formal/transform gates refuse it
+                _retract_source_artifact(s.conn, s.run_id, raw_b)
+                self.assertEqual(
+                    v62_sources.EvidenceQuery.current(s.conn, s.run_id, lead.thread).source(x_copy_b).reason_code,
+                    "SOURCE_RETRACTED",
+                )
+                with self.assertRaises(ScopeDenied):
+                    derived_handoff.require_origins(s.conn, s.run_id, [x_copy_b], recipient=lead.thread)
+                with self.assertRaises(ScopeDenied):
+                    python_transform.require_no_retracted_transforms(s.conn, s.run_id, [x_copy_b], recipient=lead.thread)
+
+                # Package Maturity unchanged across VERIFIED / CONTRADICTED / UNASSESSED / SOURCE_RETRACTED!
+                catalog_after_ev = [(g["capability_version"], g.get("plugin")) for g in goal_plugins.catalog(s.conn, s.run_id)]
+                self.assertEqual(catalog_before_ev, catalog_after_ev)
+
+                # Unclosed run refuses project_drafts.export_draft
+                with self.assertRaises(ScopeDenied):
+                    project_drafts.export_draft(s.conn, s.run_id, x_copy_a)
+
+                # 6) Close Study 1 cleanly -> export closed-run project_draft (Maturity upgrade #2) ->
+                #    verify closed 4-layer Evidence unchanged!
+                s.call(
+                    lead,
+                    v6_native.CLOSE,
+                    {
+                        "conclusion": claim_text,
+                        "evidence_refs": [raw_a, bal_ok_ref],
+                        "claim_refs": [claim_ref],
+                        "stop_reason": "SCIENTIFIC_COMPLETION",
+                    },
+                    "close-s1",
+                )
+                s.advance()
+                self.assertEqual(
+                    s.conn.execute("SELECT status FROM v6_goals WHERE run_id=?", (s.run_id,)).fetchone()[0],
+                    "CLOSED",
+                )
+                seq_closed = int(s.conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=?", (s.run_id,)).fetchone()[0])
+                view_closed = _build_nonempty_report_view(
+                    s.conn,
+                    s.run_id,
+                    as_of_seq=seq_closed,
+                    decision_ref=dec_adopt["decision_ref"],
+                    claim_ref=claim_ref,
+                    claim_statement=claim_text,
+                    output_ref=bal_ok_ref,
+                    source_ref=raw_a,
+                )
+                layers_before_draft = object_envelope.project_evidence_layers(s.conn, s.run_id, view=view_closed)
+                draft_doc = project_drafts.export_draft(s.conn, s.run_id, x_copy_a, draft_id="step13_copy_a")
+                self.assertEqual(draft_doc["draft_id"], "step13_copy_a")
+                layers_after_draft = object_envelope.project_evidence_layers(s.conn, s.run_id, view=view_closed)
+                self.assertEqual(layers_before_draft, layers_after_draft)
+                run1_id = s.run_id
+
+            # 7) Launch Study 2 in the EXACT SAME shared state DB (ws/state/gx.db) with fresh material f_c!
+            cfg2 = ws / "goal_study2.json"
+            budget = {
+                "job_submissions": 20, "worker_tasks": 48, "cpu_seconds": 1200,
+                "api_calls": 48, "tokens": 120000, "gpu_jobs": 0, "gpu_minutes": 0, "wall_hours": 2,
+            }
+            cfg2.write_text(json.dumps({
+                "project": "step13-3dim-proj",
+                "workspace": {"objective_scope": "run"},
+                "research_effort": "medium",
+                "capabilities": [METER_INGEST_CAP, METER_BALANCE_CAP],
+                "input_files": [{"role": "raw_telemetry_c", "path": str(f_c)}],
+                "run_budget": budget,
+                "workspace_budget": ws_budget,
+                "turn_token_budget": 1000,
+            }), encoding="utf-8")
+            cmd2 = [
+                sys.executable, "-B", str(PRODUCT / "bin/gx-p0"), "research",
+                "--state", str(ws / "state"),
+                "--goal", "Audit energy conservation on fresh Site SC telemetry.",
+                "--goal-config", str(cfg2),
+                "--run-key", "step13-study2-shared-db",
+                "--timeout", "0.001",
+            ]
+            res2 = subprocess.run(cmd2, env={**os.environ, "GX_CODEX_OFFLINE": "1"}, text=True, capture_output=True, timeout=30)
+            self.assertIn(res2.returncode, {0, 75}, f"Study 2 launch failed: {res2.stderr}\n{res2.stdout}")
+            run2_id = json.loads(res2.stdout)["run_id"]
+            self.assertNotEqual(run2_id, run1_id)
+
+            # Inspect the SINGLE shared state/gx.db directly
+            conn_shared = store.open_store(ws / "state" / "gx.db")
+            try:
+                proj_rows = conn_shared.execute(
+                    "SELECT run_id, project_ref FROM runs WHERE run_id IN (?, ?) ORDER BY rowid",
+                    (run1_id, run2_id),
+                ).fetchall()
+                self.assertEqual({r["run_id"] for r in proj_rows}, {run1_id, run2_id})
+                self.assertEqual({r["project_ref"] for r in proj_rows}, {"step13-3dim-proj"})
+
+                # Study 1 has its identifiable claim persisted in the shared DB
+                s1_claims_found = conn_shared.execute(
+                    "SELECT COUNT(*) FROM events WHERE run_id=? AND payload_json LIKE ?",
+                    (run1_id, f"%{claim_text}%"),
+                ).fetchone()[0]
+                self.assertGreaterEqual(s1_claims_found, 1)
+
+                # Study 2 CAN discover Study 1's reusable workflow (saved recipe + candidate_only subgraphs)
+                saved_refs = {c["reference"] for c in v6_recipes.cards(conn_shared)}
+                self.assertIn("step13-meter-rec@1", saved_refs)
+                cands_for_s2 = v6_recipes.visible_candidates(conn_shared, run2_id)
+                self.assertTrue(cands_for_s2, "Study 2 should see prior closed Study 1 workflow candidates in shared DB")
+                self.assertTrue(all(c["card"].get("candidate_only") is True for c in cands_for_s2))
+                self.assertTrue(all(c["source_run"] == run1_id for c in cands_for_s2))
+
+                # Study 2 NEVER inherits Study 1's identifiable claim/conclusion into its own events or 4-layer Judgment!
+                s2_leak = conn_shared.execute(
+                    "SELECT COUNT(*) FROM events WHERE run_id=? AND payload_json LIKE ?",
+                    (run2_id, f"%{claim_text}%"),
+                ).fetchone()[0]
+                self.assertEqual(s2_leak, 0)
+                s2_layers = object_envelope.project_evidence_layers(conn_shared, run2_id)
+                self.assertEqual(s2_layers.judgment.claims, [])
+                self.assertEqual(s2_layers.execution.succeeded_count, 0)
+                # Ensure no Study 1 claim text appears in candidate recipe cards visible to Study 2
+                self.assertNotIn(claim_text, json.dumps([c["card"] for c in cands_for_s2]))
+            finally:
+                conn_shared.close()
 
     def test_05_commit_d_tool_descriptions_structure_invariance_and_savings(self):
-        """Commit D: description-only slimming keeps OAuth & Kimi tool structure 100% identical while saving >1 KB."""
+        """Commit D: description-only slimming keeps OAuth & Kimi structure identical, fixes budget_estimates, & saves >1 KB."""
 
         def _strip_desc(obj):
             if isinstance(obj, dict):
@@ -786,7 +1213,13 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
             canon_bytes = len(json.dumps(sp, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
             self.assertGreaterEqual(old_bytes - canon_bytes, 1000, f"{label} expected >=1 KB canonical savings")
 
-        # Verify all critical semantic cues survive prose deduplication
+            # Codex Final R01 §2: verify accurate pool & explicit-zero-cap wording on BOTH unwrapped & seated menus!
+            open_spec = next(t for t in sp if t["name"] == v62_native.OPEN)
+            be_desc = open_spec["inputSchema"]["properties"]["budget_estimates"]["description"]
+            self.assertIn("Omit eligible sub_budget compute keys to pool", be_desc, label)
+            self.assertIn("Explicit 0 caps usage at zero", be_desc, label)
+
+        # Verify all other critical semantic cues survive prose deduplication
         by_name = {t["name"]: t for t in base_specs}
         for cue in ("endpoint_offset=0", "next_endpoint_offset", "endpoint_view='compact'", "metric_common", "undelivered"):
             self.assertIn(cue, by_name["gx_read_artifact"]["description"])
@@ -800,6 +1233,17 @@ class TestStep13ThreeDimSlimming(unittest.TestCase):
         for cue in ("{question, expected_output, input_refs}", "ad_hoc@1", "zero quotas"):
             self.assertIn(cue, by_name["gx_open_module"]["description"])
         self.assertIn("explicit 0", by_name["gx_open_module"]["inputSchema"]["properties"]["sub_budget"]["properties"]["api_calls"]["description"])
+
+        # Also verify live-DB v6_native.tool_specs(conn=..., run_id=...) assembly matches accurate wording
+        with tempfile.TemporaryDirectory(prefix="gx_step13_live_tools_") as td_live:
+            with ResearchStudy(Path(td_live) / "ws", spec_updates={"research_effort": "deep"}) as s_live:
+                live_brief = s_live.brief(s_live.lead)
+                live_specs = v6_native.tool_specs(roots.WORKER_TOOLS, live_brief, conn=s_live.conn, run_id=s_live.run_id)
+                live_open = next((t for t in live_specs if t["name"] == v62_native.OPEN), None)
+                self.assertIsNotNone(live_open)
+                live_be_desc = live_open["inputSchema"]["properties"]["budget_estimates"]["description"]
+                self.assertIn("Omit eligible sub_budget compute keys to pool", live_be_desc)
+                self.assertIn("Explicit 0 caps usage at zero", live_be_desc)
 
 
 if __name__ == "__main__":

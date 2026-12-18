@@ -1807,6 +1807,92 @@ class TestStep11BudgetAndReleaseInvariants(unittest.TestCase):
                 "not_cited_in_close_run_or_adopted_claim",
             )
 
+            # Counterfactual (f) (Codex R03 §1-2): Same committed decision holds BOTH record-level chain
+            # (node_entry_spec -> node_entry_res -> art_entry_out) and publication-level chain
+            # (node_pub_spec -> node_pub_res -> art_pub_out); close_run cites ONLY art_entry_out!
+            # Mutating step-1 params to publication_key while keeping local:pmid_entry_spec name MUST NOT
+            # splice node_pub_spec with node_entry_res (and MUST be rejected when only art_entry_out is cited)!
+            db_dual = Path(td) / "case_v2_dual_branch.db"
+            conn_dual = _seed_base_db(db_dual, "run_s2_dual")
+            conn_dual.execute(
+                "INSERT INTO v6_saved_recipes(reference,digest,definition_json,source_run,sources_json) VALUES(?,?,?,?,?)",
+                ("rec-dual@1", "d" * 64, json.dumps({"reference": "rec-dual@1", "title": "dual"}), "run_s1_src", "{}"),
+            )
+            op_e_spec = {"op": "add_node", "node": "local:pmid_entry_spec", "branch": "local:b", "capability": "derive-record-coverage@2", "inputs": ["art_src"], "parameters": {"cohort_id": "entry_key", "evidence_id": "entry_key"}}
+            op_p_spec = {"op": "add_node", "node": "local:pmid_pub_spec", "branch": "local:b", "capability": "derive-record-coverage@2", "inputs": ["art_src"], "parameters": {"cohort_id": "publication_key", "evidence_id": "publication_key"}}
+            op_e_run = {"op": "add_node", "node": "local:external_entry", "branch": "local:b", "capability": "run-record-coverage@1", "depends_on": ["local:pmid_entry_spec"], "inputs": ["art_z", "art_z", "local:pmid_entry_spec"], "parameters": {}}
+            op_p_run = {"op": "add_node", "node": "local:external_pub", "branch": "local:b", "capability": "run-record-coverage@1", "depends_on": ["local:pmid_pub_spec"], "inputs": ["art_z", "art_z", "local:pmid_pub_spec"], "parameters": {}}
+            dual_aliases = {
+                "local:pmid_entry_spec": "node_entry_spec",
+                "local:pmid_pub_spec": "node_pub_spec",
+                "local:external_entry": "node_entry_res",
+                "local:external_pub": "node_pub_res",
+            }
+            for tid, dref, dec_body, rcpt in (
+                ("t1", "dec_dual_1", {"ops": [op_e_spec, op_p_spec, op_e_run, op_p_run], "evidence_refs": ["art_src", "art_z"]}, {"aliases": dual_aliases}),
+                ("t2", "dec_dual_2", {"ops": [{"op": "close_run"}], "evidence_refs": ["art_entry_out"], "rationale": "Record-level 95/120 only"}, {}),
+            ):
+                conn_dual.execute(
+                    "INSERT INTO v6_decision_tasks(task_id,run_id,scope,context_ref,goal_version,base_json,visible_refs_json,event_key) VALUES(?,?,?,?,?,?,?,?)",
+                    (tid, "run_s2_dual", "run", f"ctx_{tid}", 1, "{}", '["art_src","art_z","art_entry_out","art_pub_out"]', f"ek_{tid}"),
+                )
+                conn_dual.execute(
+                    "INSERT INTO v6_decisions(decision_ref,run_id,task_id,context_ref,lease_id,thread_id,turn_id,call_id,request_json,receipt_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (dref, "run_s2_dual", tid, f"ctx_{tid}", f"l_{tid}", "th_d", f"tu_{tid}", f"c_{tid}", json.dumps({"decision": dec_body}), json.dumps(rcpt)),
+                )
+                conn_dual.execute(
+                    "INSERT INTO events(run_id,ts,kind,actor,subject_kind,subject_id,evidence_level,payload_json) VALUES(?,?,?,?,?,?,?,?)",
+                    ("run_s2_dual", "2026-12-18T00:00:05Z", "v6.decision.committed", "lead", "decision", dref, "EXECUTION_OBSERVED", "{}"),
+                )
+            for nid, cap, ins, rref in (
+                ("node_entry_spec", "derive-record-coverage@2", ["art_src"], "art_e_spec"),
+                ("node_pub_spec", "derive-record-coverage@2", ["art_src"], "art_p_spec"),
+                ("node_entry_res", "run-record-coverage@1", ["art_z", "art_z", "node_entry_spec"], "art_entry_out"),
+                ("node_pub_res", "run-record-coverage@1", ["art_z", "art_z", "node_pub_spec"], "art_pub_out"),
+            ):
+                conn_dual.execute(
+                    "INSERT INTO v6_nodes(node_id,run_id,branch_id,version,decision_ref,spec_json,operation_key,status,job_id,result_ref,exec_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (nid, "run_s2_dual", "br1", 1, "dec_dual_1", json.dumps({"capability": cap, "inputs": ins}), f"op_{nid}", "SUCCEEDED", f"job_{nid}", rref, f"ek_{nid}"),
+                )
+            conn_dual.close()
+
+            def _mk_dual_inst(cid, ops_list):
+                return [{
+                    "rowid": 1, "thread_id": "th_d", "turn_id": "tu_t1", "call_id": cid,
+                    "tool": "gx_instantiate_recipe", "outcome": "SUCCESS", "reason": None, "field": None, "rejected_shape": None,
+                    "accepted_arguments": {"recipe": "rec-dual@1", "digest": "d" * 64, "inputs": {"source": "art_src", "cohort": "art_z"}},
+                    "accepted_result": {"recipe": "rec-dual@1", "digest": "d" * 64, "ops": ops_list},
+                }]
+
+            spliced_step1 = {**op_e_spec, "parameters": {"cohort_id": "publication_key", "evidence_id": "publication_key"}}
+            with closing(auditor_v2._open_ro(db_dual)) as ro_dual:
+                # 1) True record chain passes and cites art_entry_out
+                ch_rec = auditor_v2._verify_exact_reuse_chain(
+                    ro_dual, "run_s2_dual", 1, _mk_dual_inst("c_rec", [op_e_spec, op_e_run]), auditor,
+                    explicit_keys={("rec-dual@1", "d" * 64)}, surfaced_candidate_refs=set(),
+                )
+                self.assertTrue(ch_rec["exact_reuse_verified"])
+                self.assertEqual(ch_rec["verified_chains"][0]["settled_node_ids"], ["node_entry_spec", "node_entry_res"])
+                self.assertEqual(ch_rec["verified_chains"][0]["cited_output_refs"], ["art_entry_out"])
+
+                # 2) True publication chain rejected because close_run only cites art_entry_out (NOT art_pub_out)
+                ch_pub = auditor_v2._verify_exact_reuse_chain(
+                    ro_dual, "run_s2_dual", 1, _mk_dual_inst("c_pub", [op_p_spec, op_p_run]), auditor,
+                    explicit_keys={("rec-dual@1", "d" * 64)}, surfaced_candidate_refs=set(),
+                )
+                self.assertFalse(ch_pub["exact_reuse_verified"])
+                self.assertEqual(ch_pub["unverified_or_rejected_proposals"][0]["reason"], "not_cited_in_close_run_or_adopted_claim")
+
+                # 3) Codex R03 spliced proposal (local:pmid_entry_spec mutated to publication_key + local:external_entry):
+                #    resolves to true pub chain (node_pub_spec -> node_pub_res), NEVER splices with node_entry_res -> REJECTED!
+                ch_splice = auditor_v2._verify_exact_reuse_chain(
+                    ro_dual, "run_s2_dual", 1, _mk_dual_inst("c_splice", [spliced_step1, op_e_run]), auditor,
+                    explicit_keys={("rec-dual@1", "d" * 64)}, surfaced_candidate_refs=set(),
+                )
+                self.assertFalse(ch_splice["exact_reuse_verified"])
+                self.assertEqual(ch_splice["unverified_or_rejected_proposals"][0]["settled_node_ids"], ["node_pub_spec", "node_pub_res"])
+                self.assertEqual(ch_splice["unverified_or_rejected_proposals"][0]["reason"], "not_cited_in_close_run_or_adopted_claim")
+
 
 if __name__ == "__main__":
     unittest.main()

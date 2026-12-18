@@ -141,18 +141,78 @@ def _norm_depends(deps: Any, aliases: dict[str, str]) -> list[str]:
     return sorted(aliases.get(str(d), str(d)) for d in (deps or ()))
 
 
-def _step_matches(p_op: dict, d_op: dict, aliases: dict[str, str]) -> bool:
+def _step_matches(
+    p_op: dict,
+    d_op: dict,
+    proposal_to_actual: dict[str, str],
+    decision_aliases: dict[str, str],
+) -> bool:
     if p_op.get("capability") != d_op.get("capability"):
         return False
     if (p_op.get("parameters") or {}) != (d_op.get("parameters") or {}):
         return False
-    if _norm_inputs(p_op.get("inputs"), aliases) != _norm_inputs(d_op.get("inputs"), aliases):
+    if _norm_inputs(p_op.get("inputs"), proposal_to_actual) != _norm_inputs(d_op.get("inputs"), decision_aliases):
         return False
-    if _norm_depends(p_op.get("depends_on"), aliases) != _norm_depends(d_op.get("depends_on"), aliases):
+    if _norm_depends(p_op.get("depends_on"), proposal_to_actual) != _norm_depends(d_op.get("depends_on"), decision_aliases):
         return False
     if (p_op.get("input_ports") or []) != (d_op.get("input_ports") or []):
         return False
     return True
+
+
+def _find_unique_proposal_matches(
+    proposed_ops: list[dict],
+    dec_ops: list[dict],
+    decision_aliases: dict[str, str],
+    nodes_by_id: dict[str, dict],
+    decision_ref: str,
+) -> list[list[dict]]:
+    """Backtracking exact DAG homomorphism: proposal-side local node refs resolve ONLY via
+    `proposal_to_actual` (the actual persisted node_id matched by the upstream proposal step),
+    while committed-side refs resolve via `decision_aliases`. Stops after finding 2 matches to
+    flag ambiguity without false attribution.
+    """
+    solutions: list[list[dict]] = []
+
+    def _bt(step_idx: int, used: set[int], prop_map: dict[str, str], matched: list[dict]) -> None:
+        if len(solutions) >= 2:
+            return
+        if step_idx == len(proposed_ops):
+            solutions.append(list(matched))
+            return
+        p_op = proposed_ops[step_idx]
+        p_node = p_op.get("node")
+        for idx, d_op in enumerate(dec_ops):
+            if idx in used:
+                continue
+            local_id = d_op.get("node")
+            actual_node_id = decision_aliases.get(local_id) if isinstance(local_id, str) else None
+            n_row = nodes_by_id.get(actual_node_id) if actual_node_id else None
+            if (
+                n_row is None
+                or n_row["decision_ref"] != decision_ref
+                or n_row["status"] not in ("SUCCEEDED", "REUSED")
+                or n_row["spec"].get("capability") != p_op.get("capability")
+            ):
+                continue
+            if not _step_matches(p_op, d_op, prop_map, decision_aliases):
+                continue
+            used.add(idx)
+            prev_val = prop_map.get(p_node) if isinstance(p_node, str) else None
+            if isinstance(p_node, str):
+                prop_map[p_node] = actual_node_id
+            matched.append(n_row)
+            _bt(step_idx + 1, used, prop_map, matched)
+            matched.pop()
+            if isinstance(p_node, str):
+                if prev_val is None:
+                    prop_map.pop(p_node, None)
+                else:
+                    prop_map[p_node] = prev_val
+            used.remove(idx)
+
+    _bt(0, set(), {}, [])
+    return solutions
 
 
 def _verify_exact_reuse_chain(
@@ -264,57 +324,30 @@ def _verify_exact_reuse_chain(
         else:
             source_category = "unclassified_other"
 
-        matched_dec_ref = None
-        matched_nodes: list[dict] = []
-
+        all_matches: list[tuple[str, list[dict]]] = []
         for d in decisions:
             dec_ops = [o for o in (d["decision"].get("ops") or ()) if isinstance(o, dict) and o.get("op") == "add_node"]
             aliases = d.get("receipt", {}).get("aliases") if isinstance(d.get("receipt"), dict) else None
             if not isinstance(aliases, dict) or not dec_ops:
                 continue
-            used_dec_indices: set[int] = set()
-            step_nodes: list[dict] = []
-            all_steps_matched = True
-            for p_op in proposed_ops:
-                found_step = False
-                for idx, d_op in enumerate(dec_ops):
-                    if idx in used_dec_indices:
-                        continue
-                    if not _step_matches(p_op, d_op, aliases):
-                        continue
-                    local_id = d_op.get("node")
-                    actual_node_id = aliases.get(local_id) if isinstance(local_id, str) else None
-                    n_row = nodes_by_id.get(actual_node_id) if actual_node_id else None
-                    if (
-                        n_row is None
-                        or n_row["decision_ref"] != d["decision_ref"]
-                        or n_row["status"] not in ("SUCCEEDED", "REUSED")
-                        or n_row["spec"].get("capability") != p_op.get("capability")
-                    ):
-                        continue
-                    used_dec_indices.add(idx)
-                    step_nodes.append(n_row)
-                    found_step = True
-                    break
-                if not found_step:
-                    all_steps_matched = False
-                    break
-            if all_steps_matched and len(step_nodes) == len(proposed_ops):
-                matched_dec_ref = d["decision_ref"]
-                matched_nodes = step_nodes
+            sols = _find_unique_proposal_matches(proposed_ops, dec_ops, aliases, nodes_by_id, d["decision_ref"])
+            for sol in sols:
+                all_matches.append((d["decision_ref"], sol))
+            if len(all_matches) >= 2:
                 break
 
-        if not matched_nodes:
+        if len(all_matches) != 1:
             rejected_or_incomplete_chains.append(
                 {
                     "recipe": recipe_ref,
                     "digest": recipe_digest,
                     "source_category": source_category,
                     "call_id": inst["call_id"],
-                    "reason": "no_step_exact_committed_and_settled_match",
+                    "reason": "ambiguous_step_match" if len(all_matches) >= 2 else "no_step_exact_committed_and_settled_match",
                 }
             )
             continue
+        matched_dec_ref, matched_nodes = all_matches[0]
 
         # Check final conclusion citation STRICTLY against close_run or v6.claim.adopted
         cited_refs: list[str] = []
@@ -501,7 +534,7 @@ def audit_run_supplemental(
         "tool_attempt_population": {
             "source_table": "p0_response_tools",
             "source_filter": "GX",
-            "source_filter_note": "MODEL-sourced rows are the model-stream duplicate of the same (thread,turn,call); counting both double-counts.",
+            "source_filter_note": "Counts GX-layer tool attempts (source='GX'); MODEL-layer stream events are tracked separately and never summed.",
             "total_gx_attempts": len(attempts),
             "non_success_count": len(non_success),
             "by_tool_and_outcome": by_tool_outcome,
@@ -564,7 +597,7 @@ def main(argv: list[str] | None = None) -> int:
 
     v1 = _load_v1()
     report: dict[str, Any] = {
-        "schema": "gx.step11.autonomy_supplemental_audit/2.1",
+        "schema": "gx.step11.autonomy_supplemental_audit/2.2",
         "erratum_for_frozen_v1_sha256": hashlib.sha256(FROZEN_V1_PATH.read_bytes()).hexdigest(),
         "v2_script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "non_inferential": True,

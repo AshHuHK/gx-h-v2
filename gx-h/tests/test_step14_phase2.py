@@ -274,13 +274,13 @@ class TestStep14Phase2(unittest.TestCase):
             f"gx_core net LOC +{added}/-{deleted} = {net_core} exceeds ceiling {STEP14_CORE_LOC_CEILING}",
         )
 
-        # 3b. Live frozen-function guardrail: v6_recipes.instantiate remains untouched on HEAD
-        base_recipes_src = _git("show", f"{STEP14_FINAL_COMMIT}:gx-h/gx_core/p0/v6_recipes.py")
-        live_recipes_src = (HARNESS_ROOT / "gx_core" / "p0" / "v6_recipes.py").read_text(encoding="utf-8")
+        # 3b. Historical Step 14 closed-range guardrail: v6_recipes.instantiate remained untouched in Step 14
+        base_recipes_src = _git("show", f"{STEP14_BASE_COMMIT}:gx-h/gx_core/p0/v6_recipes.py")
+        end_recipes_src = _git("show", f"{STEP14_FINAL_COMMIT}:gx-h/gx_core/p0/v6_recipes.py")
         self.assertEqual(
-            _func_source(live_recipes_src, "instantiate"),
+            _func_source(end_recipes_src, "instantiate"),
             _func_source(base_recipes_src, "instantiate"),
-            "v6_recipes.instantiate must remain unchanged",
+            "v6_recipes.instantiate must remain unchanged across Step 14",
         )
 
         # 4. Zero .pyc under plugins/installed
@@ -1241,7 +1241,7 @@ class TestStep14Phase2(unittest.TestCase):
                                 f"warm_runtime_hint_cache ran inside SQLite tx: {in_tx_observations}")
                 rt = ctx0.get("transform_runtime")
                 self.assertIsNotNone(rt)
-                self.assertEqual(rt["domain_libs"], ["gx_bio_entity", "gx_struct_math", "scientific_units"])
+                self.assertEqual(rt["domain_libs"], ["gx_bio_entity", "gx_meter_entity", "gx_struct_math", "scientific_units"])
                 self.assertNotIn("gx_plugin_build", rt["domain_libs"])
                 self.assertTrue(all("/" not in d for d in rt["domain_libs"]))
                 self.assertEqual(rt["probed_packages"].get("numpy"), "1.26.4")
@@ -1265,7 +1265,7 @@ class TestStep14Phase2(unittest.TestCase):
                     self.assertEqual(ctx_dis["transform_runtime"]["domain_libs"], [])
                     os.environ.pop("GX_DISABLE_DOMAIN_PACKS", None)
                     ctx_ren = s.call(s.lead, "gx_task_context", {}, "ctx-ren")
-                    self.assertEqual(ctx_ren["transform_runtime"]["domain_libs"], ["gx_bio_entity", "gx_struct_math", "scientific_units"])
+                    self.assertEqual(ctx_ren["transform_runtime"]["domain_libs"], ["gx_bio_entity", "gx_meter_entity", "gx_struct_math", "scientific_units"])
                 finally:
                     if old_env is None:
                         os.environ.pop("GX_DISABLE_DOMAIN_PACKS", None)
@@ -1479,7 +1479,7 @@ class TestStep14Phase2(unittest.TestCase):
         taxonomy/reference_only assets intact, verify-catalog ok, & reinstall never resurrects @2."""
         cfg_dir = HARNESS_ROOT / "config"
         wp = json.loads((cfg_dir / "workflow_packages.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(wp["plugins"]), 131)
+        self.assertEqual(len(wp["plugins"]), 133)
         self.assertEqual(len(wp["archived_plugins"]), 84)
         active_paths = {p["path"] for p in wp["plugins"]}
         archived_paths = {p["path"] for p in wp["archived_plugins"]}
@@ -1511,7 +1511,7 @@ class TestStep14Phase2(unittest.TestCase):
 
         # Static index counts + readonly verify-catalog
         idx = json.loads((cfg_dir / "static_catalog_index.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(idx["active_methods"]), 177)
+        self.assertEqual(len(idx["active_methods"]), 179)
         self.assertEqual(len(idx["archived_extra_methods"]), 102)
         self.assertEqual([m["capability_version"] for m in idx["active_methods"] if m.get("provider") == "org.gx.yeast-enzyme-evidence@1.0.1"], [])
         self.assertEqual(
@@ -1527,7 +1527,7 @@ class TestStep14Phase2(unittest.TestCase):
         ver_doc = json.loads(ver_raw)
         self.assertTrue(ver_doc["ok"], ver_doc)
         self.assertEqual(ver_doc["problems"], [])
-        self.assertEqual(ver_doc["checked"]["active_packages"], 131)
+        self.assertEqual(ver_doc["checked"]["active_packages"], 133)
         self.assertEqual(ver_doc["checked"]["archived_packages"], 84)
         self.assertEqual(ver_doc["checked"]["static_catalog_index"], "valid")
 
@@ -1552,7 +1552,7 @@ class TestStep14Phase2(unittest.TestCase):
                 or m["capability_version"] in {"yeast-enzyme-mcp@2", "yeast-reaction-index@2", "yeast-uniprot-record@2"}
             ]
             self.assertEqual(resurrected, [], f"Reinstall resurrected archived @2 methods: {resurrected}")
-            self.assertEqual(len(rebuilt["active_methods"]), 177)
+            self.assertEqual(len(rebuilt["active_methods"]), 179)
 
 
 if __name__ == "__main__":

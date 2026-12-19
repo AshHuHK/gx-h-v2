@@ -61,6 +61,7 @@ REPO_ROOT = HARNESS_ROOT.parent
 STEP15_BASE_COMMIT = "1b3c38eb818492e7be136107a1faec9ed6776269"
 STEP15_PRE_DEADCODE_COMMIT = "933092d6119332317a6cec8d0aa8c2b21cf13883"
 STEP15_MAIN_R01_TIP = "c065041115aa13829c375ad4ec0342f038d6f129"
+STEP15_FINAL_CODE_COMMIT = "052589c21b179cfb3b45342236daf1cdddd9459d"
 METER_INGEST_V2 = "meter-telemetry-ingest@2"
 METER_BALANCE_V2 = "meter-energy-balance@2"
 
@@ -1605,7 +1606,7 @@ print("SENSOR_ISO_DELIVERY_OK")
                     )
                 self.assertEqual(ha_ds.exception.details.get("condition"), "named output lacks the measured source")
 
-        # 4) Step 15 hard guardrails: closed historical ledger (1b3c38eb..STEP15_MAIN_R01_TIP / PRE_DEADCODE)
+        # 4) Step 15 hard guardrails: closed historical ledger (1b3c38eb..STEP15_FINAL_CODE_COMMIT / PRE_DEADCODE)
         #    kept distinct from live checks (v6_recipes.instantiate & 0 .pyc)!
         for frozen in (
             "gx-h/contracts",
@@ -1614,7 +1615,7 @@ print("SENSOR_ISO_DELIVERY_OK")
             "gx-h/gx_core/p0/capability_summary.py",
             "gx-h/gx_core/p0/v62_lead.py",
         ):
-            self.assertEqual(_git("diff", f"{STEP15_BASE_COMMIT}..{STEP15_MAIN_R01_TIP}", "--", frozen), "", f"Historical frozen path modified: {frozen}")
+            self.assertEqual(_git("diff", f"{STEP15_BASE_COMMIT}..{STEP15_FINAL_CODE_COMMIT}", "--", frozen), "", f"Historical frozen path modified: {frozen}")
         # Historical pre-dead-code functional net LOC <= +60 in closed range STEP15_BASE_COMMIT..STEP15_PRE_DEADCODE_COMMIT
         ns = _git("diff", "--numstat", f"{STEP15_BASE_COMMIT}..{STEP15_PRE_DEADCODE_COMMIT}", "--", ":(glob)gx-h/gx_core/**/*.py")
         added = sum(int(p[0]) for line in ns.splitlines() if len(p := line.split("\t")) == 3 and p[0].isdigit())

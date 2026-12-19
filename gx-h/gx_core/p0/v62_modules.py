@@ -824,13 +824,6 @@ def _delegation_parent(conn, identity, *, allow_l1=True):
     raise ScopeDenied("A Run Lead or Stage Lead (L1) decision is required to manage delegated modules")
 
 
-def _lead(conn, identity):
-    _, task, goal, _ = v6_decisions.authority(conn, **identity)
-    if task["scope"] != "run":
-        raise ScopeDenied("A Run Lead decision is required to manage delegated modules")
-    return task, goal
-
-
 def _is_gpu_capability(conn, cap_version):
     from ..capabilities import manifest as cap_manifest, registry as cap_registry
     from ..jobs.service import JobService

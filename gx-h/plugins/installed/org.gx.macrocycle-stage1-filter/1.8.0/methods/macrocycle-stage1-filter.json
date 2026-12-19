@@ -1,0 +1,288 @@
+{
+  "entry_script": "job-scripts/stage1_filter_v10.py",
+  "manifest": {
+    "capability_id": "macrocycle-stage1-filter",
+    "version": "10",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--parent-cohort={in.parent_cohort?}",
+        "--parent-member-id={param.parent_member_id}",
+        "--controls",
+        "{data.0}",
+        "--binder-chain={param.binder_chain}",
+        "--bond-min-angstrom={param.bond_min_angstrom}",
+        "--bond-max-angstrom={param.bond_max_angstrom}",
+        "--require-struct-conn",
+        "{param.require_struct_conn}",
+        "--min-clash-angstrom",
+        "{param.min_clash_angstrom}",
+        "--forbidden-clearance-angstrom={param.forbidden_clearance_angstrom}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "binder_chain": "",
+      "bond_min_angstrom": -1.0,
+      "bond_max_angstrom": -1.0,
+      "require_struct_conn": "true",
+      "min_clash_angstrom": 2.0,
+      "forbidden_clearance_angstrom": -1.0,
+      "parent_member_id": ""
+    },
+    "method_card": {
+      "family": "macrocycle_closure_validation",
+      "objective": "Assess a cyclic macrocycle monomer or target-macrocycle complex for covalent closure, L/D-AA chirality, receptor conservation, atomic coverage, and steric clashes using unified gx_bio_entity.",
+      "mechanism": "Self-calibrates on 3 public wwPDB controls (4DJS head-to-tail amide, 7BOB disulfide, 6RLV sidechain lactam) and evaluates the input structure via PEP 660 gx_bio_entity (Gemmi + NumPy), emitting strict Draft 2020-12 gx.candidate_cohort/4 verified by org.gx.bio-verifier@2.0.0.",
+      "estimator": "Deterministic geometry via gx_bio_entity: controls_passed (3/3), closure_bond_angstrom, declared_connections, valid_backbone_fraction, valid_sidechain_atom_fraction, receptor_mutation_count, and intra_ring_clash_count.",
+      "training_data_lineage": "Deterministic Gemmi/NumPy geometry in gx_bio_entity; self-calibration controls are public wwPDB entries 4DJS, 7BOB, and 6RLV.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "Macrocycle monomer or target-macrocycle complex in mmCIF or PDB format.",
+          "randomness": {
+            "mode": "deterministic",
+            "why": "Deterministic coordinate geometry and chirality via gx_bio_entity."
+          }
+        },
+        "target_spec": {
+          "accepts": "Governed gx.target_spec/1 or gx.target_spec/2 with screening.decision='permitted'."
+        },
+        "parent_cohort": {
+          "accepts": "Optional upstream gx.candidate_cohort/* for lineage continuity."
+        },
+        "gx.science_handoff/1": {
+          "port_purposes": {
+            "structure": "backbone_downstream",
+            "target_spec": "audit_readonly",
+            "parent_cohort": "audit_readonly",
+            "default": "backbone_downstream"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.macrocycle-stage1-filter/1.8.0/job-scripts/stage1_filter_v10.py",
+      "sha256": "6e16e01911d48847477ee03adabb0d645b04239bf8a82984cfcd3684fe487534"
+    },
+    "licence": "GX release source. Control structures are public wwPDB coordinates.",
+    "licence_basis": "Deterministic structural geometry backed by PEP 660 gx_bio_entity.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 180,
+      "memory_mib": 2048
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/var/science-data/cyclic-closure-controls"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "parent_cohort"
+        ],
+        "metric_specs": {
+          "controls_passed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/0/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "closure_bond_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/closure/bond_length_angstrom",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "declared_connections": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/closure/declared_connections",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "valid_backbone_fraction": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/2/value",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "valid_sidechain_atom_fraction": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/3/value",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "receptor_mutation_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/4/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "assessed-candidate.cif",
+        "kind": "file:mmcif_structure",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "passing-candidate.cif",
+        "kind": "file:mmcif_structure",
+        "required": false,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "stage1-qc.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "parent_cohort"
+        ],
+        "metric_specs": {
+          "evaluated_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/evaluated",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "target": "/target_id",
+              "capability": "/capability"
+            }
+          },
+          "passed_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/passed",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "target": "/target_id",
+              "capability": "/capability"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Coordinate availability and scientific promotion have distinct scopes; unassessed dimensions never certify full geometry.",
+    "applicable_domain": {
+      "gx.method_contract/1": {
+        "verifier": {
+          "id": "org.gx.bio.structure_verifier/2",
+          "digest": "5ba25ac6f9f8627b4d348237715987cb2d77d82929eff55420600f2afe6cce42"
+        },
+        "runtime_dependencies": {
+          "requirements": {
+            "gx-bio-entity": ">=1.0.0",
+            "gemmi": ">=0.6.5",
+            "numpy": "*"
+          },
+          "content_digest_packages": [
+            "gx-bio-entity"
+          ]
+        },
+        "parameter_specs": {
+          "parent_member_id": {
+            "type": "str",
+            "description": "Optional parent cohort member identifier (empty string if none; must not start with -)."
+          },
+          "binder_chain": {
+            "type": "str",
+            "description": "Optional explicit binder chain ID (empty string auto-detects; must not start with -)."
+          },
+          "bond_min_angstrom": {
+            "type": "float",
+            "min": -1.0,
+            "description": "Minimum covalent closure bond length in Angstrom (-1.0 inherits target_spec or control default)."
+          },
+          "bond_max_angstrom": {
+            "type": "float",
+            "min": -1.0,
+            "description": "Maximum covalent closure bond length in Angstrom (-1.0 inherits target_spec or control default)."
+          },
+          "require_struct_conn": {
+            "type": "str",
+            "choices": [
+              "true",
+              "false"
+            ],
+            "description": "Whether explicit mmCIF _struct_conn covalent closure records are required (true or false)."
+          },
+          "min_clash_angstrom": {
+            "type": "float",
+            "min": 0.0,
+            "description": "Minimum heavy-atom steric clearance threshold in Angstrom (strictly positive)."
+          },
+          "forbidden_clearance_angstrom": {
+            "type": "float",
+            "min": -1.0,
+            "description": "Minimum clearance from forbidden receptor residues in Angstrom (-1.0 inherits default)."
+          }
+        }
+      }
+    }
+  }
+}

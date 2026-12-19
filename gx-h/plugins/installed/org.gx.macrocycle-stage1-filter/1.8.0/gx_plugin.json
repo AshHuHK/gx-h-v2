@@ -1,0 +1,35 @@
+{
+  "id": "org.gx.macrocycle-stage1-filter",
+  "version": "1.8.0",
+  "api_version": "1.0",
+  "kind": "tool_provider",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0.0",
+  "dependencies": [
+    {
+      "id": "org.gx.bio-verifier",
+      "version": "2.0.0"
+    }
+  ],
+  "extensions": [
+    {
+      "id": "macrocycle-stage1-filter",
+      "contract": "capability",
+      "version": "10.0"
+    },
+    {
+      "id": "macrocycle-stage1-filter@10",
+      "contract": "goal_method",
+      "version": "10.0"
+    }
+  ],
+  "description": "Unified Stage-1 macrocycle structural QC filter backed by PEP 660 gx_bio_entity and verified by org.gx.bio-verifier@2.0.0.",
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_catalog_aliases": "Stage1,Stage-1,环肽质控,環肽質控,大环闭合验证,大環閉合驗證,环肽设计,環肽設計",
+    "gx_capability_tags": "macrocycle_closure_validation,macrocycle_design,peptide_design,biophys_filter,structure_validation,fixed_receptor_conservation",
+    "gx_capability_tags_zh": "大环闭合验证,大环肽设计,环肽设计,多肽设计,生物物理过滤,结构验证,固定受体守恒",
+    "gx_required_governed_roles": "target_spec",
+    "gx_science_io": "gx.target_spec/1|2 + structure (+ optional parent_cohort) -> gx.candidate_cohort/4 + passing-candidate.cif + assessed-candidate.cif + stage1-qc.json"
+  }
+}

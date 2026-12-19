@@ -373,6 +373,10 @@
       "sha256": "d1178115f0bb013583ade0e85cc16862c3007f95776a854b13f0c04b69b4d81f"
     },
     {
+      "path": "org.gx.macrocycle-stage1-filter/1.8.0",
+      "sha256": "ca02263a1b7bf55c9ddfc06c6d5fd7941dccf48f2270823aa91ee846d559805d"
+    },
+    {
       "path": "org.gx.model-af3/1.3.0",
       "sha256": "4670fbf3856776313f277cf7848453c6f19884071e526320f378f95110aa3636"
     },
@@ -1386,14 +1390,19 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "1c8da30878230786139420c13bd0e11cf52f9fe6b4a087716927bc3a221285d5",
-    "sha256": "1757e82dd563e76090f7c0feac05024f089b83391876f1e8156db64620128e00"
+    "invalidation_key": "a32dbc1ca6c2db9516483819cc465739eb47f9b7fb439f67f3b7a9768b29fc34",
+    "sha256": "6db33b75b246b9630663aab1f583d2fa598aee2d7e29a9b60ac012872bcdcd44"
   },
   "collections": {
     "meter_energy": {
       "org.gx.meter-energy-audit@1.1.0": [
         "meter-telemetry-ingest@2",
         "meter-energy-balance@2"
+      ]
+    },
+    "macrocycle_design": {
+      "org.gx.macrocycle-stage1-filter@1.8.0": [
+        "macrocycle-stage1-filter@10"
       ]
     }
   }

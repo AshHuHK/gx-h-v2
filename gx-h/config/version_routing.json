@@ -28,6 +28,7 @@
       "historical_bindings_preserved": true,
       "default_when_flag_off": "macrocycle-stage1-filter@8",
       "verified_versions": [
+        "macrocycle-stage1-filter@10",
         "macrocycle-stage1-filter@9",
         "macrocycle-stage1-filter@8",
         "macrocycle-stage1-filter@7",

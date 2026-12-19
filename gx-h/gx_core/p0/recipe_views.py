@@ -265,7 +265,7 @@ def slice_recipe(
                         promo_edge[(up, out_n)] = ps
                         uo = next((o for o in (by_slot.get(up, {}).get("outputs") or ()) if o.get("name") == out_n), None)
                         promo_in[ps] = {"upstream_step": up, "upstream_output": out_n, "consumers": [],
-                                        **({k: uo[k] for k in ("kind", "nature") if k in uo} if isinstance(uo, Mapping) else {})}
+                                        **({k: uo[k] for k in ("kind", "nature", "object_type") if k in uo} if isinstance(uo, Mapping) else {})}
                     ps = promo_edge[(up, out_n)]
                     promo_in[ps]["consumers"].append({"step": slot, "input_index": i, **({"role": role} if role else {})})
                     wired.append({"kind": "promoted_external_input", "slot": ps, "upstream_step": up,

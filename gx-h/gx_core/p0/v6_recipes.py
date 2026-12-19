@@ -297,6 +297,7 @@ def prepare(conn, run_id, arguments, *, _candidate_mode: bool = False):
         provider_pins[spec["capability"]] = provider_pin(source_grant)
         from ..capabilities import contract as capability_contract
         mc = capability_contract.compile_contract(view["manifest"], capability_version=spec["capability"])
+        out_ots = {o.name: o.object_type for o in mc.outputs if o.object_type}
         spec_edges = capability_contract.spec_input_edges(spec, contract=mc)
         selected = []
         dependencies = {node_slots[dep] for dep in spec["depends_on"]}
@@ -332,6 +333,18 @@ def prepare(conn, run_id, arguments, *, _candidate_mode: bool = False):
                     cons_item = {"step": slot, "capability": spec["capability"], "role": edge.role}
                     if cons_item not in consumers:
                         consumers.append(cons_item)
+                slot_obj = mc.slot(edge.role)
+                exp_ot = slot_obj.object_type if slot_obj is not None else (mc.grouped_inputs.item_object_type if mc.grouped_inputs else None)
+                if exp_ot:
+                    if "object_type" in entry and capability_contract.object_types_compatible(entry["object_type"], exp_ot) is False:
+                        raise SchemaInvalid("Conflicting consumer object_type requirements on external recipe input",
+                                            details={"field": f"inputs.{key}", "reason": "object_type_conflict",
+                                                     "existing_object_type": entry["object_type"], "conflicting_object_type": exp_ot})
+                    if meta.get("object_type") and capability_contract.object_types_compatible(exp_ot, meta["object_type"]) is False:
+                        raise SchemaInvalid("Source input object_type conflicts with consuming method contract",
+                                            details={"field": f"inputs.{key}", "reason": "object_type_conflict",
+                                                     "expected_object_type": exp_ot, "actual_object_type": meta["object_type"]})
+                    entry["object_type"] = exp_ot
                 selected.append({"input": key})
             elif edge.origin in ("authorized_lookup", "sibling_job_output"):
                 selected.append({"authorized_lookup": edge.role})
@@ -356,6 +369,7 @@ def prepare(conn, run_id, arguments, *, _candidate_mode: bool = False):
         steps.append({"slot": slot, "capability": spec["capability"], "method_digest": portable,
                       "inputs": selected, "outputs": sorted(
                           ({"name": row["output_name"], "kind": row["kind"],
+                            **({"object_type": out_ots[row["output_name"]]} if row["output_name"] in out_ots else {}),
                             **({"nature": row["nature"], "source_roles": [i["role"] for i in row["source_inputs"]]}
                                if enriched else {})} for row in outputs),
                           key=lambda o: o["name"]),
@@ -665,8 +679,8 @@ def _calibration_match(conn, run_id, step, bindings, source):
     return all(assets.verify(output["artifact_ref"])["ok"] for output in proof["completion"]["outputs"])
 
 
-def _compatible_slot_meta(item, expected, *, assets=None, ref=None):
-    """Verify target artifact format/media & GX envelope compatibility without domain heuristics."""
+def _compatible_slot_meta(item, expected, *, assets=None, ref=None, is_derived=False):
+    """Verify target artifact format/media, GX envelope & three-state object_type compatibility."""
     item_mt = _effective_media_type(item)
     expected_mt = _effective_media_type(expected)
     if expected_mt is not None:
@@ -675,6 +689,16 @@ def _compatible_slot_meta(item, expected, *, assets=None, ref=None):
     elif item.get("media_type") != expected.get("media_type"):
         # Legacy saved recipe had media_type=None and no inferred_media_type; require raw media_type match.
         return False, None
+    ot_note = None
+    if isinstance(expected, dict) and expected.get("object_type"):
+        from ..capabilities import contract as capability_contract
+        compat = capability_contract.object_types_compatible(expected["object_type"], item.get("object_type"))
+        if compat is False:
+            return False, "object_type_mismatch"
+        if compat is True and is_derived:
+            ot_note = "object_type_self_declared_unverified"
+        elif compat is None:
+            ot_note = "object_type_unverified"
     target_schema = _read_json_schema_id(assets, ref, item) if item_mt == "application/json" else None
     source_schema = expected.get("source_schema") if isinstance(expected, dict) else None
     if target_schema and target_schema.startswith(_GX_CONTROL_SCHEMA_PREFIXES) and source_schema != target_schema:
@@ -682,14 +706,15 @@ def _compatible_slot_meta(item, expected, *, assets=None, ref=None):
     if source_schema and target_schema and source_schema != target_schema:
         return False, "schema_mismatch"
     if item["kind"] == expected["kind"]:
-        return True, None
+        return True, ot_note
     if (
         item_mt == "application/json"
         and expected_mt == "application/json"
         and item["kind"] in _JSON_DATA_KINDS
         and expected["kind"] in _JSON_DATA_KINDS
     ):
-        return True, f"compatible_json_kind:{expected['kind']}->{item['kind']}"
+        kind_note = f"compatible_json_kind:{expected['kind']}->{item['kind']}"
+        return True, f"{kind_note};{ot_note}" if ot_note else kind_note
     return False, None
 
 
@@ -1059,6 +1084,7 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
                             details={"field": "inputs", "reason": "input_contract_mismatch"})
     assets = ArtifactService(conn)
     slot_notes = []
+    described = {}
     for name, ref in bindings.items():
         if not isinstance(ref, str):
             raise SchemaInvalid(f"Recipe input {name} must be an artifact reference",
@@ -1066,18 +1092,8 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
         item = assets.describe(ref)
         if item["run_id"] != run_id:
             raise ScopeDenied("A recipe must read inputs from its target Goal")
-        ok_slot, note = _compatible_slot_meta(item, definition["inputs"][name], assets=assets, ref=ref)
-        if not ok_slot:
-            raise SchemaInvalid(
-                f"Input {name} does not match the saved artifact kind, media type, or envelope schema",
-                details={"field": f"inputs.{name}", "public_field": "inputs", "reason": "input_contract_mismatch"},
-            )
-        if note:
-            slot_notes.append({"slot": name, "layer": "format", "status": "compatible", "note": note})
-    staged = definition["schema"] == recipe_stages.SCHEMA
-    if staged:
-        recipe_stages.validate_target(conn, run_id, definition, bindings)
-    from . import atomic_select, harness_policy, v624_operations
+        described[name] = item
+    from . import atomic_select, harness_policy, python_transform, v624_operations
     scope_info = atomic_select.scope_for_run(conn, run_id, scope="run")
     raw_grants = json.loads(conn.execute("SELECT capabilities_json FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()[0])
     if scope_info is not None:
@@ -1096,6 +1112,33 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
         target_providers = {g["capability_version"]: provider_pin(g) for g in goal_plugins.catalog(conn, run_id)}
         active_opts = {}
     selectable_scope = {"selectable": active_opts} if active_opts else None
+    derived_flags = {name: python_transform.is_derived_transform(conn, run_id, ref) for name, ref in bindings.items()}
+    if any(derived_flags.values()):
+        for step in definition["steps"]:
+            sm, _, _ = _preview_method_resolution(conn, run_id, step["capability"], selectable_scope=selectable_scope)
+            if sm is None:
+                continue
+            sroles = (list(step["input_role_order"]) if isinstance(step.get("input_role_order"), list) and len(step["input_role_order"]) == len(step["inputs"])
+                      else capabilities.ordered_input_roles(sm))
+            pairs = [(sroles[i], bindings[src["input"]]) for i, src in enumerate(step["inputs"])
+                     if "input" in src and i < len(sroles) and derived_flags.get(src["input"])]
+            if pairs:
+                v6_jobs._forbid_derived_on_prediction_ports(conn, run_id, step["capability"], sm, [r for r, _ in pairs], [x for _, x in pairs], {})
+    for name, ref in bindings.items():
+        item = described[name]
+        ok_slot, note = _compatible_slot_meta(item, definition["inputs"][name], assets=assets, ref=ref, is_derived=derived_flags[name])
+        if not ok_slot:
+            exp_ot = definition["inputs"][name].get("object_type") if isinstance(definition["inputs"][name], dict) else None
+            raise SchemaInvalid(
+                f"Input {name} does not match the saved artifact kind, media type, or envelope schema",
+                details={"field": f"inputs.{name}", "public_field": "inputs", "reason": "input_contract_mismatch",
+                         **({"expected_object_type": exp_ot, "actual_object_type": item.get("object_type")} if note == "object_type_mismatch" else {})},
+            )
+        if note:
+            slot_notes.append({"slot": name, "layer": "format", "status": "compatible", "note": note})
+    staged = definition["schema"] == recipe_stages.SCHEMA
+    if staged:
+        recipe_stages.validate_target(conn, run_id, definition, bindings)
     resolver_ctx = {}
     unverified_provider_caps = []
     for cap, pin in definition.get("provider_pins", {}).items():

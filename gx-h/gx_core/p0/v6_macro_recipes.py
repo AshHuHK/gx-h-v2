@@ -121,7 +121,7 @@ def capture(conn, run_id, args, node_slots, external, produced, required):
                 meta = material.describe(ref)
                 if meta["run_id"] != run_id:
                     raise ScopeDenied("Delegation input belongs to a different source Goal")
-                required[name] = {"kind": meta["kind"], "media_type": meta["media_type"]}
+                required.setdefault(name, {"kind": meta["kind"], "media_type": meta["media_type"]})
                 ports.append({"input": name})
             else:
                 raise SchemaInvalid("Name every external module input or select its successful producer")

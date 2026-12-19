@@ -1714,10 +1714,10 @@ print("SENSOR_ISO_DELIVERY_OK")
         added = sum(int(p[0]) for line in ns.splitlines() if len(p := line.split("\t")) == 3 and p[0].isdigit())
         deleted = sum(int(p[1]) for line in ns.splitlines() if len(p := line.split("\t")) == 3 and p[1].isdigit())
         self.assertLessEqual(added - deleted, 60, f"Pre-dead-code gx_core functional net +{added}/-{deleted} = {added - deleted} > +60")
-        # Live workspace checks (separate from closed historical ledger)
+        # Historical Step 15 closed-range check for v6_recipes.instantiate (Phase 5 intentionally extends instantiate)
         base_rec = _git("show", f"{STEP15_BASE_COMMIT}:gx-h/gx_core/p0/v6_recipes.py")
-        live_rec = (HARNESS_ROOT / "gx_core/p0/v6_recipes.py").read_text(encoding="utf-8")
-        self.assertEqual(_func_source(live_rec, "instantiate"), _func_source(base_rec, "instantiate"))
+        end_rec = _git("show", f"{STEP15_FINAL_CODE_COMMIT}:gx-h/gx_core/p0/v6_recipes.py")
+        self.assertEqual(_func_source(end_rec, "instantiate"), _func_source(base_rec, "instantiate"))
         self.assertEqual(list((HARNESS_ROOT / "plugins/installed").rglob("*.pyc")), [])
 
 

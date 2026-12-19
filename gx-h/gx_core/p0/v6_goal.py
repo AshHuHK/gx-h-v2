@@ -1004,7 +1004,6 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
         {
             "name": Path(f["path"]).name,
             **{k: f.get(k) for k in ("artifact_ref", "sha256", "role")},
-            **({"object_type": f["object_type"]} if f.get("object_type") else {}),
             "read_with": v62_sources.material_read_tool(Path(f["path"]).name, origin=f.get("origin")),
         }
         for f in data["files"]

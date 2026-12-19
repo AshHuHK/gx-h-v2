@@ -66,12 +66,14 @@ def _verified_source(conn, run_id: str, ref: str, *, expect: dict[str, Any] | No
         derived_handoff.require_origins(conn, run_id, [ref], recipient="LEAD")
     return run, gver, cev, rec, row["script"]
 
-def export_draft(conn, source_run_id: str, artifact_ref: str, *, draft_id: str | None = None) -> dict[str, Any]:
+def export_draft(
+    conn, source_run_id: str, artifact_ref: str, *, draft_id: str | None = None, pin_input_object_types: bool = True,
+) -> dict[str, Any]:
     run, gver, cev, rec, _ = _verified_source(conn, source_run_id, artifact_ref)
     art = conn.execute("SELECT provenance_json FROM artifacts WHERE run_id=? AND artifact_ref=?", (source_run_id, artifact_ref)).fetchone()
     prov, parents = (json.loads(art[0]) if (art and art[0]) else {}), list(rec["parent_artifact_refs"])
     from ..artifacts.service import object_types_for_refs
-    ots = object_types_for_refs(conn, source_run_id, parents)
+    ots = object_types_for_refs(conn, source_run_id, parents) if pin_input_object_types else {}
     body = {"schema": SCHEMA, "draft_id": draft_id or rec["transform_id"], "source_project": run["project_ref"], "source_run_id": source_run_id, "source_goal_version": gver, "source_closed_event": cev, "source_transform_id": rec["transform_id"], "source_artifact_ref": artifact_ref, "script_sha256": rec["script_sha256"], "declared_input_slots": [{"roles": sorted(role for role, rs in (prov.get("input_roles") or {}).items() if isinstance(rs, dict) and rs.get("index") == i), "object_type": ots.get(r)} for i, r in enumerate(parents)], "output_filename": rec["output_filename"], "media_type": rec["media_type"], **{k: prov[pk] for k, pk in (("output_object_type", "object_type"), ("description", "description")) if prov.get(pk)}}
     body["source_identity_sha256"] = source_identity(body)
     return validate_draft({**body, "draft_sha256": ids.sha256_of_obj(body)})

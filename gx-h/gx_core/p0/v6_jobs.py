@@ -336,6 +336,32 @@ def _forbid_derived_on_prediction_ports(conn, run_id, capability, method, roles,
             )
 
 
+def _validate_input_object_types(conn, run_id, capability, method, roles, refs, producers):
+    """Enforce three-state semantic object_type compatibility on fixed and grouped inputs."""
+    slot_ots = capability_contract.manifest_input_object_types(method)
+    grouped_ot = capability_contract.manifest_grouped_item_object_type(method)
+    if not slot_ots and not grouped_ot:
+        return
+    from ..artifacts.service import object_types_for_refs
+    fixed = set(manifest.ordered_input_roles(method)) if grouped_ot else set()
+    ref_strs = [str(r) for r in refs]
+    actuals = object_types_for_refs(conn, run_id, [r for r in ref_strs if r not in producers and r.startswith("gxa_")])
+    for idx, (role, raw_ref, ref) in enumerate(zip(roles, refs, ref_strs)):
+        if ref in producers or not ref.startswith("gxa_"):
+            continue
+        expected = slot_ots.get(role) or (grouped_ot if (grouped_ot and role not in fixed) else None)
+        if not expected:
+            continue
+        actual = actuals.get(ref)
+        if capability_contract.object_types_compatible(expected, actual) is False:
+            raise SchemaInvalid(
+                f"{capability} input role {role!r} expects object_type {expected!r}, got {actual!r}",
+                details={"reason": "object_type_incompatible", "capability": capability, "role": role,
+                         "input_index": getattr(raw_ref, "input_index", idx), "artifact_ref": ref,
+                         "expected_object_type": expected, "actual_object_type": actual},
+            )
+
+
 def authorized_method(conn, run_id, spec, pending_bindings=None):
     """Resolve the exact active method under the Goal or a scoped binding."""
     capability = spec["capability"]
@@ -487,6 +513,7 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
                     member_id=member_hint)
     if bound_roles:
         _forbid_derived_on_prediction_ports(conn, run_id, capability, method, bound_roles, bound_refs, producers)
+        _validate_input_object_types(conn, run_id, capability, method, bound_roles, bound_refs, producers)
         from . import prerequisites
         prerequisites.validate_port_contracts(conn, run_id, capability, method, bound_roles, bound_refs, producers)
     domains = input_domain.declarations(method["method_card"].get("applicable_domain"), method.get("applicable_domain"))
@@ -1198,6 +1225,7 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
     eff_roles, eff_refs = _explicit_bound_ports(declared, bound, edge_origins)
     if eff_roles:
         _forbid_derived_on_prediction_ports(conn, run_id, cap, declared, eff_roles, eff_refs, {})
+        _validate_input_object_types(conn, run_id, cap, declared, eff_roles, eff_refs, {})
         from . import prerequisites
         prerequisites.validate_port_contracts(conn, run_id, cap, declared, eff_roles, eff_refs, {})
     from . import consumption_gate
@@ -1275,6 +1303,7 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
                     "reason": "platform_slot_binding_mismatch", "capability": cap, "role": role,
                     "stage": "consumer_view", "source_ref": source, "bound_artifact_ref": target})
         bound = delivered
+        _validate_input_object_types(conn, run_id, cap, declared, list(bound.keys()), list(bound.values()), {})
         if condition_inputs is not None:
             condition_inputs.update(view_pins)
         for role, pin in view_pins.items():
@@ -1513,9 +1542,12 @@ def _compile(conn, node, refs, *, graph_inputs=None):
         identity.update(_reuse_scope(conn, node, refs, identity, method_manifest=method_manifest))
         # A branch-local digest alone can alias two distinct observation objects.
         # Pin both previews and replacements, so the same publication still reuses.
-        if "private_branch" in identity and any(
-                "observable" in metric and "conditions" in metric
-                for out in method["manifest"]["outputs"] for metric in out.get("metric_specs", {}).values()):
+        if "private_branch" in identity and (
+                any("observable" in metric and "conditions" in metric
+                    for out in method["manifest"]["outputs"] for metric in out.get("metric_specs", {}).values())
+                or capability_contract.manifest_input_object_types(method_manifest)
+                or capability_contract.manifest_output_object_types(method_manifest)
+                or capability_contract.manifest_grouped_item_object_type(method_manifest)):
             identity["observation_inputs"] = inputs
     elif spec.get("independent_repeat") or disable_reuse:
         identity["independent_node"] = node["node_id"]

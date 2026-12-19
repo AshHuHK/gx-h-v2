@@ -387,9 +387,11 @@ class ObjectEnvelope:
     verification: dict[str, Any] | None
     provenance: dict[str, Any]
     schema: str = OBJECT_ENVELOPE_SCHEMA
+    object_type: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        """Serialize the envelope; ``object_type`` is the single optional top-level key (omitted when None)."""
+        data = {
             "schema": self.schema,
             "object_id": self.object_id,
             "run_id": self.run_id,
@@ -411,6 +413,9 @@ class ObjectEnvelope:
             "verification": self.verification,
             "provenance": self.provenance,
         }
+        if self.object_type is not None:
+            data["object_type"] = self.object_type
+        return data
 
 
 def _normalize_input_edge(edge: dict[str, Any], idx: int) -> dict[str, Any] | None:
@@ -524,7 +529,44 @@ def _run_lineage_index(conn: sqlite3.Connection, run_id: str, *, as_of_seq: int 
                             "origin": "explicit",
                         })
 
-    return jobs_by_id, verif_by_job, node_edges_by_node, consumers_by_ref, manifests_by_job
+    transforms_by_ref: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+    if _has_table(conn, "events"):
+        ev_sql = (
+            "SELECT subject_id, payload_json FROM events WHERE run_id=? AND kind='v625.transform.completed'"
+            + (" AND event_id<=?" if as_of_seq is not None else "")
+            + " ORDER BY event_id ASC"
+        )
+        ev_params = (run_id, int(as_of_seq)) if as_of_seq is not None else (run_id,)
+        for erow in conn.execute(ev_sql, ev_params):
+            pl = _loads(erow["payload_json"], {})
+            tref = str(pl.get("artifact_ref") or erow["subject_id"] or "") if isinstance(pl, dict) else ""
+            if not tref:
+                continue
+            prod = {
+                "kind": "derived_transform",
+                **{k: pl[k] for k in ("transform_id", "scope", "script_sha256", "output_filename", "reuse_code_from", "draft_ref", "draft_sha256") if pl.get(k) is not None},
+            }
+            parents = [p for p in (pl.get("parent_artifact_refs") or ()) if isinstance(p, str) and p]
+            roles_by_idx: dict[int, list[str]] = {}
+            if isinstance(pl.get("input_roles"), dict):
+                for rname, meta in pl["input_roles"].items():
+                    if isinstance(meta, dict) and isinstance(meta.get("index"), int):
+                        roles_by_idx.setdefault(meta["index"], []).append(str(rname))
+            t_edges: list[dict[str, Any]] = []
+            for idx, pref in enumerate(parents):
+                for role in roles_by_idx.get(idx) or [None]:
+                    t_edges.append({"role": role, "ref": pref, "seq": idx, "origin": "derived_transform"})
+                    consumers_by_ref.setdefault(pref, []).append({
+                        "kind": "derived_transform",
+                        "transform_id": pl.get("transform_id"),
+                        "artifact_ref": tref,
+                        "scope": pl.get("scope"),
+                        "role": role,
+                        "origin": "derived_transform",
+                    })
+            transforms_by_ref[tref] = (prod, t_edges)
+
+    return jobs_by_id, verif_by_job, node_edges_by_node, consumers_by_ref, manifests_by_job, transforms_by_ref
 
 
 def _build_envelope(
@@ -532,7 +574,7 @@ def _build_envelope(
     siblings_by_sha: dict[str, list[str]],
     lineage: tuple[Any, ...],
 ) -> ObjectEnvelope:
-    jobs_by_id, verif_by_job, node_edges_by_node, consumers_by_ref, manifests_by_job = lineage
+    jobs_by_id, verif_by_job, node_edges_by_node, consumers_by_ref, manifests_by_job, transforms_by_ref = lineage
     ref = row["artifact_ref"]
     sha = row["sha256"]
     siblings = tuple(sorted(r for r in siblings_by_sha.get(sha, ()) if r != ref))
@@ -583,6 +625,13 @@ def _build_envelope(
                 if isinstance(inp, dict) and inp.get("artifact_ref")
             ]
         verification = verif_by_job.get(job_id)
+    elif ref in transforms_by_ref:
+        tprod, tedges = transforms_by_ref[ref]
+        producer, input_edges = dict(tprod), list(tedges)
+
+    from ..capabilities import contract as capability_contract
+    raw_ot = provenance.get("object_type")
+    object_type = raw_ot if isinstance(raw_ot, str) and capability_contract.OBJECT_TYPE_RE.fullmatch(raw_ot) else None
 
     return ObjectEnvelope(
         object_id=ref,
@@ -604,6 +653,7 @@ def _build_envelope(
         consumers=tuple(consumers_by_ref.get(ref, ())),
         verification=verification,
         provenance=provenance,
+        object_type=object_type,
     )
 
 

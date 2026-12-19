@@ -76,7 +76,14 @@ def _activate_local_cap(case: unittest.TestCase, conn, deployment: Path, *, cap_
         "required_data": [],
         "resources": {"cpu_threads": 1, "wall_seconds": 30},
         "outputs": outputs,
-        "method_card": {"family": cap_id, "objective": "test", "mechanism": "test", "estimator": "test", "training_data_lineage": "none"},
+        "method_card": {
+            "family": cap_id,
+            "objective": "test",
+            "mechanism": "test",
+            "estimator": "test",
+            "training_data_lineage": "none",
+            **({"applicable_domain": {"randomness": randomness}} if randomness else {}),
+        },
         "source": {"path": f"{{harness}}/{rel_e}", "sha256": eref["sha256"]},
         "licence": "UNVERIFIED",
         "licence_basis": "test",
@@ -84,13 +91,8 @@ def _activate_local_cap(case: unittest.TestCase, conn, deployment: Path, *, cap_
     }
     if param_defaults:
         manifest_doc["parameter_defaults"] = param_defaults
-    ad: dict = {}
-    if randomness:
-        ad["randomness"] = randomness
     if contract_block is not None:
-        ad["gx.method_contract/1"] = contract_block
-    if ad:
-        manifest_doc["applicable_domain"] = ad
+        manifest_doc["applicable_domain"] = {"gx.method_contract/1": contract_block}
     cand = registry.register_candidate(ctx, {"entry_script": eref, "parser": pref, "manifest": manifest_doc})
     cap_ver = cand["capability_version"]
     subject = ladder.subject_of(registry.candidate(conn, cap_ver))
@@ -266,106 +268,212 @@ class Step17Phase5Stage53Tests(unittest.TestCase):
                 conn.close()
 
     def test_02_private_branch_reuse_key_four_row_matrix_and_untyped_legacy_parity(self):
-        """4-row positive-first matrix on deterministic methods: typed separates distinct refs with identical bytes; untyped stays 0-change."""
+        """4-row positive-first matrix via REAL v6_jobs node compilation, _reuse_scope, and settlement:
+        1) typed, same branch, same refA -> 1 physical Job (REUSED, randomness=deterministic, private_branch, observation_inputs)
+        2) typed, same branch, distinct refB with IDENTICAL bytes -> 2 physical Jobs (observation_inputs prevents aliasing)
+        3) typed, same branch, same refA + independent_repeat=True -> 2 physical Jobs (independent_node)
+        4) untyped legacy, same branch, distinct refA vs refB with IDENTICAL bytes -> 1 physical Job (REUSED, 0 observation_inputs)
+        """
+        from gx_core.native_release import native_state
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             deployment = root / "deploy"
             deployment.mkdir()
             (deployment / "gx_core").symlink_to(HARNESS_ROOT / "gx_core", target_is_directory=True)
-            db = root / "gx.db"
-            conn = store.open_store(db)
-            try:
-                with patch.object(config, "HARNESS_ROOT", deployment), \
-                     patch.object(cap_manifest_mod, "HARNESS_ROOT", deployment):
-                    entry_code = (
-                        "import argparse, json, pathlib\n"
-                        "p = argparse.ArgumentParser()\n"
-                        "p.add_argument('--mode', default='ok')\n"
-                        "p.add_argument('--data', required=True)\n"
-                        "p.add_argument('--out', required=True)\n"
-                        "a = p.parse_args()\n"
-                        "if a.mode == 'sleep': import time; time.sleep(30)\n"
-                        "out = pathlib.Path(a.out); out.mkdir(parents=True, exist_ok=True)\n"
-                        "(out / 'r.json').write_text(pathlib.Path(a.data).read_text(), encoding='utf-8')\n"
-                    )
-                    parser_code = (
-                        "import json, os\n"
-                        "ENTRYPOINT_PROBE = {'argv': ['{env.python}', '-I', '-B', '{entry_script}', '--help'], 'ok_exit_codes': [0], 'expect': '--data', 'timeout_seconds': 30}\n"
-                        "def smoke_request(): return {'inputs': {'data': {'filename': 'd.json', 'text': '{\"x\":1}'}}, 'parameters': {'mode': 'ok'}}\n"
-                        "def slow_request(): return {'inputs': {'data': {'filename': 'd.json', 'text': '{\"x\":1}'}}, 'parameters': {'mode': 'sleep'}, 'wall_seconds': 1}\n"
-                        "def malformed_request(): return {'inputs': {'data': {'filename': 'd.json', 'text': '{\"x\":1}'}}, 'parameters': {'mode': 'bad'}}\n"
-                        "def validate_inputs(inputs, parameters): return [] if parameters.get('mode', 'ok') in ('ok', 'sleep') else ['bad']\n"
-                        "def parse(job): return {'report': {'schema': 'gx.det/1', 'ok': True}}\n"
-                        "def classify_failure(job): return None\n"
-                    )
-                    argv = ["{env.python}", "-I", "-B", "{entry_script}", "--mode", "{param.mode}", "--data", "{in.data}", "--out", "{out.dir}"]
-                    outs = [{"name": "report", "kind": "json_report", "required": True, "nature": "analysis"}]
-                    view_typed = _activate_local_cap(
-                        self, conn, deployment, cap_id="s53-det-typed", ver="1", argv=argv, outputs=outs,
-                        contract_block={"input_slots": {"data": {"object_type": "meter.time_series/1"}},
-                                        "parameter_specs": {"mode": {"type": "str"}}},
-                        param_defaults={"mode": "ok"}, randomness={"mode": "deterministic"},
-                        entry_code=entry_code, parser_code=parser_code,
-                    )
-                    view_untyped = _activate_local_cap(
-                        self, conn, deployment, cap_id="s53-det-untyped", ver="1", argv=argv, outputs=outs,
-                        contract_block={"parameter_specs": {"mode": {"type": "str"}}},
-                        param_defaults={"mode": "ok"}, randomness={"mode": "deterministic"},
-                        entry_code=entry_code, parser_code=parser_code,
-                    )
-                    # Verify identity construction directly via the exact same private_branch logic in v6_jobs
-                    from gx_core.p0 import harness_policy
-                    bref = budgets.create_root(conn, run_id=None, actor="s53-test")
-                    with store.transaction(conn) as tx:
-                        run_id = records.create_run(
-                            tx, objective="reuse test", project_ref="p", actor="s53-test", budget_ref=bref,
-                            inputs={"inputs": {"harness_policy": harness_policy.VERSION}},
-                        )
-                    assets = storage.artifact_service(conn)
-                    # Two DISTINCT artifact_refs with IDENTICAL bytes!
-                    same_bytes = b'{"site":"P","kwh":100.0}'
-                    ref_a = assets.publish_bytes(namespace="t/a", rel_path="a.json", kind="derived_transform",
-                                                 data=same_bytes, run_id=run_id, media_type="application/json",
-                                                 provenance={"object_type": "meter.time_series/1"}).artifact_ref
-                    ref_b = assets.publish_bytes(namespace="t/b", rel_path="b.json", kind="derived_transform",
-                                                 data=same_bytes, run_id=run_id, media_type="application/json",
-                                                 provenance={"object_type": "meter.time_series/1"}).artifact_ref
+            seed_file = _write_json(root / "seed.json", {"site": "P", "kwh": 100.0})
+
+            entry_code = (
+                "import argparse, json, pathlib\n"
+                "p = argparse.ArgumentParser()\n"
+                "p.add_argument('--mode', default='ok')\n"
+                "p.add_argument('--data', required=True)\n"
+                "p.add_argument('--out', required=True)\n"
+                "a = p.parse_args()\n"
+                "if a.mode == 'sleep': import time; time.sleep(30)\n"
+                "out = pathlib.Path(a.out); out.mkdir(parents=True, exist_ok=True)\n"
+                "(out / 'r.json').write_text(pathlib.Path(a.data).read_text(), encoding='utf-8')\n"
+            )
+            parser_code = (
+                "import json, os\n"
+                "ENTRYPOINT_PROBE = {'argv': ['{env.python}', '-I', '-B', '{entry_script}', '--help'], 'ok_exit_codes': [0], 'expect': '--data', 'timeout_seconds': 30}\n"
+                "def smoke_request(): return {'inputs': {'data': {'filename': 'd.json', 'text': '{\"x\":1}'}}, 'parameters': {'mode': 'ok'}}\n"
+                "def slow_request(): return {'inputs': {'data': {'filename': 'd.json', 'text': '{\"x\":1}'}}, 'parameters': {'mode': 'sleep'}, 'wall_seconds': 1}\n"
+                "def malformed_request(): return {'inputs': {'data': {'filename': 'd.json', 'text': '{\"x\":1}'}}, 'parameters': {'mode': 'bad'}}\n"
+                "def validate_inputs(inputs, parameters): return [] if parameters.get('mode', 'ok') in ('ok', 'sleep') else ['bad']\n"
+                "def parse(job): return {'report': {'schema': 'gx.det/1', 'ok': True}}\n"
+                "def classify_failure(job): return None\n"
+            )
+            argv = ["{env.python}", "-I", "-B", "{entry_script}", "--mode", "{param.mode}", "--data", "{in.data}", "--out", "{out.dir}"]
+            outs = [{"name": "report", "kind": "json_report", "required": True, "nature": "analysis"}]
+            test_case = self
+
+            class _InProcessDetStudy(ResearchStudy):
+                def _start_goal(self):
+                    self.state.mkdir(parents=True, exist_ok=True)
+                    with native_state(self.state):
+                        conn = store.open_store(self.state / "gx.db")
+                        try:
+                            _activate_local_cap(
+                                test_case, conn, deployment, cap_id="s53-det-typed", ver="1", argv=argv, outputs=outs,
+                                contract_block={"input_slots": {"data": {"object_type": "meter.time_series/1"}},
+                                                "parameter_specs": {"mode": {"type": "str"}}},
+                                param_defaults={"mode": "ok"}, randomness={"mode": "deterministic"},
+                                entry_code=entry_code, parser_code=parser_code,
+                            )
+                            _activate_local_cap(
+                                test_case, conn, deployment, cap_id="s53-det-untyped", ver="1", argv=argv, outputs=outs,
+                                contract_block={"parameter_specs": {"mode": {"type": "str"}}},
+                                param_defaults={"mode": "ok"}, randomness={"mode": "deterministic"},
+                                entry_code=entry_code, parser_code=parser_code,
+                            )
+                            from gx_core.p0 import capability_views, harness_policy, pi_method_scope
+                            budget = {"job_submissions": 20, "worker_tasks": 48, "cpu_seconds": 1200,
+                                      "api_calls": 48, "tokens": 120000, "gpu_jobs": 0, "gpu_minutes": 0, "wall_hours": 2}
+                            spec = {
+                                "project": "gx-research",
+                                "mode": "goal",
+                                "objective": "Verify real v6_jobs deterministic reuse scope and observation_inputs pinning.",
+                                "research_effort": "quick",
+                                "discovery_policy": capability_views.DISCOVERY_POLICY,
+                                "harness_policy": harness_policy.VERSION,
+                                "method_scope_policy": pi_method_scope.POLICY_WORKING_PLAN,
+                                "capabilities": ["s53-det-typed@1", "s53-det-untyped@1"],
+                                "input_files": [{"role": "seed", "path": str(seed_file), "media_type": "application/json"}],
+                                "run_budget": budget,
+                                "workspace_budget": budget,
+                                "turn_token_budget": 1000,
+                            }
+                            v6_goal.start(conn, spec, run_key="s53-det-reuse", current=None)
+                        finally:
+                            conn.close()
+
+            with patch.object(config, "HARNESS_ROOT", deployment), \
+                 patch.object(cap_manifest_mod, "HARNESS_ROOT", deployment):
+                with _InProcessDetStudy(root / "det_reuse_study") as s:
+                    brief = s.brief(s.lead)
+                    seed_ref = brief["materials"][0]["artifact_ref"]
+                    # Create two DISTINCT branch-private derived_transform refs with IDENTICAL bytes
+                    xf_a = s.call(s.lead, "gx_python_transform", {
+                        "inputs": [seed_ref],
+                        "code": "open(OUTPUT_PATH, 'wb').write(b'{\"site\":\"P\",\"kwh\":100.0}')",
+                        "output_filename": "series_a.json",
+                        "output_object_type": "meter.time_series/1",
+                    }, "xf-a")
+                    xf_b = s.call(s.lead, "gx_python_transform", {
+                        "inputs": [seed_ref],
+                        "code": "open(OUTPUT_PATH, 'wb').write(b'{\"site\":\"P\",\"kwh\":100.0}')",
+                        "output_filename": "series_b.json",
+                        "output_object_type": "meter.time_series/1",
+                    }, "xf-b")
+                    ref_a, ref_b = xf_a["artifact_ref"], xf_b["artifact_ref"]
                     self.assertNotEqual(ref_a, ref_b)
+                    assets = storage.artifact_service(s.conn)
                     self.assertEqual(assets.describe(ref_a)["sha256"], assets.describe(ref_b)["sha256"])
 
-                    def _exec_key(view, ref):
-                        cap = view["capability_version"]
-                        im = assets.make_input_manifest(namespace="t/im", run_id=run_id, entries=[{"role": "data", "artifact_ref": ref}])
-                        entries = assets.read_input_manifest(im.artifact_ref)["entries"]
-                        ident = v6_jobs.method_identity(conn, run_id, cap, view, entries, {"mode": "ok"})
-                        self.assertEqual(ident["version"], 2)
-                        # Simulate private_branch (branch-private derived_transform input)
-                        ident["private_branch"] = "b1"
-                        mm = view["manifest"]
-                        if (any("observable" in m and "conditions" in m for o in mm["outputs"] for m in o.get("metric_specs", {}).values())
-                                or capability_contract.manifest_input_object_types(mm)
-                                or capability_contract.manifest_output_object_types(mm)
-                                or capability_contract.manifest_grouped_item_object_type(mm)):
-                            ident["observation_inputs"] = {"data": ref}
-                        return ident, ids.sha256_of_obj(ident)
+                    def _wait_nodes(expected_count: int):
+                        deadline = time.monotonic() + 45
+                        while True:
+                            s.advance()
+                            rows = s.conn.execute(
+                                "SELECT node_id, branch_id, status, job_id FROM v6_nodes WHERE run_id=? ORDER BY rowid",
+                                (s.run_id,),
+                            ).fetchall()
+                            if len(rows) == expected_count and all(r["status"] in ("SUCCEEDED", "REUSED", "FAILED") for r in rows):
+                                return [dict(r) for r in rows]
+                            self.assertLess(time.monotonic(), deadline, [dict(r) for r in rows])
+                            time.sleep(0.15)
 
-                    # Row 1 (typed, same ref): REUSED (same key)
-                    id_t_a1, k_t_a1 = _exec_key(view_typed, ref_a)
-                    id_t_a2, k_t_a2 = _exec_key(view_typed, ref_a)
-                    self.assertEqual(k_t_a1, k_t_a2)
-                    self.assertEqual(id_t_a1.get("observation_inputs"), {"data": ref_a})
-                    # Row 2 (typed, distinct ref with identical bytes): DISTINCT key (no false aliasing!)
-                    id_t_b, k_t_b = _exec_key(view_typed, ref_b)
-                    self.assertNotEqual(k_t_a1, k_t_b)
-                    self.assertEqual(id_t_b.get("observation_inputs"), {"data": ref_b})
-                    # Row 3 & Row 4 (untyped legacy): ZERO observation_inputs key -> identical exec_key preserved!
-                    id_u_a, k_u_a = _exec_key(view_untyped, ref_a)
-                    id_u_b, k_u_b = _exec_key(view_untyped, ref_b)
-                    self.assertNotIn("observation_inputs", id_u_a)
-                    self.assertNotIn("observation_inputs", id_u_b)
-                    self.assertEqual(k_u_a, k_u_b)
-            finally:
-                conn.close()
+                    # Round 1: seed physical jobs n_t1 (typed, ref_a) and n_u1 (untyped, ref_a) on same branch
+                    dec1 = s.call(s.lead, "gx_decide_revision", {"decision": {
+                        "mode": "amend", "rationale": "Run initial typed and untyped deterministic nodes on ref_a.",
+                        "evidence_refs": [seed_ref, ref_a, ref_b],
+                        "ops": [
+                            {"op": "open_branch", "branch": "local:b1", "hypothesis": "Real reuse scope test",
+                             "budget_limits": {"job_submissions": 10, "cpu_seconds": 600}},
+                            {"op": "add_node", "branch": "local:b1", "node": "local:n_t1",
+                             "capability": "s53-det-typed@1", "inputs": [ref_a], "parameters": {"mode": "ok"},
+                             "depends_on": [], "question": "Typed run 1 on ref_a"},
+                            {"op": "add_node", "branch": "local:b1", "node": "local:n_u1",
+                             "capability": "s53-det-untyped@1", "inputs": [ref_a], "parameters": {"mode": "ok"},
+                             "depends_on": [], "question": "Untyped run 1 on ref_a"},
+                        ],
+                    }}, "dec-reuse-1")
+                    self.assertEqual(dec1.get("task_status"), "ACCEPTED", dec1)
+                    r1 = _wait_nodes(2)
+                    n_t1, n_u1 = r1[0], r1[1]
+                    branch_id = n_t1["branch_id"]
+                    self.assertEqual(n_t1["status"], "SUCCEEDED")
+                    self.assertEqual(n_u1["status"], "SUCCEEDED")
+
+                    # Round 2: add all 4 real reuse/separation probes on the same branch!
+                    lead2 = s.next_actor("run")
+                    dec2 = s.call(lead2, "gx_decide_revision", {"decision": {
+                        "mode": "amend", "rationale": "Test same-ref reuse, distinct-ref separation, independent_repeat, and untyped legacy reuse.",
+                        "evidence_refs": [seed_ref, ref_a, ref_b],
+                        "ops": [
+                            # Row 1: typed, same branch, same ref_a -> MUST REUSE n_t1's physical job!
+                            {"op": "add_node", "branch": branch_id, "node": "local:n_t2_same",
+                             "capability": "s53-det-typed@1", "inputs": [ref_a], "parameters": {"mode": "ok"},
+                             "depends_on": [], "question": "Typed same-ref reuse"},
+                            # Row 2: typed, same branch, distinct ref_b (identical bytes) -> MUST run NEW physical job!
+                            {"op": "add_node", "branch": branch_id, "node": "local:n_t3_diffref",
+                             "capability": "s53-det-typed@1", "inputs": [ref_b], "parameters": {"mode": "ok"},
+                             "depends_on": [], "question": "Typed distinct-ref separation"},
+                            # Row 3: typed, same branch, same ref_a + independent_repeat=True -> MUST run NEW physical job!
+                            {"op": "add_node", "branch": branch_id, "node": "local:n_t4_indep",
+                             "capability": "s53-det-typed@1", "inputs": [ref_a], "parameters": {"mode": "ok"},
+                             "independent_repeat": True,
+                             "depends_on": [], "question": "Typed independent repeat"},
+                            # Row 4: untyped legacy, same branch, distinct ref_b (identical bytes) -> MUST REUSE n_u1's physical job!
+                            {"op": "add_node", "branch": branch_id, "node": "local:n_u2_diffref",
+                             "capability": "s53-det-untyped@1", "inputs": [ref_b], "parameters": {"mode": "ok"},
+                             "depends_on": [], "question": "Untyped legacy reuse"},
+                        ],
+                    }}, "dec-reuse-2")
+                    self.assertEqual(dec2.get("task_status"), "ACCEPTED", dec2)
+                    r2 = _wait_nodes(6)
+                    n_t2, n_t3, n_t4, n_u2 = r2[2], r2[3], r2[4], r2[5]
+
+                    def _ident(node_id: str) -> dict:
+                        row = s.conn.execute(
+                            "SELECT identity_json FROM v6_job_attempts WHERE node_id=?", (node_id,)
+                        ).fetchone()
+                        self.assertIsNotNone(row, f"missing v6_job_attempts row for {node_id}")
+                        return json.loads(row[0])
+
+                    id_t1, id_t2, id_t3, id_t4 = _ident(n_t1["node_id"]), _ident(n_t2["node_id"]), _ident(n_t3["node_id"]), _ident(n_t4["node_id"])
+                    id_u1, id_u2 = _ident(n_u1["node_id"]), _ident(n_u2["node_id"])
+
+                    # Verify real randomness declaration was picked up (never unknown!)
+                    for ident in (id_t1, id_t2, id_t3, id_t4, id_u1, id_u2):
+                        self.assertEqual(ident["version"], 2)
+                        self.assertEqual(ident["randomness"], [{"mode": "deterministic"}], ident)
+
+                    # Row 1: typed same ref_a -> REUSED single physical job!
+                    self.assertEqual(n_t2["status"], "REUSED", n_t2)
+                    self.assertEqual(n_t2["job_id"], n_t1["job_id"])
+                    self.assertEqual(id_t1.get("private_branch"), branch_id)
+                    self.assertEqual(id_t1.get("observation_inputs"), {"data": ref_a})
+
+                    # Row 2: typed distinct ref_b (same bytes) -> NEW physical job!
+                    self.assertEqual(n_t3["status"], "SUCCEEDED", n_t3)
+                    self.assertNotEqual(n_t3["job_id"], n_t1["job_id"])
+                    self.assertEqual(id_t3.get("private_branch"), branch_id)
+                    self.assertEqual(id_t3.get("observation_inputs"), {"data": ref_b})
+
+                    # Row 3: typed independent_repeat=True -> independent_node, NEW physical job!
+                    self.assertEqual(n_t4["status"], "SUCCEEDED", n_t4)
+                    self.assertNotEqual(n_t4["job_id"], n_t1["job_id"])
+                    self.assertEqual(id_t4.get("independent_node"), n_t4["node_id"])
+                    self.assertNotIn("private_branch", id_t4)
+
+                    # Row 4: untyped legacy distinct ref_b (same bytes) -> REUSED single physical job, 0 observation_inputs!
+                    self.assertEqual(n_u2["status"], "REUSED", n_u2)
+                    self.assertEqual(n_u2["job_id"], n_u1["job_id"])
+                    self.assertEqual(id_u1.get("private_branch"), branch_id)
+                    self.assertNotIn("observation_inputs", id_u1)
+                    self.assertNotIn("observation_inputs", id_u2)
 
     def test_03_compatible_slot_meta_three_state_slice_macro_setdefault_and_dual_port_prediction_first(self):
         # 1) _compatible_slot_meta three-state object_type & combined notes

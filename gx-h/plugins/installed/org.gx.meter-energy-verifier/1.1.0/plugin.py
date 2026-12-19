@@ -54,18 +54,31 @@ def _recompute_expected(series_doc: Mapping[str, Any], spec_doc: Mapping[str, An
     tolerance = spec["tolerance_kwh"]
     win_aligned = meter_object.windows_aligned(series["window"], spec["window"])
 
-    unattributed_spec_loss = False
-    if series["reported_loss_kwh"] is not None:
-        reported_loss: float | None = series["reported_loss_kwh"]
-        reported_loss_source: str | None = "telemetry_series"
-    elif spec["reported_loss_kwh"] is not None:
-        if series_site and spec_site and spec_site == series_site and win_aligned is True:
-            reported_loss = spec["reported_loss_kwh"]
-            reported_loss_source = "meter_spec"
+    series_loss = series["reported_loss_kwh"]
+    spec_loss = spec["reported_loss_kwh"]
+    spec_loss_applicable = (
+        spec_loss is not None
+        and bool(series_site)
+        and bool(spec_site)
+        and spec_site == series_site
+        and win_aligned is True
+    )
+    unattributed_spec_loss = spec_loss is not None and not spec_loss_applicable
+    conflicting_losses: dict[str, float] | None = None
+    if series_loss is not None and spec_loss_applicable:
+        if abs(series_loss - spec_loss) <= 1e-5:
+            reported_loss: float | None = round((series_loss + spec_loss) / 2.0, 6)
+            reported_loss_source: str | None = "telemetry_series_and_meter_spec"
         else:
             reported_loss = None
-            reported_loss_source = None
-            unattributed_spec_loss = True
+            reported_loss_source = "conflicting_telemetry_and_spec"
+            conflicting_losses = {"telemetry_series": series_loss, "meter_spec": spec_loss}
+    elif series_loss is not None:
+        reported_loss = series_loss
+        reported_loss_source = "telemetry_series"
+    elif spec_loss_applicable:
+        reported_loss = spec_loss
+        reported_loss_source = "meter_spec"
     else:
         reported_loss = None
         reported_loss_source = None
@@ -97,6 +110,7 @@ def _recompute_expected(series_doc: Mapping[str, Any], spec_doc: Mapping[str, An
         "submeter_total_kwh": None,
         "reported_loss_kwh": reported_loss,
         "reported_loss_source": reported_loss_source,
+        "conflicting_reported_losses": conflicting_losses,
         "inferred_unaccounted_gap_kwh": None,
         "conservation_residual_kwh": None,
         "_spec_site": spec_site,
@@ -172,6 +186,9 @@ def _recompute_expected(series_doc: Mapping[str, Any], spec_doc: Mapping[str, An
         )
         base["status"] = "conservation_anomaly"
         return base
+    if conflicting_losses is not None:
+        base["status"] = "unassessable_conflicting_loss_measurements"
+        return base
     if reported_loss is None:
         base["status"] = "unassessable_missing_loss_measurement"
         return base
@@ -188,7 +205,8 @@ def _output_contradictions(doc: Mapping[str, Any], exp: Mapping[str, Any]) -> li
     if doc.get("schema") != meter_object.BALANCE_SCHEMA_V2:
         mismatches.append("schema_mismatch")
     for k in (
-        "site_id", "unit", "spec_unit", "window_aligned", "timestamps_monotonic",
+        "object_type", "site_id", "unit", "spec_unit", "window", "spec_window",
+        "window_aligned", "timestamps_monotonic",
         "duplicate_timestamps", "all_timestamps_tz_aware", "intervals_out_of_window_count",
         "sensor_dropout", "incomplete_channel_coverage", "missing_expected_channels",
         "reported_loss_source", "status",
@@ -200,6 +218,13 @@ def _output_contradictions(doc: Mapping[str, Any], exp: Mapping[str, Any]) -> li
             mismatches.append(f"{k}_mismatch")
     if not _submeters_match(doc.get("submeter_kwh_by_id"), exp["submeter_kwh_by_id"]):
         mismatches.append("submeter_readings_mismatch")
+    exp_conflict = exp.get("conflicting_reported_losses")
+    doc_conflict = doc.get("conflicting_reported_losses")
+    if exp_conflict is None:
+        if doc_conflict is not None:
+            mismatches.append("conflicting_reported_losses_mismatch")
+    elif not _submeters_match(doc_conflict, exp_conflict):
+        mismatches.append("conflicting_reported_losses_mismatch")
     if exp["reported_loss_kwh"] is None and doc.get("reported_loss_kwh") is not None:
         mismatches.append("fabricated_reported_loss_without_input")
     elif not _close(doc.get("reported_loss_kwh"), exp["reported_loss_kwh"]):
@@ -316,26 +341,34 @@ def _evaluate(
 
     site_id = exp["site_id"]
     layer1 = {
+        "object_type": exp["object_type"],
         "site_id": site_id,
         "spec_site_id": exp["_spec_site"],
         "unit": exp["unit"],
         "spec_unit": exp["spec_unit"],
+        "window": exp["window"],
+        "spec_window": exp["spec_window"],
         "window_aligned": exp["window_aligned"],
         "tolerance_kwh": exp["tolerance_kwh"],
         "telemetry_series_ref": series_ref,
         "meter_spec_ref": spec_ref,
         "reported_loss_source": exp["reported_loss_source"],
         "independent_reported_loss_kwh": exp["reported_loss_kwh"],
+        "conflicting_reported_losses": exp["conflicting_reported_losses"],
         "unattributed_spec_loss_ignored": exp["_unattributed_spec_loss"],
     }
     layer2 = {
+        "output_object_type": doc.get("object_type"),
         "output_site_id": doc.get("site_id"),
         "output_unit": doc.get("unit"),
+        "output_window": doc.get("window"),
+        "output_spec_window": doc.get("spec_window"),
         "output_window_aligned": doc.get("window_aligned"),
         "output_main_meter_kwh": doc.get("main_meter_kwh"),
         "output_submeter_total_kwh": doc.get("submeter_total_kwh"),
         "output_reported_loss_kwh": doc.get("reported_loss_kwh"),
         "output_reported_loss_source": doc.get("reported_loss_source"),
+        "output_conflicting_reported_losses": doc.get("conflicting_reported_losses"),
         "output_conservation_residual_kwh": doc.get("conservation_residual_kwh"),
         "output_status": doc.get("status"),
     }
@@ -429,6 +462,7 @@ def _evaluate(
             "incomplete_channel_coverage": exp["incomplete_channel_coverage"],
             "sensor_dropout": exp["sensor_dropout"],
             "missing_expected_channels": exp["missing_expected_channels"],
+            "conflicting_reported_losses": exp["conflicting_reported_losses"],
         },
     )
 

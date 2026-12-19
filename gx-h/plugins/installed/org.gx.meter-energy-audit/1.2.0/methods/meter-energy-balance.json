@@ -39,12 +39,14 @@
       "mechanism": "deterministic windowed feeder-to-submeter electrical energy conservation residual audit",
       "objective": "audit whether complete windowed submeter totals plus site- and window-attributed losses conserve main feeder energy within tolerance",
       "estimator": "deterministic_balance",
-      "training_data_lineage": "none (physical conservation law)"
+      "training_data_lineage": "none (physical conservation law)",
+      "applicable_domain": {
+        "randomness": {
+          "mode": "deterministic"
+        }
+      }
     },
     "applicable_domain": {
-      "randomness": {
-        "mode": "deterministic"
-      },
       "gx.method_contract/1": {
         "input_slots": {
           "telemetry_series": {
@@ -61,14 +63,14 @@
         },
         "verifier": {
           "id": "org.gx.meter_energy.conservation_verifier/2",
-          "digest": "68a7b8682c12f23437a24b07d12cb52152a11edf8f51ecbd1ee5460b21797925"
+          "digest": "1c532802839ff16a80aab1334c54e27f9a3eb05844c06cf3d2f4f9e59ca3804e"
         },
         "parameter_specs": {}
       }
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.meter-energy-audit/1.2.0/scripts/evaluate_balance.py",
-      "sha256": "e44b5556b40ada6a0a5c10d97301609d8d86c4c37c6d37bab1ae7f7572bd0b00"
+      "sha256": "52fdd601ad2fd16334f5e1f0ef2f7b142e3035879bb9811313eb0a582cfd8468"
     },
     "licence": "MIT",
     "licence_basis": "bundled domain plugin",

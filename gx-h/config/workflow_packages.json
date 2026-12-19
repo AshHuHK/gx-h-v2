@@ -446,7 +446,7 @@
     },
     {
       "path": "org.gx.meter-energy-verifier/1.1.0",
-      "sha256": "68a7b8682c12f23437a24b07d12cb52152a11edf8f51ecbd1ee5460b21797925"
+      "sha256": "1c532802839ff16a80aab1334c54e27f9a3eb05844c06cf3d2f4f9e59ca3804e"
     },
     {
       "path": "org.gx.meter-energy-audit/1.0.0",
@@ -458,7 +458,7 @@
     },
     {
       "path": "org.gx.meter-energy-audit/1.2.0",
-      "sha256": "91d2a0ab2d3609ab068d0b227ce78f82e78fe7a316f69eefbec56d8bf160149c"
+      "sha256": "5be3bbff89a82aaf84979f91f3c0348b81447854cfb5e72f3008679d783ffe96"
     },
     {
       "path": "org.gx.bio-verifier/3.0.0",
@@ -1503,7 +1503,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "a41254d21c6c8e7d03fea6a1729afd0387aafc58575a0ea651a32e79c1355090",
-    "sha256": "39f1b5f0f39d52dc0cae14272cc6e5d63d761908ff8c3e62ae22069d8f09dbca"
+    "invalidation_key": "f43089e0134dfe0459e0ee8bfcf8928304930bcc50dbe8967c01aae35532046e",
+    "sha256": "e9a2bbb54c9250fe839d787ab65773ed22fdd44c337f4717cd9bf14d12d680d8"
   }
 }

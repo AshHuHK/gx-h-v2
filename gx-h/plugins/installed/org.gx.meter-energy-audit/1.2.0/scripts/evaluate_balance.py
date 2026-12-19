@@ -45,17 +45,29 @@ def main() -> None:
     tolerance = spec["tolerance_kwh"]
     win_aligned = meter_object.windows_aligned(series["window"], spec["window"])
 
-    if series["reported_loss_kwh"] is not None:
-        reported_loss: float | None = series["reported_loss_kwh"]
-        reported_loss_source: str | None = "telemetry_series"
-    elif (
-        spec["reported_loss_kwh"] is not None
-        and series_site
-        and spec_site
+    series_loss = series["reported_loss_kwh"]
+    spec_loss = spec["reported_loss_kwh"]
+    spec_loss_applicable = (
+        spec_loss is not None
+        and bool(series_site)
+        and bool(spec_site)
         and spec_site == series_site
         and win_aligned is True
-    ):
-        reported_loss = spec["reported_loss_kwh"]
+    )
+    conflicting_losses: dict[str, float] | None = None
+    if series_loss is not None and spec_loss_applicable:
+        if abs(series_loss - spec_loss) <= 1e-5:
+            reported_loss: float | None = round((series_loss + spec_loss) / 2.0, 6)
+            reported_loss_source: str | None = "telemetry_series_and_meter_spec"
+        else:
+            reported_loss = None
+            reported_loss_source = "conflicting_telemetry_and_spec"
+            conflicting_losses = {"telemetry_series": series_loss, "meter_spec": spec_loss}
+    elif series_loss is not None:
+        reported_loss = series_loss
+        reported_loss_source = "telemetry_series"
+    elif spec_loss_applicable:
+        reported_loss = spec_loss
         reported_loss_source = "meter_spec"
     else:
         reported_loss = None
@@ -88,6 +100,7 @@ def main() -> None:
         "submeter_total_kwh": None,
         "reported_loss_kwh": reported_loss,
         "reported_loss_source": reported_loss_source,
+        "conflicting_reported_losses": conflicting_losses,
         "inferred_unaccounted_gap_kwh": None,
         "conservation_residual_kwh": None,
     }
@@ -148,6 +161,8 @@ def main() -> None:
                     round((sub_total + reported_loss) - main_val, 6) if reported_loss is not None else None
                 )
                 balance["status"] = "conservation_anomaly"
+            elif conflicting_losses is not None:
+                balance["status"] = "unassessable_conflicting_loss_measurements"
             elif reported_loss is None:
                 balance["status"] = "unassessable_missing_loss_measurement"
             else:

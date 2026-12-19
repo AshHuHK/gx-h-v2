@@ -71,12 +71,11 @@ def _write_json(path: Path, payload: dict) -> Path:
 
 
 def _complete_positive_raw(site: str = "site-P", day: str = "2026-12-01") -> dict:
-    next_day = "2026-12-02" if day == "2026-12-01" else "2026-12-03"
     return {
         "site_id": site,
         "unit": "kWh",
         "conditions": {"voltage_kv": 10.5, "cadence_minutes": 60},
-        "window": {"start": f"{day}T00:00:00Z", "end": f"{next_day}T00:00:00Z", "timezone": "UTC"},
+        "window": {"start": f"{day}T00:00:00Z", "end": f"{day}T02:00:00Z", "timezone": "UTC"},
         "expected_channels": ["sub_a", "sub_b"],
         "intervals": [
             {"ts": f"{day}T00:00:00Z", "main_kwh": 100.0, "submeters": {"sub_a": 60.0, "sub_b": 38.0}},
@@ -86,16 +85,17 @@ def _complete_positive_raw(site: str = "site-P", day: str = "2026-12-01") -> dic
     }
 
 
-def _complete_positive_spec(site: str = "site-P", day: str = "2026-12-01", loss: float = 3.0) -> dict:
-    next_day = "2026-12-02" if day == "2026-12-01" else "2026-12-03"
-    return {
+def _complete_positive_spec(site: str = "site-P", day: str = "2026-12-01", loss: float | None = 3.0) -> dict:
+    doc = {
         "site_id": site,
         "unit": "kWh",
-        "window": {"start": f"{day}T00:00:00Z", "end": f"{next_day}T00:00:00Z", "timezone": "UTC"},
+        "window": {"start": f"{day}T00:00:00Z", "end": f"{day}T02:00:00Z", "timezone": "UTC"},
         "expected_channels": ["sub_a", "sub_b"],
         "tolerance_kwh": 0.05,
-        "reported_loss_kwh": loss,
     }
+    if loss is not None:
+        doc["reported_loss_kwh"] = loss
+    return doc
 
 
 def _run_meter_pair(root: Path, raw_doc: dict, spec_doc: dict, *, version: int = 3, run_tag: str = "m"):
@@ -248,8 +248,75 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
             self.assertEqual(ing_doc["channel_coverage"]["sub_b"]["status"], "complete")
             self.assertEqual(bal_d.get("object_type"), "meter.balance_report/1")
             self.assertEqual(bal_doc["status"], "conserved")
+            self.assertEqual(bal_doc["reported_loss_kwh"], 3.0)
+            self.assertEqual(bal_doc["reported_loss_source"], "meter_spec")
+            self.assertIsNone(bal_doc["conflicting_reported_losses"])
             self.assertEqual(rcpt["overall_scientific_verdict"], "VERIFIED")
             self.assertEqual(rcpt["consumption_eligibility"][0]["eligibility_status"], "ELIGIBLE")
+
+            # A2) Dual reported_loss_kwh 4-way literal control matrix (same site & aligned 2-hour window):
+            #   (1) 3.0 / 3.0 -> agree -> conserved / VERIFIED / ELIGIBLE
+            raw_dual_ok = _complete_positive_raw(); raw_dual_ok["reported_loss_kwh"] = 3.0
+            _, _, _, bal_33, rcpt_33 = _run_meter_pair(
+                root, raw_dual_ok, _complete_positive_spec(loss=3.0), version=3, run_tag="dual_3_3"
+            )
+            self.assertEqual(bal_33["status"], "conserved")
+            self.assertEqual(bal_33["reported_loss_kwh"], 3.0)
+            self.assertEqual(bal_33["reported_loss_source"], "telemetry_series_and_meter_spec")
+            self.assertIsNone(bal_33["conflicting_reported_losses"])
+            self.assertEqual(bal_33["conservation_residual_kwh"], 0.0)
+            self.assertEqual(rcpt_33["overall_scientific_verdict"], "VERIFIED")
+            self.assertEqual(rcpt_33["consumption_eligibility"][0]["eligibility_status"], "ELIGIBLE")
+
+            #   (2) 3.0 / 35.0 -> conflict -> unassessable_conflicting_loss_measurements / UNASSESSED / INELIGIBLE_UNASSESSED
+            raw_c1 = _complete_positive_raw(); raw_c1["reported_loss_kwh"] = 3.0
+            _, _, _, bal_3_35, rcpt_3_35 = _run_meter_pair(
+                root, raw_c1, _complete_positive_spec(loss=35.0), version=3, run_tag="dual_3_35"
+            )
+            self.assertEqual(bal_3_35["status"], "unassessable_conflicting_loss_measurements")
+            self.assertIsNone(bal_3_35["reported_loss_kwh"])
+            self.assertEqual(bal_3_35["reported_loss_source"], "conflicting_telemetry_and_spec")
+            self.assertEqual(bal_3_35["conflicting_reported_losses"], {"telemetry_series": 3.0, "meter_spec": 35.0})
+            self.assertIsNone(bal_3_35["conservation_residual_kwh"])
+            self.assertEqual(rcpt_3_35["overall_scientific_verdict"], "UNASSESSED")
+            self.assertEqual(rcpt_3_35["consumption_eligibility"][0]["eligibility_status"], "INELIGIBLE_UNASSESSED")
+            self.assertEqual(rcpt_3_35["consumption_eligibility"][0]["reason"], "unassessable_conflicting_loss_measurements")
+
+            #   (3) 35.0 / 3.0 -> symmetric conflict -> unassessable_conflicting_loss_measurements / UNASSESSED
+            raw_c2 = _complete_positive_raw(); raw_c2["reported_loss_kwh"] = 35.0
+            _, _, _, bal_35_3, rcpt_35_3 = _run_meter_pair(
+                root, raw_c2, _complete_positive_spec(loss=3.0), version=3, run_tag="dual_35_3"
+            )
+            self.assertEqual(bal_35_3["status"], "unassessable_conflicting_loss_measurements")
+            self.assertIsNone(bal_35_3["reported_loss_kwh"])
+            self.assertEqual(bal_35_3["reported_loss_source"], "conflicting_telemetry_and_spec")
+            self.assertEqual(bal_35_3["conflicting_reported_losses"], {"telemetry_series": 35.0, "meter_spec": 3.0})
+            self.assertEqual(rcpt_35_3["overall_scientific_verdict"], "UNASSESSED")
+            self.assertEqual(rcpt_35_3["consumption_eligibility"][0]["eligibility_status"], "INELIGIBLE_UNASSESSED")
+
+            #   (4) Single-source telemetry only (3.0 / None) -> conserved / VERIFIED / ELIGIBLE
+            raw_tel_only = _complete_positive_raw(); raw_tel_only["reported_loss_kwh"] = 3.0
+            _, _, _, bal_t3, rcpt_t3 = _run_meter_pair(
+                root, raw_tel_only, _complete_positive_spec(loss=None), version=3, run_tag="single_tel_3"
+            )
+            self.assertEqual(bal_t3["status"], "conserved")
+            self.assertEqual(bal_t3["reported_loss_kwh"], 3.0)
+            self.assertEqual(bal_t3["reported_loss_source"], "telemetry_series")
+            self.assertIsNone(bal_t3["conflicting_reported_losses"])
+            self.assertEqual(rcpt_t3["overall_scientific_verdict"], "VERIFIED")
+            self.assertEqual(rcpt_t3["consumption_eligibility"][0]["eligibility_status"], "ELIGIBLE")
+
+            #   (5) Non-comparable cross-site spec loss (site-P telemetry=3.0 vs site-OTHER spec=35.0):
+            #       spec loss is not applicable to site-P -> telemetry_series governs cleanly -> VERIFIED
+            raw_xsite = _complete_positive_raw("site-P"); raw_xsite["reported_loss_kwh"] = 3.0
+            _, _, _, bal_xsite, rcpt_xsite = _run_meter_pair(
+                root, raw_xsite, _complete_positive_spec("site-OTHER", loss=35.0), version=3, run_tag="xsite_noncomp"
+            )
+            self.assertEqual(bal_xsite["status"], "conserved")
+            self.assertEqual(bal_xsite["reported_loss_source"], "telemetry_series")
+            self.assertIsNone(bal_xsite["conflicting_reported_losses"])
+            self.assertEqual(rcpt_xsite["overall_scientific_verdict"], "VERIFIED")
+            self.assertTrue(rcpt_xsite["layer1_frozen_intent"]["unattributed_spec_loss_ignored"])
 
             # B) Single-factor Perturbation 1: explicit null on sub_b (distinct from 0.0 and missing key)
             raw_null = _complete_positive_raw()
@@ -336,6 +403,40 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
             self.assertEqual(tamper_rcpt["overall_scientific_verdict"], "CONTRADICTED")
             self.assertEqual(tamper_rcpt["consumption_eligibility"][0]["reason"], "output_contradicts_frozen_inputs")
 
+            # Direct verifier v2 structural tamper checks on the untouched 2-hour positive control:
+            # untouched passes VERIFIED/ELIGIBLE; tampering window, spec_window, or object_type -> CONTRADICTED!
+            class _PosCtx:
+                _writable = False
+                def read_json(self, ref):
+                    return ing_doc if ref == "gxa_ser" else _complete_positive_spec(loss=3.0)
+
+            def _eval_pos_doc(tag: str, doc_obj: dict) -> dict:
+                p = _write_json(root / f"pos_v2_{tag}.json", doc_obj)
+                sha = hashlib.sha256(p.read_bytes()).hexdigest()
+                return p_mod._evaluate(
+                    run_id="r", job_id="j", capability="meter-energy-balance@3",
+                    staged_files={"balance.json": (p, sha)},
+                    admission={"inputs": [{"role": "telemetry_series", "artifact_ref": "gxa_ser"},
+                                          {"role": "meter_spec", "artifact_ref": "gxa_spec"}]},
+                    ctx=_PosCtx(),
+                )
+
+            untouched_rcpt = _eval_pos_doc("untouched", bal_doc)
+            self.assertEqual(untouched_rcpt["overall_scientific_verdict"], "VERIFIED")
+            self.assertEqual(untouched_rcpt["consumption_eligibility"][0]["eligibility_status"], "ELIGIBLE")
+            for tag, field, bad_val, expected_code in (
+                ("win_none", "window", None, "window_mismatch"),
+                ("specwin_bad", "spec_window", {"start": "1900-01-01T12:00:00Z"}, "spec_window_mismatch"),
+                ("otype_bad", "object_type", "records.X/1", "object_type_mismatch"),
+            ):
+                mutated = dict(bal_doc)
+                mutated[field] = bad_val
+                tr = _eval_pos_doc(tag, mutated)
+                self.assertEqual(tr["overall_scientific_verdict"], "CONTRADICTED", (tag, tr))
+                self.assertEqual(tr["consumption_eligibility"][0]["eligibility_status"], "INELIGIBLE_CONTRADICTED")
+                self.assertEqual(tr["consumption_eligibility"][0]["reason"], "output_contradicts_frozen_inputs")
+                self.assertIn(expected_code, tr["layer3_coordinate_recomputation"]["output_contradictions"])
+
             # H) Legacy windowless fixture: @2 stays VERIFIED, @3 degrades honestly to unassessable_missing_window!
             legacy_raw = {
                 "site_id": "site-legacy",
@@ -396,111 +497,244 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
             root = Path(td)
             f_raw_p = _write_json(root / "raw_p.json", _complete_positive_raw("site-P", "2026-12-01"))
             f_spec_p = _write_json(root / "spec_p.json", _complete_positive_spec("site-P", "2026-12-01", loss=3.0))
-            f_raw_q = _write_json(root / "raw_q.json", _complete_positive_raw("site-Q", "2026-12-01"))
-            f_spec_q = _write_json(root / "spec_q.json", _complete_positive_spec("site-Q", "2026-12-01", loss=3.0))
-            # Untyped valid series JSON (as run_input) for single-step recipe untyped swap test
+            f_raw_r = _write_json(root / "raw_r.json", _complete_positive_raw("site-R", "2026-12-01"))
+            f_spec_r = _write_json(root / "spec_r.json", _complete_positive_spec("site-R", "2026-12-01", loss=3.0))
+            # Valid canonical meter.time_series/1 JSON for both typed and untyped run_input swaps in Run 2
             import importlib.util
             sp = importlib.util.spec_from_file_location("mo", str(METER_READER_PATHS[0]))
             mo = importlib.util.module_from_spec(sp); sp.loader.exec_module(mo)
-            f_untyped_series = _write_json(root / "untyped_series.json", mo.normalize_raw_telemetry(_complete_positive_raw("site-Q", "2026-12-01")))
+            series_r_doc = mo.normalize_raw_telemetry(_complete_positive_raw("site-R", "2026-12-01"))
+            f_typed_series_r = _write_json(root / "typed_series_r.json", series_r_doc)
+            f_untyped_series_r = _write_json(root / "untyped_series_r.json", series_r_doc)
 
+            def _wait_all_nodes(study, expected_count: int) -> list[dict]:
+                deadline = time.monotonic() + 45
+                while True:
+                    study.advance()
+                    rows = study.conn.execute(
+                        "SELECT node_id, branch_id, status, job_id, result_ref, "
+                        "json_extract(spec_json, '$.capability') AS cap "
+                        "FROM v6_nodes WHERE run_id=? ORDER BY rowid",
+                        (study.run_id,),
+                    ).fetchall()
+                    if len(rows) == expected_count and all(r["status"] in ("SUCCEEDED", "REUSED", "FAILED") for r in rows):
+                        return [dict(r) for r in rows]
+                    self.assertLess(time.monotonic(), deadline, [dict(r) for r in rows])
+                    time.sleep(0.15)
+
+            # ---- Run 1: produce, prove real @3 same-branch reuse (1 physical Job), and save Full + Single Recipes ----
             with ResearchStudy(
-                root / "recipe_e2e",
+                root / "recipe_run1",
                 spec_updates={
                     "research_effort": "quick",
+                    "workspace_budget": {"job_submissions": 60, "worker_tasks": 120, "cpu_seconds": 3600,
+                                         "api_calls": 120, "tokens": 300000, "gpu_jobs": 0, "gpu_minutes": 0, "wall_hours": 4},
                     "plugins": ["org.gx.meter-energy-audit@1.2.0"],
                     "capabilities": ["meter-telemetry-ingest@3", "meter-energy-balance@3"],
                     "input_files": [
                         {"role": "raw_telemetry", "path": str(f_raw_p), "media_type": "application/json", "object_type": "meter.raw_telemetry/1"},
                         {"role": "meter_spec", "path": str(f_spec_p), "media_type": "application/json", "object_type": "meter.spec/1"},
-                        {"role": "raw_q", "path": str(f_raw_q), "media_type": "application/json", "object_type": "meter.raw_telemetry/1"},
-                        {"role": "spec_q", "path": str(f_spec_q), "media_type": "application/json", "object_type": "meter.spec/1"},
-                        {"role": "untyped_series", "path": str(f_untyped_series), "media_type": "application/json"},
                     ],
                 },
-            ) as s:
-                brief = s.brief(s.lead)
-                mats = {m["role"]: m["artifact_ref"] for m in brief["materials"]}
-                # 1) Run full pipeline on site-P
-                s.call(s.lead, "gx_decide_revision", {"decision": {
-                    "mode": "amend", "rationale": "Run site-P pipeline",
-                    "evidence_refs": [mats["raw_telemetry"], mats["meter_spec"]],
+            ) as s1:
+                run1_id = s1.run_id
+                brief1 = s1.brief(s1.lead)
+                mats1 = {m["role"]: m["artifact_ref"] for m in brief1["materials"]}
+                # 1) Run ingest@3 + TWO identical balance@3 nodes on the same branch -> proves REAL @3 deterministic reuse!
+                s1.call(s1.lead, "gx_decide_revision", {"decision": {
+                    "mode": "amend", "rationale": "Run site-P pipeline plus identical balance@3 node for real reuse check.",
+                    "evidence_refs": [mats1["raw_telemetry"], mats1["meter_spec"]],
                     "ops": [
                         {"op": "open_branch", "branch": "local:p", "hypothesis": "Site P balance",
                          "budget_limits": {"job_submissions": 6, "cpu_seconds": 600}},
                         {"op": "add_node", "branch": "local:p", "node": "local:ingest_p",
-                         "capability": "meter-telemetry-ingest@3", "inputs": [mats["raw_telemetry"]], "parameters": {},
+                         "capability": "meter-telemetry-ingest@3", "inputs": [mats1["raw_telemetry"]], "parameters": {},
                          "depends_on": [], "question": "Ingest site P"},
-                        {"op": "add_node", "branch": "local:p", "node": "local:balance_p",
-                         "capability": "meter-energy-balance@3", "inputs": ["local:ingest_p", mats["meter_spec"]], "parameters": {},
-                         "depends_on": ["local:ingest_p"], "question": "Balance site P"},
+                        {"op": "add_node", "branch": "local:p", "node": "local:balance_p1",
+                         "capability": "meter-energy-balance@3", "inputs": ["local:ingest_p", mats1["meter_spec"]], "parameters": {},
+                         "depends_on": ["local:ingest_p"], "question": "Balance site P (first)"},
+                        {"op": "add_node", "branch": "local:p", "node": "local:balance_p2",
+                         "capability": "meter-energy-balance@3", "inputs": ["local:ingest_p", mats1["meter_spec"]], "parameters": {},
+                         "depends_on": ["local:ingest_p"], "question": "Balance site P (identical reuse check)"},
                     ],
                 }}, "dec-p")
-                deadline = time.monotonic() + 45
-                while True:
-                    s.advance()
-                    rows = s.conn.execute("SELECT node_id, status, job_id, result_ref FROM v6_nodes WHERE run_id=? ORDER BY rowid", (s.run_id,)).fetchall()
-                    if len(rows) == 2 and all(r["status"] in ("SUCCEEDED", "REUSED") for r in rows):
-                        break
-                    self.assertLess(time.monotonic(), deadline)
-                    time.sleep(0.15)
-                n_ingest, n_balance = rows[0]["node_id"], rows[1]["node_id"]
-                series_p_ref = rows[0]["result_ref"]
+                r1_rows = _wait_all_nodes(s1, 3)
+                n_ingest, n_bal1, n_bal2 = r1_rows[0], r1_rows[1], r1_rows[2]
+                self.assertEqual(n_ingest["status"], "SUCCEEDED")
+                self.assertEqual(n_bal1["status"], "SUCCEEDED")
+                self.assertEqual(n_bal2["status"], "REUSED", n_bal2)
+                self.assertEqual(n_bal1["job_id"], n_bal2["job_id"], "Identical @3 balance nodes on same branch must share 1 physical Job")
+                bal1_ident = json.loads(s1.conn.execute("SELECT identity_json FROM v6_job_attempts WHERE node_id=?", (n_bal1["node_id"],)).fetchone()[0])
+                self.assertEqual(bal1_ident["randomness"], [{"mode": "deterministic"}], bal1_ident)
+                self.assertEqual(bal1_ident.get("private_branch"), n_bal1["branch_id"])
+                self.assertIn("observation_inputs", bal1_ident)
+                series_p_ref = n_ingest["result_ref"]
 
-                # 2) Save Full-graph Recipe (`ingest -> balance`), then run a standalone single-step balance
-                #    on published series_p_ref (depends_on=[]) and save Single-step Recipe!
-                full_card = v6_recipes.save(s.conn, s.run_id, {
+                # 2) Save Full-graph Recipe (`ingest@3 -> balance@3`) and verify promoted object_type on slice
+                full_card = v6_recipes.save(s1.conn, s1.run_id, {
                     "recipe_id": "meter-full-v3", "version": "1", "title": "Full Meter v3",
-                    "nodes": [{"slot": "ingest", "node_id": n_ingest}, {"slot": "balance", "node_id": n_balance}],
-                    "inputs": [{"name": "raw_telemetry", "artifact_ref": mats["raw_telemetry"]},
-                               {"name": "meter_spec", "artifact_ref": mats["meter_spec"]}],
+                    "nodes": [{"slot": "ingest", "node_id": n_ingest["node_id"]}, {"slot": "balance", "node_id": n_bal1["node_id"]}],
+                    "inputs": [{"name": "raw_telemetry", "artifact_ref": mats1["raw_telemetry"]},
+                               {"name": "meter_spec", "artifact_ref": mats1["meter_spec"]}],
                 })
-                full_def = json.loads(s.conn.execute("SELECT definition_json FROM v6_saved_recipes WHERE reference=?", (full_card["reference"],)).fetchone()[0])
+                full_def = json.loads(s1.conn.execute("SELECT definition_json FROM v6_saved_recipes WHERE reference=?", (full_card["reference"],)).fetchone()[0])
                 self.assertEqual(full_def["inputs"]["raw_telemetry"]["object_type"], "meter.raw_telemetry/1")
                 self.assertEqual(full_def["inputs"]["meter_spec"]["object_type"], "meter.spec/1")
                 ing_step = next(st for st in full_def["steps"] if st["slot"] == "ingest")
                 self.assertEqual(ing_step["outputs"][0]["object_type"], "meter.time_series/1")
-                # Slice full recipe to balance step -> promoted external input carries meter.time_series/1!
                 sliced = recipe_views.slice_recipe(full_def, full_card["digest"], ["balance"], reference=full_card["reference"])
                 self.assertEqual(list(sliced["promoted_external_inputs"].values())[0]["object_type"], "meter.time_series/1")
 
-                # Execute standalone balance node directly on series_p_ref (no graph depends_on) so single-step recipe is self-contained
-                lead2 = s.next_actor("run")
-                s.call(lead2, "gx_decide_revision", {"decision": {
+                # 3) Run standalone balance node on published series_p_ref and save Single-step Recipe
+                lead1b = s1.next_actor("run")
+                s1.call(lead1b, "gx_decide_revision", {"decision": {
                     "mode": "amend", "rationale": "Run standalone balance step on published series_p_ref.",
-                    "evidence_refs": [mats["raw_telemetry"], mats["meter_spec"], series_p_ref],
+                    "evidence_refs": [mats1["raw_telemetry"], mats1["meter_spec"], series_p_ref],
                     "ops": [
                         {"op": "open_branch", "branch": "local:standalone", "hypothesis": "Standalone balance step",
                          "budget_limits": {"job_submissions": 3, "cpu_seconds": 300}},
                         {"op": "add_node", "branch": "local:standalone", "node": "local:bal_only",
-                         "capability": "meter-energy-balance@3", "inputs": [series_p_ref, mats["meter_spec"]],
+                         "capability": "meter-energy-balance@3", "inputs": [series_p_ref, mats1["meter_spec"]],
                          "parameters": {}, "depends_on": [], "question": "Standalone balance on typed series"},
                     ],
                 }}, "dec-standalone")
-                deadline = time.monotonic() + 45
-                while True:
-                    s.advance()
-                    srows = s.conn.execute("SELECT node_id, status, job_id, result_ref FROM v6_nodes WHERE run_id=? ORDER BY rowid", (s.run_id,)).fetchall()
-                    if len(srows) == 3 and srows[2]["status"] in ("SUCCEEDED", "REUSED"):
-                        break
-                    self.assertLess(time.monotonic(), deadline)
-                    time.sleep(0.15)
-                n_bal_only = srows[2]["node_id"]
-
-                single_card = v6_recipes.save(s.conn, s.run_id, {
+                r1_srows = _wait_all_nodes(s1, 4)
+                n_bal_only = r1_srows[3]["node_id"]
+                single_card = v6_recipes.save(s1.conn, s1.run_id, {
                     "recipe_id": "meter-bal-single-v3", "version": "1", "title": "Single Balance v3",
                     "nodes": [{"slot": "balance", "node_id": n_bal_only}],
                     "inputs": [{"name": "telemetry_series", "artifact_ref": series_p_ref},
-                               {"name": "meter_spec", "artifact_ref": mats["meter_spec"]}],
+                               {"name": "meter_spec", "artifact_ref": mats1["meter_spec"]}],
                 })
-                single_def = json.loads(s.conn.execute("SELECT definition_json FROM v6_saved_recipes WHERE reference=?", (single_card["reference"],)).fetchone()[0])
+                single_def = json.loads(s1.conn.execute("SELECT definition_json FROM v6_saved_recipes WHERE reference=?", (single_card["reference"],)).fetchone()[0])
                 self.assertEqual(single_def["inputs"]["telemetry_series"]["object_type"], "meter.time_series/1")
+                # Close Run 1 cleanly so Run 2 can open in the same GX workspace DB and reuse Run 1's saved recipes natively!
+                lead1c = s1.next_actor("run")
+                s1.call(lead1c, "gx_decide_revision", {"decision": {
+                    "mode": "amend", "rationale": "Run 1 recipes saved cleanly.",
+                    "evidence_refs": [mats1["raw_telemetry"], mats1["meter_spec"], series_p_ref],
+                    "ops": [{"op": "close_run", "reason": "Run 1 complete.", "claim_refs": [], "unresolved": []}],
+                }}, "dec-r1-close")
+                s1.advance()
+                shared_state_dir = s1.state
 
-                # 3) Run gx_python_transform importing `from gx_meter_entity import meter_object`
-                lead3 = s.next_actor("run")
-                xf_res = s.call(lead3, "gx_python_transform", {
-                    "inputs": [mats["raw_q"]],
-                    "input_roles": {"raw": mats["raw_q"]},
+            # ---- Run 2 (brand-new Run in the SAME GX state DB -> natively reads Run 1's saved recipes!): ----
+            #      Instantiate, submit via gx_decide_revision, settle & verify BOTH Full-graph Recipe AND
+            #      Single-step Recipe across all 4 valid sources + wrong-type rejection!
+            from contextlib import closing
+            from types import SimpleNamespace
+            from gx_core.native_release import native_state
+            from gx_core.p0.roots import Roots
+
+            class _SecondRunInSharedState(ResearchStudy):
+                def __init__(self, directory, *, state_dir: Path, run_key: str, spec_updates: dict):
+                    super().__init__(directory, spec_updates=spec_updates)
+                    self.state = state_dir
+                    self._run_key = run_key
+                    self._started_run_id = None
+
+                def _start_goal(self):
+                    run_budget = {"job_submissions": 20, "worker_tasks": 48, "cpu_seconds": 1200,
+                                  "api_calls": 48, "tokens": 120000, "gpu_jobs": 0, "gpu_minutes": 0, "wall_hours": 2}
+                    ws_budget = {"job_submissions": 60, "worker_tasks": 120, "cpu_seconds": 3600,
+                                 "api_calls": 120, "tokens": 300000, "gpu_jobs": 0, "gpu_minutes": 0, "wall_hours": 4}
+                    spec = {"run_budget": run_budget, "workspace_budget": ws_budget, "turn_token_budget": 1000,
+                            **self.spec_updates}
+                    cfg = self.directory / "goal.json"
+                    cfg.write_text(json.dumps(spec), encoding="utf-8")
+                    cmd = [sys.executable, "-B", str(REPO_ROOT / "bin/gx-p0"), "research", "--state", str(self.state),
+                           "--goal", "What can be concluded from the provided public archives?", "--goal-config", str(cfg),
+                           "--run-key", self._run_key, "--timeout", "0.001"]
+                    import os
+                    res = subprocess.run(cmd, env={**os.environ, "GX_CODEX_OFFLINE": "1"},
+                                         text=True, capture_output=True, timeout=30)
+                    if res.returncode not in {0, 75} or not res.stdout.strip():
+                        raise AssertionError(f"run2 research failed ({res.returncode}): {res.stderr} {res.stdout}")
+                    out_doc = json.loads(res.stdout)
+                    if out_doc.get("goal_status") != "OPEN":
+                        raise AssertionError(f"run2 goal not OPEN: {out_doc}")
+                    self._started_run_id = out_doc["run_id"]
+
+                def __enter__(self):
+                    self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    try:
+                        self._start_goal()
+                        self.stack.enter_context(native_state(self.state))
+                        self.conn = self.stack.enter_context(closing(store.open_store(self.state / "gx.db")))
+                        self.run_id = self._started_run_id
+                        info = self.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (self.run_id,)).fetchone()
+                        self.materials = [f["artifact_ref"] for f in json.loads(info[0])["files"]]
+                        self.stack.enter_context(patch("gx_core.p0.roots.tempfile.gettempdir", return_value=str(self.directory)))
+                        self.roots = Roots(self.conn, run_id=self.run_id, cwd=self.state, token_budget=10)
+                        self.roots.client = SimpleNamespace(transport=SimpleNamespace(process=SimpleNamespace(pid=1)))
+                        self.lead = self.next_actor("run")
+                        return self
+                    except BaseException:
+                        self.stack.close()
+                        raise
+
+            with _SecondRunInSharedState(
+                root / "recipe_run2",
+                state_dir=shared_state_dir,
+                run_key="recipe-run2-site-r",
+                spec_updates={
+                    "research_effort": "quick",
+                    "plugins": ["org.gx.meter-energy-audit@1.2.0"],
+                    "capabilities": ["meter-telemetry-ingest@3", "meter-energy-balance@3"],
+                    "input_files": [
+                        {"role": "raw_r", "path": str(f_raw_r), "media_type": "application/json", "object_type": "meter.raw_telemetry/1"},
+                        {"role": "spec_r", "path": str(f_spec_r), "media_type": "application/json", "object_type": "meter.spec/1"},
+                        {"role": "typed_series_r", "path": str(f_typed_series_r), "media_type": "application/json", "object_type": "meter.time_series/1"},
+                        {"role": "untyped_series_r", "path": str(f_untyped_series_r), "media_type": "application/json"},
+                    ],
+                },
+            ) as s2:
+                self.assertNotEqual(s2.run_id, run1_id)
+                brief2 = s2.brief(s2.lead)
+                mats2 = {m["role"]: m["artifact_ref"] for m in brief2["materials"]}
+
+                def _rcpt_for(job_id: str) -> dict:
+                    rref = s2.conn.execute(
+                        "SELECT receipt_artifact_ref FROM p0_sci_verification_receipts WHERE job_id=?", (job_id,)
+                    ).fetchone()[0]
+                    return ArtifactService(s2.conn).read_json(rref)
+
+                # (A) Full-graph Recipe (`meter-full-v3@1`) instantiated, submitted, settled & verified on new site-R!
+                inst_full = v6_recipes.instantiate(s2.conn, s2.run_id, {
+                    "recipe": full_card["reference"], "digest": full_card["digest"],
+                    "branch": "local:r_full", "prefix": "rf",
+                    "inputs": {"raw_telemetry": mats2["raw_r"], "meter_spec": mats2["spec_r"]},
+                })
+                self.assertEqual(len(inst_full["ops"]), 2)
+                dec_full = s2.call(s2.lead, "gx_decide_revision", {"decision": {
+                    "mode": "amend", "rationale": "Run full-graph v3 recipe on new site-R.",
+                    "evidence_refs": [mats2["raw_r"], mats2["spec_r"]],
+                    "ops": [
+                        {"op": "open_branch", "branch": "local:r_full", "hypothesis": "Full-graph recipe on site-R",
+                         "budget_limits": {"job_submissions": 6, "cpu_seconds": 600}},
+                        *inst_full["ops"],
+                    ],
+                }}, "dec-r-full")
+                self.assertEqual(dec_full.get("task_status"), "ACCEPTED", dec_full)
+                r2_full = _wait_all_nodes(s2, 2)
+                r2_ing = next(r for r in r2_full if r["cap"] == "meter-telemetry-ingest@3")
+                r2_bal = next(r for r in r2_full if r["cap"] == "meter-energy-balance@3")
+                ing_r_ref = r2_ing["result_ref"]
+                bal_full_ref = r2_bal["result_ref"]
+                self.assertEqual(r2_ing["status"], "SUCCEEDED")
+                self.assertEqual(r2_bal["status"], "SUCCEEDED")
+                self.assertEqual(_rcpt_for(r2_bal["job_id"])["overall_scientific_verdict"], "VERIFIED")
+                env_full_bal = object_envelope.project_object(s2.conn, s2.run_id, bal_full_ref)
+                self.assertEqual(env_full_bal.object_type, "meter.balance_report/1")
+                self.assertEqual({e["ref"] for e in env_full_bal.input_edges}, {ing_r_ref, mats2["spec_r"]})
+                env_full_ing = object_envelope.project_object(s2.conn, s2.run_id, ing_r_ref)
+                self.assertEqual([e["ref"] for e in env_full_ing.input_edges], [mats2["raw_r"]])
+
+                # Produce derived_transform via `from gx_meter_entity import meter_object` inside Run 2
+                lead2b = s2.next_actor("run")
+                xf_res = s2.call(lead2b, "gx_python_transform", {
+                    "inputs": [mats2["raw_r"]],
+                    "input_roles": {"raw": mats2["raw_r"]},
                     "code": (
                         "import json\n"
                         "from gx_meter_entity import meter_object\n"
@@ -508,76 +742,86 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
                         "series = meter_object.normalize_raw_telemetry(raw)\n"
                         "json.dump(series, open(OUTPUT_PATH, 'w'), indent=2, sort_keys=True)\n"
                     ),
-                    "output_filename": "series_q_from_pack.json",
+                    "output_filename": "series_r_from_pack.json",
                     "output_object_type": "meter.time_series/1",
-                }, "xf-pack")
+                }, "xf-pack-r2")
                 xf_ref = xf_res["artifact_ref"]
-                xf_prov = json.loads(s.conn.execute("SELECT provenance_json FROM artifacts WHERE artifact_ref=?", (xf_ref,)).fetchone()[0])
+                xf_prov = json.loads(s2.conn.execute("SELECT provenance_json FROM artifacts WHERE artifact_ref=?", (xf_ref,)).fetchone()[0])
                 rpd = xf_prov.get("reader_package_digests") or {}
                 self.assertIn("pack:gx_meter_entity", rpd, xf_prov)
                 self.assertEqual(len(rpd["pack:gx_meter_entity"]), 64)
 
-                # 4) Instantiate Single-step Recipe across all 4 input sources:
-                # (i) job_output -> ok, no unverified note
-                inst_job = v6_recipes.instantiate(s.conn, s.run_id, {
+                # (B) Single-step Recipe (`meter-bal-single-v3@1`) instantiated, SUBMITTED, SETTLED & VERIFIED across ALL 4 valid sources!
+                inst_job = v6_recipes.instantiate(s2.conn, s2.run_id, {
                     "recipe": single_card["reference"], "digest": single_card["digest"],
-                    "branch": "local:q_job", "prefix": "qj",
-                    "inputs": {"telemetry_series": series_p_ref, "meter_spec": mats["meter_spec"]},
+                    "branch": "local:r_job", "prefix": "rj",
+                    "inputs": {"telemetry_series": ing_r_ref, "meter_spec": mats2["spec_r"]},
                 })
-                self.assertTrue(inst_job["ops"])
-                # (ii) derived_transform (self-declared meter.time_series/1) -> compatible with self_declared_unverified note, AND executes end-to-end!
-                inst_xf = v6_recipes.instantiate(s.conn, s.run_id, {
+                self.assertFalse(any("object_type_" in n.get("note", "") for n in inst_job.get("slot_compatibility_notes", ())))
+
+                inst_xf = v6_recipes.instantiate(s2.conn, s2.run_id, {
                     "recipe": single_card["reference"], "digest": single_card["digest"],
-                    "branch": "local:q_xf", "prefix": "qxf",
-                    "inputs": {"telemetry_series": xf_ref, "meter_spec": mats["spec_q"]},
+                    "branch": "local:r_xf", "prefix": "rxf",
+                    "inputs": {"telemetry_series": xf_ref, "meter_spec": mats2["spec_r"]},
                 })
                 self.assertTrue(any("object_type_self_declared_unverified" in n.get("note", "") for n in inst_xf.get("slot_compatibility_notes", ())))
-                # Submit instantiated single-step ops & verify settlement + verifier v2 VERIFIED + transitive ObjectEnvelope!
-                s.call(lead3, "gx_decide_revision", {"decision": {
-                    "mode": "amend", "rationale": "Run single-step balance recipe on derived_transform series_q.",
-                    "evidence_refs": [mats["raw_q"], mats["spec_q"], xf_ref],
-                    "ops": [
-                        {"op": "open_branch", "branch": "local:q_xf", "hypothesis": "Site Q balance via pack transform",
-                         "budget_limits": {"job_submissions": 3, "cpu_seconds": 300}},
-                        *inst_xf["ops"],
-                    ],
-                }}, "dec-qxf")
-                deadline = time.monotonic() + 45
-                while True:
-                    s.advance()
-                    qrows = s.conn.execute("SELECT node_id, status, job_id, result_ref FROM v6_nodes WHERE run_id=? ORDER BY rowid", (s.run_id,)).fetchall()
-                    if len(qrows) == 4 and qrows[3]["status"] in ("SUCCEEDED", "REUSED"):
-                        break
-                    self.assertLess(time.monotonic(), deadline)
-                    time.sleep(0.15)
-                bal_q_ref = qrows[3]["result_ref"]
-                rcpt_q_ref = s.conn.execute("SELECT receipt_artifact_ref FROM p0_sci_verification_receipts WHERE job_id=?", (qrows[3]["job_id"],)).fetchone()[0]
-                rcpt_q = ArtifactService(s.conn).read_json(rcpt_q_ref)
-                self.assertEqual(rcpt_q["overall_scientific_verdict"], "VERIFIED")
 
-                # Transitive ObjectEnvelope walk: bal_q -> xf_ref (derived_transform) -> raw_q!
-                env_bal_q = object_envelope.project_object(s.conn, s.run_id, bal_q_ref)
-                self.assertEqual(env_bal_q.object_type, "meter.balance_report/1")
-                self.assertIn(xf_ref, [e["ref"] for e in env_bal_q.input_edges])
-                env_xf = object_envelope.project_object(s.conn, s.run_id, xf_ref)
-                self.assertEqual(env_xf.producer["kind"], "derived_transform")
-                self.assertEqual([e["ref"] for e in env_xf.input_edges], [mats["raw_q"]])
-                self.assertTrue(any(c.get("job_id") == qrows[3]["job_id"] for c in env_xf.consumers))
-
-                # (iii) untyped run_input -> compatible with object_type_unverified note
-                inst_u = v6_recipes.instantiate(s.conn, s.run_id, {
+                inst_typed_in = v6_recipes.instantiate(s2.conn, s2.run_id, {
                     "recipe": single_card["reference"], "digest": single_card["digest"],
-                    "branch": "local:q_u", "prefix": "qu",
-                    "inputs": {"telemetry_series": mats["untyped_series"], "meter_spec": mats["spec_q"]},
+                    "branch": "local:r_tin", "prefix": "rtin",
+                    "inputs": {"telemetry_series": mats2["typed_series_r"], "meter_spec": mats2["spec_r"]},
+                })
+                self.assertFalse(any("object_type_unverified" in n.get("note", "") for n in inst_typed_in.get("slot_compatibility_notes", ())))
+
+                inst_u = v6_recipes.instantiate(s2.conn, s2.run_id, {
+                    "recipe": single_card["reference"], "digest": single_card["digest"],
+                    "branch": "local:r_u", "prefix": "ru",
+                    "inputs": {"telemetry_series": mats2["untyped_series_r"], "meter_spec": mats2["spec_r"]},
                 })
                 self.assertTrue(any("object_type_unverified" in n.get("note", "") for n in inst_u.get("slot_compatibility_notes", ())))
 
-                # (iv) wrong-type run_input (meter.raw_telemetry/1) -> SchemaInvalid with expected/actual object_type
+                dec_4src = s2.call(lead2b, "gx_decide_revision", {"decision": {
+                    "mode": "amend", "rationale": "Submit single-step balance recipe across all 4 valid input sources in Run 2.",
+                    "evidence_refs": [mats2["raw_r"], mats2["spec_r"], ing_r_ref, xf_ref, mats2["typed_series_r"], mats2["untyped_series_r"]],
+                    "ops": [
+                        {"op": "open_branch", "branch": "local:r_job", "hypothesis": "Single-step from job_output",
+                         "budget_limits": {"job_submissions": 2, "cpu_seconds": 120}},
+                        *inst_job["ops"],
+                        {"op": "open_branch", "branch": "local:r_xf", "hypothesis": "Single-step from derived_transform",
+                         "budget_limits": {"job_submissions": 2, "cpu_seconds": 120}},
+                        *inst_xf["ops"],
+                        {"op": "open_branch", "branch": "local:r_tin", "hypothesis": "Single-step from typed run_input",
+                         "budget_limits": {"job_submissions": 2, "cpu_seconds": 120}},
+                        *inst_typed_in["ops"],
+                        {"op": "open_branch", "branch": "local:r_u", "hypothesis": "Single-step from untyped run_input",
+                         "budget_limits": {"job_submissions": 2, "cpu_seconds": 120}},
+                        *inst_u["ops"],
+                    ],
+                }}, "dec-r-4src")
+                self.assertEqual(dec_4src.get("task_status"), "ACCEPTED", dec_4src)
+                r2_all = _wait_all_nodes(s2, 6)
+                for row_n, expected_parent in zip(
+                    r2_all[2:6],
+                    (ing_r_ref, xf_ref, mats2["typed_series_r"], mats2["untyped_series_r"]),
+                ):
+                    self.assertIn(row_n["status"], ("SUCCEEDED", "REUSED"), row_n)
+                    self.assertEqual(_rcpt_for(row_n["job_id"])["overall_scientific_verdict"], "VERIFIED")
+                    env_n = object_envelope.project_object(s2.conn, s2.run_id, row_n["result_ref"])
+                    self.assertEqual(env_n.object_type, "meter.balance_report/1")
+                    self.assertEqual({e["ref"] for e in env_n.input_edges}, {expected_parent, mats2["spec_r"]})
+
+                # Transitive ObjectEnvelope walk on derived_transform branch: bal_xf -> xf_ref -> raw_r!
+                env_xf = object_envelope.project_object(s2.conn, s2.run_id, xf_ref)
+                self.assertEqual(env_xf.producer["kind"], "derived_transform")
+                self.assertEqual([e["ref"] for e in env_xf.input_edges], [mats2["raw_r"]])
+                self.assertTrue(any(c.get("job_id") == r2_all[3]["job_id"] for c in env_xf.consumers))
+
+                # (C) Wrong-type run_input (meter.raw_telemetry/1) -> SchemaInvalid with expected/actual object_type
                 with self.assertRaises(SchemaInvalid) as cm_bad:
-                    v6_recipes.instantiate(s.conn, s.run_id, {
+                    v6_recipes.instantiate(s2.conn, s2.run_id, {
                         "recipe": single_card["reference"], "digest": single_card["digest"],
-                        "branch": "local:q_bad", "prefix": "qb",
-                        "inputs": {"telemetry_series": mats["raw_q"], "meter_spec": mats["spec_q"]},
+                        "branch": "local:r_bad", "prefix": "rb",
+                        "inputs": {"telemetry_series": mats2["raw_r"], "meter_spec": mats2["spec_r"]},
                     })
                 self.assertEqual(cm_bad.exception.details.get("reason"), "input_contract_mismatch")
                 self.assertEqual(cm_bad.exception.details.get("expected_object_type"), "meter.time_series/1")
@@ -585,13 +829,16 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
 
             # 5) >32,768 B lossless telemetry_series.json boundary + declarative summary_projection
             big_raw = _complete_positive_raw("site-BIG", "2026-12-01")
+            big_raw["window"]["end"] = "2026-12-01T07:00:00Z"
             big_raw["intervals"] = [
                 {"ts": f"2026-12-01T{i // 60:02d}:{i % 60:02d}:00Z", "main_kwh": 1.0,
                  "submeters": {"sub_a": 0.6, "sub_b": 0.38}}
                 for i in range(400)
             ]
+            big_spec = _complete_positive_spec("site-BIG", "2026-12-01", loss=8.0)
+            big_spec["window"]["end"] = "2026-12-01T07:00:00Z"
             ing_big_desc, ing_big_doc, _, _, rcpt_big = _run_meter_pair(
-                root, big_raw, _complete_positive_spec("site-BIG", "2026-12-01", loss=8.0), version=3, run_tag="big32k"
+                root, big_raw, big_spec, version=3, run_tag="big32k"
             )
             self.assertGreater(ing_big_desc["bytes"], 32_768, f"Expected >32,768 B lossless series, got {ing_big_desc['bytes']}")
             self.assertEqual(rcpt_big["overall_scientific_verdict"], "VERIFIED")
@@ -631,8 +878,9 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
                             "entry": {"argv_template": argv}, "weights": [], "required_data": [],
                             "resources": {"cpu_threads": 1, "wall_seconds": 30}, "outputs": outputs,
                             "parameter_defaults": {"mode": "ok"},
-                            "method_card": {"family": cap_id, "objective": "test", "mechanism": "test", "estimator": "test", "training_data_lineage": "none"},
-                            "applicable_domain": {"randomness": {"mode": "deterministic"}, "gx.method_contract/1": contract_block},
+                            "method_card": {"family": cap_id, "objective": "test", "mechanism": "test", "estimator": "test", "training_data_lineage": "none",
+                                            "applicable_domain": {"randomness": {"mode": "deterministic"}}},
+                            "applicable_domain": {"gx.method_contract/1": contract_block},
                             "source": {"path": f"{{harness}}/adapters/local/{cap_id}/entry.py", "sha256": eref["sha256"]},
                             "licence": "UNVERIFIED", "licence_basis": "test", "limitations": "test",
                         }})

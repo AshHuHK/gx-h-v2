@@ -37,12 +37,14 @@
       "mechanism": "deterministic lossless meter time-series normalization with tz-aware window and 3-way channel coverage",
       "objective": "normalize raw main-feeder and submeter interval readings into a lossless canonical meter.time_series/1 JSON object",
       "estimator": "deterministic_sum",
-      "training_data_lineage": "none (deterministic telemetry normalization)"
+      "training_data_lineage": "none (deterministic telemetry normalization)",
+      "applicable_domain": {
+        "randomness": {
+          "mode": "deterministic"
+        }
+      }
     },
     "applicable_domain": {
-      "randomness": {
-        "mode": "deterministic"
-      },
       "gx.method_contract/1": {
         "input_slots": {
           "raw_telemetry": {

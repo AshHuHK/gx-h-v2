@@ -106,6 +106,7 @@ def _pending_analytical_reads(conn, run_id, thread_id):
     rows = conn.execute("""SELECT c.turn_id FROM p0_v6_native_calls n JOIN p0_root_calls c
         USING(thread_id,turn_id,call_id) JOIN artifacts a ON a.artifact_ref=json_extract(n.request_json,'$.arguments.ref')
         WHERE n.thread_id=? AND a.run_id=? AND json_extract(n.request_json,'$.tool')='gx_read_artifact'
+        AND coalesce(json_extract(c.result_json,'$.schema'),'') NOT IN ('gx.artifact.json_index/1','gx.artifact.json_projection/1')
         AND length(CAST(c.result_json AS BLOB))<=? AND (
           (json_extract(n.request_json,'$.arguments.endpoint_offset') IS NOT NULL
             AND json_array_length(c.result_json,'$.endpoint_rows')>0) OR

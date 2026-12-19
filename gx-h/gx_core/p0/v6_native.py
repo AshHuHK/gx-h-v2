@@ -654,25 +654,22 @@ def catalog_query_packet(conn, row):
 
 def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
     """Select grants when freezing the Root. Resume reuses its persisted tool names."""
-    live_ep = bool(brief and brief.get("evidence_policy") in v621_policy.LIVE_SCIENCE)
-    read_v2 = bool(brief and brief.get("read_view_version") == "2")
+    live_ep, read_v2 = bool(brief and brief.get("evidence_policy") in v621_policy.LIVE_SCIENCE), bool(brief and brief.get("read_view_version") == "2")
     if live_ep or read_v2:
         read_tools = deepcopy(read_tools)
         for tool in read_tools:
             if tool["name"] == "gx_read_artifact":
                 props = tool["inputSchema"]["properties"]
                 if live_ep:
-                    props["endpoint_offset"] = {"type": "integer", "minimum": 0}
-                    props["endpoint_view"] = {"type": "string", "enum": ["compact"]}
+                    props.update(endpoint_offset={"type": "integer", "minimum": 0}, endpoint_view={"type": "string", "enum": ["compact"]})
                     tool["description"] += (
                         " Verified endpoints: pass endpoint_offset=0, follow next_endpoint_offset, cite ref#key; add "
                         "endpoint_view='compact' for exact unrounded rows (merge metric_common+metric_parts[i]). Gaps are undelivered.")
                 if read_v2:
-                    props["view"] = {"type": "string", "enum": ["index"]}
-                    props["json_pointer"] = {"type": "string", "minLength": 1}
+                    props.update(view={"type": "string", "enum": ["index"]}, json_pointer={"type": "string", "minLength": 1})
                     tool["description"] += (
-                        " Large JSON: pass view='index' (opt. json_pointer) for key/type/size navigation, or json_pointer "
-                        "(RFC 6901, e.g. '/nodes/0') to read one fragment without byte-paging.")
+                        " Large JSON: pass view='index' (opt. json_pointer, offset=next_offset) for key/type/size navigation, or json_pointer "
+                        "(RFC 6901, e.g. '/nodes/0') to read one fragment without byte-paging (pass located pointers to subagents).")
     if brief and v62_native.module_scope(brief):
         decision = _legacy_goal_tools()[0]
         if brief.get("evidence_policy") == v621_policy.VERSION:

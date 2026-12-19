@@ -19,15 +19,18 @@ from gx_core.p0 import (
     harness_policy,
     recipe_holdout,
     response_attribution,
+    v621_policy,
     v623_endpoint_use,
     v623_exposure,
     v62_catalog,
     v62_native,
     v62_reports,
     v62_sources,
+    v6_claims,
     v6_goal,
     v6_native,
 )
+from gx_core.p0.roots import Roots
 from gx_core.persistence import store
 
 HARNESS_ROOT = Path(__file__).resolve().parents[1]
@@ -67,21 +70,21 @@ def _register_file(conn, run_id, res, rel_path, *, origin="INGEST"):
     conn.execute("UPDATE runs SET inputs_json=? WHERE run_id=?", (json.dumps(raw), run_id))
 
 
-def _seed_task_and_root(conn, run_id="r1", task_id="t1", thread_id="th1", *, scope="run", goal_version=1, lease_id="l1"):
-    _seed_row(conn, "v6_goals", {"run_id": run_id, "goal_version": goal_version})
+def _seed_task_and_root(conn, run_id="r1", task_id="t1", thread_id="th1", *, scope="run", goal_version=1, lease_id="l1", snapshot=None):
+    _seed_row(conn, "v6_goals", {"run_id": run_id, "goal_version": goal_version, "status": "OPEN"})
     _seed_row(conn, "paths", {"path_id": "path1", "run_id": run_id})
-    _seed_row(conn, "tasks", {"task_id": task_id, "run_id": run_id, "path_id": "path1", "kind": "v6_decision", "status": "RUNNING", "lease_id": lease_id})
-    _seed_row(conn, "leases", {"lease_id": lease_id, "task_id": task_id, "run_id": run_id})
+    _seed_row(conn, "tasks", {"task_id": task_id, "run_id": run_id, "path_id": "path1", "kind": "decide_revision", "status": "RUNNING", "lease_id": lease_id, "attempt": 1})
+    _seed_row(conn, "leases", {"lease_id": lease_id, "task_id": task_id, "run_id": run_id, "principal": thread_id, "attempt": 1, "status": "ACTIVE", "expires_at": "2099-01-01T00:00:00Z"})
     _seed_row(conn, "research_contexts", {
         "context_ref": "ctx1", "run_id": run_id, "event_cursor": 1, "previous_context_ref": None,
-        "snapshot_json": json.dumps({"scope": scope, "read_view_version": "2", "source_tools": list(v62_sources.TOOL_NAMES)}),
+        "snapshot_json": json.dumps(snapshot or {"scope": scope, "read_view_version": "2", "source_tools": list(v62_sources.TOOL_NAMES)}),
     })
     _seed_row(conn, "v6_decision_tasks", {
         "task_id": task_id, "run_id": run_id, "scope": scope, "goal_version": goal_version,
         "context_ref": "ctx1", "visible_refs_json": "[]", "event_cursor": 1,
     })
     _seed_row(conn, "p0_roots", {
-        "root_key": f"rk_{thread_id}", "run_id": run_id, "task_id": task_id, "lease_id": lease_id,
+        "root_key": f"rk_{thread_id}", "run_id": run_id, "task_id": task_id, "lease_id": lease_id, "attempt": 1,
         "thread_id": thread_id, "provider": "codex", "pool_id": "oauth", "brief": "brief", "wait_job_id": None,
         "tool_names_json": json.dumps(["gx_read_artifact", "gx_read_source"]),
     })
@@ -493,6 +496,312 @@ class TestStep16Phase4Read(unittest.TestCase):
                         self.assertLessEqual(total_bytes, 80000, f"Lead bytes {total_bytes} should drop >50% from 160,086 B")
                     finally:
                         conn.close()
+
+    def test_08_body_method_checked_window_parent_child_release_and_module_delegation(self):
+        """R01 P1 #1: official gx_stage_claim & evidence_grade match v62_sources._receipt across 1st/mid/last, parent<->child, re-lease, and MODULE delegation."""
+        with tempfile.TemporaryDirectory() as td:
+            conn = store.open_store(Path(td) / "p1_1.db")
+            try:
+                _seed_run(conn, inputs={
+                    "inputs": {"harness_policy": harness_policy.VERSION, "evidence_policy": v621_policy.VERSION, "read_view_version": "2"},
+                    "files": [],
+                })
+                _seed_task_and_root(conn, lease_id="l1", snapshot={
+                    "scope": "run", "harness_policy": harness_policy.VERSION, "evidence_policy": v621_policy.VERSION,
+                    "read_view_version": "2", "source_tools": list(v62_sources.TOOL_NAMES), "observations": [],
+                })
+                _seed_row(conn, "p0_intent_main", {"run_id": "r1"})
+                _seed_row(conn, "p0_human_inputs", {"message_id": "m1", "run_id": "r1"})
+                _seed_row(conn, "p0_intent_changes", {"change_id": "chg1", "run_id": "r1", "source_message_id": "m1", "status": "committed"})
+                _seed_row(conn, "p0_intent_versions", {"run_id": "r1", "item_id": "objective", "version": 1, "status": "active", "change_id": "chg1", "source_message_id": "m1"})
+                svc = ArtifactService(conn)
+                jats = (
+                    b"<article><body><sec id='methods'><title>Methods</title>"
+                    b"<p>First method paragraph measuring feeder kWh hourly.</p>"
+                    b"<p>Middle method paragraph calibrating meter offset zero.</p>"
+                    b"<p>Last method paragraph validating residual balance.</p>"
+                    b"</sec></body></article>"
+                )
+                art = svc.publish_bytes(
+                    namespace="r1", rel_path="methods.xml", kind="run_input", data=jats,
+                    media_type="application/xml", run_id="r1", actor="test", origin="INGEST",
+                    evidence_origin={"kind": "PRIMARY_ACQUIRED", "history_complete": True, "source_refs": []},
+                )
+                _register_file(conn, "r1", art, "methods.xml", origin="INGEST")
+                conn.execute("UPDATE v6_decision_tasks SET visible_refs_json=? WHERE task_id='t1'", (json.dumps([art.artifact_ref]),))
+                _seed_row(conn, "p0_root_deliveries", {
+                    "run_id": "r1", "event_id": "ev_tu1", "thread_id": "th1", "client_id": "t1",
+                    "text_sha256": "s1", "human": 0, "interrupt": 0, "state": "acknowledged", "method": "turn/start", "turn_id": "tu1",
+                })
+                src = v62_sources._source(conn, "r1", art.artifact_ref, cursor=999, verify=True, allow_retracted=True)
+                self.assertEqual((src["text_coverage"], v62_sources.EvidenceQuery.current(conn, "r1", "run").source(art.artifact_ref).status), ("FULL_TEXT", "ELIGIBLE"))
+                root = dict(conn.execute("SELECT * FROM p0_roots WHERE thread_id='th1'").fetchone())
+                p_segs = [r["segment_id"] for r in conn.execute("SELECT segment_id FROM source_segments WHERE source_id=? AND kind='body' AND label LIKE '%/p%' ORDER BY ordinal", (src["source_id"],))]
+                self.assertEqual(len(p_segs), 3)
+
+                def _deliver_window(reader_thread, lease_id, call_id):
+                    ident = {"run_id": "r1", "task_id": "t1", "lease_id": lease_id, "thread_id": reader_thread, "turn_id": "tu1", "call_id": call_id, "scope": "run"}
+                    win = v62_sources._read(conn, src, {"source_ref": art.artifact_ref, "segment_id": p_segs[0], "max_segments": 3}, ident)
+                    req = {"threadId": reader_thread, "turnId": "tu1", "callId": call_id, "tool": "gx_read_source",
+                           "arguments": {"source_ref": art.artifact_ref, "segment_id": p_segs[0], "max_segments": 3}}
+                    evidence_delivery.read_produced(conn, root, req, win, "oauth")
+                    item = {"type": "dynamicToolCall", "tool": "gx_read_source", "status": "completed", "success": True,
+                            "id": call_id, "arguments": req["arguments"], "contentItems": [{"type": "inputText", "text": ids.canonical_json(win)}]}
+                    v623_exposure.read_completed(conn, root, "tu1", item, thread_id=reader_thread, pool_id="oauth")
+                    return win["segments_read"]
+
+                def _claim(receipt_id, extra_refs=()):
+                    return {
+                        "statement": "Hourly meter calibration is specified in Methods.",
+                        "scope": "This study", "criteria": "Method paragraph verified", "limitations": "Single paper",
+                        "rationale": "Inspected body method passage.", "level": "insufficient",
+                        "evidence_refs": [art.artifact_ref, *extra_refs],
+                        "evidence_check": {"grade": "body_method_checked", "source_ref": art.artifact_ref, "receipt_id": receipt_id},
+                    }
+
+                # 1) Child ch1/l1 reads p1,p2,p3 window -> ch1/l1 valid; parent th1/l1 and re-leased th1/l2 REJECTED!
+                ch_segs = _deliver_window("ch1", "l1", "c_ch1")
+                self.assertEqual(len(ch_segs), 3)
+                task_row = conn.execute("SELECT * FROM v6_decision_tasks WHERE task_id='t1'").fetchone()
+                for idx in (0, 1, 2):
+                    seg = ch_segs[idx]
+                    ch_ident = {"run_id": "r1", "task_id": "t1", "lease_id": "l1", "thread_id": "ch1", "scope": "run"}
+                    par_l1 = {"run_id": "r1", "task_id": "t1", "lease_id": "l1", "thread_id": "th1", "scope": "run"}
+                    par_l2 = {"run_id": "r1", "task_id": "t1", "lease_id": "l2", "thread_id": "th1", "scope": "run"}
+                    self.assertIsNotNone(v62_sources._receipt(conn, src, seg["segment_id"], seg["receipt_id"], ch_ident, required=False))
+                    self.assertEqual(v6_claims.evidence_grade(conn, task_row, _claim(seg["receipt_id"]), binding=ch_ident)["grade"], "body_method_checked")
+                    self.assertIsNone(v62_sources._receipt(conn, src, seg["segment_id"], seg["receipt_id"], par_l1, required=False))
+                    with self.assertRaises(SchemaInvalid):
+                        v6_claims.stage(conn, "r1", "t1", "l1", "ctx1", _claim(seg["receipt_id"]),
+                                        allowed_refs=[art.artifact_ref], thread_id="th1", turn_id="tu1", call_id=f"st_par_borrow_{idx}")
+                    self.assertIsNone(v62_sources._receipt(conn, src, seg["segment_id"], seg["receipt_id"], par_l2, required=False))
+                    with self.assertRaises(SchemaInvalid):
+                        v6_claims.evidence_grade(conn, task_row, _claim(seg["receipt_id"]), binding=par_l2)
+
+                # 2) Parent th1/l1 reads p1,p2,p3 window -> official gx_stage_claim ACCEPTS 1st/mid/last; child & re-lease l2 REJECTED!
+                par_segs = _deliver_window("th1", "l1", "c_th1")
+                for idx in (0, 1, 2):
+                    seg = par_segs[idx]
+                    staged = v6_claims.stage(conn, "r1", "t1", "l1", "ctx1", _claim(seg["receipt_id"]),
+                                             allowed_refs=[art.artifact_ref], thread_id="th1", turn_id="tu1", call_id=f"st_par_own_{idx}")
+                    doc = svc.read_json(staged["claim_ref"])
+                    self.assertEqual((doc["evidence_grade_receipt"]["grade"], doc["evidence_grade_receipt"]["segment_id"]),
+                                     ("body_method_checked", seg["segment_id"]))
+                    # Child cannot borrow parent's receipt
+                    with self.assertRaises(SchemaInvalid):
+                        v6_claims.evidence_grade(conn, task_row, _claim(seg["receipt_id"]),
+                                                 binding={"task_id": "t1", "lease_id": "l1", "thread_id": "ch1"})
+                # Re-lease parent to l2 -> cannot reuse l1 receipt through official gx_stage_claim!
+                _seed_row(conn, "leases", {"lease_id": "l2", "task_id": "t1", "run_id": "r1", "principal": "th1", "attempt": 2, "status": "ACTIVE", "expires_at": "2099-01-01T00:00:00Z"})
+                conn.execute("UPDATE tasks SET lease_id='l2', attempt=2 WHERE task_id='t1'")
+                conn.execute("UPDATE p0_roots SET lease_id='l2', attempt=2 WHERE thread_id='th1'")
+                with self.assertRaises(SchemaInvalid):
+                    v6_claims.stage(conn, "r1", "t1", "l2", "ctx1", _claim(par_segs[1]["receipt_id"]),
+                                    allowed_refs=[art.artifact_ref], thread_id="th1", turn_id="tu1", call_id="st_release_l2")
+
+                # 3) Explicit authorized MODULE report delegation still works when report_ref is cited (and fails without citing it)
+                _seed_row(conn, "tasks", {"task_id": "tm", "run_id": "r1", "path_id": "path1", "kind": "v6_decision", "status": "RUNNING", "lease_id": "lm"})
+                _seed_row(conn, "leases", {"lease_id": "lm", "task_id": "tm", "run_id": "r1"})
+                _seed_row(conn, "v6_decision_tasks", {"task_id": "tm", "run_id": "r1", "scope": "module:m1", "goal_version": 1, "context_ref": "ctx1", "visible_refs_json": json.dumps([art.artifact_ref]), "event_cursor": 1})
+                _seed_row(conn, "p0_roots", {"root_key": "rk_mod", "run_id": "r1", "task_id": "tm", "lease_id": "lm", "thread_id": "th_mod", "cwd": "mod_cwd", "provider": "codex", "pool_id": "oauth", "brief": "b", "tool_names_json": "[]"})
+                mod_ident = {"run_id": "r1", "task_id": "tm", "lease_id": "lm", "thread_id": "th_mod", "turn_id": "tu_m", "call_id": "c_m", "scope": "module:m1"}
+                mod_read = v62_sources._read(conn, src, {"source_ref": art.artifact_ref, "segment_id": p_segs[1]}, mod_ident)
+                mod_root = dict(conn.execute("SELECT * FROM p0_roots WHERE thread_id='th_mod'").fetchone())
+                evidence_delivery.read_produced(conn, mod_root, {"threadId": "th_mod", "turnId": "tu_m", "callId": "c_m", "tool": "gx_read_source", "arguments": {"source_ref": art.artifact_ref, "segment_id": p_segs[1]}}, mod_read, "oauth")
+                v623_exposure.read_completed(conn, mod_root, "tu_m", {"type": "dynamicToolCall", "tool": "gx_read_source", "status": "completed", "success": True, "id": "c_m", "arguments": {"source_ref": art.artifact_ref, "segment_id": p_segs[1]}, "contentItems": [{"type": "inputText", "text": ids.canonical_json(mod_read)}]}, pool_id="oauth")
+                rep_art = svc.publish_bytes(namespace="r1", rel_path="mod_rep.json", kind="module_report_bundle", data=b'{"findings":[]}', media_type="application/json", run_id="r1", actor="th_mod", origin="BACKEND")
+                _seed_row(conn, "budgets", {"budget_ref": "b_m1", "scope": "module", "scope_id": "m1"})
+                _seed_row(conn, "v62_modules", {"run_id": "r1", "module_instance_id": "m1", "scope": "module:m1", "module_id": "data_inventory", "module_version": "1",
+                                                "round": 1, "status": "COMPLETE", "parent_task_id": "t1", "parent_context_ref": "ctx1", "budget_ref": "b_m1", "grant_json": "{}"})
+                _seed_row(conn, "v62_module_reports", {"run_id": "r1", "module_instance_id": "m1", "version": 1, "report_ref": rep_art.artifact_ref,
+                                                       "receipt_json": json.dumps({"author": {"kind": "MODULE"}, "source_refs": [art.artifact_ref], "report_sha256": rep_art.sha256})})
+                conn.execute("UPDATE v6_decision_tasks SET visible_refs_json=? WHERE task_id='t1'", (json.dumps([art.artifact_ref, rep_art.artifact_ref]),))
+                with self.assertRaises(SchemaInvalid):
+                    v6_claims.stage(conn, "r1", "t1", "l2", "ctx1", _claim(mod_read["receipt_id"]),
+                                    allowed_refs=[art.artifact_ref, rep_art.artifact_ref], thread_id="th1", turn_id="tu1", call_id="st_mod_uncited")
+                delegated = v6_claims.stage(conn, "r1", "t1", "l2", "ctx1", _claim(mod_read["receipt_id"], extra_refs=(rep_art.artifact_ref,)),
+                                            allowed_refs=[art.artifact_ref, rep_art.artifact_ref], thread_id="th1", turn_id="tu1", call_id="st_mod_cited")
+                g_rec = svc.read_json(delegated["claim_ref"])["evidence_grade_receipt"]
+                self.assertEqual((g_rec["grade"], g_rec["reader_scope"], g_rec["segment_id"]), ("body_method_checked", "module:m1", p_segs[1]))
+            finally:
+                conn.close()
+
+    def test_09_holdout_delivery_bound_byte_pages_and_unreadable_original(self):
+        """R01 P1 #2: single full byte page, multi-page union, unrelated-only byte fragment, and unreadable original after projection."""
+        with tempfile.TemporaryDirectory() as td:
+            conn = store.open_store(Path(td) / "p1_2.db")
+            try:
+                _seed_run(conn)
+                _seed_task_and_root(conn)
+                svc = ArtifactService(conn)
+                meter = svc.publish_bytes(namespace="r1", rel_path="meter.json", kind="run_input", data=b'{"kwh":4.0}', media_type="application/json", run_id="r1", actor="test", origin="INGEST")
+                other = svc.publish_bytes(namespace="r1", rel_path="other.json", kind="run_input", data=b'{"kwh":9.9}', media_type="application/json", run_id="r1", actor="test", origin="INGEST")
+                brief_doc = {"header_pad": "H" * 30, "observations": [{"artifact_ref": meter.artifact_ref, "observation": True}, {"artifact_ref": other.artifact_ref, "observation": False}]}
+                raw = ids.canonical_json(brief_doc).encode("utf-8")
+                brief = svc.publish_bytes(namespace="r1", rel_path="brief.json", kind="research_brief", data=raw, media_type="application/json", run_id="r1", actor="test", origin="BACKEND")
+                root = dict(conn.execute("SELECT * FROM p0_roots WHERE thread_id='th1'").fetchone())
+
+                def _reset():
+                    conn.execute("DELETE FROM p0_v6_native_calls")
+                    conn.execute("DELETE FROM p0_root_calls")
+                    conn.execute("DELETE FROM events WHERE kind IN ('v6.child.artifact_read','v6.child.source_read','gx.evidence.delivered','gx.evidence.tool_result_produced')")
+
+                def _grade():
+                    with mock.patch("gx_core.p0.recipe_stages.evaluation_material", return_value="differs_from_source_evaluation"), \
+                         mock.patch("gx_core.p0.recipe_stages.source_evaluation_ref", return_value=other.artifact_ref):
+                        return recipe_holdout.assessment(conn, "r1", {}, meter.artifact_ref)["classification"]
+
+                def _record_call(cid, args, body, *, confirm=True):
+                    req = {"threadId": "th1", "turnId": "tu1", "callId": cid, "tool": "gx_read_artifact", "arguments": args}
+                    txt = ids.canonical_json(body)
+                    conn.execute("INSERT INTO p0_v6_native_calls(thread_id,turn_id,call_id,request_json) VALUES('th1','tu1',?,?)", (cid, json.dumps(req)))
+                    _seed_row(conn, "p0_root_calls", {"thread_id": "th1", "turn_id": "tu1", "call_id": cid, "request_sha": ids.sha256_of_obj(req), "result_json": txt})
+                    if confirm:
+                        evidence_delivery.read_produced(conn, root, req, body, "oauth")
+                        v623_exposure.read_completed(conn, root, "tu1", {"type": "dynamicToolCall", "tool": "gx_read_artifact", "status": "completed", "success": True, "id": cid, "arguments": args, "contentItems": [{"type": "inputText", "text": txt}]}, pool_id="oauth")
+
+                # 1) Single full byte page (offset=0, json.loads(page.content)==brief_doc) -> exploratory (confirmed & unconfirmed)
+                full_page = svc.get(brief.artifact_ref, offset=0, max_bytes=8192, max_encoded_bytes=8192)
+                self.assertEqual(json.loads(full_page["content"]), brief_doc)
+                for confirm in (True, False):
+                    _reset()
+                    _record_call("c_full", {"ref": brief.artifact_ref, "offset": 0}, full_page, confirm=confirm)
+                    self.assertEqual(_grade(), "exploratory", f"single full byte page confirm={confirm}")
+
+                # 2) Multi-page concatenated full read (header-only page 1 + obs0/obs1 page 2) -> exploratory
+                obs_idx = raw.index(b'"observations"')
+                p1 = svc.get(brief.artifact_ref, offset=0, limit=obs_idx, max_bytes=obs_idx)
+                p2 = svc.get(brief.artifact_ref, offset=obs_idx, limit=len(raw) - obs_idx, max_bytes=len(raw))
+                _reset()
+                _record_call("c_mp1", {"ref": brief.artifact_ref, "offset": 0}, p1, confirm=True)
+                self.assertEqual(_grade(), "confirmatory")  # Header-only fragment does not expose meter!
+                _record_call("c_mp2", {"ref": brief.artifact_ref, "offset": obs_idx}, p2, confirm=True)
+                self.assertEqual(_grade(), "exploratory")
+
+                # 3) Partial byte page covering ONLY unrelated sibling observations[1] -> confirmatory!
+                obs1_bytes = ids.canonical_json(brief_doc["observations"][1]).encode("utf-8")
+                obs1_off = raw.index(obs1_bytes)
+                sib_page = svc.get(brief.artifact_ref, offset=obs1_off, limit=len(obs1_bytes), max_bytes=len(obs1_bytes))
+                for confirm in (True, False):
+                    _reset()
+                    _record_call("c_sib", {"ref": brief.artifact_ref, "offset": obs1_off}, sib_page, confirm=confirm)
+                    self.assertEqual(_grade(), "confirmatory", f"unrelated sibling byte fragment confirm={confirm}")
+
+                # 4) Projection /observations/0 delivered, THEN original blob becomes unreadable at assessment() -> exploratory (never confirmatory!)
+                proj0 = evidence_delivery.build_json_read_view(brief_doc, brief.artifact_ref, brief.sha256, pointer="/observations/0")
+                proj1 = evidence_delivery.build_json_read_view(brief_doc, brief.artifact_ref, brief.sha256, pointer="/observations/1")
+                for confirm in (True, False):
+                    _reset()
+                    _record_call("c_p0", {"ref": brief.artifact_ref, "json_pointer": "/observations/0"}, proj0, confirm=confirm)
+                    with mock.patch.object(ArtifactService, "read_json", side_effect=OSError("blob unavailable")), \
+                         mock.patch.object(ArtifactService, "read_bytes", side_effect=OSError("blob unavailable")):
+                        self.assertEqual(_grade(), "exploratory", f"unreadable original after target projection confirm={confirm}")
+                # Confirmed unrelated /observations/1 keeps confirmatory precision even if original later unreadable!
+                _reset()
+                _record_call("c_p1", {"ref": brief.artifact_ref, "json_pointer": "/observations/1"}, proj1, confirm=True)
+                with mock.patch.object(ArtifactService, "read_json", side_effect=OSError("blob unavailable")):
+                    self.assertEqual(_grade(), "confirmatory")
+                # Child delivery-time binding via real Roots._child_read_artifact survives unreadable original too!
+                _reset()
+                roots = Roots(conn, run_id="r1", cwd=Path(td), token_budget=10)
+                with mock.patch.object(roots.mode, "decision_root", return_value=True), \
+                     mock.patch.object(roots, "_artifact_access", return_value={"artifact_ref": brief.artifact_ref, "sha256": brief.sha256, "kind": "research_brief"}):
+                    roots._child_read_artifact("ch1", "tu1", "c_ch_p0", {"ref": brief.artifact_ref, "json_pointer": "/observations/0"}, {}, root, "oauth", set())
+                with mock.patch.object(ArtifactService, "read_json", side_effect=OSError("blob unavailable")), \
+                     mock.patch.object(ArtifactService, "read_bytes", side_effect=OSError("blob unavailable")):
+                    self.assertEqual(_grade(), "exploratory")
+                # Child full byte page via real Roots._child_read_artifact -> exploratory!
+                _reset()
+                with mock.patch.object(roots.mode, "decision_root", return_value=True), \
+                     mock.patch.object(roots, "_artifact_access", return_value={"artifact_ref": brief.artifact_ref, "sha256": brief.sha256, "kind": "research_brief", "media_type": "application/json", "bytes": len(raw)}):
+                    roots._child_read_artifact("ch1", "tu1", "c_ch_full", {"ref": brief.artifact_ref, "offset": 0}, {}, root, "oauth", set())
+                self.assertEqual(_grade(), "exploratory")
+            finally:
+                conn.close()
+
+    def test_10_live_science_projection_with_verified_metrics_clears_pending_and_zero_endpoints(self):
+        """R01 P1 #3: under current gx.evidence/6.2.4, confirmed json_pointer/json_index containing verified_metrics leaves pending_reads empty and 0 endpoint events."""
+        with tempfile.TemporaryDirectory() as td:
+            conn = store.open_store(Path(td) / "p1_3.db")
+            try:
+                _seed_run(conn, inputs={
+                    "inputs": {"harness_policy": harness_policy.VERSION, "evidence_policy": v621_policy.VERSION, "read_view_version": "2"},
+                    "files": [],
+                })
+                _seed_task_and_root(conn)
+                self.assertTrue(v621_policy.live_science(conn, "r1"))
+                svc = ArtifactService(conn)
+                brief_doc = {"observations": [{"artifact_ref": "gxa_obs0", "verified_metrics": [{"schema": "gx.verified_metric/1", "metric_ref": "gxa_obs0#0", "value": 4.2}], "endpoint_rows": [{"key": "0", "value": 4.2}]}]}
+                brief = svc.publish_bytes(namespace="r1", rel_path="brief_vm.json", kind="research_brief", data=ids.canonical_json(brief_doc).encode("utf-8"), media_type="application/json", run_id="r1", actor="test", origin="BACKEND")
+                root = dict(conn.execute("SELECT * FROM p0_roots WHERE thread_id='th1'").fetchone())
+
+                for cid, tid, args, body in (
+                    ("c_vm_ptr", "tu_vm_ptr", {"ref": brief.artifact_ref, "json_pointer": "/observations/0"},
+                     evidence_delivery.build_json_read_view(brief_doc, brief.artifact_ref, brief.sha256, pointer="/observations/0")),
+                    ("c_vm_idx", "tu_vm_idx", {"ref": brief.artifact_ref, "view": "index"},
+                     evidence_delivery.build_json_read_view(brief_doc, brief.artifact_ref, brief.sha256, view="index")),
+                ):
+                    req = {"threadId": "th1", "turnId": tid, "callId": cid, "tool": "gx_read_artifact", "arguments": args}
+                    txt = ids.canonical_json(body)
+                    conn.execute("INSERT INTO p0_v6_native_calls(thread_id,turn_id,call_id,request_json) VALUES('th1',?,?,?)", (tid, cid, json.dumps(req)))
+                    _seed_row(conn, "p0_root_calls", {"thread_id": "th1", "turn_id": tid, "call_id": cid, "request_sha": ids.sha256_of_obj(req), "result_json": txt})
+                    evidence_delivery.read_produced(conn, root, req, body, "oauth")
+                    # Unconfirmed transport IS detected by pending_reads
+                    self.assertIn(tid, v623_exposure.pending_reads(conn, "r1", "th1", pool_id="oauth"))
+                    item = {"type": "dynamicToolCall", "tool": "gx_read_artifact", "status": "completed", "success": True,
+                            "id": cid, "arguments": args, "contentItems": [{"type": "inputText", "text": txt}]}
+                    v623_exposure.read_completed(conn, root, tid, item, pool_id="oauth")
+                    v623_exposure.read_completed(conn, root, tid, item, pool_id="oauth")
+                    self.assertNotIn(tid, v623_exposure.pending_reads(conn, "r1", "th1", pool_id="oauth"))
+                    self.assertNotIn(tid, v623_exposure._pending_analytical_reads(conn, "r1", "th1"))
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM events WHERE kind=?", (v623_exposure.EVENT,)).fetchone()[0], 0)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM events WHERE kind=?", (evidence_delivery.EVENT,)).fetchone()[0], 2)
+            finally:
+                conn.close()
+
+    def test_11_wide_json_index_offset_pagination_discovers_tail_key(self):
+        """Non-blocking R01 gap: 1,000-key JSON object paginates via view='index' + offset=next_offset to discover tail key #999."""
+        wide = {f"k_{i:04d}": i for i in range(1000)}
+        sha = ids.sha256_of_obj(wide)
+        seen_keys, off, pages = [], 0, 0
+        while True:
+            page = evidence_delivery.build_json_read_view(wide, "gxa_wide", sha, view="index", offset=off, budget=8192)
+            self.assertLessEqual(len(ids.canonical_json(page).encode("utf-8")), 8192)
+            self.assertEqual(page["offset"], off)
+            self.assertEqual(page["total_items"], 1000)
+            pages += 1
+            seen_keys.extend(e["key"] for e in page["entries"])
+            if not page["truncated"]:
+                self.assertNotIn("next_offset", page)
+                break
+            self.assertGreater(page["next_offset"], off)
+            off = page["next_offset"]
+        self.assertGreater(pages, 1)
+        self.assertEqual(seen_keys, [f"k_{i:04d}" for i in range(1000)])
+        self.assertEqual(evidence_delivery.build_json_read_view(wide, "gxa_wide", sha, pointer="/k_0999", budget=8192)["value"], 999)
+
+        # End-to-end via Roots._read_artifact: offset allowed on view='index', rejected on json_pointer-only or negative
+        with tempfile.TemporaryDirectory() as td:
+            conn = store.open_store(Path(td) / "wide.db")
+            try:
+                _seed_run(conn)
+                _seed_task_and_root(conn)
+                svc = ArtifactService(conn)
+                art = svc.publish_bytes(namespace="r1", rel_path="wide.json", kind="run_input", data=ids.canonical_json(wide).encode("utf-8"), media_type="application/json", run_id="r1", actor="test", origin="INGEST")
+                conn.execute("UPDATE v6_decision_tasks SET visible_refs_json=? WHERE task_id='t1'", (json.dumps([art.artifact_ref]),))
+                roots = Roots(conn, run_id="r1", cwd=Path(td), token_budget=10)
+                binding = dict(conn.execute("SELECT * FROM p0_roots WHERE thread_id='th1'").fetchone())
+                with mock.patch.object(roots, "_artifact_access", return_value={"artifact_ref": art.artifact_ref, "sha256": art.sha256, "kind": "run_input"}):
+                    p0 = roots._read_artifact(binding, {"ref": art.artifact_ref, "view": "index"})
+                    self.assertTrue(p0["truncated"])
+                    p1 = roots._read_artifact(binding, {"ref": art.artifact_ref, "view": "index", "offset": p0["next_offset"]})
+                    self.assertEqual(p1["offset"], p0["next_offset"])
+                    with self.assertRaises(SchemaInvalid):
+                        roots._read_artifact(binding, {"ref": art.artifact_ref, "view": "index", "offset": -1})
+                    with self.assertRaises(SchemaInvalid):
+                        roots._read_artifact(binding, {"ref": art.artifact_ref, "json_pointer": "/k_0000", "offset": 1})
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":

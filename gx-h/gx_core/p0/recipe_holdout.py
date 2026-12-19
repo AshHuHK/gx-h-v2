@@ -1,8 +1,13 @@
 """Keep evaluation data out of development ports and grade actual target-side exposure."""
 import json
+import re
 
 from ..errors import SchemaInvalid
 from . import manifest, recipe_archive
+
+_UNVERIFIED_EXPOSURE = object()
+_BRIEF_LIST_KEYS = ("observations", "module_reports", "research_topic_findings", "research_topics", "entries")
+_WS = re.compile(r"\S")
 
 
 class Holdout:
@@ -126,75 +131,114 @@ def _brief_contents(packet):
         yield from topic_sources(packet.get("entries", ()))
 
 
-def _view_exposures(conn, rid, ref, rv_schema, s_kind, ptr):
-    if rv_schema == "gx.artifact.json_index/1" and s_kind == "fixed_schema":
+def _json_list_spans(raw, keys):
+    text, dec = raw.decode("utf-8"), json.JSONDecoder()
+    bpos = (lambda c: c) if len(raw) == len(text) else (lambda c: len(text[:c].encode("utf-8")))
+    skip = lambda p: m.start() + 1 if (m := _WS.search(text, p)) and text[m.start()] == "," else p
+    if not (m := _WS.search(text)) or text[m.start()] != "{":
         return
-    yield ref
-    if rv_schema not in ("gx.artifact.json_projection/1", "gx.artifact.json_index/1"):
-        return
-    row = conn.execute("SELECT kind FROM artifacts WHERE run_id=? AND artifact_ref=?", (rid, ref)).fetchone()
-    if not row or row[0] != "research_brief":
-        return
+    i = m.start() + 1
+    while (m := _WS.search(text, i)) and text[m.start()] != "}":
+        k, i = dec.raw_decode(text, m.start())
+        m = _WS.search(text, text.index(":", i) + 1)
+        if k in keys and m and text[m.start()] == "[":
+            i = m.start() + 1
+            while (m := _WS.search(text, i)) and text[m.start()] != "]":
+                elem, i = dec.raw_decode(text, m.start())
+                yield k, elem, bpos(m.start()), bpos(i)
+                i = skip(i)
+            i = m.start() + 1 if m else len(text)
+        else:
+            _, i = dec.raw_decode(text, m.start())
+        i = skip(i)
+
+
+def brief_delivery_refs(conn, ref, sha, body, arguments=None):
+    """Disclosed refs for one research_brief delivery; None = unverified (fail-closed)."""
     from ..artifacts import ArtifactService
     from . import evidence_delivery
-    try:
-        doc = ArtifactService(conn).read_json(ref)
-        target = evidence_delivery.resolve_json_pointer(doc, ptr or "")
-    except Exception:
-        return
-    toks = [t.replace("~1", "/").replace("~0", "~") for t in ptr[1:].split("/")] if ptr else []
-    if not toks:
-        yield from _brief_contents(doc)
-    elif toks[0] in ("observations", "module_reports", "research_topic_findings", "research_topics") and isinstance(doc.get(toks[0]), list):
-        sec = doc[toks[0]]
-        yield from _brief_contents({toks[0]: [sec[int(toks[1])]] if len(toks) >= 2 and toks[1].isdigit() and int(toks[1]) < len(sec) else sec})
-    elif isinstance(target, dict):
-        yield from _brief_contents(target)
+    if not isinstance(body, dict) or "endpoint_offset" in (arguments or {}):
+        return []
+    subpkt = lambda d, k, xs: {"topic": d["topic"], "entries": xs} if k == "entries" and "topic" in d else {k: xs}
+    rv = body.get("schema")
+    if rv in evidence_delivery.JSON_READ_VIEW_SCHEMAS:
+        if rv == evidence_delivery.JSON_INDEX_SCHEMA and body.get("structure_kind") == "fixed_schema":
+            return []
+        try:
+            doc, ptr = ArtifactService(conn).read_json(ref), body.get("json_pointer") or body.get("pointer") or ""
+            target = evidence_delivery.resolve_json_pointer(doc, ptr)
+            toks = [t.replace("~1", "/").replace("~0", "~") for t in ptr[1:].split("/")] if ptr else []
+            if not toks:
+                return sorted(set(_brief_contents(doc)))
+            if toks[0] in _BRIEF_LIST_KEYS and isinstance(doc.get(toks[0]), list):
+                sec = doc[toks[0]]
+                sub = [sec[int(toks[1])]] if len(toks) >= 2 and toks[1].isdigit() and int(toks[1]) < len(sec) else sec
+                return sorted(set(_brief_contents(subpkt(doc, toks[0], sub))))
+            return sorted(set(_brief_contents(target))) if isinstance(target, dict) else []
+        except Exception:
+            return None
+    if ArtifactService.is_byte_page(body, ref, sha):
+        start, end = body["metadata"]["offset"], body["metadata"]["offset"] + body["metadata"]["returned_bytes"]
+        try:
+            try:
+                raw = ArtifactService(conn).read_bytes(ref, expected_sha256=sha)
+            except Exception:
+                raw = body["content"].encode("utf-8") if start == 0 and not body.get("truncated") and isinstance(body.get("content"), str) else None
+            doc = json.loads(raw.decode("utf-8"))
+            if not isinstance(doc, dict):
+                return []
+            if start <= 0 and end >= len(raw):
+                return sorted(set(_brief_contents(doc)))
+            return sorted({r for k, el, s, e in _json_list_spans(raw, _BRIEF_LIST_KEYS) if max(start, s) < min(end, e)
+                           for r in _brief_contents(subpkt(doc, k, [el]))})
+        except Exception:
+            return None
+    return sorted(set(_brief_contents(body)))
 
 
-def _brief_exposures(conn, rid):
-    from hashlib import sha256
-    from . import v6_native
-    for body, digest in conn.execute("""SELECT DISTINCT r.brief,d.text_sha256 FROM p0_roots r
-             JOIN p0_root_deliveries d USING(run_id,thread_id) WHERE r.run_id=? AND d.state='acknowledged'
-               AND d.method='turn/start'""", (rid,)):
-        if body.startswith(v6_native.PREFIX) and sha256(body.encode()).hexdigest() == digest:
-            yield from _brief_contents(json.loads(body[len(v6_native.PREFIX):]))
-    for body, in conn.execute("""SELECT c.result_json FROM p0_roots r JOIN p0_v6_native_calls n USING(thread_id)
-            JOIN p0_root_calls c USING(thread_id,turn_id,call_id) LEFT JOIN artifacts a ON
-               a.artifact_ref=json_extract(n.request_json,'$.arguments.ref') AND a.run_id=r.run_id
-            WHERE r.run_id=? AND (json_extract(n.request_json,'$.tool') IN ('gx_task_context','gx_send_research_hint') OR
-               (json_extract(n.request_json,'$.tool')='gx_read_artifact' AND a.kind='research_brief'
-                AND json_type(n.request_json,'$.arguments.offset') IS NULL
-                AND coalesce(json_extract(c.result_json,'$.schema'),'') NOT IN ('gx.artifact.json_index/1','gx.artifact.json_projection/1')))""", (rid,)):
-        packet = json.loads(body)
-        if isinstance(packet, dict):
-            yield from _brief_contents(packet)
+def brief_delivery_note(conn, ref, sha, body, arguments=None):
+    drefs = brief_delivery_refs(conn, ref, sha, body, arguments)
+    return {"unverified_exposure": True} if drefs is None else {"disclosed_refs": drefs}
 
 
 def _exposure_refs(conn, rid):
-    for tool, ref, rv_schema, s_kind, ptr in conn.execute("""SELECT DISTINCT json_extract(n.request_json,'$.tool'),
-           CASE json_extract(n.request_json,'$.tool')
-             WHEN 'gx_read_artifact' THEN json_extract(n.request_json,'$.arguments.ref')
-             ELSE json_extract(n.request_json,'$.arguments.source_ref') END,
-           json_extract(c.result_json,'$.schema'), json_extract(c.result_json,'$.structure_kind'),
-           coalesce(json_extract(c.result_json,'$.json_pointer'), json_extract(c.result_json,'$.pointer'))
-           FROM p0_roots r JOIN p0_v6_native_calls n USING(thread_id) JOIN p0_root_calls c USING(thread_id,turn_id,call_id)
-           WHERE r.run_id=? AND (json_extract(n.request_json,'$.tool')='gx_read_artifact'
-             OR (json_extract(n.request_json,'$.tool')='gx_read_source'
-                 AND (json_type(c.result_json,'$.receipt_id')='text' OR json_array_length(c.result_json,'$.segments_read')>0)))""", (rid,)):
-        yield from (_view_exposures(conn, rid, ref, rv_schema, s_kind, ptr) if tool == "gx_read_artifact" else (ref,))
-    yield from (r[0] for r in conn.execute("""SELECT DISTINCT json_extract(p.value,'$.source_ref')
-           FROM events e,json_each(e.payload_json,'$.endpoints') p WHERE e.run_id=? AND e.kind='v623.endpoints.received'""", (rid,)))
-    for ref, rv_schema, s_kind, ptr in conn.execute("""SELECT subject_id, json_extract(payload_json,'$.read_view'),
-           json_extract(payload_json,'$.structure_kind'),
-           coalesce(json_extract(payload_json,'$.json_pointer'), json_extract(payload_json,'$.pointer'))
-           FROM events WHERE run_id=? AND kind='v6.child.artifact_read'""", (rid,)):
-        yield from _view_exposures(conn, rid, ref, rv_schema, s_kind, ptr)
-    yield from (r[0] for r in conn.execute("""SELECT DISTINCT subject_id FROM events WHERE run_id=?
-           AND kind='v6.child.source_read' AND json_type(payload_json,'$.segment_id')='text'
-           AND (json_type(payload_json,'$.delivered_segments') IS NULL OR json_array_length(payload_json,'$.delivered_segments')>0)""", (rid,)))
-    yield from _brief_exposures(conn, rid)
+    from hashlib import sha256
+    from . import v6_native
+    bound, emit = set(), lambda d: (_UNVERIFIED_EXPOSURE,) if d is None else d
+    is_fixed = lambda rv, sk: rv == "gx.artifact.json_index/1" and sk == "fixed_schema"
+    for actor, payload in conn.execute("SELECT actor,payload_json FROM events WHERE run_id=? AND kind='gx.evidence.delivered' AND (json_type(payload_json,'$.range_spec.disclosed_refs')='array' OR json_extract(payload_json,'$.range_spec.unverified_exposure')=1)", (rid,)):
+        p = json.loads(payload)
+        rs = p.get("range_spec") or {}
+        bound.add((actor, p.get("turn_id"), p.get("call_id")))
+        yield from emit(None if rs.get("unverified_exposure") else rs.get("disclosed_refs", ()))
+    for th, tu, cid, req_raw, res_raw, a_kind, a_sha in conn.execute("SELECT n.thread_id,n.turn_id,n.call_id,n.request_json,c.result_json,a.kind,a.sha256 FROM p0_roots r JOIN p0_v6_native_calls n USING(thread_id) JOIN p0_root_calls c USING(thread_id,turn_id,call_id) LEFT JOIN artifacts a ON a.run_id=r.run_id AND a.artifact_ref=json_extract(n.request_json,'$.arguments.ref') WHERE r.run_id=? AND (json_extract(n.request_json,'$.tool')='gx_read_artifact' OR (json_extract(n.request_json,'$.tool')='gx_read_source' AND (json_type(c.result_json,'$.receipt_id')='text' OR json_array_length(c.result_json,'$.segments_read')>0)))", (rid,)):
+        req = json.loads(req_raw)
+        if req["tool"] != "gx_read_artifact":
+            yield req["arguments"]["source_ref"]
+            continue
+        ref, body = req["arguments"]["ref"], json.loads(res_raw)
+        if isinstance(body, dict) and is_fixed(body.get("schema"), body.get("structure_kind")): continue
+        yield ref
+        if a_kind == "research_brief" and (th, tu, cid) not in bound:
+            yield from emit(brief_delivery_refs(conn, ref, a_sha, body, req.get("arguments")))
+    yield from (r[0] for r in conn.execute("SELECT DISTINCT json_extract(p.value,'$.source_ref') FROM events e,json_each(e.payload_json,'$.endpoints') p WHERE e.run_id=? AND e.kind='v623.endpoints.received'", (rid,)))
+    for actor, ref, payload, a_kind in conn.execute("SELECT e.actor,e.subject_id,e.payload_json,a.kind FROM events e LEFT JOIN artifacts a ON a.run_id=e.run_id AND a.artifact_ref=e.subject_id WHERE e.run_id=? AND e.kind='v6.child.artifact_read'", (rid,)):
+        p = json.loads(payload)
+        if is_fixed(p.get("read_view"), p.get("structure_kind")): continue
+        yield ref
+        if (actor, p.get("turn_id"), p.get("call_id")) in bound: continue
+        if p.get("unverified_exposure") or "disclosed_refs" in p:
+            yield from emit(None if p.get("unverified_exposure") else p["disclosed_refs"])
+        elif a_kind == "research_brief":
+            v = {**p, "schema": p["read_view"]} if p.get("read_view") else {"schema": "gx.artifact.json_index/1", "pointer": ""}
+            yield from emit(brief_delivery_refs(conn, ref, None, v))
+    yield from (r[0] for r in conn.execute("SELECT DISTINCT subject_id FROM events WHERE run_id=? AND kind='v6.child.source_read' AND json_type(payload_json,'$.segment_id')='text' AND (json_type(payload_json,'$.delivered_segments') IS NULL OR json_array_length(payload_json,'$.delivered_segments')>0)", (rid,)))
+    for body, digest in conn.execute("SELECT DISTINCT r.brief,d.text_sha256 FROM p0_roots r JOIN p0_root_deliveries d USING(run_id,thread_id) WHERE r.run_id=? AND d.state='acknowledged' AND d.method='turn/start'", (rid,)):
+        if body.startswith(v6_native.PREFIX) and sha256(body.encode()).hexdigest() == digest:
+            yield from _brief_contents(json.loads(body[len(v6_native.PREFIX):]))
+    for body, in conn.execute("SELECT c.result_json FROM p0_roots r JOIN p0_v6_native_calls n USING(thread_id) JOIN p0_root_calls c USING(thread_id,turn_id,call_id) WHERE r.run_id=? AND json_extract(n.request_json,'$.tool') IN ('gx_task_context','gx_send_research_hint')", (rid,)):
+        if isinstance(packet := json.loads(body), dict):
+            yield from _brief_contents(packet)
     # A prior computation on these data also precludes a first independent evaluation,
     # including a completed evaluation which the current actor has not opened.
     yield from (r[0] for r in conn.execute("""SELECT DISTINCT json_extract(i.value,'$.artifact_ref')
@@ -217,7 +261,7 @@ def assessment(conn, rid, definition, ref):
     material = Holdout(conn, ref)
     if history == "differs_from_source_evaluation" and material.overlaps(recipe_stages.source_evaluation_ref(conn, definition)):
         reasons.append("shares_source_evaluation_material")
-    if any(material.overlaps(seen) for seen in _exposure_refs(conn, rid)):
+    if any(seen is _UNVERIFIED_EXPOSURE or material.overlaps(seen) for seen in _exposure_refs(conn, rid)):
         reasons.append("prior_target_exposure")
     return {"material_history": history, "classification": "exploratory" if reasons else "confirmatory", "reasons": reasons}
 

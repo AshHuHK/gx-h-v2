@@ -155,44 +155,37 @@ def resolve_json_pointer(doc, pointer):
         if "~" in raw_tok and re.search(r"~(?![01])", raw_tok):
             raise SchemaInvalid(f"Invalid RFC 6901 escape in {pointer!r}", details={"field": "json_pointer"})
         tok = raw_tok.replace("~1", "/").replace("~0", "~")
-        if isinstance(cur, dict) and tok in cur:
-            cur = cur[tok]
-        elif isinstance(cur, list) and re.fullmatch(r"0|[1-9][0-9]*", tok) and int(tok) < len(cur):
-            cur = cur[int(tok)]
-        else:
-            raise SchemaInvalid(f"json_pointer segment {tok!r} not found", details={"field": "json_pointer"})
+        if isinstance(cur, dict) and tok in cur: cur = cur[tok]
+        elif isinstance(cur, list) and re.fullmatch(r"0|[1-9][0-9]*", tok) and int(tok) < len(cur): cur = cur[int(tok)]
+        else: raise SchemaInvalid(f"json_pointer segment {tok!r} not found", details={"field": "json_pointer"})
     return cur
 
 
-def build_json_read_view(doc, ref, sha, *, view=None, pointer=None, budget=8192):
-    """Build explicit content-derived JSON index or RFC 6901 fragment projection within budget."""
+def build_json_read_view(doc, ref, sha, *, view=None, pointer=None, budget=8192, offset=0):
+    """Build explicit content-derived JSON index (with offset pagination) or RFC 6901 fragment projection."""
     from ..errors import SchemaInvalid
-    def _index(val, ptr, fallback=None):
-        is_d, is_l = isinstance(val, dict), isinstance(val, list)
-        items = list(val.items()) if is_d else list(enumerate(val)) if is_l else ()
+    size = lambda x: len(ids.canonical_json(x).encode("utf-8"))
+    def _index(val, ptr, fallback=None, start=0):
+        is_d = isinstance(val, dict)
+        items = list(val.items()) if is_d else list(enumerate(val)) if isinstance(val, list) else None
         base = {"schema": JSON_INDEX_SCHEMA, "artifact_ref": ref, "sha256": sha, "view": "index", "pointer": ptr,
                 "read_view_version": "2", "structure_kind": "content_derived", "container_type": type(val).__name__,
-                **({"total_items": len(items)} if (is_d or is_l) else {"encoded_bytes": len(ids.canonical_json(val).encode("utf-8")), "note": "Use gx_read_artifact(ref=..., offset=0) for raw byte pagination."}),
+                **({"total_items": len(items), "offset": start} if items is not None else {"encoded_bytes": size(val), "note": "Use gx_read_artifact(ref=..., offset=0) for raw byte pagination."}),
                 **({"fallback_reason": fallback} if fallback else {})}
-        if not (is_d or is_l):
-            return {**base, "fragment_sha256": ids.sha256_of_obj(base)}
+        if items is None: return {**base, "fragment_sha256": ids.sha256_of_obj(base)}
         entries, trunc = [], False
-        for k, v in items:
-            ent = {("key" if is_d else "index"): k, "type": type(v).__name__, "encoded_bytes": len(ids.canonical_json(v).encode("utf-8")),
-                   **({"length": len(v)} if isinstance(v, (dict, list, str)) else {})}
-            if len(ids.canonical_json({**base, "entries": [*entries, ent], "truncated": True}).encode("utf-8")) > budget - 256:
+        for k, v in items[start:]:
+            ent = {("key" if is_d else "index"): k, "type": type(v).__name__, "encoded_bytes": size(v), **({"length": len(v)} if isinstance(v, (dict, list, str)) else {})}
+            if entries and size({**base, "entries": [*entries, ent], "truncated": True, "next_offset": start + len(entries) + 1}) > budget - 256:
                 trunc = True
                 break
             entries.append(ent)
-        out = {**base, "entries": entries, "truncated": trunc}
+        out = {**base, "entries": entries, "truncated": trunc, **({"next_offset": start + len(entries)} if trunc else {})}
         return {**out, "fragment_sha256": ids.sha256_of_obj(out)}
-
-    if view == "index":
-        return _index(resolve_json_pointer(doc, pointer or ""), pointer or "")
-    if not pointer:
-        raise SchemaInvalid("json_pointer must be a nonempty RFC 6901 path", details={"field": "json_pointer"})
+    if view == "index": return _index(resolve_json_pointer(doc, pointer or ""), pointer or "", start=offset)
+    if not pointer: raise SchemaInvalid("json_pointer must be a nonempty RFC 6901 path", details={"field": "json_pointer"})
     target = resolve_json_pointer(doc, pointer)
-    if len(ids.canonical_json(target).encode("utf-8")) <= budget - 512:
+    if size(target) <= budget - 512:
         return {"schema": JSON_PROJECTION_SCHEMA, "artifact_ref": ref, "sha256": sha, "view": "json_pointer",
                 "json_pointer": pointer, "read_view_version": "2", "value": target, "fragment_sha256": ids.sha256_of_obj(target)}
     return _index(target, pointer, fallback="value_exceeds_budget" if isinstance(target, (dict, list)) else "scalar_exceeds_budget")
@@ -213,15 +206,14 @@ def confirm_read(conn, run, key, fact, body, arguments):
                 seg["text_sha256"], task, body["lease_id"], thread, now))
         record_source_read(conn, root, thread, turn, call, body, key=key)
         return
-    from . import seat_routing, v6_goal
+    from . import recipe_holdout, seat_routing, v6_goal
     meta = conn.execute("SELECT sha256,bytes,kind,media_type,rel_path FROM artifacts WHERE artifact_ref=?", (ref,)).fetchone()
+    disclosed = recipe_holdout.brief_delivery_note(conn, ref, meta["sha256"], body, arguments) if (meta["kind"] == "research_brief" and "endpoint_offset" not in arguments) else None
     if isinstance(body, dict) and body.get("schema") in JSON_READ_VIEW_SCHEMAS:
         is_idx = body["schema"] == JSON_INDEX_SCHEMA
         bounds = {"pointer": body.get("pointer" if is_idx else "json_pointer", ""), "view_version": body.get("read_view_version", "2"),
                   "fragment_sha256": body.get("fragment_sha256"), **({"structure_kind": body.get("structure_kind", "content_derived")} if is_idx else {})}
-        record_artifact_read(conn, root, ref, meta["sha256"], thread, turn, call, body,
-                             view="json_index" if is_idx else "json_pointer", page_range=bounds, key=key)
-        return
+        return record_artifact_read(conn, root, ref, meta["sha256"], thread, turn, call, body, view="json_index" if is_idx else "json_pointer", page_range=bounds, key=key, disclosed=disclosed)
     endpoint = "endpoint_offset" in arguments
     # A verified byte page identifies its original by content digest. This also
     # distinguishes a saved full JSON result delivered before default pagination.
@@ -243,7 +235,7 @@ def confirm_read(conn, run, key, fact, body, arguments):
         bounds = dict(offset=page["offset"], bytes=page["returned_bytes"], total_bytes=meta["bytes"],
                       next_offset=page.get("next_offset"), eof=not body["truncated"] and page.get("next_offset") is None)
     record_artifact_read(conn, root, ref, meta["sha256"], thread, turn, call, body,
-                         view=view, page_range=bounds if endpoint else None, key=key)
+                         view=view, page_range=bounds if endpoint else None, key=key, disclosed=disclosed)
     if meta["kind"] == "module_report_bundle":
         scope = conn.execute("SELECT scope FROM v6_decision_tasks WHERE task_id=? AND run_id=?", (task, run)).fetchone()
         child = thread != root["thread_id"]
@@ -260,16 +252,12 @@ def record_source_read(conn, root, thread, turn, call, answer, *, key):
     from . import v62_sources
     parser_v = _source_view(answer["parser"], (answer.get("parsing") or {}).get("extractor"))
     segs = v62_sources.source_read_segments(answer)
-    items = [("RAW_SPAN", {"unit": "segment", "id": s["segment_id"], "source_id": answer["source_id"],
-                           "text_sha256": s["text_sha256"], "receipt_id": s["receipt_id"]}) for s in segs] or [
-             ("DOCUMENT", {"unit": "index", "segments": [s["segment_id"] for s in answer.get("segments", ())]})]
-    for kind, locator in items:
-        _record(conn, root["run_id"], answer["source_ref"], answer["source_sha256"], thread, thread,
-                root["task_id"], turn, call, kind, parser_v, locator,
-                via=key, pool_id=root["pool_id"], stage="TOOL_OUTPUT_CONFIRMED", root_thread_id=root["thread_id"])
+    for kind, locator in ([("RAW_SPAN", {"unit": "segment", "id": s["segment_id"], "source_id": answer["source_id"], "text_sha256": s["text_sha256"], "receipt_id": s["receipt_id"]}) for s in segs]
+                          or [("DOCUMENT", {"unit": "index", "segments": [s["segment_id"] for s in answer.get("segments", ())]})]):
+        _record(conn, root["run_id"], answer["source_ref"], answer["source_sha256"], thread, thread, root["task_id"], turn, call, kind, parser_v, locator, via=key, pool_id=root["pool_id"], stage="TOOL_OUTPUT_CONFIRMED", root_thread_id=root["thread_id"])
 
 
-def record_artifact_read(conn, root, ref, sha, thread, turn, call, body, *, view, page_range=None, key):
+def record_artifact_read(conn, root, ref, sha, thread, turn, call, body, *, view, page_range=None, key, disclosed=None):
     if not root or not thread:
         return
     locator = {"unit": view, **(page_range or {})}
@@ -279,7 +267,9 @@ def record_artifact_read(conn, root, ref, sha, thread, turn, call, body, *, view
         locator = dict(unit="bytes", start=meta["offset"], end=meta["offset"] + meta["returned_bytes"],
                        text_sha256=_digest(body["content"]))
         kind = "RAW_SPAN"
-    parser = body["schema"] if page_range is not None else "gx.artifact.json/1" if view == "json" else BYTE_VIEW
+    if disclosed is not None:
+        locator.update(disclosed)
+    parser = body["schema"] if view in ("endpoint", "json_index", "json_pointer") else "gx.artifact.json/1" if view == "json" else BYTE_VIEW
     _record(conn, root["run_id"], ref, sha, thread, thread, root["task_id"], turn, call, kind, parser, locator,
             via=key, pool_id=root["pool_id"], stage="TOOL_OUTPUT_CONFIRMED", root_thread_id=root["thread_id"],
             text=body["content"] if kind == "RAW_SPAN" and thread != root["thread_id"] else None)

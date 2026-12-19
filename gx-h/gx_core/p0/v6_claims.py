@@ -69,7 +69,7 @@ def _method_passage(conn, row, receipt):
                              (row["source_id"],row["segment_id"],receipt)).fetchone())
 
 
-def evidence_grade(conn, task, claim):
+def evidence_grade(conn, task, claim, *, binding=None):
     from .. import schema
     from . import harness_policy, v62_outputs
 
@@ -93,21 +93,25 @@ def evidence_grade(conn, task, claim):
         from . import research_report_facts
         return research_report_facts.completed_delivery(conn, task, check, refs=claim["evidence_refs"])
     if label == "body_method_checked":
+        b = binding or dict(task)
+        ident = {"run_id": rid, "scope": task["scope"], "task_id": b.get("task_id") or dict(task).get("task_id"),
+                 "lease_id": b.get("lease_id"), "thread_id": b.get("thread_id") or b.get("principal")}
         cited_reports = claim["evidence_refs"] if task["scope"] == "run" and harness_policy.current(conn, rid) else []
         row = conn.execute("""SELECT s.blob_sha256,r.segment_id,r.text_sha256,seg.label,s.source_id,t.scope AS reader_scope
             FROM source_reads r JOIN sources s USING(source_id)
             JOIN source_segments seg ON seg.source_id=s.source_id AND seg.segment_id=r.segment_id
               AND seg.text_sha256=r.text_sha256 AND seg.kind='body'
             JOIN v6_decision_tasks t ON t.task_id=r.task_id AND t.run_id=s.namespace
-            WHERE (t.scope=? OR EXISTS (SELECT 1 FROM v62_module_reports mr
+            WHERE ((t.scope=? AND r.task_id=? AND r.lease_id=? AND r.principal=?) OR EXISTS (SELECT 1 FROM v62_module_reports mr
             JOIN v62_modules m USING(run_id,module_instance_id)
             WHERE mr.run_id=t.run_id AND m.scope=t.scope AND mr.report_ref IN (SELECT value FROM json_each(?))
               AND json_extract(mr.receipt_json,'$.author.kind')='MODULE'
-              AND EXISTS (SELECT 1 FROM json_each(mr.receipt_json,'$.source_refs') refs WHERE refs.value=s.blob_artifact_ref))) AND r.receipt_id=? AND s.namespace=? AND s.blob_artifact_ref=? AND s.text_coverage='FULL_TEXT'
-              AND s.status='PARSED'""",
-                           (task["scope"], json.dumps(cited_reports), check["receipt_id"], rid, ref)).fetchone()
-        from .v62_sources import EvidenceQuery
-        if (not row or not _method_passage(conn, row, check["receipt_id"])
+              AND EXISTS (SELECT 1 FROM json_each(mr.receipt_json,'$.source_refs') refs WHERE refs.value=s.blob_artifact_ref)))
+              AND r.receipt_id=? AND s.namespace=? AND s.blob_artifact_ref=? AND s.text_coverage='FULL_TEXT' AND s.status='PARSED'""",
+                           (task["scope"], ident["task_id"], ident["lease_id"], ident["thread_id"], json.dumps(cited_reports), check["receipt_id"], rid, ref)).fetchone()
+        from .v62_sources import EvidenceQuery, _receipt
+        direct_ok = bool(row and row["reader_scope"] == task["scope"] and _receipt(conn, row, row["segment_id"], check["receipt_id"], ident, required=False))
+        if (not (direct_ok or (row and row["reader_scope"] != task["scope"])) or not _method_passage(conn, row, check["receipt_id"])
                 or EvidenceQuery.current(conn, rid, task["scope"]).source(ref).status != "ELIGIBLE"):
             raise SchemaInvalid("Body-method grade requires a delivered body passage in a method section "
                                 "or its exact anchored method-detail extraction",
@@ -382,7 +386,7 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
     brief = json.loads(task['snapshot_json'])
     sources = [_ground(conn, run_id, ref, brief.get('observations', []), task) for ref in payload['evidence_refs']]
     try:
-        check_receipt = evidence_grade(conn, task, payload) if explicit_grade else None
+        check_receipt = evidence_grade(conn, task, payload, binding=binding) if explicit_grade else None
     except (SchemaInvalid, ScopeDenied) as exc:
         explain(exc, 'claim_grade', 'evidence_check')
         raise

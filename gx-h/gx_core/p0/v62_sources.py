@@ -54,8 +54,7 @@ WINDOW_BYTES = 8192
 
 def source_read_segments(answer):
     """Single iterator yielding delivered segment receipts from single-segment or window reads."""
-    if not isinstance(answer, dict):
-        return []
+    if not isinstance(answer, dict): return []
     if isinstance(answer.get("segments_read"), list):
         return [s for s in answer["segments_read"] if isinstance(s, dict) and s.get("receipt_id") and s.get("segment_id")]
     return [answer] if (answer.get("receipt_id") and answer.get("segment_id")) else []
@@ -64,6 +63,16 @@ def source_read_segments(answer):
 def _read_view_v2(conn, run_id):
     row = conn.execute("SELECT json_extract(inputs_json,'$.inputs.read_view_version') FROM runs WHERE run_id=?", (run_id,)).fetchone()
     return bool(row and row[0] == "2")
+
+
+def _validate_source_args(conn, run_id, tool, payload):
+    from . import harness_policy, research_handoff
+    searchable = isinstance(payload, dict) and 'query' in payload and (research_handoff.active(conn, run_id) or harness_policy.current(conn, run_id))
+    windowed = isinstance(payload, dict) and 'max_segments' in payload and _read_view_v2(conn, run_id)
+    if errors := schema.validate(payload, source_spec(tool, searchable=searchable, windowed=windowed)['inputSchema']):
+        raise SchemaInvalid(', '.join(errors[:4]))
+    if any(isinstance(v, str) and not v.strip() or type(v) is int and v < 0 for v in payload.values()):
+        raise SchemaInvalid('Source text and references must be nonempty, and indices nonnegative')
 
 
 def tool_specs():
@@ -1132,17 +1141,14 @@ def _read(conn, src, args, identity):
         raise SchemaInvalid('start applies to a listing, while segment_id reads one original paragraph')
     if 'max_segments' in args:
         limit, first = args['max_segments'], _segment(conn, sid, args['segment_id'])
-        rows = conn.execute('SELECT * FROM source_segments WHERE source_id=? AND ordinal>=? ORDER BY ordinal LIMIT ?',
-                            (sid, first['ordinal'], limit + 1)).fetchall()
+        rows = conn.execute('SELECT * FROM source_segments WHERE source_id=? AND ordinal>=? ORDER BY ordinal LIMIT ?', (sid, first['ordinal'], limit + 1)).fetchall()
         seg_bytes = (store.loads(src, 'provenance_json', {}).get('parsing') or {}).get('segment_bytes')
-        header = {**_pin(src, include_parsing=False), 'read_view_version': '2', 'scope': identity['scope'],
-                  'task_id': identity['task_id'], 'lease_id': identity['lease_id'], 'principal': identity['thread_id']}
+        header = {**_pin(src, include_parsing=False), 'read_view_version': '2', 'scope': identity['scope'], 'task_id': identity['task_id'], 'lease_id': identity['lease_id'], 'principal': identity['thread_id']}
         packed, next_sid = [], None
         for idx, row in enumerate(rows[:limit]):
             if _sha(row['text']) != row['text_sha256'] or len(row['text']) != row['char_count']:
                 raise VersionImmutable('The stored paragraph no longer matches its parsed digest')
-            item = {'segment_id': row['segment_id'], 'label': row['label'], 'text': row['text'],
-                    'text_sha256': row['text_sha256'], 'receipt_id': ids.new_id('receipt'),
+            item = {'segment_id': row['segment_id'], 'label': row['label'], 'text': row['text'], 'text_sha256': row['text_sha256'], 'receipt_id': ids.new_id('receipt'),
                     **({'original_bytes': seg_bytes[row['segment_id']]} if isinstance(seg_bytes, dict) and row['segment_id'] in seg_bytes else {})}
             cand_next = rows[idx + 1]['segment_id'] if idx + 1 < len(rows) else None
             if len(ids.canonical_json({**header, 'segments_read': [*packed, item], 'next_segment_id': cand_next}).encode('utf-8')) > WINDOW_BYTES:
@@ -1428,15 +1434,7 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
     from ..errors import OutcomeUnknown
     if tool not in TOOL_NAMES:
         raise SchemaInvalid('Unknown source-evidence tool')
-    from . import harness_policy, research_handoff
-    searchable = isinstance(payload, dict) and 'query' in payload and (
-        research_handoff.active(conn, run_id) or harness_policy.current(conn, run_id))
-    windowed = isinstance(payload, dict) and 'max_segments' in payload and _read_view_v2(conn, run_id)
-    errors = schema.validate(payload, source_spec(tool, searchable=searchable, windowed=windowed)['inputSchema'])
-    if errors:
-        raise SchemaInvalid(', '.join(errors[:4]))
-    if any(isinstance(v, str) and not v.strip() or type(v) is int and v < 0 for v in payload.values()):
-        raise SchemaInvalid('Source text and references must be nonempty, and indices nonnegative')
+    _validate_source_args(conn, run_id, tool, payload)
     native = dict(run_id=run_id, task_id=task_id, lease_id=lease_id, thread_id=thread_id, turn_id=turn_id)
     with store.transaction(conn, transaction_owner='GoalSourceEvidence', operation='source_tool', run_id=run_id):
         root, task, _, _ = v6_decisions.authority(conn, **native)
@@ -1510,11 +1508,8 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
                        'source_refs':sources, 'source_sha256':src['blob_sha256'], 'artifact_sha256':pins,
                        'result_sha256':ids.sha256_of_obj(answer)}
             if delivered_segs:
-                receipt['receipt_id'] = delivered_segs[0]['receipt_id']
-                receipt['segment_id'] = delivered_segs[0]['segment_id']
-                if isinstance(answer.get('segments_read'), list):
-                    receipt['segment_receipts'] = [{'segment_id': s['segment_id'], 'receipt_id': s['receipt_id']}
-                                                   for s in delivered_segs]
+                receipt.update(receipt_id=delivered_segs[0]['receipt_id'], segment_id=delivered_segs[0]['segment_id'],
+                               **({'segment_receipts': [{'segment_id': s['segment_id'], 'receipt_id': s['receipt_id']} for s in delivered_segs]} if isinstance(answer.get('segments_read'), list) else {}))
             store.append_event(conn, run_id=run_id, kind='v62.module.tool_completed', actor=thread_id,
                 subject_kind='module', subject_id=module['module_instance_id'], payload=receipt,
                 evidence_level='EXECUTION_OBSERVED')
@@ -1535,16 +1530,7 @@ def read_for_subagent(
     can_read_artifact=None,
 ):
     """Strictly read-only gx_read_source for a verified direct same-pool native subagent."""
-    from . import harness_policy, research_handoff
-    searchable = isinstance(payload, dict) and 'query' in payload and (
-        research_handoff.active(conn, run_id) or harness_policy.current(conn, run_id)
-    )
-    windowed = isinstance(payload, dict) and 'max_segments' in payload and _read_view_v2(conn, run_id)
-    errors = schema.validate(payload, source_spec(READ, searchable=searchable, windowed=windowed)['inputSchema'])
-    if errors:
-        raise SchemaInvalid(', '.join(errors[:4]))
-    if any(isinstance(v, str) and not v.strip() or type(v) is int and v < 0 for v in payload.values()):
-        raise SchemaInvalid('Source text and references must be nonempty, and indices nonnegative')
+    _validate_source_args(conn, run_id, READ, payload)
     if READ not in json.loads(parent_root['tool_names_json'] or '[]'):
         raise ScopeDenied('The parent seat has no grant for gx_read_source')
     task = conn.execute(
@@ -1609,8 +1595,7 @@ def read_for_subagent(
             'scope': scope,
             'segment_id': payload.get('segment_id'),
             'query': payload.get('query'),
-            **({'delivered_segments': [s['segment_id'] for s in source_read_segments(answer)]}
-               if 'max_segments' in payload else {}),
+            **({'delivered_segments': [s['segment_id'] for s in source_read_segments(answer)]} if 'max_segments' in payload else {}),
         },
         evidence_level='EXECUTION_OBSERVED',
     )

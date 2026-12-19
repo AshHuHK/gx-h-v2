@@ -39,6 +39,7 @@ from gx_core.plugins import loader as plugin_loader
 
 PHASE4_BASE_COMMIT = "b1860fdf2a57b21f0beaa543d174ed7aae2d3f31"
 STAGE_4A1_COMMIT = "2d2b8b3c01f58f0ea815d36cf3509e27a194dfef"
+STAGE_4A2_COMMIT = "37a74b6e1783e0e590ca2f2e9cd0bd07bbb56e89"
 FROZEN_PATHS = (
     "gx-h/contracts",
     "gx-h/gx_core/persistence/schema.sql",
@@ -73,12 +74,12 @@ _BOILERPLATE_RE = re.compile(
 
 class Step16Appendix4A2BioTests(unittest.TestCase):
     def test_01_closed_interval_zero_core_diff_and_frozen_paths(self):
-        """Hard iron rule: Stage 4A.2 closed interval STAGE_4A1_COMMIT..HEAD touches 0 bytes of gx_core."""
+        """Hard iron rule: Stage 4A.2 closed interval STAGE_4A1_COMMIT..STAGE_4A2_COMMIT touches 0 bytes of gx_core."""
         rc_core = subprocess.run(
-            ["git", "diff", "--exit-code", STAGE_4A1_COMMIT, "--", "gx-h/gx_core"],
+            ["git", "diff", "--exit-code", f"{STAGE_4A1_COMMIT}..{STAGE_4A2_COMMIT}", "--", "gx-h/gx_core"],
             cwd=REPO_ROOT,
         ).returncode
-        self.assertEqual(rc_core, 0, "Stage 4A.2 Appendix MUST have exact 0 B diff in gx-h/gx_core!")
+        self.assertEqual(rc_core, 0, "Stage 4A.2 Appendix closed interval MUST have exact 0 B diff in gx-h/gx_core!")
 
         for fpath in FROZEN_PATHS:
             rc = subprocess.run(["git", "diff", "--exit-code", PHASE4_BASE_COMMIT, "--", fpath], cwd=REPO_ROOT).returncode

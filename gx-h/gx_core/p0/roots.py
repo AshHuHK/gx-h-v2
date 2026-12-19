@@ -2857,6 +2857,9 @@ class Roots:
             rv = answer.get("schema") if isinstance(answer, dict) else None
             extra = ({"read_view": rv, **{k: answer[k] for k in ("json_pointer", "pointer", "structure_kind") if k in answer}}
                      if rv in ("gx.artifact.json_index/1", "gx.artifact.json_projection/1") else {})
+            if (art := self.conn.execute("SELECT kind,sha256 FROM artifacts WHERE run_id=? AND artifact_ref=?", (self.run_id, args["ref"])).fetchone()) and art["kind"] == "research_brief" and "endpoint_offset" not in args:
+                from . import recipe_holdout
+                extra.update(recipe_holdout.brief_delivery_note(self.conn, args["ref"], art["sha256"], answer, args))
             store.append_event(self.conn, run_id=self.run_id, kind="v6.child.artifact_read", actor=tid,
                                subject_kind="artifact", subject_id=args["ref"], payload={"thread_id": tid, "turn_id": turn, "call_id": call_id, **extra})
         return answer
@@ -3288,14 +3291,13 @@ class Roots:
         wants_endpoint = "endpoint_offset" in args or "endpoint_view" in args
         if wants_json_view:
             from . import evidence_delivery, v62_sources
-            extra_keys = args.keys() - {"ref", "view", "json_pointer"}
-            if not v62_sources._read_view_v2(self.conn, self.run_id) or extra_keys or not isinstance(ref, str) or not ref.strip() or ("view" in args and args["view"] != "index"):
-                raise SchemaInvalid("JSON view requires read_view_version='2', nonempty ref, and optional view='index'/json_pointer",
-                                    details={"field": sorted(extra_keys)[0] if extra_keys else ("ref" if not isinstance(ref, str) or not ref.strip() else "view"), "reason": "invalid_parameter"})
+            extra_keys = args.keys() - ({"ref", "view", "json_pointer", "offset"} if args.get("view") == "index" else {"ref", "view", "json_pointer"})
+            idx_off = args.get("offset", 0)
+            if not v62_sources._read_view_v2(self.conn, self.run_id) or extra_keys or not isinstance(ref, str) or not ref.strip() or ("view" in args and args["view"] != "index") or type(idx_off) is not int or idx_off < 0:
+                bad = sorted(extra_keys)[0] if extra_keys else ("offset" if type(idx_off) is not int or idx_off < 0 else "ref" if not isinstance(ref, str) or not ref.strip() else "view")
+                raise SchemaInvalid("JSON view requires read_view_version='2', nonempty ref, and optional view='index'/json_pointer/offset", details={"field": bad, "reason": "invalid_parameter"})
             allowed = self._artifact_access(binding, ref, metadata=True)
-            result = evidence_delivery.build_json_read_view(
-                ArtifactService(self.conn).read_json(ref), ref, allowed["sha256"],
-                view=args.get("view"), pointer=args.get("json_pointer"), budget=8192)
+            result = evidence_delivery.build_json_read_view(ArtifactService(self.conn).read_json(ref), ref, allowed["sha256"], view=args.get("view"), pointer=args.get("json_pointer"), budget=8192, offset=idx_off)
         elif wants_endpoint:
             live_sci = v621_policy.live_science(self.conn, self.run_id)
             if not live_sci:

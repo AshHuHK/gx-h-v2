@@ -12,6 +12,7 @@ import ast
 from fractions import Fraction
 import hashlib
 import importlib.metadata as _im
+import importlib.util as _iu
 import json
 import math
 import os
@@ -580,6 +581,41 @@ def _discover_domain_packs(libs_root: Path | None = None) -> dict[str, Any]:
         "providers": providers,
         "digest": ids.sha256_of_obj(pack_digests),
     }
+
+
+_PROBED_PKG_DISTS = (("numpy", "numpy"), ("scipy", "scipy"), ("pandas", "pandas"), ("Bio", "biopython"), ("rdkit", "rdkit"), ("networkx", "networkx"), ("sympy", "sympy"), ("sklearn", "scikit-learn"), ("matplotlib", "matplotlib"), ("statsmodels", "statsmodels"))
+_EXCLUDED_DOMAIN_LIBS = frozenset({"gx_plugin_build"})
+_PROBED_PACKAGES_CACHE: dict[str, str] | None = None
+
+
+def warm_runtime_hint_cache() -> dict[str, str]:
+    """Populate the process-level probed scientific package map without subprocesses or full scans."""
+    global _PROBED_PACKAGES_CACHE
+    if _PROBED_PACKAGES_CACHE is None:
+        found: dict[str, str] = {}
+        for imp, dist in _PROBED_PKG_DISTS:
+            try:
+                if _iu.find_spec(imp) is not None:
+                    found[imp] = _im.version(dist)
+            except Exception:
+                continue
+        _PROBED_PACKAGES_CACHE = found
+    return dict(_PROBED_PACKAGES_CACHE)
+
+
+def runtime_hint() -> dict[str, Any] | None:
+    """Compact read-only offline runtime hint (live domain_libs + cached probed_packages subset)."""
+    try:
+        names = {
+            (c.name if c.is_dir() else c.stem)
+            for d in (_discover_domain_packs().get("pythonpaths") or ()) if Path(d).is_dir()
+            for c in Path(d).iterdir()
+            if not c.name.startswith("_") and (c.name if c.is_dir() else c.stem) not in _EXCLUDED_DOMAIN_LIBS
+            and ((c.is_dir() and (c / "__init__.py").is_file()) or (c.is_file() and c.suffix == ".py"))
+        }
+        return {"domain_libs": sorted(names), "probed_packages": warm_runtime_hint_cache(), "probed_subset_only": True}
+    except Exception:
+        return None
 
 
 def _run_subprocess_formal_provider(

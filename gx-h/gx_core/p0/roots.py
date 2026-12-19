@@ -3034,6 +3034,13 @@ class Roots:
                 with evidence_read(self.conn):
                     prepared_main_read = self.main_call(tool, args, envelope)
                 has_prepared_main_read = True
+        prepared_transform_runtime = None
+        if tool == "gx_task_context" and not args:
+            binding = self._binding(tid)
+            if binding and binding["task_id"] is not None:
+                from . import python_transform
+                if python_transform.TOOL_NAME in {spec["name"] for spec in self._tools_for(binding)}:
+                    prepared_transform_runtime = python_transform.runtime_hint()
         with store.transaction(self.conn, transaction_owner="NativeRoot", operation="tool_callback", run_id=self.run_id):
             row = self._binding(tid)
             if not row:
@@ -3104,9 +3111,11 @@ class Roots:
                         packet.get("scope","run") == "run" and harness_policy.enabled(packet))):
                     answer = v6_native.current_context(self.conn, row, topic_page=args)
                     if isinstance(answer, dict) and packet.get("scope", "run") == "run":
-                        from . import project_drafts
+                        from . import project_drafts, python_transform
                         if drafts := project_drafts.live_summaries(self.conn, self.run_id):
                             answer = {**answer, "project_drafts": drafts}
+                        if not args and prepared_transform_runtime is not None and python_transform.TOOL_NAME in {spec["name"] for spec in tools}:
+                            answer = {**answer, "transform_runtime": prepared_transform_runtime}
                 elif tool == "gx_task_context" and not args:
                     answer = hooks_for_run(self.conn, self.run_id).build_task_context(
                         self.conn, self.run_id, row["task_id"], row["attempt"])

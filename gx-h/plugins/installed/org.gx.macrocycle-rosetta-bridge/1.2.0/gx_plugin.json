@@ -1,0 +1,35 @@
+{
+  "id": "org.gx.macrocycle-rosetta-bridge",
+  "version": "1.2.0",
+  "api_version": "1.0",
+  "kind": "tool_provider",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0.0",
+  "dependencies": [
+    {
+      "id": "org.gx.bio-verifier",
+      "version": "2.0.0"
+    }
+  ],
+  "extensions": [
+    {
+      "id": "rosetta-macrocycle-bridge",
+      "contract": "capability",
+      "version": "3.0"
+    },
+    {
+      "id": "rosetta-macrocycle-bridge@3",
+      "contract": "goal_method",
+      "version": "3.0"
+    }
+  ],
+  "description": "Unified PyRosetta head-to-tail amide closure relaxation and sequence-threading bridge powered by PEP 660 gx_bio_entity + Gemmi and verified by org.gx.bio-verifier@2.0.0.",
+  "labels": {
+    "gx_capability_collections": "macrocycle_design",
+    "gx_catalog_aliases": "PyRosetta cyclic bridge,rosetta macrocycle bridge,PyRosetta闭环松弛,PyRosetta閉環鬆弛,环肽闭环松弛,環肽閉環鬆弛,头尾酰胺闭环",
+    "gx_capability_tags": "rosetta_macrocycle_bridge,pyrosetta,cyclic_closure,head_to_tail_amide,sequence_threading,macrocycle_design,cyclic_peptide",
+    "gx_capability_tags_zh": "PyRosetta闭环松弛,环肽闭环桥接,序列穿线闭环,头尾酰胺闭环,大环肽设计",
+    "gx_required_governed_roles": "target_spec",
+    "gx_science_io": "structure + gx.target_spec/1|2 + optional sequence_cohort -> gx.candidate_cohort/4 + bridged-candidate.cif + structures/ + bridge-report.json"
+  }
+}

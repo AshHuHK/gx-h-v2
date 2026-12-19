@@ -224,8 +224,14 @@ class Step16Phase4AdoptionTests(unittest.TestCase):
         self.assertIn("org.gx.publication-discovery@1.1.0", rmc["public_sources"])
         self.assertIn("org.gx.publication-discovery@1.2.0", rmc["public_sources"])
         self.assertNotIn("meter_energy", wp.get("collections") or {})
-        self.assertIn("macrocycle_design", wp.get("collections") or {})
-        self.assertEqual(vr["families"]["macrocycle-stage1-filter"]["candidate_newer_version"], "macrocycle-stage1-filter@9")
+        # Note: in Stage 4A.1 commit 2d2b8b3c, macrocycle_design remained in collections until Stage 4A.2;
+        # after Stage 4A.2 merges macrocycle_design into research_method_collections, dead collections is removed.
+        if "collections" in wp:
+            self.assertIn("macrocycle_design", wp["collections"])
+            self.assertEqual(vr["families"]["macrocycle-stage1-filter"]["candidate_newer_version"], "macrocycle-stage1-filter@9")
+        else:
+            self.assertIn("org.gx.macrocycle-stage1-filter@1.8.0", rmc["macrocycle_design"])
+            self.assertEqual(vr["families"]["macrocycle-stage1-filter"]["candidate_newer_version"], "macrocycle-stage1-filter@10")
 
         # Real freeze_scope from disk configs
         frozen = capability_views.freeze_scope({

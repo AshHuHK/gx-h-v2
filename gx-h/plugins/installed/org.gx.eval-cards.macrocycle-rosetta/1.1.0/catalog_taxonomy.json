@@ -1,0 +1,55 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "eval-macrocycle-interface-developability@8": {
+      "plugin_category": "small_module",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "physics_engine",
+      "step_purposes": [
+        "interface_scoring",
+        "developability_evaluation",
+        "cyclic_pyrosetta_physics"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "macrocycle_interface_developability",
+          "task_zh": "PyRosetta环肽界面物理与成药性评估"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "環肽",
+        "pyrosetta",
+        "developability",
+        "interface_scoring"
+      ],
+      "produces": {
+        "entity_type": "developability_report",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "cyclic_peptide_complex",
+        "supports_covalent_closure": true
+      },
+      "selection_weight": 88,
+      "selection_tier": "primary_eval_card",
+      "independent_dimension": "interface_physics_and_spps_developability",
+      "cannot_override_pose_rmsd_failure": true,
+      "eval_card": {
+        "independent_dimension": "interface_physics_and_spps_developability",
+        "cannot_override_pose_rmsd_failure": true,
+        "advisory_rule": "Supplies independent PyRosetta cyclic-aware interface physics and SPPS/bRo5 developability orthogonal to folding models; passing interface developability NEVER overrides an unmet cross-model pose RMSD gate."
+      }
+    }
+  }
+}

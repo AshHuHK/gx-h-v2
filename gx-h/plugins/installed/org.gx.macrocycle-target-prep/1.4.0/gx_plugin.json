@@ -1,0 +1,29 @@
+{
+  "id": "org.gx.macrocycle-target-prep",
+  "version": "1.4.0",
+  "api_version": "1.0",
+  "kind": "tool_provider",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0.0",
+  "dependencies": [],
+  "extensions": [
+    {
+      "id": "macrocycle-target-prep",
+      "contract": "capability",
+      "version": "7.0"
+    },
+    {
+      "id": "macrocycle-target-prep@7",
+      "contract": "goal_method",
+      "version": "7.0"
+    }
+  ],
+  "description": "Unified Gemmi + gx_bio_entity target structure preparation, insertion-code crosswalk, hotspot provenance validation, and pre-observation gx.evaluation_criteria/2 freezing for cyclic macrocycle design.",
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "target prep,macrocycle target prep,环肽靶点准备,環肽靶點準備,靶点准备,靶點準備,靶点预处理,热点残基映射,target-spec准备",
+    "gx_capability_tags": "macrocycle_target_prep,target_preparation,macrocycle_design,cyclic_peptide,residue_crosswalk,hotspot_validation,evaluation_criteria,protein_design",
+    "gx_capability_tags_zh": "环肽靶点准备,靶点预处理,残基编号映射,热点残基验证,评测准则冻结,大环肽设计",
+    "gx_science_io": "structure (mmCIF/PDB) -> prepared-target.cif + gx.target_spec/2 + gx.evaluation_criteria/2 + residue-crosswalk.json"
+  }
+}

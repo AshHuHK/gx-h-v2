@@ -1,0 +1,89 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "eval-macrocycle-profile-freeze@4": {
+      "plugin_category": "small_module",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_rule_engine",
+      "step_purposes": [
+        "criteria_freezing",
+        "evaluation_profile_binding"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "evaluation_governance",
+          "activity_zh": "评测治理",
+          "task": "macrocycle_criteria_freeze",
+          "task_zh": "大环肽评测标准与阈值冻结"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "環肽",
+        "evaluation_criteria",
+        "profile_freeze"
+      ],
+      "produces": {
+        "entity_type": "evaluation_criteria_v2",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": true,
+        "evaluated_entity": "target_spec"
+      },
+      "selection_weight": 90,
+      "selection_tier": "primary_eval_card"
+    },
+    "eval-macrocycle-orthogonal-consensus@7": {
+      "plugin_category": "small_module",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_geometry",
+      "step_purposes": [
+        "orthogonal_consensus_adjudication",
+        "inter_model_pose_rmsd",
+        "lineage_orthogonality_verification"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "orthogonal_consensus_adjudication",
+          "task_zh": "跨架构复折叠正交共识裁决"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "環肽",
+        "orthogonal_consensus",
+        "inter_model_rmsd"
+      ],
+      "produces": {
+        "entity_type": "consensus_verdict",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "fixed_receptor": false,
+        "evaluated_entity": "candidate_cohort_pair"
+      },
+      "selection_weight": 94,
+      "selection_tier": "primary_eval_card",
+      "optional_input_roles": [
+        "tertiary_cohort"
+      ]
+    }
+  }
+}

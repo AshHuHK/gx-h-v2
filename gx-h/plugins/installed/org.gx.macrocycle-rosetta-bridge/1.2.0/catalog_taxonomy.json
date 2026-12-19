@@ -1,0 +1,52 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "rosetta-macrocycle-bridge@3": {
+      "plugin_category": "small_module",
+      "views": [
+        "data_processing",
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "physics_engine",
+      "step_purposes": [
+        "cyclic_closure_relaxation",
+        "sequence_threading",
+        "coordinate_bridge"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "structure_refinement",
+          "activity_zh": "结构松弛与闭环",
+          "task": "pyrosetta_macrocycle_closure_and_threading_bridge",
+          "task_zh": "PyRosetta 环肽头尾闭环松弛与序列穿线桥接"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "環肽",
+        "pyrosetta",
+        "cyclic_closure",
+        "sequence_threading"
+      ],
+      "produces": {
+        "entity_type": "closed_macrocycle_complex_structures",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "designed_entity": "cyclic_macrocycle_binder",
+        "evaluated_entity": "target_binder_complex_backbone",
+        "fixed_receptor": true
+      },
+      "selection_weight": 74,
+      "selection_tier": "primary_closure_bridge",
+      "optional_input_roles": [
+        "sequence_cohort"
+      ]
+    }
+  }
+}

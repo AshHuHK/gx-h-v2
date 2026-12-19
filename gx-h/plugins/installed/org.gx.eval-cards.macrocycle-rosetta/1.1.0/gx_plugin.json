@@ -1,0 +1,30 @@
+{
+  "id": "org.gx.eval-cards.macrocycle-rosetta",
+  "version": "1.1.0",
+  "api_version": "1.0",
+  "kind": "tool_provider",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0.0",
+  "dependencies": [],
+  "extensions": [
+    {
+      "id": "eval-macrocycle-interface-developability",
+      "contract": "capability",
+      "version": "8.0"
+    },
+    {
+      "id": "eval-macrocycle-interface-developability@8",
+      "contract": "goal_method",
+      "version": "8.0"
+    }
+  ],
+  "description": "Dedicated PyRosetta cyclic-aware macrocycle interface physics & developability evaluation card backed by PEP 660 gx_bio_entity + Gemmi (split cleanly from pure-CPU org.gx.eval-cards.macrocycle; zero gx_struct_math).",
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "macrocycle developability,PyRosetta macrocycle interface,EC4 developability,环肽界面物理评估,大环肽成药性评估,PyRosetta环肽界面打分",
+    "gx_capability_tags": "eval_card,pyrosetta,macrocycle_developability,interface_scoring,macrocycle_design,cyclic_peptide",
+    "gx_capability_tags_zh": "环肽界面评测卡,PyRosetta界面物理打分,成药性评估,大环肽设计",
+    "gx_required_governed_roles": "target_spec",
+    "gx_science_io": "structure + gx.target_spec/1|2 -> developability-report.json (gx.eval_card_developability/2)"
+  }
+}

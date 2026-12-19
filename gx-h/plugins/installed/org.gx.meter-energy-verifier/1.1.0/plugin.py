@@ -47,25 +47,20 @@ def _submeters_match(actual: Any, expected: Mapping[str, float | None], eps: flo
 def _recompute_expected(series_doc: Mapping[str, Any], spec_doc: Mapping[str, Any]) -> dict[str, Any]:
     series = meter_object.parse_telemetry_series(series_doc)
     spec = meter_object.parse_meter_spec(spec_doc)
+    app = meter_object.spec_applicability(series, spec)
 
-    series_site = series["site_id"]
-    spec_site = spec["site_id"]
+    series_site = app["series_site_id"]
+    spec_site = app["spec_site_id"]
     site_id = series_site or "unknown_site"
-    tolerance = spec["tolerance_kwh"]
-    win_aligned = meter_object.windows_aligned(series["window"], spec["window"])
+    tolerance = app["applicable_tolerance_kwh"]
+    tolerance_source = app["tolerance_source"]
+    win_aligned = app["window_aligned"]
 
     series_loss = series["reported_loss_kwh"]
-    spec_loss = spec["reported_loss_kwh"]
-    spec_loss_applicable = (
-        spec_loss is not None
-        and bool(series_site)
-        and bool(spec_site)
-        and spec_site == series_site
-        and win_aligned is True
-    )
-    unattributed_spec_loss = spec_loss is not None and not spec_loss_applicable
+    spec_loss = app["applicable_spec_reported_loss_kwh"]
+    unattributed_spec_loss = app["unattributed_spec_loss"]
     conflicting_losses: dict[str, float] | None = None
-    if series_loss is not None and spec_loss_applicable:
+    if series_loss is not None and spec_loss is not None:
         if abs(series_loss - spec_loss) <= 1e-5:
             reported_loss: float | None = round((series_loss + spec_loss) / 2.0, 6)
             reported_loss_source: str | None = "telemetry_series_and_meter_spec"
@@ -76,7 +71,7 @@ def _recompute_expected(series_doc: Mapping[str, Any], spec_doc: Mapping[str, An
     elif series_loss is not None:
         reported_loss = series_loss
         reported_loss_source = "telemetry_series"
-    elif spec_loss_applicable:
+    elif spec_loss is not None:
         reported_loss = spec_loss
         reported_loss_source = "meter_spec"
     else:
@@ -85,19 +80,32 @@ def _recompute_expected(series_doc: Mapping[str, Any], spec_doc: Mapping[str, An
 
     subs = dict(series["submeter_kwh_by_id"])
     main_kwh = series["main_meter_kwh"]
-    expected_ch = sorted(set(series["expected_channels"] or ()) | set(spec["expected_channels"] or ()))
+    expected_ch = sorted(
+        set(series["expected_channels"] or ()) | set(app["applicable_spec_expected_channels"] or ())
+    )
     missing_expected_ch = [ch for ch in expected_ch if ch not in subs]
 
     base: dict[str, Any] = {
         "schema": meter_object.BALANCE_SCHEMA_V2,
         "object_type": meter_object.BALANCE_REPORT_OBJECT_TYPE,
         "site_id": site_id,
+        "spec_site_id": spec_site,
+        "spec_applicable": app["spec_applicable"],
         "unit": series["unit"],
+        "unit_explicit": series["unit_explicit"],
         "spec_unit": spec["unit"],
+        "spec_unit_explicit": spec["unit_explicit"],
         "window": series["window"],
         "spec_window": spec["window"],
         "window_aligned": win_aligned,
+        "cadence_minutes": series["cadence_minutes"],
+        "cadence_valid": series["cadence_valid"],
+        "expected_interval_count": series["expected_interval_count"],
+        "missing_interval_timestamps": list(series["missing_interval_timestamps"]),
+        "unexpected_interval_timestamps": list(series["unexpected_interval_timestamps"]),
+        "incomplete_interval_coverage": series["incomplete_interval_coverage"],
         "tolerance_kwh": tolerance,
+        "tolerance_source": tolerance_source,
         "timestamps_monotonic": series["timestamps_monotonic"],
         "duplicate_timestamps": series["duplicate_timestamps"],
         "all_timestamps_tz_aware": series["all_timestamps_tz_aware"],
@@ -114,8 +122,10 @@ def _recompute_expected(series_doc: Mapping[str, Any], spec_doc: Mapping[str, An
         "inferred_unaccounted_gap_kwh": None,
         "conservation_residual_kwh": None,
         "_spec_site": spec_site,
+        "_site_mismatch": app["site_mismatch"],
         "_unattributed_spec_loss": unattributed_spec_loss,
-        "_unit_mismatch": series["unit"] != spec["unit"],
+        "_unit_mismatch": series["unit_explicit"] and spec["unit_explicit"] and (series["unit"] != spec["unit"]),
+        "_missing_unit": (not series["unit_explicit"]) or (not spec["unit_explicit"]),
         "_missing_window": (not series["has_explicit_window"]) or (not spec["has_explicit_window"]),
         "_invalid_window": (
             (series["has_explicit_window"] and not series["window_valid"])
@@ -145,8 +155,11 @@ def _recompute_expected(series_doc: Mapping[str, Any], spec_doc: Mapping[str, An
     if base["_window_mismatch"]:
         base["status"] = "unassessable_window_mismatch"
         return base
+    if base["_missing_unit"]:
+        base["status"] = "unassessable_missing_unit"
+        return base
 
-    # Check non-null negative (per-interval & aggregate) or non-monotonic / duplicate timestamps first.
+    neg_tol = tolerance if tolerance is not None else 0.0
     interval_neg = any(
         (row.get("main_kwh") is not None and float(row["main_kwh"]) < 0.0)
         or any(v is not None and float(v) < 0.0 for v in (row.get("submeters") or {}).values())
@@ -154,7 +167,7 @@ def _recompute_expected(series_doc: Mapping[str, Any], spec_doc: Mapping[str, An
     )
     has_nonnull_neg = interval_neg or (main_kwh is not None and main_kwh < 0.0) or any(
         v is not None and v < 0.0 for v in subs.values()
-    ) or (reported_loss is not None and reported_loss < -tolerance)
+    ) or (reported_loss is not None and reported_loss < -neg_tol)
     base["_has_nonnull_neg"] = has_nonnull_neg
     if (not series["timestamps_monotonic"]) or series["duplicate_timestamps"] or has_nonnull_neg:
         base["status"] = "conservation_anomaly"
@@ -162,6 +175,9 @@ def _recompute_expected(series_doc: Mapping[str, Any], spec_doc: Mapping[str, An
 
     if missing_expected_ch:
         base["status"] = "unassessable_missing_expected_channel"
+        return base
+    if series["incomplete_interval_coverage"] or (not series["cadence_valid"]):
+        base["status"] = "unassessable_incomplete_interval_coverage"
         return base
     if series["incomplete_channel_coverage"]:
         base["status"] = "unassessable_incomplete_channel_coverage"
@@ -174,16 +190,22 @@ def _recompute_expected(series_doc: Mapping[str, Any], spec_doc: Mapping[str, An
     sub_vals = {k: float(v) for k, v in subs.items() if v is not None}
     sub_total = round(sum(sub_vals.values()), 6)
     inferred_gap = round(main_val - sub_total, 6)
-    sub_exceeds_main = round(sub_total - main_val, 6) > tolerance
-
     base["submeter_total_kwh"] = sub_total
     base["inferred_unaccounted_gap_kwh"] = inferred_gap
-    base["_sub_exceeds_main"] = sub_exceeds_main
+    if reported_loss is not None:
+        base["conservation_residual_kwh"] = round((sub_total + reported_loss) - main_val, 6)
 
-    if sub_exceeds_main:
-        base["conservation_residual_kwh"] = (
-            round((sub_total + reported_loss) - main_val, 6) if reported_loss is not None else None
+    if not app["spec_applicable"] or tolerance is None:
+        base["status"] = (
+            "unassessable_spec_site_mismatch"
+            if app["site_mismatch"]
+            else "unassessable_missing_applicable_spec"
         )
+        return base
+
+    sub_exceeds_main = round(sub_total - main_val, 6) > tolerance
+    base["_sub_exceeds_main"] = sub_exceeds_main
+    if sub_exceeds_main:
         base["status"] = "conservation_anomaly"
         return base
     if conflicting_losses is not None:
@@ -193,8 +215,7 @@ def _recompute_expected(series_doc: Mapping[str, Any], spec_doc: Mapping[str, An
         base["status"] = "unassessable_missing_loss_measurement"
         return base
 
-    residual = round((sub_total + reported_loss) - main_val, 6)
-    base["conservation_residual_kwh"] = residual
+    residual = base["conservation_residual_kwh"]
     within_tol = (reported_loss >= -tolerance) and (abs(residual) <= tolerance)
     base["status"] = "conserved" if within_tol else "conservation_anomaly"
     return base
@@ -205,11 +226,15 @@ def _output_contradictions(doc: Mapping[str, Any], exp: Mapping[str, Any]) -> li
     if doc.get("schema") != meter_object.BALANCE_SCHEMA_V2:
         mismatches.append("schema_mismatch")
     for k in (
-        "object_type", "site_id", "unit", "spec_unit", "window", "spec_window",
-        "window_aligned", "timestamps_monotonic",
-        "duplicate_timestamps", "all_timestamps_tz_aware", "intervals_out_of_window_count",
-        "sensor_dropout", "incomplete_channel_coverage", "missing_expected_channels",
-        "reported_loss_source", "status",
+        "object_type", "site_id", "spec_site_id", "spec_applicable",
+        "unit", "unit_explicit", "spec_unit", "spec_unit_explicit",
+        "window", "spec_window", "window_aligned",
+        "cadence_minutes", "cadence_valid", "expected_interval_count",
+        "missing_interval_timestamps", "unexpected_interval_timestamps", "incomplete_interval_coverage",
+        "tolerance_source",
+        "timestamps_monotonic", "duplicate_timestamps", "all_timestamps_tz_aware",
+        "intervals_out_of_window_count", "sensor_dropout", "incomplete_channel_coverage",
+        "missing_expected_channels", "reported_loss_source", "status",
     ):
         if doc.get(k) != exp[k]:
             mismatches.append(f"{k}_mismatch")
@@ -344,12 +369,19 @@ def _evaluate(
         "object_type": exp["object_type"],
         "site_id": site_id,
         "spec_site_id": exp["_spec_site"],
+        "spec_applicable": exp["spec_applicable"],
         "unit": exp["unit"],
+        "unit_explicit": exp["unit_explicit"],
         "spec_unit": exp["spec_unit"],
+        "spec_unit_explicit": exp["spec_unit_explicit"],
         "window": exp["window"],
         "spec_window": exp["spec_window"],
         "window_aligned": exp["window_aligned"],
+        "cadence_minutes": exp["cadence_minutes"],
+        "expected_interval_count": exp["expected_interval_count"],
+        "missing_interval_timestamps": exp["missing_interval_timestamps"],
         "tolerance_kwh": exp["tolerance_kwh"],
+        "tolerance_source": exp["tolerance_source"],
         "telemetry_series_ref": series_ref,
         "meter_spec_ref": spec_ref,
         "reported_loss_source": exp["reported_loss_source"],
@@ -457,12 +489,20 @@ def _evaluate(
             "assessable": False,
             "reason": reason,
             "unit": exp["unit"],
+            "unit_explicit": exp["unit_explicit"],
             "spec_unit": exp["spec_unit"],
+            "spec_unit_explicit": exp["spec_unit_explicit"],
+            "spec_applicable": exp["spec_applicable"],
+            "tolerance_source": exp["tolerance_source"],
             "window_aligned": exp["window_aligned"],
+            "cadence_minutes": exp["cadence_minutes"],
+            "missing_interval_timestamps": exp["missing_interval_timestamps"],
+            "incomplete_interval_coverage": exp["incomplete_interval_coverage"],
             "incomplete_channel_coverage": exp["incomplete_channel_coverage"],
             "sensor_dropout": exp["sensor_dropout"],
             "missing_expected_channels": exp["missing_expected_channels"],
             "conflicting_reported_losses": exp["conflicting_reported_losses"],
+            "recomputed_residual_kwh": exp["conservation_residual_kwh"],
         },
     )
 

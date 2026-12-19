@@ -64,9 +64,15 @@
             "object_type",
             "site_id",
             "unit",
+            "unit_explicit",
             "window",
             "has_explicit_window",
             "window_valid",
+            "cadence_minutes",
+            "cadence_valid",
+            "expected_interval_count",
+            "missing_interval_timestamps",
+            "incomplete_interval_coverage",
             "expected_channels",
             "interval_count",
             "timestamps_monotonic",
@@ -87,7 +93,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.meter-energy-audit/1.2.0/scripts/ingest_telemetry.py",
-      "sha256": "e75773fb8fcbf91bf5b84b011779a49af3507a6d8fb98e060529ad36d3543804"
+      "sha256": "89e14b9dc11f68274733042b2b118b5c2c6330aacdb2de51399c33ca11c11d1c"
     },
     "licence": "MIT",
     "licence_basis": "bundled domain plugin",

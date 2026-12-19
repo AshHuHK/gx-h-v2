@@ -306,17 +306,84 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
             self.assertEqual(rcpt_t3["overall_scientific_verdict"], "VERIFIED")
             self.assertEqual(rcpt_t3["consumption_eligibility"][0]["eligibility_status"], "ELIGIBLE")
 
-            #   (5) Non-comparable cross-site spec loss (site-P telemetry=3.0 vs site-OTHER spec=35.0):
-            #       spec loss is not applicable to site-P -> telemetry_series governs cleanly -> VERIFIED
-            raw_xsite = _complete_positive_raw("site-P"); raw_xsite["reported_loss_kwh"] = 3.0
-            _, _, _, bal_xsite, rcpt_xsite = _run_meter_pair(
-                root, raw_xsite, _complete_positive_spec("site-OTHER", loss=35.0), version=3, run_tag="xsite_noncomp"
+            #   (5) R02 P1-3 Cross-site spec invariance: fixed site-P input (residual=+2.0, telemetry loss=5.0)
+            #       paired with site-OTHER spec under tol=0.05 vs tol=2.5 vs extra expected_channels+loss=99.0:
+            #       MUST NOT leak another site's tolerance/channels/loss into site-P! All 3 preserve site-P's
+            #       computed residual (+2.0), refuse verdict (UNASSESSED / INELIGIBLE_UNASSESSED), and produce
+            #       byte-identical balance.json SHA-256!
+            raw_xsite = _complete_positive_raw("site-P"); raw_xsite["reported_loss_kwh"] = 5.0
+            spec_other_strict = _complete_positive_spec("site-OTHER", loss=3.0)
+            spec_other_strict["tolerance_kwh"] = 0.05
+            spec_other_loose = _complete_positive_spec("site-OTHER", loss=3.0)
+            spec_other_loose["tolerance_kwh"] = 2.5
+            spec_other_extra = _complete_positive_spec("site-OTHER", loss=99.0)
+            spec_other_extra["tolerance_kwh"] = 2.5
+            spec_other_extra["expected_channels"] = ["sub_a", "sub_b", "sub_Z"]
+            _, _, out_os, bal_os, rcpt_os = _run_meter_pair(root, raw_xsite, spec_other_strict, version=3, run_tag="other_strict")
+            _, _, out_ol, bal_ol, rcpt_ol = _run_meter_pair(root, raw_xsite, spec_other_loose, version=3, run_tag="other_loose")
+            _, _, out_oe, bal_oe, rcpt_oe = _run_meter_pair(root, raw_xsite, spec_other_extra, version=3, run_tag="other_extra")
+            for b_doc, r_doc in ((bal_os, rcpt_os), (bal_ol, rcpt_ol), (bal_oe, rcpt_oe)):
+                self.assertEqual(b_doc["status"], "unassessable_spec_site_mismatch")
+                self.assertFalse(b_doc["spec_applicable"])
+                self.assertIsNone(b_doc["tolerance_kwh"])
+                self.assertIsNone(b_doc["tolerance_source"])
+                self.assertEqual(b_doc["missing_expected_channels"], [])
+                self.assertEqual(b_doc["reported_loss_kwh"], 5.0)
+                self.assertEqual(b_doc["reported_loss_source"], "telemetry_series")
+                self.assertEqual(b_doc["conservation_residual_kwh"], 2.0)
+                self.assertEqual(r_doc["overall_scientific_verdict"], "UNASSESSED")
+                self.assertEqual(r_doc["consumption_eligibility"][0]["eligibility_status"], "INELIGIBLE_UNASSESSED")
+                self.assertEqual(r_doc["consumption_eligibility"][0]["reason"], "unassessable_spec_site_mismatch")
+                self.assertTrue(r_doc["layer1_frozen_intent"]["unattributed_spec_loss_ignored"])
+            self.assertEqual(out_os["sha256"], out_ol["sha256"])
+            self.assertEqual(out_os["sha256"], out_oe["sha256"])
+
+            #   (6) R02 P1-1 Missing explicit unit (left missing vs right missing): NEVER VERIFIED!
+            raw_no_unit = _complete_positive_raw(); raw_no_unit.pop("unit")
+            _, ing_nu_l, out_nu_l, bal_nu_l, rcpt_nu_l = _run_meter_pair(
+                root, raw_no_unit, _complete_positive_spec(), version=3, run_tag="no_unit_left"
             )
-            self.assertEqual(bal_xsite["status"], "conserved")
-            self.assertEqual(bal_xsite["reported_loss_source"], "telemetry_series")
-            self.assertIsNone(bal_xsite["conflicting_reported_losses"])
-            self.assertEqual(rcpt_xsite["overall_scientific_verdict"], "VERIFIED")
-            self.assertTrue(rcpt_xsite["layer1_frozen_intent"]["unattributed_spec_loss_ignored"])
+            self.assertFalse(ing_nu_l["unit_explicit"])
+            self.assertEqual(bal_nu_l["status"], "unassessable_missing_unit")
+            self.assertNotEqual(out_nu_l["sha256"], bal_d["sha256"])
+            self.assertEqual(rcpt_nu_l["overall_scientific_verdict"], "UNASSESSED")
+            self.assertEqual(rcpt_nu_l["consumption_eligibility"][0]["eligibility_status"], "INELIGIBLE_UNASSESSED")
+
+            spec_no_unit = _complete_positive_spec(); spec_no_unit.pop("unit")
+            _, _, _, bal_nu_r, rcpt_nu_r = _run_meter_pair(
+                root, _complete_positive_raw(), spec_no_unit, version=3, run_tag="no_unit_right"
+            )
+            self.assertFalse(bal_nu_r["spec_unit_explicit"])
+            self.assertEqual(bal_nu_r["status"], "unassessable_missing_unit")
+            self.assertEqual(rcpt_nu_r["overall_scientific_verdict"], "UNASSESSED")
+            self.assertEqual(rcpt_nu_r["consumption_eligibility"][0]["eligibility_status"], "INELIGIBLE_UNASSESSED")
+
+            #   (7) R02 P1-2 Missing entire interval row on explicit cadence_minutes=60 -> UNASSESSED,
+            #       while irregular data (cadence_minutes omitted) is NOT forced to fabricate a schedule -> VERIFIED!
+            raw_gap = _complete_positive_raw()
+            raw_gap["intervals"].pop()
+            _, ing_gap, _, bal_gap, rcpt_gap = _run_meter_pair(
+                root, raw_gap, _complete_positive_spec(loss=2.0), version=3, run_tag="cadence_gap"
+            )
+            self.assertEqual(ing_gap["expected_interval_count"], 2)
+            self.assertEqual(ing_gap["missing_interval_timestamps"], ["2026-12-01T01:00:00Z"])
+            self.assertTrue(ing_gap["incomplete_interval_coverage"])
+            self.assertEqual(bal_gap["status"], "unassessable_incomplete_interval_coverage")
+            self.assertEqual(rcpt_gap["overall_scientific_verdict"], "UNASSESSED")
+            self.assertEqual(rcpt_gap["consumption_eligibility"][0]["eligibility_status"], "INELIGIBLE_UNASSESSED")
+
+            raw_irreg = _complete_positive_raw()
+            raw_irreg["conditions"].pop("cadence_minutes")
+            raw_irreg["intervals"].pop()
+            _, ing_irreg, _, bal_irreg, rcpt_irreg = _run_meter_pair(
+                root, raw_irreg, _complete_positive_spec(loss=2.0), version=3, run_tag="irreg_ok"
+            )
+            self.assertIsNone(ing_irreg["cadence_minutes"])
+            self.assertEqual(ing_irreg["missing_interval_timestamps"], [])
+            self.assertFalse(ing_irreg["incomplete_interval_coverage"])
+            self.assertEqual(bal_irreg["status"], "conserved")
+            self.assertEqual(rcpt_irreg["overall_scientific_verdict"], "VERIFIED")
+            self.assertEqual(rcpt_irreg["consumption_eligibility"][0]["eligibility_status"], "ELIGIBLE")
 
             # B) Single-factor Perturbation 1: explicit null on sub_b (distinct from 0.0 and missing key)
             raw_null = _complete_positive_raw()
@@ -428,6 +495,8 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
                 ("win_none", "window", None, "window_mismatch"),
                 ("specwin_bad", "spec_window", {"start": "1900-01-01T12:00:00Z"}, "spec_window_mismatch"),
                 ("otype_bad", "object_type", "records.X/1", "object_type_mismatch"),
+                ("unitexp_bad", "unit_explicit", False, "unit_explicit_mismatch"),
+                ("specapp_bad", "spec_applicable", False, "spec_applicable_mismatch"),
             ):
                 mutated = dict(bal_doc)
                 mutated[field] = bad_val
@@ -461,20 +530,20 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
                     return {"enabled": set(caps), "selectable": {}, "disabled": set(), "is_banned": lambda _: False}
                 # Cell 1: bare name with @2 + @3 -> @2 (verified_default)
                 res1, _, err1, rec1 = version_routing.resolve_with_receipt(
-                    fam, _scope([f"{fam}@2", f"{fam}@3"]), flag_overrides={"formal_version_routing": True},
+                    fam, _scope([f"{fam}@2", f"{fam}@3"]), flag_overrides={"enable_formal_version_routing": True},
                 )
                 self.assertIsNone(err1)
                 self.assertEqual(res1, f"{fam}@2")
                 self.assertEqual(rec1["resolution_source"], "verified_default_route")
                 # Cell 2: bare name with ONLY @3 -> refused (no_verified_default_version)
                 res2, _, err2, _ = version_routing.resolve_with_receipt(
-                    fam, _scope([f"{fam}@3"]), flag_overrides={"formal_version_routing": True},
+                    fam, _scope([f"{fam}@3"]), flag_overrides={"enable_formal_version_routing": True},
                 )
                 self.assertIsNone(res2)
                 self.assertEqual(err2, "no_verified_default_version")
                 # Cell 3: explicit pin @3 -> @3 (explicit_pin)
                 res3, _, err3, rec3 = version_routing.resolve_with_receipt(
-                    f"{fam}@3", _scope([f"{fam}@2", f"{fam}@3"]), flag_overrides={"formal_version_routing": True},
+                    f"{fam}@3", _scope([f"{fam}@2", f"{fam}@3"]), flag_overrides={"enable_formal_version_routing": True},
                 )
                 self.assertIsNone(err3)
                 self.assertEqual(res3, f"{fam}@3")
@@ -482,12 +551,12 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
                 # Cell 4: flag off with @1 + @2 + @3 -> @2 (verified default; NEVER quarantined @3),
                 # and with @1 + @3 -> @1 (fallback; NEVER quarantined @3), plus explicit pin @1 -> @1
                 res4, _, err4, _ = version_routing.resolve_with_receipt(
-                    fam, _scope([f"{fam}@1", f"{fam}@2", f"{fam}@3"]), flag_overrides={"formal_version_routing": False},
+                    fam, _scope([f"{fam}@1", f"{fam}@2", f"{fam}@3"]), flag_overrides={"enable_formal_version_routing": False},
                 )
                 self.assertIsNone(err4)
                 self.assertEqual(res4, f"{fam}@2")
                 res4b, _, err4b, _ = version_routing.resolve_with_receipt(
-                    fam, _scope([f"{fam}@1", f"{fam}@3"]), flag_overrides={"formal_version_routing": False},
+                    fam, _scope([f"{fam}@1", f"{fam}@3"]), flag_overrides={"enable_formal_version_routing": False},
                 )
                 self.assertIsNone(err4b)
                 self.assertEqual(res4b, f"{fam}@1")
@@ -829,14 +898,15 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
 
             # 5) >32,768 B lossless telemetry_series.json boundary + declarative summary_projection
             big_raw = _complete_positive_raw("site-BIG", "2026-12-01")
-            big_raw["window"]["end"] = "2026-12-01T07:00:00Z"
+            big_raw["conditions"]["cadence_minutes"] = 1
+            big_raw["window"]["end"] = "2026-12-01T06:40:00Z"
             big_raw["intervals"] = [
                 {"ts": f"2026-12-01T{i // 60:02d}:{i % 60:02d}:00Z", "main_kwh": 1.0,
                  "submeters": {"sub_a": 0.6, "sub_b": 0.38}}
                 for i in range(400)
             ]
             big_spec = _complete_positive_spec("site-BIG", "2026-12-01", loss=8.0)
-            big_spec["window"]["end"] = "2026-12-01T07:00:00Z"
+            big_spec["window"]["end"] = "2026-12-01T06:40:00Z"
             ing_big_desc, ing_big_doc, _, _, rcpt_big = _run_meter_pair(
                 root, big_raw, big_spec, version=3, run_tag="big32k"
             )

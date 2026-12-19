@@ -11,7 +11,7 @@ Design boundary (strict):
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import math
 from typing import Any, Mapping
 
@@ -149,6 +149,7 @@ def normalize_raw_telemetry(raw: Mapping[str, Any]) -> dict[str, Any]:
 
     norm_intervals: list[dict[str, Any]] = []
     parsed_dts: list[tuple[bool, datetime | None, str]] = []
+    observed_in_win_utc: set[str] = set()
     all_tz_aware = bool(raw_intervals)
     all_ts_valid = True
     out_of_window = 0
@@ -184,6 +185,8 @@ def normalize_raw_telemetry(raw: Mapping[str, Any]) -> dict[str, Any]:
             if ts_ok and tz_ok and dt_obj is not None:
                 dt_u = dt_obj.astimezone(timezone.utc)
                 in_win = (win_start_utc <= dt_u < win_end_utc)
+                if in_win:
+                    observed_in_win_utc.add(dt_u.isoformat().replace("+00:00", "Z"))
             else:
                 in_win = False
             if not in_win:
@@ -293,6 +296,43 @@ def normalize_raw_telemetry(raw: Mapping[str, Any]) -> dict[str, Any]:
     rep_loss_raw = raw.get("reported_loss_kwh")
     rep_loss = round(_finite_number(rep_loss_raw, field="reported_loss_kwh"), 6) if rep_loss_raw is not None else None
 
+    # Optional declared sampling cadence -> objective expected vs actual UTC timestamp grid coverage.
+    # Irregular series without cadence_minutes never fabricate a schedule.
+    cadence_minutes: int | float | None = None
+    cadence_valid = True
+    expected_interval_count: int | None = None
+    missing_interval_timestamps: list[str] = []
+    unexpected_interval_timestamps: list[str] = []
+    incomplete_interval_coverage = False
+    if "cadence_minutes" in conditions and conditions["cadence_minutes"] is not None:
+        raw_cad = conditions["cadence_minutes"]
+        if isinstance(raw_cad, bool) or not isinstance(raw_cad, (int, float)) or not math.isfinite(float(raw_cad)) or float(raw_cad) <= 0.0:
+            cadence_valid = False
+            incomplete_interval_coverage = True
+        else:
+            cad_f = float(raw_cad)
+            cadence_minutes = int(cad_f) if cad_f.is_integer() else round(cad_f, 6)
+            if win_start_utc is not None and win_end_utc is not None:
+                step_sec = cad_f * 60.0
+                span_sec = (win_end_utc - win_start_utc).total_seconds()
+                if step_sec < 1.0 or (span_sec / step_sec) > 100_000:
+                    cadence_valid = False
+                    incomplete_interval_coverage = True
+                else:
+                    n_steps = round(span_sec / step_sec)
+                    if n_steps < 1 or abs(n_steps * step_sec - span_sec) > 1e-3:
+                        cadence_valid = False
+                        incomplete_interval_coverage = True
+                    else:
+                        expected_ts = {
+                            (win_start_utc + timedelta(seconds=i * step_sec)).isoformat().replace("+00:00", "Z")
+                            for i in range(n_steps)
+                        }
+                        expected_interval_count = n_steps
+                        missing_interval_timestamps = sorted(expected_ts - observed_in_win_utc)
+                        unexpected_interval_timestamps = sorted(observed_in_win_utc - expected_ts)
+                        incomplete_interval_coverage = bool(missing_interval_timestamps or unexpected_interval_timestamps)
+
     return {
         "schema": SERIES_SCHEMA_V2,
         "object_type": TIME_SERIES_OBJECT_TYPE,
@@ -303,6 +343,12 @@ def normalize_raw_telemetry(raw: Mapping[str, Any]) -> dict[str, Any]:
         "window": window,
         "has_explicit_window": window is not None,
         "window_valid": bool(window is not None and window.get("valid") is True),
+        "cadence_minutes": cadence_minutes,
+        "cadence_valid": cadence_valid,
+        "expected_interval_count": expected_interval_count,
+        "missing_interval_timestamps": missing_interval_timestamps,
+        "unexpected_interval_timestamps": unexpected_interval_timestamps,
+        "incomplete_interval_coverage": incomplete_interval_coverage,
         "expected_channels": expected_channels,
         "interval_count": n_int,
         "timestamps_valid": all_ts_valid,
@@ -331,9 +377,10 @@ def parse_telemetry_series(doc: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("telemetry_series must be a JSON object")
     schema_val = doc.get("schema")
     if schema_val == SERIES_SCHEMA_V2 and isinstance(doc.get("intervals"), list):
+        unit_explicit_in = bool(doc.get("unit_explicit")) if "unit_explicit" in doc else (doc.get("unit") is not None)
         rebuilt = normalize_raw_telemetry({
             "site_id": doc.get("site_id"),
-            "unit": doc.get("unit") if doc.get("unit_explicit", True) else None,
+            "unit": doc.get("unit") if unit_explicit_in else None,
             "conditions": doc.get("conditions"),
             "window": doc.get("window"),
             "expected_channels": doc.get("expected_channels"),
@@ -341,8 +388,8 @@ def parse_telemetry_series(doc: Mapping[str, Any]) -> dict[str, Any]:
             "reported_loss_kwh": doc.get("reported_loss_kwh"),
             "intervals": doc.get("intervals"),
         })
-        rebuilt["unit_explicit"] = bool(doc.get("unit_explicit", doc.get("unit") is not None))
-        if isinstance(doc.get("unit"), str) and doc["unit"].strip():
+        rebuilt["unit_explicit"] = unit_explicit_in
+        if unit_explicit_in and isinstance(doc.get("unit"), str) and doc["unit"].strip():
             rebuilt["unit"] = doc["unit"].strip()
         return rebuilt
     if schema_val == "gx.meter_telemetry_series/1":
@@ -367,6 +414,12 @@ def parse_telemetry_series(doc: Mapping[str, Any]) -> dict[str, Any]:
             "window": None,
             "has_explicit_window": False,
             "window_valid": False,
+            "cadence_minutes": None,
+            "cadence_valid": True,
+            "expected_interval_count": None,
+            "missing_interval_timestamps": [],
+            "unexpected_interval_timestamps": [],
+            "incomplete_interval_coverage": False,
             "expected_channels": None,
             "interval_count": int(doc.get("interval_count") or 0),
             "timestamps_valid": True,
@@ -391,7 +444,8 @@ def parse_meter_spec(doc: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(doc, Mapping):
         raise ValueError("meter_spec must be a JSON object")
     site_id = explicit_site_id(doc.get("site_id"))
-    tol_raw = doc.get("tolerance_kwh", 0.05)
+    tol_explicit = ("tolerance_kwh" in doc and doc.get("tolerance_kwh") is not None)
+    tol_raw = doc.get("tolerance_kwh", 0.05) if tol_explicit else 0.05
     tolerance = _finite_number(tol_raw, field="tolerance_kwh")
     if tolerance < 0.0:
         raise ValueError("tolerance_kwh must be non-negative")
@@ -405,6 +459,7 @@ def parse_meter_spec(doc: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "site_id": site_id,
         "tolerance_kwh": round(tolerance, 6),
+        "tolerance_explicit": tol_explicit,
         "unit": unit,
         "unit_explicit": unit_explicit,
         "window": window,
@@ -428,3 +483,37 @@ def windows_aligned(win_a: Mapping[str, Any] | None, win_b: Mapping[str, Any] | 
         win_a.get("start_utc") == win_b.get("start_utc")
         and win_a.get("end_utc") == win_b.get("end_utc")
     )
+
+
+def spec_applicability(series: Mapping[str, Any], spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract pure scope/applicability facts binding a meter_spec to a telemetry_series.
+
+    Contains ZERO conservation residual or verdict logic; both calculation and independent
+    verification consume these identical objective scope facts before judging conservation.
+    """
+    series_site = explicit_site_id(series.get("site_id"))
+    spec_site = explicit_site_id(spec.get("site_id"))
+    site_matched = bool(series_site and spec_site and spec_site == series_site)
+    site_mismatch = bool(series_site and spec_site and spec_site != series_site)
+    win_aligned = windows_aligned(series.get("window"), spec.get("window"))
+    spec_applicable = bool(site_matched and win_aligned is True)
+    tol_explicit = bool(spec.get("tolerance_explicit", False))
+    tol_applicable = bool(spec_applicable and tol_explicit)
+    return {
+        "series_site_id": series_site,
+        "spec_site_id": spec_site,
+        "site_matched": site_matched,
+        "site_mismatch": site_mismatch,
+        "window_aligned": win_aligned,
+        "spec_applicable": spec_applicable,
+        "tolerance_explicit": tol_explicit,
+        "applicable_tolerance_kwh": spec.get("tolerance_kwh") if tol_applicable else None,
+        "tolerance_source": "meter_spec" if tol_applicable else None,
+        "applicable_spec_expected_channels": (
+            list(spec["expected_channels"])
+            if (spec_applicable and spec.get("expected_channels") is not None)
+            else None
+        ),
+        "applicable_spec_reported_loss_kwh": spec.get("reported_loss_kwh") if spec_applicable else None,
+        "unattributed_spec_loss": bool(spec.get("reported_loss_kwh") is not None and not spec_applicable),
+    }

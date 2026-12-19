@@ -93,7 +93,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.meter-energy-audit/1.2.0/scripts/ingest_telemetry.py",
-      "sha256": "89e14b9dc11f68274733042b2b118b5c2c6330aacdb2de51399c33ca11c11d1c"
+      "sha256": "3599ee938f4ce1f08e37074bfb1efe7bb1f91c434c615f6de36879150b085e4f"
     },
     "licence": "MIT",
     "licence_basis": "bundled domain plugin",

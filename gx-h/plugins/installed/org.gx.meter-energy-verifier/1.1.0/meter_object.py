@@ -42,6 +42,41 @@ def normalize_unit(value: Any) -> tuple[str | None, bool]:
     return value.strip(), True
 
 
+def _resolve_explicit_flag(doc: Mapping[str, Any], *, flag_key: str) -> bool | None:
+    """Validate optional boolean explicitness flag strictly (rejects non-bool such as 'false' or 1)."""
+    if flag_key not in doc or doc[flag_key] is None:
+        return None
+    raw_flag = doc[flag_key]
+    if not isinstance(raw_flag, bool):
+        raise ValueError(f"{flag_key} must be a boolean when provided, got {raw_flag!r}")
+    return raw_flag
+
+
+def _resolve_unit(doc: Mapping[str, Any]) -> tuple[str, bool]:
+    """Idempotent unit resolution: explicitness requires a real valid unit and preserves explicit False."""
+    flag = _resolve_explicit_flag(doc, flag_key="unit_explicit")
+    unit_val, has_valid_unit = normalize_unit(doc.get("unit"))
+    if flag is False:
+        return (unit_val if has_valid_unit else "kWh"), False
+    if not has_valid_unit:
+        return "kWh", False
+    return unit_val, True
+
+
+def _resolve_tolerance(doc: Mapping[str, Any]) -> tuple[float, bool]:
+    """Idempotent tolerance resolution: explicitness requires a real non-negative value and preserves explicit False."""
+    flag = _resolve_explicit_flag(doc, flag_key="tolerance_explicit")
+    raw_tol = doc.get("tolerance_kwh")
+    if raw_tol is None:
+        return 0.05, False
+    tolerance = _finite_number(raw_tol, field="tolerance_kwh")
+    if tolerance < 0.0:
+        raise ValueError("tolerance_kwh must be non-negative")
+    if flag is False:
+        return round(tolerance, 6), False
+    return round(tolerance, 6), True
+
+
 def _finite_number(value: Any, *, field: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{field} must be a finite number, got {value!r}")
@@ -118,8 +153,7 @@ def normalize_raw_telemetry(raw: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         raise ValueError("raw telemetry must be a JSON object")
     site_id = explicit_site_id(raw.get("site_id"))
-    unit_val, unit_explicit = normalize_unit(raw.get("unit"))
-    unit = unit_val if unit_explicit else "kWh"
+    unit, unit_explicit = _resolve_unit(raw)
     conditions = _normalize_conditions(raw.get("conditions"))
     window = normalize_window(raw.get("window"))
     expected_channels = _normalize_expected_channels(raw.get("expected_channels"))
@@ -377,10 +411,10 @@ def parse_telemetry_series(doc: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("telemetry_series must be a JSON object")
     schema_val = doc.get("schema")
     if schema_val == SERIES_SCHEMA_V2 and isinstance(doc.get("intervals"), list):
-        unit_explicit_in = bool(doc.get("unit_explicit")) if "unit_explicit" in doc else (doc.get("unit") is not None)
-        rebuilt = normalize_raw_telemetry({
+        return normalize_raw_telemetry({
             "site_id": doc.get("site_id"),
-            "unit": doc.get("unit") if unit_explicit_in else None,
+            "unit": doc.get("unit"),
+            "unit_explicit": doc.get("unit_explicit"),
             "conditions": doc.get("conditions"),
             "window": doc.get("window"),
             "expected_channels": doc.get("expected_channels"),
@@ -388,10 +422,6 @@ def parse_telemetry_series(doc: Mapping[str, Any]) -> dict[str, Any]:
             "reported_loss_kwh": doc.get("reported_loss_kwh"),
             "intervals": doc.get("intervals"),
         })
-        rebuilt["unit_explicit"] = unit_explicit_in
-        if unit_explicit_in and isinstance(doc.get("unit"), str) and doc["unit"].strip():
-            rebuilt["unit"] = doc["unit"].strip()
-        return rebuilt
     if schema_val == "gx.meter_telemetry_series/1":
         # Legacy v1 summary without intervals/window: parse strictly without fabricating window or coverage.
         subs_in = doc.get("submeter_kwh_by_id")
@@ -444,13 +474,8 @@ def parse_meter_spec(doc: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(doc, Mapping):
         raise ValueError("meter_spec must be a JSON object")
     site_id = explicit_site_id(doc.get("site_id"))
-    tol_explicit = ("tolerance_kwh" in doc and doc.get("tolerance_kwh") is not None)
-    tol_raw = doc.get("tolerance_kwh", 0.05) if tol_explicit else 0.05
-    tolerance = _finite_number(tol_raw, field="tolerance_kwh")
-    if tolerance < 0.0:
-        raise ValueError("tolerance_kwh must be non-negative")
-    unit_val, unit_explicit = normalize_unit(doc.get("unit"))
-    unit = unit_val if unit_explicit else "kWh"
+    tolerance, tol_explicit = _resolve_tolerance(doc)
+    unit, unit_explicit = _resolve_unit(doc)
     window = normalize_window(doc.get("window"))
     expected_channels = _normalize_expected_channels(doc.get("expected_channels"))
     conditions = _normalize_conditions(doc.get("conditions"))
@@ -458,7 +483,7 @@ def parse_meter_spec(doc: Mapping[str, Any]) -> dict[str, Any]:
     rep_loss = round(_finite_number(rep_raw, field="reported_loss_kwh"), 6) if rep_raw is not None else None
     return {
         "site_id": site_id,
-        "tolerance_kwh": round(tolerance, 6),
+        "tolerance_kwh": tolerance,
         "tolerance_explicit": tol_explicit,
         "unit": unit,
         "unit_explicit": unit_explicit,

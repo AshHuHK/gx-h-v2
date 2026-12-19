@@ -358,6 +358,96 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
             self.assertEqual(rcpt_nu_r["overall_scientific_verdict"], "UNASSESSED")
             self.assertEqual(rcpt_nu_r["consumption_eligibility"][0]["eligibility_status"], "INELIGIBLE_UNASSESSED")
 
+            #   (6b) R03 P1 Idempotence of explicitness flags (`parse_meter_spec` & `parse_telemetry_series`)
+            #        and real Job E2E proving serialized `parse_meter_spec(...)` NEVER upgrades missing unit/tolerance!
+            import importlib.util as _ilu_r04
+            _sp_mo = _ilu_r04.spec_from_file_location("_mo_r04_idem", str(METER_READER_PATHS[0]))
+            _mo = _ilu_r04.module_from_spec(_sp_mo); _sp_mo.loader.exec_module(_mo)
+            _clean_ser = _mo.normalize_raw_telemetry(_complete_positive_raw())
+            self.assertEqual(_mo.parse_telemetry_series(_clean_ser), _clean_ser)
+            self.assertTrue(_clean_ser["unit_explicit"])
+
+            # 4-combo parse_meter_spec idempotence matrix + stale True / explicit False / non-bool rejection
+            _spec_both_miss = _complete_positive_spec(); _spec_both_miss.pop("unit"); _spec_both_miss.pop("tolerance_kwh")
+            _spec_unit_miss = _complete_positive_spec(); _spec_unit_miss.pop("unit")
+            _spec_tol_miss = _complete_positive_spec(); _spec_tol_miss.pop("tolerance_kwh")
+            _spec_both_ok = _complete_positive_spec()
+            for _tag, _raw_sp, _exp_u, _exp_t, _exp_app_tol in (
+                ("both_miss", _spec_both_miss, False, False, None),
+                ("unit_miss", _spec_unit_miss, False, True, 0.05),
+                ("tol_miss", _spec_tol_miss, True, False, None),
+                ("both_ok", _spec_both_ok, True, True, 0.05),
+            ):
+                _once = _mo.parse_meter_spec(_raw_sp)
+                _twice = _mo.parse_meter_spec(_once)
+                self.assertEqual(_twice, _once, _tag)
+                self.assertEqual(_once["unit_explicit"], _exp_u, _tag)
+                self.assertEqual(_once["tolerance_explicit"], _exp_t, _tag)
+                self.assertEqual(_mo.spec_applicability(_clean_ser, _once)["applicable_tolerance_kwh"], _exp_app_tol, _tag)
+                self.assertEqual(_mo.spec_applicability(_clean_ser, _twice)["applicable_tolerance_kwh"], _exp_app_tol, _tag)
+
+            # Stale explicit=True with missing/None value NEVER certifies explicitness; explicit=False stays False
+            _sp_stale_true = _complete_positive_spec()
+            _sp_stale_true["unit"] = None; _sp_stale_true["unit_explicit"] = True
+            _sp_stale_true["tolerance_kwh"] = None; _sp_stale_true["tolerance_explicit"] = True
+            _p_st = _mo.parse_meter_spec(_sp_stale_true)
+            self.assertFalse(_p_st["unit_explicit"])
+            self.assertFalse(_p_st["tolerance_explicit"])
+            self.assertEqual(_mo.parse_meter_spec(_p_st), _p_st)
+            _sp_exp_false = _complete_positive_spec()
+            _sp_exp_false["unit_explicit"] = False; _sp_exp_false["tolerance_explicit"] = False
+            _p_ef = _mo.parse_meter_spec(_sp_exp_false)
+            self.assertFalse(_p_ef["unit_explicit"])
+            self.assertFalse(_p_ef["tolerance_explicit"])
+            self.assertEqual(_mo.parse_meter_spec(_p_ef), _p_ef)
+            for _bad_key, _bad_val in (("unit_explicit", "false"), ("tolerance_explicit", "false"), ("unit_explicit", 1)):
+                _bad_sp = dict(_complete_positive_spec(), **{_bad_key: _bad_val})
+                with self.assertRaises(ValueError):
+                    _mo.parse_meter_spec(_bad_sp)
+
+            # parse_telemetry_series idempotence: popped unit / None unit with lingering unit_explicit=True -> False!
+            _ser_pop = dict(_clean_ser); _ser_pop.pop("unit")
+            self.assertTrue(_ser_pop["unit_explicit"])
+            _p_ser_pop = _mo.parse_telemetry_series(_ser_pop)
+            self.assertFalse(_p_ser_pop["unit_explicit"])
+            self.assertEqual(_mo.parse_telemetry_series(_p_ser_pop), _p_ser_pop)
+
+            _ser_none = dict(_clean_ser); _ser_none["unit"] = None
+            _p_ser_none = _mo.parse_telemetry_series(_ser_none)
+            self.assertFalse(_p_ser_none["unit_explicit"])
+            self.assertEqual(_mo.parse_telemetry_series(_p_ser_none), _p_ser_none)
+
+            _ser_false = dict(_clean_ser); _ser_false["unit_explicit"] = False
+            _p_ser_false = _mo.parse_telemetry_series(_ser_false)
+            self.assertFalse(_p_ser_false["unit_explicit"])
+            self.assertEqual(_mo.parse_telemetry_series(_p_ser_false), _p_ser_false)
+
+            with self.assertRaises(ValueError):
+                _mo.parse_telemetry_series(dict(_clean_ser, unit_explicit="false"))
+
+            # Real Job E2E (Case A): serialized parse_meter_spec(...) output saved as meter.spec/1 MUST stay UNASSESSED!
+            _once_both = _mo.parse_meter_spec(_spec_both_miss)
+            _, _, _, bal_ob, rcpt_ob = _run_meter_pair(
+                root, _complete_positive_raw(), _once_both, version=3, run_tag="spec_once_both"
+            )
+            self.assertFalse(bal_ob["spec_unit_explicit"])
+            self.assertIsNone(bal_ob["tolerance_kwh"])
+            self.assertIsNone(bal_ob["tolerance_source"])
+            self.assertEqual(bal_ob["status"], "unassessable_missing_unit")
+            self.assertEqual(rcpt_ob["overall_scientific_verdict"], "UNASSESSED")
+            self.assertEqual(rcpt_ob["consumption_eligibility"][0]["eligibility_status"], "INELIGIBLE_UNASSESSED")
+
+            _once_notol = _mo.parse_meter_spec(_spec_tol_miss)
+            _, _, _, bal_ont, rcpt_ont = _run_meter_pair(
+                root, _complete_positive_raw(), _once_notol, version=3, run_tag="spec_once_notol"
+            )
+            self.assertTrue(bal_ont["spec_unit_explicit"])
+            self.assertIsNone(bal_ont["tolerance_kwh"])
+            self.assertIsNone(bal_ont["tolerance_source"])
+            self.assertEqual(bal_ont["status"], "unassessable_missing_applicable_spec")
+            self.assertEqual(rcpt_ont["overall_scientific_verdict"], "UNASSESSED")
+            self.assertEqual(rcpt_ont["consumption_eligibility"][0]["eligibility_status"], "INELIGIBLE_UNASSESSED")
+
             #   (7) R02 P1-2 Missing entire interval row on explicit cadence_minutes=60 -> UNASSESSED,
             #       while irregular data (cadence_minutes omitted) is NOT forced to fabricate a schedule -> VERIFIED!
             raw_gap = _complete_positive_raw()
@@ -575,6 +665,11 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
             series_r_doc = mo.normalize_raw_telemetry(_complete_positive_raw("site-R", "2026-12-01"))
             f_typed_series_r = _write_json(root / "typed_series_r.json", series_r_doc)
             f_untyped_series_r = _write_json(root / "untyped_series_r.json", series_r_doc)
+            series_r_no_unit = dict(series_r_doc)
+            series_r_no_unit.pop("unit")
+            assert series_r_no_unit.get("unit_explicit") is True
+            f_typed_series_r_nu = _write_json(root / "typed_series_r_no_unit.json", series_r_no_unit)
+            f_untyped_series_r_nu = _write_json(root / "untyped_series_r_no_unit.json", series_r_no_unit)
 
             def _wait_all_nodes(study, expected_count: int) -> list[dict]:
                 deadline = time.monotonic() + 45
@@ -703,7 +798,7 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
                     self._started_run_id = None
 
                 def _start_goal(self):
-                    run_budget = {"job_submissions": 20, "worker_tasks": 48, "cpu_seconds": 1200,
+                    run_budget = {"job_submissions": 30, "worker_tasks": 48, "cpu_seconds": 2400,
                                   "api_calls": 48, "tokens": 120000, "gpu_jobs": 0, "gpu_minutes": 0, "wall_hours": 2}
                     ws_budget = {"job_submissions": 60, "worker_tasks": 120, "cpu_seconds": 3600,
                                  "api_calls": 120, "tokens": 300000, "gpu_jobs": 0, "gpu_minutes": 0, "wall_hours": 4}
@@ -755,6 +850,8 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
                         {"role": "spec_r", "path": str(f_spec_r), "media_type": "application/json", "object_type": "meter.spec/1"},
                         {"role": "typed_series_r", "path": str(f_typed_series_r), "media_type": "application/json", "object_type": "meter.time_series/1"},
                         {"role": "untyped_series_r", "path": str(f_untyped_series_r), "media_type": "application/json"},
+                        {"role": "typed_series_r_no_unit", "path": str(f_typed_series_r_nu), "media_type": "application/json", "object_type": "meter.time_series/1"},
+                        {"role": "untyped_series_r_no_unit", "path": str(f_untyped_series_r_nu), "media_type": "application/json"},
                     ],
                 },
             ) as s2:
@@ -885,7 +982,77 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
                 self.assertEqual([e["ref"] for e in env_xf.input_edges], [mats2["raw_r"]])
                 self.assertTrue(any(c.get("job_id") == r2_all[3]["job_id"] for c in env_xf.consumers))
 
-                # (C) Wrong-type run_input (meter.raw_telemetry/1) -> SchemaInvalid with expected/actual object_type
+                # (C) R03 P1 Part B: Missing `unit` with lingering `unit_explicit=True` across derived_transform,
+                #     typed run_input, and untyped run_input instantiated via formal `gx_instantiate_recipe`
+                #     MUST settle as `unassessable_missing_unit` -> UNASSESSED / INELIGIBLE_UNASSESSED!
+                lead2c = s2.next_actor("run")
+                xf_nu_res = s2.call(lead2c, "gx_python_transform", {
+                    "inputs": [mats2["raw_r"]],
+                    "input_roles": {"raw": mats2["raw_r"]},
+                    "code": (
+                        "import json\n"
+                        "from gx_meter_entity import meter_object\n"
+                        "raw = json.load(open(INPUT_BY_ROLE['raw']['path']))\n"
+                        "series = meter_object.normalize_raw_telemetry(raw)\n"
+                        "series.pop('unit')\n"
+                        "assert series.get('unit_explicit') is True\n"
+                        "json.dump(series, open(OUTPUT_PATH, 'w'), indent=2, sort_keys=True)\n"
+                    ),
+                    "output_filename": "series_r_no_unit_from_pack.json",
+                    "output_object_type": "meter.time_series/1",
+                }, "xf-pack-r2-nounit")
+                xf_nu_ref = xf_nu_res["artifact_ref"]
+
+                inst_xf_nu = s2.call(lead2c, "gx_instantiate_recipe", {
+                    "recipe": single_card["reference"], "digest": single_card["digest"],
+                    "branch": "local:r_xf_nu", "prefix": "rxfnu",
+                    "inputs": {"telemetry_series": xf_nu_ref, "meter_spec": mats2["spec_r"]},
+                }, "inst-xf-nu")
+                inst_tin_nu = s2.call(lead2c, "gx_instantiate_recipe", {
+                    "recipe": single_card["reference"], "digest": single_card["digest"],
+                    "branch": "local:r_tin_nu", "prefix": "rtinnu",
+                    "inputs": {"telemetry_series": mats2["typed_series_r_no_unit"], "meter_spec": mats2["spec_r"]},
+                }, "inst-tin-nu")
+                inst_u_nu = s2.call(lead2c, "gx_instantiate_recipe", {
+                    "recipe": single_card["reference"], "digest": single_card["digest"],
+                    "branch": "local:r_u_nu", "prefix": "runu",
+                    "inputs": {"telemetry_series": mats2["untyped_series_r_no_unit"], "meter_spec": mats2["spec_r"]},
+                }, "inst-u-nu")
+                dec_3nu = s2.call(lead2c, "gx_decide_revision", {"decision": {
+                    "mode": "amend", "rationale": "Verify missing-unit series with stale unit_explicit=True stays UNASSESSED across all 3 Run-2 sources.",
+                    "evidence_refs": [mats2["spec_r"], xf_nu_ref, mats2["typed_series_r_no_unit"], mats2["untyped_series_r_no_unit"]],
+                    "ops": [
+                        {"op": "open_branch", "branch": "local:r_xf_nu", "hypothesis": "Missing-unit derived_transform",
+                         "budget_limits": {"job_submissions": 2, "cpu_seconds": 120}},
+                        *inst_xf_nu["ops"],
+                        {"op": "open_branch", "branch": "local:r_tin_nu", "hypothesis": "Missing-unit typed run_input",
+                         "budget_limits": {"job_submissions": 2, "cpu_seconds": 120}},
+                        *inst_tin_nu["ops"],
+                        {"op": "open_branch", "branch": "local:r_u_nu", "hypothesis": "Missing-unit untyped run_input",
+                         "budget_limits": {"job_submissions": 2, "cpu_seconds": 120}},
+                        *inst_u_nu["ops"],
+                    ],
+                }}, "dec-r-3nu")
+                self.assertEqual(dec_3nu.get("task_status"), "ACCEPTED", dec_3nu)
+                r2_with_nu = _wait_all_nodes(s2, 9)
+                art_svc2 = ArtifactService(s2.conn)
+                for row_nu, src_label in zip(
+                    r2_with_nu[6:9],
+                    ("derived_transform_no_unit", "typed_run_input_no_unit", "untyped_run_input_no_unit"),
+                ):
+                    self.assertIn(row_nu["status"], ("SUCCEEDED", "REUSED"), (src_label, row_nu))
+                    bal_nu_doc = art_svc2.read_json(row_nu["result_ref"])
+                    rcpt_nu_doc = _rcpt_for(row_nu["job_id"])
+                    self.assertFalse(bal_nu_doc["unit_explicit"], (src_label, bal_nu_doc))
+                    self.assertEqual(bal_nu_doc["status"], "unassessable_missing_unit", (src_label, bal_nu_doc))
+                    self.assertEqual(rcpt_nu_doc["overall_scientific_verdict"], "UNASSESSED", (src_label, rcpt_nu_doc))
+                    self.assertEqual(
+                        rcpt_nu_doc["consumption_eligibility"][0]["eligibility_status"],
+                        "INELIGIBLE_UNASSESSED",
+                        (src_label, rcpt_nu_doc),
+                    )
+
+                # (D) Wrong-type run_input (meter.raw_telemetry/1) -> SchemaInvalid with expected/actual object_type
                 with self.assertRaises(SchemaInvalid) as cm_bad:
                     v6_recipes.instantiate(s2.conn, s2.run_id, {
                         "recipe": single_card["reference"], "digest": single_card["digest"],

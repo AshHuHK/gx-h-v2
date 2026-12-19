@@ -63,14 +63,14 @@
         },
         "verifier": {
           "id": "org.gx.meter_energy.conservation_verifier/2",
-          "digest": "fbfffe4eaede682acfd9ced9b98f8d1847b04096fe0fb5af8d1d81be707b54f8"
+          "digest": "32e0d9a72fe76f2dc85fe53828f3f726cc64f11fffdbe6691c23c05170253b63"
         },
         "parameter_specs": {}
       }
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.meter-energy-audit/1.2.0/scripts/evaluate_balance.py",
-      "sha256": "fa7052d4dcee425803f1032e562636a2ea63450ef2169251e53e7003479d2306"
+      "sha256": "3f911dcb055ab6c6f28aa508edf4e97527a08ea5a8a28c2042efc08dd2fd46a2"
     },
     "licence": "MIT",
     "licence_basis": "bundled domain plugin",

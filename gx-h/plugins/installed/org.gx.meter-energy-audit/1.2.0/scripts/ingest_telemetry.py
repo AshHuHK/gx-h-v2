@@ -8,7 +8,7 @@ import pathlib
 import sys
 from typing import Any
 
-EXPECTED_READER_SHA256 = "afed82b8b9b4697264b999159f4f9457fc1d69fa6f609cc74016674135e7acc6"
+EXPECTED_READER_SHA256 = "30cdcff0724dae8eee922ca8933a5ed1b028fc06c59107b392d64199c064cd49"
 
 
 def _load_verified_reader() -> Any:

@@ -288,6 +288,8 @@ def select_materials(
                 or ref in anchors and proofs[anchors[ref]][ref] != material["sha256"]):
             raise StaleRevision("The bytes behind a delegated material changed")
         materials.append(material)
+    from ..artifacts.service import attach_authorized_object_types
+    materials = attach_authorized_object_types(conn, task["run_id"], materials)
     if partials:
         from . import v62_reports
         granted = {item["artifact_ref"] for item in materials}

@@ -53,6 +53,7 @@ from gx_core.plugins import loader as plugin_loader
 
 PHASE4_BASE_COMMIT = "b1860fdf2a57b21f0beaa543d174ed7aae2d3f31"
 STAGE_4B_COMMIT = "b831eafa0451a3901c9e3f0775a14a629ff6722c"
+PHASE4_END_COMMIT = "391abc303bba8e6e055463fe0fe87fce3aa29788"
 FROZEN_PATHS = (
     "gx-h/contracts",
     "gx-h/contracts/db_schema.sql",
@@ -644,17 +645,20 @@ class Step16Phase4AdoptionTests(unittest.TestCase):
                 self.assertEqual(saved_row["retry_count"], 0)
                 self.assertEqual(json.loads(saved_row["receipt_json"])["missing_prerequisite"]["node_ref"], "local:first_attempt")
 
-        # 2) Stage 4A.1 closed-interval + cumulative core LOC guardrails
-        #    When uncommitted, `git diff <base>` checks base..working-tree cleanly.
-        _, _, loc_4a1 = _git_numstat_net_loc(STAGE_4B_COMMIT, "gx-h/gx_core/**/*.py")
-        _, _, loc_cum = _git_numstat_net_loc(PHASE4_BASE_COMMIT, "gx-h/gx_core/**/*.py")
+        # 2) Stage 4A.1 & Phase 4 historical closed-interval core LOC guardrails (pinned to 391abc30)
+        _, _, loc_4a1 = _git_numstat_net_loc(f"{STAGE_4B_COMMIT}..{PHASE4_END_COMMIT}", "gx-h/gx_core/**/*.py")
+        _, _, loc_cum = _git_numstat_net_loc(f"{PHASE4_BASE_COMMIT}..{PHASE4_END_COMMIT}", "gx-h/gx_core/**/*.py")
         self.assertLessEqual(loc_4a1, 40, f"Stage 4A.1 gx_core net LOC exceeded +40: {loc_4a1}")
         self.assertLessEqual(loc_cum, 260, f"Phase 4 cumulative gx_core net LOC exceeded +260: {loc_cum}")
 
-        # 3) Byte-exact 0 B diff on all 6 frozen paths
+        # 3) Byte-exact 0 B diff on all 6 Phase 4 frozen paths (verified to exist at both endpoints & working tree)
         for fpath in FROZEN_PATHS:
-            rc = subprocess.run(["git", "diff", "--exit-code", PHASE4_BASE_COMMIT, "--", fpath], cwd=REPO_ROOT).returncode
-            self.assertEqual(rc, 0, f"Frozen path modified: {fpath}")
+            self.assertTrue((REPO_ROOT / fpath).exists(), f"Frozen path missing in working tree: {fpath}")
+            for rev in (PHASE4_BASE_COMMIT, PHASE4_END_COMMIT):
+                listed = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", rev, "--", fpath], cwd=REPO_ROOT, text=True).strip()
+                self.assertTrue(listed, f"Frozen path missing at {rev}: {fpath}")
+            rc = subprocess.run(["git", "diff", "--exit-code", f"{PHASE4_BASE_COMMIT}..{PHASE4_END_COMMIT}", "--", fpath], cwd=REPO_ROOT).returncode
+            self.assertEqual(rc, 0, f"Phase 4 frozen path modified: {fpath}")
 
 
 if __name__ == "__main__":

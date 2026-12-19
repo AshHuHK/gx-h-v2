@@ -71,6 +71,11 @@ def freeze_files(directory, options):
             raise SchemaInvalid("The selected material role must be text")
         if "media_type" in item:
             entry["media_type"] = item["media_type"]
+        if item.get("object_type") is not None:
+            from ..capabilities import contract as capability_contract
+            entry["object_type"] = capability_contract.validate_object_type(
+                item["object_type"], where="input_files.object_type"
+            )
         prepared.append({**entry, "role": role})
     return {**options, "input_files": prepared}
 

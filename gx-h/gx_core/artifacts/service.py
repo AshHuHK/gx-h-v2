@@ -1049,6 +1049,8 @@ class ArtifactService:
     def describe(self, artifact_ref: str) -> dict[str, Any]:
         """The artifact's record, without touching its bytes."""
         row = self._row(artifact_ref)
+        from ..capabilities import contract as capability_contract
+        ot = (store.loads(row, "provenance_json", {}) or {}).get("object_type")
         return {
             "artifact_ref": artifact_ref, "run_id": row["run_id"], "path_id": row["path_id"],
             "task_id": row["task_id"], "job_id": row["job_id"], "kind": row["kind"],
@@ -1056,6 +1058,7 @@ class ArtifactService:
             "media_type": row["media_type"], "bytes": int(row["bytes"]),
             "sha256": row["sha256"], "origin": row["origin"], "put_by": row["put_by"],
             "created_at": row["created_at"],
+            **({"object_type": ot} if isinstance(ot, str) and capability_contract.OBJECT_TYPE_RE.fullmatch(ot) else {}),
         }
 
     def materialize(self, artifact_ref: str, *, workspace: Path | None = None) -> Path:
@@ -1539,4 +1542,46 @@ class ArtifactService:
         ]
 
 
-__all__ = ["ArtifactService", "PublishedArtifact", "STAGING_DIRNAME", "GxError"]
+def object_types_for_refs(
+    conn: sqlite3.Connection, run_id: str, refs: Sequence[str], *, exclude_derived: bool = False,
+) -> dict[str, str]:
+    """Batch-read validated provenance object_type for authorized refs of one Run."""
+    uniq = list(dict.fromkeys(r for r in refs if isinstance(r, str) and r))
+    if not uniq:
+        return {}
+    from ..capabilities import contract as capability_contract
+    marks = ",".join("?" for _ in uniq)
+    excl_sql = ""
+    if exclude_derived:
+        excl_sql = " AND a.kind!='derived_transform'"
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_derived_transforms'").fetchone():
+            excl_sql += " AND NOT EXISTS (SELECT 1 FROM p0_derived_transforms t WHERE t.run_id=a.run_id AND t.artifact_ref=a.artifact_ref)"
+    rows = conn.execute(
+        f"SELECT a.artifact_ref, json_extract(a.provenance_json,'$.object_type') AS ot "
+        f"FROM artifacts a WHERE a.run_id=? AND a.artifact_ref IN ({marks}){excl_sql}",
+        (run_id, *uniq),
+    )
+    return {r["artifact_ref"]: r["ot"] for r in rows if isinstance(r["ot"], str) and capability_contract.OBJECT_TYPE_RE.fullmatch(r["ot"])}
+
+
+def attach_authorized_object_types(
+    conn: sqlite3.Connection, run_id: str, items: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Project verified non-derived object_type onto material dicts and strip unverified/metadata leaks."""
+    refs = [m["artifact_ref"] for m in items if isinstance(m, dict) and isinstance(m.get("artifact_ref"), str)]
+    attested = object_types_for_refs(conn, run_id, refs, exclude_derived=True)
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        clean = {k: v for k, v in item.items() if k != "object_type"}
+        if isinstance(clean.get("metadata"), dict) and "object_type" in clean["metadata"]:
+            clean["metadata"] = {k: v for k, v in clean["metadata"].items() if k != "object_type"}
+        if isinstance(ref := clean.get("artifact_ref"), str) and ref in attested:
+            clean["object_type"] = attested[ref]
+        out.append(clean)
+    return out
+
+
+__all__ = ["ArtifactService", "PublishedArtifact", "STAGING_DIRNAME", "GxError",
+           "object_types_for_refs", "attach_authorized_object_types"]

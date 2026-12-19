@@ -17,7 +17,8 @@ GRANTED = "v621.module.material_granted"
 
 def _material(row):
     record = store.loads(row, "payload_json")
-    return {k: record[k] for k in ("artifact_ref", "sha256", "name", "role")}
+    return {k: record[k] for k in ("artifact_ref", "sha256", "name", "role")
+            if k in record} | ({"object_type": record["object_type"]} if record.get("object_type") else {})
 
 
 def for_lead(conn, run_id, goal_version, cursor):
@@ -57,10 +58,10 @@ def _bytes(path):
 
 
 def assign(conn, run_id, *, after_decision, source, path, sha256, role, metadata_path, actor,
-           module_instance=None, media_type="application/octet-stream"):
+           module_instance=None, media_type="application/octet-stream", object_type=None):
     """Register bytes, acquisition, and the exact recipient grant in one operator transaction."""
     item = dict(source=source, path=path, sha256=sha256, role=role, metadata_path=metadata_path,
-                module_instance=module_instance, media_type=media_type)
+                module_instance=module_instance, media_type=media_type, object_type=object_type)
     prepared = _prepare(conn, run_id, after_decision=after_decision, **item)
     return _assign(conn, run_id, after_decision=after_decision, actor=actor, **prepared)
 
@@ -73,7 +74,8 @@ def assign_group(conn, run_id, *, after_decision, actor, items, comparison_id=No
 
 
 def _prepare(conn, run_id, *, after_decision, source, path, sha256, role, metadata_path,
-             module_instance=None, media_type="application/octet-stream"):
+             module_instance=None, media_type="application/octet-stream", object_type=None):
+    from ..capabilities import contract as capability_contract
     from . import v621_policy, v622_sources, v62b_handoff
     if not v621_policy.enabled(conn, run_id):
         raise ScopeDenied("This Goal uses an earlier scientific evidence policy")
@@ -81,22 +83,26 @@ def _prepare(conn, run_id, *, after_decision, source, path, sha256, role, metada
         raise SchemaInvalid("Supply a material role, media type, source and accepted decision")
     if role in v62b_handoff._GX_RESULT_ROLES:
         raise SchemaInvalid("A supplied material needs an original input role")
+    if object_type is not None:
+        object_type = capability_contract.validate_object_type(object_type, where="object_type")
     raw = _bytes(path)
     if hashlib.sha256(raw).hexdigest() != sha256:
         raise SchemaInvalid("Assigned material differs from the supplied SHA-256")
     metadata = json.loads(_bytes(metadata_path))
     identity = v622_sources.prepare(conn, run_id, source, metadata, sha256, media_type, raw=raw)
     return dict(source=source, name=Path(path).name, sha256=sha256, role=role, module_instance=module_instance,
-                media_type=media_type, raw=raw, metadata=metadata, identity=identity)
+                media_type=media_type, raw=raw, metadata=metadata, identity=identity, object_type=object_type)
 
 
 def _assign(conn, run_id, *, after_decision, actor, source, name, sha256, role, module_instance,
-            media_type, raw, metadata, identity, comparison_id=None):
+            media_type, raw, metadata, identity, comparison_id=None, object_type=None):
     from . import v62_catalog
 
     key = "v621.assign:" + ids.sha256_of_obj([run_id, source])
     request = dict(decision_ref=after_decision, source=source, sha256=sha256, role=role, name=name,
                    acquisition=metadata, module_instance_id=module_instance, media_type=media_type)
+    if object_type is not None:
+        request["object_type"] = object_type
     if comparison_id:
         request["comparison_id"] = comparison_id
     with store.transaction(conn, transaction_owner="ScientificLead", operation="assign_material", run_id=run_id):
@@ -125,14 +131,15 @@ def _assign(conn, run_id, *, after_decision, actor, source, name, sha256, role, 
             if decl.get("published_inputs_only") or ("*" not in decl["input_roles"] and role not in decl["input_roles"]):
                 raise ScopeDenied("The delegated module cannot receive this original material role")
         assets = ArtifactService(conn)
+        ot_extra = {"object_type": object_type} if object_type is not None else {}
         original = assets.publish_bytes(namespace=run_id + "/assignments", rel_path=ids.sha256_of_obj([source, sha256]),
             kind=service.INPUT_KIND, data=raw, run_id=run_id, media_type=media_type, expected_sha256=sha256,
-            origin="INGEST", actor=actor, provenance={"role": role, "name": name, "source": source},
+            origin="INGEST", actor=actor, provenance={"role": role, "name": name, "source": source, **ot_extra},
             evidence_origin={"kind": "PRIMARY_ACQUIRED", "history_complete": True})
         assets.discard_on_rollback(original)
         observation = v6_goal.record_observation(conn, run_id, original.artifact_ref, source=source,
                                                   acquisition=metadata, prepared_identity=identity)
-        material = dict(artifact_ref=original.artifact_ref, sha256=sha256, name=name, role=role)
+        material = dict(artifact_ref=original.artifact_ref, sha256=sha256, name=name, role=role, **ot_extra)
         detail = dict(**material, source=source, goal_version=goal["goal_version"], decision_ref=after_decision,
                       acquisition_event_id=observation["event_id"])
         assignment = store.append_event(conn, run_id=run_id, kind=ASSIGNED, actor=actor, subject_kind="artifact",

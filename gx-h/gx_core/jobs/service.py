@@ -1993,16 +1993,21 @@ class JobService:
         sci_receipt_doc: dict[str, Any] | None = None
         try:
             if to_state == SUCCEEDED:
+                from ..capabilities import contract as capability_contract
+                out_object_types = capability_contract.manifest_output_object_types(bundle["manifest"])
                 runner_hashes = {f["path"]: f.get("sha256") for f in outcome.get("files", ()) if "path" in f}
                 staged_files_map: dict[str, tuple[Path, str]] = {}
                 staged_docs_map: dict[str, Mapping[str, Any]] = {}
                 for item in raw_outputs:
+                    raw_prov = {"output_name": item["name"], "job_id": job_id}
+                    if item["name"] in out_object_types:
+                        raw_prov["object_type"] = out_object_types[item["name"]]
                     prep = self.artifacts.stage_file(
                         namespace=namespace,
                         rel_path=item["rel_path"],
                         kind=item["artifact_kind"],
                         source_path=Path(item["path"]),
-                        provenance={"output_name": item["name"], "job_id": job_id},
+                        provenance=raw_prov,
                         media_type=item.get("media_type"),
                         **common,
                     )
@@ -2013,15 +2018,18 @@ class JobService:
                     staged_bindings[item["name"]] = entry
                     staged_files_map[item["name"]] = (prep.staged_path, prep.sha256)
                 for name, (kind, document) in documents_out.items():
+                    doc_prov = {"output_name": name, "job_id": job_id,
+                                "capability_version": intent.get("capability_version"),
+                                "manifest_sha256": intent.get("manifest_sha256")}
+                    if name in out_object_types:
+                        doc_prov["object_type"] = out_object_types[name]
                     prep = self.artifacts.stage_bytes(
                         namespace=namespace,
                         rel_path=f"{name}.json",
                         kind=kind,
                         data=ids.canonical_json(document),
                         media_type="application/json",
-                        provenance={"output_name": name, "job_id": job_id,
-                                    "capability_version": intent.get("capability_version"),
-                                    "manifest_sha256": intent.get("manifest_sha256")},
+                        provenance=doc_prov,
                         **common,
                     )
                     all_prepared.append(prep)

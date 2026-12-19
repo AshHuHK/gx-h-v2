@@ -78,17 +78,20 @@ def pending_reads(conn, run_id, thread_id, *, pool_id=None):
 
 
 def _is_json_read_view(body):
-    return isinstance(body, dict) and body.get("schema") in ("gx.artifact.json_index/1", "gx.artifact.json_projection/1")
+    from . import evidence_delivery
+    return isinstance(body, dict) and body.get("schema") in evidence_delivery.JSON_READ_VIEW_SCHEMAS
 
 
 def _pending_analytical_reads(conn, run_id, thread_id):
     """Only unresolved analytical reads need official item-history reconciliation."""
-    from . import v62_reports
-    correction_turns = {r[0] for r in conn.execute("""SELECT c.turn_id FROM p0_root_calls c
+    from . import evidence_delivery, v62_reports
+    views = evidence_delivery.JSON_READ_VIEW_SCHEMAS
+    marks = ",".join("?" for _ in views)
+    correction_turns = {r[0] for r in conn.execute(f"""SELECT c.turn_id FROM p0_root_calls c
         JOIN p0_v6_native_calls n USING(thread_id,turn_id,call_id)
         JOIN artifacts a ON a.artifact_ref=json_extract(n.request_json,'$.arguments.ref')
         WHERE n.thread_id=? AND a.run_id=? AND json_extract(n.request_json,'$.tool')='gx_read_artifact'
-        AND coalesce(json_extract(c.result_json,'$.schema'),'') NOT IN ('gx.artifact.json_index/1','gx.artifact.json_projection/1')
+        AND coalesce(json_extract(c.result_json,'$.schema'),'') NOT IN ({marks})
         AND (a.kind='counterevidence_flag'
           OR (a.kind IN ('research_brief','module_report_bundle')
               AND json_extract(c.result_json,'$.sha256')=a.sha256
@@ -100,13 +103,13 @@ def _pending_analytical_reads(conn, run_id, thread_id):
                WHERE json_extract(value,'$.kind')='counterevidence')))
         AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id=a.run_id AND e.actor=n.thread_id AND e.kind IN (?,?)
              AND json_extract(e.payload_json,'$.receipt')=n.call_id)""",
-        (thread_id, run_id, v62_reports.COUNTEREVIDENCE_RECEIVED, v62_reports.COUNTEREVIDENCE_PAGE))}
+        (thread_id, run_id, *views, v62_reports.COUNTEREVIDENCE_RECEIVED, v62_reports.COUNTEREVIDENCE_PAGE))}
     if not v621_policy.live_science(conn, run_id):
         return correction_turns
-    rows = conn.execute("""SELECT c.turn_id FROM p0_v6_native_calls n JOIN p0_root_calls c
+    rows = conn.execute(f"""SELECT c.turn_id FROM p0_v6_native_calls n JOIN p0_root_calls c
         USING(thread_id,turn_id,call_id) JOIN artifacts a ON a.artifact_ref=json_extract(n.request_json,'$.arguments.ref')
         WHERE n.thread_id=? AND a.run_id=? AND json_extract(n.request_json,'$.tool')='gx_read_artifact'
-        AND coalesce(json_extract(c.result_json,'$.schema'),'') NOT IN ('gx.artifact.json_index/1','gx.artifact.json_projection/1')
+        AND coalesce(json_extract(c.result_json,'$.schema'),'') NOT IN ({marks})
         AND length(CAST(c.result_json AS BLOB))<=? AND (
           (json_extract(n.request_json,'$.arguments.endpoint_offset') IS NOT NULL
             AND json_array_length(c.result_json,'$.endpoint_rows')>0) OR
@@ -115,7 +118,7 @@ def _pending_analytical_reads(conn, run_id, thread_id):
               key IN ('endpoint_rows','verified_metrics') AND type='array' AND json_array_length(value)>0)))
         AND NOT EXISTS(SELECT 1 FROM events e WHERE e.run_id=a.run_id AND e.actor=n.thread_id
           AND e.kind=? AND json_extract(e.payload_json,'$.receipt')=n.call_id)""",
-        (thread_id, run_id, endpoints.PAGE_BYTES*2, EVENT))
+        (thread_id, run_id, *views, endpoints.PAGE_BYTES*2, EVENT))
     return correction_turns | {r[0] for r in rows}
 
 

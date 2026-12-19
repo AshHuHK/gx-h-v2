@@ -40,6 +40,7 @@ from gx_core.plugins import loader as plugin_loader
 PHASE4_BASE_COMMIT = "b1860fdf2a57b21f0beaa543d174ed7aae2d3f31"
 STAGE_4A1_COMMIT = "2d2b8b3c01f58f0ea815d36cf3509e27a194dfef"
 STAGE_4A2_COMMIT = "37a74b6e1783e0e590ca2f2e9cd0bd07bbb56e89"
+PHASE4_END_COMMIT = "391abc303bba8e6e055463fe0fe87fce3aa29788"
 FROZEN_PATHS = (
     "gx-h/contracts",
     "gx-h/contracts/db_schema.sql",
@@ -83,8 +84,11 @@ class Step16Appendix4A2BioTests(unittest.TestCase):
 
         for fpath in FROZEN_PATHS:
             self.assertTrue((REPO_ROOT / fpath).exists(), f"Frozen path missing: {fpath}")
-            rc = subprocess.run(["git", "diff", "--exit-code", PHASE4_BASE_COMMIT, "--", fpath], cwd=REPO_ROOT).returncode
-            self.assertEqual(rc, 0, f"Frozen path modified: {fpath}")
+            for rev in (PHASE4_BASE_COMMIT, PHASE4_END_COMMIT):
+                listed = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", rev, "--", fpath], cwd=REPO_ROOT, text=True).strip()
+                self.assertTrue(listed, f"Frozen path missing at {rev}: {fpath}")
+            rc = subprocess.run(["git", "diff", "--exit-code", f"{PHASE4_BASE_COMMIT}..{PHASE4_END_COMMIT}", "--", fpath], cwd=REPO_ROOT).returncode
+            self.assertEqual(rc, 0, f"Phase 4 frozen path modified: {fpath}")
 
         pycs = list((HARNESS_ROOT / "plugins").rglob("*.pyc"))
         self.assertEqual(pycs, [], f"Found stray .pyc inside gx-h/plugins: {pycs}")

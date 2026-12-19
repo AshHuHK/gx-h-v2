@@ -108,7 +108,12 @@ class DiscoveryFamilyRoutingTests(unittest.TestCase):
         with self.assertRaises(SchemaInvalid) as cm_extra:
             v62_catalog.query(conn, run_id, brief, {"kind": "all", "undeclared_extra": "x"})
         self.assertEqual(cm_extra.exception.details.get("field"), "undeclared_extra")
-        self.assertIn("allowed_keys", cm_extra.exception.details)
+        allowed = cm_extra.exception.details.get("allowed_keys")
+        self.assertIsInstance(allowed, list)
+        self.assertTrue(allowed)
+        self.assertIn("kind", allowed)
+        self.assertIn("query", allowed)
+        self.assertNotIn("undeclared_extra", allowed)
 
     def test_03_broad_queries_return_compact_family_representatives_and_complete_pagination(self):
         conn, run_id, brief, _ = self._open_gabarap_run()

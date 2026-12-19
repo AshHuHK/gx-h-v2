@@ -70,7 +70,8 @@ def export_draft(conn, source_run_id: str, artifact_ref: str, *, draft_id: str |
     run, gver, cev, rec, _ = _verified_source(conn, source_run_id, artifact_ref)
     art = conn.execute("SELECT provenance_json FROM artifacts WHERE run_id=? AND artifact_ref=?", (source_run_id, artifact_ref)).fetchone()
     prov, parents = (json.loads(art[0]) if (art and art[0]) else {}), list(rec["parent_artifact_refs"])
-    ots = {r[0]: r[1] for r in conn.execute(f"SELECT artifact_ref, json_extract(provenance_json,'$.object_type') FROM artifacts WHERE run_id=? AND artifact_ref IN ({','.join('?' for _ in parents)})", (source_run_id, *parents)) if isinstance(r[1], str) and r[1]}
+    from ..artifacts.service import object_types_for_refs
+    ots = object_types_for_refs(conn, source_run_id, parents)
     body = {"schema": SCHEMA, "draft_id": draft_id or rec["transform_id"], "source_project": run["project_ref"], "source_run_id": source_run_id, "source_goal_version": gver, "source_closed_event": cev, "source_transform_id": rec["transform_id"], "source_artifact_ref": artifact_ref, "script_sha256": rec["script_sha256"], "declared_input_slots": [{"roles": sorted(role for role, rs in (prov.get("input_roles") or {}).items() if isinstance(rs, dict) and rs.get("index") == i), "object_type": ots.get(r)} for i, r in enumerate(parents)], "output_filename": rec["output_filename"], "media_type": rec["media_type"], **{k: prov[pk] for k, pk in (("output_object_type", "object_type"), ("description", "description")) if prov.get(pk)}}
     body["source_identity_sha256"] = source_identity(body)
     return validate_draft({**body, "draft_sha256": ids.sha256_of_obj(body)})

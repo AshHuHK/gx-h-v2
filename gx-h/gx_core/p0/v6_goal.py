@@ -62,7 +62,7 @@ def short_consultation_guidance(*, use_native_subagent: bool, can_open_module: b
     return ""
 
 
-MATERIAL_INPUT_FIELDS = frozenset({"path", "role", "sha256", "acquisition", "media_type"})
+MATERIAL_INPUT_FIELDS = frozenset({"path", "role", "sha256", "acquisition", "media_type", "object_type"})
 _DISCOVERY_RANKING_MODES = frozenset({"legacy", "a2"})
 _DISCOVERY_LAYOUT_MODES = frozenset({"legacy", "a3"})
 
@@ -135,8 +135,15 @@ def cli_spec(args):
             or not isinstance(entry.get("path"), str)
             or set(entry) - MATERIAL_INPUT_FIELDS
         ):
-            raise SchemaInvalid("A material is {path, role?, sha256?, acquisition?, media_type?}")
+            raise SchemaInvalid("A material is {path, role?, sha256?, acquisition?, media_type?, object_type?}")
         material = dict(entry)
+        if material.get("object_type") is not None:
+            from ..capabilities import contract as capability_contract
+            material["object_type"] = capability_contract.validate_object_type(
+                material["object_type"], where=f"input_files[{len(prepared)}].object_type"
+            )
+        elif "object_type" in material:
+            material.pop("object_type")
         if "acquisition" in material:
             descriptor = material.pop("acquisition")
             if getattr(args, "command", None) != "research" or not isinstance(descriptor, str) or not descriptor:
@@ -222,8 +229,10 @@ def start(conn, spec, *, run_key, current):
                 raise VersionImmutable(f"This run key already fixed its {mode_label}")
             if mode_key in spec and spec[mode_key] != prior["inputs"].get(mode_key, "legacy"):
                 raise VersionImmutable(f"This run key already fixed its {mode_label}")
-        if any(a["sha256"] != b["sha256"] for a, b in zip(files, prior["files"])):
+        if len(files) != len(prior["files"]) or any(a["sha256"] != b["sha256"] for a, b in zip(files, prior["files"])):
             raise VersionImmutable("This run key granted different material bytes; supply a new run key")
+        if any(a.get("object_type") != b.get("object_type") for a, b in zip(files, prior["files"])):
+            raise VersionImmutable("This run key already fixed its material object_type declarations")
         return snapshot(conn, current["run_id"])
 
     if spec.get("predecessor"):
@@ -995,6 +1004,7 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
         {
             "name": Path(f["path"]).name,
             **{k: f.get(k) for k in ("artifact_ref", "sha256", "role")},
+            **({"object_type": f["object_type"]} if f.get("object_type") else {}),
             "read_with": v62_sources.material_read_tool(Path(f["path"]).name, origin=f.get("origin")),
         }
         for f in data["files"]
@@ -1008,6 +1018,8 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                     "read_with": v62_sources.material_read_tool(assigned.get("name"), origin=assigned.get("origin")),
                 }
             files.append(assigned)
+    from ..artifacts.service import attach_authorized_object_types
+    files = attach_authorized_object_types(conn, rid, files)
     observations = []
     specs = pi_materials.specifications(conn, rid, goal["goal_version"], "run", cursor=cursor)
     refs = [item["artifact_ref"] for item in (*files, *specs)]

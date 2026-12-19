@@ -460,6 +460,11 @@ def _check_input_files(entries: Sequence[Any]) -> list[dict[str, Any]]:
         item = {"path": str(path), "sha256": observed, "bytes": path.stat().st_size, "role": entry.get("role")}
         if isinstance(entry.get("media_type"), str) and entry["media_type"]:
             item["media_type"] = entry["media_type"]
+        if entry.get("object_type") is not None:
+            from ..capabilities import contract as capability_contract
+            item["object_type"] = capability_contract.validate_object_type(
+                entry["object_type"], where=f"input_files[{index}].object_type"
+            )
         checked.append(item)
     return checked
 
@@ -646,6 +651,8 @@ def run_start(ctx: Ctx, args: Mapping[str, Any], *, prepare_p0=None, workspace_k
                "host": args.get("host"), "constraints": constraints}
     if any("media_type" in f for f in files):
         request["input_media_types"] = [f.get("media_type") for f in files]
+    if any("object_type" in f for f in files):
+        request["input_object_types"] = [f.get("object_type") for f in files]
     if workspace_key is not None:
         request["workspace_key"] = workspace_key
     if plugin_binding:
@@ -685,6 +692,7 @@ def run_start(ctx: Ctx, args: Mapping[str, Any], *, prepare_p0=None, workspace_k
         arts = ArtifactService(tx)
         stored_files = []
         material_paths = {}
+        material_ots: dict[tuple[Any, Any], str | None] = {}
         for index, item in enumerate(files):
             ref = None
             name = Path(item["path"]).name
@@ -693,10 +701,17 @@ def run_start(ctx: Ctx, args: Mapping[str, Any], *, prepare_p0=None, workspace_k
             # Different named originals may have identical basenames and bytes.
             # An exact retry of the same admission keeps the same sealed path.
             material = (source.get("parent_artifact_ref") or item["path"], item.get("media_type"))
+            if material in material_ots and material_ots[material] != item.get("object_type"):
+                raise SchemaInvalid(
+                    f"Conflicting object_type declarations for identical input material {item['path']!r}",
+                    details={"field": f"input_files[{index}].object_type", "reason": "conflicting_input_object_type"},
+                )
+            material_ots[material] = item.get("object_type")
             slot = material_paths.setdefault(material, index)
             rel_path = f"{slot}/{rel_path}"
             original = arts.describe(source["parent_artifact_ref"]) if source.get("parent_artifact_ref") else {}
-            provenance = {"path": item["path"], "role": item.get("role")}
+            provenance = {"path": item["path"], "role": item.get("role"),
+                          **({"object_type": item["object_type"]} if item.get("object_type") else {})}
             evidence_origin = ({"kind": "DERIVED_SAME_SOURCE", "parents": [source["parent_artifact_ref"]]}
                                if original else {"kind": "PRIMARY_ACQUIRED", "history_complete": True})
             if index in prepared_transfers:

@@ -396,6 +396,10 @@ def _brief(conn, row, nodes, proofs, *, observation_review=None):
     ]
     from . import v62_sources
     module_head = v62_sources.head_seq(conn, row["run_id"])
+    from ..artifacts.service import attach_authorized_object_types
+    brief_materials = attach_authorized_object_types(
+        conn, row["run_id"], [{k: v for k, v in item.items() if k != "publication"} for item in raw_materials],
+    )
     brief_dict = {
         **({"harness_policy": marker} if modern else {}),
         **({"read_view_version": read_view_ver} if read_view_ver else {}),
@@ -426,7 +430,7 @@ def _brief(conn, row, nodes, proofs, *, observation_review=None):
         "expected_delivery": row["expected_delivery"],
         "allowed_tools": grant["tools"],
         "allowed_method_ids": methods,
-        "materials": [{k: v for k, v in item.items() if k != "publication"} for item in raw_materials],
+        "materials": brief_materials,
         **({"catalog_access": grant["catalog_access"]} if "catalog_access" in grant else {}),
         "capabilities": summaries,
         **binding,

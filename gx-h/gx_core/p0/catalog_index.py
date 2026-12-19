@@ -2124,15 +2124,21 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             except Exception:
                 rsi_hints = []
         allow_dyn_detail = (not current) if validate_domain is None else bool(validate_domain)
+        cov = (_input_status(row, materials, facts, allow_dynamic_validator=allow_dyn_detail)
+               if row["kind"] == "method" else
+               _input_status(row, materials, facts, allow_dynamic_validator=False)
+               if row["kind"] == "recipe" else None)
+        if cov and cov.get("status") == "role_names_match":
+            from . import capability_summary
+            fit = capability_summary.evaluate_material_fit(row, capability_summary.normalize_visible_materials(brief))
+            if fit.get("state") != "matched":
+                cov = {**cov, "material_fit": fit}
         return {**revision, **facts_view, **extra_meta, **version_facts,
                 "kind": row["kind"], "reference": row["reference"], "spec": spec, "status": row["status"],
                 "execution_granted": row.get("execution_granted", row["status"] == "available"), "provider": row.get("provider"),
                 **({"installation_status": row["installation_status"],
-                    "environment_readiness": env_readiness,
-                    "input_coverage": _input_status(row, materials, facts, allow_dynamic_validator=allow_dyn_detail)}
-                   if row["kind"] == "method" else
-                   {"input_coverage": _input_status(row, materials, facts, allow_dynamic_validator=False)}
-                   if row["kind"] == "recipe" else {}),
+                    "environment_readiness": env_readiness, "input_coverage": cov}
+                   if row["kind"] == "method" else {"input_coverage": cov} if row["kind"] == "recipe" else {}),
                 **({"dispatch_example": dispatch_example} if dispatch_example is not None else {}),
                 **({"dispatch_preview": dispatch_preview} if dispatch_preview is not None else {}),
                 **({"recipe_graph": recipe_graph} if recipe_graph is not None else {}),

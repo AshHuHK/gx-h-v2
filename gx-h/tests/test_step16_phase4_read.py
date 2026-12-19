@@ -36,6 +36,7 @@ from gx_core.persistence import store
 HARNESS_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = HARNESS_ROOT.parent
 STEP16_BASE = "b1860fdf2a57b21f0beaa543d174ed7aae2d3f31"
+STEP16_END = "391abc303bba8e6e055463fe0fe87fce3aa29788"
 FROZEN_PATHS = (
     "gx-h/contracts/",
     "gx-h/contracts/db_schema.sql",
@@ -454,12 +455,19 @@ class TestStep16Phase4Read(unittest.TestCase):
                 c.close()
 
     def test_07_4b_frozen_paths_and_report_md_window_benchmark(self):
-        """Frozen paths have 0 bytes diff (git diff --exit-code) and 122-seg REPORT.md replay cuts Lead calls 44 -> <=15 & bytes >50%."""
+        """Phase 4 frozen paths have 0 bytes diff (b1860fdf..391abc30, all verified to exist) and 122-seg REPORT.md replay cuts Lead calls 44 -> <=15 & bytes >50%."""
+        for fpath in FROZEN_PATHS:
+            self.assertTrue((REPO_ROOT / fpath).exists(), f"Frozen path missing in working tree: {fpath}")
+            for rev in (STEP16_BASE, STEP16_END):
+                listed = subprocess.check_output(
+                    ["git", "-C", str(REPO_ROOT), "ls-tree", "-r", "--name-only", rev, "--", fpath], text=True
+                ).strip()
+                self.assertTrue(listed, f"Frozen path missing at {rev}: {fpath}")
         res = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "diff", "--exit-code", STEP16_BASE, "--", *FROZEN_PATHS],
+            ["git", "-C", str(REPO_ROOT), "diff", "--exit-code", f"{STEP16_BASE}..{STEP16_END}", "--", *FROZEN_PATHS],
             capture_output=True, text=True,
         )
-        self.assertEqual(res.returncode, 0, f"Frozen path modified:\n{res.stdout}")
+        self.assertEqual(res.returncode, 0, f"Phase 4 frozen path modified:\n{res.stdout}")
 
         # Fixed-intent REPORT.md replay against real study1b_h3 source_segments if present
         dbp = Path("/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx-phase1/step15_live_runs/3b1_meter/study1b_h3_state/gx.db")

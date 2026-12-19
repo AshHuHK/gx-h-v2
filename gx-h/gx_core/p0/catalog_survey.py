@@ -125,7 +125,7 @@ def describe(conn, brief, prior, observed_inputs, *, catalog_sources=None):
     available = {}
     for material in brief["materials"]:
         if ref := material.get("artifact_ref"):
-            available[ref] = {k: material[k] for k in ("name", "role", "artifact_ref") if k in material}
+            available[ref] = {k: material[k] for k in ("name", "role", "artifact_ref", "object_type") if k in material}
     for node in brief["nodes"]:
         if ref := node.get("result_ref"):
             available[ref] = {"artifact_ref": ref, "node_id": node["node_id"]}
@@ -139,6 +139,17 @@ def describe(conn, brief, prior, observed_inputs, *, catalog_sources=None):
             available.setdefault(ref, {"artifact_ref": ref, "role": obs["event"]})
     for ref, role in (catalog_sources or {}).items():
         available.setdefault(ref, {"artifact_ref": ref, "role": role})
+    vis_refs = set(brief.get("evidence_refs") or ())
+    if vis_refs and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_derived_transforms'").fetchone():
+        for trow in conn.execute(
+            "SELECT artifact_ref, output_filename, media_type FROM p0_derived_transforms WHERE run_id=? ORDER BY rowid ASC",
+            (brief["run_id"],),
+        ):
+            tref = trow["artifact_ref"]
+            if tref in vis_refs and tref not in available:
+                available[tref] = {"artifact_ref": tref, "role": "derived_transform",
+                                   "name": trow["output_filename"], "kind": "derived_transform",
+                                   "media_type": trow["media_type"]}
     messages = {}
     for report in brief.get("module_report_index", ()):
         if ref := report.get("report_ref"):
@@ -146,6 +157,8 @@ def describe(conn, brief, prior, observed_inputs, *, catalog_sources=None):
             message = report.get("researcher_message")
             if message and message["author_kind"] == "MODULE":
                 messages[ref] = {"report_ref": ref, **message}
+    from ..artifacts.service import attach_authorized_object_types
+    available_inputs = attach_authorized_object_types(conn, brief["run_id"], list(available.values()))
     gaps = brief.get("research_progress", {}).get("open_gaps", ())
     requirements = list(dict.fromkeys(value for gap in gaps
                         for value in ((gap.get("criterion") or {}).get("output_name"), gap["question"])
@@ -153,7 +166,7 @@ def describe(conn, brief, prior, observed_inputs, *, catalog_sources=None):
     if not requirements:
         requirements = [question]
     result = {"state_key": key, "through_event": cursor, "trigger_events": [r["event_id"] for r in changed],
-              "question": question, "available_inputs": list(available.values()), "required_outputs": requirements}
+              "question": question, "available_inputs": available_inputs, "required_outputs": requirements}
     states = {o["event_id"]: o for o in brief.get("observations", ()) if "event_id" in o}
     result["updates"] = [{k: value for k, value in {
         "event": row["event"], "subject_ref": row["subject_ref"],

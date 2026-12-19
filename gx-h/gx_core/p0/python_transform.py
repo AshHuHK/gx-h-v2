@@ -1143,16 +1143,8 @@ def prepare(
         )
     require_no_retracted_transforms(conn, run_id, input_refs, recipient=actor_thread_id or thread_id)
 
-    input_object_types: dict[str, str] = {}
-    if input_refs:
-        marks = ",".join("?" for _ in input_refs)
-        for row in conn.execute(
-            f"SELECT artifact_ref, json_extract(provenance_json,'$.object_type') AS ot "
-            f"FROM artifacts WHERE run_id=? AND artifact_ref IN ({marks})",
-            (run_id, *input_refs),
-        ):
-            if isinstance(row["ot"], str) and row["ot"]:
-                input_object_types[row["artifact_ref"]] = row["ot"]
+    from ..artifacts.service import object_types_for_refs
+    input_object_types = object_types_for_refs(conn, run_id, input_refs)
 
     source: dict[str, Any] = {}
     if draft_ref:

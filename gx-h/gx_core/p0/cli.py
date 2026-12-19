@@ -322,7 +322,8 @@ def execute(args):
         with closing(existing_db(directory, readonly=False)) as conn:
             run = selected_run(conn)
             item = dict(source=args.source, path=args.input, sha256=args.sha256, role=args.role,
-                        metadata_path=args.acquisition, module_instance=args.module_instance, media_type=args.media_type)
+                        metadata_path=args.acquisition, module_instance=args.module_instance,
+                        media_type=args.media_type, object_type=args.object_type)
             actor = operator.local_context(conn).actor
             if args.companion:
                 companions = [json.loads(path.read_bytes()) for path in args.companion]
@@ -495,6 +496,7 @@ def main(argv=None):
             sub.add_argument("--comparison-id", help="Bind the group to an active comparison from this Goal version")
             sub.add_argument("--companion", type=Path, action="append", help="Assign this companion descriptor in the same transaction")
             sub.add_argument("--media-type", default="application/octet-stream")
+            sub.add_argument("--object-type", help="Optional semantic object_type '<namespace>.<name>/<major>'")
         if name == "observe":
             sub.add_argument("--source", required=True, help="Stable citation for this original measurement")
             sub.add_argument("--scope", default="run", help="Run or branch receiving this observation")

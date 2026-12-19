@@ -736,23 +736,24 @@ def _context_fingerprint(
 
 
 def _extract_failing_add_node(
-    decision: dict[str, Any],
-    error: SchemaInvalid,
-    scope_info: dict[str, Any],
+    decision: dict[str, Any], error: SchemaInvalid, scope_info: dict[str, Any],
+    diagnostic_ops: dict[int, dict[str, Any]] | None = None,
 ) -> tuple[int, dict[str, Any], str, str] | None:
     """Identify the failing add_node, its resolved capability, and its missing/mismatched role."""
-    ops = decision.get("ops") if isinstance(decision, dict) else None
-    if not isinstance(ops, list):
+    raw_ops = decision.get("ops") if isinstance(decision, dict) else None
+    if not isinstance(raw_ops, list):
         return None
+    ops = [diagnostic_ops[i]["op"] if (diagnostic_ops and i in diagnostic_ops) else op for i, op in enumerate(raw_ops)]
     details = error.details or {}
-    # Match by explicit field ops[i]... or node/capability in details
+    # Match by explicit field ops[i]... or node/capability in details (never jump across nodes on explicit ops[i])
     target_idx = None
     field = str(details.get("field") or "")
     m = re.match(r"ops\[(\d+)\]", field)
     if m:
         idx = int(m.group(1))
-        if 0 <= idx < len(ops) and isinstance(ops[idx], dict) and ops[idx].get("op") == "add_node":
-            target_idx = idx
+        if not (0 <= idx < len(ops) and isinstance(ops[idx], dict) and ops[idx].get("op") == "add_node"):
+            return None
+        target_idx = idx
     if target_idx is None and details.get("node"):
         node_matches = [
             idx for idx, op in enumerate(ops)
@@ -1064,12 +1065,12 @@ def enrich_and_record_miss(
     actor: str,
     pending_bindings: dict[str, dict[str, Any]] | None = None,
     source_indices: dict[str, int] | None = None, node_input_edges: dict[str, list[dict[str, Any]]] | None = None,
-    diagnostic_inputs: dict[int, list[dict[str, Any]]] | None = None,
+    diagnostic_ops: dict[int, dict[str, Any]] | None = None,
 ) -> SchemaInvalid:
     """Attach the 3-part prerequisite receipt, persist retry/block state, and emit dual-notification events."""
     if not _table_exists(conn) or not is_prerequisite_error(error):
         return error
-    extracted = _extract_failing_add_node(decision, error, scope_info)
+    extracted = _extract_failing_add_node(decision, error, scope_info, diagnostic_ops=diagnostic_ops)
     if extracted is None:
         return error
     idx, op, cap, role = extracted
@@ -1102,7 +1103,8 @@ def enrich_and_record_miss(
     ranked = sorted(materials, key=lambda r: _relevance_score(r, profile))
 
     node_ref = str(op.get("node") or f"ops[{idx}]")
-    actual_refs, other_refs = _failing_port_input_refs(op, error, role, method, node_input_edges, (diagnostic_inputs or {}).get(idx))
+    diag_in = (diagnostic_ops or {}).get(idx, {}).get("inputs")
+    actual_refs, other_refs = _failing_port_input_refs(op, error, role, method, node_input_edges, diag_in)
     conversion = _discover_conversion_entries(
         conn,
         run_id=run_id,
@@ -1165,10 +1167,8 @@ def enrich_and_record_miss(
         module=module,
     )
     request_sha = ids.sha256_of_obj([
-        cap,
-        op.get("inputs") or [],
-        op.get("parameters") or {},
-        op.get("input_ports") or [],
+        cap, diag_in if diag_in is not None else (op.get("inputs") or []),
+        op.get("parameters") or {}, op.get("input_ports") or [],
     ])
 
     now = clock.now_iso()

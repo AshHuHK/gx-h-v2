@@ -567,6 +567,99 @@ class TestStep15Phase3(unittest.TestCase):
                 self.assertNotIn(tel_ref, xfe["minimal_call"]["arguments"]["code"])
                 self.assertEqual(xfe.get("candidate_inputs"), [tel_ref])
 
+            # 5) Batch op-alias attribution (Codex R02 P1): dual-node add_node vs run_job (@2 & @1) + single run_job + no-jump guard!
+            f_t0 = _write_telemetry(td / "dual_t0.json", site_id="S0")
+            f_s0 = _write_meter_spec(td / "dual_s0_spec.json", site_id="S0")
+            f_t2 = _write_telemetry(td / "dual_t2.json", site_id="S2")
+            for cap_ver in (METER_BALANCE_V2, METER_BALANCE_CAP):
+                cap_tag = cap_ver.replace("@", "_")
+                for last_op in ("add_node", "run_job"):
+                    with self.subTest(dual_cap=cap_ver, last_op=last_op):
+                        with ResearchStudy(
+                            td / f"ws_dual_{cap_tag}_{last_op}",
+                            spec_updates={
+                                "project": f"s15-dual-{cap_tag}-{last_op}",
+                                "research_effort": "medium",
+                                "capabilities": [cap_ver],
+                                "input_files": [
+                                    {"path": str(f_t0), "role": "telemetry_series"},
+                                    {"path": str(f_s0), "role": "meter_spec"},
+                                    {"path": str(f_t2), "role": "telemetry_series"},
+                                ],
+                            },
+                        ) as sd:
+                            t0, s0_spec, t2 = sd.materials[0], sd.materials[1], sd.materials[2]
+                            with self.assertRaises(SchemaInvalid) as err_dual:
+                                sd.call(sd.lead, v6_native.DECIDE, {"decision": {
+                                    "rationale": f"Dual batch with {last_op} missing S2 meter_spec.",
+                                    "ops": [
+                                        _make_branch("b0"),
+                                        {
+                                            "op": "add_node", "branch": "local:b0", "node": "local:first",
+                                            "capability": cap_ver,
+                                            "inputs": [{"role": "telemetry_series", "ref": t0}, {"role": "meter_spec", "ref": s0_spec}],
+                                            "parameters": {}, "question": "Complete S0 balance.",
+                                        },
+                                        {
+                                            "op": last_op, "branch": "local:b0", "node": "local:bal0",
+                                            "capability": cap_ver,
+                                            "inputs": [{"role": "telemetry_series", "ref": t2}],
+                                            "parameters": {}, "question": "Missing S2 meter_spec.",
+                                        },
+                                    ],
+                                }}, f"dual-{cap_tag}-{last_op}")
+                            self.assertEqual(err_dual.exception.details["field"], "ops[2].inputs")
+                            rcpt_d = err_dual.exception.details["prerequisite_receipt"]
+                            self.assertEqual(rcpt_d["missing_prerequisite"]["node_ref"], "local:bal0")
+                            self.assertEqual(rcpt_d["missing_prerequisite"]["role"], "meter_spec")
+                            xd = next(e for e in rcpt_d["conversion_entries"]["entries"] if e["kind"] == "python_transform")
+                            self.assertEqual(xd["minimal_call"]["arguments"]["inputs"], [])
+                            self.assertNotIn(s0_spec, xd["minimal_call"]["arguments"]["code"])
+                            self.assertNotIn(t2, xd.get("candidate_inputs", []))
+                            persisted = [json.loads(r[0])["missing_prerequisite"]["node_ref"]
+                                         for r in sd.conn.execute("SELECT receipt_json FROM p0_prerequisite_blocks").fetchall()]
+                            self.assertEqual(persisted, ["local:bal0"])
+                            self.assertEqual(sd.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0)
+            # Single run_job negative control -> produces full 3-part prerequisite receipt, 0 jobs
+            with ResearchStudy(
+                td / "ws_single_run_job",
+                spec_updates={
+                    "project": "s15-single-run-job",
+                    "research_effort": "medium",
+                    "capabilities": [METER_BALANCE_V2],
+                    "input_files": [{"path": str(f_t2), "role": "telemetry_series"}],
+                },
+            ) as s_rj:
+                t2 = s_rj.materials[0]
+                with self.assertRaises(SchemaInvalid) as err_rj:
+                    s_rj.call(s_rj.lead, v6_native.DECIDE, {"decision": {
+                        "rationale": "Single run_job missing meter_spec.",
+                        "ops": [
+                            _make_branch("b0"),
+                            {
+                                "op": "run_job", "branch": "local:b0", "node": "local:bal0",
+                                "capability": METER_BALANCE_V2,
+                                "inputs": [{"role": "telemetry_series", "ref": t2}],
+                                "parameters": {}, "question": "Single run_job missing meter_spec.",
+                            },
+                        ],
+                    }}, "single-run-job")
+                self.assertEqual(err_rj.exception.details["field"], "ops[1].inputs")
+                rcpt_rj = err_rj.exception.details["prerequisite_receipt"]
+                self.assertEqual(rcpt_rj["missing_prerequisite"]["node_ref"], "local:bal0")
+                self.assertEqual(rcpt_rj["missing_prerequisite"]["role"], "meter_spec")
+                xrj = next(e for e in rcpt_rj["conversion_entries"]["entries"] if e["kind"] == "python_transform")
+                self.assertEqual(xrj["minimal_call"]["arguments"]["inputs"], [])
+                self.assertNotIn(t2, xrj.get("candidate_inputs", []))
+                persisted_rj = [json.loads(r[0])["missing_prerequisite"]["node_ref"]
+                                for r in s_rj.conn.execute("SELECT receipt_json FROM p0_prerequisite_blocks").fetchall()]
+                self.assertEqual(persisted_rj, ["local:bal0"])
+                self.assertEqual(s_rj.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0)
+            # Explicit ops[2] pointing to unresolvable op kind MUST NOT jump to ops[1]!
+            no_jump_dec = {"ops": [{"op": "open_branch"}, {"op": "add_node", "node": "local:first", "capability": METER_BALANCE_V2}, {"op": "unknown_op", "node": "local:bad"}]}
+            no_jump_err = SchemaInvalid("bad", details={"field": "ops[2].inputs", "capability": METER_BALANCE_V2, "reason": "missing_input_role", "role": "meter_spec"})
+            self.assertIsNone(prerequisites._extract_failing_add_node(no_jump_dec, no_jump_err, {"enabled": {METER_BALANCE_V2}, "selectable": {}}))
+
     def test_03_index_v5_meter_v2_delivery_pinned_missing_and_7state_entry_action_slice(self):
         """PROJECTION_VERSION==5 invalidation + cold hit, 3A.1 @2 delivery chain, extra=1 rejection,
         @1/@2 coexistence without bleed, pinned_deployment_missing parity, and 7-state entry_action slice."""

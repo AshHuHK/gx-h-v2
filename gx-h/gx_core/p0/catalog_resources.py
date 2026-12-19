@@ -116,8 +116,9 @@ def reference_rows(kind, occupied, *, files=REFERENCE_FILES):
 
 
 def rows_for_kind(conn, run_id, brief, kind, methods, choices, *, current_reading=False, include_references=True,
-                  scope_info=None, recipe_limit: int | None = None):
-    from . import atomic_select, harness_policy, v62_catalog, v6_macro_recipes, v6_recipes
+                  scope_info=None, recipe_limit: int | None = None, sanitize_public: bool = False,
+                  recipe_definitions_out: dict | None = None):
+    from . import atomic_select, harness_policy, recipe_archive, recipe_views, v62_catalog, v6_macro_recipes, v6_recipes
     from ..errors import ScopeDenied, VersionImmutable
     from ..plugins import development
     module = brief["scope"].startswith("module:")
@@ -126,18 +127,25 @@ def rows_for_kind(conn, run_id, brief, kind, methods, choices, *, current_readin
     tools = set(brief.get("allowed_tools" if module else "source_tools", ()))
     rows = []
     if kind == "recipe":
-        all_recipe_cards = list(v6_recipes.cards(conn))
+        all_recipe_cards = []
+        for ref, digest, doc in conn.execute(
+            f"SELECT reference,digest,definition_json FROM {recipe_archive.RECORDS} ORDER BY reference"
+        ):
+            defn = json.loads(doc)
+            all_recipe_cards.append(v6_recipes._card(ref, digest, defn))
+            if recipe_definitions_out is not None:
+                recipe_definitions_out[(ref, digest)] = defn
         if harness_policy.enabled(brief):
             snap_seq = brief.get("snapshot_head_seq")
-            all_recipe_cards.extend(
-                c["card"]
-                for c in v6_recipes.visible_candidates(
-                    conn,
-                    run_id,
-                    as_of_seq=int(snap_seq) if type(snap_seq) is int else None,
-                    limit=recipe_limit,
-                )
-            )
+            for cand in v6_recipes.visible_candidates(
+                conn,
+                run_id,
+                as_of_seq=int(snap_seq) if type(snap_seq) is int else None,
+                limit=recipe_limit,
+            ):
+                all_recipe_cards.append(cand["card"])
+                if recipe_definitions_out is not None:
+                    recipe_definitions_out[(cand["reference"], cand["digest"])] = cand["definition"]
         if all_recipe_cards:
             if not module:
                 if scope_info is None:
@@ -209,6 +217,9 @@ def rows_for_kind(conn, run_id, brief, kind, methods, choices, *, current_readin
                     status = "requires_method"
                 row["status"] = status
                 rows.append(row)
+        if sanitize_public and rows:
+            vis_keys = {(r["reference"], r["digest"]) for r in rows if r.get("status") != "reference_only"}
+            rows = [recipe_views.public_recipe_card(r, visible_recipe_keys=vis_keys) for r in rows]
     elif kind == "skill":
         if not module:
             for card in development.skills(conn, run_id):
@@ -270,7 +281,7 @@ def rows_for_kind(conn, run_id, brief, kind, methods, choices, *, current_readin
 
 
 def query(conn, run_id, brief, kind, args, methods, choices):
-    rows = rows_for_kind(conn, run_id, brief, kind, methods, choices)
+    rows = rows_for_kind(conn, run_id, brief, kind, methods, choices, sanitize_public=(kind == "recipe"))
     reference = args.get("reference")
     if reference:
         for card in rows:

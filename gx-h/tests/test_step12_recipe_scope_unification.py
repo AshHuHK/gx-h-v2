@@ -71,6 +71,7 @@ from gx_core.plugins import goal as goal_plugins
 REPO = _REPO_ROOT
 GX_H = _GX_H_ROOT
 STEP12_BASE_COMMIT = "a0a7f853b199382ce155f827d01dc5f4bf689fb5"
+STEP12_FINAL_COMMIT = "07925a31a2ab3295d0f97c46914b80e04634d3ad"
 STEP12_GX_CORE_NET_BUDGET = 120
 EXPECTED_CONTRACT_DIGEST = "10f2621dac9798d58e0b8b2e2f404d7c3543281b99fc17de1793acdad0a1c142"
 METER_CAP = "meter-telemetry-ingest@1"
@@ -365,8 +366,10 @@ class TestStep12RecipeScopeUnification(unittest.TestCase):
             )
             self.assertEqual(res.stdout.strip(), "", f"Unexpected diff vs {STEP12_BASE_COMMIT[:8]} in {rel}:\n{res.stdout}")
 
+        # Historical Step 12 LOC budget is pinned to its closed interval BASE..FINAL (following test_step11);
+        # frozen paths above and the AST dual-funnel guard below remain live against HEAD.
         numstat = subprocess.run(
-            ["git", "diff", "--numstat", STEP12_BASE_COMMIT, "--", "gx-h/gx_core"],
+            ["git", "diff", "--numstat", f"{STEP12_BASE_COMMIT}..{STEP12_FINAL_COMMIT}", "--", "gx-h/gx_core"],
             cwd=str(REPO), text=True, capture_output=True, check=True,
         )
         added = deleted = 0

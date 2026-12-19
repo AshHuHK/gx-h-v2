@@ -1888,12 +1888,15 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         resource_kinds = ()
     else:
         resource_kinds = ("skill", "research", "database")
+    recipe_defs = {}
     for resource_kind in resource_kinds:
         records = catalog_resources.rows_for_kind(
             conn, run_id, brief, resource_kind,
             active if resource_kind == "recipe" else (), (), current_reading=True,
             include_references=False,
             scope_info=scope_info if resource_kind == "recipe" else None,
+            sanitize_public=(resource_kind == "recipe"),
+            recipe_definitions_out=(recipe_defs if resource_kind == "recipe" else None),
         )
         base_rows.extend(dict(r, kind=resource_kind) for r in records)
     modules = v62_catalog.module_choices(inputs.get("research_catalog") or {})
@@ -1983,6 +1986,28 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 spec["tools"] = [t for t in spec["tools"] if t in brief.get("allowed_tools", [])]
         else:
             spec = row.get("_spec", row)
+            if row["kind"] == "recipe":
+                spec = {k: v for k, v in spec.items() if not k.startswith("_")}
+        recipe_graph = None
+        if row["kind"] == "recipe" and row.get("status") != "reference_only":
+            rkey = (row["reference"], row.get("digest"))
+            if rkey in recipe_defs:
+                from . import recipe_views
+                vis_keys = {
+                    (r["reference"], r["digest"])
+                    for r in base_rows
+                    if r.get("kind") == "recipe"
+                    and r.get("status") != "reference_only"
+                    and (r.get("reference"), r.get("digest")) in recipe_defs
+                }
+                recipe_graph = recipe_views.attach_interface_differ_flag(
+                    recipe_views.project_recipe_graph(
+                        recipe_defs[rkey], row["digest"], base_rows=base_rows, visible_recipe_keys=vis_keys,
+                    ),
+                    recipe_defs,
+                    base_rows=base_rows,
+                    visible_recipe_keys=vis_keys,
+                )
         facts_view = {}
         env_readiness = None
         if current and (row["kind"] == "method" or row["status"] == "reference_only"):
@@ -2099,6 +2124,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                    if row["kind"] == "recipe" else {}),
                 **({"dispatch_example": dispatch_example} if dispatch_example is not None else {}),
                 **({"dispatch_preview": dispatch_preview} if dispatch_preview is not None else {}),
+                **({"recipe_graph": recipe_graph} if recipe_graph is not None else {}),
                 **({"rsi_hints": rsi_hints} if rsi_hints else {}),
                 **({"execution_health": observations.get(row["reference"], {"status": "unobserved"})}
                    if row["kind"] == "method" and scope == "run" and row["execution_granted"] else {})}

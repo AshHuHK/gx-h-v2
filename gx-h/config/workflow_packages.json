@@ -81,10 +81,6 @@
       "sha256": "cb22fa0ee07e98c1d3bd64d1ea7c990b745aec880455a036cb146403e7f1b4f4"
     },
     {
-      "path": "org.gx.yeast-enzyme-evidence/1.0.1",
-      "sha256": "339353651824251a87d12821b08b664b70745e10c6e0dd4190c0492b05c6a01a"
-    },
-    {
       "path": "org.gx.arxiv-sources/1.0.0",
       "sha256": "924d11769c5250dcac68ea0d09cbf08203fcd7aa634364b0702c233b7b4ec4b5"
     },
@@ -848,6 +844,10 @@
     {
       "path": "org.gx.record-method-builder/1.0.0",
       "sha256": "bd50dc3cce08e0c33689458b06b075b67857f4c4e20ee985fe56f6a5a6ac9eaf"
+    },
+    {
+      "path": "org.gx.yeast-enzyme-evidence/1.0.1",
+      "sha256": "339353651824251a87d12821b08b664b70745e10c6e0dd4190c0492b05c6a01a"
     }
   ],
   "packages": [
@@ -1382,7 +1382,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 4,
-    "invalidation_key": "d05e4203a4a93a755d7235f07b48cac0fd1730706a6424b2001d5c2cfad7c855",
-    "sha256": "a01890a9f0da317a8eb0941534169f7b8d499a4f5ce4a052aea2beda238394c5"
+    "invalidation_key": "f9b3824078bb47321537bdb8a2c2798ed62bb3d72332953218d977b6677f8a0c",
+    "sha256": "f0a3e9d5f1e97ac88a50d6af3dabae88defb0a8bca41ebaff79fa96c50059822"
   }
 }

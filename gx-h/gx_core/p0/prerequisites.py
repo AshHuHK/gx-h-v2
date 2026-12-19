@@ -487,6 +487,33 @@ def _suggest_output_filename(profile: dict[str, Any]) -> str:
     return f"{role}.txt"
 
 
+def _failing_port_input_refs(
+    op: dict[str, Any], error: SchemaInvalid, role: str, method: dict[str, Any],
+    node_input_edges: dict[str, list[dict[str, Any]]] | None = None,
+) -> tuple[list[str], set[str]]:
+    details, raw = error.details or {}, op.get("inputs")
+    edges = (node_input_edges or {}).get(op.get("node")) if isinstance(op.get("node"), str) else None
+    pairs: list[tuple[str | None, str]] = []
+    if isinstance(edges, list) and edges:
+        pairs = [(e.get("role"), e["ref"]) for e in edges if isinstance(e, dict) and isinstance(e.get("ref"), str)]
+    elif isinstance(raw, dict):
+        pairs = [(k, x) for k, v in raw.items() for x in ([v] if isinstance(v, str) else v if isinstance(v, list) else ()) if isinstance(x, str)]
+    elif isinstance(raw, list) and raw and all(isinstance(x, dict) for x in raw):
+        pairs = [(x.get("role"), x["ref"]) for x in raw if isinstance(x.get("ref"), str)]
+    elif isinstance(raw, list):
+        roles, idx = manifest.ordered_input_roles(method), details.get("input_index")
+        pos = {idx} if (type(idx) is int and 0 <= idx < len(raw)) else (
+            (set(range(len(raw))) if len(roles) == 1 else {roles.index(role)})
+            if details.get("reason") not in ("missing_input_role", "selection_required") and role in roles else set()
+        )
+        pairs = [(role if i in pos else None, ref) for i, ref in enumerate(raw) if isinstance(ref, str)]
+    other = {ref for r, ref in pairs if r != role}
+    if isinstance(details.get("artifact_ref"), str) and details["artifact_ref"]:
+        return [details["artifact_ref"]], other
+    explicit = [r for r in (details.get("artifact_refs") or ()) if isinstance(r, str) and r] if isinstance(details.get("artifact_refs"), list) else []
+    return list(dict.fromkeys(explicit or [ref for r, ref in pairs if r == role])), other
+
+
 def _discover_conversion_entries(
     conn: sqlite3.Connection,
     *,
@@ -497,6 +524,8 @@ def _discover_conversion_entries(
     materials: list[dict[str, Any]],
     scope_info: dict[str, Any],
     has_python_transform: bool,
+    actual_input_refs: list[str] | None = None,
+    other_slot_refs: set[str] | None = None,
 ) -> dict[str, Any]:
     """Dynamically compute conversion entries & alternative direct routes from the real catalog."""
     eligible_caps = scope_info["enabled"] | set(scope_info["selectable"])
@@ -592,41 +621,30 @@ def _discover_conversion_entries(
     entries: list[dict[str, Any]] = list(conversion_methods[:3])
     if has_python_transform and not profile["is_prediction_port"] and relevant_mats:
         suggested_out = _suggest_output_filename(profile)
-        first_ref = top_refs[0]
-        if profile["expects_json"]:
-            skeleton = (
-                "import json\n"
-                f"src = open(INPUT_MAP[{first_ref!r}], 'r', encoding='utf-8').read()\n"
-                "# Parse src and construct the JSON object required by the target port\n"
-                "payload = {}\n"
-                "with open(OUTPUT_PATH, 'w', encoding='utf-8') as f:\n"
-                "    json.dump(payload, f, indent=2)\n"
-            )
-        else:
-            skeleton = (
-                f"src = open(INPUT_MAP[{first_ref!r}], 'r', encoding='utf-8').read()\n"
-                "with open(OUTPUT_PATH, 'w', encoding='utf-8') as f:\n"
-                "    f.write(src)\n"
-            )
-        entries.append(
-            {
-                "kind": "python_transform",
-                "tool": python_transform.TOOL_NAME,
-                "minimal_call": {
-                    "tool": python_transform.TOOL_NAME,
-                    "arguments": {
-                        "inputs": [first_ref],
-                        "output_filename": suggested_out,
-                        "code": skeleton,
-                        "description": f"Convert visible material {first_ref} to satisfy {capability} {profile['input_port']}.",
-                    },
-                },
-                "note": (
-                    "Invoke gx_python_transform first to produce a persisted derived_transform artifact_ref, "
-                    "then pass that artifact_ref to gx_decide_revision in the same turn."
-                ),
-            }
+        actual = [r for r in dict.fromkeys(actual_input_refs or ()) if r in {m["artifact_ref"] for m in relevant_mats}]
+        other = set(other_slot_refs or ())
+        unassigned = [r for r in top_refs if r not in other]
+        chosen = actual[0] if len(actual) == 1 else (unassigned[0] if (not actual and not other and len(unassigned) == 1) else None)
+        cands = None if chosen else (actual if len(actual) > 1 else unassigned)
+        load_line, desc, note = (
+            (f"src = open(INPUT_MAP[{chosen!r}], 'r', encoding='utf-8').read()\n",
+             f"Convert visible material {chosen} to satisfy {capability} {profile['input_port']}.",
+             "Invoke gx_python_transform first to produce a persisted derived_transform artifact_ref, then pass that artifact_ref to gx_decide_revision in the same turn.")
+            if chosen is not None else
+            ("# Populate arguments.inputs from candidate_inputs before running\nsrc = ''\n",
+             f"Select candidate input(s) to satisfy {capability} {profile['input_port']}.",
+             "Multiple or unpinned candidate inputs apply; populate arguments.inputs from candidate_inputs before invoking gx_python_transform.")
         )
+        skeleton = (
+            f"import json\n{load_line}payload = {{}}\nwith open(OUTPUT_PATH, 'w', encoding='utf-8') as f:\n    json.dump(payload, f, indent=2)\n"
+            if profile["expects_json"] else f"{load_line}with open(OUTPUT_PATH, 'w', encoding='utf-8') as f:\n    f.write(src)\n"
+        )
+        entries.append({
+            "kind": "python_transform", "tool": python_transform.TOOL_NAME,
+            **({"candidate_inputs": cands} if cands is not None else {}),
+            "minimal_call": {"tool": python_transform.TOOL_NAME, "arguments": {"inputs": [chosen] if chosen else [], "output_filename": suggested_out, "code": skeleton, "description": desc}},
+            "note": note,
+        })
 
     result: dict[str, Any] = {
         "entries": entries,
@@ -1048,6 +1066,7 @@ def enrich_and_record_miss(
     actor: str,
     pending_bindings: dict[str, dict[str, Any]] | None = None,
     source_indices: dict[str, int] | None = None,
+    node_input_edges: dict[str, list[dict[str, Any]]] | None = None,
 ) -> SchemaInvalid:
     """Attach the 3-part prerequisite receipt, persist retry/block state, and emit dual-notification events."""
     if not _table_exists(conn) or not is_prerequisite_error(error):
@@ -1085,6 +1104,7 @@ def enrich_and_record_miss(
     ranked = sorted(materials, key=lambda r: _relevance_score(r, profile))
 
     node_ref = str(op.get("node") or f"ops[{idx}]")
+    actual_refs, other_refs = _failing_port_input_refs(op, error, role, method, node_input_edges=node_input_edges)
     conversion = _discover_conversion_entries(
         conn,
         run_id=run_id,
@@ -1094,6 +1114,8 @@ def enrich_and_record_miss(
         materials=ranked,
         scope_info=scope_info,
         has_python_transform=has_python_transform,
+        actual_input_refs=actual_refs,
+        other_slot_refs=other_refs,
     )
 
     receipt = {

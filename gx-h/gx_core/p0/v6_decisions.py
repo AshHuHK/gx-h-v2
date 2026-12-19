@@ -529,7 +529,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                             conn, run_id=run_id, task=task, goal_row=goal, module=module,
                             decision=decision, error=exc, visible_refs=early_visible,
                             scope_info=scope_info, has_python_transform=has_xform, actor=thread_id,
-                            source_indices=source_indices,
+                            source_indices=source_indices, node_input_edges=node_input_edges,
                         )
                     else:
                         exc = prerequisites.pinpoint_op_field(
@@ -592,7 +592,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                             conn, run_id=run_id, task=task, goal_row=goal, module=module,
                             decision=decision, error=exc, visible_refs=early_visible,
                             scope_info=scope_info, has_python_transform=has_xform, actor=thread_id,
-                            source_indices=source_indices,
+                            source_indices=source_indices, node_input_edges=node_input_edges,
                         )
                 exc = prerequisites.pinpoint_op_field(
                     decision, exc, scope_info, original_decision=original_decision, source_indices=source_indices,
@@ -883,6 +883,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                     actor=thread_id,
                     pending_bindings=pending_bindings,
                     source_indices=source_indices,
+                    node_input_edges=node_input_edges,
                 )
             else:
                 exc = prerequisites.attach_non_prerequisite_syntax(

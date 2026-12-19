@@ -445,12 +445,20 @@
       "sha256": "e8bbf80d0e9ab4782baca1f32a693d42dafc3c092e78f6010e93c8325bd6426d"
     },
     {
+      "path": "org.gx.meter-energy-verifier/1.1.0",
+      "sha256": "68a7b8682c12f23437a24b07d12cb52152a11edf8f51ecbd1ee5460b21797925"
+    },
+    {
       "path": "org.gx.meter-energy-audit/1.0.0",
       "sha256": "2de9d77f0f0fd47bc0a3db42ef903a433f93f453672ba9d6377f801130bca1d6"
     },
     {
       "path": "org.gx.meter-energy-audit/1.1.0",
       "sha256": "0ca5f952f62a43000183b0a7282964a55180bce738628f881a2e2949f1e9bd0a"
+    },
+    {
+      "path": "org.gx.meter-energy-audit/1.2.0",
+      "sha256": "91d2a0ab2d3609ab068d0b227ce78f82e78fe7a316f69eefbec56d8bf160149c"
     },
     {
       "path": "org.gx.bio-verifier/3.0.0",
@@ -1464,6 +1472,10 @@
       "org.gx.meter-energy-audit@1.1.0": [
         "meter-telemetry-ingest@2",
         "meter-energy-balance@2"
+      ],
+      "org.gx.meter-energy-audit@1.2.0": [
+        "meter-telemetry-ingest@3",
+        "meter-energy-balance@3"
       ]
     }
   },
@@ -1491,7 +1503,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "093f024d1c3e008f80687f4c2c9a6f5bf35e7c699824ea6f6cb024c79586deae",
-    "sha256": "5c0e98c7ef8ec533e2fccfd78085ebec8444e15e3cbcf9474ed184a610f37a82"
+    "invalidation_key": "a41254d21c6c8e7d03fea6a1729afd0387aafc58575a0ea651a32e79c1355090",
+    "sha256": "39f1b5f0f39d52dc0cae14272cc6e5d63d761908ff8c3e62ae22069d8f09dbca"
   }
 }

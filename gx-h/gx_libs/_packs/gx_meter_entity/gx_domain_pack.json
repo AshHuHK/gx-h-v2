@@ -1,0 +1,6 @@
+{
+  "schema": "gx.domain_pack/1",
+  "pack_id": "gx_meter_entity",
+  "namespace": "meter",
+  "pythonpath": ["../.."]
+}

@@ -1,0 +1,30 @@
+{
+  "id": "org.gx.meter-energy-audit",
+  "version": "1.2.0",
+  "api_version": "1.0",
+  "kind": "tool_provider",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [
+    {
+      "id": "org.gx.meter-energy-verifier",
+      "version": "1.1.0"
+    }
+  ],
+  "extensions": [
+    {
+      "id": "meter-telemetry-ingest",
+      "contract": "capability",
+      "version": "3"
+    },
+    {
+      "id": "meter-energy-balance",
+      "contract": "capability",
+      "version": "3"
+    }
+  ],
+  "labels": {
+    "gx_capability_collections": "meter_energy"
+  },
+  "description": "Independent non-biology typed lossless meter time-series ingestion (@3) and windowed electrical energy conservation audit (@3)."
+}

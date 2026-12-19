@@ -543,7 +543,15 @@
       "default_when_flag_off": "meter-telemetry-ingest@1",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "Declarative parameter_specs:{} zero-parameter meter telemetry normalization verified compatible with @1.",
+      "quarantined_versions": [
+        "meter-telemetry-ingest@3"
+      ],
+      "quarantined_reasons": {
+        "meter-telemetry-ingest@3": [
+          "semantic_tightening_explicit_window_and_3way_coverage: @3 emits lossless gx.meter_telemetry_series/2 requiring explicit tz-aware window and 3-way channel coverage; keep @2 as verified default for legacy windowless fixtures and select @3 via explicit pin."
+        ]
+      },
+      "verification_summary": "Declarative parameter_specs:{} zero-parameter meter telemetry normalization verified compatible with @1; @3 quarantined from implicit bare-name default due to intentional window/coverage tightening.",
       "verified_versions": [
         "meter-telemetry-ingest@2",
         "meter-telemetry-ingest@1"
@@ -554,7 +562,15 @@
       "default_when_flag_off": "meter-energy-balance@1",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "Declarative parameter_specs:{} zero-parameter meter energy conservation audit verified compatible with @1.",
+      "quarantined_versions": [
+        "meter-energy-balance@3"
+      ],
+      "quarantined_reasons": {
+        "meter-energy-balance@3": [
+          "semantic_tightening_explicit_window_and_3way_coverage: @3 requires matching explicit units, aligned tz-aware windows, and complete 3-way channel coverage, honestly degrading legacy windowless fixtures to unassessable_missing_window; keep @2 as verified default and select @3 via explicit pin."
+        ]
+      },
+      "verification_summary": "Declarative parameter_specs:{} zero-parameter meter energy conservation audit verified compatible with @1; @3 quarantined from implicit bare-name default due to intentional window/coverage tightening.",
       "verified_versions": [
         "meter-energy-balance@2",
         "meter-energy-balance@1"

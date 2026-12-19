@@ -3,6 +3,7 @@ project_drafts CLI, pre-tx transform_runtime hint + ORIGIN_UNPROVEN, and 1.0.1 r
 """
 from __future__ import annotations
 
+import ast
 from contextlib import closing
 from copy import deepcopy
 import hashlib
@@ -54,7 +55,16 @@ from tests.test_step13_three_dim_slimming import (
 HARNESS_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = HARNESS_ROOT.parent
 STEP14_BASE_COMMIT = "b9ec8af90d4099cd64c819503dad58e357d7b77b"
+STEP14_FINAL_COMMIT = "1b3c38eb818492e7be136107a1faec9ed6776269"
 STEP14_CORE_LOC_CEILING = 550
+
+
+def _func_source(source: str, name: str) -> str:
+    tree = ast.parse(source)
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return ast.get_source_segment(source, node) or ""
+    raise AssertionError(f"Function {name!r} not found")
 
 
 def _git(*args: str) -> str:
@@ -229,41 +239,48 @@ class TestStep14Phase2(unittest.TestCase):
     def test_01_step14_guardrails_loc_budget_and_four_seat_menu_delta(self):
         """Hard guardrails (0 B contracts/draft_promoter/v6_recipes.instantiate, <=0 summary/lead,
         <=+550 gx_core LOC, 0 .pyc) & 4-seat real menu delta vs b9ec8af9 (ONLY slice_steps)."""
-        # 1. Zero-diff frozen paths
+        # 1. Closed historical Step 14 range (b9ec8af9..1b3c38eb): frozen paths, slimmed files, & LOC ceiling
+        step14_range = f"{STEP14_BASE_COMMIT}..{STEP14_FINAL_COMMIT}"
         for frozen in (
             "gx-h/contracts",
             "gx-h/gx_libs/gx_plugin_build/draft_promoter.py",
             "gx-h/gx_core/p0/v6_recipes.py",
             "gx-h/gx_core/persistence/schema.sql",
         ):
-            diff = _git("diff", f"{STEP14_BASE_COMMIT}..HEAD", "--", frozen)
+            diff = _git("diff", step14_range, "--", frozen)
             self.assertEqual(diff, "", f"Frozen path modified in Step 14: {frozen}")
 
-        # 2. capability_summary.py and v62_lead.py each net <= 0
+        # 2. capability_summary.py and v62_lead.py each net <= 0 in closed Step 14 range
         for slim_path in ("gx-h/gx_core/p0/capability_summary.py", "gx-h/gx_core/p0/v62_lead.py"):
-            ns = _git("diff", "--numstat", f"{STEP14_BASE_COMMIT}..HEAD", "--", slim_path).strip()
+            ns = _git("diff", "--numstat", step14_range, "--", slim_path).strip()
             net = 0
             if ns:
                 a, d, _ = ns.split("\t", 2)
                 net = int(a) - int(d)
             self.assertLessEqual(net, 0, f"{slim_path} net LOC must be <= 0, got {net}")
 
-        # 3. Cumulative gx_core/**/*.py net LOC <= 550 (incl. untracked)
-        numstat = _git("diff", "--numstat", f"{STEP14_BASE_COMMIT}..HEAD", "--", ":(glob)gx-h/gx_core/**/*.py")
+        # 3. Cumulative gx_core/**/*.py net LOC <= 550 in closed Step 14 range
+        numstat = _git("diff", "--numstat", step14_range, "--", ":(glob)gx-h/gx_core/**/*.py")
         added, deleted = 0, 0
         for line in numstat.splitlines():
             parts = line.split("\t")
             if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
                 added += int(parts[0])
                 deleted += int(parts[1])
-        untracked = _git("ls-files", "--others", "--exclude-standard", "--", ":(glob)gx-h/gx_core/**/*.py").splitlines()
-        for rel in untracked:
-            added += len((REPO_ROOT / rel).read_text(encoding="utf-8").splitlines())
         net_core = added - deleted
         self.assertLessEqual(
             net_core,
             STEP14_CORE_LOC_CEILING,
             f"gx_core net LOC +{added}/-{deleted} = {net_core} exceeds ceiling {STEP14_CORE_LOC_CEILING}",
+        )
+
+        # 3b. Live frozen-function guardrail: v6_recipes.instantiate remains untouched on HEAD
+        base_recipes_src = _git("show", f"{STEP14_FINAL_COMMIT}:gx-h/gx_core/p0/v6_recipes.py")
+        live_recipes_src = (HARNESS_ROOT / "gx_core" / "p0" / "v6_recipes.py").read_text(encoding="utf-8")
+        self.assertEqual(
+            _func_source(live_recipes_src, "instantiate"),
+            _func_source(base_recipes_src, "instantiate"),
+            "v6_recipes.instantiate must remain unchanged",
         )
 
         # 4. Zero .pyc under plugins/installed

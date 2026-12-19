@@ -2082,13 +2082,14 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         for k in (
             "views", "plugin_category", "plugin_category_zh", "taxonomy_paths", "object_tags", "produces", "acts_on",
             "input_slot_specs", "input_object_types", "grouped_item_object_type", "grouped_inputs",
-            "parameter_specs",
             "resource_form", "implementation_mode", "step_purposes",
             "executable_workflow", "linked_knowledge", "runnable_entry", "entry_action",
             "selection_weight", "selection_tier", "default_route", "eval_card", "workflow_card",
         ):
             if k in row and row[k] is not None:
                 extra_meta[k] = row[k]
+        if (ps := (spec if (row["kind"] == "method" and isinstance(spec, dict)) else row).get("parameter_specs")) is not None:
+            extra_meta["parameter_specs"] = ps
         version_facts = _family_version_facts(row, scope_rows_by_family, routing_families)
         dispatch_preview = _detail_dispatch_preview(
             conn, run_id, scope, row, version_facts, scope_info=scope_info

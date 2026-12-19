@@ -229,11 +229,10 @@ class Step10Batch2Stage2ATests(unittest.TestCase):
         self.assertEqual(v62_catalog._method_summary(tampered_row)["outputs"][0]["name"], first_out)
         self.assertEqual(v62_catalog._method_summary(tampered_row)["outputs"][0]["object_type"], "geochem.balance_report/1")
 
-        # 5) Static catalog index pinned at PROJECTION_VERSION == 4 and loads cleanly
-        self.assertEqual(static_catalog_index.PROJECTION_VERSION, 4)
+        # 5) Static catalog index validates cleanly at the current PROJECTION_VERSION
         loaded_idx = static_catalog_index.load_valid(HARNESS_ROOT, config.CONFIG_DIR)
-        self.assertIsNotNone(loaded_idx, "Rebuilt static_catalog_index.json must validate cleanly at PROJECTION_VERSION=4")
-        self.assertEqual(loaded_idx["projection_version"], 4)
+        self.assertIsNotNone(loaded_idx, "Rebuilt static_catalog_index.json must validate cleanly at current PROJECTION_VERSION")
+        self.assertEqual(loaded_idx["projection_version"], static_catalog_index.PROJECTION_VERSION)
 
         # 6) End-to-end isolated static-index cold-read round-trip for a brand-new domain (`geochem.*`)
         #    proving zero edits to gx_core/ or contracts/!

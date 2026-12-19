@@ -480,21 +480,20 @@ def validate_declared_parameters(
 ) -> None:
     """Validate effective parameter values against declared parameter_specs (no-op when undeclared)."""
     specs = manifest_parameter_specs(method_manifest)
-    if not specs:
+    if specs is None:
         return
     cap = (
         manifest_mod.capability_version(method_manifest)
         if "capability_id" in method_manifest and "version" in method_manifest
         else str(method_manifest.get("capability_version") or "capability")
     )
-    if isinstance(method_manifest.get("entry"), Mapping) and isinstance(method_manifest["entry"].get("argv_template"), list):
-        declared = set(manifest_mod.parameter_names(method_manifest))
-        undeclared = sorted(set(supplied) - declared)
-        if undeclared:
-            raise SchemaInvalid(
-                f"parameter(s) {undeclared} are not declared by {cap}; its template declares {sorted(declared)}",
-                details={"reason": "invalid_parameter", "undeclared": undeclared, "declared": sorted(declared), "capability": cap},
-            )
+    declared = set(manifest_mod.parameter_names(method_manifest)) if (isinstance(method_manifest.get("entry"), Mapping) and isinstance(method_manifest["entry"].get("argv_template"), list)) else set(specs)
+    undeclared = sorted(set(supplied) - declared)
+    if undeclared:
+        raise SchemaInvalid(
+            f"parameter(s) {undeclared} are not declared by {cap}; its template declares {sorted(declared)}",
+            details={"reason": "invalid_parameter", "undeclared": undeclared, "declared": sorted(declared), "capability": cap},
+        )
     pending = frozenset(allow_pending_keys)
     # Non-Mapping spec entries are already rejected at load/manifest time by method_contract_problems (loader.py:94, manifest.py:325).
     for pname in sorted(specs):
@@ -533,17 +532,21 @@ def project_parameter_specs(manifest_or_row: Mapping[str, Any]) -> dict[str, dic
     """Project stable public parameter signatures (idempotent across _public_card re-reads)."""
     if not isinstance(manifest_or_row, Mapping):
         return None
-    specs = manifest_parameter_specs(manifest_or_row)
+    specs = manifest_parameter_specs(manifest_or_row) if "entry" in manifest_or_row else None
     from_manifest = specs is not None
     source = specs if from_manifest else manifest_or_row.get("parameter_specs")
-    if not isinstance(source, Mapping) or not source:
+    if not isinstance(source, Mapping):
         return None
     defaults = manifest_or_row.get("parameter_defaults") if isinstance(manifest_or_row.get("parameter_defaults"), Mapping) else {}
+    if from_manifest and (set(manifest_mod.parameter_names(manifest_or_row)) != set(source) or (not source and defaults)):
+        return None
+    if not source:
+        return {}
     out: dict[str, dict[str, Any]] = {}
     for pname in sorted(source):
         ps = source[pname]
-        if not isinstance(ps, Mapping) or ps.get("type") not in PARAM_SPEC_TYPES:
-            continue
+        if not isinstance(ps, Mapping) or ps.get("type") not in PARAM_SPEC_TYPES or (from_manifest and (set(ps) - _PARAM_SPEC_FIELDS)):
+            return None
         has_def = (pname in defaults) if from_manifest else ("default" in ps)
         item: dict[str, Any] = {"type": ps["type"], "required": (not has_def) if from_manifest else bool(ps.get("required", not has_def))}
         if has_def:
@@ -552,7 +555,7 @@ def project_parameter_specs(manifest_or_row: Mapping[str, Any]) -> dict[str, dic
             if k in ps:
                 item[k] = list(ps[k]) if k == "choices" else ps[k]
         out[pname] = item
-    return out or None
+    return out
 
 
 def apply_summary_projection(method_manifest: Mapping[str, Any], content: Any) -> Any:
@@ -737,6 +740,10 @@ def method_contract_problems(
             if not isinstance(pspecs, Mapping):
                 found.append(f"{path}.parameter_specs: expected an object")
             else:
+                if missing_params := sorted(declared_params - set(pspecs)):
+                    found.append(f"{path}.parameter_specs: missing declared parameter(s) {missing_params}")
+                if not pspecs and defaults_map:
+                    found.append(f"{path}.parameter_specs: empty parameter_specs requires empty parameter_defaults")
                 for pname, pcfg in pspecs.items():
                     pre_n = len(found)
                     if not isinstance(pname, str) or pname not in declared_params:

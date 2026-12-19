@@ -107,7 +107,7 @@ def _spec_prov_sha(row: Mapping[str, Any]) -> Any:
     return row["_spec_provider_digest"] if "_spec_provider_digest" in row else row.get("provider_sha256")
 
 
-def _align_method_contracts(definition: Mapping[str, Any], base_rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def _align_method_contracts(definition: Mapping[str, Any], base_rows: Iterable[Mapping[str, Any]], *, matched_cards: dict[tuple[str, str], Mapping[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Align each distinct step method binding to visible public method cards by exact 4-tuple."""
     method_rows = [r for r in base_rows if isinstance(r, Mapping) and r.get("kind") == "method"]
     pins = definition.get("provider_pins") if isinstance(definition.get("provider_pins"), Mapping) else {}
@@ -137,8 +137,10 @@ def _align_method_contracts(definition: Mapping[str, Any], base_rows: Iterable[M
         else:
             matches = []
         if len(matches) == 1:
+            if matched_cards is not None:
+                matched_cards[(cap, digest)] = matches[0]
             pspecs = capability_contract.project_parameter_specs(matches[0].get("_spec") if isinstance(matches[0].get("_spec"), Mapping) else matches[0])
-            status = "declared" if pspecs else "no_declared_parameters"
+            status = "declared" if pspecs is not None else "no_declared_parameters"
         else:
             pspecs = None
             status = "ambiguous_provider" if (len(matches) > 1 or (mode in ("unrecorded", "incomplete") and len(same_cd) > 1)) else "unavailable_or_invisible"
@@ -303,7 +305,8 @@ def slice_recipe(
     if gov.get("hidden_children_count"):
         obligations.append({"kind": "nested_recipe_hidden", "hidden_children_count": gov["hidden_children_count"]})
 
-    contracts_list = _align_method_contracts({"steps": [by_slot[s] for s in ordered], "provider_pins": definition.get("provider_pins") or {}}, base_rows)
+    matched_cards: dict[tuple[str, str], Mapping[str, Any]] = {}
+    contracts_list = _align_method_contracts({"steps": [by_slot[s] for s in ordered], "provider_pins": definition.get("provider_pins") or {}}, base_rows, matched_cards=matched_cards)
     mc_map = {(c["capability"], c["method_digest"]): c for c in contracts_list}
     cal_step, ev_step = (gov.get("calibration") or {}).get("step"), (gov.get("evaluation") or {}).get("step")
     alias = {s: f"local:{s}" for s in ordered}
@@ -311,23 +314,28 @@ def slice_recipe(
     for sp in sel_steps:
         slot, cap, mdig = sp["slot"], sp["capability"], sp["method_digest"]
         mc = mc_map.get((cap, mdig), {"status": "unavailable_or_invisible", "parameter_specs": None})
+        card = matched_cards.get((cap, mdig)) or {}
+        ea = card.get("entry_action") if isinstance(card.get("entry_action"), Mapping) else None
+        entry_blocked = (card.get("status") in ("catalog_only", "pinned_deployment_missing", "unavailable", "read_only")) or (
+            ea is not None and not (ea.get("callable") is True and ea.get("action") in ("execute", "select_then_execute"))
+        )
         has_gate = isinstance(by_slot[slot].get("evidence_gate"), Mapping)
         pspecs = mc.get("parameter_specs") if isinstance(mc.get("parameter_specs"), Mapping) else None
         req_params = sorted(k for k, v in (pspecs or {}).items() if isinstance(v, Mapping) and v.get("required"))
         explicit_w = [w for w in sp["wiring"] if w["kind"] != "authorized_lookup" and not str(w.get("origin") or "").startswith("default_from:") and w.get("origin") not in ("authorized_lookup", "sibling_job_output")]
         pos_lossy = (not named_inputs) and any(str(w.get("origin") or "").startswith("default_from:") or w.get("origin") == "sibling_job_output" for w in sp["wiring"])
         waits = pure_waits.get(slot) or []
-        req_fill = ["branch", "question", *dict.fromkeys(f"input:{w['slot']}" for w in explicit_w if w["kind"] in ("external_input", "promoted_external_input"))]
-        req_fill.extend(f"depends_on:{d}" for d in waits)
-        for cond, label in ((has_gate, "evidence_gate"), (slot == cal_step, "calibration"), (slot == ev_step, "evaluation_holdout"), (pos_lossy, "derived_input_origins"), (mc["status"] != "declared" or bool(req_params), "parameters")):
+        req_fill = ["branch", "question", *dict.fromkeys(f"input:{w['slot']}" for w in explicit_w if w["kind"] in ("external_input", "promoted_external_input")), *(f"depends_on:{d}" for d in waits), *(f"parameter:{p}" for p in req_params)]
+        for cond, label in ((has_gate, "evidence_gate"), (slot == cal_step, "calibration"), (slot == ev_step, "evaluation_holdout"), (pos_lossy, "derived_input_origins"), (mc["status"] != "declared" or bool(req_params), "parameters"), (entry_blocked, f"entry_action:{ea.get('action') if ea else card.get('status')}")):
             if cond:
                 req_fill.append(label)
         missing_roles = named_inputs and any(not w.get("role") for w in explicit_w)
         tpl: dict[str, Any] = {"slot": slot, "capability": cap, "wiring": sp["wiring"], "required_to_fill": req_fill,
-                               **({"unresolved_depends_on": waits} if waits else {})}
+                               **({"unresolved_depends_on": waits} if waits else {}), **({"missing_required_parameters": req_params} if req_params else {}),
+                               **({"entry_action": dict(ea)} if ea is not None else {})}
         if not can_decide:
             tpl.update(submittable=False, suggestion="suggest_to_lead_for_gx_decide_revision")
-        elif has_gate or slot in (cal_step, ev_step) or mc["status"] != "declared" or req_params or missing_roles or pos_lossy:
+        elif has_gate or slot in (cal_step, ev_step) or mc["status"] != "declared" or req_params or missing_roles or pos_lossy or entry_blocked:
             tpl["submittable"] = False
         else:
             refs, ports, named_in = [], [], []

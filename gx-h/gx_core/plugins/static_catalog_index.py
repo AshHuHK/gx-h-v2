@@ -33,7 +33,7 @@ from ..domain import ids
 from .catalog import package_digest
 
 SCHEMA_VERSION = "gx.static_catalog_index/1"
-PROJECTION_VERSION = 4
+PROJECTION_VERSION = 5
 INDEX_FILENAME = "static_catalog_index.json"
 RELEASE_PIN_KEY = "static_catalog_index"
 _HEX64 = re.compile(r"[a-f0-9]{64}")

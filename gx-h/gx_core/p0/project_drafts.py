@@ -152,17 +152,76 @@ def check_live_receipt(conn, run_id: str, tool: str | None, result: Any, *, arti
         if (row := conn.execute("SELECT json_extract(provenance_json,'$.source_identity_sha256') FROM artifacts WHERE run_id=? AND artifact_ref=?", (run_id, artifact_ref)).fetchone()) and row[0] and is_revoked(conn, row[0], run_id):
             raise ScopeDenied("Read belongs to a revoked project draft", details={"reason": "project_draft_revoked"})
 
+def list_exportable(conn, *, run_id: str | None = None) -> dict[str, Any]:
+    """Enumerate exportable Lead-authored transforms across authorized closed runs (no script bodies)."""
+    from . import operator, python_transform, research_report, workspace
+    ctx = operator.local_context(conn)
+    if run_id is not None:
+        rids = [operator.authorized(ctx, run_id)["run_id"]]
+    else:
+        operator.authorize_project(ctx, None)
+        rids = [r["run_id"] for r in workspace.list_runs(conn) if ctx.principal.may_access_project(r["project_ref"])]
+    drafts: list[dict[str, Any]] = []
+    for rid in rids:
+        goal = conn.execute("SELECT status FROM v6_goals WHERE run_id=?", (rid,)).fetchone()
+        close = research_report.completed_close(conn, rid) if (goal and goal["status"] == "CLOSED") else None
+        if not close:
+            continue
+        for row in python_transform._authored(conn, rid, int(close["goal_version"]), ref=None):
+            try:
+                doc = export_draft(conn, rid, row["artifact_ref"])
+            except (ScopeDenied, SchemaInvalid):
+                continue
+            drafts.append({"run_id": doc["source_run_id"], "artifact_ref": doc["source_artifact_ref"],
+                           "transform_id": doc["source_transform_id"], "output_filename": doc["output_filename"],
+                           "declared_input_slots": doc["declared_input_slots"],
+                           "source_identity_sha256": doc["source_identity_sha256"],
+                           "revoked": is_revoked(conn, doc["source_identity_sha256"], None)})
+    return {"drafts": drafts}
+
+
+def write_draft_file(draft: dict[str, Any], out_path: Path, state_dir: Path) -> dict[str, Any]:
+    """Atomically write canonical manifest JSON to out_path and return a ready-to-paste grant_entry."""
+    from ..native_release import STATE_MARKER, write_native_bytes
+    from ..orchestration import service
+    target = out_path.expanduser().resolve()
+    if target.is_dir() or (target.parent == state_dir and target.name in {"gx.db", "gx.db-wal", "gx.db-shm", ".native.lock", STATE_MARKER}) or service._forbidden(target) is not None:
+        raise SchemaInvalid("Draft output path must be a writable non-forbidden file distinct from workspace state files")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    write_native_bytes(target, (json.dumps(draft, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
+    validate_draft(json.loads(target.read_text(encoding="utf-8")), expected_sha256=draft["draft_sha256"])
+    return {**draft, "grant_entry": {"path": str(target), "sha256": draft["draft_sha256"]}}
+
+
 def add_command(commands) -> None:
-    actions = commands.add_parser("draft", help="Export or revoke workspace project transform drafts").add_subparsers(dest="action", required=True)
-    for name, req, opt in (("export", ("--state", "--run-id", "--artifact-ref"), ("--draft-id",)), ("revoke", ("--state", "--source-identity"), ("--target-run-id", "--reason"))):
+    actions = commands.add_parser("draft", help="List, export, or revoke workspace project transform drafts").add_subparsers(dest="action", required=True)
+    for name, req, opt in (("list", ("--state",), ("--run-id",)), ("export", ("--state", "--run-id", "--artifact-ref"), ("--draft-id", "--out"))):
         p = actions.add_parser(name)
         for fl in req: p.add_argument(fl, required=True, **({"type": Path} if fl == "--state" else {}))
-        for fl in opt: p.add_argument(fl, default="" if fl == "--reason" else None)
+        for fl in opt: p.add_argument(fl, default=None, **({"type": Path} if fl == "--out" else {}))
+    p_rev = actions.add_parser("revoke")
+    p_rev.add_argument("--state", required=True, type=Path)
+    grp = p_rev.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--source-identity", default=None)
+    grp.add_argument("--draft-file", type=Path, default=None)
+    p_rev.add_argument("--target-run-id", default=None)
+    p_rev.add_argument("--reason", default="")
+
 
 def command(args, directory: Path, authorize_workspace) -> dict[str, Any]:
     from .cli import existing_db
-    with closing(existing_db(directory, readonly=args.action == "export")) as conn:
+    with closing(existing_db(directory, readonly=args.action in ("list", "export"))) as conn:
+        if args.action == "list":
+            return list_exportable(conn, run_id=args.run_id)
         if args.action == "export":
-            return export_draft(conn, args.run_id, args.artifact_ref, draft_id=args.draft_id)
+            draft = export_draft(conn, args.run_id, args.artifact_ref, draft_id=args.draft_id)
+            return write_draft_file(draft, args.out, directory) if args.out is not None else draft
         authorize_workspace(conn)
-        return revoke(conn, args.source_identity, target_run_id=args.target_run_id, reason=args.reason)
+        if args.source_identity is not None:
+            sid = args.source_identity
+        else:
+            try:
+                sid = validate_draft(json.loads(args.draft_file.expanduser().resolve().read_text(encoding="utf-8")))["source_identity_sha256"]
+            except (OSError, ValueError) as exc:
+                raise SchemaInvalid(f"Invalid project draft file: {exc}") from exc
+        return revoke(conn, sid, target_run_id=args.target_run_id, reason=args.reason)

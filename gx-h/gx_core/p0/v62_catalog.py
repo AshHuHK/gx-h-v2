@@ -724,12 +724,14 @@ def query(conn, run_id, brief, args, *, can_instantiate_recipe=False, available_
     if brief.get("run_id") != run_id or not isinstance(args, dict):
         raise ScopeDenied("Catalog request is outside the current Run or tool contract")
     inputs = _inputs(conn, run_id)
-    from . import catalog_taxonomy
+    from . import catalog_taxonomy, harness_policy
 
     discovery = inputs.get("discovery_policy") == capability_views.DISCOVERY_POLICY
     keys = {"kind", "reference", "category", "query", "offset", "limit"}
     if discovery:
         keys.update(("required_outputs", *catalog_taxonomy.DISCOVERY_TEXT_FILTER_KEYS))
+        if harness_policy.enabled(inputs):
+            keys.add("slice_steps")
     if args.keys() - keys:
         raise ScopeDenied("Catalog request is outside the current Run or tool contract")
     kind = args.get("kind")
@@ -738,6 +740,16 @@ def query(conn, run_id, brief, args, *, can_instantiate_recipe=False, available_
     for key in ("reference", "query", "category", *catalog_taxonomy.DISCOVERY_TEXT_FILTER_KEYS):
         if key in args and not isinstance(args[key], str):
             raise SchemaInvalid(f"Catalog {key} must be text")
+    if "slice_steps" in args:
+        raw_slice = args["slice_steps"]
+        if (not isinstance(raw_slice, list) or not raw_slice
+                or any(not isinstance(s, str) or not s.strip() or s != s.strip() for s in raw_slice)
+                or len(set(raw_slice)) != len(raw_slice)):
+            raise SchemaInvalid("slice_steps must be a non-empty list of distinct non-blank step slots")
+        if not isinstance(args.get("reference"), str) or not args["reference"].strip():
+            raise SchemaInvalid("slice_steps requires an exact non-empty recipe reference")
+        if "kind" in args and args["kind"] not in ("recipe", "all"):
+            raise SchemaInvalid("slice_steps is only valid with kind='recipe', kind='all', or omitted kind")
     offset, limit = args.get("offset", 0), args.get("limit", 15)
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 40:
         raise SchemaInvalid("Catalog offset must be nonnegative and limit between 1 and 40")

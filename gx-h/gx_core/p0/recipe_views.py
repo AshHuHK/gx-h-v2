@@ -1,13 +1,24 @@
-"""Read-only public recipe projection, structural graph view, and interface comparison."""
+"""Read-only public recipe projection, structural graph view, interface comparison, and slicing."""
 from __future__ import annotations
 
+from graphlib import CycleError, TopologicalSorter
+import re
 from typing import Any, Iterable, Mapping
 
 from ..capabilities import contract as capability_contract
 from ..domain import ids
+from ..errors import SchemaInvalid
 
 _PUBLIC_INPUT_KEYS = ("kind", "media_type", "inferred_media_type", "consumers", "object_type")
 _GOV_KEYS = frozenset({"calibration", "evaluation", "decision_point", "decision_points", "macro", "children"})
+
+
+def visible_recipe_keys(base_rows: Iterable[Mapping[str, Any]], recipe_defs: Mapping[tuple[str, str], Any]) -> set[tuple[str, str]]:
+    """Collect `(reference, digest)` keys of all definition-backed non-reference recipes visible in this scope."""
+    return {
+        (r["reference"], r["digest"]) for r in base_rows
+        if r.get("kind") == "recipe" and r.get("status") != "reference_only" and (r.get("reference"), r.get("digest")) in recipe_defs
+    }
 
 
 def sanitize_inputs(raw_inputs: Any) -> dict[str, dict[str, Any]]:
@@ -25,9 +36,7 @@ def sanitize_inputs(raw_inputs: Any) -> dict[str, dict[str, Any]]:
     return out
 
 
-def sanitize_governance(
-    doc: Mapping[str, Any], *, visible_recipe_keys: set[tuple[str, str]] | None = None,
-) -> dict[str, Any]:
+def sanitize_governance(doc: Mapping[str, Any], *, visible_keys: set[tuple[str, str]] | None = None) -> dict[str, Any]:
     """Project only structural governance fields; strip free-text questions, budgets, and comm."""
     out: dict[str, Any] = {}
     if isinstance(cal := doc.get("calibration"), Mapping) and isinstance(cal.get("step"), str):
@@ -50,136 +59,304 @@ def sanitize_governance(
             for m in sorted((macro.get("modules") or ()), key=lambda x: str(x.get("slot") or ""))
             if isinstance(m, Mapping) and isinstance(m.get("slot"), str)
         ]
-        raw_join = macro.get("join") if isinstance(macro.get("join"), Mapping) else {}
-        ports = []
-        for port in sorted((raw_join.get("ports") or ()), key=lambda x: str(x.get("slot") or "")):
-            if not isinstance(port, Mapping) or not isinstance(port.get("slot"), str):
-                continue
-            alts = [
-                {("module" if "module" in a else "step"): a["module" if "module" in a else "step"], "output_name": a["output_name"]}
-                for a in (port.get("alternatives") or ())
-                if isinstance(a, Mapping) and isinstance(a.get("output_name"), str) and ("module" in a or "step" in a)
-            ]
-            ports.append({"slot": port["slot"], "required": bool(port.get("required", False)), "alternatives": alts})
-        join_pub = {**{k: raw_join[k] for k in ("mode", "k") if k in raw_join}, "ports": ports}
-        macro_pub: dict[str, Any] = {"modules": mods, "join": join_pub}
+        rj = macro.get("join") if isinstance(macro.get("join"), Mapping) else {}
+        ports = [
+            {"slot": pt["slot"], "required": bool(pt.get("required", False)),
+             "alternatives": [
+                 {("module" if "module" in a else "step"): a["module" if "module" in a else "step"], "output_name": a["output_name"]}
+                 for a in (pt.get("alternatives") or ())
+                 if isinstance(a, Mapping) and isinstance(a.get("output_name"), str) and ("module" in a or "step" in a)
+             ]}
+            for pt in sorted((rj.get("ports") or ()), key=lambda x: str(x.get("slot") or ""))
+            if isinstance(pt, Mapping) and isinstance(pt.get("slot"), str)
+        ]
+        macro_pub: dict[str, Any] = {"modules": mods, "join": {**{k: rj[k] for k in ("mode", "k") if k in rj}, "ports": ports}}
         if isinstance(mdp := macro.get("decision_point"), Mapping):
             macro_pub["decision"] = {"event": mdp.get("event", "join_outcome"), "role": mdp.get("role", "run_lead"),
                                      "inspect": list(mdp.get("inspect") or ())}
         out["macro"] = macro_pub
     if isinstance(children := doc.get("children"), list) and children:
-        vis_children, hidden = [], 0
+        vis_ch, hidden = [], 0
         for ch in children:
             if not isinstance(ch, Mapping):
                 continue
             key = (str(ch.get("recipe") or ""), str(ch.get("digest") or ""))
-            if visible_recipe_keys is not None and key not in visible_recipe_keys:
+            if visible_keys is not None and key not in visible_keys:
                 hidden += 1
                 continue
-            vis_children.append({"recipe": key[0], "digest": key[1],
-                                 "steps": {k: ch["steps"][k] for k in sorted(ch.get("steps") or {})},
-                                 "inputs": {k: ch["inputs"][k] for k in sorted(ch.get("inputs") or {})}})
-        if vis_children:
-            out["children"] = sorted(vis_children, key=lambda c: (c["recipe"], c["digest"]))
+            vis_ch.append({"recipe": key[0], "digest": key[1],
+                           "steps": {k: ch["steps"][k] for k in sorted(ch.get("steps") or {})},
+                           "inputs": {k: ch["inputs"][k] for k in sorted(ch.get("inputs") or {})}})
+        if vis_ch:
+            out["children"] = sorted(vis_ch, key=lambda c: (c["recipe"], c["digest"]))
         if hidden:
             out["hidden_children_count"] = hidden
     return out
 
 
-def public_recipe_card(row: Mapping[str, Any], *, visible_recipe_keys: set[tuple[str, str]] | None = None) -> dict[str, Any]:
+def public_recipe_card(row: Mapping[str, Any], *, visible_keys: set[tuple[str, str]] | None = None) -> dict[str, Any]:
     """Sanitize a recipe catalog row BEFORE search indexing, listing, or detail serialization."""
     out = {k: v for k, v in row.items() if k != "source_run_id" and k not in _GOV_KEYS}
     if "inputs" in row:
         out["inputs"] = sanitize_inputs(row["inputs"])
-    out.update(sanitize_governance(row, visible_recipe_keys=visible_recipe_keys))
+    out.update(sanitize_governance(row, visible_keys=visible_keys))
     return out
 
 
-def _provider_binding(definition: Mapping[str, Any], cap: str) -> tuple[str | None, str | None]:
-    pin = (definition.get("provider_pins") or {}).get(cap)
-    if isinstance(pin, Mapping) and isinstance(plug := pin.get("plugin"), Mapping):
-        pid, pver = plug.get("id"), plug.get("version")
-        return (f"{pid}@{pver}" if pid and pver else None), (plug.get("sha256") if isinstance(plug.get("sha256"), str) else None)
-    return None, None
+def _spec_prov_sha(row: Mapping[str, Any]) -> Any:
+    return row["_spec_provider_digest"] if "_spec_provider_digest" in row else row.get("provider_sha256")
 
 
 def _align_method_contracts(definition: Mapping[str, Any], base_rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Align each distinct step method binding to visible public method cards by exact 4-tuple."""
     method_rows = [r for r in base_rows if isinstance(r, Mapping) and r.get("kind") == "method"]
-    seen: set[tuple[str, str, str | None, str | None]] = set()
-    contracts_out: list[dict[str, Any]] = []
+    pins = definition.get("provider_pins") if isinstance(definition.get("provider_pins"), Mapping) else {}
+    seen: set[tuple[str, str, str, str | None, str | None]] = set()
+    out: list[dict[str, Any]] = []
     for s in sorted((definition.get("steps") or ()), key=lambda x: str(x.get("slot") or "")):
         cap, digest = str(s["capability"]), str(s["method_digest"])
-        prov, prov_sha = _provider_binding(definition, cap)
-        binding = (cap, digest, prov, prov_sha)
+        if cap not in pins:
+            mode, prov, prov_sha = "unrecorded", None, None
+        elif pins[cap] is None:
+            mode, prov, prov_sha = "builtin", None, None
+        else:
+            plug = pins[cap].get("plugin") if isinstance(pins[cap], Mapping) else None
+            pid, pver, psha = (plug.get("id"), plug.get("version"), plug.get("sha256")) if isinstance(plug, Mapping) else (None, None, None)
+            prov = f"{pid}@{pver}" if isinstance(pid, str) and pid and isinstance(pver, str) and pver else None
+            prov_sha = psha if isinstance(psha, str) and psha else None
+            mode = "plugin" if (prov and prov_sha) else "incomplete"
+        binding = (cap, digest, mode, prov, prov_sha)
         if binding in seen:
             continue
         seen.add(binding)
-        matches = [
-            r for r in method_rows
-            if r.get("reference") == cap and r.get("digest") == digest
-            and (prov is None or r.get("provider") == prov)
-            and (prov_sha is None or r.get("provider_sha256") == prov_sha or r.get("_bound_provider_digest") == prov_sha)
-        ]
+        same_cd = [r for r in method_rows if r.get("reference") == cap and r.get("digest") == digest]
+        if mode == "builtin":
+            matches = [r for r in same_cd if r.get("provider") is None and _spec_prov_sha(r) is None]
+        elif mode == "plugin":
+            matches = [r for r in same_cd if r.get("provider") == prov and _spec_prov_sha(r) == prov_sha]
+        else:
+            matches = []
         if len(matches) == 1:
-            spec_src = matches[0].get("_spec") if isinstance(matches[0].get("_spec"), Mapping) else matches[0]
-            pspecs = capability_contract.project_parameter_specs(spec_src)
+            pspecs = capability_contract.project_parameter_specs(matches[0].get("_spec") if isinstance(matches[0].get("_spec"), Mapping) else matches[0])
             status = "declared" if pspecs else "no_declared_parameters"
         else:
-            pspecs, status = None, ("ambiguous_provider" if len(matches) > 1 else "unavailable_or_invisible")
-        contracts_out.append({"capability": cap, "method_digest": digest, "provider": prov,
-                              "provider_sha256": prov_sha, "status": status, "parameter_specs": pspecs})
-    contracts_out.sort(key=lambda e: (e["capability"], e["method_digest"], e["provider"] or "", e["provider_sha256"] or ""))
-    return contracts_out
+            pspecs = None
+            status = "ambiguous_provider" if (len(matches) > 1 or (mode in ("unrecorded", "incomplete") and len(same_cd) > 1)) else "unavailable_or_invisible"
+        out.append({"capability": cap, "method_digest": digest, "provider": prov,
+                    "provider_sha256": prov_sha, "status": status, "parameter_specs": pspecs})
+    return sorted(out, key=lambda e: (e["capability"], e["method_digest"], e["provider"] or "", e["provider_sha256"] or ""))
+
+
+def _sanitized_gate(g: Mapping[str, Any]) -> dict[str, Any]:
+    return {"producer_step": g["producer_step"], "source_input": g["source_input"], "source_role": g["source_role"],
+            "output_name": g["output_name"], "require_lead_review": bool(g.get("require_lead_review", False)), "criteria_redacted": True}
 
 
 def project_recipe_graph(
-    definition: Mapping[str, Any], digest: str, *,
-    base_rows: Iterable[Mapping[str, Any]] = (), visible_recipe_keys: set[tuple[str, str]] | None = None,
+    definition: Mapping[str, Any], digest: str, *, reference: str | None = None,
+    base_rows: Iterable[Mapping[str, Any]] = (), visible_keys: set[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Project a recipe definition into its sanitized public structural graph (no private params/prose)."""
-    steps_out: list[dict[str, Any]] = []
-    for s in sorted((definition.get("steps") or ()), key=lambda x: str(x.get("slot") or "")):
-        step_pub: dict[str, Any] = {
-            "slot": s["slot"], "capability": s["capability"], "method_digest": s["method_digest"],
-            "inputs": [dict(p) for p in (s.get("inputs") or ()) if isinstance(p, Mapping)],
-            "outputs": [dict(o) for o in (s.get("outputs") or ()) if isinstance(o, Mapping)],
-            "depends_on": sorted(s.get("depends_on") or ()),
-        }
-        for key in ("input_role_order", "input_edge_origins"):
-            if key in s:
-                step_pub[key] = list(s[key])
-        if isinstance(g := s.get("evidence_gate"), Mapping):
-            step_pub["evidence_gate"] = {
-                "producer_step": g["producer_step"], "source_input": g["source_input"],
-                "source_role": g["source_role"], "output_name": g["output_name"],
-                "require_lead_review": bool(g.get("require_lead_review", False)), "criteria_redacted": True,
-            }
-        steps_out.append(step_pub)
-    return {
-        "schema": definition.get("schema"), "reference": definition.get("reference"), "digest": digest,
-        "inputs": sanitize_inputs(definition.get("inputs") or {}), "steps": steps_out,
-        "method_parameter_contracts": _align_method_contracts(definition, base_rows),
-        "governance_obligations": sanitize_governance(definition, visible_recipe_keys=visible_recipe_keys),
-    }
+    steps_out = [
+        {"slot": s["slot"], "capability": s["capability"], "method_digest": s["method_digest"],
+         "inputs": [dict(p) for p in (s.get("inputs") or ()) if isinstance(p, Mapping)],
+         "outputs": [dict(o) for o in (s.get("outputs") or ()) if isinstance(o, Mapping)],
+         "depends_on": sorted(s.get("depends_on") or ()),
+         **{k: list(s[k]) for k in ("input_role_order", "input_edge_origins") if k in s},
+         **({"evidence_gate": _sanitized_gate(s["evidence_gate"])} if isinstance(s.get("evidence_gate"), Mapping) else {})}
+        for s in sorted((definition.get("steps") or ()), key=lambda x: str(x.get("slot") or ""))
+    ]
+    return {"schema": definition.get("schema"), "reference": reference or definition.get("reference"), "digest": digest,
+            "inputs": sanitize_inputs(definition.get("inputs") or {}), "steps": steps_out,
+            "method_parameter_contracts": _align_method_contracts(definition, base_rows),
+            "governance_obligations": sanitize_governance(definition, visible_keys=visible_keys)}
 
 
 def _public_interface_key(graph: Mapping[str, Any]) -> str:
-    """In-request canonical grouping key over public structural graph only (never persisted/emitted)."""
     return ids.sha256_of_obj({k: v for k, v in graph.items() if k not in ("reference", "digest", "public_interface_identical_definitions_differ")})
 
 
 def attach_interface_differ_flag(
     target_graph: dict[str, Any], all_definitions: Mapping[tuple[str, str], Mapping[str, Any]], *,
-    base_rows: Iterable[Mapping[str, Any]], visible_recipe_keys: set[tuple[str, str]],
+    base_rows: Iterable[Mapping[str, Any]], visible_keys: set[tuple[str, str]],
 ) -> dict[str, Any]:
     """Set `public_interface_identical_definitions_differ` across all visible definition-backed recipes."""
-    target_key, digests = _public_interface_key(target_graph), {str(target_graph["digest"])}
+    tkey, digests = _public_interface_key(target_graph), {str(target_graph["digest"])}
     for (ref, dig), defn in all_definitions.items():
-        if (ref, dig) in visible_recipe_keys and dig not in digests:
-            other = project_recipe_graph(defn, dig, base_rows=base_rows, visible_recipe_keys=visible_recipe_keys)
-            if _public_interface_key(other) == target_key:
+        if (ref, dig) in visible_keys and dig not in digests:
+            if _public_interface_key(project_recipe_graph(defn, dig, base_rows=base_rows, visible_keys=visible_keys)) == tkey:
                 digests.add(dig)
                 break
     target_graph["public_interface_identical_definitions_differ"] = len(digests) > 1
     return target_graph
+
+
+def _promo_slot(up: str, out_name: str, used: set[str]) -> str:
+    base = re.sub(r"[^A-Za-z0-9._-]+", "-", f"from-{up}-{out_name}".lower()).strip(".-_")[:48] or "upstream-input"
+    name, idx = base, 2
+    while name in used:
+        name, idx = f"{base[:42]}-{idx}", idx + 1
+    used.add(name)
+    return name
+
+
+def _step_ups(st: Mapping[str, Any]) -> set[str]:
+    ups = {p["step"] for p in (st.get("inputs") or ()) if isinstance(p, Mapping) and isinstance(p.get("step"), str)}
+    ups.update(d for d in (st.get("depends_on") or ()) if isinstance(d, str))
+    if isinstance(g := st.get("evidence_gate"), Mapping) and isinstance(g.get("producer_step"), str):
+        ups.add(g["producer_step"])
+    return ups
+
+
+def slice_recipe(
+    definition: Mapping[str, Any], digest: str, slice_steps: list[str], *, reference: str | None = None,
+    base_rows: Iterable[Mapping[str, Any]] = (), visible_keys: set[tuple[str, str]] | None = None,
+    named_inputs: bool = True, can_decide: bool = True,
+) -> dict[str, Any]:
+    """Build a pure read-only subgraph slice with promoted inputs, closure hint, obligations, and menu-matched wiring."""
+    by_slot = {str(s["slot"]): s for s in (definition.get("steps") or ()) if isinstance(s, Mapping) and s.get("slot")}
+    if unknown := [s for s in slice_steps if s not in by_slot]:
+        raise SchemaInvalid(f"Unknown recipe compute step slot(s): {', '.join(unknown)}",
+                            details={"field": "slice_steps", "unknown_slots": unknown, "available_compute_slots": sorted(by_slot)})
+    closed, stack = set(), list(slice_steps)
+    while stack:
+        cur = stack.pop()
+        if cur not in closed and cur in by_slot:
+            closed.add(cur)
+            stack.extend(u for u in _step_ups(by_slot[cur]) if u in by_slot and u not in closed)
+    selected = set(slice_steps)
+    try:
+        ordered = list(TopologicalSorter({s: sorted(u for u in _step_ups(by_slot[s]) if u in selected) for s in sorted(selected)}).static_order())
+    except CycleError:
+        ordered = sorted(selected)
+
+    pub_in = sanitize_inputs(definition.get("inputs") or {})
+    ext_keys = {p["input"] for s in ordered for p in (by_slot[s].get("inputs") or ()) if isinstance(p, Mapping) and isinstance(p.get("input"), str)}
+    ext_keys.update(g["source_input"] for s in ordered if isinstance(g := by_slot[s].get("evidence_gate"), Mapping) and isinstance(g.get("source_input"), str))
+    sel_ext = {k: ({**pub_in[k], "consumers": [c for c in pub_in[k]["consumers"] if c.get("step") in selected]}
+                   if isinstance((pub_in.get(k) or {}).get("consumers"), list) else dict(pub_in.get(k) or {}))
+               for k in sorted(ext_keys)}
+
+    used, promo_edge, promo_in, missing_up, obligations, sel_steps, pure_waits = set(sel_ext), {}, {}, set(), [], [], {}
+    for slot in ordered:
+        st = by_slot[slot]
+        roles = list(st["input_role_order"]) if isinstance(st.get("input_role_order"), list) else None
+        origins = list(st["input_edge_origins"]) if isinstance(st.get("input_edge_origins"), list) else None
+        data_up: dict[str, list[str]] = {}
+        wired: list[dict[str, Any]] = []
+        for i, port in enumerate(st.get("inputs") or ()):
+            role = roles[i] if (roles and i < len(roles)) else None
+            origin = origins[i] if (origins and i < len(origins)) else "explicit"
+            if "input" in port:
+                wired.append({"kind": "external_input", "slot": port["input"], "role": role, "origin": origin})
+            elif "authorized_lookup" in port:
+                wired.append({"kind": "authorized_lookup", "role": port["authorized_lookup"], "origin": origin})
+            elif "step" in port:
+                up, out_n = str(port["step"]), str(port["output"])
+                if up in selected:
+                    wired.append({"kind": "in_slice_step", "step": up, "output": out_n, "role": role, "origin": origin})
+                else:
+                    missing_up.add(up)
+                    data_up.setdefault(up, []).append(out_n)
+                    if (up, out_n) not in promo_edge:
+                        ps = _promo_slot(up, out_n, used)
+                        promo_edge[(up, out_n)] = ps
+                        uo = next((o for o in (by_slot.get(up, {}).get("outputs") or ()) if o.get("name") == out_n), None)
+                        promo_in[ps] = {"upstream_step": up, "upstream_output": out_n, "consumers": [],
+                                        **({k: uo[k] for k in ("kind", "nature") if k in uo} if isinstance(uo, Mapping) else {})}
+                    ps = promo_edge[(up, out_n)]
+                    promo_in[ps]["consumers"].append({"step": slot, "input_index": i, **({"role": role} if role else {})})
+                    wired.append({"kind": "promoted_external_input", "slot": ps, "upstream_step": up,
+                                  "upstream_output": out_n, "role": role, "origin": origin})
+        for dep in sorted(st.get("depends_on") or ()):
+            if dep not in selected:
+                missing_up.add(dep)
+                ov = sorted(set(data_up.get(dep, ())))
+                if not ov:
+                    pure_waits.setdefault(slot, []).append(dep)
+                obligations.append({"kind": "depends_on", "step": slot, "upstream_step": dep, "overlaps_data_edges": ov, "pure_wait": not ov})
+        if isinstance(g := st.get("evidence_gate"), Mapping):
+            prod = str(g["producer_step"])
+            if prod not in selected:
+                missing_up.add(prod)
+            obligations.append({"kind": "evidence_gate", "step": slot, "producer_in_slice": prod in selected, **_sanitized_gate(g)})
+        sel_steps.append({"slot": slot, "capability": st["capability"], "method_digest": st["method_digest"],
+                          "outputs": [dict(o) for o in (st.get("outputs") or ()) if isinstance(o, Mapping)],
+                          "depends_on_in_slice": sorted(d for d in (st.get("depends_on") or ()) if d in selected), "wiring": wired,
+                          **({"input_role_order": roles} if roles is not None else {}),
+                          **({"input_edge_origins": origins} if origins is not None else {})})
+
+    gov = sanitize_governance(definition, visible_keys=visible_keys)
+    if cal := gov.get("calibration"):
+        obligations.append({"kind": "calibration", "step": cal["step"], "in_slice": cal["step"] in selected, "scope_redacted": True})
+    if ev := gov.get("evaluation"):
+        obligations.append({"kind": "evaluation_holdout", "step": ev["step"], "holdout_input": ev["holdout_input"],
+                            "in_slice": ev["step"] in selected, "holdout_protected": True})
+    obligations.extend({"kind": "decision_point", "step": dp["step"], "output": dp["output"], "in_slice": dp["step"] in selected}
+                       for dp in (gov.get("decision_points") or ()))
+    if macro := gov.get("macro"):
+        obligations.append({"kind": "macro_topology", "modules": [m["slot"] for m in macro.get("modules") or ()],
+                            "join_ports": [p["slot"] for p in (macro.get("join") or {}).get("ports") or ()], "modules_not_add_node": True})
+    obligations.extend({"kind": "nested_recipe", "recipe": c["recipe"], "digest": c["digest"],
+                        "mapped_steps_in_slice": sorted(v for v in (c.get("steps") or {}).values() if v in selected)}
+                       for c in (gov.get("children") or ()))
+    if gov.get("hidden_children_count"):
+        obligations.append({"kind": "nested_recipe_hidden", "hidden_children_count": gov["hidden_children_count"]})
+
+    contracts_list = _align_method_contracts({"steps": [by_slot[s] for s in ordered], "provider_pins": definition.get("provider_pins") or {}}, base_rows)
+    mc_map = {(c["capability"], c["method_digest"]): c for c in contracts_list}
+    cal_step, ev_step = (gov.get("calibration") or {}).get("step"), (gov.get("evaluation") or {}).get("step")
+    alias = {s: f"local:{s}" for s in ordered}
+    templates: list[dict[str, Any]] = []
+    for sp in sel_steps:
+        slot, cap, mdig = sp["slot"], sp["capability"], sp["method_digest"]
+        mc = mc_map.get((cap, mdig), {"status": "unavailable_or_invisible", "parameter_specs": None})
+        has_gate = isinstance(by_slot[slot].get("evidence_gate"), Mapping)
+        pspecs = mc.get("parameter_specs") if isinstance(mc.get("parameter_specs"), Mapping) else None
+        req_params = sorted(k for k, v in (pspecs or {}).items() if isinstance(v, Mapping) and v.get("required"))
+        explicit_w = [w for w in sp["wiring"] if w["kind"] != "authorized_lookup" and not str(w.get("origin") or "").startswith("default_from:") and w.get("origin") not in ("authorized_lookup", "sibling_job_output")]
+        pos_lossy = (not named_inputs) and any(str(w.get("origin") or "").startswith("default_from:") or w.get("origin") == "sibling_job_output" for w in sp["wiring"])
+        waits = pure_waits.get(slot) or []
+        req_fill = ["branch", "question", *dict.fromkeys(f"input:{w['slot']}" for w in explicit_w if w["kind"] in ("external_input", "promoted_external_input"))]
+        req_fill.extend(f"depends_on:{d}" for d in waits)
+        for cond, label in ((has_gate, "evidence_gate"), (slot == cal_step, "calibration"), (slot == ev_step, "evaluation_holdout"), (pos_lossy, "derived_input_origins"), (mc["status"] != "declared" or bool(req_params), "parameters")):
+            if cond:
+                req_fill.append(label)
+        missing_roles = named_inputs and any(not w.get("role") for w in explicit_w)
+        tpl: dict[str, Any] = {"slot": slot, "capability": cap, "wiring": sp["wiring"], "required_to_fill": req_fill,
+                               **({"unresolved_depends_on": waits} if waits else {})}
+        if not can_decide:
+            tpl.update(submittable=False, suggestion="suggest_to_lead_for_gx_decide_revision")
+        elif has_gate or slot in (cal_step, ev_step) or mc["status"] != "declared" or req_params or missing_roles or pos_lossy:
+            tpl["submittable"] = False
+        else:
+            refs, ports, named_in = [], [], []
+            for w in explicit_w:
+                ref = alias[w["step"]] if w["kind"] == "in_slice_step" else f"<{w['slot']}>"
+                if named_inputs:
+                    named_in.append({"role": w["role"], "ref": ref, **({"output": w["output"]} if w["kind"] == "in_slice_step" else {})})
+                else:
+                    if w["kind"] == "in_slice_step":
+                        ports.append({"index": len(refs), "output": w["output"]})
+                    refs.append(ref)
+            op: dict[str, Any] = {
+                "op": "add_node", "branch": "<branch>", "node": alias[slot], "capability": cap,
+                "inputs": named_in if named_inputs else refs,
+                **({"input_ports": ports} if ports else {}),
+                "depends_on": [alias[d] for d in sp["depends_on_in_slice"]],
+                "parameters": {k: v["default"] for k, v in (pspecs or {}).items() if isinstance(v, Mapping) and "default" in v},
+                "question": "<scientific question>",
+            }
+            tpl.update(submittable=True, menu_format="named" if named_inputs else "positional", add_node_draft=op)
+        templates.append(tpl)
+
+    ref_str = str(reference or definition.get("reference") or "recipe")
+    return {
+        "kind": "recipe_slice", "reference": ref_str, "slice_basis_digest": digest, "slice_steps": list(slice_steps),
+        "minimal_closed_steps": sorted(closed), "endorsement_stripped": True,
+        "suggested_derived_title": f"Adapted from {ref_str} ({len(ordered)} steps)",
+        "provenance": {"derived_from_recipe": ref_str, "slice_basis_digest": digest},
+        "selected_steps": sel_steps, "selected_external_inputs": sel_ext, "promoted_external_inputs": promo_in,
+        "missing_upstream_steps": sorted(missing_up), "unresolved_obligations": obligations,
+        "method_parameter_contracts": contracts_list, "add_node_templates": templates,
+    }

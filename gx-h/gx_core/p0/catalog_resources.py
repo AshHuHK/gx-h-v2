@@ -219,7 +219,7 @@ def rows_for_kind(conn, run_id, brief, kind, methods, choices, *, current_readin
                 rows.append(row)
         if sanitize_public and rows:
             vis_keys = {(r["reference"], r["digest"]) for r in rows if r.get("status") != "reference_only"}
-            rows = [recipe_views.public_recipe_card(r, visible_recipe_keys=vis_keys) for r in rows]
+            rows = [recipe_views.public_recipe_card(r, visible_keys=vis_keys) for r in rows]
     elif kind == "skill":
         if not module:
             for card in development.skills(conn, run_id):

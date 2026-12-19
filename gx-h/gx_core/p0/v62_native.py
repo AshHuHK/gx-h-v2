@@ -350,20 +350,25 @@ def query_tool(brief):
         from . import pi_quantities
         spec["inputSchema"]["properties"]["pi_quantities"] = pi_quantities.FIELD
         spec["description"] += " In your opening overview declare each explicit PI count from the Goal; omission records no count declared by the Lead."
-    from . import harness_policy as _hp
+    from . import catalog_taxonomy, harness_policy as _hp
     has_discovery = bool(
         brief.get("catalog_discovery")
         or brief.get("catalog_discovery_available")
         or brief.get("researcher_handoff")
         or _hp.enabled(brief)
     )
+    if _hp.enabled(brief) and bool(brief.get("catalog_discovery") or brief.get("catalog_discovery_available")):
+        spec["inputSchema"]["properties"]["slice_steps"] = {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": True,
+            "items": {"type": "string", "minLength": 1},
+            "description": "Read-only recipe slice: exact compute step slots to inspect with promoted external inputs, upstream closure hint, and unresolved obligations (kind='recipe' or 'all' + exact reference).",
+        }
     if not has_discovery:
-        from . import catalog_taxonomy
         fields = spec["inputSchema"]["properties"]
         fields["kind"]["enum"].remove("all")
-        fields.pop("required_outputs")
-        fields.pop("provider")
-        for key in catalog_taxonomy.DISCOVERY_TEXT_FILTER_KEYS:
+        for key in (*catalog_taxonomy.DISCOVERY_NON_TEXT_FILTER_KEYS, *catalog_taxonomy.DISCOVERY_TEXT_FILTER_KEYS):
             fields.pop(key, None)
         spec["inputSchema"]["required"] = ["kind"]
     return spec

@@ -69,6 +69,11 @@ DISCOVERY_TEXT_FILTER_KEYS = (
     "object_tag",
 )
 
+DISCOVERY_NON_TEXT_FILTER_KEYS = (
+    "required_outputs",
+    "slice_steps",
+)
+
 _PLUGIN_CATEGORY_ALIASES = {
     "large_module": "large_module",
     "large-module": "large_module",

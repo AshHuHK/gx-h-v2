@@ -1056,6 +1056,11 @@ def _call(roots, p, original=None):
         if tool == v62_native.REPORT:
             spec = v62_native.report_tool(packet_for_spec)
         elif tool == v62_native.QUERY:
+            if "slice_steps" in args:
+                if {"pi_method_scope", "pi_quantities", "working_plan"}.intersection(args):
+                    raise SchemaInvalid("Read-only slice_steps requests cannot be combined with working_plan or PI scope writes")
+                if not isinstance(args.get("reference"), str) or not args["reference"].strip():
+                    raise SchemaInvalid("slice_steps requires an exact non-empty recipe reference")
             if {"pi_method_scope", "pi_quantities", "working_plan"}.intersection(args) and packet_for_spec.get("scope") != "run":
                 raise ScopeDenied("Only the Run Lead may update working_plan or interpret PI method scope")
             spec = v62_native.query_tool(packet_for_spec)
@@ -1386,7 +1391,10 @@ def _call(roots, p, original=None):
                 wp_policy = pi_method_scope.is_working_plan_policy(roots.conn, roots.run_id)
                 interpret = "pi_method_scope" in args
                 has_wp = "working_plan" in args
-                overview = args.get("kind", "all") == "all" and not args.get("offset") and not args.get("reference")
+                overview = (
+                    args.get("kind", "all") == "all" and not args.get("offset")
+                    and not args.get("reference") and "slice_steps" not in args
+                )
                 if wp_policy:
                     if has_wp or interpret:
                         v6_decisions.authority(roots.conn, **{k: v for k, v in identity.items() if k != "call_id"})

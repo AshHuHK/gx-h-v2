@@ -494,17 +494,18 @@ def _brief(conn, row, nodes, proofs, *, observation_review=None):
         upstream_report_refs=upstream_report_refs,
         extra_context=extra_context or None,
     )
-    if (
-        pi_method_scope.is_working_plan_policy(conn, row["run_id"])
-        and "gx_query_catalog" in brief_dict.get("allowed_tools", ())
-    ):
-        from . import capability_summary
+    if "gx_query_catalog" in brief_dict.get("allowed_tools", ()):
+        from . import capability_views
         run_row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (row["run_id"],)).fetchone()
         run_inputs = json.loads(run_row[0])["inputs"] if run_row else {}
-        brief_dict["capability_summary"] = capability_summary.build_summary(
-            conn, row["run_id"], brief_dict, run_inputs, scope=row["scope"],
-            available_tools=frozenset(brief_dict.get("allowed_tools") or ()),
-        )
+        if modern and run_inputs.get("discovery_policy") == capability_views.DISCOVERY_POLICY:
+            brief_dict["catalog_discovery_available"] = True
+        if pi_method_scope.is_working_plan_policy(conn, row["run_id"]):
+            from . import capability_summary
+            brief_dict["capability_summary"] = capability_summary.build_summary(
+                conn, row["run_id"], brief_dict, run_inputs, scope=row["scope"],
+                available_tools=frozenset(brief_dict.get("allowed_tools") or ()),
+            )
     return brief_dict
 
 

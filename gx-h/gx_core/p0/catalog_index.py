@@ -1353,6 +1353,7 @@ def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None, pr
         detail = {k: v for k, v in card.items() if not k.startswith("_")}
         if granted and scope == "run":
             detail = {k: v for k, v in active[key].items() if k not in ("content_artifact_ref", "provider_closure")}
+            same_prov_sha = not provider or ((active[key].get("plugin") or {}).get("sha256") == card.get("provider_sha256"))
             for tax_key in (
                 "views", "plugin_category", "taxonomy_paths", "object_tags", "resource_form",
                 "implementation_mode", "step_purposes", "produces", "acts_on",
@@ -1361,7 +1362,7 @@ def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None, pr
                 "selection_weight", "selection_tier", "optional_input_roles",
                 "eval_card", "workflow_card",
             ):
-                if tax_key in card and tax_key not in detail:
+                if tax_key in card and tax_key not in detail and (tax_key != "parameter_specs" or same_prov_sha):
                     detail[tax_key] = card[tax_key]
         if card.get("names"):
             detail = dict(detail, names=card["names"], aliases=card["aliases"])
@@ -1372,6 +1373,8 @@ def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None, pr
         row["_bound_manifest_digest"] = (active.get(key) or opening.get(key) or {}).get("manifest_sha256")
         row["_bound_provider_digest"] = ((active[key].get("plugin") or {}).get("sha256") if granted
                                          else card.get("provider_sha256"))
+        row["_spec_provider_digest"] = ((active[key].get("plugin") or {}).get("sha256") if (granted and scope == "run")
+                                        else card.get("provider_sha256"))
         row["_kinds"] = (
             set(card["_kinds"])
             if "_kinds" in card
@@ -1889,6 +1892,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
     else:
         resource_kinds = ("skill", "research", "database")
     recipe_defs = {}
+    need_recipe_defs = bool(args.get("reference"))
     for resource_kind in resource_kinds:
         records = catalog_resources.rows_for_kind(
             conn, run_id, brief, resource_kind,
@@ -1896,7 +1900,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             include_references=False,
             scope_info=scope_info if resource_kind == "recipe" else None,
             sanitize_public=(resource_kind == "recipe"),
-            recipe_definitions_out=(recipe_defs if resource_kind == "recipe" else None),
+            recipe_definitions_out=(recipe_defs if (resource_kind == "recipe" and need_recipe_defs) else None),
         )
         base_rows.extend(dict(r, kind=resource_kind) for r in records)
     modules = v62_catalog.module_choices(inputs.get("research_catalog") or {})
@@ -1979,6 +1983,19 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 "digest": r["digest"], **({"proposal_ref": r["proposal_ref"]} if r.get("proposal_ref") else {})}
                 for r in matches]})
         row = matches[0]
+        if "slice_steps" in args:
+            if row["kind"] != "recipe" or row.get("status") == "reference_only":
+                raise SchemaInvalid("slice_steps requires an exact authorized recipe with a saved or recovered definition")
+            rkey = (row["reference"], row.get("digest"))
+            if rkey not in recipe_defs:
+                raise ScopeDenied("Recipe definition is unavailable for slicing within this scope")
+            from . import recipe_views
+            vis_keys = recipe_views.visible_recipe_keys(base_rows, recipe_defs)
+            can_decide = ("gx_decide_revision" in available_tools if available_tools is not None
+                          else (scope == "run" or "gx_decide_revision" in (brief.get("allowed_tools") or ())))
+            return {**revision, **recipe_views.slice_recipe(
+                recipe_defs[rkey], row["digest"], args["slice_steps"], reference=row["reference"], base_rows=base_rows,
+                visible_keys=vis_keys, named_inputs=harness_policy.named_method_inputs(inputs), can_decide=can_decide)}
         if row["kind"] == "module":
             spec = v62_catalog.resolve(conn, run_id, row["module_id"], row["version"], allow_static=True)
             if scope != "run":
@@ -1989,25 +2006,13 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             if row["kind"] == "recipe":
                 spec = {k: v for k, v in spec.items() if not k.startswith("_")}
         recipe_graph = None
-        if row["kind"] == "recipe" and row.get("status") != "reference_only":
-            rkey = (row["reference"], row.get("digest"))
-            if rkey in recipe_defs:
-                from . import recipe_views
-                vis_keys = {
-                    (r["reference"], r["digest"])
-                    for r in base_rows
-                    if r.get("kind") == "recipe"
-                    and r.get("status") != "reference_only"
-                    and (r.get("reference"), r.get("digest")) in recipe_defs
-                }
-                recipe_graph = recipe_views.attach_interface_differ_flag(
-                    recipe_views.project_recipe_graph(
-                        recipe_defs[rkey], row["digest"], base_rows=base_rows, visible_recipe_keys=vis_keys,
-                    ),
-                    recipe_defs,
-                    base_rows=base_rows,
-                    visible_recipe_keys=vis_keys,
-                )
+        if row["kind"] == "recipe" and row.get("status") != "reference_only" and (row["reference"], row.get("digest")) in recipe_defs:
+            from . import recipe_views
+            vis_keys = recipe_views.visible_recipe_keys(base_rows, recipe_defs)
+            recipe_graph = recipe_views.attach_interface_differ_flag(
+                recipe_views.project_recipe_graph(recipe_defs[(row["reference"], row["digest"])], row["digest"], reference=row["reference"], base_rows=base_rows, visible_keys=vis_keys),
+                recipe_defs, base_rows=base_rows, visible_keys=vis_keys,
+            )
         facts_view = {}
         env_readiness = None
         if current and (row["kind"] == "method" or row["status"] == "reference_only"):

@@ -73,12 +73,13 @@ class TestEC4V6InterfaceDevelopability(unittest.TestCase):
             )
             self.assertEqual(restored[archived_ref][0].pin.digest, saved["provider_digest"])
 
-        # Version routing points to @7 under both default (flag OFF) and formal routing.
+        # Version routing points to @8 under both default (flag OFF) and formal routing (while @7 stays installed).
         decl = version_routing.family_declaration("eval-macrocycle-interface-developability")
-        self.assertEqual(decl["verified_default"], "eval-macrocycle-interface-developability@7")
+        self.assertEqual(decl["verified_default"], "eval-macrocycle-interface-developability@8")
         self.assertEqual(
             decl["ordered_fallbacks"],
             (
+                "eval-macrocycle-interface-developability@7",
                 "eval-macrocycle-interface-developability@6",
                 "eval-macrocycle-interface-developability@5",
                 "eval-macrocycle-interface-developability@4",
@@ -93,7 +94,7 @@ class TestEC4V6InterfaceDevelopability(unittest.TestCase):
                 fresh_scope,
                 flag_overrides={"enable_formal_version_routing": formal},
             )
-            self.assertEqual(resolved, "eval-macrocycle-interface-developability@7")
+            self.assertEqual(resolved, "eval-macrocycle-interface-developability@8")
             self.assertIsNone(refusal)
 
         # @6 uses signed gx.science_handoff/1 port_purposes — NO hardcoded row needed in VERSIONED_PORT_METADATA!
@@ -134,7 +135,7 @@ class TestEC4V6InterfaceDevelopability(unittest.TestCase):
         granted = {row["method"] for row in fresh["capability_options"]}
         self.assertIn("colabfold-af2-fold@1", granted)
         for name, prior, current in (
-            ("eval-macrocycle-orthogonal-consensus", "5", "6"),
+            ("eval-macrocycle-orthogonal-consensus", "5", "7"),
             ("eval-protein-binder-standard", "4", "5"),
             ("colabfold-mmseqs-search", "1", "2"),
         ):

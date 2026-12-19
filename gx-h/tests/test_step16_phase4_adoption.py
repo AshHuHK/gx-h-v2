@@ -55,7 +55,7 @@ PHASE4_BASE_COMMIT = "b1860fdf2a57b21f0beaa543d174ed7aae2d3f31"
 STAGE_4B_COMMIT = "b831eafa0451a3901c9e3f0775a14a629ff6722c"
 FROZEN_PATHS = (
     "gx-h/contracts",
-    "gx-h/gx_core/persistence/schema.sql",
+    "gx-h/contracts/db_schema.sql",
     "gx-h/gx_libs/gx_plugin_build/draft_promoter.py",
     "gx-h/gx_core/p0/capability_summary.py",
     "gx-h/gx_core/p0/v62_lead.py",

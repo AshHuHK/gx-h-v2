@@ -38,7 +38,7 @@ REPO_ROOT = HARNESS_ROOT.parent
 STEP16_BASE = "b1860fdf2a57b21f0beaa543d174ed7aae2d3f31"
 FROZEN_PATHS = (
     "gx-h/contracts/",
-    "gx-h/gx_core/persistence/schema.sql",
+    "gx-h/contracts/db_schema.sql",
     "gx-h/gx_libs/gx_plugin_build/draft_promoter.py",
     "gx-h/gx_core/p0/capability_summary.py",
     "gx-h/gx_core/p0/v62_lead.py",

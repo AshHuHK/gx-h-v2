@@ -607,11 +607,11 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
 
         # 1) Unique default published version binds directly when @version omitted
         resolved, choices, reason = atomic_select.resolve_capability_ref("rfd4-macrocycle-design", scope_info)
-        self.assertEqual((resolved, choices, reason), ("rfd4-macrocycle-design@2", [], None))
+        self.assertEqual((resolved, choices, reason), ("rfd4-macrocycle-design@3", [], None))
 
         # 2) Verified default-routed families bind directly while co-equal unrouted families return choices list
         resolved_tp, choices_tp, reason_tp = atomic_select.resolve_capability_ref("macrocycle-target-prep", scope_info)
-        self.assertEqual((resolved_tp, choices_tp, reason_tp), ("macrocycle-target-prep@6", [], None))
+        self.assertEqual((resolved_tp, choices_tp, reason_tp), ("macrocycle-target-prep@7", [], None))
         resolved_bg, choices_bg, reason_bg = atomic_select.resolve_capability_ref("macrocycle-boltzgen-generate", scope_info)
         self.assertEqual((resolved_bg, choices_bg, reason_bg), ("macrocycle-boltzgen-generate@5", [], None))
         resolved2, choices2, reason2 = atomic_select.resolve_capability_ref("catapro-activity", scope_info)

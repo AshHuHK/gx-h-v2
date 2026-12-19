@@ -34,10 +34,10 @@ WAVE3_METHODS = {
 }
 
 EXPECTED_EVAL_CARDS = {
-    "macrocycle-stage1-filter@9",
-    "eval-macrocycle-profile-freeze@3",
-    "eval-macrocycle-orthogonal-consensus@6",
-    "eval-macrocycle-interface-developability@7",
+    "macrocycle-stage1-filter@10",
+    "eval-macrocycle-profile-freeze@4",
+    "eval-macrocycle-orthogonal-consensus@7",
+    "eval-macrocycle-interface-developability@8",
     "eval-protein-binder-standard@5",
 }
 
@@ -116,19 +116,19 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
             refs = [item["reference"] for item in res.get("items", [])]
             self.assertTrue(refs, f"No results for {q!r}")
             self.assertEqual(
-                refs[0], "af2-macrocycle-cofold-eval@5",
-                f"Expected af2-macrocycle-cofold-eval@5 ranked #1 for {q!r}, got top5={refs[:5]}",
+                refs[0], "af2-macrocycle-cofold-eval@6",
+                f"Expected af2-macrocycle-cofold-eval@6 ranked #1 for {q!r}, got top5={refs[:5]}",
             )
             # Check relative order among refolders that appear
             for competitor in (
                 "protenix-20250630-macrocycle-cofold-eval@6",
-                "macrocycle-boltz2-cofold-eval@8",
-                "af3-macrocycle-cofold-eval@3",
+                "macrocycle-boltz2-cofold-eval@9",
+                "af3-macrocycle-cofold-eval@4",
                 "protenix-macrocycle-cofold-eval@1",
             ):
                 if competitor in refs:
                     self.assertLess(
-                        refs.index("af2-macrocycle-cofold-eval@5"),
+                        refs.index("af2-macrocycle-cofold-eval@6"),
                         refs.index(competitor),
                         f"AF2 should outrank {competitor} for {q!r}: {refs[:10]}",
                     )
@@ -170,13 +170,13 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
         )
         self.assertLess(snap_by_cap["af3-msa-template-search@3"]["selection_weight"], 50)
         self.assertLess(snap_by_cap["af3-fold@3"]["selection_weight"], 50)
-        self.assertLess(snap_by_cap["af3-macrocycle-cofold-eval@3"]["selection_weight"], 50)
+        self.assertLess(snap_by_cap["af3-macrocycle-cofold-eval@4"]["selection_weight"], 50)
 
         # Exact model queries must STILL preserve exact-model ranking #1
         for q, expected_first in (
-            ("AF3 環肽復折疊", "af3-macrocycle-cofold-eval@3"),
+            ("AF3 環肽復折疊", "af3-macrocycle-cofold-eval@4"),
             ("Protenix 20250630 环肽复折叠", "protenix-20250630-macrocycle-cofold-eval@6"),
-            ("Boltz2 环肽复折叠", "macrocycle-boltz2-cofold-eval@8"),
+            ("Boltz2 环肽复折叠", "macrocycle-boltz2-cofold-eval@9"),
         ):
             r = catalog_index.query(conn, run_id, brief, {"kind": "method", "query": q, "limit": 10}, inputs)
             refs = [item["reference"] for item in r.get("items", [])]

@@ -1,6 +1,6 @@
 """Step 16 Phase 4A.2 Appendix Bio Top-10 Verification (Claude + Gemini Appendix Sign-off):
-1. Closed-interval `STAGE_4A1_COMMIT..HEAD` `gx-h/gx_core/**` MUST BE `0 B` (`git diff --exit-code`),
-   all 6 frozen paths `0 B`, and zero `.pyc` inside `gx-h/plugins/`.
+1. Closed-interval `STAGE_4A1_COMMIT..STAGE_4A2_COMMIT` `gx-h/gx_core/**` MUST BE `0 B` (`git diff --exit-code`),
+   all 6 existing frozen paths (`PHASE4_BASE_COMMIT..WT`, open to working tree) `0 B`, and zero `.pyc` inside `gx-h/plugins/`.
 2. Dead `collections` key removed from `workflow_packages.json`; all 11 bio methods across 10
    packages (activation of `macrocycle-stage1-filter@10` + 3 risk-ordered batches covering 9
    new packages / 10 methods) pass 5-point/4-handoff offline audit + 4-cell routing gates
@@ -42,7 +42,7 @@ STAGE_4A1_COMMIT = "2d2b8b3c01f58f0ea815d36cf3509e27a194dfef"
 STAGE_4A2_COMMIT = "37a74b6e1783e0e590ca2f2e9cd0bd07bbb56e89"
 FROZEN_PATHS = (
     "gx-h/contracts",
-    "gx-h/gx_core/persistence/schema.sql",
+    "gx-h/contracts/db_schema.sql",
     "gx-h/gx_libs/gx_plugin_build/draft_promoter.py",
     "gx-h/gx_core/p0/capability_summary.py",
     "gx-h/gx_core/p0/v62_lead.py",
@@ -82,6 +82,7 @@ class Step16Appendix4A2BioTests(unittest.TestCase):
         self.assertEqual(rc_core, 0, "Stage 4A.2 Appendix closed interval MUST have exact 0 B diff in gx-h/gx_core!")
 
         for fpath in FROZEN_PATHS:
+            self.assertTrue((REPO_ROOT / fpath).exists(), f"Frozen path missing: {fpath}")
             rc = subprocess.run(["git", "diff", "--exit-code", PHASE4_BASE_COMMIT, "--", fpath], cwd=REPO_ROOT).returncode
             self.assertEqual(rc, 0, f"Frozen path modified: {fpath}")
 

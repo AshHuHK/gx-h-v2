@@ -279,25 +279,6 @@ def _exec_commands(payload: dict[str, Any]) -> list[str]:
     return commands
 
 
-def _pending_claim(path: Path, native_ref: str, invocation: Invocation,
-                   expected: dict[str, Any], role: str) -> str | None:
-    pending: dict[str, list[str]] = {}
-    for _, row in _own_rows(path, native_ref):
-        p = row.get("payload") or {}
-        if row.get("type") != "response_item":
-            continue
-        call = p.get("call_id")
-        if not isinstance(call, str):
-            continue
-        if p.get("type") in ("function_call_output", "custom_tool_call_output"):
-            pending.pop(call, None)
-        elif p.get("type") in ("function_call", "custom_tool_call"):
-            pending[call] = _exec_commands(p)
-    matches = [call for call, commands in pending.items() if invocation.command in commands
-               and _claim_command(invocation.command, expected, role)]
-    return matches[0] if len(matches) == 1 else None
-
-
 def verified_pending_invocation(actual: Invocation, packet: codex.NativeObservation, *,
                                 config_root: Path | None = None, client: Any = None) -> dict[str, Any] | None:
     """The current Host exec call and the actual applied packet must name one turn.

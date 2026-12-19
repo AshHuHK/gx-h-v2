@@ -479,6 +479,14 @@
     {
       "path": "org.gx.record-method-builder/1.1.0",
       "sha256": "c423a781d49832a8c13c762d6574b143d21779638894f4b248d21892649aa734"
+    },
+    {
+      "path": "org.gx.record-method-builder/1.2.0",
+      "sha256": "7aa07992c033d89a4ca26023f28f12c289c86cf312722c06a8e6ced1b8e6c2a4"
+    },
+    {
+      "path": "org.gx.publication-discovery/1.2.0",
+      "sha256": "0ffbfa100aed27acacdb450030a426c8cc2d2d28fe8bb42533068adf6dfde72a"
     }
   ],
   "archived_methods": {
@@ -968,6 +976,11 @@
         "literature-query@2",
         "literature-original@2",
         "literature-page@2"
+      ],
+      "org.gx.publication-discovery@1.2.0": [
+        "literature-query@3",
+        "literature-original@3",
+        "literature-page@3"
       ]
     },
     "public_databases": {
@@ -1005,6 +1018,14 @@
       ],
       "org.gx.published-kinetics@1.0.0": [
         "bglb-retrospective@1"
+      ],
+      "org.gx.record-method-builder@1.1.0": [
+        "derive-record-coverage@2",
+        "run-record-coverage@1"
+      ],
+      "org.gx.record-method-builder@1.2.0": [
+        "derive-record-coverage@3",
+        "run-record-coverage@2"
       ]
     },
     "archived_structure": {
@@ -1363,6 +1384,10 @@
       "org.gx.meter-energy-audit@1.0.0": [
         "meter-telemetry-ingest@1",
         "meter-energy-balance@1"
+      ],
+      "org.gx.meter-energy-audit@1.1.0": [
+        "meter-telemetry-ingest@2",
+        "meter-energy-balance@2"
       ]
     }
   },
@@ -1390,16 +1415,10 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "a32dbc1ca6c2db9516483819cc465739eb47f9b7fb439f67f3b7a9768b29fc34",
-    "sha256": "6db33b75b246b9630663aab1f583d2fa598aee2d7e29a9b60ac012872bcdcd44"
+    "invalidation_key": "5d97a898aa0bb0c7c0b1b2710ec2def77908d6dd43b07bc54a0a93e1b8a250fb",
+    "sha256": "e8e6d24500e3cea935c841e57e80cc445738e52854982c09355aea2af73e4108"
   },
   "collections": {
-    "meter_energy": {
-      "org.gx.meter-energy-audit@1.1.0": [
-        "meter-telemetry-ingest@2",
-        "meter-energy-balance@2"
-      ]
-    },
     "macrocycle_design": {
       "org.gx.macrocycle-stage1-filter@1.8.0": [
         "macrocycle-stage1-filter@10"

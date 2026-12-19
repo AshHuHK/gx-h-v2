@@ -527,6 +527,86 @@
         "protenix-v2-fold@2",
         "protenix-v2-fold@1"
       ]
+    },
+    "meter-telemetry-ingest": {
+      "candidate_newer_version": "meter-telemetry-ingest@2",
+      "default_when_flag_off": "meter-telemetry-ingest@1",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Declarative parameter_specs:{} zero-parameter meter telemetry normalization verified compatible with @1.",
+      "verified_versions": [
+        "meter-telemetry-ingest@2",
+        "meter-telemetry-ingest@1"
+      ]
+    },
+    "meter-energy-balance": {
+      "candidate_newer_version": "meter-energy-balance@2",
+      "default_when_flag_off": "meter-energy-balance@1",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Declarative parameter_specs:{} zero-parameter meter energy conservation audit verified compatible with @1.",
+      "verified_versions": [
+        "meter-energy-balance@2",
+        "meter-energy-balance@1"
+      ]
+    },
+    "derive-record-coverage": {
+      "candidate_newer_version": "derive-record-coverage@3",
+      "default_when_flag_off": "derive-record-coverage@2",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Declarative parameter_specs (5 defaults + required source_quote) paired with run-record-coverage@2; @2/@1 preserved for historical replay.",
+      "verified_versions": [
+        "derive-record-coverage@3",
+        "derive-record-coverage@2"
+      ]
+    },
+    "run-record-coverage": {
+      "candidate_newer_version": "run-record-coverage@2",
+      "default_when_flag_off": "run-record-coverage@1",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Declarative parameter_specs:{} record-coverage execution engine consuming derive-record-coverage@3 specs; @1 preserved for historical replay.",
+      "verified_versions": [
+        "run-record-coverage@2",
+        "run-record-coverage@1"
+      ]
+    },
+    "literature-query": {
+      "candidate_newer_version": "literature-query@3",
+      "default_when_flag_off": "literature-query@2",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Declarative parameter_specs (required query) for zero-input public literature discovery; @2/@1 preserved for historical replay.",
+      "verified_versions": [
+        "literature-query@3",
+        "literature-query@2",
+        "literature-query@1"
+      ]
+    },
+    "literature-page": {
+      "candidate_newer_version": "literature-page@3",
+      "default_when_flag_off": "literature-page@2",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Declarative parameter_specs (required action in [next, replay]) for verified search-snapshot continuation and offline replay.",
+      "verified_versions": [
+        "literature-page@3",
+        "literature-page@2",
+        "literature-page@1"
+      ]
+    },
+    "literature-original": {
+      "candidate_newer_version": "literature-original@3",
+      "default_when_flag_off": "literature-original@2",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Declarative parameter_specs (required pmcid) for open JATS acquisition with family-level physical receipt matching.",
+      "verified_versions": [
+        "literature-original@3",
+        "literature-original@2",
+        "literature-original@1"
+      ]
     }
   }
 }

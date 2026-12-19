@@ -1,0 +1,100 @@
+{
+  "manifest": {
+    "capability_id": "derive-record-coverage",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--source",
+        "{in.source}",
+        "--engine",
+        "{data.0}",
+        "--cohort-rows={param.cohort_rows}",
+        "--cohort-id={param.cohort_id}",
+        "--evidence-rows={param.evidence_rows}",
+        "--evidence-id={param.evidence_id}",
+        "--evidence-value={param.evidence_value}",
+        "--source-quote={param.source_quote}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.record-method-builder/1.2.0/template/coverage.py"
+    ],
+    "method_card": {
+      "family": "calibrated_method_specification",
+      "objective": "Calibrate a source-grounded inert JSON specification (method-spec.json) for record evidence coverage without mutating the site catalog.",
+      "mechanism": "Supply one UTF-8 method source ('source') plus a unique exact source_quote (12–240 chars). Set cohort_rows/evidence_rows to literal JSON array fields (or $ for a root array); set cohort_id/evidence_id to exact common-namespace string key fields, and evidence_value to an observed text or finite numeric field. Pass the resulting method-spec.json artifact as the 'spec' input to run-record-coverage@2 in the same run.",
+      "estimator": "Independent hand-count calibration verifies numerator, denominator, matched-without-value, unmatched, outside-cohort counts, and empty-cohort rejection before emitting method-spec.json.",
+      "training_data_lineage": "Declarative literal field mapping grounded by source SHA-256 and exact line/quote; no model weights."
+    },
+    "applicable_domain": {
+      "gx.method_contract/1": {
+        "parameter_specs": {
+          "cohort_rows": {
+            "type": "str",
+            "description": "Literal JSON field holding cohort record objects, or '$' for a top-level array."
+          },
+          "cohort_id": {
+            "type": "str",
+            "description": "Literal string identifier field name in cohort rows."
+          },
+          "evidence_rows": {
+            "type": "str",
+            "description": "Literal JSON field holding evidence record objects, or '$' for a top-level array."
+          },
+          "evidence_id": {
+            "type": "str",
+            "description": "Literal string identifier field name in evidence rows."
+          },
+          "evidence_value": {
+            "type": "str",
+            "description": "Literal observed evidence value field name (distinct from evidence_id)."
+          },
+          "source_quote": {
+            "type": "str",
+            "description": "Unique exact 12–240 character passage from the supplied UTF-8 method source."
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.record-method-builder/1.2.0/methods/derive.py",
+      "sha256": "77b231aa7a287fb9656cab77d88dbd35f7a0d10f8f1baea09cb9eb16ed899396"
+    },
+    "licence": "GX release implementation",
+    "licence_basis": "GX record analysis template published with this release.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 15
+    },
+    "outputs": [
+      {
+        "name": "method-spec.json",
+        "kind": "file:derived_record_spec",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "source"
+        ],
+        "media_type": "application/json"
+      }
+    ],
+    "limitations": "Specification authoring is limited to documented distinct-key literal-field evidence joins over string identifiers. ID proximity, homology, sampling independence, and semantic annotation correctness are outside scope.",
+    "parameter_defaults": {
+      "cohort_rows": "records",
+      "cohort_id": "id",
+      "evidence_rows": "records",
+      "evidence_id": "id",
+      "evidence_value": "locator"
+    }
+  },
+  "entry_script": "methods/derive.py"
+}

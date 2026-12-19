@@ -33,7 +33,8 @@ from . import manifest as execution
 from . import harness_policy, module_methods, research_window, upcasters, v6_method_context, v6_prospective, v62_evidence
 from ..plugins import goal as goal_plugins
 
-PUBLICATION_ORIGINAL_METHODS = frozenset({"literature-original@1", "literature-original@2"})
+def _is_publication_original(cap: Any) -> bool:
+    return isinstance(cap, str) and cap.rpartition("@")[0] == "literature-original"
 NODE_TERMINAL = {"SUCCEEDED", "FAILED", "CANCELLED", "REUSED", "BLOCKED", "SKIPPED_UPSTREAM_EMPTY"}
 
 
@@ -1527,7 +1528,7 @@ def _compile(conn, node, refs, *, graph_inputs=None):
             identity["independent_node"] = node["node_id"]
     requested_manifest_ref = inputs_ref
     original = None
-    if cap in PUBLICATION_ORIGINAL_METHODS and identity["version"] == 2 and not spec.get("independent_repeat") and not disable_reuse:
+    if _is_publication_original(cap) and identity["version"] == 2 and not spec.get("independent_repeat") and not disable_reuse:
         original = _original_receipt(conn, node, inputs["candidates"], identity)
         if original:
             # The physical execution used the prior search page. Preserve both selections
@@ -2320,7 +2321,7 @@ def _run_node(conn, node, service, window):
             (node["run_id"], paper["node_id"], paper["article_ref"], attempt["exec_key"])).fetchone()
         if not source:
             raise SchemaInvalid("The selected publication is no longer available on its original receipt")
-    elif current_contract and spec["capability"] in PUBLICATION_ORIGINAL_METHODS:
+    elif current_contract and _is_publication_original(spec["capability"]):
         # A matching search page alone does not prove a current, authorized original.
         source = None
     # A large mutable repository or directory has no byte pin. A successful

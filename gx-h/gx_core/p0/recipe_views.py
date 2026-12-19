@@ -320,8 +320,9 @@ def slice_recipe(
             ea is not None and not (ea.get("callable") is True and ea.get("action") in ("execute", "select_then_execute"))
         )
         has_gate = isinstance(by_slot[slot].get("evidence_gate"), Mapping)
-        pspecs = mc.get("parameter_specs") if isinstance(mc.get("parameter_specs"), Mapping) else None
-        req_params = sorted(k for k, v in (pspecs or {}).items() if isinstance(v, Mapping) and v.get("required"))
+        from ..capabilities import contract as _cap_contract
+        ptpl = _cap_contract.extract_parameter_template(mc)
+        req_params = ptpl["required_parameters"]
         explicit_w = [w for w in sp["wiring"] if w["kind"] != "authorized_lookup" and not str(w.get("origin") or "").startswith("default_from:") and w.get("origin") not in ("authorized_lookup", "sibling_job_output")]
         pos_lossy = (not named_inputs) and any(str(w.get("origin") or "").startswith("default_from:") or w.get("origin") == "sibling_job_output" for w in sp["wiring"])
         waits = pure_waits.get(slot) or []
@@ -352,7 +353,7 @@ def slice_recipe(
                 "inputs": named_in if named_inputs else refs,
                 **({"input_ports": ports} if ports else {}),
                 "depends_on": [alias[d] for d in sp["depends_on_in_slice"]],
-                "parameters": {k: v["default"] for k, v in (pspecs or {}).items() if isinstance(v, Mapping) and "default" in v},
+                "parameters": dict(ptpl["defaults"]),
                 "question": "<scientific question>",
             }
             tpl.update(submittable=True, menu_format="named" if named_inputs else "positional", add_node_draft=op)

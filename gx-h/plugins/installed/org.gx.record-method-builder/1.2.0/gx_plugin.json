@@ -1,0 +1,31 @@
+{
+  "id": "org.gx.record-method-builder",
+  "version": "1.2.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_catalog_terms": "catalog_terms.json",
+    "gx_capability_collections": "cpu_analysis"
+  },
+  "extensions": [
+    {
+      "id": "derive-record-coverage",
+      "contract": "capability",
+      "version": "3"
+    },
+    {
+      "id": "run-record-coverage",
+      "contract": "capability",
+      "version": "2"
+    },
+    {
+      "id": "record-coverage-spec-binding",
+      "contract": "goal_method",
+      "version": "1.2"
+    }
+  ],
+  "description": "Calibrate a source-grounded record-coverage specification artifact and execute it via a fixed operator-admitted CPU engine with declarative parameter_specs and zero site mutation."
+}

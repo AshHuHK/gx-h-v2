@@ -2039,13 +2039,9 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             roles = _input_roles(row)
             slot_specs = row.get("input_slot_specs") or []
             opt_set = {s["role"] for s in slot_specs if isinstance(s, dict) and s.get("optional")}
-            p_defaults = dict(spec.get("parameter_defaults") or {}) if isinstance(spec, dict) else {}
-            if not p_defaults and isinstance(spec, dict) and isinstance(spec.get("parameter_specs"), dict):
-                p_defaults = {
-                    k: v["default"]
-                    for k, v in spec["parameter_specs"].items()
-                    if isinstance(v, dict) and "default" in v
-                }
+            from ..capabilities import contract as _cap_contract
+            ptpl = _cap_contract.extract_parameter_template(spec if isinstance(spec, dict) else row)
+            p_defaults = ptpl["defaults"]
             refs = {role: f"<{'optional_' if role in opt_set else ''}artifact_ref:{role}>" for role in roles}
             grouped = row.get("grouped_inputs") if isinstance(row.get("grouped_inputs"), dict) else None
             if grouped:
@@ -2088,8 +2084,17 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         ):
             if k in row and row[k] is not None:
                 extra_meta[k] = row[k]
-        if (ps := (spec if (row["kind"] == "method" and isinstance(spec, dict)) else row).get("parameter_specs")) is not None:
-            extra_meta["parameter_specs"] = ps
+        if row["kind"] == "method":
+            from ..capabilities import contract as _cap_contract
+            _ps_src = spec if isinstance(spec, dict) else row
+            ptpl_meta = _cap_contract.extract_parameter_template(_ps_src)
+            extra_meta["parameter_contract_state"] = ptpl_meta["state"]
+            if (ps := _ps_src.get("parameter_specs")) is not None:
+                extra_meta["parameter_specs"] = ps
+                extra_meta["required_parameters"] = ptpl_meta["required_parameters"]
+                has_add_node = isinstance(dispatch_example, dict) and (dispatch_example.get("op") == "add_node" or "after_selection" in dispatch_example)
+                if ptpl_meta["required_parameters"] and has_add_node:
+                    extra_meta["dispatch_example_is_template"] = True
         version_facts = _family_version_facts(row, scope_rows_by_family, routing_families)
         dispatch_preview = _detail_dispatch_preview(
             conn, run_id, scope, row, version_facts, scope_info=scope_info

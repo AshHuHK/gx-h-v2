@@ -496,15 +496,19 @@ def validate_declared_parameters(
         )
     pending = frozenset(allow_pending_keys)
     # Non-Mapping spec entries are already rejected at load/manifest time by method_contract_problems (loader.py:94, manifest.py:325).
+    missing = [p for p in sorted(specs) if p not in pending and isinstance(specs[p], Mapping) and p not in supplied]
+    if missing:
+        msg = (f"missing required parameter {missing[0]!r} for {cap}" if len(missing) == 1
+               else f"missing required parameters {missing} for {cap}")
+        raise SchemaInvalid(
+            msg,
+            details={"reason": "invalid_parameter", "parameter": missing[0],
+                     "missing_required_parameters": missing, "capability": cap},
+        )
     for pname in sorted(specs):
         if pname in pending or not isinstance(specs[pname], Mapping):
             continue
         pspec = specs[pname]
-        if pname not in supplied:
-            raise SchemaInvalid(
-                f"missing required parameter {pname!r} for {cap}",
-                details={"reason": "invalid_parameter", "parameter": pname, "capability": cap},
-            )
         val, ptype = supplied[pname], pspec.get("type")
         if ptype not in PARAM_SPEC_TYPES or not _is_typed_param_value(ptype, val):
             raise SchemaInvalid(
@@ -556,6 +560,21 @@ def project_parameter_specs(manifest_or_row: Mapping[str, Any]) -> dict[str, dic
                 item[k] = list(ps[k]) if k == "choices" else ps[k]
         out[pname] = item
     return out
+
+
+def extract_parameter_template(spec_or_row: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Single shared reader over projected parameter_specs for catalog detail & recipe slices."""
+    spec = spec_or_row if isinstance(spec_or_row, Mapping) else {}
+    pspecs = spec.get("parameter_specs") if isinstance(spec.get("parameter_specs"), Mapping) else None
+    raw_defs = spec.get("parameter_defaults") if isinstance(spec.get("parameter_defaults"), Mapping) else {}
+    if pspecs is None:
+        return {"state": "undeclared", "defaults": dict(raw_defs), "required_parameters": []}
+    defaults = {k: v["default"] for k, v in sorted(pspecs.items()) if isinstance(v, Mapping) and "default" in v}
+    if not defaults and raw_defs:
+        defaults = dict(raw_defs)
+    req = [k for k, v in sorted(pspecs.items()) if isinstance(v, Mapping) and v.get("required") is True]
+    state = "explicit_empty" if not pspecs else ("has_required" if req else "all_defaulted")
+    return {"state": state, "defaults": defaults, "required_parameters": req}
 
 
 def apply_summary_projection(method_manifest: Mapping[str, Any], content: Any) -> Any:

@@ -168,19 +168,19 @@ class DefaultPublicationReceipts(PublicationReceipts):
         options = {item["method"] for item in frozen["capability_options"]}
         scope = dict(enabled=set(), selectable=options, disabled=set(), is_banned=lambda _: False)
         cls.method = version_routing.resolve_with_receipt("literature-original", scope)[0]
-        if cls.method != "literature-original@2":
+        if cls.method != "literature-original@3":
             raise AssertionError(f"Frozen ordinary site scope resolved publication reader to {cls.method}")
 
     def test_an_earlier_reader_cannot_supply_the_current_physical_job_receipt(self):
-        self.db.execute("UPDATE v6_nodes SET spec_json=?",(json.dumps({"capability":"literature-original@1"}),))
-        self.db.execute("UPDATE v6_job_attempts SET identity_json=json_set(identity_json,'$.capability',?)",
-                        ("literature-original@1",))
-        self.assertIsNone(self.select())
+        for earlier in ("literature-original@1", "literature-original@2"):
+            self.db.execute("UPDATE v6_nodes SET spec_json=?", (json.dumps({"capability": earlier}),))
+            self.db.execute("UPDATE v6_job_attempts SET identity_json=json_set(identity_json,'$.capability',?)", (earlier,))
+            self.assertIsNone(self.select())
 
     def test_default_reader_reuses_its_native_pages_and_exact_acquisition_descriptor(self):
         import runpy
         installed = config.HARNESS_ROOT / "plugins/installed"
-        method = installed / "org.gx.publication-discovery/1.1.0/methods"
+        method = installed / "org.gx.publication-discovery/1.2.0/methods"
         wrapper = runpy.run_path(str(method / "publications.py"))
         bundle = json.loads((method / "literature-original.json").read_bytes())["manifest"]
         base_path, page_path = [Path(path.replace("{harness}", str(config.HARNESS_ROOT)))

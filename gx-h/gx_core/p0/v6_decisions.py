@@ -482,7 +482,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     caller_positions: dict[tuple[int, int], int] = {}
     named_inputs_map: dict[str, dict[str, str]] = {}
     node_role_orders = {}
-    node_input_edges: dict[str, list[dict]] = {}
+    node_input_edges, diag_inputs = {}, {}
     routing_receipts_map: dict[str, dict] = {}
     diagnostic_help_request = None
     equivalence = False
@@ -519,8 +519,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                     named_inputs_out=named_inputs_map,
                     node_role_orders=node_role_orders,
                     node_input_edges=node_input_edges,
-                    source_indices_out=source_indices,
-                    caller_positions=caller_positions,
+                    source_indices_out=source_indices, caller_positions=caller_positions, diagnostic_inputs_out=diag_inputs,
                 )
             except SchemaInvalid as exc:
                 if scope_info is not None:
@@ -529,7 +528,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                             conn, run_id=run_id, task=task, goal_row=goal, module=module,
                             decision=decision, error=exc, visible_refs=early_visible,
                             scope_info=scope_info, has_python_transform=has_xform, actor=thread_id,
-                            source_indices=source_indices, node_input_edges=node_input_edges,
+                            source_indices=source_indices, node_input_edges=node_input_edges, diagnostic_inputs=diag_inputs,
                         )
                     else:
                         exc = prerequisites.pinpoint_op_field(

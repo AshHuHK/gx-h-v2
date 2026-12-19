@@ -234,7 +234,7 @@ def canonical_labels(body):
 
 
 def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working_plan_policy=False,
-                            node_role_orders=None, node_input_edges=None, caller_positions=None):
+                            node_role_orders=None, node_input_edges=None, caller_positions=None, diagnostic_inputs_out=None):
     """Normalize {role: artifact_ref} or [{role, artifact_ref}] inputs via the single compiled MethodContract.
 
     Supports omitting optional fixed slots (middle or trailing) and preserves call order of
@@ -335,6 +335,8 @@ def _normalize_named_inputs(conn, run_id, op, index, *, scope_info=None, working
         provider=provider,
         scope_info=scope_info,
     )
+    if diagnostic_inputs_out is not None and normalized_raw:
+        diagnostic_inputs_out[index] = list(normalized_raw)
     edges = capability_contract.resolve_named_inputs(
         mc,
         normalized_raw,
@@ -656,8 +658,7 @@ def prepare_shorthand(
     named_inputs_out=None,
     node_role_orders=None,
     node_input_edges=None,
-    source_indices_out=None,
-    caller_positions=None,
+    source_indices_out=None, caller_positions=None, diagnostic_inputs_out=None,
 ):
     """Resolve unambiguous mechanical shorthands before wire shape validation.
 
@@ -728,8 +729,8 @@ def prepare_shorthand(
                     scope_info=scope_info,
                     working_plan_policy=working_plan_policy,
                     node_role_orders=node_role_orders,
-                    node_input_edges=node_input_edges,
-                    caller_positions=caller_positions,
+                    node_input_edges=node_input_edges, caller_positions=caller_positions,
+                    diagnostic_inputs_out=diagnostic_inputs_out,
                 )
                 if converted is not None:
                     ordered_refs, extra_ports, requested_named = converted

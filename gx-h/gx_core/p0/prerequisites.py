@@ -490,17 +490,14 @@ def _suggest_output_filename(profile: dict[str, Any]) -> str:
 def _failing_port_input_refs(
     op: dict[str, Any], error: SchemaInvalid, role: str, method: dict[str, Any],
     node_input_edges: dict[str, list[dict[str, Any]]] | None = None,
+    diagnostic_inputs: list[dict[str, Any]] | None = None,
 ) -> tuple[list[str], set[str]]:
     details, raw = error.details or {}, op.get("inputs")
-    edges = (node_input_edges or {}).get(op.get("node")) if isinstance(op.get("node"), str) else None
+    edges = ((node_input_edges or {}).get(op.get("node")) if isinstance(op.get("node"), str) else None) or diagnostic_inputs
     pairs: list[tuple[str | None, str]] = []
     if isinstance(edges, list) and edges:
         pairs = [(e.get("role"), e["ref"]) for e in edges if isinstance(e, dict) and isinstance(e.get("ref"), str)]
-    elif isinstance(raw, dict):
-        pairs = [(k, x) for k, v in raw.items() for x in ([v] if isinstance(v, str) else v if isinstance(v, list) else ()) if isinstance(x, str)]
-    elif isinstance(raw, list) and raw and all(isinstance(x, dict) for x in raw):
-        pairs = [(x.get("role"), x["ref"]) for x in raw if isinstance(x.get("ref"), str)]
-    elif isinstance(raw, list):
+    elif isinstance(raw, list) and not any(isinstance(x, dict) for x in raw):
         roles, idx = manifest.ordered_input_roles(method), details.get("input_index")
         pos = {idx} if (type(idx) is int and 0 <= idx < len(raw)) else (
             (set(range(len(raw))) if len(roles) == 1 else {roles.index(role)})
@@ -621,10 +618,11 @@ def _discover_conversion_entries(
     entries: list[dict[str, Any]] = list(conversion_methods[:3])
     if has_python_transform and not profile["is_prediction_port"] and relevant_mats:
         suggested_out = _suggest_output_filename(profile)
+        has_explicit = bool(actual_input_refs)
         actual = [r for r in dict.fromkeys(actual_input_refs or ()) if r in {m["artifact_ref"] for m in relevant_mats}]
         other = set(other_slot_refs or ())
         unassigned = [r for r in top_refs if r not in other]
-        chosen = actual[0] if len(actual) == 1 else (unassigned[0] if (not actual and not other and len(unassigned) == 1) else None)
+        chosen = actual[0] if len(actual) == 1 else (unassigned[0] if (not has_explicit and not other and len(unassigned) == 1) else None)
         cands = None if chosen else (actual if len(actual) > 1 else unassigned)
         load_line, desc, note = (
             (f"src = open(INPUT_MAP[{chosen!r}], 'r', encoding='utf-8').read()\n",
@@ -1065,8 +1063,8 @@ def enrich_and_record_miss(
     has_python_transform: bool,
     actor: str,
     pending_bindings: dict[str, dict[str, Any]] | None = None,
-    source_indices: dict[str, int] | None = None,
-    node_input_edges: dict[str, list[dict[str, Any]]] | None = None,
+    source_indices: dict[str, int] | None = None, node_input_edges: dict[str, list[dict[str, Any]]] | None = None,
+    diagnostic_inputs: dict[int, list[dict[str, Any]]] | None = None,
 ) -> SchemaInvalid:
     """Attach the 3-part prerequisite receipt, persist retry/block state, and emit dual-notification events."""
     if not _table_exists(conn) or not is_prerequisite_error(error):
@@ -1104,7 +1102,7 @@ def enrich_and_record_miss(
     ranked = sorted(materials, key=lambda r: _relevance_score(r, profile))
 
     node_ref = str(op.get("node") or f"ops[{idx}]")
-    actual_refs, other_refs = _failing_port_input_refs(op, error, role, method, node_input_edges=node_input_edges)
+    actual_refs, other_refs = _failing_port_input_refs(op, error, role, method, node_input_edges, (diagnostic_inputs or {}).get(idx))
     conversion = _discover_conversion_entries(
         conn,
         run_id=run_id,

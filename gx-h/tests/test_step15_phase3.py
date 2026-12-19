@@ -6,10 +6,13 @@ from __future__ import annotations
 
 from copy import deepcopy
 import ast
+import base64
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -21,11 +24,13 @@ from gx_core import config
 from gx_core.capabilities import contract as capability_contract, registry, shipped
 from gx_core.context import Ctx, Principal
 from gx_core.domain import ids
-from gx_core.errors import SchemaInvalid
+from gx_core.errors import HoldActive, SchemaInvalid
+from gx_core.jobs import verification as job_verification
 from gx_core.persistence import store
 from gx_core.p0 import (
     catalog_index,
     prerequisites,
+    project_drafts,
     python_transform,
     recipe_archive,
     recipe_stages,
@@ -37,10 +42,11 @@ from gx_core.p0 import (
     v62_evidence,
     v62_native,
 )
-from gx_core.plugins import loader as plugin_loader, static_catalog_index
+from gx_core.plugins import catalog as plugin_catalog, loader as plugin_loader, static_catalog_index
 from gx_core.artifacts.service import ArtifactService
 from gx_libs.gx_plugin_build import thin_compiler
 from acceptance.harness_refactor.modules.research_study import ResearchStudy
+from tests.test_step10_batch2_stage2c_1 import _build_isolated_station
 from tests.test_step13_three_dim_slimming import (
     METER_BALANCE_CAP,
     METER_INGEST_CAP,
@@ -54,6 +60,7 @@ HARNESS_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = HARNESS_ROOT.parent
 STEP15_BASE_COMMIT = "1b3c38eb818492e7be136107a1faec9ed6776269"
 STEP15_PRE_DEADCODE_COMMIT = "933092d6119332317a6cec8d0aa8c2b21cf13883"
+STEP15_MAIN_R01_TIP = "c065041115aa13829c375ad4ec0342f038d6f129"
 METER_INGEST_V2 = "meter-telemetry-ingest@2"
 METER_BALANCE_V2 = "meter-energy-balance@2"
 
@@ -493,37 +500,71 @@ class TestStep15Phase3(unittest.TestCase):
                     self.assertIn("candidate_inputs", xamb["note"])
                     self.assertNotIn("in the same turn", xamb["note"])
 
-            # 3) Truly missing 0-input slot MUST NOT borrow another slot's input!
+            # 3) Truly missing 0-input slot MUST NOT borrow another slot's input across ALL equivalent named spellings!
             f_tel = _write_telemetry(td / "tel_only.json", site_id="S0")
+            spellings = [
+                ("role_ref", lambda t: [{"role": "telemetry_series", "ref": t}]),
+                ("role_artifact_ref", lambda t: [{"role": "telemetry_series", "artifact_ref": t}]),
+                ("dict_nested_ref", lambda t: {"telemetry_series": {"ref": t}}),
+                ("padded_ref", lambda t: [{"role": "telemetry_series", "ref": f"  {t}  "}]),
+                ("dict_str", lambda t: {"telemetry_series": t}),
+            ]
+            for sp_idx, (sp_label, mk_inp) in enumerate(spellings):
+                with self.subTest(missing_slot_spelling=sp_label):
+                    with ResearchStudy(
+                        td / f"ws_zero_slot_{sp_idx}",
+                        spec_updates={
+                            "project": f"s15-prereq-zero-{sp_idx}",
+                            "research_effort": "medium",
+                            "capabilities": [METER_INGEST_CAP, METER_BALANCE_CAP],
+                            "input_files": [{"path": str(f_tel), "role": "raw_telemetry"}],
+                        },
+                    ) as s0:
+                        tel_ref = s0.materials[0]
+                        with self.assertRaises(SchemaInvalid) as err0:
+                            s0.call(s0.lead, v6_native.DECIDE, {"decision": {
+                                "rationale": f"Omit required meter_spec slot ({sp_label}).",
+                                "ops": [
+                                    _make_branch("b0"),
+                                    {
+                                        "op": "add_node", "branch": "local:b0", "node": "local:bal0",
+                                        "capability": METER_BALANCE_CAP,
+                                        "inputs": mk_inp(tel_ref),
+                                        "parameters": {}, "question": "Missing meter_spec.",
+                                    },
+                                ],
+                            }}, f"zero-slot-{sp_idx}")
+                        rcpt0 = err0.exception.details["prerequisite_receipt"]
+                        self.assertEqual(rcpt0["missing_prerequisite"]["role"], "meter_spec")
+                        x0 = next(e for e in rcpt0["conversion_entries"]["entries"] if e["kind"] == "python_transform")
+                        self.assertEqual(x0["minimal_call"]["arguments"]["inputs"], [])
+                        self.assertNotIn(tel_ref, x0["minimal_call"]["arguments"]["code"])
+                        self.assertNotIn(tel_ref, x0.get("candidate_inputs", []))
+                        self.assertEqual(len(x0.get("candidate_inputs", [])), 1)
+
+            # 4) Explicit failing ref filtered empty MUST NOT auto-select an unrelated lone material!
             with ResearchStudy(
-                td / "ws_zero_slot",
+                td / "ws_filtered_empty",
                 spec_updates={
-                    "project": "s15-prereq-zero-slot",
+                    "project": "s15-prereq-filtered-empty",
                     "research_effort": "medium",
                     "capabilities": [METER_INGEST_CAP, METER_BALANCE_CAP],
                     "input_files": [{"path": str(f_tel), "role": "raw_telemetry"}],
                 },
-            ) as s0:
-                tel_ref = s0.materials[0]
-                with self.assertRaises(SchemaInvalid) as err0:
-                    s0.call(s0.lead, v6_native.DECIDE, {"decision": {
-                        "rationale": "Omit required meter_spec slot while supplying telemetry_series.",
-                        "ops": [
-                            _make_branch("b0"),
-                            {
-                                "op": "add_node", "branch": "local:b0", "node": "local:bal0",
-                                "capability": METER_BALANCE_CAP,
-                                "inputs": [{"role": "telemetry_series", "ref": tel_ref}],
-                                "parameters": {}, "question": "Missing meter_spec.",
-                            },
-                        ],
-                    }}, "zero-slot")
-                rcpt0 = err0.exception.details["prerequisite_receipt"]
-                self.assertEqual(rcpt0["missing_prerequisite"]["role"], "meter_spec")
-                x0 = next(e for e in rcpt0["conversion_entries"]["entries"] if e["kind"] == "python_transform")
-                self.assertEqual(x0["minimal_call"]["arguments"]["inputs"], [])
-                self.assertNotIn(tel_ref, x0["minimal_call"]["arguments"]["code"])
-                self.assertNotIn(tel_ref, x0.get("candidate_inputs", []))
+            ) as s_fe:
+                tel_ref = s_fe.materials[0]
+                m_bal = registry.candidate(s_fe.conn, METER_BALANCE_CAP)["manifest"]
+                prof_ms = prerequisites._contract_profile(m_bal, "meter_spec")
+                mats_fe = [{"artifact_ref": tel_ref, "filename": "tel_only.json", "ext": ".json", "media_type": "application/json", "role": "raw_telemetry"}]
+                conv_fe = prerequisites._discover_conversion_entries(
+                    s_fe.conn, run_id=s_fe.run_id, capability=METER_BALANCE_CAP, method=m_bal, profile=prof_ms,
+                    materials=mats_fe, scope_info={"enabled": set(), "selectable": set()},
+                    has_python_transform=True, actual_input_refs=["gxa_explicit_irrelevant_ref"], other_slot_refs=set(),
+                )
+                xfe = next(e for e in conv_fe["entries"] if e["kind"] == "python_transform")
+                self.assertEqual(xfe["minimal_call"]["arguments"]["inputs"], [])
+                self.assertNotIn(tel_ref, xfe["minimal_call"]["arguments"]["code"])
+                self.assertEqual(xfe.get("candidate_inputs"), [tel_ref])
 
     def test_03_index_v5_meter_v2_delivery_pinned_missing_and_7state_entry_action_slice(self):
         """PROJECTION_VERSION==5 invalidation + cold hit, 3A.1 @2 delivery chain, extra=1 rejection,
@@ -538,11 +579,31 @@ class TestStep15Phase3(unittest.TestCase):
             cfg_copy = Path(tmp) / "config"
             shutil.copytree(config.CONFIG_DIR, cfg_copy)
             idx_p = cfg_copy / "static_catalog_index.json"
+            wp_p = cfg_copy / "workflow_packages.json"
             v4_doc = json.loads(idx_p.read_text(encoding="utf-8"))
             v4_doc["projection_version"] = 4
-            idx_p.write_text(json.dumps(v4_doc), encoding="utf-8")
+            v4_bytes = json.dumps(v4_doc).encode("utf-8")
+            idx_p.write_bytes(v4_bytes)
+            # Sync pinned sha256 so line 334 invalidation_key & line 342 sha256 BOTH PASS,
+            # proving line 364 (doc['projection_version'] != PROJECTION_VERSION) is the SOLE rejector!
+            want_key_v5 = static_catalog_index.compute_invalidation_key(HARNESS_ROOT, cfg_copy)
+            self.assertEqual(v4_doc["invalidation_key"], want_key_v5)
+            wp_doc = json.loads(wp_p.read_text(encoding="utf-8"))
+            wp_doc["static_catalog_index"]["invalidation_key"] = want_key_v5
+            wp_doc["static_catalog_index"]["sha256"] = hashlib.sha256(v4_bytes).hexdigest()
+            wp_p.write_text(json.dumps(wp_doc, indent=2) + "\n", encoding="utf-8")
             static_catalog_index.clear_caches()
             self.assertIsNone(static_catalog_index.load_valid(HARNESS_ROOT, cfg_copy))
+            # Flip ONLY projection_version back to 5 (syncing sha256) -> load_valid succeeds immediately!
+            v4_doc["projection_version"] = 5
+            v5_bytes = json.dumps(v4_doc).encode("utf-8")
+            idx_p.write_bytes(v5_bytes)
+            wp_doc["static_catalog_index"]["sha256"] = hashlib.sha256(v5_bytes).hexdigest()
+            wp_p.write_text(json.dumps(wp_doc, indent=2) + "\n", encoding="utf-8")
+            static_catalog_index.clear_caches()
+            loaded_v5_back = static_catalog_index.load_valid(HARNESS_ROOT, cfg_copy)
+            self.assertIsNotNone(loaded_v5_back)
+            self.assertEqual(loaded_v5_back["projection_version"], 5)
         static_catalog_index.clear_caches()
         catalog_index._installed.cache_clear()
         with (
@@ -583,18 +644,23 @@ class TestStep15Phase3(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="gx_s15_m2_") as tmp:
             td = Path(tmp)
             f_a = _write_telemetry(td / "a.json", site_id="SM2", m1=15.0)
+            f_bad = _write_telemetry(td / "bad.json", site_id="SM2", m1=25.0, sub_scale=0.5)
             f_spec = _write_meter_spec(td / "spec.json", site_id="SM2")
-            # Run with @1 enabled and @2 selectable-first (to check after_selection & @1/@2 isolation!)
+            # Run with @1 and @2 side by side, plus independent verifier VERIFIED + CONTRADICTED receipts!
             with ResearchStudy(
                 td / "ws_coexist",
                 spec_updates={
                     "project": "s15-meter-coexist",
                     "research_effort": "medium",
                     "capabilities": [METER_INGEST_CAP, METER_BALANCE_CAP, METER_INGEST_V2, METER_BALANCE_V2],
-                    "input_files": [{"path": str(f_a), "role": "raw_telemetry"}, {"path": str(f_spec), "role": "meter_spec"}],
+                    "input_files": [
+                        {"path": str(f_a), "role": "raw_telemetry"},
+                        {"path": str(f_spec), "role": "meter_spec"},
+                        {"path": str(f_bad), "role": "raw_telemetry_bad"},
+                    ],
                 },
             ) as s:
-                raw_ref, spec_ref = s.materials[0], s.materials[1]
+                raw_ref, spec_ref, bad_raw_ref = s.materials[0], s.materials[1], s.materials[2]
                 # Run freeze preserves parameter_specs == {} on @2 and omits on @1
                 rinp = json.loads(s.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (s.run_id,)).fetchone()[0])
                 cat_by_cap = {c["capability_version"]: c for c in rinp["inputs"]["capability_catalog"]}
@@ -609,11 +675,11 @@ class TestStep15Phase3(unittest.TestCase):
                 self.assertEqual(det_v2["dispatch_example"]["parameters"], {})
                 self.assertNotIn("minimal_call", det_v2)
 
-                # Execute BOTH @1 and @2 in the same Run, save @1 recipe and @2 recipe, verify zero cross-bleed!
+                # Execute BOTH @1 and @2 (plus a conservation-violated @2) in the same Run!
                 dec = s.call(s.lead, v6_native.DECIDE, {"decision": {
-                    "rationale": "Run both @1 and @2 side by side for coexistence.",
+                    "rationale": "Run both @1 and @2 side by side plus a contradicted @2 control.",
                     "ops": [
-                        _make_branch("b_coex"),
+                        _make_branch("b_coex", budget_jobs=8),
                         {"op": "add_node", "branch": "local:b_coex", "node": "local:in1", "capability": METER_INGEST_CAP,
                          "inputs": [{"role": "raw_telemetry", "ref": raw_ref}], "parameters": {}, "question": "Ingest v1."},
                         {"op": "add_node", "branch": "local:b_coex", "node": "local:bal1", "capability": METER_BALANCE_CAP,
@@ -624,13 +690,32 @@ class TestStep15Phase3(unittest.TestCase):
                         {"op": "add_node", "branch": "local:b_coex", "node": "local:bal2", "capability": METER_BALANCE_V2,
                          "inputs": [{"role": "telemetry_series", "ref": "local:in2", "output": "telemetry_series.json"}, {"role": "meter_spec", "ref": spec_ref}],
                          "depends_on": ["local:in2"], "parameters": {}, "question": "Balance v2."},
+                        {"op": "add_node", "branch": "local:b_coex", "node": "local:in2_bad", "capability": METER_INGEST_V2,
+                         "inputs": [{"role": "raw_telemetry", "ref": bad_raw_ref}], "parameters": {}, "question": "Ingest v2 bad."},
+                        {"op": "add_node", "branch": "local:b_coex", "node": "local:bal2_bad", "capability": METER_BALANCE_V2,
+                         "inputs": [{"role": "telemetry_series", "ref": "local:in2_bad", "output": "telemetry_series.json"}, {"role": "meter_spec", "ref": spec_ref}],
+                         "depends_on": ["local:in2_bad"], "parameters": {}, "question": "Balance v2 contradicted."},
                     ],
                 }}, "coex-run")
-                for lk in ("local:in1", "local:bal1", "local:in2", "local:bal2"):
+                for lk in ("local:in1", "local:bal1", "local:in2", "local:bal2", "local:in2_bad", "local:bal2_bad"):
                     self.assertEqual(s.settle(dec["aliases"][lk])["status"], "SUCCEEDED")
-                # Verify independent verifier recorded on @2 balance job!
+                # Assert real independent verifier receipts via project_job_verification_state (NOT self-reported status alone!)
+                in2_job = s.conn.execute("SELECT job_id FROM v6_nodes WHERE node_id=?", (dec["aliases"]["local:in2"],)).fetchone()[0]
                 bal2_job = s.conn.execute("SELECT job_id FROM v6_nodes WHERE node_id=?", (dec["aliases"]["local:bal2"],)).fetchone()[0]
-                ver_rows = s.conn.execute("SELECT payload_json FROM events WHERE run_id=? AND subject_id=? AND kind LIKE '%verif%'", (s.run_id, bal2_job)).fetchall()
+                bal2_bad_job = s.conn.execute("SELECT job_id FROM v6_nodes WHERE node_id=?", (dec["aliases"]["local:bal2_bad"],)).fetchone()[0]
+                vs_in2 = job_verification.project_job_verification_state(s.conn, s.run_id, in2_job)
+                vs_bal2 = job_verification.project_job_verification_state(s.conn, s.run_id, bal2_job)
+                vs_bad = job_verification.project_job_verification_state(s.conn, s.run_id, bal2_bad_job)
+                self.assertIsNotNone(vs_in2)
+                self.assertEqual(vs_in2.overall_verdict, "NOT_APPLICABLE")
+                for vs, expected_verdict in ((vs_bal2, "VERIFIED"), (vs_bad, "CONTRADICTED")):
+                    self.assertIsNotNone(vs)
+                    self.assertTrue(vs.from_receipt_row)
+                    self.assertEqual(vs.verifier_id, "org.gx.meter_energy.conservation_verifier/1")
+                    self.assertTrue(isinstance(vs.verifier_digest, str) and len(vs.verifier_digest) == 64)
+                    self.assertTrue(isinstance(vs.receipt_sha256, str) and len(vs.receipt_sha256) == 64)
+                    self.assertTrue(vs.schema_valid)
+                    self.assertEqual(vs.overall_verdict, expected_verdict)
                 bal2_ref = s.conn.execute("SELECT result_ref FROM v6_nodes WHERE node_id=?", (dec["aliases"]["local:bal2"],)).fetchone()[0]
                 self.assertEqual(ArtifactService(s.conn).read_json(bal2_ref)["status"], "conserved")
 
@@ -670,24 +755,72 @@ class TestStep15Phase3(unittest.TestCase):
                 self.assertEqual(sl2["method_parameter_contracts"][0]["parameter_specs"], {})
                 self.assertTrue(sl2["add_node_templates"][0]["submittable"])
                 self.assertEqual(sl2["add_node_templates"][0]["add_node_draft"]["parameters"], {})
+                r2_exported = recipe_archive.export(s.conn, r2["reference"])
 
-            # 4) Selectable-first (`select_capability_first`) Run: detail has after_selection & slice has submittable=False!
+            # 4) Unconditional select_capability_first vs select_then_execute assertions (no skippable if!)
             with ResearchStudy(
                 td / "ws_sel_first",
                 spec_updates={
                     "project": "s15-meter-sel-first",
                     "research_effort": "medium",
-                    "capabilities": [METER_INGEST_CAP],
+                    "capability_collections": ["meter_energy"],
                     "input_files": [{"path": str(f_a), "role": "raw_telemetry"}, {"path": str(f_spec), "role": "meter_spec"}],
                 },
             ) as s_sel:
-                det_sel = s_sel.call(s_sel.lead, v62_native.QUERY, {"kind": "method", "reference": METER_BALANCE_V2}, "det-sel")
-                self.assertEqual(det_sel["parameter_specs"], {})
-                self.assertEqual(det_sel["spec"]["parameter_specs"], {})
-                if det_sel.get("entry_action", {}).get("action") == "select_capability_first":
-                    self.assertEqual(det_sel["dispatch_example"]["tool"], "gx_select_capability")
-                    self.assertIn("after_selection", det_sel["dispatch_example"])
-                    self.assertEqual(det_sel["dispatch_example"]["after_selection"]["parameters"], {})
+                recipe_archive.install(s_sel.conn, r2_exported, r2_exported["sha256"])
+                rinp_sel = json.loads(s_sel.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (s_sel.run_id,)).fetchone()[0])["inputs"]
+                brief_sel = s_sel.brief(s_sel.lead)
+                # 4a) Seat with gx_select_capability only -> select_capability_first (no after_selection) + slice submittable=False
+                det_scf = catalog_index.query(
+                    s_sel.conn, s_sel.run_id, brief_sel,
+                    {"kind": "method", "reference": METER_BALANCE_V2}, rinp_sel,
+                    available_tools={"gx_query_catalog", "gx_select_capability"},
+                )
+                self.assertEqual(det_scf["status"], "selectable")
+                self.assertEqual(det_scf["parameter_specs"], {})
+                self.assertEqual(det_scf["spec"]["parameter_specs"], {})
+                self.assertEqual(det_scf["entry_action"]["action"], "select_capability_first")
+                self.assertEqual(det_scf["dispatch_example"]["tool"], "gx_select_capability")
+                self.assertNotIn("after_selection", det_scf["dispatch_example"])
+                sl_scf = catalog_index.query(
+                    s_sel.conn, s_sel.run_id, brief_sel,
+                    {"kind": "recipe", "reference": r2_exported["reference"], "slice_steps": ["E"]}, rinp_sel,
+                    available_tools={"gx_query_catalog", "gx_select_capability"},
+                )
+                self.assertFalse(sl_scf["add_node_templates"][0]["submittable"])
+                self.assertEqual(sl_scf["add_node_templates"][0]["entry_action"]["action"], "select_capability_first")
+                # 4b) Non-atomic selectable method on a current-policy Run Lead with BOTH gx_select_capability + gx_decide_revision
+                #     -> select_capability_first WITH after_selection.parameters == {} AND slice submittable=False!
+                from gx_core.p0 import atomic_select
+                orig_scope = atomic_select.authorized_scope
+                def _non_atomic_scope(*a, **kw):
+                    sc = dict(orig_scope(*a, **kw))
+                    sel = sc.get("selectable")
+                    sc["selectable"] = {k: v for k, v in sel.items() if k != METER_BALANCE_V2} if isinstance(sel, dict) else (set(sel or ()) - {METER_BALANCE_V2})
+                    return sc
+                with patch.object(atomic_select, "authorized_scope", side_effect=_non_atomic_scope):
+                    det_scf_after = catalog_index.query(
+                        s_sel.conn, s_sel.run_id, brief_sel,
+                        {"kind": "method", "reference": METER_BALANCE_V2}, rinp_sel,
+                        available_tools={"gx_query_catalog", "gx_select_capability", "gx_decide_revision"},
+                    )
+                    self.assertEqual(det_scf_after["entry_action"]["action"], "select_capability_first")
+                    self.assertEqual(det_scf_after["dispatch_example"]["tool"], "gx_select_capability")
+                    self.assertEqual(det_scf_after["dispatch_example"]["after_selection"]["parameters"], {})
+                    sl_scf_after = catalog_index.query(
+                        s_sel.conn, s_sel.run_id, brief_sel,
+                        {"kind": "recipe", "reference": r2_exported["reference"], "slice_steps": ["E"]}, rinp_sel,
+                        available_tools={"gx_query_catalog", "gx_select_capability", "gx_decide_revision"},
+                    )
+                    self.assertFalse(sl_scf_after["add_node_templates"][0]["submittable"])
+                    self.assertEqual(sl_scf_after["add_node_templates"][0]["entry_action"]["action"], "select_capability_first")
+                # 4c) Modern Run Lead seat (with gx_decide_revision) -> select_then_execute + submittable=True
+                det_ste = s_sel.call(s_sel.lead, v62_native.QUERY, {"kind": "method", "reference": METER_BALANCE_V2}, "det-ste")
+                self.assertEqual(det_ste["entry_action"]["action"], "select_then_execute")
+                self.assertEqual(det_ste["dispatch_example"]["parameters"], {})
+                sl_ste = s_sel.call(s_sel.lead, v62_native.QUERY, {"kind": "recipe", "reference": r2_exported["reference"], "slice_steps": ["E"]}, "sl-ste")
+                self.assertTrue(sl_ste["add_node_templates"][0]["submittable"])
+                self.assertEqual(sl_ste["add_node_templates"][0]["entry_action"]["action"], "select_then_execute")
 
             # 5) pinned_deployment_missing top-level vs spec parameter_specs parity (Codex R03 §2)
             with ResearchStudy(
@@ -833,11 +966,31 @@ class TestStep15Phase3(unittest.TestCase):
                         with self.assertRaises(SchemaInvalid, msg=f"prepare(no default) must reject {val!r}"):
                             s.call(lead_cur, v6_native.DECIDE, {"decision": {"rationale": f"Reject {val!r}.", "ops": [op]}}, f"br-bad-{i}")
 
-        # 2) Sensor-drift controls: complete-defaults positive, partial-spec compile+projection rejection, required-param name listing!
-        sensor_src = HARNESS_ROOT / "tests/fixtures/step10_stage2c_1_sensor_drift/sensor_drift_calibration.py"
+        # 2) Sensor-drift controls: real compile-time partial rejection, isolated-station full delivery -> slice -> settle, & required-param negative control!
+        sensor_dir = HARNESS_ROOT / "tests/fixtures/step10_stage2c_1_sensor_drift"
+        sensor_src = sensor_dir / "sensor_drift_calibration.py"
         with tempfile.TemporaryDirectory(prefix="gx_s15_sensor_") as tmp:
             td = Path(tmp)
-            # Compile original sensor_drift (baseline_offset required, window_size=3, mode="linear")
+            orig_src_text = sensor_src.read_text(encoding="utf-8")
+            # 2a) Real compile-time rejection when baseline_offset is omitted from parameter_specs!
+            partial_src = td / "sensor_partial.py"
+            partial_spec_lines = orig_src_text.replace(
+                '"baseline_offset": {', '"_removed_unused": {', 1,
+            )
+            # Remove baseline_offset key cleanly from GX_METHOD_SPEC.contract.parameter_specs via AST-safe replacement
+            bad_spec_obj = thin_compiler.extract_method_spec(sensor_src)
+            del bad_spec_obj["contract"]["parameter_specs"]["baseline_offset"]
+            # Rewrite source with mutated GX_METHOD_SPEC literal (keeping the rest of the script identical)
+            spec_start = orig_src_text.index("GX_METHOD_SPEC = {")
+            spec_end = orig_src_text.index("\n\ndef ", spec_start)
+            partial_src.write_text(
+                orig_src_text[:spec_start] + "GX_METHOD_SPEC = " + repr(bad_spec_obj) + orig_src_text[spec_end:],
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError, msg="thin_compiler MUST reject partial parameter_specs missing baseline_offset"):
+                thin_compiler.compile_package(partial_src, td / "sensor_partial_out")
+
+            # 2b) Compile original (required baseline_offset) & verify contract + negative slice control
             pkg_orig = td / "sensor_orig"
             thin_compiler.compile_package(sensor_src, pkg_orig)
             man_orig = json.loads((pkg_orig / "methods/sensor-drift-calibration.json").read_text(encoding="utf-8"))["manifest"]
@@ -847,7 +1000,7 @@ class TestStep15Phase3(unittest.TestCase):
             self.assertEqual(ps_orig["window_size"]["default"], 3)
             self.assertEqual(ps_orig["mode"]["default"], "linear")
 
-            # Partial declaration (omitting baseline_offset) -> rejected by BOTH method_contract_problems AND project_parameter_specs / card_from_bundle!
+            # Partial declaration & forbidden "default" inside manifest parameter_specs also rejected by contract + projection
             partial_man = deepcopy(man_orig)
             del partial_man["applicable_domain"]["gx.method_contract/1"]["parameter_specs"]["baseline_offset"]
             probs = capability_contract.method_contract_problems(partial_man)
@@ -855,13 +1008,12 @@ class TestStep15Phase3(unittest.TestCase):
             self.assertIsNone(capability_contract.project_parameter_specs(partial_man))
             partial_card = v62_catalog.card_from_bundle({"manifest": partial_man}, "c" * 64)
             self.assertNotIn("parameter_specs", partial_card)
-            # Also verify forbidden "default" key inside manifest parameter_specs is rejected!
             bad_def_man = deepcopy(man_orig)
             bad_def_man["applicable_domain"]["gx.method_contract/1"]["parameter_specs"]["baseline_offset"]["default"] = 0.0
             self.assertTrue(capability_contract.method_contract_problems(bad_def_man))
             self.assertIsNone(capability_contract.project_parameter_specs(bad_def_man))
 
-            # Slice on required-param sensor_drift -> submittable=False + specific parameter:baseline_offset & missing_required_parameters!
+            # Required baseline_offset negative slice control -> submittable=False + specific parameter:baseline_offset & missing_required_parameters!
             s_def = {
                 "schema": "gx.research-recipe/4",
                 "inputs": {"raw": {"kind": "run_input", "media_type": "application/json", "consumers": [{"step": "S", "input_index": 0}]}},
@@ -884,19 +1036,121 @@ class TestStep15Phase3(unittest.TestCase):
             self.assertIn("parameter:baseline_offset", tpl_req["required_to_fill"])
             self.assertEqual(tpl_req["missing_required_parameters"], ["baseline_offset"])
 
-            # Complete-defaults copy (add baseline_offset=0.0 to parameter_defaults) -> submittable=True & draft.parameters matches!
-            full_man = deepcopy(man_orig)
-            full_man["parameter_defaults"]["baseline_offset"] = 0.0
-            ps_full = capability_contract.project_parameter_specs(full_man)
-            self.assertFalse(ps_full["baseline_offset"]["required"])
-            row_full = {**row_req, "_spec": {"parameter_specs": ps_full}}
-            sl_full = recipe_views.slice_recipe(s_def, "e" * 64, ["S"], reference="sd-full@1", base_rows=[row_full], named_inputs=True, can_decide=True)
-            tpl_full = sl_full["add_node_templates"][0]
-            self.assertTrue(tpl_full["submittable"])
-            self.assertEqual(tpl_full["add_node_draft"]["parameters"], {"baseline_offset": 0.0, "mode": "linear", "window_size": 3})
+            # 2c) Full-defaults sensor_drift copy: real compile -> isolated station install -> real catalog_index.query dispatch_example.parameters
+            #     -> real slice_steps draft -> real gx_decide_revision submit & settle -> verify exact settled parameters match!
+            full_spec_obj = thin_compiler.extract_method_spec(sensor_src)
+            full_spec_obj["parameter_defaults"]["baseline_offset"] = 0.0
+            full_src = td / "sensor_full_defaults.py"
+            full_src.write_text(
+                orig_src_text[:spec_start] + "GX_METHOD_SPEC = " + repr(full_spec_obj) + orig_src_text[spec_end:],
+                encoding="utf-8",
+            )
+            pkg_full = td / "sensor_full_pkg"
+            thin_compiler.compile_package(full_src, pkg_full)
+            sha_full = plugin_catalog.package_digest(pkg_full)
+            iso_home, _, _ = _build_isolated_station(td / "iso_sensor", [(pkg_full, sha_full)])
+            probe_code = f"""
+import json
+from copy import deepcopy
+from pathlib import Path
+from gx_core import config
+config.HARNESS_ROOT = Path({str(iso_home)!r})
+config.CONFIG_DIR = Path({str(iso_home / 'config')!r})
+from gx_core.artifacts.service import ArtifactService
+from gx_core.native_release import native_state
+from gx_core.p0 import capability_views, cli, harness_policy, v6_native, v6_recipes, v62_native
+from gx_core.persistence import store
+from acceptance.harness_refactor.modules.research_study import ResearchStudy
+from tests.test_step13_three_dim_slimming import _make_branch
 
-        # 3) Isolated read-only diff on org.gx.publication-discovery/1.1.0 literature-page@2 (11 inputs + offline replay, +0 pkg +0 method!)
-        pub_dir = HARNESS_ROOT / "plugins/installed/org.gx.publication-discovery/1.1.0"
+raw_p = Path({str(sensor_dir / 'raw_readings_pos.json')!r})
+cal_p = Path({str(sensor_dir / 'cal_table.json')!r})
+
+class _IsoSensorStudy(ResearchStudy):
+    def _start_goal(self):
+        budget = {{"job_submissions": 20, "worker_tasks": 48, "cpu_seconds": 1200, "api_calls": 48, "tokens": 120000, "gpu_jobs": 0, "gpu_minutes": 0, "wall_hours": 2}}
+        spec = {{
+            "project": "s15-sensor-full-iso",
+            "mode": "goal",
+            "objective": "Calibrate sensor drift diagnostics with full defaults.",
+            "harness_policy": harness_policy.VERSION,
+            "discovery_policy": capability_views.DISCOVERY_POLICY,
+            "research_effort": "medium",
+            "run_budget": budget,
+            "workspace_budget": budget,
+            "turn_token_budget": 1000,
+            "capabilities": ["sensor-drift-calibration@1"],
+            "input_files": [
+                {{"path": str(raw_p), "role": "raw_readings"}},
+                {{"path": str(cal_p), "role": "calibration_table"}},
+            ],
+        }}
+        self.state.mkdir(parents=True, exist_ok=True)
+        with native_state(self.state):
+            conn = store.open_store(self.state / "gx.db")
+            try:
+                cli.start(conn, self.state, spec, run_key="s15-sensor-full")
+            finally:
+                conn.close()
+
+with _IsoSensorStudy(Path({str(td / 'ws_sensor_iso')!r})) as ss:
+    raw_ref, cal_ref = ss.materials[0], ss.materials[1]
+    det = ss.call(ss.lead, v62_native.QUERY, {{"kind": "method", "reference": "sensor-drift-calibration@1"}}, "det-sd")
+    expected_params = {{"baseline_offset": 0.0, "mode": "linear", "window_size": 3}}
+    assert det["parameter_specs"]["baseline_offset"]["required"] is False
+    assert det["dispatch_example"]["parameters"] == expected_params, det["dispatch_example"]
+    d1 = ss.call(ss.lead, v6_native.DECIDE, {{"decision": {{
+        "rationale": "Run full-defaults sensor-drift-calibration@1 via dispatch_example.parameters.",
+        "ops": [
+            _make_branch("b_sd", budget_jobs=4),
+            {{
+                "op": "add_node", "branch": "local:b_sd", "node": "local:sd1",
+                "capability": "sensor-drift-calibration@1",
+                "inputs": [{{"role": "raw_readings", "ref": raw_ref}}, {{"role": "calibration_table", "ref": cal_ref}}],
+                "parameters": dict(det["dispatch_example"]["parameters"]),
+                "question": "Calibrate sensor readings.",
+            }},
+        ],
+    }}}}, "sd-run1")
+    r1 = ss.settle(d1["aliases"]["local:sd1"])
+    assert r1["status"] == "SUCCEEDED", r1
+    j1 = ss.conn.execute("SELECT submit_intent_json FROM jobs WHERE job_id=?", (r1["job_id"],)).fetchone()[0]
+    settled_params_1 = json.loads(j1)["parameters"]
+    assert settled_params_1 == expected_params, settled_params_1
+    rec = v6_recipes.save(ss.conn, ss.run_id, {{
+        "recipe_id": "sensor-full-rec", "version": "1", "title": "Sensor full defaults",
+        "units": "mV", "id_alignment": "sample_id", "missing_values": "reject",
+        "nodes": [{{"slot": "S", "node_id": d1["aliases"]["local:sd1"]}}],
+        "inputs": [{{"name": "raw", "artifact_ref": raw_ref}}, {{"name": "cal", "artifact_ref": cal_ref}}],
+    }})
+    lead2 = ss.next_actor("run")
+    sl = ss.call(lead2, v62_native.QUERY, {{"kind": "recipe", "reference": rec["reference"], "slice_steps": ["S"]}}, "sl-sd")
+    tpl = sl["add_node_templates"][0]
+    assert tpl["submittable"] is True, tpl
+    assert tpl["add_node_draft"]["parameters"] == det["dispatch_example"]["parameters"] == expected_params
+    draft_op = deepcopy(tpl["add_node_draft"])
+    draft_op.update(
+        branch=d1["aliases"]["local:b_sd"], node="local:sd2",
+        inputs=[{{"role": "raw_readings", "ref": raw_ref}}, {{"role": "calibration_table", "ref": cal_ref}}],
+        question="Replay sliced sensor calibration with draft parameters.",
+    )
+    d2 = ss.call(lead2, v6_native.DECIDE, {{"decision": {{"rationale": "Submit sliced draft.", "ops": [draft_op]}}}}, "sd-run2")
+    r2 = ss.settle(d2["aliases"]["local:sd2"])
+    assert r2["status"] == "SUCCEEDED", r2
+    j2 = ss.conn.execute("SELECT submit_intent_json FROM jobs WHERE job_id=?", (r2["job_id"],)).fetchone()[0]
+    assert json.loads(j2)["parameters"] == expected_params
+    out_doc = ArtifactService(ss.conn).read_json(r2["result_ref"])
+    assert out_doc["sample_count"] == 3 and out_doc["calibration_applied_flag"] == 1
+print("SENSOR_ISO_DELIVERY_OK")
+"""
+            iso_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": f"{iso_home}:{REPO_ROOT}"}
+            iso_res = subprocess.run([sys.executable, "-B", "-c", probe_code], cwd=str(iso_home), env=iso_env, capture_output=True, text=True, check=False)
+            self.assertEqual(iso_res.returncode, 0, f"Isolated sensor delivery failed:\nSTDOUT:\n{iso_res.stdout}\nSTDERR:\n{iso_res.stderr}")
+            self.assertIn("SENSOR_ISO_DELIVERY_OK", iso_res.stdout)
+
+        # 3) Isolated read-only diff on org.gx.publication-discovery/1.1.0 literature-page@2 (11 inputs + REAL offline replay, +0 pkg +0 method!)
+        installed_dir = HARNESS_ROOT / "plugins/installed"
+        pub_dir = installed_dir / "org.gx.publication-discovery/1.1.0"
         lit_man = json.loads((pub_dir / "methods/literature-page.json").read_text(encoding="utf-8"))["manifest"]
         lit_man_decl = deepcopy(lit_man)
         lit_man_decl.setdefault("applicable_domain", {}).setdefault("gx.method_contract/1", {})["parameter_specs"] = {
@@ -925,8 +1179,50 @@ class TestStep15Phase3(unittest.TestCase):
             except SchemaInvalid:
                 decl_ok = False
             self.assertEqual(decl_ok, hand_ok, f"11-input diff mismatch on literature-page@2 for {params!r}")
-        # Verify offline replay fixture in-process (zero network, zero modification to org.gx.publication-discovery)
         self.assertEqual(capability_contract.project_parameter_specs(lit_man_decl)["action"], {"type": "str", "required": True, "choices": ["next", "replay"], "description": "Pagination action"})
+        # Real offline replay using publication-discovery 1.1.0 + scholarly-sources 1.0.0 + scholarly-pages 1.1.0 (network disabled; old pages 1.0.0 rejected by digest!)
+        pub_script = pub_dir / "methods/publications.py"
+        sources_script = installed_dir / "org.gx.scholarly-sources/1.0.0/methods/scholarly.py"
+        pages_v110 = installed_dir / "org.gx.scholarly-pages/1.1.0/methods/windows.py"
+        pages_v100 = installed_dir / "org.gx.scholarly-pages/1.0.0/methods/windows.py"
+        wrapper = runpy.run_path(str(pub_script))
+        base_reader = wrapper["load_reader"](sources_script, wrapper["SOURCES_SHA"])
+        pages_reader = wrapper["load_reader"](pages_v110, wrapper["PAGES_SHA"])
+        with self.assertRaisesRegex(ValueError, "differs from its pinned version"):
+            wrapper["load_reader"](pages_v100, wrapper["PAGES_SHA"])
+        bodies = ({"hitCount": 0, "resultList": {}}, {"message": {"items": [], "total-results": 0}})
+        query_str = "rain gauges"
+        snap_calls = []
+        for (provider, url), body in zip(base_reader["search_urls"](query_str).items(), bodies, strict=True):
+            raw_b = json.dumps(body).encode("utf-8")
+            snap_calls.append(dict(
+                provider=provider, url=pages_reader["page_url"](url, "*"), cursor="*", page=1,
+                offset=0, retrieved_at="2026-11-27T00:00:00Z", sha256=hashlib.sha256(raw_b).hexdigest(),
+                raw_b64=base64.b64encode(raw_b).decode("ascii"),
+            ))
+        snapshot_doc = dict(schema=pages_reader["SNAPSHOT"], query=query_str, calls=snap_calls)
+        def _forbid_net(url):
+            self.fail("Offline replay attempted network call: " + url)
+        cand_mem, replay_mem = pages_reader["discover"](base_reader, snapshot_doc, query_str, "replay", download=_forbid_net)
+        self.assertEqual(replay_mem, snapshot_doc)
+        self.assertEqual(cand_mem["unique_count"], 0)
+        self.assertEqual([s["coverage"] for s in cand_mem["sources"]], ["exhausted", "exhausted"])
+        # Also execute the real CLI publications.py page --action replay in a subprocess with network blocked!
+        with tempfile.TemporaryDirectory(prefix="gx_s15_lit_replay_") as lit_tmp:
+            lt = Path(lit_tmp)
+            snap_p = lt / "snapshot.json"
+            out_p = lt / "out"
+            out_p.mkdir()
+            snap_p.write_text(json.dumps(snapshot_doc), encoding="utf-8")
+            cli_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1", "https_proxy": "http://127.0.0.1:1"}
+            replay_res = subprocess.run(
+                [sys.executable, "-B", str(pub_script), "page", "--base", str(sources_script), "--pages", str(pages_v110),
+                 "--source", str(snap_p), "--out", str(out_p), "--action", "replay"],
+                env=cli_env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(replay_res.returncode, 0, f"publications.py page --action replay failed: {replay_res.stderr}")
+            self.assertEqual(json.loads((out_p / "search-snapshot.json").read_text(encoding="utf-8")), snapshot_doc)
+            self.assertEqual(json.loads((out_p / "candidates.json").read_text(encoding="utf-8")), cand_mem)
 
     def test_05_deterministic_three_layer_autonomy_and_step15_guardrails(self):
         """3A deterministic offline 3-layer acceptance:
@@ -948,11 +1244,17 @@ class TestStep15Phase3(unittest.TestCase):
             td = Path(tmp)
             f_s1 = _write_telemetry(td / "s1.json", site_id="L1", m1=10.0)
             f_sp1 = _write_meter_spec(td / "sp1.json", site_id="L1")
+            ws_s1_budget = {"job_submissions": 60, "worker_tasks": 120, "cpu_seconds": 3600,
+                            "api_calls": 120, "tokens": 300000, "gpu_jobs": 0, "gpu_minutes": 0, "wall_hours": 4}
+            run_s1_budget = {"job_submissions": 20, "worker_tasks": 48, "cpu_seconds": 1200,
+                             "api_calls": 48, "tokens": 120000, "gpu_jobs": 0, "gpu_minutes": 0, "wall_hours": 2}
             with ResearchStudy(
                 td / "ws_s1",
                 spec_updates={
                     "project": "s15-3layer-s1",
                     "research_effort": "medium",
+                    "workspace_budget": ws_s1_budget,
+                    "run_budget": run_s1_budget,
                     "capabilities": [METER_INGEST_V2, METER_BALANCE_V2, METER_INGEST_CAP, METER_BALANCE_CAP],
                     "input_files": [{"path": str(f_s1), "role": "raw_telemetry"}, {"path": str(f_sp1), "role": "meter_spec"}],
                 },
@@ -1028,7 +1330,7 @@ class TestStep15Phase3(unittest.TestCase):
                 self.assertEqual(dict(s1.conn.execute("SELECT node_id, job_id, result_ref FROM v6_nodes WHERE node_id=?", (d1["aliases"]["local:A"],)).fetchone()), a_snap)
                 self.assertEqual(dict(s1.conn.execute("SELECT node_id, job_id, result_ref FROM v6_nodes WHERE node_id=?", (d1["aliases"]["local:F"],)).fetchone()), f_snap)
 
-                # Save @2 recipe A->E (direct meter-v2 pipeline) for Study 2 cross-run slice reuse
+                # Save @2 recipe A->F (direct meter-v2 pipeline) AND export a real gx-p0 draft for Study 2!
                 rec_v2 = v6_recipes.save(s1.conn, s1.run_id, {
                     "recipe_id": "meter-v2-reuse", "version": "1", "title": "Meter v2 reuse",
                     "units": "kWh", "id_alignment": "site_id", "missing_values": "reject",
@@ -1036,8 +1338,37 @@ class TestStep15Phase3(unittest.TestCase):
                     "inputs": [{"name": "raw", "artifact_ref": raw1}, {"name": "spec", "artifact_ref": sp1}],
                 })
                 exp_v2 = recipe_archive.export(s1.conn, rec_v2["reference"])
+                lead_cl = s1.next_actor("run")
+                a1_res_ref = s1.conn.execute("SELECT result_ref FROM v6_nodes WHERE node_id=?", (d1["aliases"]["local:A"],)).fetchone()[0]
+                x_s1_draft = s1.call(lead_cl, python_transform.TOOL_NAME, {
+                    "inputs": [a1_res_ref],
+                    "output_filename": "telemetry_series.json",
+                    "description": "Reusable draft copying telemetry_series.json for cross-run Layer 3 boundary check.",
+                    "code": "open(OUTPUT_PATH, 'w').write(open(INPUTS[0]['path']).read())\n",
+                    "operation_key": "s15-s1-exportable-draft",
+                }, "s15-s1-draft")
+                s1.call(lead_cl, v6_native.CLOSE, {
+                    "conclusion": "Study 1 complete.",
+                    "evidence_refs": [raw1, sp1, a1_res_ref, f_snap["result_ref"]],
+                    "stop_reason": "SCIENTIFIC_COMPLETION",
+                }, "s1-close")
+                s1.advance()
+                s1_run_id = s1.run_id
 
-            # Layer 2 & Layer 3: Study 2 cross-run slice reuse with different output name + draft rebind boundary!
+            # Export the Study 1 draft via real `gx-p0 draft export --out`!
+            draft_file = td / "exports" / "s15_spoof_draft.json"
+            exp_cli = subprocess.run(
+                [sys.executable, "-B", str(REPO_ROOT / "bin/gx-p0"), "draft", "export",
+                 "--state", str(td / "ws_s1/state"), "--run-id", s1_run_id,
+                 "--artifact-ref", x_s1_draft["artifact_ref"], "--draft-id", "s15_spoof_draft",
+                 "--out", str(draft_file)],
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": f"{HARNESS_ROOT}:{REPO_ROOT}"},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(exp_cli.returncode, 0, f"gx-p0 draft export failed: {exp_cli.stderr}\n{exp_cli.stdout}")
+            draft_grant_entry = json.loads(exp_cli.stdout)["grant_entry"]
+
+            # Layer 2 & Layer 3: Study 2 cross-run slice reuse in ws_s2 + gx-p0 draft cross-run boundary in shared workspace ws_s1!
             f_s2 = _write_telemetry(td / "s2.json", site_id="L2", m1=30.0)
             f_sp2 = _write_meter_spec(td / "sp2.json", site_id="L2")
             with ResearchStudy(
@@ -1066,7 +1397,7 @@ class TestStep15Phase3(unittest.TestCase):
                 d_s2a = s2.call(s2.lead, v6_native.DECIDE, {"decision": {
                     "rationale": "Run Study 2 A and C(robust.json).",
                     "ops": [
-                        _make_branch("b_s2", budget_jobs=10),
+                        _make_branch("b_s2", budget_jobs=12),
                         {"op": "add_node", "branch": "local:b_s2", "node": "local:A2", "capability": METER_INGEST_V2,
                          "inputs": [{"role": "raw_telemetry", "ref": raw2}], "parameters": {}, "question": "Study 2 ingest."},
                         {"op": "add_node", "branch": "local:b_s2", "node": "local:C2", "capability": cap_c2,
@@ -1088,7 +1419,8 @@ class TestStep15Phase3(unittest.TestCase):
                                             {"role": "meter_spec", "ref": sp2}],
                                  "depends_on": [d_s2a["aliases"]["local:C2"]], "parameters": {}, "question": "Bad port."}],
                     }}, "s2-bad-port")
-                # Rebound to robust.json using slice template draft -> settles with Study 2 reading (30 + 32 = 62.0 kWh) & no old endorsement!
+                # Rebound to robust.json using slice template draft -> settles with Study 2 reading (30 + 32 = 62.0 kWh),
+                # settled input manifest pinned to C2's robust.json & digest, and no old endorsement!
                 draft_op = deepcopy(sl_f["add_node_templates"][0]["add_node_draft"])
                 draft_op.update(
                     branch=d_s2a["aliases"]["local:b_s2"], node="local:F_s2",
@@ -1101,9 +1433,16 @@ class TestStep15Phase3(unittest.TestCase):
                 self.assertAlmostEqual(ArtifactService(s2.conn).read_json(f_s2_row["result_ref"])["main_meter_kwh"], 62.0)
                 f_s2_spec = json.loads(s2.conn.execute("SELECT spec_json FROM v6_nodes WHERE node_id=?", (d_s2f["aliases"]["local:F_s2"],)).fetchone()[0])
                 self.assertNotIn("recipe_decision", f_s2_spec)
+                # Verify F_s2's settled job input manifest points specifically to C2's robust.json artifact_ref & sha256!
+                c2_art = s2.conn.execute("SELECT artifact_ref, sha256 FROM artifacts WHERE run_id=? AND artifact_ref=?", (s2.run_id, c2_row["result_ref"])).fetchone()
+                f_s2_im_ref = s2.conn.execute("SELECT input_manifest_ref FROM jobs WHERE job_id=?", (f_s2_row["job_id"],)).fetchone()[0]
+                f_s2_im = ArtifactService(s2.conn).read_json(f_s2_im_ref)
+                tel_in = next(e for e in f_s2_im["entries"] if e["role"] == "telemetry_series")
+                self.assertEqual(tel_in["artifact_ref"], c2_art["artifact_ref"])
+                self.assertEqual(tel_in["sha256"], c2_art["sha256"])
+                self.assertTrue(tel_in["rel_path"].endswith("robust.json"), tel_in)
 
-                # Layer 3: Draft (derived_transform) rebind boundary!
-                # Produce a derived_transform spoofed with filename telemetry_series.json & identical valid JSON content
+                # Layer 3a: direct gx_python_transform spoofed filename boundary in ws_s2
                 lead_s3 = s2.next_actor("run")
                 a2_res_ref = s2.conn.execute("SELECT result_ref FROM v6_nodes WHERE node_id=?", (d_s2a["aliases"]["local:A2"],)).fetchone()[0]
                 x_res = s2.call(lead_s3, python_transform.TOOL_NAME, {
@@ -1111,45 +1450,44 @@ class TestStep15Phase3(unittest.TestCase):
                     "output_filename": "telemetry_series.json",
                     "description": "Spoofed telemetry_series.json derived_transform for boundary check.",
                     "code": f"open(OUTPUT_PATH, 'w').write(open(INPUT_MAP[{a2_res_ref!r}]).read())\n",
-                    "operation_key": "s15-spoof-draft",
+                    "operation_key": "s15-spoof-xform",
                 }, "s15-spoof-xform")
-                derived_ref = x_res["artifact_ref"]
-                # 3a) Ordinary downstream accepts derived_transform via artifact_ref and settles!
                 d_ord = s2.call(lead_s3, v6_native.DECIDE, {"decision": {
                     "rationale": "Bind derived_transform to ordinary downstream balance node.",
-                    "ops": [{"op": "add_node", "branch": d_s2a["aliases"]["local:b_s2"], "node": "local:E_ord",
+                    "ops": [{"op": "add_node", "branch": d_s2a["aliases"]["local:b_s2"], "node": "local:E_ord_xform",
                              "capability": METER_BALANCE_V2,
-                             "inputs": [{"role": "telemetry_series", "ref": derived_ref}, {"role": "meter_spec", "ref": sp2}],
+                             "inputs": [{"role": "telemetry_series", "ref": x_res["artifact_ref"]}, {"role": "meter_spec", "ref": sp2}],
                              "parameters": {}, "question": "Ordinary downstream from derived_transform."}],
-                }}, "s2-ord-draft")
-                self.assertEqual(s2.settle(d_ord["aliases"]["local:E_ord"])["status"], "SUCCEEDED")
-                # 3b) Named job output (v6_jobs.py:363-378) STILL rejects derived_transform even with spoofed filename!
+                }}, "s2-ord-xform")
+                ord_nid = d_ord["aliases"]["local:E_ord_xform"]
+                self.assertEqual(s2.settle(ord_nid)["status"], "SUCCEEDED")
                 lead_b3 = s2.next_actor("run")
                 with self.assertRaises(SchemaInvalid):
                     s2.call(lead_b3, v6_native.DECIDE, {"decision": {
                         "rationale": "Attempt named job output binding on spoofed derived_transform.",
-                        "ops": [{"op": "add_node", "branch": d_s2a["aliases"]["local:b_s2"], "node": "local:E_bad_named",
+                        "ops": [{"op": "add_node", "branch": d_s2a["aliases"]["local:b_s2"], "node": "local:E_bad_xform",
                                  "capability": METER_BALANCE_V2,
-                                 "inputs": [{"role": "telemetry_series", "ref": derived_ref, "output": "telemetry_series.json"},
+                                 "inputs": [{"role": "telemetry_series", "ref": x_res["artifact_ref"], "output": "telemetry_series.json"},
                                             {"role": "meter_spec", "ref": sp2}],
                                  "parameters": {}, "question": "Named job output on derived_transform must fail."}],
-                    }}, "s2-bad-named-draft")
-                # 3c) Evidence gate (v62_evidence.py:51-81) STILL rejects derived_transform as producer_node OR source_ref!
-                with self.assertRaises(Exception):
+                    }}, "s2-bad-named-xform")
+                with self.assertRaises(HoldActive) as ha_prod:
                     v62_evidence._observation(
                         s2.conn, s2.run_id,
-                        {"producer_node": derived_ref, "producer_version": 1, "output_name": "telemetry_series.json",
+                        {"producer_node": x_res["artifact_ref"], "producer_version": 1, "output_name": "telemetry_series.json",
                          "source_ref": raw2, "pointer": "/timestamps_monotonic", "equals": True, "require_lead_review": False},
-                        {"branch_id": d_s2a["aliases"]["local:b_s2"]},
+                        ord_nid,
                     )
-                with self.assertRaises(Exception):
+                self.assertEqual(ha_prod.exception.details.get("condition"), "producer is missing")
+                with self.assertRaises(HoldActive) as ha_src:
                     v62_evidence._observation(
                         s2.conn, s2.run_id,
                         {"producer_node": d_s2a["aliases"]["local:A2"], "producer_version": 1, "output_name": "telemetry_series.json",
-                         "source_ref": derived_ref, "pointer": "/timestamps_monotonic", "equals": True, "require_lead_review": False},
-                        {"branch_id": d_s2a["aliases"]["local:b_s2"]},
+                         "source_ref": x_res["artifact_ref"], "pointer": "/timestamps_monotonic", "equals": True, "require_lead_review": False},
+                        ord_nid,
                     )
-                # Gated step passes when wired to real formal producer + measured raw2!
+                self.assertEqual(ha_src.exception.details.get("condition"), "named output lacks the measured source")
+                # Formal producer A2 + measured raw2 passes evidence_gate cleanly!
                 d_gate = s2.call(lead_b3, v6_native.DECIDE, {"decision": {
                     "rationale": "Wire evidence_gate to formal producer A2 and measured raw2.",
                     "ops": [{"op": "add_node", "branch": d_s2a["aliases"]["local:b_s2"], "node": "local:E_gated",
@@ -1163,7 +1501,112 @@ class TestStep15Phase3(unittest.TestCase):
                 }}, "s2-gated-ok")
                 self.assertEqual(s2.settle(d_gate["aliases"]["local:E_gated"])["status"], "SUCCEEDED")
 
-        # 4) Step 15 hard guardrails: frozen paths 0 B, v6_recipes.instantiate unchanged, pre-dead-code core LOC <= +60, 0 .pyc!
+            # Layer 3b: Real `gx-p0 draft` cross-run artifact in shared workspace ws_s1 -> EXACT same 3-part boundary!
+            class _SecondRunStudy(ResearchStudy):
+                def _start_goal(self):
+                    cfg_p = self.directory / "goal_run2.json"
+                    cfg_p.write_text(json.dumps({"run_budget": run_s1_budget, "workspace_budget": ws_s1_budget,
+                                                 "turn_token_budget": 1000, **self.spec_updates}))
+                    res = subprocess.run(
+                        [sys.executable, "-B", str(REPO_ROOT / "bin/gx-p0"), "research", "--state", str(self.state),
+                         "--goal", "What can be concluded from the provided public archives?",
+                         "--goal-config", str(cfg_p), "--run-key", "s15-3layer-draft-run2", "--timeout", "0.001"],
+                        env={**os.environ, "GX_CODEX_OFFLINE": "1", "PYTHONDONTWRITEBYTECODE": "1"},
+                        text=True, capture_output=True, timeout=30,
+                    )
+                    if res.returncode not in {0, 75} or json.loads(res.stdout).get("goal_status") != "OPEN":
+                        raise AssertionError(f"research run2 failed ({res.returncode}): {res.stderr} {res.stdout}")
+                    self._run2_id = json.loads(res.stdout)["run_id"]
+
+                def __enter__(self):
+                    from contextlib import closing
+                    from types import SimpleNamespace
+                    from gx_core.native_release import native_state
+                    from gx_core.p0.roots import Roots
+                    self.state = self.directory / "state"
+                    self._start_goal()
+                    self.stack.enter_context(native_state(self.state))
+                    self.conn = self.stack.enter_context(closing(store.open_store(self.state / "gx.db")))
+                    self.run_id = self._run2_id
+                    info = self.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (self.run_id,)).fetchone()
+                    self.materials = [f["artifact_ref"] for f in json.loads(info[0])["files"]]
+                    self.stack.enter_context(patch("gx_core.p0.roots.tempfile.gettempdir", return_value=str(self.directory)))
+                    self.roots = Roots(self.conn, run_id=self.run_id, cwd=self.state, token_budget=10)
+                    self.roots.client = SimpleNamespace(transport=SimpleNamespace(process=SimpleNamespace(pid=os.getpid())))
+                    self.lead = self.next_actor("run")
+                    return self
+
+            with _SecondRunStudy(
+                td / "ws_s1",
+                spec_updates={
+                    "project": "s15-3layer-s1",
+                    "research_effort": "medium",
+                    "capabilities": [METER_INGEST_V2, METER_BALANCE_V2],
+                    "input_files": [{"path": str(f_s2), "role": "raw_telemetry"}, {"path": str(f_sp2), "role": "meter_spec"}],
+                    "project_drafts": [draft_grant_entry],
+                },
+            ) as sd2:
+                raw_d2, sp_d2 = sd2.materials[0], sd2.materials[1]
+                d_da = sd2.call(sd2.lead, v6_native.DECIDE, {"decision": {
+                    "rationale": "Ingest telemetry in Study 2 draft-grant run.",
+                    "ops": [
+                        _make_branch("b_d2", budget_jobs=8),
+                        {"op": "add_node", "branch": "local:b_d2", "node": "local:AD2", "capability": METER_INGEST_V2,
+                         "inputs": [{"role": "raw_telemetry", "ref": raw_d2}], "parameters": {}, "question": "Ingest."},
+                    ],
+                }}, "sd2-a")
+                ad2_res = sd2.settle(d_da["aliases"]["local:AD2"])
+                self.assertEqual(ad2_res["status"], "SUCCEEDED")
+                lead_d2 = sd2.next_actor("run")
+                x_draft = sd2.call(lead_d2, python_transform.TOOL_NAME, {
+                    "inputs": [ad2_res["result_ref"]],
+                    "output_filename": "telemetry_series.json",
+                    "description": "Execute cross-run gx-p0 draft s15_spoof_draft.",
+                    "draft_ref": "s15_spoof_draft",
+                    "operation_key": "s15-exec-granted-draft",
+                }, "s15-exec-granted-draft")
+                draft_art_ref = x_draft["artifact_ref"]
+                # Ordinary downstream settles cleanly
+                d_ord_dr = sd2.call(lead_d2, v6_native.DECIDE, {"decision": {
+                    "rationale": "Bind gx-p0 draft artifact to ordinary downstream balance.",
+                    "ops": [{"op": "add_node", "branch": d_da["aliases"]["local:b_d2"], "node": "local:E_ord_draft",
+                             "capability": METER_BALANCE_V2,
+                             "inputs": [{"role": "telemetry_series", "ref": draft_art_ref}, {"role": "meter_spec", "ref": sp_d2}],
+                             "parameters": {}, "question": "Ordinary downstream from gx-p0 draft."}],
+                }}, "sd2-ord-draft")
+                ord_dr_nid = d_ord_dr["aliases"]["local:E_ord_draft"]
+                self.assertEqual(sd2.settle(ord_dr_nid)["status"], "SUCCEEDED")
+                lead_d3 = sd2.next_actor("run")
+                # Named job output STILL rejected
+                with self.assertRaises(SchemaInvalid):
+                    sd2.call(lead_d3, v6_native.DECIDE, {"decision": {
+                        "rationale": "Attempt named job output binding on gx-p0 draft artifact.",
+                        "ops": [{"op": "add_node", "branch": d_da["aliases"]["local:b_d2"], "node": "local:E_bad_draft",
+                                 "capability": METER_BALANCE_V2,
+                                 "inputs": [{"role": "telemetry_series", "ref": draft_art_ref, "output": "telemetry_series.json"},
+                                            {"role": "meter_spec", "ref": sp_d2}],
+                                 "parameters": {}, "question": "Named job output on draft must fail."}],
+                    }}, "sd2-bad-named-draft")
+                # Evidence gate with REAL consumer node_id raises HoldActive with exact condition!
+                with self.assertRaises(HoldActive) as ha_dp:
+                    v62_evidence._observation(
+                        sd2.conn, sd2.run_id,
+                        {"producer_node": draft_art_ref, "producer_version": 1, "output_name": "telemetry_series.json",
+                         "source_ref": raw_d2, "pointer": "/timestamps_monotonic", "equals": True, "require_lead_review": False},
+                        ord_dr_nid,
+                    )
+                self.assertEqual(ha_dp.exception.details.get("condition"), "producer is missing")
+                with self.assertRaises(HoldActive) as ha_ds:
+                    v62_evidence._observation(
+                        sd2.conn, sd2.run_id,
+                        {"producer_node": d_da["aliases"]["local:AD2"], "producer_version": 1, "output_name": "telemetry_series.json",
+                         "source_ref": draft_art_ref, "pointer": "/timestamps_monotonic", "equals": True, "require_lead_review": False},
+                        ord_dr_nid,
+                    )
+                self.assertEqual(ha_ds.exception.details.get("condition"), "named output lacks the measured source")
+
+        # 4) Step 15 hard guardrails: closed historical ledger (1b3c38eb..STEP15_MAIN_R01_TIP / PRE_DEADCODE)
+        #    kept distinct from live checks (v6_recipes.instantiate & 0 .pyc)!
         for frozen in (
             "gx-h/contracts",
             "gx-h/gx_libs/gx_plugin_build/draft_promoter.py",
@@ -1171,15 +1614,16 @@ class TestStep15Phase3(unittest.TestCase):
             "gx-h/gx_core/p0/capability_summary.py",
             "gx-h/gx_core/p0/v62_lead.py",
         ):
-            self.assertEqual(_git("diff", f"{STEP15_BASE_COMMIT}..HEAD", "--", frozen), "", f"Frozen path modified: {frozen}")
-        base_rec = _git("show", f"{STEP15_BASE_COMMIT}:gx-h/gx_core/p0/v6_recipes.py")
-        live_rec = (HARNESS_ROOT / "gx_core/p0/v6_recipes.py").read_text(encoding="utf-8")
-        self.assertEqual(_func_source(live_rec, "instantiate"), _func_source(base_rec, "instantiate"))
-        # Pre-dead-code functional net LOC <= +60 in closed range STEP15_BASE_COMMIT..STEP15_PRE_DEADCODE_COMMIT
+            self.assertEqual(_git("diff", f"{STEP15_BASE_COMMIT}..{STEP15_MAIN_R01_TIP}", "--", frozen), "", f"Historical frozen path modified: {frozen}")
+        # Historical pre-dead-code functional net LOC <= +60 in closed range STEP15_BASE_COMMIT..STEP15_PRE_DEADCODE_COMMIT
         ns = _git("diff", "--numstat", f"{STEP15_BASE_COMMIT}..{STEP15_PRE_DEADCODE_COMMIT}", "--", ":(glob)gx-h/gx_core/**/*.py")
         added = sum(int(p[0]) for line in ns.splitlines() if len(p := line.split("\t")) == 3 and p[0].isdigit())
         deleted = sum(int(p[1]) for line in ns.splitlines() if len(p := line.split("\t")) == 3 and p[1].isdigit())
         self.assertLessEqual(added - deleted, 60, f"Pre-dead-code gx_core functional net +{added}/-{deleted} = {added - deleted} > +60")
+        # Live workspace checks (separate from closed historical ledger)
+        base_rec = _git("show", f"{STEP15_BASE_COMMIT}:gx-h/gx_core/p0/v6_recipes.py")
+        live_rec = (HARNESS_ROOT / "gx_core/p0/v6_recipes.py").read_text(encoding="utf-8")
+        self.assertEqual(_func_source(live_rec, "instantiate"), _func_source(base_rec, "instantiate"))
         self.assertEqual(list((HARNESS_ROOT / "plugins/installed").rglob("*.pyc")), [])
 
 

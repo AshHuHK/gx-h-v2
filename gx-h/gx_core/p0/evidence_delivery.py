@@ -200,15 +200,16 @@ def confirm_read(conn, run, key, fact, body, arguments):
         from . import v62_sources
         now = clock.now_iso()
         for seg in v62_sources.source_read_segments(body):
-            conn.execute("""INSERT OR IGNORE INTO source_reads
-                (receipt_id,source_id,segment_id,text_sha256,task_id,lease_id,principal,delivered_at)
-                VALUES(?,?,?,?,?,?,?,?)""", (seg["receipt_id"], body["source_id"], seg["segment_id"],
-                seg["text_sha256"], task, body["lease_id"], thread, now))
+            conn.execute("INSERT OR IGNORE INTO source_reads (receipt_id,source_id,segment_id,text_sha256,task_id,lease_id,principal,delivered_at) VALUES(?,?,?,?,?,?,?,?)",
+                         (seg["receipt_id"], body["source_id"], seg["segment_id"], seg["text_sha256"], task, body["lease_id"], thread, now))
         record_source_read(conn, root, thread, turn, call, body, key=key)
         return
     from . import recipe_holdout, seat_routing, v6_goal
     meta = conn.execute("SELECT sha256,bytes,kind,media_type,rel_path FROM artifacts WHERE artifact_ref=?", (ref,)).fetchone()
-    disclosed = recipe_holdout.brief_delivery_note(conn, ref, meta["sha256"], body, arguments) if (meta["kind"] == "research_brief" and "endpoint_offset" not in arguments) else None
+    disclosed = None
+    if meta["kind"] == "research_brief" and "endpoint_offset" not in arguments:
+        prev = conn.execute("SELECT json_extract(payload_json,'$.range_spec.disclosed_refs'),json_extract(payload_json,'$.range_spec.unverified_exposure') FROM events WHERE subject_kind=? AND subject_id=? AND run_id=? AND kind=? AND actor=? AND json_extract(payload_json,'$.sha256')=? AND json_extract(payload_json,'$.via')=? LIMIT 1", (SUBJECT, ref, run, EVENT, thread, meta["sha256"], key)).fetchone()
+        disclosed = ({"unverified_exposure": True} if prev[1] else {"disclosed_refs": json.loads(prev[0])}) if (prev and (prev[0] is not None or prev[1])) else recipe_holdout.brief_delivery_note(conn, ref, meta["sha256"], body, arguments)
     if isinstance(body, dict) and body.get("schema") in JSON_READ_VIEW_SCHEMAS:
         is_idx = body["schema"] == JSON_INDEX_SCHEMA
         bounds = {"pointer": body.get("pointer" if is_idx else "json_pointer", ""), "view_version": body.get("read_view_version", "2"),
@@ -267,8 +268,7 @@ def record_artifact_read(conn, root, ref, sha, thread, turn, call, body, *, view
         locator = dict(unit="bytes", start=meta["offset"], end=meta["offset"] + meta["returned_bytes"],
                        text_sha256=_digest(body["content"]))
         kind = "RAW_SPAN"
-    if disclosed is not None:
-        locator.update(disclosed)
+    locator.update(disclosed or {})
     parser = body["schema"] if view in ("endpoint", "json_index", "json_pointer") else "gx.artifact.json/1" if view == "json" else BYTE_VIEW
     _record(conn, root["run_id"], ref, sha, thread, thread, root["task_id"], turn, call, kind, parser, locator,
             via=key, pool_id=root["pool_id"], stage="TOOL_OUTPUT_CONFIRMED", root_thread_id=root["thread_id"],

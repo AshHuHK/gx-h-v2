@@ -696,11 +696,46 @@ class TestStep16Phase4Read(unittest.TestCase):
                     with mock.patch.object(ArtifactService, "read_json", side_effect=OSError("blob unavailable")), \
                          mock.patch.object(ArtifactService, "read_bytes", side_effect=OSError("blob unavailable")):
                         self.assertEqual(_grade(), "exploratory", f"unreadable original after target projection confirm={confirm}")
-                # Confirmed unrelated /observations/1 keeps confirmatory precision even if original later unreadable!
+                # Confirmed unrelated /observations/1 keeps confirmatory precision even if original later unreadable AND completion replays during outage & after recovery!
                 _reset()
                 _record_call("c_p1", {"ref": brief.artifact_ref, "json_pointer": "/observations/1"}, proj1, confirm=True)
+                p1_args = {"ref": brief.artifact_ref, "json_pointer": "/observations/1"}
+                p1_item = {"type": "dynamicToolCall", "tool": "gx_read_artifact", "status": "completed", "success": True,
+                           "id": "c_p1", "arguments": p1_args, "contentItems": [{"type": "inputText", "text": ids.canonical_json(proj1)}]}
+                p1_via = evidence_delivery.read_identity("oauth", "th1", "tu1", "c_p1")
+                def _delivered_count(via):
+                    return conn.execute("SELECT COUNT(*) FROM events WHERE run_id='r1' AND kind=? AND json_extract(payload_json,'$.via')=?", (evidence_delivery.EVENT, via)).fetchone()[0]
+                self.assertEqual((_delivered_count(p1_via), _grade()), (1, "confirmatory"))
+                v623_exposure.read_completed(conn, root, "tu1", p1_item, pool_id="oauth")
+                self.assertEqual((_delivered_count(p1_via), _grade()), (1, "confirmatory"))
                 with mock.patch.object(ArtifactService, "read_json", side_effect=OSError("blob unavailable")):
                     self.assertEqual(_grade(), "confirmatory")
+                    # Replay exact completion during transient read_json OSError -> must stay 1 receipt (other only) & confirmatory!
+                    v623_exposure.read_completed(conn, root, "tu1", p1_item, pool_id="oauth")
+                    self.assertEqual((_delivered_count(p1_via), _grade()), (1, "confirmatory"))
+                # Replay again after original recovers -> still 1 receipt & confirmatory!
+                v623_exposure.read_completed(conn, root, "tu1", p1_item, pool_id="oauth")
+                self.assertEqual((_delivered_count(p1_via), _grade()), (1, "confirmatory"))
+                # Opposite control: c_p0 (/observations/0) replayed during outage & after recovery -> always 1 receipt & exploratory!
+                _reset()
+                _record_call("c_p0_id", {"ref": brief.artifact_ref, "json_pointer": "/observations/0"}, proj0, confirm=True)
+                p0_args = {"ref": brief.artifact_ref, "json_pointer": "/observations/0"}
+                p0_item = {"type": "dynamicToolCall", "tool": "gx_read_artifact", "status": "completed", "success": True,
+                           "id": "c_p0_id", "arguments": p0_args, "contentItems": [{"type": "inputText", "text": ids.canonical_json(proj0)}]}
+                p0_via = evidence_delivery.read_identity("oauth", "th1", "tu1", "c_p0_id")
+                with mock.patch.object(ArtifactService, "read_json", side_effect=OSError("blob unavailable")):
+                    v623_exposure.read_completed(conn, root, "tu1", p0_item, pool_id="oauth")
+                    self.assertEqual((_delivered_count(p0_via), _grade()), (1, "exploratory"))
+                v623_exposure.read_completed(conn, root, "tu1", p0_item, pool_id="oauth")
+                self.assertEqual((_delivered_count(p0_via), _grade()), (1, "exploratory"))
+                # First confirmation during outage stays exploratory (fail-closed) even if later replayed after recovery!
+                _reset()
+                with mock.patch.object(ArtifactService, "read_json", side_effect=OSError("blob unavailable")):
+                    _record_call("c_p1_first_err", p1_args, proj1, confirm=True)
+                    p1_err_via = evidence_delivery.read_identity("oauth", "th1", "tu1", "c_p1_first_err")
+                    self.assertEqual((_delivered_count(p1_err_via), _grade()), (1, "exploratory"))
+                v623_exposure.read_completed(conn, root, "tu1", {**p1_item, "id": "c_p1_first_err"}, pool_id="oauth")
+                self.assertEqual((_delivered_count(p1_err_via), _grade()), (1, "exploratory"))
                 # Child delivery-time binding via real Roots._child_read_artifact survives unreadable original too!
                 _reset()
                 roots = Roots(conn, run_id="r1", cwd=Path(td), token_budget=10)

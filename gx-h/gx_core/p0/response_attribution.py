@@ -8,10 +8,10 @@ import sqlite3
 
 from ..domain import clock
 
-RULE_VERSION = 'gx-response-class/1'
+RULE_VERSION = 'gx-response-class/2'
 FINAL_TOOLS = frozenset({'gx_decide_revision', 'gx_close_run', 'gx_submit_product', 'gx_submit_module_report'})
 TOKEN_FIELDS = ('input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_tokens', 'total_tokens')
-READ = {'gx_task_context', 'gx_read_artifact', 'gx_grid_measurement', 'gx_capability_inspect', 'gx_project_state', 'gx_query_catalog'}
+READ = {'gx_task_context', 'gx_read_artifact', 'gx_read_source', 'gx_grid_measurement', 'gx_capability_inspect', 'gx_project_state', 'gx_query_catalog'}
 CONTROL = {'gx_job_submit', 'gx_job_cancel', 'gx_job_status', 'gx_wait_job', 'gx_propose_intent', 'gx_open_module', 'gx_cancel_module'}
 TERMINAL = {'ACCEPTED', 'TERMINAL_REJECTED', 'SCHEMA_INVALID_LIMIT'}
 CALL_TYPES = {'function_call', 'custom_tool_call', 'local_shell_call', 'tool_search_call',
@@ -67,7 +67,8 @@ _REASONS = frozenset({
 _DECLARED_TOP_FIELDS = frozenset({
     "decision", "mode", "reconsider_when", "module_id", "module_version", "question", "expected_output",
     "input_refs", "operation_key", "branch", "ref", "offset", "endpoint_offset", "endpoint_view",
-    "source_ref", "segment_id", "start", "query", "kind", "reference", "limit", "title", "nodes", "inputs",
+    "source_ref", "segment_id", "max_segments", "start", "query", "kind", "reference", "view", "json_pointer",
+    "slice_steps", "limit", "title", "nodes", "inputs",
     "recipe", "recipe_id", "version", "digest", "prefix", "units", "id_alignment", "missing_values",
     "statement", "scope", "criteria", "limitations", "rationale", "level", "evidence_refs", "hypothesis_refs",
     "hypothesis_ref", "previous_claim_ref", "prediction", "evidence_check", "chain_pairs",
@@ -381,12 +382,14 @@ def callback_report(conn, run_id):
     """Count first observations only. No request body and no reconstructed historical menu."""
     columns = {r[1] for r in conn.execute("PRAGMA table_info(p0_response_tools)")}
     diagnostic = "t.diagnostic_json" if "diagnostic_json" in columns else "NULL"
+    model_by_key = {(r[0], r[1], r[2]): r[3] for r in conn.execute(
+        "SELECT thread_id,turn_id,call_id,outcome FROM p0_response_tools WHERE run_id=? AND source='MODEL'", (run_id,))}
     groups, seen = defaultdict(Counter), set()
     for row in conn.execute(
-            f"""SELECT t.thread_id,t.turn_id,t.call_id,t.tool,t.source,{diagnostic},c.request_sha
+            f"""SELECT t.thread_id,t.turn_id,t.call_id,t.tool,t.source,t.outcome,{diagnostic},c.request_sha
                 FROM p0_response_tools t LEFT JOIN p0_root_calls c USING(thread_id,turn_id,call_id)
                 WHERE t.run_id=? AND t.source IN ('GX','GX_UNLINKED') ORDER BY t.rowid""", (run_id,)):
-        thread, turn, call, tool, source, raw, request_sha = row
+        thread, turn, call, tool, source, gx_out, raw, request_sha = row
         key = thread, turn, call
         if key in seen:
             continue
@@ -396,6 +399,8 @@ def callback_report(conn, run_id):
         count = groups[group]
         count["attempts"] += 1
         count["unlinked"] += int(source == "GX_UNLINKED")
+        if gx_out == "ACCEPTED" and model_by_key.get(key) == "failed":
+            count["gx_accepted_with_model_failed"] += 1
         if not raw:
             count["unobserved"] += 1
             continue

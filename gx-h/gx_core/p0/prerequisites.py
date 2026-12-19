@@ -1285,6 +1285,9 @@ def enrich_and_record_miss(
                 ),
             )
 
+    display_receipt = receipt
+    if reused and isinstance(receipt, dict) and isinstance(receipt.get("missing_prerequisite"), dict):
+        display_receipt = {**receipt, "missing_prerequisite": {**receipt["missing_prerequisite"], "node_ref": node_ref}}
     details = dict(error.details or {})
     details.update(
         {
@@ -1292,7 +1295,7 @@ def enrich_and_record_miss(
             "field": f"ops[{idx}].inputs",
             "capability": cap,
             "node": node_ref,
-            "prerequisite_receipt": receipt,
+            "prerequisite_receipt": display_receipt,
             "reused_receipt": reused,
             "retries_used": retries_used,
             "max_retries": MAX_MATERIAL_RETRIES,

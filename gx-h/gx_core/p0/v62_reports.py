@@ -83,6 +83,8 @@ def _module_evidence(conn, module):
     proofs, restricted_reads = {}, set()
     private = pi_materials.private_originals(conn, rid)
     for op in operation_receipts(conn, rid, module["module_instance_id"]):
+        if op.get("read_view") == "gx.artifact.json_index/1":
+            continue
         refs = set(op.get("source_refs", ())) | set(op.get("artifact_refs", ()))
         # Released reports grant their cited sources to peers. Do not release a private
         # PI original or its extracted quotation through that otherwise public path.
@@ -90,11 +92,13 @@ def _module_evidence(conn, module):
             private.update(op.get("artifact_refs", ()))
             restricted_reads.update(refs & private)
             continue
+        scoped = ({"scoped_pointer": op["json_pointer"], "fragment_sha256": op.get("fragment_sha256")}
+                  if op.get("read_view") == "gx.artifact.json_projection/1" else {})
         for ref in refs:
             op_key = op.get("operation_key") or op.get("transform_id") or op.get("call_id") or ""
             res_sha = op.get("result_sha256") or op.get("artifact_sha256", {}).get(ref) or op.get("source_sha256") or ""
             proofs.setdefault(ref, []).append({"tool": op.get("tool", ""), "operation_key": op_key,
-                                             "result_sha256": res_sha,
+                                             "result_sha256": res_sha, **scoped,
                                              "source_sha256": op.get("artifact_sha256", {}).get(ref, op.get("source_sha256"))})
     jobs = conn.execute(
         "SELECT n.node_id,n.result_ref,n.exec_key,n.job_id FROM v6_nodes n "
@@ -1180,9 +1184,10 @@ def scoped_partial_progress(conn, bundle, visible, *, lead_event=None):
         refs = set(op.get("source_refs", ())) | set(op.get("artifact_refs", ()))
         if op.get("operation_key") not in read_keys or not refs <= readable:
             continue
-        if op["tool"] == "gx_read_source" and op.get("receipt_id") and "last_source_read" not in progress:
-            progress["last_source_read"] = {"source_ref": op["source_refs"][0], "segment_id": op["segment_id"],
-                                            "receipt_id": op["receipt_id"]}
+        if op["tool"] == "gx_read_source" and (op.get("receipt_id") or op.get("segment_receipts")) and "last_source_read" not in progress:
+            last_seg = (op["segment_receipts"][-1] if op.get("segment_receipts")
+                        else {"segment_id": op["segment_id"], "receipt_id": op["receipt_id"]})
+            progress["last_source_read"] = {"source_ref": op["source_refs"][0], **last_seg}
         elif op["tool"] in ("gx_extract_evidence", "gx_review_evidence") and "last_evidence" not in progress:
             progress["last_evidence"] = {"artifact_ref": op["artifact_refs"][0], "tool": op["tool"]}
         elif op["tool"] == "gx_read_artifact" and "last_artifact_read" not in progress:

@@ -335,6 +335,8 @@ def _brief(conn, row, nodes, proofs, *, observation_review=None):
     handoff = research_handoff.active(conn, row["run_id"]) and grant.get("communication") != "isolated"
     marker = harness_policy.version(conn, row["run_id"])
     modern = marker == harness_policy.VERSION
+    rv_row = conn.execute("SELECT json_extract(inputs_json,'$.inputs.read_view_version') FROM runs WHERE run_id=?", (row["run_id"],)).fetchone()
+    read_view_ver = rv_row[0] if (rv_row and rv_row[0]) else None
     from . import pi_method_scope
     if guidance := pi_method_scope.guidance(conn, row["run_id"]):
         module["pi_method_guidance"] = guidance
@@ -396,6 +398,7 @@ def _brief(conn, row, nodes, proofs, *, observation_review=None):
     module_head = v62_sources.head_seq(conn, row["run_id"])
     brief_dict = {
         **({"harness_policy": marker} if modern else {}),
+        **({"read_view_version": read_view_ver} if read_view_ver else {}),
         "snapshot_head_seq": module_head,
         **({"subscribed_topics": subscriptions} if subscriptions else {}),
         **({"pi_dialogue": dialogue} if dialogue else {}),

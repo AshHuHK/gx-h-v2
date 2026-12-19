@@ -49,22 +49,39 @@ MEDIA = {'text':'text/plain', 'markdown':'text/markdown','jats':'application/xml
 PAGE = 12
 # Leave room for locators, escape sequences and the receipt in the native tool response.
 SEGMENT_BYTES = 2400
+WINDOW_BYTES = 8192
+
+
+def source_read_segments(answer):
+    """Single iterator yielding delivered segment receipts from single-segment or window reads."""
+    if not isinstance(answer, dict):
+        return []
+    if isinstance(answer.get("segments_read"), list):
+        return [s for s in answer["segments_read"] if isinstance(s, dict) and s.get("receipt_id") and s.get("segment_id")]
+    return [answer] if (answer.get("receipt_id") and answer.get("segment_id")) else []
+
+
+def _read_view_v2(conn, run_id):
+    row = conn.execute("SELECT json_extract(inputs_json,'$.inputs.read_view_version') FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    return bool(row and row[0] == "2")
 
 
 def tool_specs():
     return [contracts.native_goal_tool_spec(name) for name in TOOL_NAMES]
 
 
-def source_spec(name, *, searchable=False):
+def source_spec(name, *, searchable=False, windowed=False):
     spec = contracts.native_goal_tool_spec(name)
-    if name != READ or not searchable:
+    if name != READ or not (searchable or windowed):
         return spec
-    schema = spec["inputSchema"]
-    return {**spec, "description": spec["description"] +
-            " For a long original, list matching paragraph locators using query (a literal word or phrase), "
-            "then read a selected segment_id for its exact words and receipt.",
-            "inputSchema": {**schema, "properties": {**schema["properties"],
-                "query": {"type":"string","minLength":1,"maxLength":160}}}}
+    schema, props, desc = spec["inputSchema"], dict(spec["inputSchema"]["properties"]), spec["description"]
+    if searchable:
+        desc += " For a long original, list matching paragraph locators using query (a literal word or phrase), then read a selected segment_id for its exact words and receipt."
+        props["query"] = {"type": "string", "minLength": 1, "maxLength": 160}
+    if windowed:
+        desc += " Pass max_segments (1-32) with segment_id for a contiguous 8 KiB window (follow next_segment_id; pass located segment_ids & open gaps to subagents without borrowing receipts)."
+        props["max_segments"] = {"type": "integer", "minimum": 1, "maximum": 32}
+    return {**spec, "description": desc, "inputSchema": {**schema, "properties": props}}
 
 
 def _sha(text):
@@ -1076,10 +1093,12 @@ def located_passage(conn, run_id, ref, segment_id):
             "locator": segment["label"], "text_sha256": segment["text_sha256"]}
 
 
-def _pin(src):
+def _pin(src, *, include_parsing=True):
     provenance = store.loads(src, 'provenance_json', {})
-    supplied = {k: provenance[k] for k in ('source_kind', 'source_message_id', 'external_source', 'job_id',
-                                          'descriptor_ref', 'source_identity_status', 'parsing') if k in provenance}
+    keep = ('source_kind', 'source_message_id', 'external_source', 'job_id', 'descriptor_ref', 'source_identity_status')
+    supplied = {k: provenance[k] for k in ((*keep, 'parsing') if include_parsing else keep) if k in provenance}
+    if not include_parsing and isinstance(provenance.get('parsing'), dict) and provenance['parsing'].get('extractor'):
+        supplied['parsing'] = {'extractor': provenance['parsing']['extractor']}
     if _withdrawn(src['status'], src['retraction_status']):
         supplied['retraction_status'] = 'RETRACTED'
     return dict(**supplied, run_id=src['namespace'], source_id=src['source_id'], source_ref=src['blob_artifact_ref'], source_sha256=src['blob_sha256'],
@@ -1089,7 +1108,7 @@ def _pin(src):
 def _read(conn, src, args, identity):
     sid = src['source_id']
     if 'query' in args:
-        if 'segment_id' in args:
+        if 'segment_id' in args or 'max_segments' in args:
             raise SchemaInvalid('query finds candidate paragraphs; read a named segment separately')
         start = min(args.get('start', 0), src['segments_count'])
         sql = """SELECT segment_id,label,kind,char_count,ordinal FROM source_segments WHERE source_id=?
@@ -1101,6 +1120,8 @@ def _read(conn, src, args, identity):
             for r in rows[:PAGE]], 'segments_count':src['segments_count'],
             'next_start':rows[PAGE]['ordinal'] if len(rows)>PAGE else None}
     if 'segment_id' not in args:
+        if 'max_segments' in args:
+            raise SchemaInvalid('max_segments requires a starting segment_id')
         start = min(args.get('start', 0), src['segments_count'])
         rows = conn.execute('SELECT segment_id,label,kind,char_count FROM source_segments '
                             'WHERE source_id=? AND ordinal>=? ORDER BY ordinal LIMIT ?', (sid, start, PAGE))
@@ -1109,6 +1130,30 @@ def _read(conn, src, args, identity):
                 'next_start':next_start if next_start < src['segments_count'] else None}
     if 'start' in args:
         raise SchemaInvalid('start applies to a listing, while segment_id reads one original paragraph')
+    if 'max_segments' in args:
+        limit, first = args['max_segments'], _segment(conn, sid, args['segment_id'])
+        rows = conn.execute('SELECT * FROM source_segments WHERE source_id=? AND ordinal>=? ORDER BY ordinal LIMIT ?',
+                            (sid, first['ordinal'], limit + 1)).fetchall()
+        seg_bytes = (store.loads(src, 'provenance_json', {}).get('parsing') or {}).get('segment_bytes')
+        header = {**_pin(src, include_parsing=False), 'read_view_version': '2', 'scope': identity['scope'],
+                  'task_id': identity['task_id'], 'lease_id': identity['lease_id'], 'principal': identity['thread_id']}
+        packed, next_sid = [], None
+        for idx, row in enumerate(rows[:limit]):
+            if _sha(row['text']) != row['text_sha256'] or len(row['text']) != row['char_count']:
+                raise VersionImmutable('The stored paragraph no longer matches its parsed digest')
+            item = {'segment_id': row['segment_id'], 'label': row['label'], 'text': row['text'],
+                    'text_sha256': row['text_sha256'], 'receipt_id': ids.new_id('receipt'),
+                    **({'original_bytes': seg_bytes[row['segment_id']]} if isinstance(seg_bytes, dict) and row['segment_id'] in seg_bytes else {})}
+            cand_next = rows[idx + 1]['segment_id'] if idx + 1 < len(rows) else None
+            if len(ids.canonical_json({**header, 'segments_read': [*packed, item], 'next_segment_id': cand_next}).encode('utf-8')) > WINDOW_BYTES:
+                next_sid = row['segment_id']
+                break
+            packed.append(item)
+            next_sid = cand_next
+        if not packed:
+            return {**header, 'segments_read': [], 'window_overflow': True, 'next_segment_id': first['segment_id'],
+                    'hint': 'First segment exceeds 8 KiB window; read directly with gx_read_source(source_ref, segment_id).'}
+        return {**header, 'segments_read': packed, 'next_segment_id': next_sid}
     seg = _segment(conn, sid, args['segment_id'])
     receipt = ids.new_id('receipt')
     return {**_pin(src), 'segment_id':seg['segment_id'], 'label':seg['label'], 'text':seg['text'],
@@ -1384,8 +1429,10 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
     if tool not in TOOL_NAMES:
         raise SchemaInvalid('Unknown source-evidence tool')
     from . import harness_policy, research_handoff
-    searchable = isinstance(payload, dict) and 'query' in payload and research_handoff.active(conn, run_id)
-    errors = schema.validate(payload, source_spec(tool, searchable=searchable)['inputSchema'])
+    searchable = isinstance(payload, dict) and 'query' in payload and (
+        research_handoff.active(conn, run_id) or harness_policy.current(conn, run_id))
+    windowed = isinstance(payload, dict) and 'max_segments' in payload and _read_view_v2(conn, run_id)
+    errors = schema.validate(payload, source_spec(tool, searchable=searchable, windowed=windowed)['inputSchema'])
     if errors:
         raise SchemaInvalid(', '.join(errors[:4]))
     if any(isinstance(v, str) and not v.strip() or type(v) is int and v < 0 for v in payload.values()):
@@ -1451,7 +1498,8 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
         else:
             answer = _review(conn, src, extract, payload, identity)
         if module:
-            sources = [sref] if tool != READ or 'receipt_id' in answer else []
+            delivered_segs = source_read_segments(answer) if tool == READ else []
+            sources = [sref] if tool != READ or delivered_segs else []
             if extract:
                 sources.append(payload['evidence_ref'])
             artifacts = [answer['artifact_ref']] if 'artifact_ref' in answer else []
@@ -1461,9 +1509,12 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
                        'tool':tool, 'arguments_sha256':ids.sha256_of_obj(payload), 'artifact_refs':artifacts,
                        'source_refs':sources, 'source_sha256':src['blob_sha256'], 'artifact_sha256':pins,
                        'result_sha256':ids.sha256_of_obj(answer)}
-            if 'receipt_id' in answer:
-                receipt['receipt_id'] = answer['receipt_id']
-                receipt['segment_id'] = answer['segment_id']
+            if delivered_segs:
+                receipt['receipt_id'] = delivered_segs[0]['receipt_id']
+                receipt['segment_id'] = delivered_segs[0]['segment_id']
+                if isinstance(answer.get('segments_read'), list):
+                    receipt['segment_receipts'] = [{'segment_id': s['segment_id'], 'receipt_id': s['receipt_id']}
+                                                   for s in delivered_segs]
             store.append_event(conn, run_id=run_id, kind='v62.module.tool_completed', actor=thread_id,
                 subject_kind='module', subject_id=module['module_instance_id'], payload=receipt,
                 evidence_level='EXECUTION_OBSERVED')
@@ -1488,7 +1539,8 @@ def read_for_subagent(
     searchable = isinstance(payload, dict) and 'query' in payload and (
         research_handoff.active(conn, run_id) or harness_policy.current(conn, run_id)
     )
-    errors = schema.validate(payload, source_spec(READ, searchable=searchable)['inputSchema'])
+    windowed = isinstance(payload, dict) and 'max_segments' in payload and _read_view_v2(conn, run_id)
+    errors = schema.validate(payload, source_spec(READ, searchable=searchable, windowed=windowed)['inputSchema'])
     if errors:
         raise SchemaInvalid(', '.join(errors[:4]))
     if any(isinstance(v, str) and not v.strip() or type(v) is int and v < 0 for v in payload.values()):
@@ -1557,6 +1609,8 @@ def read_for_subagent(
             'scope': scope,
             'segment_id': payload.get('segment_id'),
             'query': payload.get('query'),
+            **({'delivered_segments': [s['segment_id'] for s in source_read_segments(answer)]}
+               if 'max_segments' in payload else {}),
         },
         evidence_level='EXECUTION_OBSERVED',
     )
@@ -1603,40 +1657,43 @@ def report_quotation(conn, run_id, scope, finding, reads):
     extracted = refs.intersection(a for read in reads if read['tool'] in (EXTRACT, REVIEW)
                                  for a in read.get('artifact_refs', ()))
     for op in reads:
-        if op['tool'] != READ or not op.get('receipt_id') or not refs.intersection(op['source_refs']):
+        pairs = op.get('segment_receipts') or (
+            [{'segment_id': op['segment_id'], 'receipt_id': op['receipt_id']}] if op.get('receipt_id') else ())
+        if op['tool'] != READ or not pairs or not refs.intersection(op['source_refs']):
             continue
         original = op['source_refs'][0]
         src = _source(conn, run_id, original)
-        seg = _receipt(conn, src, op['segment_id'], op['receipt_id'], op, required=False)
-        if seg is None:
-            continue
-        base = dict(schema='gx.source_quotation/1', **_pin(src), segment_id=seg['segment_id'],
-                    text_sha256=seg['text_sha256'], receipt_id=op['receipt_id'], record_nature=_nature(src, reviewed=False))
-        if text == seg['text']:
-            return dict(**base, quote_sha256=seg['text_sha256'], source_span=[0,len(text)], finding_span=[0,len(text)])
-        for ref in sorted(extracted):
-            owned = _owned(conn, run_id, ref)
-            if not owned:
+        for pair in pairs:
+            seg = _receipt(conn, src, pair['segment_id'], pair['receipt_id'], op, required=False)
+            if seg is None:
                 continue
-            doc = _document(conn, ref, owned)
-            if (doc['anchor_status'] != 'VERBATIM' or doc['source_ref'] != original
-                    or doc['extract_receipt_id'] != op['receipt_id'] or doc['text_sha256'] != seg['text_sha256']):
-                continue
-            start, end, quote = doc['char_start'], doc['char_end'], doc['quote']
-            if seg['text'][start:end] != quote or not quote or _sha(quote) != doc['quote_sha256']:
-                continue
-            idx = text.find(quote)
-            if idx < 0:
-                continue
-            # An inline numeric quote needs explicit attribution. A different literal in its surrounding
-            # interpretation remains subject to the usual metric citation requirement.
-            if text != quote and not (re.search(
-                    r'(?:^|[.!?]\s+)(?:the\s+)?(?:[\w-]+\s+){0,4}'
-                    r'(?:note|source|paper|study|record|article|report)\s+(?:reports?|states?|quotes?)\s+["“]?$',
-                    text[:idx], flags=re.I) and re.match(r'["”]?(?:[.,;:!?]|$)',text[idx+len(quote):])):
-                continue
-            return dict(**base, evidence_ref=ref, evidence_sha256=owned['sha256'], quote_sha256=doc['quote_sha256'],
-                        source_span=[start,end], finding_span=[idx,idx+len(quote)])
+            base = dict(schema='gx.source_quotation/1', **_pin(src), segment_id=seg['segment_id'],
+                        text_sha256=seg['text_sha256'], receipt_id=pair['receipt_id'], record_nature=_nature(src, reviewed=False))
+            if text == seg['text']:
+                return dict(**base, quote_sha256=seg['text_sha256'], source_span=[0,len(text)], finding_span=[0,len(text)])
+            for ref in sorted(extracted):
+                owned = _owned(conn, run_id, ref)
+                if not owned:
+                    continue
+                doc = _document(conn, ref, owned)
+                if (doc['anchor_status'] != 'VERBATIM' or doc['source_ref'] != original
+                        or doc['extract_receipt_id'] != pair['receipt_id'] or doc['text_sha256'] != seg['text_sha256']):
+                    continue
+                start, end, quote = doc['char_start'], doc['char_end'], doc['quote']
+                if seg['text'][start:end] != quote or not quote or _sha(quote) != doc['quote_sha256']:
+                    continue
+                idx = text.find(quote)
+                if idx < 0:
+                    continue
+                # An inline numeric quote needs explicit attribution. A different literal in its surrounding
+                # interpretation remains subject to the usual metric citation requirement.
+                if text != quote and not (re.search(
+                        r'(?:^|[.!?]\s+)(?:the\s+)?(?:[\w-]+\s+){0,4}'
+                        r'(?:note|source|paper|study|record|article|report)\s+(?:reports?|states?|quotes?)\s+["“]?$',
+                        text[:idx], flags=re.I) and re.match(r'["”]?(?:[.,;:!?]|$)',text[idx+len(quote):])):
+                    continue
+                return dict(**base, evidence_ref=ref, evidence_sha256=owned['sha256'], quote_sha256=doc['quote_sha256'],
+                            source_span=[start,end], finding_span=[idx,idx+len(quote)])
     return None
 
 

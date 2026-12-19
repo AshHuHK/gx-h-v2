@@ -733,8 +733,12 @@ def query(conn, run_id, brief, args, *, can_instantiate_recipe=False, available_
         keys.update(("required_outputs", *catalog_taxonomy.DISCOVERY_TEXT_FILTER_KEYS))
         if harness_policy.enabled(inputs):
             keys.add("slice_steps")
-    if args.keys() - keys:
-        raise ScopeDenied("Catalog request is outside the current Run or tool contract")
+    if unknown := sorted(args.keys() - keys):
+        raise SchemaInvalid(
+            f"Unknown gx_query_catalog parameter(s): {', '.join(unknown)}. Allowed keys: {', '.join(sorted(keys))}",
+            details={"field": unknown[0], "reason": "invalid_parameter",
+                     "unknown_keys": unknown, "allowed_keys": sorted(keys)},
+        )
     kind = args.get("kind")
     if not discovery and kind not in ("module", "method", "database", "research", "skill", "recipe"):
         raise SchemaInvalid("Unknown research catalogue kind")

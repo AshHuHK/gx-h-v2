@@ -77,6 +77,10 @@ def pending_reads(conn, run_id, thread_id, *, pool_id=None):
     return unresolved | _pending_analytical_reads(conn, run_id, thread_id)
 
 
+def _is_json_read_view(body):
+    return isinstance(body, dict) and body.get("schema") in ("gx.artifact.json_index/1", "gx.artifact.json_projection/1")
+
+
 def _pending_analytical_reads(conn, run_id, thread_id):
     """Only unresolved analytical reads need official item-history reconciliation."""
     from . import v62_reports
@@ -84,7 +88,8 @@ def _pending_analytical_reads(conn, run_id, thread_id):
         JOIN p0_v6_native_calls n USING(thread_id,turn_id,call_id)
         JOIN artifacts a ON a.artifact_ref=json_extract(n.request_json,'$.arguments.ref')
         WHERE n.thread_id=? AND a.run_id=? AND json_extract(n.request_json,'$.tool')='gx_read_artifact'
-        AND length(CAST(c.result_json AS BLOB))<=? AND (a.kind='counterevidence_flag'
+        AND coalesce(json_extract(c.result_json,'$.schema'),'') NOT IN ('gx.artifact.json_index/1','gx.artifact.json_projection/1')
+        AND (a.kind='counterevidence_flag'
           OR (a.kind IN ('research_brief','module_report_bundle')
               AND json_extract(c.result_json,'$.sha256')=a.sha256
               AND json_extract(c.result_json,'$.metadata.artifact_ref')=a.artifact_ref AND json_type(c.result_json,'$.content')='text')
@@ -95,7 +100,7 @@ def _pending_analytical_reads(conn, run_id, thread_id):
                WHERE json_extract(value,'$.kind')='counterevidence')))
         AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id=a.run_id AND e.actor=n.thread_id AND e.kind IN (?,?)
              AND json_extract(e.payload_json,'$.receipt')=n.call_id)""",
-        (thread_id, run_id, endpoints.PAGE_BYTES*2, v62_reports.COUNTEREVIDENCE_RECEIVED, v62_reports.COUNTEREVIDENCE_PAGE))}
+        (thread_id, run_id, v62_reports.COUNTEREVIDENCE_RECEIVED, v62_reports.COUNTEREVIDENCE_PAGE))}
     if not v621_policy.live_science(conn, run_id):
         return correction_turns
     rows = conn.execute("""SELECT c.turn_id FROM p0_v6_native_calls n JOIN p0_root_calls c
@@ -147,9 +152,8 @@ def read_completed(conn, root, turn, item, *, thread_id=None, pool_id=None):
             return
         with store.transaction(conn):
             evidence_delivery.confirm_read(conn, root["run_id"], key, fact, json.loads(text), args)
-    # Historical endpoint-only material has its own signed callback. Ordinary originals
-    # and child reads finish above, regardless of byte offset, type or payload size.
-    if thread != root["thread_id"] or item["tool"] != "gx_read_artifact" or len(encoded) > endpoints.PAGE_BYTES*2:
+    # Historical endpoint-only material keeps its own size cap; real correction originals decouple from PAGE_BYTES*2.
+    if thread != root["thread_id"] or item["tool"] != "gx_read_artifact":
         return
     call = conn.execute("""SELECT c.result_json,n.request_json FROM p0_root_calls c JOIN p0_v6_native_calls n
         USING(thread_id,turn_id,call_id) WHERE c.thread_id=? AND c.turn_id=? AND c.call_id=?""",
@@ -159,18 +163,16 @@ def read_completed(conn, root, turn, item, *, thread_id=None, pool_id=None):
     request = json.loads(call["request_json"])
     if request["tool"] != item["tool"] or request["arguments"] != args:
         return
-    # An original JSON document can contain arbitrary researcher-defined keys. Only GX-owned
-    # document structures or a GX endpoint page can confer a measurement receipt.
     ref = args.get("ref")
     owned = conn.execute("SELECT kind,sha256 FROM artifacts WHERE run_id=? AND artifact_ref=?", (root["run_id"], ref)).fetchone()
     if not owned:
         return
     body = json.loads(call["result_json"])
-    if not isinstance(body, dict):
+    if not isinstance(body, dict) or _is_json_read_view(body):
         return
     from . import v62_reports
     v62_reports.record_correction_read(conn, root, turn, item["id"], args, owned, body, stage="TOOL_OUTPUT_CONFIRMED")
-    if not v621_policy.live_science(conn, root["run_id"]):
+    if len(encoded) > endpoints.PAGE_BYTES * 2 or not v621_policy.live_science(conn, root["run_id"]):
         return
     if "endpoint_view" in args:
         # The host already compared the exact callback and persisted result bytes above.
@@ -221,7 +223,7 @@ def recovered_reads(conn, root, delivery, original_turn, call_ids, text):
         if not row:
             continue
         body = json.loads(row["result_json"])
-        if isinstance(body, dict) and entry["result"] == body:
+        if isinstance(body, dict) and not _is_json_read_view(body) and entry["result"] == body:
             v62_reports.record_correction_read(conn,root,delivery["turn_id"],entry["call_id"],
                                               json.loads(row["request_json"])["arguments"],row,body, stage="RECOVERY_INPUT_ACKNOWLEDGED")
 

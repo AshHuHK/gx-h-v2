@@ -254,6 +254,8 @@ def start(conn, spec, *, run_key, current):
     inputs = {"p0": True, "mode": "goal", "p0_spec": {**spec, **draft_extra}, "capability_catalog": public, **draft_extra}
     if harness_policy.enabled(spec):
         inputs["harness_policy"] = spec["harness_policy"]
+        if not spec.get("historical_replay"):
+            inputs["read_view_version"] = spec.get("read_view_version", "2")
     if spec.get("harness_policy") == harness_policy.VERSION and method_scope is not None:
         from . import pi_method_scope
         inputs["pi_method_groups"] = pi_method_scope.freeze_groups(
@@ -1321,6 +1323,8 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
         brief["condition_uses"] = uses
     if harness_policy.enabled(data["inputs"]):
         brief["harness_policy"] = data["inputs"]["harness_policy"]
+        if rv := data["inputs"].get("read_view_version"):
+            brief["read_view_version"] = rv
         from . import research_joins
         research_joins.attach(conn, rid, cursor, brief)
     if harness_policy.enabled(data["inputs"]) and head:

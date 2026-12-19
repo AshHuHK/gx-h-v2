@@ -2854,8 +2854,11 @@ class Roots:
     def _child_read_artifact(self, tid, turn, call_id, args, _meter, parent, pool_id, _denied):
         answer = self._read_artifact(parent, args, actor_kind="native_subagent", actor_id=tid, thread_id=tid, turn_id=turn, call_id=call_id, pool_id=pool_id)
         if self.mode.decision_root(parent) and harness_policy.current(self.conn, self.run_id):
+            rv = answer.get("schema") if isinstance(answer, dict) else None
+            extra = ({"read_view": rv, **{k: answer[k] for k in ("json_pointer", "pointer", "structure_kind") if k in answer}}
+                     if rv in ("gx.artifact.json_index/1", "gx.artifact.json_projection/1") else {})
             store.append_event(self.conn, run_id=self.run_id, kind="v6.child.artifact_read", actor=tid,
-                               subject_kind="artifact", subject_id=args["ref"], payload={"thread_id": tid, "turn_id": turn, "call_id": call_id})
+                               subject_kind="artifact", subject_id=args["ref"], payload={"thread_id": tid, "turn_id": turn, "call_id": call_id, **extra})
         return answer
 
     def _child_task_context(self, tid, turn, call_id, args, _meter, parent, _pool_id, _denied):
@@ -3244,8 +3247,8 @@ class Roots:
         from . import v62_reports
         if (offset is not None or json_artifact) and (allowed["kind"] in v62_reports.CORRECTION_ARTIFACTS or
                                    self.terminal_products and allowed["kind"] == self.worker.schema_page_kind):
-            # Codex truncates large dynamic tool outputs a second time after GX returns them.
-            return assets.get(ref, offset=offset, max_bytes=4096, max_encoded_bytes=4096), False
+            # Empirically bounded below Kimi 10,000 B & OAuth 10,000 tok truncation policies (Step 16 Step 0).
+            return assets.get(ref, offset=offset, max_bytes=8192, max_encoded_bytes=8192), False
         return assets.get(ref, offset=offset, max_encoded_bytes=budget if json_artifact else None), False
 
     def _can_read_artifact_body(self, binding, ref, module_turn=None):
@@ -3281,8 +3284,19 @@ class Roots:
     ):
         ref, offset = args.get("ref"), args.get("offset")
         paged_index = False
+        wants_json_view = "view" in args or "json_pointer" in args
         wants_endpoint = "endpoint_offset" in args or "endpoint_view" in args
-        if wants_endpoint:
+        if wants_json_view:
+            from . import evidence_delivery, v62_sources
+            extra_keys = args.keys() - {"ref", "view", "json_pointer"}
+            if not v62_sources._read_view_v2(self.conn, self.run_id) or extra_keys or not isinstance(ref, str) or not ref.strip() or ("view" in args and args["view"] != "index"):
+                raise SchemaInvalid("JSON view requires read_view_version='2', nonempty ref, and optional view='index'/json_pointer",
+                                    details={"field": sorted(extra_keys)[0] if extra_keys else ("ref" if not isinstance(ref, str) or not ref.strip() else "view"), "reason": "invalid_parameter"})
+            allowed = self._artifact_access(binding, ref, metadata=True)
+            result = evidence_delivery.build_json_read_view(
+                ArtifactService(self.conn).read_json(ref), ref, allowed["sha256"],
+                view=args.get("view"), pointer=args.get("json_pointer"), budget=8192)
+        elif wants_endpoint:
             live_sci = v621_policy.live_science(self.conn, self.run_id)
             if not live_sci:
                 raise SchemaInvalid(
@@ -3340,7 +3354,7 @@ class Roots:
             paged_index = offset is None and not inline_json and _is_json_artifact(allowed)
         from . import project_drafts
         project_drafts.check_live_receipt(self.conn, self.run_id, "gx_read_artifact", None, artifact_ref=ref)
-        if cite_inputs and not compute.is_analysis_data(self.conn, ref):
+        if cite_inputs and not wants_json_view and not compute.is_analysis_data(self.conn, ref):
             # An input index grants the same structural references whichever view was delivered.
             cited = ArtifactService(self.conn).read_json(ref) if paged_index else result
             self._allow_refs(binding["root_key"], cited)

@@ -463,7 +463,8 @@ def module_tools(read_tools, brief, decide):
     else:
         allowed = allowed - {OPEN, CANCEL}
     searchable = brief.get("researcher_handoff") or harness_policy.enabled(brief)
-    available.extend(source_spec(name, searchable=searchable) for name in SOURCE_TOOLS if name in allowed)
+    windowed = brief.get("read_view_version") == "2"
+    available.extend(source_spec(name, searchable=searchable, windowed=windowed) for name in SOURCE_TOOLS if name in allowed)
     menu = [tool for tool in available if tool["name"] in allowed]
     if brief.get("researcher_handoff") and "gx_task_context" in allowed:
         from . import research_handoff
@@ -549,7 +550,8 @@ def lead_tools(brief):
         if name == OPEN:
             specs.append(open_tool(brief))
         elif name in SOURCE_TOOLS:
-            specs.append(source_spec(name, searchable=harness_policy.enabled(brief)))
+            specs.append(source_spec(name, searchable=harness_policy.enabled(brief),
+                                     windowed=brief.get("read_view_version") == "2"))
         else:
             specs.append(contracts.native_goal_tool_spec(name))
     if harness_policy.enabled(brief) and (
@@ -739,11 +741,16 @@ def perform_read(roots, row, params, packet, execute):
             pins[original] = ids.sha256_of_obj(answer["spec"])
             # The report owner already tracks private sources and their derived artifacts.
             sources.extend(answer["spec"].get("private_source_refs", ()))
+    rv_schema = answer.get("schema") if isinstance(answer, dict) else None
+    rv_extra = ({"read_view": rv_schema,
+                 **({"json_pointer": answer["json_pointer"], "fragment_sha256": answer.get("fragment_sha256")}
+                    if rv_schema == "gx.artifact.json_projection/1" else {})}
+                if rv_schema in ("gx.artifact.json_index/1", "gx.artifact.json_projection/1") else {})
     receipt = {"module_instance_id": module_id, "scope": packet["scope"], "operation_key": operation,
                "tool": tool, "arguments": args, "task_id": row["task_id"], "lease_id": row["lease_id"],
                "thread_id": params["threadId"], "turn_id": params["turnId"], "call_id": params["callId"],
                "source_refs": sources, "artifact_refs": artifacts, "source_sha256": source_sha,
-               **({"artifact_sha256": pins} if pins else {}),
+               **({"artifact_sha256": pins} if pins else {}), **rv_extra,
                "result_sha256": ids.sha256_of_obj(answer)}
     store.append_event(roots.conn, run_id=row["run_id"], kind="v62.module.tool_completed",
                        actor=params["threadId"], subject_kind="module", subject_id=module_id,

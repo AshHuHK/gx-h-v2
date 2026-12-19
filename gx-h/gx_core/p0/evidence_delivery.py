@@ -141,21 +141,87 @@ def read_produced(conn, root, request, answer, pool_id):
         evidence_level="EXECUTION_OBSERVED")
 
 
+JSON_INDEX_SCHEMA, JSON_PROJECTION_SCHEMA = "gx.artifact.json_index/1", "gx.artifact.json_projection/1"
+JSON_READ_VIEW_SCHEMAS = (JSON_INDEX_SCHEMA, JSON_PROJECTION_SCHEMA)
+
+
+def resolve_json_pointer(doc, pointer):
+    """Strict RFC 6901 pointer resolver (empty allowed only for index root)."""
+    from ..errors import SchemaInvalid
+    if not isinstance(pointer, str) or (pointer and not pointer.startswith("/")):
+        raise SchemaInvalid("json_pointer must start with '/'", details={"field": "json_pointer"})
+    cur = doc
+    for raw_tok in (pointer[1:].split("/") if pointer else ()):
+        if "~" in raw_tok and re.search(r"~(?![01])", raw_tok):
+            raise SchemaInvalid(f"Invalid RFC 6901 escape in {pointer!r}", details={"field": "json_pointer"})
+        tok = raw_tok.replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, dict) and tok in cur:
+            cur = cur[tok]
+        elif isinstance(cur, list) and re.fullmatch(r"0|[1-9][0-9]*", tok) and int(tok) < len(cur):
+            cur = cur[int(tok)]
+        else:
+            raise SchemaInvalid(f"json_pointer segment {tok!r} not found", details={"field": "json_pointer"})
+    return cur
+
+
+def build_json_read_view(doc, ref, sha, *, view=None, pointer=None, budget=8192):
+    """Build explicit content-derived JSON index or RFC 6901 fragment projection within budget."""
+    from ..errors import SchemaInvalid
+    def _index(val, ptr, fallback=None):
+        is_d, is_l = isinstance(val, dict), isinstance(val, list)
+        items = list(val.items()) if is_d else list(enumerate(val)) if is_l else ()
+        base = {"schema": JSON_INDEX_SCHEMA, "artifact_ref": ref, "sha256": sha, "view": "index", "pointer": ptr,
+                "read_view_version": "2", "structure_kind": "content_derived", "container_type": type(val).__name__,
+                **({"total_items": len(items)} if (is_d or is_l) else {"encoded_bytes": len(ids.canonical_json(val).encode("utf-8")), "note": "Use gx_read_artifact(ref=..., offset=0) for raw byte pagination."}),
+                **({"fallback_reason": fallback} if fallback else {})}
+        if not (is_d or is_l):
+            return {**base, "fragment_sha256": ids.sha256_of_obj(base)}
+        entries, trunc = [], False
+        for k, v in items:
+            ent = {("key" if is_d else "index"): k, "type": type(v).__name__, "encoded_bytes": len(ids.canonical_json(v).encode("utf-8")),
+                   **({"length": len(v)} if isinstance(v, (dict, list, str)) else {})}
+            if len(ids.canonical_json({**base, "entries": [*entries, ent], "truncated": True}).encode("utf-8")) > budget - 256:
+                trunc = True
+                break
+            entries.append(ent)
+        out = {**base, "entries": entries, "truncated": trunc}
+        return {**out, "fragment_sha256": ids.sha256_of_obj(out)}
+
+    if view == "index":
+        return _index(resolve_json_pointer(doc, pointer or ""), pointer or "")
+    if not pointer:
+        raise SchemaInvalid("json_pointer must be a nonempty RFC 6901 path", details={"field": "json_pointer"})
+    target = resolve_json_pointer(doc, pointer)
+    if len(ids.canonical_json(target).encode("utf-8")) <= budget - 512:
+        return {"schema": JSON_PROJECTION_SCHEMA, "artifact_ref": ref, "sha256": sha, "view": "json_pointer",
+                "json_pointer": pointer, "read_view_version": "2", "value": target, "fragment_sha256": ids.sha256_of_obj(target)}
+    return _index(target, pointer, fallback="value_exceeds_budget" if isinstance(target, (dict, list)) else "scalar_exceeds_budget")
+
+
 def confirm_read(conn, run, key, fact, body, arguments):
     """Project one exact typed completion into GX's existing scientific and seat receipts."""
     thread, turn, call = (fact[k] for k in ("thread_id", "turn_id", "call_id"))
     task, pool, ref = (fact[k] for k in ("task_id", "pool_id", "artifact_ref"))
     root = dict(run_id=run, task_id=task, thread_id=fact["parent_thread_id"], pool_id=pool)
     if fact["tool"] == "gx_read_source":
-        if body.get("receipt_id"):
+        from . import v62_sources
+        now = clock.now_iso()
+        for seg in v62_sources.source_read_segments(body):
             conn.execute("""INSERT OR IGNORE INTO source_reads
                 (receipt_id,source_id,segment_id,text_sha256,task_id,lease_id,principal,delivered_at)
-                VALUES(?,?,?,?,?,?,?,?)""", (body["receipt_id"], body["source_id"], body["segment_id"],
-                body["text_sha256"], task, body["lease_id"], thread, clock.now_iso()))
+                VALUES(?,?,?,?,?,?,?,?)""", (seg["receipt_id"], body["source_id"], seg["segment_id"],
+                seg["text_sha256"], task, body["lease_id"], thread, now))
         record_source_read(conn, root, thread, turn, call, body, key=key)
         return
     from . import seat_routing, v6_goal
     meta = conn.execute("SELECT sha256,bytes,kind,media_type,rel_path FROM artifacts WHERE artifact_ref=?", (ref,)).fetchone()
+    if isinstance(body, dict) and body.get("schema") in JSON_READ_VIEW_SCHEMAS:
+        is_idx = body["schema"] == JSON_INDEX_SCHEMA
+        bounds = {"pointer": body.get("pointer" if is_idx else "json_pointer", ""), "view_version": body.get("read_view_version", "2"),
+                  "fragment_sha256": body.get("fragment_sha256"), **({"structure_kind": body.get("structure_kind", "content_derived")} if is_idx else {})}
+        record_artifact_read(conn, root, ref, meta["sha256"], thread, turn, call, body,
+                             view="json_index" if is_idx else "json_pointer", page_range=bounds, key=key)
+        return
     endpoint = "endpoint_offset" in arguments
     # A verified byte page identifies its original by content digest. This also
     # distinguishes a saved full JSON result delivered before default pagination.
@@ -191,21 +257,23 @@ def confirm_read(conn, run, key, fact, body, arguments):
 
 
 def record_source_read(conn, root, thread, turn, call, answer, *, key):
-    paragraph = answer.get("segment_id")
-    locator = ({"unit": "segment", "id": paragraph, "source_id": answer["source_id"],
-                "text_sha256": answer["text_sha256"], "receipt_id": answer["receipt_id"]}
-               if paragraph else {"unit": "index", "segments": [s["segment_id"] for s in answer.get("segments", ())]})
-    _record(conn, root["run_id"], answer["source_ref"], answer["source_sha256"], thread, thread,
-            root["task_id"], turn, call,
-            "RAW_SPAN" if paragraph else "DOCUMENT", _source_view(answer["parser"], (answer.get("parsing") or {}).get("extractor")), locator,
-            via=key, pool_id=root["pool_id"], stage="TOOL_OUTPUT_CONFIRMED", root_thread_id=root["thread_id"])
+    from . import v62_sources
+    parser_v = _source_view(answer["parser"], (answer.get("parsing") or {}).get("extractor"))
+    segs = v62_sources.source_read_segments(answer)
+    items = [("RAW_SPAN", {"unit": "segment", "id": s["segment_id"], "source_id": answer["source_id"],
+                           "text_sha256": s["text_sha256"], "receipt_id": s["receipt_id"]}) for s in segs] or [
+             ("DOCUMENT", {"unit": "index", "segments": [s["segment_id"] for s in answer.get("segments", ())]})]
+    for kind, locator in items:
+        _record(conn, root["run_id"], answer["source_ref"], answer["source_sha256"], thread, thread,
+                root["task_id"], turn, call, kind, parser_v, locator,
+                via=key, pool_id=root["pool_id"], stage="TOOL_OUTPUT_CONFIRMED", root_thread_id=root["thread_id"])
 
 
 def record_artifact_read(conn, root, ref, sha, thread, turn, call, body, *, view, page_range=None, key):
     if not root or not thread:
         return
     locator = {"unit": view, **(page_range or {})}
-    kind = "DOCUMENT"
+    kind = "SUMMARY" if view in ("json_index", "json_pointer") else "DOCUMENT"
     if view == "bytes" and isinstance(body.get("content"), str):
         meta = body["metadata"]
         locator = dict(unit="bytes", start=meta["offset"], end=meta["offset"] + meta["returned_bytes"],
@@ -348,8 +416,9 @@ def process_reference_receipts(conn, run, goal_version, cited_refs):
     from .v62_sources import head_seq
     cursor = head_seq(conn)
     refs = list(dict.fromkeys(cited_refs))
-    received = {ref for ref in refs if any(f["goal_version"] == goal_version for f in
-                receipt_metadata(conn, run, cursor, "LEAD", ref))}
+    received = {ref for ref in refs if any(
+        f["goal_version"] == goal_version and (f.get("range_spec") or {}).get("unit") != "json_index"
+        for f in receipt_metadata(conn, run, cursor, "LEAD", ref))}
     # Purpose is document-level process attribution. An endpoint or a historical
     # untimed callback can support it without inventing a RAW_SPAN receipt.
     pending = json.dumps([ref for ref in refs if ref not in received])
@@ -370,6 +439,7 @@ def process_reference_receipts(conn, run, goal_version, cited_refs):
           AND p.subject_id IN (SELECT value FROM json_each(?)) AND json_type(p.payload_json,'$.evidence_origin') IS NULL
           AND t.scope='run' AND t.goal_version=? AND json_extract(n.request_json,'$.tool')='gx_read_artifact'
           AND json_extract(n.request_json,'$.arguments.ref')=p.subject_id AND json_type(c.result_json)='object'
+          AND coalesce(json_extract(c.result_json,'$.schema'),'')<>'gx.artifact.json_index/1'
           AND coalesce(json_extract(c.result_json,'$.error'),0)=0
           AND coalesce(json_extract(c.result_json,'$.decision_refusal'),0)=0
           AND NOT EXISTS (SELECT 1 FROM events u WHERE u.run_id=p.run_id AND u.actor=c.thread_id AND u.kind=?

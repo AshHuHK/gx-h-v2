@@ -185,17 +185,6 @@ def _extract_criteria_index(
     return (latest or default_out), by_sha, by_ref
 
 
-def _extract_frozen_criteria(
-    conn: sqlite3.Connection,
-    assets: ArtifactService,
-    run_id: str,
-    *,
-    through_event: int | None = None,
-) -> dict[str, Any]:
-    latest, _, _ = _extract_criteria_index(conn, assets, run_id, through_event=through_event)
-    return latest
-
-
 def _read_admission(conn, job_id):
     if not job_id:
         return {}

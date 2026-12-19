@@ -1,0 +1,62 @@
+{
+  "manifest": {
+    "capability_id": "meter-energy-balance",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "{in.telemetry_series}",
+        "{in.meter_spec}",
+        "{out.dir}"
+      ]
+    },
+    "weights": [],
+    "required_data": [],
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 60,
+      "memory_mib": 256
+    },
+    "outputs": [
+      {
+        "name": "balance.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "telemetry_series",
+          "meter_spec"
+        ]
+      }
+    ],
+    "method_card": {
+      "family": "meter_energy_conservation",
+      "mechanism": "deterministic feeder-to-submeter electrical energy conservation residual calculation",
+      "objective": "audit whether submeter totals plus reported losses conserve main feeder kWh within meter tolerance",
+      "estimator": "deterministic_balance",
+      "training_data_lineage": "none (physical conservation law)"
+    },
+    "applicable_domain": {
+      "gx.method_contract/1": {
+        "verifier": {
+          "id": "org.gx.meter_energy.conservation_verifier/1",
+          "digest": "e8bbf80d0e9ab4782baca1f32a693d42dafc3c092e78f6010e93c8325bd6426d"
+        },
+        "parameter_specs": {}
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.meter-energy-audit/1.1.0/scripts/evaluate_balance.py",
+      "sha256": "7e824f424dd13b04f4e2a0480758b8afec4b74a1e1808bd33c94d2c8b23e54f7"
+    },
+    "licence": "MIT",
+    "licence_basis": "bundled domain plugin",
+    "limitations": "Requires complete non-null main and submeter readings; sensor dropouts produce unassessable balance reports."
+  },
+  "entry_script": "scripts/evaluate_balance.py"
+}

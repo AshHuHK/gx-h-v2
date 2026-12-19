@@ -1,0 +1,56 @@
+{
+  "manifest": {
+    "capability_id": "meter-telemetry-ingest",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "{in.raw_telemetry}",
+        "{out.dir}"
+      ]
+    },
+    "weights": [],
+    "required_data": [],
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 60,
+      "memory_mib": 256
+    },
+    "outputs": [
+      {
+        "name": "telemetry_series.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "raw_telemetry"
+        ]
+      }
+    ],
+    "method_card": {
+      "family": "meter_telemetry_ingestion",
+      "mechanism": "deterministic time-series aggregation and monotonicity check",
+      "objective": "normalize raw main-feeder and submeter interval readings into an auditable series summary",
+      "estimator": "deterministic_sum",
+      "training_data_lineage": "none (deterministic telemetry normalization)"
+    },
+    "applicable_domain": {
+      "gx.method_contract/1": {
+        "parameter_specs": {}
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.meter-energy-audit/1.1.0/scripts/ingest_telemetry.py",
+      "sha256": "c8b6bcd0b8d202b6cd04dbfe35baecab0e8f690b9ef5d4a3c82ab0736ac1c84e"
+    },
+    "licence": "MIT",
+    "licence_basis": "bundled domain plugin",
+    "limitations": "Deterministic interval aggregation; assumes kWh units and explicit null for missing meter channels."
+  },
+  "entry_script": "scripts/ingest_telemetry.py"
+}

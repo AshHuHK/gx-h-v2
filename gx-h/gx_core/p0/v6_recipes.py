@@ -412,19 +412,33 @@ def prepare(conn, run_id, arguments, *, _candidate_mode: bool = False):
                 raise SchemaInvalid(f"Recipe {key} must be nonempty text when supplied",
                                     details={"field": key, "reason": "invalid_parameter"})
             definition[key] = arguments[key]
+    explicit_ref = f"{explicit_id}@{explicit_ver}" if (explicit_id is not None and explicit_ver is not None) else None
+    previous = (
+        conn.execute(f"SELECT definition_json FROM {recipe_archive.RECORDS} WHERE reference=?", (explicit_ref,)).fetchone()
+        if explicit_ref is not None else None
+    )
+    descendants: set[str] = set()
     if staged:
         recipe_stages.require_current(conn, run_id)
-        recipe_stages.capture(conn, definition, arguments, bindings, sources)
+        effective_pins = provider_pins if (not previous or "provider_pins" in json.loads(previous[0])) else {}
+        recipe_stages.capture(
+            conn, definition, arguments, bindings, sources,
+            provider_pins=effective_pins,
+            ancestors={explicit_ref} if explicit_ref is not None else set(),
+            descendants=descendants,
+        )
     # Deterministically derive reference/version when omitted (content-addressed, retry-stable, no run/time leakage).
-    if explicit_id is None or explicit_ver is None:
+    if explicit_ref is None:
         content_hash = ids.sha256_of_obj({**definition, "provider_pins": provider_pins})
         rid_part = explicit_id or f"{_slug(title)}-{content_hash[:8]}"
         ver_part = explicit_ver or f"v-{content_hash[:8]}"
         reference = f"{rid_part}@{ver_part}"
+        previous = conn.execute(f"SELECT definition_json FROM {recipe_archive.RECORDS} WHERE reference=?", (reference,)).fetchone()
     else:
-        reference = f"{explicit_id}@{explicit_ver}"
+        reference = explicit_ref
+    if reference in descendants:
+        raise SchemaInvalid("Nested recipe references must be acyclic")
     definition["reference"] = reference
-    previous = conn.execute(f"SELECT definition_json FROM {recipe_archive.RECORDS} WHERE reference=?", (reference,)).fetchone()
     if not previous or "provider_pins" in json.loads(previous[0]):
         definition["provider_pins"] = provider_pins
     return definition, sources

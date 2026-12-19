@@ -32,7 +32,7 @@ def capture_gate(gate, proofs, slots, external):
             **{k:gate[k] for k in ("pointer", "equals", "require_lead_review")}}
 
 
-def _registered(conn, ref, digest, ancestors):
+def _registered(conn, ref, digest, ancestors, descendants=None):
     if ref in ancestors:
         raise SchemaInvalid("Nested recipe references must be acyclic")
     row = conn.execute(f"SELECT digest,definition_json FROM {recipe_archive.RECORDS} WHERE reference=?", (ref,)).fetchone()
@@ -41,8 +41,10 @@ def _registered(conn, ref, digest, ancestors):
     doc = json.loads(row["definition_json"])
     if ids.sha256_of_obj(doc) != digest:
         raise SchemaInvalid("Nested recipe content differs from its registered digest")
+    if descendants is not None:
+        descendants.add(ref)
     for child in doc.get("children", []):
-        _registered(conn, child["recipe"], child["digest"], ancestors | {ref})
+        _registered(conn, child["recipe"], child["digest"], ancestors | {ref}, descendants)
     return doc
 
 
@@ -50,10 +52,13 @@ def _gate_mapping(gate, steps, inputs):
     return dict(gate, producer_step=steps[gate["producer_step"]], source_input=inputs[gate["source_input"]])
 
 
-def _linked(conn, definition, child, points, evaluations):
+def _linked(conn, definition, child, points, evaluations, *, provider_pins=None, ancestors=None, descendants=None):
     from . import v6_recipes
     ref = child["recipe"]
-    doc = _registered(conn, ref, child["digest"], {definition["reference"]})
+    seen = ({definition["reference"]} if "reference" in definition else set()) if ancestors is None else ancestors
+    doc = _registered(conn, ref, child["digest"], seen, descendants)
+    raw_pins = definition.get("provider_pins") if provider_pins is None else provider_pins
+    pins = raw_pins if isinstance(raw_pins, dict) else {}
     mapping, inputs = child["steps"], child["inputs"]
     existing = {s["slot"]:s for s in definition["steps"]}
     if (set(mapping) != {s["slot"] for s in doc["steps"]} or inputs.keys() != doc["inputs"].keys()
@@ -91,7 +96,7 @@ def _linked(conn, definition, child, points, evaluations):
                 or action.get("input_edge_origins") != s.get("input_edge_origins")
                 or any(any(outputs.get(o["name"],{}).get(k) != v for k,v in o.items()) for o in s["outputs"])
                 or not v6_recipes.provider_pin_matches(
-                    definition.get("provider_pins", {}).get(s["capability"]),
+                    pins.get(s["capability"]),
                     doc.get("provider_pins", {}).get(s["capability"]),
                     allow_selectable=False,
                 )
@@ -111,7 +116,7 @@ def check_holdout(conn, evaluation, bindings):
     return material
 
 
-def capture(conn, definition, args, bindings, sources):
+def capture(conn, definition, args, bindings, sources, *, provider_pins=None, ancestors=None, descendants=None):
     definition["schema"] = SCHEMA
     for module in definition.get("macro", {}).get("modules", []):
         module.pop("sub_budget", None)
@@ -122,7 +127,8 @@ def capture(conn, definition, args, bindings, sources):
     evaluations = [args["evaluation"]] if "evaluation" in args else []
     children = args.get("children", [])
     for child in children:
-        _linked(conn, definition, child, points, evaluations)
+        _linked(conn, definition, child, points, evaluations,
+                provider_pins=provider_pins, ancestors=ancestors, descendants=descendants)
     if children:
         definition["children"] = children
     if evaluations:

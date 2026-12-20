@@ -20,7 +20,7 @@ _HARNESS_ROOT = Path(__file__).resolve().parents[2]
 if str(_HARNESS_ROOT) not in sys.path:
     sys.path.insert(0, str(_HARNESS_ROOT))
 
-from gx_core.capabilities import manifest as cap_manifest
+from gx_core.capabilities import contract as cap_contract, manifest as cap_manifest
 from gx_core.domain import ids
 from gx_core.plugins import catalog as p_catalog
 
@@ -108,6 +108,11 @@ def sync_meter_release(
         problems.append(f"missing {loader_py}")
 
     verifier_dig = p_catalog.package_digest(verifier_dir)
+    v_meta = json.loads((verifier_dir / "gx_plugin.json").read_text(encoding="utf-8"))
+    verifier_ext_ids = {
+        ext.get("id") for ext in (v_meta.get("extensions") or [])
+        if isinstance(ext, dict) and ext.get("contract") == "verifier" and ext.get("id")
+    }
     for script_name, method_name in (
         ("ingest_telemetry.py", "meter-telemetry-ingest.json"),
         ("evaluate_balance.py", "meter-energy-balance.json"),
@@ -122,6 +127,14 @@ def sync_meter_release(
                 problems.append(f"{method_name} source.sha256 mismatch")
             else:
                 mdoc["manifest"]["source"]["sha256"] = script_sha
+                changed = True
+        vdecl = cap_contract.manifest_verifier_decl(mdoc["manifest"])
+        if vdecl and vdecl.get("id") in verifier_ext_ids and vdecl.get("digest") != verifier_dig:
+            if check_only:
+                problems.append(f"{method_name} gx.method_contract/1.verifier.digest mismatch (expected {verifier_dig})")
+            else:
+                mc = mdoc["manifest"]["applicable_domain"][cap_contract.METHOD_CONTRACT_KEY]
+                mc["verifier"] = {"id": vdecl["id"], "digest": verifier_dig}
                 changed = True
         sv = (mdoc["manifest"].get("applicable_domain") or {}).get("gx.scientific_verifier/1")
         if isinstance(sv, dict) and sv.get("expected_verifier_digest") != verifier_dig:

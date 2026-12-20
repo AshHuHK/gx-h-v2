@@ -1488,9 +1488,9 @@ class TestStep14Phase2(unittest.TestCase):
         self.assertIn("org.gx.yeast-enzyme-evidence/1.0.0", active_paths)
         self.assertIn("org.gx.yeast-enzyme-evidence/1.1.0", active_paths)
 
-        # ALL 11 archived_methods keys intact, incl. the 3 protected keys (3, 1, 2)
+        # ALL 12 archived_methods keys intact (11 prior + org.gx.meter-energy-audit/1.2.0), incl. the 3 protected keys
         am = wp["archived_methods"]
-        self.assertEqual(len(am), 11)
+        self.assertEqual(len(am), 12)
         self.assertEqual(am["org.gx.yeast-enzyme-evidence/1.0.1"], ["yeast-enzyme-mcp@2", "yeast-reaction-index@2", "yeast-uniprot-record@2"])
         self.assertEqual(am["org.gx.eval-cards.macrocycle/1.0.0"], ["eval-macrocycle-interface-developability@1"])
         self.assertEqual(am["org.gx.eval-cards.macrocycle/1.1.0"], ["eval-macrocycle-orthogonal-consensus@2", "eval-macrocycle-interface-developability@2"])

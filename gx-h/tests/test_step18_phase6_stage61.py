@@ -564,6 +564,38 @@ class Step18Phase6Stage61Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Refusing to mutate already-pinned shipped"):
             release_sync.sync_meter_release(HARNESS_ROOT, check_only=False)
 
+        #    (c) Codex R02 §1: unreleased 1.2.2 / 1.1.1 canonical-edit -> sync updates gx.method_contract/1.verifier.digest
+        #        before computing audit digest, AND restoring stale verifier digest causes check_only=True to FAIL!
+        with tempfile.TemporaryDirectory(prefix="gx_release_sync_unreleased_") as td:
+            sim_u = Path(td)
+            shutil.copytree(HARNESS_ROOT / "gx_libs/gx_meter_entity", sim_u / "gx_libs/gx_meter_entity", ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copytree(HARNESS_ROOT / "plugins/installed/org.gx.meter-energy-audit/1.2.1", sim_u / "plugins/installed/org.gx.meter-energy-audit/1.2.2", ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copytree(HARNESS_ROOT / "plugins/installed/org.gx.meter-energy-verifier/1.1.0", sim_u / "plugins/installed/org.gx.meter-energy-verifier/1.1.1", ignore=shutil.ignore_patterns("__pycache__"))
+            (sim_u / "config").mkdir(parents=True)
+            shutil.copy2(HARNESS_ROOT / "config/workflow_packages.json", sim_u / "config/workflow_packages.json")
+            # Edit canonical meter_object.py (adding 1 comment line) -> sync unreleased 1.2.2 / 1.1.1 WITHOUT allow_update_shipped!
+            can_p = sim_u / "gx_libs/gx_meter_entity/meter_object.py"
+            can_p.write_bytes(can_p.read_bytes() + b"\n# unreleased 1.2.2 canonical bump\n")
+            sync_u = release_sync.sync_meter_release(sim_u, audit_version="1.2.2", verifier_version="1.1.1", check_only=False)
+            self.assertTrue(sync_u["ok"], sync_u)
+            bal_man_p = sim_u / "plugins/installed/org.gx.meter-energy-audit/1.2.2/methods/meter-energy-balance.json"
+            bal_doc = json.loads(bal_man_p.read_text(encoding="utf-8"))
+            vdecl = bal_doc["manifest"]["applicable_domain"]["gx.method_contract/1"]["verifier"]
+            self.assertEqual(vdecl["id"], "org.gx.meter_energy.conservation_verifier/2")
+            self.assertEqual(vdecl["digest"], sync_u["verifier_digest"])
+            self.assertNotEqual(vdecl["digest"], verifier_sha)
+            self.assertEqual(
+                plugin_catalog.package_digest(sim_u / "plugins/installed/org.gx.meter-energy-audit/1.2.2"),
+                sync_u["audit_digest"],
+            )
+            self.assertTrue(release_sync.sync_meter_release(sim_u, audit_version="1.2.2", verifier_version="1.1.1", check_only=True)["ok"])
+            # Backfill stale 1.1.0 verifier digest into meter-energy-balance.json -> check_only=True MUST FAIL!
+            bal_doc["manifest"]["applicable_domain"]["gx.method_contract/1"]["verifier"]["digest"] = verifier_sha
+            bal_man_p.write_text(json.dumps(bal_doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            stale_chk = release_sync.sync_meter_release(sim_u, audit_version="1.2.2", verifier_version="1.1.1", check_only=True)
+            self.assertFalse(stale_chk["ok"])
+            self.assertTrue(any("gx.method_contract/1.verifier.digest mismatch" in p for p in stale_chk["problems"]), stale_chk)
+
     def test_06_exp_c_m1_unseen_method_onboarding_and_ephemeral_contrast(self):
         """Exp C (M1): unseen plain numeric statistical method (weighted-trimmed-mean@1) onboarded via
         single-script GX_METHOD_SPEC -> thin_compiler -> real admission.admit -> catalog -> clean rebuild,

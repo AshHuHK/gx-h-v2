@@ -613,7 +613,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         resolved_tp, choices_tp, reason_tp = atomic_select.resolve_capability_ref("macrocycle-target-prep", scope_info)
         self.assertEqual((resolved_tp, choices_tp, reason_tp), ("macrocycle-target-prep@7", [], None))
         resolved_bg, choices_bg, reason_bg = atomic_select.resolve_capability_ref("macrocycle-boltzgen-generate", scope_info)
-        self.assertEqual((resolved_bg, choices_bg, reason_bg), ("macrocycle-boltzgen-generate@5", [], None))
+        self.assertEqual((resolved_bg, choices_bg, reason_bg), ("macrocycle-boltzgen-generate@6", [], None))
         resolved2, choices2, reason2 = atomic_select.resolve_capability_ref("catapro-activity", scope_info)
         self.assertIsNone(resolved2)
         self.assertEqual(reason2, "selection_required")

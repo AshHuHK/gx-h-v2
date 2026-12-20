@@ -52,11 +52,12 @@
     },
     "protenix-20250630-macrocycle-cofold-eval": {
       "default_when_flag_off": "protenix-20250630-macrocycle-cofold-eval@5",
-      "candidate_newer_version": "protenix-20250630-macrocycle-cofold-eval@6",
+      "candidate_newer_version": "protenix-20250630-macrocycle-cofold-eval@7",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
       "verification_summary": "Unified Protenix 20250630 orthogonal macrocycle co-folding over PEP 660 gx_bio_entity (covalent_bonds + CCD modifications), verified by org.gx.bio-verifier@2.0.0.",
       "verified_versions": [
+        "protenix-20250630-macrocycle-cofold-eval@7",
         "protenix-20250630-macrocycle-cofold-eval@6",
         "protenix-20250630-macrocycle-cofold-eval@5",
         "protenix-20250630-macrocycle-cofold-eval@4",
@@ -194,7 +195,7 @@
       "historical_bindings_preserved": true
     },
     "mpnn-sequence-design": {
-      "candidate_newer_version": "mpnn-sequence-design@4",
+      "candidate_newer_version": "mpnn-sequence-design@5",
       "legacy_verified_version": "mpnn-sequence-design@2",
       "compatibility_confirmed": true,
       "quarantined_versions": [
@@ -209,18 +210,20 @@
       "historical_bindings_preserved": true,
       "default_when_flag_off": "mpnn-sequence-design@4",
       "verified_versions": [
+        "mpnn-sequence-design@5",
         "mpnn-sequence-design@4",
         "mpnn-sequence-design@3"
       ]
     },
     "rosetta-interface-filter": {
-      "candidate_newer_version": "rosetta-interface-filter@5",
+      "candidate_newer_version": "rosetta-interface-filter@6",
       "legacy_verified_version": "rosetta-interface-filter@2",
       "compatibility_confirmed": true,
       "verification_summary": "Unified BindCraft/PyRosetta interface physics scorer over PEP 660 gx_bio_entity + Gemmi, verified by org.gx.bio-verifier@2.0.0.",
       "historical_bindings_preserved": true,
       "default_when_flag_off": "rosetta-interface-filter@5",
       "verified_versions": [
+        "rosetta-interface-filter@6",
         "rosetta-interface-filter@5",
         "rosetta-interface-filter@4",
         "rosetta-interface-filter@3"
@@ -506,11 +509,12 @@
     },
     "macrocycle-boltzgen-generate": {
       "verified_versions": [
+        "macrocycle-boltzgen-generate@6",
         "macrocycle-boltzgen-generate@5",
         "macrocycle-boltzgen-generate@4",
         "macrocycle-boltzgen-generate@3"
       ],
-      "candidate_newer_version": "macrocycle-boltzgen-generate@5",
+      "candidate_newer_version": "macrocycle-boltzgen-generate@6",
       "default_when_flag_off": "macrocycle-boltzgen-generate@5",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
@@ -518,10 +522,11 @@
     },
     "colabdesign-macrocycle-design": {
       "verified_versions": [
+        "colabdesign-macrocycle-design@3",
         "colabdesign-macrocycle-design@2",
         "colabdesign-macrocycle-design@1"
       ],
-      "candidate_newer_version": "colabdesign-macrocycle-design@2",
+      "candidate_newer_version": "colabdesign-macrocycle-design@3",
       "default_when_flag_off": "colabdesign-macrocycle-design@2",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,

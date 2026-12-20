@@ -1616,7 +1616,7 @@ class Step5UnifiedBioLayerTests(unittest.TestCase):
 
         # (A) Single ordered verified_versions chain never drops previous default on upgrade
         decl_ptx = version_routing.family_declaration("protenix-20250630-macrocycle-cofold-eval")
-        self.assertEqual(decl_ptx["verified_default"], "protenix-20250630-macrocycle-cofold-eval@6")
+        self.assertEqual(decl_ptx["verified_default"], "protenix-20250630-macrocycle-cofold-eval@7")
         self.assertIn("protenix-20250630-macrocycle-cofold-eval@5", decl_ptx["ordered_fallbacks"])
         scope_old = {
             "enabled": {"protenix-20250630-macrocycle-cofold-eval@5", "protenix-20250630-macrocycle-cofold-eval@4"},

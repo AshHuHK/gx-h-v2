@@ -1,0 +1,30 @@
+{
+  "id": "org.gx.seq-mpnn",
+  "version": "1.4.0",
+  "api_version": "1.0",
+  "kind": "tool_provider",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0.0",
+  "dependencies": [],
+  "extensions": [
+    {
+      "id": "mpnn-sequence-design",
+      "contract": "capability",
+      "version": "5.0"
+    },
+    {
+      "id": "mpnn-sequence-design@5",
+      "contract": "goal_method",
+      "version": "5.0"
+    }
+  ],
+  "description": "Unified receptor-locked ProteinMPNN inverse folding (control-plane gx_bio_entity/Gemmi wrapper + ligandmpnn worker subprocess with host-enforced disable_cross_node_reuse and worker self-observation).",
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "ProteinMPNN,MPNN,inverse folding,序列设计,序列設計,锁受体链序列设计,鎖受體鏈序列設計,固定受体逆折叠,环肽序列设计",
+    "gx_capability_tags": "proteinmpnn,mpnn,inverse_folding,sequence_design,macrocycle_design,protein_design,receptor_locked",
+    "gx_capability_tags_zh": "ProteinMPNN序列设计,锁受体链序列设计,逆折叠序列设计,环肽序列设计,蛋白序列设计",
+    "gx_required_governed_roles": "target_spec",
+    "gx_science_io": "structure (mmCIF/PDB) + gx.target_spec/1|2 -> gx.candidate_cohort/4 + designed-sequences.json + upstream-run.log"
+  }
+}

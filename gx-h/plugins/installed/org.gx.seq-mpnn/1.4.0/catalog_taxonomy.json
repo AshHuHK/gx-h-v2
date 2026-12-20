@@ -1,0 +1,53 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "mpnn-sequence-design@5": {
+      "plugin_category": "method_model",
+      "views": [
+        "model"
+      ],
+      "resource_form": "model",
+      "implementation_mode": "deep_learning_model",
+      "step_purposes": [
+        "sequence_design",
+        "inverse_folding",
+        "receptor_locked_design"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "protein_engineering",
+          "domain_zh": "蛋白工程",
+          "activity": "sequence_design",
+          "activity_zh": "序列设计",
+          "task": "receptor_locked_proteinmpnn_inverse_folding",
+          "task_zh": "锁受体链 ProteinMPNN 逆折叠序列设计"
+        }
+      ],
+      "object_tags": [
+        "cyclic_peptide",
+        "macrocycle",
+        "环肽",
+        "環肽",
+        "protein_binder",
+        "proteinmpnn",
+        "sequence_design",
+        "inverse_folding"
+      ],
+      "produces": {
+        "entity_type": "designed_binder_sequences",
+        "modifies_receptor": false
+      },
+      "acts_on": {
+        "designed_entity": "binder_or_macrocycle_sequence",
+        "evaluated_entity": "target_binder_complex_backbone",
+        "fixed_receptor": true
+      },
+      "selection_weight": 74,
+      "selection_tier": "primary_sequence_designer",
+      "extra_tags": [
+        "enzyme",
+        "酶"
+      ]
+    }
+  }
+}

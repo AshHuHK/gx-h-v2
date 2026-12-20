@@ -121,7 +121,7 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
             )
             # Check relative order among refolders that appear
             for competitor in (
-                "protenix-20250630-macrocycle-cofold-eval@6",
+                "protenix-20250630-macrocycle-cofold-eval@7",
                 "macrocycle-boltz2-cofold-eval@9",
                 "af3-macrocycle-cofold-eval@4",
                 "protenix-macrocycle-cofold-eval@1",
@@ -175,7 +175,7 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
         # Exact model queries must STILL preserve exact-model ranking #1
         for q, expected_first in (
             ("AF3 環肽復折疊", "af3-macrocycle-cofold-eval@4"),
-            ("Protenix 20250630 环肽复折叠", "protenix-20250630-macrocycle-cofold-eval@6"),
+            ("Protenix 20250630 环肽复折叠", "protenix-20250630-macrocycle-cofold-eval@7"),
             ("Boltz2 环肽复折叠", "macrocycle-boltz2-cofold-eval@9"),
         ):
             r = catalog_index.query(conn, run_id, brief, {"kind": "method", "query": q, "limit": 10}, inputs)
@@ -198,7 +198,7 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
     def test_03_colabdesign_v2_discovered_in_macrocycle_and_protein_design(self):
         snap = catalog_index._snapshot()
         by_cap = {m["capability_version"]: m for m in snap.methods}
-        cd_mc = by_cap["colabdesign-macrocycle-design@2"]
+        cd_mc = by_cap["colabdesign-macrocycle-design@3"]
         self.assertIn("macrocycle_design", cd_mc["collections"])
         self.assertIn("protein_design", cd_mc["collections"])
         cd_prot = by_cap["colabdesign-protein-design@2"]
@@ -209,7 +209,7 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
         for q in ("ColabDesign 环肽", "AfCycDesign"):
             r = catalog_index.query(conn, run_id, brief, {"kind": "method", "query": q, "limit": 10}, inputs)
             refs = [item["reference"] for item in r.get("items", [])]
-            self.assertTrue(refs and refs[0] == "colabdesign-macrocycle-design@2", f"Query {q!r} top5={refs[:5]}")
+            self.assertTrue(refs and refs[0] == "colabdesign-macrocycle-design@3", f"Query {q!r} top5={refs[:5]}")
 
     def test_04_eval_cards_and_workflow_cards_views(self):
         conn, run_id, brief, inputs = self._open_macrocycle_run()

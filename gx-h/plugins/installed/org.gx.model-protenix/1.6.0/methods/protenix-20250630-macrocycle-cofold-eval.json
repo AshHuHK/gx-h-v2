@@ -1,0 +1,379 @@
+{
+  "entry_script": "job-scripts/protenix_20250630_macrocycle_cofold_eval_v7.py",
+  "manifest": {
+    "capability_id": "protenix-20250630-macrocycle-cofold-eval",
+    "version": "7",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "gx-protenix",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--evaluation-criteria={in.evaluation_criteria?}",
+        "--target-msa={in.target_msa?}",
+        "--parent-cohort={in.parent_cohort?}",
+        "--weights",
+        "{weights.0}",
+        "--common",
+        "{data.0}",
+        "--mode",
+        "{param.mode}",
+        "--cyclic",
+        "{param.cyclic}",
+        "--binder-chain={param.binder_chain}",
+        "--parent-member-id={param.parent_member_id}",
+        "--seeds",
+        "{param.seeds}",
+        "--cycle",
+        "{param.cycle}",
+        "--step",
+        "{param.step}",
+        "--samples",
+        "{param.samples}",
+        "--hotspot-contact-cutoff",
+        "{param.hotspot_contact_cutoff}",
+        "--forbidden-clearance-angstrom={param.forbidden_clearance_angstrom}",
+        "--out",
+        "{out.dir}"
+      ],
+      "launch_env": {
+        "NUMPY_MADVISE_HUGEPAGE": "0"
+      }
+    },
+    "parameter_defaults": {
+      "mode": "auto",
+      "cyclic": "inherit",
+      "binder_chain": "",
+      "parent_member_id": "",
+      "seeds": "101",
+      "cycle": 4,
+      "step": 50,
+      "samples": 1,
+      "hotspot_contact_cutoff": 4.0,
+      "forbidden_clearance_angstrom": -1.0
+    },
+    "method_card": {
+      "family": "orthogonal_structure_validation",
+      "objective": "Orthogonally refold cyclic macrocycles with Protenix base 20250630 v1.0.0 using unified gx_bio_entity covalent_bonds + CCD modifications serialization and verified by org.gx.bio-verifier@2.0.0.",
+      "mechanism": "Serializes native Protenix requests via gx_bio_entity.serialize_protenix_request (supporting covalent_bonds and CCD_<comp> modifications for D-AA), runs protenix pred strictly offline, assesses refolded output via gx_bio_entity.assess_complex, and emits strict Draft 2020-12 CandidateCohortV4 verified by org.gx.bio-verifier@2.0.0.",
+      "estimator": "post_refold_closure_bond_angstrom, post_refold_closed, binder_backbone_rmsd_angstrom, complex_plddt, iptm, gpde, complex_binder_pose_rmsd_angstrom, ptm, ranking_score.",
+      "training_data_lineage": "Protenix base 20250630 v1.0.0 checkpoint (sha256 e850a6b16b3d254ba9a7f67cefd9b59e111fb2036ae036d2703d050aff6ab611, 1475945945 bytes) held locally offline.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "Cyclic macrocycle monomer or target-macrocycle complex in mmCIF or PDB format.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seeds"
+          }
+        },
+        "gx.science_handoff/1": {
+          "port_purposes": {
+            "structure": "general_downstream",
+            "target_spec": "audit_readonly",
+            "evaluation_criteria": "audit_readonly",
+            "target_msa": "audit_readonly",
+            "parent_cohort": "audit_readonly",
+            "default": "general_downstream"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-protenix/1.6.0/job-scripts/protenix_20250630_macrocycle_cofold_eval_v7.py",
+      "sha256": "04432872acb392e0856b37df8dfedd67fb7155f87c66a5c64d71b6ce606a52b5"
+    },
+    "licence": "GX release source. Protenix is Apache-2.0.",
+    "licence_basis": "Protenix (Apache-2.0) and CC0 CCD caches held locally offline.",
+    "resources": {
+      "cpu_threads": 4,
+      "wall_seconds": 1200,
+      "memory_mib": 32768,
+      "gpu": {
+        "scope": "fold_orthogonal",
+        "memory_mib": 8192
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-weights/protenix/protenix_base_20250630_v1.0.0.pt",
+        "sha256": "e850a6b16b3d254ba9a7f67cefd9b59e111fb2036ae036d2703d050aff6ab611",
+        "bytes": 1475945945,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local protenix_base_20250630_v1.0.0.pt."
+      }
+    ],
+    "required_data": [
+      "{harness}/var/science-data/protenix-common"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "evaluation_criteria",
+          "target_msa",
+          "parent_cohort"
+        ],
+        "metric_specs": {
+          "post_refold_closure_bond_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/closure/bond_length_angstrom",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "post_refold_closed": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/candidates/0/scores/0/value",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "binder_backbone_rmsd_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/1/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "complex_plddt": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/2/value",
+            "unit": "1",
+            "places": 2,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "iptm": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/3/value",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "gpde": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/4/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "complex_binder_pose_rmsd_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/5/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "ptm": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/6/value",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "refolded-complex.cif",
+        "kind": "file:mmcif_structure",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "interface-metrics.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "structure",
+          "target_spec",
+          "evaluation_criteria"
+        ],
+        "metric_specs": {
+          "promotable_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/promotable",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "target": "/target_id",
+              "capability": "/capability"
+            }
+          },
+          "rejected_count": {
+            "reader": "json/1",
+            "op": "integer/1",
+            "pointer": "/denominators/rejected",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "target": "/target_id",
+              "capability": "/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure"
+        ]
+      }
+    ],
+    "limitations": "Needs an NVIDIA GPU under fold_orthogonal and local protenix-common caches.",
+    "applicable_domain": {
+      "gx.method_contract/1": {
+        "verifier": {
+          "id": "org.gx.bio.structure_verifier/2",
+          "digest": "5ba25ac6f9f8627b4d348237715987cb2d77d82929eff55420600f2afe6cce42"
+        },
+        "runtime_dependencies": {
+          "requirements": {
+            "gx-bio-entity": ">=1.0.0",
+            "gemmi": ">=0.6.5",
+            "numpy": "*"
+          },
+          "content_digest_packages": [
+            "gx-bio-entity"
+          ]
+        },
+        "input_slots": {
+          "structure": {
+            "object_type": "bio.structure/1"
+          },
+          "target_spec": {
+            "object_type": "bio.target_spec/1"
+          },
+          "evaluation_criteria": {
+            "object_type": "bio.evaluation_criteria/2"
+          },
+          "parent_cohort": {
+            "object_type": "bio.candidate_cohort/4"
+          }
+        },
+        "output_slots": {
+          "candidate-cohort.json": {
+            "object_type": "bio.candidate_cohort/4"
+          },
+          "refolded-complex.cif": {
+            "object_type": "bio.structure/1"
+          }
+        },
+        "parameter_specs": {
+          "mode": {
+            "type": "str",
+            "choices": [
+              "auto",
+              "monomer",
+              "complex"
+            ],
+            "description": "Protenix refolding mode."
+          },
+          "cyclic": {
+            "type": "str",
+            "choices": [
+              "inherit",
+              "true",
+              "false"
+            ],
+            "description": "Covalent cyclic bond override."
+          },
+          "binder_chain": {
+            "type": "str",
+            "description": "Binder chain ID (empty = auto)."
+          },
+          "parent_member_id": {
+            "type": "str",
+            "description": "Optional parent cohort member identifier."
+          },
+          "seeds": {
+            "type": "str",
+            "description": "Comma-separated list of non-negative integer seeds."
+          },
+          "cycle": {
+            "type": "int",
+            "min": 1,
+            "description": "Number of Protenix recycling cycles (>= 1)."
+          },
+          "step": {
+            "type": "int",
+            "min": 1,
+            "description": "Number of diffusion denoising steps (>= 1)."
+          },
+          "samples": {
+            "type": "int",
+            "min": 1,
+            "description": "Number of diffusion samples per seed (>= 1)."
+          },
+          "hotspot_contact_cutoff": {
+            "type": "float",
+            "min": 0.0,
+            "description": "Heavy-atom hotspot contact cutoff (A, > 0)."
+          },
+          "forbidden_clearance_angstrom": {
+            "type": "float",
+            "description": "Forbidden residue clearance (A, > 0) or -1.0 to inherit."
+          }
+        }
+      }
+    }
+  }
+}

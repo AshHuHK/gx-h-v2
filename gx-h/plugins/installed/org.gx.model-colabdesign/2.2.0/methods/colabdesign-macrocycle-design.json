@@ -1,0 +1,436 @@
+{
+  "entry_script": "job-scripts/colabdesign_macrocycle_design_v3.py",
+  "manifest": {
+    "capability_id": "colabdesign-macrocycle-design",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "colabdesign",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--structure",
+        "{in.structure}",
+        "--target-spec",
+        "{in.target_spec}",
+        "--data-dir",
+        "{data.0}",
+        "--protocol",
+        "{param.protocol}",
+        "--design-mode",
+        "{param.design_mode}",
+        "--use-multimer",
+        "{param.use_multimer}",
+        "--target-chain={param.target_chain}",
+        "--binder-chain={param.binder_chain}",
+        "--ring-length",
+        "{param.ring_length}",
+        "--hotspots={param.hotspots}",
+        "--linear-priming-iters",
+        "{param.linear_priming_iters}",
+        "--soft-iters",
+        "{param.soft_iters}",
+        "--temp-iters",
+        "{param.temp_iters}",
+        "--hard-iters",
+        "{param.hard_iters}",
+        "--num-recycles",
+        "{param.num_recycles}",
+        "--num-models",
+        "{param.num_models}",
+        "--seed",
+        "{param.seed}",
+        "--rm-aa={param.rm_aa}",
+        "--out",
+        "{out.dir}"
+      ],
+      "launch_env": {
+        "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
+        "TF_CPP_MIN_LOG_LEVEL": "2",
+        "MPLBACKEND": "Agg",
+        "NUMPY_MADVISE_HUGEPAGE": "0"
+      }
+    },
+    "parameter_defaults": {
+      "protocol": "cyclic_binder_hallucination",
+      "design_mode": "pssm_semigreedy",
+      "use_multimer": "true",
+      "target_chain": "",
+      "binder_chain": "",
+      "ring_length": 12,
+      "hotspots": "",
+      "linear_priming_iters": 0,
+      "soft_iters": 50,
+      "temp_iters": 20,
+      "hard_iters": 16,
+      "num_recycles": 3,
+      "num_models": 2,
+      "seed": 0,
+      "rm_aa": "C"
+    },
+    "method_card": {
+      "family": "macrocycle_backbone_generation",
+      "objective": "Design canonical L-amino-acid head-to-tail cyclic macrocycles via ColabDesign / AfCycDesign AF2 cyclic-offset backpropagation, backed by unified gx_bio_entity + Gemmi and verified by org.gx.bio-verifier@2.0.0.",
+      "mechanism": "Uses gx_bio_entity.prepare_design_target for Gemmi-native target prep and hotspot crosswalk, runs ColabDesign 1.1.3 strictly offline with cyclic offset strictly on binder slice [T:, T:], writes best-design.cif + best-design.pdb via Gemmi under a single evaluation_id, and embeds weight_family provenance so downstream AF2 refolding enforces cross-weight holdout.",
+      "estimator": "Emits strict gx.candidate_cohort/4 (binder_mean_plddt, iptm, mean_ipae_angstrom, closure_bond_length_angstrom, receptor_mutation_count), best-design.cif, best-design.pdb, design-report.json, and sequences.fasta.",
+      "training_data_lineage": "All 10 official DeepMind AlphaFold 2.3.2 weights verified by SHA-256 and byte length offline under science-weights/af2/params.",
+      "applicable_domain": {
+        "structure": {
+          "accepts": "Target receptor PDB/mmCIF or target-macrocycle complex / cyclic monomer.",
+          "randomness": {
+            "mode": "seeded",
+            "seed_parameter": "seed"
+          }
+        },
+        "target_spec": {
+          "accepts": "Governed gx.target_spec/1|2 with screening.decision='permitted'."
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.model-colabdesign/2.2.0/job-scripts/colabdesign_macrocycle_design_v3.py",
+      "sha256": "04aa27ed0c7059d89c5c2c2850d2313adc6eee6191763248a608a0571d0aafd2"
+    },
+    "licence": "GX release source. ColabDesign (MIT), AlphaFold 2.3.2 (Apache-2.0), AF2 parameters (CC BY 4.0).",
+    "licence_basis": "Used strictly offline on local SSD weights.",
+    "resources": {
+      "cpu_threads": 4,
+      "wall_seconds": 1800,
+      "memory_mib": 32768,
+      "gpu": {
+        "scope": "generative_protein_design",
+        "memory_mib": 16384
+      }
+    },
+    "weights": [
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_1_ptm.npz",
+        "sha256": "5e564f79af5bcd54ccef6e2a6bb0ff01015d01650ebc41d4575e35f0de9ecc84",
+        "bytes": 373103340,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_1_ptm."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_2_ptm.npz",
+        "sha256": "23645d9a82c4af2ed54cd48a7b3c1c2575dc6aa9fe931adb4d7203ca5f0dc398",
+        "bytes": 373103340,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_2_ptm."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_3_ptm.npz",
+        "sha256": "b53a724294cdd46a45d530b306bced8e429ffee74a4f9a2a897551b30966c415",
+        "bytes": 371746284,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_3_ptm."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_4_ptm.npz",
+        "sha256": "07d0e285ad1406ce3d91a2f6633a8ce9ee99155a53d24ee7783f8fd1e89f5d3a",
+        "bytes": 371746284,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_4_ptm."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_5_ptm.npz",
+        "sha256": "2f8d0bd193e7d6e837958ba92acdc3f02b23b61bf841fa043fc076ee0e1996a5",
+        "bytes": 371746284,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_5_ptm."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_1_multimer_v3.npz",
+        "sha256": "611da8fc7478928f68de12e8b226260ef1f4ce62bcc29b008572e52f4f212959",
+        "bytes": 373043148,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_1_multimer_v3."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_2_multimer_v3.npz",
+        "sha256": "51362b0844382ae0f5720c59b81dd13a43eea40fbf9995dd2573bdab88865378",
+        "bytes": 373043148,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_2_multimer_v3."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_3_multimer_v3.npz",
+        "sha256": "46d9bcad288edc7ad5a6362ee8e5f84307a69712e00e6c36b1ef9daf96ebc9ce",
+        "bytes": 373043148,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_3_multimer_v3."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_4_multimer_v3.npz",
+        "sha256": "59bdabd2d69c07fe26b37882d544acbd1b9f89f196828f4220da49e0610b572c",
+        "bytes": 373043148,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_4_multimer_v3."
+      },
+      {
+        "path": "{harness}/var/science-weights/af2/params/params_model_5_multimer_v3.npz",
+        "sha256": "917742be5a105d6b80f13f1f13f20459f27ec3fdcd34ea088b359f4502d6177f",
+        "bytes": 373043148,
+        "load_mode": "NATIVE_FORMAT",
+        "upstream_digest": "Observed SHA-256 of local AF2 model_5_multimer_v3."
+      }
+    ],
+    "required_data": [
+      "{harness}/var/science-weights/af2"
+    ],
+    "outputs": [
+      {
+        "name": "candidate-cohort.json",
+        "kind": "file:gx_candidate_cohort",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ],
+        "metric_specs": {
+          "binder_mean_plddt": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/0/value",
+            "unit": "1",
+            "places": 2,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "iptm": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/1/value",
+            "unit": "1",
+            "places": 4,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "mean_ipae_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/2/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "closure_bond_length_angstrom": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/scores/3/value",
+            "unit": "angstrom",
+            "places": 3,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          },
+          "receptor_mutation_count": {
+            "reader": "json/1",
+            "op": "decimal/1",
+            "pointer": "/candidates/0/raw_measurements/receptor_mutation_count",
+            "unit": "1",
+            "places": 0,
+            "scope": {
+              "cohort": "/cohort_id",
+              "target": "/target_id",
+              "capability": "/produced_by/capability"
+            }
+          }
+        }
+      },
+      {
+        "name": "best-design.cif",
+        "kind": "file:mmcif_structure",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "best-design.pdb",
+        "kind": "file:pdb_structure",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "design-report.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "sequences.fasta",
+        "kind": "file:fasta",
+        "required": true,
+        "nature": "model_prediction",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      },
+      {
+        "name": "upstream-run.log",
+        "kind": "file:upstream_log",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "structure",
+          "target_spec"
+        ]
+      }
+    ],
+    "limitations": "Canonical L-AA head-to-tail macrocycle generation via AF2 cyclic offset backpropagation. Because sequences are optimized through AF2 gradients, downstream validation requires held-out AF2 weights plus at least one non-AF2 orthogonal refolder.",
+    "applicable_domain": {
+      "gx.method_contract/1": {
+        "verifier": {
+          "id": "org.gx.bio.structure_verifier/2",
+          "digest": "5ba25ac6f9f8627b4d348237715987cb2d77d82929eff55420600f2afe6cce42"
+        },
+        "runtime_dependencies": {
+          "requirements": {
+            "gemmi": ">=0.6.5",
+            "gx-bio-entity": ">=1.0.0",
+            "numpy": "*"
+          },
+          "content_digest_packages": [
+            "gx-bio-entity"
+          ]
+        },
+        "input_slots": {
+          "structure": {
+            "object_type": "bio.structure/1"
+          },
+          "target_spec": {
+            "object_type": "bio.target_spec/1"
+          }
+        },
+        "output_slots": {
+          "candidate-cohort.json": {
+            "object_type": "bio.candidate_cohort/4"
+          },
+          "best-design.cif": {
+            "object_type": "bio.structure/1"
+          },
+          "best-design.pdb": {
+            "object_type": "bio.structure/1"
+          }
+        },
+        "parameter_specs": {
+          "protocol": {
+            "type": "str",
+            "choices": [
+              "cyclic_binder_hallucination",
+              "cyclic_monomer_hallucination",
+              "cyclic_fixbb_redesign"
+            ],
+            "description": "ColabDesign / AfCycDesign cyclic design protocol."
+          },
+          "design_mode": {
+            "type": "str",
+            "choices": [
+              "pssm_semigreedy",
+              "3stage"
+            ],
+            "description": "Optimization schedule for cyclic backpropagation."
+          },
+          "use_multimer": {
+            "type": "str",
+            "choices": [
+              "true",
+              "false"
+            ],
+            "description": "Use AF2-Multimer weights ('true') or AF2-PTM template weights ('false')."
+          },
+          "target_chain": {
+            "type": "str",
+            "description": "Target receptor chain ID (empty = infer from target_spec)."
+          },
+          "binder_chain": {
+            "type": "str",
+            "description": "Binder chain ID for fixbb redesign (empty = auto)."
+          },
+          "ring_length": {
+            "type": "int",
+            "min": 3,
+            "description": "Macrocycle residue length (>= 3)."
+          },
+          "hotspots": {
+            "type": "str",
+            "description": "Comma-separated hotspot residues (empty = inherit from target_spec)."
+          },
+          "linear_priming_iters": {
+            "type": "int",
+            "min": 0,
+            "description": "Linear priming iterations before cyclic offset (>= 0)."
+          },
+          "soft_iters": {
+            "type": "int",
+            "min": 0,
+            "description": "Soft sequence-logits iterations (>= 0)."
+          },
+          "temp_iters": {
+            "type": "int",
+            "min": 0,
+            "description": "Temperature-annealing iterations (>= 0)."
+          },
+          "hard_iters": {
+            "type": "int",
+            "min": 0,
+            "description": "Hard discrete-sequence iterations (>= 0)."
+          },
+          "num_recycles": {
+            "type": "int",
+            "min": 0,
+            "description": "Number of AF2 recycling iterations (>= 0)."
+          },
+          "num_models": {
+            "type": "int",
+            "min": 1,
+            "max": 5,
+            "description": "AF2 models in [1, 5] (<= 2 for binder hallucination with use_multimer='false')."
+          },
+          "seed": {
+            "type": "int",
+            "min": 0,
+            "description": "Non-negative random seed."
+          },
+          "rm_aa": {
+            "type": "str",
+            "description": "Single-letter amino acids excluded from sequence optimization."
+          }
+        }
+      },
+      "gx.science_handoff/1": {
+        "port_purposes": {
+          "structure": "general_downstream",
+          "target_spec": "audit_readonly",
+          "default": "general_downstream"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,80 @@
+{
+  "manifest": {
+    "capability_id": "meter-energy-balance",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "{in.telemetry_series}",
+        "{in.meter_spec}",
+        "{out.dir}"
+      ]
+    },
+    "weights": [],
+    "required_data": [],
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 60,
+      "memory_mib": 256
+    },
+    "outputs": [
+      {
+        "name": "balance.json",
+        "kind": "file:json_report",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "telemetry_series",
+          "meter_spec"
+        ]
+      }
+    ],
+    "method_card": {
+      "family": "meter_energy_conservation",
+      "mechanism": "deterministic windowed feeder-to-submeter electrical energy conservation residual audit",
+      "objective": "audit whether complete windowed submeter totals plus site- and window-attributed losses conserve main feeder energy within tolerance",
+      "estimator": "deterministic_balance",
+      "training_data_lineage": "none (physical conservation law)",
+      "applicable_domain": {
+        "randomness": {
+          "mode": "deterministic"
+        }
+      }
+    },
+    "applicable_domain": {
+      "gx.method_contract/1": {
+        "input_slots": {
+          "telemetry_series": {
+            "object_type": "meter.time_series/1"
+          },
+          "meter_spec": {
+            "object_type": "meter.spec/1"
+          }
+        },
+        "output_slots": {
+          "balance.json": {
+            "object_type": "meter.balance_report/1"
+          }
+        },
+        "verifier": {
+          "id": "org.gx.meter_energy.conservation_verifier/2",
+          "digest": "32e0d9a72fe76f2dc85fe53828f3f726cc64f11fffdbe6691c23c05170253b63"
+        },
+        "parameter_specs": {}
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.meter-energy-audit/1.2.1/scripts/evaluate_balance.py",
+      "sha256": "9d591c9c514529ca58495073417c0d5aec7f0535f969ee09cab074050862aa4b"
+    },
+    "licence": "MIT",
+    "licence_basis": "bundled domain plugin",
+    "limitations": "Requires matching explicit units, aligned tz-aware time windows, complete 3-way channel coverage, and site+window-attributed reported_loss_kwh; legacy windowless fixtures degrade honestly to unassessable_missing_window."
+  },
+  "entry_script": "scripts/evaluate_balance.py"
+}

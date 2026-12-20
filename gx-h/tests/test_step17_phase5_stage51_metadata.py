@@ -43,6 +43,7 @@ from gx_core.p0 import (
 )
 
 PHASE5_BASE_COMMIT = "391abc303bba8e6e055463fe0fe87fce3aa29788"
+PHASE5_FINAL_COMMIT = "11888d67f83f0f3898d583f03927420c80357cd0"
 PHASE5_FROZEN_PATHS = (
     "gx-h/contracts",
     "gx-h/contracts/db_schema.sql",
@@ -345,7 +346,7 @@ class Step17Phase5Stage51Tests(unittest.TestCase):
         self.assertFalse(v623_exposure._is_json_read_view({"schema": "gx.artifact.text/1"}))
         self.assertFalse(v623_exposure._is_json_read_view({"schema": ""}))
 
-        # 2) All 5 Phase 5 frozen paths exist at 391abc30 and working tree AND have 0 B diff vs 391abc30
+        # 2) All 5 Phase 5 frozen paths existed at 391abc30 and had 0 B diff across closed Phase 5 (391abc30..11888d67)
         for fpath in PHASE5_FROZEN_PATHS:
             self.assertTrue((REPO_ROOT / fpath).exists(), f"Phase 5 frozen path missing: {fpath}")
             listed = subprocess.check_output(
@@ -353,9 +354,9 @@ class Step17Phase5Stage51Tests(unittest.TestCase):
             ).strip()
             self.assertTrue(listed, f"Phase 5 frozen path missing at {PHASE5_BASE_COMMIT}: {fpath}")
             rc = subprocess.run(
-                ["git", "-C", str(REPO_ROOT), "diff", "--exit-code", PHASE5_BASE_COMMIT, "--", fpath]
+                ["git", "-C", str(REPO_ROOT), "diff", "--exit-code", PHASE5_BASE_COMMIT, PHASE5_FINAL_COMMIT, "--", fpath]
             ).returncode
-            self.assertEqual(rc, 0, f"Phase 5 frozen path modified: {fpath}")
+            self.assertEqual(rc, 0, f"Phase 5 frozen path modified in closed Phase 5: {fpath}")
 
         # 3) Zero .pyc inside gx-h/plugins/
         self.assertEqual(list((HARNESS_ROOT / "plugins").rglob("*.pyc")), [])

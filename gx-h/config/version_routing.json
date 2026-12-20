@@ -577,58 +577,63 @@
       ]
     },
     "derive-record-coverage": {
-      "candidate_newer_version": "derive-record-coverage@3",
-      "default_when_flag_off": "derive-record-coverage@2",
+      "candidate_newer_version": "derive-record-coverage@4",
+      "default_when_flag_off": "derive-record-coverage@3",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "Declarative parameter_specs (5 defaults + required source_quote) paired with run-record-coverage@2; @2/@1 preserved for historical replay.",
+      "verification_summary": "Typed records.coverage_spec/1 output contract with build-derived slot mapping and declarative parameter_specs; @3/@2 preserved for replay.",
       "verified_versions": [
+        "derive-record-coverage@4",
         "derive-record-coverage@3",
         "derive-record-coverage@2"
       ]
     },
     "run-record-coverage": {
-      "candidate_newer_version": "run-record-coverage@2",
-      "default_when_flag_off": "run-record-coverage@1",
+      "candidate_newer_version": "run-record-coverage@3",
+      "default_when_flag_off": "run-record-coverage@2",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "Declarative parameter_specs:{} record-coverage execution engine consuming derive-record-coverage@3 specs; @1 preserved for historical replay.",
+      "verification_summary": "Typed records.coverage_spec/1 spec slot with build-derived ordered_input_roles (deleted regex argv parser) and declarative parameter_specs:{}; @2/@1 preserved.",
       "verified_versions": [
+        "run-record-coverage@3",
         "run-record-coverage@2",
         "run-record-coverage@1"
       ]
     },
     "literature-query": {
-      "candidate_newer_version": "literature-query@3",
-      "default_when_flag_off": "literature-query@2",
+      "candidate_newer_version": "literature-query@4",
+      "default_when_flag_off": "literature-query@3",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
       "verification_summary": "Declarative parameter_specs (required query) for zero-input public literature discovery; @2/@1 preserved for historical replay.",
       "verified_versions": [
+        "literature-query@4",
         "literature-query@3",
         "literature-query@2",
         "literature-query@1"
       ]
     },
     "literature-page": {
-      "candidate_newer_version": "literature-page@3",
-      "default_when_flag_off": "literature-page@2",
+      "candidate_newer_version": "literature-page@4",
+      "default_when_flag_off": "literature-page@3",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
       "verification_summary": "Declarative parameter_specs (required action in [next, replay]) for verified search-snapshot continuation and offline replay.",
       "verified_versions": [
+        "literature-page@4",
         "literature-page@3",
         "literature-page@2",
         "literature-page@1"
       ]
     },
     "literature-original": {
-      "candidate_newer_version": "literature-original@3",
-      "default_when_flag_off": "literature-original@2",
+      "candidate_newer_version": "literature-original@4",
+      "default_when_flag_off": "literature-original@3",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
       "verification_summary": "Declarative parameter_specs (required pmcid) for open JATS acquisition with family-level physical receipt matching.",
       "verified_versions": [
+        "literature-original@4",
         "literature-original@3",
         "literature-original@2",
         "literature-original@1"

@@ -67,11 +67,11 @@ STAGE_4A1_FAMILIES = (
     # (family, expected_head, fallback_ver, narrow_scope, is_parameterized)
     ("meter-telemetry-ingest", "meter-telemetry-ingest@2", "meter-telemetry-ingest@1", {"meter-telemetry-ingest@1"}, False),
     ("meter-energy-balance", "meter-energy-balance@2", "meter-energy-balance@1", {"meter-energy-balance@1"}, False),
-    ("derive-record-coverage", "derive-record-coverage@3", "derive-record-coverage@2", {"derive-record-coverage@2"}, True),
-    ("run-record-coverage", "run-record-coverage@2", "run-record-coverage@1", {"run-record-coverage@1"}, False),
-    ("literature-query", "literature-query@3", "literature-query@2", {"literature-query@2", "literature-query@1"}, True),
-    ("literature-page", "literature-page@3", "literature-page@2", {"literature-page@2", "literature-page@1"}, True),
-    ("literature-original", "literature-original@3", "literature-original@2", {"literature-original@2", "literature-original@1"}, True),
+    ("derive-record-coverage", "derive-record-coverage@4", "derive-record-coverage@3", {"derive-record-coverage@3", "derive-record-coverage@2"}, True),
+    ("run-record-coverage", "run-record-coverage@3", "run-record-coverage@2", {"run-record-coverage@2", "run-record-coverage@1"}, False),
+    ("literature-query", "literature-query@4", "literature-query@3", {"literature-query@3", "literature-query@2", "literature-query@1"}, True),
+    ("literature-page", "literature-page@4", "literature-page@3", {"literature-page@3", "literature-page@2", "literature-page@1"}, True),
+    ("literature-original", "literature-original@4", "literature-original@3", {"literature-original@3", "literature-original@2", "literature-original@1"}, True),
 )
 
 
@@ -441,14 +441,14 @@ class Step16Phase4AdoptionTests(unittest.TestCase):
                     (s.run_id,),
                 ).fetchall()
                 self.assertEqual([(r[0], r[1], r[2]) for r in rc_jobs], [
-                    ("derive-record-coverage", "3", "SUCCEEDED"),
-                    ("run-record-coverage", "2", "SUCCEEDED"),
+                    ("derive-record-coverage", "4", "SUCCEEDED"),
+                    ("run-record-coverage", "3", "SUCCEEDED"),
                 ])
                 r2_node = dec_rc["aliases"]["local:r2"]
                 cov_ref = s.conn.execute("SELECT result_ref FROM v6_nodes WHERE run_id=? AND node_id=?", (s.run_id, r2_node)).fetchone()[0]
                 from gx_core.artifacts.service import ArtifactService
                 cov_doc = ArtifactService(s.conn).read_json(cov_ref)
-                self.assertEqual(cov_doc["execution_capability"], "run-record-coverage@2")
+                self.assertEqual(cov_doc["execution_capability"], "run-record-coverage@3")
                 self.assertEqual((cov_doc["numerator"], cov_doc["denominator"]), (2, 4))
 
                 lead = s.next_actor("run")

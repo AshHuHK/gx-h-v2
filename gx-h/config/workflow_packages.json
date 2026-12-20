@@ -457,10 +457,6 @@
       "sha256": "0ca5f952f62a43000183b0a7282964a55180bce738628f881a2e2949f1e9bd0a"
     },
     {
-      "path": "org.gx.meter-energy-audit/1.2.0",
-      "sha256": "0c80f744f0581f55e994191d7e770a67218c5845c90b5276182d1005bd098a4e"
-    },
-    {
       "path": "org.gx.bio-verifier/3.0.0",
       "sha256": "77ed9de0d8d6ddfa7c1c430c8766f2954623798932fa5a3e2b7ab7f013a7f9e9"
     },
@@ -531,6 +527,18 @@
     {
       "path": "org.gx.macrocycle-rfpeptides/1.3.0",
       "sha256": "698fbfd2a662bf5c2aa8faac160da8daab941f378508956f234d981da21fd6a9"
+    },
+    {
+      "path": "org.gx.record-method-builder/1.3.0",
+      "sha256": "c0cc5d98e1a4755f71473585d429465a91de017eae6f1515639391c7cb924700"
+    },
+    {
+      "path": "org.gx.publication-discovery/1.3.0",
+      "sha256": "56f979fa0be10d58171773b6a4350ba3d43d5935cfb0e7d7b9cfdc76cebc5215"
+    },
+    {
+      "path": "org.gx.meter-energy-audit/1.2.1",
+      "sha256": "8b82e65d6354cbd68041958104886b33b977286f7df318e1060fc4d0279241ba"
     }
   ],
   "archived_methods": {
@@ -908,6 +916,10 @@
     {
       "path": "org.gx.yeast-enzyme-evidence/1.0.1",
       "sha256": "339353651824251a87d12821b08b664b70745e10c6e0dd4190c0492b05c6a01a"
+    },
+    {
+      "path": "org.gx.meter-energy-audit/1.2.0",
+      "sha256": "0c80f744f0581f55e994191d7e770a67218c5845c90b5276182d1005bd098a4e"
     }
   ],
   "packages": [
@@ -1025,6 +1037,11 @@
         "literature-query@3",
         "literature-original@3",
         "literature-page@3"
+      ],
+      "org.gx.publication-discovery@1.3.0": [
+        "literature-query@4",
+        "literature-original@4",
+        "literature-page@4"
       ]
     },
     "public_databases": {
@@ -1070,6 +1087,10 @@
       "org.gx.record-method-builder@1.2.0": [
         "derive-record-coverage@3",
         "run-record-coverage@2"
+      ],
+      "org.gx.record-method-builder@1.3.0": [
+        "derive-record-coverage@4",
+        "run-record-coverage@3"
       ]
     },
     "archived_structure": {
@@ -1473,7 +1494,7 @@
         "meter-telemetry-ingest@2",
         "meter-energy-balance@2"
       ],
-      "org.gx.meter-energy-audit@1.2.0": [
+      "org.gx.meter-energy-audit@1.2.1": [
         "meter-telemetry-ingest@3",
         "meter-energy-balance@3"
       ]
@@ -1503,7 +1524,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "cb3c556d121f5b36135ab617dcc7a78b8bdbf5d43497281f767c8370469fb4d2",
-    "sha256": "b085f7ed067adfc57dfe7e5ed6f2cea754161bb61d3b388d6bc7e43d05c5921f"
+    "invalidation_key": "54fe36d7114972d811c799ea679ef664558890b510915e2cf68b27853c94e20b",
+    "sha256": "5fbb192ef1038413c18bd534c488e5c5428b3be91e4b23ead987edf1842ff1d4"
   }
 }

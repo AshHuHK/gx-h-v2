@@ -46,6 +46,7 @@ from gx_core.persistence import records, store
 
 PHASE5_BASE_COMMIT = "391abc303bba8e6e055463fe0fe87fce3aa29788"
 STAGE53_COMMIT = "091e52f9b41b0ab8b2c525b753b7d48578a9f369"
+PHASE5_FINAL_COMMIT = "11888d67f83f0f3898d583f03927420c80357cd0"
 PHASE5_FROZEN_PATHS = (
     "gx-h/contracts",
     "gx-h/contracts/db_schema.sql",
@@ -56,7 +57,7 @@ PHASE5_FROZEN_PATHS = (
 METER_READER_PATHS = (
     HARNESS_ROOT / "gx_libs/gx_meter_entity/meter_object.py",
     HARNESS_ROOT / "plugins/installed/org.gx.meter-energy-verifier/1.1.0/meter_object.py",
-    HARNESS_ROOT / "plugins/installed/org.gx.meter-energy-audit/1.2.0/scripts/meter_object.py",
+    HARNESS_ROOT / "plugins/installed/org.gx.meter-energy-audit/1.2.1/scripts/meter_object.py",
 )
 LEGACY_UNTOUCHED_PATHS = (
     "gx-h/plugins/installed/org.gx.meter-energy-audit/1.0.0",
@@ -100,7 +101,7 @@ def _complete_positive_spec(site: str = "site-P", day: str = "2026-12-01", loss:
 
 def _run_meter_pair(root: Path, raw_doc: dict, spec_doc: dict, *, version: int = 3, run_tag: str = "m"):
     """Run real ingest@V -> balance@V via ResearchStudy and return (ingest_out, balance_out, receipt)."""
-    pkg = f"org.gx.meter-energy-audit@1.{version - 1}.0"
+    pkg = "org.gx.meter-energy-audit@1.2.1" if version == 3 else f"org.gx.meter-energy-audit@1.{version - 1}.0"
     ingest_cap = f"meter-telemetry-ingest@{version}"
     bal_cap = f"meter-energy-balance@{version}"
     f_raw = _write_json(root / f"{run_tag}_raw.json", raw_doc)
@@ -171,13 +172,13 @@ def _run_meter_pair(root: Path, raw_doc: dict, spec_doc: dict, *, version: int =
 
 class Step17Phase5Stage54DomainsTests(unittest.TestCase):
     def test_01_stage54_zero_core_diff_reader_integrity_and_boundary(self):
-        # 1) Closed-interval Stage 5.4 gx_core diff == 0 B
+        # 1) Closed-interval Stage 5.4 gx_core diff == 0 B (091e52f9..11888d67)
         core_diff = subprocess.check_output(
-            ["git", "-C", str(REPO_ROOT), "diff", STAGE53_COMMIT, "--", "gx-h/gx_core"], text=True
+            ["git", "-C", str(REPO_ROOT), "diff", STAGE53_COMMIT, PHASE5_FINAL_COMMIT, "--", "gx-h/gx_core"], text=True
         )
         self.assertEqual(core_diff, "", f"Stage 5.4 MUST NOT modify gx_core:\n{core_diff[:500]}")
 
-        # 2) All 5 Phase 5 frozen paths exist & have 0 B diff vs 391abc30
+        # 2) All 5 Phase 5 frozen paths exist & had 0 B diff across closed Phase 5 (391abc30..11888d67)
         for fpath in PHASE5_FROZEN_PATHS:
             self.assertTrue((REPO_ROOT / fpath).exists(), f"Missing frozen path: {fpath}")
             listed = subprocess.check_output(
@@ -185,8 +186,8 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
             ).strip()
             self.assertTrue(listed, f"Missing at {PHASE5_BASE_COMMIT}: {fpath}")
             self.assertEqual(
-                subprocess.run(["git", "-C", str(REPO_ROOT), "diff", "--exit-code", PHASE5_BASE_COMMIT, "--", fpath]).returncode,
-                0, f"Frozen path modified: {fpath}",
+                subprocess.run(["git", "-C", str(REPO_ROOT), "diff", "--exit-code", PHASE5_BASE_COMMIT, PHASE5_FINAL_COMMIT, "--", fpath]).returncode,
+                0, f"Frozen path modified in closed Phase 5: {fpath}",
             )
 
         # 3) Legacy @1, @2, and verifier 1.0.0 are 100% byte-untouched vs 391abc30
@@ -216,7 +217,7 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
         # 6) Tamper test: mutating a temp copy of sibling meter_object.py MUST fail both @3 scripts loudly!
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
-            src_scripts = HARNESS_ROOT / "plugins/installed/org.gx.meter-energy-audit/1.2.0/scripts"
+            src_scripts = HARNESS_ROOT / "plugins/installed/org.gx.meter-energy-audit/1.2.1/scripts"
             shutil.copytree(src_scripts, tdir / "scripts")
             (tdir / "scripts/meter_object.py").write_text(reader_src + "\n# tampered\n", encoding="utf-8")
             raw_f = _write_json(tdir / "raw.json", _complete_positive_raw())
@@ -693,7 +694,7 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
                     "research_effort": "quick",
                     "workspace_budget": {"job_submissions": 60, "worker_tasks": 120, "cpu_seconds": 3600,
                                          "api_calls": 120, "tokens": 300000, "gpu_jobs": 0, "gpu_minutes": 0, "wall_hours": 4},
-                    "plugins": ["org.gx.meter-energy-audit@1.2.0"],
+                    "plugins": ["org.gx.meter-energy-audit@1.2.1"],
                     "capabilities": ["meter-telemetry-ingest@3", "meter-energy-balance@3"],
                     "input_files": [
                         {"role": "raw_telemetry", "path": str(f_raw_p), "media_type": "application/json", "object_type": "meter.raw_telemetry/1"},
@@ -843,7 +844,7 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
                 run_key="recipe-run2-site-r",
                 spec_updates={
                     "research_effort": "quick",
-                    "plugins": ["org.gx.meter-energy-audit@1.2.0"],
+                    "plugins": ["org.gx.meter-energy-audit@1.2.1"],
                     "capabilities": ["meter-telemetry-ingest@3", "meter-energy-balance@3"],
                     "input_files": [
                         {"role": "raw_r", "path": str(f_raw_r), "media_type": "application/json", "object_type": "meter.raw_telemetry/1"},
@@ -1080,7 +1081,7 @@ class Step17Phase5Stage54DomainsTests(unittest.TestCase):
             self.assertGreater(ing_big_desc["bytes"], 32_768, f"Expected >32,768 B lossless series, got {ing_big_desc['bytes']}")
             self.assertEqual(rcpt_big["overall_scientific_verdict"], "VERIFIED")
             ingest_manifest = json.loads(
-                (HARNESS_ROOT / "plugins/installed/org.gx.meter-energy-audit/1.2.0/methods/meter-telemetry-ingest.json").read_text(encoding="utf-8")
+                (HARNESS_ROOT / "plugins/installed/org.gx.meter-energy-audit/1.2.1/methods/meter-telemetry-ingest.json").read_text(encoding="utf-8")
             )["manifest"]
             projected = capability_contract.apply_summary_projection(ingest_manifest, ing_big_doc)
             self.assertTrue(projected.get("summary_projected"))

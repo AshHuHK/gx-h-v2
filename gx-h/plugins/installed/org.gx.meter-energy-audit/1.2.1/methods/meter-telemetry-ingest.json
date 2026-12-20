@@ -1,0 +1,103 @@
+{
+  "manifest": {
+    "capability_id": "meter-telemetry-ingest",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "{in.raw_telemetry}",
+        "{out.dir}"
+      ]
+    },
+    "weights": [],
+    "required_data": [],
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 60,
+      "memory_mib": 256
+    },
+    "outputs": [
+      {
+        "name": "telemetry_series.json",
+        "kind": "file:job_output",
+        "required": true,
+        "nature": "observed",
+        "source_roles": [
+          "raw_telemetry"
+        ]
+      }
+    ],
+    "method_card": {
+      "family": "meter_telemetry_ingestion",
+      "mechanism": "deterministic lossless meter time-series normalization with tz-aware window and 3-way channel coverage",
+      "objective": "normalize raw main-feeder and submeter interval readings into a lossless canonical meter.time_series/1 JSON object",
+      "estimator": "deterministic_sum",
+      "training_data_lineage": "none (deterministic telemetry normalization)",
+      "applicable_domain": {
+        "randomness": {
+          "mode": "deterministic"
+        }
+      }
+    },
+    "applicable_domain": {
+      "gx.method_contract/1": {
+        "input_slots": {
+          "raw_telemetry": {
+            "object_type": "meter.raw_telemetry/1"
+          }
+        },
+        "output_slots": {
+          "telemetry_series.json": {
+            "object_type": "meter.time_series/1"
+          }
+        },
+        "parameter_specs": {},
+        "summary_projection": {
+          "match_schema_prefix": "gx.meter_telemetry_series/",
+          "copy_keys": [
+            "schema",
+            "object_type",
+            "site_id",
+            "unit",
+            "unit_explicit",
+            "window",
+            "has_explicit_window",
+            "window_valid",
+            "cadence_minutes",
+            "cadence_valid",
+            "expected_interval_count",
+            "missing_interval_timestamps",
+            "incomplete_interval_coverage",
+            "expected_channels",
+            "interval_count",
+            "timestamps_monotonic",
+            "duplicate_timestamps",
+            "all_timestamps_tz_aware",
+            "intervals_out_of_window_count",
+            "sensor_dropout",
+            "incomplete_channel_coverage",
+            "main_meter_kwh",
+            "submeter_kwh_by_id",
+            "reported_loss_kwh"
+          ],
+          "static_fields": {
+            "summary_projected": true
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.meter-energy-audit/1.2.1/scripts/ingest_telemetry.py",
+      "sha256": "313e9cb223604b6d6104ea6d0594c390facf9b91c466b25d597e90a23825a9f5"
+    },
+    "licence": "MIT",
+    "licence_basis": "bundled domain plugin",
+    "limitations": "Lossless interval normalization preserving units, tz-aware window metadata, and 3-way channel coverage (missing key vs explicit null vs true zero); does not perform conservation or loss attribution."
+  },
+  "entry_script": "scripts/ingest_telemetry.py"
+}

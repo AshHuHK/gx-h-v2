@@ -1,0 +1,58 @@
+{
+  "schema": "gx.plugin_catalog_taxonomy/1",
+  "methods": {
+    "meter-telemetry-ingest@3": {
+      "plugin_category": "small_module",
+      "views": [
+        "data_processing"
+      ],
+      "resource_form": "data_processing",
+      "implementation_mode": "deterministic_timeseries",
+      "taxonomy_paths": [
+        {
+          "domain": "energy_systems",
+          "domain_zh": "能源系统",
+          "activity": "telemetry_ingestion",
+          "activity_zh": "电表时序归整",
+          "task": "meter_timeseries_normalization",
+          "task_zh": "电表时序无损清洗与对象化"
+        }
+      ],
+      "object_tags": [
+        "meter_telemetry",
+        "energy_timeseries",
+        "meter.raw_telemetry/1",
+        "meter.time_series/1",
+        "电表时序",
+        "电量"
+      ]
+    },
+    "meter-energy-balance@3": {
+      "plugin_category": "method_model",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_conservation_audit",
+      "taxonomy_paths": [
+        {
+          "domain": "energy_systems",
+          "domain_zh": "能源系统",
+          "activity": "conservation_audit",
+          "activity_zh": "电量守恒审计",
+          "task": "submeter_energy_balance_verification",
+          "task_zh": "带时间窗主分表电量守恒核查"
+        }
+      ],
+      "object_tags": [
+        "meter_telemetry",
+        "energy_conservation",
+        "meter.time_series/1",
+        "meter.spec/1",
+        "meter.balance_report/1",
+        "电量守恒",
+        "能源审计"
+      ]
+    }
+  }
+}

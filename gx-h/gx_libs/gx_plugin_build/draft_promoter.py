@@ -462,16 +462,64 @@ def promote_draft(
     plug_id = plugin_id or f"org.gx.promoted.{slug}"
     out = _check_safe_out_dir(out_dir, (draft_file,))
 
+    roles = [
+        (s["roles"][0] if len(s.get("roles") or ()) == 1 else f"input_{idx}")
+        for idx, s in enumerate(verified_draft["declared_input_slots"])
+    ]
+    role_placeholders = {r: f"<AUTHOR_SUPPLY_{r.upper()}_FILE>" for r in roles}
     controls_todo = {
         "schema": CONTROLS_TODO_SCHEMA,
         "known_answer_status": "AUTHOR_REQUIRED",
         "source_output_excluded": True,
         "draft_sha256": verified_draft["draft_sha256"],
         "required_controls": [
-            "Supply at least one independent positive numerical/structural fixture with externally derived known answers (NEVER reuse prior transform output).",
-            "Supply at least one negative/out-of-scope fixture verifying honest non-zero exit or refusal.",
-            "Run `gx-p0 plugin compile <spec.py> --out <pkg>` and `gx-p0 plugin admit <pkg> --sha256 <sha> --fixtures <fixtures.json>` after author review.",
+            "Supply at least one independent `positive` control AND one independent `negative` control (both MUST exit 0 and write JSON `output` checked by numerical `checks` with externally derived known answers; NEVER reuse prior transform output).",
+            "Optionally supply an `error` control verifying non-zero exit with `expected_error.stderr_contains` (do NOT include `output` or `checks` on `error` cases, and do NOT substitute `error` for the required `negative` numerical control).",
+            "Run `gx-p0 plugin compile <spec.py> --out <pkg>` and `gx-p0 plugin admit <pkg> --sha256 <sha> --fixtures <fixtures.json>` after filling independent paths and expected values.",
         ],
+        "fixtures_template": {
+            "schema": "gx.plugin-fixtures/1",
+            "capability": f"{cap_id}@1",
+            "cases": [
+                {
+                    "id": "positive_ref",
+                    "control": "positive",
+                    "inputs": dict(role_placeholders),
+                    "parameters": {},
+                    "output": verified_draft["output_filename"],
+                    "checks": [
+                        {
+                            "pointer": "/<AUTHOR_JSON_POINTER>",
+                            "expected": "<AUTHOR_INDEPENDENT_NUMBER>",
+                            "abs_tol": 0.0,
+                        }
+                    ],
+                },
+                {
+                    "id": "negative_ref",
+                    "control": "negative",
+                    "inputs": dict(role_placeholders),
+                    "parameters": {},
+                    "output": verified_draft["output_filename"],
+                    "checks": [
+                        {
+                            "pointer": "/<AUTHOR_JSON_POINTER>",
+                            "expected": "<AUTHOR_INDEPENDENT_NUMBER>",
+                            "abs_tol": 0.0,
+                        }
+                    ],
+                },
+                {
+                    "id": "malformed_error_optional",
+                    "control": "error",
+                    "inputs": dict(role_placeholders),
+                    "parameters": {},
+                    "expected_error": {
+                        "stderr_contains": "<AUTHOR_EXPECTED_DIAGNOSTIC>"
+                    },
+                },
+            ],
+        },
     }
 
     if audit["clean"]:
@@ -483,7 +531,6 @@ def promote_draft(
             version=version,
             script_rel=f"job-scripts/{script_name}",
         )
-        roles = [s["roles"][0] for s in verified_draft["declared_input_slots"]]
         arg_lines = "\n".join(
             f"    parser.add_argument('--{r.replace('_', '-')}', dest={r!r}, required=True, type=Path)"
             for r in roles

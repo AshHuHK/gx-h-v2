@@ -1,0 +1,88 @@
+{
+  "manifest": {
+    "capability_id": "run-record-coverage",
+    "version": "3",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--cohort",
+        "{in.cohort}",
+        "--evidence",
+        "{in.evidence}",
+        "--spec",
+        "{in.spec}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "weights": [],
+    "required_data": [],
+    "method_card": {
+      "family": "record_coverage_execution",
+      "objective": "Measure what fraction of distinct cohort identifiers have at least one observed evidence value using a same-run calibrated method-spec.json.",
+      "mechanism": "Supply three named inputs: 'cohort' (JSON record file), 'evidence' (JSON record file), and 'spec' (the verified method-spec.json artifact produced by a succeeded derive-record-coverage@4 job in the same run). Executes the fixed operator-admitted CPU set-arithmetic engine with zero site plugin writes.",
+      "estimator": "Distinct cohort IDs after outer whitespace normalization, case-sensitive; all cohort IDs without a located evidence value remain in scope.",
+      "training_data_lineage": "Standard-library deterministic set arithmetic; source SHA-256 and calibration facts carried by the verified method-spec.json artifact."
+    },
+    "applicable_domain": {
+      "gx.method_contract/1": {
+        "parameter_specs": {},
+        "input_slots": {
+          "spec": {
+            "object_type": "records.coverage_spec/1"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.record-method-builder/1.3.0/template/coverage.py",
+      "sha256": "056280cfc88fb32e1ba64aeedd52b7cd9e54f2b0cc14669b149a16801bb41e58"
+    },
+    "licence": "GX release implementation",
+    "licence_basis": "Standard-library set arithmetic implemented in this release.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 15
+    },
+    "outputs": [
+      {
+        "name": "coverage.json",
+        "kind": "file:record_coverage",
+        "required": true,
+        "nature": "analysis",
+        "source_roles": [
+          "cohort",
+          "evidence",
+          "spec"
+        ],
+        "media_type": "application/json",
+        "metric_specs": {
+          "coverage": {
+            "reader": "json/1",
+            "op": "ratio/1",
+            "numerator": "/numerator",
+            "denominator": "/denominator",
+            "unit": "1",
+            "places": 3,
+            "bounds": [
+              0,
+              1
+            ],
+            "scope": {
+              "cohort_sha256": "/cohort_sha256",
+              "evidence_sha256": "/evidence_sha256",
+              "spec_sha256": "/spec_sha256"
+            }
+          }
+        }
+      }
+    ],
+    "limitations": "Coverage of unique matching string identifiers in these supplied record snapshots. Missing evidence or an unmatched identifier is not a negative biological observation. Linking across identifier namespaces requires an explicit mapping upstream. Coverage does not measure annotation quality or independence."
+  },
+  "entry_script": "template/coverage.py"
+}

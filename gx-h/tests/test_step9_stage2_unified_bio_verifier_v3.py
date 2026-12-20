@@ -1074,7 +1074,7 @@ class TestStep9Stage2UnifiedBioVerifierV3(unittest.TestCase):
                 if "gx.method_contract/1" in (m.get("applicable_domain") or {}) and manifest_verifier_decl(m) is None:
                     undeclared.append((f"{m['capability_id']}@{m['version']}", m))
         undeclared.sort(key=lambda x: x[0])
-        self.assertEqual(len(undeclared), 17, [c for c, _ in undeclared])
+        self.assertEqual(len(undeclared), 22, [c for c, _ in undeclared])
 
         # Build representative staged inputs per undeclared method using EACH method's actual declared outputs
         probe_script = r"""

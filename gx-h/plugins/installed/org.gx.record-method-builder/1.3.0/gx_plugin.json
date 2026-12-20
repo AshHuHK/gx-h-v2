@@ -1,0 +1,31 @@
+{
+  "id": "org.gx.record-method-builder",
+  "version": "1.3.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_catalog_terms": "catalog_terms.json",
+    "gx_capability_collections": "cpu_analysis"
+  },
+  "extensions": [
+    {
+      "id": "derive-record-coverage",
+      "contract": "capability",
+      "version": "4"
+    },
+    {
+      "id": "run-record-coverage",
+      "contract": "capability",
+      "version": "3"
+    },
+    {
+      "id": "record-coverage-spec-binding",
+      "contract": "goal_method",
+      "version": "1.3"
+    }
+  ],
+  "description": "Calibrate a typed records.coverage_spec/1 specification artifact and execute it via a fixed CPU engine using build-derived slot positions and declarative parameter_specs."
+}

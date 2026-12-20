@@ -559,6 +559,14 @@
     {
       "path": "org.gx.biophys-filter/1.5.0",
       "sha256": "04b09bf4fbc8eada71fd58113bcc5ca45889b1b7a7e86e275953c7c4cacd0db9"
+    },
+    {
+      "path": "org.gx.model-colabfold/1.3.0",
+      "sha256": "d35ef00b59a998d4fc49e99e4f8d7528537d337b52fd7c41b4d7de18aa594682"
+    },
+    {
+      "path": "org.gx.seq-ligandmpnn/1.1.0",
+      "sha256": "3db9fc18bbd10e3aacdc784ca17bacfa7a526e914f76a295946973ad2a51c40f"
     }
   ],
   "archived_methods": {
@@ -1348,6 +1356,9 @@
       ],
       "org.gx.model-protenix@1.6.0": [
         "protenix-20250630-macrocycle-cofold-eval@7"
+      ],
+      "org.gx.model-colabfold@1.3.0": [
+        "colabfold-af2-fold@4"
       ]
     },
     "enzyme_stability": {
@@ -1384,6 +1395,9 @@
       ],
       "org.gx.enzyme-epistasis@1.8.0": [
         "enzyme-epistasis-review@6"
+      ],
+      "org.gx.seq-ligandmpnn@1.1.0": [
+        "ligandmpnn-enzyme-design@3"
       ]
     },
     "enzyme_activity": {
@@ -1431,6 +1445,9 @@
         "enzyme-catapro@5",
         "enzyme-catpred@5",
         "enzyme-dltkcat@5"
+      ],
+      "org.gx.seq-ligandmpnn@1.1.0": [
+        "ligandmpnn-enzyme-design@3"
       ]
     },
     "trehalase_design": {
@@ -1575,7 +1592,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "2d7c66382ae4b888e7fbf0a75ae7759fbe55d3f0b5574d54b3d609d05e71b540",
-    "sha256": "4cb1ff268807bcb58ebc9fce4050c09066687f9a3bb18a131bf00b587cbbcdf0"
+    "invalidation_key": "43cc0d0c880a919f4ce39ab9fab1c078095111a4c295546e5a1ef141919001d3",
+    "sha256": "ecab15a6c5ccdd01986c7f0681c68e3ea9949b4ca9274ba20880998c693f67bd"
   }
 }

@@ -801,6 +801,7 @@ class TestEnzymeStage2And3Plugins(unittest.TestCase):
                 }
                 holo = version_routing.family_declaration("eval-enzyme-holo")["verified_default"]
                 epistasis = version_routing.family_declaration("enzyme-epistasis-review")["verified_default"]
+                lmpnn = version_routing.family_declaration("ligandmpnn-enzyme-design")["verified_default"]
                 queries_expected = [
                     ("按反应挖酶", "enzyme-atlas-search@1"),
                     ("按反應挖酶", "enzyme-atlas-search@1"),
@@ -808,12 +809,12 @@ class TestEnzymeStage2And3Plugins(unittest.TestCase):
                     ("提取催化三联体基序", "enzyme-catalytic-motif-extract@1"),
                     ("提取催化三聯體基序", "enzyme-catalytic-motif-extract@1"),
                     ("extract catalytic triad motif", "enzyme-catalytic-motif-extract@1"),
-                    ("带配体序列设计", "ligandmpnn-enzyme-design@2"),
-                    ("帶配體序列設計", "ligandmpnn-enzyme-design@2"),
-                    ("ligand-aware sequence design", "ligandmpnn-enzyme-design@2"),
-                    ("从头酶设计", "ligandmpnn-enzyme-design@2"),
-                    ("從頭酶設計", "ligandmpnn-enzyme-design@2"),
-                    ("de novo enzyme design", "ligandmpnn-enzyme-design@2"),
+                    ("带配体序列设计", lmpnn),
+                    ("帶配體序列設計", lmpnn),
+                    ("ligand-aware sequence design", lmpnn),
+                    ("从头酶设计", lmpnn),
+                    ("從頭酶設計", lmpnn),
+                    ("de novo enzyme design", lmpnn),
                     ("酶底物共折叠催化几何", holo),
                     ("酶底物共折疊催化幾何", holo),
                     ("enzyme substrate cofold catalytic geometry", holo),
@@ -844,7 +845,7 @@ class TestEnzymeStage2And3Plugins(unittest.TestCase):
                     "enzyme-panel-build@1", "enzyme-catapro@1", "enzyme-catpred@1", "enzyme-dltkcat@1",
                     "enzyme-sa-mpnn@1", "enzyme-thermompnn@1", "enzyme-mpnn-epistasis@1",
                     "enzyme-epistasis-review@1", "enzyme-atlas-search@1", "enzyme-catalytic-motif-extract@1",
-                    "ligandmpnn-enzyme-design@1", "ligandmpnn-enzyme-design@2",
+                    "ligandmpnn-enzyme-design@1", "ligandmpnn-enzyme-design@2", lmpnn,
                     "eval-enzyme-holo@1", "eval-enzyme-holo@2", holo, epistasis,
                 }
                 for q_text in ("cyclic peptide binder design", "环肽结合剂设计", "protein binder design", "蛋白结合剂设计"):

@@ -87,11 +87,12 @@
     },
     "ligandmpnn-enzyme-design": {
       "default_when_flag_off": "ligandmpnn-enzyme-design@2",
-      "candidate_newer_version": "ligandmpnn-enzyme-design@2",
+      "candidate_newer_version": "ligandmpnn-enzyme-design@3",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "Checks protected chain and fixed-site identity in returned samples and binds the actual input backbone.",
+      "verification_summary": "Replaces cross-edition enzyme_panel_lib parser/writer with native Bio.PDB + PDBIO (100% parity across 17 fixtures), severs org.gx.enzyme-panel@1.0.0 dependency, and adds declarative parameter_specs + bio.* slots.",
       "verified_versions": [
+        "ligandmpnn-enzyme-design@3",
         "ligandmpnn-enzyme-design@2",
         "ligandmpnn-enzyme-design@1"
       ]
@@ -352,12 +353,13 @@
       ]
     },
     "colabfold-af2-fold": {
-      "candidate_newer_version": "colabfold-af2-fold@3",
+      "candidate_newer_version": "colabfold-af2-fold@4",
       "compatibility_confirmed": true,
       "default_when_flag_off": true,
-      "verification_summary": "The diagnostic release retains checked unrelaxed coordinates when requested relaxation fails.",
+      "verification_summary": "Replaces hand-written PDB/mmCIF parsers with Bio.PDB (100% parity across 17 fixtures) and adds declarative parameter_specs + bio.structure/1 output slot.",
       "historical_bindings_preserved": true,
       "verified_versions": [
+        "colabfold-af2-fold@4",
         "colabfold-af2-fold@3"
       ]
     },

@@ -14,7 +14,7 @@ import jsonschema
 
 from gx_core import config
 from gx_core.capabilities import manifest as cap_manifest
-from gx_core.p0 import capability_summary, catalog_index, molecule_adjudication, research
+from gx_core.p0 import capability_summary, catalog_index, molecule_adjudication, research, version_routing
 from gx_core.persistence import store
 
 
@@ -133,17 +133,18 @@ class Wave3MacrocycleOverhaulTests(unittest.TestCase):
                         f"AF2 should outrank {competitor} for {q!r}: {refs[:10]}",
                     )
 
-        # General protein folding queries must put colabfold-af2-fold@3 #1 well ahead of Protenix/AF3
+        # General protein folding queries must put colabfold-af2-fold default #1 well ahead of Protenix/AF3
+        cf_default = version_routing.family_declaration("colabfold-af2-fold")["verified_default"]
         for fq in ("structure prediction fold", "蛋白折叠", "蛋白结构预测", "protein folding"):
             fold_res = catalog_index.query(conn, run_id, brief, {"kind": "method", "query": fq, "limit": 25}, inputs)
             fold_refs = [item["reference"] for item in fold_res.get("items", [])]
-            self.assertTrue(fold_refs and fold_refs[0] == "colabfold-af2-fold@3", f"Query {fq!r} top5={fold_refs[:5]}")
+            self.assertTrue(fold_refs and fold_refs[0] == cf_default, f"Query {fq!r} top5={fold_refs[:5]}")
             for other in ("protenix-20250630-fold-msa@2", "af3-fold@3", "protenix-v2-fold@2"):
                 if other in fold_refs:
                     self.assertLess(
-                        fold_refs.index("colabfold-af2-fold@3"),
+                        fold_refs.index(cf_default),
                         fold_refs.index(other),
-                        f"colabfold-af2-fold@3 should outrank {other} for {fq!r}: {fold_refs[:10]}",
+                        f"{cf_default} should outrank {other} for {fq!r}: {fold_refs[:10]}",
                     )
 
         # Generic MSA queries must put colabfold-mmseqs-search@2 #1 far ahead of slow af3-msa-template-search@3

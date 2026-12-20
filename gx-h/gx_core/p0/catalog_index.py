@@ -2133,6 +2133,12 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             fit = capability_summary.evaluate_material_fit(row, capability_summary.normalize_visible_materials(brief))
             if fit.get("state") != "matched":
                 cov = {**cov, "material_fit": fit}
+        pack_sigs: dict[str, list[dict[str, Any]]] = {}
+        if row["kind"] == "method":
+            from . import python_transform as _pt
+            slot_ots = [*(row.get("input_object_types") or {}).values(), row.get("grouped_item_object_type"),
+                        *((spec.get("output_object_types") or {}).values() if isinstance(spec, dict) else ())]
+            pack_sigs = _pt.pack_signatures_for_namespaces({ot.split(".", 1)[0] for ot in slot_ots if isinstance(ot, str) and "." in ot})
         return {**revision, **facts_view, **extra_meta, **version_facts,
                 "kind": row["kind"], "reference": row["reference"], "spec": spec, "status": row["status"],
                 "execution_granted": row.get("execution_granted", row["status"] == "available"), "provider": row.get("provider"),
@@ -2143,6 +2149,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 **({"dispatch_preview": dispatch_preview} if dispatch_preview is not None else {}),
                 **({"recipe_graph": recipe_graph} if recipe_graph is not None else {}),
                 **({"rsi_hints": rsi_hints} if rsi_hints else {}),
+                **({"domain_pack_signatures": pack_sigs} if pack_sigs else {}),
                 **({"execution_health": observations.get(row["reference"], {"status": "unobserved"})}
                    if row["kind"] == "method" and scope == "run" and row["execution_granted"] else {})}
 

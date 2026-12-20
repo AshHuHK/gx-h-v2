@@ -3046,7 +3046,9 @@ class Roots:
             if binding and binding["task_id"] is not None:
                 from . import python_transform
                 if python_transform.TOOL_NAME in {spec["name"] for spec in self._tools_for(binding)}:
-                    prepared_transform_runtime = python_transform.runtime_hint()
+                    b_pkt = v6_native.brief(binding) if self.mode.decision_root(binding) else {}
+                    auth_ots = [m.get("object_type") for m in (b_pkt.get("materials") or ()) if isinstance(m, dict) and m.get("object_type")]
+                    prepared_transform_runtime = python_transform.runtime_hint(authorized_object_types=auth_ots)
         with store.transaction(self.conn, transaction_owner="NativeRoot", operation="tool_callback", run_id=self.run_id):
             row = self._binding(tid)
             if not row:

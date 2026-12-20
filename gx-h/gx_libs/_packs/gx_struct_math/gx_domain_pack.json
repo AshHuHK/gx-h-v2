@@ -3,6 +3,20 @@
   "pack_id": "gx_struct_math",
   "namespace": "bio",
   "pythonpath": ["../.."],
+  "entry_signatures": [
+    {
+      "module": "gx_struct_math",
+      "symbol": "parse_structure_file",
+      "signature": "(path: str | Path, *, fmt: str | None = None) -> ParsedStructure",
+      "object_types": ["bio.structure/1", "bio.target_structure/1"]
+    },
+    {
+      "module": "gx_struct_math",
+      "symbol": "receptor_aligned_ligand_rmsd",
+      "signature": "(struct_a: ParsedStructure, struct_b: ParsedStructure, *, receptor_chain_a, receptor_chain_b, ligand_chain_a, ligand_chain_b) -> dict[str, Any]",
+      "object_types": ["bio.structure/1"]
+    }
+  ],
   "formal_metric_providers": [
     {
       "operator_version": "gx_struct_math/1.1.0",

@@ -2,5 +2,31 @@
   "schema": "gx.domain_pack/1",
   "pack_id": "gx_meter_entity",
   "namespace": "meter",
-  "pythonpath": ["../.."]
+  "pythonpath": ["../.."],
+  "entry_signatures": [
+    {
+      "module": "gx_meter_entity.meter_object",
+      "symbol": "normalize_raw_telemetry",
+      "signature": "(raw: Mapping[str, Any]) -> dict[str, Any]",
+      "object_types": ["meter.raw_telemetry/1"]
+    },
+    {
+      "module": "gx_meter_entity.meter_object",
+      "symbol": "parse_meter_spec",
+      "signature": "(doc: Mapping[str, Any]) -> dict[str, Any]",
+      "object_types": ["meter.spec/1"]
+    },
+    {
+      "module": "gx_meter_entity.meter_object",
+      "symbol": "parse_telemetry_series",
+      "signature": "(doc: Mapping[str, Any]) -> dict[str, Any]",
+      "object_types": ["meter.time_series/1"]
+    },
+    {
+      "module": "gx_meter_entity.meter_object",
+      "symbol": "spec_applicability",
+      "signature": "(series: Mapping[str, Any], spec: Mapping[str, Any]) -> dict[str, Any]",
+      "object_types": ["meter.time_series/1", "meter.spec/1"]
+    }
+  ]
 }

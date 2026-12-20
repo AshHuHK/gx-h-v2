@@ -1,6 +1,7 @@
 """Question-first project admission, frozen Lead briefs and event-driven decisions."""
 
 import json
+import os
 from pathlib import Path
 import uuid
 
@@ -1052,7 +1053,8 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
             refs.append(ref)
             if row["kind"] == "v6.observation.added":
                 refs.append(facts["id"])
-            if meta["bytes"] <= 32_768 and _is_json_artifact(meta):
+            slim_on = os.environ.get("GX_STAGE62_CONTEXT_SLIM", "1").strip().lower() not in ("0", "false", "no")
+            if meta["bytes"] <= (262_144 if slim_on else 32_768) and _is_json_artifact(meta):
                 try:
                     content = ArtifactService(conn).read_json(ref, expected_sha256=p.get("sha256") or meta["sha256"])
                     job = (
@@ -1084,10 +1086,12 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                                 from ..capabilities import contract as capability_contract, registry as cap_registry
                                 bundle = cap_registry.load_bundle(conn, job[0], job[1], expected_sha256=manifest_sha)
                                 if capability_contract.manifest_summary_projection(bundle["manifest"]) is not None:
-                                    content = capability_contract.apply_summary_projection(bundle["manifest"], content)
+                                    content = (capability_contract.apply_bounded_display_summary(bundle["manifest"], content) if slim_on else capability_contract.apply_summary_projection(bundle["manifest"], content))
                                     provider_err = None
                             if provider_err is not None:
                                 raise provider_err
+                    if slim_on and meta["bytes"] > 32_768 and isinstance(content, dict) and content.get("summary_projected") is None:
+                        content = capability_contract.apply_bounded_display_summary({}, content)
                     facts["observation"] = content
                 except (
                     ArtifactHashMismatch, ArtifactNotFound, CapabilityNotApproved, ContentHashMismatch,

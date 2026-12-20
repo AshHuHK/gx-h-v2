@@ -2,5 +2,31 @@
   "schema": "gx.domain_pack/1",
   "pack_id": "gx_bio_entity",
   "namespace": "bio",
-  "pythonpath": ["../../gx_bio_entity_pkg/src"]
+  "pythonpath": ["../../gx_bio_entity_pkg/src"],
+  "entry_signatures": [
+    {
+      "module": "gx_bio_entity",
+      "symbol": "parse_structure",
+      "signature": "(path: str | Path, *, model_name: str | None = None) -> EntityBundle",
+      "object_types": ["bio.structure/1", "bio.target_structure/1"]
+    },
+    {
+      "module": "gx_bio_entity",
+      "symbol": "assess_complex",
+      "signature": "(structure_path: str | Path, *, target_spec=None, binder_chains=(), receptor_chains=(), chemistry=None) -> dict[str, Any]",
+      "object_types": ["bio.structure/1", "bio.candidate_cohort/1"]
+    },
+    {
+      "module": "gx_bio_entity",
+      "symbol": "check_closure",
+      "signature": "(bundle: EntityBundle, instance: MolecularInstance, *, chemistry: str = 'head_to_tail_amide') -> dict[str, Any]",
+      "object_types": ["bio.structure/1"]
+    },
+    {
+      "module": "gx_bio_entity",
+      "symbol": "check_chirality",
+      "signature": "(bundle: EntityBundle, instance: MolecularInstance, *, declared_comp_ids=None) -> dict[str, Any]",
+      "object_types": ["bio.structure/1"]
+    }
+  ]
 }

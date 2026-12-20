@@ -492,6 +492,7 @@ def _discover_domain_packs(libs_root: Path | None = None) -> dict[str, Any]:
     seen_dirs: set[str] = set()
     providers: dict[str, dict[str, Any]] = dict(_REGISTERED_FORMAL_PROVIDERS)
     pack_digests: list[list[str]] = []
+    pack_signatures: dict[str, list[dict[str, Any]]] = {}
     seen_packs: set[str] = set()
 
     def _resolve_confined_dirs(owner_dir: Path, rel_items: Any, base_resolved: Path) -> list[str]:
@@ -546,6 +547,13 @@ def _discover_domain_packs(libs_root: Path | None = None) -> dict[str, Any]:
                         seen_dirs.add(cstr)
                         pythonpaths.append(cstr)
                 pack_digests.append([pack_id, hashlib.sha256(raw_bytes).hexdigest()])
+                ns = str(doc.get("namespace") or "").strip()
+                if ns and isinstance(doc.get("entry_signatures"), list):
+                    sigs = [{"pack": pack_id, "module": str(e["module"]), "symbol": str(e["symbol"]),
+                             "signature": str(e["signature"]), "object_types": [str(t) for t in (e.get("object_types") or ())]}
+                            for e in doc["entry_signatures"] if isinstance(e, dict) and all(isinstance(e.get(k), str) and e.get(k) for k in ("module", "symbol", "signature"))]
+                    if sigs:
+                        pack_signatures.setdefault(ns, []).extend(sigs)
                 for prov in doc.get("formal_metric_providers") or ():
                     if not isinstance(prov, dict):
                         continue
@@ -579,8 +587,18 @@ def _discover_domain_packs(libs_root: Path | None = None) -> dict[str, Any]:
     return {
         "pythonpaths": tuple(pythonpaths),
         "providers": providers,
+        "pack_signatures": pack_signatures,
         "digest": ids.sha256_of_obj(pack_digests),
     }
+
+
+def pack_signatures_for_namespaces(namespaces: Any) -> dict[str, list[dict[str, Any]]]:
+    """Return declared domain-pack signatures for authorized/matched namespaces (never imports domain code)."""
+    if os.environ.get("GX_STAGE62_PACK_SIGNATURES", "1").strip().lower() in ("0", "false", "no"):
+        return {}
+    wanted = {str(n).strip() for n in (namespaces or ()) if isinstance(n, str) and n.strip()}
+    discovered = _discover_domain_packs().get("pack_signatures") or {} if wanted else {}
+    return {ns: list(discovered[ns]) for ns in sorted(wanted) if ns in discovered}
 
 
 _PROBED_PKG_DISTS = (("numpy", "numpy"), ("scipy", "scipy"), ("pandas", "pandas"), ("Bio", "biopython"), ("rdkit", "rdkit"), ("networkx", "networkx"), ("sympy", "sympy"), ("sklearn", "scikit-learn"), ("matplotlib", "matplotlib"), ("statsmodels", "statsmodels"))
@@ -603,7 +621,7 @@ def warm_runtime_hint_cache() -> dict[str, str]:
     return dict(_PROBED_PACKAGES_CACHE)
 
 
-def runtime_hint() -> dict[str, Any] | None:
+def runtime_hint(*, authorized_object_types: Any = None) -> dict[str, Any] | None:
     """Compact read-only offline runtime hint (live domain_libs + cached probed_packages subset)."""
     try:
         names = {
@@ -613,7 +631,11 @@ def runtime_hint() -> dict[str, Any] | None:
             if not c.name.startswith("_") and (c.name if c.is_dir() else c.stem) not in _EXCLUDED_DOMAIN_LIBS
             and ((c.is_dir() and (c / "__init__.py").is_file()) or (c.is_file() and c.suffix == ".py"))
         }
-        return {"domain_libs": sorted(names), "probed_packages": warm_runtime_hint_cache(), "probed_subset_only": True}
+        out: dict[str, Any] = {"domain_libs": sorted(names), "probed_packages": warm_runtime_hint_cache(), "probed_subset_only": True}
+        auth_ns = {ot.split(".", 1)[0] for ot in (authorized_object_types or ()) if isinstance(ot, str) and "." in ot}
+        if sigs := pack_signatures_for_namespaces(auth_ns):
+            out["pack_signatures"] = sigs
+        return out
     except Exception:
         return None
 

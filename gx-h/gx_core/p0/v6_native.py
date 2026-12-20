@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from copy import deepcopy
 from functools import lru_cache
@@ -929,7 +930,27 @@ def current_context(conn, row, *, topic_page=None):
             packet["research_topic_page"] = {
                 k: result[k] for k in ("snapshot_head_seq", "before_topic_event", "has_more", "topic")
             }
-    return {**packet, "current_budget": current}
+    out = {**packet, "current_budget": current}
+    if os.environ.get("GX_STAGE62_CONTEXT_SLIM", "1").strip().lower() not in ("0", "false", "no"):
+        goal_txt = out.get("goal")
+        if isinstance(out.get("catalog_discovery"), dict) and isinstance(goal_txt, str):
+            out["catalog_discovery"] = {k: v for k, v in out["catalog_discovery"].items()
+                                        if not ((k == "question" and v == goal_txt) or (k == "required_outputs" and v == [goal_txt]))}
+        if isinstance(out.get("claims"), list):
+            out["claims"] = [
+                {**c, "source_records": {"omitted_count": len(c["source_records"]), "refs": [sr.get("artifact_ref") for sr in c["source_records"] if isinstance(sr, dict) and sr.get("artifact_ref")][:16]}}
+                if isinstance(c, dict) and isinstance(c.get("source_records"), list) and len(json.dumps(c["source_records"])) > 512 else c
+                for c in out["claims"]
+            ]
+        auth_refs = [r[0] for r in conn.execute("SELECT artifact_ref FROM p0_root_artifact_reads WHERE root_key=? ORDER BY artifact_ref", (row["root_key"],)).fetchall()]
+        read_set = {r[0] for r in conn.execute(
+            "SELECT DISTINCT CASE WHEN kind='gx.evidence.delivered' THEN subject_id ELSE json_extract(payload_json,'$.artifact_ref') END "
+            "FROM events WHERE run_id=? AND actor=? AND kind IN ('gx.evidence.delivered','gx.evidence.tool_result_produced')",
+            (row["run_id"], row["thread_id"]),
+        ).fetchall() if r[0]}
+        unread = [r for r in auth_refs if r not in read_set]
+        out["authorized_read_locators"] = {"authorized_count": len(auth_refs), "already_read_count": len(auth_refs) - len(unread), "unread_refs": unread[:24]}
+    return out
 
 
 def task_refs(conn, row):

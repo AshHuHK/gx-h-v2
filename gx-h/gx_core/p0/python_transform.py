@@ -593,8 +593,8 @@ def _discover_domain_packs(libs_root: Path | None = None) -> dict[str, Any]:
 
 
 def pack_signatures_for_namespaces(namespaces: Any) -> dict[str, list[dict[str, Any]]]:
-    """Return declared domain-pack signatures for authorized/matched namespaces (never imports domain code)."""
-    if os.environ.get("GX_STAGE62_PACK_SIGNATURES", "1").strip().lower() in ("0", "false", "no"):
+    """Return declared domain-pack signatures for authorized/matched namespaces (opt-in; never imports domain code)."""
+    if os.environ.get("GX_STAGE62_PACK_SIGNATURES", "0").strip().lower() not in ("1", "true", "yes"):
         return {}
     wanted = {str(n).strip() for n in (namespaces or ()) if isinstance(n, str) and n.strip()}
     discovered = _discover_domain_packs().get("pack_signatures") or {} if wanted else {}

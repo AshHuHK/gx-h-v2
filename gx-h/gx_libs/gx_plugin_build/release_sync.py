@@ -54,8 +54,23 @@ def sync_meter_release(
     audit_version: str = "1.2.1",
     verifier_version: str = "1.1.0",
     check_only: bool = False,
+    allow_update_shipped: bool = False,
 ) -> dict[str, Any]:
     """Deterministically sync or verify canonical `meter_object.py` -> self-contained release copies + pins."""
+    wp_path = harness_root / "config/workflow_packages.json"
+    wp_existing = json.loads(wp_path.read_text(encoding="utf-8"))
+    if not check_only and not allow_update_shipped:
+        shipped_paths = {row.get("path") for row in (wp_existing.get("plugins") or []) + (wp_existing.get("archived_plugins") or [])}
+        target_paths = [
+            f"org.gx.meter-energy-audit/{audit_version}",
+            f"org.gx.meter-energy-verifier/{verifier_version}",
+        ]
+        already_shipped = [p for p in target_paths if p in shipped_paths]
+        if already_shipped:
+            raise ValueError(
+                f"Refusing to mutate already-pinned shipped package(s) {already_shipped}; "
+                "bump to an unreleased version or pass --allow-update-shipped explicitly."
+            )
     canonical_src = harness_root / "gx_libs/gx_meter_entity/meter_object.py"
     audit_dir = harness_root / "plugins/installed/org.gx.meter-energy-audit" / audit_version
     verifier_dir = harness_root / "plugins/installed/org.gx.meter-energy-verifier" / verifier_version
@@ -152,6 +167,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check", action="store_true", help="Verify sync without modifying files")
     parser.add_argument("--audit-version", default="1.2.1")
     parser.add_argument("--verifier-version", default="1.1.0")
+    parser.add_argument("--allow-update-shipped", action="store_true", help="Explicitly allow mutating already-pinned versions")
     args = parser.parse_args(argv)
 
     meter_res = sync_meter_release(
@@ -159,6 +175,7 @@ def main(argv: list[str] | None = None) -> int:
         audit_version=args.audit_version,
         verifier_version=args.verifier_version,
         check_only=args.check,
+        allow_update_shipped=args.allow_update_shipped,
     )
     rmb_manifest = args.harness_root / "plugins/installed/org.gx.record-method-builder/1.3.0/methods/run-record-coverage.json"
     rmb_out = args.harness_root / "plugins/installed/org.gx.record-method-builder/1.3.0/slot_positions.json"

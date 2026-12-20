@@ -458,8 +458,8 @@ class Step18Phase6Stage61Tests(unittest.TestCase):
             shutil.copy2(HARNESS_ROOT / "config/workflow_packages.json", sim_h / "config/workflow_packages.json")
 
             # Double-sync byte determinism
-            r1 = release_sync.sync_meter_release(sim_h, check_only=False)
-            r2 = release_sync.sync_meter_release(sim_h, check_only=False)
+            r1 = release_sync.sync_meter_release(sim_h, check_only=False, allow_update_shipped=True)
+            r2 = release_sync.sync_meter_release(sim_h, check_only=False, allow_update_shipped=True)
             self.assertTrue(r1["ok"] and r2["ok"])
             self.assertEqual(r1["audit_digest"], r2["audit_digest"])
             self.assertEqual(r1["verifier_digest"], r2["verifier_digest"])
@@ -519,6 +519,50 @@ class Step18Phase6Stage61Tests(unittest.TestCase):
         self.assertEqual(reg_120.failures, {})
         loaded_120 = reg_120.get("org.gx.meter-energy-audit", "1.2.0", digest=expected_120_sha)
         self.assertEqual(loaded_120.pin.digest, expected_120_sha)
+
+        # 4) Codex M5 reinstall ambiguity & release_sync write-mode guard:
+        #    (a) Even if 1.2.0 is moved back into active plugins, archived_methods retires its @3 capabilities
+        #        so new goals unambiguously select 1.2.1 while historical pins replay 1.2.0!
+        from gx_core.plugins import goal as goal_plugins
+        self.assertIn("org.gx.meter-energy-audit/1.2.0", wp.get("archived_methods") or {})
+        self.assertEqual(
+            sorted(wp["archived_methods"]["org.gx.meter-energy-audit/1.2.0"]),
+            ["meter-energy-balance@3", "meter-telemetry-ingest@3"],
+        )
+        with tempfile.TemporaryDirectory(prefix="gx_reinstall_120_") as td:
+            re_wp = json.loads(json.dumps(wp))
+            re_wp["plugins"].append({"path": "org.gx.meter-energy-audit/1.2.0", "sha256": expected_120_sha})
+            re_wp["archived_plugins"] = [r for r in re_wp.get("archived_plugins", []) if r.get("path") != "org.gx.meter-energy-audit/1.2.0"]
+            re_wp_path = _write_json(Path(td) / "workflow_packages.json", re_wp)
+            cat_re = plugin_catalog.Catalog(HARNESS_ROOT / "plugins/installed", re_wp_path)
+            self.assertTrue(cat_re.method_archived(("org.gx.meter-energy-audit", "1.2.0"), "meter-telemetry-ingest@3"))
+            self.assertTrue(cat_re.method_archived(("org.gx.meter-energy-audit", "1.2.0"), "meter-energy-balance@3"))
+            self.assertFalse(cat_re.method_archived(("org.gx.meter-energy-audit", "1.2.1"), "meter-telemetry-ingest@3"))
+            pin_121 = plugin_catalog.Pin(
+                "org.gx.meter-energy-audit", "1.2.1",
+                next(r["sha256"] for r in wp["plugins"] if r["path"] == "org.gx.meter-energy-audit/1.2.1"),
+            )
+            cand_rows = [
+                (pin_120, {"meter-telemetry-ingest@3": "methods/meter-telemetry-ingest.json", "meter-energy-balance@3": "methods/meter-energy-balance.json"}, False, set()),
+                (pin_121, {"meter-telemetry-ingest@3": "methods/meter-telemetry-ingest.json", "meter-energy-balance@3": "methods/meter-energy-balance.json"}, False, set()),
+            ]
+            # New goal without explicit plugin selects 1.2.1 unambiguously (zero dual-provider error!)
+            chosen_new = goal_plugins._select_matching_providers(
+                ["meter-telemetry-ingest@3", "meter-energy-balance@3"], (), cand_rows,
+                catalog=cat_re, saved={}, module_providers=(),
+            )
+            self.assertEqual(chosen_new["meter-telemetry-ingest@3"][0].version, "1.2.1")
+            self.assertEqual(chosen_new["meter-energy-balance@3"][0].version, "1.2.1")
+            # Historical saved digest pin for 1.2.0 still selects 1.2.0 cleanly when pinned explicitly!
+            chosen_old = goal_plugins._select_matching_providers(
+                ["meter-telemetry-ingest@3"], [("org.gx.meter-energy-audit", "1.2.0")], cand_rows[:1],
+                catalog=cat_re, saved={"meter-telemetry-ingest@3": expected_120_sha}, module_providers=(),
+            )
+            self.assertEqual(chosen_old["meter-telemetry-ingest@3"][0].version, "1.2.0")
+
+        #    (b) release_sync write mode refuses to mutate already-pinned shipped packages without --allow-update-shipped!
+        with self.assertRaisesRegex(ValueError, "Refusing to mutate already-pinned shipped"):
+            release_sync.sync_meter_release(HARNESS_ROOT, check_only=False)
 
     def test_06_exp_c_m1_unseen_method_onboarding_and_ephemeral_contrast(self):
         """Exp C (M1): unseen plain numeric statistical method (weighted-trimmed-mean@1) onboarded via

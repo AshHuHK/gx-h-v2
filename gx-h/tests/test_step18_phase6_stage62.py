@@ -81,7 +81,7 @@ class Step18Phase6Stage62Tests(unittest.TestCase):
 
         # Verify EVERY declared entry_signature in an isolated python -I -B subprocess (NEVER import in host!)
         verifier_code = r"""
-import importlib, inspect, json, pathlib, sys
+import ast, importlib, inspect, json, pathlib, sys
 libs_root = pathlib.Path(sys.argv[1])
 packs_dir = libs_root / "_packs"
 checked = 0
@@ -96,7 +96,15 @@ for pack_file in sorted(packs_dir.glob("*/gx_domain_pack.json")):
         fn = getattr(mod, entry["symbol"])
         assert callable(fn), f"{entry['module']}:{entry['symbol']} not callable"
         sig = inspect.signature(fn)
-        assert sig is not None
+        parsed = ast.parse(f"def _f{entry['signature']}: pass").body[0].args
+        decl_pos = [a.arg for a in parsed.posonlyargs + parsed.args]
+        decl_kw = [a.arg for a in parsed.kwonlyargs]
+        real_pos = [p.name for p in sig.parameters.values() if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+        real_kw = {p.name: p for p in sig.parameters.values() if p.kind == inspect.Parameter.KEYWORD_ONLY}
+        real_req_kw = {k for k, p in real_kw.items() if p.default is inspect.Parameter.empty}
+        assert decl_pos == real_pos, f"Positional mismatch for {entry['module']}:{entry['symbol']}: {decl_pos} vs {real_pos}"
+        assert real_req_kw.issubset(set(decl_kw)), f"Missing required kwonly for {entry['module']}:{entry['symbol']}: {real_req_kw - set(decl_kw)}"
+        assert set(decl_kw).issubset(set(real_kw)), f"Unknown kwonly for {entry['module']}:{entry['symbol']}: {set(decl_kw) - set(real_kw)}"
         checked += 1
 print(json.dumps({"checked": checked}))
 """
@@ -156,7 +164,10 @@ print(json.dumps({"checked": checked}))
                     )
                     self.assertNotIn("domain_pack_signatures", det_rec)
 
-                    # 2) Factor 1 OFF: identical pack/code/snapshot, ZERO pack_signatures surfaced!
+                    # 2) Factor 1 default OFF (unset) & explicit OFF: ZERO pack_signatures surfaced!
+                    os.environ.pop("GX_STAGE62_PACK_SIGNATURES", None)
+                    ctx_default = s.call(s.lead, "gx_task_context", {}, "ctx-f1-default")
+                    self.assertNotIn("pack_signatures", ctx_default.get("transform_runtime") or {})
                     os.environ["GX_STAGE62_PACK_SIGNATURES"] = "0"
                     ctx_off = s.call(s.lead, "gx_task_context", {}, "ctx-f1-off")
                     self.assertNotIn("pack_signatures", ctx_off.get("transform_runtime") or {})
@@ -187,41 +198,103 @@ print(json.dumps({"checked": checked}))
             "intervals": [{"ts": f"2026-12-01T{i//60:02d}:{i%60:02d}:00Z", "main_kwh": 100.0, "submeters": {"sub_a": 60.0, "sub_b": 38.0}} for i in range(400)],
         }
         self.assertGreater(len(json.dumps(big_valid).encode("utf-8")), 32_768)
-        proj_ok = cap_contract.apply_bounded_display_summary(ingest_man, big_valid, display_cap=8_192)
+        ok_big, proj_ok = cap_contract.apply_bounded_display_summary(ingest_man, big_valid, display_cap=8_192)
+        self.assertTrue(ok_big)
         self.assertTrue(proj_ok.get("summary_projected"))
         self.assertNotIn("intervals", proj_ok)
         self.assertLess(len(json.dumps(proj_ok).encode("utf-8")), 4_096)
 
-        # (b) Exact Codex R04 48 KB missing_interval_timestamps payload (copied by copy_keys, exceeding display_cap!) -> bounded stub, NO raw dump, NO fabricated 0!
+        # (b) Exact Codex R04 48 KB missing_interval_timestamps payload -> returns (False, None) so v6_goal uses single fallback locator!
         oversized_48k = {
             "schema": "gx.meter_telemetry_series/2",
             "site_id": "site-MISS",
             "unit": "kWh",
             "missing_interval_timestamps": [f"2026-12-{(i // 1440) + 1:02d}T{(i // 60) % 24:02d}:{i % 60:02d}:00Z" for i in range(2100)],
         }
-        orig_48k = len(json.dumps(oversized_48k, separators=(",", ":")).encode("utf-8"))
-        self.assertGreaterEqual(orig_48k, 48_000)
-        stub_48k = cap_contract.apply_bounded_display_summary(ingest_man, oversized_48k, display_cap=8_192)
-        self.assertIs(stub_48k["summary_projected"], False)
-        self.assertEqual(stub_48k["reason"], "projection_exceeds_display_cap")
-        self.assertEqual(stub_48k["original_bytes"], orig_48k)
-        self.assertNotIn("interval_count", stub_48k)  # NEVER fabricates 0 for unknown counts!
-        self.assertLess(len(json.dumps(stub_48k).encode("utf-8")), 1_024)
+        self.assertGreaterEqual(len(json.dumps(oversized_48k, separators=(",", ":")).encode("utf-8")), 48_000)
+        ok_48k, proj_48k = cap_contract.apply_bounded_display_summary(ingest_man, oversized_48k, display_cap=8_192)
+        self.assertFalse(ok_48k)
+        self.assertIsNone(proj_48k)
 
-        # (c) 132 KB unmatched schema JSON -> bounded stub, NO raw dump!
-        unmatched_132k = {
-            "schema": "gx.unrelated_archive/9",
-            "records": [{"id": i, "payload": "y" * 110} for i in range(1100)],
-        }
-        orig_132k = len(json.dumps(unmatched_132k, separators=(",", ":")).encode("utf-8"))
-        self.assertGreaterEqual(orig_132k, 132_000)
-        stub_132k = cap_contract.apply_bounded_display_summary(ingest_man, unmatched_132k, display_cap=8_192)
-        self.assertIs(stub_132k["summary_projected"], False)
-        self.assertEqual(stub_132k["reason"], "summary_projection_unmatched")
-        self.assertEqual(stub_132k["original_bytes"], orig_132k)
-        self.assertLess(len(json.dumps(stub_132k).encode("utf-8")), 1_024)
+        # (c) 132 KB unmatched schema JSON, top-level list, summary_projected:false spoof, and 11 KB key -> all return (False, None)!
+        unmatched_132k = {"schema": "gx.unrelated_archive/9", "records": [{"id": i, "payload": "y" * 110} for i in range(1100)]}
+        self.assertGreaterEqual(len(json.dumps(unmatched_132k, separators=(",", ":")).encode("utf-8")), 132_000)
+        for bad_payload in (
+            unmatched_132k,
+            ["x" * 48_000],
+            {"summary_projected": False, "rows": "x" * 48_000},
+            {"k" * 11_000: "x" * 48_000},
+        ):
+            ok_bad, proj_bad = cap_contract.apply_bounded_display_summary(ingest_man, bad_payload, display_cap=8_192)
+            self.assertFalse(ok_bad)
+            self.assertIsNone(proj_bad)
 
-        # (d) gx_read_artifact default raw behavior is NEVER altered by GX_STAGE62_CONTEXT_SLIM=1!
+        # (d) Real v6_goal._brief dispatch test across ALL Codex shapes (1st & 2nd event):
+        #     plain v6.observation.added (job=None) >32 KB, top-level array, summary_projected:false spoof, 11 KB key ->
+        #     ZERO UnboundLocalError, compact read_with='gx_read_artifact' locator, raw gx_read_artifact unchanged!
+        from gx_core.p0 import v6_goal
+        from gx_core.persistence import store as p_store
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            f_small = _write_json(root / "init.json", {"ok": True})
+            with ResearchStudy(
+                root / "ws",
+                spec_updates={
+                    "project": "p6-s62-brief-shapes",
+                    "research_effort": "quick",
+                    "input_files": [{"role": "init", "path": str(f_small), "media_type": "application/json"}],
+                },
+            ) as s:
+                old_f2 = os.environ.get("GX_STAGE62_CONTEXT_SLIM")
+                try:
+                    os.environ["GX_STAGE62_CONTEXT_SLIM"] = "1"
+                    shapes = [
+                        ("plain_48k", {"rows": "x" * 48_000}),
+                        ("top_array_48k", ["x" * 48_000]),
+                        ("spoof_flag_48k", {"summary_projected": False, "rows": "x" * 48_000}),
+                        ("long_key_11k", {"k" * 11_000: "x" * 48_000}),
+                    ]
+                    art_svc = ArtifactService(s.conn)
+                    obs_refs = []
+                    for name, obj in shapes:
+                        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+                        art = art_svc.publish_bytes(
+                            namespace=s.run_id, rel_path=f"obs/{name}.json", run_id=s.run_id,
+                            kind="observation", data=raw, media_type="application/json",
+                        )
+                        p_store.append_event(
+                            s.conn, run_id=s.run_id, kind="v6.observation.added",
+                            subject_kind="observation", subject_id=name, actor="operator",
+                            payload={"source": name, "scope": "run", "artifact_ref": art.artifact_ref, "sha256": art.sha256},
+                            evidence_level="EXECUTION_OBSERVED",
+                        )
+                        obs_refs.append((name, art.artifact_ref, len(raw)))
+                    s.conn.commit()
+                    # Call REAL v6_goal._brief() on this live Run DB (testing BOTH 1st-event and subsequent-event orderings)!
+                    run_row = s.conn.execute("SELECT * FROM runs WHERE run_id=?", (s.run_id,)).fetchone()
+                    goal_row = s.conn.execute("SELECT * FROM v6_goals WHERE run_id=?", (s.run_id,)).fetchone()
+                    ev_rows = s.conn.execute(
+                        "SELECT * FROM events WHERE run_id=? AND kind='v6.observation.added' ORDER BY event_id ASC",
+                        (s.run_id,),
+                    ).fetchall()
+                    cur_eid = ev_rows[-1]["event_id"]
+                    for order_label, ordered_evs in (("forward", ev_rows), ("reverse", list(reversed(ev_rows)))):
+                        brief_doc = v6_goal._brief(s.conn, run_row, goal_row, None, ordered_evs, cur_eid, None)
+                        obs_by_id = {o["id"]: o for o in brief_doc.get("observations") or [] if isinstance(o, dict) and o.get("id")}
+                        for name, ref, orig_len in obs_refs:
+                            self.assertIn(name, obs_by_id, f"[{order_label}] Missing observation {name} in real _brief")
+                            entry = obs_by_id[name]
+                            self.assertNotIn("observation", entry, f"[{order_label}] Oversized {name} must NOT inline observation")
+                            self.assertEqual(entry.get("read_with"), "gx_read_artifact")
+                            self.assertEqual(entry.get("bytes"), orig_len)
+                            self.assertLess(len(json.dumps(entry).encode("utf-8")), 1_024)
+                finally:
+                    if old_f2 is None:
+                        os.environ.pop("GX_STAGE62_CONTEXT_SLIM", None)
+                    else:
+                        os.environ["GX_STAGE62_CONTEXT_SLIM"] = old_f2
+
+        # (e) gx_read_artifact default raw behavior is NEVER altered by GX_STAGE62_CONTEXT_SLIM=1!
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             f_big = _write_json(root / "big12k.json", {"schema": "gx.unrelated/1", "rows": [{"i": i, "v": "z" * 40} for i in range(250)]})
@@ -290,12 +363,21 @@ print(json.dumps({"checked": checked}))
                         self.assertIn(mref, loc0["unread_refs"])
                     self.assertEqual(loc0["already_read_count"], 0)
 
-                    # 2) Zero cross-seat receipt borrowing: another seat's gx.evidence.delivered event MUST NOT mark mats[0] read for s.lead!
+                    # 2) Zero cross-seat receipt borrowing AND undelivered tool_result_produced MUST NOT mark ref as read!
                     from gx_core.persistence import store as p_store
                     p_store.append_event(
                         s.conn, run_id=s.run_id, kind="gx.evidence.delivered",
                         subject_kind="evidence_delivery", subject_id=mats[0],
                         actor="other-seat-thread-id", payload={"receipt_key": "other-seat-test"},
+                        evidence_level="EXECUTION_OBSERVED",
+                    )
+                    lead_tid = s.conn.execute(
+                        "SELECT thread_id FROM p0_roots WHERE run_id=? ORDER BY rowid ASC LIMIT 1", (s.run_id,)
+                    ).fetchone()[0]
+                    p_store.append_event(
+                        s.conn, run_id=s.run_id, kind="gx.evidence.tool_result_produced",
+                        subject_kind="evidence_delivery", subject_id="prod-only-1",
+                        actor=lead_tid, payload={"artifact_ref": mats[0]},
                         evidence_level="EXECUTION_OBSERVED",
                     )
                     s.conn.commit()
@@ -311,8 +393,18 @@ print(json.dumps({"checked": checked}))
                     ctx_unauth = s.call(s.lead, "gx_task_context", {}, "ctx-f2-unauth")
                     self.assertNotIn(secret_art.artifact_ref, ctx_unauth["authorized_read_locators"]["unread_refs"])
 
-                    # 4) Once THIS seat reads mats[0], mats[0] drops out of unread_refs and already_read_count increments!
+                    # 4) Calling gx_read_artifact without gx.evidence.delivered leaves mats[0] in unread_refs;
+                    #    once THIS seat receives gx.evidence.delivered, mats[0] drops out of unread_refs!
                     s.call(s.lead, "gx_read_artifact", {"ref": mats[0]}, "read-m1")
+                    ctx_prod = s.call(s.lead, "gx_task_context", {}, "ctx-f2-prod-only")
+                    self.assertIn(mats[0], ctx_prod["authorized_read_locators"]["unread_refs"])
+                    p_store.append_event(
+                        s.conn, run_id=s.run_id, kind="gx.evidence.delivered",
+                        subject_kind="evidence_delivery", subject_id=mats[0],
+                        actor=lead_tid, payload={"artifact_ref": mats[0], "receipt_key": "self-delivered"},
+                        evidence_level="EXECUTION_OBSERVED",
+                    )
+                    s.conn.commit()
                     ctx_after = s.call(s.lead, "gx_task_context", {}, "ctx-f2-after")
                     loc1 = ctx_after["authorized_read_locators"]
                     self.assertNotIn(mats[0], loc1["unread_refs"])

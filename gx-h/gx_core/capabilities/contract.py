@@ -591,24 +591,16 @@ def apply_summary_projection(method_manifest: Mapping[str, Any], content: Any) -
     return out
 
 
-def apply_bounded_display_summary(method_manifest: Mapping[str, Any], content: Any, *, display_cap: int = 8_192) -> Any:
-    """3-condition guard: matched AND < original AND <= display_cap (never dumps huge raw payload or fills unknown counts with 0)."""
-    orig_bytes = len(json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+def apply_bounded_display_summary(method_manifest: Mapping[str, Any], content: Any, *, display_cap: int = 8_192) -> tuple[bool, Any]:
+    """3-condition guard: matched AND < original AND <= display_cap; returns (applied, projected_or_none)."""
     proj = manifest_summary_projection(method_manifest)
     prefix = proj.get("match_schema_prefix") if proj else None
-    if proj and isinstance(content, Mapping) and (not isinstance(prefix, str) or str(content.get("schema") or "").startswith(prefix)):
-        projected = apply_summary_projection(method_manifest, content)
-        proj_bytes = len(json.dumps(projected, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        if proj_bytes < orig_bytes and proj_bytes <= display_cap:
-            return projected
-        reason = "projection_exceeds_display_cap" if proj_bytes > display_cap else "projection_not_smaller_than_original"
-    else:
-        reason = "summary_projection_unmatched" if proj else "no_summary_projection"
-    if orig_bytes <= display_cap:
-        return content
-    return {"summary_projected": False, "reason": reason, "original_bytes": orig_bytes,
-            "top_level_keys": sorted(str(k) for k in content)[:24] if isinstance(content, Mapping) else [],
-            "read_hint": "Use gx_read_artifact(ref=..., view='index') or json_pointer for full content."}
+    if not proj or not isinstance(content, Mapping) or (isinstance(prefix, str) and not str(content.get("schema") or "").startswith(prefix)):
+        return False, None
+    orig_b = len(json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    projected = apply_summary_projection(method_manifest, content)
+    proj_b = len(json.dumps(projected, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    return (True, projected) if (proj_b < orig_b and proj_b <= display_cap) else (False, None)
 
 
 def method_contract_problems(

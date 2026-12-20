@@ -69,6 +69,9 @@ class ScientificLead(unittest.TestCase):
         self.assertNotIn(original, self.row["brief"])
         packet = self.roots._call(self.params("context","gx_task_context",{}))
         self.assertIn("available", packet.pop("current_budget"))
+        locators = packet.pop("authorized_read_locators")
+        self.assertEqual(locators["authorized_count"], len(locators["unread_refs"]))
+        self.assertNotIn(original, locators["unread_refs"])
         self.assertEqual(v6_native.brief(self.row), packet)
         self.assertNotIn("reviewer_internal_answer", json.dumps(packet))
         for forbidden, arguments in (("gx_read_artifact", {"ref": original}), ("gx_job_submit", {}),

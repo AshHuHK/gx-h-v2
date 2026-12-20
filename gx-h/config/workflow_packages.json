@@ -542,6 +542,10 @@
     }
   ],
   "archived_methods": {
+    "org.gx.meter-energy-audit/1.2.0": [
+      "meter-telemetry-ingest@3",
+      "meter-energy-balance@3"
+    ],
     "org.gx.enzyme-epistasis/1.0.0": [
       "enzyme-epistasis-review@1"
     ],
@@ -1524,7 +1528,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "54fe36d7114972d811c799ea679ef664558890b510915e2cf68b27853c94e20b",
-    "sha256": "5fbb192ef1038413c18bd534c488e5c5428b3be91e4b23ead987edf1842ff1d4"
+    "invalidation_key": "9b231ae8f85802584d32cdabbf26645baf7c7a9a386f3cb03a3f61994452e07c",
+    "sha256": "47d5bc7a1344c86125a717bd97b0211b9030e322d19fb6e1c3a70a55fa2e1c4f"
   }
 }

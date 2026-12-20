@@ -1054,7 +1054,14 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
             if row["kind"] == "v6.observation.added":
                 refs.append(facts["id"])
             slim_on = os.environ.get("GX_STAGE62_CONTEXT_SLIM", "1").strip().lower() not in ("0", "false", "no")
-            if meta["bytes"] <= (262_144 if slim_on else 32_768) and _is_json_artifact(meta):
+            fallback = (
+                {**v62_sources.read_descriptor(None, kind="sci_verification_receipt", proof_only=True),
+                 "media_type": meta["media_type"], "bytes": meta["bytes"]}
+                if meta.get("kind") == "sci_verification_receipt"
+                else {"read_with": "gx_read_artifact", "media_type": meta["media_type"], "bytes": meta["bytes"]}
+            )
+            is_large = meta["bytes"] > 32_768
+            if ((not is_large) or (slim_on and meta["bytes"] <= 262_144 and row["kind"] == "v6.node.settled")) and _is_json_artifact(meta):
                 try:
                     content = ArtifactService(conn).read_json(ref, expected_sha256=p.get("sha256") or meta["sha256"])
                     job = (
@@ -1067,6 +1074,7 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                         if row["kind"] == "v6.node.settled"
                         else None
                     )
+                    projected_ok = False
                     if job:
                         binding = module_methods.for_spec(conn, rid, json.loads(job[2])) if job[2] else None
                         provider = None
@@ -1078,7 +1086,10 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                         except VersionImmutable as exc:
                             provider_err = exc
                         if provider and provider.project:
-                            content = provider.project(content)
+                            proj_val = provider.project(content)
+                            proj_b = len(json.dumps(proj_val, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                            if (not is_large) or (proj_b < meta["bytes"] and proj_b <= 8_192):
+                                content, projected_ok = proj_val, True
                         else:
                             intent_doc = json.loads(job[3]) if job[3] else {}
                             manifest_sha = intent_doc.get("manifest_sha256") if isinstance(intent_doc, dict) else None
@@ -1086,13 +1097,19 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                                 from ..capabilities import contract as capability_contract, registry as cap_registry
                                 bundle = cap_registry.load_bundle(conn, job[0], job[1], expected_sha256=manifest_sha)
                                 if capability_contract.manifest_summary_projection(bundle["manifest"]) is not None:
-                                    content = (capability_contract.apply_bounded_display_summary(bundle["manifest"], content) if slim_on else capability_contract.apply_summary_projection(bundle["manifest"], content))
+                                    if slim_on:
+                                        ok, proj_val = capability_contract.apply_bounded_display_summary(bundle["manifest"], content)
+                                        if ok:
+                                            content, projected_ok = proj_val, True
+                                    else:
+                                        content, projected_ok = capability_contract.apply_summary_projection(bundle["manifest"], content), True
                                     provider_err = None
                             if provider_err is not None:
                                 raise provider_err
-                    if slim_on and meta["bytes"] > 32_768 and isinstance(content, dict) and content.get("summary_projected") is None:
-                        content = capability_contract.apply_bounded_display_summary({}, content)
-                    facts["observation"] = content
+                    if is_large and not projected_ok:
+                        facts.update(fallback)
+                    else:
+                        facts["observation"] = content
                 except (
                     ArtifactHashMismatch, ArtifactNotFound, CapabilityNotApproved, ContentHashMismatch,
                     OSError, SchemaInvalid, VersionImmutable,
@@ -1102,14 +1119,7 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                     facts["unavailable"] = {"reason": getattr(exc, "code", "IO_ERROR"),
                                             "recovery": "Restore the cited bytes and verify their digest"}
             else:
-                if meta.get("kind") == "sci_verification_receipt":
-                    facts.update(
-                        **v62_sources.read_descriptor(None, kind="sci_verification_receipt", proof_only=True),
-                        media_type=meta["media_type"],
-                        bytes=meta["bytes"],
-                    )
-                else:
-                    facts.update(read_with="gx_read_artifact", media_type=meta["media_type"], bytes=meta["bytes"])
+                facts.update(fallback)
             from . import v621_metrics
             if current_policy:
                 if row["kind"] == "v6.node.settled":

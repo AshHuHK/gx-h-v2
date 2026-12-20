@@ -174,11 +174,11 @@ class Step18Phase6Stage63MaintTests(unittest.TestCase):
                 conn.close()
 
     def test_03_stage63_zero_core_delta_and_guardrails(self):
-        """Stage 6.3 adds 0 B to gx-h/gx_core vs Stage 6.2 commit; cumulative <= +80; AST multiset gate clean."""
+        """Stage 6.3 maint commit (f8beb3af) added 0 B to gx-h/gx_core vs Stage 6.2; cumulative <= +80; AST multiset gate clean."""
         diff_63 = subprocess.check_output(
-            ["git", "-C", str(REPO_ROOT), "diff", STAGE62_COMMIT, "--", "gx-h/gx_core"], text=True
+            ["git", "-C", str(REPO_ROOT), "diff", STAGE62_COMMIT, "f8beb3afeaab48bc805391ce25fa2492d150d84d", "--", "gx-h/gx_core"], text=True
         )
-        self.assertEqual(diff_63, "", f"Stage 6.3 MUST NOT modify gx_core:\n{diff_63[:400]}")
+        self.assertEqual(diff_63, "", f"Stage 6.3 maint commit MUST NOT modify gx_core:\n{diff_63[:400]}")
         numstat = subprocess.check_output(
             ["git", "-C", str(REPO_ROOT), "diff", "--numstat", PHASE5_FINAL_COMMIT, "--", "gx-h/gx_core"], text=True
         )

@@ -1359,6 +1359,7 @@ def _call(roots, p, original=None):
                 answer = v6_decisions.commit(roots.conn, prepared)
                 if answer.get("outcome") not in research_closeout.REMINDERS:
                     roots.terminal_products.record(thread, turn, call_id, "GX_ACCEPTED")
+                    roots.delivery.enqueue_ended_child_interrupts(row["task_id"], row["attempt"], thread_id=thread)
                     if v621_policy.science_execution(roots.conn, roots.run_id):
                         _submission_event(roots, p, accepted=answer["event_id"])
             elif tool == research_closeout.LINK:
@@ -1386,6 +1387,7 @@ def _call(roots, p, original=None):
                 answer = v62_reports.commit_report(roots.conn, prepared)
                 if answer["author"]["call_id"] == call_id:
                     roots.terminal_products.record(thread, turn, call_id, "GX_ACCEPTED")
+                    roots.delivery.enqueue_ended_child_interrupts(row["task_id"], row["attempt"], thread_id=thread)
             elif tool == "gx_flag_counterevidence":
                 from . import v62_reports
                 packet = brief(require_binding(roots.conn, roots.run_id, thread))

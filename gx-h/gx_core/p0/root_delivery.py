@@ -1036,19 +1036,55 @@ class RootDelivery:
     def maintain(self):
         metering.maintain(self.conn,self.run_id)
 
+    def turn_ownership(self, thread_id, turn_id):
+        rows = self.conn.execute(
+            "SELECT d.method,json_extract(e.payload_json,'$.task_id') AS t,json_extract(e.payload_json,'$.attempt') AS a,"
+            "json_extract(e.payload_json,'$.pool_id') AS p FROM p0_root_deliveries d JOIN events e ON e.run_id=d.run_id "
+            "AND e.subject_kind='native_input' AND e.subject_id=d.event_id AND e.kind='gx.native_input.assigned' AND e.actor=d.thread_id "
+            "WHERE d.run_id=? AND d.thread_id=? AND d.turn_id=? AND d.state='acknowledged' AND d.method IN ('turn/start','turn/steer')",
+            (self.run_id, thread_id, turn_id)).fetchall()
+        uniq = {(r["t"], r["a"], r["p"]) for r in ([r for r in rows if r["method"] == "turn/start"] or rows) if r["t"]}
+        return dict(zip(("task_id", "attempt", "pool_id"), next(iter(uniq)))) if len(uniq) == 1 else None
+
+    def enqueue_ended_child_interrupts(self, task_id=None, attempt=None, *, thread_id=None):
+        sql = ("SELECT m.child_id,m.root_id,u.turn_id,u.owner_turn FROM p0_native_child_meters m JOIN p0_native_child_usage u USING(child_id) "
+               "WHERE m.run_id=? AND m.metadata_verified=1 AND u.terminal=0" + (" AND m.root_id=?" if thread_id is not None else ""))
+        for c in self.conn.execute(sql, (self.run_id, thread_id) if thread_id is not None else (self.run_id,)).fetchall():
+            orig = self.turn_ownership(c["root_id"], c["owner_turn"])
+            if not orig or (task_id is not None and (orig["task_id"] != task_id or attempt not in (None, orig["attempt"]) and orig["attempt"] is not None)):
+                continue
+            if task_id is None:
+                tr = self.conn.execute("SELECT status,attempt FROM tasks WHERE run_id=? AND task_id=?", (self.run_id, orig["task_id"])).fetchone()
+                if tr and tr["status"] in ("CLAIMED", "RUNNING") and orig["attempt"] in (None, tr["attempt"]):
+                    continue
+            self.conn.execute("INSERT OR IGNORE INTO p0_meter_interrupts(thread_id,turn_id,run_id,reason,requested_at) VALUES(?,?,?,'originating_task_ended',?)",
+                              (c["child_id"], c["turn_id"], self.run_id, clock.now_iso()))
+
+    def _transient_interrupted_child(self, thread_id, turn):
+        if turn.get("status") != "interrupted" or turn.get("completedAt") is not None:
+            return False
+        m = self.conn.execute("SELECT * FROM p0_native_child_meters WHERE run_id=? AND child_id=?", (self.run_id, thread_id)).fetchone()
+        r = self.conn.execute("SELECT * FROM p0_native_child_usage WHERE child_id=? AND turn_id=?", (thread_id, turn["id"])).fetchone() if m else None
+        owner = (r["owner_turn"] if r else None) or (m["owner_turn"] if m else None)
+        return bool(m and owner and not (r and r["terminal"]) and self._recorded(thread_id, turn["id"], m["root_id"], owner, r["prior_tokens"] if r else 0) is None)
+
     def flush_interrupts(self):
-        """Deliver a committed hard-budget decision outside callbacks and SQLite writes."""
+        """Deliver a committed hard-budget or lifecycle interrupt outside callbacks and SQLite writes."""
+        with store.transaction(self.conn, transaction_owner="RootDelivery", operation="scan_ended_children", run_id=self.run_id):
+            self.enqueue_ended_child_interrupts()
         for row in self.conn.execute("SELECT * FROM p0_meter_interrupts WHERE run_id=? "
                 "AND sent_at IS NULL AND ended_at IS NULL ORDER BY requested_at", (self.run_id,)).fetchall():
             thread,tid = row["thread_id"],row["turn_id"]
             try:
-                if self.roots.active_turns.get(thread) != tid and self.roots._child_turns.get(thread) != tid:
+                if getattr(self.roots, "active_turns", {}).get(thread) != tid and getattr(self.roots, "_child_turns", {}).get(thread) != tid:
                     turns = self._pages("thread/turns/list", {"threadId":thread,"sortDirection":"desc",
                                                              "itemsView":"notLoaded","limit":16})
                     original = next((turn for turn in turns if turn["id"]==tid), None)
                     if not original:
                         continue
                     if original["status"] in TERMINAL:
+                        if self._transient_interrupted_child(thread, original):
+                            continue
                         with store.transaction(
                             self.conn, transaction_owner="RootDelivery", operation="reconcile_interrupt", run_id=self.run_id,
                         ):
@@ -1241,9 +1277,11 @@ class RootDelivery:
                 return
             for target in targets:
                 if work_kind == "spawn":
-                    self.conn.execute("INSERT OR IGNORE INTO p0_native_child_meters "
+                    added = self.conn.execute("INSERT OR IGNORE INTO p0_native_child_meters "
                                       "(child_id,run_id,root_id,parent_id,owner_turn) VALUES(?,?,?,?,?)",
                                       (target, self.run_id, root_id, sender, owner_turn))
+                    if added.rowcount and (fn := getattr(self.roots, "_schedule_child_verify", None)):
+                        fn(target, None, self._pool(root_id))
                 elif (sender, tid, item.get("id")) not in self._queued_messages:
                     # The same child can be awakened in a later paid turn. Do not
                     # clear an earlier outstanding spawn, or relabel old usage.
@@ -1264,6 +1302,9 @@ class RootDelivery:
             if method == "turn/started":
                 if self._child_start(child, turn):
                     self._evidence(method, params, sender, tid)
+                    self.enqueue_ended_child_interrupts(thread_id=child["root_id"])
+                if not child["metadata_verified"] and (fn := getattr(self.roots, "_schedule_child_verify", None)):
+                    fn(sender, tid, self._pool(child["root_id"]))
                 return
             if method in ("rawResponse/completed", "rawResponseItem/completed"):
                 self._evidence(method, params, sender, tid)
@@ -1292,16 +1333,15 @@ class RootDelivery:
             metering.late_cumulative(self.conn,child["root_id"],meter["owner_turn"])
             meter_limits.check(self.conn,self.run_id,child["root_id"])
 
-    def verify_descendants(self, requested=()):
+    def verify_descendants(self, requested=(), *, only_requested=False):
         """Verify accounting-only ancestry and recover terminal children without starting them."""
-        meters = self.conn.execute(
-            "SELECT m.* FROM p0_native_child_meters m WHERE run_id=? AND "
-            "(metadata_verified=0 OR child_id IN (SELECT value FROM json_each(?)) OR EXISTS (SELECT 1 FROM p0_root_deliveries d "
-            "JOIN budget_reservations r USING(reservation_ref) LEFT JOIN p0_meter_turns mt USING(reservation_ref) "
-            "WHERE d.thread_id=m.root_id AND (r.status='HELD' OR mt.confidence='ESTIMATED') "
-            "AND (d.turn_id=m.owner_turn OR EXISTS (SELECT 1 FROM p0_native_child_usage u WHERE "
-            "u.child_id=m.child_id AND u.owner_turn=d.turn_id)))) ORDER BY m.rowid",
-            (self.run_id,json.dumps(list(requested)))).fetchall()
+        clause = ("child_id IN (SELECT value FROM json_each(?))" if only_requested else
+                  "(metadata_verified=0 OR child_id IN (SELECT value FROM json_each(?)) OR EXISTS (SELECT 1 FROM p0_root_deliveries d "
+                  "JOIN budget_reservations r USING(reservation_ref) LEFT JOIN p0_meter_turns mt USING(reservation_ref) "
+                  "WHERE d.thread_id=m.root_id AND (r.status='HELD' OR mt.confidence='ESTIMATED') "
+                  "AND (d.turn_id=m.owner_turn OR EXISTS (SELECT 1 FROM p0_native_child_usage u WHERE u.child_id=m.child_id AND u.owner_turn=d.turn_id))))")
+        meters = self.conn.execute(f"SELECT m.* FROM p0_native_child_meters m WHERE run_id=? AND {clause} ORDER BY m.rowid",
+                                   (self.run_id, json.dumps(list(requested)))).fetchall()
         for meter in meters:
             child_id = meter["child_id"]
             now = time.monotonic()
@@ -1378,8 +1418,7 @@ class RootDelivery:
                     proof = self._recorded(child_id, turn["id"], meter["root_id"], owner, row["prior_tokens"])
                     # Codex 0.169.0 can project a waking turn as interrupted before
                     # its live status arrives. That projection has no completion time.
-                    if (turn["status"] == "interrupted" and turn.get("completedAt") is None
-                            and not row["terminal"] and proof is None):
+                    if self._transient_interrupted_child(child_id, turn):
                         continue
                     measured, cumulative = proof or (None, None)
                     total = cumulative if cumulative is not None else row["total_tokens"]
@@ -1391,6 +1430,7 @@ class RootDelivery:
                                       "THEN total_tokens ELSE max(coalesce(total_tokens,0),?) END,"
                                       "children_known=max(children_known,?) WHERE child_id=? AND turn_id=?",
                                       (measured, cumulative, cumulative, int(known), child_id, turn["id"]))
+                self.enqueue_ended_child_interrupts(thread_id=meter["root_id"])
                 from . import evidence_delivery
                 evidence_delivery.resolve_native_messages(self.conn, self.run_id, pid, meter["parent_id"])
                 for owner in self.conn.execute("SELECT DISTINCT owner_turn FROM p0_native_child_usage WHERE child_id=?",

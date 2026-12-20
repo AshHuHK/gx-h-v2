@@ -278,6 +278,60 @@ class TurnMeterTests(unittest.TestCase):
                                          "turn": {**turn, "status": "completed"}})
         self.assertEqual(terminal(), 1)
 
+    def test_flush_interrupts_shares_trusted_terminal_rule_across_transient_interrupted_and_successor(self):
+        child, turn = self.child_followup_history()
+        self.delivery.verify_descendants({"child": {**child, "status": {"type": "idle"}, "turns": [turn]}})
+        with store.transaction(self.db):
+            self.db.execute(
+                "INSERT INTO p0_meter_interrupts(thread_id,turn_id,run_id,reason,requested_at) VALUES(?,?,?,?,?)",
+                (child["id"], turn["id"], self.run, "originating_task_ended", clock.now_iso()),
+            )
+        sent_interrupts = []
+        current_turns = [turn, {"id": "successor-t2", "status": "inProgress"}]
+
+        def fake_request(method, params, **_kw):
+            if method == "thread/turns/list":
+                return {"data": list(current_turns)}
+            if method == "turn/interrupt":
+                sent_interrupts.append((params["threadId"], params["turnId"]))
+                return {"ok": True}
+            raise AssertionError(f"Unexpected method {method}")
+
+        self.peer._request = fake_request
+        self.delivery.flush_interrupts()
+        row = self.db.execute(
+            "SELECT sent_at, ended_at FROM p0_meter_interrupts WHERE thread_id=? AND turn_id=?",
+            (child["id"], turn["id"]),
+        ).fetchone()
+        self.assertIsNone(row["sent_at"])
+        self.assertIsNone(row["ended_at"])
+        self.assertEqual(sent_interrupts, [])
+
+        # Same turn wakes as inProgress -> interrupt is delivered exactly once; successor T2 untouched.
+        current_turns[0] = {**turn, "status": "inProgress"}
+        self.delivery.flush_interrupts()
+        self.delivery.flush_interrupts()
+        row = self.db.execute(
+            "SELECT sent_at, ended_at FROM p0_meter_interrupts WHERE thread_id=? AND turn_id=?",
+            (child["id"], turn["id"]),
+        ).fetchone()
+        self.assertIsNotNone(row["sent_at"])
+        self.assertIsNone(row["ended_at"])
+        self.assertEqual(sent_interrupts, [(child["id"], turn["id"])])
+
+        # Real completion marks ended_at; late usage still settles cleanly.
+        self.delivery.observe_descendant("turn/completed", {"threadId": child["id"],
+                                         "turn": {**turn, "status": "completed", "completedAt": 1746222001}})
+        row = self.db.execute(
+            "SELECT sent_at, ended_at, terminal_status FROM p0_meter_interrupts WHERE thread_id=? AND turn_id=?",
+            (child["id"], turn["id"]),
+        ).fetchone()
+        self.assertIsNotNone(row["ended_at"])
+        self.assertEqual(row["terminal_status"], "completed")
+        self.assertIsNone(self.db.execute(
+            "SELECT 1 FROM p0_meter_interrupts WHERE thread_id=? AND turn_id='successor-t2'", (child["id"],),
+        ).fetchone())
+
     def test_cold_child_with_recorded_abort_time_stays_terminal_without_live_end(self):
         child, turn = self.child_followup_history()
         self.delivery = RootDelivery(self.peer)

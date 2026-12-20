@@ -167,6 +167,9 @@ class Scenario:
                 self.conn.execute("""INSERT INTO p0_root_deliveries(run_id,event_id,thread_id,client_id,text_sha256,
                     human,interrupt,state,method,turn_id) VALUES(?,?,?,?,?,0,0,'acknowledged','turn/start',?)""",
                                   (self.run_id, turn, thread, task_id, sha256(row["brief"].encode()), turn))
+                store.append_event(self.conn, run_id=self.run_id, kind="gx.native_input.assigned",
+                                   subject_kind="native_input", subject_id=turn, actor=thread,
+                                   payload={"task_id": task_id, "attempt": row["attempt"], "pool_id": row["pool_id"], "thread_id": thread})
         scope = self.conn.execute("SELECT scope FROM v6_decision_tasks WHERE task_id=?", (task_id,)).fetchone()[0]
         actor = Actor(task_id, row["lease_id"], scope, thread, turn)
         self.actors[actor.lease_id] = actor

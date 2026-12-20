@@ -18,7 +18,7 @@ from ..domain import clock, ids, machines
 from ..errors import GxError, HoldActive, IllegalTransition, OutcomeUnknown, ScopeDenied, SchemaInvalid
 from ..hostobs import host_policy
 from ..hostobs.app_server_client import (
-    AppServerClient, AppServerDisconnected, AppServerResponseError, AppServerTimeout, NO_TOOL_RESPONSE,
+    AppServerClient, AppServerDeliveryPaused, AppServerDisconnected, AppServerResponseError, AppServerTimeout, NO_TOOL_RESPONSE,
     AppServerProtocolError, is_pool_loss,
 )
 from ..orchestration import native_worker, run_mode
@@ -181,6 +181,7 @@ class Roots:
         self.active_turns = {}
         self._child_turns = {}
         self._pending_child_reads = {}
+        self._allow_callback_pause = False
         self._ordinary_forks = set()
         self._goal_queue = set()
         self._pause_turns = set()
@@ -625,7 +626,7 @@ class Roots:
             return
         bound = self._binding(thread)
         if not bound:
-            if method == "turn/started" and self._child_meter(thread):
+            if method == "turn/started" and self._child_meter(thread) and self._child_usage(thread, p["turn"]["id"]):
                 self._child_turns[thread] = p["turn"]["id"]
             elif method == "turn/completed" and self._child_turns.get(thread) == p["turn"]["id"]:
                 self._child_turns.pop(thread)
@@ -633,7 +634,9 @@ class Roots:
         if pool_id is not None and self._pool_for_row(bound) != pool_id:
             return
         if method in ("item/completed", "rawResponseItem/completed"):
-            self.delivery.native_item(bound, p.get("turnId"), p.get("item") or {}, pool_id=pool_id)
+            orig = self.delivery.turn_ownership(thread, p.get("turnId")) if p.get("turnId") else None
+            live_bound = {**bound, "task_id": orig["task_id"]} if orig and orig["task_id"] != bound.get("task_id") else bound
+            self.delivery.native_item(live_bound, p.get("turnId"), p.get("item") or {}, pool_id=pool_id)
         if method == "turn/started":
             self.active_turns[thread] = p["turn"]["id"]
             if thread not in self._meter_only and self._binding(thread)["goal_desired"] == "active":
@@ -710,6 +713,7 @@ class Roots:
             if clean:
                 TeamService(self.conn).recover_failed_attempt(
                     task_id=row["task_id"], lease_ref=row["lease_id"], reason=reason)
+                self.delivery.enqueue_ended_child_interrupts(row["task_id"], row["attempt"], thread_id=thread_id)
 
     def poll(self, seconds=0.1):
         if self.terminal_products:
@@ -728,83 +732,84 @@ class Roots:
             return bool(getattr(cli, "is_closed", False))
 
         def _drain_client(cli):
-            drained = False
-            drain_fn = getattr(cli, "drain_events", None)
-            if callable(drain_fn):
-                if drain_fn():
-                    drained = True
-                pump_fn = getattr(cli, "pump_once", None)
-                while callable(pump_fn) and getattr(cli, "has_buffered_input", False):
+            drain_fn, pump_fn = getattr(cli, "drain_events", None), getattr(cli, "pump_once", None)
+            if not callable(drain_fn):
+                return False
+            drained = bool(drain_fn())
+            while callable(pump_fn) and getattr(cli, "has_buffered_input", False) and not (getattr(cli, "callbacks_paused", False) or self._pending_child_reads):
+                try:
                     if not pump_fn(timeout=poll_timeout, poll_interval=0.001):
                         break
-                    drain_fn()
-                    drained = True
-                return drained
-            return False
+                except AppServerDeliveryPaused:
+                    return True
+                drain_fn(); drained = True
+            return drained
 
         def _poll_one(cli, interval):
             pump_fn = getattr(cli, "pump_once", None)
-            if callable(pump_fn):
-                if pump_fn(timeout=poll_timeout, poll_interval=interval):
-                    _drain_client(cli)
-                    return True
-                return False
-            return bool(cli.run_until(lambda _: True, timeout=poll_timeout, poll_interval=interval))
-
-        if len(self.clients) <= 1:
-            client = next(iter(self.clients.values())) if self.clients else self.client
-            event = _drain_client(client)
-            if not event:
-                event = _poll_one(client, seconds)
-            _drain_client(client)
-        else:
-            event = False
-            # Drain any already-buffered events/input across all pools first so neither pool starves.
-            for client in tuple(self.clients.values()):
-                if _client_closed(client):
-                    continue
-                try:
-                    if _drain_client(client):
-                        event = True
-                except (AppServerDisconnected, AppServerTimeout, AppServerProtocolError) as exc:
-                    if not is_pool_loss(client, exc):
-                        raise
-                    self._isolate_pool(client, exc)
-            sel = selectors.DefaultSelector()
-            registered = 0
-            ready_clients = []
             try:
-                for pool_id, client in self.clients.items():
+                if callable(pump_fn):
+                    return bool(pump_fn(timeout=poll_timeout, poll_interval=interval) and (_drain_client(cli) or True))
+                return bool(cli.run_until(lambda _: True, timeout=poll_timeout, poll_interval=interval))
+            except AppServerDeliveryPaused:
+                return True
+
+        self._allow_callback_pause = True
+        try:
+            if len(self.clients) <= 1:
+                client = next(iter(self.clients.values())) if self.clients else self.client
+                event = _drain_client(client) or _poll_one(client, seconds)
+                _drain_client(client)
+            else:
+                event = False
+                # Drain any already-buffered events/input across all pools first so neither pool starves.
+                for client in tuple(self.clients.values()):
                     if _client_closed(client):
                         continue
-                    transport = getattr(client, "transport", None)
-                    for fd in getattr(transport, "read_fds", ()):
-                        try:
-                            sel.register(fd, selectors.EVENT_READ, (pool_id, client))
-                            registered += 1
-                        except (KeyError, ValueError, OSError):
-                            continue
-                if registered:
-                    seen_pools = set()
-                    for key, _ in sel.select(timeout=0.0 if event else seconds):
-                        pid, client = key.data
-                        if pid not in seen_pools:
-                            seen_pools.add(pid)
-                            ready_clients.append(client)
-                elif not event:
-                    ready_clients = [c for c in self.clients.values() if not _client_closed(c)]
-            finally:
-                sel.close()
-            per_client = max(0.001, min(seconds, 0.02))
-            for client in ready_clients:
+                    try:
+                        if _drain_client(client):
+                            event = True
+                    except (AppServerDisconnected, AppServerTimeout, AppServerProtocolError) as exc:
+                        if not is_pool_loss(client, exc):
+                            raise
+                        self._isolate_pool(client, exc)
+                sel = selectors.DefaultSelector()
+                registered = 0
+                ready_clients = []
                 try:
-                    if _poll_one(client, per_client):
-                        event = True
-                    _drain_client(client)
-                except (AppServerDisconnected, AppServerTimeout, AppServerProtocolError) as exc:
-                    if not is_pool_loss(client, exc):
-                        raise
-                    self._isolate_pool(client, exc)
+                    for pool_id, client in self.clients.items():
+                        if _client_closed(client):
+                            continue
+                        transport = getattr(client, "transport", None)
+                        for fd in getattr(transport, "read_fds", ()):
+                            try:
+                                sel.register(fd, selectors.EVENT_READ, (pool_id, client))
+                                registered += 1
+                            except (KeyError, ValueError, OSError):
+                                continue
+                    if registered:
+                        seen_pools = set()
+                        for key, _ in sel.select(timeout=0.0 if event else seconds):
+                            pid, client = key.data
+                            if pid not in seen_pools:
+                                seen_pools.add(pid)
+                                ready_clients.append(client)
+                    elif not event:
+                        ready_clients = [c for c in self.clients.values() if not _client_closed(c)]
+                finally:
+                    sel.close()
+                per_client = max(0.001, min(seconds, 0.02))
+                for client in ready_clients:
+                    try:
+                        if _poll_one(client, per_client):
+                            event = True
+                        _drain_client(client)
+                    except (AppServerDisconnected, AppServerTimeout, AppServerProtocolError) as exc:
+                        if not is_pool_loss(client, exc):
+                            raise
+                        self._isolate_pool(client, exc)
+        finally:
+            self._allow_callback_pause = False
         if self.terminal_products:
             self.terminal_products.flush()
         self._verify_child_reads()
@@ -813,82 +818,76 @@ class Roots:
         return bool(event)
 
     def _child_meter(self, child_id):
-        return self.conn.execute("SELECT * FROM p0_native_child_meters WHERE run_id=? AND child_id=?",
-                                 (self.run_id, child_id)).fetchone()
+        return self.conn.execute("SELECT * FROM p0_native_child_meters WHERE run_id=? AND child_id=?", (self.run_id, child_id)).fetchone()
+
+    def _child_usage(self, child_id, turn_id):
+        return self.conn.execute("SELECT * FROM p0_native_child_usage WHERE child_id=? AND turn_id=?", (child_id, turn_id)).fetchone()
+
+    def _schedule_child_verify(self, child_id, turn, pool_id=None):
+        prev = self._pending_child_reads.get(child_id)
+        self._pending_child_reads[child_id] = (turn or (prev[0] if isinstance(prev, tuple) else prev), pool_id)
+        cli = self.clients.get(pool_id) if (pool_id and pool_id in self.clients) else self.client
+        if self._allow_callback_pause and cli and not getattr(cli, "is_closed", False) and callable(getattr(cli, "pause_callbacks", None)) and not getattr(cli, "callbacks_paused", False):
+            cli.pause_callbacks()
 
     def _verify_child_reads(self):
         """Recover missed native notifications after replying to the callback and releasing SQLite."""
         pending, self._pending_child_reads = self._pending_child_reads, {}
-        requested = {}
-        pools_by_child = {}
-        for child_id, entry in pending.items():
-            turn, child_pool = entry if isinstance(entry, tuple) else (entry, None)
-            pid = child_pool or self.pool_for_thread(child_id)
-            pools_by_child[child_id] = (turn, pid)
-            if self._child_meter(child_id):
-                requested[child_id] = None
-                continue
-            # A reconnect can miss the spawn. Recover the parent's own activity;
-            # caller arguments never establish this side of the link.
-            try:
-                thread = self._request_pool(pid, "thread/read", {"threadId": child_id})["thread"]
-                parent_id = thread.get("parentThreadId")
-                if (thread.get("id") == child_id and thread.get("forkedFromId")
-                        and isinstance(thread.get("source"), str)):
-                    self._ordinary_forks.add(child_id)
+        paused = [c for c in ({*self.clients.values(), self.client} - {None})
+                  if getattr(c, "callbacks_paused", False) and not getattr(c, "is_closed", False)]
+        try:
+            requested, pools_by_child = {}, {}
+            for child_id, entry in pending.items():
+                turn, child_pool = entry if isinstance(entry, tuple) else (entry, None)
+                pid = child_pool or self.pool_for_thread(child_id)
+                pools_by_child[child_id] = (turn, pid)
+                if self._child_meter(child_id):
+                    requested[child_id] = None
                     continue
-                if (thread.get("id") != child_id or not isinstance(parent_id, str) or not parent_id
-                        or parent_id == child_id or thread.get("sessionId") not in (parent_id, child_id)
-                        or thread.get("forkedFromId") not in (None, parent_id)):
+                try:
+                    thread = self._request_pool(pid, "thread/read", {"threadId": child_id})["thread"]
+                    parent_id = thread.get("parentThreadId")
+                    if (thread.get("id") == child_id and thread.get("forkedFromId") and isinstance(thread.get("source"), str)):
+                        self._ordinary_forks.add(child_id); continue
+                    if (thread.get("id") != child_id or not isinstance(parent_id, str) or not parent_id or parent_id == child_id
+                            or thread.get("sessionId") not in (parent_id, child_id) or thread.get("forkedFromId") not in (None, parent_id)):
+                        continue
+                    parent_row = require_binding(self.conn, self.run_id, parent_id)
+                    if pid is not None and self._pool_for_row(parent_row) != pid:
+                        continue
+                    for entry_item in self.delivery._pages("thread/items/list", {"threadId": parent_id, "sortDirection": "desc", "limit": 32}, pool_id=pid):
+                        item = entry_item["item"]
+                        from ..hostobs.native_spawn import work_activity
+                        work = work_activity(item, parent_id)
+                        if work and work[0] == "spawn" and child_id in work[1]:
+                            self.delivery.observe_descendant("item/completed", {"threadId": parent_id, "turnId": entry_item["turnId"], "item": item})
+                            requested[child_id] = thread; break
+                except (AppServerResponseError, GxError):
                     continue
-                parent_row = require_binding(self.conn, self.run_id, parent_id)
-                # Enforce intra-pool native subagent isolation.
-                if pid is not None and self._pool_for_row(parent_row) != pid:
+            self.delivery.verify_descendants(requested=requested, only_requested=bool(paused))
+            for child_id in requested:
+                turn, pid = pools_by_child[child_id]
+                if not turn or (self._child_turns.get(child_id) == turn and self._child_usage(child_id, turn)):
                     continue
-                items = self.delivery._pages(
-                    "thread/items/list",
-                    {"threadId": parent_id, "sortDirection": "desc", "limit": 32},
-                    pool_id=pid,
-                )
-                for entry_item in items:
-                    item = entry_item["item"]
-                    from ..hostobs.native_spawn import work_activity
-                    work = work_activity(item, parent_id)
-                    if work and work[0] == "spawn" and child_id in work[1]:
-                        self.delivery.observe_descendant("item/completed", {
-                            "threadId": parent_id, "turnId": entry_item["turnId"], "item": item})
-                        requested[child_id] = thread
-                        break
-            except (AppServerResponseError, GxError):
-                continue
-        self.delivery.verify_descendants(requested=requested)
-        for child_id in requested:
-            turn, pid = pools_by_child[child_id]
-            if self._child_turns.get(child_id) == turn:
-                continue
-            meter = self._child_meter(child_id)
-            if not meter or not meter["metadata_verified"] or meter["parent_id"] != meter["root_id"]:
-                continue
-            # A restart can also hide turn/started. An old nonterminal meter
-            # alone cannot establish that the child turn is active now.
-            try:
-                page = self._request_pool(
-                    pid,
-                    "thread/turns/list",
-                    {"threadId": child_id, "sortDirection": "desc", "itemsView": "notLoaded", "limit": 1},
-                )
-            except AppServerResponseError:
-                continue
-            active = next((t for t in page["data"] if t["id"] == turn and t["status"] == "inProgress"), None)
-            if active:
-                with store.transaction(self.conn):
-                    # This snapshot proves the current turn, but earlier model
-                    # responses may already have passed on the old connection.
-                    self.delivery._child_start(meter, active)
-                    usage = self.conn.execute("SELECT terminal FROM p0_native_child_usage WHERE child_id=? AND turn_id=?",
-                                              (child_id, turn)).fetchone()
-                if not usage or not usage["terminal"]:
-                    self._child_turns[child_id] = turn
+                meter = self._child_meter(child_id)
+                if not meter or not meter["metadata_verified"] or meter["parent_id"] != meter["root_id"]:
+                    continue
+                try:
+                    page = self._request_pool(pid, "thread/turns/list", {"threadId": child_id, "sortDirection": "desc", "itemsView": "notLoaded", "limit": 1})
+                except AppServerResponseError:
+                    continue
+                active = next((t for t in page["data"] if t["id"] == turn and t["status"] == "inProgress"), None)
+                if active:
+                    with store.transaction(self.conn):
+                        self.delivery._child_start(meter, active)
+                        usage = self._child_usage(child_id, turn)
+                        self.delivery.enqueue_ended_child_interrupts(thread_id=meter["root_id"])
+                    if usage and not usage["terminal"]:
+                        self._child_turns[child_id] = turn
+        finally:
+            for cli in paused:
+                if not getattr(cli, "is_closed", False) and getattr(cli, "callbacks_paused", False):
+                    cli.resume_callbacks()
 
     def _new_row(self, *, task=None, lease=None, attempt=None):
         key = str(uuid.uuid4())
@@ -2673,6 +2672,8 @@ class Roots:
                 "missing_fields",
             )
             out.update(code=exc.code, **{key: exc.details[key] for key in safe_keys if key in exc.details})
+            if exc.details.get("reason") in ("verifying_native_child", "originating_task_ended") and "retryable" in exc.details:
+                out["retryable"] = bool(exc.details["retryable"])
             out.setdefault("reason", "unknown_tool_error")
         return status, out
 
@@ -2794,14 +2795,28 @@ class Roots:
             raise ScopeDenied("this native thread belongs to another GX run")
         if meter and meter["parent_id"] != meter["root_id"]:
             raise ScopeDenied("only a direct child of the task root may read its artifacts")
-        if meter and self.conn.execute("SELECT 1 FROM p0_native_child_usage WHERE child_id=? AND turn_id=? "
-                                       "AND terminal=1", (tid, turn)).fetchone():
+        usage = self._child_usage(tid, turn) if meter else None
+        if usage and usage["terminal"]:
             raise ScopeDenied("this native child turn has ended")
-        if not meter or not meter["metadata_verified"] or self._child_turns.get(tid) != turn:
-            self._pending_child_reads[tid] = (turn, pool_id)
-            raise ScopeDenied(f"GX is verifying the native child and its active turn. Retry {tool}.")
+        owner_turn = (usage["owner_turn"] if usage else
+                      (meter["owner_turn"] if meter and meter["awaiting_call_id"] is None
+                       and not self.conn.execute("SELECT 1 FROM p0_native_child_usage WHERE child_id=? LIMIT 1", (tid,)).fetchone() else None))
+        orig = (self.delivery.turn_ownership(meter["parent_id"], owner_turn)
+                if meter and meter["metadata_verified"] and self._child_turns.get(tid) == turn and owner_turn else None)
+        if orig is None:
+            if meter and meter["metadata_verified"] and owner_turn and self.conn.execute(
+                    "SELECT 1 FROM v6_decisions WHERE run_id=? AND thread_id=? AND turn_id=? LIMIT 1", (self.run_id, meter["parent_id"], owner_turn)).fetchone():
+                raise ScopeDenied("The originating parent task has ended; do not retry this tool.", details={"reason": "originating_task_ended", "retryable": False})
+            self._schedule_child_verify(tid, turn, pool_id)
+            raise ScopeDenied(f"GX is verifying the native child and its active turn. Retry {tool}.", details={"reason": "verifying_native_child", "retryable": True})
+        ot = self.conn.execute("SELECT status,attempt FROM tasks WHERE run_id=? AND task_id=?", (self.run_id, orig["task_id"])).fetchone()
+        cur = self._binding(meter["parent_id"])
+        if not ot or ot["status"] not in ("CLAIMED", "RUNNING") or not cur or cur["task_id"] != orig["task_id"] or (orig["attempt"] is not None and (ot["attempt"] != orig["attempt"] or cur["attempt"] != orig["attempt"])):
+            raise ScopeDenied("The originating parent task has ended; do not retry this tool.", details={"reason": "originating_task_ended", "retryable": False})
         parent = require_binding(self.conn, self.run_id, meter["parent_id"])
-        if pool_id is not None and self._pool_for_row(parent) != pool_id:
+        if orig["attempt"] is None or parent["attempt"] != orig["attempt"]:
+            raise ScopeDenied("The originating parent task attempt could not be verified", details={"reason": "verifying_native_child", "retryable": True})
+        if (orig["pool_id"] is not None and self._pool_for_row(parent) != orig["pool_id"]) or (pool_id is not None and self._pool_for_row(parent) != pool_id):
             raise ScopeDenied("A native child may only access its parent root within the same pool")
         if not self._parent_allows_native_child(parent):
             raise ScopeDenied("This local module has no native child delegation")
@@ -2978,6 +2993,8 @@ class Roots:
             return handler(self, tid, turn, call_id, args, meter, parent, pool_id, policy["denied_args"])
         with store.transaction(self.conn, transaction_owner="NativeRoot", operation="child_tool_callback", run_id=self.run_id):
             meter, parent = self._verify_native_child_parent(tid, turn, tool, pool_id=pool_id)
+            if observation is not None:
+                observation["binding"] = parent
             return handler(self, tid, turn, call_id, args, meter, parent, pool_id, policy["denied_args"])
 
     def _call(self, p, *, pool_id=None, observation=None):
@@ -2986,10 +3003,11 @@ class Roots:
         from . import evidence_delivery
         # Some tools prepare their scientific work outside the SQLite writer.
         # The fact is durable before the server callback is allowed to return any bytes.
-        answer = self._perform_call(p, pool_id=pool_id, observation=observation)
+        obs = observation if observation is not None else {}
+        answer = self._perform_call(p, pool_id=pool_id, observation=obs)
         with store.transaction(self.conn, transaction_owner="NativeRoot", operation="produce_read", run_id=self.run_id):
             thread = p["threadId"]
-            binding = self._binding(thread) or self._binding(self._child_meter(thread)["parent_id"])
+            binding = obs.get("binding") if obs.get("path") == "native_child" else self._binding(thread)
             pid = evidence_delivery.receipt_pool(self.conn, self.run_id, thread, pool_id or binding.get("pool_id"))
             evidence_delivery.read_produced(self.conn, binding, p, answer, pid)
             return answer
@@ -3381,6 +3399,7 @@ class Roots:
         else:
             self.conn.execute("UPDATE p0_roots SET goal_desired='complete' WHERE thread_id=?", (thread_id,))
             store.on_transaction_end(self.conn, on_commit=lambda: self._goal_queue.add(thread_id))
+        self.delivery.enqueue_ended_child_interrupts(binding["task_id"], binding["attempt"], thread_id=thread_id)
         return answer
 
     def _grant_job_outputs(self, root_key, job):

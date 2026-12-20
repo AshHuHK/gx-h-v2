@@ -59,6 +59,7 @@ _REASONS = frozenset({
     "hypothesis_revision_not_visible", "hypothesis_revision_not_authorized", "evidence_ref_not_visible",
     "json_requires_artifact_reader", "source_not_registered", "unsupported_source_format",
     "proof_only_receipt", "artifact_not_authorized", "endpoint_not_authorized",
+    "verifying_native_child", "originating_task_ended",
     "recipe_not_found", "unnamed_external_input", "ambiguous_recipe_producer",
     "claim_type", "claim_fields", "claim_prediction", "claim_level", "claim_scope", "claim_grade",
     "claim_previous", "claim_references", "claim_origin", "claim_ground", "claim_number", "claim_metric",

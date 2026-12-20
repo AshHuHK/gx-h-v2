@@ -390,6 +390,187 @@ class Step19Phase7LifecycleTests(unittest.TestCase):
                 ]
                 self.assertEqual(units, ["json_index", "json_pointer"])
 
+    # Group 9: Codex CoreCheck R01 — concurrent same-pool A+B (6+6 interleaved), B failure isolation, bounded pause (no page-2 while paused), dual-pool & exception release
+    def test_06_concurrent_same_pool_children_bounded_pause_and_dual_pool_release(self):
+        # 1 & 2. Same-pool spawn A, spawn B, started A, started B, interleaved 6 reads A + 6 reads B (both B valid and B genuinely invalid)
+        for fail_b in (False, True):
+            with self.subTest(fail_b=fail_b):
+                with tempfile.TemporaryDirectory() as td:
+                    with self._open_study(Path(td)) as s:
+                        tr = _MemoryTransport()
+                        ref = s.materials[0]
+                        replies: list[dict] = []
+                        rpcs: list[tuple[str, dict, bool]] = []
+                        client = AppServerClient(
+                            transport=tr,
+                            on_notification=lambda received: s.roots._observe(received),
+                            on_server_request=lambda received: s.roots._callback(received),
+                            default_timeout=2.0,
+                        )
+                        client.start()
+                        s.roots.client = client
+                        s.roots.clients = {}
+
+                        def responder(msg):
+                            if "id" in msg and "method" not in msg:
+                                replies.append(msg)
+                                return
+                            m, p = msg.get("method"), msg.get("params") or {}
+                            rpcs.append((m, dict(p), bool(client.callbacks_paused)))
+                            if m == "thread/read":
+                                cid = p["threadId"]
+                                if fail_b and cid == "child-B":
+                                    tr.push({"id": msg["id"], "error": {"code": -32000, "message": "unknown thread"}})
+                                else:
+                                    # Also test turns=[] during pause: MUST NOT paginate turns/list or items/list while paused!
+                                    tr.push({"id": msg["id"], "result": {"thread": {
+                                        "id": cid, "parentThreadId": s.lead.thread, "sessionId": s.lead.thread,
+                                        "status": {"type": "active"},
+                                        "source": {"subAgent": {"thread_spawn": {"parent_thread_id": s.lead.thread, "depth": 1}}},
+                                        "turns": [],
+                                    }}})
+                            elif m == "thread/turns/list":
+                                cur = p.get("cursor")
+                                if not cur:
+                                    tr.push({"id": msg["id"], "result": {
+                                        "data": [{"id": "ct-old-1", "rootTurnId": s.lead.turn, "status": "completed", "completedAt": 1}],
+                                        "nextCursor": "p2",
+                                    }})
+                                else:
+                                    tr.push({"id": msg["id"], "result": {
+                                        "data": [{"id": "ct-old-2", "rootTurnId": s.lead.turn, "status": "completed", "completedAt": 2}],
+                                    }})
+                            elif m == "thread/items/list":
+                                tr.push({"id": msg["id"], "result": {"data": []}})
+
+                        tr.on_write = responder
+                        for cid, sp_id in (("child-A", "sp-A"), ("child-B", "sp-B")):
+                            tr.push({"method": "item/completed", "params": {"threadId": s.lead.thread, "turnId": s.lead.turn, "item": {
+                                "type": "collabAgentToolCall", "tool": "spawnAgent", "status": "completed",
+                                "senderThreadId": s.lead.thread, "receiverThreadIds": [cid], "id": sp_id,
+                            }}})
+                        tr.push({"method": "turn/started", "params": {"threadId": "child-A", "turn": {"id": "t-A", "rootTurnId": s.lead.turn}}})
+                        tr.push({"method": "turn/started", "params": {"threadId": "child-B", "turn": {"id": "t-B", "rootTurnId": s.lead.turn}}})
+                        for i in range(6):
+                            tr.push({"id": f"a-{i}", "method": "item/tool/call", "params": {
+                                "threadId": "child-A", "turnId": "t-A", "callId": f"ca-{i}",
+                                "tool": "gx_read_artifact", "arguments": {"ref": ref},
+                            }})
+                            tr.push({"id": f"b-{i}", "method": "item/tool/call", "params": {
+                                "threadId": "child-B", "turnId": "t-B", "callId": f"cb-{i}",
+                                "tool": "gx_read_artifact", "arguments": {"ref": ref},
+                            }})
+
+                        self.assertTrue(s.roots.poll(seconds=0.05))
+                        self.assertFalse(client.callbacks_paused)
+                        # Every call replied strictly once
+                        reply_ids = [r["id"] for r in replies]
+                        self.assertEqual(len(reply_ids), 12)
+                        self.assertEqual(len(set(reply_ids)), 12)
+                        a_ok = [r["result"].get("success") is True for r in replies if r["id"].startswith("a-")]
+                        b_ok = [r["result"].get("success") is True for r in replies if r["id"].startswith("b-")]
+                        self.assertEqual(sum(a_ok), 6, f"A must succeed 6/6 regardless of fail_b={fail_b}")
+                        if not fail_b:
+                            self.assertEqual(sum(b_ok), 6, "B must succeed 6/6 in same poll")
+                        else:
+                            self.assertEqual(sum(b_ok), 0, "Invalid B must fail 6/6")
+                            b_bodies = [json.loads(r["result"]["contentItems"][0]["text"]) for r in replies if r["id"].startswith("b-")]
+                            self.assertTrue(all(body.get("reason") == "verifying_native_child" and body.get("retryable") is True for body in b_bodies))
+                        # Zero turns/list or items/list history pagination while callbacks_paused was True!
+                        paused_paginations = [x for x in rpcs if x[2] and x[0] in ("thread/turns/list", "thread/items/list")]
+                        self.assertEqual(paused_paginations, [], f"Unbounded history pagination occurred while paused: {paused_paginations}")
+
+        # 3. Missed-spawn thread/items/list pagination: page 2 (cursor='p2') MUST NOT run while callbacks_paused; runs AFTER pause released!
+        with tempfile.TemporaryDirectory() as td:
+            with self._open_study(Path(td)) as s:
+                tr = _MemoryTransport()
+                ref = s.materials[0]
+                rpcs: list[tuple[str, dict, bool]] = []
+                client = AppServerClient(
+                    transport=tr,
+                    on_notification=lambda received: s.roots._observe(received),
+                    on_server_request=lambda received: s.roots._callback(received),
+                    default_timeout=2.0,
+                )
+                client.start()
+                s.roots.client = client
+                s.roots.clients = {}
+
+                def responder(msg):
+                    if "id" in msg and "method" not in msg:
+                        return
+                    m, p = msg.get("method"), msg.get("params") or {}
+                    rpcs.append((m, dict(p), bool(client.callbacks_paused)))
+                    if m == "thread/read":
+                        tr.push({"id": msg["id"], "result": {"thread": {
+                            "id": "child-p2", "parentThreadId": s.lead.thread, "sessionId": s.lead.thread,
+                            "status": {"type": "active"},
+                            "source": {"subAgent": {"thread_spawn": {"parent_thread_id": s.lead.thread, "depth": 1}}},
+                            "turns": [],
+                        }}})
+                    elif m == "thread/items/list":
+                        if p.get("threadId") != s.lead.thread:
+                            tr.push({"id": msg["id"], "result": {"data": []}})
+                        elif not p.get("cursor"):
+                            tr.push({"id": msg["id"], "result": {"data": [], "nextCursor": "p2"}})
+                        else:
+                            tr.push({"id": msg["id"], "result": {"data": [{
+                                "turnId": s.lead.turn,
+                                "item": {
+                                    "type": "collabAgentToolCall", "tool": "spawnAgent", "status": "completed",
+                                    "senderThreadId": s.lead.thread, "receiverThreadIds": ["child-p2"], "id": "sp-p2",
+                                },
+                            }]}})
+                    elif m == "thread/turns/list":
+                        tr.push({"id": msg["id"], "result": {"data": [{"id": "t-p2", "rootTurnId": s.lead.turn, "status": "inProgress"}]}})
+
+                tr.on_write = responder
+                # Missed spawn notification -> tool call directly triggers pause + discovery
+                tr.push({"id": "p2-call", "method": "item/tool/call", "params": {
+                    "threadId": "child-p2", "turnId": "t-p2", "callId": "cp2-1",
+                    "tool": "gx_read_artifact", "arguments": {"ref": ref},
+                }})
+                self.assertTrue(s.roots.poll(seconds=0.05))
+                self.assertFalse(client.callbacks_paused)
+                # Page 2 MUST NOT have been requested while paused!
+                self.assertEqual([x for x in rpcs if x[2] and x[1].get("cursor") == "p2"], [])
+                # Next poll runs unpaused recovery at start of poll() and fetches cursor='p2' with callbacks_paused=False!
+                tr.push({"method": "thread/noop", "params": {}})
+                s.roots.poll(seconds=0.01)
+                p2_calls = [x for x in rpcs if x[0] == "thread/items/list" and x[1].get("cursor") == "p2"]
+                self.assertTrue(p2_calls, f"Expected unpaused page-2 recovery; rpcs={rpcs}")
+                self.assertTrue(all(paused is False for _, _, paused in p2_calls))
+                meter = s.roots._child_meter("child-p2")
+                self.assertIsNotNone(meter)
+                self.assertEqual(meter["metadata_verified"], 1)
+
+        # 4. Dual-pool exception-release regression: if verify_descendants raises, ALL paused pool clients are released!
+        with tempfile.TemporaryDirectory() as td:
+            with self._open_study(Path(td)) as s:
+                tr1, tr2 = _MemoryTransport(), _MemoryTransport()
+                c1 = AppServerClient(transport=tr1, default_timeout=2.0).start()
+                c2 = AppServerClient(transport=tr2, default_timeout=2.0).start()
+                s.roots.client = c1
+                s.roots.clients = {"oauth": c1, "kimi": c2}
+                c1.pause_callbacks()
+                c2.pause_callbacks()
+                s.roots._pending_child_reads["child-err"] = (None, "oauth")
+                _seed_child(s.conn, s.run_id, s.lead.thread, s.lead.turn, "child-err", "te", verified=0)
+                orig_verify = s.roots.delivery.verify_descendants
+
+                def boom(*args, **kwargs):
+                    raise RuntimeError("injected verify error")
+
+                s.roots.delivery.verify_descendants = boom
+                try:
+                    with self.assertRaises(RuntimeError):
+                        s.roots._verify_child_reads(allow_repause=True)
+                finally:
+                    s.roots.delivery.verify_descendants = orig_verify
+                self.assertFalse(c1.callbacks_paused)
+                self.assertFalse(c2.callbacks_paused)
+                self.assertFalse(s.roots._allow_callback_pause)
+
 
 if __name__ == "__main__":
     unittest.main()

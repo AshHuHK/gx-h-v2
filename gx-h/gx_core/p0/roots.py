@@ -182,6 +182,7 @@ class Roots:
         self._child_turns = {}
         self._pending_child_reads = {}
         self._allow_callback_pause = False
+        self._verify_seen = set()
         self._ordinary_forks = set()
         self._goal_queue = set()
         self._pause_turns = set()
@@ -812,7 +813,7 @@ class Roots:
             self._allow_callback_pause = False
         if self.terminal_products:
             self.terminal_products.flush()
-        self._verify_child_reads()
+        self._verify_child_reads(allow_repause=True)
         self._flush_pause_turns()
         self._flush_goals()
         return bool(event)
@@ -825,69 +826,93 @@ class Roots:
 
     def _schedule_child_verify(self, child_id, turn, pool_id=None):
         prev = self._pending_child_reads.get(child_id)
-        self._pending_child_reads[child_id] = (turn or (prev[0] if isinstance(prev, tuple) else prev), pool_id)
+        turn = turn or (prev[0] if isinstance(prev, tuple) else prev)
+        self._pending_child_reads[child_id] = (turn, pool_id)
         cli = self.clients.get(pool_id) if (pool_id and pool_id in self.clients) else self.client
-        if self._allow_callback_pause and cli and not getattr(cli, "is_closed", False) and callable(getattr(cli, "pause_callbacks", None)) and not getattr(cli, "callbacks_paused", False):
+        if (self._allow_callback_pause and child_id not in self._verify_seen and (child_id, turn) not in self._verify_seen
+                and cli and not getattr(cli, "is_closed", False) and callable(getattr(cli, "pause_callbacks", None))
+                and not getattr(cli, "callbacks_paused", False)):
             cli.pause_callbacks()
 
-    def _verify_child_reads(self):
+    def _verify_child_reads(self, *, allow_repause=False):
         """Recover missed native notifications after replying to the callback and releasing SQLite."""
-        pending, self._pending_child_reads = self._pending_child_reads, {}
-        paused = [c for c in ({*self.clients.values(), self.client} - {None})
-                  if getattr(c, "callbacks_paused", False) and not getattr(c, "is_closed", False)]
+        seen = self._verify_seen = set()
+        paused_clients = lambda: [c for c in {id(c): c for c in (*self.clients.values(), self.client) if c is not None}.values()
+                                  if getattr(c, "callbacks_paused", False) and not getattr(c, "is_closed", False)]
         try:
-            requested, pools_by_child = {}, {}
-            for child_id, entry in pending.items():
-                turn, child_pool = entry if isinstance(entry, tuple) else (entry, None)
-                pid = child_pool or self.pool_for_thread(child_id)
-                pools_by_child[child_id] = (turn, pid)
-                if self._child_meter(child_id):
-                    requested[child_id] = None
-                    continue
-                try:
-                    thread = self._request_pool(pid, "thread/read", {"threadId": child_id})["thread"]
-                    parent_id = thread.get("parentThreadId")
-                    if (thread.get("id") == child_id and thread.get("forkedFromId") and isinstance(thread.get("source"), str)):
-                        self._ordinary_forks.add(child_id); continue
-                    if (thread.get("id") != child_id or not isinstance(parent_id, str) or not parent_id or parent_id == child_id
-                            or thread.get("sessionId") not in (parent_id, child_id) or thread.get("forkedFromId") not in (None, parent_id)):
+            while True:
+                paused = paused_clients()
+                pending = {k: self._pending_child_reads.pop(k) for k, e in list(self._pending_child_reads.items())
+                           if k not in seen and (k, e[0] if isinstance(e, tuple) else e) not in seen}
+                if not pending and not paused:
+                    break
+                requested, pools_by_child = {}, {}
+                for child_id, entry in pending.items():
+                    turn, child_pool = entry if isinstance(entry, tuple) else (entry, None)
+                    seen.add((child_id, turn))
+                    pid = child_pool or self.pool_for_thread(child_id)
+                    pools_by_child[child_id] = (turn, pid)
+                    if self._child_meter(child_id):
+                        requested[child_id] = None; continue
+                    try:
+                        thread = self._request_pool(pid, "thread/read", {"threadId": child_id})["thread"]
+                        parent_id = thread.get("parentThreadId")
+                        if (thread.get("id") == child_id and thread.get("forkedFromId") and isinstance(thread.get("source"), str)):
+                            self._ordinary_forks.add(child_id)
+                        elif (thread.get("id") == child_id and isinstance(parent_id, str) and parent_id and parent_id != child_id
+                                and thread.get("sessionId") in (parent_id, child_id) and thread.get("forkedFromId") in (None, parent_id)
+                                and (pid is None or self._pool_for_row(require_binding(self.conn, self.run_id, parent_id)) == pid)):
+                            from ..hostobs.native_spawn import work_activity
+                            page = self._request_pool(pid, "thread/items/list", {"threadId": parent_id, "sortDirection": "desc", "limit": 32}) if paused else None
+                            for entry_item in (page["data"] if page is not None else self.delivery._pages("thread/items/list", {"threadId": parent_id, "sortDirection": "desc", "limit": 32}, pool_id=pid)):
+                                work = work_activity(entry_item["item"], parent_id)
+                                if work and work[0] == "spawn" and child_id in work[1]:
+                                    self.delivery.observe_descendant("item/completed", {"threadId": parent_id, "turnId": entry_item["turnId"], "item": entry_item["item"]})
+                                    self._pending_child_reads.pop(child_id, None); requested[child_id] = thread; break
+                            if child_id not in requested and page is not None and page.get("nextCursor"):
+                                self._pending_child_reads.setdefault(child_id, entry)
+                    except (AppServerResponseError, GxError):
+                        pass
+                    if child_id not in requested:
+                        seen.add(child_id)
+                if requested or not paused:
+                    self.delivery.verify_descendants(requested=requested, only_requested=bool(paused))
+                for child_id in requested:
+                    turn, pid = pools_by_child[child_id]
+                    meter = self._child_meter(child_id)
+                    if not meter or not meter["metadata_verified"] or meter["parent_id"] != meter["root_id"]:
+                        seen.add(child_id); continue
+                    if not turn or (self._child_turns.get(child_id) == turn and self._child_usage(child_id, turn)):
                         continue
-                    parent_row = require_binding(self.conn, self.run_id, parent_id)
-                    if pid is not None and self._pool_for_row(parent_row) != pid:
-                        continue
-                    for entry_item in self.delivery._pages("thread/items/list", {"threadId": parent_id, "sortDirection": "desc", "limit": 32}, pool_id=pid):
-                        item = entry_item["item"]
-                        from ..hostobs.native_spawn import work_activity
-                        work = work_activity(item, parent_id)
-                        if work and work[0] == "spawn" and child_id in work[1]:
-                            self.delivery.observe_descendant("item/completed", {"threadId": parent_id, "turnId": entry_item["turnId"], "item": item})
-                            requested[child_id] = thread; break
-                except (AppServerResponseError, GxError):
-                    continue
-            self.delivery.verify_descendants(requested=requested, only_requested=bool(paused))
-            for child_id in requested:
-                turn, pid = pools_by_child[child_id]
-                if not turn or (self._child_turns.get(child_id) == turn and self._child_usage(child_id, turn)):
-                    continue
-                meter = self._child_meter(child_id)
-                if not meter or not meter["metadata_verified"] or meter["parent_id"] != meter["root_id"]:
-                    continue
+                    try:
+                        page = self._request_pool(pid, "thread/turns/list", {"threadId": child_id, "sortDirection": "desc", "itemsView": "notLoaded", "limit": 1})
+                    except AppServerResponseError:
+                        seen.add(child_id); continue
+                    active = next((t for t in page["data"] if t["id"] == turn and t["status"] == "inProgress"), None)
+                    if active:
+                        with store.transaction(self.conn):
+                            self.delivery._child_start(meter, active)
+                            usage = self._child_usage(child_id, turn)
+                            self.delivery.enqueue_ended_child_interrupts(thread_id=meter["root_id"])
+                        if usage and not usage["terminal"]:
+                            self._child_turns[child_id] = turn
+                if not paused:
+                    break
+                self._allow_callback_pause = allow_repause
                 try:
-                    page = self._request_pool(pid, "thread/turns/list", {"threadId": child_id, "sortDirection": "desc", "itemsView": "notLoaded", "limit": 1})
-                except AppServerResponseError:
+                    for cli in paused:
+                        if not getattr(cli, "is_closed", False) and getattr(cli, "callbacks_paused", False):
+                            cli.resume_callbacks()
+                except AppServerDeliveryPaused:
                     continue
-                active = next((t for t in page["data"] if t["id"] == turn and t["status"] == "inProgress"), None)
-                if active:
-                    with store.transaction(self.conn):
-                        self.delivery._child_start(meter, active)
-                        usage = self._child_usage(child_id, turn)
-                        self.delivery.enqueue_ended_child_interrupts(thread_id=meter["root_id"])
-                    if usage and not usage["terminal"]:
-                        self._child_turns[child_id] = turn
+                finally:
+                    self._allow_callback_pause = False
+                break
         finally:
-            for cli in paused:
-                if not getattr(cli, "is_closed", False) and getattr(cli, "callbacks_paused", False):
-                    cli.resume_callbacks()
+            self._allow_callback_pause = False
+            self._verify_seen = set()
+            for cli in paused_clients():
+                cli.resume_callbacks()
 
     def _new_row(self, *, task=None, lease=None, attempt=None):
         key = str(uuid.uuid4())

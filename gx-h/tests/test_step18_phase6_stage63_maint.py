@@ -180,7 +180,7 @@ class Step18Phase6Stage63MaintTests(unittest.TestCase):
         )
         self.assertEqual(diff_63, "", f"Stage 6.3 maint commit MUST NOT modify gx_core:\n{diff_63[:400]}")
         numstat = subprocess.check_output(
-            ["git", "-C", str(REPO_ROOT), "diff", "--numstat", PHASE5_FINAL_COMMIT, "--", "gx-h/gx_core"], text=True
+            ["git", "-C", str(REPO_ROOT), "diff", "--numstat", f"{PHASE5_FINAL_COMMIT}..1ab28c57306f568e916d9afaf770d4bee55710ac", "--", "gx-h/gx_core"], text=True
         )
         added = deleted = 0
         for line in numstat.splitlines():

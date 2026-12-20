@@ -1366,7 +1366,7 @@ class RootDelivery:
                     or not isinstance(facts, dict) or facts.get("parent_thread_id") != expected):
                 continue
             pid = self._pool(meter["root_id"])
-            if "turns" in thread and not thread["turns"]:
+            if not only_requested and "turns" in thread and not thread["turns"]:
                 turns = self._pages("thread/turns/list", {"threadId": child_id, "sortDirection": "desc",
                                     "itemsView": "notLoaded", "limit": 64}, pool_id=pid)
                 recovered = []

@@ -45,20 +45,7 @@ class DurableRoots(unittest.TestCase):
         row = self.roots._claim(self.task)
         thread = self.roots._materialize(row)
         self.roots.active_turns[thread] = "turn"
-        binding = self.roots._binding(thread)
-        with store.transaction(self.conn):
-            eid = f"fixture-turn-{thread}"
-            self.conn.execute(
-                "INSERT OR IGNORE INTO p0_root_deliveries(run_id,event_id,thread_id,client_id,text_sha256,human,interrupt,state,method,turn_id) "
-                "VALUES(?,?,?,?,?,0,0,'acknowledged','turn/start','turn')",
-                (self.run, eid, thread, eid, "0" * 64),
-            )
-            store.append_event(
-                self.conn, run_id=self.run, kind="gx.native_input.assigned", subject_kind="native_input",
-                subject_id=eid, actor=thread,
-                payload={"task_id": binding["task_id"], "attempt": binding["attempt"], "pool_id": None, "thread_id": thread},
-            )
-        return binding
+        return self.roots._binding(thread)
 
     def fake(self, method, p):
         self.assertFalse(self.conn.in_transaction, method)
@@ -123,6 +110,18 @@ class DurableRoots(unittest.TestCase):
         self.roots._request = self.fake
         self.parent = self.bind()
         self.pid = self.parent["thread_id"]
+        with store.transaction(self.conn):
+            eid = f"fixture-turn-{self.pid}"
+            self.conn.execute(
+                "INSERT OR IGNORE INTO p0_root_deliveries(run_id,event_id,thread_id,client_id,text_sha256,human,interrupt,state,method,turn_id) "
+                "VALUES(?,?,?,?,?,0,0,'acknowledged','turn/start','turn')",
+                (self.run, eid, self.pid, eid, "0" * 64),
+            )
+            store.append_event(
+                self.conn, run_id=self.run, kind="gx.native_input.assigned", subject_kind="native_input",
+                subject_id=eid, actor=self.pid,
+                payload={"task_id": self.parent["task_id"], "attempt": self.parent["attempt"], "pool_id": None, "thread_id": self.pid},
+            )
         self.roots.client.run_until = lambda *args, **kwargs: None
 
     def child_event(self, method, params):

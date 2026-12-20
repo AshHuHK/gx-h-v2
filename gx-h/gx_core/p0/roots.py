@@ -844,8 +844,6 @@ class Roots:
                 paused = paused_clients()
                 pending = {k: self._pending_child_reads.pop(k) for k, e in list(self._pending_child_reads.items())
                            if k not in seen and (k, e[0] if isinstance(e, tuple) else e) not in seen}
-                if not pending and not paused:
-                    break
                 requested, pools_by_child = {}, {}
                 for child_id, entry in pending.items():
                     turn, child_pool = entry if isinstance(entry, tuple) else (entry, None)

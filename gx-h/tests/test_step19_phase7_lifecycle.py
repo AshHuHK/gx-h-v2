@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -11,7 +13,7 @@ from acceptance.harness_refactor.modules.research_study import ResearchStudy
 from gx_core.capabilities import shipped
 from gx_core.domain import clock
 from gx_core.errors import ScopeDenied
-from gx_core.hostobs.app_server_client import AppServerClient, AppServerDeliveryPaused, AppServerResponseError
+from gx_core.hostobs.app_server_client import AppServerClient, AppServerDeliveryPaused, AppServerResponseError, ReceivedMessage
 from gx_core.p0 import evidence_delivery, response_attribution, roots as p0_roots
 from gx_core.persistence import store
 from tests import scripted_read_transport
@@ -570,6 +572,116 @@ class Step19Phase7LifecycleTests(unittest.TestCase):
                 self.assertFalse(c1.callbacks_paused)
                 self.assertFalse(c2.callbacks_paused)
                 self.assertFalse(s.roots._allow_callback_pause)
+
+    # Group 10: Codex CoreCheck R02 — routine unpaused poll() recovers transient verify failures & missed child terminal
+    def test_07_unpaused_poll_recovers_transient_verify_failure_and_missed_child_terminal(self):
+        # 1. Transient thread/read failure -> parent attempt 1->2 -> routine unpaused poll() after 1s throttle verifies & queues interrupt ONCE
+        from tests import test_p0_roots
+        f = test_p0_roots.DurableRoots()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        f.child_research()
+        f.child_spawn()
+        calls = [0]
+
+        def flaky(method, params):
+            if method == "thread/read":
+                calls[0] += 1
+                if calls[0] == 1:
+                    raise AppServerResponseError(ReceivedMessage(1, {"id": 1, "error": {"code": -32000, "message": "transient thread/read timeout"}}))
+                return {"thread": {
+                    **f.child_facts(),
+                    "status": {"type": "active"},
+                    "turns": [{"id": "ct", "rootTurnId": "turn", "status": "inProgress", "items": [], "itemsView": "full"}],
+                }}
+            if method == "turn/interrupt":
+                return {}
+            return {"data": []}
+
+        f.roots._request = flaky
+        # First poll hits transient error -> metadata_verified stays 0, _pending_child_reads drained
+        f.roots.poll(seconds=0.01)
+        self.assertEqual(calls[0], 1)
+        self.assertEqual(f.roots._child_meter("child")["metadata_verified"], 0)
+        self.assertEqual(f.roots._pending_child_reads, {})
+
+        # Parent attempt advances 1 -> 2, and 1s verify throttle expires -> routine poll() with empty pending recovers & enqueues interrupt ONCE!
+        with store.transaction(f.conn):
+            f.conn.execute("UPDATE tasks SET attempt=2 WHERE task_id=?", (f.task,))
+        f.roots.delivery._verify_after["child"] = time.monotonic() - 1.0
+        f.roots.poll(seconds=0.01)
+        self.assertEqual(calls[0], 2)
+        self.assertEqual(f.roots._child_meter("child")["metadata_verified"], 1)
+        ints = f.conn.execute(
+            "SELECT reason, sent_at FROM p0_meter_interrupts WHERE thread_id='child' AND turn_id='ct'"
+        ).fetchall()
+        self.assertEqual(len(ints), 1)
+        self.assertEqual(ints[0]["reason"], "originating_task_ended")
+
+        # 2. Verified child misses turn/completed while parent reservation HELD -> routine unpaused poll() recovers terminal=1 & zero duplicate RPCs!
+        with tempfile.TemporaryDirectory() as td:
+            with self._open_study(Path(td)) as s:
+                conn, rid, lead = s.conn, s.run_id, s.lead
+                child_id, ct = "child-missed-end", "ct-end"
+                _seed_child(conn, rid, lead.thread, lead.turn, child_id, ct, verified=1)
+                s.roots._child_turns[child_id] = ct
+                from gx_core import budgets
+                bref = conn.execute("SELECT budget_ref FROM runs WHERE run_id=?", (rid,)).fetchone()[0]
+                res_ref = budgets.reserve(conn, budget_ref=bref, subject_kind="native_turn", subject_id="test-held-child", amounts={"tokens": 100}, actor="test")["reservation_ref"]
+                with store.transaction(conn):
+                    conn.execute(
+                        "UPDATE p0_root_deliveries SET reservation_ref=? WHERE run_id=? AND thread_id=? AND turn_id=?",
+                        (res_ref, rid, lead.thread, lead.turn),
+                    )
+                s.roots.client = f.roots.client  # stub client with run_until=no-op
+                s.roots.clients = {}
+                read_calls = [0]
+
+                def recover_end(method, params):
+                    if method == "thread/read" and params.get("threadId") == child_id:
+                        read_calls[0] += 1
+                        return {"thread": {
+                            "id": child_id, "parentThreadId": lead.thread, "sessionId": lead.thread,
+                            "status": {"type": "idle"},
+                            "source": {"subAgent": {"thread_spawn": {"parent_thread_id": lead.thread, "depth": 1}}},
+                            "turns": [{"id": ct, "rootTurnId": lead.turn, "status": "completed", "completedAt": 12345, "items": [], "itemsView": "full"}],
+                        }}
+                    return {"data": []}
+
+                s.roots._request = recover_end
+                s.roots.delivery._verify_after.pop(child_id, None)
+                self.assertTrue(s.roots.has_pending_children())
+                # First unpaused poll recovers terminal=1 & has_pending_children=False!
+                s.roots.poll(seconds=0.01)
+                self.assertEqual(read_calls[0], 1)
+                self.assertEqual(s.roots._child_usage(child_id, ct)["terminal"], 1)
+                self.assertFalse(s.roots.has_pending_children())
+                # Two immediate subsequent polls make zero duplicate RPCs!
+                s.roots.poll(seconds=0.01)
+                s.roots.poll(seconds=0.01)
+                self.assertEqual(read_calls[0], 1)
+
+    # Group 11: Claude CoreCheck R02 §4.1 — Phase 7 Core Batch 1 net LOC <= 100 & AST domain-import gate +0/-0
+    def test_08_core_batch1_loc_cap_and_ast_import_gate(self):
+        from tests.test_step18_phase6_stage61 import new_ast_import_violations, scan_gx_core_import_multiset
+
+        repo_root = Path(__file__).resolve().parents[2]
+        harness_root = repo_root / "gx-h"
+        base_commit = "1ab28c57306f568e916d9afaf770d4bee55710ac"
+        numstat = subprocess.check_output(
+            ["git", "-C", str(repo_root), "diff", "--numstat", base_commit, "--", "gx-h/gx_core"],
+            text=True,
+        )
+        added = deleted = 0
+        for line in numstat.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit():
+                added += int(parts[0])
+                deleted += int(parts[1])
+        self.assertLessEqual(added - deleted, 100, f"Core Batch 1 net LOC exceeded +100 cap: +{added}/-{deleted} (net {added - deleted:+d})")
+        _, observed, _ = scan_gx_core_import_multiset(harness_root / "gx_core")
+        self.assertEqual(new_ast_import_violations(observed), {})
+        self.assertEqual(list(harness_root.rglob("*.pyc")), [])
 
 
 if __name__ == "__main__":

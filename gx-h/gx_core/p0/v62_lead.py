@@ -757,6 +757,8 @@ def deliver(conn, brief, limit, *, staged=None):
                   intent={}, module_reports=[], module_catalog=[])
     if "research_evidence_version" in brief:
         packet["research_evidence_version"] = brief["research_evidence_version"]
+    if "read_view_version" in brief:
+        packet["read_view_version"] = brief["read_view_version"]
     if "prior_research" in brief:
         prior = brief["prior_research"]
         packet["prior_research"] = {k: prior[k] for k in (

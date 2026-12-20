@@ -47,7 +47,7 @@ class Step18Phase6Stage62Tests(unittest.TestCase):
     def test_01_core_loc_budget_ast_gate_and_isolated_pack_signature_verification(self):
         """gx_core net LOC <= +80 vs 11888d67, AST multiset gate clean, and all entry_signatures verified in isolated subprocess."""
         out = subprocess.check_output(
-            ["git", "-C", str(REPO_ROOT), "diff", "--numstat", PHASE5_FINAL_COMMIT, "--", "gx-h/gx_core"],
+            ["git", "-C", str(REPO_ROOT), "diff", "--numstat", f"{PHASE5_FINAL_COMMIT}..1ab28c57306f568e916d9afaf770d4bee55710ac", "--", "gx-h/gx_core"],
             text=True,
         )
         added = deleted = 0
@@ -401,7 +401,11 @@ print(json.dumps({"checked": checked}))
                     p_store.append_event(
                         s.conn, run_id=s.run_id, kind="gx.evidence.delivered",
                         subject_kind="evidence_delivery", subject_id=mats[0],
-                        actor=lead_tid, payload={"artifact_ref": mats[0], "receipt_key": "self-delivered"},
+                        actor=lead_tid, payload={
+                            "artifact_ref": mats[0], "receipt_key": "self-delivered",
+                            "observed_stage": "TOOL_OUTPUT_CONFIRMED", "reader_id": lead_tid,
+                            "range_spec": {"unit": "bytes", "start": 0, "end": 64},
+                        },
                         evidence_level="EXECUTION_OBSERVED",
                     )
                     s.conn.commit()

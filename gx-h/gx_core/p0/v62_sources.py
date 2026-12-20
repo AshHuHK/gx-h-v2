@@ -17,7 +17,7 @@ from ..artifacts import ArtifactService, document_origin
 from ..domain import clock, ids
 from ..errors import GxError, SchemaInvalid, ScopeDenied, VersionImmutable
 from ..persistence import store
-from . import upcasters, v621_policy, v6_decisions
+from . import harness_policy, upcasters, v621_policy, v6_decisions
 
 READ, EXTRACT, REVIEW = TOOL_NAMES = ('gx_read_source', 'gx_extract_evidence', 'gx_review_evidence')
 EXTRACTION = 'v62_source_extraction'

@@ -841,7 +841,7 @@ def _matching_topic_snapshot_heads(conn, row, *, topic, before_event):
     return matched
 
 
-def current_context(conn, row, *, topic_page=None):
+def current_context(conn, row, *, topic_page=None, reader_id=None):
     packet = brief(row)
     scope = packet.get("scope", "run")
     if v62_native.module_scope(packet):
@@ -943,7 +943,16 @@ def current_context(conn, row, *, topic_page=None):
                 for c in out["claims"]
             ]
         auth_refs = [r[0] for r in conn.execute("SELECT artifact_ref FROM p0_root_artifact_reads WHERE root_key=? ORDER BY rowid DESC", (row["root_key"],)).fetchall()]
-        read_set = {r[0] for r in conn.execute("SELECT DISTINCT subject_id FROM events WHERE run_id=? AND actor=? AND kind='gx.evidence.delivered'", (row["run_id"], row["thread_id"])).fetchall() if r[0]}
+        read_set = {r[0] for r in conn.execute(
+            "SELECT DISTINCT subject_id FROM events WHERE run_id=? AND kind='gx.evidence.delivered' "
+            "AND json_extract(payload_json,'$.observed_stage')='TOOL_OUTPUT_CONFIRMED' AND json_extract(payload_json,'$.reader_id')=? "
+            "AND ((json_extract(payload_json,'$.range_spec.unit')='bytes' AND json_extract(payload_json,'$.range_spec.end')>json_extract(payload_json,'$.range_spec.start')) "
+            "OR (json_extract(payload_json,'$.range_spec.unit')='endpoint' AND json_extract(payload_json,'$.range_spec.returned_rows')>0) "
+            "OR (json_extract(payload_json,'$.range_spec.unit')='segment' AND json_extract(payload_json,'$.range_spec.receipt_id') IS NOT NULL) "
+            "OR json_extract(payload_json,'$.range_spec.unit')='json' "
+            "OR (json_extract(payload_json,'$.range_spec.unit')='json_pointer' AND json_extract(payload_json,'$.range_spec.fragment_sha256') IS NOT NULL))",
+            (row["run_id"], reader_id or row["thread_id"]),
+        ).fetchall() if r[0]}
         unread = [r for r in auth_refs if r not in read_set]
         out["authorized_read_locators"] = {"authorized_count": len(auth_refs), "already_read_count": len(auth_refs) - len(unread), "unread_refs": unread[:24]}
     return out

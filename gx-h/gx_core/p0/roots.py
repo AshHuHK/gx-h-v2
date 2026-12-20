@@ -2883,7 +2883,7 @@ class Roots:
         lead = self.mode.decision_root(parent)
         packet = v6_native.brief(parent) if lead else {}
         if lead and (not args or (packet.get("scope", "run") == "run" and harness_policy.enabled(packet))):
-            answer = v6_native.current_context(self.conn, parent, topic_page=args if packet.get("scope", "run") == "run" else None)
+            answer = v6_native.current_context(self.conn, parent, topic_page=args if packet.get("scope", "run") == "run" else None, reader_id=tid)
         elif not args:
             answer = hooks_for_run(self.conn, self.run_id).build_task_context(self.conn, self.run_id, parent["task_id"], parent["attempt"])
         else:

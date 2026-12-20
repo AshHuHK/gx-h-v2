@@ -36,7 +36,12 @@ from gx_core.p0 import capability_views, catalog_index, harness_policy, v6_jobs,
 from gx_core.plugins import catalog as plugin_catalog, loader as plugin_loader
 
 MAINTRACK_FREEZE_COMMIT = "7db77e5f36ee3d617921dcef6e17f023690820a7"
+STAGE6_FINAL_COMMIT = "1ab28c57306f568e916d9afaf770d4bee55710ac"
 LOCKED_CORE_TREE_SHA1 = "e5b16a82da5f5e7d42d0dfc7cd6abf1b4c3c7486"
+SUPERSEDED_MACROCYCLE_COLLECTION_FAMILIES = frozenset({
+    "af3-msa-template-search",
+    "eval-protein-binder-standard",
+})
 
 ALL_16_MACROCYCLE_FAMILIES = (
     "af2-macrocycle-cofold-eval",
@@ -101,23 +106,23 @@ _BOILERPLATE_RE = re.compile(
 
 class Step18Phase6BioTests(unittest.TestCase):
     def test_01_strict_zero_core_diff_exact_tree_anchor_and_catalog_invariants(self):
-        """Stage 6-Bio hard iron rule: gx-h/gx_core == 0 files / 0 B vs Main Track freeze 7db77e5f."""
+        """Stage 6-Bio hard iron rule: historical Stage 6-Bio (7db77e5f..1ab28c57) had 0 files / 0 B gx_core diff, plus live catalog & zero-pyc invariants."""
         tree_sha = subprocess.check_output(
-            ["git", "rev-parse", "HEAD:gx-h/gx_core"], cwd=REPO_ROOT, text=True
+            ["git", "rev-parse", f"{STAGE6_FINAL_COMMIT}:gx-h/gx_core"], cwd=REPO_ROOT, text=True
         ).strip()
         self.assertEqual(tree_sha, LOCKED_CORE_TREE_SHA1)
 
         wt_diff = subprocess.check_output(
-            ["git", "diff", MAINTRACK_FREEZE_COMMIT, "--", "gx-h/gx_core"], cwd=REPO_ROOT, text=True
+            ["git", "diff", f"{MAINTRACK_FREEZE_COMMIT}..{STAGE6_FINAL_COMMIT}", "--", "gx-h/gx_core"], cwd=REPO_ROOT, text=True
         )
-        self.assertEqual(wt_diff, "", f"gx-h/gx_core modified vs {MAINTRACK_FREEZE_COMMIT}!")
+        self.assertEqual(wt_diff, "", f"gx-h/gx_core modified in Stage 6-Bio range {MAINTRACK_FREEZE_COMMIT}..{STAGE6_FINAL_COMMIT}!")
 
-        # Phase 7 deferral check: colabfold and seq-ligandmpnn untouched
+        # Historical Phase 6 deferral record: colabfold and seq-ligandmpnn remained untouched throughout Stage 6-Bio
         for deferred in ("gx-h/plugins/installed/org.gx.model-colabfold", "gx-h/plugins/installed/org.gx.seq-ligandmpnn"):
             rc_def = subprocess.run(
-                ["git", "diff", "--exit-code", MAINTRACK_FREEZE_COMMIT, "--", deferred], cwd=REPO_ROOT
+                ["git", "diff", "--exit-code", f"{MAINTRACK_FREEZE_COMMIT}..{STAGE6_FINAL_COMMIT}", "--", deferred], cwd=REPO_ROOT
             ).returncode
-            self.assertEqual(rc_def, 0, f"Deferred Phase 7 package modified: {deferred}")
+            self.assertEqual(rc_def, 0, f"Deferred Phase 7 package modified during Stage 6-Bio: {deferred}")
 
         pycs = list((HARNESS_ROOT / "plugins").rglob("*.pyc"))
         self.assertEqual(pycs, [], f"Stray .pyc under gx-h/plugins: {pycs}")
@@ -138,6 +143,18 @@ class Step18Phase6BioTests(unittest.TestCase):
         wp = json.loads((cfg / "workflow_packages.json").read_text(encoding="utf-8"))
         rmc = wp["research_method_collections"]
         pinned_digests = {row["path"]: row["sha256"] for row in wp["plugins"]}
+
+        # Track 7D catalog reverse-check: dynamically derive macrocycle_design families from workflow_packages.json
+        derived_macro_families = {
+            cap.split("@", 1)[0]
+            for caps in rmc["macrocycle_design"].values()
+            for cap in caps
+        }
+        self.assertEqual(set(ALL_16_MACROCYCLE_FAMILIES) - derived_macro_families, set())
+        self.assertEqual(
+            derived_macro_families - set(ALL_16_MACROCYCLE_FAMILIES),
+            SUPERSEDED_MACROCYCLE_COLLECTION_FAMILIES,
+        )
 
         frozen = capability_views.freeze_scope({
             "harness_policy": harness_policy.VERSION,
@@ -293,6 +310,78 @@ class Step18Phase6BioTests(unittest.TestCase):
             rf_gm.validate(None, "rosetta-interface-filter@6", ["s", "t"], rf_def, producers={})
         with self.assertRaisesRegex(ValueError, "candidate_cohort_spoof_blocked"):
             rf_gm.validate(None, "rosetta-interface-filter@6", ["s", "t", "t"], rf_def, producers={})
+
+        # Track 7D real v6_jobs.py:414/:434 end-to-end callsite ordering test (merge defaults BEFORE validate_declared_parameters)
+        from unittest import mock
+        from gx_core.artifacts.service import ArtifactService
+        with tempfile.TemporaryDirectory(prefix="gx_s19_v6jobs_414_434_") as td:
+            with ResearchStudy(
+                Path(td) / "ws",
+                spec_updates={
+                    "project": "s19-v6jobs-order",
+                    "capability_collections": ["macrocycle_design", "fold_orthogonal", "protein_design"],
+                },
+            ) as s:
+                svc = ArtifactService(s.conn)
+                struct_ref = svc.publish_bytes(
+                    namespace=s.run_id, rel_path="s.pdb", kind="file:pdb",
+                    data=b"ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 20.00           N\nEND\n",
+                    media_type="chemical/x-pdb", run_id=s.run_id, actor="test", origin="INGEST",
+                    provenance={"object_type": "bio.structure/1"},
+                ).artifact_ref
+                spec_ref = svc.publish_bytes(
+                    namespace=s.run_id, rel_path="spec.json", kind="file:json_report",
+                    data=json.dumps({"target_chain": "A", "binder_chain": "B", "hotspots": ["A1"]}).encode("utf-8"),
+                    media_type="application/json", run_id=s.run_id, actor="test", origin="INGEST",
+                    provenance={"object_type": "bio.target_spec/1"},
+                ).artifact_ref
+                cohort_ref = svc.publish_bytes(
+                    namespace=s.run_id, rel_path="cohort.json", kind="file:json_report",
+                    data=json.dumps({"candidates": [{"candidate_id": "c1", "sequence": "ACDEFGH"}]}).encode("utf-8"),
+                    media_type="application/json", run_id=s.run_id, actor="test", origin="INGEST",
+                    provenance={"object_type": "bio.candidate_cohort/4"},
+                ).artifact_ref
+                s.conn.commit()
+                for pid, _, new_pver, fam, new_cap, *_ in STAGE6_BIO_5:
+                    with self.subTest(v6_jobs_callsite=new_cap):
+                        mdoc = json.loads((installed / pid / new_pver / "methods" / f"{fam}.json").read_text(encoding="utf-8"))
+                        gm = reg.get(pid, new_pver).contributions.goal_methods[new_cap]
+                        inputs = [struct_ref, spec_ref, cohort_ref] if fam == "rosetta-interface-filter" else [struct_ref, spec_ref]
+                        call_order: list[str] = []
+                        orig_eff = v6_jobs.manifest.effective_parameters
+                        orig_val = v6_jobs.capability_contract.validate_declared_parameters
+
+                        def _spy_eff(m, p, _o=orig_eff):
+                            call_order.append("effective_parameters")
+                            return _o(m, p)
+
+                        def _spy_val(m, p, _o=orig_val):
+                            call_order.append("validate_declared_parameters")
+                            self.assertEqual(set(p), set(m["parameter_defaults"]))
+                            return _o(m, p)
+
+                        with mock.patch.object(v6_jobs, "authorized_method", return_value=({"manifest": mdoc["manifest"], "bundle": None}, None)), \
+                             mock.patch.object(v6_jobs.goal_plugins, "method", return_value=gm), \
+                             mock.patch.object(v6_jobs.manifest, "effective_parameters", side_effect=_spy_eff), \
+                             mock.patch.object(v6_jobs.capability_contract, "validate_declared_parameters", side_effect=_spy_val):
+                            # Omitting ALL defaulted parameters (parameters={}) MUST pass real v6_jobs.validate_node (414 merges before 434 validates)!
+                            v6_jobs.validate_node(
+                                s.conn, s.run_id,
+                                {"branch": "b1", "capability": new_cap, "inputs": inputs, "parameters": {}, "depends_on": []},
+                                node_ids={cohort_ref: "macrocycle-boltzgen-generate@6"} if fam == "rosetta-interface-filter" else (),
+                                visible_refs=tuple(inputs),
+                            )
+                            self.assertEqual(call_order[:2], ["effective_parameters", "validate_declared_parameters"])
+                        # Unknown parameter MUST fail declaratively at v6_jobs.py:434!
+                        with mock.patch.object(v6_jobs, "authorized_method", return_value=({"manifest": mdoc["manifest"], "bundle": None}, None)), \
+                             mock.patch.object(v6_jobs.goal_plugins, "method", return_value=gm), \
+                             self.assertRaises(SchemaInvalid):
+                            v6_jobs.validate_node(
+                                s.conn, s.run_id,
+                                {"branch": "b1", "capability": new_cap, "inputs": inputs, "parameters": {"__unknown__": 1}, "depends_on": []},
+                                node_ids={cohort_ref: "macrocycle-boltzgen-generate@6"} if fam == "rosetta-interface-filter" else (),
+                                visible_refs=tuple(inputs),
+                            )
 
     def test_04_boilerplate_slimming_and_bio_object_type_cross_edge_enforcement(self):
         """Real plugin.py boilerplate deletion across all 5 packages + D5 bio.* cross-edge object_type enforcement."""

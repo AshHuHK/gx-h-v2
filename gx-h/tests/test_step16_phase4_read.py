@@ -17,12 +17,14 @@ from gx_core.errors import SchemaInvalid
 from gx_core.p0 import (
     evidence_delivery,
     harness_policy,
+    pools,
     recipe_holdout,
     response_attribution,
     v621_policy,
     v623_endpoint_use,
     v623_exposure,
     v62_catalog,
+    v62_lead,
     v62_native,
     v62_reports,
     v62_sources,
@@ -843,6 +845,154 @@ class TestStep16Phase4Read(unittest.TestCase):
                         roots._read_artifact(binding, {"ref": art.artifact_ref, "view": "index", "offset": -1})
                     with self.assertRaises(SchemaInvalid):
                         roots._read_artifact(binding, {"ref": art.artifact_ref, "json_pointer": "/k_0000", "offset": 1})
+            finally:
+                conn.close()
+
+    def test_12_folded_brief_preserves_read_view_version_both_pools_and_positive_already_read(self):
+        """Phase 7 Track 7A-2.1: folded Lead briefs (-1/0/+1 B around 65,536 B & 4,096 B floor) preserve read_view_version across both pools, fresh/resume/legacy, AND positive content-reach already_read."""
+        with tempfile.TemporaryDirectory() as td:
+            conn = store.open_store(Path(td) / "fold7a21.db")
+            try:
+                _seed_run(conn)
+                _seed_task_and_root(conn)
+                limit_default = harness_policy.MODULE_POLICY_DEFAULTS["brief_bytes"]
+                limit_floor = harness_policy.MODULE_POLICY_MINIMUMS["brief_bytes"]
+                self.assertEqual((limit_default, limit_floor), (65536, 4096))
+                prefix_len = len(v6_native.PREFIX.encode("utf-8"))
+
+                def _make_brief(target_bytes: int, *, include_rv: bool = True) -> dict:
+                    base = {
+                        "run_id": "r1", "scope": "run", "goal_version": 1, "head": 1, "research_effort": "medium",
+                        "harness_policy": harness_policy.VERSION, "evidence_policy": v621_policy.VERSION,
+                        "goal": "Evaluate conservation residuals across intervals.",
+                        "budget": {"limits": {"tokens": 100000}}, "evidence_refs": [],
+                        "trigger": {"since_cursor": 0, "through_cursor": 1, "changes": []},
+                        "source_tools": list(v62_sources.TOOL_NAMES),
+                        "materials": [], "capabilities": [], "branches": [], "nodes": [],
+                        "claims": [], "observations": [], "intent": {}, "module_reports": [], "module_catalog": [],
+                        **({"read_view_version": "2"} if include_rv else {}),
+                        "pad": "",
+                    }
+                    cur = len(ids.canonical_json(base).encode("utf-8"))
+                    if target_bytes > cur:
+                        base["pad"] = "x" * (target_bytes - cur)
+                    self.assertEqual(len(ids.canonical_json(base).encode("utf-8")), target_bytes)
+                    return base
+
+                # 1. Exact -1 / 0 / +1 B boundary around 65,536 B default AND 4,096 B floor
+                base_read = [contracts.root_tool_spec("gx_read_artifact"), contracts.root_tool_spec("gx_task_context")]
+
+                def _menu(p):
+                    return v6_native.tool_specs(base_read, p) + v62_native.lead_tools(p)
+
+                for lim in (limit_default, limit_floor):
+                    room = lim - prefix_len
+                    for delta in (-1, 0, 1):
+                        b_doc = _make_brief(room + delta, include_rv=True)
+                        _, pkt = v62_lead.deliver(conn, b_doc, lim)
+                        folded = "full_brief_ref" in pkt
+                        self.assertEqual(folded, delta > 0, (lim, delta))
+                        self.assertEqual(pkt.get("read_view_version"), "2", (lim, delta))
+                        self.assertLessEqual(len(ids.canonical_json(pkt).encode("utf-8")), room)
+                        # Both pools keep v2 structured read schemas (view/json_pointer/offset & max_segments)
+                        tools = _menu(pkt)
+                        for pid in ("oauth", "kimi"):
+                            norm = {t["name"]: t["inputSchema"]["properties"] for t in pools.normalize_dynamic_tools_for_pool(tools, pid)}
+                            for key in ("view", "json_pointer", "offset"):
+                                self.assertIn(key, norm["gx_read_artifact"], (lim, delta, pid, key))
+                            self.assertIn("max_segments", norm["gx_read_source"], (lim, delta, pid))
+
+                # 2. Fresh launch vs post-fix resume vs legacy resume (NEVER fabricate read_view_version on legacy brief!)
+                legacy_big = _make_brief((limit_default - prefix_len) + 512, include_rv=False)
+                _, legacy_pkt = v62_lead.deliver(conn, legacy_big, limit_default)
+                self.assertIn("full_brief_ref", legacy_pkt)
+                self.assertNotIn("read_view_version", legacy_pkt)
+                legacy_tools = {t["name"]: t["inputSchema"]["properties"] for t in _menu(legacy_pkt)}
+                self.assertNotIn("json_pointer", legacy_tools["gx_read_artifact"])
+                self.assertNotIn("max_segments", legacy_tools["gx_read_source"])
+
+                # Post-fix resume from persisted folded packet in p0_roots.brief retains read_view_version='2'
+                _, post_pkt = v62_lead.deliver(conn, _make_brief((limit_default - prefix_len) + 512, include_rv=True), limit_default)
+                conn.execute("UPDATE p0_roots SET brief=? WHERE thread_id='th1'", (v6_native.PREFIX + ids.canonical_json(post_pkt),))
+                resumed_brief = v6_native.brief(dict(conn.execute("SELECT * FROM p0_roots WHERE thread_id='th1'").fetchone()))
+                self.assertEqual(resumed_brief.get("read_view_version"), "2")
+                resumed_tools = {t["name"]: t["inputSchema"]["properties"] for t in _menu(resumed_brief)}
+                self.assertIn("json_pointer", resumed_tools["gx_read_artifact"])
+                self.assertIn("max_segments", resumed_tools["gx_read_source"])
+
+                # 3. Positive content-reach already_read truth table (all units, scalars 0/false/null, index-after-content, >24 cap, child reader)
+                refs = [f"gxa_ref_{i:02d}" for i in range(35)]
+                for r in refs:
+                    _seed_row(conn, "artifacts", {"artifact_ref": r, "run_id": "r1", "kind": "run_input", "namespace": "r1", "rel_path": f"{r}.json", "sha256": "0" * 64, "bytes": 16})
+                for r in refs[:30]:
+                    conn.execute("INSERT INTO p0_root_artifact_reads(root_key,artifact_ref) VALUES('rk_th1',?)", (r,))
+
+                def _emit_deliv(ref, *, actor="th1", reader="th1", stage="TOOL_OUTPUT_CONFIRMED", unit="bytes", extra=None):
+                    loc = {"unit": unit, **(extra or {})}
+                    store.append_event(
+                        conn, run_id="r1", kind="gx.evidence.delivered", subject_kind="evidence_delivery",
+                        subject_id=ref, actor=actor,
+                        payload={"observed_stage": stage, "reader_id": reader, "recipient_id": actor,
+                                 "artifact_ref": ref, "range_spec": loc},
+                    )
+
+                # Non-content / non-confirmed / wrong-reader events -> MUST STAY UNREAD:
+                _emit_deliv(refs[0], unit="json_index", extra={"pointer": ""})
+                _emit_deliv(refs[1], unit="index", extra={"segments": ["p1"]})
+                _emit_deliv(refs[2], stage="PARENT_RECEIVED", unit="document")
+                _emit_deliv(refs[3], actor="th1", reader="ch1", unit="bytes", extra={"start": 0, "end": 120})  # cross-seat relay!
+                _emit_deliv(refs[4], unit="bytes", extra={"start": 0, "end": 0})  # 0-byte read!
+                _emit_deliv(refs[5], unit="endpoint", extra={"returned_rows": 0})  # 0-row endpoint page!
+                _emit_deliv(refs[6], unit="json_pointer", extra={"pointer": "/x"})  # missing fragment_sha256!
+
+                # Positive content-reach events -> MUST COUNT AS READ (7 refs: refs[10..16]):
+                _emit_deliv(refs[10], unit="bytes", extra={"start": 0, "end": 42})
+                _emit_deliv(refs[11], unit="endpoint", extra={"returned_rows": 3})
+                _emit_deliv(refs[12], unit="segment", extra={"id": "p1", "receipt_id": "sr_1"})
+                _emit_deliv(refs[13], unit="json")  # full json (incl. 0/false/null)
+                _emit_deliv(refs[14], unit="json_pointer", extra={"pointer": "/zero", "fragment_sha256": ids.sha256_of_obj(0)})
+                _emit_deliv(refs[15], unit="json_pointer", extra={"pointer": "/flag", "fragment_sha256": ids.sha256_of_obj(False)})
+                _emit_deliv(refs[16], unit="json_pointer", extra={"pointer": "/none", "fragment_sha256": ids.sha256_of_obj(None)})
+                # Index AFTER content read on refs[10] MUST NEVER un-mark refs[10]!
+                _emit_deliv(refs[10], unit="json_index", extra={"pointer": ""})
+                _emit_deliv(refs[12], unit="index", extra={"segments": ["p1"]})
+
+                # Child's OWN confirmed content read on refs[20] (and relay on refs[3])
+                _emit_deliv(refs[20], actor="ch1", reader="ch1", unit="json_pointer", extra={"pointer": "/k", "fragment_sha256": ids.sha256_of_obj(1)})
+
+                from gx_core import budgets
+                bref = budgets.create_root(conn, run_id="r1", actor="test")
+                conn.execute("UPDATE runs SET budget_ref=? WHERE run_id='r1'", (bref["budget_ref"] if isinstance(bref, dict) else bref,))
+                root_row = dict(conn.execute("SELECT * FROM p0_roots WHERE thread_id='th1'").fetchone())
+                ctx_lead = v6_native.current_context(conn, root_row)
+                loc_lead = ctx_lead["authorized_read_locators"]
+                self.assertEqual(loc_lead["authorized_count"], 30)
+                self.assertEqual(loc_lead["already_read_count"], 7)  # ONLY refs[10..16]
+                self.assertEqual(len(loc_lead["unread_refs"]), 23)   # 30 - 7 = 23 <= 24
+                for unread_r in refs[:7]:
+                    self.assertIn(unread_r, loc_lead["unread_refs"])
+                for read_r in refs[10:17]:
+                    self.assertNotIn(read_r, loc_lead["unread_refs"])
+
+                # Add 5 more authorized refs so unread = 28 > 24 cap -> cap stays 24 while already_read_count stays exact 7!
+                for extra_r in refs[30:35]:
+                    conn.execute("INSERT INTO p0_root_artifact_reads(root_key,artifact_ref) VALUES('rk_th1',?)", (extra_r,))
+                loc_capped = v6_native.current_context(conn, root_row)["authorized_read_locators"]
+                self.assertEqual(loc_capped["authorized_count"], 35)
+                self.assertEqual(loc_capped["already_read_count"], 7)
+                self.assertEqual(len(loc_capped["unread_refs"]), 24)
+
+                # Child reader evaluates child's OWN reader_id='ch1' against parent's authorized_refs:
+                # ch1 has refs[3] (bytes>0) + refs[20] (json_pointer) = 2 read out of 35!
+                loc_child = v6_native.current_context(conn, root_row, reader_id="ch1")["authorized_read_locators"]
+                self.assertEqual(loc_child["authorized_count"], 35)
+                self.assertEqual(loc_child["already_read_count"], 2)
+                self.assertNotIn(refs[20], loc_child["unread_refs"])
+                self.assertNotIn(refs[3], loc_child["unread_refs"])
+
+                # 4. Real live-discovered regression: v62_sources.call_tool under research_effort='medium' (harness_policy imported!)
+                self.assertTrue(hasattr(v62_sources, "harness_policy"))
+                self.assertTrue(v62_sources.harness_policy.enabled({"harness_policy": harness_policy.VERSION}))
             finally:
                 conn.close()
 

@@ -826,8 +826,8 @@ print("ISO_AUTH_DENY_MAP_OK")
 
         # (f) Four-Zero behavioral invariants (commit-range 0 B gx_core/ proof is verified by stage gate, not permanent working-tree diff)
         self.assertEqual(contracts.contract_digest()["__combined__"], EXPECTED_CONTRACT_DIGEST)
-        static_idx = GX_H / "config" / "static_catalog_index.json"
-        self.assertEqual(hashlib.sha256(static_idx.read_bytes()).hexdigest(), EXPECTED_STATIC_INDEX_SHA256)
+        from tests.test_step18_phase6_stage63_maint import assert_readonly_verify_catalog_valid
+        assert_readonly_verify_catalog_valid(self, GX_H)
         self.assertEqual(len(list((GX_H / "plugins").rglob("*.pyc"))), 0)
 
 

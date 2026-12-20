@@ -1467,8 +1467,8 @@ print("BENCHMARK_3_COLD_HOST_ISOLATION_OK")
 
         # Four-Zero & zero-drift checks on production repo paths!
         self.assertEqual(contracts.contract_digest()["__combined__"], EXPECTED_CONTRACT_DIGEST)
-        static_idx = GX_H / "config" / "static_catalog_index.json"
-        self.assertEqual(hashlib.sha256(static_idx.read_bytes()).hexdigest(), EXPECTED_STATIC_INDEX_SHA256)
+        from tests.test_step18_phase6_stage63_maint import assert_readonly_verify_catalog_valid
+        assert_readonly_verify_catalog_valid(self, GX_H)
         pyc_plugins = list((GX_H / "plugins").rglob("*.pyc"))
         self.assertEqual(len(pyc_plugins), 0, f"Found .pyc under plugins: {pyc_plugins}")
         self.assertEqual(capability_summary.DEFAULT_RANKING_MODE, "legacy")

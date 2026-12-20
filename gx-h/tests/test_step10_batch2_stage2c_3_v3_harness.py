@@ -1578,8 +1578,8 @@ class TestStage2C3V3HarnessAndDryRun(unittest.TestCase):
     def test_06_frozen_gx_core_and_four_zero_invariants(self):
         """Stage 2C.3 adds 0 B to gx_core/ (<= +595 cumulative from 2abd2f45) and preserves Four-Zero."""
         self.assertEqual(contracts.contract_digest()["__combined__"], EXPECTED_CONTRACT_DIGEST)
-        static_idx = GX_H / "config" / "static_catalog_index.json"
-        self.assertEqual(hashlib.sha256(static_idx.read_bytes()).hexdigest(), EXPECTED_STATIC_INDEX_SHA256)
+        from tests.test_step18_phase6_stage63_maint import assert_readonly_verify_catalog_valid
+        assert_readonly_verify_catalog_valid(self, GX_H)
         self.assertEqual(list((GX_H / "plugins").rglob("*.pyc")), [])
         self.assertEqual(capability_summary.DEFAULT_RANKING_MODE, "legacy")
         self.assertEqual(capability_summary.DEFAULT_LAYOUT_MODE, "legacy")

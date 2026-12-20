@@ -1108,7 +1108,8 @@ class TestStage2C2aProjectDraftsAndTier2(unittest.TestCase):
 
             # 3) Four-Zero, zero-parallel-runtime, and Claude 2C.2b R02 §6 cumulative gx_core budget gate!
             self.assertEqual(contracts.contract_digest()["__combined__"], EXPECTED_CONTRACT_DIGEST)
-            self.assertEqual(hashlib.sha256((GX_H / "config" / "static_catalog_index.json").read_bytes()).hexdigest(), EXPECTED_STATIC_INDEX_SHA256)
+            from tests.test_step18_phase6_stage63_maint import assert_readonly_verify_catalog_valid
+            assert_readonly_verify_catalog_valid(self, GX_H)
             self.assertEqual(len(list((GX_H / "plugins").rglob("*.pyc"))), 0)
             loader_src = (GX_H / "gx_core" / "plugins" / "loader.py").read_text(encoding="utf-8")
             self.assertNotIn("thin_compiler", loader_src)

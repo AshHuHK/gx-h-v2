@@ -211,6 +211,64 @@ class TestStep20Phase8OfflineVerifier(unittest.TestCase):
         self.assertFalse(res["contingency_2x2"]["sets_identical"])
         self.assertIn("unscoreable_unmatched_parent_sha256", res["contingency_2x2_status"])
 
+        # Codex Final R02 Catch #1a: same SHA-256 in parent_rid, but published=0 -> MUST fail closed (0 verified edges)!
+        con2 = sqlite3.connect(":memory:")
+        con2.row_factory = sqlite3.Row
+        _make_min_schema(con2)
+        con2.execute("INSERT INTO artifacts VALUES (?,?,?,?,?,0)", ("gxa_p_unpub", "run_parent", "JOB_OUTPUT", sha_a, "{}"))
+        con2.execute("INSERT INTO artifacts VALUES (?,?,?,?,?,1)", ("gxa_c_unpub", "run_child", "INGEST", sha_a, json.dumps({"role": "prior_result"})))
+        con2.execute(
+            "INSERT INTO events (run_id, kind, ts, actor, subject_id, payload_json) VALUES (?,?,?,?,?,?)",
+            ("run_child", "gx.evidence.delivered", "2026-12-20T00:00:00Z", "gx", "gxa_c_unpub", "{}"),
+        )
+        con2.execute(
+            "INSERT INTO artifacts VALUES (?,?,?,?,?,1)",
+            ("gxa_t_unpub", "run_child", "HOST_PUT", "d" * 64, json.dumps({"parent_artifact_refs": ["gxa_c_unpub"], "parent_sha256s": {"gxa_c_unpub": sha_a}})),
+        )
+        con2.execute(
+            "INSERT INTO p0_derived_transforms VALUES (?,?,?,?,?)",
+            ("run_child", "gxa_t_unpub", "d" * 64, json.dumps(["gxa_c_unpub"]), json.dumps({"gxa_c_unpub": sha_a})),
+        )
+        res_unpub = ev.verify_cross_run_reuse_conn(con2, "run_parent", "run_child")
+        con2.close()
+        self.assertEqual(res_unpub["declared_prior_result_count"], 1)
+        self.assertEqual(res_unpub["transferred_parent_sha256_matched_parent_job_output"], 0)
+        self.assertEqual(res_unpub["unmatched_parent_job_output_count"], 1)
+        self.assertEqual(res_unpub["published_python_transform_parent_bindings"]["verified_parent_binding_edges"], 0)
+        self.assertEqual(res_unpub["contingency_2x2"]["delivered_and_bound_or_cited"], 0)
+        self.assertFalse(res_unpub["contingency_2x2"]["sets_identical"])
+
+        # Codex Final R02 Catch #1b: mixed parent (published=1 A + published=0 B) -> ONLY A scores (1 verified edge, 1 unmatched)!
+        con3 = sqlite3.connect(":memory:")
+        con3.row_factory = sqlite3.Row
+        _make_min_schema(con3)
+        con3.execute("INSERT INTO artifacts VALUES (?,?,?,?,?,1)", ("gxa_p_pub_a", "run_parent", "JOB_OUTPUT", sha_a, "{}"))
+        con3.execute("INSERT INTO artifacts VALUES (?,?,?,?,?,0)", ("gxa_p_unpub_b", "run_parent", "JOB_OUTPUT", sha_b, "{}"))
+        con3.execute("INSERT INTO artifacts VALUES (?,?,?,?,?,1)", ("gxa_c_a", "run_child", "INGEST", sha_a, json.dumps({"role": "prior_result"})))
+        con3.execute("INSERT INTO artifacts VALUES (?,?,?,?,?,1)", ("gxa_c_b", "run_child", "INGEST", sha_b, json.dumps({"role": "prior_result"})))
+        for cref in ("gxa_c_a", "gxa_c_b"):
+            con3.execute(
+                "INSERT INTO events (run_id, kind, ts, actor, subject_id, payload_json) VALUES (?,?,?,?,?,?)",
+                ("run_child", "gx.evidence.delivered", "2026-12-20T00:00:00Z", "gx", cref, "{}"),
+            )
+        con3.execute(
+            "INSERT INTO artifacts VALUES (?,?,?,?,?,1)",
+            ("gxa_t_mix", "run_child", "HOST_PUT", "e" * 64, json.dumps({"parent_artifact_refs": ["gxa_c_a", "gxa_c_b"], "parent_sha256s": {"gxa_c_a": sha_a, "gxa_c_b": sha_b}})),
+        )
+        con3.execute(
+            "INSERT INTO p0_derived_transforms VALUES (?,?,?,?,?)",
+            ("run_child", "gxa_t_mix", "e" * 64, json.dumps(["gxa_c_a", "gxa_c_b"]), json.dumps({"gxa_c_a": sha_a, "gxa_c_b": sha_b})),
+        )
+        res_mix = ev.verify_cross_run_reuse_conn(con3, "run_parent", "run_child")
+        con3.close()
+        self.assertEqual(res_mix["declared_prior_result_count"], 2)
+        self.assertEqual(res_mix["transferred_parent_sha256_matched_parent_job_output"], 1)
+        self.assertEqual(res_mix["unmatched_parent_job_output_count"], 1)
+        self.assertEqual(res_mix["unmatched_parent_refs"], ["gxa_c_b"])
+        self.assertEqual(res_mix["published_python_transform_parent_bindings"]["verified_parent_binding_edges"], 1)
+        self.assertEqual(res_mix["contingency_2x2"]["delivered_and_bound_or_cited"], 1)
+        self.assertEqual(res_mix["contingency_2x2"]["total"], 1)
+
     def test_03_dual_m3_denominator_zero_transferred_outputs(self) -> None:
         con = sqlite3.connect(":memory:")
         con.row_factory = sqlite3.Row

@@ -62,7 +62,7 @@ def verify_cross_run_reuse_conn(
     parent_job_shas = {
         r[0]
         for r in con.execute(
-            "SELECT DISTINCT sha256 FROM artifacts WHERE run_id=? AND origin='JOB_OUTPUT'",
+            "SELECT DISTINCT sha256 FROM artifacts WHERE run_id=? AND origin='JOB_OUTPUT' AND published=1",
             (parent_rid,),
         ).fetchall()
         if r[0]

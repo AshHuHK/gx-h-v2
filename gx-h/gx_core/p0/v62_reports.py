@@ -1996,6 +1996,55 @@ def counterevidence_reached_decision_seat(conn, run_id, *, event_id, flag_ref, t
     return not undelivered_corrections(conn,run_id,task["scope"],task["goal_version"],[flag])
 
 
+def received_counterevidence_citations(conn, task, thread_id, turns, candidates):
+    """Return counterevidence_flag refs confirmed delivered to this decision seat (decision evidence_refs ONLY)."""
+    if not candidates or not thread_id or not turns:
+        return set()
+    from . import module_hierarchy
+    run_id, scope, goal_version = task["run_id"], task["scope"], task["goal_version"]
+    cand_json = ids.canonical_json(sorted(candidates))
+    turns_json = ids.canonical_json(sorted(turns))
+    flags = {}
+    for row in conn.execute(
+        """SELECT e.event_id, e.subject_id, e.payload_json
+           FROM events e
+           JOIN artifacts a ON a.run_id=e.run_id AND a.artifact_ref=e.subject_id AND a.published=1
+           WHERE e.run_id=? AND e.kind=? AND a.kind='counterevidence_flag'
+             AND e.subject_id IN (SELECT value FROM json_each(?))
+           ORDER BY e.event_id DESC""",
+        (run_id, module_hierarchy.EVENT_COUNTEREVIDENCE_FLAGGED, cand_json),
+    ):
+        ref = row["subject_id"]
+        if ref not in flags:
+            pl = store.loads(row, "payload_json")
+            if isinstance(pl, dict):
+                flags[ref] = (int(row["event_id"]), _correction_key(pl))
+    if not flags:
+        return set()
+    flag_json = ids.canonical_json(sorted(flags))
+    matched = set()
+    for row in conn.execute(
+        """SELECT payload_json FROM events
+           WHERE run_id=? AND kind=? AND actor=?
+             AND json_extract(payload_json,'$.scope')=?
+             AND json_extract(payload_json,'$.goal_version')=?
+             AND json_extract(payload_json,'$.observed_stage')='TOOL_OUTPUT_CONFIRMED'
+             AND json_extract(payload_json,'$.turn_id') IN (SELECT value FROM json_each(?))
+             AND json_extract(payload_json,'$.artifact_ref') IN (SELECT value FROM json_each(?))""",
+        (run_id, COUNTEREVIDENCE_RECEIVED, thread_id, scope, goal_version, turns_json, flag_json),
+    ):
+        pl = store.loads(row, "payload_json")
+        ref = pl.get("artifact_ref") if isinstance(pl, dict) else None
+        if ref not in flags:
+            continue
+        ev_id, fkey = flags[ref]
+        for item in pl.get("corrections") or ():
+            if isinstance(item, dict) and _correction_key(item) == fkey and item.get("version") == ev_id:
+                matched.add(ref)
+                break
+    return matched
+
+
 def flagged_counterevidence_refs(conn, run_id, *, scope=None, goal_version=None, through_cursor=None):
     """Return artifact refs of flagged counterevidence events visible to `scope`."""
     from . import module_hierarchy

@@ -1,7 +1,7 @@
 """Workspace-scoped project transform drafts (`gx.project_transform_draft/1`) & zero-table revocation."""
 from __future__ import annotations
 from contextlib import closing
-import hashlib, json, re
+import hashlib, json, mimetypes, re
 from pathlib import Path
 from typing import Any
 from ..capabilities import contract as capability_contract
@@ -85,15 +85,57 @@ def revoke(conn, source_identity_sha256: str, *, target_run_id: str | None = Non
         eid = store.append_event(conn, run_id=None, kind=REVOKE_EVENT, actor="gx-p0-operator", subject_kind="project_draft", subject_id=source_identity_sha256, payload={"source_identity_sha256": source_identity_sha256, "target_run_id": target_run_id, "reason": str(reason or "")})
     return {"event_id": eid, "source_identity_sha256": source_identity_sha256, "target_run_id": target_run_id, "revoked": True}
 
+def _extract_allow_source_inspection(raw: Any) -> tuple[Any, bool]:
+    """Strip optional grant-level allow_source_inspection bool before /1 manifest validation."""
+    if not isinstance(raw, dict) or "allow_source_inspection" not in raw:
+        return raw, False
+    val = raw["allow_source_inspection"]
+    if type(val) is not bool:
+        raise SchemaInvalid("allow_source_inspection must be a boolean")
+    return {k: v for k, v in raw.items() if k != "allow_source_inspection"}, val
+
+
+def _parent_slot_metadata(conn, doc: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
+    """Derive ordered slot_media_types (default) and input_slot_hints (opt-in) from verified parents."""
+    from ..artifacts.service import ArtifactService
+    from . import python_transform
+    rec = python_transform.transform_record(conn, doc["source_run_id"], doc["source_artifact_ref"])
+    parents = list(rec["parent_artifact_refs"]) if rec else []
+    if len(parents) != len(doc.get("declared_input_slots") or ()):
+        return [], []
+    assets = ArtifactService(conn)
+    slot_media_types: list[str] = []
+    hints: list[dict[str, Any]] = []
+    for idx, ref in enumerate(parents):
+        dmeta = assets.display_metadata(ref)
+        guessed = mimetypes.guess_type(dmeta["logical_name"])[0] if dmeta.get("logical_name") else None
+        mt = dmeta.get("media_type") or guessed or dmeta.get("kind") or "application/octet-stream"
+        slot_media_types.append(mt)
+        hint: dict[str, Any] = {
+            "index": idx,
+            "kind": dmeta["kind"],
+            "media_type": mt,
+            **({"example_filename": dmeta["logical_name"]} if dmeta.get("logical_name") else {}),
+            **({"source_role": dmeta["source_role"]} if dmeta.get("source_role") else {}),
+            **({"object_type": dmeta["object_type"]} if dmeta.get("object_type") else {}),
+        }
+        hints.append(hint)
+    return slot_media_types, hints
+
+
 def verify_grant(conn, draft_doc: dict[str, Any], *, target_project: str, target_run_id: str | None = None, as_of: int | None = None) -> tuple[dict[str, Any], str]:
-    doc = validate_draft(draft_doc)
+    clean_doc, allow_inspect = _extract_allow_source_inspection(draft_doc)
+    doc = validate_draft(clean_doc)
     if doc["source_project"] != target_project:
         raise ScopeDenied("Project draft belongs to a different project", details={"reason": "draft_project_mismatch"})
     if is_revoked(conn, doc["source_identity_sha256"], target_run_id, as_of=as_of):
         raise ScopeDenied("Project draft has been revoked", details={"reason": "project_draft_revoked", "source_identity_sha256": doc["source_identity_sha256"]})
     if target_run_id and (first := conn.execute("SELECT min(event_id) FROM events WHERE run_id=?", (target_run_id,)).fetchone()[0]) is not None and doc["source_closed_event"] >= int(first):
         raise ScopeDenied("Project draft source must close before target run admission", details={"reason": "draft_source_not_prior"})
-    return doc, _verified_source(conn, doc["source_run_id"], doc["source_artifact_ref"], expect=doc, as_of=as_of)[4]
+    run, _gver, _cev, _rec, script = _verified_source(conn, doc["source_run_id"], doc["source_artifact_ref"], expect=doc, as_of=as_of)
+    if run["project_ref"] != target_project:
+        raise ScopeDenied("Project draft source run belongs to a different project", details={"reason": "draft_project_mismatch"})
+    return ({**doc, "allow_source_inspection": True} if allow_inspect else doc), script
 
 def admit_grants(conn, spec: dict[str, Any], *, base: Path | None = None, verify_live: bool = True) -> list[dict[str, Any]] | None:
     from ..orchestration import service
@@ -105,7 +147,8 @@ def admit_grants(conn, spec: dict[str, Any], *, base: Path | None = None, verify
     if not isinstance(entries := spec["project_drafts"], list):
         raise SchemaInvalid("project_drafts must be a list")
     out, seen = [], set()
-    for e in entries:
+    for raw_entry in entries:
+        e, allow_inspect = _extract_allow_source_inspection(raw_entry)
         if isinstance(e, dict) and e.get("schema") == SCHEMA:
             raw_doc, exp_sha = e, e.get("draft_sha256")
         elif isinstance(e, dict) and set(e) == {"path", "sha256"} and isinstance(e["path"], str) and isinstance(e["sha256"], str) and _HEX64.fullmatch(e["sha256"]):
@@ -117,14 +160,15 @@ def admit_grants(conn, spec: dict[str, Any], *, base: Path | None = None, verify
             except ValueError as exc:
                 raise SchemaInvalid(f"Invalid project draft JSON: {exc}") from exc
         else:
-            raise SchemaInvalid("project_drafts entries must be {path, sha256} or canonical draft manifests")
+            raise SchemaInvalid("project_drafts entries must be {path, sha256, allow_source_inspection?} or canonical draft manifests")
         doc = validate_draft(raw_doc, expected_sha256=exp_sha)
         if doc["draft_id"] in seen:
             raise SchemaInvalid(f"Duplicate draft_id {doc['draft_id']!r} in project_drafts")
         seen.add(doc["draft_id"])
+        record = {**doc, "allow_source_inspection": True} if allow_inspect else doc
         if verify_live:
-            verify_grant(conn, doc, target_project=str(spec.get("project") or ""))
-        out.append(doc)
+            verify_grant(conn, record, target_project=str(spec.get("project") or ""))
+        out.append(record)
     return out
 
 def run_grants(conn, run_id: str) -> tuple[str, list[dict[str, Any]]]:
@@ -221,11 +265,43 @@ def live_summaries(
         if is_revoked(conn, g["source_identity_sha256"], run_id):
             continue
         item = {k: g[k] for k in _SUMMARY_KEYS if k in g}
+        try:
+            slot_media_types, _ = _parent_slot_metadata(conn, g)
+        except Exception:
+            slot_media_types = []
+        if slot_media_types:
+            item["slot_media_types"] = slot_media_types
         if visible_refs is not None:
             if failure := _latest_applicable_failure(conn, run_id, g["draft_id"], g["draft_sha256"], visible_refs):
                 item["latest_failure"] = failure
         summaries.append(item)
     return summaries
+
+
+def draft_detail(
+    conn,
+    run_id: str,
+    draft_id: str,
+    *,
+    visible_refs: set[str] | frozenset[str] | None = None,
+) -> dict[str, Any]:
+    """Return single-draft on-demand detail for direct Run Lead; source/hints require allow_source_inspection."""
+    if not isinstance(draft_id, str) or not draft_id.strip():
+        raise SchemaInvalid("draft_ref must be a non-empty draft_id", details={"field": "draft_ref"})
+    grant, script = verify_run_draft(conn, run_id, draft_id)
+    detail: dict[str, Any] = {k: grant[k] for k in _SUMMARY_KEYS if k in grant}
+    slot_media_types, hints = _parent_slot_metadata(conn, grant)
+    if slot_media_types:
+        detail["slot_media_types"] = slot_media_types
+    if visible_refs is not None:
+        if failure := _latest_applicable_failure(conn, run_id, grant["draft_id"], grant["draft_sha256"], visible_refs):
+            detail["latest_failure"] = failure
+    if grant.get("allow_source_inspection") is True:
+        detail["source_inspection_authorized"] = True
+        if hints:
+            detail["input_slot_hints"] = hints
+        detail["script"] = script
+    return {"project_draft_detail": detail}
 
 def check_live_receipt(conn, run_id: str, tool: str | None, result: Any, *, artifact_ref: str | None = None, call_key: tuple[str, str, str] | None = None) -> None:
     if not run_grants(conn, run_id)[1]:
@@ -234,9 +310,14 @@ def check_live_receipt(conn, run_id: str, tool: str | None, result: Any, *, arti
         tool, artifact_ref = nc[0], artifact_ref or nc[1]
     if tool == "gx_python_transform" and isinstance(result, dict) and result.get("draft_ref"):
         verify_run_draft(conn, run_id, result["draft_ref"], expected_sha256=result.get("draft_sha256"))
-    elif tool == "gx_task_context" and isinstance(result, dict) and isinstance(result.get("project_drafts"), list):
-        if any(isinstance(i, dict) and i.get("source_identity_sha256") and is_revoked(conn, i["source_identity_sha256"], run_id) for i in result["project_drafts"]):
-            raise ScopeDenied("Cached context references a revoked project draft", details={"reason": "project_draft_revoked"})
+    elif tool == "gx_task_context" and isinstance(result, dict):
+        if isinstance(result.get("project_drafts"), list):
+            if any(isinstance(i, dict) and i.get("source_identity_sha256") and is_revoked(conn, i["source_identity_sha256"], run_id) for i in result["project_drafts"]):
+                raise ScopeDenied("Cached context references a revoked project draft", details={"reason": "project_draft_revoked"})
+        if isinstance(detail := result.get("project_draft_detail"), dict) and detail.get("draft_id"):
+            grant, _ = verify_run_draft(conn, run_id, detail["draft_id"], expected_sha256=detail.get("draft_sha256"))
+            if ("script" in detail or "input_slot_hints" in detail) and grant.get("allow_source_inspection") is not True:
+                raise ScopeDenied("Cached draft detail exceeds current source-inspection authorization", details={"reason": "project_draft_unauthorized"})
     elif tool == "gx_read_artifact" and isinstance(artifact_ref, str) and artifact_ref:
         if (row := conn.execute("SELECT json_extract(provenance_json,'$.source_identity_sha256') FROM artifacts WHERE run_id=? AND artifact_ref=?", (run_id, artifact_ref)).fetchone()) and row[0] and is_revoked(conn, row[0], run_id):
             raise ScopeDenied("Read belongs to a revoked project draft", details={"reason": "project_draft_revoked"})

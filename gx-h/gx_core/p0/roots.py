@@ -2985,7 +2985,7 @@ class Roots:
         "gx_query_catalog": ("read_only", frozenset({"pi_method_scope", "working_plan", "pi_quantities"}), False, _child_query_catalog, "subagent_readonly_catalog"),
         "gx_python_transform": ("append_under_parent", frozenset({"draft_ref"}), False, _child_python_transform, "subagent_argument_not_allowed"),
         "gx_read_artifact": ("read_only", frozenset(), True, _child_read_artifact, "subagent_argument_not_allowed"),
-        "gx_task_context": ("read_only", frozenset(), True, _child_task_context, "subagent_argument_not_allowed"),
+        "gx_task_context": ("read_only", frozenset({"draft_ref"}), True, _child_task_context, "subagent_argument_not_allowed"),
         "gx_read_source": ("read_only", frozenset(), True, _child_read_source, "subagent_argument_not_allowed"),
         "gx_flag_counterevidence": ("append_under_parent", frozenset(), True, _child_flag_counterevidence, "subagent_argument_not_allowed"),
     }
@@ -3168,14 +3168,24 @@ class Roots:
                     answer = v62_native.perform_read(self, row, p, packet, read)
                 elif lead and tool == "gx_task_context" and (not args or (
                         packet.get("scope","run") == "run" and harness_policy.enabled(packet))):
-                    answer = v6_native.current_context(self.conn, row, topic_page=args)
-                    if isinstance(answer, dict) and packet.get("scope", "run") == "run":
-                        from . import project_drafts, python_transform
+                    if isinstance(args, dict) and "draft_ref" in args:
+                        if set(args) != {"draft_ref"}:
+                            raise SchemaInvalid(
+                                "draft_ref cannot be combined with other gx_task_context arguments",
+                                details={"field": "draft_ref"},
+                            )
+                        from . import project_drafts
                         vis_refs = set(v6_native.task_refs(self.conn, row))
-                        if drafts := project_drafts.live_summaries(self.conn, self.run_id, visible_refs=vis_refs):
-                            answer = {**answer, "project_drafts": drafts}
-                        if not args and prepared_transform_runtime is not None and python_transform.TOOL_NAME in {spec["name"] for spec in tools}:
-                            answer = {**answer, "transform_runtime": prepared_transform_runtime}
+                        answer = project_drafts.draft_detail(self.conn, self.run_id, args["draft_ref"], visible_refs=vis_refs)
+                    else:
+                        answer = v6_native.current_context(self.conn, row, topic_page=args)
+                        if isinstance(answer, dict) and packet.get("scope", "run") == "run":
+                            from . import project_drafts, python_transform
+                            vis_refs = set(v6_native.task_refs(self.conn, row))
+                            if drafts := project_drafts.live_summaries(self.conn, self.run_id, visible_refs=vis_refs):
+                                answer = {**answer, "project_drafts": drafts}
+                            if not args and prepared_transform_runtime is not None and python_transform.TOOL_NAME in {spec["name"] for spec in tools}:
+                                answer = {**answer, "transform_runtime": prepared_transform_runtime}
                 elif tool == "gx_task_context" and not args:
                     answer = hooks_for_run(self.conn, self.run_id).build_task_context(
                         self.conn, self.run_id, row["task_id"], row["attempt"])

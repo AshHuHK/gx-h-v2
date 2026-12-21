@@ -186,13 +186,20 @@ def _visible(conn, task, lease_id, thread_id, turn_id, decision):
     staged = set(v6_claims.staged_refs(conn, rid, tid, lease_id, context, cited))
     denied = cited - refs - staged
     if denied:
-        from . import v62_sources
+        from . import v62_reports, v62_sources
         # Evidence-tool records and exact method cards are citeable only as decision references.
         missing_citations = denied.intersection(set(decision["evidence_refs"]) | adopt_refs)
         scoped_citations = v62_sources.decision_citations(conn, task, lease_id, thread_id, turn_id, missing_citations)
         denied_citations = missing_citations - scoped_citations
+        missing_ce = denied_citations.intersection(set(decision["evidence_refs"]))
+        if missing_ce:
+            turns = v62_sources.receipt_turns(conn, rid, thread_id, turn_id)
+            ce_citations = v62_reports.received_counterevidence_citations(conn, task, thread_id, turns, missing_ce)
+        else:
+            ce_citations = set()
+        denied_evidence = denied_citations - ce_citations
         for index, ref in enumerate(decision["evidence_refs"]):
-            if ref in denied_citations:
+            if ref in denied_evidence:
                 raise ScopeDenied("The decision cites evidence outside its frozen context and scoped tool receipts. "
                                   "Use an evidence reference here. A delivered source#row key belongs in metric_refs.",
                                   details={"field": f"evidence_refs[{index}]"})

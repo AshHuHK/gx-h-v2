@@ -140,8 +140,10 @@ _RESEARCH_INSTRUCTIONS = (
 
 def _lead_instructions(can_close, *, full_guidance_delivered=False):
     action = ("Use gx_decide_revision for ongoing research actions and cite the supporting evidence. "
-              "Only you, the Run Lead, close this Run. Use gx_close_run to submit your conclusion "
-              "and its evidence_refs. Include relevant claim_refs and unresolved questions." if can_close else
+              "Committing a non-closing revision ends this turn and may wait for operator input if no work remains. "
+              "Only you, the Run Lead, close this Run: when ready to finish, use gx_close_run (or submit close_run "
+              "as the sole op in gx_decide_revision when resolving gaps) with evidence_refs, claim_refs, and unresolved."
+              if can_close else
               "Use gx_decide_revision for the action or justified stop and cite the supporting evidence.")
     return _RESEARCH_INSTRUCTIONS.format(
         examples=" " if full_guidance_delivered else _DELEGATION_EXAMPLES,
@@ -694,13 +696,15 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
         if context:
             context["description"] += (
                 " Reads peer findings (folded forwards + originals). For earlier pages pass before_topic_event + "
-                "snapshot_head_seq (opt. research_topic); refresh_topics=true resets."
+                "snapshot_head_seq (opt. research_topic); refresh_topics=true resets. "
+                "Pass draft_ref alone to inspect one authorized project_draft (slot hints and source when permitted)."
             )
             context["inputSchema"]["properties"].update(
                 before_topic_event={"type": "integer", "minimum": 1},
                 snapshot_head_seq={"type": "integer", "minimum": 0},
                 research_topic={"type": "string", "minLength": 1, "maxLength": 128},
                 refresh_topics={"type": "boolean"},
+                draft_ref={"type": "string", "minLength": 1, "maxLength": 128},
             )
     evidence_run = bool(brief and brief.get("research_evidence_version"))
     version = (brief or {}).get("evidence_policy")

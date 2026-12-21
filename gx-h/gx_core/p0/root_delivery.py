@@ -1111,7 +1111,9 @@ class RootDelivery:
                                            "reservation_ref", "token_budget")}
 
     def _arrived(self, thread_id, turn_id, item):
-        if item.get("type") == "dynamicToolCall" and item.get("tool") in ("gx_read_source","gx_read_artifact"):
+        if item.get("type") == "dynamicToolCall" and item.get("tool") in (
+            "gx_read_source", "gx_read_artifact", "gx_flag_counterevidence",
+        ):
             from . import v623_exposure
             root = self.roots._binding(thread_id)
             if not root:
@@ -1120,8 +1122,16 @@ class RootDelivery:
                 root = self.roots._binding(owner[0]) if owner else None
             if root:
                 with store.transaction(self.conn):
-                    v623_exposure.read_completed(self.conn,root,turn_id,item,
-                        thread_id=thread_id,pool_id=self._pool(thread_id))
+                    if item.get("tool") == "gx_flag_counterevidence":
+                        v623_exposure.flag_completed(
+                            self.conn, root, turn_id, item,
+                            thread_id=thread_id, pool_id=self._pool(thread_id),
+                        )
+                    else:
+                        v623_exposure.read_completed(
+                            self.conn, root, turn_id, item,
+                            thread_id=thread_id, pool_id=self._pool(thread_id),
+                        )
         # The official history omits the native error string but retains the precise
         # canceled item and its failed/empty outcome. Match the GX commit separately.
         if (item.get('type') == 'dynamicToolCall' and item.get('namespace') == 'gx'

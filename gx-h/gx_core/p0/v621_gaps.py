@@ -208,11 +208,12 @@ def prepare(conn, task, decision):
                               "Lead brief. Omit resolved_gaps if this decision does not resolve a registered gap.",
                               details={"field": "resolved_gaps", "open_gap_refs": sorted(gaps)})
         raise ScopeDenied("The requested gap must be open in this frozen Lead brief")
-    visible = set(json.loads(task["visible_refs_json"]))
-    if not set(decision["evidence_refs"]) <= visible:
-        raise ScopeDenied("Use gap evidence released into this Lead brief")
+    from . import python_transform
+    candidate_pool = python_transform.task_input_refs(conn, task)
+    candidate_refs = [ref for ref in decision["evidence_refs"] if ref in candidate_pool]
     facts, observations, results = {}, {}, []
-    for key in selected:
+    awaiting_indices = []
+    for idx, key in enumerate(selected):
         gap = gaps[key]
         criterion = gap.get("criterion")
         row = {"gap_ref": key, "goal_version": task["goal_version"], "criterion": criterion,
@@ -220,11 +221,12 @@ def prepare(conn, task, decision):
                "matches": [], "rejections": []}
         if criterion is None:
             row["reason"] = "awaiting_review"
+            awaiting_indices.append(idx)
         elif gap.get("goal_version") != task["goal_version"]:
             raise StaleRevision("A different goal version established this gap")
         else:
             endpoint = _endpoint(conn, criterion, task["event_cursor"])
-            for ref in decision["evidence_refs"]:
+            for ref in candidate_refs:
                 if ref not in facts:
                     try:
                         facts[ref] = v62_outputs.classify(conn, task["run_id"], ref, scope="run",
@@ -246,6 +248,17 @@ def prepare(conn, task, decision):
             row["reason"] = "matched" if row["matches"] else "no_matching_evidence"
         results.append(row)
     if any(row["reason"] != "matched" for row in results):
+        if awaiting_indices:
+            first_i = awaiting_indices[0]
+            raise SchemaInvalid(
+                f"resolved_gaps[{first_i}] ({selected[first_i]}) awaits review (no criterion); "
+                "omit this resolved_gaps item and record remaining limits in unresolved when closing.",
+                details={
+                    "reason": "awaiting_review",
+                    "field": f"resolved_gaps[{first_i}]",
+                    "gap_results": results,
+                },
+            )
         raise SchemaInvalid("The batch includes unresolved research gaps; submit matching gaps separately",
                             details={"gap_results": results})
     return results

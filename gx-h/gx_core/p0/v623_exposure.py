@@ -104,8 +104,16 @@ def _pending_analytical_reads(conn, run_id, thread_id):
         AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id=a.run_id AND e.actor=n.thread_id AND e.kind IN (?,?)
              AND json_extract(e.payload_json,'$.receipt')=n.call_id)""",
         (thread_id, run_id, *views, v62_reports.COUNTEREVIDENCE_RECEIVED, v62_reports.COUNTEREVIDENCE_PAGE))}
+    flag_turns = {r[0] for r in conn.execute("""SELECT c.turn_id FROM p0_root_calls c
+        JOIN p0_v6_native_calls n USING(thread_id,turn_id,call_id)
+        JOIN artifacts a ON a.artifact_ref=json_extract(c.result_json,'$.flag_ref')
+        WHERE n.thread_id=? AND a.run_id=? AND json_extract(n.request_json,'$.tool')=?
+          AND json_extract(c.result_json,'$.flagged')=1 AND a.kind='counterevidence_flag'
+          AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id=a.run_id AND e.actor=n.thread_id
+              AND e.kind=? AND json_extract(e.payload_json,'$.receipt')=n.call_id)""",
+        (thread_id, run_id, v62_reports.FLAG_COUNTEREVIDENCE_TOOL, v62_reports.COUNTEREVIDENCE_RECEIVED))}
     if not v621_policy.live_science(conn, run_id):
-        return correction_turns
+        return correction_turns | flag_turns
     rows = conn.execute(f"""SELECT c.turn_id FROM p0_v6_native_calls n JOIN p0_root_calls c
         USING(thread_id,turn_id,call_id) JOIN artifacts a ON a.artifact_ref=json_extract(n.request_json,'$.arguments.ref')
         WHERE n.thread_id=? AND a.run_id=? AND json_extract(n.request_json,'$.tool')='gx_read_artifact'
@@ -119,7 +127,7 @@ def _pending_analytical_reads(conn, run_id, thread_id):
         AND NOT EXISTS(SELECT 1 FROM events e WHERE e.run_id=a.run_id AND e.actor=n.thread_id
           AND e.kind=? AND json_extract(e.payload_json,'$.receipt')=n.call_id)""",
         (thread_id, run_id, *views, endpoints.PAGE_BYTES*2, EVENT))
-    return correction_turns | {r[0] for r in rows}
+    return correction_turns | flag_turns | {r[0] for r in rows}
 
 
 def _completed_text(item):
@@ -128,6 +136,74 @@ def _completed_text(item):
         parts = item.get("contentItems") or ()
         if parts and parts[0].get("type") == "inputText" and isinstance(parts[0].get("text"), str):
             return parts[0]["text"]
+
+
+def flag_completed(conn, root, turn, item, *, thread_id=None, pool_id=None):
+    """Record confirmed delivery of a direct Run Lead's own gx_flag_counterevidence output."""
+    from . import module_hierarchy, pools, v62_reports
+    if not root or item.get("tool") != v62_reports.FLAG_COUNTEREVIDENCE_TOOL:
+        return
+    text = _completed_text(item)
+    if text is None:
+        return
+    root = dict(root)
+    thread = thread_id or root["thread_id"]
+    if thread != root["thread_id"]:
+        return
+    bound_pool = root.get("pool_id") or pools.pool_for_provider(root.get("provider"))
+    pool = pool_id or bound_pool
+    if pool != bound_pool:
+        return
+    args = item.get("arguments")
+    call = conn.execute(
+        """SELECT c.result_json, n.request_json FROM p0_root_calls c
+           JOIN p0_v6_native_calls n USING(thread_id,turn_id,call_id)
+           WHERE c.thread_id=? AND c.turn_id=? AND c.call_id=?""",
+        (thread, turn, item.get("id")),
+    ).fetchone()
+    if not call or call["result_json"] != text:
+        return
+    request = json.loads(call["request_json"])
+    if request.get("tool") != item["tool"] or request.get("arguments") != args:
+        return
+    body = json.loads(call["result_json"])
+    if not isinstance(body, dict) or body.get("flagged") is not True:
+        return
+    flag_ref = body.get("flag_ref")
+    ev_id = body.get("event_id")
+    fingerprint = body.get("fingerprint")
+    if not isinstance(flag_ref, str) or type(ev_id) is not int or not isinstance(fingerprint, str):
+        return
+    task = conn.execute(
+        "SELECT scope, goal_version FROM v6_decision_tasks WHERE run_id=? AND task_id=?",
+        (root["run_id"], root["task_id"]),
+    ).fetchone()
+    if not task or task["scope"] != "run":
+        return
+    ev_row = conn.execute(
+        """SELECT e.payload_json FROM events e
+           JOIN artifacts a ON a.run_id=e.run_id AND a.artifact_ref=e.subject_id AND a.published=1
+           WHERE e.run_id=? AND e.event_id=? AND e.kind=? AND e.subject_id=?
+             AND a.kind='counterevidence_flag'""",
+        (root["run_id"], ev_id, module_hierarchy.EVENT_COUNTEREVIDENCE_FLAGGED, flag_ref),
+    ).fetchone()
+    if not ev_row:
+        return
+    pl = store.loads(ev_row, "payload_json")
+    if (
+        not isinstance(pl, dict)
+        or pl.get("origin_kind") != "lead"
+        or pl.get("actor_thread_id") != root["thread_id"]
+        or pl.get("parent_scope") != task["scope"]
+        or pl.get("fingerprint") != fingerprint
+    ):
+        return
+    proof = {k: pl[k] for k in ("summary", "affected_object", "fingerprint") if k in pl}
+    proof["version"] = ev_id
+    v62_reports.record_correction_receipt(
+        conn, root, turn, item["id"], task["scope"], task["goal_version"], [proof],
+        stage="TOOL_OUTPUT_CONFIRMED", ref=flag_ref,
+    )
 
 
 def read_completed(conn, root, turn, item, *, thread_id=None, pool_id=None):

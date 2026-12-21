@@ -192,17 +192,21 @@ class Step20Phase8Track8CMenuSchemaTests(unittest.TestCase):
         self.assertLess(
             lead_q_bytes,
             CODEX_COMPACTION_BUDGET_BYTES,
-            f"Lead gx_query_catalog inputSchema={lead_q_bytes} B exceeded 5,000 B compaction budget ({lead_q_headroom} B headroom)!",
+            f"Early-warning Python pre-sanitization guard: Lead gx_query_catalog inputSchema={lead_q_bytes} B "
+            f"exceeded 5,000 B ({lead_q_headroom} B headroom). Note: wire parameters in test_03 (4,634 B, "
+            f"366 B headroom) is authoritative; re-verify test_03 if Python guard trips first.",
         )
         self.assertLess(
             mod_q_bytes,
             CODEX_COMPACTION_BUDGET_BYTES,
-            f"Module gx_query_catalog inputSchema={mod_q_bytes} B exceeded 5,000 B compaction budget ({mod_q_headroom} B headroom)!",
+            f"Early-warning Python pre-sanitization guard: Module gx_query_catalog inputSchema={mod_q_bytes} B "
+            f"exceeded 5,000 B ({mod_q_headroom} B headroom; wire test_03 is authoritative).",
         )
         self.assertLess(
             lead_c_bytes,
             CODEX_COMPACTION_BUDGET_BYTES,
-            f"Lead gx_stage_claim inputSchema={lead_c_bytes} B exceeded 5,000 B compaction budget ({lead_c_headroom} B headroom)!",
+            f"Early-warning Python pre-sanitization guard: Lead gx_stage_claim inputSchema={lead_c_bytes} B "
+            f"exceeded 5,000 B ({lead_c_headroom} B headroom; wire test_03 is authoritative).",
         )
 
         # Exact expected bytes & seat-rendered descriptions per active arm
@@ -242,17 +246,17 @@ class Step20Phase8Track8CMenuSchemaTests(unittest.TestCase):
         AND active compaction cliff."""
         repo_root = Path(contracts.__file__).resolve().parents[2]
         bundled = repo_root / "vendor" / "codex-runtime" / "package" / codex_pin.BINARY_MEMBER
-        if bundled.is_file():
-            self.assertEqual(
-                hashlib.sha256(bundled.read_bytes()).hexdigest(),
-                codex_pin.BINARY_SHA256,
-                f"Bundled Codex binary SHA-256 mismatch at {bundled}",
-            )
-            codex_bin = str(bundled)
-        else:
-            codex_bin = shutil.which("codex")
-            if not codex_bin:
-                self.skipTest("bundled codex binary and PATH codex not present")
+        # Fail loudly if bundled Codex runtime is absent so wire compaction guard can never silently skip in CI!
+        self.assertTrue(
+            bundled.is_file(),
+            f"Bundled pinned Codex App Server binary missing at {bundled}; wire compaction guard MUST NOT silently skip.",
+        )
+        self.assertEqual(
+            hashlib.sha256(bundled.read_bytes()).hexdigest(),
+            codex_pin.BINARY_SHA256,
+            f"Bundled Codex binary SHA-256 mismatch at {bundled}",
+        )
+        codex_bin = str(bundled)
 
         arm = _expected_arm()
         lead_specs = v6_native.tool_specs(roots.WORKER_TOOLS, _realistic_oauth_lead_brief())

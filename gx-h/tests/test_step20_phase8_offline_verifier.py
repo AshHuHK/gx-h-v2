@@ -172,6 +172,45 @@ class TestStep20Phase8OfflineVerifier(unittest.TestCase):
         self.assertEqual(c2["not_delivered_and_neither"], 1)
         self.assertFalse(c2["sets_identical"])
 
+    def test_02b_negative_control_wrong_parent_or_unmatched_sha256_fails_closed(self) -> None:
+        """Codex Final R01 Catch #1: self-consistent child prior_result with SHA-256 B when parent_rid
+        only published JOB_OUTPUT SHA-256 A MUST fail closed (0 verified edges, 0 2x2 reuse credit)."""
+        con = sqlite3.connect(":memory:")
+        con.row_factory = sqlite3.Row
+        _make_min_schema(con)
+
+        sha_a = "a" * 64
+        sha_b = "b" * 64
+        con.execute("INSERT INTO artifacts VALUES (?,?,?,?,?,1)", ("gxa_parent_a", "run_parent", "JOB_OUTPUT", sha_a, "{}"))
+        con.execute(
+            "INSERT INTO artifacts VALUES (?,?,?,?,?,1)",
+            ("gxa_child_b", "run_child", "INGEST", sha_b, json.dumps({"role": "prior_result"})),
+        )
+        con.execute(
+            "INSERT INTO events (run_id, kind, ts, actor, subject_id, payload_json) VALUES (?,?,?,?,?,?)",
+            ("run_child", "gx.evidence.delivered", "2026-12-20T00:00:00Z", "gx", "gxa_child_b", "{}"),
+        )
+        # Child transform & provenance are internally consistent on B, yet B is NOT in run_parent!
+        con.execute(
+            "INSERT INTO artifacts VALUES (?,?,?,?,?,1)",
+            ("gxa_t_wrong", "run_child", "HOST_PUT", "c" * 64, json.dumps({"parent_artifact_refs": ["gxa_child_b"], "parent_sha256s": {"gxa_child_b": sha_b}})),
+        )
+        con.execute(
+            "INSERT INTO p0_derived_transforms VALUES (?,?,?,?,?)",
+            ("run_child", "gxa_t_wrong", "c" * 64, json.dumps(["gxa_child_b"]), json.dumps({"gxa_child_b": sha_b})),
+        )
+        res = ev.verify_cross_run_reuse_conn(con, "run_parent", "run_child")
+        con.close()
+
+        self.assertEqual(res["declared_prior_result_count"], 1)
+        self.assertEqual(res["transferred_parent_sha256_matched_parent_job_output"], 0)
+        self.assertEqual(res["unmatched_parent_job_output_count"], 1)
+        self.assertEqual(res["unmatched_parent_refs"], ["gxa_child_b"])
+        self.assertEqual(res["published_python_transform_parent_bindings"]["verified_parent_binding_edges"], 0)
+        self.assertEqual(res["contingency_2x2"]["delivered_and_bound_or_cited"], 0)
+        self.assertFalse(res["contingency_2x2"]["sets_identical"])
+        self.assertIn("unscoreable_unmatched_parent_sha256", res["contingency_2x2_status"])
+
     def test_03_dual_m3_denominator_zero_transferred_outputs(self) -> None:
         con = sqlite3.connect(":memory:")
         con.row_factory = sqlite3.Row
@@ -207,6 +246,67 @@ class TestStep20Phase8OfflineVerifier(unittest.TestCase):
         self.assertEqual(len(out["non_platform_cancellations"]), 0)
         self.assertEqual(len(out["post_delivery_lead_decisions"]), 1)
         self.assertEqual(out["post_delivery_lead_decisions"][0]["stopped_branches"], ["b1"])
+
+    def test_04b_stage2_m4_top_level_events_columns_and_batch_window(self) -> None:
+        """Architect Final R01 Catch #1: real GX task.transition rows store prev_state/new_state/reason
+        in top-level events columns with payload_json='{}', and multi-file Stage-2 batches must start at
+        the FIRST v621.material.assigned event (matching s1b events 117 & 124)."""
+        con = sqlite3.connect(":memory:")
+        con.row_factory = sqlite3.Row
+        con.executescript(
+            """
+            CREATE TABLE events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT, ts TEXT, kind TEXT, actor TEXT, subject_kind TEXT, subject_id TEXT,
+                prev_state TEXT, new_state TEXT, reason TEXT, payload_json TEXT
+            );
+            CREATE TABLE v6_decisions (run_id TEXT, decision_ref TEXT, request_json TEXT);
+            """
+        )
+        con.execute(
+            "INSERT INTO events (event_id, run_id, ts, kind, actor, subject_kind, subject_id, prev_state, new_state, reason, payload_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (116, "r_s1b", "2026-12-20T00:01:00Z", "v621.material.assigned", "op", "artifact", "gxa_csv", None, None, None, "{}"),
+        )
+        con.execute(
+            "INSERT INTO events (event_id, run_id, ts, kind, actor, subject_kind, subject_id, prev_state, new_state, reason, payload_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (117, "r_s1b", "2026-12-20T00:01:01Z", "task.transition", "gx", "task", "gxt_plan1", "CLAIMED", "CANCELLED", "Operator assigned a new material", "{}"),
+        )
+        con.execute(
+            "INSERT INTO events (event_id, run_id, ts, kind, actor, subject_kind, subject_id, prev_state, new_state, reason, payload_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (123, "r_s1b", "2026-12-20T00:01:02Z", "v621.material.assigned", "op", "artifact", "gxa_dict", None, None, None, "{}"),
+        )
+        con.execute(
+            "INSERT INTO events (event_id, run_id, ts, kind, actor, subject_kind, subject_id, prev_state, new_state, reason, payload_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (124, "r_s1b", "2026-12-20T00:01:03Z", "task.transition", "gx", "task", "gxt_plan2", "CLAIMED", "CANCELLED", "Operator assigned a new material", "{}"),
+        )
+        # Auto-detect full batch starting at event 116!
+        out = ev.audit_stage2_m4_separation_conn(con, "r_s1b", after_event_id=None)
+        con.close()
+        self.assertEqual(out["after_event_id"], 116)
+        self.assertEqual(out["material_assignment_event_ids"], [116, 123])
+        self.assertEqual([c["event_id"] for c in out["platform_autocancellations"]], [117, 124])
+        self.assertEqual(out["non_platform_cancellations"], [])
+
+        # Also verify against frozen host Study 1 DBs when present
+        s1a_db = Path("/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx-phase1/step20_phase8_surfrad/study1_runs/s1a_pre_study2_archive/gx.db")
+        s1b_db = Path("/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx-phase1/step20_phase8_surfrad/study1_runs/workspaces/s1b/state/gx.db")
+        if s1a_db.is_file() and s1b_db.is_file():
+            con_a = ev.open_ro(s1a_db)
+            try:
+                out_a = ev.audit_stage2_m4_separation_conn(con_a, "gxr_01maawzdpzstsa9tds", after_event_id=None)
+                self.assertEqual(out_a["after_event_id"], 94)
+                self.assertEqual(out_a["material_assignment_event_ids"], [94, 97, 119])
+                self.assertEqual(len(out_a["platform_autocancellations"]), 0)
+            finally:
+                con_a.close()
+            con_b = ev.open_ro(s1b_db)
+            try:
+                out_b = ev.audit_stage2_m4_separation_conn(con_b, "gxr_01maawzdq4d5p2hve0", after_event_id=None)
+                self.assertEqual(out_b["after_event_id"], 116)
+                self.assertEqual(out_b["material_assignment_event_ids"], [116, 123, 149])
+                self.assertEqual([c["event_id"] for c in out_b["platform_autocancellations"]], [117, 124])
+            finally:
+                con_b.close()
 
     def test_05_outbound_and_substring_scan_with_positive_controls(self) -> None:
         with tempfile.TemporaryDirectory() as td:

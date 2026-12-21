@@ -83,11 +83,65 @@ def verify_cross_run_reuse_conn(
         return {
             "parent_run_id": parent_rid,
             "successor_run_id": child_rid,
+            "declared_prior_result_count": 0,
             "transferred_parent_outputs": 0,
+            "transferred_parent_sha256_matched_parent_job_output": 0,
+            "unmatched_parent_job_output_count": 0,
+            "unmatched_parent_refs": [],
             "contingency_2x2_status": "N/A (0 transferred outputs; track draft_ref/Recipe by method identity & digest)",
         }
 
-    parent_sha_matched_count = sum(1 for sha in t_sha_by_ref.values() if sha in parent_job_shas)
+    # Strictly fail closed on declared prior_* refs whose SHA-256 is NOT a published JOB_OUTPUT of parent_rid!
+    matched_refs = {ref for ref, sha in t_sha_by_ref.items() if sha in parent_job_shas}
+    unmatched_refs = sorted(t_refs - matched_refs)
+    parent_sha_matched_count = len(matched_refs)
+
+    if not matched_refs:
+        return {
+            "parent_run_id": parent_rid,
+            "successor_run_id": child_rid,
+            "declared_prior_result_count": len(t_refs),
+            "transferred_parent_outputs": 0,
+            "transferred_parent_sha256_matched_parent_job_output": 0,
+            "unmatched_parent_job_output_count": len(unmatched_refs),
+            "unmatched_parent_refs": unmatched_refs,
+            "contingency_2x2_status": "unscoreable_unmatched_parent_sha256 (0 declared prior_result SHA-256s matched parent_rid JOB_OUTPUT)",
+            "delivery": {
+                "delivered_count": 0,
+                "delivery_rate": 0.0,
+                "not_delivered_count": 0,
+            },
+            "explicit_six_class_refs": {
+                "union_count": 0,
+                "coverage_rate": 0.0,
+                "breakdown": {
+                    "decision_evidence_refs": 0,
+                    "decision_ops_refs": 0,
+                    "job_submit_intent_inputs": 0,
+                    "v6_node_spec_inputs": 0,
+                    "claim_event_refs": 0,
+                    "module_report_receipt_refs": 0,
+                },
+            },
+            "published_python_transform_parent_bindings": {
+                "published_transforms_touching_transferred": 0,
+                "verified_parent_binding_edges": 0,
+                "unique_transferred_refs_bound": 0,
+                "coverage_rate": 0.0,
+                "max_single_transform_bound_refs": 0,
+                "unverified_missing_provenance_parent_artifact_refs": 0,
+                "unverified_sha_mismatch_or_missing": 0,
+            },
+            "contingency_2x2": {
+                "delivered_and_bound_or_cited": 0,
+                "delivered_and_neither": 0,
+                "not_delivered_and_bound_or_cited": 0,
+                "not_delivered_and_neither": 0,
+                "total": 0,
+                "sets_identical": False,
+            },
+        }
+
     delivered_refs = {
         r[0]
         for r in con.execute(
@@ -95,14 +149,14 @@ def verify_cross_run_reuse_conn(
             (child_rid,),
         ).fetchall()
         if r[0]
-    } & t_refs
+    } & matched_refs
 
     def _json_tree_refs(sql: str, params: tuple[Any, ...]) -> set[str]:
         try:
             return {
                 r[0]
                 for r in con.execute(sql, params).fetchall()
-                if isinstance(r[0], str) and r[0] in t_refs
+                if isinstance(r[0], str) and r[0] in matched_refs
             }
         except sqlite3.OperationalError:
             return set()
@@ -167,7 +221,7 @@ def verify_cross_run_reuse_conn(
             continue
         touched_refs_here: set[str] = set()
         for pref in p_refs:
-            if pref not in t_refs:
+            if pref not in matched_refs:
                 continue
             expected_sha = t_sha_by_ref[pref]
             if pref not in prov_refs:
@@ -186,22 +240,25 @@ def verify_cross_run_reuse_conn(
     combined_bound_or_cited = six_class_union | transform_bound_refs
     c_deliv_and_used = len(delivered_refs & combined_bound_or_cited)
     c_deliv_and_neither = len(delivered_refs - combined_bound_or_cited)
-    c_nodeliv_and_used = len((t_refs - delivered_refs) & combined_bound_or_cited)
-    c_neither = len((t_refs - delivered_refs) - combined_bound_or_cited)
+    c_nodeliv_and_used = len((matched_refs - delivered_refs) & combined_bound_or_cited)
+    c_neither = len((matched_refs - delivered_refs) - combined_bound_or_cited)
 
     return {
         "parent_run_id": parent_rid,
         "successor_run_id": child_rid,
-        "transferred_parent_outputs": len(t_refs),
+        "declared_prior_result_count": len(t_refs),
+        "transferred_parent_outputs": len(matched_refs),
         "transferred_parent_sha256_matched_parent_job_output": parent_sha_matched_count,
+        "unmatched_parent_job_output_count": len(unmatched_refs),
+        "unmatched_parent_refs": unmatched_refs,
         "delivery": {
             "delivered_count": len(delivered_refs),
-            "delivery_rate": round(len(delivered_refs) / len(t_refs), 4),
-            "not_delivered_count": len(t_refs - delivered_refs),
+            "delivery_rate": round(len(delivered_refs) / len(matched_refs), 4),
+            "not_delivered_count": len(matched_refs - delivered_refs),
         },
         "explicit_six_class_refs": {
             "union_count": len(six_class_union),
-            "coverage_rate": round(len(six_class_union) / len(t_refs), 4),
+            "coverage_rate": round(len(six_class_union) / len(matched_refs), 4),
             "breakdown": {
                 "decision_evidence_refs": len(dec_cited),
                 "decision_ops_refs": len(dec_ops),
@@ -215,7 +272,7 @@ def verify_cross_run_reuse_conn(
             "published_transforms_touching_transferred": published_transforms_touching_transferred,
             "verified_parent_binding_edges": verified_parent_edges,
             "unique_transferred_refs_bound": len(transform_bound_refs),
-            "coverage_rate": round(len(transform_bound_refs) / len(t_refs), 4),
+            "coverage_rate": round(len(transform_bound_refs) / len(matched_refs), 4),
             "max_single_transform_bound_refs": max(per_transform_counts) if per_transform_counts else 0,
             "unverified_missing_provenance_parent_artifact_refs": unverified_missing_prov_refs,
             "unverified_sha_mismatch_or_missing": unverified_sha_mismatch_or_missing,
@@ -242,14 +299,38 @@ def verify_cross_run_reuse(db_path: Path | str, parent_rid: str, child_rid: str)
 def audit_stage2_m4_separation_conn(
     con: sqlite3.Connection,
     run_id: str,
-    after_event_id: int,
+    after_event_id: int | None = None,
 ) -> dict[str, Any]:
-    """Strictly separate platform auto-cancellations (by literal reason) from Lead autonomous revisions."""
+    """Strictly separate platform auto-cancellations (by literal reason & state) from Lead autonomous revisions.
+
+    Reads BOTH top-level SQLite `events` columns (`prev_state`, `new_state`, `reason`, which real GX
+    `task.transition` events populate while leaving `payload_json = '{}'`) AND `payload_json` fallbacks.
+    When `after_event_id` is None, automatically starts at the FIRST `v621.material.assigned` event for
+    the run so multi-file Stage-2 batches are covered in full.
+    """
+    assign_events = [
+        int(r[0])
+        for r in con.execute(
+            "SELECT event_id FROM events WHERE run_id=? AND kind='v621.material.assigned' ORDER BY event_id ASC",
+            (run_id,),
+        ).fetchall()
+    ]
+    if after_event_id is None:
+        after_event_id = assign_events[0] if assign_events else 0
+
+    event_cols = {r[1] for r in con.execute("PRAGMA table_info(events)").fetchall()}
+    has_state_cols = {"prev_state", "new_state", "reason"} <= event_cols
+    select_cols = (
+        "event_id, kind, ts, actor, subject_id, prev_state, new_state, reason, payload_json"
+        if has_state_cols
+        else "event_id, kind, ts, actor, subject_id, payload_json"
+    )
+
     platform_cancels = []
     other_cancels = []
     for row in con.execute(
-        """
-        SELECT event_id, kind, ts, actor, subject_id, payload_json
+        f"""
+        SELECT {select_cols}
         FROM events
         WHERE run_id=? AND event_id>=?
           AND (kind LIKE '%cancel%' OR kind='task.transition')
@@ -258,19 +339,29 @@ def audit_stage2_m4_separation_conn(
         (run_id, after_event_id),
     ).fetchall():
         p = json.loads(row["payload_json"] or "{}")
-        reason = str(p.get("reason") or "")
-        to_state = str(p.get("to") or p.get("new_state") or p.get("status") or "")
-        if reason in PLATFORM_AUTOCANCEL_REASONS:
+        col_reason = str(row["reason"] or "") if has_state_cols else ""
+        col_prev = str(row["prev_state"] or "") if has_state_cols else ""
+        col_new = str(row["new_state"] or "") if has_state_cols else ""
+        reason = col_reason or str(p.get("reason") or "")
+        to_state = col_new or str(p.get("to") or p.get("new_state") or p.get("status") or "")
+        from_state = col_prev or str(p.get("from") or p.get("prev_state") or "")
+        is_cancelled = ("CANCEL" in to_state.upper()) or ("cancel" in row["kind"].lower())
+        if reason in PLATFORM_AUTOCANCEL_REASONS and is_cancelled:
             platform_cancels.append({
                 "event_id": row["event_id"],
+                "kind": row["kind"],
                 "subject_id": row["subject_id"],
+                "prev_state": from_state or None,
+                "new_state": to_state or None,
                 "reason": reason,
             })
-        elif "CANCEL" in to_state.upper() or "cancel" in row["kind"].lower():
+        elif is_cancelled:
             other_cancels.append({
                 "event_id": row["event_id"],
                 "kind": row["kind"],
                 "subject_id": row["subject_id"],
+                "prev_state": from_state or None,
+                "new_state": to_state or None,
                 "reason": reason,
             })
 
@@ -301,6 +392,7 @@ def audit_stage2_m4_separation_conn(
     return {
         "run_id": run_id,
         "after_event_id": after_event_id,
+        "material_assignment_event_ids": assign_events,
         "platform_autocancel_reasons_filter": sorted(PLATFORM_AUTOCANCEL_REASONS),
         "platform_autocancellations": platform_cancels,
         "non_platform_cancellations": other_cancels,

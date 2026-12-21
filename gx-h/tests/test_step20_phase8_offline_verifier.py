@@ -1,7 +1,8 @@
 """Unit tests & mandatory negative controls for Step 20 (Phase 8 Track 8D) offline verifier.
 
 Enforces:
-  1. Strict 0 B gx_core freeze vs locked tree 547fa42d1a360e824cf8cf2561a1599d94239f25.
+  1. Strict Track 8C gx_core budget guard: baseline 03e2a5dc locked at 547fa42d1a360e824cf8cf2561a1599d94239f25;
+     only approved Arm 1 (+1 LOC limit description in gx-h/gx_core/p0/v62_native.py) may differ under gx-h/gx_core.
   2. Three mandatory negative controls on verify_cross_run_reuse_conn:
      (a) missing provenance_json.parent_artifact_refs -> fails closed (0 counted),
      (b) missing or mismatched parent_sha256s -> fails closed (0 counted),
@@ -23,7 +24,9 @@ import unittest
 
 from tests import step20_phase8_eval_lib as ev
 
+LOCKED_BASELINE_COMMIT = "03e2a5dc0dd0fbd7c050fb1f8710aab1a9944845"
 LOCKED_GX_CORE_TREE = "547fa42d1a360e824cf8cf2561a1599d94239f25"
+APPROVED_8C_CORE_FILE = "gx-h/gx_core/p0/v62_native.py"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 B02_DB = Path("/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx-phase1/step19_7c_bio_live/workspaces/b02/state/gx.db")
 
@@ -49,15 +52,26 @@ def _make_min_schema(con: sqlite3.Connection) -> None:
 
 
 class TestStep20Phase8OfflineVerifier(unittest.TestCase):
-    def test_01_gx_core_locked_zero_byte_freeze(self) -> None:
-        tree = subprocess.check_output(
-            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD:gx-h/gx_core"], text=True
+    def test_01_gx_core_locked_track8c_budget(self) -> None:
+        base_tree = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", f"{LOCKED_BASELINE_COMMIT}:gx-h/gx_core"], text=True
         ).strip()
-        self.assertEqual(tree, LOCKED_GX_CORE_TREE)
-        wt_diff = subprocess.check_output(
-            ["git", "-C", str(REPO_ROOT), "diff", "--name-only", "HEAD", "--", "gx-h/gx_core"], text=True
+        self.assertEqual(base_tree, LOCKED_GX_CORE_TREE)
+        changed = [
+            line.strip()
+            for line in subprocess.check_output(
+                ["git", "-C", str(REPO_ROOT), "diff", "--name-only", LOCKED_BASELINE_COMMIT, "--", "gx-h/gx_core"],
+                text=True,
+            ).splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(changed, [APPROVED_8C_CORE_FILE], f"Unexpected gx_core diff scope vs 03e2a5dc: {changed}")
+        numstat = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "diff", "--numstat", LOCKED_BASELINE_COMMIT, "--", APPROVED_8C_CORE_FILE],
+            text=True,
         ).strip()
-        self.assertEqual(wt_diff, "", f"Unexpected uncommitted gx_core edits: {wt_diff}")
+        added, deleted, _ = numstat.split("\t")
+        self.assertEqual((int(added), int(deleted)), (1, 0), f"Expected exact +1/-0 LOC Track 8C Arm 1 diff, got {numstat}")
 
     def test_02_negative_controls_missing_ref_missing_sha_and_equal_size_distinct_sets(self) -> None:
         con = sqlite3.connect(":memory:")

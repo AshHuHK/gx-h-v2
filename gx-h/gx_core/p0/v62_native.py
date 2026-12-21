@@ -300,6 +300,7 @@ def module_scope(brief):
 def query_tool(brief):
     spec = deepcopy(contracts.native_goal_tool_spec(QUERY))
     fields = spec["inputSchema"]["properties"]
+    fields["limit"]["description"] = "Page size 1-40 (default 15)."
     fields.update({
         "view": {
             "type": "string",

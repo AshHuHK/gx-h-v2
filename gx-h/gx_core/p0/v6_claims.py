@@ -332,6 +332,32 @@ def _material_scope(conn, task, observations, sources, pins, requested):
     return feedback
 
 
+EXPLORATORY_EVIDENCE_NOTE = (
+    "Exploratory analysis recorded; formal direction is not yet verified. "
+    "Final published level is assigned at adoption."
+)
+
+
+def _declared_scopes(source):
+    if source.get("source_class") == "reviewed_source_evidence":
+        app = source.get("applicability")
+        return {app} if isinstance(app, str) and app else set()
+    return set(source.get("output_provenance", {}).get("applicability_scopes", ()))
+
+
+def _exploratory_analysis_ground(sources, claim_scope, *, registered):
+    if registered:
+        return False
+    has_scopeless_analysis = False
+    for src in sources:
+        scopes = _declared_scopes(src)
+        if scopes and scopes != {claim_scope}:
+            return False
+        if src.get("record_nature") == "analysis" and not scopes:
+            has_scopeless_analysis = True
+    return has_scopeless_analysis
+
+
 def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs, thread_id, turn_id, call_id):
     submitted = payload
     prediction = payload.get('prediction') if isinstance(payload, dict) else None
@@ -428,8 +454,11 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
     # (including any re-cited prior sources) support its new judgment.
     claim_feedback.require_sources(conn, run_id, [s['artifact_ref'] for s in sources], thread_id)
     rendered, metrics = {}, []
+    trusted, selected = {}, {}
     directional = payload['level'] in ('limited_support', 'contested', 'mixed', 'refuted')
     governed = v621_policy.enabled(conn, run_id)
+    current_policy = v621_policy.current(conn, run_id)
+    registered = bool('prediction' in payload or (prior and prior.get('maturity', {}).get('registration')))
     if governed:
         from . import v621_metrics
         text_fields = {key: payload[key] for key in ('statement', 'scope', 'criteria', 'limitations', 'rationale')}
@@ -438,7 +467,6 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
             del text_fields['criteria']
         if prior and prior['scope'] == text_fields['scope']:
             del text_fields['scope']
-        trusted = {}
         if scope_feedback and scope_feedback['status'] == 'bound':
             trusted['scope'] = payload['scope']
         for fact in sources:
@@ -447,7 +475,6 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
             if (fact.get('source_class') == 'reviewed_source_evidence' and fact.get('claim') == payload['statement']
                     and v62_maturity.qualified_ground(fact, payload, require_acquisition=True)):
                 trusted.update(statement=fact['claim'], scope=fact['applicability'])
-        selected = {}
         try:
             rendered, metrics = v621_metrics.render_fields(
                 conn, run_id, [f['artifact_ref'] for f in sources], text_fields, allowed_context=trusted,
@@ -462,13 +489,41 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
             if (issues and enriched and directional and not (prior or prediction)
                     and '{{' not in payload['scope'] and all(i['field'] != 'scope' for i in issues)
                     and all(s['source_class'] != 'reviewed_source_evidence' for s in sources)
-                    and not any(v62_maturity.qualified_ground(s, payload, require_acquisition=True) for s in sources)):
+                    and not any(v62_maturity.qualified_ground(s, payload, require_acquisition=True) for s in sources)
+                    and not (current_policy and _exploratory_analysis_ground(sources, payload['scope'], registered=False))):
                 issues.append(dict(field='level', reason='claim_ground'))
             raise
-    unassessed = not enriched and v621_policy.current(conn, run_id)
+    verified = list(selected.values()) if current_policy else []
+    qualitative_notes = (
+        {'status': 'UNVERIFIED', 'statement': payload['statement'],
+         'rationale': payload['rationale'], 'limitations': payload['limitations']}
+        if current_policy else None
+    )
+    statement_role = None
+    if current_policy:
+        if registered:
+            statement_role = 'registered_proposition'
+        elif trusted.get('statement') == payload['statement']:
+            statement_role = 'reviewed_source'
+        elif metrics:
+            from . import v621_metrics
+            statement_role = 'gx_measurement' if verified else 'unverified_interpretation'
+            rendered = {
+                **rendered,
+                'statement': (
+                    v621_metrics.measured_statement(verified) if verified else 'No named measurement selected.'
+                ),
+            }
+        else:
+            statement_role = 'lead_proposition'
+    unassessed = not enriched and current_policy
+    exploratory_ground = False
     if directional and not unassessed:
         if enriched:
             proposed = {**payload, **rendered, 'decision_scope': task['scope']}
+            if qualitative_notes is not None:
+                proposed['qualitative_notes'] = qualitative_notes
+                proposed['statement_role'] = statement_role
             proposed['maturity_lineage'] = v62_maturity.continuing_lineage(proposed, prior, pins, method_pin)
             usable = any(v62_maturity.qualified_ground(s, proposed, require_acquisition=governed)
                          for s in sources)
@@ -477,6 +532,11 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
                 # comparison. Its observed comparator and model have distinct origins.
                 usable = any(r['artifact_ref'] in payload['evidence_refs'] and r.get('measurement', {}).get('input_bindings')
                              for r in prior['maturity']['results'])
+            if not usable and governed and current_policy and _exploratory_analysis_ground(
+                sources, proposed['scope'], registered=registered
+            ):
+                usable = True
+                exploratory_ground = True
         else:
             usable = any(s['source_class'] in ('computed_result', 'supplied_measurement', 'retrospective_evaluation')
                          for s in sources)
@@ -493,28 +553,17 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
     if metrics or any(payload[key] != value for key, value in rendered.items()):
         draft['rendered_claim_fields'] = rendered
         draft['metrics'] = metrics
-    if v621_policy.current(conn, run_id):
-        verified = list(selected.values())
-        registered = 'prediction' in payload or prior and prior.get('maturity', {}).get('registration')
-        draft['qualitative_notes'] = {'status': 'UNVERIFIED', 'statement': payload['statement'],
-                                      'rationale': payload['rationale'], 'limitations': payload['limitations']}
+    if current_policy:
+        draft['qualitative_notes'] = qualitative_notes
         draft['verified_metrics'] = verified
         if v621_policy.live_science(conn, run_id):
+            from . import v621_metrics
             counts = v621_metrics.source_record_counts(conn, run_id, [s['artifact_ref'] for s in sources], recipient=thread_id)
             if counts:
                 draft['source_record_counts'] = counts
         if metrics:
             draft['metrics'] = verified
-        if registered:
-            draft['statement_role'] = 'registered_proposition'
-        elif trusted.get('statement') == payload['statement']:
-            draft['statement_role'] = 'reviewed_source'
-        elif metrics:
-            draft['statement_role'] = 'gx_measurement' if verified else 'unverified_interpretation'
-            draft['rendered_claim_fields']['statement'] = (
-                v621_metrics.measured_statement(verified) if verified else 'No named measurement selected.')
-        else:
-            draft['statement_role'] = 'lead_proposition'
+        draft['statement_role'] = statement_role
     if pins is not None:
         draft['prediction_data'] = pins
         draft['prediction_method'] = method_pin
@@ -536,6 +585,9 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
         answer = {'status': 'PROPOSED', 'claim_ref': artifact.artifact_ref, 'sha256': digest}
         if scope_feedback:
             answer['scope_feedback'] = scope_feedback
+        if exploratory_ground:
+            answer['formal_grounding'] = 'ungrounded_exploratory'
+            answer['evidence_note'] = EXPLORATORY_EVIDENCE_NOTE
         store.complete_idempotent(conn, key, answer)
     return answer
 

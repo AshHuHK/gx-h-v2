@@ -318,9 +318,23 @@ class OpeningAnalysis(ClaimStudy):
         ref = self.transform()["artifact_ref"]
         self.s.read_json_artifact(self.lead, ref, "review")
         body = dict(self.base, evidence_refs=[ref])
-        self.submit("direction", dict(body, level="limited_support"), rejected=("claim_ground", "level"))
+        staged = self.submit("direction", dict(body, level="limited_support"))
+        self.assertEqual(staged["status"], "PROPOSED")
+        self.assertEqual(staged.get("formal_grounding"), "ungrounded_exploratory")
+        self.assertIn("evidence_note", staged)
+        # Same-key idempotent replay returns identical exploratory receipt
+        self.assertEqual(self.submit("direction", dict(body, level="limited_support")), staged)
+        # Inert until adopted; still zero active adopted claims before decision
+        self.assertEqual(v6_claims.current(self.db, self.run_id), [])
         prediction = dict(target="analysis", data_refs=[ref], observable="/metrics/reading", operator="gt",
                           threshold=2, measurement_schema="series/1")
         with self.assertRaisesRegex(ScopeDenied, "Prediction data"):
             self.call("gx_stage_claim", dict(body, level="open", prediction=prediction), "prediction")
         self.assertEqual(v6_claims.current(self.db, self.run_id), [])
+        # Adopting the exploratory directional proposal publishes insufficient with zero supporting_refs
+        self.call("gx_decide_revision", {"decision": draft(evidence=[ref, staged["claim_ref"]])}, "adopt-exploratory")
+        active = v6_claims.read_revision(self.db, self.run_id, staged["claim_ref"])
+        self.assertEqual(active["publication"]["level"], "insufficient")
+        self.assertEqual(active["publication"]["proposed_level"], "limited_support")
+        self.assertEqual(active["publication"]["supporting_refs"], [])
+        self.assertEqual(self.s.rows("SELECT job_id FROM jobs"), [])

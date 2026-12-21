@@ -54,12 +54,21 @@ class ClaimBatchFeedback(ClaimStudy):
             self.assertNotIn(token, json.dumps([info, self.diagnostic]))
 
     def test_unresolved_scope_precludes_judging_direction(self):
-        info = self.submit("scope-unresolved", self.payload(scope="PrivateScope above 11.34."),
+        info = self.submit("scope-unresolved", self.payload(scope="PrivateScope with {{metric:missing}}."),
                            rejected=("claim_number", "statement"))
         self.assert_inert(info)
         self.assertNotIn("claim_ground", json.dumps([info, self.diagnostic]))
-        with self.subTest("scope rendering"):
-            self.assertIn(dict(field="scope", reason="claim_number"), info.get("issues", []))
+        with self.subTest("scope metric error"):
+            self.assertIn(dict(field="scope", reason="claim_metric"), info.get("issues", []))
+        with self.subTest("numeric domain scope passes while statement and criteria still reject in order"):
+            num_scope = self.submit("scope-numeric-ok", self.payload(scope="PrivateScope above 11.34."),
+                                    rejected=("claim_number", "statement"))
+            self.assert_inert(num_scope)
+            self.assertEqual(num_scope.get("issues"), [
+                dict(field="statement", reason="claim_number"),
+                dict(field="criteria", reason="claim_number"),
+                dict(field="level", reason="claim_ground"),
+            ])
 
 
 if __name__ == "__main__":

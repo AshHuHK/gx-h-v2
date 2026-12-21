@@ -180,6 +180,21 @@ def _equivalent_rule(previous, prediction, data, method_pin):
 def _same_proposition(claim, prior, data, method_pin):
     if not prior or _identity(prior) != _identity(claim):
         return False
+    prior_reg = prior.get("maturity", {}).get("registration") if isinstance(prior.get("maturity"), dict) else None
+    if not prior_reg and not claim.get("prediction"):
+        prior_notes = prior.get("qualitative_notes") if isinstance(prior.get("qualitative_notes"), dict) else None
+        claim_notes = claim.get("qualitative_notes") if isinstance(claim.get("qualitative_notes"), dict) else None
+        prior_projected = bool(
+            prior_notes and isinstance(prior_notes.get("statement"), str) and prior_notes["statement"] != prior.get("statement")
+        )
+        claim_projected = bool(
+            claim_notes and isinstance(claim_notes.get("statement"), str) and claim_notes["statement"] != claim.get("statement")
+        )
+        if prior_projected or claim_projected:
+            prior_orig = prior_notes["statement"] if (prior_notes and isinstance(prior_notes.get("statement"), str)) else prior.get("statement")
+            claim_orig = claim_notes["statement"] if (claim_notes and isinstance(claim_notes.get("statement"), str)) else claim.get("statement")
+            if prior_orig != claim_orig:
+                return False
     if "publication" in prior:
         if prior["limitations"] != claim["limitations"]:
             return False

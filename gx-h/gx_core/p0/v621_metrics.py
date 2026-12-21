@@ -1000,7 +1000,7 @@ def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=N
             else:
                 if "{{criterion}}" in value:
                     raise SchemaInvalid("A criterion citation requires a prospective structured prediction")
-                background = key in ("rationale", "limitations") or (key == "statement" and qualitative_statement)
+                background = key in ("scope", "rationale", "limitations") or (key == "statement" and qualitative_statement)
                 if structure_notes and background:
                     # Background stays in the existing qualitative lane. Explicit metric assertions
                     # still resolve their own source, value, unit and scope.

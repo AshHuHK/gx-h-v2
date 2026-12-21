@@ -47,6 +47,12 @@ def _claims(conn, rid):
                       "author": r["author_principal"]}
         details = _fields(claim, "hypothesis_id statement scope criteria decision_scope limitations "
                           "lead_interpretation evidence_refs decision_delivery source_records study_class evidence_grade_receipt")
+        qnotes = claim.get("qualitative_notes") if isinstance(claim.get("qualitative_notes"), dict) else None
+        if qnotes and isinstance(qnotes.get("statement"), str) and qnotes["statement"] != claim.get("statement"):
+            details["author_statement"] = {
+                "status": qnotes.get("status") or "UNVERIFIED",
+                "statement": qnotes["statement"],
+            }
         if not reg:
             exploratory.append({**details, **assessment, "goal_version": r["goal_version"],
                                 "classification": "unregistered_interpretation"})
@@ -289,6 +295,9 @@ def evidence_lines(data):
         lines.extend(["### Interpretations without a registered prediction", ""])
         for item in data["exploratory_claims"]:
             lines.append(f"- {item['claim_revision_id']} · {item['statement']} — {item['scope']}")
+            author_stmt = item.get("author_statement")
+            if isinstance(author_stmt, dict) and author_stmt.get("statement"):
+                lines.append(f"  - Author interpretation ({author_stmt.get('status') or 'UNVERIFIED'}): {author_stmt['statement']}")
     for plan in data["comparison_plans"]:
         lines.extend(["", f"Comparison {plan['comparison_id']} registered at event {plan['initial_event']} "
                       f"({plan['registered_utc']}). Method {_json(plan['method'])}.",

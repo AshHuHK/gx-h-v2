@@ -14,7 +14,7 @@ _HINTS = {
     "claim_previous": "Review the current version of this same claim in the decision context and any new counterevidence before revising.",
     "claim_references": "Check each unavailable position against this decision's evidence. Keep the actual source of the calculation.",
     "claim_origin": "A derived source cannot support a new citation. Review its upstream evidence and any withdrawals before continuing.",
-    "claim_ground": "The evidence does not support this direction under the stated conditions. Seek an applicable observation or reassess the proposition.",
+    "claim_ground": "Raw inputs and execution records cannot establish direction under the stated conditions. Keep exploratory interpretations open or cite applicable evidence.",
     "claim_number": "For a measured value cite a declared metric using {{metric:metric_id}}. Keep the source, unit and scope consistent.",
     "claim_metric": "Select a unique declared reading from the cited outputs. Check the metric name, value, unit and scope.",
     "claim_criterion": "Check the registered rule and threshold. Use {{criterion}} only with a structured prediction.",

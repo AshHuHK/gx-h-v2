@@ -414,19 +414,25 @@ class Step20Phase8Track8CMenuSchemaTests(unittest.TestCase):
                     with self.assertRaisesRegex(SchemaInvalid, "between 1 and 40"):
                         v62_catalog.query(s.conn, s.run_id, brief, {"kind": "all", "query": "coverage", "limit": bad_limit})
 
-                # Claim staging gate checks: raw number in scope -> claim_number; ungrounded directional -> claim_ground
+                # Claim staging gate checks: domain numbers in scope round-trip cleanly; ungrounded raw input directional -> claim_ground
                 mat_ref = brief["materials"][0]["artifact_ref"]
-                with self.assertRaises(SchemaInvalid) as cm_num:
-                    s.call(s.lead, "gx_stage_claim", {
-                        "statement": "Coverage exceeds baseline.",
-                        "level": "open",
-                        "scope": "stations with zenith <= 80 degrees",
-                        "criteria": "Formal coverage audit on daytime observations.",
-                        "rationale": "Checking literal number rejection in scope.",
-                        "limitations": "None.",
-                        "evidence_refs": [mat_ref],
-                    }, "clm-bad-num")
-                self.assertEqual(getattr(getattr(cm_num.exception, "claim_correction", None), "reason", None), "claim_number")
+                res_num_scope = s.call(s.lead, "gx_stage_claim", {
+                    "statement": "Coverage exceeds baseline.",
+                    "level": "open",
+                    "scope": "stations with zenith <= 80 degrees",
+                    "criteria": "Formal coverage audit on daytime observations.",
+                    "rationale": "Preserving exact zenith boundary in scope.",
+                    "limitations": "Pending formal analysis.",
+                    "evidence_refs": [mat_ref],
+                }, "clm-num-scope")
+                self.assertEqual(res_num_scope.get("status"), "PROPOSED")
+                staged_doc = json.loads(
+                    s.conn.execute(
+                        "SELECT payload_json FROM events WHERE run_id=? AND kind='v6.claim.staged' AND subject_id=?",
+                        (s.run_id, res_num_scope["claim_ref"]),
+                    ).fetchone()[0]
+                )
+                self.assertEqual(staged_doc["claim"]["scope"], "stations with zenith <= 80 degrees")
 
                 with self.assertRaises(SchemaInvalid) as cm_gnd:
                     s.call(s.lead, "gx_stage_claim", {

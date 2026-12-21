@@ -1103,6 +1103,62 @@ def _bind_draft_inputs(slots, input_refs, input_roles, input_object_types):
 
 _SIG_KEYS = ("parent_artifact_refs", "reuse_code_from", "draft_ref", "draft_sha256", "script_sha256", "output_filename", "media_type", "input_roles", "object_type", "reader_package_digests", "formal_metric_submission_sha256")
 
+EVENT_DRAFT_FAILED = "v6.project_draft.execution_failed"
+
+
+def _record_draft_execution_failure(
+    conn,
+    *,
+    run_id: str,
+    thread_id: str,
+    turn_id: str,
+    call_id: str,
+    draft_id: str,
+    draft_sha256: str,
+    input_refs: list[str],
+    input_roles: dict[str, Any] | None,
+    reason: str,
+    returncode: int | None,
+) -> None:
+    """Best-effort, call-identity-deduped, non-waking typed event for direct Run Lead draft failures."""
+    if not (draft_id and draft_sha256 and thread_id and call_id) or conn.in_transaction:
+        return
+    try:
+        norm_roles = input_roles if isinstance(input_roles, dict) else {}
+        with store.transaction(conn, transaction_owner="v6.project_draft", operation="record_failure", run_id=run_id):
+            existing = conn.execute(
+                "SELECT 1 FROM events WHERE run_id=? AND kind=? "
+                "AND json_extract(payload_json,'$.thread_id')=? "
+                "AND json_extract(payload_json,'$.turn_id')=? "
+                "AND json_extract(payload_json,'$.call_id')=? LIMIT 1",
+                (run_id, EVENT_DRAFT_FAILED, thread_id, turn_id or "", call_id),
+            ).fetchone()
+            if existing is not None:
+                return
+            store.append_event(
+                conn,
+                run_id=run_id,
+                kind=EVENT_DRAFT_FAILED,
+                actor=thread_id,
+                subject_kind="project_draft",
+                subject_id=draft_id,
+                evidence_level="EXECUTION_OBSERVED",
+                payload={
+                    "thread_id": thread_id,
+                    "turn_id": turn_id or "",
+                    "call_id": call_id,
+                    "draft_id": draft_id,
+                    "draft_sha256": draft_sha256,
+                    "input_refs": list(input_refs),
+                    "input_roles": norm_roles,
+                    "reason": reason,
+                    "returncode": returncode,
+                },
+            )
+    except Exception:
+        return
+
+
 def _match_idempotent(conn, run_id: str, scope: str, op_key: str, req_sig: dict[str, Any]) -> dict[str, Any] | None:
     row = conn.execute("SELECT t.*, a.provenance_json FROM p0_derived_transforms t JOIN artifacts a ON a.artifact_ref=t.artifact_ref WHERE t.run_id=? AND t.scope=? AND t.operation_key=? LIMIT 1", (run_id, scope, op_key)).fetchone()
     if row is None:
@@ -1308,12 +1364,40 @@ def prepare(
                 timeout=TIMEOUT_SECONDS,
             )
         except subprocess.TimeoutExpired as exc:
+            if draft_ref and actor_kind == "root" and scope == "run":
+                _record_draft_execution_failure(
+                    conn,
+                    run_id=run_id,
+                    thread_id=thread_id,
+                    turn_id=turn_id,
+                    call_id=call_id,
+                    draft_id=draft_ref,
+                    draft_sha256=str(source.get("draft_sha256") or ""),
+                    input_refs=input_refs,
+                    input_roles=input_roles,
+                    reason="transform_timeout",
+                    returncode=None,
+                )
             raise SchemaInvalid(
                 f"gx_python_transform timed out after {TIMEOUT_SECONDS}s",
                 details={"reason": "transform_timeout", "timeout_seconds": TIMEOUT_SECONDS},
             ) from exc
 
         if proc.returncode != 0:
+            if draft_ref and actor_kind == "root" and scope == "run":
+                _record_draft_execution_failure(
+                    conn,
+                    run_id=run_id,
+                    thread_id=thread_id,
+                    turn_id=turn_id,
+                    call_id=call_id,
+                    draft_id=draft_ref,
+                    draft_sha256=str(source.get("draft_sha256") or ""),
+                    input_refs=input_refs,
+                    input_roles=input_roles,
+                    reason="transform_script_failed",
+                    returncode=proc.returncode,
+                )
             from ..research import screening
 
             raw_stderr, _ = screening.redact(proc.stderr or "")

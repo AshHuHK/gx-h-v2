@@ -64,6 +64,11 @@ _REASONS = frozenset({
     "claim_type", "claim_fields", "claim_prediction", "claim_level", "claim_scope", "claim_grade",
     "claim_previous", "claim_references", "claim_origin", "claim_ground", "claim_number", "claim_metric",
     "claim_criterion", "invalid_diagnostic_help", "unknown_tool_error",
+    "transform_timeout", "transform_script_failed", "transform_output_missing", "transform_output_invalid_path",
+    "transform_output_empty", "transform_output_too_large", "transform_credential_refused",
+    "transform_invalid_json", "transform_invalid_jsonl", "transform_dependency_mutated",
+    "project_draft_unauthorized", "project_draft_revoked",
+    "duplicate_physical_input_ref", "derived_origin_retracted",
 })
 _DECLARED_TOP_FIELDS = frozenset({
     "decision", "mode", "reconsider_when", "module_id", "module_version", "question", "expected_output",
@@ -102,10 +107,30 @@ _DECLARED_DECISION_FIELDS = frozenset({
 })
 
 
-def fold_public_field(raw, *, allowed_subkeys=None):
+_PYTHON_TRANSFORM_FIELDS_CACHE = None
+
+
+def _python_transform_fields():
+    """Derive gx_python_transform public argument keys directly from its execution tool_spec."""
+    global _PYTHON_TRANSFORM_FIELDS_CACHE
+    if _PYTHON_TRANSFORM_FIELDS_CACHE is None:
+        from . import python_transform
+        props = python_transform.tool_spec(allow_reuse=True, allow_draft_ref=True)["inputSchema"].get("properties") or {}
+        _PYTHON_TRANSFORM_FIELDS_CACHE = frozenset(props.keys())
+    return _PYTHON_TRANSFORM_FIELDS_CACHE
+
+
+def fold_public_field(raw, *, allowed_subkeys=None, tool=None):
     """Project a field path into the public contract vocabulary without leaking unknown caller keys."""
     if not isinstance(raw, str) or not raw:
         return None
+    if tool == "gx_python_transform":
+        xform_fields = _python_transform_fields()
+        if raw in xform_fields:
+            return raw
+        head = raw.split(".", 1)[0]
+        if head in xform_fields:
+            return head
     if _FIELD.fullmatch(raw):
         return raw
     # Allow declared parameter sub-keys (from method contract), while folding unknown caller keys to container.
@@ -164,12 +189,16 @@ def _type_tag(val):
     return "other"
 
 
-def _rejected_shape(arguments):
+def _rejected_shape(arguments, *, tool=None):
     """Zero-raw-value structural shape of rejected arguments (bounded <=256B, <=8 declared fields)."""
     if not isinstance(arguments, dict):
         return {"root": _type_tag(arguments)}
-    target = arguments.get("decision") if set(arguments) == {"decision"} and isinstance(arguments.get("decision"), dict) else arguments
-    declared = _DECLARED_DECISION_FIELDS if target is not arguments else _DECLARED_TOP_FIELDS
+    if tool == "gx_python_transform":
+        target = arguments
+        declared = _python_transform_fields()
+    else:
+        target = arguments.get("decision") if set(arguments) == {"decision"} and isinstance(arguments.get("decision"), dict) else arguments
+        declared = _DECLARED_DECISION_FIELDS if target is not arguments else _DECLARED_TOP_FIELDS
     fields = []
     unknown = 0
     for key in sorted(target.keys()):
@@ -186,7 +215,7 @@ def _rejected_shape(arguments):
     return shape
 
 
-def _diagnostic(observed, disposition, arguments):
+def _diagnostic(observed, disposition, arguments, *, tool=None):
     bound = observed.get("binding") or {}
     route = observed["path"]
     info = observed.get("details") or {}
@@ -201,7 +230,7 @@ def _diagnostic(observed, disposition, arguments):
     is_error = code not in ("SUCCESS", "ACCEPTED", "OK")
     reason = raw_reason if isinstance(raw_reason, str) and raw_reason in _REASONS else None
     allowed_params = info.get("allowed_parameters") if isinstance(info.get("allowed_parameters"), (list, tuple, set)) else None
-    field = fold_public_field(raw_field, allowed_subkeys=allowed_params)
+    field = fold_public_field(raw_field, allowed_subkeys=allowed_params, tool=tool)
     if route == "v6_native" and isinstance(correction, Correction):
         reason, field = correction.reason, correction.field
     profile = json.loads(bound.get("effective_profile_json") or "{}") or {}
@@ -219,7 +248,7 @@ def _diagnostic(observed, disposition, arguments):
         "argument_count": len(arguments) if isinstance(arguments, dict) else None,
     }
     if is_error:
-        shape = _rejected_shape(arguments)
+        shape = _rejected_shape(arguments, tool=tool)
         cand = {**payload, "rejected_shape": shape}
         if len(json.dumps(cand, separators=(",", ":")).encode("utf-8")) <= _DIAG_MAX_BYTES:
             payload = cand
@@ -367,7 +396,7 @@ class Attribution:
         if enabled:
             try:
                 self.conn.execute(insert + ',diagnostic_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                                  (*values, _diagnostic(observation, disposition, params.get('arguments'))))
+                                  (*values, _diagnostic(observation, disposition, params.get('arguments'), tool=name)))
                 return
             except Exception as exc:
                 self.callback_gaps["write_failure"] += 1

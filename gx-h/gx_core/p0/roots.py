@@ -3171,7 +3171,8 @@ class Roots:
                     answer = v6_native.current_context(self.conn, row, topic_page=args)
                     if isinstance(answer, dict) and packet.get("scope", "run") == "run":
                         from . import project_drafts, python_transform
-                        if drafts := project_drafts.live_summaries(self.conn, self.run_id):
+                        vis_refs = set(v6_native.task_refs(self.conn, row))
+                        if drafts := project_drafts.live_summaries(self.conn, self.run_id, visible_refs=vis_refs):
                             answer = {**answer, "project_drafts": drafts}
                         if not args and prepared_transform_runtime is not None and python_transform.TOOL_NAME in {spec["name"] for spec in tools}:
                             answer = {**answer, "transform_runtime": prepared_transform_runtime}

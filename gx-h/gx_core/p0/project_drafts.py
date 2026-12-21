@@ -138,8 +138,94 @@ def verify_run_draft(conn, run_id: str, draft_id: str, *, expected_sha256: str |
         raise ScopeDenied(f"Unknown or unauthorized draft_ref {draft_id!r}", details={"field": "draft_ref", "reason": "project_draft_unauthorized"})
     return verify_grant(conn, grant, target_project=proj, target_run_id=run_id, as_of=as_of)
 
-def live_summaries(conn, run_id: str) -> list[dict[str, Any]]:
-    return [{k: g[k] for k in _SUMMARY_KEYS if k in g} for g in run_grants(conn, run_id)[1] if not is_revoked(conn, g["source_identity_sha256"], run_id)]
+_FAILURE_HINT_MAX_BYTES = 300
+
+
+def _latest_applicable_failure(
+    conn,
+    run_id: str,
+    draft_id: str,
+    draft_sha256: str,
+    visible_refs: set[str] | frozenset[str],
+) -> dict[str, Any] | None:
+    """Return a single bounded typed failure hint for direct Run Lead, auto-cleared on same-binding success."""
+    try:
+        rows = conn.execute(
+            "SELECT event_id, payload_json FROM events WHERE run_id=? AND kind='v6.project_draft.execution_failed' "
+            "AND subject_id=? ORDER BY event_id DESC",
+            (run_id, draft_id),
+        ).fetchall()
+    except Exception:
+        return None
+    for row in rows:
+        try:
+            payload = json.loads(row["payload_json"]) if isinstance(row["payload_json"], str) else {}
+        except Exception:
+            continue
+        if not isinstance(payload, dict) or payload.get("draft_sha256") != draft_sha256:
+            continue
+        input_refs = payload.get("input_refs")
+        if not isinstance(input_refs, list) or not all(isinstance(r, str) and r in visible_refs for r in input_refs):
+            continue
+        norm_roles = payload.get("input_roles") if isinstance(payload.get("input_roles"), dict) else {}
+        reason = payload.get("reason")
+        if reason not in ("transform_script_failed", "transform_timeout"):
+            continue
+        returncode = payload.get("returncode")
+        # Auto-clear when a later v625.transform.completed succeeded for the exact same draft + ordered inputs + roles.
+        try:
+            later_ok = conn.execute(
+                "SELECT payload_json FROM events WHERE run_id=? AND kind='v625.transform.completed' AND event_id>? ORDER BY event_id DESC",
+                (run_id, int(row["event_id"])),
+            ).fetchall()
+        except Exception:
+            later_ok = ()
+        cleared = False
+        for ok_row in later_ok:
+            try:
+                ok_p = json.loads(ok_row["payload_json"]) if isinstance(ok_row["payload_json"], str) else {}
+            except Exception:
+                continue
+            if (
+                isinstance(ok_p, dict)
+                and ok_p.get("draft_ref") == draft_id
+                and ok_p.get("draft_sha256") == draft_sha256
+                and list(ok_p.get("parent_artifact_refs") or ()) == input_refs
+                and (ok_p.get("input_roles") if isinstance(ok_p.get("input_roles"), dict) else {}) == norm_roles
+            ):
+                cleared = True
+                break
+        if cleared:
+            return None
+        hint: dict[str, Any] = {
+            "reason": reason,
+            "returncode": returncode,
+            "input_refs": list(input_refs),
+            **({"input_roles": norm_roles} if norm_roles else {}),
+        }
+        if len(ids.canonical_json(hint).encode("utf-8")) > _FAILURE_HINT_MAX_BYTES:
+            # Drop input_refs + input_roles together rather than showing a truncated partial binding.
+            hint = {"reason": reason, "returncode": returncode}
+        return hint
+    return None
+
+
+def live_summaries(
+    conn,
+    run_id: str,
+    *,
+    visible_refs: set[str] | frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
+    summaries = []
+    for g in run_grants(conn, run_id)[1]:
+        if is_revoked(conn, g["source_identity_sha256"], run_id):
+            continue
+        item = {k: g[k] for k in _SUMMARY_KEYS if k in g}
+        if visible_refs is not None:
+            if failure := _latest_applicable_failure(conn, run_id, g["draft_id"], g["draft_sha256"], visible_refs):
+                item["latest_failure"] = failure
+        summaries.append(item)
+    return summaries
 
 def check_live_receipt(conn, run_id: str, tool: str | None, result: Any, *, artifact_ref: str | None = None, call_key: tuple[str, str, str] | None = None) -> None:
     if not run_grants(conn, run_id)[1]:

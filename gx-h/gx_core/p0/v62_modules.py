@@ -1946,6 +1946,8 @@ def commit_open(conn, plan):
             route_intent=p.get("route_intent"),
         )
         task = _new_task(tx, _module(tx, rid, scope))
+        receipt_grant = {k: v for k, v in plan.grant.items() if k != "method_options"}
+        receipt_grant["method_option_count"] = len(plan.grant.get("method_options") or {})
         answer = dict(
             module_instance_id=instance,
             module_id=p["module_id"],
@@ -1965,7 +1967,7 @@ def commit_open(conn, plan):
             turn_id=ident["turn_id"],
             call_id=call_id,
             budget_ref=account,
-            effective_grant=plan.grant,
+            effective_grant=receipt_grant,
             seat_spec=seat_spec,
             depth=plan.depth,
             module_role=plan.grant.get("module_role", module_hierarchy.ROLE_STAGE_LEAD),

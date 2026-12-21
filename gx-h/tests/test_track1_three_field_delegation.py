@@ -7,7 +7,8 @@ from pathlib import Path
 
 from acceptance.harness_refactor.modules.research_study import ResearchStudy
 from gx_core import budgets
-from gx_core.errors import BudgetExceeded, SchemaInvalid
+from gx_core.capabilities import shipped
+from gx_core.errors import BudgetExceeded, SchemaInvalid, ScopeDenied
 from gx_core.p0 import fault_triage, intent, v62_modules, v6_jobs
 
 
@@ -124,6 +125,7 @@ class Track1ThreeFieldDelegationTests(unittest.TestCase):
                 work,
                 spec_updates={
                     "capabilities": ["fixture-grid@1"],
+                    "capability_options": [{"method": shipped.GRID, "digest": shipped.pin(shipped.GRID)}],
                     "input_files": [{"path": str(mat), "role": "material"}],
                 },
             ) as s:
@@ -183,6 +185,46 @@ class Track1ThreeFieldDelegationTests(unittest.TestCase):
                 self.assertEqual(settled["status"], "SUCCEEDED")
 
                 # 3) PI method ban restricts delegated module's eligible methods even with 3-field open!
+                s.advance()
+                lead_pre = s.next_actor("run")
+                mod_before_ban = s.call(
+                    lead_pre,
+                    "gx_open_module",
+                    {
+                        "question": "Check grid option eligibility before PI ban.",
+                        "expected_output": "Option eligibility check",
+                        "input_refs": [s.materials[0]],
+                    },
+                    "open-before-ban",
+                )
+                self.assertNotIn("method_options", mod_before_ban["effective_grant"])
+                self.assertGreaterEqual(mod_before_ban["effective_grant"]["method_option_count"], 1)
+                before_grant = json.loads(
+                    s.conn.execute(
+                        "SELECT grant_json FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+                        (s.run_id, mod_before_ban["module_instance_id"]),
+                    ).fetchone()[0]
+                )
+                self.assertIn("fixture-grid@1", before_grant.get("method_options") or {})
+                before_actor = s.next_actor(mod_before_ban["scope"])
+                pre_sel = s.call(
+                    before_actor,
+                    "gx_select_capability",
+                    {"action": "enable", "method": "fixture-grid@1", "revision": 0},
+                    "select-before-ban",
+                )
+                self.assertIn("fixture-grid@1", pre_sel["active"])
+                s.call(
+                    lead_pre,
+                    "gx_cancel_module",
+                    {
+                        "module_instance_id": mod_before_ban["module_instance_id"],
+                        "reason": "Finished pre-ban option check.",
+                        "operation_key": "cancel-before-ban",
+                    },
+                    "cancel-before-ban",
+                )
+
                 if not s.conn.execute(
                     "SELECT 1 FROM p0_intent_main WHERE run_id=? AND thread_id<>''", (s.run_id,)
                 ).fetchone():
@@ -218,8 +260,26 @@ class Track1ThreeFieldDelegationTests(unittest.TestCase):
                     },
                     "open-after-ban",
                 )
-                method_opts = mod_after_ban["effective_grant"].get("method_options") or {}
-                self.assertNotIn("fixture-grid@1", method_opts)
+                self.assertNotIn("method_options", mod_after_ban["effective_grant"])
+                after_grant = json.loads(
+                    s.conn.execute(
+                        "SELECT grant_json FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+                        (s.run_id, mod_after_ban["module_instance_id"]),
+                    ).fetchone()[0]
+                )
+                self.assertNotIn("fixture-grid@1", after_grant.get("method_options") or {})
+                self.assertEqual(
+                    mod_after_ban["effective_grant"]["method_option_count"],
+                    len(after_grant.get("method_options") or {}),
+                )
+                after_actor = s.next_actor(mod_after_ban["scope"])
+                with self.assertRaises(ScopeDenied):
+                    s.call(
+                        after_actor,
+                        "gx_select_capability",
+                        {"action": "enable", "method": "fixture-grid@1", "revision": 0},
+                        "select-after-ban",
+                    )
 
     def test_04_resolved_format_warnings_archive_into_history_after_successful_delivery(self):
         with tempfile.TemporaryDirectory() as tmp:

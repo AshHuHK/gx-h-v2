@@ -64,11 +64,21 @@ class ModuleAutonomy(unittest.TestCase):
                           communication="isolated")
         self.assertEqual(first["effective_grant"]["researcher"], "Archive reader")
         self.assertEqual(first["effective_grant"]["communication"], "isolated")
-        self.assertEqual(list(first["effective_grant"]["method_options"]), [cap])
+        self.assertNotIn("method_options", first["effective_grant"])
+        self.assertEqual(first["effective_grant"]["method_option_count"], 1)
+        grant_row = s.rows(
+            "SELECT grant_json FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+            s.run_id,
+            first["module_instance_id"],
+        )[0]
+        self.assertEqual(list(json.loads(grant_row["grant_json"])["method_options"]), [cap])
         self.assertEqual(first["effective_grant"]["capabilities"], [])
         self.assertIn("gx_read_source", first["effective_grant"]["tools"])
-        self.assertEqual(self.open(s, "archive-read", 1, researcher="Archive reader", method_choices=[cap],
-                                   communication="isolated")["task_id"], first["task_id"])
+        replay = self.open(s, "archive-read", 1, researcher="Archive reader", method_choices=[cap],
+                           communication="isolated")
+        self.assertEqual(replay["task_id"], first["task_id"])
+        self.assertNotIn("method_options", replay["effective_grant"])
+        self.assertEqual(replay["effective_grant"]["method_option_count"], 1)
         with self.assertRaises(ScopeDenied):
             self.open(s, "bad", 1, method_choices=["not-installed@1"])
 

@@ -43,6 +43,19 @@ MAX_CODE_CHARS = 32_768
 MAX_INPUT_COUNT = 32
 MAX_STDIO_CHARS = 4096
 
+
+def _head_tail_excerpt(text: str, limit: int) -> str:
+    """Keep opening context and trailing exception lines within ``limit`` characters."""
+    if len(text) <= limit:
+        return text
+    marker = "\n...\n"
+    if limit <= len(marker) + 2:
+        return text[-limit:]
+    avail = limit - len(marker)
+    head_len = min(avail // 3, 200)
+    tail_len = avail - head_len
+    return f"{text[:head_len]}{marker}{text[-tail_len:]}"
+
 _ROLE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
 _MODULE_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _REGISTERED_FORMAL_PROVIDERS: dict[str, dict[str, Any]] = {}
@@ -1300,18 +1313,23 @@ def prepare(
                 details={"reason": "transform_timeout", "timeout_seconds": TIMEOUT_SECONDS},
             ) from exc
 
-        stdout = (proc.stdout or "")[:MAX_STDIO_CHARS]
-        stderr = (proc.stderr or "")[:MAX_STDIO_CHARS]
         if proc.returncode != 0:
+            from ..research import screening
+
+            raw_stderr, _ = screening.redact(proc.stderr or "")
+            raw_stdout, _ = screening.redact(proc.stdout or "")
+            primary = raw_stderr.strip() or raw_stdout.strip()
             raise SchemaInvalid(
-                f"gx_python_transform script exited with status {proc.returncode}: {(stderr or stdout).strip()[:500]}",
+                f"gx_python_transform script exited with status {proc.returncode}: {_head_tail_excerpt(primary, 500)}",
                 details={
                     "reason": "transform_script_failed",
                     "returncode": proc.returncode,
-                    "stderr_excerpt": stderr[:1000],
-                    "stdout_excerpt": stdout[:1000],
+                    "stderr_excerpt": _head_tail_excerpt(raw_stderr, 1000),
+                    "stdout_excerpt": _head_tail_excerpt(raw_stdout, 1000),
                 },
             )
+        stdout = (proc.stdout or "")[:MAX_STDIO_CHARS]
+        stderr = (proc.stderr or "")[:MAX_STDIO_CHARS]
 
         if not expected_out.exists():
             produced = sorted(p.name for p in out_dir.iterdir() if p.is_file())

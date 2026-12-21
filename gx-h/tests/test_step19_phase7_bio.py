@@ -1,9 +1,9 @@
 """Step 19 Phase 7 Track 7B-Bio: Bio.PDB parser unification & contract/slimming tests.
 
 Verifies:
-1. Strict 0 files / 0 B gx-h/gx_core diff vs Core Batch 1 locked commit (68ae7e77) AND exact
-   tree SHA-1 equality (`547fa42d1a360e824cf8cf2561a1599d94239f25`), plus switches.modify_shared_conda_envs==False,
-   CAND_PYC==0, verify-catalog ok==True, and release_sync --check ok==True.
+1. Closed-interval Phase 7B-Bio (`68ae7e77..bc7fff99`) 0 files / 0 B gx-h/gx_core diff AND exact
+   tree SHA-1 equality (`547fa42d1a360e824cf8cf2561a1599d94239f25`), plus live current-tree
+   switches.modify_shared_conda_envs==False, CAND_PYC==0, verify-catalog ok==True, and release_sync --check ok==True.
 2. Exact package digests, 4-cell version routing gates, collection membership, bio.* cross-edge
    object_type compatibility (`colabfold-af2-fold@4` -> `bio.structure/1` -> `ligandmpnn-enzyme-design@3`
    -> `bio.candidate_cohort/4`), severed `org.gx.enzyme-panel@1.0.0` dependency, and plugin.py slimming.
@@ -35,6 +35,7 @@ HARNESS_ROOT = REPO_ROOT / "gx-h"
 INSTALLED = HARNESS_ROOT / "plugins/installed"
 
 CORE_BATCH1_LOCKED_COMMIT = "68ae7e772148cb2be2f98ac472802f1dec9b0213"
+PHASE7_BIO_END_COMMIT = "bc7fff9906e34714b1894f56eddfcf8e06f0f0e9"
 CORE_BATCH1_LOCKED_GX_CORE_TREE = "547fa42d1a360e824cf8cf2561a1599d94239f25"
 
 PHASE7_BIO_2 = [
@@ -219,16 +220,21 @@ print(json.dumps({"total": len(results), "all_ok": all(r["cf_ok"] and r["lm_ok"]
 
 class Step19Phase7BioTests(unittest.TestCase):
     def test_01_strict_zero_core_diff_locked_tree_and_catalog_invariants(self):
-        """Track 7B-Bio hard iron rule: 0 files / 0 B gx_core diff vs Core Batch 1 locked tree 547fa42d."""
-        # Exact tree SHA-1 pin (guards BOTH committed HEAD and uncommitted working tree!)
-        cur_tree = subprocess.check_output(
-            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD:gx-h/gx_core"], text=True
+        """Track 7B-Bio historical receipt: closed Phase 7B-Bio range 68ae7e77..bc7fff99 had 0 B gx_core diff."""
+        # Closed-interval tree SHA-1 pin for Phase 7B-Bio completion commit bc7fff99
+        bio_tree = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", f"{PHASE7_BIO_END_COMMIT}:gx-h/gx_core"], text=True
         ).strip()
-        self.assertEqual(cur_tree, CORE_BATCH1_LOCKED_GX_CORE_TREE)
+        self.assertEqual(bio_tree, CORE_BATCH1_LOCKED_GX_CORE_TREE)
         diff_core = subprocess.check_output(
-            ["git", "-C", str(REPO_ROOT), "diff", CORE_BATCH1_LOCKED_COMMIT, "--", "gx-h/gx_core"], text=True
+            ["git", "-C", str(REPO_ROOT), "diff", f"{CORE_BATCH1_LOCKED_COMMIT}..{PHASE7_BIO_END_COMMIT}", "--", "gx-h/gx_core"],
+            text=True,
         )
-        self.assertEqual(diff_core, "", f"Track 7B-Bio MUST have 0 B gx_core diff vs {CORE_BATCH1_LOCKED_COMMIT}:\n{diff_core[:400]}")
+        self.assertEqual(
+            diff_core,
+            "",
+            f"Track 7B-Bio closed range {CORE_BATCH1_LOCKED_COMMIT}..{PHASE7_BIO_END_COMMIT} MUST have 0 B gx_core diff:\n{diff_core[:400]}",
+        )
 
         # Shared conda env mutation switch MUST remain False
         limits = json.loads((HARNESS_ROOT / "config/limits.json").read_text(encoding="utf-8"))

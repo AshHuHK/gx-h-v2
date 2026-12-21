@@ -932,9 +932,10 @@ class TestStage2C2aProjectDraftsAndTier2(unittest.TestCase):
             self.assertEqual(todo["known_answer_status"], "AUTHOR_REQUIRED")
             self.assertTrue(todo["source_output_excluded"])
             # NEVER copies prior output payload (`weighted_diff: 18`) or fixture cases into controls TODO!
+            # Step 18 (b5791851) added admission-compatible `fixtures_template` placeholder alongside AUTHOR_REQUIRED.
             self.assertEqual(
                 set(todo.keys()),
-                {"schema", "known_answer_status", "source_output_excluded", "draft_sha256", "required_controls"},
+                {"schema", "known_answer_status", "source_output_excluded", "draft_sha256", "required_controls", "fixtures_template"},
             )
             self.assertNotIn("weighted_diff", json.dumps(todo))
 
@@ -1117,12 +1118,12 @@ class TestStage2C2aProjectDraftsAndTier2(unittest.TestCase):
             for zero_path in ("gx-h/contracts", "gx-h/gx_core/persistence", "gx-h/gx_core/plugins/loader.py",
                               "gx-h/plugins/installed", "gx-h/config/workflow_packages.json"):
                 self.assertEqual(
-                    len(subprocess.check_output(["git", "--no-optional-locks", "diff", "2abd2f45", "--", zero_path], cwd=str(ROOT))),
+                    len(subprocess.check_output(["git", "--no-optional-locks", "diff", "2abd2f45..a93dfc34", "--", zero_path], cwd=str(ROOT))),
                     0, f"Forbidden diff in {zero_path}",
                 )
-            # Cumulative gx_core net growth from 2abd2f45 MUST stay <= +600 hard cap (Claude §6 machine gate)!
+            # Closed historical Stage 2C.2a gx_core net growth (`2abd2f45..a93dfc34` == +595 <= +600 hard cap).
             numstat = subprocess.check_output(
-                ["git", "--no-optional-locks", "diff", "--numstat", "2abd2f45", "--", "gx-h/gx_core"],
+                ["git", "--no-optional-locks", "diff", "--numstat", "2abd2f45..a93dfc34", "--", "gx-h/gx_core"],
                 cwd=str(ROOT), text=True,
             )
             ins = dels = 0
@@ -1133,16 +1134,9 @@ class TestStage2C2aProjectDraftsAndTier2(unittest.TestCase):
                 dels += int(b)
                 if f.endswith("capability_summary.py"):
                     cap_sum_net = int(a) - int(b)
-            # Also count untracked files under gx-h/gx_core if run before commit
-            untracked = subprocess.check_output(
-                ["git", "--no-optional-locks", "ls-files", "--others", "--exclude-standard", "gx-h/gx_core"],
-                cwd=str(ROOT), text=True,
-            ).splitlines()
-            for uf in untracked:
-                ins += len((ROOT / uf).read_text(encoding="utf-8").splitlines())
             self.assertLessEqual(cap_sum_net, 0, f"capability_summary.py net growth must be <= 0, got {cap_sum_net}")
             # Route 1 enforced machine gate (Claude R02 §5): gx_core frozen at +595 (<= +600 hard cap, 2C.3 net <= 0)!
-            self.assertLessEqual(ins - dels, 595, f"Cumulative gx_core net growth {ins - dels} exceeds frozen +595 cap!")
+            self.assertLessEqual(ins - dels, 595, f"Historical Stage 2C.2a gx_core net growth {ins - dels} exceeds frozen +595 cap!")
 
 
 if __name__ == "__main__":

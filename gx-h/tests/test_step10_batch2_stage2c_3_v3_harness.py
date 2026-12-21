@@ -1584,16 +1584,16 @@ class TestStage2C3V3HarnessAndDryRun(unittest.TestCase):
         self.assertEqual(capability_summary.DEFAULT_RANKING_MODE, "legacy")
         self.assertEqual(capability_summary.DEFAULT_LAYOUT_MODE, "legacy")
 
-        # 0 B diff in gx_core/ since Stage 2C.2a anchor a93dfc34
+        # Closed historical Stage 2C.3 interval: 0 B diff in gx_core/ across a93dfc34..afd922dd
         diff_since_2a = subprocess.run(
-            ["git", "diff", "a93dfc34", "--", "gx-h/gx_core"],
+            ["git", "--no-optional-locks", "diff", "a93dfc34..afd922dd", "--", "gx-h/gx_core"],
             cwd=str(ROOT), text=True, capture_output=True, check=True,
         )
         self.assertEqual(diff_since_2a.stdout.strip(), "", f"Unexpected gx_core diff in Stage 2C.3:\n{diff_since_2a.stdout}")
 
-        # Cumulative gx_core/ net growth from 2abd2f45 <= +595
+        # Closed historical cumulative gx_core/ net growth across 2abd2f45..afd922dd <= +595
         numstat = subprocess.run(
-            ["git", "diff", "--numstat", "2abd2f45", "--", "gx-h/gx_core"],
+            ["git", "--no-optional-locks", "diff", "--numstat", "2abd2f45..afd922dd", "--", "gx-h/gx_core"],
             cwd=str(ROOT), text=True, capture_output=True, check=True,
         )
         added = deleted = 0

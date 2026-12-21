@@ -708,6 +708,21 @@ class TestStep23Phase11E3AttributionAndDraftHints(unittest.TestCase):
                     self.assertNotEqual(wake_after_pos, wake_before)
                     self.assertTrue(wake_after_pos[0])
 
+    def test_05_phase11_closed_interval_gx_core_net_loc_record(self):
+        """Historical closed-interval record: Phase 11 (44142997..d0f2f2c5) gx_core net == +317 LOC."""
+        root = Path(__file__).resolve().parents[2]
+        out = subprocess.check_output(
+            ["git", "--no-optional-locks", "diff", "--numstat", "44142997..d0f2f2c5", "--", "gx-h/gx_core"],
+            cwd=str(root),
+            text=True,
+        )
+        ins = dels = 0
+        for ln in out.splitlines():
+            a, b, _ = ln.split("\t")
+            ins += int(a)
+            dels += int(b)
+        self.assertEqual((ins, dels, ins - dels), (336, 19, 317))
+
 
 if __name__ == "__main__":
     unittest.main()

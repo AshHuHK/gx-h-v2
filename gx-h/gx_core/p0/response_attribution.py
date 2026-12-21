@@ -409,7 +409,11 @@ class Attribution:
 
 
 def callback_report(conn, run_id):
-    """Count first observations only. No request body and no reconstructed historical menu."""
+    """Count first observations only. No request body and no reconstructed historical menu.
+
+    Note: p0_response_tools logs both an authoritative source='GX' receipt and a same-key
+    source='MODEL' shadow observation for gx_* calls; count unique GX calls strictly on GX rows.
+    """
     columns = {r[1] for r in conn.execute("PRAGMA table_info(p0_response_tools)")}
     diagnostic = "t.diagnostic_json" if "diagnostic_json" in columns else "NULL"
     model_by_key = {(r[0], r[1], r[2]): r[3] for r in conn.execute(

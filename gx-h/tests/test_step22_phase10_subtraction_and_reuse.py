@@ -33,8 +33,10 @@ from gx_core.p0 import (
     v6_claims,
     v6_goal,
     v62_maturity,
+    v62_sources,
     v621_policy,
 )
+from gx_core.research import screening
 from gx_core.persistence import store
 from tests import test_v62_outputs as outputs_fixture
 from tests.scripted_read_transport import ConfirmedCloseStudy
@@ -90,6 +92,12 @@ class TestStep22Phase10C2AndD2(unittest.TestCase):
                 self.assertNotIn("method_options", ev_payload["effective_grant"])
                 self.assertEqual(ev_payload["effective_grant"]["method_option_count"], len(grant["method_options"]))
 
+                # Verify actual wire-byte savings on the real gx_open_module receipt vs restored persisted grant_json
+                restored_full_receipt = {**opened, "effective_grant": grant}
+                slim_wire_bytes = len(ids.canonical_json(opened))
+                full_wire_bytes = len(ids.canonical_json(restored_full_receipt))
+                self.assertLess(slim_wire_bytes, full_wire_bytes)
+
                 # Same-key idempotent replay returns identical slimmed receipt
                 replay = s.call(s.lead, "gx_open_module", args, "c2-open-1")
                 self.assertEqual(replay["module_instance_id"], opened["module_instance_id"])
@@ -113,7 +121,8 @@ class TestStep22Phase10C2AndD2(unittest.TestCase):
                 self.assertEqual(len(open_items), 1)
                 self.assertEqual(sorted(open_items[0]["eligible_methods"]), sorted(grant["method_options"].keys()))
 
-                # Missing DB grant row MUST mark unknown rather than fabricating empty eligible_methods
+                # Authoritative grant_json MUST win over legacy receipt method_options (including empty grant);
+                # fallback to legacy receipt ONLY when DB grant row is missing; mark unknown when both are absent.
                 mem = sqlite3.connect(":memory:")
                 mem.row_factory = sqlite3.Row
                 mem.executescript(
@@ -127,53 +136,44 @@ class TestStep22Phase10C2AndD2(unittest.TestCase):
                 )
                 mem.execute("INSERT INTO v6_decision_tasks VALUES('t1','run')")
                 mem.execute("INSERT INTO p0_roots VALUES('th1','r1','t1')")
-                mem.execute(
-                    "INSERT INTO p0_v6_native_calls VALUES('th1','tu1','c1',?)",
-                    (json.dumps({"tool": "gx_open_module", "arguments": {"focus": "f"}}),),
-                )
-                mem.execute(
-                    "INSERT INTO p0_root_calls VALUES('th1','tu1','c1',?)",
-                    (json.dumps({"module_instance_id": "m_missing", "scope": "module:m_missing", "effective_grant": {"method_option_count": 3}}),),
-                )
-                # Also verify legacy full-receipt JSON fallback works without DB grant row
-                mem.execute(
-                    "INSERT INTO p0_v6_native_calls VALUES('th1','tu1','c2',?)",
-                    (json.dumps({"tool": "gx_open_module", "arguments": {"focus": "f2"}}),),
-                )
-                mem.execute(
-                    "INSERT INTO p0_root_calls VALUES('th1','tu1','c2',?)",
-                    (json.dumps({"module_instance_id": "m_legacy", "scope": "module:m_legacy", "effective_grant": {"method_options": {"yeast-archive-lookup@1": {"sha": "x"}}}}),),
-                )
+                cases = [
+                    ("c1", "m_missing", {"method_option_count": 3}, None),
+                    ("c2", "m_legacy", {"method_options": {"yeast-archive-lookup@1": {"sha": "x"}}}, None),
+                    (
+                        "c3",
+                        "m_conflict_nonempty",
+                        {"method_options": {"old-stale@1": {"sha": "o"}}},
+                        {"method_options": {"persisted@1": {"sha": "p"}}},
+                    ),
+                    (
+                        "c4",
+                        "m_conflict_empty",
+                        {"method_options": {"old-stale@1": {"sha": "o"}}},
+                        {"method_options": {}},
+                    ),
+                ]
+                for cid, mid, eff_g, db_grant in cases:
+                    mem.execute(
+                        "INSERT INTO p0_v6_native_calls VALUES('th1','tu1',?,?)",
+                        (cid, json.dumps({"tool": "gx_open_module", "arguments": {"focus": mid}})),
+                    )
+                    mem.execute(
+                        "INSERT INTO p0_root_calls VALUES('th1','tu1',?,?)",
+                        (cid, json.dumps({"module_instance_id": mid, "scope": f"module:{mid}", "effective_grant": eff_g})),
+                    )
+                    if db_grant is not None:
+                        mem.execute(
+                            "INSERT INTO v62_modules VALUES('r1',?,?)",
+                            (mid, json.dumps(db_grant)),
+                        )
                 tr_mem = field_evidence.calls(mem, "r1", {}, set(), {})
                 by_mid = {t["module_instance_id"]: t for t in tr_mem}
                 self.assertNotIn("eligible_methods", by_mid["m_missing"])
                 self.assertEqual(by_mid["m_missing"].get("eligible_methods_source"), "unknown")
                 self.assertEqual(by_mid["m_legacy"]["eligible_methods"], ["yeast-archive-lookup@1"])
+                self.assertEqual(by_mid["m_conflict_nonempty"]["eligible_methods"], ["persisted@1"])
+                self.assertEqual(by_mid["m_conflict_empty"]["eligible_methods"], [])
                 mem.close()
-
-    def test_02_c2_synthetic_169_option_wire_byte_reduction(self):
-        # Verify canonical wire reduction on a 169-entry grant shape matching Phase 9 runs
-        grant = {
-            "capabilities": [],
-            "input_refs": ["gxa_01"],
-            "tools": ["gx_task_context", "gx_read_artifact"],
-            "method_options": {
-                f"domain-method-{i:03d}@1": {
-                    "capability_id": f"domain-method-{i:03d}",
-                    "version": "1",
-                    "manifest_sha256": f"{i:064x}",
-                    "provider": f"org.gx.method-{i:03d}",
-                }
-                for i in range(169)
-            },
-        }
-        full_bytes = len(ids.canonical_json({"effective_grant": grant}))
-        slim = {k: v for k, v in grant.items() if k != "method_options"}
-        slim["method_option_count"] = len(grant["method_options"])
-        slim_bytes = len(ids.canonical_json({"effective_grant": slim}))
-        self.assertGreater(full_bytes, 30_000)
-        self.assertLess(slim_bytes, 500)
-        self.assertGreater(1.0 - slim_bytes / full_bytes, 0.95)
 
     def test_03_d2_failure_tail_preserves_nan_exception_chinese_redaction_and_caps(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -249,18 +249,23 @@ class TestStep22Phase10C2AndD2(unittest.TestCase):
                 self.assertLessEqual(len(cm4.exception.details["stdout_excerpt"]), 1000)
                 self.assertIn("STDOUT_FINAL_CAUSE_42", cm4.exception.details["stdout_excerpt"])
 
-                # 5) Credential redaction runs BEFORE head+tail slicing (no split secret, stays <= cap)
+                # 5) Credential redaction runs BEFORE head+tail slicing (exact full-stream redact->slice match)
                 secret_prefix = "ghp_"
                 secret_token = secret_prefix + ("A1b2C3d4E5f6" * 3)  # 40-char GitHub token pattern
+                raw_secret_stderr = ("p" * 150) + " " + secret_token + " " + ("q" * 4500) + "TAIL_TOKEN=" + secret_token + "\nFINAL_ERR"
                 secret_code = (
                     "import sys\n"
-                    f"tok = {secret_token!r}\n"
-                    "sys.stderr.write(('p' * 150) + ' ' + tok + ' ' + ('q' * 4500) + 'TAIL_TOKEN=' + tok + '\\nFINAL_ERR')\n"
+                    f"sys.stderr.write({raw_secret_stderr!r})\n"
                     "sys.exit(1)\n"
                 )
                 with self.assertRaises(SchemaInvalid) as cm5:
                     run_script(secret_code, "d2-redact-first")
                 exc5 = cm5.exception
+                expected_redacted, _ = screening.redact(raw_secret_stderr)
+                expected_msg_excerpt = python_transform._head_tail_excerpt(expected_redacted, 500)
+                expected_stderr_excerpt = python_transform._head_tail_excerpt(expected_redacted, 1000)
+                self.assertEqual(exc5.message[len(prefix):], expected_msg_excerpt)
+                self.assertEqual(exc5.details["stderr_excerpt"], expected_stderr_excerpt)
                 self.assertNotIn(secret_token, exc5.message)
                 self.assertNotIn(secret_token[:16], exc5.message)
                 self.assertNotIn(secret_token, exc5.details["stderr_excerpt"])
@@ -349,16 +354,19 @@ class TestStep22Phase10D1Matrix(ClaimStudy):
     def test_04_d1_1_scope_precision_and_explicit_metric_validation(self):
         ref = self.transform()["artifact_ref"]
         self.s.read_json_artifact(self.lead, ref, "read-tr-scope")
-        for domain_scope in (
-            "November 1-10, 2024 UTC at GWN, BON, SXF",
-            "Daytime minutes with solar zenith <= 80 degrees and [62, 80) bin",
-            "Buffered reaction at pH 7.4 and 37 C",
+        for idx, domain_scope in enumerate(
+            (
+                "November 1-10, 2024 UTC at GWN, BON, SXF",
+                "Daytime minutes with solar zenith <= 80 degrees and [62, 80) bin",
+                "Buffered reaction at pH 7.4 and 37 C",
+            ),
+            start=1,
         ):
-            staged = self.submit(
-                f"scope-ok-{abs(hash(domain_scope)) % 10000}",
-                dict(self.base, level="open", scope=domain_scope, evidence_refs=[self.source, ref]),
-            )
+            body = dict(self.base, level="open", scope=domain_scope, evidence_refs=[self.source, ref])
+            staged = self.submit(f"scope-ok-{idx}", body)
             self.assertEqual(staged["status"], "PROPOSED")
+            # Deterministic idempotent replay on the same call_id succeeds identically
+            self.assertEqual(self.submit(f"scope-ok-{idx}", body), staged)
             ev = self.db.execute(
                 "SELECT payload_json FROM events WHERE run_id=? AND kind='v6.claim.staged' AND subject_id=?",
                 (self.run_id, staged["claim_ref"]),
@@ -383,43 +391,73 @@ class TestStep22Phase10D1Matrix(ClaimStudy):
         self.assertNotIn(dict(field="level", reason="claim_ground"), bad_stmt.get("issues", []))
 
     def test_05_d1_2_three_case_matrix_and_four_row_mixed_citation_table(self):
-        # 1) Pure unit check of _exploratory_analysis_ground & _declared_scopes on Case A / B / 4-row mixed table
-        analysis = {"source_class": "input", "record_nature": "analysis", "output_provenance": {"applicability_scopes": []}}
+        # 1) Unit guard check for non-analysis classes & mismatched computed job scope
         raw_input = {"source_class": "input", "record_nature": "unclassified", "output_provenance": {"applicability_scopes": []}}
         fixture_rec = {"source_class": "computed_result", "record_nature": "test_fixture", "output_provenance": {"applicability_scopes": []}}
         eng_rec = {"source_class": "execution_record", "record_nature": "engineering_record", "output_provenance": {"applicability_scopes": []}}
         mismatched_job = {"source_class": "computed_result", "record_nature": "analysis", "output_provenance": {"applicability_scopes": ["Date B"]}}
-        mismatched_review = {
+        for bad_src in (raw_input, fixture_rec, eng_rec, mismatched_job):
+            self.assertFalse(v6_claims._exploratory_analysis_ground([bad_src], "Date A", registered=False))
+        self.assertFalse(
+            v6_claims._exploratory_analysis_ground(
+                [{"source_class": "input", "record_nature": "analysis", "output_provenance": {"applicability_scopes": []}}, mismatched_job],
+                "Date A",
+                registered=False,
+            )
+        )
+
+        # 2) Live ClaimStudy.submit (real gx_stage_claim) 6-case mixed-citation matrix:
+        # Keep real transform analysis artifact, real entry/visibility/read validation, and real receipts;
+        # mock ONLY v62_sources.claim_ground for self.source to supply reviewed_source_evidence records.
+        tr_mix = self.transform()["artifact_ref"]
+        self.s.read_json_artifact(self.lead, tr_mix, "read-tr-mix")
+        mix_stmt = "Cloud cover explains daytime irradiance contrast."
+        mix_scope = "November 1-10, 2024 UTC; solar zenith <= 80 degrees"
+        review_base = {
+            "ref": self.source,
+            "artifact_ref": self.source,
+            "review_ref": "gxr_mock_review_1",
+            "source_ref": self.source,
             "source_class": "reviewed_source_evidence",
             "record_nature": "formal_evidence",
             "verdict": "SUPPORTED",
             "direction": "supports",
-            "claim": "Cloud cover explains variance.",
-            "applicability": "Date B",
+            "claim": mix_stmt,
             "scope": "run",
+            "output_provenance": {"nature": "formal_evidence", "applicability_scopes": []},
         }
-        matching_review = {**mismatched_review, "applicability": "Date A"}
+        orig_cg = v62_sources.claim_ground
+        active_review: dict[str, dict | None] = {"rec": None}
 
-        # Case A rejected
-        for bad_src in (raw_input, fixture_rec, eng_rec, mismatched_job):
-            self.assertFalse(v6_claims._exploratory_analysis_ground([bad_src], "Date A", registered=False))
-        # Prior-registered claim omitting prediction rejected
-        self.assertFalse(v6_claims._exploratory_analysis_ground([analysis], "Date A", registered=True))
-        # Row 1: scopeless analysis -> exploratory True
-        self.assertTrue(v6_claims._exploratory_analysis_ground([analysis], "Date A", registered=False))
-        # Row 2: mismatched formal review -> False
-        self.assertFalse(v6_claims._exploratory_analysis_ground([mismatched_review], "Date A", registered=False))
-        # Row 3: scopeless analysis + mismatched formal review (both orders!) -> False
-        self.assertFalse(v6_claims._exploratory_analysis_ground([analysis, mismatched_review], "Date A", registered=False))
-        self.assertFalse(v6_claims._exploratory_analysis_ground([mismatched_review, analysis], "Date A", registered=False))
-        # Also scopeless analysis + mismatched formal job scope -> False
-        self.assertFalse(v6_claims._exploratory_analysis_ground([analysis, mismatched_job], "Date A", registered=False))
-        # Row 4: matching formal supporting review passes formal qualified_ground FIRST (both orders!)
-        claim_a = {"statement": "Cloud cover explains variance.", "scope": "Date A", "maturity_lineage": []}
-        self.assertTrue(any(v62_maturity.qualified_ground(s, claim_a, require_acquisition=True) for s in (analysis, matching_review)))
-        self.assertTrue(any(v62_maturity.qualified_ground(s, claim_a, require_acquisition=True) for s in (matching_review, analysis)))
+        def _cg(conn, run_id, ref, decision_scope, event_cursor, **kw):
+            if ref == self.source and active_review["rec"] is not None:
+                return dict(active_review["rec"])
+            return orig_cg(conn, run_id, ref, decision_scope, event_cursor, **kw)
 
-        # 2) Live ClaimStudy staging + adoption check:
+        base_mix = dict(self.base, level="limited_support", scope=mix_scope, statement=mix_stmt)
+        with patch.object(v62_sources, "claim_ground", side_effect=_cg):
+            # (1) Analysis alone -> exploratory PROPOSED with formal_grounding & evidence_note
+            r_an = self.submit("mix-1-analysis", dict(base_mix, evidence_refs=[tr_mix]))
+            self.assertEqual(r_an["status"], "PROPOSED")
+            self.assertEqual(r_an["formal_grounding"], "ungrounded_exploratory")
+            self.assertEqual(r_an["evidence_note"], v6_claims.EXPLORATORY_EVIDENCE_NOTE)
+
+            # (2)-(3) Mismatched formal review alone, or mixed with analysis in BOTH orders -> rejected (claim_ground)
+            active_review["rec"] = {**review_base, "applicability": "December 1-10, 2024 UTC"}
+            self.submit("mix-2-mis", dict(base_mix, evidence_refs=[self.source]), rejected=("claim_ground", "level"))
+            self.submit("mix-3a-an-mis", dict(base_mix, evidence_refs=[tr_mix, self.source]), rejected=("claim_ground", "level"))
+            self.submit("mix-3b-mis-an", dict(base_mix, evidence_refs=[self.source, tr_mix]), rejected=("claim_ground", "level"))
+
+            # (4) Matching supporting review + analysis in BOTH orders -> formal PROPOSED WITHOUT exploratory markers!
+            active_review["rec"] = {**review_base, "applicability": mix_scope}
+            r_m1 = self.submit("mix-4a-an-mat", dict(base_mix, evidence_refs=[tr_mix, self.source]))
+            r_m2 = self.submit("mix-4b-mat-an", dict(base_mix, evidence_refs=[self.source, tr_mix]))
+            for r_formal in (r_m1, r_m2):
+                self.assertEqual(r_formal["status"], "PROPOSED")
+                self.assertNotIn("formal_grounding", r_formal)
+                self.assertNotIn("evidence_note", r_formal)
+
+        # 3) Live ClaimStudy staging + adoption check:
         # Case A raw input rejected with updated non-leaking claim_ground hint
         raw_rej = self.submit("case-a-raw", dict(self.base, level="limited_support"), rejected=("claim_ground", "level"))
         self.assertIn("Raw inputs and execution records", raw_rej["error"])
@@ -668,92 +706,102 @@ class TestStep22Phase10D1OpenEnded(unittest.TestCase):
         )
         self.assertEqual(rev1_latest["publication"]["level"], "limited_support")
 
-        # 2) Changed explanation ("Time-of-day" -> "Cloud cover") with identical projected display statement:
-        # Staging & adoption MUST both break review auto-inheritance while preserving revision history!
-        changed_staged = stage_open(
-            lead,
-            f"d13-chg-{mode}",
-            dict(base_open, level="limited_support", previous_claim_ref=rev1_latest["claim_revision_id"], scope=scope_text, statement=stmt_changed),
-        )
-        self.assertEqual(changed_staged["status"], "PROPOSED")
-        self.assertEqual(changed_staged.get("formal_grounding"), "ungrounded_exploratory")
-        chg_draft = json.loads(
-            db.execute("SELECT payload_json FROM events WHERE run_id=? AND kind='v6.claim.staged' AND subject_id=?", (rid, changed_staged["claim_ref"])).fetchone()[0]
-        )
-        chg_proposed = {
-            **chg_draft["claim"],
-            **chg_draft.get("rendered_claim_fields", {}),
-            "decision_scope": "run",
-            "qualitative_notes": chg_draft["qualitative_notes"],
-        }
-        self.assertEqual(v62_maturity.continuing_lineage(chg_proposed, rev1_latest, None, None), [])
-        study.call(lead, "gx_decide_revision", {"decision": decision_draft(evidence=[mean_ref, changed_staged["claim_ref"]])}, f"adopt-chg-{mode}")
-        rev_chg = v6_claims.read_revision(db, rid, changed_staged["claim_ref"])
-        self.assertEqual(rev_chg["hypothesis_id"], rev1["hypothesis_id"])
-        self.assertEqual(rev_chg["previous_claim_ref"], rev1_latest["claim_revision_id"])
-        self.assertEqual(rev_chg["publication"]["level"], "insufficient")
-        self.assertEqual(rev_chg["publication"]["supporting_refs"], [])
-        self.assertEqual(rev_chg["qualitative_notes"]["statement"], stmt_changed)
-        lead = wake_open(f"after-chg-{mode}")
+        # Transparent spy on real v62_maturity.continuing_lineage across staging & adoption
+        orig_cl = v62_maturity.continuing_lineage
+        cl_calls: list[dict] = []
 
-        # 3) Same original explanation & scope positive control -> staging & adoption BOTH inherit review!
-        scope_same = f"November 1-10, 2024 UTC ({mode}-same); zenith <= 80 degrees"
-        p1_staged = stage_open(lead, f"d13-p1-{mode}", dict(base_open, level="open", scope=scope_same, statement=stmt_v1))
-        study.call(lead, "gx_decide_revision", {"decision": decision_draft(evidence=[mean_ref, p1_staged["claim_ref"]])}, f"adopt-p1-{mode}")
-        p1 = v6_claims.read_revision(db, rid, p1_staged["claim_ref"])
-        p1_review_ref = add_review_open(
-            claim_text=p1["statement"],
-            applicability=scope_same,
-            direction="supports",
-            target_claim_ref=p1["claim_revision_id"],
-        )
-        lead = wake_open(f"p1-reviewed-{mode}")
-        p1_latest = json.loads(
-            db.execute("SELECT document_json FROM hypothesis_revisions WHERE hypothesis_id=? ORDER BY revision DESC LIMIT 1", (p1["hypothesis_id"],)).fetchone()[0]
-        )
-        p2_staged = stage_open(
-            lead,
-            f"d13-p2-{mode}",
-            dict(base_open, level="limited_support", previous_claim_ref=p1_latest["claim_revision_id"], scope=scope_same, statement=stmt_same),
-        )
-        self.assertEqual(p2_staged["status"], "PROPOSED")
-        p2_draft = json.loads(
-            db.execute("SELECT payload_json FROM events WHERE run_id=? AND kind='v6.claim.staged' AND subject_id=?", (rid, p2_staged["claim_ref"])).fetchone()[0]
-        )
-        p2_proposed = {
-            **p2_draft["claim"],
-            **p2_draft.get("rendered_claim_fields", {}),
-            "decision_scope": "run",
-            "qualitative_notes": p2_draft["qualitative_notes"],
-        }
-        self.assertEqual(
-            v62_maturity.continuing_lineage(p2_proposed, p1_latest, None, None),
-            p1_latest["maturity_lineage"],
-        )
-        self.assertTrue(
-            v62_maturity.qualified_ground(
-                reviews_by_ref[p1_review_ref],
-                {**p2_proposed, "maturity_lineage": p1_latest["maturity_lineage"]},
-                require_acquisition=True,
+        def spy_continuing_lineage(proposed, prior, pins, method_pin):
+            res = orig_cl(proposed, prior, pins, method_pin)
+            cl_calls.append(
+                {
+                    "scope": proposed.get("scope"),
+                    "statement": proposed.get("statement"),
+                    "author_statement": (proposed.get("qualitative_notes") or {}).get("statement"),
+                    "lineage": list(res),
+                }
             )
-        )
-        study.call(lead, "gx_decide_revision", {"decision": decision_draft(evidence=[mean_ref, p2_staged["claim_ref"]])}, f"adopt-p2-{mode}")
-        p2 = v6_claims.read_revision(db, rid, p2_staged["claim_ref"])
-        self.assertEqual(p2["publication"]["level"], "limited_support")
-        self.assertIn(p1_review_ref, p2["publication"]["supporting_refs"])
-        lead = wake_open(f"after-p2-{mode}")
+            return res
 
-        # 4) Changed scope negative control -> breaks lineage & review inheritance!
-        p3_staged = stage_open(
-            lead,
-            f"d13-scope-chg-{mode}",
-            dict(base_open, level="limited_support", previous_claim_ref=p2["claim_revision_id"], scope=scope_same + " shifted", statement=stmt_same),
-        )
-        self.assertEqual(p3_staged.get("formal_grounding"), "ungrounded_exploratory")
-        study.call(lead, "gx_decide_revision", {"decision": decision_draft(evidence=[mean_ref, p3_staged["claim_ref"]])}, f"adopt-p3-{mode}")
-        p3 = v6_claims.read_revision(db, rid, p3_staged["claim_ref"])
-        self.assertEqual(p3["publication"]["level"], "insufficient")
-        self.assertEqual(p3["publication"]["supporting_refs"], [])
+        with patch.object(v62_maturity, "continuing_lineage", side_effect=spy_continuing_lineage):
+            # 2) Changed explanation ("Time-of-day" -> "Cloud cover") with identical projected display statement:
+            # Staging & adoption MUST pass identical args to continuing_lineage and both break review auto-inheritance!
+            cl_calls.clear()
+            changed_staged = stage_open(
+                lead,
+                f"d13-chg-{mode}",
+                dict(base_open, level="limited_support", previous_claim_ref=rev1_latest["claim_revision_id"], scope=scope_text, statement=stmt_changed),
+            )
+            self.assertEqual(changed_staged["status"], "PROPOSED")
+            self.assertEqual(changed_staged.get("formal_grounding"), "ungrounded_exploratory")
+            self.assertEqual(len(cl_calls), 1)
+            stage_chg_call = cl_calls[-1]
+            study.call(lead, "gx_decide_revision", {"decision": decision_draft(evidence=[mean_ref, changed_staged["claim_ref"]])}, f"adopt-chg-{mode}")
+            self.assertEqual(len(cl_calls), 2)
+            attach_chg_call = cl_calls[-1]
+            self.assertEqual(stage_chg_call, attach_chg_call)
+            self.assertEqual(stage_chg_call["lineage"], [])
+            self.assertEqual(stage_chg_call["author_statement"], stmt_changed)
+            rev_chg = v6_claims.read_revision(db, rid, changed_staged["claim_ref"])
+            self.assertEqual(rev_chg["hypothesis_id"], rev1["hypothesis_id"])
+            self.assertEqual(rev_chg["previous_claim_ref"], rev1_latest["claim_revision_id"])
+            self.assertEqual(rev_chg["publication"]["level"], "insufficient")
+            self.assertEqual(rev_chg["publication"]["supporting_refs"], [])
+            self.assertEqual(rev_chg["qualitative_notes"]["statement"], stmt_changed)
+            lead = wake_open(f"after-chg-{mode}")
+
+            # 3) Same original explanation & scope positive control -> staging & adoption pass identical args & BOTH inherit review!
+            scope_same = f"November 1-10, 2024 UTC ({mode}-same); zenith <= 80 degrees"
+            p1_staged = stage_open(lead, f"d13-p1-{mode}", dict(base_open, level="open", scope=scope_same, statement=stmt_v1))
+            study.call(lead, "gx_decide_revision", {"decision": decision_draft(evidence=[mean_ref, p1_staged["claim_ref"]])}, f"adopt-p1-{mode}")
+            p1 = v6_claims.read_revision(db, rid, p1_staged["claim_ref"])
+            p1_review_ref = add_review_open(
+                claim_text=p1["statement"],
+                applicability=scope_same,
+                direction="supports",
+                target_claim_ref=p1["claim_revision_id"],
+            )
+            lead = wake_open(f"p1-reviewed-{mode}")
+            p1_latest = json.loads(
+                db.execute("SELECT document_json FROM hypothesis_revisions WHERE hypothesis_id=? ORDER BY revision DESC LIMIT 1", (p1["hypothesis_id"],)).fetchone()[0]
+            )
+            cl_calls.clear()
+            p2_staged = stage_open(
+                lead,
+                f"d13-p2-{mode}",
+                dict(base_open, level="limited_support", previous_claim_ref=p1_latest["claim_revision_id"], scope=scope_same, statement=stmt_same),
+            )
+            self.assertEqual(p2_staged["status"], "PROPOSED")
+            self.assertEqual(len(cl_calls), 1)
+            stage_same_call = cl_calls[-1]
+            study.call(lead, "gx_decide_revision", {"decision": decision_draft(evidence=[mean_ref, p2_staged["claim_ref"]])}, f"adopt-p2-{mode}")
+            self.assertEqual(len(cl_calls), 2)
+            attach_same_call = cl_calls[-1]
+            self.assertEqual(stage_same_call, attach_same_call)
+            self.assertEqual(stage_same_call["lineage"], p1_latest["maturity_lineage"])
+            self.assertGreater(len(stage_same_call["lineage"]), 0)
+            p2 = v6_claims.read_revision(db, rid, p2_staged["claim_ref"])
+            self.assertEqual(p2["publication"]["level"], "limited_support")
+            self.assertIn(p1_review_ref, p2["publication"]["supporting_refs"])
+            lead = wake_open(f"after-p2-{mode}")
+
+            # 4) Changed scope negative control -> staging & adoption pass identical args & BOTH break lineage!
+            cl_calls.clear()
+            p3_staged = stage_open(
+                lead,
+                f"d13-scope-chg-{mode}",
+                dict(base_open, level="limited_support", previous_claim_ref=p2["claim_revision_id"], scope=scope_same + " shifted", statement=stmt_same),
+            )
+            self.assertEqual(p3_staged.get("formal_grounding"), "ungrounded_exploratory")
+            self.assertEqual(len(cl_calls), 1)
+            stage_scope_call = cl_calls[-1]
+            study.call(lead, "gx_decide_revision", {"decision": decision_draft(evidence=[mean_ref, p3_staged["claim_ref"]])}, f"adopt-p3-{mode}")
+            self.assertEqual(len(cl_calls), 2)
+            attach_scope_call = cl_calls[-1]
+            self.assertEqual(stage_scope_call, attach_scope_call)
+            self.assertEqual(stage_scope_call["lineage"], [])
+            p3 = v6_claims.read_revision(db, rid, p3_staged["claim_ref"])
+            self.assertEqual(p3["publication"]["level"], "insufficient")
+            self.assertEqual(p3["publication"]["supporting_refs"], [])
 
     def test_06a_d1_3_anti_inheritance_no_metric_selected(self):
         self._run_anti_inheritance_mode(

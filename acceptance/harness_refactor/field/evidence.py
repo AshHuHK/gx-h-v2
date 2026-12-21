@@ -190,17 +190,20 @@ def calls(db, run, host, known, documents):
             item.update(pick(out,"scope event_id module_instance_id report_ref wake_event_id revision task_id"))
             if name == "gx_open_module":
                 eff_grant = out.get("effective_grant") or {}
-                if "method_options" in eff_grant:
-                    item["eligible_methods"] = list(eff_grant.get("method_options") or {})
-                elif db is not None and out.get("module_instance_id"):
+                grant_doc = None
+                if db is not None and out.get("module_instance_id"):
                     mrow = db.execute(
                         "SELECT grant_json FROM v62_modules WHERE run_id=? AND module_instance_id=?",
                         (run, out["module_instance_id"]),
                     ).fetchone()
                     if mrow and mrow[0]:
-                        item["eligible_methods"] = list((json.loads(mrow[0]) or {}).get("method_options") or {})
-                    else:
-                        item["eligible_methods_source"] = "unknown"
+                        parsed = json.loads(mrow[0])
+                        if isinstance(parsed, dict):
+                            grant_doc = parsed
+                if grant_doc is not None:
+                    item["eligible_methods"] = list(grant_doc.get("method_options") or {})
+                elif "method_options" in eff_grant:
+                    item["eligible_methods"] = list(eff_grant.get("method_options") or {})
                 else:
                     item["eligible_methods_source"] = "unknown"
             item["caller_scope"] = r["scope"]

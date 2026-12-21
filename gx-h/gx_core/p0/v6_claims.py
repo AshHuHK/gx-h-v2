@@ -490,7 +490,7 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
                     and '{{' not in payload['scope'] and all(i['field'] != 'scope' for i in issues)
                     and all(s['source_class'] != 'reviewed_source_evidence' for s in sources)
                     and not any(v62_maturity.qualified_ground(s, payload, require_acquisition=True) for s in sources)
-                    and not (current_policy and _exploratory_analysis_ground(sources, payload['scope'], registered=False))):
+                    and not (current_policy and _exploratory_analysis_ground(sources, payload['scope'], registered=registered))):
                 issues.append(dict(field='level', reason='claim_ground'))
             raise
     verified = list(selected.values()) if current_policy else []

@@ -1046,6 +1046,53 @@ class ArtifactService:
                 details={"artifact_ref": artifact_ref},
             ) from exc
 
+    @staticmethod
+    def sanitize_display_name(raw: Any) -> str | None:
+        """Return a clean single-component basename, or None if unsafe/empty."""
+        if not isinstance(raw, str):
+            return None
+        name = raw.strip()
+        if not name or name in (".", "..") or "/" in name or "\\" in name or ".." in name or "\x00" in name:
+            return None
+        return name
+
+    @staticmethod
+    def _displayable_source(raw: Any) -> str | None:
+        """Allowlist a clean source identifier without leaking local filesystem paths."""
+        if not isinstance(raw, str):
+            return None
+        src = raw.strip()
+        if not src or len(src) > 128 or "/" in src or "\\" in src or "\x00" in src or src.startswith("."):
+            return None
+        return src
+
+    def display_metadata(self, artifact_ref: str, *, fallback_name: str | None = None) -> dict[str, Any]:
+        """Shared logical display name & safe provenance metadata (leaves describe() untouched)."""
+        row = self._row(artifact_ref)
+        prov = store.loads(row, "provenance_json", {}) or {}
+        if not isinstance(prov, dict):
+            prov = {}
+        rel = row["rel_path"] or ""
+        logical_name = (
+            self.sanitize_display_name(prov.get("name"))
+            or self.sanitize_display_name(Path(rel).name if rel else None)
+            or fallback_name
+        )
+        role = prov.get("role")
+        source = self._displayable_source(prov.get("source"))
+        from ..capabilities import contract as capability_contract
+        ot = prov.get("object_type")
+        return {
+            "artifact_ref": artifact_ref,
+            "kind": row["kind"] or "",
+            "media_type": row["media_type"] or "",
+            "rel_path": rel,
+            "logical_name": logical_name,
+            **({"source_role": role.strip()} if isinstance(role, str) and role.strip() else {}),
+            **({"source": source} if source else {}),
+            **({"object_type": ot} if isinstance(ot, str) and capability_contract.OBJECT_TYPE_RE.fullmatch(ot) else {}),
+        }
+
     def describe(self, artifact_ref: str) -> dict[str, Any]:
         """The artifact's record, without touching its bytes."""
         row = self._row(artifact_ref)

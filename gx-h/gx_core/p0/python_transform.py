@@ -1280,14 +1280,14 @@ def prepare(
         home_dir.mkdir(mode=0o700)
 
         sanitized_bases: list[str] = []
+        display_metas: list[dict[str, Any]] = []
         for idx, (meta, _data) in enumerate(raw_inputs):
-            base = Path(meta.get("rel_path") or f"input_{idx}").name
-            if not base or base in (".", "..") or "/" in base or "\\" in base or ".." in base:
-                base = f"input_{idx}"
-            sanitized_bases.append(base)
+            dmeta = assets.display_metadata(meta["artifact_ref"], fallback_name=f"input_{idx}")
+            display_metas.append(dmeta)
+            sanitized_bases.append(dmeta["logical_name"] or f"input_{idx}")
         real_bases = set(sanitized_bases)
         used_aliases: set[str] = set()
-        for idx, ((meta, data), base) in enumerate(zip(raw_inputs, sanitized_bases, strict=True)):
+        for idx, ((meta, data), base, dmeta) in enumerate(zip(raw_inputs, sanitized_bases, display_metas, strict=True)):
             alias = base
             if alias in used_aliases:
                 alias = f"{idx}_{base}"
@@ -1309,11 +1309,14 @@ def prepare(
                     "artifact_ref": meta["artifact_ref"],
                     "path": str(target),
                     "filename": alias,
+                    "logical_name": base,
                     "rel_path": meta.get("rel_path") or base,
                     "media_type": meta.get("media_type") or "",
                     "kind": meta.get("kind") or "",
                     "sha256": meta["sha256"],
                     "bytes": len(data),
+                    **({"role": dmeta["source_role"]} if dmeta.get("source_role") else {}),
+                    **({"source": dmeta["source"]} if dmeta.get("source") else {}),
                     **({"object_type": src_ot} if src_ot else {}),
                 }
             )

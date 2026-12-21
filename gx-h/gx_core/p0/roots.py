@@ -1564,7 +1564,12 @@ class Roots:
         t_input["module_continuation"] = mc_saved
         self.conn.execute("UPDATE tasks SET input_json=? WHERE task_id=?", (store._j(t_input), task["task_id"]))
         tool_names = [tool["name"] for tool in v6_native.tool_specs(WORKER_TOOLS, frozen, conn=self.conn, run_id=self.run_id)]
-        brief = v6_native.PREFIX + ids.canonical_json(frozen)
+        delivery_frozen = (
+            v6_native.fold_same_thread_read_operations(self.conn, self.run_id, task["task_id"], frozen)
+            if int(attempt) == 1 and v62_native.module_scope(frozen) and "gx_task_context" in tool_names
+            else frozen
+        )
+        brief = v6_native.PREFIX + ids.canonical_json(delivery_frozen)
         encoded_tools = ids.canonical_json(tool_names)
         prev_snapshot = {
             "root_key": orig["root_key"],
@@ -1710,7 +1715,12 @@ class Roots:
         from . import v62_modules
         frozen = v62_modules.delivery_context(self.conn, self.run_id, frozen, attempt)
         tool_names = [tool["name"] for tool in v6_native.tool_specs(WORKER_TOOLS, frozen, conn=self.conn, run_id=self.run_id)]
-        brief = v6_native.PREFIX + ids.canonical_json(frozen)
+        delivery_frozen = (
+            v6_native.fold_same_thread_read_operations(self.conn, self.run_id, task["task_id"], frozen)
+            if int(attempt) == 1 and v62_native.module_scope(frozen) and "gx_task_context" in tool_names
+            else frozen
+        )
+        brief = v6_native.PREFIX + ids.canonical_json(delivery_frozen)
         encoded_tools = ids.canonical_json(tool_names)
         prev_snapshot = {
             "root_key": orig["root_key"],

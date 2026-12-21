@@ -841,9 +841,105 @@ def _matching_topic_snapshot_heads(conn, row, *, topic, before_event):
     return matched
 
 
+_FOLDED_READ_SUMMARY_MAX_BYTES = 2048
+
+
+def fold_same_thread_read_operations(conn, run_id, task_id, packet):
+    """Fold gx_read_artifact receipts on a first-attempt same-thread module continuation wire brief."""
+    ops = packet.get("operations") if isinstance(packet, dict) else None
+    if not isinstance(ops, list):
+        return packet
+    kept_ops = [op for op in ops if not (isinstance(op, dict) and op.get("tool") == "gx_read_artifact")]
+    read_ops = [op for op in ops if isinstance(op, dict) and op.get("tool") == "gx_read_artifact"]
+    if len(read_ops) < 2:
+        return packet
+    scope = packet.get("scope", "run")
+    ctx_row = conn.execute(
+        """SELECT rc.event_cursor FROM v6_decision_tasks dt
+           JOIN research_contexts rc ON rc.context_ref = dt.context_ref AND rc.run_id = dt.run_id
+           WHERE dt.run_id = ? AND dt.task_id = ? AND dt.scope = ?""",
+        (run_id, task_id, scope),
+    ).fetchone()
+    if ctx_row is None or ctx_row["event_cursor"] is None:
+        return packet
+    delivered = {}
+    for ev in conn.execute(
+        """SELECT subject_id, payload_json FROM events
+           WHERE run_id = ? AND kind = 'gx.evidence.delivered' AND event_id <= ?
+             AND json_extract(payload_json, '$.observed_stage') = 'TOOL_OUTPUT_CONFIRMED'
+           ORDER BY event_id""",
+        (run_id, ctx_row["event_cursor"]),
+    ):
+        pl = store.loads(ev, "payload_json", {})
+        if isinstance(pl, dict):
+            key = (pl.get("reader_id"), pl.get("turn_id"), pl.get("call_id"), ev["subject_id"], pl.get("sha256"))
+            delivered[key] = pl.get("range_spec")
+    ordered_refs, counts, intervals, modes, unconfirmed = [], {}, {}, {}, {}
+    for op in read_ops:
+        ref = ((op.get("source_refs") or op.get("artifact_refs") or [None])[0]) or "<unknown>"
+        if ref not in counts:
+            ordered_refs.append(ref)
+            counts[ref], intervals[ref], modes[ref], unconfirmed[ref] = 0, [], {}, 0
+        counts[ref] += 1
+        rs = delivered.get((op.get("thread_id"), op.get("turn_id"), op.get("call_id"), ref, op.get("source_sha256")))
+        if isinstance(rs, dict) and rs.get("unit") == "bytes" and type(rs.get("start")) is int and type(rs.get("end")) is int and rs["end"] > rs["start"]:
+            intervals[ref].append((rs["start"], rs["end"]))
+        elif isinstance(rs, dict) and isinstance(rs.get("unit"), str) and rs["unit"]:
+            modes[ref][rs["unit"]] = modes[ref].get(rs["unit"], 0) + 1
+        else:
+            unconfirmed[ref] += 1
+    artifacts_summary = []
+    for ref in ordered_refs:
+        merged = []
+        for s, e in sorted(intervals[ref]):
+            if merged and s <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e])
+        entry = {"artifact_ref": ref, "read_count": counts[ref]}
+        if merged:
+            entry["read_byte_spans"] = merged
+        if modes[ref]:
+            entry["other_read_modes"] = dict(sorted(modes[ref].items()))
+        if unconfirmed[ref]:
+            entry["unconfirmed_count"] = unconfirmed[ref]
+        artifacts_summary.append(entry)
+    summary = {
+        "note": "Read spans delivered before resume (gaps preserved); not verification coverage.",
+        "folded_count": len(read_ops),
+        "artifact_count": len(ordered_refs),
+        "artifacts": artifacts_summary,
+        "full_history_via": "gx_task_context",
+    }
+    if len(ids.canonical_json(summary).encode("utf-8")) > _FOLDED_READ_SUMMARY_MAX_BYTES:
+        summary = {
+            "folded_count": len(read_ops),
+            "artifact_count": len(ordered_refs),
+            "artifact_refs": ordered_refs[:16],
+            "truncated_by_budget": True,
+            "full_history_via": "gx_task_context",
+        }
+    candidate = {**packet, "operations": kept_ops, "folded_read_operations": summary}
+    if len(ids.canonical_json(candidate).encode("utf-8")) >= len(ids.canonical_json(packet).encode("utf-8")):
+        return packet
+    return candidate
+
+
 def current_context(conn, row, *, topic_page=None, reader_id=None):
     packet = brief(row)
     scope = packet.get("scope", "run")
+    if "folded_read_operations" in packet:
+        ctx_row = conn.execute(
+            """SELECT rc.snapshot_json FROM v6_decision_tasks dt
+               JOIN research_contexts rc ON rc.context_ref = dt.context_ref AND rc.run_id = dt.run_id
+               WHERE dt.run_id = ? AND dt.task_id = ? AND dt.scope = ?""",
+            (row["run_id"], row["task_id"], scope),
+        ).fetchone()
+        if ctx_row and ctx_row["snapshot_json"]:
+            snap = json.loads(ctx_row["snapshot_json"])
+            if isinstance(snap, dict) and isinstance(snap.get("operations"), list):
+                packet = {**packet, "operations": snap["operations"]}
+                packet.pop("folded_read_operations", None)
     if v62_native.module_scope(packet):
         from . import pi_materials, v62_budget
         packet = pi_materials.specification_context(conn, row["run_id"], packet)

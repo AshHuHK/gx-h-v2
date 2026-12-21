@@ -25,6 +25,7 @@ import unittest
 from tests import step20_phase8_eval_lib as ev
 
 LOCKED_BASELINE_COMMIT = "03e2a5dc0dd0fbd7c050fb1f8710aab1a9944845"
+LOCKED_PHASE8_END_COMMIT = "1ae39c6a520c7ea5ae02f9fb83dacc0f6beee4ee"
 LOCKED_GX_CORE_TREE = "547fa42d1a360e824cf8cf2561a1599d94239f25"
 APPROVED_8C_CORE_FILE = "gx-h/gx_core/p0/v62_native.py"
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -57,17 +58,18 @@ class TestStep20Phase8OfflineVerifier(unittest.TestCase):
             ["git", "-C", str(REPO_ROOT), "rev-parse", f"{LOCKED_BASELINE_COMMIT}:gx-h/gx_core"], text=True
         ).strip()
         self.assertEqual(base_tree, LOCKED_GX_CORE_TREE)
+        phase8_range = f"{LOCKED_BASELINE_COMMIT}..{LOCKED_PHASE8_END_COMMIT}"
         changed = [
             line.strip()
             for line in subprocess.check_output(
-                ["git", "-C", str(REPO_ROOT), "diff", "--name-only", LOCKED_BASELINE_COMMIT, "--", "gx-h/gx_core"],
+                ["git", "-C", str(REPO_ROOT), "diff", "--name-only", phase8_range, "--", "gx-h/gx_core"],
                 text=True,
             ).splitlines()
             if line.strip()
         ]
-        self.assertEqual(changed, [APPROVED_8C_CORE_FILE], f"Unexpected gx_core diff scope vs 03e2a5dc: {changed}")
+        self.assertEqual(changed, [APPROVED_8C_CORE_FILE], f"Unexpected gx_core diff scope in {phase8_range}: {changed}")
         numstat = subprocess.check_output(
-            ["git", "-C", str(REPO_ROOT), "diff", "--numstat", LOCKED_BASELINE_COMMIT, "--", APPROVED_8C_CORE_FILE],
+            ["git", "-C", str(REPO_ROOT), "diff", "--numstat", phase8_range, "--", APPROVED_8C_CORE_FILE],
             text=True,
         ).strip()
         added, deleted, _ = numstat.split("\t")

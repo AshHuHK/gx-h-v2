@@ -338,6 +338,19 @@ EXPLORATORY_EVIDENCE_NOTE = (
 )
 
 
+def is_registered_claim(claim, prior=None) -> bool:
+    """Single shared predicate for whether a claim or its prior carries prospective registration."""
+    if not isinstance(claim, dict):
+        return False
+    if 'prediction' in claim:
+        return True
+    if isinstance(claim.get('maturity'), dict) and claim['maturity'].get('registration'):
+        return True
+    if isinstance(prior, dict) and isinstance(prior.get('maturity'), dict) and prior['maturity'].get('registration'):
+        return True
+    return False
+
+
 def _declared_scopes(source):
     if source.get("source_class") == "reviewed_source_evidence":
         app = source.get("applicability")
@@ -458,7 +471,7 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
     directional = payload['level'] in ('limited_support', 'contested', 'mixed', 'refuted')
     governed = v621_policy.enabled(conn, run_id)
     current_policy = v621_policy.current(conn, run_id)
-    registered = bool('prediction' in payload or (prior and prior.get('maturity', {}).get('registration')))
+    registered = is_registered_claim(payload, prior)
     if governed:
         from . import v621_metrics
         text_fields = {key: payload[key] for key in ('statement', 'scope', 'criteria', 'limitations', 'rationale')}

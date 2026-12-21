@@ -925,6 +925,112 @@ def fold_same_thread_read_operations(conn, run_id, task_id, packet):
     return candidate
 
 
+_SOURCE_PROSE_KEYS = frozenset({"verdict", "direction", "claim", "measurements"})
+
+
+def _context_slim_enabled() -> bool:
+    return os.environ.get("GX_STAGE62_CONTEXT_SLIM", "1").strip().lower() not in ("0", "false", "no")
+
+
+def _safe_source_record_for_summary(sr) -> bool:
+    if not isinstance(sr, dict):
+        return False
+    sclass = sr.get("source_class")
+    if sclass == "input":
+        if sr.get("job_status") is not None:
+            return False
+    elif sclass == "computed_result":
+        if sr.get("job_status") != "SUCCEEDED":
+            return False
+    else:
+        return False
+    ref = sr.get("artifact_ref")
+    if not isinstance(ref, str) or not ref or sr.get("ref") != ref:
+        return False
+    if any(k in sr for k in _SOURCE_PROSE_KEYS):
+        return False
+    prov = sr.get("output_provenance")
+    if isinstance(prov, dict):
+        if prov.get("applicability_scopes"):
+            return False
+        if prov.get("original_inputs_grounded") is True:
+            return False
+        if "model_prediction" in (prov.get("upstream_natures") or ()):
+            return False
+    return True
+
+
+def slim_delivery_claims(claims):
+    """Pure, idempotent delivery-only claim projection shared by p0_roots.brief and gx_task_context.
+
+    Controlled by GX_STAGE62_CONTEXT_SLIM (default "1") for BOTH delivery paths identically.
+    SCOPE DISCIPLINE: ONLY operate on claims -- NEVER generalize this helper to observations
+    or module_reports, where recipe_holdout._brief_contents:115-129 treats verified_metrics
+    as a blind-holdout exposure presence flag.
+    """
+    if not _context_slim_enabled() or not isinstance(claims, list):
+        return claims
+    from . import v6_claims
+
+    out = []
+    changed = False
+    for c in claims:
+        if not isinstance(c, dict) or v6_claims.is_registered_claim(c):
+            out.append(c)
+            continue
+        updated = None
+        src_recs = c.get("source_records")
+        if (
+            isinstance(src_recs, list)
+            and len(src_recs) <= 16
+            and len(json.dumps(src_recs)) > 512
+            and all(_safe_source_record_for_summary(sr) for sr in src_recs)
+        ):
+            items = [
+                {
+                    "artifact_ref": sr["artifact_ref"],
+                    "source_class": sr["source_class"],
+                    "record_nature": sr.get("record_nature"),
+                }
+                for sr in src_recs
+            ]
+            candidate = {
+                "total_count": len(src_recs),
+                "omitted_count": 0,
+                "refs": [item["artifact_ref"] for item in items],
+                "items": items,
+            }
+            if len(ids.canonical_json(candidate).encode("utf-8")) < len(ids.canonical_json(src_recs).encode("utf-8")):
+                updated = {**c, "source_records": candidate}
+        cur = updated if updated is not None else c
+        m_list = cur.get("metrics")
+        vm_list = cur.get("verified_metrics")
+        if (
+            isinstance(m_list, list)
+            and isinstance(vm_list, list)
+            and m_list
+            and vm_list
+            and ids.canonical_json(m_list) == ids.canonical_json(vm_list)
+        ):
+            updated = {k: v for k, v in cur.items() if k != "metrics"}
+        if updated is not None:
+            changed = True
+            out.append(updated)
+        else:
+            out.append(c)
+    return out if changed else claims
+
+
+def slim_delivery_brief(delivery):
+    """Shallow-copy delivery_brief with slim_delivery_claims without mutating authoritative brief snapshots."""
+    if not _context_slim_enabled() or not isinstance(delivery, dict) or not isinstance(delivery.get("claims"), list):
+        return delivery
+    slimmed = slim_delivery_claims(delivery["claims"])
+    if slimmed is delivery["claims"]:
+        return delivery
+    return {**delivery, "claims": slimmed}
+
+
 def current_context(conn, row, *, topic_page=None, reader_id=None):
     packet = brief(row)
     scope = packet.get("scope", "run")
@@ -1027,17 +1133,13 @@ def current_context(conn, row, *, topic_page=None, reader_id=None):
                 k: result[k] for k in ("snapshot_head_seq", "before_topic_event", "has_more", "topic")
             }
     out = {**packet, "current_budget": current}
-    if os.environ.get("GX_STAGE62_CONTEXT_SLIM", "1").strip().lower() not in ("0", "false", "no"):
+    if _context_slim_enabled():
         goal_txt = out.get("goal")
         if isinstance(out.get("catalog_discovery"), dict) and isinstance(goal_txt, str):
             out["catalog_discovery"] = {k: v for k, v in out["catalog_discovery"].items()
                                         if not ((k == "question" and v == goal_txt) or (k == "required_outputs" and v == [goal_txt]))}
         if isinstance(out.get("claims"), list):
-            out["claims"] = [
-                {**c, "source_records": {"total_count": len(c["source_records"]), "omitted_count": max(0, len(c["source_records"]) - min(16, sum(1 for sr in c["source_records"] if isinstance(sr, dict) and sr.get("artifact_ref")))), "refs": [sr.get("artifact_ref") for sr in c["source_records"] if isinstance(sr, dict) and sr.get("artifact_ref")][:16]}}
-                if isinstance(c, dict) and isinstance(c.get("source_records"), list) and len(json.dumps(c["source_records"])) > 512 else c
-                for c in out["claims"]
-            ]
+            out["claims"] = slim_delivery_claims(out["claims"])
         auth_refs = [r[0] for r in conn.execute("SELECT artifact_ref FROM p0_root_artifact_reads WHERE root_key=? ORDER BY rowid DESC", (row["root_key"],)).fetchall()]
         read_set = {r[0] for r in conn.execute(
             "SELECT DISTINCT subject_id FROM events WHERE run_id=? AND kind='gx.evidence.delivered' "

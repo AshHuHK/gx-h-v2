@@ -1859,8 +1859,10 @@ def _commit_brief(conn, run_id, planned, replacing, staged):
             # The cancellation is already audited. A superseded event here would wake us again.
             cancel_decision(tx, run_id, replacing["task_id"],
                             reason=f"Updated unclaimed Lead brief with visible events through {cursor}")
+        from . import v6_native
+        delivery_for_persist = v6_native.slim_delivery_brief(delivery)
         return persist_brief(
-            tx, run_id, "run", brief, head, goal["goal_version"], key, cursor, run["budget_ref"], delivery_brief=delivery
+            tx, run_id, "run", brief, head, goal["goal_version"], key, cursor, run["budget_ref"], delivery_brief=delivery_for_persist
         )
 
 

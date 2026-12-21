@@ -668,8 +668,9 @@ class Step19Phase7LifecycleTests(unittest.TestCase):
         repo_root = Path(__file__).resolve().parents[2]
         harness_root = repo_root / "gx-h"
         base_commit = "1ab28c57306f568e916d9afaf770d4bee55710ac"
+        phase7_end_commit = "bc7fff9906e34714b1894f56eddfcf8e06f0f0e9"
         numstat = subprocess.check_output(
-            ["git", "-C", str(repo_root), "diff", "--numstat", base_commit, "--", "gx-h/gx_core"],
+            ["git", "-C", str(repo_root), "diff", "--numstat", f"{base_commit}..{phase7_end_commit}", "--", "gx-h/gx_core"],
             text=True,
         )
         added = deleted = 0

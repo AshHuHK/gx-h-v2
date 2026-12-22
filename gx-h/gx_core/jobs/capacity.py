@@ -245,6 +245,37 @@ def jobs_state(conn: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
+def effective_cpu_pool_limit(
+    cpu_limits: Mapping[str, Any],
+    *,
+    cpu: Mapping[str, Any] | None = None,
+) -> tuple[int, str]:
+    """Single effective CPU thread pool limit shared across room, snapshot, queue, and admission.
+
+    Supports an optional positive integer `cpu.max_pool_workers` override; when `None`,
+    bounds strictly by `min(cpu.max_quota_fraction * quota, affinity)` (>= 1).
+    """
+    info = cpu_state() if cpu is None else cpu
+    quota = info["cgroup_quota_cpus"] or info["logical_cpus"] or 1
+    quota_source = "cgroup_quota" if info["cgroup_quota_cpus"] else ("logical_cpus" if info["logical_cpus"] else "fallback_1")
+    frac = float(cpu_limits.get("max_quota_fraction", 1.0))
+    by_fraction = int(quota * frac)
+    affinity = info.get("affinity_cpus", info["logical_cpus"]) or 1
+    raw_cap = cpu_limits.get("max_pool_workers")
+    if raw_cap is None:
+        allowed = max(1, min(by_fraction, affinity))
+        rule = f"min(cpu.max_quota_fraction={frac} x {quota} CPUs [{quota_source}], affinity={affinity})"
+        return allowed, rule
+    if isinstance(raw_cap, bool) or not isinstance(raw_cap, int) or raw_cap < 1:
+        raise ValueError(f"cpu.max_pool_workers must be null or a positive integer, got {raw_cap!r}")
+    allowed = max(1, min(raw_cap, by_fraction, affinity))
+    rule = (
+        f"min(cpu.max_pool_workers={raw_cap}, "
+        f"cpu.max_quota_fraction={frac} x {quota} CPUs [{quota_source}], affinity={affinity})"
+    )
+    return allowed, rule
+
+
 def cpu_room(conn: sqlite3.Connection, *, limits: Mapping[str, Any] | None = None,
              cpu: Mapping[str, Any] | None = None, jobs: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """How many threads this store's jobs may hold together, how many they hold now and what
@@ -253,23 +284,18 @@ def cpu_room(conn: sqlite3.Connection, *, limits: Mapping[str, Any] | None = Non
     transaction that writes a job's row (audit J8). It reads the cgroup, the limits and each
     of our jobs' files, and writes nothing; what has been read already can be handed in.
 
-    ``allowed`` is the smaller of ``cpu.max_pool_workers`` and ``cpu.max_quota_fraction`` of
+    ``allowed`` is the smaller of optional ``cpu.max_pool_workers`` and ``cpu.max_quota_fraction`` of
     the CPUs the cgroup gives this process, capped by its affinity and at least 1. ``held`` is ``jobs_state``'s
     ``cpu_threads_held``, and ``holders`` the jobs that hold them.
     """
     document = config.limits() if limits is None else limits
     cpu = cpu_state() if cpu is None else cpu
     jobs = jobs_state(conn) if jobs is None else jobs
-    cpu_limits = document["cpu"]
-    quota = cpu["cgroup_quota_cpus"] or cpu["logical_cpus"] or 1
-    by_fraction = int(quota * float(cpu_limits["max_quota_fraction"]))
-    affinity = cpu.get("affinity_cpus", cpu["logical_cpus"]) or 1
-    allowed = max(1, min(int(cpu_limits["max_pool_workers"]), by_fraction, affinity))
+    allowed, rule = effective_cpu_pool_limit(document["cpu"], cpu=cpu)
     held = int(jobs["cpu_threads_held"])
     return {
         "allowed": allowed, "held": held, "free": max(0, allowed - held),
-        "rule": (f"min(cpu.max_pool_workers={cpu_limits['max_pool_workers']}, "
-                 f"cpu.max_quota_fraction={cpu_limits['max_quota_fraction']} x {quota} CPUs, affinity={affinity})"),
+        "rule": rule,
         "holders": [job["job_id"] for job in jobs["jobs"] if job["holding_cpu_threads"]],
     }
 
@@ -345,9 +371,11 @@ def snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
     cpu["admission_waiters"] = [{**ticket, "wait_seconds": max(0.0, clock.age_seconds(ticket["since"])),
                                  "eligible": index == 0 and ticket["required_threads"] <= room["free"]}
                                 for index, ticket in enumerate(queue)]
+    raw_cap = cpu_limits.get("max_pool_workers")
+    max_per_job = allowed if raw_cap is None else int(raw_cap)
     cpu.update(
         threads_allowed_for_jobs=allowed, threads_held_by_our_jobs=room["held"], threads_free=room["free"],
-        threads_held_by=room["holders"], max_threads_per_job=int(cpu_limits["max_pool_workers"]), rule=room["rule"],
+        threads_held_by=room["holders"], max_threads_per_job=max_per_job, rule=room["rule"],
     )
 
     holds = config.active_holds("jobs")

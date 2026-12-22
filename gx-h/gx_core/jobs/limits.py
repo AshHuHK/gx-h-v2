@@ -177,12 +177,22 @@ def limit_findings(resources: Mapping[str, Any], *, kind: str | None = None,
     """Check the per-job thread cap and, when requested, the GPU switch, memory and wall time."""
     document = config.limits() if limits is None else limits
     found: list[GxError] = []
-    max_threads = int(document["cpu"]["max_pool_workers"])
+    cpu_limits = document["cpu"]
+    raw_cap = cpu_limits.get("max_pool_workers")
+    if raw_cap is None:
+        from . import capacity as capacity_mod
+        max_threads, rule_desc = capacity_mod.effective_cpu_pool_limit(cpu_limits)
+        rule_name = "cpu.effective_pool_limit"
+    else:
+        if isinstance(raw_cap, bool) or not isinstance(raw_cap, int) or raw_cap < 1:
+            raise ValueError(f"cpu.max_pool_workers must be null or a positive integer, got {raw_cap!r}")
+        max_threads = int(raw_cap)
+        rule_desc = f"cpu.max_pool_workers is {max_threads}"
+        rule_name = "cpu.max_pool_workers"
     if int(resources["cpu_threads"]) > max_threads:
         found.append(ResourceDenied(
-            f"the capability needs {resources['cpu_threads']} threads; cpu.max_pool_workers "
-            f"is {max_threads}",
-            details={"rule": "cpu.max_pool_workers", "needed": resources["cpu_threads"],
+            f"the capability needs {resources['cpu_threads']} threads; {rule_desc}",
+            details={"rule": rule_name, "needed": resources["cpu_threads"],
                      "limit": max_threads},
         ))
     found.extend(switch_findings(resources, kind=kind, limits=document))

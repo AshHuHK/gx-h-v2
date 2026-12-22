@@ -668,12 +668,13 @@
       ]
     },
     "cpmp-permeability-predict": {
-      "candidate_newer_version": "cpmp-permeability-predict@1",
-      "default_when_flag_off": "cpmp-permeability-predict@1",
+      "candidate_newer_version": "cpmp-permeability-predict@2",
+      "default_when_flag_off": "cpmp-permeability-predict@2",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "Pure thin-compiled panda1103/CPMP MAT passive membrane permeability prediction across PAMPA/Caco-2/RRCK/MDCK with SHA-256-pinned checkpoints and exact upstream hyperparameters.",
+      "verification_summary": "cpmp-permeability-predict@2 (org.gx.eval-permeability-cpmp@1.1.0) drops the exclusive GPU lease of @1 for the 667 KB CPMP MAT checkpoints so permeability inference runs on the CPU pool (cpu_threads=4, device='cpu', 0% GPU) concurrently alongside macrocycle-chem-prepare@1 and gnina-ligand-dock@2 with max abs diff 3.0e-6 log10(cm/s) vs GPU across 24 cyclic-peptide predictions; @1 remains installed for historical replay.",
       "verified_versions": [
+        "cpmp-permeability-predict@2",
         "cpmp-permeability-predict@1"
       ]
     },

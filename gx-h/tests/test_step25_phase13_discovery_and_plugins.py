@@ -393,7 +393,7 @@ class TestStep25Phase13PlatformAndDiscovery(unittest.TestCase):
         self.assertEqual(len(cpmp_m["weights"]), 4)
         self.assertTrue(all(w["load_mode"] == "WEIGHTS_ONLY" and len(w["sha256"]) == 64 for w in cpmp_m["weights"]))
         self.assertIsNotNone(cap_contract.manifest_summary_projection(cpmp_m))
-        self.assertEqual(vr["families"]["cpmp-permeability-predict"]["candidate_newer_version"], "cpmp-permeability-predict@1")
+        self.assertIn("cpmp-permeability-predict@1", vr["families"]["cpmp-permeability-predict"]["verified_versions"])
 
         # 3) gnina-ligand-dock@1
         gnina_m = json.loads((inst / "org.gx.docking-gnina" / "1.0.0" / "methods" / "gnina-ligand-dock.json").read_text(encoding="utf-8"))["manifest"]

@@ -581,6 +581,10 @@
       "sha256": "c4a014b5eb5310f6a39e8b7102e34a81c1178479fcc1250308fc24fa7c16a744"
     },
     {
+      "path": "org.gx.eval-permeability-cpmp/1.1.0",
+      "sha256": "b4333b7e4a8487bd6027a60b0f9341bd05caf0a860070e6b2f6443eef1c59759"
+    },
+    {
       "path": "org.gx.docking-gnina/1.0.0",
       "sha256": "c4fce1ac5e85c2de1dc661c5b6ba7b54fd985748f65c02c3faa46e5ee7c61626"
     },
@@ -1294,6 +1298,9 @@
       "org.gx.eval-permeability-cpmp@1.0.0": [
         "cpmp-permeability-predict@1"
       ],
+      "org.gx.eval-permeability-cpmp@1.1.0": [
+        "cpmp-permeability-predict@2"
+      ],
       "org.gx.docking-gnina@1.0.0": [
         "gnina-ligand-dock@1"
       ],
@@ -1643,7 +1650,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "2f80cbd75c9306ae163c0d3daa2da4d05594df56fe49342ed3c86d3ed55cdce0",
-    "sha256": "19bfa903e1685749024b3ac3adcae98ae28dd22b0b43816a1d2bdf9775447369"
+    "invalidation_key": "7c6517f70ba2e8b21dbc501851d27a429bc61101b08fb8a012faab8743a855ff",
+    "sha256": "de2cb7a5d54b62f6d22eabbe4fba3f8305a0a004ae698f60d287b4fa9f1384d7"
   }
 }

@@ -2714,6 +2714,7 @@ class Roots:
             budget_keys = (
                 "reason", "field", "shortfall_kind", "shortfalls",
                 "key", "requested", "available", "short_by",
+                "open_modules", "max_parallel", "suggested_actions",
                 "reserved_for_lead_closeout", "reserved_for_parent_closeout",
             )
             out.update(code=exc.code, **{k: exc.details[k] for k in budget_keys if k in exc.details})

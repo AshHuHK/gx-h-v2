@@ -61,6 +61,28 @@ class Phase14Batch2aTests(unittest.TestCase):
         self.assertEqual(diag["reason"], "insufficient_delegation_budget")
         self.assertEqual(diag["field"], "sub_budget")
 
+        slot_exc = BudgetExceeded(
+            "Parallel slot ceiling reached",
+            details={
+                "reason": "insufficient_delegation_parallel_slots",
+                "open_modules": 2,
+                "max_parallel": 2,
+                "suggested_actions": ["Wait for an open module to finish."],
+            },
+        )
+        slot_status, slot_proj = roots._project_refusal(v62_native.OPEN, slot_exc, "ERROR", {"path": "v6_native"})
+        self.assertEqual(slot_status, "BUDGET_EXCEEDED")
+        self.assertEqual(slot_proj["reason"], "insufficient_delegation_parallel_slots")
+        self.assertEqual(slot_proj["open_modules"], 2)
+        self.assertEqual(slot_proj["max_parallel"], 2)
+        slot_diag = json.loads(response_attribution._diagnostic(
+            {"path": "v6_native", "code": "BUDGET_EXCEEDED", "details": slot_exc.details},
+            "BUDGET_EXCEEDED",
+            {"module_id": "ad_hoc"},
+            tool=v62_native.OPEN,
+        ))
+        self.assertEqual(slot_diag["reason"], "insufficient_delegation_parallel_slots")
+
     def test_derived_handoff_partial_raw_span_cannot_substitute_full_body(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         conn = self.enterContext(closing(store.open_store(work / "gx.db")))

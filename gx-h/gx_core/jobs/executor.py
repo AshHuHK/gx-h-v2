@@ -93,6 +93,31 @@ def gpu_lock_path(device: int) -> str:
     return GPU_LOCK_TEMPLATE.format(device=int(device))
 
 
+def gpu_leases_path(lock_path: str) -> str:
+    return lock_path + ".leases.json"
+
+
+def gpu_leases(lock_path: str) -> list[dict[str, Any]]:
+    """Live GPU lease holders recorded in ``<lock_path>.leases.json`` across stores. Reads only."""
+    doc = read_json(Path(gpu_leases_path(lock_path))) or {}
+    holders = doc.get("holders")
+    if not isinstance(holders, list):
+        return []
+    alive: list[dict[str, Any]] = []
+    for h in holders:
+        if not isinstance(h, dict):
+            continue
+        if procs.is_alive(h.get("runner_pid"), h.get("runner_started")):
+            alive.append({
+                "job_id": h.get("job_id"),
+                "runner_pid": h.get("runner_pid"),
+                "need_mib": int(h.get("need_mib") or 0),
+                "exclusive": bool(h.get("exclusive")),
+                "acquired_at": h.get("acquired_at"),
+            })
+    return alive
+
+
 def gpu_queue(lock_path: str) -> list[dict[str, Any]]:
     """The jobs waiting for a device's lease, in the order they will get it. Reads only.
 
@@ -403,5 +428,5 @@ def remove_tree(path: Path | None) -> None:
 
 __all__ = ["FINISHED", "GPU_LOCK_TEMPLATE", "HEARTBEAT_SECONDS", "JobPaths", "LOST", "NOT_STARTED",
            "QUEUED", "RUNNER_PATH", "RUNNING", "RunnerLaunchFailed", "STARTING", "UNKNOWN", "end_orphans",
-           "gpu_lock_path", "gpu_queue", "launch", "observation_error", "observe", "paths", "read_json", "read_record",
+           "gpu_leases", "gpu_leases_path", "gpu_lock_path", "gpu_queue", "launch", "observation_error", "observe", "paths", "read_json", "read_record",
            "remove_tree", "request_cancel", "temporarily_unavailable", "write_spec"]

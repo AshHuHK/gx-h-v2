@@ -279,17 +279,17 @@ def gpu_job_within_limits(ctx: Ctx, *, subject: Subject, request: Mapping[str, A
         reasons.append(f"switch gpu_jobs is limited to scope {config.scope_text(declared)}; "
                        f"the capability's is {gpu['scope']!r}")
 
-    # gpu.max_concurrent_gpu_jobs is kept by the device lease: a runner starts its tool only
-    # while it holds the lock, so a job admitted now waits behind those in flight.
+    # gpu.max_concurrent_gpu_jobs is kept by the VRAM-budgeted device lease across stores.
     active = JobService(conn, ctx=ctx).active_gpu_jobs(excluding=subject.id)
+    qmax = limits_mod.gpu_queue_max()
     facts["queued_behind"] = active
-    facts["concurrency"] = (f"at most {limits['max_concurrent_gpu_jobs']} job on the device at a time, "
-                            "enforced by the lease")
-    if int(limits["max_concurrent_gpu_jobs"]) != 1:
-        reasons.append("gpu.max_concurrent_gpu_jobs is not 1; the lease admits exactly one job per device")
-    if len(active) >= job_service.GPU_QUEUE_MAX:
+    facts["concurrency"] = (f"at most {limits['max_concurrent_gpu_jobs']} concurrent job(s) on the device "
+                            "bounded by declared VRAM sum and live free memory")
+    if int(limits["max_concurrent_gpu_jobs"]) < 1:
+        reasons.append("gpu.max_concurrent_gpu_jobs must be at least 1")
+    if len(active) >= qmax:
         reasons.append(f"{len(active)} GPU job(s) are running or queued; the queue holds at most "
-                       f"{job_service.GPU_QUEUE_MAX}")
+                       f"{qmax}")
     try:
         reading = probe.gpu_preflight(requested_mib=int(gpu["memory_mib"]), active_gpu_jobs=0)
         probe.assert_preflight_fresh(reading)

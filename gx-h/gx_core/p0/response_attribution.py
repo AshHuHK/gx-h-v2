@@ -323,12 +323,10 @@ class Attribution:
 
     def model_outcome(self, thread, turn, call_id, outcome):
         state = self.turns.get((thread, turn))
-        if not state or call_id not in state.seen_calls:
-            return
-        if call_id in state.pending:
+        if state and call_id in state.pending:
             name, namespace, wrapper, _ = state.pending[call_id]
             state.pending[call_id] = (name, namespace, wrapper, outcome)
-        else:
+        elif (state and call_id in state.seen_calls) or state is None:
             self.conn.execute("UPDATE p0_response_tools SET outcome=coalesce(outcome,?) WHERE thread_id=? "
                               "AND turn_id=? AND source='MODEL' AND call_id=?", (outcome, thread, turn, call_id))
 

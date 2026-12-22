@@ -44,6 +44,25 @@ GPU_SWITCH = "gpu_jobs"
 #: ``gpu.queue_wait_seconds`` arrives with contract r5, so that a test can lower it in a
 #: relocated copy (SCHEDULING_DESIGN r2.2 §7.1).
 DEFAULT_GPU_QUEUE_WAIT_SECONDS = 1800
+DEFAULT_GPU_QUEUE_MAX = 4
+
+
+def gpu_queue_max(limits: Mapping[str, Any] | None = None) -> int:
+    """Maximum GPU jobs of this store allowed in flight/queued together (``gpu.queue_max`` or 4)."""
+    document = config.limits() if limits is None else limits
+    value = (document.get("gpu") or {}).get("queue_max", DEFAULT_GPU_QUEUE_MAX)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"gpu.queue_max must be a positive integer, got {value!r}")
+    return value
+
+
+def gpu_max_concurrent(limits: Mapping[str, Any] | None = None) -> int:
+    """Maximum simultaneous GPU jobs admitted on a single device (``gpu.max_concurrent_gpu_jobs`` or 1)."""
+    document = config.limits() if limits is None else limits
+    value = (document.get("gpu") or {}).get("max_concurrent_gpu_jobs", 1)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"gpu.max_concurrent_gpu_jobs must be a positive integer, got {value!r}")
+    return value
 
 
 def gpu_queue_wait_seconds(limits: Mapping[str, Any] | None = None) -> int:
@@ -58,47 +77,48 @@ def gpu_queue_wait_seconds(limits: Mapping[str, Any] | None = None) -> int:
     return value
 
 
-def gpu_queue_seconds_ahead(ahead: Iterable[Mapping[str, Any]], *, at: str | None = None) -> int:
+def gpu_queue_seconds_ahead(ahead: Iterable[Mapping[str, Any]], *, at: str | None = None,
+                            max_concurrent: int = 1) -> int:
     """How long the GPU jobs ahead of a new one may still hold the device, at the latest: for
     each its own time limit, less what one whose tool is already running has used.
 
-    ``ahead`` is ``[{"wall_seconds": int, "tool_started_at": iso | None}]``: a job that has
-    not started its tool counts for its whole limit. ``at`` is the instant it is judged at
-    (ISO text), the clock's now when None. An upper bound: each job may end sooner, none may
-    run longer, because its runner ends it at its limit.
+    With ``max_concurrent > 1`` concurrent slots on the device, jobs drain in parallel bounded
+    below by the longest single remaining job and by ``ceil(sum / max_concurrent)``.
     """
     now = clock.parse(at) if at is not None else clock.now()
-    total = 0.0
+    slots = max(1, int(max_concurrent))
+    rem_list: list[float] = []
     for job in ahead:
         wall = float(job.get("wall_seconds") or 0)
         started = job.get("tool_started_at")
         used = max(0.0, (now - clock.parse(started)).total_seconds()) if started else 0.0
-        total += max(0.0, wall - used)
-    return int(math.ceil(total))
+        rem_list.append(max(0.0, wall - used))
+    if not rem_list:
+        return 0
+    if slots == 1:
+        return int(math.ceil(sum(rem_list)))
+    if len(rem_list) < slots:
+        return 0
+    return int(math.ceil(max(max(rem_list), sum(rem_list) / slots)))
 
 
 def gpu_queue_finding(ahead: Iterable[Mapping[str, Any]], *, limits: Mapping[str, Any] | None = None,
                       at: str | None = None) -> GxError | None:
     """The refusal for a GPU job that could not reach the device before its queue wait ends,
-    or None. Admission and ``capacity.fits`` both ask this, so they cannot disagree.
-
-    A job is admitted to the queue only when the jobs of this store ahead of it can all be
-    done, at their own time limits, within ``gpu.queue_wait_seconds``. Admitted behind more
-    than that it would hold its budget for the whole wait and then end not started (audit,
-    jobs skeptic: four queued jobs with 20-minute limits against a 30-minute wait). Jobs of
-    other stores in the same queue are not counted: their limits are not known here.
-    """
+    or None. Admission and ``capacity.fits`` both ask this, so they cannot disagree."""
     listed = [dict(job) for job in ahead]
-    seconds = gpu_queue_seconds_ahead(listed, at=at)
+    slots = gpu_max_concurrent(limits)
+    seconds = gpu_queue_seconds_ahead(listed, at=at, max_concurrent=slots)
     wait = gpu_queue_wait_seconds(limits)
     if seconds <= wait:
         return None
     return ResourceDenied(
         f"the {len(listed)} GPU job(s) of this store ahead of this one may hold the device for up to "
-        f"{seconds} s more (their own time limits), and a job may wait for the device at most {wait} s "
+        f"{seconds} s more (across {slots} slot(s)), and a job may wait for the device at most {wait} s "
         "(gpu.queue_wait_seconds): admitted now it could end not started after holding its budget for the "
         "whole wait. Submit it again when a job ahead has ended",
         details={"rule": "gpu_queue_wait", "ahead_seconds": seconds, "queue_wait_seconds": wait,
+                 "max_concurrent_gpu_jobs": slots,
                  "ahead": [{"job_id": job.get("job_id"), "wall_seconds": job.get("wall_seconds"),
                             "tool_started_at": job.get("tool_started_at")} for job in listed]},
     )

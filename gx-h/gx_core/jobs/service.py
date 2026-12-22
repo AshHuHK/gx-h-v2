@@ -1017,11 +1017,12 @@ class JobService:
         that is already full, and a device that does not have the room now.
         """
         ahead = self.active_gpu_jobs(excluding=excluding)
-        if len(ahead) >= GPU_QUEUE_MAX:
+        qmax = limits_mod.gpu_queue_max()
+        if len(ahead) >= qmax:
             raise ResourceDenied(
                 f"{len(ahead)} GPU job(s) of this store are already running or queued; the queue "
-                f"holds at most {GPU_QUEUE_MAX}",
-                details={"rule": "gpu_queue_full", "in_flight": ahead, "queue_max": GPU_QUEUE_MAX},
+                f"holds at most {qmax}",
+                details={"rule": "gpu_queue_full", "in_flight": ahead, "queue_max": qmax},
             )
         # ... and a queue the job could not get through before its own wait ends: the jobs
         # ahead are counted at their own time limits (limits.gpu_queue_finding, which
@@ -1031,9 +1032,13 @@ class JobService:
             raise too_long
         record = probe.gpu_preflight(requested_mib=int(gpu["memory_mib"]), active_gpu_jobs=0)
         probe.assert_preflight_fresh(record)
+        max_conc = int(record["limits_applied"]["max_concurrent_gpu_jobs"])
         record["queued_behind"] = ahead
-        record["concurrency"] = ("one job on the device at a time, enforced by the lease the runner "
-                                 "takes; this job waits behind those listed in queued_behind")
+        record["concurrency"] = (
+            f"up to {max_conc} concurrent GPU job(s) bounded by declared VRAM sum and live free memory"
+            if max_conc > 1
+            else "one job on the device at a time, enforced by the lease the runner takes; this job waits behind those listed in queued_behind"
+        )
         return record
 
     def _gpu_jobs_ahead(self, job_ids: list[str]) -> list[dict[str, Any]]:
@@ -1070,6 +1075,7 @@ class JobService:
                 "device": device, "need_mib": int(gpu["memory_mib"]), "scope": gpu["scope"],
                 "lock_path": executor.gpu_lock_path(device),
                 "min_free_mib": int(preflight["limits_applied"]["min_free_mib"]),
+                "max_concurrent": int(preflight["limits_applied"]["max_concurrent_gpu_jobs"]),
                 "queue_timeout_seconds": gpu_queue_wait_seconds(), "sample_seconds": 2.0,
                 "nvidia_smi": shutil.which("nvidia-smi"),
             }

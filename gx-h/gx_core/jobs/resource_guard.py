@@ -109,13 +109,15 @@ def group_sample(pgid:int,*,maximum:int=4096,proc_root:Path=Path('/proc'))->dict
     return {'members':members,'zombies':zombies,'rss_bytes':rss,'shared_pages_may_be_counted_more_than_once':True}
 
 
-def gpu_problem(reading:Mapping[str,Any],baseline_mib:int,policy:Mapping[str,Any])->str|None:
+def gpu_problem(reading:Mapping[str,Any],baseline_mib:int,policy:Mapping[str,Any],*,
+                shared_budget_mib:int|None=None)->str|None:
     if reading.get('ok') is not True:return 'gpu_observation_unavailable'
     used=reading.get('memory_used_mib');free=reading.get('memory_free_mib');total=reading.get('memory_total_mib')
     if any(type(x) is not int for x in [used,free,total]) or used<0 or free<0 or total<=0 or used+free!=total:
         return 'gpu_observation_invalid'
     if policy['expected_gpu'] is not None and total!=policy['expected_gpu']['total_mib']:return 'gpu_physical_identity_changed'
-    if used-baseline_mib>policy['gpu_max_delta_mib']:return 'shared_gpu_growth_limit'
+    limit_delta = max(policy['gpu_max_delta_mib'], shared_budget_mib) if shared_budget_mib is not None else policy['gpu_max_delta_mib']
+    if used-baseline_mib>limit_delta:return 'shared_gpu_growth_limit'
     if free<policy['gpu_min_free_mib']:return 'shared_gpu_free_floor'
     return None
 

@@ -473,6 +473,50 @@ class Phase14Batch1cMeteringTests(unittest.TestCase):
         self.assertGreaterEqual(s2["unfunded_closed_thread_tokens"], 5)
         self.assertLessEqual(s2["available_tokens"], 219)
 
+    def test_13_item_completed_after_turn_completed_order_invariant(self):
+        """Live cycpep Turn 2 race: item/completed(cancelled) arriving AFTER live turn/completed still confirms."""
+        self._set_budget_limit(10_000_000, api_calls=5)
+        # Turn 1 confirms cleanly at E_1 = 242,862 (raw total 201,384)
+        self._live_suppressed_terminal_turn("r1", "c_t1", [("a1", 201384), ("a2", 41478)], 201384)
+        # Turn 2 on same thread: prior=242,862, resp1=49,201 (total=292,063), resp2=52,051 (total=101,252)
+        f = self.fx
+        t2 = f.delivery.deliver("root", "next", event_id="r2")["turn_id"]
+        f.delivery.observe("turn/started", {"threadId": "root", "turn": {"id": t2}})
+        f.raw(t2, "b1", 49201)
+        f.sample(t2, 292063)
+        f.delivery.observe("rawResponseItem/completed", {
+            "threadId": "root", "turnId": t2,
+            "item": {"type": "function_call", "namespace": "gx", "name": "gx_decide_revision", "call_id": "c_t2"},
+        })
+        f.raw(t2, "b2", 52051)
+        f.db.execute(
+            "INSERT OR REPLACE INTO p0_root_terminals(thread_id,turn_id,call_id,reason,recorded_at) "
+            "VALUES('root',?,?,'GX_ACCEPTED','2026-12-22T00:00:00Z')",
+            (t2, "c_t2"),
+        )
+        f.delivery.record_live_suppressed_terminal("root", t2, "c_t2")
+        # Live turn/completed(interrupted) arrives BEFORE item/completed(failed)!
+        f.delivery.observe("turn/completed", {"threadId": "root", "turn": {"id": t2, "status": "interrupted"}})
+        mid = f.db.execute("SELECT budget_status FROM p0_meter_native_turns WHERE thread_id='root' AND turn_id=?", (t2,)).fetchone()
+        self.assertEqual(mid["budget_status"], "HELD")
+        # Now live item/completed(cancelled) arrives milliseconds later on the SAME live connection
+        cancel_item = {
+            "type": "dynamicToolCall", "id": "c_t2", "namespace": "gx",
+            "tool": "gx_decide_revision", "status": "failed", "success": False, "contentItems": [],
+        }
+        f.delivery.observe_descendant("item/completed", {"threadId": "root", "turnId": t2, "item": cancel_item})
+        f.delivery.observe("item/completed", {"threadId": "root", "turnId": t2, "item": cancel_item})
+        row = f.db.execute("SELECT * FROM p0_meter_native_turns WHERE thread_id='root' AND turn_id=?", (t2,)).fetchone()
+        self.assertEqual(row["budget_status"], "SETTLED")
+        self.assertEqual(row["confidence"], "PROVIDER_CONFIRMED")
+        self.assertEqual(row["settled_tokens"], 101252)
+        self.assertEqual(metering.turn_root_endpoint(f.db, row), 344114)
+        outcome = f.db.execute(
+            "SELECT outcome FROM p0_response_tools WHERE thread_id='root' AND turn_id=? AND source='MODEL' AND call_id='c_t2'",
+            (t2,),
+        ).fetchone()[0]
+        self.assertEqual(outcome, "failed")
+
 
 if __name__ == "__main__":
     unittest.main()

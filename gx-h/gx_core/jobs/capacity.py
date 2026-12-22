@@ -116,30 +116,43 @@ def memory_state() -> dict[str, Any]:
     }
 
 
-def lease_state(device: int, lock_path: str | None = None) -> dict[str, Any]:
+def lease_state(device: int, lock_path: str | None = None, *, max_concurrent: int | None = None) -> dict[str, Any]:
     """Whether the GPU lease of a device is held, by a test that changes nothing.
 
-    A shared lock is asked for without waiting and dropped at once. It is refused exactly
-    when a runner holds the exclusive one. ``lock_path`` is for a test of this function;
-    everything else uses the device's own lock file.
+    Reports both legacy exclusive ``flock`` holders and multi-slot VRAM-budgeted holders
+    recorded in ``<lock_path>.leases.json``.
     """
     path = lock_path or executor.gpu_lock_path(device)
-    state: dict[str, Any] = {"device": device, "lock_path": path, "held": False}
+    slots = int(max_concurrent) if max_concurrent is not None else limits_mod.gpu_max_concurrent()
+    holders = executor.gpu_leases(path)
+    reserved_mib = sum(int(h.get("need_mib") or 0) for h in holders)
+    has_exclusive = any(h.get("exclusive") for h in holders)
+    state: dict[str, Any] = {
+        "device": device, "lock_path": path, "held": False,
+        "max_concurrent": slots, "holders": holders, "reserved_mib": reserved_mib,
+        "free_slots": 0 if has_exclusive else max(0, slots - len(holders)),
+    }
     try:
         handle = os.open(path, os.O_RDONLY)
     except FileNotFoundError:
         state["note"] = "no job has ever taken this lease"
+        state["held"] = bool(has_exclusive or len(holders) >= slots)
+        state["queue"] = executor.gpu_queue(path)
         return state
     except OSError as exc:
         state.update(held=None, note=f"the lock file cannot be opened: {exc}")
         return state
+    exclusive_flock = False
     try:
         fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
         fcntl.flock(handle, fcntl.LOCK_UN)
     except OSError:
-        state["held"] = True
+        exclusive_flock = True
     finally:
         os.close(handle)
+    state["held"] = bool(exclusive_flock or has_exclusive or len(holders) >= slots)
+    if exclusive_flock:
+        state["free_slots"] = 0
     state["queue"] = executor.gpu_queue(path)
     return state
 
@@ -381,9 +394,11 @@ def snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
     holds = config.active_holds("jobs")
     switch = limits["switches"]["gpu_jobs"]
     reading = probe.read_gpu_state()
+    max_conc = limits_mod.gpu_max_concurrent(limits)
+    qmax = limits_mod.gpu_queue_max(limits)
     devices = []
     for device in reading["devices"]:
-        devices.append({**device, "lease": lease_state(device["index"])})
+        devices.append({**device, "lease": lease_state(device["index"], max_concurrent=max_conc)})
     gpu_reasons: list[str] = []
     if holds:
         gpu_reasons.append(f"hold {holds[0].get('id', '?')} is active")
@@ -391,17 +406,17 @@ def snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
         gpu_reasons.append("switch gpu_jobs is off")
     if reading["problems"] or not devices:
         gpu_reasons.append("no usable GPU reading: " + ("; ".join(reading["problems"]) or "no devices"))
-    if jobs["gpu_jobs_in_flight"]:
-        gpu_reasons.append(f"{len(jobs['gpu_jobs_in_flight'])} of our GPU job(s) in flight; one job is on "
-                           "the device at a time")
+    if len(jobs["gpu_jobs_in_flight"]) >= max_conc:
+        gpu_reasons.append(f"{len(jobs['gpu_jobs_in_flight'])} of our GPU job(s) in flight; "
+                           f"at most {max_conc} concurrent job(s) on the device at a time")
     best = max(devices, key=lambda device: device["memory_free_mib"]) if devices else None
     if best is not None:
         if best["memory_free_mib"] < int(gpu_limits["min_free_mib"]):
             gpu_reasons.append(f"device {best['index']} has {best['memory_free_mib']} MiB free, below "
                                f"gpu.min_free_mib={gpu_limits['min_free_mib']}")
         if best["lease"]["held"]:
-            gpu_reasons.append(f"the lease of device {best['index']} is held (a job of this or another "
-                               "store is on the GPU); a job submitted now is admitted and queues behind "
+            gpu_reasons.append(f"the lease of device {best['index']} is held (all {max_conc} slot(s) or an exclusive "
+                               "job is on the GPU); a job submitted now is admitted and queues behind "
                                f"it and {len(best['lease'].get('queue') or [])} waiting job(s)")
     cpu_reasons = [f"hold {holds[0].get('id', '?')} is active"] if holds else []
     if cpu["threads_free"] < 1:
@@ -417,6 +432,7 @@ def snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
             "switch": _switch_view(switch),
             "limits": {**{key: gpu_limits[key] for key in ("min_free_mib", "max_self_memory_mib",
                                                            "max_concurrent_gpu_jobs", "max_wall_minutes")},
+                       "queue_max": qmax,
                        "queue_wait_seconds": limits_mod.gpu_queue_wait_seconds(limits)},
             "our_jobs_in_flight": jobs["gpu_jobs_in_flight"],
             "pid_attribution": "not available: nvidia-smi PIDs on this pod are the host's",
@@ -515,9 +531,10 @@ def fits(conn: sqlite3.Connection, capability_version: str,
                 if "lease" in reason or "in flight" in reason:
                     queue_reasons.append(reason)
         in_flight = len(now["gpu"].get("our_jobs_in_flight") or [])
-        if in_flight >= GPU_QUEUE_MAX:
+        qmax = limits_mod.gpu_queue_max(_limits_of(now))
+        if in_flight >= qmax:
             note("not_now", f"{in_flight} GPU job(s) of this store are running or queued; the queue holds at "
-                            f"most {GPU_QUEUE_MAX}, so a submit now is refused")
+                            f"most {qmax}, so a submit now is refused")
         # The same question admission asks: could the job get through the queue before its
         # own wait ends, the jobs ahead counted at their own time limits.
         ours = set(now["gpu"].get("our_jobs_in_flight") or [])

@@ -1235,6 +1235,11 @@ class RootDelivery:
                     if (item.get("namespace") == "gx"
                             and item.get("id") == self._live_suppressed_terminals.get((thread_id, turn_id))):
                         self._live_cancelled_terminals[(thread_id, turn_id)] = item.get("id")
+                        if (thread_id, turn_id) in self._live_terminal_completed:
+                            if live_call := self._eligible_live_terminal_call(thread_id, turn_id):
+                                self._settle(thread_id, turn_id, live_terminal_call=live_call)
+                                metering.late_cumulative(self.conn, thread_id, turn_id)
+                                meter_limits.check(self.conn, self.run_id, thread_id)
                 self._arrived(thread_id, turn_id, item)
             elif method == "thread/tokenUsage/updated":
                 total = (params.get("tokenUsage") or {}).get("total", {}).get("totalTokens")

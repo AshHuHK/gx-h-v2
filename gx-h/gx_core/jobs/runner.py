@@ -566,6 +566,109 @@ class Runner:
         except OSError:
             pass
 
+    @staticmethod
+    def _gpu_leases_path(gpu: dict) -> str:
+        return gpu["lock_path"] + ".leases.json"
+
+    @classmethod
+    def _live_gpu_holders(cls, gpu: dict) -> list[dict]:
+        doc = read_json(cls._gpu_leases_path(gpu)) or {}
+        holders = doc.get("holders")
+        if not isinstance(holders, list):
+            return []
+        alive = []
+        for h in holders:
+            if not isinstance(h, dict):
+                continue
+            rpid = int(h.get("runner_pid") or 0)
+            rstarted = h.get("runner_started")
+            if rpid > 0 and rstarted and start_ticks(rpid) == rstarted:
+                alive.append(h)
+        return alive
+
+    def _try_acquire_gpu_lease(self, gpu: dict, lock_fd: int, guard_policy: dict | None) -> tuple[bool, dict | None]:
+        """Acquire either the legacy exclusive flock (max_concurrent=1) or a VRAM-budgeted multi-slot lease."""
+        reason, limits = launch_gate(self.spec)
+        if reason:
+            return True, None  # let post-acquire gate report the exact structured refusal
+        gpu_lim = limits.get("gpu") or {}
+        max_conc = max(1, int(gpu_lim.get("max_concurrent_gpu_jobs", gpu.get("max_concurrent", 1))))
+        min_free = int(gpu_lim.get("min_free_mib", gpu["min_free_mib"]))
+        need_mib = int(gpu["need_mib"])
+
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                return False, None
+            raise
+
+        # Legacy single-slot exclusive path: keep flock held across the whole tool run.
+        if max_conc <= 1:
+            holders = self._live_gpu_holders(gpu)
+            if holders:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                return False, None
+            self._gpu_lease_shared = False
+            return True, None
+
+        # Multi-slot VRAM-budgeted path: lock_fd is a brief metadata mutex over <lock>.leases.json.
+        try:
+            holders = self._live_gpu_holders(gpu)
+            if len(holders) >= max_conc or any(h.get("exclusive") for h in holders):
+                return False, None
+            read_timeout = guard_policy["gpu_read_timeout_seconds"] if guard_policy else 30
+            reading = read_gpu(gpu.get("nvidia_smi"), int(gpu["device"]), timeout_seconds=read_timeout)
+            if not reading.get("ok"):
+                # Let post-acquire handler record the exact RESULT_PREFLIGHT_REFUSED outcome.
+                self._gpu_lease_shared = False
+                return True, reading
+            total_mib = int(reading["memory_total_mib"])
+            free_mib = int(reading["memory_free_mib"])
+            usable_mib = max(0, total_mib - min_free)
+            exclusive_me = usable_mib > 0 and need_mib > (usable_mib // 2)
+            reserved_mib = sum(int(h.get("need_mib") or 0) for h in holders)
+            if holders:
+                if exclusive_me:
+                    return False, None
+                if reserved_mib + need_mib > usable_mib or free_mib < need_mib + min_free:
+                    return False, None
+            holders.append({
+                "job_id": self.spec.get("job_id"),
+                "runner_pid": self.pid,
+                "runner_started": self.started,
+                "need_mib": need_mib,
+                "exclusive": exclusive_me,
+                "acquired_at": now_iso(),
+            })
+            write_json_atomic(self._gpu_leases_path(gpu), {"schema": "gx.gpu_leases/1", "holders": holders})
+            self._gpu_lease_shared = True
+            return True, reading
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+
+    def _release_gpu_lease(self, gpu: dict | None, lock_fd: int | None) -> None:
+        if lock_fd is None:
+            return
+        try:
+            if gpu and getattr(self, "_gpu_lease_shared", False):
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                    holders = [
+                        h for h in self._live_gpu_holders(gpu)
+                        if not (int(h.get("runner_pid") or 0) == self.pid and h.get("runner_started") == self.started)
+                    ]
+                    write_json_atomic(self._gpu_leases_path(gpu), {"schema": "gx.gpu_leases/1", "holders": holders})
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+        finally:
+            os.close(lock_fd)
+
     def stop_reason(self) -> tuple[str, str] | None:
         """Why the tool should not go on, if anything says so. A cancel is a file; a signal
         to the runner is not a cancel and is reported as what it was."""
@@ -605,8 +708,7 @@ class Runner:
                    "runner_started": self.started, "written_at": now_iso(), **outcome}
         write_json_atomic(self.path("outcome.json"), outcome)
         self.status("finished", result=outcome.get("result"))
-        if lock_fd is not None:
-            os.close(lock_fd)  # the lease ends with the outcome on disk, not before
+        self._release_gpu_lease(self.spec.get("gpu"), lock_fd)  # the lease ends with the outcome on disk, not before
         return 0
 
     def execute(self) -> tuple[dict, int | None]:
@@ -621,21 +723,20 @@ class Runner:
         gpu_record: dict | None = None
         queue_seconds = 0.0
         if gpu:
+            self._gpu_lease_shared = False
             self.status("waiting_gpu")
             waited_from = time.monotonic()
             lock_fd = os.open(gpu["lock_path"], os.O_RDWR | os.O_CREAT, 0o666)
             ticket = self.take_ticket(gpu)
+            preflight_reading: dict | None = None
             try:
                 while True:
-                    # Only the job at the head of the queue asks for the lease, so jobs get the
-                    # GPU in the order they started waiting, whichever store they belong to.
+                    # Only the job at the head of the queue asks for a GPU slot, preventing
+                    # starvation of heavy exclusive jobs behind streams of small jobs.
                     if self.first_in_queue(gpu, ticket):
-                        try:
-                            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired, preflight_reading = self._try_acquire_gpu_lease(gpu, lock_fd, guard_policy)
+                        if acquired:
                             break
-                        except OSError as exc:
-                            if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
-                                raise
                     queue_seconds = time.monotonic() - waited_from
                     stop = self.stop_reason()
                     if stop:
@@ -651,13 +752,15 @@ class Runner:
                 self.drop_ticket(ticket)
             queue_seconds = time.monotonic() - waited_from
 
-            # The lease is held. Everything read before it is now stale: read again.
+            # A GPU slot is held. Everything read before it is now stale: read again.
             reason, limits = launch_gate(spec)
             if reason:
                 return {"result": RESULT_REFUSED, "reason": reason,
                         "queue_seconds": round(queue_seconds, 3)}, lock_fd
-            reading = read_gpu(gpu.get("nvidia_smi"), int(gpu["device"]),
-                               timeout_seconds=guard_policy["gpu_read_timeout_seconds"] if guard_policy else 30)
+            reading = preflight_reading if preflight_reading is not None else read_gpu(
+                gpu.get("nvidia_smi"), int(gpu["device"]),
+                timeout_seconds=guard_policy["gpu_read_timeout_seconds"] if guard_policy else 30,
+            )
             try:
                 min_free = int((limits.get("gpu") or {})["min_free_mib"])
             except (KeyError, TypeError, ValueError):
@@ -821,7 +924,14 @@ class Runner:
                 last_sample = now
                 reading = read_gpu(gpu.get("nvidia_smi"), int(gpu["device"]),
                                    timeout_seconds=read_timeout)
-                problem = resource_guard_mod.gpu_problem(reading, gpu_record["baseline_used_mib"], gpu_policy)
+                shared_budget = (
+                    sum(int(h.get("need_mib") or 0) for h in self._live_gpu_holders(gpu))
+                    if getattr(self, "_gpu_lease_shared", False)
+                    else None
+                )
+                problem = resource_guard_mod.gpu_problem(
+                    reading, gpu_record["baseline_used_mib"], gpu_policy, shared_budget_mib=shared_budget
+                )
                 if problem:
                     gpu_record["sample_problems"] += 1
                     gpu_record["last_sample_problem"] = problem
@@ -855,8 +965,13 @@ class Runner:
         if gpu and gpu_record is not None:
             gpu_record["after"] = read_gpu(gpu.get("nvidia_smi"), int(gpu["device"]), timeout_seconds=read_timeout)
             if guard_policy:
+                shared_budget = (
+                    sum(int(h.get("need_mib") or 0) for h in self._live_gpu_holders(gpu))
+                    if getattr(self, "_gpu_lease_shared", False)
+                    else None
+                )
                 guard_record["final_gpu_problem"] = resource_guard_mod.gpu_problem(
-                    gpu_record["after"], gpu_record["baseline_used_mib"], gpu_policy)
+                    gpu_record["after"], gpu_record["baseline_used_mib"], gpu_policy, shared_budget_mib=shared_budget)
         for handle in finally_close:
             handle.close()
 

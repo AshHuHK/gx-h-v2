@@ -1,0 +1,186 @@
+"""Phase 14 Batch 3d tests: expanded CPU/worker pool freedom & VRAM-budgeted multi-slot GPU lease."""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+from gx_core import config as gx_config
+from gx_core.jobs import capacity, executor, limits as job_limits, resource_guard, runner as job_runner
+
+
+class TestPhase14Batch3dCpuGpuFreedom(unittest.TestCase):
+    def test_01_live_limits_json_expands_cpu_gpu_and_worker_freedom(self):
+        doc = gx_config.limits()
+        self.assertEqual(doc["cpu"]["max_quota_fraction"], 0.85)
+        self.assertIsNone(doc["cpu"]["max_pool_workers"])
+        allowed, _ = capacity.effective_cpu_pool_limit(
+            doc["cpu"],
+            cpu={"cgroup_quota_cpus": 24.0, "logical_cpus": 224, "affinity_cpus": 224},
+        )
+        self.assertEqual(allowed, 20)
+        self.assertEqual(doc["gpu"]["max_concurrent_gpu_jobs"], 3)
+        self.assertEqual(doc["gpu"]["queue_max"], 12)
+        self.assertEqual(doc["gpu"]["min_free_mib"], 8192)
+        self.assertEqual(doc["gpu"]["max_self_memory_mib"], 73728)
+        self.assertEqual(doc["gpu"]["max_wall_minutes"], 45)
+        self.assertEqual(doc["gpu"]["queue_wait_seconds"], 3600)
+        self.assertEqual(doc["run_budget"]["max_parallel_workers"], 16)
+        self.assertEqual(doc["host_pool"]["max_slots"], 20)
+        self.assertEqual(doc["research_budget"]["max_concurrent_active_paths"], 4)
+
+    def test_02_parallel_gpu_queue_drain_and_queue_max(self):
+        ahead3 = [{"job_id": f"j{i}", "wall_seconds": 1200, "tool_started_at": None} for i in range(3)]
+        # With 3 concurrent slots, 3 jobs of 1200s drain in 1200s (not 3600s); <3 jobs ahead -> 0s!
+        self.assertEqual(job_limits.gpu_queue_seconds_ahead(ahead3[:2], max_concurrent=3), 0)
+        self.assertEqual(job_limits.gpu_queue_seconds_ahead(ahead3, max_concurrent=3), 1200)
+        self.assertEqual(job_limits.gpu_queue_seconds_ahead(ahead3, max_concurrent=1), 3600)
+        self.assertEqual(job_limits.gpu_queue_max({"gpu": {"queue_max": 12}}), 12)
+        self.assertEqual(job_limits.gpu_queue_max({"gpu": {}}), 4)
+        self.assertIsNone(
+            job_limits.gpu_queue_finding(
+                ahead3,
+                limits={"gpu": {"max_concurrent_gpu_jobs": 3, "queue_wait_seconds": 1800}},
+            )
+        )
+        self.assertIsNotNone(
+            job_limits.gpu_queue_finding(
+                ahead3,
+                limits={"gpu": {"max_concurrent_gpu_jobs": 1, "queue_wait_seconds": 1800}},
+            )
+        )
+
+    def test_03_vram_budgeted_multislot_gpu_lease_exclusive_jax_and_dead_pid_reap(self):
+        td = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        limits_file = td / "limits.json"
+        limits_doc = {
+            "holds": [],
+            "switches": {"gpu_jobs": {"value": True, "scope": ["fold_orthogonal", "generative_protein_design"]}},
+            "gpu": {
+                "min_free_mib": 8192,
+                "max_self_memory_mib": 73728,
+                "max_concurrent_gpu_jobs": 3,
+                "queue_max": 12,
+                "max_wall_minutes": 45,
+                "queue_wait_seconds": 3600,
+            },
+        }
+        limits_file.write_text(json.dumps(limits_doc), encoding="utf-8")
+        lock_path = str(td / "gx-gpu-device-0.lock")
+
+        def make_runner(job_id: str, need_mib: int, fake_pid: int, fake_started: str) -> tuple[job_runner.Runner, dict, int]:
+            jdir = td / job_id
+            jdir.mkdir(parents=True, exist_ok=True)
+            gpu = {
+                "device": 0, "need_mib": need_mib, "scope": "fold_orthogonal",
+                "lock_path": lock_path, "min_free_mib": 8192, "max_concurrent": 3,
+                "queue_timeout_seconds": 60, "sample_seconds": 2.0, "nvidia_smi": "/bin/true",
+            }
+            spec = {
+                "job_id": job_id, "limits_path": str(limits_file), "hold_scope": "jobs",
+                "timeout_seconds": 1200, "gpu": gpu,
+            }
+            r = object.__new__(job_runner.Runner)
+            r.job_dir = str(jdir)
+            r.spec = spec
+            r.pid = fake_pid
+            r.started = fake_started
+            r._gpu_lease_shared = False
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o666)
+            return r, gpu, fd
+
+        live_procs = {1001: "11", 1002: "22", 1003: "33", 1004: "44", 1005: "55"}
+        fake_reading = {"ok": True, "memory_total_mib": 81559, "memory_used_mib": 12000, "memory_free_mib": 69559, "utilization_pct": 10}
+
+        with mock.patch.object(job_runner, "start_ticks", side_effect=lambda pid: live_procs.get(pid)), \
+             mock.patch.object(job_runner, "read_gpu", side_effect=lambda *a, **kw: dict(fake_reading)):
+            # 1) Three 8 GiB jobs acquire slots concurrently!
+            r1, g1, fd1 = make_runner("j1", 8192, 1001, "11")
+            r2, g2, fd2 = make_runner("j2", 8192, 1002, "22")
+            r3, g3, fd3 = make_runner("j3", 8192, 1003, "33")
+            r4, g4, fd4 = make_runner("j4", 8192, 1004, "44")
+            try:
+                ok1, _ = r1._try_acquire_gpu_lease(g1, fd1, None)
+                ok2, _ = r2._try_acquire_gpu_lease(g2, fd2, None)
+                ok3, _ = r3._try_acquire_gpu_lease(g3, fd3, None)
+                ok4, _ = r4._try_acquire_gpu_lease(g4, fd4, None)
+                self.assertEqual((ok1, ok2, ok3, ok4), (True, True, True, False))
+                self.assertEqual(len(job_runner.Runner._live_gpu_holders(g1)), 3)
+
+                # Release j2 -> j4 now acquires immediately!
+                r2._release_gpu_lease(g2, fd2); fd2 = None
+                ok4_after, _ = r4._try_acquire_gpu_lease(g4, fd4, None)
+                self.assertTrue(ok4_after)
+
+                # Simulate crash of j1 (dead PID) + release j3, j4 -> dead PID auto-pruned!
+                live_procs.pop(1001)
+                r3._release_gpu_lease(g3, fd3); fd3 = None
+                r4._release_gpu_lease(g4, fd4); fd4 = None
+                self.assertEqual(job_runner.Runner._live_gpu_holders(g1), [])
+
+                # 2) Heavy 64 GiB JAX job acquires EXCLUSIVELY and blocks an 8 GiB job while running!
+                r_jax, g_jax, fd_jax = make_runner("jax", 63488, 1005, "55")
+                r_small, g_small, fd_small = make_runner("small", 8192, 1002, "22")
+                try:
+                    ok_jax, _ = r_jax._try_acquire_gpu_lease(g_jax, fd_jax, None)
+                    self.assertTrue(ok_jax)
+                    holders = job_runner.Runner._live_gpu_holders(g_jax)
+                    self.assertEqual(len(holders), 1)
+                    self.assertTrue(holders[0]["exclusive"])
+                    # 8 GiB job MUST NOT co-reside with exclusive 64 GiB JAX job!
+                    ok_small, _ = r_small._try_acquire_gpu_lease(g_small, fd_small, None)
+                    self.assertFalse(ok_small)
+
+                    # Release JAX -> 8 GiB acquires, then JAX MUST wait while 8 GiB runs!
+                    r_jax._release_gpu_lease(g_jax, fd_jax); fd_jax = None
+                    ok_small2, _ = r_small._try_acquire_gpu_lease(g_small, fd_small, None)
+                    self.assertTrue(ok_small2)
+                    r_jax2, g_jax2, fd_jax2 = make_runner("jax2", 63488, 1005, "55")
+                    try:
+                        ok_jax2, _ = r_jax2._try_acquire_gpu_lease(g_jax2, fd_jax2, None)
+                        self.assertFalse(ok_jax2)
+                    finally:
+                        r_jax2._release_gpu_lease(g_jax2, fd_jax2)
+                finally:
+                    r_small._release_gpu_lease(g_small, fd_small)
+                    if fd_jax is not None:
+                        r_jax._release_gpu_lease(g_jax, fd_jax)
+
+                # 3) Legacy max_concurrent_gpu_jobs=1 uses exclusive flock
+                limits_doc["gpu"]["max_concurrent_gpu_jobs"] = 1
+                limits_file.write_text(json.dumps(limits_doc), encoding="utf-8")
+                rl1, gl1, fdl1 = make_runner("leg1", 8192, 1002, "22")
+                rl2, gl2, fdl2 = make_runner("leg2", 8192, 1003, "33")
+                try:
+                    self.assertTrue(rl1._try_acquire_gpu_lease(gl1, fdl1, None)[0])
+                    self.assertFalse(rl1._gpu_lease_shared)
+                    self.assertFalse(rl2._try_acquire_gpu_lease(gl2, fdl2, None)[0])
+                finally:
+                    rl1._release_gpu_lease(gl1, fdl1)
+                    rl2._release_gpu_lease(gl2, fdl2)
+            finally:
+                for rr, gg, ff in ((r1, g1, fd1), (r2, g2, fd2), (r3, g3, fd3), (r4, g4, fd4)):
+                    if ff is not None:
+                        rr._release_gpu_lease(gg, ff)
+
+    def test_04_resource_guard_shared_budget_preserves_oom_free_floor(self):
+        pol = resource_guard.policy_for(
+            "macrocycle-boltz2-cofold-eval@9",
+            {"cpu_threads": 4, "wall_seconds": 1200, "gpu": {"memory_mib": 8192, "scope": "generative_protein_design"}},
+            gpu_min_free_mib=8192,
+        )
+        # Co-resident second 8 GiB job raises device delta to 14000 MiB (> single 8192, <= shared 16384), free=55000 -> OK!
+        reading_ok = {"ok": True, "memory_total_mib": 81559, "memory_used_mib": 26559, "memory_free_mib": 55000}
+        self.assertEqual(resource_guard.gpu_problem(reading_ok, 12559, pol), "shared_gpu_growth_limit")
+        self.assertIsNone(resource_guard.gpu_problem(reading_ok, 12559, pol, shared_budget_mib=16384))
+        # Hard free-floor OOM shield (< 8192 MiB free) ALWAYS triggers even with shared_budget_mib!
+        reading_oom = {"ok": True, "memory_total_mib": 81559, "memory_used_mib": 75000, "memory_free_mib": 6559}
+        self.assertEqual(resource_guard.gpu_problem(reading_oom, 65000, pol, shared_budget_mib=24576), "shared_gpu_free_floor")
+
+
+if __name__ == "__main__":
+    unittest.main()

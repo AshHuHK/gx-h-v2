@@ -669,7 +669,7 @@ class TestModule2EvidenceTableAndAsyncCloseoutAudit(unittest.TestCase):
                 with store.transaction(conn, transaction_owner="T", operation="seed", run_id="gxr_tpl") as tx:
                     _seed_run(tx, "gxr_tpl", {"inputs": {}})
                 et = evidence_audit_closeout.build_evidence_table(conn, "gxr_tpl", explicit_observations=[])
-                # Pure template restatement -> 0 Verifier model calls
+                # Pure template restatement -> 0 Verifier model calls and does NOT occupy the unique audit slot
                 t_res = evidence_audit_closeout.trigger_async_closeout_audit(
                     conn,
                     "gxr_tpl",
@@ -680,10 +680,10 @@ class TestModule2EvidenceTableAndAsyncCloseoutAudit(unittest.TestCase):
                     evidence_table=et,
                     flag_overrides={upgrade_flags.FLAG_EVIDENCE_TABLE_AND_ASYNC_AUDIT: True},
                 )
-                self.assertTrue(t_res["claimed"])
+                self.assertFalse(t_res["claimed"])
                 self.assertEqual(t_res["status"], "SKIPPED_TEMPLATE_ONLY")
                 self.assertEqual(t_res["model_calls"], 0)
-                # 2nd trigger is idempotent no-op
+                # Subsequent real candidate conclusion CAN claim the unique slot, and a 3rd trigger is idempotent no-op
                 t_res2 = evidence_audit_closeout.trigger_async_closeout_audit(
                     conn,
                     "gxr_tpl",
@@ -694,8 +694,20 @@ class TestModule2EvidenceTableAndAsyncCloseoutAudit(unittest.TestCase):
                     evidence_table=et,
                     flag_overrides={upgrade_flags.FLAG_EVIDENCE_TABLE_AND_ASYNC_AUDIT: True},
                 )
-                self.assertFalse(t_res2["claimed"])
-                self.assertEqual(t_res2["model_calls"], 0)
+                self.assertTrue(t_res2["claimed"])
+                self.assertEqual(t_res2["status"], "QUEUED")
+                self.assertEqual(t_res2["model_calls"], 1)
+                t_res3 = evidence_audit_closeout.trigger_async_closeout_audit(
+                    conn,
+                    "gxr_tpl",
+                    trigger_kind="lead_convergence_summary",
+                    trigger_event_id=12,
+                    draft_text="建议优先推进另一个候选进行验证。",
+                    draft_version="draft_v3",
+                    evidence_table=et,
+                    flag_overrides={upgrade_flags.FLAG_EVIDENCE_TABLE_AND_ASYNC_AUDIT: True},
+                )
+                self.assertFalse(t_res3["claimed"])
 
                 # Verifier single actionable comment contract:
                 # rejects Pro-Pro single-sequence heuristic runtime/synthesis assertions!

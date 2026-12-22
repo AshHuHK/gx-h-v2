@@ -3072,6 +3072,101 @@ def validate_verifier_comment(comment: Mapping[str, Any] | None) -> dict[str, An
     return out
 
 
+def conclusion_content_digest(text: str | None) -> str:
+    """Stable content digest of displayed conclusion text (independent of transaction metadata)."""
+    normalized = " ".join(str(text or "").split())
+    return ids.sha256_of_obj({"conclusion_text": normalized})
+
+
+def _queued_draft_text(conn: sqlite3.Connection, run_id: str, audit_id: str) -> str | None:
+    ev = conn.execute(
+        "SELECT payload_json FROM events WHERE run_id=? AND kind=? AND subject_id=? ORDER BY event_id DESC LIMIT 1",
+        (run_id, EVENT_AUDIT_QUEUED, audit_id),
+    ).fetchone()
+    if ev is None:
+        return None
+    try:
+        payload = json.loads(ev["payload_json"] or "{}")
+    except ValueError:
+        return None
+    val = payload.get("draft_text")
+    return val if isinstance(val, str) else None
+
+
+def assess_audit_coverage(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    displayed_text: str | None,
+    evidence_table_digest: str,
+    current_draft_version: str | None = None,
+) -> dict[str, Any]:
+    """Honestly evaluate whether the displayed closeout conclusion & evidence table were independently audited.
+
+    Separates `covered` (text + evidence match a COMPLETED independent audit), `commented` (structured
+    actionable comment was recorded), and never equates coverage with approval.
+    """
+    ensure_tables(conn)
+    row = conn.execute("SELECT * FROM p0_async_closeout_audits WHERE run_id=?", (run_id,)).fetchone()
+    if row is None:
+        return {
+            "status": "uncovered",
+            "covered": False,
+            "reason": "no_independent_audit_claimed",
+            "audit_id": None,
+            "audit_status": "NOT_TRIGGERED",
+            "commented": False,
+        }
+    audit_id = str(row["audit_id"])
+    audit_status = str(row["status"])
+    commented = bool(row["actionable_comment_json"])
+    if audit_status != "COMPLETED":
+        return {
+            "status": "uncovered",
+            "covered": False,
+            "reason": f"audit_status_{audit_status.lower()}",
+            "audit_id": audit_id,
+            "audit_status": audit_status,
+            "commented": commented,
+        }
+    if str(row["evidence_table_digest"] or "") != str(evidence_table_digest or ""):
+        return {
+            "status": "uncovered",
+            "covered": False,
+            "reason": "evidence_table_digest_changed",
+            "audit_id": audit_id,
+            "audit_status": audit_status,
+            "commented": commented,
+        }
+    queued_text = _queued_draft_text(conn, run_id, audit_id)
+    text_matches = (
+        queued_text is not None
+        and displayed_text is not None
+        and conclusion_content_digest(queued_text) == conclusion_content_digest(displayed_text)
+    )
+    version_matches = (
+        current_draft_version is not None
+        and str(row["draft_version"] or "") == str(current_draft_version)
+    )
+    if not (text_matches or version_matches):
+        return {
+            "status": "uncovered",
+            "covered": False,
+            "reason": "conclusion_text_changed",
+            "audit_id": audit_id,
+            "audit_status": audit_status,
+            "commented": commented,
+        }
+    return {
+        "status": "covered",
+        "covered": True,
+        "reason": "audited_content_and_evidence_match" if text_matches else "audited_version_and_evidence_match",
+        "audit_id": audit_id,
+        "audit_status": audit_status,
+        "commented": commented,
+    }
+
+
 def trigger_async_closeout_audit(
     conn: sqlite3.Connection,
     run_id: str,
@@ -3116,28 +3211,30 @@ def trigger_async_closeout_audit(
         audit_id = "aud_" + ids.sha256_of_obj([run_id, draft_version, et_digest])[:24]
         status = "SKIPPED_TEMPLATE_ONLY" if template_only else "QUEUED"
         model_calls = 0 if template_only else 1
-        tx.execute(
-            """INSERT INTO p0_async_closeout_audits(
-                run_id, audit_id, status, trigger_event_id, trigger_kind,
-                draft_version, evidence_table_digest, seat_category,
-                model_calls, close_calls, telemetry_purpose, created_at, updated_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                run_id,
-                audit_id,
-                status,
-                trigger_event_id,
-                trigger_kind,
-                str(draft_version),
-                et_digest,
-                "evidence_audit",
-                model_calls,
-                0,
-                TELEMETRY_PURPOSE,
-                now,
-                now,
-            ),
-        )
+        # Pure template restatements MUST NOT consume the unique per-run closeout audit slot.
+        if not template_only:
+            tx.execute(
+                """INSERT INTO p0_async_closeout_audits(
+                    run_id, audit_id, status, trigger_event_id, trigger_kind,
+                    draft_version, evidence_table_digest, seat_category,
+                    model_calls, close_calls, telemetry_purpose, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    run_id,
+                    audit_id,
+                    status,
+                    trigger_event_id,
+                    trigger_kind,
+                    str(draft_version),
+                    et_digest,
+                    "evidence_audit",
+                    model_calls,
+                    0,
+                    TELEMETRY_PURPOSE,
+                    now,
+                    now,
+                ),
+            )
         store.append_event(
             tx,
             run_id=run_id,
@@ -3168,7 +3265,7 @@ def trigger_async_closeout_audit(
     )
     return {
         "audit_id": audit_id,
-        "claimed": True,
+        "claimed": not template_only,
         "status": status,
         "model_calls": model_calls,
         "seat_category": "evidence_audit",
@@ -3307,10 +3404,19 @@ def consume_for_closeout(
     audit_status = "NOT_TRIGGERED"
     bypass_reason = None
     close_call_num = 1
+    audit_coverage: dict[str, Any] = {
+        "status": "uncovered",
+        "covered": False,
+        "reason": "no_independent_audit_claimed",
+        "audit_id": None,
+        "audit_status": "NOT_TRIGGERED",
+        "commented": False,
+        "adopted": False,
+    }
     now = clock.now_iso()
 
     def _consume_tx(tx: sqlite3.Connection) -> None:
-        nonlocal adopted_comment, audit_status, bypass_reason, close_call_num
+        nonlocal adopted_comment, audit_status, bypass_reason, close_call_num, audit_coverage
         ensure_tables(tx)
         row = tx.execute("SELECT * FROM p0_async_closeout_audits WHERE run_id=?", (run_id,)).fetchone()
         if row is None:
@@ -3322,17 +3428,27 @@ def consume_for_closeout(
             (close_call_num, now, run_id),
         )
         audit_status = str(row["status"])
+        displayed_candidate = str(draft_summary or draft_rationale or "")
+        coverage = assess_audit_coverage(
+            tx,
+            run_id,
+            displayed_text=displayed_candidate,
+            evidence_table_digest=et_digest,
+            current_draft_version=str(current_draft_version),
+        )
         if close_call_num >= 2:
             bypass_reason = "second_close_run_zero_wait"
-        elif audit_status != "COMPLETED":
-            bypass_reason = f"audit_status_{audit_status.lower()}_zero_wait"
-        elif row["draft_version"] != str(current_draft_version):
-            bypass_reason = "draft_version_changed_zero_wait"
-        elif row["evidence_table_digest"] != et_digest:
-            bypass_reason = "evidence_table_digest_changed_zero_wait"
+        elif not coverage["covered"]:
+            if audit_status != "COMPLETED":
+                bypass_reason = f"audit_status_{audit_status.lower()}_zero_wait"
+            elif coverage["reason"] == "evidence_table_digest_changed":
+                bypass_reason = "evidence_table_digest_changed_zero_wait"
+            else:
+                bypass_reason = "draft_version_changed_zero_wait"
         else:
             raw_c = row["actionable_comment_json"]
             adopted_comment = json.loads(raw_c) if raw_c else None
+        audit_coverage = {**coverage, "adopted": adopted_comment is not None}
 
         if bypass_reason:
             store.append_event(
@@ -3391,6 +3507,7 @@ def consume_for_closeout(
         "extra_model_calls": 0,
         "adopted_comment": adopted_comment,
         "bypass_reason": bypass_reason,
+        "audit_coverage": audit_coverage,
         "grounded_presentation": grounded,
         "charter_archived": charter_archived,
     }

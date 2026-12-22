@@ -2375,50 +2375,12 @@ def preserve_premises(plan, original):
     return replace(plan, observed_close_prompt=original.observed_close_prompt)
 
 
-def observe_convergence_draft(conn, run_id, decision, receipt):
-    """Passively listen to Lead convergence recommendation events (zero new draft step, fail-open)."""
-    if conn.in_transaction or not isinstance(receipt, dict) or not isinstance(decision, dict):
-        return
-    ops = decision.get("ops") or ()
-    if any(isinstance(op, dict) and op.get("op") == "close_run" for op in ops):
-        return
-    if decision.get("convergence") is None:
-        return
-    try:
-        from . import evidence_audit_closeout, upgrade_flags
-        if not upgrade_flags.evidence_table_and_async_audit(conn, run_id):
-            return
-        ev_table = evidence_audit_closeout.build_evidence_table(conn, run_id)
-        draft_text = str(decision.get("rationale") or "")
-        conv = decision.get("convergence")
-        if isinstance(conv, dict) and conv.get("summary"):
-            draft_text = f"{draft_text}\n{conv['summary']}".strip()
-        evidence_audit_closeout.trigger_async_closeout_audit(
-            conn,
-            run_id,
-            trigger_kind="lead_convergence_summary",
-            trigger_event_id=receipt.get("event_id"),
-            draft_text=draft_text,
-            draft_version=str(receipt.get("draft_sha256") or receipt.get("decision_ref") or ""),
-            evidence_table=ev_table, source_refs=decision.get("evidence_refs", ()),
-        )
-    except Exception:
-        return
-
-
 def adopt(conn, **native_call):
     original = None
     while True:
         try:
             plan = prepare(conn, **native_call)
-            receipt = commit(conn, preserve_premises(plan, original))
-            observe_convergence_draft(
-                conn,
-                native_call.get("run_id"),
-                native_call.get("decision"),
-                receipt,
-            )
-            return receipt
+            return commit(conn, preserve_premises(plan, original))
         except GraphAdvanced as advanced:
             original = original or advanced.original
         except StaleRevision as exc:

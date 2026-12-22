@@ -671,6 +671,21 @@ def _build_view(conn, rid, directory, invocation, close, query, *, signoff_curso
     if not grounded.get("grounded_from_evidence_table") and headline:
         grounded.update(schema="gx.grounded_presentation/1", summary=headline, core_conclusion=headline, grounded_from_evidence_table=False)
         result["grounded_presentation"] = grounded
+    if upgrade_flags.evidence_table_and_async_audit(conn, rid):
+        displayed_conclusion = str(
+            grounded.get("core_conclusion")
+            or grounded.get("summary")
+            or final.get("formal_summary")
+            or final["rendered"].get("reason")
+            or ""
+        )
+        result["audit_coverage"] = evidence_audit_closeout.assess_audit_coverage(
+            conn,
+            rid,
+            displayed_text=displayed_conclusion,
+            evidence_table_digest=str(result.get("evidence_table_digest") or ""),
+            current_draft_version=str(final.get("decision_ref") or ""),
+        )
     predecessor = conn.execute("SELECT json_extract(inputs_json,'$.inputs.p0_spec.predecessor') "
                                "FROM runs WHERE run_id=?", (rid,)).fetchone()[0]
     if predecessor:

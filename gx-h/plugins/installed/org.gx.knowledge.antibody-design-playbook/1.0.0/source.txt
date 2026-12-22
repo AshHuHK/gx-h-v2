@@ -1,0 +1,19 @@
+GX Antibody Design Playbook (1.0.0) — Multi-Model Modular Design & Orthogonal Validation Guide
+
+1. Architecture & Resource-Aware Model Selection (bare capability family names; no version lock-in)
+- CPU Preparation & Developability (0 GPU, 20-thread CPU pool):
+  Run `antibody-prep-developability` first on an antibody-antigen complex (or apo antibody / candidate cohort) to run ANARCI IMGT/Chothia/Kabat numbering, detect VH/VL/VHH and antigen chains, extract structural epitope residues, emit an X-masked FASTA (`masked-design.fasta`) and `target-spec.json` (with plural `binder_chains`), and screen chemical liabilities (unpaired CDR Cys, N-glycosylation N-X-S/T, deamidation NG/NS/NT/NN, isomerization DG/DS/DD, Met/Trp oxidation, pH 7.4 net charge, pI, GRAVY).
+
+- Generator Selection by Scientific Problem:
+  * `abflow-cdr-redesign` (lightweight GPU ~8 GiB, multi-slot shareable): Paratope-centric CDR-H3 or all-6-CDR all-atom flow-matching redesign on an existing bound VH+VL antibody-antigen complex using MSMS molecular antigen surface features. Best for fast, high-diversity loop optimization on known Ab-Ag complexes.
+  * `iggm-antibody-design` (moderate GPU ~16 GiB, multi-slot shareable): Unified foundation model supporting 6 modes via `mode` parameter (`design`, `denovo`, `seq2str`, `inverse_design`, `fr_design`, `affinity_maturation`) on both paired VH+VL Fabs and single-domain VHH nanobodies from apo antigen or complex, outputting full-atom PDB/mmCIF and ConfidenceHead scores (`plddt_binder`, `plddt_design`, `iptm`, `ptm`, `ranking_confidence`).
+  * `opendde-v2-generate` (heavy GPU ~40 GiB, auto-exclusive): 1B-parameter all-atom diffusion generator (`opendde_v2_co.pt`) for epitope-constrained (`distance_constraint.site`) X-masked VHH or VH+VL backbone generation. Because masked positions output UNK backbones, follow with inverse folding (`mpnn-sequence-design`) before full-sequence validation. Schedule heavy exclusive jobs deliberately rather than queuing multiple exclusive jobs back-to-back in a single turn.
+
+2. Anti-Self-Evaluation & Cross-Architecture Orthogonal Refolding
+- Never rank or promote candidates solely on the generator's internal confidence score:
+  * Candidates from `abflow-cdr-redesign` or `iggm-antibody-design` can be orthogonally co-folded with `opendde-v2-cofold-eval` (`same_engine_self_eval=false`), `protenix-v2-fold`, `af3-fold`, or `colabfold-predict`.
+  * Candidates from `opendde-v2-generate` (+ inverse folding) must be verified by a non-OpenDDE architecture (`iggm-antibody-design` with `mode=seq2str`, `protenix-v2-fold`, or `af3-fold`); `opendde-v2-cofold-eval` explicitly tags `same_engine_self_eval=true` whenever its upstream generator is `opendde_v2`.
+
+3. Post-Design Developability Triage
+- Re-run `antibody-prep-developability` (CPU pool, 0 GPU) on generated `candidate-cohort.json` to filter unpaired CDR cysteines, N-glycosylation sequons, deamidation/isomerization hotspots, and extreme net charge/hydrophobicity alongside orthogonal structural interface confidence.
+- Computational scores (ipTM, pLDDT, ranking_confidence, liability counts) are in silico prioritization signals and do not substitute for wet-lab SPR/BLI affinity, expression yield, or thermostability measurements.

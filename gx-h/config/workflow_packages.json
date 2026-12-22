@@ -595,6 +595,26 @@
     {
       "path": "org.gx.knowledge.macrocycle-design-playbook/2.4.0",
       "sha256": "102cab3d38ab2a4d415cd4468c3f653787018743c7a2b9f301d83150586e3cf2"
+    },
+    {
+      "path": "org.gx.model-opendde2/1.0.0",
+      "sha256": "8c81de65e7aa3c4623a043c5cb9097d9b39d7b807d639a77fe209bd856a72549"
+    },
+    {
+      "path": "org.gx.knowledge.antibody-design-playbook/1.0.0",
+      "sha256": "c11a494dde2c0a55041b3a980227d3cdd79622b695996b34ec43ba452bd2960f"
+    },
+    {
+      "path": "org.gx.antibody-prep/1.0.0",
+      "sha256": "ae185a72da5ebae573bc1ce570e98347efb901b4db23774822b267a858b2a8d8"
+    },
+    {
+      "path": "org.gx.model-abflow/1.0.0",
+      "sha256": "908ad495c0d9eaa31e637e3815c7d0c2b3f9fce9335377f27f339e0941e78bd2"
+    },
+    {
+      "path": "org.gx.model-iggm/1.0.0",
+      "sha256": "734824202fce3482186d612eeb08f7343c17acedade67ea08ffecca3c98a6c61"
     }
   ],
   "archived_methods": {
@@ -1154,6 +1174,9 @@
       ],
       "org.gx.macrocycle-chem@1.0.0": [
         "macrocycle-chem-prepare@1"
+      ],
+      "org.gx.antibody-prep@1.0.0": [
+        "antibody-prep-developability@1"
       ]
     },
     "archived_structure": {
@@ -1408,6 +1431,9 @@
       ],
       "org.gx.model-colabfold@1.3.0": [
         "colabfold-af2-fold@4"
+      ],
+      "org.gx.model-opendde2@1.0.0": [
+        "opendde-v2-cofold-eval@1"
       ]
     },
     "enzyme_stability": {
@@ -1624,6 +1650,33 @@
         "meter-telemetry-ingest@3",
         "meter-energy-balance@3"
       ]
+    },
+    "antibody_design": {
+      "org.gx.antibody-prep@1.0.0": [
+        "antibody-prep-developability@1"
+      ],
+      "org.gx.model-abflow@1.0.0": [
+        "abflow-cdr-redesign@1"
+      ],
+      "org.gx.model-iggm@1.0.0": [
+        "iggm-antibody-design@1"
+      ],
+      "org.gx.model-opendde2@1.0.0": [
+        "opendde-v2-generate@1",
+        "opendde-v2-cofold-eval@1"
+      ],
+      "org.gx.seq-mpnn@1.4.0": [
+        "mpnn-sequence-design@5"
+      ],
+      "org.gx.model-protenix@1.5.0": [
+        "protenix-v2-fold@2"
+      ],
+      "org.gx.model-af3@1.4.0": [
+        "af3-fold@3"
+      ],
+      "org.gx.biophys-filter@1.5.0": [
+        "rosetta-interface-filter@6"
+      ]
     }
   },
   "default_research_module_versions": {
@@ -1650,7 +1703,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "7c6517f70ba2e8b21dbc501851d27a429bc61101b08fb8a012faab8743a855ff",
-    "sha256": "de2cb7a5d54b62f6d22eabbe4fba3f8305a0a004ae698f60d287b4fa9f1384d7"
+    "invalidation_key": "6ddf3110c15cfb3b393f796666342950d9785d42244f31011106fe11bae392d8",
+    "sha256": "fb73440281204c93b4431a375fd5e40958902e8e0c556c3b26897aa4df89f9d4"
   }
 }

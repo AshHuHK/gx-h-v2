@@ -688,6 +688,56 @@
         "gnina-ligand-dock@2",
         "gnina-ligand-dock@1"
       ]
+    },
+    "antibody-prep-developability": {
+      "candidate_newer_version": "antibody-prep-developability@1",
+      "default_when_flag_off": "antibody-prep-developability@1",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "CPU-pool ANARCI (IMGT/Chothia/Kabat) antibody numbering, CDR mask compiler, structural epitope extraction, and chemical liability QC.",
+      "verified_versions": [
+        "antibody-prep-developability@1"
+      ]
+    },
+    "abflow-cdr-redesign": {
+      "candidate_newer_version": "abflow-cdr-redesign@1",
+      "default_when_flag_off": "abflow-cdr-redesign@1",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "WangWenda87/AbFlow all-atom flow-matching paratope-centric & multi-CDR antibody redesign with ANARCI IMGT + MSMS antigen surface encoder.",
+      "verified_versions": [
+        "abflow-cdr-redesign@1"
+      ]
+    },
+    "iggm-antibody-design": {
+      "candidate_newer_version": "iggm-antibody-design@1",
+      "default_when_flag_off": "iggm-antibody-design@1",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "TencentAI4S/IgGM v1.5 unified multi-mode antibody design (design, denovo, seq2str, inverse_design, fr_design, affinity_maturation) with ESM-3B/ESM-PPI + ConfidenceHead.",
+      "verified_versions": [
+        "iggm-antibody-design@1"
+      ]
+    },
+    "opendde-v2-generate": {
+      "candidate_newer_version": "opendde-v2-generate@1",
+      "default_when_flag_off": "opendde-v2-generate@1",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Aureka OpenDDE-v2 1B (opendde_v2_co.pt) epitope-conditioned X-masked CDR/VHH/Fab backbone generation with auto-exclusive GPU lease.",
+      "verified_versions": [
+        "opendde-v2-generate@1"
+      ]
+    },
+    "opendde-v2-cofold-eval": {
+      "candidate_newer_version": "opendde-v2-cofold-eval@1",
+      "default_when_flag_off": "opendde-v2-cofold-eval@1",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Aureka OpenDDE-v2 1B (opendde_v2.pt) full-sequence antibody-antigen co-folding & interface scoring with explicit same_engine_self_eval provenance.",
+      "verified_versions": [
+        "opendde-v2-cofold-eval@1"
+      ]
     }
   }
 }

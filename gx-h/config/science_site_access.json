@@ -13,7 +13,8 @@
     "trehalase_design",
     "protein_design",
     "rna_aptamer_design",
-    "meter_energy"
+    "meter_energy",
+    "antibody_design"
   ],
   "extra_grants": {},
   "deny": {}

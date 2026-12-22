@@ -1,0 +1,35 @@
+{
+  "schema": "gx.knowledge-skill/1",
+  "reference": "antibody-design-playbook@1.0.0",
+  "category": "antibody_design",
+  "title": "Antibody Design Multi-Model Workflow & Orthogonal Validation Playbook (1.0.0)",
+  "purpose": "Guide autonomous antibody discovery and optimization across CPU prep/developability (antibody-prep-developability), AbFlow CDR flow-matching (abflow-cdr-redesign), IgGM v1.5 multi-mode design (iggm-antibody-design), and OpenDDE-v2 epitope-constrained backbone generation & co-folding (opendde-v2-generate, opendde-v2-cofold-eval) using bare family names routed via version_routing.json.",
+  "inputs": [
+    "Antibody-antigen complex or apo antigen PDB/mmCIF structure",
+    "Optional antibody FASTA or candidate-cohort.json for sequence-level triage and co-folding"
+  ],
+  "outputs": [
+    "ANARCI-numbered target_spec + X-masked FASTA + developability liability audit",
+    "Cross-architecture orthogonally validated antibody candidate cohort"
+  ],
+  "instructions": [
+    "Step 1 (CPU Prep & Developability): Run antibody-prep-developability (0 GPU) to number chains via ANARCI (IMGT/Chothia/Kabat), detect VH/VL/VHH and antigen chains, extract structural epitope indices, emit masked-design.fasta and target-spec.json (plural binder_chains), and baseline chemical liabilities.",
+    "Step 2 (Generator Selection): Pick generator(s) by problem and GPU profile — abflow-cdr-redesign (8 GiB shareable) for fast paratope-centric/multi-CDR redesign on bound VH+VL complexes; iggm-antibody-design (16 GiB shareable) with mode in [design, denovo, seq2str, inverse_design, fr_design, affinity_maturation] for Fab or VHH from apo antigen or complex; opendde-v2-generate (40 GiB auto-exclusive) for epitope-constrained X-masked backbone generation followed by mpnn-sequence-design inverse folding.",
+    "Step 3 (Anti-Self-Evaluation Orthogonal Refolding): Validate generated sequences with an orthogonal architecture (e.g. opendde-v2-cofold-eval for AbFlow/IgGM candidates where same_engine_self_eval=false; or protenix-v2-fold / af3-fold / iggm seq2str for OpenDDE-v2 candidates).",
+    "Step 4 (Post-Design Developability Triage): Re-run antibody-prep-developability (CPU) on generated candidate-cohort.json to check unpaired CDR cysteines, N-glycosylation, deamidation/isomerization motifs, net charge, and hydropathy alongside orthogonal interface metrics."
+  ],
+  "limitations": "Knowledge-only playbook; grants no execution authority. Computational ipTM, pLDDT, ranking_confidence, and sequence liability flags do not replace wet-lab SPR/BLI affinity, expression, or stability validation.",
+  "aliases": [
+    "antibody-workflow-cards",
+    "wf-antibody-abflow",
+    "wf-antibody-iggm",
+    "wf-antibody-opendde2"
+  ],
+  "source": {
+    "origin": "GX Antibody Design Playbook 1.0.0",
+    "locator": "source.txt, sections 1-3",
+    "sha256": "37356f7bb6f1e801a6ada2c9d1c5d17a8b8abe3687a22ba5ba1095f59cdce2b0",
+    "char_start": 0,
+    "quote": "GX Antibody Design Playbook (1.0.0) — Multi-Model Modular Design & Orthogonal Validation Guide"
+  }
+}

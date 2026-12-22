@@ -1,0 +1,16 @@
+{
+  "id": "org.gx.knowledge.antibody-design-playbook",
+  "version": "1.0.0",
+  "api_version": "1.0",
+  "kind": "knowledge",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [],
+  "labels": {
+    "gx_capability_collections": "antibody_design",
+    "gx_catalog_aliases": "antibody-workflow-cards,wf-antibody-abflow,wf-antibody-iggm,wf-antibody-opendde2,抗体设计工作流",
+    "gx_capability_tags": "antibody_design,abflow,iggm,opendde_v2,anarci,developability,orthogonal_refolding,playbook",
+    "gx_capability_tags_zh": "抗体设计,AbFlow,IgGM,OpenDDE-v2,抗体编号,可开发性,正交复折叠,工作流指南"
+  },
+  "description": "GX Antibody Design Playbook (1.0.0): resource-aware multi-model antibody design guidance covering CPU ANARCI/developability prep, AbFlow CDR redesign, IgGM v1.5 multi-mode foundation design, OpenDDE-v2 backbone generation + orthogonal co-folding, and anti-self-evaluation discipline with zero hardcoded version pins."
+}

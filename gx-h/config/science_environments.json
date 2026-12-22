@@ -997,6 +997,62 @@
         "cpu_analysis"
       ],
       "limitations": "Isolated SSD Python 3.10 GPU/CPU environment for Wave 1A cyclic peptide cheminformatics (dfwlab/cyclicpeptide 1.3.0 + RDKit 2024.03.2), CPMP MAT permeability inference (PyTorch 2.5.1+cu124), and gnina v1.3.2 CNN docking (supplies CUDA 12 / cuDNN 9 shared libraries via site-packages/nvidia/*/lib)."
+    },
+    {
+      "env_id": "gx-abflow",
+      "kind": "CONDA",
+      "prefix": "${GX_CONDA_ROOT}/gx-abflow",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {
+        "torch": "==2.6.0+cu124",
+        "torch-scatter": "*",
+        "anarci": "*",
+        "biopython": "==1.79",
+        "freesasa": "*",
+        "gemmi": ">=0.7.0",
+        "gx-bio-entity": ">=1.0.0"
+      },
+      "families": [
+        "antibody_design",
+        "cpu_analysis"
+      ],
+      "limitations": "Isolated SSD Python 3.10 environment for ANARCI/HMMER IMGT+Chothia numbering, FreeSASA/MSMS antigen surface features, CPU antibody developability QC, and WangWenda87/AbFlow (PyTorch 2.6.0+cu124 + torch_scatter) paratope-centric/multi-CDR flow-matching redesign."
+    },
+    {
+      "env_id": "gx-iggm",
+      "kind": "VENV",
+      "prefix": "${GX_CONDA_ROOT}/gx-iggm",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {
+        "torch": "==2.6.0+cu124",
+        "IgGM": ">=1.5.0",
+        "omegaconf": "*",
+        "biopython": "==1.84",
+        "gemmi": ">=0.7.0",
+        "gx-bio-entity": ">=1.0.0"
+      },
+      "families": [
+        "antibody_design"
+      ],
+      "limitations": "Isolated SSD Python 3.11 GPU environment for TencentAI4S/IgGM v1.5 (PyTorch 2.6.0+cu124, ESM-3B / ESM-PPI PLM, unified IgGM-v1.5.ckpt with sidechain & ConfidenceHead)."
+    },
+    {
+      "env_id": "gx-opendde2",
+      "kind": "VENV",
+      "prefix": "${GX_CONDA_ROOT}/gx-opendde2",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {
+        "torch": "==2.6.0+cu124",
+        "opendde": "==2.0.0",
+        "biotite": "==1.6.0",
+        "rdkit": ">=2025.9.6",
+        "gemmi": ">=0.7.0",
+        "gx-bio-entity": ">=1.0.0"
+      },
+      "families": [
+        "antibody_design"
+      ],
+      "limitations": "Isolated SSD Python 3.12 GPU environment for Aureka OpenDDE-v2 1B all-atom biomolecular foundation model (opendde_v2_co.pt backbone design & opendde_v2.pt co-folding, CUDA 12.4 compatible PyTorch 2.6.0+cu124, offline single-sequence/MSA-free mode)."
     }
   ]
 }

@@ -218,7 +218,7 @@
   },
   "cpu": {
     "max_quota_fraction": 0.5,
-    "max_pool_workers": 8
+    "max_pool_workers": null
   },
   "network": {
     "all_outbound_via_clash": true,

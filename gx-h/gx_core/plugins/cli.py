@@ -49,6 +49,14 @@ def add_commands(commands: argparse._SubParsersAction) -> None:
         action="store_true",
         help="Regenerate and atomically write config/static_catalog_index.json after invariants pass",
     )
+    verify_cat.add_argument(
+        "--expect-default-method",
+        action="append",
+        dest="expected_default_methods",
+        default=None,
+        metavar="CAP@VER",
+        help="Require the named capability@version to be active and default-site selectable",
+    )
     comp = actions.add_parser("compile", help="Compile a pure-AST GX_METHOD_SPEC source into a native plugin package")
     comp.add_argument("source", type=Path, help="Python file containing one top-level GX_METHOD_SPEC literal")
     comp.add_argument("--out", required=True, type=Path, help="New or empty output package directory")
@@ -276,6 +284,7 @@ def _publish_index_locked(
     prior_catalog_bytes: bytes | None,
     prior_index_bytes: bytes | None,
     created_package_path: Path | None = None,
+    expected_default_methods=None,
 ) -> dict:
     """Verify release catalog, rewrite static_catalog_index.json, and read back under an active `_catalog_writer`.
 
@@ -311,6 +320,7 @@ def _publish_index_locked(
         report = catalog_invariants.release_catalog_report(
             config_dir=config_dir,
             install_root=install_root,
+            expected_default_methods=expected_default_methods,
             return_registry=True,
         )
         reg_all = report.pop("_registry", None)
@@ -327,6 +337,7 @@ def _publish_index_locked(
         readback = catalog_invariants.release_catalog_report(
             config_dir=config_dir,
             install_root=install_root,
+            expected_default_methods=expected_default_methods,
         )
         if not readback["ok"]:
             return _fail(list(readback["problems"]))
@@ -463,6 +474,7 @@ def run(args):
     elif args.action == "verify-catalog":
         from . import catalog_invariants, static_catalog_index
         write_idx = bool(getattr(args, "write_index", False))
+        expected_defaults = getattr(args, "expected_default_methods", None)
         if write_idx:
             idx_path = static_catalog_index.index_path(config.CONFIG_DIR)
             with _catalog_writer(catalog):
@@ -475,6 +487,7 @@ def run(args):
                     catalog_path=catalog,
                     prior_catalog_bytes=prior_catalog_bytes,
                     prior_index_bytes=prior_index_bytes,
+                    expected_default_methods=expected_defaults,
                 )
             checked = dict(pub.pop("checked", None) or {})
             advisories = pub.pop("advisories", None)
@@ -493,6 +506,7 @@ def run(args):
             result = catalog_invariants.release_catalog_report(
                 config_dir=config.CONFIG_DIR,
                 install_root=root,
+                expected_default_methods=expected_defaults,
                 return_registry=False,
             )
         failed = not result["ok"]

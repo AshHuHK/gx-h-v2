@@ -13,6 +13,7 @@ class Phase14Batch2cTests(unittest.TestCase):
         self.assertTrue(rep["ok"], rep["problems"])
         vis = rep["checked"]["default_site_visibility"]
         self.assertGreater(vis["default_selectable_count"], 100)
+        self.assertGreater(vis["auto_enforced_default_count"], 100)
         self.assertIsInstance(vis["site_restricted"], list)
         self.assertIsInstance(vis["explicit_only_not_in_release_collection"], list)
 
@@ -37,6 +38,37 @@ class Phase14Batch2cTests(unittest.TestCase):
         missing = catalog_invariants.release_catalog_report(expected_default_methods=["nonexistent-cap@99"])
         self.assertFalse(missing["ok"])
         self.assertTrue(any("not an active capability" in p for p in missing["problems"]), missing["problems"])
+
+    def test_auto_publish_time_enforcement_catches_dropped_collection_without_explicit_list(self):
+        """3C: real verify-catalog path (expected_default_methods=None) fails closed when a routed/labeled method is omitted."""
+        import json
+        import shutil
+        import tempfile
+        from pathlib import Path
+        from gx_core import config
+
+        tmp_cfg = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for fname in ("workflow_packages.json", "version_routing.json", "science_site_access.json"):
+            shutil.copy2(config.CONFIG_DIR / fname, tmp_cfg / fname)
+
+        # Sanity: unmodified copy passes with expected_default_methods=None
+        clean = catalog_invariants.release_catalog_report(config_dir=tmp_cfg)
+        self.assertTrue(clean["ok"], clean["problems"])
+
+        # Drop bindcraft2-binder-design@1 from research_method_collections -> MUST fail closed automatically!
+        wp_path = tmp_cfg / "workflow_packages.json"
+        wp = json.loads(wp_path.read_text(encoding="utf-8"))
+        for col_provs in (wp.get("research_method_collections") or {}).values():
+            if isinstance(col_provs, dict):
+                col_provs.pop("org.gx.model-bindcraft2@1.0.0", None)
+        wp_path.write_text(json.dumps(wp, indent=2) + "\n", encoding="utf-8")
+
+        broken = catalog_invariants.release_catalog_report(config_dir=tmp_cfg)
+        self.assertFalse(broken["ok"])
+        self.assertTrue(
+            any("bindcraft2-binder-design@1" in p and "explicit_only" in p for p in broken["problems"]),
+            broken["problems"],
+        )
 
     def test_collection_count_does_not_bias_tied_catalog_ranking(self):
         import tempfile

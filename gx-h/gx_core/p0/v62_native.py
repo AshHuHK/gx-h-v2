@@ -45,6 +45,27 @@ def evidence_tool(name, version):
             schema["properties"]["scope"]["description"] = (
                 "With a predicted method, omit or pass {{material_scope}} to bind common acquisition scope of "
                 "prediction.data_refs (keep details in statement/limitations). Supply explicitly otherwise.")
+        if name == REPORT:
+            spec = deepcopy(spec)
+            spec["inputSchema"]["properties"]["actionable_comment"] = {
+                "type": "object",
+                "description": "Optional structured Verifier closeout-audit narrowing comment (sentence, source_ref, narrowed_wording).",
+                "required": ["sentence", "source_ref", "narrowed_wording"],
+                "properties": {
+                    "sentence": {"type": "string", "minLength": 1},
+                    "source_ref": {"type": "string", "minLength": 1},
+                    "narrowed_wording": {"type": "string", "minLength": 1},
+                    "ec4_suggestion": {
+                        "type": "object",
+                        "properties": {
+                            "changes_ranking_or_next_decision": {"type": "boolean"},
+                            "rationale": {"type": "string", "minLength": 1},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                "additionalProperties": False,
+            }
         return spec
     spec = contracts.native_goal_tool_spec(name)
     spec = deepcopy(spec)

@@ -3139,20 +3139,17 @@ def assess_audit_coverage(
             "commented": commented,
         }
     queued_text = _queued_draft_text(conn, run_id, audit_id)
+    has_displayed = isinstance(displayed_text, str) and bool(displayed_text.strip())
     text_matches = (
         queued_text is not None
-        and displayed_text is not None
+        and has_displayed
         and conclusion_content_digest(queued_text) == conclusion_content_digest(displayed_text)
     )
-    version_matches = (
-        current_draft_version is not None
-        and str(row["draft_version"] or "") == str(current_draft_version)
-    )
-    if not (text_matches or version_matches):
+    if not text_matches:
         return {
             "status": "uncovered",
             "covered": False,
-            "reason": "conclusion_text_changed",
+            "reason": "missing_conclusion_text" if not has_displayed else "conclusion_text_changed",
             "audit_id": audit_id,
             "audit_status": audit_status,
             "commented": commented,
@@ -3160,7 +3157,7 @@ def assess_audit_coverage(
     return {
         "status": "covered",
         "covered": True,
-        "reason": "audited_content_and_evidence_match" if text_matches else "audited_version_and_evidence_match",
+        "reason": "audited_content_and_evidence_match",
         "audit_id": audit_id,
         "audit_status": audit_status,
         "commented": commented,
@@ -3444,7 +3441,7 @@ def consume_for_closeout(
             elif coverage["reason"] == "evidence_table_digest_changed":
                 bypass_reason = "evidence_table_digest_changed_zero_wait"
             else:
-                bypass_reason = "draft_version_changed_zero_wait"
+                bypass_reason = "conclusion_text_changed_zero_wait"
         else:
             raw_c = row["actionable_comment_json"]
             adopted_comment = json.loads(raw_c) if raw_c else None

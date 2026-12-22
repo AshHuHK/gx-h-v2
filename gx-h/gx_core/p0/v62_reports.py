@@ -24,7 +24,7 @@ def _strings(items):
 
 def _validate(payload, *, current=False):
     extra = {"gap_criteria", "metric_refs", "qualitative_notes"} if current else {"gap_criteria"}
-    extra.add("pi_dispositions")
+    extra.update(("pi_dispositions", "actionable_comment"))
     if not isinstance(payload, dict) or not _FIELDS <= set(payload) <= _FIELDS | extra:
         raise SchemaInvalid("Supply report content, status, artifact references and an operation key")
     if (not isinstance(payload["operation_key"], str) or not payload["operation_key"].strip()
@@ -34,6 +34,14 @@ def _validate(payload, *, current=False):
         raise SchemaInvalid("Report references, gaps and next steps must be lists of nonempty strings")
     if "pi_dispositions" in payload and not isinstance(payload["pi_dispositions"], list):
         raise SchemaInvalid("Supply PI dispositions as a list")
+    if "actionable_comment" in payload and payload["actionable_comment"] is not None:
+        from . import evidence_audit_closeout
+        if (not isinstance(payload["actionable_comment"], dict)
+                or evidence_audit_closeout.validate_verifier_comment(payload["actionable_comment"]) is None):
+            raise SchemaInvalid(
+                "actionable_comment must provide nonempty sentence, source_ref, and narrowed_wording",
+                details={"field": "actionable_comment"},
+            )
     selectors, notes = payload.get("metric_refs", []), payload.get("qualitative_notes", [])
     if not isinstance(notes, list) or not isinstance(selectors, list) or any(
             not isinstance(item, dict) or set(item) != {"artifact_ref", "metric_id"} or
@@ -257,6 +265,11 @@ def _stage(conn, module, task, identity, payload, evidence, restricted_reads, *,
             bundle["query_records"] = query_records
     if payload.get("pi_dispositions"):
         bundle["pi_dispositions"] = payload["pi_dispositions"]
+    if payload.get("actionable_comment") is not None:
+        from . import evidence_audit_closeout
+        validated_comment = evidence_audit_closeout.validate_verifier_comment(payload["actionable_comment"])
+        if validated_comment is not None:
+            bundle["actionable_comment"] = validated_comment
     if "gap_criteria" in payload:
         from . import v621_gaps
         bundle.update(v621_gaps.register(conn, module, payload, checked))

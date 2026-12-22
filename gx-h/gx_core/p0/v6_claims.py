@@ -424,11 +424,18 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
         payload = {**payload, 'hypothesis_refs': canonical_hrefs}
     brief = json.loads(task['snapshot_json'])
     sources = [_ground(conn, run_id, ref, brief.get('observations', []), task) for ref in payload['evidence_refs']]
-    try:
-        check_receipt = evidence_grade(conn, task, payload, binding=binding) if explicit_grade else None
-    except (SchemaInvalid, ScopeDenied) as exc:
-        explain(exc, 'claim_grade', 'evidence_check')
-        raise
+    check_receipt = check_note = None
+    if explicit_grade:
+        try:
+            check_receipt = evidence_grade(conn, task, payload, binding=binding)
+        except (SchemaInvalid, ScopeDenied) as exc:
+            req_grade = (payload.get('evidence_check') or {}).get('grade') if isinstance(payload.get('evidence_check'), dict) else None
+            if (isinstance(exc, SchemaInvalid) and payload.get('level') in ('open', 'insufficient')
+                    and req_grade in ('model_executed', 'model_evaluation_checked', 'delivery_completed')):
+                check_note = {'requested_grade': req_grade, 'status': 'UNVERIFIED_DRAFT_ANNOTATION', 'reason': str(exc)}
+            else:
+                explain(exc, 'claim_grade', 'evidence_check')
+                raise
     enriched = v62_maturity.enrolled(conn, run_id)
     pins = method_pin = scope_feedback = None
     if 'prediction' in payload:
@@ -563,6 +570,8 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
                  claim=payload, sources=sources)
     if check_receipt is not None:
         draft['evidence_grade_receipt'] = check_receipt
+    elif check_note is not None:
+        draft['evidence_grade_note'] = check_note
     if metrics or any(payload[key] != value for key, value in rendered.items()):
         draft['rendered_claim_fields'] = rendered
         draft['metrics'] = metrics
@@ -601,6 +610,9 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
         if exploratory_ground:
             answer['formal_grounding'] = 'ungrounded_exploratory'
             answer['evidence_note'] = EXPLORATORY_EVIDENCE_NOTE
+        if check_note is not None:
+            answer['evidence_grade_status'] = 'unverified_draft_annotation'
+            answer['evidence_grade_note'] = check_note
         store.complete_idempotent(conn, key, answer)
     return answer
 

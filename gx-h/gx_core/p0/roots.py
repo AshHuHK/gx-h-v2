@@ -2745,6 +2745,11 @@ class Roots:
             )
             out.update(code=exc.code, **{k: exc.details[k] for k in budget_keys if k in exc.details})
             out.setdefault("reason", "insufficient_delegation_budget")
+            obs_details = dict(observation.get("details") or {})
+            obs_details.setdefault("reason", out["reason"])
+            if "field" in out:
+                obs_details.setdefault("field", out["field"])
+            observation["details"] = obs_details
         if (isinstance(exc, GxError) and tool in v6_native.REVISION_TOOLS
                 and v621_policy.science_execution(self.conn, self.run_id)):
             status = exc.code
@@ -2807,6 +2812,7 @@ class Roots:
                 "options",
                 "choices",
                 "missing_fields",
+                "allowed_keys",
             )
             out.update(code=exc.code, **{key: exc.details[key] for key in safe_keys if key in exc.details})
             if exc.details.get("reason") in ("verifying_native_child", "originating_task_ended") and "retryable" in exc.details:
@@ -2973,7 +2979,16 @@ class Roots:
         spec = v62_native.query_tool(v6_native.brief(parent))
         props = {k: v for k, v in spec["inputSchema"]["properties"].items() if k not in denied_args}
         if failures := schema.validate(args, {**spec["inputSchema"], "properties": props}):
-            raise SchemaInvalid("Invalid arguments to gx_query_catalog: " + ", ".join(failures))
+            allowed = sorted(props.keys())
+            unknown = sorted(args.keys() - set(allowed)) if isinstance(args, dict) else []
+            raise SchemaInvalid(
+                "Invalid arguments to gx_query_catalog: " + ", ".join(failures),
+                details={
+                    "reason": "invalid_parameter",
+                    "allowed_keys": allowed,
+                    **({"field": unknown[0], "unknown_keys": unknown} if unknown else {}),
+                },
+            )
         opted_in = self.conn.execute("SELECT json_extract(inputs_json,'$.inputs.discovery_policy') FROM runs WHERE run_id=?", (self.run_id,)).fetchone()
         if opted_in and opted_in[0] == catalog_survey.POLICY:
             catalog_index.prewarm_for_query(self.conn, self.run_id, args)

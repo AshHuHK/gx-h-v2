@@ -109,10 +109,27 @@ def open_child(
                 },
             )
     requested = {k: v + promises[k] + earmarked[k] for k, v in allocation.items() if v}
+
+    def _classify(exc, default_kind):
+        details = dict(exc.details or {})
+        details.setdefault("budget_ref", parent)
+        details.setdefault("field", "sub_budget")
+        if details.get("reason") not in ("insufficient_delegation_budget", "insufficient_delegation_parallel_slots"):
+            if "reason" in details:
+                details.setdefault("source_reason", details["reason"])
+            details["reason"] = "insufficient_delegation_budget"
+        details.setdefault("shortfall_kind", default_kind)
+        if "shortfalls" not in details and "key" in details:
+            details["shortfalls"] = [{k: details[k] for k in ("key", "requested", "available", "short_by", "limit", "spent", "reserved") if k in details}]
+        return BudgetExceeded(str(exc), details=details)
+
     for error in budgets._project_reservation_errors(conn, parent, requested):
-        raise error
-    return budgets.open_child(conn, parent_ref=parent, subject_kind="research_module",
-                              subject_id=instance_id, limits=allocation, actor=actor)["budget_ref"]
+        raise _classify(error, "project_limit")
+    try:
+        return budgets.open_child(conn, parent_ref=parent, subject_kind="research_module",
+                                  subject_id=instance_id, limits=allocation, actor=actor)["budget_ref"]
+    except BudgetExceeded as exc:
+        raise _classify(exc, "available_headroom") from exc
 
 
 def _branch_promises(conn, run_id):

@@ -1342,9 +1342,14 @@ def verify_staged_job_outputs(
         sp = cohort_doc.get("scoring_protocol")
         if isinstance(sp, Mapping) and isinstance(sp.get("chain_mapping"), Mapping):
             sp_cm = sp["chain_mapping"]
+            raw_targets = sp_cm.get("receptor_chains") or sp_cm.get("target_chains") or sp_cm.get("target")
+            target_list = [raw_targets] if isinstance(raw_targets, str) else list(raw_targets or ())
+            raw_binders = sp_cm.get("binder_chains") or sp_cm.get("binder")
+            binder_list = [raw_binders] if isinstance(raw_binders, str) else list(raw_binders or ())
             chain_mapping = {
-                "receptor_chains": [sp_cm["target"]] if sp_cm.get("target") else [],
-                "binder_chain": sp_cm.get("binder"),
+                "receptor_chains": target_list,
+                "binder_chains": binder_list,
+                **({"binder_chain": binder_list[0]} if len(binder_list) == 1 else {}),
             }
 
     boltz_preflight = layer2.get("boltz_preflight") if isinstance(layer2.get("boltz_preflight"), Mapping) else None

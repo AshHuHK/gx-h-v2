@@ -991,6 +991,7 @@ def _parallel_slot_error(open_count, max_parallel, *, caller_scope="run"):
         msg,
         details={
             "reason": "insufficient_delegation_parallel_slots",
+            "shortfall_kind": "parallel_slots",
             "open_modules": open_count,
             "max_parallel": max_parallel,
             "caller_scope": caller_scope,
@@ -1387,12 +1388,20 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
             reserve_key = "reserved_for_parent_closeout" if is_l2 else "reserved_for_lead_closeout"
             owner_label = "parent module" if is_l2 else "Run"
             lead_label = "parent sub-Lead" if is_l2 else "Run Lead"
+            shortfalls = [
+                {"key": k, "requested": 1, "available": av, reserve_key: res, "usable_for_child": max(0, av - res)}
+                for k, av, res in (("api_calls", avail_api, reserve_api), ("worker_tasks", avail_tasks, reserve_tasks))
+                if av - res < 1
+            ]
             raise BudgetExceeded(
                 f"Insufficient unallocated {owner_label} budget to open a working delegated module while preserving "
                 f"{lead_label} closeout headroom (available api_calls={avail_api}, reserve={reserve_api}; "
                 f"available worker_tasks={avail_tasks}, reserve={reserve_tasks}).",
                 details={
                     "reason": "insufficient_delegation_budget",
+                    "field": "sub_budget",
+                    "shortfall_kind": "closeout_reserve",
+                    "shortfalls": shortfalls,
                     "budget_ref": parent_ref,
                     "available": {"api_calls": avail_api, "worker_tasks": avail_tasks},
                     reserve_key: {"api_calls": reserve_api, "worker_tasks": reserve_tasks},

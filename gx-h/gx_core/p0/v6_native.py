@@ -1307,7 +1307,13 @@ def _call(roots, p, original=None):
             spec = contracts.native_goal_tool_spec(tool)
         failures = schema.validate(args, spec["inputSchema"])
         if failures:
-            details = {"category": "module_report_structure"} if tool == v62_native.REPORT else {}
+            allowed = sorted((spec["inputSchema"].get("properties") or {}).keys())
+            unknown = sorted(args.keys() - set(allowed)) if isinstance(args, dict) else []
+            details = {"category": "module_report_structure"} if tool == v62_native.REPORT else {
+                "reason": "invalid_parameter",
+                "allowed_keys": allowed,
+                **({"field": unknown[0], "unknown_keys": unknown} if unknown else {}),
+            }
             msg = "Invalid arguments to " + tool + ": " + ", ".join(failures)
             if tool in (v62_native.OPEN, v62_native.REPORT):
                 from . import fault_triage

@@ -729,15 +729,25 @@ def resolve_chain_roles(structure, *, receptor_chains=(), binder_chains=(), chai
     if isinstance(named_receptors, str):
         named_receptors = (named_receptors,)
     mapped_ligand = mapping.get("binder_chain") or mapping.get("ligand_chain")
+    mapped_binders = mapping.get("binder_chains") or ()
+    if isinstance(mapped_binders, str):
+        mapped_binders = (mapped_binders,)
+    else:
+        mapped_binders = tuple(mapped_binders)
+    if not mapped_ligand and len(mapped_binders) == 1:
+        mapped_ligand = mapped_binders[0]
+    mapped_all_binders = tuple(dict.fromkeys((*(mapped_binders), *([mapped_ligand] if mapped_ligand else ()))))
     translated_receptors = tuple(target_chain_map.get(name, name) for name in receptor_chains)
-    if named_receptors and (target_chain_map or (mapped_ligand and mapped_ligand in receptor_chains and mapped_ligand not in named_receptors)):
-        receptor_names = tuple(dict.fromkeys((*named_receptors, *(n for n in translated_receptors if n != mapped_ligand))))
+    if named_receptors and (target_chain_map or any(b in receptor_chains and b not in named_receptors for b in mapped_all_binders)):
+        receptor_names = tuple(dict.fromkeys((*named_receptors, *(n for n in translated_receptors if n not in mapped_all_binders))))
     else:
         receptor_names = tuple(dict.fromkeys((*named_receptors, *translated_receptors)))
     receptors = tuple(dict.fromkeys(c.chain_id for name in receptor_names if (c := structure.chain(name))))
     binders, _ = structure.declared_chains(binder_chains)
     if requested_binder:
         design_names = (requested_binder,)
+    elif mapped_binders and not binder_chains:
+        design_names = mapped_binders
     elif mapped_ligand and (not binder_chains or
                             ((c := structure.chain(mapped_ligand)) and c.chain_id in binders)):
         design_names = (mapped_ligand,)

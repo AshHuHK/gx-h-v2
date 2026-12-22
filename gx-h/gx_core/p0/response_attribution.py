@@ -76,7 +76,7 @@ _DECLARED_TOP_FIELDS = frozenset({
     "decision", "mode", "reconsider_when", "module_id", "module_version", "question", "expected_output",
     "input_refs", "operation_key", "branch", "ref", "offset", "endpoint_offset", "endpoint_view",
     "source_ref", "segment_id", "max_segments", "start", "query", "kind", "reference", "view", "json_pointer",
-    "slice_steps", "limit", "title", "nodes", "inputs",
+    "category", "required_outputs", "slice_steps", "limit", "title", "nodes", "inputs",
     "recipe", "recipe_id", "version", "digest", "prefix", "units", "id_alignment", "missing_values",
     "statement", "scope", "criteria", "limitations", "rationale", "level", "evidence_refs", "hypothesis_refs",
     "hypothesis_ref", "previous_claim_ref", "prediction", "evidence_check", "chain_pairs",
@@ -109,29 +109,51 @@ _DECLARED_DECISION_FIELDS = frozenset({
 })
 
 
-_PYTHON_TRANSFORM_FIELDS_CACHE = None
+_TOOL_FIELDS_CACHE = {}
+
+
+def _tool_declared_fields(tool):
+    """Derive public argument keys directly from each tool's declared schema (zero manual drift)."""
+    if not isinstance(tool, str) or not tool:
+        return None
+    if tool in _TOOL_FIELDS_CACHE:
+        return _TOOL_FIELDS_CACHE[tool]
+    fields = None
+    if tool == "gx_python_transform":
+        from . import python_transform
+        props = python_transform.tool_spec(allow_reuse=True, allow_draft_ref=True)["inputSchema"].get("properties") or {}
+        fields = frozenset(props.keys())
+    elif tool == "gx_query_catalog":
+        from . import harness_policy, pi_method_scope, v62_native
+        brief = {
+            "scope": "run", "catalog_discovery": True, "harness_policy": harness_policy.VERSION,
+            "pi_method_scope": {"policy": pi_method_scope.POLICY_WORKING_PLAN}, "pi_quantity_scope": True,
+        }
+        props = v62_native.query_tool(brief)["inputSchema"].get("properties") or {}
+        fields = frozenset(props.keys()) | {"category", "required_outputs"}
+    elif tool == "gx_open_module":
+        from . import harness_policy, v62_native
+        brief = {"harness_policy": harness_policy.VERSION, "explicit_module_calls": True, "ad_hoc_delegation": True}
+        props = v62_native.open_tool(brief)["inputSchema"].get("properties") or {}
+        fields = frozenset(props.keys()) | {"seat_category"}
+    _TOOL_FIELDS_CACHE[tool] = fields
+    return fields
 
 
 def _python_transform_fields():
-    """Derive gx_python_transform public argument keys directly from its execution tool_spec."""
-    global _PYTHON_TRANSFORM_FIELDS_CACHE
-    if _PYTHON_TRANSFORM_FIELDS_CACHE is None:
-        from . import python_transform
-        props = python_transform.tool_spec(allow_reuse=True, allow_draft_ref=True)["inputSchema"].get("properties") or {}
-        _PYTHON_TRANSFORM_FIELDS_CACHE = frozenset(props.keys())
-    return _PYTHON_TRANSFORM_FIELDS_CACHE
+    return _tool_declared_fields("gx_python_transform")
 
 
 def fold_public_field(raw, *, allowed_subkeys=None, tool=None):
     """Project a field path into the public contract vocabulary without leaking unknown caller keys."""
     if not isinstance(raw, str) or not raw:
         return None
-    if tool == "gx_python_transform":
-        xform_fields = _python_transform_fields()
-        if raw in xform_fields:
+    tool_fields = _tool_declared_fields(tool)
+    if tool_fields:
+        if raw in tool_fields:
             return raw
         head = raw.split(".", 1)[0]
-        if head in xform_fields:
+        if head in tool_fields:
             return head
     if _FIELD.fullmatch(raw):
         return raw
@@ -195,9 +217,10 @@ def _rejected_shape(arguments, *, tool=None):
     """Zero-raw-value structural shape of rejected arguments (bounded <=256B, <=8 declared fields)."""
     if not isinstance(arguments, dict):
         return {"root": _type_tag(arguments)}
-    if tool == "gx_python_transform":
+    tool_fields = _tool_declared_fields(tool)
+    if tool_fields is not None:
         target = arguments
-        declared = _python_transform_fields()
+        declared = tool_fields
     else:
         target = arguments.get("decision") if set(arguments) == {"decision"} and isinstance(arguments.get("decision"), dict) else arguments
         declared = _DECLARED_DECISION_FIELDS if target is not arguments else _DECLARED_TOP_FIELDS

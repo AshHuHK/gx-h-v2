@@ -419,7 +419,7 @@ def page(report, *, regions=None):
             lines.append("")
 
     v2_display = result.get("export_policy") == "gx.report_export/2"
-    def present_reference(r):
+    def present_reference(r, *, event_seqs=None):
         location = json.dumps(r.range_spec, sort_keys=True, ensure_ascii=False)
         if (
             v2_display
@@ -439,12 +439,37 @@ def page(report, *, regions=None):
             label = tr("Delivered range", "已送达原件范围")
         span = f" · bytes [{r.original_bytes[0]},{r.original_bytes[1]})" if r.original_bytes else ""
         partial = tr(" · partial passage", " · 段落节选") if r.complete_paragraph is False else ""
+        seqs = list(dict.fromkeys(event_seqs or (r.event_seq,)))
+        ev_label = (f"{tr('events', '事件')} {', '.join(str(s) for s in seqs)}" if len(seqs) > 1
+                    else f"{tr('event', '事件')} {seqs[0]}")
         return [f"{label} [{r.source_ref} · {r.locator}]{partial}", *([r.quote] if r.quote is not None else []),
                 f"SHA-256 {r.source_sha256} · {r.status} · {r.reason_code} · {r.reader_seat} → {r.recipient_seat}",
-                f"{r.parser_version or ''} · {location}{span} · {tr('event', '事件')} {r.event_seq}", ""]
+                f"{r.parser_version or ''} · {location}{span} · {ev_label}", ""]
+    def _handoff_fold_key(r):
+        if r.delivery_kind == "SUMMARY" and r.parser_version == "gx.handoff.message/2" and r.quote is None:
+            return (r.source_ref, r.source_sha256, r.locator, r.status, r.reason_code,
+                    r.reader_seat, r.recipient_seat, r.parser_version,
+                    json.dumps(r.range_spec, sort_keys=True, ensure_ascii=False))
+        return None
     def references(eligible):
+        groups = {}
         for i, source in enumerate(sections.references):
-            if (source.status == "ELIGIBLE") == eligible:
+            if (source.status == "ELIGIBLE") == eligible and (key := _handoff_fold_key(source)) is not None:
+                groups.setdefault(key, []).append(i)
+        done = set()
+        for i, source in enumerate(sections.references):
+            if (source.status == "ELIGIBLE") != eligible or i in done:
+                continue
+            key = _handoff_fold_key(source)
+            grp = groups.get(key) if key is not None else None
+            if grp and len(grp) > 1:
+                first = len(lines)
+                lines.extend(present_reference(source, event_seqs=[sections.references[j].event_seq for j in grp]))
+                span = (first, len(lines))
+                for j in grp:
+                    bounds[f"reference.{j}"] = span
+                    done.add(j)
+            else:
                 with section(f"reference.{i}"):
                     lines.extend(present_reference(source))
 
@@ -479,8 +504,28 @@ def page(report, *, regions=None):
     if not view.quarantined_interpretation:
         lead_interpretation()
     with section("summaries"):
+        sum_groups = {}
         for i, source in enumerate(sections.references):
-            if source.summary:
+            if source.summary and source.parser_version == "gx.handoff.message/2":
+                sum_groups.setdefault((source.reader_seat, source.summary), []).append(i)
+        done_sum = set()
+        for i, source in enumerate(sections.references):
+            if not source.summary or i in done_sum:
+                continue
+            grp = sum_groups.get((source.reader_seat, source.summary)) if source.parser_version == "gx.handoff.message/2" else None
+            if grp and len(grp) > 1:
+                refs = list(dict.fromkeys(sections.references[j].source_ref for j in grp))
+                seqs = list(dict.fromkeys(str(sections.references[j].event_seq) for j in grp))
+                first = len(lines)
+                lines.extend([
+                    f"{tr('Delivered summary', '已送达摘要')} · {source.reader_seat} · {', '.join(refs)} · {tr('events', '事件')} {', '.join(seqs)}",
+                    source.summary, "",
+                ])
+                span = (first, len(lines))
+                for j in grp:
+                    bounds[f"summary.{j}"] = span
+                    done_sum.add(j)
+            else:
                 with section(f"summary.{i}"):
                     lines.extend([f"{tr('Delivered summary', '已送达摘要')} · {source.reader_seat} · {source.source_ref}",
                                   source.summary, ""])

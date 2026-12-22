@@ -458,11 +458,18 @@ def verify_export(view: ReportView, result_file: Path, report_file: Path, *, reg
         return page[start:end]
 
     def ordered(keys, parent=None):
-        cursor, stop = interval(parent) if parent else (0, len(page))
+        parent_start, stop = interval(parent) if parent else (0, len(page))
+        cursor = parent_start
+        seen = set()
         for key in keys:
             start, end = interval(key)
+            if (start, end) in seen:
+                if not parent_start <= start <= end <= stop:
+                    raise ValueError(f"Out of order ReportView section {key} in {parent or report_file.name}")
+                continue
             if not cursor <= start <= end <= stop:
                 raise ValueError(f"Out of order ReportView section {key} in {parent or report_file.name}")
+            seen.add((start, end))
             cursor = end
 
     evidence = ("summaries", "diagnostic", "measurements")

@@ -517,6 +517,120 @@ class Phase14Batch1cMeteringTests(unittest.TestCase):
         ).fetchone()[0]
         self.assertEqual(outcome, "failed")
 
+    def test_14_one_response_live_suppressed_turn_null_total_tokens_and_continuation(self):
+        """Live cycpep v2 seq=18->19->20 pattern: 1-response suppressed turn emits NO thread/tokenUsage/updated."""
+        self._set_budget_limit(20_000_000, api_calls=8)
+        # Turn A (seq=18 shape): 2 responses (102527 + 103085 = 205612), cumulative only updated after resp1 (102527)
+        tA = self._live_suppressed_terminal_turn("rA", "c_tA", [("a1", 102527), ("a2", 103085)], 102527)
+        rowA = self.fx.db.execute("SELECT * FROM p0_meter_native_turns WHERE thread_id='root' AND turn_id=?", (tA,)).fetchone()
+        self.assertEqual(rowA["confidence"], "PROVIDER_CONFIRMED")
+        self.assertEqual(metering.turn_root_endpoint(self.fx.db, rowA), 205612)
+
+        # Turn B (seq=19 shape): 1 single response (119714) that immediately calls gx_decide_revision -> NO thread/tokenUsage/updated!
+        f = self.fx
+        tB = f.delivery.deliver("root", "cancel extras", event_id="rB")["turn_id"]
+        f.delivery.observe("turn/started", {"threadId": "root", "turn": {"id": tB}})
+        f.delivery.observe("rawResponseItem/completed", {
+            "threadId": "root", "turnId": tB,
+            "item": {"type": "function_call", "namespace": "gx", "name": "gx_decide_revision", "call_id": "c_tB"},
+        })
+        f.raw(tB, "b1", 119714)
+        f.db.execute(
+            "INSERT OR REPLACE INTO p0_root_terminals(thread_id,turn_id,call_id,reason,recorded_at) "
+            "VALUES('root',?,?,'GX_ACCEPTED','2026-12-22T00:00:00Z')",
+            (tB, "c_tB"),
+        )
+        f.delivery.record_live_suppressed_terminal("root", tB, "c_tB")
+        cancel_b = {
+            "type": "dynamicToolCall", "id": "c_tB", "namespace": "gx",
+            "tool": "gx_decide_revision", "status": "failed", "success": False, "contentItems": [],
+        }
+        f.delivery.observe_descendant("item/completed", {"threadId": "root", "turnId": tB, "item": cancel_b})
+        f.delivery.observe("item/completed", {"threadId": "root", "turnId": tB, "item": cancel_b})
+        f.peer.turns[-1]["status"] = "interrupted"
+        f.delivery.observe("turn/completed", {"threadId": "root", "turn": f.peer.turns[-1]})
+
+        rowB = f.db.execute("SELECT * FROM p0_meter_native_turns WHERE thread_id='root' AND turn_id=?", (tB,)).fetchone()
+        self.assertEqual(rowB["prior_tokens"], 205612)
+        self.assertIsNone(rowB["total_tokens"])
+        self.assertEqual(rowB["budget_status"], "SETTLED")
+        self.assertEqual(rowB["confidence"], "PROVIDER_CONFIRMED")
+        self.assertEqual(rowB["settled_tokens"], 119714)
+        self.assertEqual(metering.turn_root_endpoint(f.db, rowB), 325326)
+
+        # Late out-of-range observe() checks on Turn B: < prior OR > E_B MUST flag anomaly; == E_B catches up cleanly
+        metering.observe(f.db, f.run, "root", "root", tB, 200000)
+        self.assertEqual(
+            f.db.execute("SELECT anomaly_total FROM p0_meter_threads WHERE thread_id='root'").fetchone()[0],
+            200000,
+        )
+        with store.transaction(f.db):
+            f.db.execute("UPDATE p0_meter_threads SET anomaly_total=NULL, anomaly_at=NULL WHERE thread_id='root'")
+        metering.observe(f.db, f.run, "root", "root", tB, 325327)
+        self.assertEqual(
+            f.db.execute("SELECT anomaly_total FROM p0_meter_threads WHERE thread_id='root'").fetchone()[0],
+            325327,
+        )
+        with store.transaction(f.db):
+            f.db.execute("UPDATE p0_meter_threads SET anomaly_total=NULL, anomaly_at=NULL WHERE thread_id='root'")
+
+        # Turn C (seq=20 shape): 5 responses (720507 total), cumulative updated through resp4 = 325326 + 574836 = 900162
+        tC = self._live_suppressed_terminal_turn(
+            "rC",
+            "c_tC",
+            [("c1", 141814), ("c2", 143100), ("c3", 144767), ("c4", 145155), ("c5", 145671)],
+            900162,
+        )
+        rowC = f.db.execute("SELECT * FROM p0_meter_native_turns WHERE thread_id='root' AND turn_id=?", (tC,)).fetchone()
+        self.assertEqual(rowC["prior_tokens"], 325326)
+        self.assertEqual(rowC["budget_status"], "SETTLED")
+        self.assertEqual(rowC["confidence"], "PROVIDER_CONFIRMED")
+        self.assertEqual(rowC["settled_tokens"], 720507)
+        self.assertEqual(metering.turn_root_endpoint(f.db, rowC), 1045833)
+        self.assertEqual(budgets.state(f.db, f.budget)["spent"]["tokens"], 1045833)
+
+        # Negative check: if thread observed_total > prior, a 1-response total_tokens=None turn MUST fail closed!
+        f2 = fixtures.TurnMeterTests()
+        f2.setUp(); self.addCleanup(f2.doCleanups)
+        clock.reset()
+        with store.transaction(f2.db):
+            f2.db.execute(
+                "INSERT OR IGNORE INTO p0_roots(root_key,thread_id,run_id,cwd,role,model,effort,brief) "
+                "VALUES('rk-f2','root',?,'/rk','planner','m','max','b')",
+                (f2.run,),
+            )
+            f2.db.execute(
+                "UPDATE budgets SET limits_json=? WHERE budget_ref=?",
+                (json.dumps({"api_calls": 5, "tokens": 20_000_000}), f2.budget),
+            )
+        t_bad = f2.delivery.deliver("root", "bad", event_id="rBad")["turn_id"]
+        f2.delivery.observe("turn/started", {"threadId": "root", "turn": {"id": t_bad}})
+        # Inject unseen cumulative usage above prior (0) on p0_meter_threads WITHOUT recording it on this turn
+        metering.observe(f2.db, f2.run, "root", "root", "other-turn", 500)
+        f2.delivery.observe("rawResponseItem/completed", {
+            "threadId": "root", "turnId": t_bad,
+            "item": {"type": "function_call", "namespace": "gx", "name": "gx_decide_revision", "call_id": "c_bad"},
+        })
+        f2.raw(t_bad, "x1", 100)
+        f2.db.execute(
+            "INSERT OR REPLACE INTO p0_root_terminals(thread_id,turn_id,call_id,reason,recorded_at) "
+            "VALUES('root',?,?,'GX_ACCEPTED','2026-12-22T00:00:00Z')",
+            (t_bad, "c_bad"),
+        )
+        f2.delivery.record_live_suppressed_terminal("root", t_bad, "c_bad")
+        cancel_bad = {
+            "type": "dynamicToolCall", "id": "c_bad", "namespace": "gx",
+            "tool": "gx_decide_revision", "status": "failed", "success": False, "contentItems": [],
+        }
+        f2.delivery.observe("item/completed", {"threadId": "root", "turnId": t_bad, "item": cancel_bad})
+        f2.delivery.observe("turn/completed", {"threadId": "root", "turn": {"id": t_bad, "status": "interrupted"}})
+        bad_row = f2.db.execute(
+            "SELECT budget_status, metering_reason FROM p0_meter_native_turns WHERE thread_id='root' AND turn_id=?",
+            (t_bad,),
+        ).fetchone()
+        self.assertEqual(bad_row["budget_status"], "HELD")
+        self.assertEqual(bad_row["metering_reason"], "missing cumulative usage for this turn")
+
 
 if __name__ == "__main__":
     unittest.main()

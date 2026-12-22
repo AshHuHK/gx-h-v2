@@ -142,7 +142,10 @@ def observe(conn, run_id, root, thread, turn, total, *, source="thread/tokenUsag
             expected_end = turn_root_endpoint(conn, sealed_row)
             turn_raw = sealed_row["total_tokens"]
             overshoot = expected_end is not None and total > expected_end
-            turn_regress = turn_raw is not None and total < turn_raw
+            turn_regress = (
+                (turn_raw is not None and total < turn_raw)
+                or (sealed_row["prior_tokens"] is not None and total < sealed_row["prior_tokens"])
+            )
             if overshoot or turn_regress:
                 conn.execute("UPDATE p0_meter_threads SET anomaly_total=?,anomaly_at=? WHERE thread_id=? "
                              "AND anomaly_total IS NOT ?", (total, now, thread, total))
@@ -569,6 +572,37 @@ def _late_funding_delta(conn, row, amount, difference):
     return target - _prior_cost(conn, through, inclusive=True), through["reservation_ref"]
 
 
+def _live_terminal_confirm_ok(conn, thread_id, turn_id, row, prior, live_terminal_call, allow_live_terminal_confirm):
+    """Rule 1: narrow live suppressed-reply terminal-call confirmation.
+
+    Requires live connection-scoped suppressed GX_ACCEPTED FINAL_TOOLS cancellation,
+    interrupted turn, continuous root prefix, and exact prefix alignment of any
+    observed cumulative usage (including cumulative advance 0 when a suppressed turn
+    emits no thread/tokenUsage/updated for itself and thread observed_total <= prior).
+    """
+    if (not allow_live_terminal_confirm or not live_terminal_call
+            or row["terminal_status"] != "interrupted"
+            or prior is None or row["measured_tokens"] is None
+            or not _continuous_turn_prefix(conn, thread_id, row["sequence"])):
+        return False
+    prefix_info = terminal_response_prefix_totals(conn, thread_id, turn_id, live_terminal_call)
+    if prefix_info is None or prefix_info[0] != row["measured_tokens"]:
+        return False
+    if row["total_tokens"] is None:
+        raw_count = conn.execute(
+            "SELECT count(*) FROM p0_meter_responses WHERE thread_id=? AND turn_id=?",
+            (thread_id, turn_id),
+        ).fetchone()[0]
+        if raw_count != 1:
+            return False
+        obs = conn.execute(
+            "SELECT observed_total FROM p0_meter_threads WHERE thread_id=?", (thread_id,)
+        ).fetchone()
+        obs_total = obs["observed_total"] if obs else None
+        return (obs_total is None or obs_total <= prior) and 0 in prefix_info[1]
+    return (row["total_tokens"] - prior) in prefix_info[1]
+
+
 def reconcile_turn(conn, thread_id, turn_id, *, live_terminal_call=None, allow_live_terminal_confirm=True):
     terminal(conn,thread_id,turn_id)
     recover_late_response_cost(conn, thread_id, turn_id)
@@ -601,21 +635,18 @@ def reconcile_turn(conn, thread_id, turn_id, *, live_terminal_call=None, allow_l
     if receipt_conflict(conn, thread_id, turn_id):
         reason = "conflicting provider response identity or usage"
     elif row["total_tokens"] is None:
-        reason = "missing cumulative usage for this turn"
+        if not _live_terminal_confirm_ok(
+            conn, thread_id, turn_id, row, prior, live_terminal_call, allow_live_terminal_confirm
+        ):
+            reason = "missing cumulative usage for this turn"
     elif prior is None:
         reason = "historical turn was admitted without an attributable baseline"
     elif row["measured_tokens"] is None:
         reason = "cumulative usage is awaiting complete matching provider receipts"
     elif row["total_tokens"] - prior != row["measured_tokens"]:
-        # Rule 1 (narrow live suppressed-reply terminal-call confirmation): requires live suppressed
-        # GX_ACCEPTED FINAL_TOOLS cancellation, interrupted turn, exact prefix alignment, and continuous root prefix.
-        live_ok = False
-        if (allow_live_terminal_confirm and live_terminal_call and row["terminal_status"] == "interrupted"
-                and _continuous_turn_prefix(conn, thread_id, row["sequence"])):
-            prefix_info = terminal_response_prefix_totals(conn, thread_id, turn_id, live_terminal_call)
-            if (prefix_info is not None and prefix_info[0] == row["measured_tokens"]
-                    and (row["total_tokens"] - prior) in prefix_info[1]):
-                live_ok = True
+        live_ok = _live_terminal_confirm_ok(
+            conn, thread_id, turn_id, row, prior, live_terminal_call, allow_live_terminal_confirm
+        )
         if not live_ok:
             # Rule 3 safe legacy-unattributed-predecessor checkpoint path (e.g. T1 unknown + T2 live raw=20, total=90):
             # requires unallocated prior provisional turn in the same funding prefix AND non-lagging cumulative

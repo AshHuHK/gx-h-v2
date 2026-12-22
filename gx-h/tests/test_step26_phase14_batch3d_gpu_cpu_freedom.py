@@ -181,11 +181,111 @@ class TestPhase14Batch3dCpuGpuFreedom(unittest.TestCase):
         reading_oom = {"ok": True, "memory_total_mib": 81559, "memory_used_mib": 75000, "memory_free_mib": 6559}
         self.assertEqual(resource_guard.gpu_problem(reading_oom, 65000, pol, shared_budget_mib=24576), "shared_gpu_free_floor")
 
-    def test_05_jobs_tools_gpu_condition_admits_multislot_limits(self):
+    def test_05_jobs_tools_gpu_condition_executes_multislot_limits_and_queue_cap(self):
+        import ast
+        import builtins
+        from gx_core import budgets
+        from gx_core.context import Ctx
         from gx_core.jobs import tools as job_tools
-        self.assertTrue(hasattr(job_tools, "limits_mod"))
-        self.assertEqual(job_tools.limits_mod.gpu_queue_max(), 12)
-        self.assertEqual(job_tools.limits_mod.gpu_max_concurrent(), 3)
+        from gx_core.persistence import store
+
+        # 1) Static undefined-name check across every gx_core/jobs/*.py module (prevents missing imports like limits_mod)
+        jobs_dir = Path(job_tools.__file__).resolve().parent
+        builtin_names = set(dir(builtins)) | {"__file__", "__name__", "__package__", "__doc__", "__spec__"}
+        for py_path in sorted(jobs_dir.glob("*.py")):
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+            defined = set(builtin_names)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    defined.add(node.name)
+                elif isinstance(node, ast.Import):
+                    for a in node.names:
+                        defined.add((a.asname or a.name).split(".")[0])
+                elif isinstance(node, ast.ImportFrom):
+                    for a in node.names:
+                        defined.add(a.asname or a.name)
+                elif isinstance(node, ast.arg):
+                    defined.add(node.arg)
+                elif isinstance(node, ast.ExceptHandler) and node.name:
+                    defined.add(node.name)
+                elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                    defined.add(node.id)
+            missing = sorted({
+                node.id for node in ast.walk(tree)
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id not in defined
+            })
+            self.assertEqual(missing, [], f"Undefined names in {py_path.name}: {missing}")
+
+        # 2) Direct execution of gpu_job_within_limits() against a real SQLite store + JobService + budget hold
+        from gx_core.context import Principal
+        from gx_core.persistence import records
+        from gx_core.registry import Subject as RegSubject
+
+        td = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        conn = store.open_store(td / "gx.db")
+        self.addCleanup(conn.close)
+        ctx = Ctx(conn=conn, principal=Principal(subject="test-actor", scope="operator"), tool="tests")
+        budget_ref = budgets.create_root(conn, run_id=None, actor="test")
+        with store.transaction(conn) as tx:
+            run_id = records.create_run(tx, objective="Test GPU approval", project_ref="test-proj", actor="test", budget_ref=budget_ref)
+        res_ref = budgets.reserve(
+            conn,
+            budget_ref=budget_ref,
+            subject_kind="job",
+            subject_id="gxj_test_gpu_1",
+            amounts={"gpu_jobs": 1, "gpu_minutes": 20},
+            actor="test",
+        )["reservation_ref"]
+        req_sha = "a" * 64
+        man_sha = "b" * 64
+        fake_manifest = {
+            "id": "demo-gpu-cap",
+            "version": 1,
+            "resources": {"cpu_threads": 2, "wall_seconds": 1200, "gpu": {"memory_mib": 8192, "scope": "fold_orthogonal"}},
+        }
+        with store.transaction(conn):
+            conn.execute(
+                "INSERT INTO jobs(job_id, run_id, task_id, capability_id, capability_version, status, "
+                "idempotency_key, submit_intent_json, input_manifest_ref, reservation_ref, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "gxj_test_gpu_1",
+                    run_id,
+                    None,
+                    "demo-gpu-cap",
+                    "demo-gpu-cap@1",
+                    "CREATED",
+                    "idem-gpu-1",
+                    json.dumps({
+                        "request_sha256": req_sha,
+                        "capability_version": "demo-gpu-cap@1",
+                        "manifest_sha256": man_sha,
+                        "tighten": None,
+                    }),
+                    "gxa_fake_manifest",
+                    res_ref,
+                    "2026-12-22T00:00:00Z",
+                ),
+            )
+        fake_preflight = {
+            "observed_at": "2026-12-22T00:00:00Z",
+            "selected_device": {"index": 0, "memory_free_mib": 64000, "utilization_pct": 5},
+        }
+        subj = RegSubject(kind="job", id="gxj_test_gpu_1", sha256=req_sha)
+        with mock.patch.object(job_tools.registry, "candidate", return_value={"manifest_sha256": man_sha, "manifest": fake_manifest}), \
+             mock.patch.object(job_tools.manifest_mod, "effective_resources", return_value=fake_manifest["resources"]), \
+             mock.patch.object(job_tools.probe, "gpu_preflight", return_value=fake_preflight), \
+             mock.patch.object(job_tools.probe, "assert_preflight_fresh", return_value=None):
+            # 4 active GPU jobs (< queue_max=12) MUST PASS (previously rejected at old cap=4!)
+            with mock.patch.object(job_tools.JobService, "active_gpu_jobs", return_value=[{"job_id": f"a{i}"} for i in range(4)]):
+                res_ok = job_tools.gpu_job_within_limits(ctx, subject=subj, request={}, rule={})
+                self.assertTrue(res_ok.ok, f"Expected pass under queue_max=12, got reasons={res_ok.reasons}")
+                self.assertIn("at most 3 concurrent job(s)", res_ok.facts["concurrency"])
+            # 12 active GPU jobs (== queue_max=12) MUST REFUSE cleanly!
+            with mock.patch.object(job_tools.JobService, "active_gpu_jobs", return_value=[{"job_id": f"a{i}"} for i in range(12)]):
+                res_full = job_tools.gpu_job_within_limits(ctx, subject=subj, request={}, rule={})
+                self.assertFalse(res_full.ok)
+                self.assertTrue(any("at most 12" in r for r in res_full.reasons), res_full.reasons)
 
 
 if __name__ == "__main__":

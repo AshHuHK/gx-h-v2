@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -784,6 +785,22 @@ class TestStep24Phase12ParityCloseoutDrafts(unittest.TestCase):
                 det_q = s_q.call(lead_q, "gx_task_context", {"draft_ref": "study_a_two_slot_v1"}, "q-reopen-det")
                 self.assertTrue(det_q["project_draft_detail"]["source_inspection_authorized"])
                 self.assertEqual(det_q["project_draft_detail"]["script"], src_code)
+
+    def test_05_phase12_closed_interval_gx_core_net_loc_record(self):
+        """Historical closed-interval record: Phase 12 (d0f2f2c5..a32166c8) gx_core 11 files +343/-39 == +304 LOC."""
+        root = Path(__file__).resolve().parents[2]
+        out = subprocess.check_output(
+            ["git", "--no-optional-locks", "diff", "--numstat", "d0f2f2c5..a32166c8", "--", "gx-h/gx_core"],
+            cwd=str(root),
+            text=True,
+        )
+        ins = dels = files = 0
+        for ln in out.splitlines():
+            a, b, _ = ln.split("\t")
+            ins += int(a)
+            dels += int(b)
+            files += 1
+        self.assertEqual((files, ins, dels, ins - dels), (11, 343, 39, 304))
 
 
 if __name__ == "__main__":

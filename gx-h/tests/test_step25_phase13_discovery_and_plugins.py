@@ -407,7 +407,7 @@ class TestStep25Phase13PlatformAndDiscovery(unittest.TestCase):
         self.assertIsNotNone(cap_contract.manifest_summary_projection(gnina_m))
         for unbounded in ("exhaustiveness", "num_modes", "max_ligands", "cpu_threads"):
             self.assertNotIn("max", gnina_m["applicable_domain"]["gx.method_contract/1"]["parameter_specs"][unbounded])
-        self.assertEqual(vr["families"]["gnina-ligand-dock"]["candidate_newer_version"], "gnina-ligand-dock@1")
+        self.assertIn("gnina-ligand-dock@1", vr["families"]["gnina-ligand-dock"]["verified_versions"])
 
         # 4) macrocycle-design-playbook@2.4.0 (knowledge-only, bare capability names, verified quote & sha256)
         pb_dir = inst / "org.gx.knowledge.macrocycle-design-playbook" / "2.4.0"

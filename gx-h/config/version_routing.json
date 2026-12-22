@@ -678,12 +678,13 @@
       ]
     },
     "gnina-ligand-dock": {
-      "candidate_newer_version": "gnina-ligand-dock@1",
-      "default_when_flag_off": "gnina-ligand-dock@1",
+      "candidate_newer_version": "gnina-ligand-dock@2",
+      "default_when_flag_off": "gnina-ligand-dock@2",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "Pure thin-compiled gnina v1.3.2 CNN-scored docking with RDKit ETKDGv3 macrocycle conformers, fixed optional pocket slots, and GPU-isolated execution.",
+      "verification_summary": "Pure thin-compiled gnina v1.3.2 CPU-pool CNN-scored docking (no exclusive GPU lease, cpu_threads=6, no_gpu='true' default) preserving full Vina + CrossDocked/Redocked CNN rescore parity while leaving GPUs free for folding/design workloads; gnina-ligand-dock@1 remains preserved for historical replay or explicit GPU pinning.",
       "verified_versions": [
+        "gnina-ligand-dock@2",
         "gnina-ligand-dock@1"
       ]
     }

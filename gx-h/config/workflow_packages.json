@@ -585,6 +585,10 @@
       "sha256": "c4fce1ac5e85c2de1dc661c5b6ba7b54fd985748f65c02c3faa46e5ee7c61626"
     },
     {
+      "path": "org.gx.docking-gnina/1.1.0",
+      "sha256": "87b62bc9c1212fc819f93b12bf8213e0659cbce4483d9be056b7eb928242d2ac"
+    },
+    {
       "path": "org.gx.knowledge.macrocycle-design-playbook/2.4.0",
       "sha256": "102cab3d38ab2a4d415cd4468c3f653787018743c7a2b9f301d83150586e3cf2"
     }
@@ -1292,6 +1296,9 @@
       ],
       "org.gx.docking-gnina@1.0.0": [
         "gnina-ligand-dock@1"
+      ],
+      "org.gx.docking-gnina@1.1.0": [
+        "gnina-ligand-dock@2"
       ]
     },
     "enzyme_mining": {
@@ -1567,6 +1574,9 @@
       ],
       "org.gx.docking-gnina@1.0.0": [
         "gnina-ligand-dock@1"
+      ],
+      "org.gx.docking-gnina@1.1.0": [
+        "gnina-ligand-dock@2"
       ]
     },
     "rna_aptamer_design": {
@@ -1633,7 +1643,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "4f71520279a6e6b07e0a6441762f9758af7ea6b029d6e1de9035e4cd2411c149",
-    "sha256": "7de27862d14466632bc0a275dbc5a77a82973367857ce26c1accf8750d94dc4a"
+    "invalidation_key": "2f80cbd75c9306ae163c0d3daa2da4d05594df56fe49342ed3c86d3ed55cdce0",
+    "sha256": "19bfa903e1685749024b3ac3adcae98ae28dd22b0b43816a1d2bdf9775447369"
   }
 }

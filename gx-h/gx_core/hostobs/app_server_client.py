@@ -487,6 +487,31 @@ class AppServerClient:
         poll_at = self._deadline(poll_interval) if poll_interval is not None else None
         return self._pump(deadline, poll_at=poll_at)
 
+    def pump_ready_once(self) -> bool:
+        """Non-blockingly read and dispatch at most one already-ready inbound frame.
+
+        Preserves callback pause, nested-callback exclusion, and disconnect propagation.
+        """
+        if self._closed or not self._started or self._callbacks_paused or self._in_callback or self._transport is None:
+            return False
+        transport = self._transport
+        ready = False
+        if isinstance(transport, StdioTransport):
+            ready = bool(transport.frame_ready)
+            if not ready and getattr(transport, "read_fds", ()):
+                with selectors.DefaultSelector() as selector:
+                    for fd in transport.read_fds:
+                        selector.register(fd, selectors.EVENT_READ)
+                    ready = bool(selector.select(0))
+        else:
+            ready = bool(self.has_buffered_input)
+        if not ready:
+            return False
+        try:
+            return bool(self.pump_once(timeout=None, poll_interval=0.001))
+        except (AppServerTimeout, AppServerDeliveryPaused):
+            return False
+
     def start(self) -> AppServerClient:
         if self._closed:
             raise AppServerDisconnected("App Server client is closed", pending_ids=self.pending_ids)

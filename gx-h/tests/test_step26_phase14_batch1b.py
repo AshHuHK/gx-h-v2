@@ -125,23 +125,96 @@ class Phase14Batch1bTests(unittest.TestCase):
             self.assertIsNone(roots._predecessor_thread_settling(task, {"pool_id": "oauth"}))
 
     def test_drain_ready_frames_is_fair_bounded_and_skips_in_transaction(self):
+        from gx_core.hostobs.app_server_client import AppServerClient, AppServerDisconnected, Transport
+
+        class _MemTransport(Transport):
+            def __init__(self, lines):
+                self._lines = list(lines)
+                self.closed = False
+                self.read_fds = ()
+
+            @property
+            def has_buffered_stdout(self):
+                return bool(self._lines)
+
+            def write_line(self, line: bytes, timeout: float) -> None:
+                pass
+
+            def read_line(self, timeout: float) -> bytes:
+                if not self._lines:
+                    raise AppServerDisconnected("eof")
+                item = self._lines.pop(0)
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+            def close(self) -> None:
+                self.closed = True
+
         conn = self._setup_db()
         roots = object.__new__(Roots)
         roots.conn = conn
         roots.terminal_products = mock.Mock()
-        order = []
-        c1 = mock.Mock(is_closed=False, callbacks_paused=False)
-        c2 = mock.Mock(is_closed=False, callbacks_paused=False)
-        c1.drain_events.side_effect = lambda: (order.append("p1"), len(order) < 4)[1]
-        c2.drain_events.side_effect = lambda: (order.append("p2"), len(order) < 4)[1]
-        roots.clients = {"p1": c1, "p2": c2}
+        roots.default_pool = "p1"
         roots.client = None
+        roots._pool_failures = {}
+        roots._pool_retry_at = {}
+        roots._pool_losses = {}
+        roots.loaded = set()
+        roots.active_turns = {"th_prev": "turn_1"}
+        roots._child_turns = {}
+        roots._meter_only = set()
+        roots.delivery = None
+        roots.heartbeats = mock.Mock(check_after={})
 
+        seen = []
+        frame = (json.dumps({
+            "jsonrpc": "2.0",
+            "method": "turn/completed",
+            "params": {"threadId": "th_prev", "turn": {"id": "turn_1", "status": "completed"}},
+        }) + "\n").encode("utf-8")
+
+        def _on_notif(rec):
+            seen.append(rec.message["method"])
+            if rec.message["method"] == "turn/completed":
+                roots.active_turns.pop(rec.message["params"]["threadId"], None)
+
+        # Real AppServerClient with buffered turn/completed frame on p1 + disconnecting p2
+        t1 = _MemTransport([frame])
+        c1 = AppServerClient(None, transport=t1, on_notification=_on_notif)
+        c1.start()
+        t2 = _MemTransport([AppServerDisconnected("boom")])
+        c2 = AppServerClient(None, transport=t2, on_notification=_on_notif)
+        c2.start()
+        roots.clients = {"p1": c1, "p2": c2}
+
+        # Real pump_ready_once dispatches callback, updates predecessor state before claim, and isolates p2 disconnect!
         self.assertTrue(roots._drain_ready_frames(max_rounds=4))
-        self.assertEqual(order[:4], ["p1", "p2", "p1", "p2"])
+        self.assertEqual(seen, ["turn/completed"])
+        self.assertNotIn("th_prev", roots.active_turns)
+        self.assertIn("p2", roots._pool_losses)
         roots.terminal_products.flush.assert_called_once()
 
-        # Never drains inside an open write transaction
+        # Respects callbacks_paused
+        t3 = _MemTransport([frame])
+        c3 = AppServerClient(None, transport=t3, on_notification=_on_notif)
+        c3.start()
+        c3._callbacks_paused = True
+        roots.clients = {"p1": c3}
+        self.assertFalse(roots._drain_ready_frames(max_rounds=2))
+        self.assertTrue(c3.has_buffered_input)
+
+        # Fair round-robin ordering across two pools and bounded by max_rounds
+        order = []
+        m1 = mock.Mock(is_closed=False, callbacks_paused=False)
+        m2 = mock.Mock(is_closed=False, callbacks_paused=False)
+        m1.pump_ready_once.side_effect = lambda: (order.append("p1"), len(order) < 4)[1]
+        m2.pump_ready_once.side_effect = lambda: (order.append("p2"), len(order) < 4)[1]
+        roots.clients = {"p1": m1, "p2": m2}
+        self.assertTrue(roots._drain_ready_frames(max_rounds=4))
+        self.assertEqual(order[:4], ["p1", "p2", "p1", "p2"])
+
+        # Never pumps inside an open write transaction
         conn.execute("BEGIN IMMEDIATE")
         try:
             self.assertFalse(roots._drain_ready_frames())

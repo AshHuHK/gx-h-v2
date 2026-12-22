@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 import time
@@ -252,7 +253,10 @@ class RootDelivery:
         self._cancelled_products = {}
         self._live_suppressed_terminals = {}
         self._live_cancelled_terminals = {}
-        self.live_terminal_confirm_enabled = True
+        self._live_terminal_completed = set()
+        self.live_terminal_confirm_enabled = (
+            os.environ.get("GX_P0_LIVE_TERMINAL_CONFIRM", "1").strip().lower() not in ("0", "false", "no", "off")
+        )
         self._archive_seen = {}
         self._recovered_parent_turns = set()
 
@@ -260,6 +264,36 @@ class RootDelivery:
         """Record an in-memory witness for a live suppressed GX_ACCEPTED FINAL_TOOLS reply."""
         if thread_id and turn_id and call_id:
             self._live_suppressed_terminals[(thread_id, turn_id)] = call_id
+
+    def forget_pool(self, pool_id):
+        """Clear connection-scoped live terminal witnesses for a disconnected pool."""
+        def _belongs(tid):
+            pid = self.roots.pool_for_thread(tid)
+            return pid == pool_id or pid is None
+
+        for mapping in (
+            self._live_suppressed_terminals,
+            self._live_cancelled_terminals,
+            self._cancelled_products,
+            self._live,
+        ):
+            for key in tuple(mapping):
+                if _belongs(key[0]):
+                    mapping.pop(key, None)
+        for key in tuple(self._live_terminal_completed):
+            if _belongs(key[0]):
+                self._live_terminal_completed.discard(key)
+
+    def _eligible_live_terminal_call(self, thread_id, turn_id):
+        if not self.live_terminal_confirm_enabled:
+            return None
+        key = (thread_id, turn_id)
+        if key not in self._live_terminal_completed:
+            return None
+        cand = self._live_cancelled_terminals.get(key)
+        if cand and cand == self._live_suppressed_terminals.get(key) and self._terminal_call(thread_id, turn_id) == cand:
+            return cand
+        return None
 
     def _queued(self, sender, turn_id, owner_turn, call_id):
         self._queued_messages.add((sender, turn_id, call_id))
@@ -482,7 +516,7 @@ class RootDelivery:
         else:
             known = False
         if turn.get("status") in TERMINAL:
-            self._terminal(thread_id, turn, children_known=int(known))
+            self._terminal(thread_id, turn, children_known=int(known), live_event=False)
 
     def _get(self, event_id):
         return self.conn.execute("SELECT * FROM p0_root_deliveries WHERE run_id=? AND event_id=?",
@@ -1004,7 +1038,7 @@ class RootDelivery:
         exact = self._terminal_cost(thread, turn)
         return exact is not None and (row['total_tokens'] is None or row['total_tokens'] < row['prior_tokens'] + exact)
 
-    def _terminal(self, thread_id, turn, *, measured=None, children_known=0):
+    def _terminal(self, thread_id, turn, *, measured=None, children_known=0, live_event=False):
         meter_limits.ended(self.conn,thread_id,turn["id"],turn["status"])
         # A lost terminal notification can be recovered on the original connection.
         # Pair the native cancellation of the pending submit with the last raw
@@ -1048,11 +1082,9 @@ class RootDelivery:
         self.conn.execute("UPDATE p0_root_deliveries SET state='acknowledged',turn_id=target_turn "
                           "WHERE run_id=? AND thread_id=? AND method='turn/interrupt' AND target_turn=? "
                           "AND state='sending'", (self.run_id, thread_id, turn["id"]))
-        live_call = None
-        if turn.get("status") == "interrupted" and self.live_terminal_confirm_enabled:
-            cand = self._live_cancelled_terminals.get((thread_id, turn["id"]))
-            if cand and cand == self._live_suppressed_terminals.get((thread_id, turn["id"])) and self._terminal_call(thread_id, turn["id"]) == cand:
-                live_call = cand
+        if live_event and turn.get("status") == "interrupted":
+            self._live_terminal_completed.add((thread_id, turn["id"]))
+        live_call = self._eligible_live_terminal_call(thread_id, turn["id"]) if turn.get("status") == "interrupted" else None
         self._settle(thread_id, turn["id"], live_terminal_call=live_call)
         metering.late_cumulative(self.conn,thread_id,turn["id"])
         meter_limits.check(self.conn,self.run_id,thread_id)
@@ -1240,7 +1272,7 @@ class RootDelivery:
                 aggregate = (params["turn"]["status"]=="completed" and live and not live.responses
                              and live.latest_total is not None and not live.repeated_total)
                 measured, known = self._live_end(thread_id, params["turn"])
-                self._terminal(thread_id, params["turn"], measured=measured, children_known=known)
+                self._terminal(thread_id, params["turn"], measured=measured, children_known=known, live_event=True)
                 if aggregate:
                     metering.settle_cumulative(self.conn,thread_id,turn_id)
 
@@ -1370,7 +1402,11 @@ class RootDelivery:
                 self.conn.execute("UPDATE p0_native_child_usage SET terminal=1,"
                                   "measured_tokens=coalesce(?,measured_tokens),children_known=max(children_known,?) "
                                   "WHERE child_id=? AND turn_id=?", (measured, known, sender, tid))
-            self._settle(child["root_id"], meter["owner_turn"])
+            self._settle(
+                child["root_id"],
+                meter["owner_turn"],
+                live_terminal_call=self._eligible_live_terminal_call(child["root_id"], meter["owner_turn"]),
+            )
             metering.late_cumulative(self.conn,child["root_id"],meter["owner_turn"])
             meter_limits.check(self.conn,self.run_id,child["root_id"])
 
@@ -1476,7 +1512,11 @@ class RootDelivery:
                 evidence_delivery.resolve_native_messages(self.conn, self.run_id, pid, meter["parent_id"])
                 for owner in self.conn.execute("SELECT DISTINCT owner_turn FROM p0_native_child_usage WHERE child_id=?",
                                                (child_id,)):
-                    self._settle(meter["root_id"], owner["owner_turn"])
+                    self._settle(
+                        meter["root_id"],
+                        owner["owner_turn"],
+                        live_terminal_call=self._eligible_live_terminal_call(meter["root_id"], owner["owner_turn"]),
+                    )
                     metering.late_cumulative(self.conn,meter["root_id"],owner["owner_turn"])
 
     def _pages(self, method, params, *, pool_id=None):

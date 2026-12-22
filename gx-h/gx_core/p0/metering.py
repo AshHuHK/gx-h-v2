@@ -40,14 +40,14 @@ def rollout_diagnostics(conn, run_id):
     return bool(conn.execute("SELECT 1 FROM p0_meter_legacy_runs WHERE run_id=?",(run_id,)).fetchone())
 
 
-def _continuous_turn_prefix(conn, thread_id, through_sequence):
+def _continuous_turn_prefix(conn, thread_id, through_sequence, *, check_unreserved=True):
     """True iff every earlier turn on thread_id up to through_sequence has exact TURN attribution and continuous baseline."""
     rows = conn.execute(
         "SELECT sequence,prior_tokens,measured_tokens,total_tokens,attribution,confidence,budget_status "
         "FROM p0_meter_native_turns WHERE thread_id=? AND sequence<=? ORDER BY sequence",
         (thread_id, through_sequence),
     ).fetchall()
-    if not rows or unreserved_root_turns(conn, thread_id):
+    if not rows or (check_unreserved and unreserved_root_turns(conn, thread_id)):
         return False
     expected = None
     for idx, r in enumerate(rows):
@@ -79,13 +79,14 @@ def turn_root_endpoint(conn, row):
         return total
     if (row["attribution"] == "TURN" and row["budget_status"] in ("SETTLED", "RELEASED")
             and prior is not None and measured is not None
-            and _continuous_turn_prefix(conn, row["thread_id"], row["sequence"])):
+            and _continuous_turn_prefix(conn, row["thread_id"], row["sequence"], check_unreserved=False)):
         return prior + measured
     return total
 
 
-def prefix_receipt_floor(conn, thread_id, *, through_sequence=None):
+def prefix_receipt_floor(conn, thread_id, *, through_sequence=None, exclude_turns=()):
     """Verified deduplicated conflict-free receipt floor (root + known children, each counted once)."""
+    excluded = set(exclude_turns) if exclude_turns else ()
     if through_sequence is None:
         rows = conn.execute(
             "SELECT thread_id,turn_id,measured_tokens,sequence FROM p0_meter_native_turns "
@@ -101,6 +102,8 @@ def prefix_receipt_floor(conn, thread_id, *, through_sequence=None):
     total_floor = 0
     seen_children = set()
     for r in rows:
+        if excluded and r["turn_id"] in excluded:
+            continue
         total_floor += _receipt_floor(conn, r["thread_id"], r["turn_id"], r["measured_tokens"])
         for u in conn.execute(
             "SELECT u.child_id,u.turn_id,u.measured_tokens FROM p0_native_child_usage u "

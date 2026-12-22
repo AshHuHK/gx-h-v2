@@ -344,6 +344,8 @@ class Roots:
                     terminal.fresh.pop(key)
             terminal.late_results = {op: result for op, result in terminal.late_results.items()
                                      if self.pool_for_thread(op[1]) != pool_id}
+        if self.delivery is not None:
+            self.delivery.forget_pool(pool_id)
 
     def _reconnect_pool(self, pool_id):
         try:
@@ -2531,24 +2533,38 @@ class Roots:
                                                           ref=item.get("flag_ref") or item.get("report_ref"))
 
     def _drain_ready_frames(self, *, max_rounds=4):
-        """Fairly drain already-buffered native frames across pools outside SQLite write transactions."""
+        """Fairly pump already-ready inbound native frames across pools outside SQLite write transactions."""
         if self.conn.in_transaction:
             return False
-        clients = [
-            c for c in {id(c): c for c in (*self.clients.values(), self.client) if c is not None}.values()
-            if not getattr(c, "is_closed", False)
-        ]
-        if not clients:
+        pool_clients = []
+        seen = set()
+        for pool_id, cli in self.clients.items():
+            if cli is not None and id(cli) not in seen and not getattr(cli, "is_closed", False):
+                seen.add(id(cli))
+                pool_clients.append((pool_id, cli))
+        if self.client is not None and id(self.client) not in seen and not getattr(self.client, "is_closed", False):
+            pool_clients.append((self._pool_for_row(None), self.client))
+        if not pool_clients:
             return False
         progressed = False
         for _ in range(max_rounds):
             round_progress = False
-            for cli in clients:
-                if getattr(cli, "callbacks_paused", False):
+            for pool_id, cli in list(pool_clients):
+                if getattr(cli, "is_closed", False) or getattr(cli, "callbacks_paused", False):
                     continue
-                drain_fn = getattr(cli, "drain_events", None)
-                if callable(drain_fn) and drain_fn():
-                    round_progress = progressed = True
+                pump_fn = getattr(cli, "pump_ready_once", None)
+                if not callable(pump_fn):
+                    continue
+                try:
+                    if pump_fn():
+                        round_progress = progressed = True
+                except AppServerDisconnected as exc:
+                    if self.clients.get(pool_id) is cli:
+                        self._isolate_pool(cli, exc)
+                    else:
+                        if not getattr(cli, "is_closed", True):
+                            cli.close()
+                        self._forget_pool_state(pool_id)
             if not round_progress:
                 break
         if progressed and self.terminal_products:

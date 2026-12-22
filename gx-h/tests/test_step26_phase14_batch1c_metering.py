@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest import mock
 
 from gx_core import budgets
 from gx_core.domain import clock
@@ -95,22 +97,29 @@ class Phase14Batch1cMeteringTests(unittest.TestCase):
         self.assertEqual([r["total_tokens"] for r in rows], [121736, 548189, 1503821, 2162206])
 
     def test_02_e06c98_six_turns_four_lags_closure_then_relag(self):
+        """Exact Phase 13 frozen DB e06c98 6-turn replay (verbatim sum_resps, last_resp, cumulative totals)."""
         self._set_budget_limit(10_000_000, api_calls=10)
-        # T1..T4 lag by 52170, 75887, 94380, 123457; T5 catches up to 2421034; T6 re-lags by 177616 to E6=2942892
+        # Verbatim e06c98 sequence from frozen Phase 13 DB (01a29be1-82af-7c71-9bb8-56b1f6e06c98):
+        # T1: sum=264676, last=52170, obs=212506 -> E1=264676
+        # T2: sum=500229, last=75887, obs=689018 -> E2=764905
+        # T3: sum=186960, last=94380, obs=857485 -> E3=951865
+        # T4: sum=592878, last=123457, obs=1421286 -> E4=1544743
+        # T5: sum=876291, last=149271, obs=2421034 -> E5=2421034 (zero lag closure!)
+        # T6: sum=521858, last=177616, obs=2765276 -> E6=2942892 (re-lag by 177616!)
         self._live_suppressed_terminal_turn("e1", "c1", [("e1a", 212506), ("e1b", 52170)], 212506)
-        self._live_suppressed_terminal_turn("e2", "c2", [("e2a", 300000), ("e2b", 75887)], 264676 + 300000)
-        self._live_suppressed_terminal_turn("e3", "c3", [("e3a", 400000), ("e3b", 94380)], 640563 + 400000)
-        self._live_suppressed_terminal_turn("e4", "c4", [("e4a", 286343), ("e4b", 123457)], 1134943 + 286343)
-        # Verify E4 == 1544743
+        self._live_suppressed_terminal_turn("e2", "c2", [("e2a", 424342), ("e2b", 75887)], 689018)
+        self._live_suppressed_terminal_turn("e3", "c3", [("e3a", 92580), ("e3b", 94380)], 857485)
+        self._live_suppressed_terminal_turn("e4", "c4", [("e4a", 469421), ("e4b", 123457)], 1421286)
         r4 = self.db.execute("SELECT * FROM p0_meter_native_turns WHERE thread_id='root' ORDER BY sequence DESC LIMIT 1").fetchone()
         self.assertEqual(metering.turn_root_endpoint(self.db, r4), 1544743)
-        # T5: +876291 -> exact closure at 2421034
-        self._live_suppressed_terminal_turn("e5", "c5", [("e5a", 876291)], 2421034)
-        # T6: +521858 -> E6=2942892, raw obs=2765276 (re-lag by 177616!)
+        self._live_suppressed_terminal_turn("e5", "c5", [("e5a", 727020), ("e5b", 149271)], 2421034)
         self._live_suppressed_terminal_turn("e6", "c6", [("e6a", 344242), ("e6b", 177616)], 2765276)
         rows = self.db.execute("SELECT * FROM p0_meter_native_turns WHERE thread_id='root' ORDER BY sequence").fetchall()
-        self.assertEqual(metering.turn_root_endpoint(self.db, rows[-2]), 2421034)
-        self.assertEqual(metering.turn_root_endpoint(self.db, rows[-1]), 2942892)
+        self.assertEqual([r["confidence"] for r in rows], ["PROVIDER_CONFIRMED"] * 6)
+        self.assertEqual(
+            [metering.turn_root_endpoint(self.db, r) for r in rows],
+            [264676, 764905, 951865, 1544743, 2421034, 2942892],
+        )
         self.assertEqual(budgets.state(self.db, self.fx.budget)["spent"]["tokens"], 2942892)
 
     def test_03_child_usage_counted_once_never_inflates_root_endpoint_and_awaiting_child_blocks_fast_confirm(self):
@@ -148,9 +157,9 @@ class Phase14Batch1cMeteringTests(unittest.TestCase):
         self.assertEqual(metering.inspect(self.db, self.run)["turns"][0]["budget_status"], "HELD")
         self.assertEqual(metering.prefix_receipt_floor(self.db, "root"), 85)  # 35 root + 50 child
 
-        # Now complete child turn -> still needs live_call settle, confirms root(35)+child(50)=85, root E_1=35 (NOT 85!)
+        # Now complete child turn via REAL observe_descendant callback ONLY (no manual _settle / live_terminal_call!):
+        # automatically confirms root(35)+child(50)=85 while keeping root E_1=35 (NOT 85!)
         f.delivery.observe_descendant("turn/completed", {"threadId": "child-1", "turn": {"id": "ct-1", "status": "completed"}})
-        f.delivery._settle("root", turn, live_terminal_call="cc1")
         row = self.db.execute("SELECT * FROM p0_meter_native_turns WHERE thread_id='root'").fetchone()
         self.assertEqual(row["confidence"], "PROVIDER_CONFIRMED")
         self.assertEqual(row["settled_tokens"], 85)
@@ -297,13 +306,172 @@ class Phase14Batch1cMeteringTests(unittest.TestCase):
         self.assertEqual((row["total_tokens"], row["measured_tokens"], row["confidence"]), (11, 35, "PROVIDER_CONFIRMED"))
         self.assertEqual(metering.turn_root_endpoint(self.db, row), 35)
 
-        # Rollback switch: disabling live_terminal_confirm_enabled stops new fast-confirms
-        # while STILL reading frozen E_1=35 as next turn's prior_tokens!
-        self.fx.delivery.live_terminal_confirm_enabled = False
-        t2 = self._live_suppressed_terminal_turn("s2", "cs2", [("r3", 10), ("r4", 5)], 45)
+        # Deployment-level rollback switch via env var GX_P0_LIVE_TERMINAL_CONFIRM=0:
+        # fresh RootDelivery disables new fast-confirms while STILL reading frozen E_1=35 as next prior_tokens!
+        with mock.patch.dict(os.environ, {"GX_P0_LIVE_TERMINAL_CONFIRM": "0"}):
+            self.fx.delivery = RootDelivery(self.fx.peer)
+            self.assertFalse(self.fx.delivery.live_terminal_confirm_enabled)
+            self._live_suppressed_terminal_turn("s2", "cs2", [("r3", 10), ("r4", 5)], 45)
         rows = self.db.execute("SELECT * FROM p0_meter_native_turns WHERE thread_id='root' ORDER BY sequence").fetchall()
         self.assertEqual(rows[1]["prior_tokens"], 35)  # frozen endpoint preserved on rollback!
         self.assertEqual(rows[1]["budget_status"], "HELD")  # new fast-confirm disabled!
+
+    def test_10_confirmed_endpoint_does_not_regress_after_later_unreserved_activity(self):
+        """Codex R01 C1: later unreserved activity cannot regress already-frozen historical E_1=35 back to 21."""
+        self._set_budget_limit(1000, api_calls=5)
+        f = self.fx
+        t1 = self._live_suppressed_terminal_turn("u1", "cu1", [("r1", 21), ("r2", 14)], 21)
+        r1 = self.db.execute("SELECT * FROM p0_meter_native_turns WHERE thread_id='root' AND turn_id=?", (t1,)).fetchone()
+        self.assertEqual(metering.turn_root_endpoint(self.db, r1), 35)
+
+        # Later unreserved host activity arrives on an unknown turn
+        f.raw("host", "unknown", 5)
+        self.assertEqual(metering.turn_root_endpoint(self.db, r1), 35)
+
+        # Legitimate catch-up cumulative 35 for t1 must NOT raise anomaly_total=35
+        f.sample(t1, 35)
+        self.assertIsNone(self.db.execute("SELECT anomaly_total FROM p0_meter_threads WHERE thread_id='root'").fetchone()[0])
+        self.assertEqual(self.db.execute("SELECT total_tokens FROM p0_root_turn_usage WHERE thread_id='root' AND turn_id=?", (t1,)).fetchone()[0], 35)
+
+        # Next reserved delivery still receives frozen prior_tokens=35 (never regressed to 21!)
+        t2 = f.delivery.deliver("root", "next-turn", event_id="u2")["turn_id"]
+        r2 = self.db.execute("SELECT prior_tokens FROM p0_meter_native_turns WHERE thread_id='root' AND turn_id=?", (t2,)).fetchone()
+        self.assertEqual(r2["prior_tokens"], 35)
+
+    def test_11_disconnect_clears_live_witnesses_and_attached_replay_cannot_fast_confirm(self):
+        """Codex R01 C2: disconnect clears live pool witnesses; attached full/interrupted history MUST stay HELD."""
+        from gx_core.p0.roots import Roots
+
+        self._set_budget_limit(1000, api_calls=5)
+        f = self.fx
+        # Add pool_for_thread shim on peer so forget_pool works identically to Roots
+        f.peer.pool_for_thread = lambda tid: "oauth"
+        turn = f.delivery.deliver("root", "disc-turn", event_id="d1")["turn_id"]
+        f.delivery.observe("turn/started", {"threadId": "root", "turn": {"id": turn}})
+        self.db.execute(
+            "INSERT OR REPLACE INTO p0_root_terminals(thread_id,turn_id,call_id,reason,recorded_at) VALUES('root',?,'cd1','GX_ACCEPTED',?)",
+            (turn, clock.now_iso()),
+        )
+        f.raw(turn, "dr1", 21)
+        f.sample(turn, 21)
+        f.delivery.observe("rawResponseItem/completed", {
+            "threadId": "root", "turnId": turn,
+            "item": {"type": "function_call", "namespace": "gx", "name": "gx_decide_revision", "call_id": "cd1"},
+        })
+        f.raw(turn, "dr2", 14)
+        f.delivery.record_live_suppressed_terminal("root", turn, "cd1")
+        f.delivery.observe("item/completed", {
+            "threadId": "root", "turnId": turn,
+            "item": {"type": "dynamicToolCall", "id": "cd1", "namespace": "gx", "tool": "gx_decide_revision", "status": "failed", "success": False, "contentItems": []},
+        })
+        # Truncate live turn/completed -> simulate pool disconnect via Roots._forget_pool_state!
+        roots_stub = object.__new__(Roots)
+        roots_stub.loaded = {"root"}
+        roots_stub.active_turns = {"root": turn}
+        roots_stub._child_turns = {}
+        roots_stub._meter_only = set()
+        roots_stub.terminal_products = None
+        roots_stub.heartbeats = mock.Mock(check_after={})
+        roots_stub.delivery = f.delivery
+        roots_stub.pool_for_thread = lambda tid: "oauth"
+        roots_stub._forget_pool_state("oauth")
+
+        # Reconnect and replay full/interrupted history via attached() -> MUST stay HELD (never fast-confirmed!)
+        f.delivery.attached("root", {
+            "id": "root",
+            "turns": [{
+                "id": turn,
+                "status": "interrupted",
+                "itemsView": "full",
+                "items": [{
+                    "type": "dynamicToolCall", "id": "cd1", "namespace": "gx",
+                    "tool": "gx_decide_revision", "status": "failed", "success": False, "contentItems": [],
+                }],
+            }],
+        })
+        row = f.db.execute("SELECT * FROM p0_meter_native_turns WHERE thread_id='root' AND turn_id=?", (turn,)).fetchone()
+        self.assertEqual(row["budget_status"], "HELD")
+        self.assertNotEqual(row["confidence"], "PROVIDER_CONFIRMED")
+        self.assertEqual(metering.prefix_receipt_floor(f.db, "root"), 35)
+
+    def test_12_reserved_shortfall_and_independent_unreserved_receipt_sum_disjointly(self):
+        """Codex R01 C3: reserved shortfall (6) and independent unreserved receipt (5) sum to risk >= 11 (avail <= 219)."""
+        f = fixtures.TurnMeterTests()
+        f.setUp(); self.addCleanup(f.doCleanups)
+        clock.reset()
+        db, run = f.db, f.run
+        # T1: raw 35 + unknown, cumulative 35 -> estimated 100
+        t1 = f.start()
+        f.raw(t1, "ok1", 35)
+        f.sample(t1, 35)
+        f.raw(t1, "unk1", None)
+        f.complete()
+        clock.advance(31)
+        metering.maintain(db, run)
+        # T2: new connection, only cumulative 70 -> estimated 100 -> checkpoint reconciles total paid to 70
+        f.delivery = RootDelivery(f.peer)
+        t2 = f.delivery.deliver("root", "continue", event_id="t2")["turn_id"]
+        f.delivery.observe("turn/started", {"threadId": "root", "turn": {"id": t2}})
+        f.sample(t2, 70)
+        f.complete()
+        clock.advance(31)
+        metering.maintain(db, run)
+        self.assertEqual(budgets.state(db, f.budget)["spent"]["tokens"], 70)
+
+        # Late receipts lift reserved floor to 76 (shortfall=6), PLUS independent unreserved turn receipt of 5!
+        f.raw(t2, "late2", 20)
+        f.raw(t1, "unk1", 21)
+        f.sample(t1, 56)
+        f.raw("host", "host-response", 5)
+
+        self.assertEqual(metering.prefix_receipt_floor(db, "root"), 76)
+        scope = next(meter_limits.scopes(db, run, f.budget))
+        self.assertGreaterEqual(scope["unfunded_closed_thread_tokens"], 11)
+        self.assertLessEqual(scope["available_tokens"], 219)
+
+        # Cumulative 76 arriving TWICE MUST NOT pass unreserved 5 onto paid turns or shrink exposure below 11 (avail <= 219)!
+        f.sample(t2, 76)
+        f.sample(t2, 76)
+        self.assertEqual(budgets.state(db, f.budget)["spent"]["tokens"], 70)
+        scope_after = next(meter_limits.scopes(db, run, f.budget))
+        self.assertGreaterEqual(scope_after["unfunded_closed_thread_tokens"], 11)
+        self.assertLessEqual(scope_after["available_tokens"], 219)
+
+        # Active-thread path uses the exact same disjoint lower-bound rule: a new HELD turn (100)
+        # CANNOT absorb the closed shortfall (6) or independent unreserved receipt (5)!
+        with store.transaction(db):
+            db.execute(
+                "UPDATE budgets SET limits_json=? WHERE budget_ref=?",
+                (json.dumps({"api_calls": 5, "tokens": 300}), f.budget),
+            )
+        t3 = f.delivery.deliver("root", "next", event_id="t3")["turn_id"]
+        f.delivery.observe("turn/started", {"threadId": "root", "turn": {"id": t3}})
+        active_scope = next(meter_limits.scopes(db, run, f.budget))
+        self.assertEqual(active_scope["reserved_tokens"], 100)
+        self.assertEqual(active_scope["committed_tokens"], 181)
+        self.assertEqual(active_scope["available_tokens"], 119)
+
+        # Separate fixture: if cumulative 76 settles reserved shortfall BEFORE unreserved 5 arrives,
+        # and cumulative 76 arrives twice again, spent stays 76 and unreserved 5 stays reserved (avail <= 219).
+        f2 = fixtures.TurnMeterTests()
+        f2.setUp(); self.addCleanup(f2.doCleanups)
+        clock.reset()
+        t1b = f2.start()
+        f2.raw(t1b, "ok1", 35); f2.sample(t1b, 35); f2.raw(t1b, "unk1", None); f2.complete()
+        clock.advance(31); metering.maintain(f2.db, f2.run)
+        f2.delivery = RootDelivery(f2.peer)
+        t2b = f2.delivery.deliver("root", "continue", event_id="t2b")["turn_id"]
+        f2.delivery.observe("turn/started", {"threadId": "root", "turn": {"id": t2b}})
+        f2.sample(t2b, 70); f2.complete(); clock.advance(31); metering.maintain(f2.db, f2.run)
+        f2.raw(t2b, "late2", 20); f2.raw(t1b, "unk1", 21); f2.sample(t1b, 56)
+        f2.sample(t2b, 76); f2.sample(t2b, 76)
+        self.assertEqual(budgets.state(f2.db, f2.budget)["spent"]["tokens"], 76)
+        f2.raw("host", "host-response", 5)
+        f2.sample(t2b, 76); f2.sample(t2b, 76)
+        s2 = next(meter_limits.scopes(f2.db, f2.run, f2.budget))
+        self.assertEqual(budgets.state(f2.db, f2.budget)["spent"]["tokens"], 76)
+        self.assertGreaterEqual(s2["unfunded_closed_thread_tokens"], 5)
+        self.assertLessEqual(s2["available_tokens"], 219)
 
 
 if __name__ == "__main__":

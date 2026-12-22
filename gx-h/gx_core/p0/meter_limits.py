@@ -71,19 +71,52 @@ def _post_legacy_exposure(conn, root, last, extra):
     return max(0, growth - paid_since), unreserved
 
 
+def _disjoint_thread_exposure(
+    conn,
+    root,
+    sequence,
+    paid,
+    cumulative_residual,
+    extra,
+    *,
+    active_turn_ids=(),
+    active_paid=0,
+    active_lower=0,
+):
+    """Combine disjoint lower bounds (closed shortfall + unreserved + active), then max with overlapping cumulative.
+
+    Returns `(non_held_floor, active_exposure)`:
+    - `non_held_floor` = already-closed reserved shortfall + disjoint unreserved receipts (never funded by active holds).
+    - `active_exposure` = active turn receipts or excess cumulative above `non_held_floor` (funded up to active holds).
+    """
+    paid_closed = max(0, (paid or 0) - (active_paid or 0))
+    closed_floor = metering.prefix_receipt_floor(
+        conn, root, through_sequence=sequence, exclude_turns=active_turn_ids
+    )
+    closed_shortfall = max(0, closed_floor - paid_closed)
+    unreserved = sum(r["receipted"] for r in extra)
+    non_held_floor = closed_shortfall + unreserved
+    cum_res = max(0, cumulative_residual or 0)
+    active_exposure = max(max(0, active_lower or 0), max(0, cum_res - non_held_floor))
+    return non_held_floor, active_exposure
+
+
 def _exposure(conn, active, refs):
     roots = {}
     for row in active:
-        held, lower = roots.get(row["thread_id"], (0, 0))
+        held, lower, active_turns, active_paid = roots.get(row["thread_id"], (0, 0, set(), 0))
         _, observed, _, _ = metering.observation(conn, row, interval_floor=False)
+        active_turns.add(row["turn_id"])
         if row["budget_status"] == "HELD":
             held += row["token_budget"] or 0
         else:
-            observed = max(0, observed - (row["settled_tokens"] or 0))
-        roots[row["thread_id"]] = (held, lower + observed)
+            settled = row["settled_tokens"] or 0
+            active_paid += settled
+            observed = max(0, observed - settled)
+        roots[row["thread_id"]] = (held, lower + observed, active_turns, active_paid)
     observed = over_holds = unobserved = 0
-    for root, (held, lower) in roots.items():
-        unreserved = 0
+    for root, (held, lower, active_turns, active_paid) in roots.items():
+        non_held = 0
         owners = {r[0] for r in conn.execute("SELECT DISTINCT budget_ref FROM p0_meter_native_turns WHERE thread_id=?",
                                               (root,))}
         if refs is None or owners <= refs:
@@ -94,13 +127,23 @@ def _exposure(conn, active, refs):
             extra = metering.unreserved_root_turns(conn, root)
             if paid is None:
                 residual, unreserved = _post_legacy_exposure(conn, root, last, extra)
+                non_held = unreserved
+                lower = max(lower, max(0, residual - unreserved))
             else:
-                floor_residual = max(0, metering.prefix_receipt_floor(conn, root, through_sequence=last["sequence"]) - paid)
-                residual = max(max(0, total - paid) if total is not None else 0, floor_residual)
-                unreserved = sum(r["receipted"] for r in extra)
-            lower = max(lower, residual - unreserved)
-        observed += lower + unreserved
-        over_holds += unreserved + max(0, lower - held)
+                cum_res = max(0, total - paid) if total is not None else 0
+                non_held, lower = _disjoint_thread_exposure(
+                    conn,
+                    root,
+                    last["sequence"],
+                    paid,
+                    cum_res,
+                    extra,
+                    active_turn_ids=active_turns,
+                    active_paid=active_paid,
+                    active_lower=lower,
+                )
+        observed += non_held + lower
+        over_holds += non_held + max(0, lower - held)
         unobserved += max(0, held - lower)
     return observed, over_holds, unobserved
 
@@ -128,12 +171,13 @@ def _closed_exposure(conn, project):
         extra = metering.unreserved_root_turns(conn, root)
         if row["unknown"]:
             residual, unreserved = _post_legacy_exposure(conn, root, row, extra)
-            floor_residual = 0
+            exposure = max(residual, unreserved)
         else:
             paid = metering._prior_cost(conn, {"thread_id": root, "sequence": row["sequence"]}, inclusive=True)
-            floor_residual = max(0, metering.prefix_receipt_floor(conn, root, through_sequence=row["sequence"]) - (paid or 0))
-            residual, unreserved = max(row["residual"] or 0, floor_residual), sum(r["receipted"] for r in extra)
-        exposure = max(residual, unreserved)
+            non_held, excess = _disjoint_thread_exposure(
+                conn, root, row["sequence"], paid, row["residual"], extra
+            )
+            exposure = non_held + excess
         if exposure:
             closed.append((root, set(row["refs"].split(",")), exposure))
     return closed

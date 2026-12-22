@@ -97,8 +97,17 @@ class Phase15Batch2AntibodyPluginsTests(unittest.TestCase):
             4800,
         )
 
+        # Every antibody GPU capability's declared scope must be permitted by config/limits.json#gpu_jobs
+        limits_doc = json.loads((GX_H_ROOT / "config/limits.json").read_text(encoding="utf-8"))
+        for cap in ("abflow-cdr-redesign@1", "iggm-antibody-design@1", "opendde-v2-generate@1", "opendde-v2-cofold-eval@1"):
+            scope = manifests[cap]["resources"]["gpu"]["scope"]
+            self.assertIsNone(
+                job_limits.switch_finding(limits_doc, "gpu_jobs", scope),
+                f"{cap} GPU scope {scope!r} is refused by config/limits.json",
+            )
+
     def test_04_cpu_antibody_prep_real_execution_on_1vfb_if_present(self):
-        """Real offline CPU run of antibody-prep-developability@1 on 1vfb Fab-Lysozyme complex."""
+        """Real offline CPU run of antibody-prep-developability@1 on 1vfb Fab-Lysozyme complex + cohort-only mode."""
         ab_py = Path("/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx/envs/gx-abflow/bin/python")
         pdb = Path("/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx/science-root/code/IgGM/examples/humanization/pdb.files.native/1vfb_B_A_C.pdb")
         if not ab_py.is_file() or not pdb.is_file():
@@ -121,6 +130,31 @@ class Phase15Batch2AntibodyPluginsTests(unittest.TestCase):
             self.assertEqual(tspec["chain_roles"]["binder_chains"], ["H", "L"])
             self.assertIn(">H\n", fa)
             self.assertIn("XXX", fa)
+
+            # Single-input post-design cohort mode (--sequences-input without --structure) must succeed cleanly
+            cohort_in = Path(td) / "cohort_in.json"
+            cohort_in.write_text(json.dumps({
+                "schema": "gx.candidate_cohort/4",
+                "candidates": [{
+                    "candidate_id": "test_cand_1",
+                    "heavy_sequence": rep["candidates"][0]["heavy_sequence"],
+                    "light_sequence": rep["candidates"][0]["light_sequence"],
+                }],
+            }), encoding="utf-8")
+            out2 = Path(td) / "out_seq_only"
+            out2.mkdir()
+            res2 = subprocess.run(
+                [
+                    str(ab_py), "-I", "-B", str(script),
+                    f"--sequences-input={cohort_in}", "--heavy-chain=H", "--light-chain=L",
+                    "--antigen-chains=A", "--scheme", "imgt", "--target-cdr", "H3", "--out", str(out2),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            rep2 = json.loads((out2 / "antibody-prep-report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep2["counts"]["candidates"], 1)
+            self.assertEqual(rep2["candidates"][0]["candidate_id"], "test_cand_1")
 
 
 if __name__ == "__main__":

@@ -569,6 +569,8 @@ def main() -> None:
     if primary.get("masked_light"):
         fasta_lines.extend([">L", primary["masked_light"]])
     for idx_ag, cid in enumerate(ag_ids):
+        if cid not in struct_chains:
+            continue
         header = ">A" if idx_ag == 0 else f">{cid}"
         fasta_lines.extend([header, struct_chains[cid]["sequence"]])
     (out_dir / "masked-design.fasta").write_text("\n".join(fasta_lines) + "\n", encoding="utf-8")
@@ -576,7 +578,8 @@ def main() -> None:
     # Write governed gx.target_spec/2 with plural binder_chains & receptor_chains
     entities: list[dict[str, Any]] = []
     for cid in ag_ids:
-        entities.append({"chain": cid, "role": "receptor", "polymer_type": "protein", "sequence": struct_chains[cid]["sequence"]})
+        if cid in struct_chains:
+            entities.append({"chain": cid, "role": "receptor", "polymer_type": "protein", "sequence": struct_chains[cid]["sequence"]})
     if heavy_id and heavy_id in struct_chains:
         entities.append({"chain": heavy_id, "role": "binder", "subrole": "VH", "polymer_type": "protein", "sequence": struct_chains[heavy_id]["sequence"]})
     if light_id and light_id in struct_chains:

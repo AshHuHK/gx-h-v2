@@ -69,6 +69,8 @@ GX_METHOD_SPEC = {
         "{param.num_samples}",
         "--steps",
         "{param.steps}",
+        "--seed",
+        "{param.seed}",
         "--precision",
         "{param.precision}",
         "--out",
@@ -80,6 +82,7 @@ GX_METHOD_SPEC = {
         "epitope_residues": "",
         "num_samples": 2,
         "steps": 10,
+        "seed": 42,
         "precision": "bf16",
     },
     "resources": {
@@ -224,8 +227,9 @@ GX_METHOD_SPEC = {
                 "type": "str",
                 "description": "Optional comma/space-separated 1-based antigen epitope indices (auto-read from target_spec or complex contacts if empty).",
             },
-            "num_samples": {"type": "int", "min": 1, "max": 16, "description": "Number of antibody samples to generate (default 2)."},
+            "num_samples": {"type": "int", "min": 1, "max": 16, "description": "Number of antibody samples to generate (default 2, distinct seeds seed..seed+num_samples-1)."},
             "steps": {"type": "int", "min": 5, "max": 50, "description": "Consistency/diffusion sampling steps (default 10)."},
+            "seed": {"type": "int", "min": 0, "description": "Base random seed for IgGM sampling (default 42; each sample uses seed + idx)."},
             "precision": {"type": "str", "choices": ["bf16", "fp32"], "description": "GPU precision (default 'bf16')."},
         },
         "summary_projection": {
@@ -308,6 +312,7 @@ def main() -> None:
     ap.add_argument("--epitope-residues", default="")
     ap.add_argument("--num-samples", type=int, default=2)
     ap.add_argument("--steps", type=int, default=10)
+    ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--precision", default="bf16", choices=["bf16", "fp32"])
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
@@ -382,26 +387,70 @@ def main() -> None:
 
         raw_out = work / "iggm_out"
         raw_out.mkdir()
-        cmd = [
-            sys.executable, "-B", str(code_dir / "design.py"), args.mode,
-            "--version", "v1.5",
-            "--ckpt_path", str(ckpt_path),
-            "--plm_path", str(plm_path),
-            "--igso3_buffer_path", str(buf_path),
-            "--fasta", str(in_fasta),
-            "--antigen", str(in_pdb),
-            "--steps", str(args.steps),
-            "--num_samples", str(args.num_samples),
-            "--precision", args.precision,
-            "--no_resume",
-            "--output", str(raw_out),
-        ]
+        ag_pdb_chain = ""
+        rec_chains = (spec_doc.get("chain_roles") or {}).get("receptor_chains") if isinstance(spec_doc, dict) else None
+        if isinstance(rec_chains, list) and rec_chains and str(rec_chains[0]) in struct_seqs:
+            ag_pdb_chain = str(rec_chains[0])
+        elif "A" in struct_seqs:
+            ag_pdb_chain = "A"
+        else:
+            ag_pdb_chain = next((c for c in struct_seqs if c not in ("H", "L")), next(iter(struct_seqs), "A"))
+
+        if args.mode != "affinity_maturation" and fasta_map.get("A"):
+            # Use IgGM official JSON batch mode so every sample gets a distinct modelSeed
+            # (upstream legacy FASTA mode hardcodes seeds=[42] across all num_samples).
+            seqs_list: list[dict[str, Any]] = [
+                {"protein": {"id": "H", "sequence": fasta_map["H"]}},
+            ]
+            if fasta_map.get("L"):
+                seqs_list.append({"protein": {"id": "L", "sequence": fasta_map["L"]}})
+            ag_entry: dict[str, Any] = {
+                "id": "A",
+                "sequence": fasta_map["A"],
+                "antigen_path": str(in_pdb),
+                "antigen_id": ag_pdb_chain,
+            }
+            if epitope_list:
+                ag_entry["antigen_epitope"] = epitope_list
+            seqs_list.append({"protein": ag_entry})
+            batch_json = work / "iggm_batch.json"
+            batch_json.write_text(json.dumps([{
+                "name": re.sub(r"[^A-Za-z0-9_]", "_", target_id) or "target",
+                "modelSeeds": [int(args.seed) + i for i in range(int(args.num_samples))],
+                "sequences": seqs_list,
+            }], indent=2), encoding="utf-8")
+            cmd = [
+                sys.executable, "-B", str(code_dir / "design.py"), args.mode,
+                "--version", "v1.5",
+                "--ckpt_path", str(ckpt_path),
+                "--plm_path", str(plm_path),
+                "--igso3_buffer_path", str(buf_path),
+                "--json", str(batch_json),
+                "--steps", str(args.steps),
+                "--num_samples", "1",
+                "--precision", args.precision,
+                "--no_resume",
+                "--output", str(raw_out),
+            ]
+        else:
+            cmd = [
+                sys.executable, "-B", str(code_dir / "design.py"), args.mode,
+                "--version", "v1.5",
+                "--ckpt_path", str(ckpt_path),
+                "--plm_path", str(plm_path),
+                "--igso3_buffer_path", str(buf_path),
+                "--fasta", str(in_fasta),
+                "--antigen", str(in_pdb),
+                "--steps", str(args.steps),
+                "--num_samples", str(args.num_samples),
+                "--precision", args.precision,
+                "--no_resume",
+                "--output", str(raw_out),
+            ]
+            if epitope_list:
+                cmd.extend(["--epitope", *(str(i) for i in epitope_list)])
         if args.plm_backbone == "esm_ppi":
             cmd.append("--use_ppi_pt")
-        if epitope_list:
-            cmd.extend(["--epitope", *(str(i) for i in epitope_list)])
-        else:
-            cmd.append("--cal_epitope")
         if args.mode == "affinity_maturation":
             orig_fa = work / "origin.fasta"
             orig_lines = []

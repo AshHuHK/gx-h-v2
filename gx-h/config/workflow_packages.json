@@ -597,24 +597,24 @@
       "sha256": "102cab3d38ab2a4d415cd4468c3f653787018743c7a2b9f301d83150586e3cf2"
     },
     {
-      "path": "org.gx.model-opendde2/1.0.0",
-      "sha256": "8c81de65e7aa3c4623a043c5cb9097d9b39d7b807d639a77fe209bd856a72549"
-    },
-    {
       "path": "org.gx.knowledge.antibody-design-playbook/1.0.0",
       "sha256": "c11a494dde2c0a55041b3a980227d3cdd79622b695996b34ec43ba452bd2960f"
-    },
-    {
-      "path": "org.gx.antibody-prep/1.0.0",
-      "sha256": "ae185a72da5ebae573bc1ce570e98347efb901b4db23774822b267a858b2a8d8"
     },
     {
       "path": "org.gx.model-abflow/1.0.0",
       "sha256": "908ad495c0d9eaa31e637e3815c7d0c2b3f9fce9335377f27f339e0941e78bd2"
     },
     {
+      "path": "org.gx.antibody-prep/1.0.0",
+      "sha256": "fd257db38f513773f31a72039b9260a21af15c0ce2ead5a26b120322492dd617"
+    },
+    {
+      "path": "org.gx.model-opendde2/1.0.0",
+      "sha256": "b94b7ed92c93b3af4002d6046a2fd7ca8ce139f316c24bffe0d21664fa44154e"
+    },
+    {
       "path": "org.gx.model-iggm/1.0.0",
-      "sha256": "734824202fce3482186d612eeb08f7343c17acedade67ea08ffecca3c98a6c61"
+      "sha256": "156f9805bb30c8a9efe84482bd2830b005583412b4e0d37dcb47cc3bf04731c0"
     }
   ],
   "archived_methods": {
@@ -1703,7 +1703,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "6ddf3110c15cfb3b393f796666342950d9785d42244f31011106fe11bae392d8",
-    "sha256": "fb73440281204c93b4431a375fd5e40958902e8e0c556c3b26897aa4df89f9d4"
+    "invalidation_key": "56cec11c69273387f97aa7c2f3e4658a0b6188a67b5e9d3cbc5a89e4a3a46f4b",
+    "sha256": "f8c6aad915bc7ee3752bcec0b4c2db19fc64356a0abf0849848992a1285814f6"
   }
 }

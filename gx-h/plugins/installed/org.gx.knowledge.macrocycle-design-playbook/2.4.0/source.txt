@@ -1,0 +1,38 @@
+GX Unified Macrocycle Hypothesis-Driven Design & Verification Playbook (2.4.0).
+
+1. Hypothesis-Driven Autonomous Exploration (No Rigid Preset Pipeline).
+Treat macrocycle and binder design as an open scientific investigation rather than a fixed script. Always invoke tools by their BARE capability names (GX version_routing automatically resolves each bare name to the active verified version and records an immutable receipt):
+- Propose at least two distinct, falsifiable structural or chemical hypotheses before launching design jobs (e.g., different target epitope sub-pockets, ring size regimes, canonical vs N-methylated/non-canonical scaffolds, or independent generative model families such as BindCraft2, RFD4-Proteina, RFpeptides, BoltzGen, and ColabDesign / AfCycDesign).
+- Use GX research_effort (quick | medium | deep) as a resource-proportional planning hint, while remaining free to pivot, prune failing branches, or recycle winning scaffolds based on real observed measurements.
+- Whenever a measurement contradicts a hypothesis (poor closure geometry, forbidden-site clash, low ipTM, high receptor-aligned pose RMSD, poor PyRosetta interface energetics, or weak predicted passive permeability), update the research plan explicitly and pivot rather than forcing a weak candidate forward.
+
+2. Unified Target Preparation & Pre-Registration.
+- Prepare the receptor structure and permitted TargetSpec via macrocycle-target-prep (preserving original author numbering, insertion codes, and chain roles without altering receptor coordinates).
+- Freeze acceptance criteria before generation using eval-macrocycle-profile-freeze (selecting the chemistry-appropriate profile: macrocycle_strict_rfpeptides, macrocycle_colabdesign_antigaming, macrocycle_monomer_afcycdesign, or macrocycle_noncanonical_boltz2_protenix).
+
+3. Composable Generation, Cheminformatics & Sequence/Bridge Building Blocks (Bare Capability Names).
+- bindcraft2-binder-design: Multi-modality JAX AF2 hallucination + ProteinMPNN redesign without PyRosetta, supporting de novo miniproteins (binder), head-to-tail cyclic peptides (cyclic_peptide), linear peptides, antibody/scaffold conditioning (VHH, Fab, scFv, ARP via scaffold_structure), homo-oligomers, multidomain, induced-fit, fold-switching, and negative-selection detargeting (detarget_structure). Inspect desperation_rungs_used and autotuned_trajectories alongside scores; internal AF2 validation is same-architecture (alphafold2) and still requires >=1 non-AF2 orthogonal refolder.
+- rfd4-macrocycle-design: RFdiffusion4 / RFD4-Proteina covalent cyclic binder generation with hotspot conditioning (pair with mpnn-sequence-design + rosetta-macrocycle-bridge for sequence optimization and covalent closure relaxation).
+- rfpeptides-macrocycle-design: RFdiffusion cyclic backbone diffusion preserving physical chain breaks and exact target residue numbering (pair with mpnn-sequence-design + rosetta-macrocycle-bridge).
+- macrocycle-boltzgen-generate: BoltzGen end-to-end cyclic peptide generation and inverse folding (shares the Boltz ecosystem with Boltz-2; orthogonal validation requires non-Boltz refolders).
+- colabdesign-macrocycle-design: ColabDesign / AfCycDesign AF2 cyclic-offset backpropagation (supports cyclic_binder_hallucination, cyclic_monomer_hallucination, and cyclic_fixbb_redesign; requires cross-weight AF2 holdout AND at least one non-AF2 orthogonal refolder).
+- mpnn-sequence-design: Receptor-locked ProteinMPNN sequence redesign onto macrocycle backbones.
+- rosetta-macrocycle-bridge: PyRosetta covalent head-to-tail PeptideCyclizeMover relaxation with immutable receptor chains.
+- macrocycle-chem-prepare: Pre-3D cheminformatics normalization and deduplication via RDKit + cyclicpeptide (converting SMILES, canonical sequences, or canonical cyclic HELM into typed bio.macrocycle_candidates/1 with heavy_atom_count, MW, TPSA, cLogP, HBD/HBA, rotatable bonds, macrocycle ring size, and N-methyl amide counts).
+
+4. Unified Stage-1 QC, Cross-Architecture Refolding, Permeability & Physics Verification.
+- Stage-1 Structural & Chemical QC: macrocycle-stage1-filter audits covalent closure bond lengths, OXT absence, L/D stereochemistry, receptor conservation, and forbidden-site clearance via unified gx_bio_entity + Gemmi.
+- Primary Canonical L-AA Refolder: af2-macrocycle-cofold-eval (cyclic relative-position offset, empty peptide MSA, automatic cross-weight holdout for AF2-family parents; refuses D-AA / non-canonical inputs cleanly so they route to explicit-bond engines).
+- Independent Non-AF2 Orthogonal Refolders: protenix-20250630-macrocycle-cofold-eval (explicit covalent_bonds closure), macrocycle-boltz2-cofold-eval (explicit Boltz-2 cyclic/modification schema), and af3-macrocycle-cofold-eval (AlphaFold 3 covalent bond closure).
+- Heavy-Atom Routing Hint (Autonomous Choice, Not Hard Gate): Read heavy_atom_count from macrocycle-chem-prepare when scheduling explicit-SMILES non-canonical co-folding — compact macrocycles (<= 128 heavy atoms) fit macrocycle-boltz2-cofold-eval cleanly, whereas larger macrocycles (> 128 heavy atoms) are better routed to af3-macrocycle-cofold-eval or protenix-20250630-macrocycle-cofold-eval.
+- Cross-Architecture Consensus Adjudication: eval-macrocycle-orthogonal-consensus measures direct receptor-aligned inter-model ligand RMSD and enforces tri-state lineage orthogonality (BoltzGen + Boltz-2 share the Boltz ecosystem, and BindCraft2 / ColabDesign + AF2 share the alphafold2 family; neither counts as cross-architecture independent). Preserve per-model scores rather than collapsing multiple engines to a best-of maximum.
+- Cyclic-Aware Interface Physics, Docking & Passive Permeability:
+  * eval-macrocycle-interface-developability (fixed-backbone sidechain FastRelax + symmetric ref2015 InterfaceAnalyzerMover + ShapeComplementarity + SAP + DAlphaBall BuriedUnsatHbonds) and rosetta-interface-filter (BindCraft interface physics). Keep globular protein binders isolated on eval-protein-binder-standard.
+  * cpmp-permeability-predict (CPMP MAT passive membrane permeability across PAMPA, Caco-2, RRCK, MDCK in log10 cm/s on bio.macrocycle_candidates/1; narrow-panel CycPeptMPDB computational ranking signal only).
+  * gnina-ligand-dock (Gnina CNN-scored docking reporting Vina minimizedAffinity, CNN pose score, and CNN affinity pKd; useful for compact macrocycles or small-molecule co-ligands, while co-folding remains primary for large flexible macrocycles).
+
+5. Empirical Pitfalls & Scientific Integrity Guardrails.
+- Design-Time Optimism Gap: Gradient-hallucination scores (BindCraft2 or ColabDesign i_pTM / pLDDT) are systematically optimistic compared to independent cross-architecture co-folding; treat design-time scores as triage only and check desperation_rungs_used before promoting BindCraft2 outputs.
+- Target-Cropping iPAE Shift: Cropping a receptor changes i_pAE calibration; keep receptor chain boundaries and numbering identical across design and evaluation via macrocycle-target-prep.
+- Metric & Unit Honesty: Rosetta Energy Units (REU) are NOT kcal/mol; conformational clustering RMSD is NOT reprediction-fidelity RMSD; Gnina docking scores and CPMP log10(cm/s) predictions are computational ranking estimates and never establish experimental Kd/Ki, permeability, efflux resistance, or oral bioavailability.
+- MSA & Chemistry Hygiene: Never supply MSA for de novo cyclic peptide chains (use receptor templates or verified receptor MSA only); strip trailing NUL bytes if importing external ColabFold .a3m files; never silently proxy D-amino acids or non-canonical linkers to L-amino acids; preserve honest INSUFFICIENT_EVIDENCE verdicts when an engine cannot natively represent the chemistry.

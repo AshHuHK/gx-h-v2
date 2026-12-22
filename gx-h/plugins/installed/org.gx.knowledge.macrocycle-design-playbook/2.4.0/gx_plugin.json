@@ -1,0 +1,16 @@
+{
+  "id": "org.gx.knowledge.macrocycle-design-playbook",
+  "version": "2.4.0",
+  "api_version": "1.0",
+  "kind": "knowledge",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [],
+  "labels": {
+    "gx_capability_collections": "macrocycle_design,protein_design",
+    "gx_catalog_aliases": "macrocycle-workflow-cards,wf-macrocycle-rfpeptides,wf-macrocycle-boltzgen,wf-macrocycle-rfd4,wf-macrocycle-colabdesign,wf-macrocycle-bindcraft2,wf-macrocycle-noncanonical,大环肽设计指南,环肽自主科研指南",
+    "gx_capability_tags": "macrocycle_design,hypothesis_driven_research,workflow_composition,eval_card,bindcraft2,af2_cyclic,colabdesign,rfpeptides,boltzgen,rfd4,protenix,cpmp,gnina,cheminformatics,anti_circular_validation,playbook",
+    "gx_capability_tags_zh": "大环肽设计,环肽设计,假设驱动科研,工作流自由组装,评测卡,膜渗透性,分子对接,正交复折叠,防循环验证"
+  },
+  "description": "GX Unified Macrocycle Hypothesis-Driven Design & Verification Playbook (2.4.0): integrates BindCraft2 multi-modality binder/cyclic-peptide design, pre-3D macrocycle cheminformatics, CPMP passive permeability, Gnina CNN docking, and empirical workflow pitfalls using bare capability names resolved via version_routing.json."
+}

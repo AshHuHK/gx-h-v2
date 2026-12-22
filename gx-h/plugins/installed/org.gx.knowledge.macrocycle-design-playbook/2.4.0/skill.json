@@ -1,0 +1,42 @@
+{
+  "schema": "gx.knowledge-skill/1",
+  "reference": "macrocycle-design-playbook@2.4.0",
+  "category": "macrocycle_design",
+  "title": "GX Unified Macrocycle Hypothesis-Driven Design & Verification Playbook (2.4.0)",
+  "purpose": "Guide the autonomous Lead to explore competing macrocycle and binder design hypotheses using bare capability names across BindCraft2, unified gx_bio_entity generators, cheminformatics normalization, CPMP permeability, Gnina CNN docking, Stage-1 QC, orthogonal cross-architecture refolders, consensus adjudication, and PyRosetta cyclic-aware interface physics.",
+  "inputs": [
+    "Prepared target structure and permitted TargetSpec from macrocycle-target-prep",
+    "Pre-registered evaluation criteria from eval-macrocycle-profile-freeze",
+    "Candidate cohorts or SMILES/sequence pools from complementary generators (bindcraft2-binder-design, rfd4-macrocycle-design, rfpeptides-macrocycle-design, macrocycle-boltzgen-generate, colabdesign-macrocycle-design) or macrocycle-chem-prepare"
+  ],
+  "outputs": [
+    "Evidence-backed hypothesis comparison and iterative design trajectory using bare capability names",
+    "Cross-architecture adjudicated macrocycle and binder candidates verified through macrocycle-stage1-filter, orthogonal refolding, eval-macrocycle-orthogonal-consensus, eval-macrocycle-interface-developability, cpmp-permeability-predict, and optional gnina-ligand-dock"
+  ],
+  "instructions": [
+    "Formulate at least two competing structural or chemical hypotheses and freeze criteria via eval-macrocycle-profile-freeze before generation; always call capabilities by bare names so version_routing resolves active verified releases.",
+    "Prepare target inputs with macrocycle-target-prep without mutating receptor coordinates or cropping binding-site context inconsistently (cropping shifts i_pAE calibration).",
+    "Compose generators freely according to modality and chemistry: bindcraft2-binder-design for multi-modality JAX AF2+MPNN design (including cyclic_peptide, binder, scaffolds, detargeting; inspect desperation_rungs_used and remember internal AF2 validation is same-architecture); rfd4-macrocycle-design or rfpeptides-macrocycle-design paired with mpnn-sequence-design and rosetta-macrocycle-bridge; macrocycle-boltzgen-generate; or colabdesign-macrocycle-design.",
+    "For pre-3D SMILES, sequence, or canonical cyclic HELM pools, normalize and deduplicate with macrocycle-chem-prepare into bio.macrocycle_candidates/1; read heavy_atom_count as an empirical hint (<= 128 heavy atoms fits macrocycle-boltz2-cofold-eval cleanly; > 128 heavy atoms routes better to af3-macrocycle-cofold-eval or protenix-20250630-macrocycle-cofold-eval).",
+    "Screen generated 3D complexes through macrocycle-stage1-filter and validate surviving candidates across independent folding architectures (af2-macrocycle-cofold-eval for canonical L-AA plus >=1 non-AF2 / non-same-ecosystem orthogonal refolder), adjudicating agreement with eval-macrocycle-orthogonal-consensus without collapsing per-model metrics to a best-of maximum.",
+    "Combine interface physics (eval-macrocycle-interface-developability or rosetta-interface-filter; REU != kcal/mol), narrow-panel passive permeability ranking (cpmp-permeability-predict), and optional compact-ligand docking (gnina-ligand-dock), keeping computational metrics strictly separate from experimental affinity or bioavailability proof."
+  ],
+  "limitations": "Knowledge-only guidance granting no execution authority. Computational structure prediction, PyRosetta REU scoring, Gnina docking scores, and CPMP log10(cm/s) permeability predictions never establish experimental binding affinity, permeability, stability, or synthesis yield.",
+  "aliases": [
+    "macrocycle-workflow-cards",
+    "wf-macrocycle-rfpeptides",
+    "wf-macrocycle-boltzgen",
+    "wf-macrocycle-rfd4",
+    "wf-macrocycle-colabdesign",
+    "wf-macrocycle-bindcraft2",
+    "wf-macrocycle-noncanonical",
+    "macrocycle-sop-v2.4"
+  ],
+  "source": {
+    "origin": "GX Unified Macrocycle Hypothesis-Driven Design & Verification Playbook 2.4.0",
+    "locator": "source.txt, sections 1-5",
+    "sha256": "1d677e74f819b1b25d8b9a39c74c6d3cdaedc5f4b9d9815944d25323a7bbbfdf",
+    "char_start": 0,
+    "quote": "GX Unified Macrocycle Hypothesis-Driven Design & Verification Playbook (2.4.0)."
+  }
+}

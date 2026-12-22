@@ -571,6 +571,22 @@
     {
       "path": "org.gx.model-bindcraft2/1.0.0",
       "sha256": "0ccda42e63be6f6e2516fc08cd1322b6072017cdd7bf4dc2649d89a833ba5c65"
+    },
+    {
+      "path": "org.gx.macrocycle-chem/1.0.0",
+      "sha256": "0ec448ddcecac3ad780c5e63a6059701728c45b8dd52384e4f2ee1197a0a5f8a"
+    },
+    {
+      "path": "org.gx.eval-permeability-cpmp/1.0.0",
+      "sha256": "c4a014b5eb5310f6a39e8b7102e34a81c1178479fcc1250308fc24fa7c16a744"
+    },
+    {
+      "path": "org.gx.docking-gnina/1.0.0",
+      "sha256": "c4fce1ac5e85c2de1dc661c5b6ba7b54fd985748f65c02c3faa46e5ee7c61626"
+    },
+    {
+      "path": "org.gx.knowledge.macrocycle-design-playbook/2.4.0",
+      "sha256": "102cab3d38ab2a4d415cd4468c3f653787018743c7a2b9f301d83150586e3cf2"
     }
   ],
   "archived_methods": {
@@ -1596,7 +1612,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "0b951891137b13b6e3fad12f0ec16fe3957671852adfa23bab13a93395d2f4d7",
-    "sha256": "1ec8c3812368d43a02f6ce1ac930ccd82903526f7e63d370588b2b13173c65ab"
+    "invalidation_key": "f6f95df741395edc5bc63d358a999e75dd08ae05e2e05cb3182083762a6f556f",
+    "sha256": "47ef87b89a53750ae05e49a6f9fa3a373c3d1c25fa77b6ab4f3bd8462125440a"
   }
 }

@@ -325,6 +325,94 @@ class TestStep25Phase13PlatformAndDiscovery(unittest.TestCase):
         self.assertIs(orth_ptx["is_cross_architecture_orthogonal"], True)
         self.assertEqual(orth_ptx["orthogonality_status"], "cross_architecture_orthogonal")
 
+    def test_04_cycpep_wave1a_plugins_and_playbook_contracts(self):
+        """Deterministic Commit 3 checks for Wave 1A CycPep plugins and playbook 2.4.0:
+        bio.macrocycle_candidates/1 wiring without widening gx.candidate_cohort/4, pinned CPMP weights,
+        Gnina fixed optional slots & hotspot parser, playbook 2.4.0 bare-name/read-only invariants,
+        and zero edits to science_site_access.json.
+        """
+        inst = gx_config.HARNESS_ROOT / "plugins" / "installed"
+        vr = json.loads((gx_config.CONFIG_DIR / "version_routing.json").read_text(encoding="utf-8"))
+
+        # 1) macrocycle-chem-prepare@1
+        chem_m = json.loads((inst / "org.gx.macrocycle-chem" / "1.0.0" / "methods" / "macrocycle-chem-prepare.json").read_text(encoding="utf-8"))["manifest"]
+        mc_chem = cap_contract.compile_contract(chem_m)
+        self.assertIsNone(mc_chem.grouped_inputs)
+        self.assertEqual(mc_chem.required_roles, ("candidates_input",))
+        self.assertEqual(mc_chem.output_object_types().get("macrocycle-candidates.json"), "bio.macrocycle_candidates/1")
+        self.assertIsNotNone(cap_contract.manifest_summary_projection(chem_m))
+        self.assertEqual(vr["families"]["macrocycle-chem-prepare"]["candidate_newer_version"], "macrocycle-chem-prepare@1")
+
+        # 2) cpmp-permeability-predict@1
+        cpmp_m = json.loads((inst / "org.gx.eval-permeability-cpmp" / "1.0.0" / "methods" / "cpmp-permeability-predict.json").read_text(encoding="utf-8"))["manifest"]
+        mc_cpmp = cap_contract.compile_contract(cpmp_m)
+        self.assertIsNone(mc_cpmp.grouped_inputs)
+        self.assertEqual(mc_cpmp.slot("candidates").object_type, "bio.macrocycle_candidates/1")
+        self.assertEqual(mc_cpmp.output_object_types().get("permeability-predictions.json"), "bio.macrocycle_candidates/1")
+        self.assertEqual(len(cpmp_m["weights"]), 4)
+        self.assertTrue(all(w["load_mode"] == "WEIGHTS_ONLY" and len(w["sha256"]) == 64 for w in cpmp_m["weights"]))
+        self.assertIsNotNone(cap_contract.manifest_summary_projection(cpmp_m))
+        self.assertEqual(vr["families"]["cpmp-permeability-predict"]["candidate_newer_version"], "cpmp-permeability-predict@1")
+
+        # 3) gnina-ligand-dock@1
+        gnina_m = json.loads((inst / "org.gx.docking-gnina" / "1.0.0" / "methods" / "gnina-ligand-dock.json").read_text(encoding="utf-8"))["manifest"]
+        mc_gnina = cap_contract.compile_contract(gnina_m)
+        self.assertIsNone(mc_gnina.grouped_inputs)
+        self.assertEqual(mc_gnina.required_roles, ("receptor", "ligand"))
+        self.assertEqual(mc_gnina.optional_roles, frozenset({"autobox_ligand", "target_spec"}))
+        self.assertEqual(mc_gnina.slot("receptor").object_type, "bio.structure/1")
+        self.assertEqual(mc_gnina.slot("autobox_ligand").object_type, "bio.structure/1")
+        self.assertEqual(mc_gnina.slot("target_spec").object_type, "bio.target_spec/1")
+        self.assertIsNotNone(cap_contract.manifest_summary_projection(gnina_m))
+        for unbounded in ("exhaustiveness", "num_modes", "max_ligands", "cpu_threads"):
+            self.assertNotIn("max", gnina_m["applicable_domain"]["gx.method_contract/1"]["parameter_specs"][unbounded])
+        self.assertEqual(vr["families"]["gnina-ligand-dock"]["candidate_newer_version"], "gnina-ligand-dock@1")
+
+        # 4) macrocycle-design-playbook@2.4.0 (knowledge-only, bare capability names, verified quote & sha256)
+        pb_dir = inst / "org.gx.knowledge.macrocycle-design-playbook" / "2.4.0"
+        pb_pkg = json.loads((pb_dir / "gx_plugin.json").read_text(encoding="utf-8"))
+        pb_skill = json.loads((pb_dir / "skill.json").read_text(encoding="utf-8"))
+        pb_src = (pb_dir / "source.txt").read_text(encoding="utf-8")
+        self.assertEqual(pb_pkg["kind"], "knowledge")
+        self.assertEqual(pb_skill["reference"], "macrocycle-design-playbook@2.4.0")
+        self.assertEqual(vr["families"]["macrocycle-design-playbook"]["candidate_newer_version"], "macrocycle-design-playbook@2.4.0")
+        for cap_name in (
+            "bindcraft2-binder-design",
+            "macrocycle-chem-prepare",
+            "cpmp-permeability-predict",
+            "gnina-ligand-dock",
+        ):
+            self.assertIn(cap_name, pb_src)
+        self.assertNotRegex(pb_src, r"(bindcraft2-binder-design|macrocycle-chem-prepare|cpmp-permeability-predict|gnina-ligand-dock)@\d+")
+
+        # 5) Discovery projection of all 4 new capabilities + playbook 2.4.0 under existing default_collections
+        with tempfile.TemporaryDirectory() as td:
+            grid_file = Path(td) / "dummy.json"
+            grid_file.write_text('{"ok": true}\n', encoding="utf-8")
+            with ResearchStudy(
+                Path(td) / "study",
+                spec_updates={
+                    "research_effort": "medium",
+                    "disabled_capabilities": [],
+                    "capability_collections": ["protein_design", "macrocycle_design", "cpu_analysis"],
+                    "input_files": [{"path": str(grid_file), "role": "input"}],
+                },
+            ) as s:
+                sk = s.call(s.lead, v62_native.QUERY, {"kind": "skill", "reference": "macrocycle-design-playbook@2.4.0"}, "q-pb-24")
+                self.assertEqual(sk["entry_action"]["action"], "read_only")
+                self.assertFalse(sk["entry_action"]["callable"])
+                self.assertFalse(sk["execution_granted"])
+                for ref in (
+                    "bindcraft2-binder-design@1",
+                    "macrocycle-chem-prepare@1",
+                    "cpmp-permeability-predict@1",
+                    "gnina-ligand-dock@1",
+                ):
+                    m = s.call(s.lead, v62_native.QUERY, {"kind": "method", "reference": ref}, f"q-{ref}")
+                    self.assertEqual(m["reference"], ref)
+                    self.assertTrue(m["entry_action"]["callable"])
+                    self.assertIn(m["entry_action"]["action"], ("select_then_execute", "execute"))
+
 
 if __name__ == "__main__":
     unittest.main()

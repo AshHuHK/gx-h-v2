@@ -84,18 +84,10 @@ _DECLARED_TOP_FIELDS = frozenset({
     "calibration_scope", "calibration_parameters", "independent_repeat", "method_choices", "sub_budget",
     "consultation_kind", "claim",
 })
-_FIELD = re.compile(
+_DECISION_FIELD = re.compile(
     r"(?:decision(?:\.(?:evidence_refs|hypothesis_relations(?:\[\d{1,5}\](?:\.(?:hypothesis_ref|relation|evidence_refs|scope|note))?)?))?"
-    r"|mode|reconsider_when(?:\[\d{1,5}\]\.subject_ref)?"
-    r"|adopt_governing_versions(?:\[\d{1,5}\]\.(?:branch|branch_id))?"
-    r"|module_id|module_version|question|expected_output|input_refs|operation_key|branch"
-    r"|ref|offset|view|json_pointer|endpoint_offset|endpoint_view|source_ref|segment_id|start|query|kind|reference|limit|sub_budget"
-    r"|title|nodes|inputs|recipe|recipe_id|version|digest|prefix|units|id_alignment|missing_values"
-    r"|statement|scope|criteria|limitations|rationale|level|evidence_refs|hypothesis_refs(?:\[\d{1,5}\])?"
-    r"|hypothesis_ref|previous_claim_ref|prediction|evidence_check|chain_pairs|claim|request_diagnostic_help"
-    r"|before_topic_event|snapshot_head_seq|research_topic|refresh_topics"
-    r"|ops\[\d{1,5}\](?:\.(?:inputs|input_ports|parameters|capability|node|nodes|branch|hypothesis_ref|hypothesis_refs|intent|parent_intent|depends_on|budget_limits|op|evidence_gate\.producer_node|wake_condition\.subject_ref)"
-    r"(?:\[\d{1,5}\])?)?)"
+    r"|reconsider_when\[\d{1,5}\]\.subject_ref|adopt_governing_versions\[\d{1,5}\]\.(?:branch|branch_id)|hypothesis_refs\[\d{1,5}\]"
+    r"|ops\[\d{1,5}\](?:\.(?:inputs|input_ports|parameters|capability|node|nodes|branch|hypothesis_ref|hypothesis_refs|intent|parent_intent|depends_on|budget_limits|op|evidence_gate\.producer_node|wake_condition\.subject_ref)(?:\[\d{1,5}\])?)?)"
 )
 _DIAG_MAX_BYTES = 1024
 _SHAPE_MAX_BYTES = 256
@@ -140,6 +132,15 @@ def _tool_declared_fields(tool):
         brief = {"harness_policy": harness_policy.VERSION, "explicit_module_calls": True, "ad_hoc_delegation": True}
         props = v6_native._open_tool_with_seat(v62_native.open_tool(brief))["inputSchema"].get("properties") or {}
         fields = frozenset(props.keys())
+    elif tool in ("gx_read_artifact", "gx_task_context"):
+        from . import harness_policy, roots, v621_policy, v6_native
+        brief = {
+            "scope": "run", "evidence_policy": v621_policy.LIVE_SCIENCE[-1],
+            "read_view_version": "2", "harness_policy": harness_policy.VERSION,
+        }
+        spec = next((s for s in v6_native.tool_specs(roots.WORKER_TOOLS, brief) if s["name"] == tool), None)
+        props = (spec["inputSchema"].get("properties") or {}) if spec else {}
+        fields = frozenset(props.keys())
     elif tool != "gx_decide_revision":
         from .. import contracts
         if tool in contracts.mcp_tools().get("native_goal_tools", {}).get("tools", {}):
@@ -162,25 +163,16 @@ def fold_public_field(raw, *, allowed_subkeys=None, tool=None, declared_fields=N
         if raw in active_fields:
             return raw
         head = raw.split(".", 1)[0]
-        if head in active_fields:
-            return head
+        return head if head in active_fields else None
+    if tool is not None and tool != "gx_decide_revision":
         return None
-    if _FIELD.fullmatch(raw):
+    if raw in _DECLARED_TOP_FIELDS or _DECISION_FIELD.fullmatch(raw):
         return raw
-    # Allow declared parameter sub-keys (from method contract), while folding unknown caller keys to container.
     m_param = re.match(r"^(ops\[\d{1,5}\]\.parameters)\.([a-zA-Z_][a-zA-Z0-9_-]{0,63})$", raw)
     if m_param:
-        parent, sub = m_param.group(1), m_param.group(2)
-        if allowed_subkeys and sub in allowed_subkeys:
-            return raw
-        return parent
-    m = re.match(r"^(ops\[\d{1,5}\]\.(?:parameters|inputs|input_ports|budget_limits))\.", raw)
-    if m and _FIELD.fullmatch(m.group(1)):
-        return m.group(1)
-    m2 = re.match(r"^(inputs|parameters)\.", raw)
-    if m2 and _FIELD.fullmatch(m2.group(1)):
-        return m2.group(1)
-    return None
+        return raw if (allowed_subkeys and m_param.group(2) in allowed_subkeys) else m_param.group(1)
+    m = re.match(r"^(ops\[\d{1,5}\]\.(?:parameters|inputs|input_ports|budget_limits)|inputs|parameters)\.", raw)
+    return m.group(1) if m else None
 
 
 _fold_public_field = fold_public_field

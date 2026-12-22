@@ -611,6 +611,42 @@ def release_catalog_report(
             else:
                 static_index_status = "valid"
 
+    # --- 5b. Non-blocking GPU switch scope visibility check against site limits.json ---
+    gpu_scope_unlisted: list[str] = []
+    limits_path = cfg / "limits.json"
+    if limits_path.is_file():
+        try:
+            from ..jobs import limits as job_limits
+            limits_doc = json.loads(limits_path.read_text(encoding="utf-8"))
+            for ident in reg_all.order:
+                prov = f"{ident[0]}@{ident[1]}"
+                if prov not in active_provs:
+                    continue
+                loaded = reg_all.get(*ident)
+                arch_set = set(archived_methods.get(f"{ident[0]}/{ident[1]}", ()))
+                for ref in loaded.contributions.capabilities:
+                    if "@" in ref and "/" not in ref:
+                        continue
+                    try:
+                        doc = json.loads(loaded.read_file(ref).decode("utf-8"))
+                    except (OSError, ValueError, UnicodeDecodeError):
+                        continue
+                    m = doc.get("manifest") if isinstance(doc, Mapping) else None
+                    if not isinstance(m, Mapping):
+                        continue
+                    cap_ref = f"{m.get('capability_id')}@{m.get('version')}"
+                    if cap_ref in arch_set:
+                        continue
+                    gpu = (m.get("resources") or {}).get("gpu")
+                    if isinstance(gpu, Mapping) and gpu.get("scope"):
+                        if job_limits.switch_finding(limits_doc, "gpu_jobs", gpu["scope"]) is not None:
+                            gpu_scope_unlisted.append(f"{cap_ref}:{gpu['scope']}")
+                            advisories.append(
+                                f"active GPU method {cap_ref!r} declares gpu.scope={gpu['scope']!r} not enabled in limits.json#switches.gpu_jobs"
+                            )
+        except (OSError, ValueError):
+            pass
+
     report: dict[str, Any] = {
         "ok": not problems,
         "problems": problems,
@@ -622,6 +658,7 @@ def release_catalog_report(
             "strict_taxonomy_packages": sorted(checked_strict_pkgs),
             "checked_knowledge_skills": enforced_skills,
             "static_catalog_index": static_index_status,
+            "gpu_scope_unlisted": sorted(gpu_scope_unlisted),
             **({"default_site_visibility": default_site_visibility} if "default_site_visibility" in locals() else {}),
         },
     }

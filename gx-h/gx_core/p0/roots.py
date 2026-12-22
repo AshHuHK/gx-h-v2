@@ -2900,6 +2900,12 @@ class Roots:
         except (GxError, KeyError, ValueError, TypeError) as exc:
             if isinstance(exc, GxError):
                 observation.update(code=exc.code, details=exc.details)
+            if "declared_fields" not in observation and observation.get("binding") is not None:
+                if (df := self._declared_fields_for(
+                    observation["binding"], p.get("tool"),
+                    denied_args=observation.get("denied_args") or frozenset(),
+                )) is not None:
+                    observation["declared_fields"] = df
             if (self.terminal_products and received.message["method"] == "item/tool/call"
                     and isinstance(p.get("threadId"), str) and isinstance(p.get("turnId"), str)
                     and self.terminal_products.is_terminal(p["threadId"], p["turnId"])):
@@ -3150,9 +3156,8 @@ class Roots:
             from ..plugins import goal as goal_plugins
             goal_tool = goal_plugins.tools(self.conn, self.run_id).get(tool)
         policy = self.subagent_tool_policy(tool, goal_tool=goal_tool)
-        if observation is not None:
-            if (df := self._declared_fields_for(parent, tool, denied_args=policy["denied_args"])) is not None:
-                observation["declared_fields"] = df
+        if observation is not None and policy["denied_args"]:
+            observation["denied_args"] = policy["denied_args"]
         if policy["access"] == "seat_only" or policy["handler"] is None:
             raise ScopeDenied("only the assigned GX root may call this tool",
                               details={"reason": "subagent_tool_not_allowed", "tool": tool, "subagent_access": policy["access"]})
@@ -3202,8 +3207,6 @@ class Roots:
             return self._handle_native_child_call(p, pool_id=pool_id, observation=observation)
         if observation is not None:
             observation.update(path="roots", binding=bound)
-            if (df := self._declared_fields_for(bound, tool)) is not None:
-                observation["declared_fields"] = df
         if pool_id is not None and self._pool_for_row(bound) != pool_id:
             raise ScopeDenied("native callback arrived on a different pool than the bound root")
         envelope = {"thread_id":tid,"turn_id":turn,"call_id":call_id}

@@ -418,6 +418,7 @@ def last_resumable_thread(
         "thread_id": tid,
         "pool_id": pool_id,
         "root_key": rrow["root_key"] or candidate_root_key,
+        "previous_task_id": rrow["task_id"],
         **({"prev_terminal": prev_term} if prev_term is not None else {}),
     }
 

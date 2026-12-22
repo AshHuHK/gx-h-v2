@@ -673,26 +673,6 @@ def _new_task(tx, row, *, previous=None, verified_nodes=None, proofs=(), observa
         row["budget_ref"],
         seat_spec=seat_spec,
     )
-    from . import harness_policy, module_hierarchy
-    if previous is not None and harness_policy.active(tx, rid):
-        resumable = module_hierarchy.last_resumable_thread(
-            tx,
-            rid,
-            row["module_instance_id"],
-            expected_pool_id=seat_spec.get("pool_id") if seat_spec else None,
-            exclude_task_id=tid,
-        )
-        if resumable is not None:
-            t_row = tx.execute("SELECT input_json FROM tasks WHERE task_id=?", (tid,)).fetchone()
-            if t_row is not None:
-                t_in = json.loads(t_row["input_json"])
-                t_in["module_continuation"] = {
-                    "module_instance_id": row["module_instance_id"],
-                    "previous_task_id": previous,
-                    "resume_thread_id": resumable["thread_id"],
-                    "resume_pool_id": resumable["pool_id"] or (seat_spec.get("pool_id") if seat_spec else None),
-                }
-                tx.execute("UPDATE tasks SET input_json=? WHERE task_id=?", (store._j(t_in), tid))
     handoff = _material_handoff(tx, row, current) or _intent_refresh_handoff(tx, row, current)
     if handoff:
         store.append_event(tx, run_id=rid, kind="v62.module.worker_task_continued", actor=OWNER,

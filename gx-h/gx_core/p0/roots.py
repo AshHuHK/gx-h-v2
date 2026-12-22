@@ -1142,10 +1142,11 @@ class Roots:
         if not isinstance(brief_obj, dict) or not v62_native.module_scope(brief_obj):
             return None
         mc = t_input.get("module_continuation")
-        if isinstance(mc, dict) and mc.get("resume_thread_id") and not mc.get("fallback_used"):
-            return mc
-        if attempt <= 1:
-            return None
+        if isinstance(mc, dict):
+            if mc.get("fallback_used"):
+                return None
+            if mc.get("resume_thread_id"):
+                return mc
         from . import module_hierarchy
         mid = module_hierarchy.module_instance_from_scope(brief_obj.get("scope"))
         if not mid:
@@ -1161,10 +1162,10 @@ class Roots:
             return None
         return {
             "module_instance_id": mid,
-            "previous_task_id": task["task_id"],
+            "previous_task_id": resumable.get("previous_task_id"),
             "resume_thread_id": resumable["thread_id"],
             "resume_pool_id": resumable["pool_id"] or (seat.get("pool_id") if isinstance(seat, dict) else None),
-            "interrupted_recovery": True,
+            **({"interrupted_recovery": True} if int(attempt) > 1 else {}),
         }
 
     def _task_lead_continuation(self, row):
@@ -1334,7 +1335,7 @@ class Roots:
         }
 
     def _predecessor_thread_settling(self, task, seat):
-        """Return predecessor thread_id if this scope's latest same-pool GX_ACCEPTED thread is still actively settling."""
+        """Return predecessor thread_id if this scope's latest same-pool GX_ACCEPTED turn is still actively finishing."""
         if self.terminal_products is None:
             return None
         if not self.mode.decision_task(task) or not harness_policy.active(self.conn, self.run_id):
@@ -1351,19 +1352,34 @@ class Roots:
         expected_pool = seat.get("pool_id") if isinstance(seat, dict) else None
         has_pool_col = seat_routing.roots_has_pool_columns(self.conn)
         pool_sel = "r.pool_id" if has_pool_col else "NULL AS pool_id"
-        params = [self.run_id, scope, task["task_id"]]
-        gv_clause = ""
-        if scope == "run" and brief_obj.get("goal_version") is not None:
-            gv_clause = " AND d.goal_version=?"
-            params.append(int(brief_obj["goal_version"]))
-        rrow = self.conn.execute(
-            f"SELECT r.thread_id, r.wait_job_id, {pool_sel} "
-            "FROM p0_roots r JOIN v6_decision_tasks d ON d.run_id=r.run_id AND d.task_id=r.task_id "
-            f"WHERE r.run_id=? AND d.scope=? AND r.task_id<>? AND r.thread_id IS NOT NULL "
-            f"AND r.state<>'archived_main'{gv_clause} "
-            "ORDER BY r.rowid DESC LIMIT 1",
-            params,
-        ).fetchone()
+        from . import module_hierarchy
+        mid = module_hierarchy.module_instance_from_scope(scope)
+        rrow = None
+        if mid and module_hierarchy.has_tables(self.conn):
+            hrow = self.conn.execute(
+                "SELECT last_thread_id FROM p0_module_hierarchy WHERE run_id=? AND module_instance_id=?",
+                (self.run_id, mid),
+            ).fetchone()
+            if hrow and hrow["last_thread_id"]:
+                rrow = self.conn.execute(
+                    f"SELECT r.thread_id, r.wait_job_id, {pool_sel} "
+                    "FROM p0_roots r WHERE r.run_id=? AND r.thread_id=? AND r.task_id<>? AND r.state<>'archived_main'",
+                    (self.run_id, hrow["last_thread_id"], task["task_id"]),
+                ).fetchone()
+        if rrow is None:
+            params = [self.run_id, scope, task["task_id"]]
+            gv_clause = ""
+            if scope == "run" and brief_obj.get("goal_version") is not None:
+                gv_clause = " AND d.goal_version=?"
+                params.append(int(brief_obj["goal_version"]))
+            rrow = self.conn.execute(
+                f"SELECT r.thread_id, r.wait_job_id, {pool_sel} "
+                "FROM p0_roots r JOIN v6_decision_tasks d ON d.run_id=r.run_id AND d.task_id=r.task_id "
+                f"WHERE r.run_id=? AND d.scope=? AND r.task_id<>? AND r.thread_id IS NOT NULL "
+                f"AND r.state<>'archived_main'{gv_clause} "
+                "ORDER BY r.rowid DESC LIMIT 1",
+                params,
+            ).fetchone()
         if rrow is None or not rrow["thread_id"] or rrow["wait_job_id"]:
             return None
         tid = rrow["thread_id"]
@@ -1373,16 +1389,17 @@ class Roots:
         if term is None or term["reason"] != "GX_ACCEPTED":
             return None
         age = clock.age_seconds(term["recorded_at"]) if term["recorded_at"] else 999.0
-        if age < 0 or age >= 5.0:
-            return None
-        from . import module_hierarchy
-        ok_term, prev_term = module_hierarchy._resumable_terminal_state(self.conn, tid)
-        if ok_term and tid not in self.active_turns and (prev_term is None or prev_term.get("goal_checked_at")):
+        if age < 0 or age >= 15.0:
             return None
         key = (tid, term["turn_id"])
-        if tid in self.active_turns or key in self.terminal_products.due or key in self.terminal_products.fresh:
-            return tid
-        return None
+        active_same_turn = self.active_turns.get(tid) == term["turn_id"]
+        product_pending = key in self.terminal_products.due or key in self.terminal_products.fresh
+        if not active_same_turn and not product_pending:
+            return None
+        ok_term, prev_term = module_hierarchy._resumable_terminal_state(self.conn, tid)
+        if ok_term and not active_same_turn and (prev_term is None or prev_term.get("goal_checked_at")):
+            return None
+        return tid
 
     def _clear_settled_terminal_for_resume(self, orig_tid):
         """If orig_tid ended cleanly on a settled GX_ACCEPTED turn, detach its old terminal row for reuse."""
@@ -1569,19 +1586,22 @@ class Roots:
             ).fetchone()
             if live_lease is not None:
                 return None
-        ok_term, prev_term = self._clear_settled_terminal_for_resume(orig_tid)
-        if not ok_term:
-            return None
         t_input = store.loads(task, "input_json", {})
         frozen = t_input["brief"]
         if v62_native.module_scope(frozen):
             from . import v62_modules
             frozen = v62_modules.delivery_context(self.conn, self.run_id, frozen, attempt)
             t_input["brief"] = frozen
+        tool_names = [tool["name"] for tool in v6_native.tool_specs(WORKER_TOOLS, frozen, conn=self.conn, run_id=self.run_id)]
+        orig_tool_names = json.loads(orig["tool_names_json"] or "[]")
+        if orig_tool_names and set(tool_names) != set(orig_tool_names):
+            return None
+        ok_term, prev_term = self._clear_settled_terminal_for_resume(orig_tid)
+        if not ok_term:
+            return None
         mc_saved = {**mc, "resumed_attempt": int(attempt), "resume_pool_id": orig_pool or self._pool_for_row(orig)}
         t_input["module_continuation"] = mc_saved
         self.conn.execute("UPDATE tasks SET input_json=? WHERE task_id=?", (store._j(t_input), task["task_id"]))
-        tool_names = [tool["name"] for tool in v6_native.tool_specs(WORKER_TOOLS, frozen, conn=self.conn, run_id=self.run_id)]
         delivery_frozen = (
             v6_native.fold_same_thread_read_operations(self.conn, self.run_id, task["task_id"], frozen)
             if int(attempt) == 1 and v62_native.module_scope(frozen) and "gx_task_context" in tool_names
@@ -2510,7 +2530,34 @@ class Roots:
                                                           [item], stage="TURN_ACKNOWLEDGED",
                                                           ref=item.get("flag_ref") or item.get("report_ref"))
 
+    def _drain_ready_frames(self, *, max_rounds=4):
+        """Fairly drain already-buffered native frames across pools outside SQLite write transactions."""
+        if self.conn.in_transaction:
+            return False
+        clients = [
+            c for c in {id(c): c for c in (*self.clients.values(), self.client) if c is not None}.values()
+            if not getattr(c, "is_closed", False)
+        ]
+        if not clients:
+            return False
+        progressed = False
+        for _ in range(max_rounds):
+            round_progress = False
+            for cli in clients:
+                if getattr(cli, "callbacks_paused", False):
+                    continue
+                drain_fn = getattr(cli, "drain_events", None)
+                if callable(drain_fn) and drain_fn():
+                    round_progress = progressed = True
+            if not round_progress:
+                break
+        if progressed and self.terminal_products:
+            self.terminal_products.flush()
+        return progressed
+
     def _dispatch_task(self, task_id, *, wait_for_settle=False):
+        if wait_for_settle:
+            self._drain_ready_frames()
         row = self._claim(task_id, wait_for_settle=wait_for_settle)
         if row is None:
             return {"waiting_for_review":True,"task_id":task_id}

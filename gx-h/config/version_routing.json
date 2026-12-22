@@ -645,6 +645,16 @@
         "literature-original@2",
         "literature-original@1"
       ]
+    },
+    "bindcraft2-binder-design": {
+      "candidate_newer_version": "bindcraft2-binder-design@1",
+      "default_when_flag_off": "bindcraft2-binder-design@1",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Pure thin-compiled PacesaLab/BindCraft2 v1.0.4 multi-modality binder design over PEP 660 gx_bio_entity with fixed optional slots, fail-fast preflight, per-card XLA cache, and org.gx.bio-verifier@2.0.0.",
+      "verified_versions": [
+        "bindcraft2-binder-design@1"
+      ]
     }
   }
 }

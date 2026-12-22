@@ -567,6 +567,10 @@
     {
       "path": "org.gx.seq-ligandmpnn/1.1.0",
       "sha256": "3db9fc18bbd10e3aacdc784ca17bacfa7a526e914f76a295946973ad2a51c40f"
+    },
+    {
+      "path": "org.gx.model-bindcraft2/1.0.0",
+      "sha256": "0ccda42e63be6f6e2516fc08cd1322b6072017cdd7bf4dc2649d89a833ba5c65"
     }
   ],
   "archived_methods": {
@@ -1592,7 +1596,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "43cc0d0c880a919f4ce39ab9fab1c078095111a4c295546e5a1ef141919001d3",
-    "sha256": "ecab15a6c5ccdd01986c7f0681c68e3ea9949b4ca9274ba20880998c693f67bd"
+    "invalidation_key": "0b951891137b13b6e3fad12f0ec16fe3957671852adfa23bab13a93395d2f4d7",
+    "sha256": "1ec8c3812368d43a02f6ce1ac930ccd82903526f7e63d370588b2b13173c65ab"
   }
 }

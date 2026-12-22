@@ -519,6 +519,57 @@
         "boltz1_conf.ckpt",
         "ccd.pkl"
       ]
+    },
+    {
+      "mount": "science-code/bindcraft2",
+      "source": "${GX_DATA_ROOT}/code/BindCraft2",
+      "kind": "code",
+      "purpose": "Upstream PacesaLab/BindCraft2 repository (v1.0.4, commit 6725b08be7ec278e4508c36f639b07acf80599d7, MIT) providing multi-modality JAX/AF2+ProteinMPNN binder design without PyRosetta.",
+      "expect": [
+        "bindcraft/cli.py",
+        "bindcraft/campaign.py",
+        "bindcraft/preflight.py",
+        "settings/core/default.json"
+      ]
+    },
+    {
+      "mount": "science-data/bindcraft2-xla-cache",
+      "source": "${GX_DATA_ROOT}/data/bindcraft2-xla-cache",
+      "kind": "data",
+      "purpose": "Persistent per-GPU JAX/XLA compilation cache directory for BindCraft2 campaigns (reduces repeated trajectory graph compilation latency across jobs).",
+      "expect": []
+    },
+    {
+      "mount": "science-code/cpmp",
+      "source": "${GX_DATA_ROOT}/code/CPMP",
+      "kind": "code",
+      "purpose": "Upstream panda1103/CPMP (Apache-2.0) Molecular Attention Transformer source for cyclic peptide passive membrane permeability prediction (PAMPA, Caco-2, RRCK, MDCK).",
+      "expect": [
+        "predict.py",
+        "model/transformer.py",
+        "featurization/data_utils.py"
+      ]
+    },
+    {
+      "mount": "science-weights/cpmp",
+      "source": "${GX_WEIGHTS_ROOT}/cpmp",
+      "kind": "weights",
+      "purpose": "Upstream panda1103/CPMP (Apache-2.0) pretrained MAT checkpoints for PAMPA, Caco-2, RRCK, and MDCK cyclic peptide permeability assays.",
+      "expect": [
+        "pampa.best_wegiht.pth",
+        "caco2.best_wegiht.pth",
+        "rrck.best_wegiht.pth",
+        "mdck.best_wegiht.pth"
+      ]
+    },
+    {
+      "mount": "science-code/gnina-bin",
+      "source": "${GX_DATA_ROOT}/code/gnina-bin",
+      "kind": "code",
+      "purpose": "Official prebuilt gnina v1.3.2 (Apache-2.0 / GPL-2.0) binary for CNN-scored molecular docking, paired with CUDA 12 / cuDNN 9 shared libraries from gx-cycpep-tools.",
+      "expect": [
+        "gnina"
+      ]
     }
   ],
   "environments": [
@@ -593,15 +644,22 @@
     },
     {
       "env_id": "BindCraft2",
-      "kind": "CONDA",
+      "kind": "VENV",
       "prefix": "${GX_CONDA_ROOT}/BindCraft2",
       "python_executable": "{env.prefix}/bin/python",
-      "requirements": {},
+      "requirements": {
+        "bindcraft": ">=1.0.4",
+        "jax": ">=0.4.30",
+        "dm-haiku": "*",
+        "gemmi": ">=0.7.0",
+        "gx-bio-entity": ">=1.0.0"
+      },
       "families": [
         "binder_design",
+        "protein_design",
         "macrocycle_design"
       ],
-      "limitations": "BindCraft2 interface optimisation, including peptide and macrocycle binder modes."
+      "limitations": "Isolated SSD GPU Python 3.12 environment for PacesaLab/BindCraft2 v1.0.4 (JAX 0.11.2 CUDA 12, cuequivariance-jax 0.11.1, Gemmi 0.7.5, gx-bio-entity 1.1.0). Requires no PyRosetta; pairs with offline science-weights/af2/params and science-data/bindcraft2-xla-cache. Uses AF2 multimer_v3 and pTM weights so its outputs require non-AF2 orthogonal refolding for cross-architecture verification."
     },
     {
       "env_id": "gx-rfpeptides",
@@ -919,6 +977,26 @@
         "protein_design"
       ],
       "limitations": "Isolated SSD GPU environment for OTeam-AI4S/NACraft (Python 3.10, PyTorch 2.5.1+cu124, Boltz-1 0.4.1, cuequivariance-torch 0.5.1, ProDy, ViennaRNA, Gemmi 0.7.5, PEP 660 gx-bio-entity >=1.0.0)."
+    },
+    {
+      "env_id": "gx-cycpep-tools",
+      "kind": "VENV",
+      "prefix": "${GX_CONDA_ROOT}/gx-cycpep-tools",
+      "python_executable": "{env.prefix}/bin/python",
+      "requirements": {
+        "torch": "==2.5.1+cu124",
+        "rdkit": ">=2024.3.2",
+        "cyclicpeptide": ">=1.3.0",
+        "gemmi": ">=0.7.0",
+        "pandas": "*",
+        "scikit-learn": "*",
+        "gx-bio-entity": ">=1.0.0"
+      },
+      "families": [
+        "macrocycle_design",
+        "cpu_analysis"
+      ],
+      "limitations": "Isolated SSD Python 3.10 GPU/CPU environment for Wave 1A cyclic peptide cheminformatics (dfwlab/cyclicpeptide 1.3.0 + RDKit 2024.03.2), CPMP MAT permeability inference (PyTorch 2.5.1+cu124), and gnina v1.3.2 CNN docking (supplies CUDA 12 / cuDNN 9 shared libraries via site-packages/nvidia/*/lib)."
     }
   ]
 }

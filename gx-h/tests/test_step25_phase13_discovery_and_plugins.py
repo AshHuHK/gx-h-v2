@@ -1,17 +1,24 @@
 """Step 25 (Phase 13) deterministic tests: non-bio discovery projection semantics, object-type algebra, and Wave 1A plugins."""
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
 from acceptance.harness_refactor.modules.research_study import ResearchStudy
+from gx_core import config as gx_config
 from gx_core.artifacts.service import ArtifactService
 from gx_core.capabilities import contract as cap_contract, shipped
 from gx_core.errors import SchemaInvalid
 from gx_core.p0 import catalog_index, v6_recipes, v62_catalog, v62_native
 from gx_core.persistence import store
+from gx_core.plugins import loader as plugin_loader
+import gx_bio_entity as gbe
 
 
 class TestStep25Phase13PlatformAndDiscovery(unittest.TestCase):
@@ -211,6 +218,112 @@ class TestStep25Phase13PlatformAndDiscovery(unittest.TestCase):
                 self.assertTrue(xform["artifact_ref"].startswith("gxa_"))
                 out_doc = ArtifactService(s.conn).read_json(xform["artifact_ref"])
                 self.assertEqual(out_doc, {"n": 2, "mean_x": 3.5})
+
+    def test_03_bindcraft2_manifest_slots_routing_preflight_hygiene_and_orthogonality(self):
+        """Deterministic Commit 2 checks for org.gx.model-bindcraft2/1.0.0:
+        fixed optional slots (0 grouped_inputs), summary_projection, bare routing, preflight vocabulary
+        refusal, child env hygiene (strips BINDCRAFT_WORKER_ID while preserving CUDA_VISIBLE_DEVICES),
+        and tri-state anti-circular orthogonality (rejects BindCraft2+AF2, accepts BindCraft2+Protenix).
+        """
+        pkg_dir = gx_config.HARNESS_ROOT / "plugins" / "installed" / "org.gx.model-bindcraft2" / "1.0.0"
+        manifest_doc = json.loads((pkg_dir / "methods" / "bindcraft2-binder-design.json").read_text(encoding="utf-8"))["manifest"]
+        mc = cap_contract.compile_contract(manifest_doc)
+
+        # 1) Pure fixed optional slots, zero grouped_inputs, summary_projection present, no artificial upper caps
+        self.assertIsNone(mc.grouped_inputs)
+        self.assertEqual(mc.required_roles, ("structure", "target_spec"))
+        self.assertEqual(mc.optional_roles, frozenset({"detarget_structure", "scaffold_structure", "campaign_overrides"}))
+        self.assertEqual(mc.slot("structure").object_type, "bio.structure/1")
+        self.assertEqual(mc.slot("target_spec").object_type, "bio.target_spec/1")
+        self.assertEqual(mc.slot("detarget_structure").object_type, "bio.structure/1")
+        self.assertEqual(mc.slot("scaffold_structure").object_type, "bio.structure/1")
+        self.assertEqual(mc.slot("campaign_overrides").object_type, "bio.bindcraft2_overrides/1")
+        self.assertEqual(mc.output_object_types().get("candidate-cohort.json"), "bio.candidate_cohort/4")
+        self.assertIsNotNone(cap_contract.manifest_summary_projection(manifest_doc))
+        raw_pspecs = manifest_doc["applicable_domain"]["gx.method_contract/1"]["parameter_specs"]
+        for unbounded in ("max_trajectories", "number_of_final_designs", "binder_length_max", "workers_per_gpu"):
+            self.assertNotIn("max", raw_pspecs[unbounded], f"{unbounded} must not declare an artificial upper cap")
+
+        # 2) Bare routing resolves bindcraft2-binder-design -> bindcraft2-binder-design@1
+        vr = json.loads((gx_config.CONFIG_DIR / "version_routing.json").read_text(encoding="utf-8"))
+        self.assertEqual(vr["families"]["bindcraft2-binder-design"]["candidate_newer_version"], "bindcraft2-binder-design@1")
+        self.assertEqual(vr["families"]["bindcraft2-binder-design"]["default_when_flag_off"], "bindcraft2-binder-design@1")
+
+        # 3) Load bindcraft2_design.py helpers directly for deterministic env hygiene & preflight refusal
+        script_path = pkg_dir / "job-scripts" / "bindcraft2_design.py"
+        spec = importlib.util.spec_from_file_location("_test_bc2_design", str(script_path))
+        mod = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        # Child env hygiene: strips BINDCRAFT_WORKER_ID, preserves CUDA_VISIBLE_DEVICES, sets XLA_FLAGS
+        old_env = {k: os.environ.get(k) for k in ("BINDCRAFT_WORKER_ID", "CUDA_VISIBLE_DEVICES", "XLA_FLAGS")}
+        try:
+            os.environ["BINDCRAFT_WORKER_ID"] = "7"
+            os.environ["CUDA_VISIBLE_DEVICES"] = "3"
+            os.environ.pop("XLA_FLAGS", None)
+            with tempfile.TemporaryDirectory() as td:
+                c_env, hygiene = mod._build_child_env(af2_params_dir=Path(td), xla_cache_dir=Path(td))
+            self.assertNotIn("BINDCRAFT_WORKER_ID", c_env)
+            self.assertEqual(c_env.get("CUDA_VISIBLE_DEVICES"), "3")
+            self.assertIn("--xla_gpu_enable_command_buffer=", c_env.get("XLA_FLAGS", ""))
+            self.assertEqual(hygiene["stripped_vars_present_in_parent"], ["BINDCRAFT_WORKER_ID"])
+            self.assertEqual(hygiene["cuda_visible_devices_preserved"], "3")
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # Member-level modality/properties refusal returns full permitted vocabularies
+        bc2_code = gx_config.HARNESS_ROOT / "var" / "science-code" / "bindcraft2"
+        if bc2_code.is_dir():
+            with tempfile.TemporaryDirectory() as td:
+                fake_pdb = Path(td) / "t.pdb"
+                fake_pdb.write_text("END\n", encoding="utf-8")
+                with self.assertRaises(mod.Refused) as ctx_mod:
+                    mod._validate_presets_and_build_settings(
+                        bindcraft2_code=bc2_code.resolve(),
+                        target_id="t", structure_path=fake_pdb, target_chains=["A"],
+                        hotspots="", coldspots="", detarget_path=None, detarget_chains="",
+                        scaffold_path=None, overrides_path=None,
+                        modality_raw="bogus_modality", properties_raw="", core_profile="",
+                        binder_length_min=0, binder_length_max=0, number_of_final_designs=1,
+                        max_trajectories=1, campaign_seed=0, workers_per_gpu=1,
+                        trajectory_only=True, project_folder=Path(td) / "out",
+                    )
+                self.assertIn("cyclic_peptide", str(ctx_mod.exception))
+                self.assertIn("allowed choices:", str(ctx_mod.exception))
+
+                with self.assertRaises(mod.Refused) as ctx_prop:
+                    mod._validate_presets_and_build_settings(
+                        bindcraft2_code=bc2_code.resolve(),
+                        target_id="t", structure_path=fake_pdb, target_chains=["A"],
+                        hotspots="", coldspots="", detarget_path=None, detarget_chains="",
+                        scaffold_path=None, overrides_path=None,
+                        modality_raw="binder", properties_raw="bogus_prop", core_profile="",
+                        binder_length_min=0, binder_length_max=0, number_of_final_designs=1,
+                        max_trajectories=1, campaign_seed=0, workers_per_gpu=1,
+                        trajectory_only=True, project_folder=Path(td) / "out",
+                    )
+                self.assertIn("forced_targeting", str(ctx_prop.exception))
+                self.assertIn("allowed choices:", str(ctx_prop.exception))
+
+        # 4) Anti-circular orthogonality with 0 B gx_bio_entity edits
+        bc2_lineage = [{
+            "step_index": 0,
+            "stage_role": "generation",
+            "capability": "bindcraft2-binder-design@1",
+            "architecture_family": "alphafold2",
+            "job_id": "bc2-test",
+        }]
+        orth_af2 = gbe.check_orthogonality(bc2_lineage, evaluator_capability="af2-macrocycle-cofold-eval")
+        self.assertIs(orth_af2["is_cross_architecture_orthogonal"], False)
+        self.assertEqual(orth_af2["orthogonality_status"], "same_architecture_heldout_weights")
+        orth_ptx = gbe.check_orthogonality(bc2_lineage, evaluator_capability="protenix-20250630-macrocycle-cofold-eval")
+        self.assertIs(orth_ptx["is_cross_architecture_orthogonal"], True)
+        self.assertEqual(orth_ptx["orthogonality_status"], "cross_architecture_orthogonal")
 
 
 if __name__ == "__main__":

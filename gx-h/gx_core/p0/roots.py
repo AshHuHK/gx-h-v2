@@ -863,14 +863,19 @@ class Roots:
                         (e[0] if isinstance(e, tuple) else e),
                     ) not in seen
                 }
-                requested, pools_by_child = {}, {}
+                requested, pools_by_child, turn_check_only = {}, {}, set()
                 for (entry_pid, child_id), entry in pending.items():
                     turn, child_pool = entry if isinstance(entry, tuple) else (entry, entry_pid)
                     pid = child_pool or entry_pid or self.pool_for_thread(child_id)
                     seen.add((pid, child_id, turn))
                     pools_by_child[(pid, child_id)] = (turn, pid)
-                    if self._child_meter(child_id):
-                        requested[child_id] = None; continue
+                    meter = self._child_meter(child_id)
+                    if meter:
+                        if not meter["metadata_verified"]:
+                            requested[child_id] = None
+                        elif turn and (self._child_turns.get(child_id) != turn or not self._child_usage(child_id, turn)):
+                            turn_check_only.add(child_id)
+                        continue
                     try:
                         thread = self._request_pool(pid, "thread/read", {"threadId": child_id})["thread"]
                         parent_id = thread.get("parentThreadId")
@@ -885,7 +890,12 @@ class Roots:
                                 work = work_activity(entry_item["item"], parent_id)
                                 if work and work[0] == "spawn" and child_id in work[1]:
                                     self.delivery.observe_descendant("item/completed", {"threadId": parent_id, "turnId": entry_item["turnId"], "item": entry_item["item"]})
-                                    self._pending_child_reads.pop((pid, child_id), None); requested[child_id] = thread; break
+                                    resolved_pid = self.pool_for_thread(child_id)
+                                    self._pending_child_reads.pop((pid, child_id), None)
+                                    if resolved_pid != pid:
+                                        self._pending_child_reads.pop((resolved_pid, child_id), None)
+                                        seen.add((resolved_pid, child_id, turn))
+                                    requested[child_id] = thread; break
                             if child_id not in requested and page is not None and page.get("nextCursor"):
                                 self._pending_child_reads.setdefault((pid, child_id), (turn, pid))
                     except (AppServerResponseError, GxError):
@@ -894,7 +904,7 @@ class Roots:
                         seen.add((pid, child_id))
                 if requested or not paused:
                     self.delivery.verify_descendants(requested=requested, only_requested=bool(paused))
-                for child_id in requested:
+                for child_id in (*requested, *(cid for cid in turn_check_only if cid not in requested)):
                     matched = [(t, p) for (p, cid), (t, _) in pools_by_child.items() if cid == child_id]
                     turn, pid = matched[-1] if matched else (None, self.pool_for_thread(child_id))
                     meter = self._child_meter(child_id)

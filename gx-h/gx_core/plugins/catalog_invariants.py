@@ -240,6 +240,7 @@ def release_catalog_report(
     install_root: Path | None = None,
     check_new_knowledge_pins: Iterable[str] | None = None,
     strict_taxonomy_packages: Iterable[str] | None = None,
+    expected_default_methods: Iterable[str] | None = None,
     return_registry: bool = False,
 ) -> dict[str, Any]:
     """Run all release-level catalog, routing, site-policy, and taxonomy invariants.
@@ -476,7 +477,42 @@ def release_catalog_report(
             unknown_deny = sorted(set(deny_map) - known_cols)
             if unknown_deny:
                 problems.append(f"science_site_access.json: deny references unknown collections: {unknown_deny}")
-            del default_names, effective_cols
+            # Reverse default-site visibility report using the exact same capability_views parser
+            # (never auto-opens installed packages; only fails when an explicit expected_default_methods promise is violated).
+            in_any_release_col: set[str] = {
+                m
+                for provs in raw_collections.values()
+                if isinstance(provs, dict)
+                for ms in provs.values()
+                if isinstance(ms, list)
+                for m in ms
+            }
+            default_selectable: set[str] = {
+                m
+                for col in default_names
+                for provs in (effective_cols.get(col) or {}).values()
+                if isinstance(provs, list)
+                for m in provs
+            }
+            site_restricted = sorted((active_caps & in_any_release_col) - default_selectable)
+            explicit_only = sorted(active_caps - in_any_release_col)
+            default_site_visibility = {
+                "default_selectable_count": len(active_caps & default_selectable),
+                "site_restricted": site_restricted,
+                "explicit_only_not_in_release_collection": explicit_only,
+            }
+            if expected_default_methods is not None:
+                for ref in sorted(set(expected_default_methods)):
+                    if ref not in active_caps:
+                        problems.append(f"expected default method {ref!r} is not an active capability")
+                    elif ref not in in_any_release_col:
+                        problems.append(
+                            f"expected default method {ref!r} is missing from workflow_packages.json#research_method_collections (explicit_only)"
+                        )
+                    elif ref not in default_selectable:
+                        problems.append(
+                            f"expected default method {ref!r} is restricted by science_site_access.json default site policy (site_restricted)"
+                        )
 
     # --- 4. Knowledge cards: forbid governed `@<digits>` execution pins ---
     governed_method_families = sorted(
@@ -567,6 +603,7 @@ def release_catalog_report(
             "strict_taxonomy_packages": sorted(checked_strict_pkgs),
             "checked_knowledge_skills": enforced_skills,
             "static_catalog_index": static_index_status,
+            **({"default_site_visibility": default_site_visibility} if "default_site_visibility" in locals() else {}),
         },
     }
     if return_registry:

@@ -2330,7 +2330,6 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             priority,
             -(0 if words else item["context_score"]),
             -effective_score,
-            len(row.get("collections", ())) if item["collection_match"] else 0,
             -sel_weight,
             -item["match_score"],
             -len(item["matches"]),

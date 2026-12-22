@@ -1143,6 +1143,9 @@
       "org.gx.record-method-builder@1.3.0": [
         "derive-record-coverage@4",
         "run-record-coverage@3"
+      ],
+      "org.gx.macrocycle-chem@1.0.0": [
+        "macrocycle-chem-prepare@1"
       ]
     },
     "archived_structure": {
@@ -1277,6 +1280,18 @@
       ],
       "org.gx.biophys-filter@1.5.0": [
         "rosetta-interface-filter@6"
+      ],
+      "org.gx.model-bindcraft2@1.0.0": [
+        "bindcraft2-binder-design@1"
+      ],
+      "org.gx.macrocycle-chem@1.0.0": [
+        "macrocycle-chem-prepare@1"
+      ],
+      "org.gx.eval-permeability-cpmp@1.0.0": [
+        "cpmp-permeability-predict@1"
+      ],
+      "org.gx.docking-gnina@1.0.0": [
+        "gnina-ligand-dock@1"
       ]
     },
     "enzyme_mining": {
@@ -1546,6 +1561,12 @@
       ],
       "org.gx.biophys-filter@1.5.0": [
         "rosetta-interface-filter@6"
+      ],
+      "org.gx.model-bindcraft2@1.0.0": [
+        "bindcraft2-binder-design@1"
+      ],
+      "org.gx.docking-gnina@1.0.0": [
+        "gnina-ligand-dock@1"
       ]
     },
     "rna_aptamer_design": {
@@ -1612,7 +1633,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "f6f95df741395edc5bc63d358a999e75dd08ae05e2e05cb3182083762a6f556f",
-    "sha256": "47ef87b89a53750ae05e49a6f9fa3a373c3d1c25fa77b6ab4f3bd8462125440a"
+    "invalidation_key": "4f71520279a6e6b07e0a6441762f9758af7ea6b029d6e1de9035e4cd2411c149",
+    "sha256": "7de27862d14466632bc0a275dbc5a77a82973367857ce26c1accf8750d94dc4a"
   }
 }

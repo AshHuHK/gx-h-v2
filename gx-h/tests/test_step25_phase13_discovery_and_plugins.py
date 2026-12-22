@@ -454,6 +454,49 @@ class TestStep25Phase13PlatformAndDiscovery(unittest.TestCase):
                     self.assertTrue(m["entry_action"]["callable"])
                     self.assertIn(m["entry_action"]["action"], ("select_then_execute", "execute"))
 
+    def test_05_default_site_scope_makes_all_phase13_plugins_selectable(self):
+        """Regression guard for real live runs (default_site=True, no capability_collections/capabilities override):
+        workflow_packages.json#research_method_collections MUST expose all 4 new Phase 13 methods as
+        status='selectable' (never 'catalog_only') under default site access.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            cif_file = Path(td) / "target.cif"
+            cif_file.write_text("data_target\n#\n", encoding="utf-8")
+            with ResearchStudy(
+                Path(td) / "study_default_site",
+                spec_updates={
+                    "research_effort": "medium",
+                    "input_files": [{"path": str(cif_file), "role": "target_structure"}],
+                },
+            ) as s:
+                sk = s.call(
+                    s.lead,
+                    v62_native.QUERY,
+                    {"kind": "skill", "reference": "macrocycle-design-playbook@2.4.0"},
+                    "q-default-pb-24",
+                )
+                self.assertEqual(sk["status"], "available")
+                self.assertEqual(sk["entry_action"]["action"], "read_only")
+                self.assertFalse(sk["entry_action"]["callable"])
+                self.assertFalse(sk["execution_granted"])
+
+                for ref, expected_provider in (
+                    ("bindcraft2-binder-design@1", "org.gx.model-bindcraft2@1.0.0"),
+                    ("macrocycle-chem-prepare@1", "org.gx.macrocycle-chem@1.0.0"),
+                    ("cpmp-permeability-predict@1", "org.gx.eval-permeability-cpmp@1.0.0"),
+                    ("gnina-ligand-dock@1", "org.gx.docking-gnina@1.0.0"),
+                ):
+                    m = s.call(s.lead, v62_native.QUERY, {"kind": "method", "reference": ref}, f"q-default-{ref}")
+                    self.assertEqual(m["reference"], ref)
+                    self.assertEqual(m["provider"], expected_provider)
+                    self.assertEqual(
+                        m["status"],
+                        "selectable",
+                        f"{ref} must be selectable under default_site=True (not catalog_only)",
+                    )
+                    self.assertTrue(m["entry_action"]["callable"])
+                    self.assertEqual(m["entry_action"]["action"], "select_then_execute")
+
 
 if __name__ == "__main__":
     unittest.main()

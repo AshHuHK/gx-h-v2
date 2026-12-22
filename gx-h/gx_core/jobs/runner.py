@@ -483,14 +483,20 @@ def _iso_from_ns(value: int) -> str:
 
 # ------------------------------------------------------------------------------ the runner
 
-def live_gpu_holders(lock_path: str) -> list[dict]:
-    """Single source of truth for live multi-slot GPU lease holders in ``<lock_path>.leases.json``."""
-    doc = read_json(lock_path + ".leases.json") or {}
-    holders = doc.get("holders")
-    if not isinstance(holders, list):
+def _read_gpu_holders_strict(lock_path: str) -> list[dict] | None:
+    """Read live GPU lease holders distinguishing absent file (``[]``) from unreadable/corrupt (``None``)."""
+    path = lock_path + ".leases.json"
+    try:
+        with open(path, encoding="utf-8") as handle:
+            doc = json.load(handle)
+    except FileNotFoundError:
         return []
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("holders"), list):
+        return None
     alive = []
-    for h in holders:
+    for h in doc["holders"]:
         if not isinstance(h, dict):
             continue
         rpid = int(h.get("runner_pid") or 0)
@@ -498,6 +504,11 @@ def live_gpu_holders(lock_path: str) -> list[dict]:
         if rpid > 0 and rstarted and start_ticks(rpid) == rstarted:
             alive.append(h)
     return alive
+
+
+def live_gpu_holders(lock_path: str) -> list[dict]:
+    """Single source of truth for live multi-slot GPU lease holders in ``<lock_path>.leases.json``."""
+    return _read_gpu_holders_strict(lock_path) or []
 
 
 class Runner:
@@ -616,8 +627,8 @@ class Runner:
 
         # Legacy single-slot exclusive path: keep flock held across the whole tool run.
         if max_conc <= 1:
-            holders = self._live_gpu_holders(gpu)
-            if holders:
+            holders = _read_gpu_holders_strict(gpu["lock_path"])
+            if holders is None or holders:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
                 return False, None, None
             self._gpu_lease_shared = False
@@ -625,8 +636,8 @@ class Runner:
 
         # Multi-slot VRAM-budgeted path: lock_fd is a brief metadata mutex over <lock>.leases.json.
         try:
-            holders = self._live_gpu_holders(gpu)
-            if len(holders) >= max_conc or any(h.get("exclusive") for h in holders):
+            holders = _read_gpu_holders_strict(gpu["lock_path"])
+            if holders is None or len(holders) >= max_conc or any(h.get("exclusive") for h in holders):
                 return False, None, None
             read_timeout = guard_policy["gpu_read_timeout_seconds"] if guard_policy else 30
             reading = read_gpu(gpu.get("nvidia_smi"), int(gpu["device"]), timeout_seconds=read_timeout)
@@ -671,11 +682,13 @@ class Runner:
             if gpu and getattr(self, "_gpu_lease_shared", False):
                 try:
                     fcntl.flock(lock_fd, fcntl.LOCK_EX)
-                    holders = [
-                        h for h in self._live_gpu_holders(gpu)
-                        if not (int(h.get("runner_pid") or 0) == self.pid and h.get("runner_started") == self.started)
-                    ]
-                    write_json_atomic(self._gpu_leases_path(gpu), {"schema": "gx.gpu_leases/1", "holders": holders})
+                    existing = _read_gpu_holders_strict(gpu["lock_path"])
+                    if existing is not None:
+                        holders = [
+                            h for h in existing
+                            if not (int(h.get("runner_pid") or 0) == self.pid and h.get("runner_started") == self.started)
+                        ]
+                        write_json_atomic(self._gpu_leases_path(gpu), {"schema": "gx.gpu_leases/1", "holders": holders})
                 except OSError:
                     pass
                 finally:

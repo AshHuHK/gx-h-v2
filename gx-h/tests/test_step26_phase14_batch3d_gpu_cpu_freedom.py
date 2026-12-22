@@ -417,6 +417,81 @@ class TestPhase14Batch3dCpuGpuFreedom(unittest.TestCase):
         self.assertIsNotNone(finding)
         self.assertEqual(finding.details["ahead_seconds"], 5400)
 
+    def test_08_unreadable_leases_file_never_overwrites_live_holders(self):
+        """Codex + Architect R03: transient EIO reading .leases.json MUST NOT clobber live holders on acquire or release."""
+        import builtins
+        td = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        limits_file = td / "limits.json"
+        limits_doc = {
+            "holds": [],
+            "switches": {"gpu_jobs": {"value": True, "scope": ["fold_orthogonal"]}},
+            "gpu": {"min_free_mib": 8192, "max_self_memory_mib": 73728, "max_concurrent_gpu_jobs": 3, "max_wall_minutes": 45},
+        }
+        limits_file.write_text(json.dumps(limits_doc), encoding="utf-8")
+        lock_path = str(td / "gx-gpu-device-0.lock")
+        leases_path = lock_path + ".leases.json"
+
+        def make_runner(job_id: str, need_mib: int, fake_pid: int, fake_started: str):
+            jdir = td / job_id
+            jdir.mkdir(parents=True, exist_ok=True)
+            gpu = {
+                "device": 0, "need_mib": need_mib, "scope": "fold_orthogonal",
+                "lock_path": lock_path, "min_free_mib": 8192, "max_concurrent": 3,
+                "queue_timeout_seconds": 60, "sample_seconds": 2.0, "nvidia_smi": "/bin/true",
+            }
+            spec = {"job_id": job_id, "limits_path": str(limits_file), "hold_scope": "jobs", "timeout_seconds": 1200, "gpu": gpu}
+            r = object.__new__(job_runner.Runner)
+            r.job_dir = str(jdir); r.spec = spec; r.pid = fake_pid; r.started = fake_started; r._gpu_lease_shared = False
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o666)
+            return r, gpu, fd
+
+        live_procs = {4001: "11", 4002: "22"}
+        reading_half = {"ok": True, "memory_total_mib": 81920, "memory_used_mib": 40960, "memory_free_mib": 40960, "utilization_pct": 10}
+        real_open = builtins.open
+
+        with mock.patch.object(job_runner, "start_ticks", side_effect=lambda pid: live_procs.get(pid)), \
+             mock.patch.object(job_runner, "read_gpu", side_effect=lambda *a, **kw: dict(reading_half)):
+            # 1) Acquire EIO: A holds 24576, B hits EIO reading .leases.json -> B waits, A stays intact!
+            r1, g1, fd1 = make_runner("a", 24576, 4001, "11")
+            r2, g2, fd2 = make_runner("b", 24576, 4002, "22")
+            try:
+                self.assertTrue(r1._try_acquire_gpu_lease(g1, fd1, None)[0])
+                fail_once = [True]
+                def flaky_open(path, *a, **kw):
+                    if str(path) == leases_path and fail_once[0]:
+                        fail_once[0] = False
+                        raise OSError(5, "EIO")
+                    return real_open(path, *a, **kw)
+                with mock.patch("builtins.open", side_effect=flaky_open):
+                    ok2, _, ref2 = r2._try_acquire_gpu_lease(g2, fd2, None)
+                self.assertFalse(ok2)
+                self.assertIsNone(ref2)
+                self.assertEqual([h["job_id"] for h in executor.gpu_leases(lock_path)], ["a"])
+            finally:
+                r1._release_gpu_lease(g1, fd1)
+                r2._release_gpu_lease(g2, fd2)
+
+            # 2) Release EIO: A & B both hold 8192; A releases during EIO -> skips overwrite, B stays intact!
+            ra, ga, fda = make_runner("sa", 8192, 4001, "11")
+            rb, gb, fdb = make_runner("sb", 8192, 4002, "22")
+            try:
+                self.assertTrue(ra._try_acquire_gpu_lease(ga, fda, None)[0])
+                self.assertTrue(rb._try_acquire_gpu_lease(gb, fdb, None)[0])
+                fail_rel = [True]
+                def flaky_open_rel(path, *a, **kw):
+                    if str(path) == leases_path and fail_rel[0]:
+                        fail_rel[0] = False
+                        raise OSError(5, "EIO")
+                    return real_open(path, *a, **kw)
+                with mock.patch("builtins.open", side_effect=flaky_open_rel):
+                    ra._release_gpu_lease(ga, fda); fda = None
+                # After EIO clears, B is STILL present in .leases.json!
+                self.assertIn("sb", [h["job_id"] for h in executor.gpu_leases(lock_path)])
+            finally:
+                if fda is not None:
+                    ra._release_gpu_lease(ga, fda)
+                rb._release_gpu_lease(gb, fdb)
+
 
 if __name__ == "__main__":
     unittest.main()

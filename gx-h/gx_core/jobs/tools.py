@@ -28,6 +28,7 @@ from ..governance.approvals import ConditionResult, condition
 from ..persistence import store
 from ..registry import BriefSection, Subject, ToolResult, brief_section, bundle_validator, tool
 from . import bundles, leases
+from . import limits as limits_mod
 from . import service as job_service
 from .service import CREATED, PURPOSE_PATH, JobService
 

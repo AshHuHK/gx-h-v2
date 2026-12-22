@@ -181,6 +181,12 @@ class TestPhase14Batch3dCpuGpuFreedom(unittest.TestCase):
         reading_oom = {"ok": True, "memory_total_mib": 81559, "memory_used_mib": 75000, "memory_free_mib": 6559}
         self.assertEqual(resource_guard.gpu_problem(reading_oom, 65000, pol, shared_budget_mib=24576), "shared_gpu_free_floor")
 
+    def test_05_jobs_tools_gpu_condition_admits_multislot_limits(self):
+        from gx_core.jobs import tools as job_tools
+        self.assertTrue(hasattr(job_tools, "limits_mod"))
+        self.assertEqual(job_tools.limits_mod.gpu_queue_max(), 12)
+        self.assertEqual(job_tools.limits_mod.gpu_max_concurrent(), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

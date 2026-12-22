@@ -40,6 +40,82 @@ def rollout_diagnostics(conn, run_id):
     return bool(conn.execute("SELECT 1 FROM p0_meter_legacy_runs WHERE run_id=?",(run_id,)).fetchone())
 
 
+def _continuous_turn_prefix(conn, thread_id, through_sequence):
+    """True iff every earlier turn on thread_id up to through_sequence has exact TURN attribution and continuous baseline."""
+    rows = conn.execute(
+        "SELECT sequence,prior_tokens,measured_tokens,total_tokens,attribution,confidence,budget_status "
+        "FROM p0_meter_native_turns WHERE thread_id=? AND sequence<=? ORDER BY sequence",
+        (thread_id, through_sequence),
+    ).fetchall()
+    if not rows or unreserved_root_turns(conn, thread_id):
+        return False
+    expected = None
+    for idx, r in enumerate(rows):
+        is_last = idx == len(rows) - 1
+        if not is_last:
+            if r["attribution"] != "TURN" or r["budget_status"] not in ("SETTLED", "RELEASED"):
+                return False
+            if r["prior_tokens"] is None or r["measured_tokens"] is None:
+                return False
+            if expected is not None and r["prior_tokens"] != expected:
+                return False
+            expected = r["prior_tokens"] + r["measured_tokens"]
+        else:
+            if r["prior_tokens"] is None:
+                return False
+            if expected is not None and r["prior_tokens"] != expected:
+                return False
+    return True
+
+
+def turn_root_endpoint(conn, row):
+    """Canonical confirmed root-only cumulative endpoint E_k for a settled root turn (never includes children)."""
+    if row is None:
+        return None
+    prior = row["prior_tokens"]
+    measured = row["measured_tokens"]
+    total = row["total_tokens"]
+    if total is not None and prior is not None and measured is not None and total == prior + measured:
+        return total
+    if (row["attribution"] == "TURN" and row["budget_status"] in ("SETTLED", "RELEASED")
+            and prior is not None and measured is not None
+            and _continuous_turn_prefix(conn, row["thread_id"], row["sequence"])):
+        return prior + measured
+    return total
+
+
+def prefix_receipt_floor(conn, thread_id, *, through_sequence=None):
+    """Verified deduplicated conflict-free receipt floor (root + known children, each counted once)."""
+    if through_sequence is None:
+        rows = conn.execute(
+            "SELECT thread_id,turn_id,measured_tokens,sequence FROM p0_meter_native_turns "
+            "WHERE thread_id=? ORDER BY sequence",
+            (thread_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT thread_id,turn_id,measured_tokens,sequence FROM p0_meter_native_turns "
+            "WHERE thread_id=? AND sequence<=? ORDER BY sequence",
+            (thread_id, through_sequence),
+        ).fetchall()
+    total_floor = 0
+    seen_children = set()
+    for r in rows:
+        total_floor += _receipt_floor(conn, r["thread_id"], r["turn_id"], r["measured_tokens"])
+        for u in conn.execute(
+            "SELECT u.child_id,u.turn_id,u.measured_tokens FROM p0_native_child_usage u "
+            "JOIN p0_native_child_meters m USING(child_id) "
+            "WHERE m.root_id=? AND u.owner_turn=?",
+            (thread_id, r["turn_id"]),
+        ):
+            ckey = (u["child_id"], u["turn_id"])
+            if ckey in seen_children:
+                continue
+            seen_children.add(ckey)
+            total_floor += _receipt_floor(conn, u["child_id"], u["turn_id"], u["measured_tokens"])
+    return total_floor
+
+
 def observe(conn, run_id, root, thread, turn, total, *, source="thread/tokenUsage/updated"):
     """Preserve the high-water mark. Late packets never reduce an account or re-open a bill."""
     if type(total) is not int or total < 0:
@@ -50,14 +126,39 @@ def observe(conn, run_id, root, thread, turn, total, *, source="thread/tokenUsag
     old = conn.execute("SELECT * FROM p0_meter_threads WHERE thread_id=?", (thread,)).fetchone()
     if (old["run_id"],old["root_id"]) != (run_id,root):
         return
+    # Evaluate sealed per-turn bounds BEFORE thread-level dedup/regression checks so
+    # late out-of-range packets on an older turn are flagged while valid monotonic
+    # catch-ups up to that turn's confirmed root endpoint E_k advance raw observations idempotently.
+    if thread == root:
+        sealed_row = conn.execute(
+            "SELECT * FROM p0_meter_native_turns WHERE thread_id=? AND turn_id=? "
+            "AND (confidence='PROVIDER_CONFIRMED' OR (confidence='PROVIDER_RECONCILED' AND attribution='TURN'))",
+            (thread, turn),
+        ).fetchone()
+        if sealed_row is not None:
+            expected_end = turn_root_endpoint(conn, sealed_row)
+            turn_raw = sealed_row["total_tokens"]
+            overshoot = expected_end is not None and total > expected_end
+            turn_regress = turn_raw is not None and total < turn_raw
+            if overshoot or turn_regress:
+                conn.execute("UPDATE p0_meter_threads SET anomaly_total=?,anomaly_at=? WHERE thread_id=? "
+                             "AND anomaly_total IS NOT ?", (total, now, thread, total))
+                return
+            if expected_end is not None and total <= expected_end:
+                if turn_raw is None or total > turn_raw:
+                    conn.execute(
+                        "UPDATE p0_root_turn_usage SET total_tokens=max(coalesce(total_tokens,0),?) "
+                        "WHERE thread_id=? AND turn_id=?",
+                        (total, thread, turn),
+                    )
+                if old["observed_total"] is None or total > old["observed_total"]:
+                    conn.execute("UPDATE p0_meter_threads SET observed_total=?,observed_at=?,observation_source=?,"
+                                 "confidence=CASE WHEN confidence='ESTIMATED' THEN confidence ELSE 'OBSERVED' END WHERE thread_id=?",
+                                 (total, now, source, thread))
+                return
     if old["observed_total"] == total:
         return
-    sealed = (thread == root and conn.execute(
-        "SELECT 1 FROM p0_meter_native_turns WHERE thread_id=? AND turn_id=? "
-        "AND (confidence='PROVIDER_CONFIRMED' OR (confidence='PROVIDER_RECONCILED' AND attribution='TURN')) "
-        "AND total_tokens IS NOT NULL AND total_tokens<>?",
-        (thread,turn,total)).fetchone())
-    if sealed or (old["observed_total"] is not None and total < old["observed_total"]):
+    if old["observed_total"] is not None and total < old["observed_total"]:
         conn.execute("UPDATE p0_meter_threads SET anomaly_total=?,anomaly_at=? WHERE thread_id=? "
                      "AND anomaly_total IS NOT ?", (total,now,thread,total))
         return
@@ -138,8 +239,11 @@ def recover_late_response_cost(conn, thread, turn, *, child=False, attached=Fals
         row = conn.execute("SELECT prior_tokens,total_tokens,children_known FROM p0_native_child_usage "
                            "WHERE child_id=? AND turn_id=?", (thread, turn)).fetchone()
     else:
-        row = conn.execute("SELECT prior_tokens,total_tokens,children_known FROM p0_meter_native_turns "
-                           "WHERE thread_id=? AND turn_id=?", (thread, turn)).fetchone()
+        row = conn.execute("SELECT prior_tokens,total_tokens,children_known,measured_tokens,attribution,budget_status "
+                           "FROM p0_meter_native_turns WHERE thread_id=? AND turn_id=?", (thread, turn)).fetchone()
+        if (row and row["attribution"] == "TURN" and row["budget_status"] in ("SETTLED", "RELEASED")
+                and row["measured_tokens"] is not None):
+            return
     if not row or not row["children_known"] or row["prior_tokens"] is None or row["total_tokens"] is None:
         return
     raw = conn.execute("SELECT sum(tokens) AS tokens,count(*) AS n,count(tokens) AS known,max(conflicting) AS bad "
@@ -149,14 +253,15 @@ def recover_late_response_cost(conn, thread, turn, *, child=False, attached=Fals
     if raw["tokens"] != row["total_tokens"] - row["prior_tokens"]:
         if child or unreserved_root_turns(conn, thread):
             return
-        previous = conn.execute("SELECT total_tokens,attribution FROM p0_meter_native_turns WHERE thread_id=? "
+        previous = conn.execute("SELECT * FROM p0_meter_native_turns WHERE thread_id=? "
                                 "AND sequence<(SELECT sequence FROM p0_meter_native_turns WHERE thread_id=? AND turn_id=?) "
                                 "ORDER BY sequence DESC LIMIT 1", (thread, thread, turn)).fetchone()
-        if not previous or previous["attribution"] != "TURN" or previous["total_tokens"] != row["total_tokens"] - raw["tokens"]:
+        prev_end = turn_root_endpoint(conn, previous) if previous else None
+        if not previous or previous["attribution"] != "TURN" or prev_end != row["total_tokens"] - raw["tokens"]:
             return
         # The predecessor received its exact receipt after this Turn was admitted.
         conn.execute("UPDATE p0_root_deliveries SET prior_tokens=? WHERE thread_id=? AND turn_id=? AND method='turn/start'",
-                     (previous["total_tokens"], thread, turn))
+                     (prev_end, thread, turn))
     table, field = ("p0_native_child_usage", "child_id") if child else ("p0_root_turn_usage", "thread_id")
     conn.execute(f"UPDATE {table} SET measured_tokens=? WHERE {field}=? AND turn_id=? AND measured_tokens IS NOT ?",
                  (raw["tokens"], thread, turn, raw["tokens"]))
@@ -177,8 +282,8 @@ def terminal_response_observed(conn, thread, turn, call):
     return _terminal_response(conn, thread, turn, call) is not None
 
 
-def terminal_response_cost(conn, thread, turn, call):
-    """Exact public raw receipts through the direct terminal call, with continuous live coverage."""
+def terminal_response_prefix_totals(conn, thread, turn, call):
+    """Exact root cost and all verified response prefix sums through the direct terminal call."""
     final = _terminal_response(conn, thread, turn, call)
     if not final or final['conflicting'] or final['request_ordinal'] is None:
         return None
@@ -191,12 +296,20 @@ def terminal_response_cost(conn, thread, turn, call):
     if len(rows) != final['request_ordinal'] or raw_count != len(rows) or rows[-1]['response_id'] != final['response_id']:
         return None
     total = 0
+    prefixes = {0}
     for ordinal, row in enumerate(rows, 1):
         if (row['request_ordinal'] != ordinal or row['conflicting'] or row['raw_conflict']
                 or row['total_tokens'] is None or row['tokens'] != row['total_tokens']):
             return None
         total += row['total_tokens']
-    return total
+        prefixes.add(total)
+    return total, frozenset(prefixes)
+
+
+def terminal_response_cost(conn, thread, turn, call):
+    """Exact public raw receipts through the direct terminal call, with continuous live coverage."""
+    res = terminal_response_prefix_totals(conn, thread, turn, call)
+    return None if res is None else res[0]
 
 
 def _raw_lower(conn, thread, turn):
@@ -368,6 +481,11 @@ def _reconcile(conn, row, *, confirmed=False, late=False):
     frozen = row["estimate_snapshot"]
     if not confirmed and not (late and cumulative > (frozen if frozen is not None else 0)):
         return  # Resume can repeat the last intermediate count, including zero.
+    floor = prefix_receipt_floor(conn, row["thread_id"], through_sequence=row["sequence"])
+    if cumulative < floor:
+        # Never refund settled net payment below verified conflict-free receipts (root + children),
+        # and do not mark the prefix reconciled while provider cumulative lags known receipts.
+        return
     delta = cumulative - _prior_cost(conn,row,inclusive=True)
     if delta:
         # Only the provisional portion of the same stream is refundable.
@@ -448,11 +566,12 @@ def _late_funding_delta(conn, row, amount, difference):
     return target - _prior_cost(conn, through, inclusive=True), through["reservation_ref"]
 
 
-def reconcile_turn(conn, thread_id, turn_id):
+def reconcile_turn(conn, thread_id, turn_id, *, live_terminal_call=None, allow_live_terminal_confirm=True):
     terminal(conn,thread_id,turn_id)
     recover_late_response_cost(conn, thread_id, turn_id)
     row = conn.execute(
-        "SELECT d.reservation_ref,d.prior_tokens,u.total_tokens,u.measured_tokens,u.children_known "
+        "SELECT d.reservation_ref,d.prior_tokens,u.total_tokens,u.measured_tokens,u.children_known,"
+        "u.terminal_status,r.rowid AS sequence "
         "FROM p0_root_deliveries d "
         "JOIN p0_root_turn_usage u USING(thread_id,turn_id) JOIN budget_reservations r "
         "ON r.reservation_ref=d.reservation_ref WHERE d.thread_id=? AND d.turn_id=? "
@@ -466,14 +585,13 @@ def reconcile_turn(conn, thread_id, turn_id):
     prior = row["prior_tokens"]
     if prior is None and row["measured_tokens"] is not None and row["total_tokens"] is not None:
         predecessor = conn.execute(
-            "SELECT r.status,u.total_tokens,u.terminal_status FROM p0_root_deliveries d "
-            "JOIN budget_reservations r USING(reservation_ref) LEFT JOIN p0_root_turn_usage u USING(thread_id,turn_id) "
-            "WHERE d.thread_id=? AND d.method='turn/start' AND r.status<>'RELEASED' "
-            "AND r.rowid<(SELECT rowid FROM budget_reservations WHERE reservation_ref=?) "
-            "ORDER BY r.rowid DESC LIMIT 1", (thread_id, row["reservation_ref"])).fetchone()
-        if (predecessor and predecessor["status"] == "SETTLED" and predecessor["terminal_status"]
-                and predecessor["total_tokens"] == row["total_tokens"] - row["measured_tokens"]):
-            prior = predecessor["total_tokens"]
+            "SELECT * FROM p0_meter_native_turns "
+            "WHERE thread_id=? AND budget_status<>'RELEASED' AND sequence<? "
+            "ORDER BY sequence DESC LIMIT 1", (thread_id, row["sequence"])).fetchone()
+        prev_end = turn_root_endpoint(conn, predecessor) if predecessor else None
+        if (predecessor and predecessor["budget_status"] == "SETTLED" and predecessor["terminal_status"]
+                and prev_end is not None and prev_end == row["total_tokens"] - row["measured_tokens"]):
+            prior = prev_end
             conn.execute("UPDATE p0_root_deliveries SET prior_tokens=? WHERE reservation_ref=? "
                               "AND prior_tokens IS NULL", (prior, row["reservation_ref"]))
     reason = None
@@ -486,11 +604,31 @@ def reconcile_turn(conn, thread_id, turn_id):
     elif row["measured_tokens"] is None:
         reason = "cumulative usage is awaiting complete matching provider receipts"
     elif row["total_tokens"] - prior != row["measured_tokens"]:
-        provisional = conn.execute("SELECT 1 FROM p0_meter_native_turns WHERE thread_id=? AND estimated_at IS NOT NULL "
-                                        "AND sequence<(SELECT rowid FROM budget_reservations WHERE reservation_ref=?)",
-                                        (thread_id, row["reservation_ref"])).fetchone()
-        if not provisional or not covered_response_cost(conn, thread_id, turn_id, row["measured_tokens"]):
-            reason = "cumulative usage is awaiting complete matching provider receipts"
+        # Rule 1 (narrow live suppressed-reply terminal-call confirmation): requires live suppressed
+        # GX_ACCEPTED FINAL_TOOLS cancellation, interrupted turn, exact prefix alignment, and continuous root prefix.
+        live_ok = False
+        if (allow_live_terminal_confirm and live_terminal_call and row["terminal_status"] == "interrupted"
+                and _continuous_turn_prefix(conn, thread_id, row["sequence"])):
+            prefix_info = terminal_response_prefix_totals(conn, thread_id, turn_id, live_terminal_call)
+            if (prefix_info is not None and prefix_info[0] == row["measured_tokens"]
+                    and (row["total_tokens"] - prior) in prefix_info[1]):
+                live_ok = True
+        if not live_ok:
+            # Rule 3 safe legacy-unattributed-predecessor checkpoint path (e.g. T1 unknown + T2 live raw=20, total=90):
+            # requires unallocated prior provisional turn in the same funding prefix AND non-lagging cumulative
+            # covering both T2 measured_tokens and the verified prefix receipt floor.
+            full_row = _row(conn, row["reservation_ref"])
+            provisional = conn.execute(
+                "SELECT 1 FROM p0_meter_native_turns WHERE thread_id=? AND estimated_at IS NOT NULL "
+                "AND attribution IS NOT 'TURN' AND sequence<?",
+                (thread_id, row["sequence"]),
+            ).fetchone()
+            prefix_floor = prefix_receipt_floor(conn, thread_id, through_sequence=row["sequence"])
+            if (not provisional or full_row is None or not common_funding_prefix(conn, full_row)
+                    or not covered_response_cost(conn, thread_id, turn_id, row["measured_tokens"])
+                    or row["total_tokens"] - prior < row["measured_tokens"]
+                    or row["total_tokens"] < prefix_floor):
+                reason = "cumulative usage is awaiting complete matching provider receipts"
     if not row["children_known"]:
         reason = reason or "native child activity has not been reconciled"
     pending = conn.execute(

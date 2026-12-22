@@ -95,7 +95,8 @@ def _exposure(conn, active, refs):
             if paid is None:
                 residual, unreserved = _post_legacy_exposure(conn, root, last, extra)
             else:
-                residual = max(0, total - paid) if total is not None else 0
+                floor_residual = max(0, metering.prefix_receipt_floor(conn, root, through_sequence=last["sequence"]) - paid)
+                residual = max(max(0, total - paid) if total is not None else 0, floor_residual)
                 unreserved = sum(r["receipted"] for r in extra)
             lower = max(lower, residual - unreserved)
         observed += lower + unreserved
@@ -117,18 +118,21 @@ def _closed_exposure(conn, project):
         "count(*) FILTER(WHERE d.budget_status='SETTLED' AND d.settled_tokens IS NULL) AS unknown,"
         "sum(coalesce(d.settled_tokens,0)" + late + ") AS paid FROM p0_meter_native_turns d "
         "JOIN runs r USING(run_id) WHERE r.project_ref=? GROUP BY d.thread_id HAVING sum(d.budget_status='HELD')=0) "
-        "SELECT c.thread_id,c.refs,c.sequence,c.unknown,o.tokens-c.paid-coalesce((SELECT sum(delta) FROM p0_meter_adjustments a "
-        "WHERE a.root_id=c.thread_id),0) AS residual FROM closed c LEFT JOIN observed o ON o.root_id=c.thread_id "
-        "WHERE c.unknown>0 OR residual>0 OR EXISTS (SELECT 1 FROM p0_meter_responses m WHERE m.thread_id=c.thread_id AND NOT EXISTS "
-        "(SELECT 1 FROM p0_meter_native_turns d WHERE d.thread_id=m.thread_id AND d.turn_id=m.turn_id))", (project,project))
+        "SELECT c.thread_id,c.refs,c.sequence,c.unknown,c.paid,"
+        "o.tokens-c.paid-coalesce((SELECT sum(delta) FROM p0_meter_adjustments a "
+        "WHERE a.root_id=c.thread_id),0) AS residual FROM closed c LEFT JOIN observed o ON o.root_id=c.thread_id",
+        (project,project))
     closed = []
     for row in rows:
         root = row["thread_id"]
         extra = metering.unreserved_root_turns(conn, root)
         if row["unknown"]:
             residual, unreserved = _post_legacy_exposure(conn, root, row, extra)
+            floor_residual = 0
         else:
-            residual, unreserved = row["residual"] or 0, sum(r["receipted"] for r in extra)
+            paid = metering._prior_cost(conn, {"thread_id": root, "sequence": row["sequence"]}, inclusive=True)
+            floor_residual = max(0, metering.prefix_receipt_floor(conn, root, through_sequence=row["sequence"]) - (paid or 0))
+            residual, unreserved = max(row["residual"] or 0, floor_residual), sum(r["receipted"] for r in extra)
         exposure = max(residual, unreserved)
         if exposure:
             closed.append((root, set(row["refs"].split(",")), exposure))

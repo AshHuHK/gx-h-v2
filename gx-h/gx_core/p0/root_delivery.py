@@ -250,8 +250,16 @@ class RootDelivery:
         self._checked = {}
         self._queued_messages = set()
         self._cancelled_products = {}
+        self._live_suppressed_terminals = {}
+        self._live_cancelled_terminals = {}
+        self.live_terminal_confirm_enabled = True
         self._archive_seen = {}
         self._recovered_parent_turns = set()
+
+    def record_live_suppressed_terminal(self, thread_id, turn_id, call_id):
+        """Record an in-memory witness for a live suppressed GX_ACCEPTED FINAL_TOOLS reply."""
+        if thread_id and turn_id and call_id:
+            self._live_suppressed_terminals[(thread_id, turn_id)] = call_id
 
     def _queued(self, sender, turn_id, owner_turn, call_id):
         self._queued_messages.add((sender, turn_id, call_id))
@@ -599,12 +607,13 @@ class RootDelivery:
         previous = self.conn.execute("SELECT * FROM p0_meter_native_turns WHERE thread_id=? "
             "AND (budget_status='SETTLED' OR (budget_status='RELEASED' AND attribution='TURN')) "
             "ORDER BY sequence DESC LIMIT 1",(thread_id,)).fetchone()
+        prev_end = metering.turn_root_endpoint(self.conn, previous) if previous else None
         if previous and previous["estimated_at"] is None and (
-                previous["terminal_status"] is None or previous["total_tokens"] is None):
+                previous["terminal_status"] is None or prev_end is None):
             raise HoldActive("the preceding charged turn lacks its cumulative baseline", details={
                 "reason": "native_usage_pending", "thread_id": thread_id, "event_id": previous["event_id"],
                 "turn_id": previous["turn_id"]})
-        prior = previous["total_tokens"] if previous else 0
+        prior = prev_end if previous else 0
         if prior is None and previous["estimated_at"]:
             observed = self.conn.execute("SELECT observed_total FROM p0_meter_threads WHERE thread_id=?",
                                          (thread_id,)).fetchone()
@@ -971,8 +980,14 @@ class RootDelivery:
             payload=payload,
         )
 
-    def _settle(self, thread_id, turn_id):
-        metering.reconcile_turn(self.conn, thread_id, turn_id)
+    def _settle(self, thread_id, turn_id, *, live_terminal_call=None):
+        metering.reconcile_turn(
+            self.conn,
+            thread_id,
+            turn_id,
+            live_terminal_call=live_terminal_call,
+            allow_live_terminal_confirm=bool(getattr(self, "live_terminal_confirm_enabled", True)),
+        )
 
     def _terminal_cost(self, thread, turn):
         call = self._cancelled_products.get((thread, turn))
@@ -1023,13 +1038,22 @@ class RootDelivery:
             "INSERT INTO p0_root_turn_usage(thread_id,turn_id,terminal_status,measured_tokens,children_known,total_tokens) "
             "VALUES(?,?,?,?,?,?) ON CONFLICT(thread_id,turn_id) DO UPDATE SET terminal_status=excluded.terminal_status,"
             "total_tokens=coalesce(excluded.total_tokens,total_tokens),"
-            "measured_tokens=coalesce(excluded.measured_tokens,measured_tokens),"
+            "measured_tokens=CASE WHEN p0_root_turn_usage.measured_tokens IS NOT NULL AND EXISTS ("
+            "SELECT 1 FROM p0_meter_native_turns m WHERE m.thread_id=p0_root_turn_usage.thread_id "
+            "AND m.turn_id=p0_root_turn_usage.turn_id AND m.attribution='TURN' "
+            "AND m.budget_status IN ('SETTLED','RELEASED')) THEN p0_root_turn_usage.measured_tokens "
+            "ELSE coalesce(excluded.measured_tokens,p0_root_turn_usage.measured_tokens) END,"
             "children_known=max(children_known,excluded.children_known)",
             (thread_id, turn["id"], turn["status"], measured, children_known, recovered_total))
         self.conn.execute("UPDATE p0_root_deliveries SET state='acknowledged',turn_id=target_turn "
                           "WHERE run_id=? AND thread_id=? AND method='turn/interrupt' AND target_turn=? "
                           "AND state='sending'", (self.run_id, thread_id, turn["id"]))
-        self._settle(thread_id, turn["id"])
+        live_call = None
+        if turn.get("status") == "interrupted" and self.live_terminal_confirm_enabled:
+            cand = self._live_cancelled_terminals.get((thread_id, turn["id"]))
+            if cand and cand == self._live_suppressed_terminals.get((thread_id, turn["id"])) and self._terminal_call(thread_id, turn["id"]) == cand:
+                live_call = cand
+        self._settle(thread_id, turn["id"], live_terminal_call=live_call)
         metering.late_cumulative(self.conn,thread_id,turn["id"])
         meter_limits.check(self.conn,self.run_id,thread_id)
 
@@ -1173,9 +1197,12 @@ class RootDelivery:
                 item = params.get("item") or {}
                 if (method == "item/completed" and item.get("type") == "dynamicToolCall"
                         and item.get("tool") in response_attribution.FINAL_TOOLS and item.get("status") == "failed"
-                        and item.get("success") is False and item.get("contentItems") == []
-                        and (live := self._live.get((thread_id, turn_id)))):
-                    live.cancelled_submit_after = len(live.responses)
+                        and item.get("success") is False and item.get("contentItems") == []):
+                    if live := self._live.get((thread_id, turn_id)):
+                        live.cancelled_submit_after = len(live.responses)
+                    if (item.get("namespace") == "gx"
+                            and item.get("id") == self._live_suppressed_terminals.get((thread_id, turn_id))):
+                        self._live_cancelled_terminals[(thread_id, turn_id)] = item.get("id")
                 self._arrived(thread_id, turn_id, item)
             elif method == "thread/tokenUsage/updated":
                 total = (params.get("tokenUsage") or {}).get("total", {}).get("totalTokens")

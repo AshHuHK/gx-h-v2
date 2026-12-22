@@ -2857,6 +2857,8 @@ class Roots:
             try:
                 if suppress and p.get("namespace") == terminal_products.NAMESPACE and p.get("tool") in terminal_products.FINAL_TOOLS:
                     self.terminal_products.await_live_response(p, accepted=status == "ACCEPTED")
+                    if status == "ACCEPTED":
+                        self.delivery.record_live_suppressed_terminal(p["threadId"], p["turnId"], p["callId"])
                 try:
                     self.delivery.attribution.outcome(p, status, observation=observation)
                 except Exception:

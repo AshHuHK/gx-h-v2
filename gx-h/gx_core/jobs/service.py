@@ -1048,7 +1048,10 @@ class JobService:
         for job_id in job_ids:
             row = self._row(job_id)
             status = executor.read_json(self._paths(job_id).job_dir / "status.json") or {}
+            res = store.loads(row, "resources_json", {}) or {}
+            gpu_mib = (res.get("gpu") or {}).get("memory_mib") if isinstance(res.get("gpu"), dict) else None
             listed.append({"job_id": job_id, "wall_seconds": int(row["timeout_seconds"] or 0),
+                           "memory_mib": gpu_mib,
                            "tool_started_at": status.get("started_at") if status.get("state") == "running" else None})
         return listed
 

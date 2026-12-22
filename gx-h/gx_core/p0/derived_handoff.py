@@ -49,19 +49,36 @@ def owned_transform(conn, identity, ref):
 
 
 def _covers_full_body(conn, ref, receipts):
-    """True iff confirmed same-reader/same-turn receipts deliver DOCUMENT or full byte range [0, bytes)."""
-    if any(f.get("delivery_kind") == "DOCUMENT" for f in receipts):
-        return True
+    """True iff confirmed same-reader/same-turn receipts deliver complete JSON or full byte range [0, bytes).
+
+    Metadata-only byte reads (content=None / returned_bytes=0 recorded as DOCUMENT with unit='bytes') and
+    endpoint/index views never establish full-body delivery.
+    """
+    for f in receipts:
+        if f.get("delivery_kind") == "DOCUMENT":
+            rs = f.get("range_spec")
+            if f.get("parser_version") == "gx.artifact.json/1" and isinstance(rs, dict) and rs.get("unit") == "json":
+                return True
     row = conn.execute("SELECT bytes FROM artifacts WHERE artifact_ref=?", (ref,)).fetchone()
     total_bytes = int(row["bytes"]) if row is not None and row["bytes"] is not None else None
-    if total_bytes is None or total_bytes <= 0:
-        return bool(receipts)
+    if total_bytes is None:
+        return False
+    if total_bytes == 0:
+        return any(
+            f.get("delivery_kind") == "RAW_SPAN"
+            and isinstance(f.get("range_spec"), dict)
+            and f["range_spec"].get("unit") == "bytes"
+            and isinstance(f["range_spec"].get("text_sha256"), str)
+            and bool(f["range_spec"].get("text_sha256"))
+            for f in receipts
+        )
     spans = []
     for f in receipts:
         if f.get("delivery_kind") != "RAW_SPAN":
             continue
         rs = f.get("range_spec")
-        if isinstance(rs, dict) and rs.get("unit") == "bytes":
+        if (isinstance(rs, dict) and rs.get("unit") == "bytes"
+                and isinstance(rs.get("text_sha256"), str) and rs["text_sha256"]):
             start, end = rs.get("start"), rs.get("end")
             if type(start) is int and type(end) is int and end > start >= 0:
                 spans.append((start, end))

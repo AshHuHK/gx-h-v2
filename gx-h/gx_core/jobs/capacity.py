@@ -216,6 +216,7 @@ def jobs_state(conn: sqlite3.Connection) -> dict[str, Any]:
             "recorded_status": row["status"], "observed": seen["state"], "holding_resources": holding,
             "holding_cpu_threads": on_cpu,
             "cpu_threads": resources.get("cpu_threads"), "gpu": uses_gpu,
+            "gpu_memory_mib": (resources.get("gpu") or {}).get("memory_mib") if isinstance(resources.get("gpu"), dict) else None,
             "limit_wall_seconds": resources.get("wall_seconds"), "created_at": row["created_at"],
             # When its tool started, if its runner says it is running: what is left of its
             # time limit is what a job queued behind it waits for at most.
@@ -539,6 +540,7 @@ def fits(conn: sqlite3.Connection, capability_version: str,
         # own wait ends, the jobs ahead counted at their own time limits.
         ours = set(now["gpu"].get("our_jobs_in_flight") or [])
         ahead = [{"job_id": job["job_id"], "wall_seconds": job.get("limit_wall_seconds"),
+                  "memory_mib": job.get("gpu_memory_mib"),
                   "tool_started_at": job.get("tool_started_at")}
                  for job in now["jobs"]["jobs"] if job["job_id"] in ours]
         too_long = limits_mod.gpu_queue_finding(ahead, limits=_limits_of(now), at=now["observed_at"])

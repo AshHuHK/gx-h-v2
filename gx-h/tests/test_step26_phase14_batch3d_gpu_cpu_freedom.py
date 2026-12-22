@@ -104,16 +104,17 @@ class TestPhase14Batch3dCpuGpuFreedom(unittest.TestCase):
             r3, g3, fd3 = make_runner("j3", 8192, 1003, "33")
             r4, g4, fd4 = make_runner("j4", 8192, 1004, "44")
             try:
-                ok1, _ = r1._try_acquire_gpu_lease(g1, fd1, None)
-                ok2, _ = r2._try_acquire_gpu_lease(g2, fd2, None)
-                ok3, _ = r3._try_acquire_gpu_lease(g3, fd3, None)
-                ok4, _ = r4._try_acquire_gpu_lease(g4, fd4, None)
+                ok1, _, ref1 = r1._try_acquire_gpu_lease(g1, fd1, None)
+                ok2, _, ref2 = r2._try_acquire_gpu_lease(g2, fd2, None)
+                ok3, _, ref3 = r3._try_acquire_gpu_lease(g3, fd3, None)
+                ok4, _, ref4 = r4._try_acquire_gpu_lease(g4, fd4, None)
                 self.assertEqual((ok1, ok2, ok3, ok4), (True, True, True, False))
+                self.assertEqual((ref1, ref2, ref3, ref4), (None, None, None, None))
                 self.assertEqual(len(job_runner.Runner._live_gpu_holders(g1)), 3)
 
                 # Release j2 -> j4 now acquires immediately!
                 r2._release_gpu_lease(g2, fd2); fd2 = None
-                ok4_after, _ = r4._try_acquire_gpu_lease(g4, fd4, None)
+                ok4_after, _, _ = r4._try_acquire_gpu_lease(g4, fd4, None)
                 self.assertTrue(ok4_after)
 
                 # Simulate crash of j1 (dead PID) + release j3, j4 -> dead PID auto-pruned!
@@ -122,33 +123,36 @@ class TestPhase14Batch3dCpuGpuFreedom(unittest.TestCase):
                 r4._release_gpu_lease(g4, fd4); fd4 = None
                 self.assertEqual(job_runner.Runner._live_gpu_holders(g1), [])
 
-                # 2) Heavy 64 GiB JAX job acquires EXCLUSIVELY and blocks an 8 GiB job while running!
-                r_jax, g_jax, fd_jax = make_runner("jax", 63488, 1005, "55")
-                r_small, g_small, fd_small = make_runner("small", 8192, 1002, "22")
-                try:
-                    ok_jax, _ = r_jax._try_acquire_gpu_lease(g_jax, fd_jax, None)
-                    self.assertTrue(ok_jax)
-                    holders = job_runner.Runner._live_gpu_holders(g_jax)
-                    self.assertEqual(len(holders), 1)
-                    self.assertTrue(holders[0]["exclusive"])
-                    # 8 GiB job MUST NOT co-reside with exclusive 64 GiB JAX job!
-                    ok_small, _ = r_small._try_acquire_gpu_lease(g_small, fd_small, None)
-                    self.assertFalse(ok_small)
-
-                    # Release JAX -> 8 GiB acquires, then JAX MUST wait while 8 GiB runs!
-                    r_jax._release_gpu_lease(g_jax, fd_jax); fd_jax = None
-                    ok_small2, _ = r_small._try_acquire_gpu_lease(g_small, fd_small, None)
-                    self.assertTrue(ok_small2)
-                    r_jax2, g_jax2, fd_jax2 = make_runner("jax2", 63488, 1005, "55")
+                # 2) Heavy 64 GiB JAX job acquires EXCLUSIVELY on a clean 80 GiB card (free >= 63488 + 8192 = 71680)
+                #    and blocks an 8 GiB job while running!
+                fake_reading_clean = {"ok": True, "memory_total_mib": 81559, "memory_used_mib": 4000, "memory_free_mib": 77559, "utilization_pct": 0}
+                with mock.patch.object(job_runner, "read_gpu", side_effect=lambda *a, **kw: dict(fake_reading_clean)):
+                    r_jax, g_jax, fd_jax = make_runner("jax", 63488, 1005, "55")
+                    r_small, g_small, fd_small = make_runner("small", 8192, 1002, "22")
                     try:
-                        ok_jax2, _ = r_jax2._try_acquire_gpu_lease(g_jax2, fd_jax2, None)
-                        self.assertFalse(ok_jax2)
+                        ok_jax, _, ref_jax = r_jax._try_acquire_gpu_lease(g_jax, fd_jax, None)
+                        self.assertTrue(ok_jax, ref_jax)
+                        holders = job_runner.Runner._live_gpu_holders(g_jax)
+                        self.assertEqual(len(holders), 1)
+                        self.assertTrue(holders[0]["exclusive"])
+                        # 8 GiB job MUST NOT co-reside with exclusive 64 GiB JAX job!
+                        ok_small, _, _ = r_small._try_acquire_gpu_lease(g_small, fd_small, None)
+                        self.assertFalse(ok_small)
+
+                        # Release JAX -> 8 GiB acquires, then JAX MUST wait while 8 GiB runs!
+                        r_jax._release_gpu_lease(g_jax, fd_jax); fd_jax = None
+                        ok_small2, _, _ = r_small._try_acquire_gpu_lease(g_small, fd_small, None)
+                        self.assertTrue(ok_small2)
+                        r_jax2, g_jax2, fd_jax2 = make_runner("jax2", 63488, 1005, "55")
+                        try:
+                            ok_jax2, _, _ = r_jax2._try_acquire_gpu_lease(g_jax2, fd_jax2, None)
+                            self.assertFalse(ok_jax2)
+                        finally:
+                            r_jax2._release_gpu_lease(g_jax2, fd_jax2)
                     finally:
-                        r_jax2._release_gpu_lease(g_jax2, fd_jax2)
-                finally:
-                    r_small._release_gpu_lease(g_small, fd_small)
-                    if fd_jax is not None:
-                        r_jax._release_gpu_lease(g_jax, fd_jax)
+                        r_small._release_gpu_lease(g_small, fd_small)
+                        if fd_jax is not None:
+                            r_jax._release_gpu_lease(g_jax, fd_jax)
 
                 # 3) Legacy max_concurrent_gpu_jobs=1 uses exclusive flock
                 limits_doc["gpu"]["max_concurrent_gpu_jobs"] = 1
@@ -286,6 +290,132 @@ class TestPhase14Batch3dCpuGpuFreedom(unittest.TestCase):
                 res_full = job_tools.gpu_job_within_limits(ctx, subject=subj, request={}, rule={})
                 self.assertFalse(res_full.ok)
                 self.assertTrue(any("at most 12" in r for r in res_full.reasons), res_full.reasons)
+
+    def test_06_launch_gate_transient_refusal_never_starts_tool_without_lease(self):
+        """Codex R02 #1: transient launch_gate refusal inside queue MUST NOT run tool without lease (both 1-slot & 3-slot)."""
+        for max_conc in (1, 3):
+            td = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            lock_path = str(td / f"gpu-{max_conc}.lock")
+            jdir = td / f"job-{max_conc}"
+            jdir.mkdir(parents=True, exist_ok=True)
+            spec = {
+                "job_id": f"j-{max_conc}",
+                "limits_path": str(td / "limits.json"),
+                "hold_scope": "jobs",
+                "timeout_seconds": 1200,
+                "gpu": {
+                    "device": 0, "need_mib": 8192, "scope": "fold_orthogonal",
+                    "lock_path": lock_path, "min_free_mib": 8192, "max_concurrent": max_conc,
+                    "queue_timeout_seconds": 60, "sample_seconds": 2.0, "nvidia_smi": "/bin/true",
+                },
+            }
+            r = object.__new__(job_runner.Runner)
+            r.job_dir = str(jdir)
+            r.spec = spec
+            r.pid = 2001
+            r.started = "77"
+            r.state = {}
+            r.terminate_requested = False
+            r._gpu_lease_shared = False
+            r._notify = None
+            r.last_heartbeat = 0.0
+
+            ok_limits = {"holds": [], "gpu": {"max_concurrent_gpu_jobs": max_conc, "min_free_mib": 8192}}
+            # Exact Codex R02 #1 sequence: OK -> transient refusal -> OK
+            gate_seq = [(None, ok_limits), ("limits file briefly unreadable", {}), (None, ok_limits)]
+            flock_calls = []
+            run_tool_calls = []
+            with mock.patch.object(job_runner, "launch_gate", side_effect=gate_seq), \
+                 mock.patch.object(job_runner.fcntl, "flock", side_effect=lambda *a: flock_calls.append(a)), \
+                 mock.patch.object(r, "run_tool", side_effect=lambda *a: run_tool_calls.append(a) or {"started": True}):
+                outcome, lock_fd = r.execute()
+                if lock_fd is not None:
+                    r._release_gpu_lease(spec["gpu"], lock_fd)
+            self.assertEqual(outcome["result"], job_runner.RESULT_REFUSED)
+            self.assertFalse(outcome.get("started"))
+            self.assertEqual(len(run_tool_calls), 0, f"run_tool called without lease for max_conc={max_conc}!")
+            self.assertEqual(len(flock_calls), 0, f"flock called despite launch_gate refusal for max_conc={max_conc}!")
+            self.assertFalse(Path(lock_path + ".leases.json").exists())
+
+    def test_07_vram_oversubscription_single_job_headroom_and_exclusive_fifo_queue(self):
+        """Codex R02 #2 + Architect R02 #1: zero unmaterialized oversubscription, single-job headroom, exclusive FIFO wait."""
+        td = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        limits_file = td / "limits.json"
+        limits_doc = {
+            "holds": [],
+            "switches": {"gpu_jobs": {"value": True, "scope": ["fold_orthogonal"]}},
+            "gpu": {
+                "min_free_mib": 8192,
+                "max_self_memory_mib": 73728,
+                "max_concurrent_gpu_jobs": 3,
+                "queue_max": 12,
+                "max_wall_minutes": 45,
+                "queue_wait_seconds": 3600,
+            },
+        }
+        limits_file.write_text(json.dumps(limits_doc), encoding="utf-8")
+        lock_path = str(td / "gx-gpu-device-0.lock")
+
+        def make_runner(job_id: str, need_mib: int, fake_pid: int, fake_started: str):
+            jdir = td / job_id
+            jdir.mkdir(parents=True, exist_ok=True)
+            gpu = {
+                "device": 0, "need_mib": need_mib, "scope": "fold_orthogonal",
+                "lock_path": lock_path, "min_free_mib": 8192, "max_concurrent": 3,
+                "queue_timeout_seconds": 60, "sample_seconds": 2.0, "nvidia_smi": "/bin/true",
+            }
+            spec = {"job_id": job_id, "limits_path": str(limits_file), "hold_scope": "jobs", "timeout_seconds": 1200, "gpu": gpu}
+            r = object.__new__(job_runner.Runner)
+            r.job_dir = str(jdir); r.spec = spec; r.pid = fake_pid; r.started = fake_started; r._gpu_lease_shared = False
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o666)
+            return r, gpu, fd
+
+        live_procs = {3001: "11", 3002: "22", 3003: "33"}
+        # 1) Codex/Architect counterexample: 81920 total, 40960 external, 40960 free, min_free=8192, two 24576 MiB jobs
+        reading_half = {"ok": True, "memory_total_mib": 81920, "memory_used_mib": 40960, "memory_free_mib": 40960, "utilization_pct": 10}
+        with mock.patch.object(job_runner, "start_ticks", side_effect=lambda pid: live_procs.get(pid)), \
+             mock.patch.object(job_runner, "read_gpu", side_effect=lambda *a, **kw: dict(reading_half)):
+            r1, g1, fd1 = make_runner("oversub1", 24576, 3001, "11")
+            r2, g2, fd2 = make_runner("oversub2", 24576, 3002, "22")
+            try:
+                ok1, _, ref1 = r1._try_acquire_gpu_lease(g1, fd1, None)
+                self.assertTrue(ok1)
+                self.assertIsNone(ref1)
+                # Job 1 has NOT allocated yet (free still 40960): Job 2 MUST WAIT (24576+24576+8192=57344 > 40960)!
+                ok2, _, ref2 = r2._try_acquire_gpu_lease(g2, fd2, None)
+                self.assertFalse(ok2)
+                self.assertIsNone(ref2)
+                self.assertEqual(len(executor.gpu_leases(lock_path)), 1)
+            finally:
+                r1._release_gpu_lease(g1, fd1)
+                r2._release_gpu_lease(g2, fd2)
+
+        # 2) Architect single-job counterexample: free=24576, need=20480, min_free=8192 -> MUST REFUSE (28672 > 24576)!
+        reading_tight = {"ok": True, "memory_total_mib": 81559, "memory_used_mib": 56983, "memory_free_mib": 24576, "utilization_pct": 10}
+        with mock.patch.object(job_runner, "start_ticks", side_effect=lambda pid: live_procs.get(pid)), \
+             mock.patch.object(job_runner, "read_gpu", side_effect=lambda *a, **kw: dict(reading_tight)):
+            r3, g3, fd3 = make_runner("tight1", 20480, 3003, "33")
+            try:
+                ok3, _, ref3 = r3._try_acquire_gpu_lease(g3, fd3, None)
+                self.assertFalse(ok3)
+                self.assertIsNotNone(ref3)
+                self.assertEqual(ref3[0], job_runner.RESULT_PREFLIGHT_REFUSED)
+                self.assertEqual(executor.gpu_leases(lock_path), [])
+            finally:
+                r3._release_gpu_lease(g3, fd3)
+
+        # 3) Codex FIFO exclusive queue estimate: 2 exclusive 2700s jobs on 3 slots -> 5400s (> 3600s -> refused!)
+        two_excl = [
+            {"job_id": "ex1", "wall_seconds": 2700, "memory_mib": 63488, "tool_started_at": None},
+            {"job_id": "ex2", "wall_seconds": 2700, "memory_mib": 63488, "tool_started_at": None},
+        ]
+        self.assertEqual(
+            job_limits.gpu_queue_seconds_ahead(two_excl, max_concurrent=3, exclusive_threshold_mib=36864),
+            5400,
+        )
+        finding = job_limits.gpu_queue_finding(two_excl, limits=limits_doc)
+        self.assertIsNotNone(finding)
+        self.assertEqual(finding.details["ahead_seconds"], 5400)
 
 
 if __name__ == "__main__":

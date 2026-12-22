@@ -13,7 +13,7 @@ class Phase14Batch2cTests(unittest.TestCase):
         self.assertTrue(rep["ok"], rep["problems"])
         vis = rep["checked"]["default_site_visibility"]
         self.assertGreater(vis["default_selectable_count"], 100)
-        self.assertGreater(vis["auto_enforced_default_count"], 100)
+        self.assertGreaterEqual(vis["auto_enforced_routed_heads_count"], 40)
         self.assertIsInstance(vis["site_restricted"], list)
         self.assertIsInstance(vis["explicit_only_not_in_release_collection"], list)
 
@@ -69,6 +69,37 @@ class Phase14Batch2cTests(unittest.TestCase):
             any("bindcraft2-binder-design@1" in p and "explicit_only" in p for p in broken["problems"]),
             broken["problems"],
         )
+
+    def test_site_policy_deny_is_reported_as_fact_not_publish_veto_unless_explicitly_promised(self):
+        """Architect R02 #3: legitimate science_site_access.json deny policy does NOT veto publish without explicit promise."""
+        import json
+        import shutil
+        import tempfile
+        from pathlib import Path
+        from gx_core import config
+
+        tmp_cfg = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for fname in ("workflow_packages.json", "version_routing.json", "science_site_access.json"):
+            shutil.copy2(config.CONFIG_DIR / fname, tmp_cfg / fname)
+
+        sa_path = tmp_cfg / "science_site_access.json"
+        sa = json.loads(sa_path.read_text(encoding="utf-8"))
+        sa.setdefault("deny", {})["public_sources"] = ["*"]
+        sa["deny"]["cpu_analysis"] = ["*"]
+        sa_path.write_text(json.dumps(sa, indent=2) + "\n", encoding="utf-8")
+
+        # Without explicit expected_default_methods promise: ok=True and site_restricted records the fact!
+        rep = catalog_invariants.release_catalog_report(config_dir=tmp_cfg)
+        self.assertTrue(rep["ok"], rep["problems"])
+        restricted = rep["checked"]["default_site_visibility"]["site_restricted"]
+        self.assertTrue(len(restricted) > 0, "Expected public_sources capabilities to be reported in site_restricted")
+
+        # With explicit expected_default_methods promise on a restricted capability: MUST fail closed!
+        promised = catalog_invariants.release_catalog_report(
+            config_dir=tmp_cfg, expected_default_methods=[restricted[0]]
+        )
+        self.assertFalse(promised["ok"])
+        self.assertTrue(any("site_restricted" in p for p in promised["problems"]), promised["problems"])
 
     def test_collection_count_does_not_bias_tied_catalog_ranking(self):
         import tempfile

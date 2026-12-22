@@ -78,28 +78,36 @@ def gpu_queue_wait_seconds(limits: Mapping[str, Any] | None = None) -> int:
 
 
 def gpu_queue_seconds_ahead(ahead: Iterable[Mapping[str, Any]], *, at: str | None = None,
-                            max_concurrent: int = 1) -> int:
+                            max_concurrent: int = 1, exclusive_threshold_mib: int | None = None) -> int:
     """How long the GPU jobs ahead of a new one may still hold the device, at the latest: for
     each its own time limit, less what one whose tool is already running has used.
 
-    With ``max_concurrent > 1`` concurrent slots on the device, jobs drain in parallel bounded
-    below by the longest single remaining job and by ``ceil(sum / max_concurrent)``.
+    Exclusive jobs (explicit ``exclusive=True`` or ``memory_mib > exclusive_threshold_mib``)
+    serialize across the whole device; shared jobs drain across up to ``max_concurrent`` slots.
     """
     now = clock.parse(at) if at is not None else clock.now()
     slots = max(1, int(max_concurrent))
-    rem_list: list[float] = []
+    exclusive_rems: list[float] = []
+    shared_rems: list[float] = []
     for job in ahead:
         wall = float(job.get("wall_seconds") or 0)
         started = job.get("tool_started_at")
         used = max(0.0, (now - clock.parse(started)).total_seconds()) if started else 0.0
-        rem_list.append(max(0.0, wall - used))
-    if not rem_list:
+        rem = max(0.0, wall - used)
+        mem = job.get("memory_mib")
+        is_excl = bool(job.get("exclusive")) or (
+            exclusive_threshold_mib is not None and mem is not None and int(mem) > int(exclusive_threshold_mib)
+        )
+        if slots == 1 or is_excl:
+            exclusive_rems.append(rem)
+        else:
+            shared_rems.append(rem)
+    if not exclusive_rems and not shared_rems:
         return 0
     if slots == 1:
-        return int(math.ceil(sum(rem_list)))
-    if len(rem_list) < slots:
-        return 0
-    return int(math.ceil(max(max(rem_list), sum(rem_list) / slots)))
+        return int(math.ceil(sum(exclusive_rems)))
+    shared_wait = 0.0 if len(shared_rems) < slots else max(max(shared_rems), sum(shared_rems) / slots)
+    return int(math.ceil(sum(exclusive_rems) + shared_wait))
 
 
 def gpu_queue_finding(ahead: Iterable[Mapping[str, Any]], *, limits: Mapping[str, Any] | None = None,
@@ -107,9 +115,12 @@ def gpu_queue_finding(ahead: Iterable[Mapping[str, Any]], *, limits: Mapping[str
     """The refusal for a GPU job that could not reach the device before its queue wait ends,
     or None. Admission and ``capacity.fits`` both ask this, so they cannot disagree."""
     listed = [dict(job) for job in ahead]
-    slots = gpu_max_concurrent(limits)
-    seconds = gpu_queue_seconds_ahead(listed, at=at, max_concurrent=slots)
-    wait = gpu_queue_wait_seconds(limits)
+    document = config.limits() if limits is None else limits
+    slots = gpu_max_concurrent(document)
+    max_self = (document.get("gpu") or {}).get("max_self_memory_mib")
+    excl_thresh = (int(max_self) // 2) if isinstance(max_self, int) and not isinstance(max_self, bool) and max_self > 0 else None
+    seconds = gpu_queue_seconds_ahead(listed, at=at, max_concurrent=slots, exclusive_threshold_mib=excl_thresh)
+    wait = gpu_queue_wait_seconds(document)
     if seconds <= wait:
         return None
     return ResourceDenied(

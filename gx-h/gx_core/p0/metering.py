@@ -573,34 +573,23 @@ def _late_funding_delta(conn, row, amount, difference):
 
 
 def _live_terminal_confirm_ok(conn, thread_id, turn_id, row, prior, live_terminal_call, allow_live_terminal_confirm):
-    """Rule 1: narrow live suppressed-reply terminal-call confirmation.
+    """Rule 1 (R04 exact spec): narrow live suppressed-reply terminal-call confirmation.
 
     Requires live connection-scoped suppressed GX_ACCEPTED FINAL_TOOLS cancellation,
-    interrupted turn, continuous root prefix, and exact prefix alignment of any
-    observed cumulative usage (including cumulative advance 0 when a suppressed turn
-    emits no thread/tokenUsage/updated for itself and thread observed_total <= prior).
+    interrupted turn, non-null cumulative observation, continuous root prefix, and exact
+    prefix alignment against verified provider response receipts.
     """
     if (not allow_live_terminal_confirm or not live_terminal_call
             or row["terminal_status"] != "interrupted"
-            or prior is None or row["measured_tokens"] is None
+            or row["total_tokens"] is None or prior is None or row["measured_tokens"] is None
             or not _continuous_turn_prefix(conn, thread_id, row["sequence"])):
         return False
     prefix_info = terminal_response_prefix_totals(conn, thread_id, turn_id, live_terminal_call)
-    if prefix_info is None or prefix_info[0] != row["measured_tokens"]:
-        return False
-    if row["total_tokens"] is None:
-        raw_count = conn.execute(
-            "SELECT count(*) FROM p0_meter_responses WHERE thread_id=? AND turn_id=?",
-            (thread_id, turn_id),
-        ).fetchone()[0]
-        if raw_count != 1:
-            return False
-        obs = conn.execute(
-            "SELECT observed_total FROM p0_meter_threads WHERE thread_id=?", (thread_id,)
-        ).fetchone()
-        obs_total = obs["observed_total"] if obs else None
-        return (obs_total is None or obs_total <= prior) and 0 in prefix_info[1]
-    return (row["total_tokens"] - prior) in prefix_info[1]
+    return (
+        prefix_info is not None
+        and prefix_info[0] == row["measured_tokens"]
+        and (row["total_tokens"] - prior) in prefix_info[1]
+    )
 
 
 def reconcile_turn(conn, thread_id, turn_id, *, live_terminal_call=None, allow_live_terminal_confirm=True):
@@ -635,10 +624,7 @@ def reconcile_turn(conn, thread_id, turn_id, *, live_terminal_call=None, allow_l
     if receipt_conflict(conn, thread_id, turn_id):
         reason = "conflicting provider response identity or usage"
     elif row["total_tokens"] is None:
-        if not _live_terminal_confirm_ok(
-            conn, thread_id, turn_id, row, prior, live_terminal_call, allow_live_terminal_confirm
-        ):
-            reason = "missing cumulative usage for this turn"
+        reason = "missing cumulative usage for this turn"
     elif prior is None:
         reason = "historical turn was admitted without an attributable baseline"
     elif row["measured_tokens"] is None:

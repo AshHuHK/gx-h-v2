@@ -315,7 +315,6 @@ def release_catalog_report(
     all_caps: set[str] = set()
     all_skills: set[str] = set()
     active_skill_docs: dict[str, dict[str, Any]] = {}
-    declared_nonbuiltin_caps: set[str] = set()
     explicit_strict_pkgs = set(strict_taxonomy_packages) if strict_taxonomy_packages is not None else None
     checked_strict_pkgs: list[str] = []
 
@@ -333,10 +332,6 @@ def release_catalog_report(
             arch_set = set(archived_methods.get(rel_path, ()))
             active_pkg_caps = caps - arch_set
             active_caps |= active_pkg_caps
-            raw_cols = (getattr(loaded.manifest, "labels", None) or {}).get("gx_capability_collections") or ""
-            cols = [c.strip() for c in (raw_cols.split(",") if isinstance(raw_cols, str) else raw_cols) if str(c).strip()]
-            if any(c not in BUILTIN_COLLECTIONS for c in cols):
-                declared_nonbuiltin_caps |= active_pkg_caps
             if loaded.knowledge_skill:
                 ref = loaded.knowledge_skill["reference"]
                 active_skills.add(ref)
@@ -502,18 +497,10 @@ def release_catalog_report(
             }
             site_restricted = sorted((active_caps & in_any_release_col) - default_selectable)
             explicit_only = sorted(active_caps - in_any_release_col)
-            # Automatically enforce publish-time default-site delivery without a second manifest:
-            # 1) Every active version_routing.json method family head must be default-site selectable.
-            # 2) Every active non-quarantined method declaring non-builtin labels.gx_capability_collections
-            #    must either be default-site selectable or superseded by a newer default-selectable version
-            #    of the same capability family.
-            quarantined_caps = {
-                q
-                for spec in families.values()
-                if isinstance(spec, dict)
-                for q in (spec.get("quarantined_versions") or ())
-                if isinstance(q, str)
-            }
+            # Automatically enforce release-membership for explicit version_routing.json heads only:
+            # - Never blocks new explicit-only capability families not declared in version_routing.json.
+            # - Never turns a legitimate operator science_site_access.json deny policy into a publish veto
+            #   unless the caller explicitly promised default-site visibility via expected_default_methods.
             routed_method_heads = {
                 spec["verified_versions"][0]
                 for spec in families.values()
@@ -522,22 +509,19 @@ def release_catalog_report(
                 and spec["verified_versions"]
                 and spec["verified_versions"][0] in active_caps
             }
-            default_families = {m.rpartition("@")[0] for m in default_selectable}
-            auto_expected = set(routed_method_heads) | {
-                ref
-                for ref in (declared_nonbuiltin_caps - quarantined_caps)
-                if ref in default_selectable or ref.rpartition("@")[0] not in default_families
-            }
             default_site_visibility = {
                 "default_selectable_count": len(active_caps & default_selectable),
-                "auto_enforced_default_count": len(auto_expected),
+                "auto_enforced_routed_heads_count": len(routed_method_heads),
                 "site_restricted": site_restricted,
                 "explicit_only_not_in_release_collection": explicit_only,
             }
-            enforced_defaults = set(auto_expected)
-            if expected_default_methods is not None:
-                enforced_defaults |= set(expected_default_methods)
-            for ref in sorted(enforced_defaults):
+            explicit_promises = set(expected_default_methods) if expected_default_methods is not None else set()
+            for ref in sorted(routed_method_heads - explicit_promises):
+                if ref not in in_any_release_col:
+                    problems.append(
+                        f"routed method head {ref!r} is missing from workflow_packages.json#research_method_collections (explicit_only)"
+                    )
+            for ref in sorted(explicit_promises):
                 if ref not in active_caps:
                     problems.append(f"expected default method {ref!r} is not an active capability")
                 elif ref not in in_any_release_col:

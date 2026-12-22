@@ -99,23 +99,17 @@ def gpu_leases_path(lock_path: str) -> str:
 
 def gpu_leases(lock_path: str) -> list[dict[str, Any]]:
     """Live GPU lease holders recorded in ``<lock_path>.leases.json`` across stores. Reads only."""
-    doc = read_json(Path(gpu_leases_path(lock_path))) or {}
-    holders = doc.get("holders")
-    if not isinstance(holders, list):
-        return []
-    alive: list[dict[str, Any]] = []
-    for h in holders:
-        if not isinstance(h, dict):
-            continue
-        if procs.is_alive(h.get("runner_pid"), h.get("runner_started")):
-            alive.append({
-                "job_id": h.get("job_id"),
-                "runner_pid": h.get("runner_pid"),
-                "need_mib": int(h.get("need_mib") or 0),
-                "exclusive": bool(h.get("exclusive")),
-                "acquired_at": h.get("acquired_at"),
-            })
-    return alive
+    from . import runner as runner_mod
+    return [
+        {
+            "job_id": h.get("job_id"),
+            "runner_pid": h.get("runner_pid"),
+            "need_mib": int(h.get("need_mib") or 0),
+            "exclusive": bool(h.get("exclusive")),
+            "acquired_at": h.get("acquired_at"),
+        }
+        for h in runner_mod.live_gpu_holders(lock_path)
+    ]
 
 
 def gpu_queue(lock_path: str) -> list[dict[str, Any]]:

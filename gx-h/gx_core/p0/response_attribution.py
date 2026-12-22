@@ -265,11 +265,11 @@ def _diagnostic(observed, disposition, arguments, *, tool=None):
     is_error = code not in ("SUCCESS", "ACCEPTED", "OK")
     reason = raw_reason if isinstance(raw_reason, str) and raw_reason in _REASONS else None
     allowed_params = info.get("allowed_parameters") if isinstance(info.get("allowed_parameters"), (list, tuple, set)) else None
-    # Prefer the validator's actual active schema keys for this call over static per-tool inference.
-    call_allowed = info.get("allowed_keys")
+    # Prefer host-authored active schema keys attached to observation; never trust untrusted callback exc.details.
+    host_declared = observed.get("declared_fields")
     declared_fields = (
-        frozenset(k for k in call_allowed if isinstance(k, str))
-        if isinstance(call_allowed, (list, tuple, set))
+        frozenset(k for k in host_declared if isinstance(k, str))
+        if isinstance(host_declared, (frozenset, set, list, tuple))
         else _tool_declared_fields(tool)
     )
     field = fold_public_field(raw_field, allowed_subkeys=allowed_params, tool=tool, declared_fields=declared_fields)

@@ -395,7 +395,8 @@ class Phase15Batch1SlimmingTests(unittest.TestCase):
                 conn.close()
 
     def test_07_public_diagnostics_use_active_validator_schema_and_cover_close_run(self):
-        """Validator's active allowed_keys drives both public field and rejected_shape; unknown keys never leak; gx_close_run known."""
+        """Host-authored observation.declared_fields drives public field & shape; untrusted callback details cannot expand it."""
+        from gx_core.persistence import store
         from gx_core.p0 import v6_native
 
         dummy = object.__new__(roots.Roots)
@@ -403,7 +404,7 @@ class Phase15Batch1SlimmingTests(unittest.TestCase):
         parent = {"task_id": "t1", "brief": v6_native.PREFIX + json.dumps({"scope": "run"})}
         obs_a = {"path": "native_child"}
         with self.assertRaises(SchemaInvalid) as cm_a:
-            dummy._child_query_catalog("tid", "turn", "c1", {"required_outputs": ["pdb"]}, {}, parent, None, frozenset())
+            dummy._child_query_catalog("tid", "turn", "c1", {"required_outputs": ["pdb"]}, {}, parent, None, frozenset(), observation=obs_a)
         obs_a.update(code=cm_a.exception.code, details=cm_a.exception.details)
         _, priv_a = dummy._project_refusal("gx_query_catalog", cm_a.exception, "ERROR", obs_a)
         self.assertIn("allowed_keys", priv_a)
@@ -419,7 +420,7 @@ class Phase15Batch1SlimmingTests(unittest.TestCase):
         # Case B: caller-invented key matching global _FIELD regex ("ops[12345].parameters") MUST NOT leak into public field
         obs_b = {"path": "native_child"}
         with self.assertRaises(SchemaInvalid) as cm_b:
-            dummy._child_query_catalog("tid", "turn", "c2", {"ops[12345].parameters": "bad"}, {}, parent, None, frozenset())
+            dummy._child_query_catalog("tid", "turn", "c2", {"ops[12345].parameters": "bad"}, {}, parent, None, frozenset(), observation=obs_b)
         obs_b.update(code=cm_b.exception.code, details=cm_b.exception.details)
         raw_b = response_attribution._diagnostic(obs_b, "SCHEMA_INVALID", {"ops[12345].parameters": "bad"}, tool="gx_query_catalog")
         diag_b = json.loads(raw_b)
@@ -432,7 +433,7 @@ class Phase15Batch1SlimmingTests(unittest.TestCase):
         parent_disc = {"task_id": "t2", "brief": v6_native.PREFIX + json.dumps({"scope": "run", "catalog_discovery": True})}
         obs_c = {"path": "native_child"}
         with self.assertRaises(SchemaInvalid) as cm_c:
-            dummy._child_query_catalog("tid", "turn", "c3", {"required_outputs": 123}, {}, parent_disc, None, frozenset())
+            dummy._child_query_catalog("tid", "turn", "c3", {"required_outputs": 123}, {}, parent_disc, None, frozenset(), observation=obs_c)
         obs_c.update(code=cm_c.exception.code, details=cm_c.exception.details)
         raw_c = response_attribution._diagnostic(obs_c, "SCHEMA_INVALID", {"required_outputs": 123}, tool="gx_query_catalog")
         diag_c = json.loads(raw_c)
@@ -471,6 +472,70 @@ class Phase15Batch1SlimmingTests(unittest.TestCase):
         self.assertIsNone(diag_e["field"])
         self.assertEqual(diag_e["rejected_shape"]["unknown_keys"], 1)
         self.assertNotIn("bogus_close_key", raw_e)
+
+        # Case F (Codex R02 trust-boundary regression): untrusted plugin callback exc.details.allowed_keys CANNOT
+        # expand public fields or leak parameter values into p0_response_tools.diagnostic_json!
+        with tempfile.TemporaryDirectory() as td:
+            conn = store.open_store(Path(td) / "attrib.db")
+            try:
+                conn.execute(
+                    "INSERT INTO runs(run_id, project_ref, status, objective, inputs_json, created_at, updated_at) "
+                    "VALUES('r1', 'p1', 'RUNNING', 'test', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+                )
+                attr = response_attribution.Attribution(conn, "r1")
+                attr.turns[("th1", "turn1")] = response_attribution._Turn(ordinal=1, seen_calls={"c_probe", "c_extra"})
+                probe_exc = SchemaInvalid(
+                    "plugin rejected input",
+                    details={"field": "synthetic-probe-value", "allowed_keys": ["synthetic-probe-value"]},
+                )
+                obs_f = {"path": "v6_native", "code": "SCHEMA_INVALID", "details": probe_exc.details,
+                         "declared_fields": frozenset({"query"})}
+                attr.outcome(
+                    {"threadId": "th1", "turnId": "turn1", "callId": "c_probe", "tool": "gx_plugin_probe",
+                     "arguments": {"query": "synthetic-probe-value"}},
+                    "SCHEMA_INVALID",
+                    observation=obs_f,
+                )
+                row_f = conn.execute(
+                    "SELECT diagnostic_json FROM p0_response_tools WHERE run_id='r1' AND call_id='c_probe'"
+                ).fetchone()
+                self.assertIsNotNone(row_f)
+                self.assertNotIn("synthetic-probe-value", row_f[0])
+                diag_f = json.loads(row_f[0])
+                self.assertIsNone(diag_f["field"])
+                self.assertEqual([f[0] for f in diag_f["rejected_shape"]["fields"]], ["query"])
+                self.assertEqual(diag_f["rejected_shape"]["unknown_keys"], 0)
+
+                # Also when an unknown key is present alongside valid query, only count unknown_keys without echoing
+                obs_f2 = {"path": "v6_native", "code": "SCHEMA_INVALID", "details": probe_exc.details,
+                          "declared_fields": frozenset({"query"})}
+                attr.outcome(
+                    {"threadId": "th1", "turnId": "turn1", "callId": "c_extra", "tool": "gx_plugin_probe",
+                     "arguments": {"query": "synthetic-probe-value", "extra_secret": "x"}},
+                    "SCHEMA_INVALID",
+                    observation=obs_f2,
+                )
+                row_f2 = conn.execute(
+                    "SELECT diagnostic_json FROM p0_response_tools WHERE run_id='r1' AND call_id='c_extra'"
+                ).fetchone()
+                self.assertNotIn("synthetic-probe-value", row_f2[0])
+                self.assertNotIn("extra_secret", row_f2[0])
+                diag_f2 = json.loads(row_f2[0])
+                self.assertIsNone(diag_f2["field"])
+                self.assertEqual([f[0] for f in diag_f2["rejected_shape"]["fields"]], ["query"])
+                self.assertEqual(diag_f2["rejected_shape"]["unknown_keys"], 1)
+
+                # Even with NO host declared_fields at all, untrusted details.allowed_keys still cannot leak!
+                raw_nohost = response_attribution._diagnostic(
+                    {"path": "v6_native", "code": "SCHEMA_INVALID", "details": probe_exc.details},
+                    "SCHEMA_INVALID",
+                    {"query": "synthetic-probe-value"},
+                    tool="gx_plugin_probe",
+                )
+                self.assertNotIn("synthetic-probe-value", raw_nohost)
+                self.assertIsNone(json.loads(raw_nohost)["field"])
+            finally:
+                conn.close()
 
     def test_08_verify_export_backward_compatible_with_untouched_legacy_reports_and_rejects_tampering(self):
         """Untouched pre-folding REPORT.md and new folded REPORT.md both pass verify_export; mutated copies fail."""
@@ -566,7 +631,7 @@ class Phase15Batch1SlimmingTests(unittest.TestCase):
         # 5) Real archived Phase 14 originals (if present on this host) verify directly AND re-rendered folded AND reject tampered copies
         for archive_dir in (
             Path("/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx-phase1/step26_phase14_astro_ab/arm_phase14/state/research/gxr_01maev4nk9fgq82ez6"),
-            Path("/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx-phase1/step26_phase14_astro_ab/arm_baseline/state/research/gxr_01maev4nhrq2e9xmw8"),
+            Path("/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx-phase1/step26_phase14_astro_ab/arm_baseline/state/research/gxr_01maewjjwer438f0rc"),
         ):
             rp = archive_dir / "result.json"
             mp = archive_dir / "REPORT.md"

@@ -1862,6 +1862,20 @@ class Roots:
             available = v6_native.tool_specs(WORKER_TOOLS, frozen, conn=self.conn, run_id=self.run_id)
         return profiles.selected_tools(available, names)
 
+    def _declared_fields_for(self, row, tool, *, denied_args=frozenset()):
+        """Return host-authored active inputSchema top-level keys for this exact seat and tool."""
+        if tool == "gx_decide_revision":
+            return None
+        try:
+            for spec in self._tools_for(row):
+                if spec.get("name") == tool:
+                    props = (spec.get("inputSchema") or {}).get("properties")
+                    if isinstance(props, dict):
+                        return frozenset(k for k in props if k not in denied_args)
+        except Exception:
+            return None
+        return None
+
     def _product_tools(self, row, tools):
         task = self.conn.execute("SELECT input_json FROM tasks WHERE task_id=? AND run_id=?",
                                  (row["task_id"], self.run_id)).fetchone()
@@ -2974,11 +2988,13 @@ class Roots:
         parent_tools = frozenset(spec["name"] for spec in self._tools_for(parent))
         return frozenset(self._SUBAGENT_TOOL_POLICIES) & parent_tools
 
-    def _child_query_catalog(self, tid, turn, call_id, args, _meter, parent, pool_id, denied_args):
+    def _child_query_catalog(self, tid, turn, call_id, args, _meter, parent, pool_id, denied_args, *, observation=None):
         from .. import schema
         from . import catalog_index, catalog_resources, catalog_survey, v62_catalog
         spec = v62_native.query_tool(v6_native.brief(parent))
         props = {k: v for k, v in spec["inputSchema"]["properties"].items() if k not in denied_args}
+        if observation is not None:
+            observation["declared_fields"] = frozenset(props.keys())
         if failures := schema.validate(args, {**spec["inputSchema"], "properties": props}):
             allowed = sorted(props.keys())
             unknown = sorted(args.keys() - set(allowed)) if isinstance(args, dict) else []
@@ -3134,6 +3150,9 @@ class Roots:
             from ..plugins import goal as goal_plugins
             goal_tool = goal_plugins.tools(self.conn, self.run_id).get(tool)
         policy = self.subagent_tool_policy(tool, goal_tool=goal_tool)
+        if observation is not None:
+            if (df := self._declared_fields_for(parent, tool, denied_args=policy["denied_args"])) is not None:
+                observation["declared_fields"] = df
         if policy["access"] == "seat_only" or policy["handler"] is None:
             raise ScopeDenied("only the assigned GX root may call this tool",
                               details={"reason": "subagent_tool_not_allowed", "tool": tool, "subagent_access": policy["access"]})
@@ -3145,6 +3164,8 @@ class Roots:
             return handler(self, tid, turn, call_id, args, meter, parent, pool_id, policy["denied_args"],
                            tool_name=tool, access=policy["access"])
         if not policy["in_tx"]:
+            if handler is Roots._child_query_catalog:
+                return handler(self, tid, turn, call_id, args, meter, parent, pool_id, policy["denied_args"], observation=observation)
             return handler(self, tid, turn, call_id, args, meter, parent, pool_id, policy["denied_args"])
         with store.transaction(self.conn, transaction_owner="NativeRoot", operation="child_tool_callback", run_id=self.run_id):
             meter, parent = self._verify_native_child_parent(tid, turn, tool, pool_id=pool_id)
@@ -3181,6 +3202,8 @@ class Roots:
             return self._handle_native_child_call(p, pool_id=pool_id, observation=observation)
         if observation is not None:
             observation.update(path="roots", binding=bound)
+            if (df := self._declared_fields_for(bound, tool)) is not None:
+                observation["declared_fields"] = df
         if pool_id is not None and self._pool_for_row(bound) != pool_id:
             raise ScopeDenied("native callback arrived on a different pool than the bound root")
         envelope = {"thread_id":tid,"turn_id":turn,"call_id":call_id}

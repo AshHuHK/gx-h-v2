@@ -48,8 +48,39 @@ def owned_transform(conn, identity, ref):
          identity["thread_id"], ref, python_transform.ARTIFACT_KIND, python_transform.TOOL_NAME)).fetchone()
 
 
+def _covers_full_body(conn, ref, receipts):
+    """True iff confirmed same-reader/same-turn receipts deliver DOCUMENT or full byte range [0, bytes)."""
+    if any(f.get("delivery_kind") == "DOCUMENT" for f in receipts):
+        return True
+    row = conn.execute("SELECT bytes FROM artifacts WHERE artifact_ref=?", (ref,)).fetchone()
+    total_bytes = int(row["bytes"]) if row is not None and row["bytes"] is not None else None
+    if total_bytes is None or total_bytes <= 0:
+        return bool(receipts)
+    spans = []
+    for f in receipts:
+        if f.get("delivery_kind") != "RAW_SPAN":
+            continue
+        rs = f.get("range_spec")
+        if isinstance(rs, dict) and rs.get("unit") == "bytes":
+            start, end = rs.get("start"), rs.get("end")
+            if type(start) is int and type(end) is int and end > start >= 0:
+                spans.append((start, end))
+    if not spans:
+        return False
+    spans.sort()
+    covered_end = 0
+    for s, e in spans:
+        if s > covered_end:
+            return False
+        if e > covered_end:
+            covered_end = e
+        if covered_end >= total_bytes:
+            return True
+    return covered_end >= total_bytes
+
+
 def immediate_refs(conn, identity, requested):
-    """A same-lease continuation needs its own confirmed delivery in the current turn."""
+    """A same-lease continuation needs its own confirmed full-body delivery in the current turn."""
     if not requested:
         return ()
     run, thread = identity["run_id"], identity["thread_id"]
@@ -62,9 +93,15 @@ def immediate_refs(conn, identity, requested):
         receipts = evidence_delivery.receipt_metadata(
             conn, run, v62_sources.head_seq(conn), thread, ref, kinds=("DOCUMENT", "RAW_SPAN"),
             pool_id=evidence_delivery.receipt_pool(conn, run, thread))
-        if not any(f["reader_id"] == f["recipient_id"] == thread and f["turn_id"] == identity["turn_id"]
-                   and f["task_id"] == identity["task_id"] and f["sha256"] == owned[0]
-                   and f["observed_stage"] == "TOOL_OUTPUT_CONFIRMED" for f in receipts):
+        matched = [
+            f for f in receipts
+            if f["reader_id"] == f["recipient_id"] == thread
+            and f["turn_id"] == identity["turn_id"]
+            and f["task_id"] == identity["task_id"]
+            and f["sha256"] == owned[0]
+            and f["observed_stage"] == "TOOL_OUTPUT_CONFIRMED"
+        ]
+        if not matched or not _covers_full_body(conn, ref, matched):
             pending = True
     if pending:
         raise ScopeDenied("Confirm each new transform with gx_read_artifact in this turn, then retry gx_open_module.",

@@ -70,7 +70,9 @@ def open_child(
         scope_label = "Run" if is_root else "parent module"
         raise BudgetExceeded(f"Unallocated {scope_label} budget cannot fund this module", details={
             **shortfalls[0], "budget_ref": parent, "shortfalls": shortfalls,
-            **({"reason": "insufficient_delegation_budget"} if not is_root else {}),
+            "field": "sub_budget",
+            "reason": "insufficient_delegation_budget",
+            "shortfall_kind": "available_headroom",
             "held_reservations": budgets.held_details(conn, parent, {line["key"] for line in shortfalls})})
     if reserve_parent_closeout:
         reserve_map = (
@@ -98,7 +100,9 @@ def open_child(
             raise BudgetExceeded(
                 f"{label} must retain closeout headroom ({reserve_map}) when allocating a child module budget",
                 details={
+                    "field": "sub_budget",
                     "reason": "insufficient_delegation_budget",
+                    "shortfall_kind": "closeout_reserve",
                     "budget_ref": parent,
                     reserve_field: reserve_map,
                     "shortfalls": headroom_short,

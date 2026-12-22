@@ -15,7 +15,7 @@ from pathlib import Path
 from .. import contracts, metrics
 from ..artifacts.service import ArtifactService
 from ..domain import clock, ids, machines
-from ..errors import GxError, HoldActive, IllegalTransition, OutcomeUnknown, ScopeDenied, SchemaInvalid
+from ..errors import BudgetExceeded, GxError, HoldActive, IllegalTransition, OutcomeUnknown, ScopeDenied, SchemaInvalid
 from ..hostobs import host_policy
 from ..hostobs.app_server_client import (
     AppServerClient, AppServerDeliveryPaused, AppServerDisconnected, AppServerResponseError, AppServerTimeout, NO_TOOL_RESPONSE,
@@ -2709,6 +2709,15 @@ class Roots:
                 and exc.details.get("reason") == "module_call_budget_missing"):
             status = exc.code
             out.update(code=exc.code, **exc.details)
+        elif isinstance(exc, BudgetExceeded) and tool == v62_native.OPEN:
+            status = exc.code
+            budget_keys = (
+                "reason", "field", "shortfall_kind", "shortfalls",
+                "key", "requested", "available", "short_by",
+                "reserved_for_lead_closeout", "reserved_for_parent_closeout",
+            )
+            out.update(code=exc.code, **{k: exc.details[k] for k in budget_keys if k in exc.details})
+            out.setdefault("reason", "insufficient_delegation_budget")
         if (isinstance(exc, GxError) and tool in v6_native.REVISION_TOOLS
                 and v621_policy.science_execution(self.conn, self.run_id)):
             status = exc.code

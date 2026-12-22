@@ -401,10 +401,8 @@ def _open_tool_with_seat(spec):
     if "sub_budget" in props and isinstance(props["sub_budget"], dict):
         base_desc = props["sub_budget"].get("description", "").strip()
         hint = (
-            "Set explicit api_calls and worker_tasks; compute lines (gpu_jobs, gpu_minutes, cpu_seconds, "
-            "job_submissions) may be omitted to reserve on-demand from the Run root pool's unallocated headroom, "
-            "or set explicitly as hard caps (explicit 0 remains a hard prohibition). Put non-binding estimates in "
-            "budget_estimates."
+            "Optional hard caps; omit sub_budget to auto-allocate from parent headroom "
+            "(explicit 0 remains a hard prohibition). Put non-binding estimates in budget_estimates."
         )
         if hint not in base_desc:
             props["sub_budget"]["description"] = f"{base_desc} {hint}".strip()

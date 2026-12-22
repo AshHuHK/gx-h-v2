@@ -1302,6 +1302,10 @@ class RootDelivery:
                                       (target, owner_turn, owner_turn, item.get("id"), target, root_id, sender, item.get("id")))
             return
         if not child:
+            if (method == "turn/started" and not self.roots._binding(sender)
+                    and sender not in getattr(self.roots, "_ordinary_forks", ())
+                    and (fn := getattr(self.roots, "_schedule_child_verify", None))):
+                fn(sender, tid, self._pool(sender))
             return
         with store.transaction(
             self.conn, transaction_owner="RootDelivery", operation="observe_descendant", run_id=self.run_id,

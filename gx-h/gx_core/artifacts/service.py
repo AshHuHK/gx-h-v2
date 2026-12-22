@@ -1042,8 +1042,12 @@ class ArtifactService:
         # A document nested deeper than the decoder reads is read like one that is not JSON.
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             raise SchemaInvalid(
-                f"artifact {artifact_ref} is not JSON: {exc.__class__.__name__}: {exc}",
-                details={"artifact_ref": artifact_ref},
+                f"artifact {artifact_ref} is not JSON: {exc.__class__.__name__}",
+                details={
+                    "artifact_ref": artifact_ref,
+                    "reason": "artifact_not_json",
+                    "read_with": "gx_read_artifact",
+                },
             ) from exc
 
     @staticmethod

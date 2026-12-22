@@ -724,12 +724,42 @@ def reconstruct_continuity_context(
                 "report_ref": ce.get("report_ref"),
             })
 
+    hint_refs: list[str] = []
+    for item in newly_arrived:
+        for rk in ("result_ref", "report_ref"):
+            if isinstance(item.get(rk), str) and item[rk] not in hint_refs:
+                hint_refs.append(item[rk])
+        for sr in item.get("source_refs") or ():
+            if isinstance(sr, str) and sr not in hint_refs:
+                hint_refs.append(sr)
+    authorized_read_hints: list[dict[str, Any]] = []
+    if hint_refs:
+        from .v6_goal import _is_json_artifact
+        limited = hint_refs[:16]
+        marks = ",".join("?" for _ in limited)
+        by_ref = {
+            r["artifact_ref"]: r
+            for r in conn.execute(
+                f"SELECT artifact_ref, media_type, rel_path FROM artifacts WHERE run_id=? AND artifact_ref IN ({marks})",
+                (run_id, *limited),
+            )
+        }
+        for href in limited:
+            mrow = by_ref.get(href)
+            if mrow is not None:
+                authorized_read_hints.append({
+                    "ref": href,
+                    "media_type": mrow["media_type"],
+                    "read_views": ["raw", "json_index", "json_pointer"] if _is_json_artifact(mrow) else ["raw"],
+                })
+
     return {
         "scope": scope,
         "prior_decisions": prior_decisions,
         "decision_rationale_and_evidence": latest_rationale,
         "open_questions_to_verify": open_questions,
         "newly_arrived_answers": newly_arrived,
+        **({"authorized_read_hints": authorized_read_hints} if authorized_read_hints else {}),
     }
 
 

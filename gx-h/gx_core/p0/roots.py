@@ -238,6 +238,11 @@ class Roots:
         pending = self._pending_child_reads.get(thread_id)
         if isinstance(pending, tuple) and len(pending) == 2 and pending[1]:
             return pending[1]
+        for k, entry in self._pending_child_reads.items():
+            if isinstance(k, tuple) and len(k) == 2 and k[1] == thread_id:
+                p = (entry[1] if isinstance(entry, tuple) and len(entry) == 2 else None) or k[0]
+                if p:
+                    return p
         return None
 
     def _client_for(self, *, pool_id=None, provider=None, thread_id=None, row=None, params=None):
@@ -825,11 +830,14 @@ class Roots:
         return self.conn.execute("SELECT * FROM p0_native_child_usage WHERE child_id=? AND turn_id=?", (child_id, turn_id)).fetchone()
 
     def _schedule_child_verify(self, child_id, turn, pool_id=None):
-        prev = self._pending_child_reads.get(child_id)
-        turn = turn or (prev[0] if isinstance(prev, tuple) else prev)
-        self._pending_child_reads[child_id] = (turn, pool_id)
-        cli = self.clients.get(pool_id) if (pool_id and pool_id in self.clients) else self.client
-        if (self._allow_callback_pause and child_id not in self._verify_seen and (child_id, turn) not in self._verify_seen
+        pid = pool_id or self.pool_for_thread(child_id)
+        key = (pid, child_id)
+        prev = self._pending_child_reads.get(key)
+        prev_turn = prev[0] if isinstance(prev, tuple) else prev
+        turn = turn or prev_turn
+        self._pending_child_reads[key] = (turn, pid)
+        cli = self.clients.get(pid) if (pid and pid in self.clients) else self.client
+        if (self._allow_callback_pause and key not in self._verify_seen and (pid, child_id, turn) not in self._verify_seen
                 and cli and not getattr(cli, "is_closed", False) and callable(getattr(cli, "pause_callbacks", None))
                 and not getattr(cli, "callbacks_paused", False)):
             cli.pause_callbacks()
@@ -842,14 +850,23 @@ class Roots:
         try:
             while True:
                 paused = paused_clients()
-                pending = {k: self._pending_child_reads.pop(k) for k, e in list(self._pending_child_reads.items())
-                           if k not in seen and (k, e[0] if isinstance(e, tuple) else e) not in seen}
+                pending = {
+                    (k if isinstance(k, tuple) and len(k) == 2 else (e[1] if isinstance(e, tuple) and len(e) == 2 else None, k)):
+                    self._pending_child_reads.pop(k)
+                    for k, e in list(self._pending_child_reads.items())
+                    if (k if isinstance(k, tuple) and len(k) == 2 else (e[1] if isinstance(e, tuple) and len(e) == 2 else None, k)) not in seen
+                    and (
+                        (k[0] if isinstance(k, tuple) and len(k) == 2 else (e[1] if isinstance(e, tuple) and len(e) == 2 else None)),
+                        (k[1] if isinstance(k, tuple) and len(k) == 2 else k),
+                        (e[0] if isinstance(e, tuple) else e),
+                    ) not in seen
+                }
                 requested, pools_by_child = {}, {}
-                for child_id, entry in pending.items():
-                    turn, child_pool = entry if isinstance(entry, tuple) else (entry, None)
-                    seen.add((child_id, turn))
-                    pid = child_pool or self.pool_for_thread(child_id)
-                    pools_by_child[child_id] = (turn, pid)
+                for (entry_pid, child_id), entry in pending.items():
+                    turn, child_pool = entry if isinstance(entry, tuple) else (entry, entry_pid)
+                    pid = child_pool or entry_pid or self.pool_for_thread(child_id)
+                    seen.add((pid, child_id, turn))
+                    pools_by_child[(pid, child_id)] = (turn, pid)
                     if self._child_meter(child_id):
                         requested[child_id] = None; continue
                     try:
@@ -866,26 +883,27 @@ class Roots:
                                 work = work_activity(entry_item["item"], parent_id)
                                 if work and work[0] == "spawn" and child_id in work[1]:
                                     self.delivery.observe_descendant("item/completed", {"threadId": parent_id, "turnId": entry_item["turnId"], "item": entry_item["item"]})
-                                    self._pending_child_reads.pop(child_id, None); requested[child_id] = thread; break
+                                    self._pending_child_reads.pop((pid, child_id), None); requested[child_id] = thread; break
                             if child_id not in requested and page is not None and page.get("nextCursor"):
-                                self._pending_child_reads.setdefault(child_id, entry)
+                                self._pending_child_reads.setdefault((pid, child_id), (turn, pid))
                     except (AppServerResponseError, GxError):
                         pass
                     if child_id not in requested:
-                        seen.add(child_id)
+                        seen.add((pid, child_id))
                 if requested or not paused:
                     self.delivery.verify_descendants(requested=requested, only_requested=bool(paused))
                 for child_id in requested:
-                    turn, pid = pools_by_child[child_id]
+                    matched = [(t, p) for (p, cid), (t, _) in pools_by_child.items() if cid == child_id]
+                    turn, pid = matched[-1] if matched else (None, self.pool_for_thread(child_id))
                     meter = self._child_meter(child_id)
                     if not meter or not meter["metadata_verified"] or meter["parent_id"] != meter["root_id"]:
-                        seen.add(child_id); continue
+                        seen.add((pid, child_id)); continue
                     if not turn or (self._child_turns.get(child_id) == turn and self._child_usage(child_id, turn)):
                         continue
                     try:
                         page = self._request_pool(pid, "thread/turns/list", {"threadId": child_id, "sortDirection": "desc", "itemsView": "notLoaded", "limit": 1})
                     except AppServerResponseError:
-                        seen.add(child_id); continue
+                        seen.add((pid, child_id)); continue
                     active = next((t for t in page["data"] if t["id"] == turn and t["status"] == "inProgress"), None)
                     if active:
                         with store.transaction(self.conn):
@@ -2698,6 +2716,9 @@ class Roots:
                 "reason",
                 "field",
                 "read_with",
+                "media_type",
+                "read_views",
+                "available_refs",
                 "summary_location",
                 "suggested_tool",
                 "options",
@@ -3263,6 +3284,26 @@ class Roots:
             cite_inputs=True,
         )
 
+    def _authorized_refs_for_binding(self, binding, *, limit=12):
+        rows = self.conn.execute(
+            "SELECT r.artifact_ref, json_extract(a.provenance_json,'$.pi_private_branch') AS private_branch "
+            "FROM p0_root_artifact_reads r JOIN artifacts a USING(artifact_ref) "
+            "WHERE r.root_key=? AND (a.run_id=? OR a.run_id IS NULL) ORDER BY r.rowid DESC LIMIT ?",
+            (binding["root_key"], self.run_id, limit * 2),
+        ).fetchall()
+        out = []
+        for row in rows:
+            private = row["private_branch"]
+            if private and not self.conn.execute("""SELECT 1 FROM v6_decision_tasks d
+                LEFT JOIN v62_modules m USING(run_id,scope) WHERE d.run_id=? AND d.task_id=?
+                AND (d.scope='branch:' || ? OR m.branch_id=?)""",
+                (self.run_id, binding["task_id"], private, private)).fetchone():
+                continue
+            out.append(row["artifact_ref"])
+            if len(out) >= limit:
+                break
+        return out
+
     def _artifact_access(self, binding, ref, *, metadata=False):
         columns = "media_type,rel_path,kind,bytes,sha256" if metadata else "media_type,rel_path,kind"
         allowed = self.conn.execute(f"SELECT {columns},json_extract(provenance_json,'$.pi_private_branch') AS private_branch "
@@ -3287,8 +3328,13 @@ class Roots:
                     details={"field": "ref", "reason": "proof_only_receipt"},
                 )
             raise ScopeDenied(
-                "this artifact has not been cited in the task inputs",
-                details={"field": "ref", "reason": "artifact_not_authorized"},
+                "this artifact is not authorized for this task",
+                details={
+                    "field": "ref",
+                    "reason": "artifact_not_authorized",
+                    "internal_reason": "not_in_task_inputs",
+                    "available_refs": self._authorized_refs_for_binding(binding),
+                },
             )
         private = allowed["private_branch"]
         if private and not self.conn.execute("""SELECT 1 FROM v6_decision_tasks d
@@ -3296,8 +3342,13 @@ class Roots:
             AND (d.scope='branch:' || ? OR m.branch_id=?)""",
             (self.run_id, binding["task_id"], private, private)).fetchone():
             raise ScopeDenied(
-                "The PI assigned this original to a different research route",
-                details={"field": "ref", "reason": "artifact_not_authorized"},
+                "this artifact is not authorized for this task",
+                details={
+                    "field": "ref",
+                    "reason": "artifact_not_authorized",
+                    "internal_reason": "private_branch_isolated",
+                    "available_refs": self._authorized_refs_for_binding(binding),
+                },
             )
         return allowed
 
@@ -3361,7 +3412,23 @@ class Roots:
                 bad = sorted(extra_keys)[0] if extra_keys else ("offset" if type(idx_off) is not int or idx_off < 0 else "ref" if not isinstance(ref, str) or not ref.strip() else "view")
                 raise SchemaInvalid("JSON view requires read_view_version='2', nonempty ref, and optional view='index'/json_pointer/offset", details={"field": bad, "reason": "invalid_parameter"})
             allowed = self._artifact_access(binding, ref, metadata=True)
-            result = evidence_delivery.build_json_read_view(ArtifactService(self.conn).read_json(ref), ref, allowed["sha256"], view=args.get("view"), pointer=args.get("json_pointer"), budget=8192, offset=idx_off)
+            try:
+                doc = ArtifactService(self.conn).read_json(ref)
+            except SchemaInvalid as exc:
+                if (exc.details or {}).get("reason") == "artifact_not_json":
+                    field = "view" if "view" in args else "json_pointer"
+                    raise SchemaInvalid(
+                        "This artifact cannot be read as JSON; omit view/json_pointer and read with gx_read_artifact(ref, offset=0)",
+                        details={
+                            "field": field,
+                            "reason": "artifact_not_json",
+                            "media_type": allowed["media_type"],
+                            "read_with": "gx_read_artifact",
+                            "read_views": ["raw"],
+                        },
+                    ) from exc
+                raise
+            result = evidence_delivery.build_json_read_view(doc, ref, allowed["sha256"], view=args.get("view"), pointer=args.get("json_pointer"), budget=8192, offset=idx_off)
         elif wants_endpoint:
             live_sci = v621_policy.live_science(self.conn, self.run_id)
             if not live_sci:
@@ -3385,8 +3452,12 @@ class Roots:
                     )
                 if actor_kind == "native_subagent" or cite_inputs or not self.mode.decision_root(binding):
                     raise ScopeDenied(
-                        "Compact endpoint pages require a Lead or Module reader",
-                        details={"field": "endpoint_view", "reason": "endpoint_not_authorized"},
+                        "Compact endpoint pages require a Lead or Module root reader; omit endpoint_view to read endpoint pages",
+                        details={
+                            "field": "endpoint_view",
+                            "reason": "endpoint_not_authorized",
+                            "read_with": "gx_read_artifact(ref, endpoint_offset=0)",
+                        },
                     )
             ep_offset = args.get("endpoint_offset", 0)
             if type(ep_offset) is not int or ep_offset < 0:

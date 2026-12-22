@@ -58,7 +58,7 @@ _REASONS = frozenset({
     "ambiguous_local_subject_name", "ambiguous_local_label", "unknown_hypothesis_ref", "invalid_hypothesis_ref",
     "hypothesis_revision_not_visible", "hypothesis_revision_not_authorized", "evidence_ref_not_visible",
     "json_requires_artifact_reader", "source_not_registered", "unsupported_source_format",
-    "proof_only_receipt", "artifact_not_authorized", "endpoint_not_authorized",
+    "proof_only_receipt", "artifact_not_authorized", "endpoint_not_authorized", "artifact_not_json",
     "verifying_native_child", "originating_task_ended",
     "recipe_not_found", "unnamed_external_input", "ambiguous_recipe_producer",
     "claim_type", "claim_fields", "claim_prediction", "claim_level", "claim_scope", "claim_grade",
@@ -87,7 +87,7 @@ _FIELD = re.compile(
     r"|mode|reconsider_when(?:\[\d{1,5}\]\.subject_ref)?"
     r"|adopt_governing_versions(?:\[\d{1,5}\]\.(?:branch|branch_id))?"
     r"|module_id|module_version|question|expected_output|input_refs|operation_key|branch"
-    r"|ref|offset|endpoint_offset|endpoint_view|source_ref|segment_id|start|query|kind|reference|limit"
+    r"|ref|offset|view|json_pointer|endpoint_offset|endpoint_view|source_ref|segment_id|start|query|kind|reference|limit|sub_budget"
     r"|title|nodes|inputs|recipe|recipe_id|version|digest|prefix|units|id_alignment|missing_values"
     r"|statement|scope|criteria|limitations|rationale|level|evidence_refs|hypothesis_refs(?:\[\d{1,5}\])?"
     r"|hypothesis_ref|previous_claim_ref|prediction|evidence_check|chain_pairs|claim|request_diagnostic_help"

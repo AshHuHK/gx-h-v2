@@ -666,13 +666,13 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
                 if live_ep:
                     props.update(endpoint_offset={"type": "integer", "minimum": 0}, endpoint_view={"type": "string", "enum": ["compact"]})
                     tool["description"] += (
-                        " Verified endpoints: pass endpoint_offset=0, follow next_endpoint_offset, cite ref#key; add "
-                        "endpoint_view='compact' for exact unrounded rows (merge metric_common+metric_parts[i]). Gaps are undelivered.")
+                        " Verified endpoints: pass endpoint_offset=0, follow next_endpoint_offset, cite ref#key; Lead/Module root only: add "
+                        "endpoint_view='compact' for exact unrounded rows (subagents omit endpoint_view; merge metric_common+metric_parts[i]). Gaps are undelivered.")
                 if read_v2:
                     props.update(view={"type": "string", "enum": ["index"]}, json_pointer={"type": "string", "minLength": 1})
                     tool["description"] += (
-                        " Large JSON: pass view='index' (opt. json_pointer, offset=next_offset) for key/type/size navigation, or json_pointer "
-                        "(RFC 6901, e.g. '/nodes/0') to read one fragment without byte-paging (pass located pointers to subagents).")
+                        " JSON artifacts only: pass view='index' (opt. json_pointer, offset=next_offset) for key/type/size navigation, or json_pointer "
+                        "(RFC 6901, e.g. '/nodes/0') to read one fragment without byte-paging (pass located pointers to subagents); for non-JSON files omit view/json_pointer and use offset=0.")
     if brief and v62_native.module_scope(brief):
         decision = _legacy_goal_tools()[0]
         if brief.get("evidence_policy") == v621_policy.VERSION:

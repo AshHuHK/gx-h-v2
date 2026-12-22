@@ -1020,6 +1020,25 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
             files.append(assigned)
     from ..artifacts.service import attach_authorized_object_types
     files = attach_authorized_object_types(conn, rid, files)
+    _file_refs = [m["artifact_ref"] for m in files if isinstance(m, dict) and isinstance(m.get("artifact_ref"), str)]
+    if _file_refs:
+        _marks = ",".join("?" for _ in _file_refs)
+        _meta_by_ref = {
+            r["artifact_ref"]: r
+            for r in conn.execute(
+                f"SELECT artifact_ref, media_type, rel_path FROM artifacts WHERE run_id=? AND artifact_ref IN ({_marks})",
+                (rid, *_file_refs),
+            )
+        }
+        for _item in files:
+            _m = _meta_by_ref.get(_item.get("artifact_ref")) if isinstance(_item, dict) else None
+            if _m is not None:
+                _item.setdefault("media_type", _m["media_type"])
+                if _item.get("read_with") == "gx_read_artifact":
+                    _item.setdefault(
+                        "read_views",
+                        ["raw", "json_index", "json_pointer"] if _is_json_artifact(_m) else ["raw"],
+                    )
     observations = []
     specs = pi_materials.specifications(conn, rid, goal["goal_version"], "run", cursor=cursor)
     refs = [item["artifact_ref"] for item in (*files, *specs)]
@@ -1058,7 +1077,12 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                 {**v62_sources.read_descriptor(None, kind="sci_verification_receipt", proof_only=True),
                  "media_type": meta["media_type"], "bytes": meta["bytes"]}
                 if meta.get("kind") == "sci_verification_receipt"
-                else {"read_with": "gx_read_artifact", "media_type": meta["media_type"], "bytes": meta["bytes"]}
+                else {
+                    "read_with": "gx_read_artifact",
+                    "media_type": meta["media_type"],
+                    "bytes": meta["bytes"],
+                    "read_views": ["raw", "json_index", "json_pointer"] if _is_json_artifact(meta) else ["raw"],
+                }
             )
             is_large = meta["bytes"] > 32_768
             if ((not is_large) or (slim_on and meta["bytes"] <= 262_144 and row["kind"] == "v6.node.settled")) and _is_json_artifact(meta):

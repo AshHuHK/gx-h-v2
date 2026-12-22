@@ -471,7 +471,7 @@ def _build_view(conn, rid, directory, invocation, close, query, *, signoff_curso
     from .intent import read_item
     from .research_evidence import evidence
     from .research_routes import routes
-    from .report_view import EvidenceSections, Interpretation, ReportView
+    from .report_view import EvidenceSections, Interpretation, RENDERER_VERSION, ReportView
     from . import v621_metrics, v62_sources
     final = closing_decision(conn, rid, close)
     goal = read_item(conn, rid, "objective", close["goal_version"])["value"]
@@ -486,7 +486,8 @@ def _build_view(conn, rid, directory, invocation, close, query, *, signoff_curso
     final["gap_questions"] = questions
     rejected = _rejections(conn, rid, close["closed_event"])
     result = {"schema":"gx.research-result/1", "run_id":rid, "goal":goal, "goal_status":"CLOSED",
-              "goal_version":close["goal_version"], "closure":close, "final_decision":final,
+              "goal_version":close["goal_version"], "renderer_version":RENDERER_VERSION,
+              "closure":close, "final_decision":final,
               **science, "routes":work, "post_read_actions":actions, "rejected_decisions":rejected, "invocation":invocation}
     v2_export = (export_policy == REPORT_EXPORT_POLICY_V2)
     receipt_review_refs = set()

@@ -360,7 +360,7 @@ def _substantive_counterevidence_section(items, zh):
     return lines
 
 
-def page(report, *, regions=None):
+def page(report, *, regions=None, fold_handoffs=True):
     """Render Markdown and optionally record its half-open Unicode character ranges."""
     from .report_view import ReportView
     view = report if isinstance(report, ReportView) else ReportView.from_document(report)
@@ -453,14 +453,15 @@ def page(report, *, regions=None):
         return None
     def references(eligible):
         groups = {}
-        for i, source in enumerate(sections.references):
-            if (source.status == "ELIGIBLE") == eligible and (key := _handoff_fold_key(source)) is not None:
-                groups.setdefault(key, []).append(i)
+        if fold_handoffs:
+            for i, source in enumerate(sections.references):
+                if (source.status == "ELIGIBLE") == eligible and (key := _handoff_fold_key(source)) is not None:
+                    groups.setdefault(key, []).append(i)
         done = set()
         for i, source in enumerate(sections.references):
             if (source.status == "ELIGIBLE") != eligible or i in done:
                 continue
-            key = _handoff_fold_key(source)
+            key = _handoff_fold_key(source) if fold_handoffs else None
             grp = groups.get(key) if key is not None else None
             if grp and len(grp) > 1:
                 first = len(lines)
@@ -505,14 +506,15 @@ def page(report, *, regions=None):
         lead_interpretation()
     with section("summaries"):
         sum_groups = {}
-        for i, source in enumerate(sections.references):
-            if source.summary and source.parser_version == "gx.handoff.message/2":
-                sum_groups.setdefault((source.reader_seat, source.summary), []).append(i)
+        if fold_handoffs:
+            for i, source in enumerate(sections.references):
+                if source.summary and source.parser_version == "gx.handoff.message/2":
+                    sum_groups.setdefault((source.reader_seat, source.summary), []).append(i)
         done_sum = set()
         for i, source in enumerate(sections.references):
             if not source.summary or i in done_sum:
                 continue
-            grp = sum_groups.get((source.reader_seat, source.summary)) if source.parser_version == "gx.handoff.message/2" else None
+            grp = sum_groups.get((source.reader_seat, source.summary)) if (fold_handoffs and source.parser_version == "gx.handoff.message/2") else None
             if grp and len(grp) > 1:
                 refs = list(dict.fromkeys(sections.references[j].source_ref for j in grp))
                 seqs = list(dict.fromkeys(str(sections.references[j].event_seq) for j in grp))

@@ -123,6 +123,10 @@ def _tool_declared_fields(tool):
         from . import python_transform
         props = python_transform.tool_spec(allow_reuse=True, allow_draft_ref=True)["inputSchema"].get("properties") or {}
         fields = frozenset(props.keys())
+    elif tool == "gx_close_run":
+        from . import v6_native
+        props = v6_native._close_tool()["inputSchema"].get("properties") or {}
+        fields = frozenset(props.keys())
     elif tool == "gx_query_catalog":
         from . import harness_policy, pi_method_scope, v62_native
         brief = {
@@ -132,10 +136,15 @@ def _tool_declared_fields(tool):
         props = v62_native.query_tool(brief)["inputSchema"].get("properties") or {}
         fields = frozenset(props.keys()) | {"category", "required_outputs"}
     elif tool == "gx_open_module":
-        from . import harness_policy, v62_native
+        from . import harness_policy, v62_native, v6_native
         brief = {"harness_policy": harness_policy.VERSION, "explicit_module_calls": True, "ad_hoc_delegation": True}
-        props = v62_native.open_tool(brief)["inputSchema"].get("properties") or {}
-        fields = frozenset(props.keys()) | {"seat_category"}
+        props = v6_native._open_tool_with_seat(v62_native.open_tool(brief))["inputSchema"].get("properties") or {}
+        fields = frozenset(props.keys())
+    elif tool != "gx_decide_revision":
+        from .. import contracts
+        if tool in contracts.mcp_tools().get("native_goal_tools", {}).get("tools", {}):
+            props = contracts.native_goal_tool_spec(tool)["inputSchema"].get("properties") or {}
+            fields = frozenset(props.keys())
     _TOOL_FIELDS_CACHE[tool] = fields
     return fields
 
@@ -144,17 +153,18 @@ def _python_transform_fields():
     return _tool_declared_fields("gx_python_transform")
 
 
-def fold_public_field(raw, *, allowed_subkeys=None, tool=None):
+def fold_public_field(raw, *, allowed_subkeys=None, tool=None, declared_fields=None):
     """Project a field path into the public contract vocabulary without leaking unknown caller keys."""
     if not isinstance(raw, str) or not raw:
         return None
-    tool_fields = _tool_declared_fields(tool)
-    if tool_fields:
-        if raw in tool_fields:
+    active_fields = declared_fields if declared_fields is not None else _tool_declared_fields(tool)
+    if active_fields is not None:
+        if raw in active_fields:
             return raw
         head = raw.split(".", 1)[0]
-        if head in tool_fields:
+        if head in active_fields:
             return head
+        return None
     if _FIELD.fullmatch(raw):
         return raw
     # Allow declared parameter sub-keys (from method contract), while folding unknown caller keys to container.
@@ -213,14 +223,14 @@ def _type_tag(val):
     return "other"
 
 
-def _rejected_shape(arguments, *, tool=None):
+def _rejected_shape(arguments, *, tool=None, declared_fields=None):
     """Zero-raw-value structural shape of rejected arguments (bounded <=256B, <=8 declared fields)."""
     if not isinstance(arguments, dict):
         return {"root": _type_tag(arguments)}
-    tool_fields = _tool_declared_fields(tool)
-    if tool_fields is not None:
+    active_fields = declared_fields if declared_fields is not None else _tool_declared_fields(tool)
+    if active_fields is not None:
         target = arguments
-        declared = tool_fields
+        declared = active_fields
     else:
         target = arguments.get("decision") if set(arguments) == {"decision"} and isinstance(arguments.get("decision"), dict) else arguments
         declared = _DECLARED_DECISION_FIELDS if target is not arguments else _DECLARED_TOP_FIELDS
@@ -255,7 +265,14 @@ def _diagnostic(observed, disposition, arguments, *, tool=None):
     is_error = code not in ("SUCCESS", "ACCEPTED", "OK")
     reason = raw_reason if isinstance(raw_reason, str) and raw_reason in _REASONS else None
     allowed_params = info.get("allowed_parameters") if isinstance(info.get("allowed_parameters"), (list, tuple, set)) else None
-    field = fold_public_field(raw_field, allowed_subkeys=allowed_params, tool=tool)
+    # Prefer the validator's actual active schema keys for this call over static per-tool inference.
+    call_allowed = info.get("allowed_keys")
+    declared_fields = (
+        frozenset(k for k in call_allowed if isinstance(k, str))
+        if isinstance(call_allowed, (list, tuple, set))
+        else _tool_declared_fields(tool)
+    )
+    field = fold_public_field(raw_field, allowed_subkeys=allowed_params, tool=tool, declared_fields=declared_fields)
     if route == "v6_native" and isinstance(correction, Correction):
         reason, field = correction.reason, correction.field
     profile = json.loads(bound.get("effective_profile_json") or "{}") or {}
@@ -273,7 +290,7 @@ def _diagnostic(observed, disposition, arguments, *, tool=None):
         "argument_count": len(arguments) if isinstance(arguments, dict) else None,
     }
     if is_error:
-        shape = _rejected_shape(arguments, tool=tool)
+        shape = _rejected_shape(arguments, tool=tool, declared_fields=declared_fields)
         cand = {**payload, "rejected_shape": shape}
         if len(json.dumps(cand, separators=(",", ":")).encode("utf-8")) <= _DIAG_MAX_BYTES:
             payload = cand

@@ -187,9 +187,18 @@ def _close_tool():
 
 def _close_decision(args):
     from . import v6_graph
+    schema_doc = _close_tool()["inputSchema"]
     try:
-        v6_graph._shape(args, _close_tool()["inputSchema"])
+        v6_graph._shape(args, schema_doc)
     except SchemaInvalid as error:
+        allowed = sorted((schema_doc.get("properties") or {}).keys())
+        unknown = sorted(args.keys() - set(allowed)) if isinstance(args, dict) else []
+        error.details = {
+            **(error.details or {}),
+            "reason": "invalid_parameter",
+            "allowed_keys": allowed,
+            **({"field": unknown[0], "unknown_keys": unknown} if unknown else {}),
+        }
         if {"comparison_id", "comparison_plan", "disposition", "affected_scope"}.intersection(args):
             error.message += " Use gx_decide_revision for an action on a registered comparison."
         raise

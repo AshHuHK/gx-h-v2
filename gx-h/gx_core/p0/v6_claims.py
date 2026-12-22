@@ -483,7 +483,11 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
         from . import v621_metrics
         text_fields = {key: payload[key] for key in ('statement', 'scope', 'criteria', 'limitations', 'rationale')}
         # A condition already frozen before this reading is a criterion, not a newly claimed result.
-        if prior and prior['criteria'] == text_fields['criteria']:
+        # Only reuse prior criteria when no new or changed registration rule is being introduced;
+        # first registration or a changed rule must still verify criteria against the structured prediction.
+        prior_reg = (prior.get('maturity') or {}).get('registration') if isinstance(prior, dict) else None
+        if (prior and prior['criteria'] == text_fields['criteria']
+                and (prediction is None or (prior_reg and v62_maturity._equivalent_rule(prior_reg, prediction, pins, method_pin)))):
             del text_fields['criteria']
         if prior and prior['scope'] == text_fields['scope']:
             del text_fields['scope']

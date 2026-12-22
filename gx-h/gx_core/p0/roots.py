@@ -2774,6 +2774,7 @@ class Roots:
                 "valid_subject_refs",
                 "open_gap_refs",
                 "allowed_parameters",
+                "allowed_keys",
                 "parameter_defaults",
                 "allowed_events",
                 "missing_roles",

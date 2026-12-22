@@ -8,7 +8,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 EVIDENCE_LAYERS_SCHEMA = "gx.evidence_layers/1"
-RENDERER_VERSION = "gx.report_renderer/1"
+LEGACY_RENDERER_VERSION = "gx.report_renderer/1"
+RENDERER_VERSION = "gx.report_renderer/2"
 _DIVERGENT_VERDICTS = frozenset({"CONTRADICTED", "REJECTED"})
 
 
@@ -445,8 +446,19 @@ def verify_export(view: ReportView, result_file: Path, report_file: Path, *, reg
 
     if regions is None:
         from .research_page import page as render_page
+        frozen_ver = result.get("renderer_version")
         regions = {}
-        files = {report_file.name: render_page(view, regions=regions), **(files or {})}
+        if frozen_ver == LEGACY_RENDERER_VERSION:
+            rendered = render_page(view, regions=regions, fold_handoffs=False)
+        else:
+            rendered = render_page(view, regions=regions, fold_handoffs=True)
+            if frozen_ver is None and page != rendered:
+                legacy_regions = {}
+                legacy_rendered = render_page(view, regions=legacy_regions, fold_handoffs=False)
+                if page == legacy_rendered:
+                    regions = legacy_regions
+                    rendered = legacy_rendered
+        files = {report_file.name: rendered, **(files or {})}
 
     def interval(key):
         if key not in regions:

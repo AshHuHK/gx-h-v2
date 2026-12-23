@@ -670,9 +670,10 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
                 if read_v2:
                     props.update(view={"type": "string", "enum": ["index"]}, json_pointer={"type": "string", "minLength": 1})
                     tool["description"] += (
-                        " JSON artifacts only: view='index' (opt. json_pointer, offset=next_offset) returns {entries,truncated,next_offset}; "
-                        "json_pointer (RFC 6901, e.g. '/nodes/0') returns {schema,value,fragment_sha256,...} (read .value; missing paths return nearest parent index; empty json_pointer reads normally). "
-                        "Raw byte reads (offset=0 -> {content,metadata:{offset,returned_bytes,next_offset}}) are required to confirm full-body delivery of new derived transforms; for non-JSON files omit view/json_pointer and use offset=0.")
+                        " Default gx_read_artifact(ref) (omit offset) returns full JSON in 1 call (<=24 KB) and confirms full-body delivery. "
+                        "JSON artifacts only: view='index' (opt. json_pointer, offset=next_offset) returns {entries,truncated,next_offset}; "
+                        "json_pointer (RFC 6901, e.g. '/nodes/0') returns {schema,value,fragment_sha256,...} (read .value; missing paths return nearest parent index; empty json_pointer reads normally); "
+                        "for non-JSON files omit view/json_pointer and use offset=0 (or for >24 KB byte paging).")
     if brief and v62_native.module_scope(brief):
         decision = _legacy_goal_tools()[0]
         if brief.get("evidence_policy") == v621_policy.VERSION:
@@ -1275,7 +1276,8 @@ def current_context(conn, row, *, topic_page=None, reader_id=None):
                 "current_budget", "authorized_read_locators",
                 "decision_delta", "trigger", "research_progress",
                 "withdrawn_goal_passages", "withdrawn_goal_passages_count",
-                "counterevidence_flags", "pending_guidance_requests",
+                "counterevidence_flags", "substantive_counterevidence",
+                "pending_guidance_requests",
                 "pi_dialogue", "pi_quantity_scope", "working_plan",
             )
             out = {k: out[k] for k in _topic_keys if k in out}
@@ -1835,6 +1837,7 @@ def _call(roots, p, original=None):
                                 "message": exc.message,
                                 "details": dict(exc.details or {"reason": "invalid_pi_quantity", "field": "pi_quantities"}),
                                 "rolled_back": True,
+                                "rollback_scope": "pi_quantities_only",
                             }
                             quantity_scope = pi_quantities.description(roots.conn, roots.run_id)
                         except Exception:
@@ -1876,18 +1879,23 @@ def _call(roots, p, original=None):
                 answer = (v62_native.perform_read(roots, row, p, packet, query)
                           if v62_native.module_scope(packet) else
                           catalog_survey.lead_query(roots.conn, packet, args, identity, query))
-                if isinstance(answer, dict) and "pi_quantities_error" in answer and pi_quantities_error is None:
-                    answer = {k: v for k, v in answer.items() if k != "pi_quantities_error"}
-                if quantity_scope is not None:
-                    # Different PI declarations can reuse the same catalog rows. Preserve the original
-                    # wire receipt, including its historical fields, until the commitment itself changes.
-                    original = answer.get("pi_quantity_scope", {})
-                    if any(original.get(key) != quantity_scope[key] for key in ("status", "interpretation", "bindings")):
-                        answer = {**answer, "pi_quantity_scope": quantity_scope}
-                if pi_quantities_error is not None:
-                    from . import pi_quantities
-                    answer = {**answer, "pi_quantities_error": pi_quantities_error,
-                              "pi_quantity_scope": pi_quantities.description(roots.conn, roots.run_id)}
+                if isinstance(answer, dict):
+                    # Cached catalog answers from catalog_survey.lead_query are keyed only on read-only args;
+                    # strip any stale per-call pi_quantities fields before attaching this call's live state.
+                    if "pi_quantities_error" in answer and pi_quantities_error is None:
+                        answer = {k: v for k, v in answer.items() if k != "pi_quantities_error"}
+                    live_q_scope = quantity_scope
+                    if live_q_scope is None and packet.get("scope") == "run" and packet.get("pi_quantity_scope"):
+                        from . import pi_quantities
+                        live_q_scope = pi_quantities.description(roots.conn, roots.run_id)
+                    if live_q_scope is not None:
+                        original = answer.get("pi_quantity_scope") if isinstance(answer.get("pi_quantity_scope"), dict) else {}
+                        if any(original.get(key) != live_q_scope.get(key) for key in ("status", "interpretation", "bindings")):
+                            answer = {**answer, "pi_quantity_scope": live_q_scope}
+                    if pi_quantities_error is not None:
+                        from . import pi_quantities
+                        answer = {**answer, "pi_quantities_error": pi_quantities_error,
+                                  "pi_quantity_scope": pi_quantities.description(roots.conn, roots.run_id)}
                 if packet.get("scope") == "run" and args.get("reference"):
                     answer = v62_native.cite_catalog_result(roots, row, answer)
             elif tool == v62_native.PROPOSE_SKILL:

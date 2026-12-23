@@ -2892,7 +2892,7 @@ class Roots:
                 out.update(retryable=exc.retryable, suggested_recovery=exc.suggested_recovery)
                 out.update({key: exc.details[key] for key in ("uncited_review_refs", "handoff_event") if key in exc.details})
             if out.get("reason") == "endpoint_use_unspecified":
-                out.update({key: exc.details[key] for key in ("missing_fields", "more_missing_fields")
+                out.update({key: exc.details[key] for key in ("missing_fields", "more_missing_fields", "unread_by_lead", "delivered_candidates")
                             if key in exc.details})
             if out.get("reason") == "cross_candidate_metric_mismatch":
                 out.update({key: exc.details[key] for key in ("selected_objects", "claimed_objects", "mismatches")
@@ -2912,6 +2912,8 @@ class Roots:
                 "media_type",
                 "read_views",
                 "available_refs",
+                "readable_output_refs",
+                "delegatable_capabilities",
                 "summary_location",
                 "suggested_tool",
                 "options",

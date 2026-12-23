@@ -970,8 +970,8 @@ def _fill_omitted_sub_budget(conn, run_id, explicit_sub_budget, *, parent_mod, p
     provided = dict(explicit_sub_budget) if isinstance(explicit_sub_budget, dict) else {}
     auto_all = explicit_sub_budget is None
     need_api = auto_all or (is_minimal and "api_calls" not in provided)
-    # Respect explicit api_calls=0 (no researcher turn requested) when worker_tasks is omitted.
-    need_tasks = auto_all or ("worker_tasks" not in provided and provided.get("api_calls") != 0)
+    # Zero-turn handback (explicit api_calls=0) still needs 1 worker_task slot if omitted; explicit 0 stays 0.
+    need_tasks = auto_all or ("worker_tasks" not in provided)
     if not (need_api or need_tasks):
         return provided, False
 
@@ -1045,11 +1045,14 @@ def _fill_omitted_sub_budget(conn, run_id, explicit_sub_budget, *, parent_mod, p
         derived["api_calls"] = max(1, usable_api // share_divisor)
     if need_tasks:
         api_cap = derived.get("api_calls")
-        slot_tasks = max(1, usable_tasks // share_divisor)
-        if type(api_cap) is int and api_cap > 0:
-            derived["worker_tasks"] = max(1, min(slot_tasks, api_cap))
+        if api_cap == 0:
+            derived["worker_tasks"] = 1
         else:
-            derived["worker_tasks"] = slot_tasks
+            slot_tasks = max(1, usable_tasks // share_divisor)
+            if type(api_cap) is int and api_cap > 0:
+                derived["worker_tasks"] = max(1, min(slot_tasks, api_cap))
+            else:
+                derived["worker_tasks"] = slot_tasks
     if is_consultation:
         derived.setdefault("gpu_jobs", 0)
         derived.setdefault("gpu_minutes", 0)

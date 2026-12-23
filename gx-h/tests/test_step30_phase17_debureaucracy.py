@@ -152,7 +152,26 @@ class Phase17DeBureaucracyTests(unittest.TestCase):
                 ).fetchone()[0]
                 self.assertEqual(piq_rows, 0)
 
-                # 3) Valid single-number pi_quantities commits cleanly
+                # 2b) Repeating the same invalid query with a new call_id MUST NOT crash with KeyError('interpretation')!
+                r2_repeat = s.call(
+                    s.lead,
+                    v62_native.QUERY,
+                    {
+                        "kind": "all",
+                        "limit": 10,
+                        "pi_quantities": [{
+                            "item_id": "sample_min",
+                            "quote": "Run at least 2-3 samples across 2 methods",
+                            "quantity_text": "2-3",
+                            "minimum": 2,
+                        }],
+                    },
+                    "q-bad-piq-2",
+                )
+                self.assertIn("pi_quantities_error", r2_repeat)
+                self.assertEqual(r2_repeat["pi_quantity_scope"]["status"], "pending")
+
+                # 3) Valid single-number pi_quantities commits cleanly (no stale pi_quantities_error!)
                 r3 = s.call(
                     s.lead,
                     v62_native.QUERY,
@@ -171,6 +190,30 @@ class Phase17DeBureaucracyTests(unittest.TestCase):
                 self.assertNotIn("pi_quantities_error", r3)
                 self.assertEqual(r3["pi_quantity_scope"]["status"], "recorded")
                 self.assertEqual(len(r3["pi_quantity_scope"]["bindings"]), 1)
+
+                # 4) Subsequent plain read-only query with same args MUST show live 'recorded' status (never stale 'pending')!
+                r4 = s.call(s.lead, v62_native.QUERY, {"kind": "all", "limit": 10}, "q-ro-after-record")
+                self.assertNotIn("pi_quantities_error", r4)
+                self.assertEqual(r4["pi_quantity_scope"]["status"], "recorded")
+                self.assertEqual(len(r4["pi_quantity_scope"]["bindings"]), 1)
+
+                # 5) Exact same call_id replay preserves historical receipt verbatim
+                r2_replay = s.call(
+                    s.lead,
+                    v62_native.QUERY,
+                    {
+                        "kind": "all",
+                        "limit": 10,
+                        "pi_quantities": [{
+                            "item_id": "sample_min",
+                            "quote": "Run at least 2-3 samples across 2 methods",
+                            "quantity_text": "2-3",
+                            "minimum": 2,
+                        }],
+                    },
+                    "q-bad-piq",
+                )
+                self.assertIn("pi_quantities_error", r2_replay)
 
     def test_03_json_read_view_empty_pointer_missing_fallback_and_24kb_budget(self):
         """Empty pointer reads normally; missing pointer returns nearest parent index (never full-body); 15 KB JSON fits in 1 projection."""
@@ -207,6 +250,16 @@ class Phase17DeBureaucracyTests(unittest.TestCase):
         # 4) Default strict mode (fallback_missing=False) still raises SchemaInvalid on missing segment
         with self.assertRaises(SchemaInvalid):
             evidence_delivery.build_json_read_view(doc, "gxa_1", sha, pointer="/missing", budget=8192)
+
+        # 5) Exact final canonical envelope size check: long key + 23,486 B scalar exceeds 24,000 B -> MUST fall back to index!
+        long_key = "a" * 256
+        boundary_doc = {long_key: "x" * 23486}
+        b_res = evidence_delivery.build_json_read_view(
+            boundary_doc, "gxa_" + "0" * 20, "f" * 64, pointer="/" + long_key, budget=24000, fallback_missing=True,
+        )
+        self.assertEqual(b_res["schema"], evidence_delivery.JSON_INDEX_SCHEMA)
+        self.assertEqual(b_res["fallback_reason"], "scalar_exceeds_budget")
+        self.assertLessEqual(len(ids.canonical_json(b_res).encode("utf-8")), 24000)
 
     def test_04_derived_missing_full_body_offset_never_forged_by_pointer_reads(self):
         """Pointer/index reads never satisfy full-body coverage; missing_full_body_offset reports exact next_offset."""
@@ -304,7 +357,7 @@ class Phase17DeBureaucracyTests(unittest.TestCase):
                 b2 = json.loads(row2[0])
                 self.assertGreater(b2["api_calls"], 6)
 
-                # 3) Explicit zero cap is strictly respected (never overridden!)
+                # 3) Explicit zero api_calls with omitted worker_tasks succeeds (worker_tasks=1, api_calls=0 untouched!)
                 s.call(s.lead, v62_native.CANCEL, {"module_instance_id": mod2["module_instance_id"], "reason": "free slot", "operation_key": "cancel-2"}, "cancel-2")
                 mod3 = s.call(
                     s.lead,
@@ -313,7 +366,7 @@ class Phase17DeBureaucracyTests(unittest.TestCase):
                         "question": "Zero-turn handback test",
                         "expected_output": "Handback",
                         "input_refs": [raw_ref],
-                        "sub_budget": {"api_calls": 0, "worker_tasks": 1},
+                        "sub_budget": {"api_calls": 0},
                     },
                     "open-zero-3",
                 )
@@ -322,6 +375,7 @@ class Phase17DeBureaucracyTests(unittest.TestCase):
                     (mod3["module_instance_id"],),
                 ).fetchone()[0])
                 self.assertEqual(b3["api_calls"], 0)
+                self.assertEqual(b3["worker_tasks"], 1)
 
                 # 4) Unauthorized capability returns delegatable_capabilities in details (Bio #26 fix!)
                 s.call(s.lead, v62_native.CANCEL, {"module_instance_id": mod1["module_instance_id"], "reason": "free slot", "operation_key": "cancel-1"}, "cancel-1")
@@ -375,8 +429,8 @@ class Phase17DeBureaucracyTests(unittest.TestCase):
         finally:
             f.doCleanups()
 
-    def test_07_redline_claim_number_allows_declared_ids_and_blocks_uncited_measurements(self):
-        """Positive + negative red-line control for _UncitedNumber: declared IDs pass; undeclared IDs & measured numbers MUST fail."""
+    def test_07_redline_claim_number_never_exempts_filenames_or_free_labels(self):
+        """Strict red-line control: filenames & free-text labels MUST NEVER exempt uncited numbers in formal claims."""
         with tempfile.TemporaryDirectory() as td:
             conn = store.open_store(Path(td) / "metrics.db")
             try:
@@ -386,43 +440,26 @@ class Phase17DeBureaucracyTests(unittest.TestCase):
                     (json.dumps({"inputs": {"evidence_policy": "gx.evidence/6.2.4"}}),),
                 )
                 svc = ArtifactService(conn)
-                astro_art = svc.publish_bytes(
-                    namespace="r1", rel_path="tic_260004324_sector_2.json", kind="data",
-                    data=json.dumps({"tic_id": 260004324, "sector": 2, "target": "TIC 441462736"}).encode("utf-8"),
-                    media_type="application/json", run_id="r1", actor="test", origin="BACKEND",
-                )
-                pdb_lines = "\n".join(
-                    f"ATOM  {i:5d}  CA  ALA H{res:4d}      10.000  10.000  10.000  1.00 90.00           C"
-                    for i, res in enumerate(range(95, 108), 1)
-                ) + "\nEND\n"
-                pdb_art = svc.publish_bytes(
-                    namespace="r1", rel_path="d13_complex.pdb", kind="pdb",
-                    data=pdb_lines.encode("utf-8"), media_type="chemical/x-pdb",
-                    run_id="r1", actor="test", origin="BACKEND",
-                )
-
-                # 1) Declared object IDs (TIC 260004324, Sector 2, TIC 441462736) & validated H96–105 pass!
-                rendered, _ = v621_metrics.render_fields(
-                    conn, "r1", [astro_art.artifact_ref, pdb_art.artifact_ref],
-                    {"statement": "Observed transit morphology on TIC 260004324 in Sector 2 and TIC 441462736; CDR loop H96–105 remains intact."},
-                )
-                self.assertIn("TIC 260004324", rendered["statement"])
-                self.assertIn("H96–105", rendered["statement"])
-
-                # 2) RED-LINE NEGATIVE CONTROLS — every one of these MUST STILL raise _UncitedNumber!
-                must_reject = [
-                    ([astro_art.artifact_ref], "Uncited measurement was 3.2 ms."),
-                    ([astro_art.artifact_ref], "Transit depth reached 0.85 percent."),
-                    ([astro_art.artifact_ref], "Passed 149/164 candidates."),
-                    ([astro_art.artifact_ref], "Observed on Sector 99 (undeclared!)."),
-                    ([astro_art.artifact_ref], "Observed on TIC 999999999 (undeclared!)."),
-                    ([astro_art.artifact_ref], "Duration Sector 2 ms is too short."),  # unit after ID!
-                    ([pdb_art.artifact_ref], "Loop H999–1005 outside PDB chain H."),
-                    ([], "Loop H96–105 with NO bound structure."),
+                cases = [
+                    ("frequency_42.json", {}, "The measured frequency 42 Hz was stable."),
+                    ("detected_37.json", {}, "We detected 37 events."),
+                    ("was_13.json", {}, "The measured amplitude was 13."),
+                    ("observed_12.json", {}, "We observed 12 events."),
+                    ("other.json", {"label": "observed 12"}, "We observed 12 events."),
+                    ("control.json", {}, "Uncited measurement was 3.2 ms."),
+                    ("control2.json", {}, "Passed 149/164 candidates."),
                 ]
-                for refs, stmt in must_reject:
-                    with self.assertRaises(v621_metrics._UncitedNumber, msg=f"Should reject: {stmt}"):
-                        v621_metrics.render_fields(conn, "r1", refs, {"statement": stmt})
+                for fname, doc, stmt in cases:
+                    art = svc.publish_bytes(
+                        namespace="r1", rel_path=fname, kind="data",
+                        data=json.dumps(doc).encode("utf-8"),
+                        media_type="application/json", run_id="r1", actor="test", origin="BACKEND",
+                    )
+                    with self.assertRaises(v621_metrics._UncitedNumber, msg=f"Filename/label loophole on {fname}: {stmt}"):
+                        v621_metrics.render_fields(
+                            conn, "r1", [art.artifact_ref], {"statement": stmt},
+                            structure_notes=True, qualitative_statement=False,
+                        )
             finally:
                 conn.close()
 
@@ -465,6 +502,7 @@ class Phase17DeBureaucracyTests(unittest.TestCase):
             self.assertLess(len(json.dumps(slim_ctx)), len(json.dumps(full_ctx)))
         finally:
             s.tearDown()
+            s.doCleanups()
 
     def test_10_redline_closeout_endpoint_use_unspecified_unread_and_delivered_candidates(self):
         """Formal closeout still blocks assistant-only/unread sources AND surfaces unread_by_lead + delivered_candidates."""
@@ -503,6 +541,38 @@ class Phase17DeBureaucracyTests(unittest.TestCase):
                 self.assertEqual(details["reason"], "endpoint_use_unspecified")
                 self.assertEqual(details["unread_by_lead"], ["gxa_unread"])
                 self.assertEqual(details["delivered_candidates"], {"gxa_deliv": ["gxa_deliv#iptm_score"]})
+
+                # Verify real wire refusal projection forwards unread_by_lead + delivered_candidates (not filtered out!)
+                conn.execute(
+                    "INSERT INTO runs(run_id, project_ref, status, objective, inputs_json, created_at, updated_at) "
+                    "VALUES('r1', 'p1', 'RUNNING', 'test', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    (json.dumps({"inputs": {"evidence_policy": "gx.evidence/6.2.4"}}),),
+                )
+                rt = object.__new__(roots.Roots)
+                rt.conn = conn
+                rt.run_id = "r1"
+                status, wire = rt._project_refusal(v6_native.CLOSE, err.exception, "ERROR", {"path": "v6_native"})
+                self.assertEqual(status, "SCHEMA_INVALID")
+                self.assertEqual(wire.get("unread_by_lead"), ["gxa_unread"])
+                self.assertEqual(wire.get("delivered_candidates"), {"gxa_deliv": ["gxa_deliv#iptm_score"]})
+                # Also verify proof_only_receipt & capability_exceeds_parent_grant wire projections
+                _, wire_rec = rt._project_refusal(
+                    "gx_read_artifact",
+                    ScopeDenied("proof only", details={"reason": "proof_only_receipt", "field": "ref", "read_with": "proof_only",
+                                                       "summary_location": "brief.nodes[].verification", "readable_output_refs": ["gxa_out1"],
+                                                       "internal_secret": "NEVER_FORWARD"}),
+                    "ERROR", {"path": "roots"},
+                )
+                self.assertEqual(wire_rec.get("readable_output_refs"), ["gxa_out1"])
+                self.assertNotIn("internal_secret", wire_rec)
+                _, wire_cap = rt._project_refusal(
+                    v62_native.OPEN,
+                    ScopeDenied("bad cap", details={"reason": "capability_exceeds_parent_grant", "field": "capabilities",
+                                                    "delegatable_capabilities": ["cap-a@1"], "internal_secret": "NEVER_FORWARD"}),
+                    "ERROR", {"path": "v6_native"},
+                )
+                self.assertEqual(wire_cap.get("delegatable_capabilities"), ["cap-a@1"])
+                self.assertNotIn("internal_secret", wire_cap)
             finally:
                 conn.close()
 

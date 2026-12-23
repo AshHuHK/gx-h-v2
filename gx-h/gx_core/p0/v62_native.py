@@ -531,8 +531,8 @@ def open_tool(brief):
     if brief.get("explicit_module_calls"):
         fields["sub_budget"] = {**fields["sub_budget"], "properties": {
             "api_calls": {"type": "integer", "minimum": 0, "description":
-                "Optional native turn cap; omit to inherit parent headroom, or set 0 for no researcher turn."}},
-            "description": "Optional hard caps (omit sub_budget or omitted keys to auto-allocate from parent headroom; explicit 0 prohibits usage)."}
+                "Native turn cap; omit sub_budget in minimal calls to inherit parent headroom, or set 0 for no researcher turn."}},
+            "description": "Optional hard caps (omit sub_budget in minimal calls or omitted worker_tasks to auto-allocate from parent headroom; explicit 0 prohibits usage)."}
     if brief.get("ad_hoc_delegation"):
         fields["module_id"] = {**fields["module_id"], "description":
             "Installed module_id, or 'ad_hoc' (version 1) for custom."}
@@ -699,7 +699,8 @@ def perform_read(roots, row, params, packet, execute):
     if tool == research_handoff.HINT and operation is None:
         raise SchemaInvalid("A peer hint requires an operation_key")
     if tool == "gx_read_artifact" and not isinstance(args.get("ref"), str):
-        raise SchemaInvalid("gx_read_artifact requires an artifact reference")
+        raise SchemaInvalid("gx_read_artifact requires an artifact reference",
+                            details={"reason": "invalid_parameter", "field": "ref"})
     ref = args.get("ref") if tool == "gx_read_artifact" else None
     instance = authorize_read(roots.conn, row, packet, tool, params["turnId"], ref)
     module_id = instance["module_instance_id"]

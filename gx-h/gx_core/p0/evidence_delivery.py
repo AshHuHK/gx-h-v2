@@ -145,35 +145,18 @@ JSON_INDEX_SCHEMA, JSON_PROJECTION_SCHEMA = "gx.artifact.json_index/1", "gx.arti
 JSON_READ_VIEW_SCHEMAS = (JSON_INDEX_SCHEMA, JSON_PROJECTION_SCHEMA)
 
 
-def resolve_json_pointer(doc, pointer):
-    """Strict RFC 6901 pointer resolver (empty allowed only for index root)."""
+def _walk_json_pointer(doc, pointer, *, fallback_missing=False):
+    """Strict RFC 6901 pointer traversal returning (found, node, resolved_pointer, missing_segment)."""
     from ..errors import SchemaInvalid
     if not isinstance(pointer, str) or (pointer and not pointer.startswith("/")):
         raise SchemaInvalid("json_pointer must start with '/'", details={"field": "json_pointer", "reason": "invalid_parameter"})
-    cur = doc
-    for raw_tok in (pointer[1:].split("/") if pointer else ()):
-        if "~" in raw_tok and re.search(r"~(?![01])", raw_tok):
-            raise SchemaInvalid(f"Invalid RFC 6901 escape in {pointer!r}", details={"field": "json_pointer", "reason": "invalid_parameter"})
-        tok = raw_tok.replace("~1", "/").replace("~0", "~")
-        if isinstance(cur, dict) and tok in cur: cur = cur[tok]
-        elif isinstance(cur, list) and re.fullmatch(r"0|[1-9][0-9]*", tok) and int(tok) < len(cur): cur = cur[int(tok)]
-        else: raise SchemaInvalid(f"json_pointer segment {tok!r} not found", details={"field": "json_pointer", "reason": "pointer_not_found"})
-    return cur
-
-
-def _resolve_nearest_json_pointer(doc, pointer):
-    """Validate RFC 6901 syntax strictly; return (found, node, resolved_pointer, missing_segment)."""
-    from ..errors import SchemaInvalid
-    if not isinstance(pointer, str) or (pointer and not pointer.startswith("/")):
-        raise SchemaInvalid("json_pointer must start with '/'", details={"field": "json_pointer", "reason": "invalid_parameter"})
-    cur = doc
     raw_tokens = pointer[1:].split("/") if pointer else ()
-    # Validate RFC 6901 escape syntax across the full pointer before resolving.
     decoded = []
     for raw_tok in raw_tokens:
         if "~" in raw_tok and re.search(r"~(?![01])", raw_tok):
             raise SchemaInvalid(f"Invalid RFC 6901 escape in {pointer!r}", details={"field": "json_pointer", "reason": "invalid_parameter"})
         decoded.append((raw_tok, raw_tok.replace("~1", "/").replace("~0", "~")))
+    cur = doc
     matched_raw = []
     for raw_tok, tok in decoded:
         if isinstance(cur, dict) and tok in cur:
@@ -183,12 +166,19 @@ def _resolve_nearest_json_pointer(doc, pointer):
             cur = cur[int(tok)]
             matched_raw.append(raw_tok)
         else:
-            # Leading-zero array indices (e.g. '01') violate RFC 6901 syntax — keep raising SchemaInvalid.
             if isinstance(cur, list) and tok.isdigit() and len(tok) > 1 and tok.startswith("0"):
                 raise SchemaInvalid(f"Invalid RFC 6901 array index {tok!r}", details={"field": "json_pointer", "reason": "invalid_parameter"})
+            if not fallback_missing:
+                raise SchemaInvalid(f"json_pointer segment {tok!r} not found", details={"field": "json_pointer", "reason": "pointer_not_found"})
             parent_ptr = ("/" + "/".join(matched_raw)) if matched_raw else ""
             return False, cur, parent_ptr, tok
     return True, cur, pointer, None
+
+
+def resolve_json_pointer(doc, pointer):
+    """Strict RFC 6901 pointer resolver (empty allowed only for index root)."""
+    _, target, _, _ = _walk_json_pointer(doc, pointer, fallback_missing=False)
+    return target
 
 
 def build_json_read_view(doc, ref, sha, *, view=None, pointer=None, budget=8192, offset=0, fallback_missing=False):
@@ -207,31 +197,28 @@ def build_json_read_view(doc, ref, sha, *, view=None, pointer=None, budget=8192,
         entries, trunc = [], False
         for k, v in items[start:]:
             ent = {("key" if is_d else "index"): k, "type": type(v).__name__, "encoded_bytes": size(v), **({"length": len(v)} if isinstance(v, (dict, list, str)) else {})}
-            if entries and size({**base, "entries": [*entries, ent], "truncated": True, "next_offset": start + len(entries) + 1}) > budget - 256:
+            cand = {**base, "entries": [*entries, ent], "truncated": True, "next_offset": start + len(entries) + 1, "fragment_sha256": "0" * 64}
+            if entries and size(cand) > budget:
                 trunc = True
                 break
             entries.append(ent)
         out = {**base, "entries": entries, "truncated": trunc, **({"next_offset": start + len(entries)} if trunc else {})}
         return {**out, "fragment_sha256": ids.sha256_of_obj(out)}
     if view == "index":
-        if fallback_missing:
-            found, target, parent_ptr, missing_seg = _resolve_nearest_json_pointer(doc, pointer or "")
-            if not found:
-                return _index(target, parent_ptr, fallback="pointer_not_found", start=0,
-                              extra={"requested_pointer": pointer or "", "missing_segment": missing_seg})
-            return _index(target, pointer or "", start=offset)
-        return _index(resolve_json_pointer(doc, pointer or ""), pointer or "", start=offset)
-    if not pointer: raise SchemaInvalid("json_pointer must be a nonempty RFC 6901 path", details={"field": "json_pointer", "reason": "invalid_parameter"})
-    if fallback_missing:
-        found, target, parent_ptr, missing_seg = _resolve_nearest_json_pointer(doc, pointer)
+        found, target, parent_ptr, missing_seg = _walk_json_pointer(doc, pointer or "", fallback_missing=fallback_missing)
         if not found:
             return _index(target, parent_ptr, fallback="pointer_not_found", start=0,
-                          extra={"requested_pointer": pointer, "missing_segment": missing_seg})
-    else:
-        target = resolve_json_pointer(doc, pointer)
-    if size(target) <= budget - 512:
-        return {"schema": JSON_PROJECTION_SCHEMA, "artifact_ref": ref, "sha256": sha, "view": "json_pointer",
-                "json_pointer": pointer, "read_view_version": "2", "value": target, "fragment_sha256": ids.sha256_of_obj(target)}
+                          extra={"requested_pointer": pointer or "", "missing_segment": missing_seg})
+        return _index(target, pointer or "", start=offset)
+    if not pointer: raise SchemaInvalid("json_pointer must be a nonempty RFC 6901 path", details={"field": "json_pointer", "reason": "invalid_parameter"})
+    found, target, parent_ptr, missing_seg = _walk_json_pointer(doc, pointer, fallback_missing=fallback_missing)
+    if not found:
+        return _index(target, parent_ptr, fallback="pointer_not_found", start=0,
+                      extra={"requested_pointer": pointer, "missing_segment": missing_seg})
+    projection = {"schema": JSON_PROJECTION_SCHEMA, "artifact_ref": ref, "sha256": sha, "view": "json_pointer",
+                  "json_pointer": pointer, "read_view_version": "2", "value": target, "fragment_sha256": ids.sha256_of_obj(target)}
+    if size(projection) <= budget:
+        return projection
     return _index(target, pointer, fallback="value_exceeds_budget" if isinstance(target, (dict, list)) else "scalar_exceeds_budget")
 
 

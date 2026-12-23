@@ -167,6 +167,7 @@ class LiveReadTimeoutAndReconcileCostsTests(unittest.TestCase):
         self.addCleanup(f.doCleanups)
         f.setUp()
         drv = driver_mod.Driver(f.db, f.directory, f.run)
+        drv.offline = False
         cli = _DummyClient(closed=False)
 
         class _FakeNative:
@@ -197,6 +198,48 @@ class LiveReadTimeoutAndReconcileCostsTests(unittest.TestCase):
         self.assertIn(("thr-1", False), drv._checked_costs)
         self.assertEqual(drv._backoff, "")
         self.assertFalse(drv._waits[("usage", "thr-x")]["disconnected"])
+
+    def test_driver_dual_pool_live_read_timeout_retires_pool_b_when_pool_a_tracks_same_id(self):
+        f = test_p0_wait_leases.WaitLeases()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        drv = driver_mod.Driver(f.db, f.directory, f.run)
+        drv.offline = False
+        cli_a = _DummyClient(closed=False)
+        cli_b = _DummyClient(closed=False)
+
+        class _FakeTP:
+            late_rpcs = {("pool_a", 42): ("thread/turns/list", "thr-a", None, 1)}
+
+        class _FakeNative:
+            clients = {"pool_a": cli_a, "pool_b": cli_b}
+            terminal_products = _FakeTP()
+            _pool_losses = {}
+            _pool_retry_at = {}
+
+        drv._native = _FakeNative()
+
+        def fail_pool_b(_native):
+            err = AppServerTimeout("slow read pool b", request_id=42)
+            err.timeout_stage = "read"
+            err.rpc_method = "thread/read"
+            err.gx_live_read_timeout = True
+            err.gx_live_read_client = cli_b
+            raise err
+
+        def fail_pool_a(_native):
+            err = AppServerTimeout("slow read pool a", request_id=42)
+            err.timeout_stage = "read"
+            err.rpc_method = "thread/turns/list"
+            err.gx_live_read_timeout = True
+            err.gx_live_read_client = cli_a
+            raise err
+
+        self.assertIs(drv._native_call("usage", "thr-b", fail_pool_b), driver_mod._DEFERRED)
+        self.assertIs(drv._native_call("usage", "thr-a", fail_pool_a), driver_mod._DEFERRED)
+        # Pool B's untracked (pool_b, 42) IS retired; Pool A's tracked (pool_a, 42) is NOT retired.
+        self.assertEqual(cli_b.retired, [42])
+        self.assertEqual(cli_a.retired, [])
 
     def test_reconcile_costs_skips_already_settled_estimated_historical_threads(self):
         f = test_p0_meter_recovery.TurnMeterTests()

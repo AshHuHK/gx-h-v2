@@ -686,22 +686,22 @@ def _fit_fast_discovery_area(out_pkt: dict) -> None:
             )
 
 
-def _brief_origin(conn, run_id, refs):
-    """Build document_origin for a published research_brief without non-artifact alias/hypothesis noise.
+def _brief_origin(conn, run_id, refs, *, through_cursor=None):
+    """Build document_origin for a published research_brief using only verified in-run bindings.
 
-    Resolves literature citation aliases (`...#gxa_...`) to their backing artifact_ref and omits
-    known v6_claims hypothesis identifiers (`gxh_...` / `gxh_...@rev`) whose backing artifacts are
-    already listed in evidence_refs. Never drops unknown `gxa_*` refs and never promotes a non-empty
+    Resolves observation source aliases strictly via in-run non-module `v6.observation.added` events
+    (at or before `through_cursor`) whose bound `artifact_ref` is ALREADY present in `refs` and
+    published in `run_id`. Never parses arbitrary `#gxa_...` strings into new parent edges, and if
+    an observation alias contains `#gxa_...`, requires that suffix to match its bound `artifact_ref`.
+    Omits registered in-run `hypotheses` IDs (`gxh_...` / `gxh_...@rev`). Never promotes a non-empty
     ref list to PRIMARY_ACQUIRED if no artifact parent remains.
     """
     raw_refs = [r for r in (refs or ()) if isinstance(r, str) and r]
     if not raw_refs:
         return document_origin([])
+    raw_set = set(raw_refs)
     claim_bases = set()
-    gxh_candidates = []
-    for r in raw_refs:
-        if r.startswith("gxh_"):
-            gxh_candidates.append(r.split("@", 1)[0])
+    gxh_candidates = [r.split("@", 1)[0] for r in raw_refs if r.startswith("gxh_")]
     if gxh_candidates and conn.execute("SELECT 1 FROM sqlite_master WHERE name='hypotheses'").fetchone():
         claim_bases = {
             row[0]
@@ -711,18 +711,59 @@ def _brief_origin(conn, run_id, refs):
                 (run_id, ids.canonical_json(list(dict.fromkeys(gxh_candidates)))),
             )
         }
+    obs_map: dict[str, set[str]] = {}
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='events'").fetchone():
+        mod_branches = branch_ids(conn, run_id)
+        params = [run_id]
+        cursor_clause = ""
+        if through_cursor is not None:
+            cursor_clause = " AND event_id<=?"
+            params.append(int(through_cursor))
+        for subj, art_ref, obs_scope in conn.execute(
+            "SELECT subject_id, json_extract(payload_json,'$.artifact_ref'), "
+            "coalesce(json_extract(payload_json,'$.scope'),'run') "
+            f"FROM events WHERE run_id=? AND kind='v6.observation.added'{cursor_clause}",
+            params,
+        ):
+            if not subj or not art_ref or subj not in raw_set:
+                continue
+            if obs_scope in mod_branches or str(obs_scope).startswith("module:"):
+                continue
+            if art_ref in raw_set:
+                obs_map.setdefault(subj, set()).add(art_ref)
+    if obs_map:
+        bound_candidates = sorted({ref for refs_for_alias in obs_map.values() for ref in refs_for_alias})
+        in_run_published = {
+            row[0]
+            for row in conn.execute(
+                "SELECT artifact_ref FROM artifacts WHERE run_id=? AND published=1 "
+                "AND artifact_ref IN (SELECT value FROM json_each(?))",
+                (run_id, ids.canonical_json(bound_candidates)),
+            )
+        }
+        obs_map = {
+            alias: {ref for ref in bound if ref in in_run_published}
+            for alias, bound in obs_map.items()
+        }
     parents = []
     seen = set()
     for r in raw_refs:
         if r.startswith("gxh_") and r.split("@", 1)[0] in claim_bases:
             continue
-        if "#" in r:
-            _, _, tail = r.rpartition("#")
-            if tail.startswith("gxa_"):
-                r = tail
-        if r not in seen:
-            seen.add(r)
-            parents.append(r)
+        bound = obs_map.get(r)
+        if bound:
+            tail = r.rpartition("#")[2] if "#" in r else ""
+            if tail.startswith("gxa_") and bound != {tail}:
+                # Embedded `#gxa_...` disagrees with the observation's bound artifact_ref: fail closed.
+                resolved = [r]
+            else:
+                resolved = sorted(bound)
+        else:
+            resolved = [r]
+        for item in resolved:
+            if item not in seen:
+                seen.add(item)
+                parents.append(item)
     if not parents:
         return {"kind": "UNKNOWN", "reason_code": "ORIGIN_UNPROVEN", "history_complete": False}
     return document_origin(parents)
@@ -747,7 +788,12 @@ def deliver(conn, brief, limit, *, staged=None):
     publication = dict(
         namespace=brief["run_id"] + "/briefs", rel_path=sha + ".json", kind="research_brief",
         data=raw, expected_sha256=sha, media_type="application/json", run_id=brief["run_id"],
-        evidence_origin=_brief_origin(conn, brief["run_id"], brief["evidence_refs"]),
+        evidence_origin=_brief_origin(
+            conn,
+            brief["run_id"],
+            brief["evidence_refs"],
+            through_cursor=brief.get("trigger", {}).get("through_cursor"),
+        ),
         provenance={"goal_version": brief["goal_version"], "scope": "run", "through_cursor": brief["trigger"]["through_cursor"]},
     )
     if staged is None:

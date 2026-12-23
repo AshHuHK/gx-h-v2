@@ -1104,7 +1104,7 @@ def slim_delivery_brief(delivery):
 def current_context(conn, row, *, topic_page=None, reader_id=None):
     packet = brief(row)
     scope = packet.get("scope", "run")
-    if "folded_read_operations" in packet:
+    if "folded_read_operations" in packet or "folded_prior_operations" in packet:
         ctx_row = conn.execute(
             """SELECT rc.snapshot_json FROM v6_decision_tasks dt
                JOIN research_contexts rc ON rc.context_ref = dt.context_ref AND rc.run_id = dt.run_id
@@ -1116,6 +1116,7 @@ def current_context(conn, row, *, topic_page=None, reader_id=None):
             if isinstance(snap, dict) and isinstance(snap.get("operations"), list):
                 packet = {**packet, "operations": snap["operations"]}
                 packet.pop("folded_read_operations", None)
+                packet.pop("folded_prior_operations", None)
     if v62_native.module_scope(packet):
         from . import pi_materials, v62_budget
         packet = pi_materials.specification_context(conn, row["run_id"], packet)

@@ -59,6 +59,86 @@ class Batch2BriefCompactionTests(unittest.TestCase):
         self.assertEqual(len(fresh_compacted["operations"]), 4)
         self.assertEqual(fresh_compacted["folded_prior_operations"]["folded_count"], 6)
 
+    def test_current_context_restores_full_operations_from_folded_prior_operations_alone(self):
+        """Architect Final R01 BLOCK regression: both same-thread (1 read + 6 catalog + 1 context)
+        and fresh-thread deliveries with folded_prior_operations alone must expand all 8 original
+        operations in order via gx_task_context (current_context) and clear the folded summary."""
+        study = w2._open_wave25_study(self)
+        conn, rid = study.conn, study.run_id
+        opened = w2._open_adhoc_module(study, "m-expand", inputs=study.materials)
+        worker = study.next_actor(opened["scope"])
+        orig_ops = (
+            [
+                {
+                    "tool": "gx_query_catalog",
+                    "operation_key": f"cat-{i}",
+                    "call_id": f"c-cat-{i}",
+                    "result_sha256": f"{i}" * 64,
+                    "artifact_refs": [f"gxa_cat_{i}"],
+                    "payload": "x" * 200,
+                }
+                for i in range(6)
+            ]
+            + [
+                {
+                    "tool": "gx_read_artifact",
+                    "operation_key": "read-0",
+                    "call_id": "c-read-0",
+                    "result_sha256": "r" * 64,
+                    "artifact_refs": [study.materials[0]],
+                },
+                {
+                    "tool": "gx_task_context",
+                    "operation_key": "ctx-0",
+                    "call_id": "c-ctx-0",
+                    "result_sha256": "c" * 64,
+                    "artifact_refs": [],
+                },
+            ]
+        )
+        # Seed a fresh immutable research_contexts row with all 8 operations and bind the task to it.
+        ctx_row = conn.execute(
+            "SELECT rc.* FROM v6_decision_tasks dt JOIN research_contexts rc USING(context_ref, run_id) "
+            "WHERE dt.task_id=?",
+            (worker.task_id,),
+        ).fetchone()
+        snap = json.loads(ctx_row["snapshot_json"])
+        snap["operations"] = orig_ops
+        new_ctx_ref = f"{ctx_row['context_ref']}_r02"
+        with store.transaction(conn):
+            conn.execute(
+                "INSERT INTO research_contexts(context_ref, run_id, version, previous_context_ref, snapshot_json, sha256, event_cursor, created_by, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    new_ctx_ref,
+                    rid,
+                    int(ctx_row["version"]) + 100,
+                    ctx_row["context_ref"],
+                    json.dumps(snap),
+                    "0" * 64,
+                    ctx_row["event_cursor"],
+                    "test",
+                    ctx_row["created_at"],
+                ),
+            )
+            conn.execute(
+                "UPDATE v6_decision_tasks SET context_ref=? WHERE task_id=?",
+                (new_ctx_ref, worker.task_id),
+            )
+        row = dict(conn.execute("SELECT * FROM p0_roots WHERE task_id=?", (worker.task_id,)).fetchone())
+        for same_thread, expected_inline in ((True, 2), (False, 4)):
+            with self.subTest(same_thread=same_thread):
+                pkt = v6_native.fold_same_thread_read_operations(conn, rid, worker.task_id, snap) if same_thread else snap
+                pkt = v6_native.compact_brief_operations(conn, rid, worker.task_id, pkt, same_thread=same_thread)
+                self.assertNotIn("folded_read_operations", pkt)
+                self.assertIn("folded_prior_operations", pkt)
+                self.assertEqual(len(pkt["operations"]), expected_inline)
+                test_row = {**row, "brief": v6_native.PREFIX + json.dumps(pkt)}
+                expanded = v6_native.current_context(conn, test_row)
+                self.assertEqual(expanded["operations"], orig_ops)
+                self.assertNotIn("folded_prior_operations", expanded)
+                self.assertNotIn("folded_read_operations", expanded)
+
 
 class Batch2FormBudgetAndTriageTests(unittest.TestCase):
     def test_flat_decision_wrapper_empty_amend_and_unknown_key_rejection(self):
@@ -175,29 +255,89 @@ class Batch2FormBudgetAndTriageTests(unittest.TestCase):
             )
         self.assertEqual(unk.exception.details.get("reason"), "invalid_watch_subject")
 
-        # Already-settled visible job_id in reconsider_when is dropped cleanly with default wake fallback!
-        rec_wait = study.call(
-            lead2,
+        # Already-settled visible job_id AND in-graph node_id in reconsider_when are BOTH dropped cleanly!
+        for sub_ref, call_key in (("gxj_done_123", "watch-settled-job"), (nid, "watch-settled-node")):
+            with self.subTest(subject_ref=sub_ref):
+                actor = study.next_actor("run") if call_key != "watch-settled-job" else lead2
+                rec_wait = study.call(
+                    actor,
+                    v6_native.DECIDE,
+                    {
+                        "decision": {
+                            "rationale": f"Wait after completed QC via {sub_ref}.",
+                            "ops": [],
+                            "reconsider_when": [{"event": "job_settled", "subject_ref": sub_ref}],
+                        }
+                    },
+                    call_key,
+                )
+                self.assertEqual(rec_wait["task_status"], "ACCEPTED")
+                self.assertEqual(len(rec_wait["dropped_satisfied_watches"]), 1)
+                self.assertEqual(rec_wait["dropped_satisfied_watches"][0]["subject_ref"], sub_ref)
+                self.assertEqual(
+                    rec_wait["reconsider_when"],
+                    [
+                        {"event": "evidence_added", "subject_ref": "run"},
+                        {"event": "budget_changed", "subject_ref": "run"},
+                    ],
+                )
+                if call_key == "watch-settled-job":
+                    # Wake next Lead turn for the node_id subtest.
+                    with store.transaction(conn):
+                        store.append_event(
+                            conn,
+                            run_id=rid,
+                            kind="v6.observation.added",
+                            actor="gx",
+                            subject_kind="source",
+                            subject_id="obs_wake_node_test",
+                            payload={"source": "obs_wake_node_test", "artifact_ref": study.materials[0], "scope": "run"},
+                        )
+
+    def test_create_branch_alias_explicit_budget_and_mixed_open_branch_no_double_count(self):
+        """Codex Final R01 BLOCK #2 regression:
+        1) Alias spelling `create_branch` + `branch_id` with explicit `budget_limits` MUST enforce
+           the explicit cap identically to canonical `open_branch` (never treated as auto-pooled).
+        2) Opening explicit branch A (`job_submissions=1`) AND omitted-budget branch B in the same
+           decision when Run root has `job_submissions=1` MUST succeed without double-counting."""
+        study = w2._open_wave25_study(self)
+        conn, rid = study.conn, study.run_id
+        # Tightly constrain root job_submissions to 1 for the mixed-open test.
+        bud_ref = conn.execute("SELECT budget_ref FROM runs WHERE run_id=?", (rid,)).fetchone()[0]
+        limits = json.loads(conn.execute("SELECT limits_json FROM budgets WHERE budget_ref=?", (bud_ref,)).fetchone()[0])
+        limits["job_submissions"] = 1
+        with store.transaction(conn):
+            conn.execute("UPDATE budgets SET limits_json=? WHERE budget_ref=?", (json.dumps(limits), bud_ref))
+
+        # 1) Same decision: branch A via `create_branch` with explicit `job_submissions=1`, branch B omitted.
+        rec = study.call(
+            study.lead,
             v6_native.DECIDE,
             {
                 "decision": {
-                    "rationale": "Wait after completed QC.",
-                    "ops": [],
-                    "reconsider_when": [{"event": "job_settled", "subject_ref": "gxj_done_123"}],
+                    "rationale": "Open explicit branch A via alias and omitted-budget branch B together.",
+                    "ops": [
+                        {"op": "create_branch", "branch_id": "local:explicit_a", "budget_limits": {"job_submissions": 1}},
+                        {"op": "open_branch", "branch": "local:omitted_b"},
+                    ],
                 }
             },
-            "watch-settled-job",
+            "mixed-open-alias",
         )
-        self.assertEqual(rec_wait["task_status"], "ACCEPTED")
-        self.assertEqual(len(rec_wait["dropped_satisfied_watches"]), 1)
-        self.assertEqual(rec_wait["dropped_satisfied_watches"][0]["subject_ref"], "gxj_done_123")
-        self.assertEqual(
-            rec_wait["reconsider_when"],
-            [
-                {"event": "evidence_added", "subject_ref": "run"},
-                {"event": "budget_changed", "subject_ref": "run"},
-            ],
-        )
+        self.assertEqual(rec["task_status"], "ACCEPTED")
+        b_a = rec["aliases"]["local:explicit_a"]
+        b_b = rec["aliases"]["local:omitted_b"]
+        spec_a = json.loads(conn.execute("SELECT spec_json FROM v6_branches WHERE branch_id=?", (b_a,)).fetchone()[0])
+        spec_b = json.loads(conn.execute("SELECT spec_json FROM v6_branches WHERE branch_id=?", (b_b,)).fetchone()[0])
+        # Alias `create_branch` with explicit cap is NOT auto-pooled; omitted branch B IS auto-pooled!
+        self.assertFalse(v6_jobs.branch_limits_auto_pooled(conn, rid, b_a, spec_a))
+        self.assertTrue(v6_jobs.branch_limits_auto_pooled(conn, rid, b_b, spec_b))
+        # Explicit branch A still holds its 1 promise; auto-pooled branch B adds 0 phantom promises.
+        self.assertEqual(dict(v62_budget._branch_promises(conn, rid)), {"job_submissions": 1})
+        # Attempting to charge 2 job_submissions on explicit branch A MUST be rejected by _branch_room!
+        node_stub = {"run_id": rid, "branch_id": b_a, "branch_spec": json.dumps(spec_a)}
+        with self.assertRaises(BudgetExceeded):
+            v6_jobs._branch_room(conn, node_stub, {"job_submissions": 2})
 
     def test_refusal_tracker_zero_auto_spawn_and_cleared_on_same_op_commit(self):
         study = w2._open_wave25_study(self)

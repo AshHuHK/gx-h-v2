@@ -1697,7 +1697,14 @@ def branch_limits_auto_pooled(
         orig = req.get("original_decision")
         receipt = json.loads(d_row["receipt_json"] or "{}")
         alias_map = receipt.get("aliases") or {}
-    if not isinstance(orig, dict) or not isinstance(orig.get("ops"), list):
+    if not isinstance(orig, dict):
+        return False
+    from . import v624_operations
+    try:
+        orig = v624_operations.normalize_unambiguous_aliases(orig)
+    except Exception:
+        pass
+    if not isinstance(orig.get("ops"), list):
         return False
     local_names = {local for local, target in (alias_map or {}).items() if target == branch_id}
     open_ops = [op for op in orig["ops"] if isinstance(op, dict) and op.get("op") == "open_branch"]

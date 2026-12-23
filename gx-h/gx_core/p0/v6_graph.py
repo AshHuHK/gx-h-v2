@@ -440,6 +440,9 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
                 watches.append(wake)
     kept_watches = []
     dropped_watches = []
+    new_node_ids = {
+        item["spec"]["node"] for item in resolved_ops if item["spec"]["op"] == "add_node"
+    }
     for index, watch in enumerate(watches):
         subject = watch["subject_ref"]
         if (watch["event"] == "job_settled" and subject not in subjects and subject in capabilities
@@ -471,53 +474,70 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
                     },
                 )
             kept_watches.append(watch)
-        elif subject not in subjects:
-            # In modern runs, resolve or drop visible in-scope job_settled watches that name
-            # an active job_id (map to node_id) or an already-terminal visible node/job (drop
-            # as already satisfied with explicit notice) instead of rejecting the whole decision.
+        elif (
+            watch["event"] == "job_settled"
+            and harness_policy.active(conn, run_id)
+            and subject not in new_node_ids
+            and (subject not in subjects or subject in nodes)
+        ):
+            # Resolve visible in-scope job_settled watches uniformly whether named by node_id
+            # or job_id: map active job_id -> node_id, and drop already-terminal visible nodes/jobs
+            # with an explicit notice instead of keeping a dead watch or rejecting the decision.
             handled = False
-            if watch["event"] == "job_settled" and harness_policy.active(conn, run_id):
-                node_row = conn.execute(
-                    "SELECT node_id, branch_id, status, job_id FROM v6_nodes "
-                    "WHERE run_id=? AND (node_id=? OR job_id=?) LIMIT 1",
-                    (run_id, subject, subject),
-                ).fetchone()
-                if node_row is not None:
-                    b_id = node_row["branch_id"]
-                    b_in_scope = (
-                        (b_id == own_branch)
-                        if scope != "run"
-                        else not conn.execute(
-                            "SELECT 1 FROM v62_modules WHERE run_id=? AND branch_id=? "
-                            "AND json_extract(grant_json,'$.communication')='isolated' LIMIT 1",
-                            (run_id, b_id),
-                        ).fetchone()
-                    )
-                    if b_in_scope:
-                        if node_row["status"] in ("SUCCEEDED", "REUSED", "FAILED", "CANCELLED"):
-                            dropped_watches.append({
-                                "event": watch["event"],
-                                "subject_ref": subject,
-                                "node_id": node_row["node_id"],
-                                "status": node_row["status"],
-                                "reason": "already_settled",
-                            })
-                            handled = True
-                        elif node_row["node_id"] in subjects:
-                            watch = dict(watch, subject_ref=node_row["node_id"])
-                            if watch not in kept_watches:
-                                kept_watches.append(watch)
-                            handled = True
-            if not handled:
-                raise SchemaInvalid(
-                    f"Watch subject is outside the current graph and visible evidence: {subject}. "
-                    "Omit reconsider_when to use default wakes.",
-                    details={
-                        "field": f"reconsider_when[{index}].subject_ref",
-                        "reason": "invalid_watch_subject",
-                        "valid_subject_refs": sorted(subjects)[:25],
-                    },
+            node_row = conn.execute(
+                "SELECT node_id, branch_id, status, job_id FROM v6_nodes "
+                "WHERE run_id=? AND (node_id=? OR job_id=?) LIMIT 1",
+                (run_id, subject, subject),
+            ).fetchone()
+            if node_row is not None:
+                b_id = node_row["branch_id"]
+                b_in_scope = (
+                    (b_id == own_branch)
+                    if scope != "run"
+                    else not conn.execute(
+                        "SELECT 1 FROM v62_modules WHERE run_id=? AND branch_id=? "
+                        "AND json_extract(grant_json,'$.communication')='isolated' LIMIT 1",
+                        (run_id, b_id),
+                    ).fetchone()
                 )
+                if b_in_scope:
+                    if node_row["status"] in ("SUCCEEDED", "REUSED", "FAILED", "CANCELLED"):
+                        dropped_watches.append({
+                            "event": watch["event"],
+                            "subject_ref": subject,
+                            "node_id": node_row["node_id"],
+                            "status": node_row["status"],
+                            "reason": "already_settled",
+                        })
+                        handled = True
+                    elif node_row["node_id"] in subjects:
+                        watch = dict(watch, subject_ref=node_row["node_id"])
+                        if watch not in kept_watches:
+                            kept_watches.append(watch)
+                        handled = True
+            if not handled:
+                if subject in subjects:
+                    kept_watches.append(watch)
+                else:
+                    raise SchemaInvalid(
+                        f"Watch subject is outside the current graph and visible evidence: {subject}. "
+                        "Omit reconsider_when to use default wakes.",
+                        details={
+                            "field": f"reconsider_when[{index}].subject_ref",
+                            "reason": "invalid_watch_subject",
+                            "valid_subject_refs": sorted(subjects)[:25],
+                        },
+                    )
+        elif subject not in subjects:
+            raise SchemaInvalid(
+                f"Watch subject is outside the current graph and visible evidence: {subject}. "
+                "Omit reconsider_when to use default wakes.",
+                details={
+                    "field": f"reconsider_when[{index}].subject_ref",
+                    "reason": "invalid_watch_subject",
+                    "valid_subject_refs": sorted(subjects)[:25],
+                },
+            )
         else:
             kept_watches.append(watch)
     if dropped_watches:
@@ -535,12 +555,24 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
 def branch_demand(graph, resolved, *, conn=None, run_id=None, original_decision=None, aliases=None):
     from . import v6_jobs
     active, additional = {}, Counter()
+    new_branch_ids = {
+        item["spec"]["branch"]
+        for item in resolved
+        if item["spec"]["op"] == "open_branch"
+    }
     for branch in graph["branches"].values():
         if branch["state"] == "OPEN" and not branch.get("module_instance_id"):
-            if conn is not None and run_id and v6_jobs.branch_limits_auto_pooled(
-                conn, run_id, branch["branch"], branch
-            ):
-                continue
+            if conn is not None and run_id:
+                is_new = branch["branch"] in new_branch_ids
+                if v6_jobs.branch_limits_auto_pooled(
+                    conn,
+                    run_id,
+                    branch["branch"],
+                    branch,
+                    original_decision=original_decision if is_new else None,
+                    aliases=aliases if is_new else None,
+                ):
+                    continue
             active[branch["branch"]] = branch["budget_limits"]
     for item in resolved:
         if item["spec"]["op"] == "open_branch":

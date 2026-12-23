@@ -430,9 +430,13 @@ class Driver:
                 req_id = getattr(exc, "request_id", None)
                 cli = getattr(exc, "gx_live_read_client", None)
                 tp = getattr(self._native, "terminal_products", None)
-                tracked = any(
-                    (rk[1] if isinstance(rk, tuple) else rk) == req_id
-                    for rk in (getattr(tp, "late_rpcs", {}) if tp is not None else {})
+                late_rpcs = getattr(tp, "late_rpcs", {}) if tp is not None else {}
+                client_pool = pool_id
+                if client_pool is None and cli is not None and getattr(self._native, "clients", None):
+                    client_pool = next((pid for pid, link in self._native.clients.items() if link is cli), None)
+                tracked = (
+                    (client_pool, req_id) in late_rpcs
+                    or (client_pool is None and req_id in late_rpcs)
                 )
                 if req_id is not None and cli is not None and not tracked and callable(getattr(cli, "retire", None)):
                     try:

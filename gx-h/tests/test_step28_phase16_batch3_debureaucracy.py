@@ -134,9 +134,20 @@ class Batch3EvidenceAndProvenanceTests(unittest.TestCase):
         self.assertEqual(ctx.exception.details.get("delivered_cites"), ["gxa_src1#k1"])
 
     def test_brief_origin_and_first_gap_diagnosis_preserve_custody(self):
+        """Codex Final R01 BLOCK #1 controls:
+        1) Same-run registered observation alias (`EuropePMC:...#a`) -> resolves to `[a]`, ELIGIBLE/VERIFIED_ORIGIN.
+        2) Cross-run mismatch (`record_observation(A, a, source="note#" + b)` where `b` is in Run B)
+           -> NEVER pulls `b` into Run A lineage, returns UNKNOWN/ORIGIN_UNPROVEN!
+        3) Same-run mismatch (`record_observation(A, a, source="note#" + a2)` or unregistered `"fake#" + a`)
+           -> NEVER forges `a2` into parents, returns UNKNOWN/ORIGIN_UNPROVEN!
+        4) Claim-only IDs -> UNKNOWN/ORIGIN_UNPROVEN (never promoted to PRIMARY_ACQUIRED)."""
+        from gx_core.p0 import v6_goal
+
         with tempfile.TemporaryDirectory() as td:
             conn, rid = _init_db(Path(td))
             try:
+                with store.transaction(conn):
+                    rid_b = records.create_run(conn, objective="other run", project_ref="proj_b", actor="test")
                 assets = ArtifactService(conn)
                 primary = assets.publish_bytes(
                     namespace=f"{rid}/inputs",
@@ -147,24 +158,45 @@ class Batch3EvidenceAndProvenanceTests(unittest.TestCase):
                     run_id=rid,
                     evidence_origin=document_origin([]),
                 )
+                other_same_run = assets.publish_bytes(
+                    namespace=f"{rid}/inputs",
+                    rel_path="raw2.json",
+                    kind="input_file",
+                    data=b'{"x":2}',
+                    media_type="application/json",
+                    run_id=rid,
+                    evidence_origin=document_origin([]),
+                )
+                other_run_art = assets.publish_bytes(
+                    namespace=f"{rid_b}/inputs",
+                    rel_path="foreign.json",
+                    kind="input_file",
+                    data=b'{"foreign":1}',
+                    media_type="application/json",
+                    run_id=rid_b,
+                    evidence_origin=document_origin([]),
+                )
+                # Register genuine observation alias in Run A bound to `primary`.
+                valid_alias = f"EuropePMC:PMC4726124#{primary.artifact_ref}"
+                v6_goal.record_observation(conn, rid, primary.artifact_ref, source=valid_alias)
+                # Register cross-run mismatch alias in Run A (bound to `primary`, suffix names Run B's `other_run_art`).
+                cross_alias = f"note#{other_run_art.artifact_ref}"
+                v6_goal.record_observation(conn, rid, primary.artifact_ref, source=cross_alias)
+                # Register same-run mismatch alias in Run A (bound to `primary`, suffix names `other_same_run`).
+                same_mismatch_alias = f"note#{other_same_run.artifact_ref}"
+                v6_goal.record_observation(conn, rid, primary.artifact_ref, source=same_mismatch_alias)
                 with store.transaction(conn):
                     conn.execute(
                         "INSERT INTO hypotheses(hypothesis_id, run_id, head_revision, created_by, created_at) "
                         "VALUES('gxh_01claimvalid', ?, 1, 'test', '2026-12-23T00:00:00Z')",
                         (rid,),
                     )
-                # 1) Citation alias + registered claim ID resolve cleanly to primary artifact only.
+
+                # Control 1: Genuine registered same-run alias + registered claim ID -> ELIGIBLE / VERIFIED_ORIGIN.
                 origin = v62_lead._brief_origin(
-                    conn,
-                    rid,
-                    [
-                        primary.artifact_ref,
-                        f"EuropePMC:PMC4726124#{primary.artifact_ref}",
-                        "gxh_01claimvalid@1",
-                    ],
+                    conn, rid, [primary.artifact_ref, valid_alias, "gxh_01claimvalid@1"]
                 )
                 self.assertEqual(origin, {"kind": "DERIVED_SAME_SOURCE", "parents": [primary.artifact_ref]})
-
                 brief_art = assets.publish_bytes(
                     namespace=f"{rid}/briefs",
                     rel_path="brief_clean.json",
@@ -188,12 +220,52 @@ class Batch3EvidenceAndProvenanceTests(unittest.TestCase):
                 self.assertEqual((clean_res.status, clean_res.reason_code), ("ELIGIBLE", "VERIFIED_ORIGIN"))
                 self.assertNotIn("first_gap", clean_res.provenance_basis)
 
-                # 2) Negative control: non-empty ref list with ONLY claim IDs NEVER promotes to PRIMARY_ACQUIRED!
+                # Control 2 (Codex cross-run mismatch): `note#<run_b_art>` MUST NOT pull Run B artifact into lineage!
+                cross_origin = v62_lead._brief_origin(conn, rid, [cross_alias, primary.artifact_ref])
+                self.assertNotIn(other_run_art.artifact_ref, cross_origin["parents"])
+                self.assertIn(cross_alias, cross_origin["parents"])
+                cross_brief = assets.publish_bytes(
+                    namespace=f"{rid}/briefs",
+                    rel_path="brief_cross.json",
+                    kind="research_brief",
+                    data=b'{"brief":"cross"}',
+                    media_type="application/json",
+                    run_id=rid,
+                    evidence_origin=cross_origin,
+                )
+                cross_res = v62_sources.EvidenceQuery.current(conn, rid, "LEAD").source(cross_brief.artifact_ref)
+                self.assertEqual((cross_res.status, cross_res.reason_code), ("UNKNOWN", "ORIGIN_UNPROVEN"))
+                self.assertNotIn(
+                    other_run_art.artifact_ref,
+                    {n["artifact_ref"] for n in cross_res.provenance_basis["lineage"]},
+                )
+
+                # Control 3 (Codex same-run mismatch + unregistered alias): fail closed, no forged edge!
+                same_origin = v62_lead._brief_origin(conn, rid, [same_mismatch_alias, primary.artifact_ref])
+                self.assertNotIn(other_same_run.artifact_ref, same_origin["parents"])
+                self.assertIn(same_mismatch_alias, same_origin["parents"])
+                same_brief = assets.publish_bytes(
+                    namespace=f"{rid}/briefs",
+                    rel_path="brief_same_mismatch.json",
+                    kind="research_brief",
+                    data=b'{"brief":"same_mismatch"}',
+                    media_type="application/json",
+                    run_id=rid,
+                    evidence_origin=same_origin,
+                )
+                same_res = v62_sources.EvidenceQuery.current(conn, rid, "LEAD").source(same_brief.artifact_ref)
+                self.assertEqual((same_res.status, same_res.reason_code), ("UNKNOWN", "ORIGIN_UNPROVEN"))
+
+                unreg_alias = f"unregistered#{primary.artifact_ref}"
+                unreg_origin = v62_lead._brief_origin(conn, rid, [unreg_alias, primary.artifact_ref])
+                self.assertIn(unreg_alias, unreg_origin["parents"])
+
+                # Control 4: Claim-only IDs NEVER promote to PRIMARY_ACQUIRED!
                 claim_only = v62_lead._brief_origin(conn, rid, ["gxh_01claimvalid@1"])
                 self.assertEqual(claim_only["kind"], "UNKNOWN")
                 self.assertEqual(claim_only["reason_code"], "ORIGIN_UNPROVEN")
 
-                # 3) Negative control: unregistered gxh_ and missing gxa_ stay fail-closed and report first_gap!
+                # Control 5: Missing gxa_ & unregistered gxh_ stay fail-closed and report first_gap!
                 broken_origin = v62_lead._brief_origin(
                     conn, rid, [primary.artifact_ref, "gxa_missing_ghost_001", "gxh_unregistered@1"]
                 )

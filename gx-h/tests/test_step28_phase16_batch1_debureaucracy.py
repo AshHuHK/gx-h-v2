@@ -318,6 +318,92 @@ class ProvisionalMeterAdmissionTests(unittest.TestCase):
         self.assertEqual((turns[0]["budget_status"], turns[0]["confidence"]), ("SETTLED", "ESTIMATED"))
         self.assertEqual(f.db.execute("SELECT count(*) FROM events WHERE kind='budget.settled'").fetchone()[0], 1)
 
+    def test_estimated_parent_recovers_lost_child_completion_and_clears_matching_child_turn_only(self):
+        """Codex Final R02 BLOCK #2 regression: when a parent settles provisionally as ESTIMATED while
+        a verified child's turn/completed notification was lost, driver.reconcile_costs(refresh=True)
+        polls child history via thread/read, marks terminal=1, clears matching _child_turns (preserving
+        any newer child turn ID), so PAUSED shutdown exits cleanly."""
+        f = test_p0_wait_leases.WaitLeases()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        self.addCleanup(clock.reset)
+        f.roots.token_budget = 20
+        f.db.execute(
+            "UPDATE runs SET inputs_json=json_set(inputs_json,'$.inputs.p0_spec.metering.grace_seconds',3) WHERE run_id=?",
+            (f.run,),
+        )
+        parent_turn = f.roots.dispatch(f.task)["turn_id"]
+        f.roots.delivery.observe("turn/started", {"threadId": f.thread, "turn": {"id": parent_turn}})
+        f.roots.delivery.observe(
+            "rawResponse/completed",
+            {"threadId": f.thread, "turnId": parent_turn, "responseId": "r-p", "usage": {"totalTokens": 10}},
+        )
+        child_id, child_turn = "child-lost-1", "ct-lost-1"
+        with store.transaction(f.db):
+            f.db.execute(
+                "INSERT INTO p0_native_child_meters(child_id,run_id,root_id,parent_id,owner_turn,metadata_verified,awaiting_turn) "
+                "VALUES(?,?,?,?,?,1,0)",
+                (child_id, f.run, f.thread, f.thread, parent_turn),
+            )
+            f.db.execute(
+                "INSERT INTO p0_native_child_usage(child_id,turn_id,owner_turn,prior_tokens,total_tokens,terminal,children_known) "
+                "VALUES(?,?,?,0,5,0,1)",
+                (child_id, child_turn, parent_turn),
+            )
+        f.roots._child_turns[child_id] = child_turn
+        f.peer.turns[0]["status"] = "interrupted"
+        f.roots.delivery.observe("turn/completed", {"threadId": f.thread, "turn": f.peer.turns[0]})
+        # Advance past grace_seconds so parent settles provisionally as ESTIMATED while child is still terminal=0.
+        f.over_lease()
+        metering.maintain(f.db, f.run)
+        t_row = metering.inspect(f.db, f.run)["turns"][0]
+        self.assertEqual((t_row["budget_status"], t_row["confidence"]), ("SETTLED", "ESTIMATED"))
+        self.assertTrue(f.roots.has_pending_children())
+
+        # Peer history now reports the child turn completed (simulating lost turn/completed notification).
+        read_calls = []
+        orig_request = f.roots._request
+
+        def fake_request(method, params, **kw):
+            if method == "thread/read" and params.get("threadId") == child_id:
+                read_calls.append(child_id)
+                return {
+                    "thread": {
+                        "id": child_id,
+                        "parentThreadId": f.thread,
+                        "sessionId": f.thread,
+                        "source": {"subAgent": {"thread_spawn": {"parent_thread_id": f.thread, "depth": 1}}},
+                        "turns": [
+                            {
+                                "id": child_turn,
+                                "rootTurnId": parent_turn,
+                                "status": "completed",
+                                "completedAt": 1734912000,
+                                "itemsView": "full",
+                                "items": [],
+                            }
+                        ],
+                    }
+                }
+            return orig_request(method, params, **kw)
+
+        f.roots._request = fake_request
+        f.roots.loaded.add(f.thread)
+        drv = driver_mod.Driver(f.db, f.directory, f.run)
+        drv.offline = False
+        drv._native = f.roots
+        drv.reconcile_costs(refresh=True)
+        self.assertEqual(read_calls, [child_id])
+        self.assertFalse(f.roots.has_pending_children())
+        self.assertNotIn(child_id, f.roots._child_turns)
+
+        # Control: if _child_turns holds a NEWER turn ID, settling an older turn MUST preserve it.
+        with store.transaction(f.db):
+            f.db.execute("UPDATE p0_native_child_usage SET terminal=0 WHERE child_id=? AND turn_id=?", (child_id, child_turn))
+        f.roots._child_turns[child_id] = "ct-newer-2"
+        f.roots.delivery.verify_descendants(requested={child_id})
+        self.assertEqual(f.roots._child_turns.get(child_id), "ct-newer-2")
+
 
 class ChildTurnPreVerificationTests(unittest.TestCase):
     def test_child_turn_started_without_root_turn_id_after_metadata_verified_avoids_vnc_burst(self):

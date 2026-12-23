@@ -309,16 +309,18 @@ class Batch2FormBudgetAndTriageTests(unittest.TestCase):
         with store.transaction(conn):
             conn.execute("UPDATE budgets SET limits_json=? WHERE budget_ref=?", (json.dumps(limits), bud_ref))
 
-        # 1) Same decision: branch A via `create_branch` with explicit `job_submissions=1`, branch B omitted.
+        # 1) Same decision: branch A via `create_branch` with explicit `job_submissions=1`,
+        #    branch B omitted with `local:`, and branch C omitted with bare shorthand name (no `local:`).
         rec = study.call(
             study.lead,
             v6_native.DECIDE,
             {
                 "decision": {
-                    "rationale": "Open explicit branch A via alias and omitted-budget branch B together.",
+                    "rationale": "Open explicit branch A via alias and omitted-budget branches B/C together.",
                     "ops": [
                         {"op": "create_branch", "branch_id": "local:explicit_a", "budget_limits": {"job_submissions": 1}},
                         {"op": "open_branch", "branch": "local:omitted_b"},
+                        {"op": "open_branch", "branch": "omitted_bare"},
                     ],
                 }
             },
@@ -327,17 +329,93 @@ class Batch2FormBudgetAndTriageTests(unittest.TestCase):
         self.assertEqual(rec["task_status"], "ACCEPTED")
         b_a = rec["aliases"]["local:explicit_a"]
         b_b = rec["aliases"]["local:omitted_b"]
+        b_c = rec["aliases"]["local:omitted_bare"]
         spec_a = json.loads(conn.execute("SELECT spec_json FROM v6_branches WHERE branch_id=?", (b_a,)).fetchone()[0])
         spec_b = json.loads(conn.execute("SELECT spec_json FROM v6_branches WHERE branch_id=?", (b_b,)).fetchone()[0])
-        # Alias `create_branch` with explicit cap is NOT auto-pooled; omitted branch B IS auto-pooled!
+        spec_c = json.loads(conn.execute("SELECT spec_json FROM v6_branches WHERE branch_id=?", (b_c,)).fetchone()[0])
+        # Alias `create_branch` with explicit cap is NOT auto-pooled; omitted branches B & bare C ARE auto-pooled!
         self.assertFalse(v6_jobs.branch_limits_auto_pooled(conn, rid, b_a, spec_a))
         self.assertTrue(v6_jobs.branch_limits_auto_pooled(conn, rid, b_b, spec_b))
-        # Explicit branch A still holds its 1 promise; auto-pooled branch B adds 0 phantom promises.
+        self.assertTrue(v6_jobs.branch_limits_auto_pooled(conn, rid, b_c, spec_c))
+        # Explicit branch A still holds its 1 promise; auto-pooled branches B & bare C add 0 phantom promises.
         self.assertEqual(dict(v62_budget._branch_promises(conn, rid)), {"job_submissions": 1})
         # Attempting to charge 2 job_submissions on explicit branch A MUST be rejected by _branch_room!
         node_stub = {"run_id": rid, "branch_id": b_a, "branch_spec": json.dumps(spec_a)}
         with self.assertRaises(BudgetExceeded):
             v6_jobs._branch_room(conn, node_stub, {"job_submissions": 2})
+
+    def test_shared_job_watch_keeps_active_sibling_when_earlier_node_cancelled(self):
+        """Codex Final R02 shared-Job watch regression: when n1 (CANCELLED) and n2 (RUNNING) share
+        one job_id, watching job_settled(job_id) MUST map to active n2 (never drop as already_settled)."""
+        study = w2._open_wave25_study(self)
+        conn, rid = study.conn, study.run_id
+        dec1 = study.call(
+            study.lead,
+            v6_native.DECIDE,
+            {
+                "decision": {
+                    "rationale": "Add two nodes sharing a job.",
+                    "ops": [
+                        {
+                            "op": "add_node",
+                            "node": "local:n1",
+                            "capability": "deposited-polymer-record-qc@1",
+                            "inputs": [study.materials[0]],
+                            "parameters": {},
+                            "question": "QC 1.",
+                        },
+                        {
+                            "op": "add_node",
+                            "node": "local:n2",
+                            "capability": "deposited-polymer-record-qc@1",
+                            "inputs": [study.materials[0]],
+                            "parameters": {},
+                            "question": "QC 2.",
+                        },
+                    ],
+                }
+            },
+            "add-two-nodes",
+        )
+        n1, n2 = dec1["aliases"]["local:n1"], dec1["aliases"]["local:n2"]
+        with store.transaction(conn):
+            conn.execute(
+                "INSERT INTO jobs(job_id, run_id, capability_id, capability_version, env_id, status, idempotency_key, "
+                "submit_intent_json, scheduler_kind, input_manifest_ref, resources_json, preflight_json, side_effect_status, timeout_seconds, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("gxj_shared_1", rid, "deposited-polymer-record-qc", "1", "control-plane-python", "RUNNING",
+                 "ik_gxj_shared_1", "{}", "LOCAL_SUBPROCESS", study.materials[0], "{}", "{}", "NONE", 60, "2026-12-23T00:00:00Z"),
+            )
+            conn.execute("UPDATE v6_nodes SET status='CANCELLED', job_id='gxj_shared_1' WHERE node_id=?", (n1,))
+            conn.execute("UPDATE v6_nodes SET status='RUNNING', job_id='gxj_shared_1' WHERE node_id=?", (n2,))
+            store.append_event(
+                conn,
+                run_id=rid,
+                kind="v6.observation.added",
+                actor="gx",
+                subject_kind="source",
+                subject_id="obs_wake_shared",
+                payload={"source": "obs_wake_shared", "artifact_ref": study.materials[0], "scope": "run"},
+            )
+        lead2 = study.next_actor("run")
+        rec = study.call(
+            lead2,
+            v6_native.DECIDE,
+            {
+                "decision": {
+                    "rationale": "Wait on shared job.",
+                    "ops": [],
+                    "reconsider_when": [
+                        {"event": "job_settled", "subject_ref": "gxj_shared_1"},
+                        {"event": "budget_changed", "subject_ref": "run"},
+                    ],
+                }
+            },
+            "watch-shared-job",
+        )
+        self.assertEqual(rec["task_status"], "ACCEPTED")
+        self.assertNotIn("dropped_satisfied_watches", rec)
+        self.assertIn({"event": "job_settled", "subject_ref": n2}, rec["reconsider_when"])
 
     def test_refusal_tracker_zero_auto_spawn_and_cleared_on_same_op_commit(self):
         study = w2._open_wave25_study(self)

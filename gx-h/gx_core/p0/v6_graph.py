@@ -481,15 +481,17 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
             and (subject not in subjects or subject in nodes)
         ):
             # Resolve visible in-scope job_settled watches uniformly whether named by node_id
-            # or job_id: map active job_id -> node_id, and drop already-terminal visible nodes/jobs
-            # with an explicit notice instead of keeping a dead watch or rejecting the decision.
+            # or job_id: filter by scope first, preserve every active visible node (e.g. shared
+            # Job where one node was cancelled and a sibling node is still running), and drop as
+            # already_settled only when all matching in-scope nodes are terminal.
             handled = False
-            node_row = conn.execute(
+            node_rows = conn.execute(
                 "SELECT node_id, branch_id, status, job_id FROM v6_nodes "
-                "WHERE run_id=? AND (node_id=? OR job_id=?) LIMIT 1",
+                "WHERE run_id=? AND (node_id=? OR job_id=?) ORDER BY rowid",
                 (run_id, subject, subject),
-            ).fetchone()
-            if node_row is not None:
+            ).fetchall()
+            in_scope_rows = []
+            for node_row in node_rows:
                 b_id = node_row["branch_id"]
                 b_in_scope = (
                     (b_id == own_branch)
@@ -501,20 +503,29 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
                     ).fetchone()
                 )
                 if b_in_scope:
-                    if node_row["status"] in ("SUCCEEDED", "REUSED", "FAILED", "CANCELLED"):
-                        dropped_watches.append({
-                            "event": watch["event"],
-                            "subject_ref": subject,
-                            "node_id": node_row["node_id"],
-                            "status": node_row["status"],
-                            "reason": "already_settled",
-                        })
-                        handled = True
-                    elif node_row["node_id"] in subjects:
-                        watch = dict(watch, subject_ref=node_row["node_id"])
-                        if watch not in kept_watches:
-                            kept_watches.append(watch)
-                        handled = True
+                    in_scope_rows.append(node_row)
+            if in_scope_rows:
+                terminal_states = ("SUCCEEDED", "REUSED", "FAILED", "CANCELLED")
+                active_rows = [
+                    r for r in in_scope_rows
+                    if r["status"] not in terminal_states and r["node_id"] in subjects
+                ]
+                if active_rows:
+                    for active_row in active_rows:
+                        mapped = dict(watch, subject_ref=active_row["node_id"])
+                        if mapped not in kept_watches:
+                            kept_watches.append(mapped)
+                    handled = True
+                elif all(r["status"] in terminal_states for r in in_scope_rows):
+                    last_row = in_scope_rows[-1]
+                    dropped_watches.append({
+                        "event": watch["event"],
+                        "subject_ref": subject,
+                        "node_id": last_row["node_id"],
+                        "status": last_row["status"],
+                        "reason": "already_settled",
+                    })
+                    handled = True
             if not handled:
                 if subject in subjects:
                     kept_watches.append(watch)

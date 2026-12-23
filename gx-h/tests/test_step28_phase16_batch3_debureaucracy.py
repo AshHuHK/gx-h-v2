@@ -298,6 +298,75 @@ class Batch3EvidenceAndProvenanceTests(unittest.TestCase):
                 self.assertEqual(fg["parent_ref"], "gxa_missing_ghost_001")
                 self.assertEqual(fg["reason_code"], "ORIGIN_UNPROVEN")
                 self.assertEqual(fg["detail"], "missing_or_unpublished_node")
+
+                # Control 6 (Codex & Architect R02 BLOCK): real artifact identity takes precedence over
+                # a colliding observation source alias (`record_observation(rid, A, source=B)` where B
+                # is itself an independent artifact in `refs`). Retracting B MUST retract the brief & child!
+                v6_goal.record_observation(conn, rid, primary.artifact_ref, source=other_same_run.artifact_ref)
+                colliding_origin = v62_lead._brief_origin(
+                    conn, rid, [primary.artifact_ref, other_same_run.artifact_ref]
+                )
+                self.assertEqual(
+                    colliding_origin,
+                    {"kind": "DERIVED_SAME_SOURCE", "parents": [primary.artifact_ref, other_same_run.artifact_ref]},
+                )
+                colliding_brief = assets.publish_bytes(
+                    namespace=f"{rid}/briefs",
+                    rel_path="brief_colliding.json",
+                    kind="research_brief",
+                    data=b'{"brief":"colliding"}',
+                    media_type="application/json",
+                    run_id=rid,
+                    evidence_origin=colliding_origin,
+                )
+                colliding_child = assets.publish_bytes(
+                    namespace=f"{rid}/transforms",
+                    rel_path="colliding.tsv",
+                    kind="derived_transform",
+                    data=b"c\t3\n",
+                    media_type="text/tab-separated-values",
+                    run_id=rid,
+                    evidence_origin=document_origin([colliding_brief.artifact_ref], activity_id="xform_colliding"),
+                )
+                self.assertEqual(
+                    v62_sources.EvidenceQuery.current(conn, rid, "LEAD").source(colliding_brief.artifact_ref).status,
+                    "ELIGIBLE",
+                )
+                raw_b = assets.read_bytes(other_same_run.artifact_ref)
+                with store.transaction(conn):
+                    sid_b = v62_sources.persist_index(
+                        conn,
+                        rid,
+                        other_same_run.artifact_ref,
+                        other_same_run.sha256,
+                        "raw2.json",
+                        "text",
+                        len(raw_b),
+                        {},
+                        v62_sources.document_index(raw_b, "text"),
+                    )
+                    store.transition(
+                        conn, machine="source", subject_id=sid_b, to_state="RETRACTED", actor="observer"
+                    )
+                eq_ret = v62_sources.EvidenceQuery.current(conn, rid, "LEAD")
+                self.assertEqual(
+                    (eq_ret.source(other_same_run.artifact_ref).status, eq_ret.source(other_same_run.artifact_ref).reason_code),
+                    ("INELIGIBLE", "SOURCE_RETRACTED"),
+                )
+                self.assertEqual(
+                    (eq_ret.source(colliding_brief.artifact_ref).status, eq_ret.source(colliding_brief.artifact_ref).reason_code),
+                    ("INELIGIBLE", "SOURCE_RETRACTED"),
+                )
+                self.assertEqual(
+                    (eq_ret.source(colliding_child.artifact_ref).status, eq_ret.source(colliding_child.artifact_ref).reason_code),
+                    ("INELIGIBLE", "SOURCE_RETRACTED"),
+                )
+
+                # Control 7 (Claude R02 BLOCK): conn=None in DB-less formatting helpers never crashes.
+                self.assertEqual(
+                    v62_lead._brief_origin(None, rid, [primary.artifact_ref]),
+                    {"kind": "DERIVED_SAME_SOURCE", "parents": [primary.artifact_ref]},
+                )
             finally:
                 conn.close()
 

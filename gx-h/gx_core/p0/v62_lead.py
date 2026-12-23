@@ -691,17 +691,30 @@ def _brief_origin(conn, run_id, refs, *, through_cursor=None):
 
     Resolves observation source aliases strictly via in-run non-module `v6.observation.added` events
     (at or before `through_cursor`) whose bound `artifact_ref` is ALREADY present in `refs` and
-    published in `run_id`. Never parses arbitrary `#gxa_...` strings into new parent edges, and if
-    an observation alias contains `#gxa_...`, requires that suffix to match its bound `artifact_ref`.
-    Omits registered in-run `hypotheses` IDs (`gxh_...` / `gxh_...@rev`). Never promotes a non-empty
-    ref list to PRIMARY_ACQUIRED if no artifact parent remains.
+    published in `run_id`. Never parses arbitrary `#gxa_...` strings into new parent edges, never
+    replaces a ref that is itself an artifact in `run_id` (real artifact identity takes precedence
+    over any colliding source alias), and if an observation alias contains `#gxa_...`, requires
+    that suffix to match its bound `artifact_ref`. Omits registered in-run `hypotheses` IDs
+    (`gxh_...` / `gxh_...@rev`). Never promotes a non-empty ref list to PRIMARY_ACQUIRED if no
+    artifact parent remains.
     """
     raw_refs = [r for r in (refs or ()) if isinstance(r, str) and r]
-    if not raw_refs:
-        return document_origin([])
+    if not raw_refs or conn is None:
+        return document_origin(raw_refs)
     raw_set = set(raw_refs)
+    in_run_artifacts: set[str] = set()
+    in_run_published: set[str] = set()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='artifacts'").fetchone():
+        for art_ref, pub in conn.execute(
+            "SELECT artifact_ref, published FROM artifacts WHERE run_id=? "
+            "AND artifact_ref IN (SELECT value FROM json_each(?))",
+            (run_id, ids.canonical_json(sorted(raw_set))),
+        ):
+            in_run_artifacts.add(art_ref)
+            if pub:
+                in_run_published.add(art_ref)
     claim_bases = set()
-    gxh_candidates = [r.split("@", 1)[0] for r in raw_refs if r.startswith("gxh_")]
+    gxh_candidates = [r.split("@", 1)[0] for r in raw_refs if r.startswith("gxh_") and r not in in_run_artifacts]
     if gxh_candidates and conn.execute("SELECT 1 FROM sqlite_master WHERE name='hypotheses'").fetchone():
         claim_bases = {
             row[0]
@@ -725,41 +738,30 @@ def _brief_origin(conn, run_id, refs, *, through_cursor=None):
             f"FROM events WHERE run_id=? AND kind='v6.observation.added'{cursor_clause}",
             params,
         ):
-            if not subj or not art_ref or subj not in raw_set:
+            if not subj or not art_ref or subj not in raw_set or subj in in_run_artifacts:
                 continue
             if obs_scope in mod_branches or str(obs_scope).startswith("module:"):
                 continue
-            if art_ref in raw_set:
+            if art_ref in in_run_published:
                 obs_map.setdefault(subj, set()).add(art_ref)
-    if obs_map:
-        bound_candidates = sorted({ref for refs_for_alias in obs_map.values() for ref in refs_for_alias})
-        in_run_published = {
-            row[0]
-            for row in conn.execute(
-                "SELECT artifact_ref FROM artifacts WHERE run_id=? AND published=1 "
-                "AND artifact_ref IN (SELECT value FROM json_each(?))",
-                (run_id, ids.canonical_json(bound_candidates)),
-            )
-        }
-        obs_map = {
-            alias: {ref for ref in bound if ref in in_run_published}
-            for alias, bound in obs_map.items()
-        }
     parents = []
     seen = set()
     for r in raw_refs:
-        if r.startswith("gxh_") and r.split("@", 1)[0] in claim_bases:
-            continue
-        bound = obs_map.get(r)
-        if bound:
-            tail = r.rpartition("#")[2] if "#" in r else ""
-            if tail.startswith("gxa_") and bound != {tail}:
-                # Embedded `#gxa_...` disagrees with the observation's bound artifact_ref: fail closed.
-                resolved = [r]
-            else:
-                resolved = sorted(bound)
-        else:
+        if r in in_run_artifacts:
             resolved = [r]
+        elif r.startswith("gxh_") and r.split("@", 1)[0] in claim_bases:
+            continue
+        else:
+            bound = obs_map.get(r)
+            if bound:
+                tail = r.rpartition("#")[2] if "#" in r else ""
+                if tail.startswith("gxa_") and bound != {tail}:
+                    # Embedded `#gxa_...` disagrees with the observation's bound artifact_ref: fail closed.
+                    resolved = [r]
+                else:
+                    resolved = sorted(bound)
+            else:
+                resolved = [r]
         for item in resolved:
             if item not in seen:
                 seen.add(item)

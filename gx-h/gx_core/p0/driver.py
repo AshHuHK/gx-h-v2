@@ -683,6 +683,13 @@ class Driver:
         pending = {row[0] for row in self.conn.execute(
             "SELECT DISTINCT thread_id FROM p0_meter_native_turns WHERE run_id=? AND budget_status='HELD'",
             (self.rid,))}
+        # Also track root threads that still have open native children (awaiting_turn or non-terminal
+        # usage), even if the parent turn already settled provisionally as ESTIMATED.
+        pending.update(row[0] for row in self.conn.execute(
+            "SELECT DISTINCT m.root_id FROM p0_native_child_meters m "
+            "LEFT JOIN p0_native_child_usage u USING(child_id) "
+            "WHERE m.run_id=? AND (m.awaiting_turn=1 OR u.terminal=0)",
+            (self.rid,)))
         closing_threads = {row["thread_id"] for row in terminal_products.pending(self.conn, self.rid)}
         pending.update(closing_threads)
         if self.research_window:

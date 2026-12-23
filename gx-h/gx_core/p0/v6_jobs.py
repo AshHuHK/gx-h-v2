@@ -1706,6 +1706,7 @@ def branch_limits_auto_pooled(
         pass
     if not isinstance(orig.get("ops"), list):
         return False
+    import re
     local_names = {local for local, target in (alias_map or {}).items() if target == branch_id}
     open_ops = [op for op in orig["ops"] if isinstance(op, dict) and op.get("op") == "open_branch"]
     if not open_ops:
@@ -1713,7 +1714,12 @@ def branch_limits_auto_pooled(
         return True
     for op in open_ops:
         b_name = op.get("branch")
-        if b_name in local_names or b_name == branch_id:
+        candidates = {b_name}
+        if isinstance(b_name, str) and b_name.strip() and not b_name.startswith("local:"):
+            stripped = b_name.strip()
+            candidates.add("local:" + stripped)
+            candidates.add("local:" + re.sub(r"\s+", "_", stripped))
+        if (candidates & local_names) or b_name == branch_id:
             return "budget_limits" not in op
     unnamed = [op for op in open_ops if "branch" not in op]
     if len(unnamed) == 1:

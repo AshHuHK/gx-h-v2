@@ -1426,7 +1426,9 @@ class RootDelivery:
     def verify_descendants(self, requested=(), *, only_requested=False):
         """Verify accounting-only ancestry and recover terminal children without starting them."""
         clause = ("child_id IN (SELECT value FROM json_each(?))" if only_requested else
-                  "(metadata_verified=0 OR child_id IN (SELECT value FROM json_each(?)) OR EXISTS (SELECT 1 FROM p0_root_deliveries d "
+                  "(metadata_verified=0 OR awaiting_turn=1 OR child_id IN (SELECT value FROM json_each(?)) "
+                  "OR EXISTS (SELECT 1 FROM p0_native_child_usage u WHERE u.child_id=m.child_id AND u.terminal=0) "
+                  "OR EXISTS (SELECT 1 FROM p0_root_deliveries d "
                   "JOIN budget_reservations r USING(reservation_ref) "
                   "WHERE d.thread_id=m.root_id AND r.status='HELD' "
                   "AND (d.turn_id=m.owner_turn OR EXISTS (SELECT 1 FROM p0_native_child_usage u WHERE u.child_id=m.child_id AND u.owner_turn=d.turn_id))))")
@@ -1520,6 +1522,9 @@ class RootDelivery:
                                       "THEN total_tokens ELSE max(coalesce(total_tokens,0),?) END,"
                                       "children_known=max(children_known,?) WHERE child_id=? AND turn_id=?",
                                       (measured, cumulative, cumulative, int(known), child_id, turn["id"]))
+                    child_turns = getattr(self.roots, "_child_turns", None)
+                    if isinstance(child_turns, dict) and child_turns.get(child_id) == turn["id"]:
+                        child_turns.pop(child_id, None)
                 self.enqueue_ended_child_interrupts(thread_id=meter["root_id"])
                 from . import evidence_delivery
                 evidence_delivery.resolve_native_messages(self.conn, self.run_id, pid, meter["parent_id"])
@@ -1575,7 +1580,15 @@ class RootDelivery:
             "USING(child_id) WHERE m.run_id=? AND m.parent_id=?",
             (self.run_id, thread_id, self.run_id, thread_id))
             if (thread_id, row[0]) not in self._recovered_parent_turns}
+        open_children = {r[0] for r in self.conn.execute(
+            "SELECT DISTINCT m.child_id FROM p0_native_child_meters m "
+            "LEFT JOIN p0_native_child_usage u USING(child_id) "
+            "WHERE m.run_id=? AND m.root_id=? AND (m.awaiting_turn=1 OR u.terminal=0)",
+            (self.run_id, thread_id),
+        )}
         if not rows and not read_turns and not native_turns:
+            if open_children and (getattr(self.roots, "clients", None) or getattr(self.roots, "client", None)):
+                self.verify_descendants(requested=open_children)
             return
         pending = {row["event_id"]: row["target_turn"] for row in rows if row["state"] == "sending"
                    and not row["interrupt"]}
@@ -1614,11 +1627,12 @@ class RootDelivery:
                 targets.discard(tid)
                 if not pending and not targets:
                     break
-            if native_turns and getattr(self.roots, "clients", None):
-                children = {r[0] for r in self.conn.execute(
+            if (native_turns or open_children) and (getattr(self.roots, "clients", None) or getattr(self.roots, "client", None)):
+                children = open_children | {r[0] for r in self.conn.execute(
                     "SELECT child_id FROM p0_native_child_meters WHERE parent_id=? AND run_id=?",
                     (thread_id,self.run_id))}
-                self.verify_descendants(requested=children)
+                if children:
+                    self.verify_descendants(requested=children)
         except AppServerResponseError as exc:
             if "not materialized yet" not in exc.message or "before first user message" not in exc.message:
                 raise

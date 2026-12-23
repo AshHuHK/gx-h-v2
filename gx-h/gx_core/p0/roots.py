@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import selectors
-import sqlite3
 import tempfile
 import time
 import uuid
@@ -1088,9 +1087,13 @@ class Roots:
 
     def _task_allowed_refs(self, task, frozen):
         """Return the full authoritative visible_refs for a decision task, not just slimmed delivery_brief refs."""
-        try:
-            refs = list(v6_native.task_refs(self.conn, task))
-        except (ScopeDenied, sqlite3.OperationalError):
+        cols = {row[1] for row in self.conn.execute("PRAGMA table_info(v6_decision_tasks)")}
+        if "visible_refs_json" in cols:
+            try:
+                refs = list(v6_native.task_refs(self.conn, task))
+            except ScopeDenied:
+                refs = []
+        else:
             refs = []
         extra = frozen.get("evidence_refs", ()) if isinstance(frozen, dict) else ()
         if extra:

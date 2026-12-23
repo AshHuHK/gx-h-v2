@@ -410,7 +410,12 @@ class Driver:
                 if not (pid and self._native is not None and len(native.clients) > 1
                         and pid in native._pool_retry_at and is_pool_loss(native.clients[pid], exc)):
                     raise
-            disconnected = isinstance(exc, (AppServerDisconnected, AppServerTimeout))
+            live_read_timeout = bool(
+                isinstance(exc, AppServerTimeout)
+                and getattr(exc, "gx_live_read_timeout", False)
+                and not getattr(getattr(exc, "gx_live_read_client", None), "is_closed", True)
+            )
+            disconnected = isinstance(exc, (AppServerDisconnected, AppServerTimeout)) and not live_read_timeout
             reason = type(exc).__name__
             if isinstance(exc, AppServerResponseError):
                 reason += " " + str(exc.code)
@@ -421,6 +426,22 @@ class Driver:
                 timeout_info.pop("pool_id", None)
             pool_id = timeout_info.get("pool_id")
             held_until = getattr(exc, "retry_at", None)
+            if live_read_timeout:
+                req_id = getattr(exc, "request_id", None)
+                cli = getattr(exc, "gx_live_read_client", None)
+                tp = getattr(self._native, "terminal_products", None)
+                tracked = any(
+                    (rk[1] if isinstance(rk, tuple) else rk) == req_id
+                    for rk in (getattr(tp, "late_rpcs", {}) if tp is not None else {})
+                )
+                if req_id is not None and cli is not None and not tracked and callable(getattr(cli, "retire", None)):
+                    try:
+                        cli.retire(req_id)
+                    except Exception:
+                        pass
+                self._defer_native(key, reason, held_until, disconnected=False,
+                                   attempted=not held_until, timeout_info=timeout_info)
+                return _DEFERRED
             if pool_id and (disconnected or pool_id in native._pool_retry_at):
                 # A read timeout handled within Roots can still accept a late reply.
                 # A failed reopen (including an RPC error at startup) belongs
@@ -656,9 +677,7 @@ class Driver:
     def reconcile_costs(self, *, refresh=True):
         from . import terminal_products, v62_budget
         pending = {row[0] for row in self.conn.execute(
-            "SELECT DISTINCT thread_id FROM p0_meter_native_turns WHERE run_id=? AND "
-            "(budget_status='HELD' OR (confidence='ESTIMATED' AND EXISTS (SELECT 1 FROM p0_root_terminals e "
-            "WHERE e.thread_id=p0_meter_native_turns.thread_id AND e.turn_id=p0_meter_native_turns.turn_id)))",
+            "SELECT DISTINCT thread_id FROM p0_meter_native_turns WHERE run_id=? AND budget_status='HELD'",
             (self.rid,))}
         closing_threads = {row["thread_id"] for row in terminal_products.pending(self.conn, self.rid)}
         pending.update(closing_threads)

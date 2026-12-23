@@ -628,16 +628,23 @@ class RootDelivery:
     def _reserve(self, thread_id, event_id, binding):
         # A retry gets a new thread as soon as its predecessor submits. That
         # predecessor can still be spending inside the already admitted turn.
-        pending = self.conn.execute(
-            "SELECT d.thread_id,d.event_id,d.turn_id,u.metering_reason FROM p0_root_deliveries d "
-            "JOIN budget_reservations r USING(reservation_ref) LEFT JOIN p0_root_turn_usage u USING(thread_id,turn_id) "
-            "WHERE d.run_id=? AND d.method='turn/start' AND r.status='HELD' AND d.thread_id IN "
-            "(SELECT ? UNION ALL SELECT thread_id FROM p0_roots WHERE run_id=? AND task_id=? AND attempt<?) "
-            "ORDER BY r.rowid LIMIT 1",
-            (self.run_id, thread_id, self.run_id, binding.get("task_id"), binding.get("attempt"))).fetchone()
-        if pending:
+        while True:
+            pending = self.conn.execute(
+                "SELECT d.thread_id,d.event_id,d.turn_id,d.reservation_ref,u.metering_reason FROM p0_root_deliveries d "
+                "JOIN budget_reservations r USING(reservation_ref) LEFT JOIN p0_root_turn_usage u USING(thread_id,turn_id) "
+                "WHERE d.run_id=? AND d.method='turn/start' AND r.status='HELD' AND d.thread_id IN "
+                "(SELECT ? UNION ALL SELECT thread_id FROM p0_roots WHERE run_id=? AND task_id=? AND attempt<?) "
+                "ORDER BY r.rowid LIMIT 1",
+                (self.run_id, thread_id, self.run_id, binding.get("task_id"), binding.get("attempt"))).fetchone()
+            if not pending:
+                break
+            if pending["reservation_ref"] and metering.settle_provisional_reservation(
+                self.conn, self.run_id, pending["reservation_ref"], allow_pending_children=False
+            ):
+                continue
+            details = {k: pending[k] for k in ("thread_id", "event_id", "turn_id", "metering_reason")}
             raise HoldActive("waiting for the preceding Codex turn's usage and descendants",
-                             details={**dict(pending), "reason": "native_usage_pending"})
+                             details={**details, "reason": "native_usage_pending"})
         previous = self.conn.execute("SELECT * FROM p0_meter_native_turns WHERE thread_id=? "
             "AND (budget_status='SETTLED' OR (budget_status='RELEASED' AND attribution='TURN')) "
             "ORDER BY sequence DESC LIMIT 1",(thread_id,)).fetchone()
@@ -1378,10 +1385,11 @@ class RootDelivery:
                 from . import evidence_delivery
                 evidence_delivery.record_child_turn(self.conn, self.run_id, self._pool(sender), sender, turn)
             if method == "turn/started":
-                if self._child_start(child, turn):
+                started = self._child_start(child, turn)
+                if started:
                     self._evidence(method, params, sender, tid)
                     self.enqueue_ended_child_interrupts(thread_id=child["root_id"])
-                if not child["metadata_verified"] and (fn := getattr(self.roots, "_schedule_child_verify", None)):
+                if (not child["metadata_verified"] or not started) and (fn := getattr(self.roots, "_schedule_child_verify", None)):
                     fn(sender, tid, self._pool(child["root_id"]))
                 return
             if method in ("rawResponse/completed", "rawResponseItem/completed"):
@@ -1419,8 +1427,8 @@ class RootDelivery:
         """Verify accounting-only ancestry and recover terminal children without starting them."""
         clause = ("child_id IN (SELECT value FROM json_each(?))" if only_requested else
                   "(metadata_verified=0 OR child_id IN (SELECT value FROM json_each(?)) OR EXISTS (SELECT 1 FROM p0_root_deliveries d "
-                  "JOIN budget_reservations r USING(reservation_ref) LEFT JOIN p0_meter_turns mt USING(reservation_ref) "
-                  "WHERE d.thread_id=m.root_id AND (r.status='HELD' OR mt.confidence='ESTIMATED') "
+                  "JOIN budget_reservations r USING(reservation_ref) "
+                  "WHERE d.thread_id=m.root_id AND r.status='HELD' "
                   "AND (d.turn_id=m.owner_turn OR EXISTS (SELECT 1 FROM p0_native_child_usage u WHERE u.child_id=m.child_id AND u.owner_turn=d.turn_id))))")
         meters = self.conn.execute(f"SELECT m.* FROM p0_native_child_meters m WHERE run_id=? AND {clause} ORDER BY m.rowid",
                                    (self.run_id, json.dumps(list(requested)))).fetchall()
@@ -1554,7 +1562,8 @@ class RootDelivery:
             "SELECT d.* FROM p0_root_deliveries d LEFT JOIN budget_reservations r ON r.reservation_ref=d.reservation_ref "
             "LEFT JOIN p0_meter_turns mt ON mt.reservation_ref=d.reservation_ref WHERE d.run_id=? AND d.thread_id=? "
             "AND (d.state='sending' OR r.status='HELD' OR (mt.confidence='ESTIMATED' AND EXISTS "
-            "(SELECT 1 FROM p0_root_terminals e WHERE e.thread_id=d.thread_id AND e.turn_id=d.turn_id)))",
+            "(SELECT 1 FROM p0_root_terminals e WHERE e.thread_id=d.thread_id AND e.turn_id=d.turn_id "
+            "AND e.goal_checked_at IS NULL)))",
             (self.run_id, thread_id)).fetchall()
         from . import v623_exposure
         pool_id = self._pool(thread_id)

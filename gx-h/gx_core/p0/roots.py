@@ -19,7 +19,7 @@ from ..errors import BudgetExceeded, GxError, HoldActive, IllegalTransition, Out
 from ..hostobs import host_policy
 from ..hostobs.app_server_client import (
     AppServerClient, AppServerDeliveryPaused, AppServerDisconnected, AppServerResponseError, AppServerTimeout, NO_TOOL_RESPONSE,
-    AppServerProtocolError, is_pool_loss,
+    AppServerProtocolError, is_live_read_timeout, is_pool_loss,
 )
 from ..orchestration import native_worker, run_mode
 from ..orchestration.dispatch_preparation import DispatchPreparation
@@ -575,7 +575,12 @@ class Roots:
         try:
             response = client.request(method, wire, **options)
         except (AppServerDisconnected, AppServerTimeout, AppServerProtocolError) as exc:
-            if len(self.clients) > 1 and is_pool_loss(client, exc):
+            if is_live_read_timeout(client, exc):
+                exc.gx_live_read_timeout = True
+                exc.gx_live_read_client = client
+                if pid:
+                    exc.gx_pool_id = pid
+            elif len(self.clients) > 1 and is_pool_loss(client, exc):
                 exc.gx_pool_id = pid
                 if client.is_closed:
                     self._isolate_pool(client, exc)
@@ -673,16 +678,52 @@ class Roots:
         if turn["status"] == "interrupted" and self._paused_for_transport(row, turn["id"]):
             return  # The disconnected turn has a dedicated recovery owner.
         with store.transaction(self.conn):
+            row = self._binding(thread_id)
+            if not row or not row["task_id"] or row["wait_job_id"]:
+                return
             if waits.deferred_turn(self.conn, row["root_key"], turn["id"]):
                 return
             task = self.conn.execute("SELECT * FROM tasks WHERE lease_id=? AND status IN ('CLAIMED','RUNNING')",
                                      (row["lease_id"],)).fetchone()
             if not task:
                 return
-            delivered = self.conn.execute("SELECT event_id FROM p0_root_deliveries WHERE thread_id=? "
-                                          "AND turn_id=? AND method='turn/start'", (thread_id,turn["id"])).fetchone()
+            delivered = self.conn.execute("SELECT rowid, event_id, reservation_ref FROM p0_root_deliveries "
+                                          "WHERE thread_id=? AND turn_id=? AND method='turn/start'",
+                                          (thread_id, turn["id"])).fetchone()
             if not delivered:
                 return
+            # Confirm inside this transaction that this ending turn actually owns the
+            # current lease and has not been superseded by a lease reissue or newer start.
+            active_now = self.active_turns.get(thread_id)
+            if active_now and active_now != turn["id"]:
+                return
+            newer_start = self.conn.execute(
+                "SELECT 1 FROM p0_root_deliveries WHERE run_id=? AND thread_id=? "
+                "AND method='turn/start' AND state='acknowledged' AND rowid>? LIMIT 1",
+                (self.run_id, thread_id, delivered["rowid"]),
+            ).fetchone()
+            if newer_start:
+                return
+            reissued = self.conn.execute(
+                "SELECT event_id, payload_json FROM events WHERE run_id=? "
+                "AND kind='p0.transport.lease_reissued' AND subject_id=? ORDER BY event_id DESC LIMIT 1",
+                (self.run_id, row["lease_id"]),
+            ).fetchone()
+            if reissued:
+                handoff = store.loads(reissued, "payload_json", {})
+                if handoff.get("turn_id") == turn["id"]:
+                    return
+                reserved_ev = (
+                    self.conn.execute(
+                        "SELECT event_id FROM events WHERE run_id=? AND kind='budget.reserved' "
+                        "AND json_extract(payload_json,'$.reservation_ref')=? ORDER BY event_id DESC LIMIT 1",
+                        (self.run_id, delivered["reservation_ref"]),
+                    ).fetchone()
+                    if delivered["reservation_ref"]
+                    else None
+                )
+                if reserved_ev is not None and reserved_ev["event_id"] < reissued["event_id"]:
+                    return
             if self.conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_module_guidance'"
             ).fetchone():
@@ -910,10 +951,19 @@ class Roots:
                     meter = self._child_meter(child_id)
                     if not meter or not meter["metadata_verified"] or meter["parent_id"] != meter["root_id"]:
                         seen.add((pid, child_id)); continue
-                    if not turn or (self._child_turns.get(child_id) == turn and self._child_usage(child_id, turn)):
+                    if not turn:
+                        live_usage = self.conn.execute(
+                            "SELECT turn_id FROM p0_native_child_usage WHERE child_id=? AND terminal=0 "
+                            "ORDER BY rowid DESC LIMIT 1",
+                            (child_id,),
+                        ).fetchone()
+                        if live_usage:
+                            self._child_turns.setdefault(child_id, live_usage["turn_id"])
+                        continue
+                    if self._child_turns.get(child_id) == turn and self._child_usage(child_id, turn):
                         continue
                     try:
-                        page = self._request_pool(pid, "thread/turns/list", {"threadId": child_id, "sortDirection": "desc", "itemsView": "notLoaded", "limit": 1})
+                        page = self._request_pool(pid, "thread/turns/list", {"threadId": child_id, "sortDirection": "desc", "itemsView": "notLoaded", "limit": 8})
                     except AppServerResponseError:
                         seen.add((pid, child_id)); continue
                     active = next((t for t in page["data"] if t["id"] == turn and t["status"] == "inProgress"), None)

@@ -67,8 +67,31 @@ class AppServerTruncatedFrame(AppServerProtocolError):
     """EOF left bytes without a terminating LF, even if they look like JSON."""
 
 
+PURE_READ_RPC_METHODS = frozenset({
+    "thread/read",
+    "thread/turns/list",
+    "thread/items/list",
+    "thread/goal/get",
+    "account/rateLimits/read",
+})
+
+
+def is_live_read_timeout(client, error):
+    """True iff error is a read-stage timeout on a side-effect-free RPC whose transport is still open."""
+    return (
+        isinstance(error, AppServerTimeout)
+        and not isinstance(error, AppServerToolTimeout)
+        and error.timeout_stage == "read"
+        and error.rpc_method in PURE_READ_RPC_METHODS
+        and client is not None
+        and not getattr(client, "is_closed", True)
+    )
+
+
 def is_pool_loss(client, error):
     """A wire fault can be quarantined only on the connection it closed."""
+    if is_live_read_timeout(client, error):
+        return False
     return isinstance(error, (AppServerDisconnected, AppServerTimeout)) or (
         isinstance(error, AppServerProtocolError) and error.io_stage == "read" and client.is_closed
     )

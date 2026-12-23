@@ -30,7 +30,7 @@ def validate_policy(value):
             raise SchemaInvalid("metering.rollout_diagnostics requires a boolean")
         if type(amount) is not int or amount < 0:
             raise SchemaInvalid(f"metering.{name} requires a nonnegative integer")
-    return {"grace_seconds":30, "unresolved_alert_seconds":[3600,86400,259200], **value}
+    return {"grace_seconds":3, "unresolved_alert_seconds":[3600,86400,259200], **value}
 
 
 def rollout_diagnostics(conn, run_id):
@@ -759,6 +759,67 @@ def next_deadline_seconds(conn, run_id):
     return max(0.0, policy(conn, run_id)["grace_seconds"] - clock.age_seconds(oldest["terminal_at"]))
 
 
+def settle_provisional_reservation(conn, run_id, reservation_ref, *, allow_pending_children=False):
+    """Settle one already-terminal HELD turn provisionally once its grace window has elapsed.
+
+    Shares the exact eligibility checks used by maintain(): acknowledged terminal turn,
+    positive grant, no receipt conflict, and (when called from turn admission) no active
+    or unverified child turns still attributed to this root turn. Late receipts still
+    reconcile the settled record via late_cumulative / _reconcile.
+    """
+    row = conn.execute(
+        "SELECT * " + _OUTSTANDING + " AND reservation_ref=?",
+        (run_id, reservation_ref),
+    ).fetchone()
+    if not row:
+        return False
+    if not row["terminal_at"]:
+        terminal(conn, row["thread_id"], row["turn_id"])
+        row = _row(conn, row["reservation_ref"])
+    grace = policy(conn, run_id)["grace_seconds"]
+    if not row or not row["terminal_at"] or clock.age_seconds(row["terminal_at"]) < grace:
+        return False
+    if not allow_pending_children:
+        child_pending = conn.execute(
+            "SELECT 1 FROM p0_native_child_meters m "
+            "LEFT JOIN p0_native_child_usage u ON u.child_id=m.child_id AND u.owner_turn=m.owner_turn "
+            "WHERE m.run_id=? AND m.root_id=? AND ("
+            "  (m.owner_turn=? AND (m.metadata_verified=0 OR m.awaiting_turn=1)) "
+            "  OR (u.owner_turn=? AND u.terminal=0)"
+            ") LIMIT 1",
+            (run_id, row["thread_id"], row["turn_id"], row["turn_id"]),
+        ).fetchone()
+        if child_pending:
+            return False
+    cumulative, lower, _, _ = observation(conn, row)
+    grant = row["token_budget"]
+    if grant is None:
+        hold = conn.execute("SELECT amounts_json FROM budget_reservations WHERE reservation_ref=?",
+                            (row["reservation_ref"],)).fetchone()
+        grant = store.loads(hold, "amounts_json", {}).get("tokens")
+    if type(grant) is not int or grant <= 0 or receipt_conflict(conn, row["thread_id"], row["turn_id"]):
+        conn.execute("UPDATE p0_meter_turns SET confidence='UNRESOLVED',unresolved_at=coalesce(unresolved_at,?) "
+                     "WHERE reservation_ref=?", (clock.now_iso(), row["reservation_ref"]))
+        return False
+    estimate = max(grant, lower)
+    budgets.settle(conn, row["reservation_ref"], actual={"tokens": estimate, "api_calls": 1},
+                   actor=ACTOR, confidence="ESTIMATED")
+    conn.execute("UPDATE p0_meter_turns SET confidence='ESTIMATED',estimated_at=?,settled_tokens=?,"
+                 "observed_lower_bound=?,estimate_snapshot=?,attribution='PROVISIONAL_TURN' "
+                 "WHERE reservation_ref=?", (clock.now_iso(), estimate, lower, cumulative, row["reservation_ref"]))
+    conn.execute("INSERT INTO p0_meter_threads(thread_id,run_id,root_id,confidence) "
+                 "VALUES(?,?,?,'ESTIMATED') ON CONFLICT(thread_id) DO UPDATE SET confidence='ESTIMATED'",
+                 (row["thread_id"], run_id, row["thread_id"]))
+    waits.meter_settled(conn, row["thread_id"], row["turn_id"])
+    pending = conn.execute("SELECT pending_checkpoint FROM p0_meter_receipt_intervals "
+                           "WHERE thread_id=? AND turn_id=?", (row["thread_id"], row["turn_id"])).fetchone()
+    if pending and pending[0] is not None and pending[0] == cumulative:
+        _reconcile(conn, _row(conn, row["reservation_ref"]), confirmed=True)
+    from . import meter_limits
+    meter_limits.check(conn, run_id, row["thread_id"])
+    return True
+
+
 def maintain(conn, run_id):
     """Process elapsed grace periods in the Driver's existing local maintenance pass."""
     from . import operator_usage
@@ -766,41 +827,10 @@ def maintain(conn, run_id):
     due_alerts = operator_usage.due_alerts(conn,run_id)
     if not grace_due and not due_alerts:
         return
-    grace = policy(conn, run_id)["grace_seconds"]
     with store.transaction(conn, transaction_owner="Usage", operation="maintain", run_id=run_id):
-        rows = conn.execute("SELECT * "+_OUTSTANDING+" ORDER BY sequence",(run_id,)).fetchall() if grace_due else []
+        rows = conn.execute("SELECT reservation_ref "+_OUTSTANDING+" ORDER BY sequence",(run_id,)).fetchall() if grace_due else []
         for row in rows:
-            if not row["terminal_at"]:
-                terminal(conn,row["thread_id"],row["turn_id"])
-                row = _row(conn,row["reservation_ref"])
-            if clock.age_seconds(row["terminal_at"]) < grace:
-                continue
-            cumulative,lower,_,_ = observation(conn,row)
-            grant = row["token_budget"]
-            if grant is None:
-                hold = conn.execute("SELECT amounts_json FROM budget_reservations WHERE reservation_ref=?",
-                                    (row["reservation_ref"],)).fetchone()
-                grant = store.loads(hold, "amounts_json", {}).get("tokens")
-            if type(grant) is not int or grant <= 0 or receipt_conflict(conn, row["thread_id"], row["turn_id"]):
-                conn.execute("UPDATE p0_meter_turns SET confidence='UNRESOLVED',unresolved_at=coalesce(unresolved_at,?) "
-                             "WHERE reservation_ref=?", (clock.now_iso(),row["reservation_ref"]))
-                continue
-            estimate = max(grant, lower)
-            budgets.settle(conn,row["reservation_ref"],actual={"tokens":estimate,"api_calls":1},
-                           actor=ACTOR,confidence="ESTIMATED")
-            conn.execute("UPDATE p0_meter_turns SET confidence='ESTIMATED',estimated_at=?,settled_tokens=?,"
-                         "observed_lower_bound=?,estimate_snapshot=?,attribution='PROVISIONAL_TURN' "
-                         "WHERE reservation_ref=?", (clock.now_iso(),estimate,lower,cumulative,row["reservation_ref"]))
-            conn.execute("INSERT INTO p0_meter_threads(thread_id,run_id,root_id,confidence) "
-                         "VALUES(?,?,?,'ESTIMATED') ON CONFLICT(thread_id) DO UPDATE SET confidence='ESTIMATED'",
-                         (row["thread_id"],run_id,row["thread_id"]))
-            waits.meter_settled(conn,row["thread_id"],row["turn_id"])
-            pending = conn.execute("SELECT pending_checkpoint FROM p0_meter_receipt_intervals "
-                                   "WHERE thread_id=? AND turn_id=?", (row["thread_id"], row["turn_id"])).fetchone()
-            if pending and pending[0] is not None and pending[0] == cumulative:
-                _reconcile(conn, _row(conn, row["reservation_ref"]), confirmed=True)
-            from . import meter_limits
-            meter_limits.check(conn,run_id,row["thread_id"])
+            settle_provisional_reservation(conn, run_id, row["reservation_ref"], allow_pending_children=True)
         operator_usage.emit_alerts(conn, run_id, due_alerts)
 
 

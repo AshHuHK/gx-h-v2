@@ -237,11 +237,20 @@ def prepare_delivery(conn, thread_id, event_id):
     if not blocked and clock.is_past(root["expires_at"]):
         # A newly arriving event need not have tried to reserve before the outage.
         # Its predecessor's exact terminal reservation already explains the wait.
-        pending_meter = conn.execute(
-            "SELECT w.turn_id,w.wait_key FROM p0_attempt_waits w JOIN budget_reservations b"
-            " ON b.reservation_ref=w.wait_key WHERE w.root_key=? AND w.reason='metering'"
-            " AND w.ended_at IS NULL AND b.status='HELD' ORDER BY w.wait_id LIMIT 1", (key,)).fetchone()
-        if pending_meter:
+        # Settle any elapsed terminal-only HELD reservation once using the shared
+        # metering helper before holding admission.
+        from . import metering
+        while True:
+            pending_meter = conn.execute(
+                "SELECT w.turn_id,w.wait_key FROM p0_attempt_waits w JOIN budget_reservations b"
+                " ON b.reservation_ref=w.wait_key WHERE w.root_key=? AND w.reason='metering'"
+                " AND w.ended_at IS NULL AND b.status='HELD' ORDER BY w.wait_id LIMIT 1", (key,)).fetchone()
+            if not pending_meter:
+                break
+            if metering.settle_provisional_reservation(
+                conn, root["run_id"], pending_meter["wait_key"], allow_pending_children=False
+            ):
+                continue
             raise HoldActive("the preceding terminal turn is still awaiting its GX charge", details={
                 "reason": "native_usage_pending", "thread_id": thread_id, "turn_id": pending_meter["turn_id"],
                 "reservation_ref": pending_meter["wait_key"], "event_id": event_id})

@@ -48,23 +48,22 @@ def owned_transform(conn, identity, ref):
          identity["thread_id"], ref, python_transform.ARTIFACT_KIND, python_transform.TOOL_NAME)).fetchone()
 
 
-def _covers_full_body(conn, ref, receipts):
-    """True iff confirmed same-reader/same-turn receipts deliver complete JSON or full byte range [0, bytes).
+def missing_full_body_offset(conn, ref, receipts):
+    """Return (covered, next_offset, total_bytes) for confirmed full-body coverage.
 
-    Metadata-only byte reads (content=None / returned_bytes=0 recorded as DOCUMENT with unit='bytes') and
-    endpoint/index views never establish full-body delivery.
+    Metadata-only byte reads, endpoint pages, JSON index/pointer views never establish full-body coverage.
     """
+    row = conn.execute("SELECT bytes FROM artifacts WHERE artifact_ref=?", (ref,)).fetchone()
+    total_bytes = int(row["bytes"]) if row is not None and row["bytes"] is not None else None
     for f in receipts:
         if f.get("delivery_kind") == "DOCUMENT":
             rs = f.get("range_spec")
             if f.get("parser_version") == "gx.artifact.json/1" and isinstance(rs, dict) and rs.get("unit") == "json":
-                return True
-    row = conn.execute("SELECT bytes FROM artifacts WHERE artifact_ref=?", (ref,)).fetchone()
-    total_bytes = int(row["bytes"]) if row is not None and row["bytes"] is not None else None
+                return True, None, total_bytes
     if total_bytes is None:
-        return False
+        return False, 0, None
     if total_bytes == 0:
-        return any(
+        ok = any(
             f.get("delivery_kind") == "RAW_SPAN"
             and isinstance(f.get("range_spec"), dict)
             and f["range_spec"].get("unit") == "bytes"
@@ -72,6 +71,7 @@ def _covers_full_body(conn, ref, receipts):
             and bool(f["range_spec"].get("text_sha256"))
             for f in receipts
         )
+        return (True, None, 0) if ok else (False, 0, 0)
     spans = []
     for f in receipts:
         if f.get("delivery_kind") != "RAW_SPAN":
@@ -83,17 +83,23 @@ def _covers_full_body(conn, ref, receipts):
             if type(start) is int and type(end) is int and end > start >= 0:
                 spans.append((start, end))
     if not spans:
-        return False
+        return False, 0, total_bytes
     spans.sort()
     covered_end = 0
     for s, e in spans:
         if s > covered_end:
-            return False
+            return False, covered_end, total_bytes
         if e > covered_end:
             covered_end = e
         if covered_end >= total_bytes:
-            return True
-    return covered_end >= total_bytes
+            return True, None, total_bytes
+    return (True, None, total_bytes) if covered_end >= total_bytes else (False, covered_end, total_bytes)
+
+
+def _covers_full_body(conn, ref, receipts):
+    """True iff confirmed same-reader/same-turn receipts deliver complete JSON or full byte range [0, bytes)."""
+    covered, _, _ = missing_full_body_offset(conn, ref, receipts)
+    return covered
 
 
 def immediate_refs(conn, identity, requested):
@@ -101,7 +107,7 @@ def immediate_refs(conn, identity, requested):
     if not requested:
         return ()
     run, thread = identity["run_id"], identity["thread_id"]
-    pending = False
+    pending = []
     for ref in requested:
         owned = owned_transform(conn, identity, ref)
         if not owned:
@@ -117,11 +123,17 @@ def immediate_refs(conn, identity, requested):
             and f["sha256"] == owned[0]
             and f["observed_stage"] == "TOOL_OUTPUT_CONFIRMED"
         ]
-        if not matched or not _covers_full_body(conn, ref, matched):
-            pending = True
+        covered, next_off, total_b = missing_full_body_offset(conn, ref, matched)
+        if not matched or not covered:
+            pending.append({"ref": ref, "next_offset": next_off if next_off is not None else 0,
+                            **({"total_bytes": total_b} if total_b is not None else {})})
     if pending:
-        raise ScopeDenied("Confirm each new transform with gx_read_artifact in this task/lease, then retry gx_open_module.",
-                          details={"reason": "derived_delivery_required"})
+        hint = ", ".join(f"{item['ref']} (offset={item['next_offset']})" for item in pending[:4])
+        raise ScopeDenied(
+            f"Confirm full-body bytes of each new transform with gx_read_artifact before citing or handing off "
+            f"(pointer/index views browse only; missing: {hint}).",
+            details={"reason": "derived_delivery_required", "missing_full_body": pending},
+        )
     return requested
 
 

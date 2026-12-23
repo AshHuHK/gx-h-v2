@@ -71,6 +71,12 @@ _REASONS = frozenset({
     "transform_invalid_json", "transform_invalid_jsonl", "transform_dependency_mutated",
     "project_draft_unauthorized", "project_draft_revoked",
     "duplicate_physical_input_ref", "derived_origin_retracted",
+    "invalid_pi_quantity", "invalid_catalog_kind", "invalid_slice_steps", "invalid_pagination",
+    "pointer_not_found", "capability_exceeds_parent_grant", "consultation_gpu_forbidden",
+    "tool_exceeds_parent_grant", "cpu_probe_capability_required", "blind_isolation_violation",
+    "endpoint_not_received", "endpoint_ambiguous", "duplicate_endpoint",
+    "PI_METHOD_INTERPRETATION_REQUIRED", "CATALOG_SURVEY_REQUIRED",
+    "future_snapshot_head_seq", "topic_page_snapshot_required", "pi_quantity_binding_changed",
 })
 _DECLARED_TOP_FIELDS = frozenset({
     "decision", "mode", "reconsider_when", "module_id", "module_version", "question", "expected_output",
@@ -256,6 +262,7 @@ def _diagnostic(observed, disposition, arguments, *, tool=None):
     code = observed.get("code", disposition)
     is_error = code not in ("SUCCESS", "ACCEPTED", "OK")
     reason = raw_reason if isinstance(raw_reason, str) and raw_reason in _REASONS else None
+    unlisted_reason = bool(isinstance(raw_reason, str) and raw_reason.strip() and reason is None)
     allowed_params = info.get("allowed_parameters") if isinstance(info.get("allowed_parameters"), (list, tuple, set)) else None
     # Prefer host-authored active schema keys attached to observation; never trust untrusted callback exc.details.
     host_declared = observed.get("declared_fields")
@@ -273,6 +280,7 @@ def _diagnostic(observed, disposition, arguments, *, tool=None):
     payload = {
         "path": route, "code": code,
         "reason": reason, "field": field,
+        **({"unlisted_reason": True} if unlisted_reason else {}),
         "stage": info.get("validation_stage") if info.get("validation_stage") in
                  ("manifest", "validate", "bind", "tool", "dependencies") else None,
         "root_key": bound.get("root_key"), "role": bound.get("role"),

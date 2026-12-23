@@ -36,9 +36,9 @@ class Correction:
                 "Describe the rule in criteria and point to its thresholds in the analysis.")
         hint = " ".join(hints.values())
         if any(item["status"] == "own_unfrozen" for item in self.context.get("references", ())):
-            hint += (" For own_unfrozen, read that exact table with gx_read_artifact in this turn. "
-                     "After confirmed delivery cite it as analysis, not as a separate observation. "
-                     "Do not repeat the calculation or create a job.")
+            hint += (" For own_unfrozen, read the missing full-body bytes with gx_read_artifact(ref, offset=<next_offset>) "
+                     "in this turn (pointer/index reads browse only). After confirmed delivery cite it as analysis, "
+                     "not as a separate observation. Do not repeat the calculation or create a job.")
         return dict(code=code, error=f"{code}: {hint}", reason=self.reason, field=self.field, **self.context)
 
 
@@ -75,25 +75,36 @@ def require_references(conn, binding, scope, refs, visible):
 
     def classify(ref):
         if ref in visible:
-            return "presented"
+            return "presented", None
         if ref not in candidates:
-            return "unavailable"
+            return "unavailable", None
         try:
             leaves = derived_handoff.require_origins(conn, run, [ref], recipient=binding["thread_id"],
                                                      owner=binding, visible=visible)
             if leaves and leaves.keys() <= visible and derived_handoff.immediate_refs(conn, binding, [ref]):
-                return "analysis"
+                return "analysis", None
         except ScopeDenied as exc:
             if (exc.details or {}).get("reason") == "derived_delivery_required":
-                return "own_unfrozen"
-        return "unavailable"
+                missing = (exc.details or {}).get("missing_full_body") or ()
+                gap = next((m for m in missing if m.get("ref") == ref), None)
+                return "own_unfrozen", gap
+        return "unavailable", None
 
-    statuses = [classify(ref) for ref in refs]
+    classified = [classify(ref) for ref in refs]
+    statuses = [st for st, _ in classified]
     accepted = {"presented", "analysis"}
     if set(statuses) <= accepted:
         return
     # Keep an actionable failure even after a long prefix of valid references.
     indices = sorted(range(len(refs)), key=lambda i: statuses[i] in accepted)[:8]
-    rows = [dict(index=i, status=statuses[i]) for i in sorted(indices)]
+    rows = []
+    for i in sorted(indices):
+        row = dict(index=i, status=statuses[i])
+        gap = classified[i][1]
+        if isinstance(gap, dict):
+            row["next_offset"] = gap.get("next_offset", 0)
+            if "total_bytes" in gap:
+                row["total_bytes"] = gap["total_bytes"]
+        rows.append(row)
     raise explain(ScopeDenied("claim cites evidence outside the presented context"),
                   "claim_references", "evidence_refs", references=rows, omitted_count=len(refs) - len(rows))

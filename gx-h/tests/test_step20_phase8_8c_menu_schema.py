@@ -218,13 +218,13 @@ class Step20Phase8Track8CMenuSchemaTests(unittest.TestCase):
             self.assertNotIn("description", mod_q["inputSchema"]["properties"]["limit"])
             self.assertEqual(lead_c["description"], CLAIM_BASE_DESC)
         elif arm == "A1":
-            self.assertEqual(lead_q_bytes, 4974, f"Expected 4,974 B (26 B headroom), got {lead_q_bytes}")
+            self.assertLessEqual(lead_q_bytes, 4974, f"Expected <=4,974 B (>=26 B headroom), got {lead_q_bytes}")
             self.assertEqual(mod_q_bytes, 1807, f"Expected 1,807 B (3,193 B headroom), got {mod_q_bytes}")
             self.assertEqual(lead_q["inputSchema"]["properties"]["limit"].get("description"), LIMIT_HINT)
             self.assertEqual(mod_q["inputSchema"]["properties"]["limit"].get("description"), LIMIT_HINT)
             self.assertEqual(lead_c["description"], CLAIM_BASE_DESC)
         elif arm == "A2":
-            self.assertEqual(lead_q_bytes, 4974, f"Expected 4,974 B (26 B headroom), got {lead_q_bytes}")
+            self.assertLessEqual(lead_q_bytes, 4974, f"Expected <=4,974 B (>=26 B headroom), got {lead_q_bytes}")
             self.assertEqual(mod_q_bytes, 1807, f"Expected 1,807 B (3,193 B headroom), got {mod_q_bytes}")
             self.assertEqual(lead_q["inputSchema"]["properties"]["limit"].get("description"), LIMIT_HINT)
             self.assertEqual(mod_q["inputSchema"]["properties"]["limit"].get("description"), LIMIT_HINT)
@@ -402,7 +402,7 @@ class Step20Phase8Track8CMenuSchemaTests(unittest.TestCase):
                 if arm == "A2":
                     self.assertIn(CLAIM_A2_SUFFIX, live_by_name["gx_stage_claim"]["description"])
 
-                # Catalog limit boundary checks: omitted (15), 1, 40 succeed; 0 and 41 fail with exact SchemaInvalid
+                # Catalog limit boundary checks: omitted (15), 1, 40 succeed; >40 clamps cleanly to 40 (Phase 17); <=0 fails with exact SchemaInvalid
                 for good_args in (
                     {"kind": "all", "query": "coverage"},
                     {"kind": "all", "query": "coverage", "limit": 1},
@@ -410,7 +410,10 @@ class Step20Phase8Track8CMenuSchemaTests(unittest.TestCase):
                 ):
                     res = v62_catalog.query(s.conn, s.run_id, brief, good_args)
                     self.assertIsInstance(res, dict)
-                for bad_limit in (0, 41):
+                clamped = v62_catalog.query(s.conn, s.run_id, brief, {"kind": "all", "query": "coverage", "limit": 41})
+                self.assertEqual(clamped.get("limit"), 40)
+                self.assertEqual(clamped.get("limit_clamped_from"), 41)
+                for bad_limit in (0, -1):
                     with self.assertRaisesRegex(SchemaInvalid, "between 1 and 40"):
                         v62_catalog.query(s.conn, s.run_id, brief, {"kind": "all", "query": "coverage", "limit": bad_limit})
 

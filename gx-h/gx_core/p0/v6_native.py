@@ -75,7 +75,7 @@ COMPACT_INSTRUCTIONS = (
     "You are the Scientific Lead. Choose an informative, authorized investigation or decide when to stop. "
     "Read the brief and relevant original observations. Compare expectations, uncertainties, work already "
     "available or in flight, and the cost of new information. Use gx_decide_revision with rationale and ops. "
-    "When acting on a measurement, select the delivered row key in metric_refs. Give the scientific action "
+    "When acting on a measurement, select a delivered source#metric_id (or source#key when ambiguous) in metric_refs. Give the scientific action "
     "and its reason. GX binds the evidence, matching comparison and result wake; use the error's field and "
     "options if a choice remains. To commission a local measurement, add a node with its listed capability, "
     "input artifact refs and question; specify output-affecting parameters when choosing a method. Use "
@@ -409,20 +409,16 @@ def _open_tool_with_seat(spec):
         }
     if "sub_budget" in props and isinstance(props["sub_budget"], dict):
         base_desc = props["sub_budget"].get("description", "").strip()
-        hint = (
-            "Optional hard caps; omit sub_budget to auto-allocate from parent headroom "
-            "(explicit 0 remains a hard prohibition). Put non-binding estimates in budget_estimates."
-        )
-        if hint not in base_desc:
-            props["sub_budget"]["description"] = f"{base_desc} {hint}".strip()
+        if "auto-allocate" not in base_desc:
+            props["sub_budget"]["description"] = (
+                f"{base_desc} Optional hard caps; omit sub_budget to auto-allocate from parent headroom "
+                "(omitted keys inherit too; explicit 0 remains a hard prohibition)."
+            ).strip()
     if "budget_estimates" not in props:
         props["budget_estimates"] = {
             "type": "object",
             "additionalProperties": {"type": "number", "minimum": 0},
-            "description": (
-                "Optional non-binding resource usage estimates for planning visibility; unlike sub_budget, "
-                "estimates do not act as hard caps."
-            ),
+            "description": "Optional non-binding usage estimates (not hard caps).",
         }
     return updated
 
@@ -472,10 +468,6 @@ def decision_instructions(packet, *, granted_tools, tools, use_v2, pool_id, seat
         )
         if consult:
             instructions += " " + consult
-        if packet.get("pi_quantity_scope", {}).get("status") == "pending":
-            instructions += (
-                " For explicit PI minima, declare each exact quote and count in pi_quantities in the first "
-                "gx_query_catalog overview. Omission declares none. Bind measurements when justified.")
         if (packet.get("prior_pi_objectives") or packet.get("prior_pi_objectives_count")
                 or packet.get("withdrawn_goal_passages") or packet.get("withdrawn_goal_passages_count")):
             instructions += (
@@ -678,8 +670,9 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
                 if read_v2:
                     props.update(view={"type": "string", "enum": ["index"]}, json_pointer={"type": "string", "minLength": 1})
                     tool["description"] += (
-                        " JSON artifacts only: pass view='index' (opt. json_pointer, offset=next_offset) for key/type/size navigation, or json_pointer "
-                        "(RFC 6901, e.g. '/nodes/0') to read one fragment without byte-paging (pass located pointers to subagents); for non-JSON files omit view/json_pointer and use offset=0.")
+                        " JSON artifacts only: view='index' (opt. json_pointer, offset=next_offset) returns {entries,truncated,next_offset}; "
+                        "json_pointer (RFC 6901, e.g. '/nodes/0') returns {schema,value,fragment_sha256,...} (read .value; missing paths return nearest parent index; empty json_pointer reads normally). "
+                        "Raw byte reads (offset=0 -> {content,metadata:{offset,returned_bytes,next_offset}}) are required to confirm full-body delivery of new derived transforms; for non-JSON files omit view/json_pointer and use offset=0.")
     if brief and v62_native.module_scope(brief):
         decision = _legacy_goal_tools()[0]
         if brief.get("evidence_policy") == v621_policy.VERSION:
@@ -1104,7 +1097,8 @@ def slim_delivery_brief(delivery):
 def current_context(conn, row, *, topic_page=None, reader_id=None):
     packet = brief(row)
     scope = packet.get("scope", "run")
-    if "folded_read_operations" in packet or "folded_prior_operations" in packet:
+    is_topic_query = bool(topic_page)
+    if not is_topic_query and ("folded_read_operations" in packet or "folded_prior_operations" in packet):
         ctx_row = conn.execute(
             """SELECT rc.snapshot_json FROM v6_decision_tasks dt
                JOIN research_contexts rc ON rc.context_ref = dt.context_ref AND rc.run_id = dt.run_id
@@ -1130,8 +1124,15 @@ def current_context(conn, row, *, topic_page=None, reader_id=None):
     else:
         account = budgets.state(conn, budgets.budget_for(conn, run_id=row["run_id"]))
         current = {k: account[k] for k in ("limits", "spent", "reserved", "available")}
+        if harness_policy.enabled(packet):
+            from . import v62_modules
+            avail = current.get("available") or {}
+            current["usable_for_delegation"] = {
+                "api_calls": max(0, int(avail.get("api_calls", 0)) - v62_modules._RESERVE_LEAD_API_CALLS),
+                "worker_tasks": max(0, int(avail.get("worker_tasks", 0)) - v62_modules._RESERVE_LEAD_WORKER_TASKS),
+            }
     if scope == "run":
-        from . import harness_policy, research_topics, v62_sources
+        from . import research_topics, v62_sources
         if harness_policy.enabled(packet):
             page = topic_page or {}
             allowed_keys = {"before_topic_event", "snapshot_head_seq", "research_topic", "refresh_topics"}
@@ -1211,6 +1212,7 @@ def current_context(conn, row, *, topic_page=None, reader_id=None):
                                         if not ((k == "question" and v == goal_txt) or (k == "required_outputs" and v == [goal_txt]))}
         if isinstance(out.get("claims"), list):
             out["claims"] = slim_delivery_claims(out["claims"])
+        effective_reader = reader_id or row["thread_id"]
         auth_refs = [r[0] for r in conn.execute("SELECT artifact_ref FROM p0_root_artifact_reads WHERE root_key=? ORDER BY rowid DESC", (row["root_key"],)).fetchall()]
         read_set = {r[0] for r in conn.execute(
             "SELECT DISTINCT subject_id FROM events WHERE run_id=? AND kind='gx.evidence.delivered' "
@@ -1220,10 +1222,64 @@ def current_context(conn, row, *, topic_page=None, reader_id=None):
             "OR (json_extract(payload_json,'$.range_spec.unit')='segment' AND json_extract(payload_json,'$.range_spec.receipt_id') IS NOT NULL) "
             "OR json_extract(payload_json,'$.range_spec.unit')='json' "
             "OR (json_extract(payload_json,'$.range_spec.unit')='json_pointer' AND json_extract(payload_json,'$.range_spec.fragment_sha256') IS NOT NULL))",
-            (row["run_id"], reader_id or row["thread_id"]),
+            (row["run_id"], effective_reader),
         ).fetchall() if r[0]}
         unread = [r for r in auth_refs if r not in read_set]
-        out["authorized_read_locators"] = {"authorized_count": len(auth_refs), "already_read_count": len(auth_refs) - len(unread), "unread_refs": unread[:24]}
+        partial_derived = []
+        if scope == "run" and conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_derived_transforms'"
+        ).fetchone():
+            from . import derived_handoff, evidence_delivery, v62_sources
+            vis_set = set(task_refs(conn, row))
+            owned_rows = conn.execute(
+                "SELECT artifact_ref, artifact_sha256 FROM p0_derived_transforms "
+                "WHERE run_id=? AND task_id=? AND thread_id=? ORDER BY rowid DESC LIMIT 24",
+                (row["run_id"], row["task_id"], effective_reader),
+            ).fetchall()
+            if owned_rows:
+                h_seq = v62_sources.head_seq(conn)
+                pool = evidence_delivery.receipt_pool(conn, row["run_id"], effective_reader)
+                for drow in owned_rows:
+                    dref = drow["artifact_ref"]
+                    if dref in vis_set:
+                        continue
+                    receipts = evidence_delivery.receipt_metadata(
+                        conn, row["run_id"], h_seq, effective_reader, dref,
+                        kinds=("DOCUMENT", "RAW_SPAN"), pool_id=pool,
+                    )
+                    matched = [
+                        f for f in receipts
+                        if f["reader_id"] == f["recipient_id"] == effective_reader
+                        and f["task_id"] == row["task_id"]
+                        and f["sha256"] == drow["artifact_sha256"]
+                        and f["observed_stage"] == "TOOL_OUTPUT_CONFIRMED"
+                    ]
+                    covered, next_off, total_b = derived_handoff.missing_full_body_offset(conn, dref, matched)
+                    if not covered:
+                        partial_derived.append({
+                            "ref": dref,
+                            "status": "browsed_needs_full_body" if dref in read_set else "unread_derived",
+                            "next_offset": next_off if next_off is not None else 0,
+                            **({"total_bytes": total_b} if total_b is not None else {}),
+                        })
+        out["authorized_read_locators"] = {
+            "authorized_count": len(auth_refs),
+            "already_read_count": len(auth_refs) - len(unread),
+            "unread_refs": unread[:24],
+            **({"partial_derived_refs": partial_derived[:12]} if partial_derived else {}),
+        }
+        if is_topic_query and scope == "run":
+            _topic_keys = (
+                "run_id", "scope", "goal_version", "snapshot_head_seq",
+                "research_topic_findings", "research_topic_page",
+                "current_budget", "authorized_read_locators",
+                "decision_delta", "trigger", "research_progress",
+                "withdrawn_goal_passages", "withdrawn_goal_passages_count",
+                "counterevidence_flags", "pending_guidance_requests",
+                "pi_dialogue", "pi_quantity_scope", "working_plan",
+            )
+            out = {k: out[k] for k in _topic_keys if k in out}
+            out["context_view"] = "topic_page"
     return out
 
 
@@ -1371,6 +1427,7 @@ def _call(roots, p, original=None):
     if tool == CLOSE:
         # Only the decision owner sees the expansion. Receipts and replay keep the native name and arguments.
         tool, args = DECIDE, {"decision": _close_decision(args)}
+    deferred_pi_quantities_error = None
     if tool in (v6_recipes.SAVE, v6_recipes.INSTANTIATE, v6_recipes.WATCH, v62_native.OPEN, v62_native.REPORT, v62_native.CANCEL, v62_native.QUERY, v62_native.PROPOSE_SKILL):
         packet_for_spec = brief(row)
         if tool == v62_native.REPORT:
@@ -1378,9 +1435,11 @@ def _call(roots, p, original=None):
         elif tool == v62_native.QUERY:
             if "slice_steps" in args:
                 if {"pi_method_scope", "pi_quantities", "working_plan"}.intersection(args):
-                    raise SchemaInvalid("Read-only slice_steps requests cannot be combined with working_plan or PI scope writes")
+                    raise SchemaInvalid("Read-only slice_steps requests cannot be combined with working_plan or PI scope writes",
+                                        details={"reason": "invalid_slice_steps", "field": "slice_steps"})
                 if not isinstance(args.get("reference"), str) or not args["reference"].strip():
-                    raise SchemaInvalid("slice_steps requires an exact non-empty recipe reference")
+                    raise SchemaInvalid("slice_steps requires an exact non-empty recipe reference",
+                                        details={"reason": "invalid_slice_steps", "field": "reference"})
             if {"pi_method_scope", "pi_quantities", "working_plan"}.intersection(args) and packet_for_spec.get("scope") != "run":
                 raise ScopeDenied("Only the Run Lead may update working_plan or interpret PI method scope")
             spec = v62_native.query_tool(packet_for_spec)
@@ -1393,6 +1452,18 @@ def _call(roots, p, original=None):
         else:
             spec = contracts.native_goal_tool_spec(tool)
         failures = schema.validate(args, spec["inputSchema"])
+        if (failures and tool == v62_native.QUERY and "pi_quantities" in args
+                and packet_for_spec.get("scope") == "run" and harness_policy.enabled(packet_for_spec)):
+            query_only_args = {k: v for k, v in args.items() if k != "pi_quantities"}
+            if not schema.validate(query_only_args, spec["inputSchema"]):
+                deferred_pi_quantities_error = {
+                    "code": "SCHEMA_INVALID",
+                    "message": "Invalid pi_quantities (rolled back; catalog query succeeded): " + ", ".join(failures),
+                    "details": {"reason": "invalid_pi_quantity", "field": "pi_quantities"},
+                    "rolled_back": True,
+                }
+                args = query_only_args
+                failures = []
         if failures:
             allowed = sorted((spec["inputSchema"].get("properties") or {}).keys())
             unknown = sorted(args.keys() - set(allowed)) if isinstance(args, dict) else []
@@ -1742,12 +1813,38 @@ def _call(roots, p, original=None):
                         pi_method_scope.record(roots.conn, packet, args["pi_method_scope"], identity)
                         args = {k: v for k, v in args.items() if k != "pi_method_scope"}
                 quantity_scope = None
-                if "pi_quantities" in args or (overview and packet.get("pi_quantity_scope", {}).get("status") == "pending"):
-                    if not overview or packet.get("scope") != "run":
+                pi_quantities_error = deferred_pi_quantities_error
+                modern_query = harness_policy.enabled(packet)
+                wants_pi_quantities = "pi_quantities" in args or (
+                    not modern_query and overview and packet.get("pi_quantity_scope", {}).get("status") == "pending"
+                )
+                if wants_pi_quantities:
+                    if (not overview and not modern_query) or packet.get("scope") != "run":
                         raise ScopeDenied("Bind PI quantities in the Run Lead's catalog overview.")
                     from . import pi_quantities
                     _, task, _, _ = v6_decisions.authority(roots.conn, **{k:v for k,v in identity.items() if k != "call_id"})
-                    quantity_scope = pi_quantities.record(roots.conn, task, identity, args.get("pi_quantities", []))
+                    if modern_query:
+                        roots.conn.execute("SAVEPOINT gx_piq_write")
+                        try:
+                            quantity_scope = pi_quantities.record(roots.conn, task, identity, args.get("pi_quantities", []))
+                        except SchemaInvalid as exc:
+                            roots.conn.execute("ROLLBACK TO SAVEPOINT gx_piq_write")
+                            roots.conn.execute("RELEASE SAVEPOINT gx_piq_write")
+                            pi_quantities_error = {
+                                "code": "SCHEMA_INVALID",
+                                "message": exc.message,
+                                "details": dict(exc.details or {"reason": "invalid_pi_quantity", "field": "pi_quantities"}),
+                                "rolled_back": True,
+                            }
+                            quantity_scope = pi_quantities.description(roots.conn, roots.run_id)
+                        except Exception:
+                            roots.conn.execute("ROLLBACK TO SAVEPOINT gx_piq_write")
+                            roots.conn.execute("RELEASE SAVEPOINT gx_piq_write")
+                            raise
+                        else:
+                            roots.conn.execute("RELEASE SAVEPOINT gx_piq_write")
+                    else:
+                        quantity_scope = pi_quantities.record(roots.conn, task, identity, args.get("pi_quantities", []))
                     args = {k:v for k,v in args.items() if k != "pi_quantities"}
                 def query(arguments):
                     result = v62_catalog.query(roots.conn, roots.run_id, packet, arguments,
@@ -1779,12 +1876,18 @@ def _call(roots, p, original=None):
                 answer = (v62_native.perform_read(roots, row, p, packet, query)
                           if v62_native.module_scope(packet) else
                           catalog_survey.lead_query(roots.conn, packet, args, identity, query))
+                if isinstance(answer, dict) and "pi_quantities_error" in answer and pi_quantities_error is None:
+                    answer = {k: v for k, v in answer.items() if k != "pi_quantities_error"}
                 if quantity_scope is not None:
                     # Different PI declarations can reuse the same catalog rows. Preserve the original
                     # wire receipt, including its historical fields, until the commitment itself changes.
                     original = answer.get("pi_quantity_scope", {})
                     if any(original.get(key) != quantity_scope[key] for key in ("status", "interpretation", "bindings")):
-                        answer["pi_quantity_scope"] = quantity_scope
+                        answer = {**answer, "pi_quantity_scope": quantity_scope}
+                if pi_quantities_error is not None:
+                    from . import pi_quantities
+                    answer = {**answer, "pi_quantities_error": pi_quantities_error,
+                              "pi_quantity_scope": pi_quantities.description(roots.conn, roots.run_id)}
                 if packet.get("scope") == "run" and args.get("reference"):
                     answer = v62_native.cite_catalog_result(roots, row, answer)
             elif tool == v62_native.PROPOSE_SKILL:

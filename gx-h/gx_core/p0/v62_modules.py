@@ -960,10 +960,107 @@ _RESERVE_LEAD_API_CALLS = 2
 _RESERVE_LEAD_WORKER_TASKS = 1
 _RESERVE_L1_API_CALLS = 1
 _RESERVE_L1_WORKER_TASKS = 1
-_DEFAULT_MINIMAL_MAX_API_CALLS = 6
-_DEFAULT_MINIMAL_MAX_WORKER_TASKS = 4
-_DEFAULT_L2_MAX_API_CALLS = 3
-_DEFAULT_L2_MAX_WORKER_TASKS = 2
+
+
+def _fill_omitted_sub_budget(conn, run_id, explicit_sub_budget, *, parent_mod, policy, is_consultation, is_minimal):
+    """Derive omitted core delegation budget lines from parent usable headroom without overriding explicit values (including 0)."""
+    from . import budget_pool, v62_budget, v621_goal_scope
+
+    is_l2 = parent_mod is not None
+    provided = dict(explicit_sub_budget) if isinstance(explicit_sub_budget, dict) else {}
+    auto_all = explicit_sub_budget is None
+    need_api = auto_all or (is_minimal and "api_calls" not in provided)
+    # Respect explicit api_calls=0 (no researcher turn requested) when worker_tasks is omitted.
+    need_tasks = auto_all or ("worker_tasks" not in provided and provided.get("api_calls") != 0)
+    if not (need_api or need_tasks):
+        return provided, False
+
+    parent_ref = parent_mod["budget_ref"] if is_l2 else budgets.budget_for(conn, run_id=run_id)
+    promises = Counter() if is_l2 else v62_budget._branch_promises(conn, run_id)
+    probe = {"api_calls": 1, "worker_tasks": 1}
+    room, _ = v62_budget._unallocated(conn, run_id, parent_ref, probe)
+    avail_api = max(0, int(room.get("api_calls", 0) - promises.get("api_calls", 0)))
+    avail_tasks = max(0, int(room.get("worker_tasks", 0) - promises.get("worker_tasks", 0)))
+    reserve_api = _RESERVE_L1_API_CALLS if is_l2 else _RESERVE_LEAD_API_CALLS
+    reserve_tasks = _RESERVE_L1_WORKER_TASKS if is_l2 else _RESERVE_LEAD_WORKER_TASKS
+    usable_api = avail_api - reserve_api
+    usable_tasks = avail_tasks - reserve_tasks
+
+    if (need_api and usable_api < 1) or (need_tasks and usable_tasks < 1):
+        reserve_key = "reserved_for_parent_closeout" if is_l2 else "reserved_for_lead_closeout"
+        owner_label = "parent module" if is_l2 else "Run"
+        lead_label = "parent sub-Lead" if is_l2 else "Run Lead"
+        shortfalls = [
+            {"key": k, "requested": 1, "available": av, reserve_key: res, "usable_for_child": max(0, av - res)}
+            for k, av, res, needed in (
+                ("api_calls", avail_api, reserve_api, need_api),
+                ("worker_tasks", avail_tasks, reserve_tasks, need_tasks),
+            )
+            if needed and av - res < 1
+        ]
+        raise BudgetExceeded(
+            f"Insufficient unallocated {owner_label} budget to open a working delegated module while preserving "
+            f"{lead_label} closeout headroom (available api_calls={avail_api}, reserve={reserve_api}; "
+            f"available worker_tasks={avail_tasks}, reserve={reserve_tasks}).",
+            details={
+                "reason": "insufficient_delegation_budget",
+                "field": "sub_budget",
+                "shortfall_kind": "closeout_reserve",
+                "shortfalls": shortfalls,
+                "budget_ref": parent_ref,
+                "available": {"api_calls": avail_api, "worker_tasks": avail_tasks},
+                reserve_key: {"api_calls": reserve_api, "worker_tasks": reserve_tasks},
+                "usable_for_module": {
+                    "api_calls": max(0, usable_api),
+                    "worker_tasks": max(0, usable_tasks),
+                },
+                "suggested_actions": (
+                    [
+                        "Inspect authorized catalog cards and materials directly in this stage sub-Lead.",
+                        "Advance independent jobs on this stage branch via gx_decide_revision.",
+                        "Submit your stage report with current evidence or specify an explicit bounded sub_budget.",
+                    ]
+                    if is_l2
+                    else [
+                        "Execute directly via add_node or read sources on the Run Lead without opening a module.",
+                        "Close the run with gx_close_run if existing evidence is sufficient.",
+                        "Request additional api_calls/worker_tasks from the PI or specify an explicit sub_budget.",
+                    ]
+                ),
+            },
+        )
+
+    version = v621_goal_scope.active(conn, run_id)
+    open_count = int(
+        conn.execute(
+            "SELECT count(*) FROM v62_modules WHERE run_id=? AND status='OPEN' AND (? IS NULL OR goal_version=?)",
+            (run_id, version, version),
+        ).fetchone()[0]
+    )
+    remaining_slots = max(1, int(policy.get("max_parallel") or 1) - open_count)
+    # Never let a single auto-allocated module sweep 100% of remaining usable headroom when more turns/modules follow.
+    share_divisor = max(2, remaining_slots)
+    derived = dict(provided)
+    if need_api:
+        derived["api_calls"] = max(1, usable_api // share_divisor)
+    if need_tasks:
+        api_cap = derived.get("api_calls")
+        slot_tasks = max(1, usable_tasks // share_divisor)
+        if type(api_cap) is int and api_cap > 0:
+            derived["worker_tasks"] = max(1, min(slot_tasks, api_cap))
+        else:
+            derived["worker_tasks"] = slot_tasks
+    if is_consultation:
+        derived.setdefault("gpu_jobs", 0)
+        derived.setdefault("gpu_minutes", 0)
+    elif auto_all and not budget_pool.enabled(conn, run_id):
+        avail_jobs = max(0, int(room.get("job_submissions", 0) - promises.get("job_submissions", 0)))
+        avail_cpu = max(0, int(room.get("cpu_seconds", 0) - promises.get("cpu_seconds", 0)))
+        if avail_jobs >= 2:
+            derived.setdefault("job_submissions", max(1, (avail_jobs - 1) // share_divisor))
+        if avail_cpu >= 120:
+            derived.setdefault("cpu_seconds", max(60, (avail_cpu - 60) // share_divisor))
+    return derived, True
 
 
 def _parallel_slot_error(open_count, max_parallel, *, caller_scope="run"):
@@ -1360,92 +1457,20 @@ def _derive_minimal_open_fields(conn, run_id, ident, raw_payload, *, autonomous)
             else:
                 payload["round"] = int(latest["round"]) + 1
 
-    # Check parallel limit early with actionable guidance (re-checked atomically in commit_open).
-    version = v621_goal_scope.active(conn, run_id)
-    open_count = int(
-        conn.execute(
-            "SELECT count(*) FROM v62_modules WHERE run_id=? AND status='OPEN' AND (? IS NULL OR goal_version=?)",
-            (run_id, version, version),
-        ).fetchone()[0]
-    )
-    if not policy["max_parallel"] or open_count >= policy["max_parallel"]:
-        raise _parallel_slot_error(open_count, policy["max_parallel"], caller_scope=task["scope"])
-
+    # Parallel concurrency is enforced atomically in commit_open (no duplicate pre-check refusal here).
     auto_budget = explicit_sub_budget is None
-    # Derive working sub_budget from the TRUE parent's remaining unallocated headroom while preserving closeout headroom.
-    if auto_budget:
-        parent_ref = parent_mod["budget_ref"] if is_l2 else budgets.budget_for(conn, run_id=run_id)
-        promises = Counter() if is_l2 else v62_budget._branch_promises(conn, run_id)
-        probe = {"api_calls": 1, "worker_tasks": 1}
-        room, _ = v62_budget._unallocated(conn, run_id, parent_ref, probe)
-        avail_api = max(0, int(room.get("api_calls", 0) - promises.get("api_calls", 0)))
-        avail_tasks = max(0, int(room.get("worker_tasks", 0) - promises.get("worker_tasks", 0)))
-        reserve_api = _RESERVE_L1_API_CALLS if is_l2 else _RESERVE_LEAD_API_CALLS
-        reserve_tasks = _RESERVE_L1_WORKER_TASKS if is_l2 else _RESERVE_LEAD_WORKER_TASKS
-        usable_api = avail_api - reserve_api
-        usable_tasks = avail_tasks - reserve_tasks
-        if usable_api < 1 or usable_tasks < 1:
-            reserve_key = "reserved_for_parent_closeout" if is_l2 else "reserved_for_lead_closeout"
-            owner_label = "parent module" if is_l2 else "Run"
-            lead_label = "parent sub-Lead" if is_l2 else "Run Lead"
-            shortfalls = [
-                {"key": k, "requested": 1, "available": av, reserve_key: res, "usable_for_child": max(0, av - res)}
-                for k, av, res in (("api_calls", avail_api, reserve_api), ("worker_tasks", avail_tasks, reserve_tasks))
-                if av - res < 1
-            ]
-            raise BudgetExceeded(
-                f"Insufficient unallocated {owner_label} budget to open a working delegated module while preserving "
-                f"{lead_label} closeout headroom (available api_calls={avail_api}, reserve={reserve_api}; "
-                f"available worker_tasks={avail_tasks}, reserve={reserve_tasks}).",
-                details={
-                    "reason": "insufficient_delegation_budget",
-                    "field": "sub_budget",
-                    "shortfall_kind": "closeout_reserve",
-                    "shortfalls": shortfalls,
-                    "budget_ref": parent_ref,
-                    "available": {"api_calls": avail_api, "worker_tasks": avail_tasks},
-                    reserve_key: {"api_calls": reserve_api, "worker_tasks": reserve_tasks},
-                    "usable_for_module": {
-                        "api_calls": max(0, usable_api),
-                        "worker_tasks": max(0, usable_tasks),
-                    },
-                    "suggested_actions": (
-                        [
-                            "Inspect authorized catalog cards and materials directly in this stage sub-Lead.",
-                            "Advance independent jobs on this stage branch via gx_decide_revision.",
-                            "Submit your stage report with current evidence or specify an explicit bounded sub_budget.",
-                        ]
-                        if is_l2
-                        else [
-                            "Execute directly via add_node or read sources on the Run Lead without opening a module.",
-                            "Close the run with gx_close_run if existing evidence is sufficient.",
-                            "Request additional api_calls/worker_tasks from the PI or specify an explicit sub_budget.",
-                        ]
-                    ),
-                },
-            )
-        max_api = _DEFAULT_L2_MAX_API_CALLS if is_consultation else _DEFAULT_MINIMAL_MAX_API_CALLS
-        max_tasks = _DEFAULT_L2_MAX_WORKER_TASKS if is_consultation else _DEFAULT_MINIMAL_MAX_WORKER_TASKS
-        alloc_api = min(max_api, usable_api // 2 if usable_api >= (2 if is_consultation else 4) else usable_api)
-        alloc_api = max(1, alloc_api)
-        alloc_tasks = min(
-            max_tasks,
-            usable_tasks // 2 if usable_tasks >= (2 if is_consultation else 4) else usable_tasks,
-            alloc_api,
+    if auto_budget or isinstance(explicit_sub_budget, dict):
+        if isinstance(explicit_sub_budget, dict):
+            budgets.check_amounts(explicit_sub_budget, what="module sub_budget")
+        derived_budget, _ = _fill_omitted_sub_budget(
+            conn,
+            run_id,
+            explicit_sub_budget,
+            parent_mod=parent_mod,
+            policy=policy,
+            is_consultation=is_consultation,
+            is_minimal=True,
         )
-        alloc_tasks = max(1, alloc_tasks)
-        derived_budget = {"api_calls": alloc_api, "worker_tasks": alloc_tasks}
-        if is_consultation:
-            # Consultation workers (both L1->L2 and zero-nesting L0->consultation) strictly have zero GPU quota.
-            derived_budget["gpu_jobs"] = 0
-            derived_budget["gpu_minutes"] = 0
-        elif not budget_pool.enabled(conn, run_id):
-            avail_jobs = max(0, int(room.get("job_submissions", 0) - promises.get("job_submissions", 0)))
-            avail_cpu = max(0, int(room.get("cpu_seconds", 0) - promises.get("cpu_seconds", 0)))
-            if avail_jobs >= 2:
-                derived_budget["job_submissions"] = min(4, max(1, (avail_jobs - 1) // 2 or 1))
-            if avail_cpu >= 120:
-                derived_budget["cpu_seconds"] = min(300, max(60, (avail_cpu - 60) // 2 or 60))
         payload["sub_budget"] = derived_budget
 
     return payload, None, caller_sha, accepted_caller_sha_tuple, auto_budget, capabilities_inherited
@@ -1546,6 +1571,19 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     if not is_consultation:
         v62_rounds.require_exploration(conn, run_id, **exploration)
     policy = v62_catalog.policy(conn, run_id)
+    if autonomous and not minimal_caller_sha and "worker_tasks" not in payload["sub_budget"]:
+        # For non-minimal partial sub_budget (e.g. {"api_calls": 16} omitting worker_tasks), fill missing
+        # worker_tasks from parent usable headroom AFTER idempotent replay lookup while preserving caller sha.
+        filled_budget, _ = _fill_omitted_sub_budget(
+            conn,
+            run_id,
+            payload["sub_budget"],
+            parent_mod=parent_mod,
+            policy=policy,
+            is_consultation=is_consultation,
+            is_minimal=False,
+        )
+        payload = {**payload, "sub_budget": filled_budget}
     if policy.get("explicit_module_calls") and "api_calls" not in payload["sub_budget"]:
         raise SchemaInvalid(
             "Set sub_budget.api_calls to a positive number of native researcher turns, or explicitly zero "
@@ -1665,7 +1703,15 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         raise SchemaInvalid("A delegated research worker requires its report submission route")
     frozen = json.loads(task["snapshot_json"])
     if set(caps) - set(decl["capabilities"]):
-        raise ScopeDenied("Requested module methods exceed the parent and declaration grants")
+        raise ScopeDenied(
+            "Requested module methods exceed the parent and declaration grants",
+            details={
+                "reason": "capability_exceeds_parent_grant",
+                "field": "capabilities",
+                "unauthorized": sorted(set(caps) - set(decl["capabilities"])),
+                "delegatable_capabilities": sorted(decl["capabilities"]),
+            },
+        )
     from . import module_guidance
     handoffs = (
         module_guidance.predecessor_handoff(
@@ -1829,7 +1875,7 @@ def commit_open(conn, plan):
                 "AND (? IS NULL OR goal_version=?)", (rid, version, version)
             ).fetchone()[0]
         )
-        if open_count >= plan.policy["max_parallel"]:
+        if not plan.policy["max_parallel"] or open_count >= plan.policy["max_parallel"]:
             raise _parallel_slot_error(open_count, plan.policy["max_parallel"], caller_scope=parent["scope"])
         from . import harness_policy
         if not harness_policy.active(tx, rid) and parent_mod is None:

@@ -23,7 +23,8 @@ SKILL_SPEC = "research_knowledge_skill_card"
 def _policy(spec):
     effort = spec.get("research_effort", "quick")
     if not isinstance(effort, str) or effort not in harness_policy.EFFORT_PROFILES:
-        raise SchemaInvalid("research_effort must be quick, medium or deep")
+        raise SchemaInvalid("research_effort must be quick, medium or deep",
+                            details={"reason": "invalid_parameter", "field": "research_effort"})
     from . import v62_rounds
     profile = harness_policy.EFFORT_PROFILES[effort]
     autonomous = harness_policy.enabled(spec)
@@ -31,12 +32,15 @@ def _policy(spec):
     overrides = spec.get("module_policy", {})
     minimums = harness_policy.MODULE_POLICY_MINIMUMS
     if not isinstance(overrides, dict) or overrides.keys() - minimums.keys():
-        raise SchemaInvalid("Unknown research module policy")
+        raise SchemaInvalid("Unknown research module policy",
+                            details={"reason": "invalid_parameter", "field": "module_policy"})
     for key, value in overrides.items():
         if type(value) is not int or value < minimums[key]:
-            raise SchemaInvalid(f"module_policy.{key} needs an integer >= {minimums[key]}")
+            raise SchemaInvalid(f"module_policy.{key} needs an integer >= {minimums[key]}",
+                                details={"reason": "invalid_parameter", "field": "module_policy"})
     if effort == "quick" and (overrides or spec.get("research_modules")) and not autonomous:
-        raise SchemaInvalid("Select medium or deep effort to delegate research modules")
+        raise SchemaInvalid("Select medium or deep effort to delegate research modules",
+                            details={"reason": "invalid_parameter", "field": "research_effort"})
     formal = (spec.get("harness_policy") == harness_policy.VERSION and profile.formal_rounds
               and not spec.get("historical_replay"))
     return {"effort": effort, "max_parallel": parallel, "max_rounds": rounds,
@@ -93,12 +97,14 @@ def for_start(spec):
     settings = _policy(spec)
     branch_delegation = spec.get("branch_delegation", True)
     if type(branch_delegation) is not bool or (not autonomous and not branch_delegation and settings["effort"] == "quick"):
-        raise SchemaInvalid("branch_delegation must be boolean; a restricted delegation grant needs medium or deep effort")
+        raise SchemaInvalid("branch_delegation must be boolean; a restricted delegation grant needs medium or deep effort",
+                            details={"reason": "invalid_parameter", "field": "branch_delegation"})
     requested = spec.get("research_modules")
     if requested is not None and (not isinstance(requested, list)
             or any(not isinstance(k, str) or k.count("@") != 1 for k in requested)
             or len(set(requested)) != len(requested)):
-        raise SchemaInvalid("research_modules must list distinct module_id@version references")
+        raise SchemaInvalid("research_modules must list distinct module_id@version references",
+                            details={"reason": "invalid_parameter", "field": "research_modules"})
     if settings["effort"] == "quick" and not settings["max_parallel"]:
         if autonomous:
             from .v62_sources import TOOL_NAMES
@@ -109,7 +115,8 @@ def for_start(spec):
         settings["stagnation_policy"] = "advisory"
     from .v62_sources import TOOL_NAMES
     if not isinstance(spec.get("plugins", []), list):
-        raise SchemaInvalid("plugins must be a list of exact provider id@version references")
+        raise SchemaInvalid("plugins must be a list of exact provider id@version references",
+                            details={"reason": "invalid_parameter", "field": "plugins"})
     preferred = set(_references(spec.get("plugins", [])))
     path = config.CONFIG_DIR / "workflow_packages.json"
     release = json.loads(path.read_text())
@@ -144,7 +151,8 @@ def for_start(spec):
     if ad_hoc:
         missing.discard("ad_hoc@1")
     if missing:
-        raise SchemaInvalid(f"Unavailable research module grants for {settings['effort']}: {sorted(missing)}")
+        raise SchemaInvalid(f"Unavailable research module grants for {settings['effort']}: {sorted(missing)}",
+                            details={"reason": "module_not_granted", "field": "research_modules"})
     modules = []
     deep = settings["effort"] == "deep"
     independent_science_access = deep and version in v621_policy.GOVERNED
@@ -153,7 +161,8 @@ def for_start(spec):
     for key, owners in sorted(candidates.items()):
         selected = [o for o in owners if (o[1]["id"], o[1]["version"]) in preferred] or owners
         if len(selected) != 1:
-            raise SchemaInvalid(f"Select an exact provider in plugins for the research module {'@'.join(key)}")
+            raise SchemaInvalid(f"Select an exact provider in plugins for the research module {'@'.join(key)}",
+                                details={"reason": "invalid_parameter", "field": "plugins"})
         definition, plugin_doc, closure_or_pin, decl_sha = selected[0]
         declaration = _copy_schema(definition, freeze=False)
         if deep and not independent_science_access:
@@ -206,7 +215,7 @@ def _release_method_card(cap, declaration, *, harness_root=None, shipped_pins=No
     pin = shipped.portable_digest(bundle)
     method = bundle["manifest"]
     if found := manifest.domain_problems(method):
-        raise SchemaInvalid("; ".join(found))
+        raise SchemaInvalid("; ".join(found), details={"reason": "invalid_parameter", "field": "applicable_domain"})
     expected_pin = shipped_pins.get(cap) if isinstance(shipped_pins, dict) else shipped.pin(cap)
     if expected_pin != pin or manifest.capability_version(method) != cap:
         raise VersionImmutable("The public method metadata differs from the registered release")
@@ -741,28 +750,43 @@ def query(conn, run_id, brief, args, *, can_instantiate_recipe=False, available_
         )
     kind = args.get("kind")
     if not discovery and kind not in ("module", "method", "database", "research", "skill", "recipe"):
-        raise SchemaInvalid("Unknown research catalogue kind")
+        raise SchemaInvalid("Unknown research catalogue kind",
+                            details={"reason": "invalid_catalog_kind", "field": "kind"})
     for key in ("reference", "query", "category", *catalog_taxonomy.DISCOVERY_TEXT_FILTER_KEYS):
         if key in args and not isinstance(args[key], str):
-            raise SchemaInvalid(f"Catalog {key} must be text")
+            raise SchemaInvalid(f"Catalog {key} must be text",
+                                details={"reason": "invalid_parameter", "field": key})
     if "slice_steps" in args:
         raw_slice = args["slice_steps"]
         if (not isinstance(raw_slice, list) or not raw_slice
                 or any(not isinstance(s, str) or not s.strip() or s != s.strip() for s in raw_slice)
                 or len(set(raw_slice)) != len(raw_slice)):
-            raise SchemaInvalid("slice_steps must be a non-empty list of distinct non-blank step slots")
+            raise SchemaInvalid("slice_steps must be a non-empty list of distinct non-blank step slots",
+                                details={"reason": "invalid_slice_steps", "field": "slice_steps"})
         if not isinstance(args.get("reference"), str) or not args["reference"].strip():
-            raise SchemaInvalid("slice_steps requires an exact non-empty recipe reference")
+            raise SchemaInvalid("slice_steps requires an exact non-empty recipe reference",
+                                details={"reason": "invalid_slice_steps", "field": "reference"})
         if "kind" in args and args["kind"] not in ("recipe", "all"):
-            raise SchemaInvalid("slice_steps is only valid with kind='recipe', kind='all', or omitted kind")
-    offset, limit = args.get("offset", 0), args.get("limit", 15)
-    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 40:
-        raise SchemaInvalid("Catalog offset must be nonnegative and limit between 1 and 40")
+            raise SchemaInvalid("slice_steps is only valid with kind='recipe', kind='all', or omitted kind",
+                                details={"reason": "invalid_slice_steps", "field": "kind"})
+    offset, raw_limit = args.get("offset", 0), args.get("limit", 15)
+    if type(offset) is not int or offset < 0:
+        raise SchemaInvalid("Catalog offset must be a nonnegative integer",
+                            details={"reason": "invalid_pagination", "field": "offset"})
+    if type(raw_limit) is not int or raw_limit < 1:
+        raise SchemaInvalid("Catalog limit must be a positive integer between 1 and 40 (values > 40 clamp to 40)",
+                            details={"reason": "invalid_pagination", "field": "limit"})
+    clamped_from = raw_limit if raw_limit > 40 else None
+    limit = min(raw_limit, 40)
+    effective_args = {**args, "limit": limit} if clamped_from is not None else args
     if discovery:
         from . import catalog_index
-        return catalog_index.query(conn, run_id, brief, args, inputs,
-                                   can_instantiate_recipe=can_instantiate_recipe,
-                                   available_tools=available_tools)
+        res = catalog_index.query(conn, run_id, brief, effective_args, inputs,
+                                  can_instantiate_recipe=can_instantiate_recipe,
+                                  available_tools=available_tools)
+        if clamped_from is not None and isinstance(res, dict):
+            res = {**res, "limit": limit, "limit_clamped_from": clamped_from}
+        return res
     catalog = inputs.get("research_catalog")
     if not catalog:
         from . import recipe_archive
@@ -851,5 +875,9 @@ def query(conn, run_id, brief, args, *, can_instantiate_recipe=False, available_
                if (not category or category in entry.get("focuses", [entry.get("category")]))
                and search in ids.canonical_json(entry).casefold()]
     end = offset + limit
-    return {"kind": kind, "items": matches[offset:end], "total": len(matches),
-            "next_offset": end if end < len(matches) else None}
+    out = {"kind": kind, "items": matches[offset:end], "total": len(matches),
+           "next_offset": end if end < len(matches) else None}
+    if clamped_from is not None:
+        out["limit"] = limit
+        out["limit_clamped_from"] = clamped_from
+    return out

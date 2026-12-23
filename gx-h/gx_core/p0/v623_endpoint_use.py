@@ -1187,15 +1187,57 @@ def verify(conn, task, root, turn, decision, inventory, *, closing, selected=Non
                 missing.remove(ref)
                 inherited_process_refs.add(ref)
     if closing and missing and stop_reason not in INCOMPLETE_STOPS:
+        from . import v623_endpoints
         positions = [i for i, ref in enumerate(decision["evidence_refs"]) if ref in missing]
         fields = [f"evidence_refs[{i}]" for i in positions[:MAX_MISSING_FIELDS]]
-        details = {"reason": "endpoint_use_unspecified", "source_refs": sorted(missing),
-                   "field": fields[0], "missing_fields": fields}
+        unread_by_lead = []
+        delivered_candidates = {}
+        rev_aliases = {}
+        for alias, mref in aliases.items():
+            src_part = alias.rsplit("#", 1)[0]
+            rev_aliases.setdefault((src_part, mref), alias)
+        for src in sorted(missing):
+            src_received = sorted(received.intersection(by_source[src]))
+            if not src_received:
+                unread_by_lead.append(src)
+                continue
+            reg = {m["metric_ref"]: m.get("metric_id") for m in v623_endpoints.registered(conn, root["run_id"], src)}
+            id_counts = {}
+            for mref in src_received:
+                mid = reg.get(mref)
+                if mid:
+                    id_counts[mid] = id_counts.get(mid, 0) + 1
+            cites = []
+            for mref in src_received[:8]:
+                mid = reg.get(mref)
+                if mid and id_counts.get(mid) == 1:
+                    cites.append(f"{src}#{mid}")
+                elif (src, mref) in rev_aliases:
+                    cites.append(rev_aliases[(src, mref)])
+            if cites:
+                delivered_candidates[src] = cites
+        details = {
+            "reason": "endpoint_use_unspecified",
+            "source_refs": sorted(missing),
+            "field": fields[0],
+            "missing_fields": fields,
+            **({"unread_by_lead": unread_by_lead} if unread_by_lead else {}),
+            **({"delivered_candidates": delivered_candidates} if delivered_candidates else {}),
+        }
         if len(positions) > len(fields):
             details["more_missing_fields"] = len(positions) - len(fields)
-        raise SchemaInvalid("For each listed source you used, keep it in evidence_refs and add a received "
-                            "endpoint (source#row) from it to metric_refs. Drop unused sources from evidence_refs. "
-                            "For an incomplete close, give the applicable stop_reason.", details=details)
+        guidance = (
+            "For each listed source you used, keep it in evidence_refs and add a received endpoint "
+            "(prefer unique source#metric_id, or source#key when ambiguous) to metric_refs. "
+            "Drop unused sources from evidence_refs. "
+        )
+        if unread_by_lead:
+            guidance += (
+                "Sources in unread_by_lead have not yet been delivered to this Lead — read them via "
+                "gx_read_artifact(ref=..., endpoint_offset=0, endpoint_view='compact') before citing, or drop them. "
+            )
+        guidance += "For an incomplete close, give the applicable stop_reason."
+        raise SchemaInvalid(guidance, details=details)
     if closing and stop_reason == "UNREAD_EVIDENCE" and not unread:
         raise SchemaInvalid("An unread-evidence stop requires a published endpoint this Lead has not received")
     result = {"received_metric_refs": sorted(received), "used_metric_refs": sorted(used),

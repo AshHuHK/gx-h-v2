@@ -234,14 +234,19 @@ def run_risk(conn, run_id):
 
 def check_soft(conn, run_id, task_id):
     if not task_id or not conn.execute("SELECT 1 FROM sqlite_master WHERE name='p0_meter_turns'").fetchone():
-        return
+        return None
     opts = metering.policy(conn,run_id)
     if "soft_tokens" in opts:
         task = conn.execute("SELECT input_json FROM tasks WHERE task_id=?",(task_id,)).fetchone()
-        if (task and store.loads(task,"input_json",{}).get("priority")=="low"
-                and run_risk(conn,run_id).get("observed_plus_settled",0)>=opts["soft_tokens"]):
+        observed = run_risk(conn,run_id).get("observed_plus_settled",0)
+        if task and store.loads(task,"input_json",{}).get("priority")=="low" and observed >= opts["soft_tokens"]:
+            from . import harness_policy
+            # Under modern autonomous harness_policy, soft_tokens is passive telemetry (never blocks local work).
+            if harness_policy.active(conn, run_id):
+                return {"reason": "soft_budget_advisory", "soft_tokens": opts["soft_tokens"], "observed_plus_settled": observed}
             raise HoldActive("low-priority native work is waiting at the soft token threshold",
                              details={"reason":"soft_budget","soft_tokens":opts["soft_tokens"]})
+    return None
 
 
 def allowance(conn, run_id, ref, binding):

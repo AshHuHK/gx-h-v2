@@ -19,16 +19,11 @@ MEASUREMENT = {"type":"object", "additionalProperties":False,
         "capability":TEXT, "inputs":{"type":"array","items":TEXT,"uniqueItems":True}, "parameters":{"type":"object"},
         "output_name":TEXT, "metric_id":TEXT, "unit":TEXT}}
 FIELD = {"type":"array", "description": (
-    "During your opening Run overview bind the PI's explicit minimum counts to exact PI clauses. "
-    "Use [] when you find no count requirement. Omission records that the Lead declared no count. Copy quantity_text exactly and interpret its "
-    "minimum. Use item_id if quoting a named quantitative_commitment instead of the Goal. "
-    "When known, supply the approved method, exact ordered visible input refs, parameters, declared integer "
-    "output metric and unit that measure this quantity. For a Run-wide unique generated-entity count, "
-    "use metric_id gx.cohort.unique_entities_generated and unit entities, and identify one applicable "
-    "producer's method, inputs and named generated_cohort output. All delivered generating Jobs contribute "
-    "distinct entities to that count. A still-unbound measurement may be added in a later "
-    "overview. Use source_version for the original Goal after a clarification. Leave measurement absent "
-    "when no suitable measurement is available. Do not treat a date, identifier or illustrative number as a requirement."),
+    "Optional: bind explicit PI minimum counts to exact PI quotes (omitting leaves read-only catalog search unaffected; "
+    "[] explicitly declares none). Copy quantity_text verbatim as a single numeric minimum (not a range); use item_id for "
+    "a named quantitative_commitment and source_version after clarifications. When known, attach measurement (capability, "
+    "ordered visible inputs, parameters, integer output_name/metric_id/unit, or gx.cohort.unique_entities_generated / entities "
+    "for generated_cohort). Do not bind dates, identifiers, or illustrative numbers."),
     "items":{"type":"object","additionalProperties":False,"required":["quote","quantity_text","minimum"],
              "properties":{"quote":TEXT,"quantity_text":TEXT,"minimum":{"type":"integer","minimum":1},
                            "source_version":{"type":"integer","minimum":1},"item_id":TEXT,"measurement":MEASUREMENT}}}
@@ -80,11 +75,17 @@ def _check_quantity(source, quote, token, minimum):
     # Codex selects the literal. Check its numeric value and boundaries in the PI source
     # without guessing which of the other figures in an objective are commitments.
     if not quote.strip() or quote not in source or not token.strip() or token not in quote:
-        raise SchemaInvalid("Quote the PI source and copy its quantity expression verbatim.")
+        raise SchemaInvalid(
+            "Quote the PI source and copy its quantity expression verbatim.",
+            details={"reason": "invalid_pi_quantity", "field": "pi_quantities"},
+        )
     if not any(c.isdecimal() for c in token):
         return  # The authenticated Lead interprets spelled-out counts in the original language.
     if not re.fullmatch(r"(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?", token) or Decimal(token.replace(",", "")) != minimum:
-        raise SchemaInvalid("The typed minimum needs the complete numeric expression selected from the PI clause.")
+        raise SchemaInvalid(
+            "The typed minimum needs the complete numeric expression selected from the PI clause (use a single number, not a range).",
+            details={"reason": "invalid_pi_quantity", "field": "pi_quantities"},
+        )
     for occurrence in re.finditer(re.escape(quote), source):
         for found in re.finditer(re.escape(token), quote):
             start, end = occurrence.start() + found.start(), occurrence.start() + found.end()
@@ -92,7 +93,10 @@ def _check_quantity(source, quote, token, minimum):
             if not (re.search(r"[0-9A-Za-z_+−-]$|\d[.,]$", left)
                     or re.match(r"\d|[.,]\d|[eE][+-]?\d", right)):
                 return
-    raise SchemaInvalid("The selected quantity is part of another number or identifier in the PI source.")
+    raise SchemaInvalid(
+        "The selected quantity is part of another number or identifier in the PI source.",
+        details={"reason": "invalid_pi_quantity", "field": "pi_quantities"},
+    )
 
 
 def record(conn, task, identity, clauses):
@@ -116,7 +120,8 @@ def record(conn, task, identity, clauses):
         if key != "objective" and (current["item_type"] != "quantitative_commitment" or
                 current["status"] != "active" or (current["version"] != source_version and
                 (not retained or retained["source_version"] != source_version))):
-            raise SchemaInvalid("Use the exact current named PI quantitative commitment.")
+            raise SchemaInvalid("Use the exact current named PI quantitative commitment.",
+                                details={"reason": "invalid_pi_quantity", "field": "pi_quantities"})
         item = intent.read_item(conn, rid, key, source_version)
         if key == "objective" and source_version != version:
             source = next((p["text"] for p in snapshot.get("prior_pi_objectives", ())
@@ -132,13 +137,15 @@ def record(conn, task, identity, clauses):
         bind_id = "quantity_" + ids.sha256_of_obj([rid,key,source_version,quote,token])[:32]
         prior = bindings.get(bind_id)
         if prior and prior["minimum"] != minimum:
-            raise SchemaInvalid("A revised PI quantity needs its amended PI source.")
+            raise SchemaInvalid("A revised PI quantity needs its amended PI source.",
+                                details={"reason": "invalid_pi_quantity", "field": "pi_quantities"})
         new = {**clause, "source_version":source_version, "id":bind_id}
         if key == "objective":
             new.pop("item_id", None)
         if measure := clause.get("measurement"):
             if prior and "measurement" in prior and ids.canonical_json(prior["measurement"]) != ids.canonical_json(measure):
-                raise SchemaInvalid("The counted method, inputs and output are already bound to this PI clause.")
+                raise SchemaInvalid("The counted method, inputs and output are already bound to this PI clause.",
+                                    details={"reason": "invalid_pi_quantity", "field": "pi_quantities"})
             if "@" not in measure["capability"] or set(measure["inputs"]) - visible:
                 raise ScopeDenied("Name a versioned method and only inputs visible to the Run Lead.")
         elif prior and "measurement" in prior:

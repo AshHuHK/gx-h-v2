@@ -3540,9 +3540,38 @@ class Roots:
             except Exception:
                 is_receipt = False
             if is_receipt:
+                readable_outputs = []
+                try:
+                    rec_row = self.conn.execute(
+                        "SELECT job_id FROM p0_sci_verification_receipts WHERE run_id=? AND receipt_artifact_ref=? LIMIT 1",
+                        (self.run_id, ref),
+                    ).fetchone()
+                    if rec_row and rec_row["job_id"]:
+                        job_row = self.conn.execute(
+                            "SELECT outcome_json FROM jobs WHERE job_id=? AND run_id=?",
+                            (rec_row["job_id"], self.run_id),
+                        ).fetchone()
+                        if job_row and job_row["outcome_json"]:
+                            cand_refs = sorted(set(_artifact_refs(store.loads(job_row, "outcome_json", {}).get("outputs", []))))
+                            if cand_refs:
+                                ph = ",".join("?" for _ in cand_refs)
+                                readable_outputs = [
+                                    r[0] for r in self.conn.execute(
+                                        f"SELECT artifact_ref FROM p0_root_artifact_reads WHERE root_key=? AND artifact_ref IN ({ph})",
+                                        (binding["root_key"], *cand_refs),
+                                    ).fetchall()
+                                ]
+                except Exception:
+                    readable_outputs = []
                 raise ScopeDenied(
                     "Verification receipt artifacts are proof-only; inspect the job's verification summary in the brief or read the job output artifact instead",
-                    details={"field": "ref", "reason": "proof_only_receipt"},
+                    details={
+                        "field": "ref",
+                        "reason": "proof_only_receipt",
+                        "read_with": "proof_only",
+                        "summary_location": "brief.nodes[].verification",
+                        **({"readable_output_refs": readable_outputs} if readable_outputs else {}),
+                    },
                 )
             raise ScopeDenied(
                 "this artifact is not authorized for this task",
@@ -3619,13 +3648,17 @@ class Roots:
     ):
         ref, offset = args.get("ref"), args.get("offset")
         paged_index = False
-        wants_json_view = "view" in args or "json_pointer" in args
-        wants_endpoint = "endpoint_offset" in args or "endpoint_view" in args
+        # Treat blank/empty json_pointer as omitted so callers reading the whole artifact are never tripped by "".
+        norm_args = args
+        if "json_pointer" in args and isinstance(args["json_pointer"], str) and not args["json_pointer"].strip():
+            norm_args = {k: v for k, v in args.items() if k != "json_pointer"}
+        wants_json_view = "view" in norm_args or "json_pointer" in norm_args
+        wants_endpoint = "endpoint_offset" in norm_args or "endpoint_view" in norm_args
         if wants_json_view:
             from . import evidence_delivery, v62_sources
-            extra_keys = args.keys() - ({"ref", "view", "json_pointer", "offset"} if args.get("view") == "index" else {"ref", "view", "json_pointer"})
-            idx_off = args.get("offset", 0)
-            if not v62_sources._read_view_v2(self.conn, self.run_id) or extra_keys or not isinstance(ref, str) or not ref.strip() or ("view" in args and args["view"] != "index") or type(idx_off) is not int or idx_off < 0:
+            extra_keys = norm_args.keys() - ({"ref", "view", "json_pointer", "offset"} if norm_args.get("view") == "index" else {"ref", "view", "json_pointer"})
+            idx_off = norm_args.get("offset", 0)
+            if not v62_sources._read_view_v2(self.conn, self.run_id) or extra_keys or not isinstance(ref, str) or not ref.strip() or ("view" in norm_args and norm_args["view"] != "index") or type(idx_off) is not int or idx_off < 0:
                 bad = sorted(extra_keys)[0] if extra_keys else ("offset" if type(idx_off) is not int or idx_off < 0 else "ref" if not isinstance(ref, str) or not ref.strip() else "view")
                 raise SchemaInvalid("JSON view requires read_view_version='2', nonempty ref, and optional view='index'/json_pointer/offset", details={"field": bad, "reason": "invalid_parameter"})
             allowed = self._artifact_access(binding, ref, metadata=True)
@@ -3633,7 +3666,7 @@ class Roots:
                 doc = ArtifactService(self.conn).read_json(ref)
             except SchemaInvalid as exc:
                 if (exc.details or {}).get("reason") == "artifact_not_json":
-                    field = "view" if "view" in args else "json_pointer"
+                    field = "view" if "view" in norm_args else "json_pointer"
                     raise SchemaInvalid(
                         "This artifact cannot be read as JSON; omit view/json_pointer and read with gx_read_artifact(ref, offset=0)",
                         details={
@@ -3645,7 +3678,11 @@ class Roots:
                         },
                     ) from exc
                 raise
-            result = evidence_delivery.build_json_read_view(doc, ref, allowed["sha256"], view=args.get("view"), pointer=args.get("json_pointer"), budget=8192, offset=idx_off)
+            view_budget = min(24000, contracts.response_limits()["max_response_bytes"])
+            result = evidence_delivery.build_json_read_view(
+                doc, ref, allowed["sha256"], view=norm_args.get("view"), pointer=norm_args.get("json_pointer"),
+                budget=view_budget, offset=idx_off, fallback_missing=True,
+            )
         elif wants_endpoint:
             live_sci = v621_policy.live_science(self.conn, self.run_id)
             if not live_sci:
@@ -3691,7 +3728,7 @@ class Roots:
                 "gx_read_artifact requires a nonempty artifact ref",
                 details={"field": "ref", "reason": "invalid_parameter"},
             )
-        elif args.keys() - {"ref", "offset"}:
+        elif norm_args.keys() - {"ref", "offset"}:
             raise SchemaInvalid(
                 "gx_read_artifact accepts only ref and optional nonnegative byte offset",
                 details={"field": "ref", "reason": "invalid_parameter"},

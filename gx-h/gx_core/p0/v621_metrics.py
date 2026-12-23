@@ -61,6 +61,11 @@ _METRIC_WORD_PREFIXES = frozenset({
 CHAIN_RESIDUE_LOCATOR = re.compile(
     r"(?<![A-Za-z0-9_])(?P<chain>[A-Z]):(?P<start>[0-9]{1,5})(?:[-–](?P<end>[0-9]{1,5}))?(?!\.\d)(?![A-Za-z0-9_])"
 )
+# Compact chain-residue range without colon (e.g. H96-105, H96–105, L24-34) — exempted ONLY when
+# a bound structural_context confirms that exact chain and residue range exist.
+COMPACT_CHAIN_RANGE_LOCATOR = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<chain>[A-Z])(?P<start>[0-9]{1,4})[-–](?P<end>[0-9]{1,4})(?!\.\d)(?![A-Za-z0-9_])"
+)
 NON_METRIC_ID_PATTERNS = (
     # Versioned GX contracts/schemas: gx.target_spec/2, gx.candidate_cohort/2, gx.v62.module_report_bundle.1
     re.compile(r"(?<![A-Za-z0-9_-])gx\.[a-z][a-z0-9_.-]*/[0-9]+(?:\.[0-9]+)*(?!\.\d)(?![A-Za-z0-9_-])"),
@@ -772,7 +777,98 @@ def _chain_locator_valid(structural_context, chain, start, end):
     return _ok(start) and _ok(end)
 
 
-def _strip_non_metric_identifiers(text, *, structural_context=None):
+_DECLARED_ID_KEYS = frozenset({
+    "id", "name", "label", "target", "target_id", "object_id", "subject_id", "sample_id",
+    "catalog_id", "source_id", "tic", "tic_id", "sector", "sectors", "campaign", "quarter",
+    "chain", "chain_id", "clone_id", "variant_id", "candidate_id", "entry_id", "accession",
+})
+_CONCRETE_INT_ID_KEYS = frozenset({
+    "tic", "tic_id", "sector", "sectors", "campaign", "quarter", "clone_id",
+    "variant_id", "candidate_id", "catalog_id", "accession",
+})
+_REL_PATH_LABEL_INT = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{2,16})[_\-\s]?([0-9]{1,12})(?![A-Za-z0-9])")
+
+
+def _declared_object_id_pairs(conn, rid, refs):
+    """Collect strictly non-metric (label, int_str) identifier pairs declared on cited artifacts' own metadata/filenames.
+
+    Never reads metric keys, decimals, or artifacts outside the cited evidence_refs.
+    """
+    if conn is None or not refs:
+        return set()
+    pairs = set()
+
+    def _add_pair(label, raw_val):
+        if not isinstance(label, str):
+            return
+        raw_key = label.strip().lower()
+        lbl = raw_key.removesuffix("_id")
+        if raw_key == "sectors":
+            lbl = "sector"
+        if not lbl or not lbl.isalpha() or len(lbl) < 2 or lbl in _METRIC_WORD_PREFIXES:
+            return
+        if isinstance(raw_val, list):
+            for item in raw_val[:32]:
+                _add_pair(label, item)
+            return
+        if type(raw_val) is int and raw_val >= 0:
+            if raw_key in _CONCRETE_INT_ID_KEYS:
+                pairs.add((lbl, str(raw_val)))
+        elif isinstance(raw_val, str):
+            s = raw_val.strip()
+            if s.isdecimal():
+                if raw_key in _CONCRETE_INT_ID_KEYS:
+                    pairs.add((lbl, s))
+            else:
+                for m in _REL_PATH_LABEL_INT.finditer(s):
+                    tok_lbl, tok_num = m.group(1).lower(), m.group(2)
+                    if tok_lbl not in _METRIC_WORD_PREFIXES:
+                        pairs.add((tok_lbl, tok_num))
+
+    assets = ArtifactService(conn)
+    for ref in dict.fromkeys(r for r in refs if isinstance(r, str) and r):
+        row = conn.execute(
+            "SELECT rel_path, media_type, bytes, provenance_json FROM artifacts WHERE artifact_ref=? AND run_id=?",
+            (ref, rid),
+        ).fetchone()
+        if row is None:
+            continue
+        rel = row["rel_path"] or ""
+        for m in _REL_PATH_LABEL_INT.finditer(rel):
+            tok_lbl, tok_num = m.group(1).lower(), m.group(2)
+            if tok_lbl not in _METRIC_WORD_PREFIXES:
+                pairs.add((tok_lbl, tok_num))
+        if row["provenance_json"]:
+            try:
+                prov = json.loads(row["provenance_json"])
+                if isinstance(prov, dict):
+                    for k, v in prov.items():
+                        if k.lower() in _DECLARED_ID_KEYS:
+                            _add_pair(k, v)
+            except Exception:
+                pass
+        media = parsed_content_type(row["media_type"]).get_content_type()
+        is_json = media == "application/json" or media.endswith("+json") or rel.lower().endswith(".json")
+        if is_json and (row["bytes"] or 0) <= 262_144:
+            try:
+                doc = assets.read_json(ref)
+            except Exception:
+                doc = None
+            nodes = [doc] if isinstance(doc, dict) else (doc[:32] if isinstance(doc, list) else [])
+            for obj in nodes:
+                if not isinstance(obj, dict):
+                    continue
+                for k, v in obj.items():
+                    if k.lower() in _DECLARED_ID_KEYS:
+                        _add_pair(k, v)
+                    elif isinstance(v, dict) and k.lower() in ("metadata", "target", "object", "header", "provenance", "input"):
+                        for sk, sv in v.items():
+                            if sk.lower() in _DECLARED_ID_KEYS:
+                                _add_pair(sk, sv)
+    return pairs
+
+
+def _strip_non_metric_identifiers(text, *, structural_context=None, declared_id_pairs=None):
     """Remove strictly non-metric identifiers (IDs, versions, stages, validated residue locators) without relaxing numeric measurements."""
     prose = text
     for pattern in NON_METRIC_ID_PATTERNS:
@@ -787,6 +883,24 @@ def _strip_non_metric_identifiers(text, *, structural_context=None):
         return " "
 
     prose = CHAIN_RESIDUE_LOCATOR.sub(_chain_locator, prose)
+    if structural_context:
+        def _compact_chain_range(match):
+            chain = match.group("chain")
+            start = int(match.group("start"))
+            end = int(match.group("end"))
+            if _chain_locator_valid(structural_context, chain, start, end):
+                return " "
+            return match.group(0)
+        prose = COMPACT_CHAIN_RANGE_LOCATOR.sub(_compact_chain_range, prose)
+
+    if declared_id_pairs:
+        for lbl, num in declared_id_pairs:
+            # Strip exact declared `<label> <int>` / `<label>-<int>` / `<label>_<int>` unless followed by a unit or decimal.
+            pat = re.compile(
+                r"(?<![A-Za-z0-9_])" + re.escape(lbl) + r"(?:[\s_-]+|#?)" + re.escape(num) + r"(?!\.\d)(?![A-Za-z0-9_])",
+                re.I,
+            )
+            prose = pat.sub(lambda m: m.group(0) if _UNIT_AFTER_ID.match(prose, m.end()) else " ", prose)
 
     def _hyphen_or_underscore_id(match):
         token = match.group(0)
@@ -818,9 +932,9 @@ class _UncitedNumber(SchemaInvalid):
     """Preserve the reason without matching or forwarding a fragment of the author's text."""
 
 
-def _render(text, metrics, methods=(), *, protected=(), used=None, field=None, structural_context=None, policy=None):
+def _render(text, metrics, methods=(), *, protected=(), used=None, field=None, structural_context=None, declared_id_pairs=None, policy=None):
     if isinstance(text, list):
-        return [_render(part, metrics, methods, used=used, structural_context=structural_context, policy=policy) for part in text]
+        return [_render(part, metrics, methods, used=used, structural_context=structural_context, declared_id_pairs=declared_id_pairs, policy=policy) for part in text]
     if not isinstance(text, str):
         raise SchemaInvalid("Quantitative interpretation must be text")
     checked = text
@@ -840,7 +954,7 @@ def _render(text, metrics, methods=(), *, protected=(), used=None, field=None, s
             return match[0]
         return ""
     prose = CALENDAR_YEAR.sub("", IDENTIFIER.sub(identifier, prose))
-    prose = _strip_non_metric_identifiers(prose, structural_context=structural_context)
+    prose = _strip_non_metric_identifiers(prose, structural_context=structural_context, declared_id_pairs=declared_id_pairs)
     for metric in metrics:
         for key, value in metric.get("scope", {}).items():
             if isinstance(value, (str, int)) and str(value).isdecimal():
@@ -987,6 +1101,8 @@ def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=N
     methods = _method_identifiers(conn, run_id) if any("@" in field for field in text_fields.values()) else ()
     # Whole phrases can be independently established by the claim owner's source and scope checks.
     trusted = allowed_context or {}
+    structural_context = _build_structural_context(conn, run_id, evidence_refs) if evidence_refs else None
+    declared_id_pairs = _declared_object_id_pairs(conn, run_id, evidence_refs) if evidence_refs else set()
     # One render pass. Never return partially validated fields or publish a partial claim.
     failures = []
     result = {}
@@ -1008,7 +1124,12 @@ def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=N
                     # still resolve their own source, value, unit and scope.
                     result[key] = _substitute_tags(value, metrics, used=used, policy=policy)
                 else:
-                    result[key] = _render(value, metrics, methods, used=used, policy=policy)
+                    result[key] = _render(
+                        value, metrics, methods, used=used,
+                        structural_context=structural_context,
+                        declared_id_pairs=declared_id_pairs,
+                        policy=policy,
+                    )
         except SchemaInvalid as exc:
             reason = "claim_number" if isinstance(exc, _UncitedNumber) else (
                 "claim_metric" if "{{metric:" in value else "claim_criterion")

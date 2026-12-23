@@ -282,8 +282,10 @@ def module_instructions(brief, *, native_v2_available=None, pool_id=None, seat_c
     else:
         instructions.append("Use gx_submit_module_report to deliver this assignment to the Run Lead. Choose COMPLETE "
                             "when the requested work is complete, including a supported negative finding, or PARTIAL "
-                            "when work is incomplete. Cite exact source references, preserve contrary observations, "
-                            "and give gaps and next steps. Only the Run Lead closes the Run.")
+                            "when work is incomplete. Cite exact source references in findings/notes/metric_refs "
+                            "(artifact_refs may be [] unless adding extra standalone deliverables — GX unions cited "
+                            "sources automatically), preserve contrary observations, and give gaps and next steps. "
+                            "Only the Run Lead closes the Run.")
     from . import v621_policy
     if brief.get("evidence_policy") == v621_policy.VERSION:
         if "gx_decide_revision" in tools:
@@ -371,7 +373,7 @@ def query_tool(brief):
     if brief.get("scope") == "run" and brief.get("pi_quantity_scope"):
         from . import pi_quantities
         spec["inputSchema"]["properties"]["pi_quantities"] = pi_quantities.FIELD
-        spec["description"] += " In your opening overview declare each explicit PI count from the Goal; omission records no count declared by the Lead."
+        spec["description"] += " Optional: bind explicit PI counts in pi_quantities; omitting it leaves read-only catalog search unaffected."
     from . import catalog_taxonomy, harness_policy as _hp
     has_discovery = bool(
         brief.get("catalog_discovery")
@@ -529,8 +531,8 @@ def open_tool(brief):
     if brief.get("explicit_module_calls"):
         fields["sub_budget"] = {**fields["sub_budget"], "properties": {
             "api_calls": {"type": "integer", "minimum": 0, "description":
-                "Native researcher turns; explicit 0 hands back with no turn (deterministic Jobs run via add_node)."}},
-            "description": "Explicit api_calls ceiling for this module."}
+                "Optional native turn cap; omit to inherit parent headroom, or set 0 for no researcher turn."}},
+            "description": "Optional hard caps (omit sub_budget or omitted keys to auto-allocate from parent headroom; explicit 0 prohibits usage)."}
     if brief.get("ad_hoc_delegation"):
         fields["module_id"] = {**fields["module_id"], "description":
             "Installed module_id, or 'ad_hoc' (version 1) for custom."}

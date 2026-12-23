@@ -139,3 +139,17 @@ class ReceiptTests(unittest.TestCase):
         self.compare((None, *case[1:]), "unknown")
         case[0].pop("schema")
         self.compare(case, "unknown")
+
+    def test_current_pinned_codex_version_accepted_and_unverified_rejected(self):
+        import sys
+        from pathlib import Path
+        gx_h = str(Path(__file__).resolve().parents[1] / "gx-h")
+        if gx_h not in sys.path:
+            sys.path.insert(0, gx_h)
+        from gx_core.hostobs import codex_pin
+        pinned = f"codex-cli {codex_pin.VERSION}"
+        case = fixture()
+        case[0]["codex"] = pinned
+        self.assertEqual(compare_receipts(*case, codex=pinned)["status"], "pass")
+        case[0]["codex"] = "codex-cli 0.999.0"
+        self.assertEqual(compare_receipts(*case, codex="codex-cli 0.999.0")["status"], "fail")

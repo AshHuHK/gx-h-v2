@@ -16,7 +16,7 @@ def _verify_error_info_partition(folder):
     for branch in info.get("anyOf", ()):
         if branch.get("type") == "string" and isinstance(branch.get("enum"), list):
             schema_strings.update(branch["enum"])
-    buckets = (activity.PROVIDER_QUOTA_ERRORS, activity.PROVIDER_CAPACITY_ERRORS, activity.NON_CAPACITY_ERRORS)
+    buckets = (activity.PROVIDER_QUOTA_ERRORS, activity.MODEL_CAPACITY_ERRORS, activity.NON_CAPACITY_ERRORS)
     if sum(len(b) for b in buckets) != len(set().union(*buckets)):
         raise ValueError("activity.py CodexErrorInfo classification buckets overlap")
     classified = set().union(*buckets)

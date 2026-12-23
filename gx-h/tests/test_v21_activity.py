@@ -283,16 +283,16 @@ class ActiveRoot(unittest.TestCase):
         for branch in info.get("anyOf", ()):
             if branch.get("type") == "string" and isinstance(branch.get("enum"), list):
                 schema_strings.update(branch["enum"])
-        buckets = (activity.PROVIDER_QUOTA_ERRORS, activity.PROVIDER_CAPACITY_ERRORS, activity.NON_CAPACITY_ERRORS)
+        buckets = (activity.PROVIDER_QUOTA_ERRORS, activity.MODEL_CAPACITY_ERRORS, activity.NON_CAPACITY_ERRORS)
         self.assertEqual(sum(len(b) for b in buckets), len(set().union(*buckets)))
         self.assertEqual(set().union(*buckets), schema_strings)
-        for code in ("gatewaySpendLimitExceeded", "sessionBudgetExceeded", "apiKeySpendLimitExceeded",
+        for code in ("gatewaySpendLimitExceeded", "apiKeySpendLimitExceeded",
                      "projectSpendLimitExceeded", "organizationSpendLimitExceeded",
                      "rateLimitExceeded", "usageLimitExceeded",
                      "flexUnavailable", "serverOverloaded", "policyCapacityUnavailable"):
             self.assertTrue(activity.rate_refusal({"codexErrorInfo": code}), code)
-        for code in ("cyberPolicy", "bioPolicy", "misalignmentPolicyViolation", "tooManyDenials",
-                     "unauthorized", "badRequest", "contextWindowExceeded", "modelNotFound",
+        for code in ("sessionBudgetExceeded", "cyberPolicy", "bioPolicy", "misalignmentPolicyViolation",
+                     "tooManyDenials", "unauthorized", "badRequest", "contextWindowExceeded", "modelNotFound",
                      "other", "inferenceHookDenied", "unknownFutureVariant"):
             self.assertFalse(activity.rate_refusal({"codexErrorInfo": code}), code)
         # Explicit turn/start refusal on gatewaySpendLimitExceeded releases hold and backs off provider
@@ -316,3 +316,106 @@ class ActiveRoot(unittest.TestCase):
         item.update(status="failed", error={"codexErrorInfo": "gatewaySpendLimitExceeded"})
         self.emit("turn/completed", threadId=f.thread, turn=item)
         self.assertTrue(waits.deferred_turn(f.db, f.binding["root_key"], turn))
+
+    def test_cross_run_and_cross_model_backoff_scoping(self):
+        f = self.f
+        sibling = records.create_run(f.db, objective="independent run B", project_ref="test", actor="test")
+        model_a = f.binding["model"] or "model-a"
+        model_b = "other-model-b" if model_a != "other-model-b" else "other-model-c"
+        binding_b_other = {**f.binding, "run_id": sibling, "thread_id": "thread-b-other", "model": model_b}
+        binding_b_same = {**f.binding, "run_id": sibling, "thread_id": "thread-b-same", "model": model_a}
+        other_provider = {**binding_b_other, "provider": "other-provider"}
+
+        # 1) End-to-end turn/start refusal on model capacity (serverOverloaded) through root_delivery.py:
+        #    releases A's held reservation, scopes backoff to model_a, lets Run B (model_b, same provider) proceed!
+        request = f.roots._request
+        def overloaded_start(method, params):
+            if method == "turn/start":
+                raise AppServerResponseError(ReceivedMessage(1, {"id": 1, "error": {"code": -32000,
+                        "message": "overloaded", "data": {"codexErrorInfo": "serverOverloaded"}}}))
+            return request(method, params)
+        f.roots._request = overloaded_start
+        with self.assertRaises(HoldActive) as denied:
+            f.roots.dispatch(f.task)
+        self.assertEqual(denied.exception.details["reason"], "provider_backoff")
+        self.assertEqual(budgets.state(f.db, f.budget)["reserved"], {})
+        row = f.db.execute("SELECT model FROM p0_provider_limits WHERE source='turn/start'").fetchone()
+        self.assertEqual(row["model"], model_a)
+        activity.require_provider_capacity(f.db, binding_b_other, "b-other-e2e-overloaded-start")
+        with self.assertRaises(HoldActive):
+            activity.require_provider_capacity(f.db, binding_b_same, "b-same-e2e-overloaded-start")
+
+        # 2) Start an acknowledged turn on A after clearing backoff, then test terminal_backoff scoping
+        f.roots._request = request
+        f.db.execute("DELETE FROM p0_provider_limits")
+        turn = self.start()
+        item = f.peer.turns[0]
+
+        # 2a) sessionBudgetExceeded is thread-local: terminal failure writes no backoff and never blocks Run B
+        item.update(status="failed", error={"codexErrorInfo": "sessionBudgetExceeded"})
+        self.assertFalse(activity.terminal_backoff(f.db, f.binding, item))
+        self.assertEqual(f.db.execute("SELECT count(*) FROM p0_provider_limits").fetchone()[0], 0)
+        self.assertFalse(waits.deferred_turn(f.db, f.binding["root_key"], turn))
+        activity.require_provider_capacity(f.db, binding_b_other, "b-after-term-session-budget")
+        activity.require_provider_capacity(f.db, binding_b_same, "b-same-after-term-session-budget")
+
+        # 2b) Model capacity errors (serverOverloaded, flexUnavailable, policyCapacityUnavailable)
+        #     scope to model_a so Run B on model_b (same provider!) proceeds immediately on both start & terminal
+        for code in ("serverOverloaded", "flexUnavailable", "policyCapacityUnavailable"):
+            with self.subTest(model_capacity=code):
+                f.db.execute("DELETE FROM p0_provider_limits")
+                err = {"codexErrorInfo": code}
+                with store.transaction(f.db):
+                    activity.rejected_start(f.db, f.binding, f"ev-{code}", error=err)
+                row = f.db.execute("SELECT model FROM p0_provider_limits WHERE source='turn/start'").fetchone()
+                self.assertEqual(row["model"], model_a)
+                activity.require_provider_capacity(f.db, binding_b_other, f"b-other-start-{code}")
+                with self.assertRaises(HoldActive):
+                    activity.require_provider_capacity(f.db, binding_b_same, f"b-same-start-{code}")
+
+                f.db.execute("DELETE FROM p0_provider_limits")
+                item.update(status="failed", error=err)
+                self.assertTrue(activity.terminal_backoff(f.db, f.binding, item))
+                row = f.db.execute("SELECT model FROM p0_provider_limits WHERE source='turn/completed'").fetchone()
+                self.assertEqual(row["model"], model_a)
+                activity.require_provider_capacity(f.db, binding_b_other, f"b-other-term-{code}")
+                with self.assertRaises(HoldActive):
+                    activity.require_provider_capacity(f.db, binding_b_same, f"b-same-term-{code}")
+
+                # Even if a binding lacks model, model-capacity errors must not write model=NULL global cooldown
+                f.db.execute("DELETE FROM p0_provider_limits")
+                with store.transaction(f.db):
+                    activity.rejected_start(f.db, {**f.binding, "model": None}, f"ev-nomodel-{code}", error=err)
+                row = f.db.execute("SELECT model FROM p0_provider_limits WHERE source='turn/start'").fetchone()
+                self.assertIsNotNone(row["model"])
+                activity.require_provider_capacity(f.db, binding_b_other, f"b-other-nomodel-{code}")
+
+        # 2c) Shared provider spend/quota limits (gatewaySpendLimitExceeded / usageLimitExceeded) still pause provider
+        for code in ("gatewaySpendLimitExceeded", "usageLimitExceeded"):
+            with self.subTest(provider_quota=code):
+                f.db.execute("DELETE FROM p0_provider_limits")
+                item.update(status="failed", error={"codexErrorInfo": code})
+                self.assertTrue(activity.terminal_backoff(f.db, f.binding, item))
+                row = f.db.execute("SELECT model FROM p0_provider_limits WHERE source='turn/completed'").fetchone()
+                self.assertIsNone(row["model"])
+                with self.assertRaises(HoldActive):
+                    activity.require_provider_capacity(f.db, binding_b_other, f"b-blocked-{code}")
+                activity.require_provider_capacity(f.db, other_provider, f"other-prov-{code}")
+
+    def test_session_budget_start_refusal_does_not_block_sibling_run(self):
+        f = self.f
+        sibling = records.create_run(f.db, objective="independent run B", project_ref="test", actor="test")
+        binding_b_same = {**f.binding, "run_id": sibling, "thread_id": "thread-b-same"}
+        binding_b_other = {**binding_b_same, "thread_id": "thread-b-other", "model": "other-model-b"}
+        request = f.roots._request
+        def session_budget_err(method, params):
+            if method == "turn/start":
+                raise AppServerResponseError(ReceivedMessage(1, {"id": 1, "error": {"code": -32000,
+                        "message": "budget reached", "data": {"codexErrorInfo": "sessionBudgetExceeded"}}}))
+            return request(method, params)
+        f.roots._request = session_budget_err
+        with self.assertRaises(AppServerResponseError):
+            f.roots.dispatch(f.task)
+        self.assertEqual(f.db.execute("SELECT count(*) FROM p0_provider_limits").fetchone()[0], 0)
+        activity.require_provider_capacity(f.db, binding_b_other, "b-other-after-start-session-budget")
+        activity.require_provider_capacity(f.db, binding_b_same, "b-same-after-start-session-budget")

@@ -143,21 +143,24 @@ def refresh_blocked_account(roots, refusal):
 
 # Exhaustively verified against generated/codex-schema/v2/ErrorNotification.json
 # by scripts/render_codex_pin.py:verify_protocol().
+# Matches upstream CodexErrorInfo::is_usage_limit() + rateLimitExceeded (shared provider/account scope).
 PROVIDER_QUOTA_ERRORS = frozenset((
     "rateLimitExceeded",
     "usageLimitExceeded",
-    "sessionBudgetExceeded",
     "apiKeySpendLimitExceeded",
     "projectSpendLimitExceeded",
     "organizationSpendLimitExceeded",
     "gatewaySpendLimitExceeded",
 ))
-PROVIDER_CAPACITY_ERRORS = frozenset((
+# Model/tier capacity pressure; scoped to the failing binding's model so unrelated models proceed.
+MODEL_CAPACITY_ERRORS = frozenset((
     "flexUnavailable",
     "serverOverloaded",
     "policyCapacityUnavailable",
 ))
+# Thread-local, policy, auth, or request errors; never trigger provider-wide backoff.
 NON_CAPACITY_ERRORS = frozenset((
+    "sessionBudgetExceeded",
     "contextWindowExceeded",
     "modelNotFound",
     "cyberPolicy",
@@ -172,7 +175,15 @@ NON_CAPACITY_ERRORS = frozenset((
     "other",
     "inferenceHookDenied",
 ))
-PROVIDER_REFUSAL_ERRORS = PROVIDER_QUOTA_ERRORS | PROVIDER_CAPACITY_ERRORS
+PROVIDER_REFUSAL_ERRORS = PROVIDER_QUOTA_ERRORS | MODEL_CAPACITY_ERRORS
+
+
+def _backoff_model(binding, error):
+    info = (error or {}).get("codexErrorInfo") if isinstance(error, dict) else None
+    if isinstance(info, str) and info in MODEL_CAPACITY_ERRORS:
+        model = (binding or {}).get("model")
+        return model if isinstance(model, str) and model.strip() else ""
+    return None
 
 
 def rate_refusal(error):
@@ -224,17 +235,25 @@ def terminal_backoff(conn, binding, turn):
         # An official terminal may arrive while the original start RPC is awaiting
         # its ACK. A recovered receipt/replayed notification cannot slide the deadline.
         if not prior:
-            _save(conn, provider, bucket, {"blocked_until":clock.now().timestamp() + _retry_seconds()}, "turn/completed")
+            facts = {"blocked_until": clock.now().timestamp() + _retry_seconds()}
+            model = _backoff_model(binding, turn.get("error"))
+            if model is not None:
+                facts["model"] = model
+            _save(conn, provider, bucket, facts, "turn/completed")
             if binding.get("task_id"):
                 waits.begin_delivery(conn, binding["thread_id"], "resume:" + turn["id"], "provider_backoff")
     return True
 
 
-def rejected_start(conn, binding, event_id):
+def rejected_start(conn, binding, event_id, error=None):
     """Persist an explicit provider refusal in the transaction releasing the unsent turn."""
     provider = _provider(conn, binding)
     retry_at = clock.now().timestamp() + _retry_seconds()
-    _save(conn, provider, "start:" + binding["run_id"] + ":" + event_id, {"blocked_until":retry_at}, "turn/start")
+    facts = {"blocked_until": retry_at}
+    model = _backoff_model(binding, error)
+    if model is not None:
+        facts["model"] = model
+    _save(conn, provider, "start:" + binding["run_id"] + ":" + event_id, facts, "turn/start")
     if binding.get("task_id"):
         waits.begin_delivery(conn, binding["thread_id"], event_id, "provider_backoff")
     return HoldActive("Codex refused the new turn until provider capacity is available", details={

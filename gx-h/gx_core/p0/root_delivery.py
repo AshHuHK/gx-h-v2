@@ -1694,7 +1694,7 @@ class RootDelivery:
                         if latest["state"] == "acknowledged":
                             return self._receipt(latest)
                         self._refused(event_id)
-                        denied = activity.rejected_start(self.conn, self.roots._binding(thread_id), event_id)
+                        denied = activity.rejected_start(self.conn, self.roots._binding(thread_id), event_id, error=exc.data)
                     raise denied from exc
                 if method == "turn/steer" and _idle_refusal(exc, "steer"):
                     # The protocol explicitly refused this input. The next iteration samples the live turn again.

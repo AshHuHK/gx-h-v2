@@ -9,8 +9,15 @@ from collections import Counter, defaultdict
 from datetime import datetime
 import json
 from pathlib import Path
+import sys
 
+_GX_H = Path(__file__).resolve().parents[1] / "gx-h"
+if str(_GX_H) not in sys.path:
+    sys.path.insert(0, str(_GX_H))
+from gx_core.hostobs import codex_pin
 from e2e_audit import GRID_RECEIPTS, check_native_charges
+
+ACCEPTED_CODEX = frozenset(("codex-cli 0.177.3", f"codex-cli {codex_pin.VERSION}"))
 
 
 def _group(rows, *keys):
@@ -59,7 +66,7 @@ def compare_receipts(meter, requests, before, fault, *, codex):
 def _compare(meter, requests, before, fault, codex, result, issues):
     if (not isinstance(meter["run_id"], str) or not meter["run_id"].strip()
             or meter["run_id"] != before["run_id"] or meter["codex"] != codex
-            or codex != "codex-cli 0.177.3"):
+            or codex not in ACCEPTED_CODEX):
         issues["snapshot_scope"] += 1
     turns = meter["turns"]
     report = meter["cost_report"]

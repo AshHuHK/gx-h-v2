@@ -272,3 +272,47 @@ class ActiveRoot(unittest.TestCase):
         self.assertTrue(set(activity.OPT_OUT) <= notifications)
         self.assertTrue(required <= notifications)
         self.assertTrue(required.isdisjoint(activity.OPT_OUT))
+
+    def test_codex_error_info_variants_partitioned_and_gateway_spend_limit_triggers_backoff(self):
+        assets = Path(__file__).resolve().parents[2] / "release-assets"
+        archive = assets / json.loads((assets / "lock.json").read_text())["experimental_schema"]["file"]
+        with tarfile.open(archive) as source:
+            err_schema = json.load(source.extractfile("./v2/ErrorNotification.json"))
+        info = err_schema["definitions"]["CodexErrorInfo"]
+        schema_strings = set()
+        for branch in info.get("anyOf", ()):
+            if branch.get("type") == "string" and isinstance(branch.get("enum"), list):
+                schema_strings.update(branch["enum"])
+        buckets = (activity.PROVIDER_QUOTA_ERRORS, activity.PROVIDER_CAPACITY_ERRORS, activity.NON_CAPACITY_ERRORS)
+        self.assertEqual(sum(len(b) for b in buckets), len(set().union(*buckets)))
+        self.assertEqual(set().union(*buckets), schema_strings)
+        for code in ("gatewaySpendLimitExceeded", "sessionBudgetExceeded", "apiKeySpendLimitExceeded",
+                     "projectSpendLimitExceeded", "organizationSpendLimitExceeded",
+                     "rateLimitExceeded", "usageLimitExceeded",
+                     "flexUnavailable", "serverOverloaded", "policyCapacityUnavailable"):
+            self.assertTrue(activity.rate_refusal({"codexErrorInfo": code}), code)
+        for code in ("cyberPolicy", "bioPolicy", "misalignmentPolicyViolation", "tooManyDenials",
+                     "unauthorized", "badRequest", "contextWindowExceeded", "modelNotFound",
+                     "other", "inferenceHookDenied", "unknownFutureVariant"):
+            self.assertFalse(activity.rate_refusal({"codexErrorInfo": code}), code)
+        # Explicit turn/start refusal on gatewaySpendLimitExceeded releases hold and backs off provider
+        f = self.f
+        request = f.roots._request
+        def gw_limited(method, params):
+            if method == "turn/start":
+                raise AppServerResponseError(ReceivedMessage(1, {"id": 1, "error": {"code": -32000,
+                        "message": "gateway spend limit", "data": {"codexErrorInfo": "gatewaySpendLimitExceeded"}}}))
+            return request(method, params)
+        f.roots._request = gw_limited
+        with self.assertRaises(HoldActive) as denied:
+            f.roots.dispatch(f.task)
+        self.assertEqual(denied.exception.details["reason"], "provider_backoff")
+        self.assertEqual(budgets.state(f.db, f.budget)["reserved"], {})
+        # Terminal turn/completed failure on gatewaySpendLimitExceeded also triggers provider backoff
+        f.roots._request = request
+        clock.advance(self.duration + 1)
+        turn = self.start()
+        item = f.peer.turns[0]
+        item.update(status="failed", error={"codexErrorInfo": "gatewaySpendLimitExceeded"})
+        self.emit("turn/completed", threadId=f.thread, turn=item)
+        self.assertTrue(waits.deferred_turn(f.db, f.binding["root_key"], turn))

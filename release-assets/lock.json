@@ -1,32 +1,32 @@
 {
-  "codex_version": "0.177.3",
+  "codex_version": "0.180.0",
   "source": {
-    "file": "codex-rust-v0.177.3.tar.gz",
-    "sha256": "96b254617aa6539da2a5d60d0d493338787e5932a7bcea3facf4201cb7c119e9",
+    "file": "codex-rust-v0.180.0.tar.gz",
+    "sha256": "2a608f9baec29be42806bac7a8df6872692966a886d641056b29db98b4619ed0",
     "upstream": "https://github.com/openai/codex.git",
-    "tag": "rust-v0.177.3",
-    "tag_object": "2fa942ab837a7506bdaba759072956717f496a9d",
-    "commit": "58a34cdec07973026e933ce8ee6d436df11d22b9",
-    "tree": "6d2ef2fbbd4b3e2f6b1e9281e1e2dc0a0447afd3",
+    "tag": "rust-v0.180.0",
+    "tag_object": "3faccb326e929ab5f813ba00237b1b598b3fc618",
+    "commit": "cc8ab2ea5654c15673ca3095fee461c88429a0c3",
+    "tree": "50f6bb9acd1de7aaf1275b376b4755e9282883d3",
     "model_catalog": "codex-rs/models-manager/models.json",
     "model_catalog_sha256": "46a084eb29fd60c0c70794695f30cf0a427f02622e5c5888001bd010de64d8cb",
     "license_sha256": "d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc",
     "notice_sha256": "9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915"
   },
   "experimental_schema": {
-    "file": "codex-schema-v0.177.3-experimental.tar.gz",
-    "sha256": "1874c99c4976357da4b125263248c9f286dd0098c00d4dce90eb71ece7d99633",
-    "manifest": "release-assets/codex-schema-v0.177.3.sha256",
-    "manifest_sha256": "6e1174bf194a53c63c3fb36c002f8678cb8399f56067a5b7d416af10bb1ea3cb",
-    "files": 1493
+    "file": "codex-schema-v0.180.0-experimental.tar.gz",
+    "sha256": "08131602b429061144c330bdca08797f6350d23213d314e24a543c73448e6059",
+    "manifest": "release-assets/codex-schema-v0.180.0.sha256",
+    "manifest_sha256": "78712150f7e3a22ad6eda6221af5bc50f05573241c063e435018dd40af850fe6",
+    "files": 1541
   },
   "linux_x64": {
-    "file": "codex-0.177.3-linux-x64.tgz",
-    "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.177.3-linux-x64.tgz",
-    "integrity": "sha512-l6avzBA53njl5CfebGNa2PN/sYb7QrNMgb598P9SRgpGmemNGVrt3IeW8Ov4ZCsZdMzkoZvl897mBzR+RjzRmg==",
-    "sha256": "1f073be2c74e5e2377e7e0590ba428b1638f38e22939bc1796f8d9040187c008",
+    "file": "codex-0.180.0-linux-x64.tgz",
+    "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.180.0-linux-x64.tgz",
+    "integrity": "sha512-J4NDVus5omTCK+onN+a8KFUcXmP2ddc3FB/FPikrGQfIU5eJyMZ/5gu5bvp49+9pbbvx2YwO6VDMqmT+arcyQg==",
+    "sha256": "237ce4730665925c4d49d870daf3a26605a24fdc60987abc939c47085ab44571",
     "binary": "vendor/x86_64-unknown-linux-musl/bin/codex",
-    "binary_sha256": "09896056e5ecc23fa753f5bc300cdde6bf0226f5d09aa2fe9f3e7271bfc72d5e"
+    "binary_sha256": "046cfe6da4cb02263537141873d63f8a7b457062aabc4a47d99a08c37ccec51b"
   },
   "cordis_lock": "gx-h/runtime/plugin-host/package-lock.json",
   "deterministic_test_runtime": {

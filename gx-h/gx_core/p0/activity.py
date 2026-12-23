@@ -141,10 +141,44 @@ def refresh_blocked_account(roots, refusal):
             account_update(conn, provider, {**snapshot, "limitId":bucket}, source=ACCOUNT_READ)
 
 
+# Exhaustively verified against generated/codex-schema/v2/ErrorNotification.json
+# by scripts/render_codex_pin.py:verify_protocol().
+PROVIDER_QUOTA_ERRORS = frozenset((
+    "rateLimitExceeded",
+    "usageLimitExceeded",
+    "sessionBudgetExceeded",
+    "apiKeySpendLimitExceeded",
+    "projectSpendLimitExceeded",
+    "organizationSpendLimitExceeded",
+    "gatewaySpendLimitExceeded",
+))
+PROVIDER_CAPACITY_ERRORS = frozenset((
+    "flexUnavailable",
+    "serverOverloaded",
+    "policyCapacityUnavailable",
+))
+NON_CAPACITY_ERRORS = frozenset((
+    "contextWindowExceeded",
+    "modelNotFound",
+    "cyberPolicy",
+    "bioPolicy",
+    "misalignmentPolicyViolation",
+    "tooManyDenials",
+    "internalServerError",
+    "unauthorized",
+    "badRequest",
+    "threadRollbackFailed",
+    "sandboxError",
+    "other",
+    "inferenceHookDenied",
+))
+PROVIDER_REFUSAL_ERRORS = PROVIDER_QUOTA_ERRORS | PROVIDER_CAPACITY_ERRORS
+
+
 def rate_refusal(error):
     info = (error or {}).get("codexErrorInfo") if isinstance(error, dict) else None
     if isinstance(info, str):
-        return info in ("rateLimitExceeded", "usageLimitExceeded")
+        return info in PROVIDER_REFUSAL_ERRORS
     return isinstance(info, dict) and any(isinstance(detail, dict) and detail.get("httpStatusCode") == 429
                                           for detail in info.values())
 

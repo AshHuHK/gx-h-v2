@@ -1,9 +1,30 @@
 """Derive the small, relocatable host pin from a verified release lock, offline."""
 import argparse
 import json
+import sys
 from release_assets import ROOT, LOCK, checked, verify_schema
 
 TARGET = ROOT / "gx-h/gx_core/hostobs/codex_pin.py"
+
+
+def _verify_error_info_partition(folder):
+    if str(ROOT / "gx-h") not in sys.path:
+        sys.path.insert(0, str(ROOT / "gx-h"))
+    from gx_core.p0 import activity
+    info = json.loads((folder / "v2/ErrorNotification.json").read_bytes())["definitions"]["CodexErrorInfo"]
+    schema_strings = set()
+    for branch in info.get("anyOf", ()):
+        if branch.get("type") == "string" and isinstance(branch.get("enum"), list):
+            schema_strings.update(branch["enum"])
+    buckets = (activity.PROVIDER_QUOTA_ERRORS, activity.PROVIDER_CAPACITY_ERRORS, activity.NON_CAPACITY_ERRORS)
+    if sum(len(b) for b in buckets) != len(set().union(*buckets)):
+        raise ValueError("activity.py CodexErrorInfo classification buckets overlap")
+    classified = set().union(*buckets)
+    unclassified = sorted(schema_strings - classified)
+    stale = sorted(classified - schema_strings)
+    if unclassified or stale:
+        raise ValueError(f"CodexErrorInfo partition drift: unclassified={unclassified}, stale={stale}")
+    return len(schema_strings)
 
 
 def verify_protocol(schema):
@@ -38,8 +59,10 @@ def verify_protocol(schema):
     for name in ("ThreadStartResponse", "ThreadResumeResponse"):
         require(name, {"modelProvider", "model", "thread", "approvalPolicy", "sandbox", "reasoningEffort"},
                 load("v2/" + name)["properties"])
+    error_variants = _verify_error_info_partition(folder)
     print(json.dumps({"version": LOCK["codex_version"], "files": schema["files"],
                       "resume_fields": sorted(set(resume) & {"environments", "dynamicTools", "excludeTurns"}),
+                      "codex_error_info_variants": error_variants,
                       "required_shape": "ok"}))
 
 

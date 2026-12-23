@@ -1714,12 +1714,12 @@ def branch_limits_auto_pooled(
         return True
     for op in open_ops:
         b_name = op.get("branch")
-        candidates = {b_name}
-        if isinstance(b_name, str) and b_name.strip() and not b_name.startswith("local:"):
-            stripped = b_name.strip()
-            candidates.add("local:" + stripped)
-            candidates.add("local:" + re.sub(r"\s+", "_", stripped))
-        if (candidates & local_names) or b_name == branch_id:
+        resolved_name = (
+            "local:" + re.sub(r"\s+", "_", b_name.strip())
+            if isinstance(b_name, str) and b_name.strip() and not b_name.startswith("local:")
+            else b_name
+        )
+        if resolved_name in local_names or b_name == branch_id:
             return "budget_limits" not in op
     unnamed = [op for op in open_ops if "branch" not in op]
     if len(unnamed) == 1:

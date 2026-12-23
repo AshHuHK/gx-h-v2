@@ -505,7 +505,8 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
                 if b_in_scope:
                     in_scope_rows.append(node_row)
             if in_scope_rows:
-                terminal_states = ("SUCCEEDED", "REUSED", "FAILED", "CANCELLED")
+                from . import v6_jobs
+                terminal_states = v6_jobs.NODE_TERMINAL
                 active_rows = [
                     r for r in in_scope_rows
                     if r["status"] not in terminal_states and r["node_id"] in subjects

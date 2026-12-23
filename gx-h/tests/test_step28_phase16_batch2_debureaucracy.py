@@ -417,6 +417,88 @@ class Batch2FormBudgetAndTriageTests(unittest.TestCase):
         self.assertNotIn("dropped_satisfied_watches", rec)
         self.assertIn({"event": "job_settled", "subject_ref": n2}, rec["reconsider_when"])
 
+        # Codex R03 #2: shared Job where n1=SUCCEEDED and n2 is BLOCKED or SKIPPED_UPSTREAM_EMPTY
+        # (both in v6_jobs.NODE_TERMINAL) MUST drop as already_settled with default wake fallback!
+        for term_state in ("BLOCKED", "SKIPPED_UPSTREAM_EMPTY"):
+            with self.subTest(terminal_sibling=term_state):
+                with store.transaction(conn):
+                    conn.execute("UPDATE v6_nodes SET status='SUCCEEDED' WHERE node_id=?", (n1,))
+                    conn.execute("UPDATE v6_nodes SET status=? WHERE node_id=?", (term_state, n2))
+                    store.append_event(
+                        conn,
+                        run_id=rid,
+                        kind="v6.observation.added",
+                        actor="gx",
+                        subject_kind="source",
+                        subject_id=f"obs_wake_{term_state}",
+                        payload={"source": f"obs_wake_{term_state}", "artifact_ref": study.materials[0], "scope": "run"},
+                    )
+                actor = study.next_actor("run")
+                rec_term = study.call(
+                    actor,
+                    v6_native.DECIDE,
+                    {
+                        "decision": {
+                            "rationale": f"Wait on shared job with {term_state} sibling.",
+                            "ops": [],
+                            "reconsider_when": [{"event": "job_settled", "subject_ref": "gxj_shared_1"}],
+                        }
+                    },
+                    f"watch-shared-{term_state}",
+                )
+                self.assertEqual(rec_term["task_status"], "ACCEPTED")
+                self.assertEqual(len(rec_term["dropped_satisfied_watches"]), 1)
+                self.assertEqual(rec_term["dropped_satisfied_watches"][0]["reason"], "already_settled")
+                self.assertEqual(
+                    rec_term["reconsider_when"],
+                    [
+                        {"event": "evidence_added", "subject_ref": "run"},
+                        {"event": "budget_changed", "subject_ref": "run"},
+                    ],
+                )
+
+    def test_bare_whitespace_branch_and_explicit_local_branch_order_independent(self):
+        """Codex Final R03 #1 regression: `branch='a b'` (normalizes to `local:a_b`) and
+        `branch='local:a b'` (stays `local:a b` with explicit `job_submissions=1`) MUST be
+        order-independent: explicit branch keeps promise 1 and rejects 2 in BOTH orders."""
+        for order_name, ops in (
+            (
+                "bare_first",
+                [
+                    {"op": "open_branch", "branch": "a b"},
+                    {"op": "open_branch", "branch": "local:a b", "budget_limits": {"job_submissions": 1}},
+                ],
+            ),
+            (
+                "explicit_first",
+                [
+                    {"op": "open_branch", "branch": "local:a b", "budget_limits": {"job_submissions": 1}},
+                    {"op": "open_branch", "branch": "a b"},
+                ],
+            ),
+        ):
+            with self.subTest(order=order_name):
+                study = w2._open_wave25_study(self)
+                conn, rid = study.conn, study.run_id
+                rec = study.call(
+                    study.lead,
+                    v6_native.DECIDE,
+                    {"decision": {"rationale": f"Order test {order_name}.", "ops": ops}},
+                    f"order-{order_name}",
+                )
+                self.assertEqual(rec["task_status"], "ACCEPTED")
+                b_bare = rec["aliases"]["local:a_b"]
+                b_explicit = rec["aliases"]["local:a b"]
+                self.assertNotEqual(b_bare, b_explicit)
+                spec_bare = json.loads(conn.execute("SELECT spec_json FROM v6_branches WHERE branch_id=?", (b_bare,)).fetchone()[0])
+                spec_explicit = json.loads(conn.execute("SELECT spec_json FROM v6_branches WHERE branch_id=?", (b_explicit,)).fetchone()[0])
+                self.assertTrue(v6_jobs.branch_limits_auto_pooled(conn, rid, b_bare, spec_bare))
+                self.assertFalse(v6_jobs.branch_limits_auto_pooled(conn, rid, b_explicit, spec_explicit))
+                self.assertEqual(dict(v62_budget._branch_promises(conn, rid)), {"job_submissions": 1})
+                node_stub = {"run_id": rid, "branch_id": b_explicit, "branch_spec": json.dumps(spec_explicit)}
+                with self.assertRaises(BudgetExceeded):
+                    v6_jobs._branch_room(conn, node_stub, {"job_submissions": 2})
+
     def test_refusal_tracker_zero_auto_spawn_and_cleared_on_same_op_commit(self):
         study = w2._open_wave25_study(self)
         conn, rid = study.conn, study.run_id

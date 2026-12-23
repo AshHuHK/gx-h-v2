@@ -484,7 +484,7 @@ class Roots:
                     on_notification=lambda msg, pid=pool_id: self._observe(msg, pool_id=pid),
                     on_server_request=lambda msg, pid=pool_id: self._callback(msg, pool_id=pid),
                     retain_event=lambda frame: frame.message.get("method") in ("turn/started", "turn/completed"),
-                    default_timeout=60,
+                    default_timeout=180,
                     max_inbound_message_bytes=128 * 1024 * 1024,
                 )
                 prior = self.clients.get(pool_id)
@@ -718,7 +718,7 @@ class Roots:
                                    kind=failure, reason=reason, operation_id=turn["id"])
             self.conn.execute("UPDATE p0_roots SET goal_desired='paused' WHERE thread_id=?", (thread_id,))
             self._goal_queue.add(thread_id)
-            if clean:
+            if clean or (self.mode.decision_root(row) and turn.get("status") in ("failed", "interrupted")):
                 TeamService(self.conn).recover_failed_attempt(
                     task_id=row["task_id"], lease_ref=row["lease_id"], reason=reason)
                 self.delivery.enqueue_ended_child_interrupts(row["task_id"], row["attempt"], thread_id=thread_id)
@@ -2257,6 +2257,14 @@ class Roots:
                                               self.run_id, row["thread_id"])).fetchone()
 
     def _paused_for_transport(self, row, turn):
+        if self.mode.decision_root(row):
+            # Decision roots disable automatic Codex Goals (features.goals=False) and
+            # _resume() skips transport_goal.pause_disconnected(), so no Goal can wake
+            # autonomously on cold attach. Verify the same owner/turn/not-parked invariants.
+            if row["wait_job_id"] or row["goal_desired"] not in (None, "active"):
+                return False
+            latest = self._last_worker_start(row)
+            return bool(latest and latest["disconnected"] and latest["turn_id"] == turn)
         from . import transport_goal
         return transport_goal.confirmed(self, row, turn)
 

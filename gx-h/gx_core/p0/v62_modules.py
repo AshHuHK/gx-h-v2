@@ -1030,25 +1030,16 @@ def _fill_omitted_sub_budget(conn, run_id, explicit_sub_budget, *, parent_mod, p
             },
         )
 
-    version = v621_goal_scope.active(conn, run_id)
-    open_count = int(
-        conn.execute(
-            "SELECT count(*) FROM v62_modules WHERE run_id=? AND status='OPEN' AND (? IS NULL OR goal_version=?)",
-            (run_id, version, version),
-        ).fetchone()[0]
-    )
-    remaining_slots = max(1, int(policy.get("max_parallel") or 1) - open_count)
-    # Never let a single auto-allocated module sweep 100% of remaining usable headroom when more turns/modules follow.
-    share_divisor = max(2, remaining_slots)
+    split_floor = 2 if is_consultation else 4
     derived = dict(provided)
     if need_api:
-        derived["api_calls"] = max(1, usable_api // share_divisor)
+        derived["api_calls"] = max(1, usable_api // 2 if usable_api >= split_floor else usable_api)
     if need_tasks:
         api_cap = derived.get("api_calls")
         if api_cap == 0:
             derived["worker_tasks"] = 1
         else:
-            slot_tasks = max(1, usable_tasks // share_divisor)
+            slot_tasks = max(1, usable_tasks // 2 if usable_tasks >= split_floor else usable_tasks)
             if type(api_cap) is int and api_cap > 0:
                 derived["worker_tasks"] = max(1, min(slot_tasks, api_cap))
             else:
@@ -1060,9 +1051,9 @@ def _fill_omitted_sub_budget(conn, run_id, explicit_sub_budget, *, parent_mod, p
         avail_jobs = max(0, int(room.get("job_submissions", 0) - promises.get("job_submissions", 0)))
         avail_cpu = max(0, int(room.get("cpu_seconds", 0) - promises.get("cpu_seconds", 0)))
         if avail_jobs >= 2:
-            derived.setdefault("job_submissions", max(1, (avail_jobs - 1) // share_divisor))
+            derived.setdefault("job_submissions", max(1, (avail_jobs - 1) // 2 or 1))
         if avail_cpu >= 120:
-            derived.setdefault("cpu_seconds", max(60, (avail_cpu - 60) // share_divisor))
+            derived.setdefault("cpu_seconds", max(60, (avail_cpu - 60) // 2 or 60))
     return derived, True
 
 

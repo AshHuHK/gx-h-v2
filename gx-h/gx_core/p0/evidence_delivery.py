@@ -185,25 +185,52 @@ def build_json_read_view(doc, ref, sha, *, view=None, pointer=None, budget=8192,
     """Build explicit content-derived JSON index (with offset pagination) or RFC 6901 fragment projection."""
     from ..errors import SchemaInvalid
     size = lambda x: len(ids.canonical_json(x).encode("utf-8"))
+    def _clip(text, limit=256):
+        return text if not isinstance(text, str) or len(text) <= limit else text[:limit] + "...(truncated)"
+    def _seal(obj):
+        return {**obj, "fragment_sha256": ids.sha256_of_obj(obj)}
     def _index(val, ptr, fallback=None, start=0, extra=None):
         is_d = isinstance(val, dict)
         items = list(val.items()) if is_d else list(enumerate(val)) if isinstance(val, list) else None
-        base = {"schema": JSON_INDEX_SCHEMA, "artifact_ref": ref, "sha256": sha, "view": "index", "pointer": ptr,
+        safe_extra = {k: _clip(v) if isinstance(v, str) else v for k, v in (extra or {}).items()}
+        safe_ptr = _clip(ptr)
+        base = {"schema": JSON_INDEX_SCHEMA, "artifact_ref": ref, "sha256": sha, "view": "index", "pointer": safe_ptr,
                 "read_view_version": "2", "structure_kind": "content_derived", "container_type": type(val).__name__,
                 **({"total_items": len(items), "offset": start} if items is not None else {"encoded_bytes": size(val), "note": "Use gx_read_artifact(ref=..., offset=0) for raw byte pagination."}),
                 **({"fallback_reason": fallback} if fallback else {}),
-                **(extra or {})}
-        if items is None: return {**base, "fragment_sha256": ids.sha256_of_obj(base)}
+                **safe_extra}
+        if items is None:
+            sealed = _seal(base)
+            if size(sealed) <= budget:
+                return sealed
+            compact = {"schema": JSON_INDEX_SCHEMA, "artifact_ref": ref, "sha256": sha, "view": "index", "pointer": safe_ptr,
+                       "read_view_version": "2", "structure_kind": "content_derived", "container_type": type(val).__name__,
+                       "note": "Use gx_read_artifact(ref=..., offset=0) for raw byte pagination.",
+                       **({"fallback_reason": fallback} if fallback else {})}
+            return _seal(compact)
         entries, trunc = [], False
         for k, v in items[start:]:
             ent = {("key" if is_d else "index"): k, "type": type(v).__name__, "encoded_bytes": size(v), **({"length": len(v)} if isinstance(v, (dict, list, str)) else {})}
             cand = {**base, "entries": [*entries, ent], "truncated": True, "next_offset": start + len(entries) + 1, "fragment_sha256": "0" * 64}
-            if entries and size(cand) > budget:
+            if size(cand) > budget:
                 trunc = True
                 break
             entries.append(ent)
+        if trunc and not entries:
+            # Even the first entry's key/metadata exceeds budget; emit bounded raw byte-paging guidance with no stuck cursor.
+            compact = {**base, "entries": [], "truncated": True,
+                       "note": "Entry metadata exceeds view budget; use gx_read_artifact(ref=..., offset=0) for raw byte pagination."}
+            sealed = _seal(compact)
+            if size(sealed) <= budget:
+                return sealed
+            minimal = {"schema": JSON_INDEX_SCHEMA, "artifact_ref": ref, "sha256": sha, "view": "index", "pointer": safe_ptr,
+                       "read_view_version": "2", "structure_kind": "content_derived", "container_type": type(val).__name__,
+                       "total_items": len(items), "offset": start, "entries": [], "truncated": True,
+                       "note": "Use gx_read_artifact(ref=..., offset=0) for raw byte pagination.",
+                       **({"fallback_reason": fallback} if fallback else {})}
+            return _seal(minimal)
         out = {**base, "entries": entries, "truncated": trunc, **({"next_offset": start + len(entries)} if trunc else {})}
-        return {**out, "fragment_sha256": ids.sha256_of_obj(out)}
+        return _seal(out)
     if view == "index":
         found, target, parent_ptr, missing_seg = _walk_json_pointer(doc, pointer or "", fallback_missing=fallback_missing)
         if not found:

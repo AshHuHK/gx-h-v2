@@ -1460,9 +1460,10 @@ def _call(roots, p, original=None):
             if not schema.validate(query_only_args, spec["inputSchema"]):
                 deferred_pi_quantities_error = {
                     "code": "SCHEMA_INVALID",
-                    "message": "Invalid pi_quantities (rolled back; catalog query succeeded): " + ", ".join(failures),
+                    "message": "pi_quantities not written (validation failed; catalog query succeeded): " + ", ".join(failures),
                     "details": {"reason": "invalid_pi_quantity", "field": "pi_quantities"},
                     "rolled_back": True,
+                    "rollback_scope": "pi_quantities_only",
                 }
                 args = query_only_args
                 failures = []

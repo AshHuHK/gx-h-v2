@@ -3554,15 +3554,30 @@ class Roots:
                             (rec_row["job_id"], self.run_id),
                         ).fetchone()
                         if job_row and job_row["outcome_json"]:
-                            cand_refs = sorted(set(_artifact_refs(store.loads(job_row, "outcome_json", {}).get("outputs", []))))
+                            raw_outs = store.loads(job_row, "outcome_json", {}).get("outputs") or []
+                            cand_refs = []
+                            for item in raw_outs:
+                                if isinstance(item, str) and item.startswith("gxa_"):
+                                    cand_refs.append(item)
+                                elif isinstance(item, dict) and isinstance(item.get("artifact_ref"), str) and item["artifact_ref"].startswith("gxa_"):
+                                    cand_refs.append(item["artifact_ref"])
+                            cand_refs = sorted(set(cand_refs))
                             if cand_refs:
                                 ph = ",".join("?" for _ in cand_refs)
-                                readable_outputs = [
-                                    r[0] for r in self.conn.execute(
-                                        f"SELECT artifact_ref FROM p0_root_artifact_reads WHERE root_key=? AND artifact_ref IN ({ph})",
-                                        (binding["root_key"], *cand_refs),
-                                    ).fetchall()
-                                ]
+                                rows = self.conn.execute(
+                                    f"SELECT r.artifact_ref, json_extract(a.provenance_json,'$.pi_private_branch') AS private_branch "
+                                    f"FROM p0_root_artifact_reads r JOIN artifacts a USING(artifact_ref) "
+                                    f"WHERE r.root_key=? AND (a.run_id=? OR a.run_id IS NULL) AND r.artifact_ref IN ({ph})",
+                                    (binding["root_key"], self.run_id, *cand_refs),
+                                ).fetchall()
+                                for r in rows:
+                                    private = r["private_branch"]
+                                    if private and not self.conn.execute("""SELECT 1 FROM v6_decision_tasks d
+                                        LEFT JOIN v62_modules m USING(run_id,scope) WHERE d.run_id=? AND d.task_id=?
+                                        AND (d.scope='branch:' || ? OR m.branch_id=?)""",
+                                        (self.run_id, binding["task_id"], private, private)).fetchone():
+                                        continue
+                                    readable_outputs.append(r["artifact_ref"])
                 except Exception:
                     readable_outputs = []
                 raise ScopeDenied(

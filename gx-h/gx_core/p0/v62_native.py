@@ -694,10 +694,12 @@ def perform_read(roots, row, params, packet, execute):
     operation = args.pop("operation_key", None)
     tool = params["tool"]
     if operation is not None and (not isinstance(operation, str) or not operation.strip()):
-        raise SchemaInvalid("operation_key must be nonempty text")
+        raise SchemaInvalid("operation_key must be nonempty text",
+                            details={"reason": "invalid_parameter", "field": "operation_key"})
     from . import research_handoff
     if tool == research_handoff.HINT and operation is None:
-        raise SchemaInvalid("A peer hint requires an operation_key")
+        raise SchemaInvalid("A peer hint requires an operation_key",
+                            details={"reason": "invalid_parameter", "field": "operation_key"})
     if tool == "gx_read_artifact" and not isinstance(args.get("ref"), str):
         raise SchemaInvalid("gx_read_artifact requires an artifact reference",
                             details={"reason": "invalid_parameter", "field": "ref"})

@@ -215,6 +215,16 @@ class Phase17DeBureaucracyTests(unittest.TestCase):
                 )
                 self.assertIn("pi_quantities_error", r2_replay)
 
+                # 6) Pre-validation invalid pi_quantities=[{}] carries rollback_scope='pi_quantities_only' cleanly
+                r5 = s.call(
+                    s.lead,
+                    v62_native.QUERY,
+                    {"kind": "all", "limit": 10, "working_plan": [], "pi_quantities": [{}]},
+                    "q-preval-piq",
+                )
+                self.assertIn("pi_quantities_error", r5)
+                self.assertEqual(r5["pi_quantities_error"].get("rollback_scope"), "pi_quantities_only")
+
     def test_03_json_read_view_empty_pointer_missing_fallback_and_24kb_budget(self):
         """Empty pointer reads normally; missing pointer returns nearest parent index (never full-body); 15 KB JSON fits in 1 projection."""
         doc = {
@@ -260,6 +270,22 @@ class Phase17DeBureaucracyTests(unittest.TestCase):
         self.assertEqual(b_res["schema"], evidence_delivery.JSON_INDEX_SCHEMA)
         self.assertEqual(b_res["fallback_reason"], "scalar_exceeds_budget")
         self.assertLessEqual(len(ids.canonical_json(b_res).encode("utf-8")), 24000)
+
+        # 6) Pathological index envelopes (12 KB missing pointer & 24 KB single key) MUST STILL stay <= 24,000 B with no stuck cursor!
+        huge_miss = evidence_delivery.build_json_read_view(
+            {"k": 1}, "gxa_" + "0" * 20, "f" * 64, pointer="/" + "a" * 12000, budget=24000, fallback_missing=True,
+        )
+        self.assertEqual(huge_miss["schema"], evidence_delivery.JSON_INDEX_SCHEMA)
+        self.assertLessEqual(len(ids.canonical_json(huge_miss).encode("utf-8")), 24000)
+
+        huge_key_doc = {"k" * 24000: 1}
+        huge_idx = evidence_delivery.build_json_read_view(
+            huge_key_doc, "gxa_" + "0" * 20, "f" * 64, view="index", budget=24000, fallback_missing=True,
+        )
+        self.assertEqual(huge_idx["schema"], evidence_delivery.JSON_INDEX_SCHEMA)
+        self.assertEqual(huge_idx["entries"], [])
+        self.assertNotIn("next_offset", huge_idx)
+        self.assertLessEqual(len(ids.canonical_json(huge_idx).encode("utf-8")), 24000)
 
     def test_04_derived_missing_full_body_offset_never_forged_by_pointer_reads(self):
         """Pointer/index reads never satisfy full-body coverage; missing_full_body_offset reports exact next_offset."""
@@ -573,6 +599,39 @@ class Phase17DeBureaucracyTests(unittest.TestCase):
                 )
                 self.assertEqual(wire_cap.get("delegatable_capabilities"), ["cap-a@1"])
                 self.assertNotIn("internal_secret", wire_cap)
+
+                # Codex R02 #1: proof_only_receipt readable_output_refs MUST include ONLY top-level job outputs,
+                # NEVER nested parent/upstream input refs inside outcome_json!
+                from tests.test_step16_phase4_read import _seed_task_and_root
+                _seed_task_and_root(conn, run_id="r1", task_id="t1", thread_id="th1")
+                svc = ArtifactService(conn)
+                up_art = svc.publish_bytes(namespace="r1", rel_path="parent.json", kind="data", data=b"{}",
+                                           media_type="application/json", run_id="r1", actor="test", origin="BACKEND")
+                out_art = svc.publish_bytes(namespace="r1", rel_path="out.json", kind="data", data=b"{}",
+                                            media_type="application/json", run_id="r1", actor="test", origin="BACKEND")
+                rec_art = svc.publish_bytes(namespace="r1", rel_path="rec.json", kind="sci_verification_receipt", data=b"{}",
+                                            media_type="application/json", run_id="r1", actor="test", origin="BACKEND")
+                conn.execute(
+                    "INSERT INTO jobs(job_id, run_id, task_id, capability_id, capability_version, env_id, status, "
+                    "idempotency_key, submit_intent_json, scheduler_kind, input_manifest_ref, resources_json, "
+                    "preflight_json, side_effect_status, timeout_seconds, staging_ref, outcome_json, created_at) "
+                    "VALUES('gxj_1', 'r1', 't1', 'cap', '1', 'env', 'SUCCEEDED', 'ik1', '{}', 'local', 'gxa_im', '{}', "
+                    "'{}', 'NONE', 60, 'stg', ?, '2026-01-01T00:00:00Z')",
+                    (json.dumps({"outputs": [{"artifact_ref": out_art.artifact_ref, "parent_ref": up_art.artifact_ref}]}),),
+                )
+                conn.execute(
+                    "INSERT INTO p0_sci_verification_receipts(job_id, run_id, capability, receipt_artifact_ref, "
+                    "receipt_sha256, overall_scientific_verdict, operator_version, summary_json, recorded_at) "
+                    "VALUES('gxj_1', 'r1', 'cap@1', ?, ?, 'UNASSESSED', 'v1', '{}', '2026-01-01T00:00:00Z')",
+                    (rec_art.artifact_ref, rec_art.sha256),
+                )
+                conn.execute("INSERT INTO p0_root_artifact_reads(root_key, artifact_ref) VALUES('rk_th1', ?)", (up_art.artifact_ref,))
+                conn.execute("INSERT INTO p0_root_artifact_reads(root_key, artifact_ref) VALUES('rk_th1', ?)", (out_art.artifact_ref,))
+                with self.assertRaises(ScopeDenied) as rec_err:
+                    rt._artifact_access({"root_key": "rk_th1", "task_id": "t1"}, rec_art.artifact_ref)
+                self.assertEqual(rec_err.exception.details.get("reason"), "proof_only_receipt")
+                self.assertEqual(rec_err.exception.details.get("readable_output_refs"), [out_art.artifact_ref])
+                self.assertNotIn(up_art.artifact_ref, rec_err.exception.details.get("readable_output_refs", []))
             finally:
                 conn.close()
 

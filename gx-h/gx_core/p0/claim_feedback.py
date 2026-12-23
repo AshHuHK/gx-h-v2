@@ -97,14 +97,15 @@ def require_references(conn, binding, scope, refs, visible):
         return
     # Keep an actionable failure even after a long prefix of valid references.
     indices = sorted(range(len(refs)), key=lambda i: statuses[i] in accepted)[:8]
-    rows = []
+    rows = [dict(index=i, status=statuses[i]) for i in sorted(indices)]
+    missing_offsets = []
     for i in sorted(indices):
-        row = dict(index=i, status=statuses[i])
         gap = classified[i][1]
         if isinstance(gap, dict):
-            row["next_offset"] = gap.get("next_offset", 0)
+            entry = {"index": i, "next_offset": gap.get("next_offset", 0)}
             if "total_bytes" in gap:
-                row["total_bytes"] = gap["total_bytes"]
-        rows.append(row)
+                entry["total_bytes"] = gap["total_bytes"]
+            missing_offsets.append(entry)
+    extra = {"missing_full_body": missing_offsets} if missing_offsets else {}
     raise explain(ScopeDenied("claim cites evidence outside the presented context"),
-                  "claim_references", "evidence_refs", references=rows, omitted_count=len(refs) - len(rows))
+                  "claim_references", "evidence_refs", references=rows, omitted_count=len(refs) - len(rows), **extra)

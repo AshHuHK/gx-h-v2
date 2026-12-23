@@ -686,6 +686,48 @@ def _fit_fast_discovery_area(out_pkt: dict) -> None:
             )
 
 
+def _brief_origin(conn, run_id, refs):
+    """Build document_origin for a published research_brief without non-artifact alias/hypothesis noise.
+
+    Resolves literature citation aliases (`...#gxa_...`) to their backing artifact_ref and omits
+    known v6_claims hypothesis identifiers (`gxh_...` / `gxh_...@rev`) whose backing artifacts are
+    already listed in evidence_refs. Never drops unknown `gxa_*` refs and never promotes a non-empty
+    ref list to PRIMARY_ACQUIRED if no artifact parent remains.
+    """
+    raw_refs = [r for r in (refs or ()) if isinstance(r, str) and r]
+    if not raw_refs:
+        return document_origin([])
+    claim_bases = set()
+    gxh_candidates = []
+    for r in raw_refs:
+        if r.startswith("gxh_"):
+            gxh_candidates.append(r.split("@", 1)[0])
+    if gxh_candidates and conn.execute("SELECT 1 FROM sqlite_master WHERE name='hypotheses'").fetchone():
+        claim_bases = {
+            row[0]
+            for row in conn.execute(
+                "SELECT DISTINCT hypothesis_id FROM hypotheses "
+                "WHERE run_id=? AND hypothesis_id IN (SELECT value FROM json_each(?))",
+                (run_id, ids.canonical_json(list(dict.fromkeys(gxh_candidates)))),
+            )
+        }
+    parents = []
+    seen = set()
+    for r in raw_refs:
+        if r.startswith("gxh_") and r.split("@", 1)[0] in claim_bases:
+            continue
+        if "#" in r:
+            _, _, tail = r.rpartition("#")
+            if tail.startswith("gxa_"):
+                r = tail
+        if r not in seen:
+            seen.add(r)
+            parents.append(r)
+    if not parents:
+        return {"kind": "UNKNOWN", "reason_code": "ORIGIN_UNPROVEN", "history_complete": False}
+    return document_origin(parents)
+
+
 def deliver(conn, brief, limit, *, staged=None):
     """Keep the authoritative scope intact when a large frozen packet needs pagination.
 
@@ -705,7 +747,7 @@ def deliver(conn, brief, limit, *, staged=None):
     publication = dict(
         namespace=brief["run_id"] + "/briefs", rel_path=sha + ".json", kind="research_brief",
         data=raw, expected_sha256=sha, media_type="application/json", run_id=brief["run_id"],
-        evidence_origin=document_origin(brief["evidence_refs"]),
+        evidence_origin=_brief_origin(conn, brief["run_id"], brief["evidence_refs"]),
         provenance={"goal_version": brief["goal_version"], "scope": "run", "through_cursor": brief["trigger"]["through_cursor"]},
     )
     if staged is None:

@@ -626,3 +626,61 @@ def invalidate(conn: sqlite3.Connection, subject: Subject, *, actor: str, reason
                     note=reason)
         counts["revoked" if target == REVOKED else "expired"] += 1
     return counts
+
+
+def summarize_for_run(conn: sqlite3.Connection, run_id: str) -> dict[str, Any]:
+    """Fold routine standing-policy GRANTED approvals for presentation while keeping all exceptions expanded.
+
+    Every individual approval row and audit event remains intact in SQLite; this read-only view groups
+    only `status='GRANTED'` rows decided by `policy:*` by `(action_kind, policy_ref)`, while keeping
+    every PENDING, DENIED, REVOKED, EXPIRED, or human-decided record individually listed.
+    """
+    rows = conn.execute(
+        "SELECT approval_id, action_kind, subject_kind, subject_id, subject_sha256, status, "
+        "requested_by, requested_at, decided_at, decided_by, policy_ref, decision_note "
+        "FROM approvals WHERE run_id=? ORDER BY requested_at, approval_id",
+        (run_id,),
+    ).fetchall()
+    folded: dict[tuple[str, str], dict[str, Any]] = {}
+    exceptions: list[dict[str, Any]] = []
+    for row in rows:
+        decided_by = str(row["decided_by"] or "")
+        if row["status"] == GRANTED and decided_by.startswith("policy:"):
+            key = (str(row["action_kind"]), str(row["policy_ref"] or ""))
+            bucket = folded.get(key)
+            if bucket is None:
+                bucket = {
+                    "action_kind": row["action_kind"],
+                    "policy_ref": row["policy_ref"],
+                    "decided_by": decided_by,
+                    "count": 0,
+                    "first_at": row["decided_at"] or row["requested_at"],
+                    "latest_at": row["decided_at"] or row["requested_at"],
+                }
+                folded[key] = bucket
+            bucket["count"] += 1
+            ts = row["decided_at"] or row["requested_at"]
+            if ts and (not bucket["latest_at"] or ts > bucket["latest_at"]):
+                bucket["latest_at"] = ts
+        else:
+            exceptions.append({
+                "approval_id": row["approval_id"],
+                "action_kind": row["action_kind"],
+                "subject": {
+                    "kind": row["subject_kind"],
+                    "id": row["subject_id"],
+                    "sha256": row["subject_sha256"],
+                },
+                "status": row["status"],
+                "requested_by": row["requested_by"],
+                "requested_at": row["requested_at"],
+                "decided_at": row["decided_at"],
+                "decided_by": row["decided_by"],
+                "policy_ref": row["policy_ref"],
+                "decision_note": row["decision_note"],
+            })
+    return {
+        "total_approvals": len(rows),
+        "standing_policy_grants": list(folded.values()),
+        "exceptions": exceptions,
+    }

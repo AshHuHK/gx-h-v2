@@ -97,7 +97,7 @@ def _covers_full_body(conn, ref, receipts):
 
 
 def immediate_refs(conn, identity, requested):
-    """A same-lease continuation needs its own confirmed full-body delivery in the current turn."""
+    """Require confirmed full-body delivery on this task/lease/thread (reusable across turns on the same lease)."""
     if not requested:
         return ()
     run, thread = identity["run_id"], identity["thread_id"]
@@ -113,7 +113,6 @@ def immediate_refs(conn, identity, requested):
         matched = [
             f for f in receipts
             if f["reader_id"] == f["recipient_id"] == thread
-            and f["turn_id"] == identity["turn_id"]
             and f["task_id"] == identity["task_id"]
             and f["sha256"] == owned[0]
             and f["observed_stage"] == "TOOL_OUTPUT_CONFIRMED"
@@ -121,7 +120,7 @@ def immediate_refs(conn, identity, requested):
         if not matched or not _covers_full_body(conn, ref, matched):
             pending = True
     if pending:
-        raise ScopeDenied("Confirm each new transform with gx_read_artifact in this turn, then retry gx_open_module.",
+        raise ScopeDenied("Confirm each new transform with gx_read_artifact in this task/lease, then retry gx_open_module.",
                           details={"reason": "derived_delivery_required"})
     return requested
 

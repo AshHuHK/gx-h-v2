@@ -550,6 +550,23 @@ class EvidenceQuery:
         basis = {"scope_id": self.scope_id, "as_of_seq": self.as_of_seq, "rule_version": self.rule_version,
                  "recipient_seat": self.recipient_seat, "artifact_ref": ref, "lineage": []}
         seen, rooted, dependents, gaps = set(), set(), {}, []
+        first_gap = None
+        first_retracted = None
+        parent_of = {}
+
+        def _note_gap(code, *, node_ref, parent_ref=None, detail=None):
+            nonlocal first_gap, first_retracted
+            gaps.append(code)
+            entry = {"artifact_ref": node_ref, "reason_code": code}
+            if parent_ref is not None:
+                entry["parent_ref"] = parent_ref
+            if detail:
+                entry["detail"] = detail
+            if first_gap is None:
+                first_gap = entry
+            if code == "SOURCE_RETRACTED" and first_retracted is None:
+                first_retracted = entry
+
         work = [ref]
         while work:
             name = work.pop()
@@ -558,7 +575,12 @@ class EvidenceQuery:
             seen.add(name)
             node = self._node(name)
             if not node or (name == ref and node["scope_id"] != (scope or self.scope_id)):
-                gaps.append("ORIGIN_UNPROVEN")
+                _note_gap(
+                    "ORIGIN_UNPROVEN",
+                    node_ref=parent_of.get(name, name),
+                    parent_ref=name if name in parent_of else None,
+                    detail="scope_mismatch" if node else "missing_or_unpublished_node",
+                )
                 continue
             if name == ref and finding_refs and node.get("source_role") == "signed_report":
                 # Only a citation set actually registered by the signed finding can narrow its lineage.
@@ -567,22 +589,24 @@ class EvidenceQuery:
                     node = dict(node, parents=bound["parents"], finding_index=bound["index"])
             basis["lineage"].append(node)
             if state := node.get("source_state"):
-                gaps.append(state)
+                _note_gap(state, node_ref=name, detail="source_state")
             if node.get("kind") == "DERIVED_SAME_SOURCE":
                 parents = [*node.get("parents", ()), *node.get("member_artifact_refs", ())]
                 for group in node.get("member_source_groups", ()):
-                    gaps.append(self._alternative_state(group, node["scope_id"], examining | {name}))
+                    alt_state = self._alternative_state(group, node["scope_id"], examining | {name})
+                    _note_gap(alt_state, node_ref=name, detail="alternative_source_group")
                 if not parents:
-                    gaps.append("ORIGIN_UNPROVEN")
+                    _note_gap("ORIGIN_UNPROVEN", node_ref=name, detail="empty_parents")
                 for parent in parents:
                     dependents.setdefault(parent, []).append(name)
+                    parent_of.setdefault(parent, name)
                 work.extend(reversed(parents))
             elif node.get("kind") not in ("PRIMARY_ACQUIRED", "DERIVED_NEW_EVALUATION"):
-                gaps.append("ORIGIN_UNPROVEN")
+                _note_gap("ORIGIN_UNPROVEN", node_ref=name, detail=f"origin_kind:{node.get('kind')}")
             elif node.get("history_complete"):
                 rooted.add(name)
             else:
-                gaps.append("HISTORY_INCOMPLETE")
+                _note_gap("HISTORY_INCOMPLETE", node_ref=name, detail="history_incomplete")
 
         # A back edge is not a custody break if the entire cycle reaches a known root.
         # Every reachable branch, including leaves outside such cycles, must have one.
@@ -593,10 +617,17 @@ class EvidenceQuery:
                     rooted.add(child)
                     work.append(child)
         if not gaps and seen != rooted:
-            gaps.append("UNROOTED_CYCLE")
+            unrooted = sorted(seen - rooted)[0]
+            _note_gap("UNROOTED_CYCLE", node_ref=unrooted, detail="unrooted_cycle")
         if "SOURCE_RETRACTED" in gaps:
+            if first_retracted is not None:
+                basis["first_gap"] = first_retracted
             return Assessment("INELIGIBLE", "SOURCE_RETRACTED", basis)
-        return Assessment("UNKNOWN", gaps[0], basis) if gaps else Assessment("ELIGIBLE", "VERIFIED_ORIGIN", basis)
+        if gaps:
+            if first_gap is not None:
+                basis["first_gap"] = first_gap
+            return Assessment("UNKNOWN", gaps[0], basis)
+        return Assessment("ELIGIBLE", "VERIFIED_ORIGIN", basis)
 
     def source(self, artifact_ref):
         with evidence_read(self.conn):
@@ -799,8 +830,10 @@ class EvidenceQuery:
             ancestors.discard(pin["artifact_ref"])
             change = max([0, *(n.get("withdrawal_seq") or 0 for n in source.provenance_basis["lineage"]),
                           *(p.get("changed_seq", 0) for p in upstream)])
+            first_gap = source.provenance_basis.get("first_gap")
             inputs.append({**pin, "status": status, "reason_code": reason,
                            **({"integrity": integrity} if integrity else {}),
+                           **({"first_gap": first_gap} if first_gap else {}),
                            **({"dependency_refs": sorted(ancestors)} if ancestors else {}),
                            **({"changed_seq": change} if change else {})})
         basis = {**basis, "claim": claim, "inputs": inputs, "missing_roles": binding.get("missing_roles", [])}

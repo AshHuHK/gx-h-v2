@@ -107,15 +107,17 @@ class DerivedHandoff(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT count(*) FROM v62_modules").fetchone()[0], 1)
         self.assertEqual(self.db.execute("SELECT count(*) FROM jobs").fetchone()[0], 0)
 
-    def test_continuation_needs_new_receipt_and_fences_old_turn(self):
+    def test_continuation_reuses_same_lease_receipt_fences_old_turn_and_rejects_unread(self):
         ref = self.transform("first", self.src)["artifact_ref"]
+        unread = self.transform("second-unread", self.src)["artifact_ref"]
         self.read(self.lead, ref, "first-read")
         resumed = self.continue_turn(self.lead)
         with self.assertRaises(ScopeDenied):
             self.delegate(ref, "late")
+        # An unread transform still requires confirmed full-body gx_read_artifact!
         with self.assertRaisesRegex(ScopeDenied, "gx_read_artifact"):
-            self.delegate(ref, "unconfirmed", resumed)
-        self.read(resumed, ref, "again")
+            self.delegate(unread, "unconfirmed", resumed)
+        # An already-confirmed full-body read from the prior turn on the SAME task/lease/thread is accepted!
         self.assertTrue(self.delegate(ref, "ok", resumed)["task_id"])
 
     def test_replacement_lease_same_thread_does_not_inherit_instant_handoff(self):

@@ -1085,6 +1085,17 @@ class Roots:
                               "FROM artifacts WHERE artifact_ref=? AND (run_id=? OR run_id IS NULL)",
                               (root_key, ref, self.run_id))
 
+    def _task_allowed_refs(self, task, frozen):
+        """Return the full authoritative visible_refs for a decision task, not just slimmed delivery_brief refs."""
+        try:
+            refs = list(v6_native.task_refs(self.conn, task))
+        except ScopeDenied:
+            refs = []
+        extra = frozen.get("evidence_refs", ()) if isinstance(frozen, dict) else ()
+        if extra:
+            refs.extend(extra)
+        return refs
+
     _supports_settle_wait = True
 
     def _claim(self, task_id, *, wait_for_settle=False):
@@ -1575,7 +1586,7 @@ class Roots:
             "UPDATE leases SET principal=? WHERE lease_id=? AND released_at IS NULL",
             (orig_tid, lease_id),
         )
-        self._allow_refs(orig["root_key"], frozen.get("evidence_refs", ()))
+        self._allow_refs(orig["root_key"], self._task_allowed_refs(task, frozen))
         return self._row(orig["root_key"])
 
     def _fallback_lead_row(self, row, lc, reason_text):
@@ -1712,7 +1723,7 @@ class Roots:
             pool_id=self._pool_for_row(orig),
             root_key=orig["root_key"],
         )
-        self._allow_refs(orig["root_key"], frozen.get("evidence_refs", ()))
+        self._allow_refs(orig["root_key"], self._task_allowed_refs(task, frozen))
         return self._row(orig["root_key"])
 
     def _fallback_module_row(self, row, mc, reason_text):
@@ -1862,7 +1873,7 @@ class Roots:
             "UPDATE leases SET principal=? WHERE lease_id=? AND released_at IS NULL",
             (orig_tid, lease_id),
         )
-        self._allow_refs(orig["root_key"], frozen.get("evidence_refs", ()))
+        self._allow_refs(orig["root_key"], self._task_allowed_refs(task, frozen))
         return self._row(orig["root_key"])
 
     def _fallback_guidance_row(self, row, gc, reason_text):

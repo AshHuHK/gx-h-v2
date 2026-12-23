@@ -11,8 +11,10 @@ from .v62_evidence import _path, _record_at
 FIELDS = ("comparison_plan", "comparison_id", "disposition", "metric_refs", "affected_scope", "stop_reason")
 INCOMPLETE_STOPS = {"UNREAD_EVIDENCE", "INSUFFICIENT_DATA", "BUDGET", "TIME_LIMIT", "OPERATOR"}
 MAX_MISSING_FIELDS = 16
-CITATION_HELP = ("Use this turn's endpoint_rows[].cite for metric_refs. If absent, call "
-                 "gx_read_artifact(ref=artifact_ref, endpoint_offset=0) and follow next_endpoint_offset.")
+CITATION_HELP = ("Use any confirmed delivered endpoint_rows[].cite from this task/lease "
+                 "(including prior turns on this thread) for metric_refs. If an endpoint has not been "
+                 "delivered yet, call gx_read_artifact(ref=artifact_ref, endpoint_offset=0) and follow "
+                 "next_endpoint_offset.")
 
 _SUBJECT_SCOPE_KEYS = (
     "sample",
@@ -161,9 +163,23 @@ def resolve_delivered(conn, task, root, turn, decision, inventory, *, received_m
                                  "options": sorted(choices)},
                     )
         if not matches:
-            raise ScopeDenied("Select a row delivered to this Lead. " + CITATION_HELP,
-                              details={"reason": "endpoint_not_received", "field": "metric_refs",
-                                       "citation": citation})
+            src_hint = citation.rsplit("#", 1)[0] if isinstance(citation, str) and "#" in citation else None
+            delivered_aliases = sorted(
+                alias for alias, ref in aliases.items()
+                if (alias.rsplit("#", 1)[0], ref) in delivered
+            )
+            matching_src = [a for a in delivered_aliases if src_hint and a.startswith(src_hint + "#")]
+            available_cites = (matching_src or delivered_aliases)[:12]
+            raise ScopeDenied(
+                "Select a row delivered to this Lead. " + CITATION_HELP,
+                details={
+                    "reason": "endpoint_not_received",
+                    "field": "metric_refs",
+                    "citation": citation,
+                    "missing_scope": "not_delivered_to_this_task_or_lease",
+                    **({"delivered_cites": available_cites} if available_cites else {}),
+                },
+            )
         if len(matches) > 1:
             choices = {key for key, ref in aliases.items() if (key.rsplit("#", 1)[0], ref) in matches}
             raise SchemaInvalid("Choose the intended delivered source and row",

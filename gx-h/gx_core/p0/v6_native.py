@@ -534,7 +534,7 @@ def decision_instructions(packet, *, granted_tools, tools, use_v2, pool_id, seat
                 instructions += (
                     " Reuse prior results. Combine methods or write a check. Revise affected steps as evidence changes. "
                     "Read new tables with gx_read_artifact. For a staged claim cite its claim_ref in decision.evidence_refs. "
-                    "To wait for data use ops=[] and reconsider_when=[{event:'evidence_added',subject_ref:'run'}]. "
+                    "To wait for data use ops=[] and omit mode and reconsider_when (or supply explicit reconsider_when). "
                     "Update a claim via previous_claim_ref or propose a competing explanation.")
         else:
             guidance = catalog_survey.OPENING_INSTRUCTION if harness_policy.enabled(packet) else catalog_survey.INSTRUCTION
@@ -936,6 +936,65 @@ def fold_same_thread_read_operations(conn, run_id, task_id, packet):
     return candidate
 
 
+def compact_brief_operations(conn, run_id, task_id, packet, *, same_thread=False):
+    """Deduplicate and compact repeated historical module operations on wire briefs.
+
+    Preserves latest operations and produced artifact references inline while keeping full
+    raw history queryable on demand via gx_task_context. Never mutates visible_refs/evidence_refs.
+    """
+    if not isinstance(packet, dict):
+        return packet
+    ops = packet.get("operations")
+    if not isinstance(ops, list) or not ops:
+        return packet
+    keep_recent = 2 if same_thread else 4
+    min_fold = 5 if same_thread else 7
+    if len(ops) < min_fold:
+        return packet
+    # Deduplicate exact identical historical operation snapshots first, keeping the latest occurrence.
+    deduped = []
+    seen_keys = set()
+    for op in reversed(ops):
+        if isinstance(op, dict):
+            key = (op.get("tool"), op.get("operation_key"), op.get("call_id"), op.get("result_sha256"))
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+        deduped.append(op)
+    deduped.reverse()
+    if len(deduped) < min_fold:
+        candidate = {**packet, "operations": deduped}
+        if len(ids.canonical_json(candidate).encode("utf-8")) < len(ids.canonical_json(packet).encode("utf-8")):
+            return candidate
+        return packet
+    older = deduped[:-keep_recent]
+    recent = deduped[-keep_recent:]
+    by_tool = {}
+    refs = []
+    seen_refs = set()
+    for op in older:
+        if not isinstance(op, dict):
+            continue
+        tname = str(op.get("tool") or "unknown")
+        by_tool[tname] = by_tool.get(tname, 0) + 1
+        for r in (*(op.get("artifact_refs") or ()), *(op.get("source_refs") or ())):
+            if isinstance(r, str) and r and r not in seen_refs:
+                seen_refs.add(r)
+                refs.append(r)
+    summary = {
+        "note": "Earlier module operations compacted; full raw receipts remain available via gx_task_context.",
+        "folded_count": len(older),
+        "by_tool": dict(sorted(by_tool.items())),
+        **({"artifact_refs": refs[:24]} if refs else {}),
+        **({"artifact_refs_truncated": len(refs) - 24} if len(refs) > 24 else {}),
+        "full_history_via": "gx_task_context",
+    }
+    candidate = {**packet, "operations": recent, "folded_prior_operations": summary}
+    if len(ids.canonical_json(candidate).encode("utf-8")) >= len(ids.canonical_json(packet).encode("utf-8")):
+        return packet
+    return candidate
+
+
 _SOURCE_PROSE_KEYS = frozenset({"verdict", "direction", "claim", "measurements"})
 
 
@@ -1258,13 +1317,31 @@ def _call(roots, p, original=None):
         raise ScopeDenied("This native thread has no delegated Scientific Lead tool")
     if tool == CLOSE and not _offers_run_close(brief(row)):
         raise ScopeDenied("Only the Run Lead can submit this closing decision")
-    if tool == DECIDE and (set(args) != {"decision"} or not isinstance(args["decision"], dict)):
-        raise SchemaInvalid("Submit a single decision object; GX supplies the native identity and base",
-                            details={"reason": "DECISION_OBJECT_REQUIRED", "field": "decision"})
+    raw_args = args
+    if tool == DECIDE and (set(args) != {"decision"} or not isinstance(args.get("decision"), dict)):
+        # Unambiguously accept a flat top-level decision object when it carries zero unknown
+        # keys and includes at least one core decision field; reject conflicting/unknown wrappers.
+        wrapped = None
+        if isinstance(args, dict) and args and "decision" not in args:
+            from . import v6_graph
+            allowed_keys = set(v6_graph.decision_schema().get("properties", ())) | {
+                "request_diagnostic_help", "disposition", "affected_scope", "comparison_id",
+                "stop_reason", "report_presentation", "claim_revisions", "closeout_evidence_table",
+                "approve_nodes", "pi_questions", "pi_dispositions", "adopted_governing_versions",
+                "working_plan", "working_plan_revision", "pi_method_scope", "hypothesis_relations",
+                "metric_refs", "comparison_plan", "observation_equivalences",
+            }
+            if set(args) <= allowed_keys and ({"ops", "rationale", "mode"} & set(args)):
+                wrapped = {"decision": dict(args)}
+        if wrapped is not None:
+            args = wrapped
+        else:
+            raise SchemaInvalid("Submit a single decision object; GX supplies the native identity and base",
+                                details={"reason": "DECISION_OBJECT_REQUIRED", "field": "decision"})
 
     receipt = roots.conn.execute("SELECT * FROM p0_root_calls WHERE thread_id=? AND call_id=?",
                                  (thread, call_id)).fetchone()
-    request_sha = ids.sha256_of_obj([tool, args])
+    request_sha = ids.sha256_of_obj([tool, raw_args])
     from . import module_guidance
     if receipt and tool in (research_closeout.LINK, *REVISION_TOOLS, DELEGATE, v62_native.OPEN, v62_native.REPORT, v62_native.CANCEL, module_guidance.REQUEST_TOOL, module_guidance.REPLY_TOOL):
         return saved_result(receipt, turn, request_sha)
@@ -1973,9 +2050,12 @@ def remember_refusal(roots, params, request_sha, error, *, publish=False, confli
                     act_cap = d_ops[0].get("capability") or d_ops[0].get("op")
                 action_key = f"add_node:{act_cap}" if act_cap and "@" in str(act_cap) else str(act_cap or params.get("tool") or "decision")
                 cause_key = str(error.details.get("reason") or error.code)
-                # Do not auto-wake on single-shot known-conversion prerequisite misses unless a real
-                # repeated post-fix recurrence occurs before exhaustion; keep prerequisite_blocked / repeated blocks coalesced.
-                auto_wake = cause_key not in ("endpoint_use_unspecified", "endpoint_ambiguous", "selection_required", "branch_selection_required")
+                # Default OFF in Phase 16: surface exact refusal detail directly to Lead instead of
+                # auto-spawning read-only diagnostic sub-modules unless explicitly opted in.
+                auto_wake = (
+                    fault_triage.auto_spawn_enabled(roots.conn, roots.run_id)
+                    and cause_key not in ("endpoint_use_unspecified", "endpoint_ambiguous", "selection_required", "branch_selection_required")
+                )
                 tracker_res = fault_triage.record_decision_refusal(
                     roots.conn,
                     roots.run_id,

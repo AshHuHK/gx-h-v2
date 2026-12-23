@@ -2610,6 +2610,37 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         with self.assertRaises(BudgetExceeded):
             v6_jobs._branch_room(conn, capped_node, {"job_submissions": 2, "cpu_seconds": 30})
 
+        # ---- Part B.4: Minimal explicit open_branch (no extra prose keys) keeps strict hard caps ----
+        dec_min_capped = study.call(
+            _wake_lead("wake-min-capped"),
+            v6_native.DECIDE,
+            {
+                "decision": {
+                    "rationale": "Open a minimal explicit branch capped at job_submissions=1.",
+                    "ops": [
+                        {
+                            "op": "open_branch",
+                            "branch": "local:minimal_explicit_cap",
+                            "budget_limits": {"job_submissions": 1},
+                        },
+                        {
+                            "op": "add_node",
+                            "branch": "local:minimal_explicit_cap",
+                            "node": "local:min_capped_node_1",
+                            "capability": "deposited-polymer-record-qc@1",
+                            "inputs": [study.materials[0]],
+                            "parameters": {},
+                            "question": "Single bounded QC node.",
+                        },
+                    ],
+                }
+            },
+            "open-branch-minimal-explicit-cap",
+        )
+        min_capped_node = v6_jobs._node(conn, study.run_id, dec_min_capped["aliases"]["local:min_capped_node_1"])
+        with self.assertRaises(BudgetExceeded):
+            v6_jobs._branch_room(conn, min_capped_node, {"job_submissions": 2})
+
         # ---- Part A: CPU FIFO queue immediately evicts head node on non-CPU wait ----
         head_key = f"job:{study.run_id}:{node1['operation_key']}"
         behind_key = f"job:{study.run_id}:{node2['operation_key']}"
@@ -3558,7 +3589,22 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
             reason="RUNTIME_ERROR: input structure contains unmapped residue token UNK",
         )
 
-        # NOW exactly ONE strictly read-only diagnostic sub-seat opens!
+        # Phase 16 default: ZERO auto-spawned diagnostic sub-seats on job failure (Lead gets raw incident directly)!
+        diag_mods_default = conn.execute(
+            "SELECT * FROM v62_modules WHERE run_id=? AND json_extract(grant_json,'$.diagnostic_readonly')=1",
+            (rid,),
+        ).fetchall()
+        self.assertEqual(len(diag_mods_default), 0)
+        # Explicit Lead diagnostic help request opens ONE strictly read-only diagnostic sub-seat!
+        recur_inc = conn.execute(
+            "SELECT incident_id FROM p0_fault_incidents WHERE run_id=? AND latest_node_id=? ORDER BY updated_at DESC LIMIT 1",
+            (rid, s1_fix_nid),
+        ).fetchone()
+        self.assertIsNotNone(recur_inc)
+        opened_diag = fault_triage.open_diagnostic_for_help_request(
+            conn, rid, reason="Lead requested diagnostic inspection for recurring Stage-1 failure", incident_id=recur_inc["incident_id"],
+        )
+        self.assertIsNotNone(opened_diag)
         diag_mods = conn.execute(
             "SELECT * FROM v62_modules WHERE run_id=? AND json_extract(grant_json,'$.diagnostic_readonly')=1",
             (rid,),
@@ -3712,6 +3758,22 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
             job_status="FAILED",
             reason="UNEXPLAINED_CONTRADICTION: contradiction between original structure coordinates and frozen stereochemistry record",
             failure_detail={"unexplained_contradiction": True, "contradiction_refs": [m0]},
+        )
+        # Default auto-spawn is OFF (0 auto-opened modules); explicit help opens ONE even on gpu_jobs=0 Run!
+        c_diag_auto = c2.execute(
+            "SELECT * FROM v62_modules WHERE run_id=? AND json_extract(grant_json,'$.diagnostic_readonly')=1",
+            (r2,),
+        ).fetchall()
+        self.assertEqual(len(c_diag_auto), 0)
+        c_inc = c2.execute(
+            "SELECT incident_id FROM p0_fault_incidents WHERE run_id=? AND latest_node_id=? LIMIT 1",
+            (r2, cn_id),
+        ).fetchone()
+        self.assertIsNotNone(c_inc)
+        self.assertIsNotNone(
+            fault_triage.open_diagnostic_for_help_request(
+                c2, r2, reason="Lead requested contradiction audit", incident_id=c_inc["incident_id"],
+            )
         )
         c_diag = c2.execute(
             "SELECT * FROM v62_modules WHERE run_id=? AND json_extract(grant_json,'$.diagnostic_readonly')=1",

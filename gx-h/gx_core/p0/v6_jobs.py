@@ -1656,42 +1656,66 @@ def branch_exposure(conn, branch_id):
     return spent + held
 
 
-def _branch_omitted_explicit_limits(conn, node, branch_spec):
-    """True iff a non-module branch under root_on_demand/1 had its budget_limits mechanically filled by GX."""
-    if "module_instance_id" in branch_spec or branch_spec.get("op") != "open_branch":
+def branch_limits_auto_pooled(
+    conn,
+    run_id,
+    branch_id,
+    branch_spec,
+    *,
+    original_decision=None,
+    aliases=None,
+):
+    """Single source of truth for whether a non-module branch's budget_limits were auto-filled by GX.
+
+    Distinguishes user-declared explicit caps (including minimal explicit ``open_branch`` with
+    only ``{op, branch, budget_limits}`` and explicit ``0``) from GX-synthesized implicit branches
+    or ``open_branch`` ops where the caller omitted ``budget_limits``.
+    """
+    from . import budget_pool
+    if not run_id or not budget_pool.enabled(conn, run_id):
         return False
-    # 1) GX-synthesized implicit measurement branch (no Lead-authored branch framing/caps).
-    if set(branch_spec.keys()) <= {"op", "branch", "budget_limits", "state"}:
-        return True
-    # 2) Explicit open_branch where Lead omitted budget_limits and GX auto-filled the initial minimum.
-    b_row = conn.execute(
-        "SELECT decision_ref FROM v6_branches WHERE run_id=? AND branch_id=?",
-        (node["run_id"], node["branch_id"]),
-    ).fetchone()
-    if not b_row or not b_row["decision_ref"]:
+    if not isinstance(branch_spec, dict) or "module_instance_id" in branch_spec:
         return False
-    d_row = conn.execute(
-        "SELECT request_json, receipt_json FROM v6_decisions WHERE decision_ref=?",
-        (b_row["decision_ref"],),
-    ).fetchone()
-    if not d_row:
+    if branch_spec.get("op") not in (None, "open_branch"):
         return False
-    req = json.loads(d_row["request_json"] or "{}")
-    orig = req.get("original_decision")
+    orig = original_decision
+    alias_map = aliases
+    if orig is None:
+        b_row = conn.execute(
+            "SELECT decision_ref FROM v6_branches WHERE run_id=? AND branch_id=?",
+            (run_id, branch_id),
+        ).fetchone()
+        if not b_row or not b_row["decision_ref"]:
+            return False
+        d_row = conn.execute(
+            "SELECT request_json, receipt_json FROM v6_decisions WHERE decision_ref=?",
+            (b_row["decision_ref"],),
+        ).fetchone()
+        if not d_row:
+            return False
+        req = json.loads(d_row["request_json"] or "{}")
+        orig = req.get("original_decision")
+        receipt = json.loads(d_row["receipt_json"] or "{}")
+        alias_map = receipt.get("aliases") or {}
     if not isinstance(orig, dict) or not isinstance(orig.get("ops"), list):
         return False
-    receipt = json.loads(d_row["receipt_json"] or "{}")
-    aliases = receipt.get("aliases") or {}
-    local_names = {local for local, target in aliases.items() if target == node["branch_id"]}
+    local_names = {local for local, target in (alias_map or {}).items() if target == branch_id}
     open_ops = [op for op in orig["ops"] if isinstance(op, dict) and op.get("op") == "open_branch"]
+    if not open_ops:
+        # Truly implicit GX-synthesized measurement branch (caller submitted no open_branch op).
+        return True
     for op in open_ops:
         b_name = op.get("branch")
-        if b_name in local_names or b_name == node["branch_id"]:
+        if b_name in local_names or b_name == branch_id:
             return "budget_limits" not in op
     unnamed = [op for op in open_ops if "branch" not in op]
     if len(unnamed) == 1:
         return "budget_limits" not in unnamed[0]
     return False
+
+
+def _branch_omitted_explicit_limits(conn, node, branch_spec):
+    return branch_limits_auto_pooled(conn, node["run_id"], node["branch_id"], branch_spec)
 
 
 def _branch_room(conn, node, amounts):
@@ -1995,7 +2019,7 @@ def _finish(conn, node, status, *, result=None, job_id=None, source=None, job_st
                     job_id=job_id,
                     event_id=ev_id,
                 )
-    if incident_out and incident_out.get("diagnostic_eligible"):
+    if incident_out and incident_out.get("diagnostic_eligible") and fault_triage.auto_spawn_enabled(conn, node["run_id"]):
         fault_triage.maybe_open_triage_module(conn, node["run_id"], incident_out["incident_id"])
     if status in ("SUCCEEDED", "REUSED", "FAILED"):
         try:

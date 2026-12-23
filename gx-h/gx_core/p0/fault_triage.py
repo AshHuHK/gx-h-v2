@@ -20,6 +20,7 @@ Zero overhead on normal runs (0 extra turns, 0 extra brief keys when no admitted
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from typing import Any, Mapping
@@ -1350,12 +1351,32 @@ def is_triage_branch(conn: sqlite3.Connection, run_id: str, branch_id: str | Non
 # Minimal read-only on-demand diagnostic sub-seat (zero job-dispatch authority)
 # ---------------------------------------------------------------------------
 
+def auto_spawn_enabled(conn: sqlite3.Connection, run_id: str) -> bool:
+    """Automatic spawning of read-only fault-triage sub-modules is OFF by default (Phase 16).
+
+    Explicit Lead help requests (request_diagnostic_help / gx_request_fault_help) and
+    independent closeout audits remain enabled; opt in to automatic background spawning only
+    via GX_AUTO_FAULT_TRIAGE=1 or inputs.auto_fault_triage=true.
+    """
+    env_flag = os.environ.get("GX_AUTO_FAULT_TRIAGE", "").strip().lower()
+    if env_flag in ("1", "true", "yes"):
+        return True
+    if env_flag in ("0", "false", "no"):
+        return False
+    row = conn.execute(
+        "SELECT json_extract(inputs_json, '$.inputs.auto_fault_triage') FROM runs WHERE run_id=?",
+        (run_id,),
+    ).fetchone()
+    return bool(row and row[0])
+
+
 def maybe_open_triage_module(
     conn: sqlite3.Connection,
     run_id: str,
     incident_id: str,
     *,
     max_turns: int = DEFAULT_DIAGNOSTIC_MAX_TURNS,
+    explicit_request: bool = False,
 ) -> dict[str, Any] | None:
     """Open ONE strictly read-only diagnostic sub-seat on demand ONLY when strictly warranted.
 
@@ -1376,6 +1397,8 @@ def maybe_open_triage_module(
     """
     if conn.in_transaction:
         raise RuntimeError("Open on-demand diagnostic sub-seat outside an active transaction")
+    if not explicit_request and not auto_spawn_enabled(conn, run_id):
+        return None
     if not _has_table(conn, "p0_fault_incidents"):
         return None
     from . import harness_policy, pi_method_scope, seat_routing, v62_budget, v62_catalog, v62_modules, v6_decisions
@@ -1399,8 +1422,11 @@ def maybe_open_triage_module(
     # Hard invariant: never re-wake on unchanged evidence for the same incident!
     if inc["last_diagnosed_evidence_digest"] and inc["last_diagnosed_evidence_digest"] == cur_ev_digest:
         return None
-    # Do not stack a second concurrent diagnostic module if one is already OPEN
+    # Per-incident dedup: never auto-spawn a second diagnostic module for the same incident_id
+    # (even after an earlier triage module closed). Explicit Lead help still blocks concurrent OPEN.
     if inc["triage_module_id"]:
+        if not explicit_request:
+            return None
         prior_mod = conn.execute(
             "SELECT status FROM v62_modules WHERE run_id=? AND module_instance_id=?",
             (run_id, inc["triage_module_id"]),
@@ -2126,7 +2152,7 @@ def record_decision_refusal(
     task_id: str | None = None,
     message: str = "",
     event_id: int | None = None,
-    auto_wake_before_exhaustion: bool = True,
+    auto_wake_before_exhaustion: bool = False,
     max_attempts: int = 2,
     input_refs: tuple[str, ...] = (),
 ) -> dict[str, Any]:
@@ -2207,6 +2233,7 @@ def record_decision_refusal(
     # Auto-wake existing read-only diagnostic sub-seat ONCE right before attempts exhaust!
     if (
         auto_wake_before_exhaustion
+        and auto_spawn_enabled(conn, run_id)
         and not conn.in_transaction
         and int(rec.get("post_fix_recurrences") or 0) >= max(1, max_attempts - 1)
         and int(rec.get("diagnostic_wake_count") or 0) == 0
@@ -2265,7 +2292,7 @@ def open_readonly_worker(
         inc = conn.execute("SELECT * FROM p0_fault_incidents WHERE run_id=? AND incident_id=?", (run_id, incident_id)).fetchone()
         if inc is not None:
             if inc["classification"] in DIAGNOSTIC_ELIGIBLE_CLASSIFICATIONS:
-                res = maybe_open_triage_module(conn, run_id, incident_id, max_turns=max_turns)
+                res = maybe_open_triage_module(conn, run_id, incident_id, max_turns=max_turns, explicit_request=True)
                 if res is not None:
                     return res
             if inc["triage_module_id"]:

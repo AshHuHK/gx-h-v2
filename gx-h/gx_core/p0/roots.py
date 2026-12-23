@@ -1028,7 +1028,12 @@ class Roots:
                           "Treat quoted hypotheses as PI input. Leave scientific adoption or rejection to the researchers. "
                           "Use gx_propose_intent only for explicit formal edits. Preserve unrelated work.")
         elif lead:
-            brief = v6_native.PREFIX + ids.canonical_json(frozen)
+            delivery_frozen = (
+                v6_native.compact_brief_operations(self.conn, self.run_id, task["task_id"], frozen, same_thread=False)
+                if int(attempt or 1) == 1 and v62_native.module_scope(frozen) and "gx_task_context" in tool_names
+                else frozen
+            )
+            brief = v6_native.PREFIX + ids.canonical_json(delivery_frozen)
         else:
             task_id = task["task_id"]
             view = TeamService(self.conn).task(task_id)
@@ -1665,7 +1670,13 @@ class Roots:
         t_input["module_continuation"] = mc_saved
         self.conn.execute("UPDATE tasks SET input_json=? WHERE task_id=?", (store._j(t_input), task["task_id"]))
         delivery_frozen = (
-            v6_native.fold_same_thread_read_operations(self.conn, self.run_id, task["task_id"], frozen)
+            v6_native.compact_brief_operations(
+                self.conn,
+                self.run_id,
+                task["task_id"],
+                v6_native.fold_same_thread_read_operations(self.conn, self.run_id, task["task_id"], frozen),
+                same_thread=True,
+            )
             if int(attempt) == 1 and v62_native.module_scope(frozen) and "gx_task_context" in tool_names
             else frozen
         )
@@ -1816,7 +1827,13 @@ class Roots:
         frozen = v62_modules.delivery_context(self.conn, self.run_id, frozen, attempt)
         tool_names = [tool["name"] for tool in v6_native.tool_specs(WORKER_TOOLS, frozen, conn=self.conn, run_id=self.run_id)]
         delivery_frozen = (
-            v6_native.fold_same_thread_read_operations(self.conn, self.run_id, task["task_id"], frozen)
+            v6_native.compact_brief_operations(
+                self.conn,
+                self.run_id,
+                task["task_id"],
+                v6_native.fold_same_thread_read_operations(self.conn, self.run_id, task["task_id"], frozen),
+                same_thread=True,
+            )
             if int(attempt) == 1 and v62_native.module_scope(frozen) and "gx_task_context" in tool_names
             else frozen
         )

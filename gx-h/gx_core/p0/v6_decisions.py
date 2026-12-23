@@ -93,6 +93,7 @@ class Prepared:
     precomputed_read_process_refs: frozenset | None = None
     diagnostic_help_request: dict | None = None
     prepared_recipe_defs: tuple = ()
+    dropped_watches: tuple = ()
 
 
 def authority(conn, *, run_id, task_id, lease_id, thread_id, turn_id):
@@ -578,7 +579,10 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                 )
                 if fixed_syntax is not None:
                     exc.details["reason"] = "field_spelling_error"
-                    exc.details["valid_syntax"] = fixed_syntax
+                    exc.details["valid_syntax"] = (
+                        fixed_syntax if (isinstance(fixed_syntax, dict) and "decision" in fixed_syntax)
+                        else {"decision": fixed_syntax}
+                    )
                     exc.retryable = True
                     exc.suggested_recovery = "Submit valid_syntax directly in gx_decide_revision."
                     raise exc
@@ -855,6 +859,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             if cand is not None:
                 candidate_definitions[(r_ref, r_dig)] = cand["definition"]
                 candidate_sources[(r_ref, r_dig)] = cand["source_run"]
+    dropped_watches: list[dict] = []
     try:
         graph, ops, aliases, watches = v6_graph.compile_graph(
             conn,
@@ -871,6 +876,7 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
             event_cursor=task["event_cursor"],
             candidate_definitions=candidate_definitions or None,
             target_version=(base["version"] + 1 if base else 1),
+            dropped_watches_out=dropped_watches,
         )
     except SchemaInvalid as exc:
         if scope_info is not None:
@@ -907,7 +913,14 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
     dependencies = v62_graph.dependency_pins(conn, run_id, ops) if module is not None else {}
     if costs:
         v62_graph.require_budget(conn, module, costs)
-    demand = v6_graph.branch_demand(graph, ops)
+    demand = v6_graph.branch_demand(
+        graph,
+        ops,
+        conn=conn,
+        run_id=run_id,
+        original_decision=original_decision,
+        aliases=aliases,
+    )
     _check_bans(conn, run_id, ops)
     funding = v6_graph.funding_pin(conn, run_id) if demand[1] else None
     terms = v6_graph.funding_terms(conn, run_id, demand[1]) if funding and harness_policy.current(conn, run_id) else None
@@ -1048,7 +1061,8 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                     pending_selections, env_notices, tuple(requested_named_slots),
                     tuple(resolved_routing_receipts), closeout_evidence_table, closeout_presentation_zh,
                     formal_readings, formal_reading_audit, claim_lineage, claim_lineage_snapshot,
-                    precomputed_read_process_refs, diagnostic_help_request, tuple(prepared_recipe_defs))
+                    precomputed_read_process_refs, diagnostic_help_request, tuple(prepared_recipe_defs),
+                    tuple(dropped_watches))
 
 
 def _probe_node_environments(conn, run_id, ops, *, pending_bindings=None, visible_refs=()):
@@ -2188,6 +2202,8 @@ def _commit_prepared(conn, plan, v6_claims):
             receipt["normalized_sha256"] = request["normalized_sha256"]
         if "gap_resolutions" in request:
             receipt["gap_resolutions"] = request["gap_resolutions"]
+        if plan.dropped_watches:
+            receipt["dropped_satisfied_watches"] = [dict(w) for w in plan.dropped_watches]
         if report_preference:
             receipt["report_presentation"] = report_preference
         if close_context is not None:
@@ -2251,10 +2267,20 @@ def _commit_prepared(conn, plan, v6_claims):
                          turn_id=plan.turn_id, call_id=plan.call_id, draft_sha256=request["draft_sha256"],
                          **decision_facts))
         from . import fault_triage
+        committed_ops = {
+            str(item["spec"]["op"])
+            for item in plan.resolved_ops
+            if isinstance(item, dict) and isinstance(item.get("spec"), dict) and item["spec"].get("op")
+        }
         fault_triage.resolve_incidents_on_success(
             conn,
             run_id,
-            action_keys=("gx_decide_revision", f"decide:{task['scope']}", "close_run" if close_context is not None else "decide"),
+            action_keys=(
+                "gx_decide_revision",
+                f"decide:{task['scope']}",
+                "close_run" if close_context is not None else "decide",
+                *sorted(committed_ops),
+            ),
             event_id=receipt["event_id"],
             scope=task["scope"],
             branch_id=module["branch_id"] if module is not None else None,

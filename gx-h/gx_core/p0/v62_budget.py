@@ -135,13 +135,18 @@ def open_child(
 def _branch_promises(conn, run_id):
     # Older Goal branches carry a ceiling on the parent's ledger. Module allocations
     # have real child accounts whose entire caps are already reserved in the parent.
-    from . import v6_branch_budget
+    # Auto-pooled branches under root_on_demand/1 draw atomically from the Run root pool
+    # at Job admission rather than double-locking estimated ceilings as upfront promises.
+    from . import v6_branch_budget, v6_jobs
     promises = Counter()
     for branch in conn.execute("""SELECT b.branch_id,b.spec_json FROM v6_branches b
             WHERE b.run_id=? AND b.status='OPEN' AND NOT EXISTS
             (SELECT 1 FROM v62_modules m WHERE m.run_id=b.run_id AND m.branch_id=b.branch_id)""", (run_id,)):
+        spec = json.loads(branch["spec_json"])
+        if v6_jobs.branch_limits_auto_pooled(conn, run_id, branch["branch_id"], spec):
+            continue
         used = v6_branch_budget.exposure(conn, branch["branch_id"])
-        ceilings = json.loads(branch["spec_json"])["budget_limits"]
+        ceilings = spec["budget_limits"]
         promises.update({key: max(0, limit - used[key]) for key, limit in ceilings.items()})
     return promises
 

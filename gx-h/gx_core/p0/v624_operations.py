@@ -1083,6 +1083,15 @@ def normalize(conn, task, goal, body, *, module=None, scope_info=None, routing_r
     if any(not isinstance(op, dict) for op in ops):
         raise SchemaInvalid("Each graph operation must be an object")
     decision.setdefault("mode", "amend" if ops else "resolve")
+    # Unambiguously normalize empty-ops amend to resolve when the caller only intends to wait
+    # (never when closure/comparison fields are present).
+    if (
+        decision.get("mode") == "amend"
+        and not ops
+        and harness_policy.active(conn, goal["run_id"])
+        and not ({"stop_reason", "closeout_evidence_table", "disposition"} & set(decision))
+    ):
+        decision["mode"] = "resolve"
     decision.setdefault("evidence_refs", [])
     opens = [op for op in ops if op.get("op") == "open_branch"]
     jobs = [op for op in ops if op.get("op") == "add_node"]
@@ -1181,12 +1190,45 @@ def normalize(conn, task, goal, body, *, module=None, scope_info=None, routing_r
                                "This Job requires budget_limits of at least " + json.dumps(needed, sort_keys=True))
                     raise _choice("ops[].branch", msg, candidates)
                 job["branch"] = candidates[0]
+    if opens and harness_policy.active(conn, goal["run_id"]):
+        from . import budget_pool
+        from .. import budgets as _budgets
+        pooled_run = budget_pool.enabled(conn, goal["run_id"])
         for op in opens:
             if "budget_limits" not in op:
                 same_branch = [job for job in jobs if job["branch"] == op["branch"]]
                 minimum = (
                     _probe_budget(conn, allowed, same_branch, scope_info=scope_info, run_id=goal["run_id"])
-                    if modern or len(jobs) == len(same_branch) == 1
+                    if same_branch
+                    else None
+                )
+                if minimum is None and pooled_run:
+                    # Standalone open_branch without explicit budget_limits draws atomically from
+                    # the Run root pool under root_on_demand/1. Supply a minimal schema-valid line
+                    # so contracts/mcp_tools.json (minProperties=1) stays intact without phantom locks.
+                    root_ref = _budgets.budget_for(conn, run_id=goal["run_id"])
+                    root_limits = _budgets.state(conn, root_ref)["limits"] if root_ref else {}
+                    placeholder_key = next(
+                        (k for k in ("job_submissions", "cpu_seconds", "api_calls", "worker_tasks") if root_limits.get(k, 0) > 0),
+                        None,
+                    )
+                    if placeholder_key is None:
+                        placeholder_key = next((k for k, v in root_limits.items() if isinstance(v, (int, float)) and v > 0), "job_submissions")
+                    minimum = {placeholder_key: 1}
+                if minimum is None:
+                    msg = "Set budget_limits for this branch's work"
+                    if len(same_branch) == 1:
+                        _, needed = _job_requirements(conn, allowed, same_branch[0], scope_info=scope_info)
+                        msg += ". The attached Job requires at least " + json.dumps(needed, sort_keys=True)
+                    raise _choice("ops[].budget_limits", msg)
+                op["budget_limits"] = minimum
+    elif jobs:
+        for op in opens:
+            if "budget_limits" not in op:
+                same_branch = [job for job in jobs if job["branch"] == op["branch"]]
+                minimum = (
+                    _probe_budget(conn, allowed, same_branch, scope_info=scope_info, run_id=goal["run_id"])
+                    if len(jobs) == len(same_branch) == 1
                     else None
                 )
                 if minimum is None:

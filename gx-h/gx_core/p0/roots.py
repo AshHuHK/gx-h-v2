@@ -1635,6 +1635,7 @@ class Roots:
                 "run",
                 goal_version=brief_obj.get("goal_version"),
                 through_cursor=(brief_obj.get("trigger") or {}).get("through_cursor"),
+                authorized_refs=set(self._task_allowed_refs(task, brief_obj)),
             )
             t_input["brief"] = brief_obj
             t_input["lead_continuation"] = {**lc, "fallback_used": True}
@@ -1772,6 +1773,7 @@ class Roots:
                 self.run_id,
                 f"module:{mid}",
                 goal_version=brief_obj.get("goal_version"),
+                authorized_refs=set(self._task_allowed_refs(task, brief_obj)),
             )
             t_input["brief"] = brief_obj
             t_input["module_continuation"] = {**mc, "fallback_used": True}
@@ -1925,6 +1927,7 @@ class Roots:
                     self.run_id,
                     brief_obj["scope"],
                     goal_version=brief_obj.get("goal_version"),
+                    authorized_refs=set(self._task_allowed_refs(task, brief_obj)),
                 )
             t_input["brief"] = brief_obj
             t_input["guidance_continuation"] = {**gc, "fallback_used": True}
@@ -3148,10 +3151,31 @@ class Roots:
                                subject_kind="artifact", subject_id=args["ref"], payload={"thread_id": tid, "turn_id": turn, "call_id": call_id, **extra})
         return answer
 
+    @staticmethod
+    def _parse_module_context_args(packet, arguments):
+        if not arguments:
+            return False
+        if (
+            harness_policy.enabled(packet)
+            and isinstance(arguments, dict)
+            and set(arguments) == {"include_operations"}
+            and type(arguments["include_operations"]) is bool
+        ):
+            return arguments["include_operations"]
+        if harness_policy.enabled(packet):
+            raise SchemaInvalid(
+                "gx_task_context only accepts optional boolean include_operations in this scope",
+                details={"reason": "invalid_parameter", "field": "include_operations"},
+            )
+        raise SchemaInvalid("gx_task_context accepts no arguments")
+
     def _child_task_context(self, tid, turn, call_id, args, _meter, parent, _pool_id, _denied):
         lead = self.mode.decision_root(parent)
         packet = v6_native.brief(parent) if lead else {}
-        if lead and (not args or (packet.get("scope", "run") == "run" and harness_policy.enabled(packet))):
+        if lead and v62_native.module_scope(packet):
+            include_ops = self._parse_module_context_args(packet, args)
+            answer = v6_native.current_context(self.conn, parent, reader_id=tid, include_operations=include_ops)
+        elif lead and (not args or (packet.get("scope", "run") == "run" and harness_policy.enabled(packet))):
             answer = v6_native.current_context(self.conn, parent, topic_page=args if packet.get("scope", "run") == "run" else None, reader_id=tid)
         elif not args:
             answer = hooks_for_run(self.conn, self.run_id).build_task_context(self.conn, self.run_id, parent["task_id"], parent["attempt"])
@@ -3172,6 +3196,24 @@ class Roots:
                 patched["decision_delta"] = v62_rounds.filter_decision_delta_for_tools(
                     answer["decision_delta"], child_tools
                 )
+            if isinstance(answer.get("module_reports"), list):
+                cleaned_reports = []
+                reports_changed = False
+                for rep in answer["module_reports"]:
+                    if (
+                        isinstance(rep, dict)
+                        and isinstance(rep.get("read_guide"), dict)
+                        and isinstance(rep["read_guide"].get("verified_readings"), dict)
+                        and "endpoint_view" in rep["read_guide"]["verified_readings"]
+                    ):
+                        vr = {k: v for k, v in rep["read_guide"]["verified_readings"].items() if k != "endpoint_view"}
+                        cleaned_reports.append({**rep, "read_guide": {**rep["read_guide"], "verified_readings": vr}})
+                        reports_changed = True
+                    else:
+                        cleaned_reports.append(rep)
+                if reports_changed:
+                    patched = dict(answer) if patched is None else patched
+                    patched["module_reports"] = cleaned_reports
             if patched is not None:
                 answer = patched
         self._record_child_tool_read(tid, turn, call_id, "gx_task_context", parent)
@@ -3402,9 +3444,8 @@ class Roots:
                                 call_id=call_id,
                                 pool_id=pool_id,
                             )
-                        if arguments:
-                            raise SchemaInvalid("gx_task_context accepts no arguments")
-                        return v6_native.current_context(self.conn, row)
+                        include_ops = self._parse_module_context_args(packet, arguments)
+                        return v6_native.current_context(self.conn, row, include_operations=include_ops)
                     answer = v62_native.perform_read(self, row, p, packet, read)
                 elif lead and tool == "gx_task_context" and (not args or (
                         packet.get("scope","run") == "run" and harness_policy.enabled(packet))):
@@ -3504,24 +3545,7 @@ class Roots:
         )
 
     def _authorized_refs_for_binding(self, binding, *, limit=12):
-        rows = self.conn.execute(
-            "SELECT r.artifact_ref, json_extract(a.provenance_json,'$.pi_private_branch') AS private_branch "
-            "FROM p0_root_artifact_reads r JOIN artifacts a USING(artifact_ref) "
-            "WHERE r.root_key=? AND (a.run_id=? OR a.run_id IS NULL) ORDER BY r.rowid DESC LIMIT ?",
-            (binding["root_key"], self.run_id, limit * 2),
-        ).fetchall()
-        out = []
-        for row in rows:
-            private = row["private_branch"]
-            if private and not self.conn.execute("""SELECT 1 FROM v6_decision_tasks d
-                LEFT JOIN v62_modules m USING(run_id,scope) WHERE d.run_id=? AND d.task_id=?
-                AND (d.scope='branch:' || ? OR m.branch_id=?)""",
-                (self.run_id, binding["task_id"], private, private)).fetchone():
-                continue
-            out.append(row["artifact_ref"])
-            if len(out) >= limit:
-                break
-        return out
+        return [ref for ref, _ in v6_native.authorized_readable_entries(self.conn, binding, limit=limit)]
 
     def _artifact_access(self, binding, ref, *, metadata=False):
         columns = "media_type,rel_path,kind,bytes,sha256" if metadata else "media_type,rel_path,kind"

@@ -389,6 +389,7 @@ def _trim_continuity_context(packet, room):
         if _size(packet) <= room:
             return
         cc.pop("prior_decisions", None)
+        cc.pop("readability_note", None)
         if _size(packet) <= room:
             return
 
@@ -1356,6 +1357,18 @@ def deliver(conn, brief, limit, *, staged=None):
                 row["gx_facts"] = original["gx_facts"]
                 if _size(packet) > room:
                     del row["gx_facts"]
+        if (
+            original.get("read_guide")
+            and "read_guide" not in row
+            and (
+                row.get("truncated")
+                or row.get("pending_endpoints")
+                or (isinstance(row.get("researcher_message"), dict) and row["researcher_message"].get("read_full_report"))
+            )
+        ):
+            row["read_guide"] = original["read_guide"]
+            if _size(packet) > room:
+                del row["read_guide"]
     if "claim_overview" in packet:
         _fit_predictions(overview, predictions, room - _size(packet) + _size(overview))
     shown_statistics_observations = set()

@@ -1258,7 +1258,33 @@ def project_counterevidence(bundle, *, report_ref=None, scope=None, visible_refs
     return projected
 
 
-def _index_entry(bundle, ref):
+def report_read_guide(bundle, *, read_v2=True, allow_compact_endpoints=True):
+    """Purpose-driven reading parameters for large module_report_bundle artifacts.
+
+    Guides readers to exact existing gx_read_artifact views without changing storage
+    or treating pointer/endpoint views as full-body coverage.
+    """
+    guide = {}
+    author_kind = (bundle.get("author") or {}).get("kind")
+    if read_v2 and isinstance(bundle.get("researcher_statement"), dict) and author_kind != "GX":
+        guide["author_reasoning"] = {
+            "json_pointer": "/researcher_statement",
+            "status": "AUTHOR_INTERPRETATION_ONLY",
+        }
+    if bundle.get("schema") == "gx.v623.module_report_bundle.1" and bundle.get("verified_metrics"):
+        ep = {"endpoint_offset": 0}
+        if allow_compact_endpoints:
+            ep["endpoint_view"] = "compact"
+        guide["verified_readings"] = ep
+    if guide:
+        guide["raw_original"] = {
+            "offset": 0,
+            "note": "Follow next_offset only if raw bytes or full evidence are needed.",
+        }
+    return guide
+
+
+def _index_entry(bundle, ref, *, read_v2=True):
     # All released counterevidence and its original citation links remain discoverable by
     # the Lead, even when the native packet cannot fit one summary per report.
     from . import research_handoff
@@ -1276,6 +1302,8 @@ def _index_entry(bundle, ref):
         entry.update(endpoint_total=len(bundle["verified_metrics"]), pending_endpoints=bool(bundle["verified_metrics"]))
     if isinstance(bundle.get("short_answer"), dict):
         entry["short_answer"] = bundle["short_answer"]
+    if guide := report_read_guide(bundle, read_v2=read_v2):
+        entry["read_guide"] = guide
     counters = project_counterevidence(bundle, report_ref=ref, include_metadata=False)
     if counters:
         entry["counterevidence"] = counters
@@ -1362,6 +1390,14 @@ def _preview(bundle, index, limit):
             preview["researcher_message"] = {"author_kind": index["researcher_message"]["author_kind"], "read_full_report": True}
             if _size(preview) > limit:
                 del preview["researcher_message"]
+    if "read_guide" in index and (
+        preview.get("truncated")
+        or preview.get("pending_endpoints")
+        or (isinstance(preview.get("researcher_message"), dict) and preview["researcher_message"].get("read_full_report"))
+    ):
+        preview["read_guide"] = index["read_guide"]
+        if _size(preview) > limit:
+            del preview["read_guide"]
     for key, value in base.items():
         if key not in preview:
             preview[key] = value
@@ -2268,6 +2304,11 @@ def report_views(conn, run_id, *, per_report_bytes=4096, total_bytes=16384, thro
     comparisons = ()
     if v621_policy.live_science(conn, run_id):
         comparisons = v623_comparison.bindings(conn, run_id, v621_goal_scope.active(conn, run_id), through_cursor)
+    rv_row = conn.execute(
+        "SELECT json_extract(inputs_json,'$.inputs.read_view_version') FROM runs WHERE run_id=?",
+        (run_id,),
+    ).fetchone()
+    read_v2 = bool(rv_row and rv_row[0] == "2")
     released = []
     for row in _released_rows(conn, run_id, through_cursor):
         ref = row["report_ref"]
@@ -2279,7 +2320,7 @@ def report_views(conn, run_id, *, per_report_bytes=4096, total_bytes=16384, thro
                             store.loads(module, "snapshot_json"), for_projection=True)
         except StaleRevision:
             bundle["applicability"] = "historical_revalidation_required"
-        index = _index_entry(bundle, ref)
+        index = _index_entry(bundle, ref, read_v2=read_v2)
         if "partial_handoff" in bundle:
             # The Lead authored the commission. Its wording belongs on this scope's packet only.
             index["partial_handoff"] = {**bundle["partial_handoff"], "expected_delivery": _excerpt(module["expected_delivery"]),

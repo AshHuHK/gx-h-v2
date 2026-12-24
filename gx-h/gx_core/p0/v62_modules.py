@@ -636,7 +636,12 @@ def _new_task(tx, row, *, previous=None, verified_nodes=None, proofs=(), observa
     from . import harness_policy
     if previous is not None and harness_policy.active(tx, rid):
         cc = module_hierarchy.reconstruct_continuity_context(
-            tx, rid, scope, goal_version=row["goal_version"], through_cursor=cursor
+            tx,
+            rid,
+            scope,
+            goal_version=row["goal_version"],
+            through_cursor=cursor,
+            authorized_refs=set(brief.get("evidence_refs") or ()),
         )
         if cc.get("prior_decisions") or cc.get("newly_arrived_answers") or cc.get("open_questions_to_verify"):
             brief["continuity_context"] = cc

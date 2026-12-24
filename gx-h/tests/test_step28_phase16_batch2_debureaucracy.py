@@ -134,7 +134,16 @@ class Batch2BriefCompactionTests(unittest.TestCase):
                 self.assertIn("folded_prior_operations", pkt)
                 self.assertEqual(len(pkt["operations"]), expected_inline)
                 test_row = {**row, "brief": v6_native.PREFIX + json.dumps(pkt)}
-                expanded = v6_native.current_context(conn, test_row)
+                # Phase 18 Batch 1: modern harness_policy module gx_task_context keeps folded ops compact by default
+                compact_ctx = v6_native.current_context(conn, test_row)
+                self.assertEqual(len(compact_ctx["operations"]), expected_inline)
+                self.assertIn("folded_prior_operations", compact_ctx)
+                self.assertEqual(
+                    compact_ctx["folded_prior_operations"]["full_history_via"],
+                    "gx_task_context(include_operations=true)",
+                )
+                # Explicit include_operations=True expands all 8 original operations in exact order and clears folded summary
+                expanded = v6_native.current_context(conn, test_row, include_operations=True)
                 self.assertEqual(expanded["operations"], orig_ops)
                 self.assertNotIn("folded_prior_operations", expanded)
                 self.assertNotIn("folded_read_operations", expanded)

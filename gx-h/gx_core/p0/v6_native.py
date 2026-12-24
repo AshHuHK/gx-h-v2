@@ -673,6 +673,7 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
                         " Default gx_read_artifact(ref) (omit offset) returns full JSON in 1 call (<=24 KB) and confirms full-body delivery. "
                         "JSON artifacts only: view='index' (opt. json_pointer, offset=next_offset) returns {entries,truncated,next_offset}; "
                         "json_pointer (RFC 6901, e.g. '/nodes/0') returns {schema,value,fragment_sha256,...} (read .value; missing paths return nearest parent index; empty json_pointer reads normally); "
+                        "large module_report_bundle: json_pointer='/researcher_statement' reads author reasoning in 1 call (interpretation only, not full-body receipt), endpoint_offset=0 reads verified numbers, follow next_offset only when full raw bytes are needed; "
                         "for non-JSON files omit view/json_pointer and use offset=0 (or for >24 KB byte paging).")
     if brief and v62_native.module_scope(brief):
         decision = _legacy_goal_tools()[0]
@@ -909,12 +910,17 @@ def fold_same_thread_read_operations(conn, run_id, task_id, packet):
         if unconfirmed[ref]:
             entry["unconfirmed_count"] = unconfirmed[ref]
         artifacts_summary.append(entry)
+    history_via = (
+        "gx_task_context(include_operations=true)"
+        if harness_policy.enabled(packet)
+        else "gx_task_context"
+    )
     summary = {
         "note": "Read spans delivered before resume (gaps preserved); not verification coverage.",
         "folded_count": len(read_ops),
         "artifact_count": len(ordered_refs),
         "artifacts": artifacts_summary,
-        "full_history_via": "gx_task_context",
+        "full_history_via": history_via,
     }
     if len(ids.canonical_json(summary).encode("utf-8")) > _FOLDED_READ_SUMMARY_MAX_BYTES:
         summary = {
@@ -922,7 +928,7 @@ def fold_same_thread_read_operations(conn, run_id, task_id, packet):
             "artifact_count": len(ordered_refs),
             "artifact_refs": ordered_refs[:16],
             "truncated_by_budget": True,
-            "full_history_via": "gx_task_context",
+            "full_history_via": history_via,
         }
     candidate = {**packet, "operations": kept_ops, "folded_read_operations": summary}
     if len(ids.canonical_json(candidate).encode("utf-8")) >= len(ids.canonical_json(packet).encode("utf-8")):
@@ -975,13 +981,18 @@ def compact_brief_operations(conn, run_id, task_id, packet, *, same_thread=False
             if isinstance(r, str) and r and r not in seen_refs:
                 seen_refs.add(r)
                 refs.append(r)
+    modern_ops = harness_policy.enabled(packet)
     summary = {
-        "note": "Earlier module operations compacted; full raw receipts remain available via gx_task_context.",
+        "note": (
+            "Earlier module operations compacted; pass include_operations=true to gx_task_context for full raw receipts."
+            if modern_ops
+            else "Earlier module operations compacted; full raw receipts remain available via gx_task_context."
+        ),
         "folded_count": len(older),
         "by_tool": dict(sorted(by_tool.items())),
         **({"artifact_refs": refs[:24]} if refs else {}),
         **({"artifact_refs_truncated": len(refs) - 24} if len(refs) > 24 else {}),
-        "full_history_via": "gx_task_context",
+        "full_history_via": "gx_task_context(include_operations=true)" if modern_ops else "gx_task_context",
     }
     candidate = {**packet, "operations": recent, "folded_prior_operations": summary}
     if len(ids.canonical_json(candidate).encode("utf-8")) >= len(ids.canonical_json(packet).encode("utf-8")):
@@ -1095,11 +1106,107 @@ def slim_delivery_brief(delivery):
     return {**delivery, "claims": slimmed}
 
 
-def current_context(conn, row, *, topic_page=None, reader_id=None):
+def authorized_readable_entries(conn, row, *, limit=None):
+    """Return authorized, non-private-branch, non-proof-only readable (artifact_ref, meta) entries for row."""
+    run_id = row["run_id"]
+    task_id = row["task_id"]
+    has_artifacts = bool(
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifacts'").fetchone()
+    )
+    if not has_artifacts:
+        rows = conn.execute(
+            "SELECT artifact_ref FROM p0_root_artifact_reads WHERE root_key=? ORDER BY rowid DESC",
+            (row["root_key"],),
+        ).fetchall()
+        out = []
+        seen = set()
+        for r in rows:
+            ref = r[0]
+            if not ref or ref in seen:
+                continue
+            seen.add(ref)
+            out.append((ref, None))
+            if limit is not None and len(out) >= limit:
+                break
+        return out
+    sql = (
+        "SELECT r.artifact_ref, a.run_id AS art_run_id, a.kind, a.media_type, a.rel_path, a.bytes, "
+        "json_extract(a.provenance_json,'$.pi_private_branch') AS private_branch "
+        "FROM p0_root_artifact_reads r LEFT JOIN artifacts a USING(artifact_ref) "
+        "WHERE r.root_key=? ORDER BY r.rowid DESC"
+    )
+    rows = conn.execute(sql, (row["root_key"],)).fetchall()
+    proof_only = set()
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_sci_verification_receipts'"
+    ).fetchone():
+        proof_only = {
+            r[0]
+            for r in conn.execute(
+                "SELECT receipt_artifact_ref FROM p0_sci_verification_receipts WHERE run_id=? AND receipt_artifact_ref IS NOT NULL",
+                (run_id,),
+            ).fetchall()
+        }
+    out = []
+    seen = set()
+    for r in rows:
+        ref = r["artifact_ref"]
+        if not ref or ref in seen or ref in proof_only:
+            continue
+        art_run = r["art_run_id"]
+        if art_run is not None and art_run != run_id:
+            continue
+        private = r["private_branch"]
+        if private and not conn.execute(
+            """SELECT 1 FROM v6_decision_tasks d
+               LEFT JOIN v62_modules m USING(run_id,scope) WHERE d.run_id=? AND d.task_id=?
+               AND (d.scope='branch:' || ? OR m.branch_id=?)""",
+            (run_id, task_id, private, private),
+        ).fetchone():
+            continue
+        seen.add(ref)
+        meta = (
+            {
+                "kind": r["kind"],
+                "media_type": r["media_type"],
+                "rel_path": r["rel_path"],
+                "bytes": r["bytes"],
+            }
+            if (r["kind"] is not None or r["media_type"] is not None or r["rel_path"] is not None or r["bytes"] is not None)
+            else None
+        )
+        out.append((ref, meta))
+        if limit is not None and len(out) >= limit:
+            break
+    return out
+
+
+def _read_handle_hint(meta, *, read_v2=False, allow_compact_endpoints=True):
+    from .v6_goal import _is_json_artifact
+    if not isinstance(meta, dict):
+        return "bytes"
+    kind = meta.get("kind") or ""
+    size = meta.get("bytes")
+    budget = contracts.response_limits()["max_response_bytes"]
+    if kind == "module_report_bundle" and read_v2 and (size is None or size > budget):
+        ep = "endpoint_offset=0+endpoint_view=compact" if allow_compact_endpoints else "endpoint_offset=0"
+        return f"json_pointer:/researcher_statement|{ep}|bytes"
+    if _is_json_artifact(meta):
+        if size is not None and size <= budget:
+            return "json"
+        return "json_index|json_pointer|bytes" if read_v2 else "bytes"
+    return "bytes"
+
+
+def current_context(conn, row, *, topic_page=None, reader_id=None, include_operations=False):
     packet = brief(row)
     scope = packet.get("scope", "run")
     is_topic_query = bool(topic_page)
-    if not is_topic_query and ("folded_read_operations" in packet or "folded_prior_operations" in packet):
+    has_folded_ops = "folded_read_operations" in packet or "folded_prior_operations" in packet
+    expand_ops = has_folded_ops and (
+        bool(include_operations) or (not is_topic_query and not harness_policy.enabled(packet))
+    )
+    if expand_ops:
         ctx_row = conn.execute(
             """SELECT rc.snapshot_json FROM v6_decision_tasks dt
                JOIN research_contexts rc ON rc.context_ref = dt.context_ref AND rc.run_id = dt.run_id
@@ -1214,7 +1321,19 @@ def current_context(conn, row, *, topic_page=None, reader_id=None):
         if isinstance(out.get("claims"), list):
             out["claims"] = slim_delivery_claims(out["claims"])
         effective_reader = reader_id or row["thread_id"]
-        auth_refs = [r[0] for r in conn.execute("SELECT artifact_ref FROM p0_root_artifact_reads WHERE root_key=? ORDER BY rowid DESC", (row["root_key"],)).fetchall()]
+        is_child_reader = bool(reader_id and reader_id != row["thread_id"])
+        auth_entries = authorized_readable_entries(conn, row)
+        auth_refs = [ref for ref, _ in auth_entries]
+        auth_meta = {ref: meta for ref, meta in auth_entries}
+        auth_ref_set = set(auth_refs)
+        if harness_policy.enabled(packet) and isinstance(out.get("continuity_context"), dict):
+            from . import module_hierarchy
+            out["continuity_context"] = module_hierarchy.project_continuity_readability(
+                conn,
+                row["run_id"],
+                out["continuity_context"],
+                authorized_refs=auth_ref_set,
+            )
         read_set = {r[0] for r in conn.execute(
             "SELECT DISTINCT subject_id FROM events WHERE run_id=? AND kind='gx.evidence.delivered' "
             "AND json_extract(payload_json,'$.observed_stage')='TOOL_OUTPUT_CONFIRMED' AND json_extract(payload_json,'$.reader_id')=? "
@@ -1263,10 +1382,39 @@ def current_context(conn, row, *, topic_page=None, reader_id=None):
                             "next_offset": next_off if next_off is not None else 0,
                             **({"total_bytes": total_b} if total_b is not None else {}),
                         })
+        readable_handles = []
+        if harness_policy.enabled(packet):
+            read_v2 = packet.get("read_view_version") == "2"
+            partial_by_ref = {item["ref"]: item for item in partial_derived}
+            # Prioritize unread reports / newly arrived outputs / partial derived items first.
+            priority_refs = []
+            for p_item in partial_derived:
+                if p_item["ref"] in auth_ref_set and p_item["ref"] not in priority_refs:
+                    priority_refs.append(p_item["ref"])
+            for rep in out.get("module_reports") or ():
+                rref = rep.get("report_ref") if isinstance(rep, dict) else None
+                if isinstance(rref, str) and rref in auth_ref_set and rref not in read_set and rref not in priority_refs:
+                    priority_refs.append(rref)
+            for uref in unread:
+                if uref not in priority_refs:
+                    priority_refs.append(uref)
+            for href in priority_refs[:12]:
+                meta = auth_meta.get(href)
+                if not isinstance(meta, dict):
+                    continue
+                handle = {
+                    "ref": href,
+                    **({"kind": meta["kind"]} if meta.get("kind") else {}),
+                    "read_with": _read_handle_hint(meta, read_v2=read_v2, allow_compact_endpoints=not is_child_reader),
+                }
+                if href in partial_by_ref:
+                    handle["next_offset"] = partial_by_ref[href]["next_offset"]
+                readable_handles.append(handle)
         out["authorized_read_locators"] = {
             "authorized_count": len(auth_refs),
             "already_read_count": len(auth_refs) - len(unread),
             "unread_refs": unread[:24],
+            **({"readable_handles": readable_handles} if readable_handles else {}),
             **({"partial_derived_refs": partial_derived[:12]} if partial_derived else {}),
         }
         if is_topic_query and scope == "run":

@@ -1537,6 +1537,13 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
             shared_refs = [r for req in guidance_reqs for r in req.get("artifact_refs", ())]
             if shared_refs:
                 brief["evidence_refs"] = list(dict.fromkeys([*brief["evidence_refs"], *shared_refs]))
+        if isinstance(brief.get("continuity_context"), dict):
+            brief["continuity_context"] = module_hierarchy.project_continuity_readability(
+                conn,
+                rid,
+                brief["continuity_context"],
+                authorized_refs=set(brief["evidence_refs"]),
+            )
     if harness_policy.enabled(brief):
         from . import research_closeout
         research_closeout.attach(conn, brief, data["files"], grant, cursor)

@@ -457,6 +457,19 @@ def module_tools(read_tools, brief, decide):
             original = tool["inputSchema"]
             properties = {**original["properties"], "operation_key": {"type": "string", "minLength": 1}}
             tool = {**tool, "inputSchema": {**original, "properties": properties}}
+        elif tool["name"] == "gx_task_context" and harness_policy.enabled(brief):
+            original = tool["inputSchema"]
+            properties = {
+                **original.get("properties", {}),
+                "include_operations": {"type": "boolean"},
+            }
+            desc = tool.get("description", "")
+            hint = " Pass include_operations=true to expand folded historical operations."
+            tool = {
+                **tool,
+                "description": desc if hint in desc else desc + hint,
+                "inputSchema": {**original, "properties": properties},
+            }
         if tool["name"] in ("gx_read_artifact", "gx_task_context"):
             available.append(tool)
     report = report_tool(brief)

@@ -474,6 +474,124 @@ def record_lead_thread_resumed(
         )
 
 
+def project_continuity_readability(
+    conn: sqlite3.Connection,
+    run_id: str,
+    continuity: dict[str, Any],
+    *,
+    authorized_refs: set[str] | frozenset[str] | None = None,
+    proof_only_refs: set[str] | frozenset[str] | None = None,
+) -> dict[str, Any]:
+    """Pure presentation projection separating archival historical citations from currently readable refs.
+
+    Never expands authorization or inspects unauthorized artifacts: partitions only refs already
+    present in ``continuity`` against the caller's own ``authorized_refs`` minus proof-only receipts,
+    and removes duplicate rationale prose when ``decision_rationale_and_evidence`` repeats the latest
+    ``prior_decisions`` entry.
+    """
+    if not isinstance(continuity, dict):
+        return continuity
+    out = dict(continuity)
+
+    # 1. Deduplicate latest decision rationale when decision_rationale_and_evidence repeats prior_decisions[-1].
+    latest = out.get("decision_rationale_and_evidence")
+    latest_ref = latest.get("decision_ref") if isinstance(latest, dict) else None
+    raw_prior = out.get("prior_decisions")
+    if isinstance(raw_prior, list):
+        new_prior = []
+        for idx, item in enumerate(raw_prior):
+            if not isinstance(item, dict):
+                new_prior.append(item)
+                continue
+            copy_item = dict(item)
+            if idx == len(raw_prior) - 1 and latest_ref and copy_item.get("decision_ref") == latest_ref:
+                copy_item.pop("rationale", None)
+            new_prior.append(copy_item)
+        out["prior_decisions"] = new_prior
+
+    if authorized_refs is None:
+        return out
+
+    if proof_only_refs is None:
+        proof_only_set: set[str] = set()
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_sci_verification_receipts'"
+        ).fetchone():
+            proof_only_set = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT receipt_artifact_ref FROM p0_sci_verification_receipts "
+                    "WHERE run_id=? AND receipt_artifact_ref IS NOT NULL",
+                    (run_id,),
+                ).fetchall()
+            }
+    else:
+        proof_only_set = set(proof_only_refs)
+
+    readable_set = set(authorized_refs) - proof_only_set
+    has_historical_only = False
+
+    def _partition_ev(obj: dict[str, Any]) -> dict[str, Any]:
+        nonlocal has_historical_only
+        ev = obj.get("evidence_refs")
+        hist_existing = list(obj.get("historical_evidence_refs") or ())
+        if not isinstance(ev, list) and not hist_existing:
+            return obj
+        combined = list(dict.fromkeys([*(ev or ()), *hist_existing]))
+        readable_now = [r for r in combined if isinstance(r, str) and r in readable_set]
+        hist_only = [r for r in combined if isinstance(r, str) and r not in readable_set]
+        updated = dict(obj)
+        if readable_now:
+            updated["evidence_refs"] = readable_now
+        elif hist_only:
+            updated.pop("evidence_refs", None)
+        else:
+            updated["evidence_refs"] = []
+        if hist_only:
+            updated["historical_evidence_refs"] = hist_only
+            has_historical_only = True
+        else:
+            updated.pop("historical_evidence_refs", None)
+        return updated
+
+    if isinstance(out.get("prior_decisions"), list):
+        partitioned_prior = []
+        for item in out["prior_decisions"]:
+            if isinstance(item, dict):
+                if isinstance(item.get("decision_ref"), str) and item["decision_ref"] not in readable_set:
+                    has_historical_only = True
+                partitioned_prior.append(_partition_ev(item))
+            else:
+                partitioned_prior.append(item)
+        out["prior_decisions"] = partitioned_prior
+
+    if isinstance(latest, dict):
+        if isinstance(latest.get("decision_ref"), str) and latest["decision_ref"] not in readable_set:
+            has_historical_only = True
+        out["decision_rationale_and_evidence"] = _partition_ev(latest)
+
+    # Filter authorized_read_hints strictly to refs readable right now (never proof-only or out-of-scope).
+    if isinstance(out.get("authorized_read_hints"), list):
+        filtered_hints = [
+            h for h in out["authorized_read_hints"]
+            if isinstance(h, dict) and isinstance(h.get("ref"), str) and h["ref"] in readable_set
+        ]
+        if filtered_hints:
+            out["authorized_read_hints"] = filtered_hints
+        else:
+            out.pop("authorized_read_hints", None)
+
+    if has_historical_only:
+        out["readability_note"] = (
+            "decision_ref and historical_evidence_refs are archival provenance only (not readable via "
+            "gx_read_artifact in this task); call gx_read_artifact only on refs in authorized_read_hints "
+            "or authorized_read_locators."
+        )
+    else:
+        out.pop("readability_note", None)
+    return out
+
+
 def reconstruct_continuity_context(
     conn: sqlite3.Connection,
     run_id: str,
@@ -482,6 +600,7 @@ def reconstruct_continuity_context(
     goal_version: int | None = None,
     through_cursor: int | None = None,
     excluded_branch_ids: set[str] | frozenset[str] | None = None,
+    authorized_refs: set[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Reconstruct the four continuity items from durable SQLite records when resuming or switching threads:
     1. prior_decisions (what was decided / modified / excluded)
@@ -754,7 +873,7 @@ def reconstruct_continuity_context(
                     "read_views": ["raw", "json_index", "json_pointer"] if _is_json_artifact(mrow) else ["raw"],
                 })
 
-    return {
+    result = {
         "scope": scope,
         "prior_decisions": prior_decisions,
         "decision_rationale_and_evidence": latest_rationale,
@@ -762,6 +881,7 @@ def reconstruct_continuity_context(
         "newly_arrived_answers": newly_arrived,
         **({"authorized_read_hints": authorized_read_hints} if authorized_read_hints else {}),
     }
+    return project_continuity_readability(conn, run_id, result, authorized_refs=authorized_refs)
 
 
 def record_thread_resumed(

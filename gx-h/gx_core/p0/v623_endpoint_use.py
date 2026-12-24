@@ -142,9 +142,10 @@ def resolve_delivered(conn, task, root, turn, decision, inventory, *, received_m
             scoped = [key for key in matches if key[0] in sources]
             if scoped:
                 matches = scoped
-        # Auto-bind unique human-readable source#<metric_id> strictly within that source's delivered rows.
-        if not matches and isinstance(citation, str) and "#" in citation:
-            src_part, suffix = citation.rsplit("#", 1)
+        # Auto-bind unique human-readable source#<metric_id> (or source:<metric_id>) strictly within that source's delivered rows.
+        if not matches and isinstance(citation, str) and ("#" in citation or ":" in citation):
+            sep = "#" if "#" in citation else ":"
+            src_part, suffix = citation.rsplit(sep, 1)
             if src_part and suffix:
                 id_matches = [
                     (source, ref) for source, ref in delivered
@@ -163,13 +164,29 @@ def resolve_delivered(conn, task, root, turn, decision, inventory, *, received_m
                                  "options": sorted(choices)},
                     )
         if not matches:
-            src_hint = citation.rsplit("#", 1)[0] if isinstance(citation, str) and "#" in citation else None
+            src_hint = None
+            key_hint = None
+            if isinstance(citation, str):
+                if "#" in citation:
+                    src_hint, key_hint = citation.rsplit("#", 1)
+                elif ":" in citation:
+                    src_hint, key_hint = citation.rsplit(":", 1)
             delivered_aliases = sorted(
                 alias for alias, ref in aliases.items()
                 if (alias.rsplit("#", 1)[0], ref) in delivered
             )
             matching_src = [a for a in delivered_aliases if src_hint and a.startswith(src_hint + "#")]
             available_cites = (matching_src or delivered_aliases)[:12]
+            extra_hints = {}
+            if src_hint and src_hint in by_source and not any(s == src_hint for s, _ in delivered):
+                extra_hints["read_with"] = f"gx_read_artifact(ref='{src_hint}', endpoint_offset=0, endpoint_view='compact')"
+            if key_hint:
+                other_src_matches = sorted(
+                    a for a in delivered_aliases
+                    if a.endswith("#" + key_hint) and (not src_hint or not a.startswith(src_hint + "#"))
+                )[:6]
+                if other_src_matches:
+                    extra_hints["matching_key_on_delivered_sources"] = other_src_matches
             raise ScopeDenied(
                 "Select a row delivered to this Lead. " + CITATION_HELP,
                 details={
@@ -178,6 +195,7 @@ def resolve_delivered(conn, task, root, turn, decision, inventory, *, received_m
                     "citation": citation,
                     "missing_scope": "not_delivered_to_this_task_or_lease",
                     **({"delivered_cites": available_cites} if available_cites else {}),
+                    **extra_hints,
                 },
             )
         if len(matches) > 1:

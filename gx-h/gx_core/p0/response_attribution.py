@@ -82,7 +82,7 @@ _REASONS = frozenset({
 _DECLARED_TOP_FIELDS = frozenset({
     "decision", "mode", "reconsider_when", "module_id", "module_version", "question", "expected_output",
     "input_refs", "operation_key", "branch", "ref", "offset", "endpoint_offset", "endpoint_view",
-    "source_ref", "segment_id", "max_segments", "start", "query", "kind", "reference", "view", "json_pointer",
+    "source_ref", "segment_id", "segment_ids", "max_segments", "start", "query", "kind", "reference", "view", "json_pointer", "start_line", "end_line", "full",
     "category", "required_outputs", "slice_steps", "limit", "title", "nodes", "inputs",
     "recipe", "recipe_id", "version", "digest", "prefix", "units", "id_alignment", "missing_values",
     "statement", "scope", "criteria", "limitations", "rationale", "level", "evidence_refs", "hypothesis_refs",

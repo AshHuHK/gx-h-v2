@@ -3192,8 +3192,8 @@ class Roots:
         answer = self._read_artifact(parent, args, actor_kind="native_subagent", actor_id=tid, thread_id=tid, turn_id=turn, call_id=call_id, pool_id=pool_id)
         if self.mode.decision_root(parent) and harness_policy.current(self.conn, self.run_id):
             rv = answer.get("schema") if isinstance(answer, dict) else None
-            extra = ({"read_view": rv, **{k: answer[k] for k in ("json_pointer", "pointer", "structure_kind") if k in answer}}
-                     if rv in ("gx.artifact.json_index/1", "gx.artifact.json_projection/1") else {})
+            extra = ({"read_view": rv, **{k: answer[k] for k in ("json_pointer", "pointer", "structure_kind", "start_line", "end_line_returned", "query") if k in answer}}
+                     if rv in ("gx.artifact.json_index/1", "gx.artifact.json_projection/1", "gx.artifact.text_index/1", "gx.artifact.text_search/1", "gx.artifact.text_lines/1") else {})
             if (art := self.conn.execute("SELECT kind,sha256 FROM artifacts WHERE run_id=? AND artifact_ref=?", (self.run_id, args["ref"])).fetchone()) and art["kind"] == "research_brief" and "endpoint_offset" not in args:
                 from . import recipe_holdout
                 extra.update(recipe_holdout.brief_delivery_note(self.conn, args["ref"], art["sha256"], answer, args))
@@ -3204,17 +3204,16 @@ class Roots:
     @staticmethod
     def _parse_module_context_args(packet, arguments):
         if not arguments:
-            return False
-        if (
-            harness_policy.enabled(packet)
-            and isinstance(arguments, dict)
-            and set(arguments) == {"include_operations"}
-            and type(arguments["include_operations"]) is bool
-        ):
-            return arguments["include_operations"]
+            return False, False
+        if harness_policy.enabled(packet) and isinstance(arguments, dict):
+            extra = set(arguments) - {"include_operations", "full"}
+            inc_ok = "include_operations" not in arguments or type(arguments["include_operations"]) is bool
+            full_ok = "full" not in arguments or type(arguments["full"]) is bool
+            if not extra and inc_ok and full_ok:
+                return bool(arguments.get("include_operations", False)), bool(arguments.get("full", False))
         if harness_policy.enabled(packet):
             raise SchemaInvalid(
-                "gx_task_context only accepts optional boolean include_operations in this scope",
+                "gx_task_context only accepts optional boolean include_operations and/or full in this scope",
                 details={"reason": "invalid_parameter", "field": "include_operations"},
             )
         raise SchemaInvalid("gx_task_context accepts no arguments")
@@ -3223,10 +3222,11 @@ class Roots:
         lead = self.mode.decision_root(parent)
         packet = v6_native.brief(parent) if lead else {}
         if lead and v62_native.module_scope(packet):
-            include_ops = self._parse_module_context_args(packet, args)
+            include_ops, _force_full = self._parse_module_context_args(packet, args)
             answer = v6_native.current_context(self.conn, parent, reader_id=tid, include_operations=include_ops)
         elif lead and (not args or (packet.get("scope", "run") == "run" and harness_policy.enabled(packet))):
-            answer = v6_native.current_context(self.conn, parent, topic_page=args if packet.get("scope", "run") == "run" else None, reader_id=tid)
+            topic_args = {k: v for k, v in (args or {}).items() if k != "full"} if isinstance(args, dict) else args
+            answer = v6_native.current_context(self.conn, parent, topic_page=topic_args if packet.get("scope", "run") == "run" else None, reader_id=tid)
         elif not args:
             answer = hooks_for_run(self.conn, self.run_id).build_task_context(self.conn, self.run_id, parent["task_id"], parent["attempt"])
         else:
@@ -3429,7 +3429,7 @@ class Roots:
                     prepared_main_read = self.main_call(tool, args, envelope)
                 has_prepared_main_read = True
         prepared_transform_runtime = None
-        if tool == "gx_task_context" and not args:
+        if tool == "gx_task_context" and (not args or (isinstance(args, dict) and set(args) == {"full"} and type(args["full"]) is bool)):
             binding = self._binding(tid)
             if binding and binding["task_id"] is not None:
                 from . import python_transform
@@ -3500,15 +3500,18 @@ class Roots:
                                 call_id=call_id,
                                 pool_id=pool_id,
                             )
-                        include_ops = self._parse_module_context_args(packet, arguments)
+                        include_ops, force_full = self._parse_module_context_args(packet, arguments)
                         out = v6_native.current_context(self.conn, row, include_operations=include_ops)
+                        is_default_ctx = not arguments or set(arguments) <= {"full"}
                         if (
                             isinstance(out, dict)
-                            and not arguments
+                            and is_default_ctx
                             and prepared_transform_runtime is not None
                             and "gx_python_transform" in {spec["name"] for spec in tools}
                         ):
                             out = {**out, "transform_runtime": prepared_transform_runtime}
+                        if isinstance(out, dict) and not include_ops:
+                            out = v6_native.project_context_delta(self.conn, row, turn, out, force_full=force_full)
                         return out
                     answer = v62_native.perform_read(self, row, p, packet, read)
                 elif lead and tool == "gx_task_context" and (not args or (
@@ -3523,14 +3526,20 @@ class Roots:
                         vis_refs = set(v6_native.task_refs(self.conn, row))
                         answer = project_drafts.draft_detail(self.conn, self.run_id, args["draft_ref"], visible_refs=vis_refs)
                     else:
-                        answer = v6_native.current_context(self.conn, row, topic_page=args)
+                        if isinstance(args, dict) and "full" in args and type(args["full"]) is not bool:
+                            raise SchemaInvalid("full must be a boolean", details={"field": "full", "reason": "invalid_parameter"})
+                        force_full = bool(isinstance(args, dict) and args.get("full") is True)
+                        topic_args = {k: v for k, v in args.items() if k != "full"} if isinstance(args, dict) else args
+                        answer = v6_native.current_context(self.conn, row, topic_page=topic_args)
                         if isinstance(answer, dict) and packet.get("scope", "run") == "run":
                             from . import project_drafts, python_transform
                             vis_refs = set(v6_native.task_refs(self.conn, row))
                             if drafts := project_drafts.live_summaries(self.conn, self.run_id, visible_refs=vis_refs):
                                 answer = {**answer, "project_drafts": drafts}
-                            if not args and prepared_transform_runtime is not None and python_transform.TOOL_NAME in {spec["name"] for spec in tools}:
+                            if not topic_args and prepared_transform_runtime is not None and python_transform.TOOL_NAME in {spec["name"] for spec in tools}:
                                 answer = {**answer, "transform_runtime": prepared_transform_runtime}
+                            if not topic_args:
+                                answer = v6_native.project_context_delta(self.conn, row, turn, answer, force_full=force_full)
                 elif tool == "gx_task_context" and not args:
                     answer = hooks_for_run(self.conn, self.run_id).build_task_context(
                         self.conn, self.run_id, row["task_id"], row["attempt"])
@@ -3767,8 +3776,39 @@ class Roots:
         if "json_pointer" in args and isinstance(args["json_pointer"], str) and not args["json_pointer"].strip():
             norm_args = {k: v for k, v in args.items() if k != "json_pointer"}
         wants_json_view = "view" in norm_args or "json_pointer" in norm_args
+        wants_text_view = "query" in norm_args or "start_line" in norm_args or "end_line" in norm_args
         wants_endpoint = "endpoint_offset" in norm_args or "endpoint_view" in norm_args
-        if wants_json_view:
+        if wants_text_view:
+            from . import evidence_delivery, v62_sources
+            if not v62_sources._read_view_v2(self.conn, self.run_id) or not isinstance(ref, str) or not ref.strip():
+                raise SchemaInvalid("Text search/line read requires read_view_version='2' and nonempty ref", details={"field": "ref", "reason": "invalid_parameter"})
+            if "query" in norm_args:
+                extra_keys = norm_args.keys() - {"ref", "query", "offset"}
+                q_off = norm_args.get("offset", 0)
+                if extra_keys or not isinstance(norm_args["query"], str) or not norm_args["query"].strip() or type(q_off) is not int or q_off < 0:
+                    bad = sorted(extra_keys)[0] if extra_keys else ("offset" if type(q_off) is not int or q_off < 0 else "query")
+                    raise SchemaInvalid("Text query accepts ref, nonempty query, and optional nonnegative offset", details={"field": bad, "reason": "invalid_parameter"})
+            else:
+                extra_keys = norm_args.keys() - {"ref", "start_line", "end_line"}
+                if extra_keys or "start_line" not in norm_args:
+                    bad = sorted(extra_keys)[0] if extra_keys else "start_line"
+                    raise SchemaInvalid("Line range read accepts ref, start_line (>=1), and optional end_line (>=start_line)", details={"field": bad, "reason": "invalid_parameter"})
+            allowed = self._artifact_access(binding, ref, metadata=True)
+            raw_bytes = ArtifactService(self.conn).read_bytes(ref, expected_sha256=allowed["sha256"])
+            view_budget = min(24000, contracts.response_limits()["max_response_bytes"])
+            result = evidence_delivery.build_text_read_view(
+                raw_bytes,
+                ref,
+                allowed["sha256"],
+                media_type=allowed["media_type"],
+                rel_path=allowed["rel_path"],
+                query=norm_args.get("query"),
+                start_line=norm_args.get("start_line"),
+                end_line=norm_args.get("end_line"),
+                offset=norm_args.get("offset", 0),
+                budget=view_budget,
+            )
+        elif wants_json_view:
             from . import evidence_delivery, v62_sources
             extra_keys = norm_args.keys() - ({"ref", "view", "json_pointer", "offset"} if norm_args.get("view") == "index" else {"ref", "view", "json_pointer"})
             idx_off = norm_args.get("offset", 0)
@@ -3776,27 +3816,42 @@ class Roots:
                 bad = sorted(extra_keys)[0] if extra_keys else ("offset" if type(idx_off) is not int or idx_off < 0 else "ref" if not isinstance(ref, str) or not ref.strip() else "view")
                 raise SchemaInvalid("JSON view requires read_view_version='2', nonempty ref, and optional view='index'/json_pointer/offset", details={"field": bad, "reason": "invalid_parameter"})
             allowed = self._artifact_access(binding, ref, metadata=True)
+            view_budget = min(24000, contracts.response_limits()["max_response_bytes"])
             try:
                 doc = ArtifactService(self.conn).read_json(ref)
             except SchemaInvalid as exc:
                 if (exc.details or {}).get("reason") == "artifact_not_json":
-                    field = "view" if "view" in norm_args else "json_pointer"
-                    raise SchemaInvalid(
-                        "This artifact cannot be read as JSON; omit view/json_pointer and read with gx_read_artifact(ref, offset=0)",
-                        details={
-                            "field": field,
-                            "reason": "artifact_not_json",
-                            "media_type": allowed["media_type"],
-                            "read_with": "gx_read_artifact",
-                            "read_views": ["raw"],
-                        },
-                    ) from exc
-                raise
-            view_budget = min(24000, contracts.response_limits()["max_response_bytes"])
-            result = evidence_delivery.build_json_read_view(
-                doc, ref, allowed["sha256"], view=norm_args.get("view"), pointer=norm_args.get("json_pointer"),
-                budget=view_budget, offset=idx_off, fallback_missing=True,
-            )
+                    if norm_args.get("view") == "index" and "json_pointer" not in norm_args:
+                        raw_bytes = ArtifactService(self.conn).read_bytes(ref, expected_sha256=allowed["sha256"])
+                        result = evidence_delivery.build_text_read_view(
+                            raw_bytes,
+                            ref,
+                            allowed["sha256"],
+                            media_type=allowed["media_type"],
+                            rel_path=allowed["rel_path"],
+                            view="index",
+                            offset=idx_off,
+                            budget=view_budget,
+                        )
+                    else:
+                        field = "view" if "view" in norm_args else "json_pointer"
+                        raise SchemaInvalid(
+                            "This artifact cannot be read as JSON; omit json_pointer or use view='index'/query/start_line for UTF-8 text or offset=0 for raw bytes",
+                            details={
+                                "field": field,
+                                "reason": "artifact_not_json",
+                                "media_type": allowed["media_type"],
+                                "read_with": "gx_read_artifact",
+                                "read_views": ["raw"],
+                            },
+                        ) from exc
+                else:
+                    raise
+            else:
+                result = evidence_delivery.build_json_read_view(
+                    doc, ref, allowed["sha256"], view=norm_args.get("view"), pointer=norm_args.get("json_pointer"),
+                    budget=view_budget, offset=idx_off, fallback_missing=True,
+                )
         elif wants_endpoint:
             live_sci = v621_policy.live_science(self.conn, self.run_id)
             if not live_sci:
@@ -3859,7 +3914,7 @@ class Roots:
             paged_index = offset is None and not inline_json and _is_json_artifact(allowed)
         from . import project_drafts
         project_drafts.check_live_receipt(self.conn, self.run_id, "gx_read_artifact", None, artifact_ref=ref)
-        if cite_inputs and not wants_json_view and not compute.is_analysis_data(self.conn, ref):
+        if cite_inputs and not wants_json_view and not wants_text_view and not compute.is_analysis_data(self.conn, ref):
             # An input index grants the same structural references whichever view was delivered.
             cited = ArtifactService(self.conn).read_json(ref) if paged_index else result
             self._allow_refs(binding["root_key"], cited)

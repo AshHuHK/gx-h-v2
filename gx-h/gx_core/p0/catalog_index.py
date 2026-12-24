@@ -2039,7 +2039,6 @@ def _project_entry_action(
                 "select_then_execute",
                 requires_selection=True,
                 atomic_select_via="gx_decide_revision",
-                **({"selection_tool": "gx_select_capability"} if can_select else {}),
                 entry_tool="gx_decide_revision",
                 exact_target={"op": "add_node", "capability": cap},
             )
@@ -2108,6 +2107,65 @@ def _annotate_row_views_and_workflow(
         if row.get("resource_form") == "knowledge_guide":
             row["execution_granted"] = False
     return row
+
+
+_LIST_DROPPED_KEYS = frozenset({
+    "category",
+    "views",
+    "installation_status",
+    "selection_tier",
+    "selection_weight",
+    "default_route",
+    "canonical_method_id",
+    "domain",
+    "research_roles",
+})
+
+
+def _compact_catalog_list_item(item: dict, row: dict) -> dict:
+    """Compact list-page projection applied strictly after permission, filtering, sorting, and pagination.
+
+    Full details (including complete digest, full purpose/match_reason, full capability_facts,
+    environment_readiness, views, and input_slot_specs) remain available on exact reference lookup.
+    """
+    is_recipe = row.get("kind") == "recipe"
+    out = {}
+    for k, v in item.items():
+        if k in _LIST_DROPPED_KEYS:
+            continue
+        if not is_recipe and k in ("executable_workflow", "runnable_entry", "linked_knowledge"):
+            continue
+        if k == "environment_readiness":
+            # Omit when cleanly ready; keep full diagnostic dict when unavailable/degraded.
+            if isinstance(v, dict) and v.get("status") == "ready" and v.get("dependency_ready") is True:
+                continue
+            out[k] = v
+            continue
+        if k == "capability_facts" and isinstance(v, dict):
+            cf = {"installed": bool(v.get("installed", False))}
+            if v.get("reference_only"):
+                cf["reference_only"] = True
+            if v.get("executed_in_run"):
+                cf["executed_in_run"] = True
+            if v.get("dependency_ready") is not True:
+                cf["dependency_ready"] = v.get("dependency_ready")
+            if v.get("env_probe_policy"):
+                cf["env_probe_policy"] = v["env_probe_policy"]
+            out[k] = cf
+            continue
+        if k == "digest" and isinstance(v, str) and len(v) > 16:
+            out[k] = v[:16]
+            continue
+        if k == "purpose" and isinstance(v, str) and len(v) > 100:
+            out[k] = v[:97].rstrip() + "..."
+            continue
+        if k == "match_reason" and isinstance(v, str) and len(v) > 72:
+            out[k] = v[:69].rstrip() + "..."
+            continue
+        if k == "execution_granted" and v is False and item.get("status") != "available":
+            continue
+        out[k] = v
+    return out
 
 
 def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, available_tools=None,
@@ -2687,7 +2745,8 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         for _, item, row in page:
             if row["kind"] == "method" or row["status"] == "reference_only":
                 item["capability_facts"] = catalog_facts.project(conn, row, seen, envs)
-    response = {**revision, "kind": kind, "items": [item for _, item, _ in page], "total": len(results),
+    compact_items = [_compact_catalog_list_item(item, row) for _, item, row in page]
+    response = {**revision, "kind": kind, "items": compact_items, "total": len(results),
                 "next_offset": end if end < len(results) else None}
     if view_filter:
         response["view"] = view_filter

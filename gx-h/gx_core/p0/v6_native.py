@@ -679,13 +679,18 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
                         " Verified endpoints: pass endpoint_offset=0, follow next_endpoint_offset, cite ref#key; Lead/Module root only: add "
                         "endpoint_view='compact' for exact unrounded rows (subagents omit endpoint_view; merge metric_common+metric_parts[i]). Gaps are undelivered.")
                 if read_v2:
-                    props.update(view={"type": "string", "enum": ["index"]}, json_pointer={"type": "string", "minLength": 1})
+                    props.update(
+                        view={"type": "string", "enum": ["index"]},
+                        json_pointer={"type": "string", "minLength": 1},
+                        query={"type": "string", "minLength": 1, "maxLength": 200},
+                        start_line={"type": "integer", "minimum": 1},
+                        end_line={"type": "integer", "minimum": 1},
+                    )
                     tool["description"] += (
                         " Default gx_read_artifact(ref) (omit offset) returns full JSON in 1 call (<=24 KB) and confirms full-body delivery. "
-                        "JSON artifacts only: view='index' (opt. json_pointer, offset=next_offset) returns {entries,truncated,next_offset}; "
-                        "json_pointer (RFC 6901, e.g. '/nodes/0') returns {schema,value,fragment_sha256,...} (read .value; missing paths return nearest parent index; empty json_pointer reads normally); "
-                        "large module_report_bundle: json_pointer='/researcher_statement' targets author reasoning (interpretation only, not full-body receipt; falls back to index if >24 KB), endpoint_offset=0 reads verified numbers, follow next_offset only when full raw bytes are needed; "
-                        "for non-JSON files omit view/json_pointer and use offset=0 (or for >24 KB byte paging).")
+                        "JSON: view='index' (opt. json_pointer, offset) or json_pointer (RFC 6901). "
+                        "UTF-8 text/CSV/XML/CIF: view='index' (headings/columns), query (matching lines), or start_line/end_line (verbatim range); "
+                        "omit them and use offset=0 for raw byte paging.")
     if brief and v62_native.module_scope(brief):
         decision = _legacy_goal_tools()[0]
         if brief.get("evidence_policy") == v621_policy.VERSION:
@@ -718,6 +723,7 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
                 research_topic={"type": "string", "minLength": 1, "maxLength": 128},
                 refresh_topics={"type": "boolean"},
                 draft_ref={"type": "string", "minLength": 1, "maxLength": 128},
+                full={"type": "boolean"},
             )
     evidence_run = bool(brief and brief.get("research_evidence_version"))
     version = (brief or {}).get("evidence_policy")
@@ -1652,7 +1658,212 @@ def current_context(conn, row, *, topic_page=None, reader_id=None, include_opera
             )
             out = {k: out[k] for k in _topic_keys if k in out}
             out["context_view"] = "topic_page"
+        elif scope == "run" and harness_policy.enabled(packet) and not is_child_reader:
+            _attach_closeout_and_locator_hints(conn, row, packet, out)
     return out
+
+
+def _attach_closeout_and_locator_hints(conn, row, packet, out):
+    """Attach compact delivery-time hints (uncited own reviews, delivered endpoint sources, module located segments)."""
+    from ..artifacts import ArtifactService
+    run_id = row["run_id"]
+    # 1) Compact located_segments on module_report_index so Lead can batch-read cited paragraphs in 1 call
+    for group_key in ("module_report_index", "module_reports"):
+        reps = out.get(group_key)
+        if not isinstance(reps, list):
+            continue
+        for rep in reps:
+            if not isinstance(rep, dict) or not isinstance(rep.get("report_ref"), str) or "located_segments" in rep:
+                continue
+            try:
+                art = conn.execute(
+                    "SELECT bytes FROM artifacts WHERE run_id=? AND artifact_ref=? AND published=1",
+                    (run_id, rep["report_ref"]),
+                ).fetchone()
+                if not art or int(art["bytes"] or 0) > 512 * 1024:
+                    continue
+                body = json.loads(ArtifactService(conn).read_bytes(rep["report_ref"]).decode("utf-8"))
+                quots = body.get("source_quotations") if isinstance(body, dict) else None
+                if not isinstance(quots, list) or not quots:
+                    continue
+                by_src = {}
+                for q in quots:
+                    if isinstance(q, dict) and isinstance(q.get("source_ref"), str) and isinstance(q.get("segment_id"), str):
+                        lst = by_src.setdefault(q["source_ref"], [])
+                        if q["segment_id"] not in lst and len(lst) < 6:
+                            lst.append(q["segment_id"])
+                if by_src:
+                    rep["located_segments"] = by_src
+            except Exception:
+                continue
+    # 2) Own reviews already delivered to this Lead that haven't been cited in any committed Run Lead decision
+    try:
+        ev_rows = conn.execute(
+            """SELECT DISTINCT subject_id FROM events
+               WHERE run_id=? AND kind='v62.source.reviewed' AND actor=?
+                 AND json_extract(payload_json,'$.scope')='run'
+               ORDER BY event_id""",
+            (run_id, row["thread_id"]),
+        ).fetchall()
+        own_revs = [r[0] for r in ev_rows if r[0]]
+        if own_revs:
+            cited_in_decisions = set()
+            for dr in conn.execute(
+                "SELECT request_json FROM v6_decisions WHERE run_id=?", (run_id,)
+            ).fetchall():
+                try:
+                    req = json.loads(dr[0])
+                    dec = req.get("decision") if isinstance(req, dict) else None
+                    if isinstance(dec, dict):
+                        cited_in_decisions.update(dec.get("evidence_refs") or ())
+                except Exception:
+                    continue
+            uncited = [r for r in own_revs if r not in cited_in_decisions]
+            if uncited:
+                out["uncited_own_reviews"] = uncited[:12]
+    except Exception:
+        pass
+    # 3) Sources whose verified endpoints are already delivered to THIS task/lease (avoids close_run cite mismatches)
+    try:
+        ep_rows = conn.execute(
+            """SELECT payload_json FROM events
+               WHERE run_id=? AND kind='v623.endpoints.received' AND actor=?
+                 AND json_extract(payload_json,'$.task_id')=?
+                 AND json_extract(payload_json,'$.lease_id')=?
+               ORDER BY event_id""",
+            (run_id, row["thread_id"], row["task_id"], row["lease_id"]),
+        ).fetchall()
+        delivered_srcs = []
+        seen_srcs = set()
+        for er in ep_rows:
+            payload = json.loads(er[0])
+            for ep in payload.get("endpoints") or ():
+                if isinstance(ep, dict) and isinstance(ep.get("source_ref"), str) and ep["source_ref"] not in seen_srcs:
+                    seen_srcs.add(ep["source_ref"])
+                    delivered_srcs.append(ep["source_ref"])
+        if delivered_srcs:
+            out["delivered_endpoint_sources"] = delivered_srcs[:16]
+    except Exception:
+        pass
+
+
+_CONTEXT_DELTA_ALWAYS_FULL = frozenset({
+    "trigger",
+    "research_progress",
+    "research_topic_page",
+    "research_topic_findings",
+    "retracted_sources",
+    "uncited_own_reviews",
+    "delivered_endpoint_sources",
+    "context_mode",
+    "baseline_call_id",
+    "full_context_via",
+    "context_view",
+})
+
+
+def project_context_delta(conn, row, turn_id, full_out, *, force_full=False):
+    """Return a baseline-confirmed top-level key delta when strictly smaller and safe; else full_out.
+
+    Safety invariants:
+    - Never activates on force_full=True, first call on a task/lease, topic_page views, or non-harness scopes.
+    - Reconstructs prior key hashes ONLY across acknowledged turn lineage on the exact same
+      (thread_id, task_id, lease_id); any ambiguity immediately falls back to full_out.
+    - Keeps exact original top-level key names (replacing unchanged bulky keys with compact
+      {'unchanged': True, 'sha256': <16-hex>} only when strictly smaller).
+    - Emits delta ONLY when canonical UTF-8 byte length is strictly smaller than full_out.
+    """
+    if force_full or not isinstance(full_out, dict):
+        return full_out
+    if full_out.get("context_view") == "topic_page":
+        return full_out
+    if not harness_policy.enabled(full_out):
+        return full_out
+    from . import v62_sources
+    run_id, tid, task_id, lease_id = row["run_id"], row["thread_id"], row["task_id"], row["lease_id"]
+    # Confirmed native context generation: current turn plus acknowledged resume ancestors on this thread.
+    try:
+        valid_turns = set(v62_sources.receipt_turns(conn, run_id, tid, turn_id)) | {turn_id}
+    except Exception:
+        return full_out
+    prior_rows = conn.execute(
+        """SELECT c.rowid, c.call_id, c.turn_id, c.result_json, n.request_json
+           FROM p0_root_calls c
+           JOIN p0_v6_native_calls n USING(thread_id, call_id, turn_id)
+           WHERE c.thread_id=?
+             AND json_extract(n.request_json, '$.tool')='gx_task_context'
+           ORDER BY c.rowid""",
+        (tid,),
+    ).fetchall()
+    if not prior_rows:
+        return full_out
+    # Replay only confirmed full/delta gx_task_context responses belonging to THIS exact (task_id, lease_id) and lineage.
+    baseline_hashes = None
+    last_call_id = None
+    for prow in prior_rows:
+        if prow["turn_id"] not in valid_turns:
+            continue
+        try:
+            req = json.loads(prow["request_json"])
+            args = req.get("arguments") or {}
+            if isinstance(args, dict) and ("draft_ref" in args or any(k in args for k in ("before_topic_event", "snapshot_head_seq", "research_topic", "refresh_topics"))):
+                continue
+            prev_doc = json.loads(prow["result_json"])
+        except Exception:
+            return full_out
+        if not isinstance(prev_doc, dict) or prev_doc.get("context_view") == "topic_page":
+            continue
+        if prev_doc.get("task_id") and prev_doc.get("task_id") != task_id:
+            continue
+        if prev_doc.get("context_mode") == "delta":
+            if baseline_hashes is None or prev_doc.get("baseline_call_id") != last_call_id:
+                # Uncertain baseline chain: fail safe to full!
+                return full_out
+            next_hashes = dict(baseline_hashes)
+            for k, v in prev_doc.items():
+                if k in ("context_mode", "baseline_call_id", "full_context_via"):
+                    continue
+                if isinstance(v, dict) and set(v) == {"unchanged", "sha256"} and v.get("unchanged") is True:
+                    if k not in baseline_hashes or not baseline_hashes[k].startswith(str(v["sha256"])):
+                        return full_out
+                else:
+                    next_hashes[k] = hashlib.sha256(ids.canonical_json(v).encode("utf-8")).hexdigest()
+            # Drop keys absent from prev_doc (they were removed from context)
+            for k in list(next_hashes):
+                if k not in prev_doc:
+                    del next_hashes[k]
+            baseline_hashes = next_hashes
+        else:
+            baseline_hashes = {
+                k: hashlib.sha256(ids.canonical_json(v).encode("utf-8")).hexdigest()
+                for k, v in prev_doc.items()
+            }
+        last_call_id = prow["call_id"]
+    if not baseline_hashes or last_call_id is None:
+        return full_out
+
+    full_bytes = len(ids.canonical_json(full_out).encode("utf-8"))
+    delta = {
+        "context_mode": "delta",
+        "baseline_call_id": last_call_id,
+        "full_context_via": "gx_task_context(full=true)",
+    }
+    omitted_any = False
+    for k, v in full_out.items():
+        cur_sha = hashlib.sha256(ids.canonical_json(v).encode("utf-8")).hexdigest()
+        if k in _CONTEXT_DELTA_ALWAYS_FULL or baseline_hashes.get(k) != cur_sha:
+            delta[k] = v
+        else:
+            marker = {"unchanged": True, "sha256": cur_sha[:16]}
+            if len(ids.canonical_json(marker).encode("utf-8")) < len(ids.canonical_json(v).encode("utf-8")):
+                delta[k] = marker
+                omitted_any = True
+            else:
+                delta[k] = v
+    if not omitted_any:
+        return full_out
+    delta_bytes = len(ids.canonical_json(delta).encode("utf-8"))
+    return delta if delta_bytes < full_bytes else full_out
 
 
 def task_refs(conn, row):

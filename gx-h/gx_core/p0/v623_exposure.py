@@ -79,13 +79,13 @@ def pending_reads(conn, run_id, thread_id, *, pool_id=None):
 
 def _is_json_read_view(body):
     from . import evidence_delivery
-    return isinstance(body, dict) and body.get("schema") in evidence_delivery.JSON_READ_VIEW_SCHEMAS
+    return isinstance(body, dict) and body.get("schema") in evidence_delivery.ALL_STRUCTURED_READ_VIEW_SCHEMAS
 
 
 def _pending_analytical_reads(conn, run_id, thread_id):
     """Only unresolved analytical reads need official item-history reconciliation."""
     from . import evidence_delivery, v62_reports
-    views = evidence_delivery.JSON_READ_VIEW_SCHEMAS
+    views = evidence_delivery.ALL_STRUCTURED_READ_VIEW_SCHEMAS
     marks = ",".join("?" for _ in views)
     correction_turns = {r[0] for r in conn.execute(f"""SELECT c.turn_id FROM p0_root_calls c
         JOIN p0_v6_native_calls n USING(thread_id,turn_id,call_id)

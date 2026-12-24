@@ -143,6 +143,11 @@ def read_produced(conn, root, request, answer, pool_id):
 
 JSON_INDEX_SCHEMA, JSON_PROJECTION_SCHEMA = "gx.artifact.json_index/1", "gx.artifact.json_projection/1"
 JSON_READ_VIEW_SCHEMAS = (JSON_INDEX_SCHEMA, JSON_PROJECTION_SCHEMA)
+TEXT_INDEX_SCHEMA = "gx.artifact.text_index/1"
+TEXT_SEARCH_SCHEMA = "gx.artifact.text_search/1"
+TEXT_LINES_SCHEMA = "gx.artifact.text_lines/1"
+TEXT_READ_VIEW_SCHEMAS = (TEXT_INDEX_SCHEMA, TEXT_SEARCH_SCHEMA, TEXT_LINES_SCHEMA)
+ALL_STRUCTURED_READ_VIEW_SCHEMAS = (*JSON_READ_VIEW_SCHEMAS, *TEXT_READ_VIEW_SCHEMAS)
 
 
 def _walk_json_pointer(doc, pointer, *, fallback_missing=False):
@@ -249,6 +254,216 @@ def build_json_read_view(doc, ref, sha, *, view=None, pointer=None, budget=8192,
     return _index(target, pointer, fallback="value_exceeds_budget" if isinstance(target, (dict, list)) else "scalar_exceeds_budget")
 
 
+def _detect_text_format(media_type=None, rel_path=None):
+    mt = (media_type or "").lower()
+    rp = (rel_path or "").lower()
+    if rp.endswith(".csv") or "text/csv" in mt:
+        return "csv"
+    if rp.endswith(".tsv") or "tab-separated-values" in mt:
+        return "tsv"
+    if rp.endswith((".xml", ".nxml", ".jats")) or "xml" in mt:
+        return "xml"
+    if rp.endswith((".md", ".markdown")) or "markdown" in mt:
+        return "markdown"
+    if rp.endswith((".cif", ".mmcif")) or "cif" in mt:
+        return "cif"
+    if rp.endswith((".fa", ".fasta", ".faa", ".fna")):
+        return "fasta"
+    return "text"
+
+
+def build_text_read_view(
+    raw_bytes: bytes,
+    ref: str,
+    sha: str,
+    *,
+    media_type=None,
+    rel_path=None,
+    view=None,
+    query=None,
+    start_line=None,
+    end_line=None,
+    offset: int = 0,
+    budget: int = 24000,
+):
+    """Build bounded content-derived text index, literal search hits, or exact verbatim line range."""
+    from ..errors import SchemaInvalid
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SchemaInvalid(
+            "This artifact is binary and cannot be indexed or line-searched as UTF-8 text; use raw offset pagination.",
+            details={"field": "view" if view else ("query" if query else "start_line"), "reason": "artifact_not_text"},
+        ) from exc
+
+    raw_lines = raw_bytes.splitlines(keepends=True)
+    lines = [ln.decode("utf-8") for ln in raw_lines]
+    total_lines = len(lines)
+    total_bytes = len(raw_bytes)
+    byte_starts = []
+    pos = 0
+    for bl in raw_lines:
+        byte_starts.append(pos)
+        pos += len(bl)
+    size = lambda x: len(ids.canonical_json(x).encode("utf-8"))
+
+    if start_line is not None:
+        if type(start_line) is not int or start_line < 1:
+            raise SchemaInvalid("start_line must be a positive 1-indexed integer", details={"field": "start_line", "reason": "invalid_parameter"})
+        if end_line is not None and (type(end_line) is not int or end_line < start_line):
+            raise SchemaInvalid("end_line must be an integer >= start_line", details={"field": "end_line", "reason": "invalid_parameter"})
+        if start_line > max(1, total_lines):
+            out = {
+                "schema": TEXT_LINES_SCHEMA, "artifact_ref": ref, "sha256": sha,
+                "read_view_version": "2", "total_lines": total_lines, "total_bytes": total_bytes,
+                "start_line": start_line, "end_line_returned": start_line - 1,
+                "byte_start": total_bytes, "byte_end": total_bytes, "text": "", "truncated": False,
+            }
+            return {**out, "fragment_sha256": ids.sha256_of_obj(out)}
+        req_end = min(total_lines, end_line if end_line is not None else min(total_lines, start_line + 199))
+        selected, trunc, next_ln = [], False, None
+        cur_end = start_line - 1
+        byte_start = byte_starts[start_line - 1]
+        byte_end = byte_start
+        for idx in range(start_line - 1, req_end):
+            cand_text = "".join(selected) + lines[idx]
+            cand_end_b = byte_starts[idx] + len(raw_lines[idx])
+            probe = {
+                "schema": TEXT_LINES_SCHEMA, "artifact_ref": ref, "sha256": sha,
+                "read_view_version": "2", "total_lines": total_lines, "total_bytes": total_bytes,
+                "start_line": start_line, "end_line_returned": idx + 1,
+                "byte_start": byte_start, "byte_end": cand_end_b,
+                "text": cand_text, "truncated": True, "next_line": idx + 2, "fragment_sha256": "0" * 64,
+            }
+            if selected and size(probe) > budget:
+                trunc = True
+                next_ln = idx + 1
+                break
+            selected.append(lines[idx])
+            cur_end = idx + 1
+            byte_end = cand_end_b
+            if size(probe) > budget:
+                # Single line exceeds budget: truncate string cleanly and guide raw byte offset.
+                clipped = lines[idx][: max(256, budget // 2)]
+                selected[-1] = clipped
+                byte_end = byte_start + len(clipped.encode("utf-8"))
+                trunc = True
+                next_ln = idx + 2 if idx + 1 < total_lines else None
+                break
+        if not trunc and cur_end < total_lines and end_line is None:
+            trunc = True
+            next_ln = cur_end + 1
+        out = {
+            "schema": TEXT_LINES_SCHEMA, "artifact_ref": ref, "sha256": sha,
+            "read_view_version": "2", "total_lines": total_lines, "total_bytes": total_bytes,
+            "start_line": start_line, "end_line_returned": cur_end,
+            "byte_start": byte_start, "byte_end": byte_end,
+            "text": "".join(selected), "truncated": trunc,
+            **({"next_line": next_ln} if next_ln is not None else {}),
+        }
+        return {**out, "fragment_sha256": ids.sha256_of_obj(out)}
+
+    if query is not None:
+        needle = query.strip()
+        if not needle or len(needle) > 200:
+            raise SchemaInvalid("query must be a nonempty string up to 200 characters", details={"field": "query", "reason": "invalid_parameter"})
+        needle_l = needle.lower()
+        all_hits = [i for i, ln in enumerate(lines) if needle_l in ln.lower()]
+        view_budget = min(8192, budget)
+        matches, trunc = [], False
+        for idx in all_hits[offset: offset + 40]:
+            ent = {
+                "line": idx + 1,
+                "byte_offset": byte_starts[idx],
+                "preview": lines[idx].rstrip("\r\n")[:220],
+            }
+            if idx > 0:
+                ent["prev_line"] = lines[idx - 1].rstrip("\r\n")[:120]
+            if idx + 1 < total_lines:
+                ent["next_line"] = lines[idx + 1].rstrip("\r\n")[:120]
+            probe = {
+                "schema": TEXT_SEARCH_SCHEMA, "artifact_ref": ref, "sha256": sha,
+                "read_view_version": "2", "query": needle, "total_lines": total_lines,
+                "total_bytes": total_bytes, "total_matches": len(all_hits), "offset": offset,
+                "matches": [*matches, ent], "truncated": True, "next_offset": offset + len(matches) + 1,
+                "fragment_sha256": "0" * 64,
+            }
+            if matches and size(probe) > view_budget:
+                trunc = True
+                break
+            matches.append(ent)
+        if offset + len(matches) < len(all_hits):
+            trunc = True
+        out = {
+            "schema": TEXT_SEARCH_SCHEMA, "artifact_ref": ref, "sha256": sha,
+            "read_view_version": "2", "query": needle, "total_lines": total_lines,
+            "total_bytes": total_bytes, "total_matches": len(all_hits), "offset": offset,
+            "matches": matches, "truncated": trunc,
+            **({"next_offset": offset + len(matches)} if trunc else {}),
+            "hint": "Read verbatim lines with gx_read_artifact(ref, start_line=..., end_line=...) or raw bytes with offset=byte_offset.",
+        }
+        return {**out, "fragment_sha256": ids.sha256_of_obj(out)}
+
+    # view == "index"
+    fmt = _detect_text_format(media_type, rel_path)
+    entries = []
+    if fmt in ("csv", "tsv") and lines:
+        sep = "\t" if fmt == "tsv" else ","
+        header_cols = [c.strip() for c in lines[0].rstrip("\r\n").split(sep)][:40]
+        entries.append({"kind": "header", "line": 1, "byte_offset": 0, "columns": header_cols, "data_rows": max(0, total_lines - 1)})
+        step = max(1, total_lines // 10)
+        for idx in range(1, total_lines, step):
+            entries.append({"kind": "sample_row", "line": idx + 1, "byte_offset": byte_starts[idx], "preview": lines[idx].rstrip("\r\n")[:160]})
+    else:
+        for idx, ln in enumerate(lines):
+            s = ln.strip()
+            if not s:
+                continue
+            hit = None
+            if fmt == "markdown" and re.match(r"^#{1,6}\s+\S", s):
+                hit = ("heading", s[:140])
+            elif fmt == "xml" and re.search(r"<(?:sec|title|article-title|table-wrap|abstract|body|back)\b", s):
+                hit = ("xml_section", re.sub(r"\s+", " ", s)[:140])
+            elif fmt == "cif" and (s.startswith(("data_", "loop_", "save_")) or (s.startswith("_") and "." in s.split()[0] and (idx == 0 or not lines[idx - 1].strip().startswith(s.split(".")[0] + ".")))):
+                hit = ("cif_block", s[:120])
+            elif fmt == "fasta" and s.startswith(">"):
+                hit = ("fasta_header", s[:140])
+            elif fmt == "text" and (re.match(r"^(?:def |class |#{1,4}\s|[A-Z][A-Z0-9 _-]{3,40}:)", s)):
+                hit = ("section", s[:140])
+            if hit:
+                entries.append({"kind": hit[0], "line": idx + 1, "byte_offset": byte_starts[idx], "label": hit[1]})
+        if not entries and lines:
+            step = max(1, total_lines // 12)
+            for idx in range(0, total_lines, step):
+                entries.append({"kind": "line_anchor", "line": idx + 1, "byte_offset": byte_starts[idx], "preview": lines[idx].rstrip("\r\n")[:140]})
+
+    view_budget = min(8192, budget)
+    packed, trunc = [], False
+    for ent in entries[offset:]:
+        probe = {
+            "schema": TEXT_INDEX_SCHEMA, "artifact_ref": ref, "sha256": sha, "view": "index",
+            "read_view_version": "2", "structure_kind": "content_derived", "format": fmt,
+            "total_lines": total_lines, "total_bytes": total_bytes, "total_entries": len(entries),
+            "offset": offset, "entries": [*packed, ent], "truncated": True,
+            "next_offset": offset + len(packed) + 1, "fragment_sha256": "0" * 64,
+        }
+        if packed and size(probe) > view_budget:
+            trunc = True
+            break
+        packed.append(ent)
+    if offset + len(packed) < len(entries):
+        trunc = True
+    out = {
+        "schema": TEXT_INDEX_SCHEMA, "artifact_ref": ref, "sha256": sha, "view": "index",
+        "read_view_version": "2", "structure_kind": "content_derived", "format": fmt,
+        "total_lines": total_lines, "total_bytes": total_bytes, "total_entries": len(entries),
+        "offset": offset, "entries": packed, "truncated": trunc,
+        **({"next_offset": offset + len(packed)} if trunc else {}),
+        "hint": "Use gx_read_artifact(ref, query='...') to search or gx_read_artifact(ref, start_line=..., end_line=...) for verbatim lines.",
+    }
+    return {**out, "fragment_sha256": ids.sha256_of_obj(out)}
+
+
 def confirm_read(conn, run, key, fact, body, arguments):
     """Project one exact typed completion into GX's existing scientific and seat receipts."""
     thread, turn, call = (fact[k] for k in ("thread_id", "turn_id", "call_id"))
@@ -273,6 +488,21 @@ def confirm_read(conn, run, key, fact, body, arguments):
         bounds = {"pointer": body.get("pointer" if is_idx else "json_pointer", ""), "view_version": body.get("read_view_version", "2"),
                   "fragment_sha256": body.get("fragment_sha256"), **({"structure_kind": body.get("structure_kind", "content_derived")} if is_idx else {})}
         return record_artifact_read(conn, root, ref, meta["sha256"], thread, turn, call, body, view="json_index" if is_idx else "json_pointer", page_range=bounds, key=key, disclosed=disclosed)
+    if isinstance(body, dict) and body.get("schema") in TEXT_READ_VIEW_SCHEMAS:
+        sc = body["schema"]
+        if sc == TEXT_LINES_SCHEMA:
+            bounds = {
+                "start": int(body.get("byte_start", 0)),
+                "end": int(body.get("byte_end", 0)),
+                "start_line": body.get("start_line"),
+                "end_line": body.get("end_line_returned"),
+                "text_sha256": _digest(body.get("text", "")),
+                "view_version": body.get("read_view_version", "2"),
+            }
+            return record_artifact_read(conn, root, ref, meta["sha256"], thread, turn, call, body, view="text_lines", page_range=bounds, key=key, disclosed=disclosed)
+        vname = "text_index" if sc == TEXT_INDEX_SCHEMA else "text_search"
+        bounds = {"view_version": body.get("read_view_version", "2"), "fragment_sha256": body.get("fragment_sha256")}
+        return record_artifact_read(conn, root, ref, meta["sha256"], thread, turn, call, body, view=vname, page_range=bounds, key=key, disclosed=disclosed)
     endpoint = "endpoint_offset" in arguments
     # A verified byte page identifies its original by content digest. This also
     # distinguishes a saved full JSON result delivered before default pagination.
@@ -320,17 +550,21 @@ def record_artifact_read(conn, root, ref, sha, thread, turn, call, body, *, view
     if not root or not thread:
         return
     locator = {"unit": view, **(page_range or {})}
-    kind = "SUMMARY" if view in ("json_index", "json_pointer") else "DOCUMENT"
+    kind = "SUMMARY" if view in ("json_index", "json_pointer", "text_index", "text_search") else "DOCUMENT"
     if view == "bytes" and isinstance(body.get("content"), str):
         meta = body["metadata"]
         locator = dict(unit="bytes", start=meta["offset"], end=meta["offset"] + meta["returned_bytes"],
                        text_sha256=_digest(body["content"]))
         kind = "RAW_SPAN"
+    elif view == "text_lines" and isinstance(body.get("text"), str):
+        locator = {"unit": "bytes", **(page_range or {})}
+        kind = "RAW_SPAN"
     locator.update(disclosed or {})
-    parser = body["schema"] if view in ("endpoint", "json_index", "json_pointer") else "gx.artifact.json/1" if view == "json" else BYTE_VIEW
+    parser = body["schema"] if view in ("endpoint", "json_index", "json_pointer", "text_index", "text_search", "text_lines") else "gx.artifact.json/1" if view == "json" else BYTE_VIEW
+    raw_text = body.get("content") if view == "bytes" else body.get("text") if view == "text_lines" else None
     _record(conn, root["run_id"], ref, sha, thread, thread, root["task_id"], turn, call, kind, parser, locator,
             via=key, pool_id=root["pool_id"], stage="TOOL_OUTPUT_CONFIRMED", root_thread_id=root["thread_id"],
-            text=body["content"] if kind == "RAW_SPAN" and thread != root["thread_id"] else None)
+            text=raw_text if kind == "RAW_SPAN" and thread != root["thread_id"] else None)
 
 
 def _segment(conn, receipt):

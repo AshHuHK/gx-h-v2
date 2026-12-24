@@ -464,9 +464,10 @@ def module_tools(read_tools, brief, decide):
             properties = {
                 **original.get("properties", {}),
                 "include_operations": {"type": "boolean"},
+                "full": {"type": "boolean"},
             }
             desc = tool.get("description", "")
-            hint = " Pass include_operations=true to expand folded historical operations."
+            hint = " Pass include_operations=true to expand folded historical operations, or full=true for complete context."
             tool = {
                 **tool,
                 "description": desc if hint in desc else desc + hint,

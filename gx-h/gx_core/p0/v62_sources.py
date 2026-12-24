@@ -68,11 +68,20 @@ def _read_view_v2(conn, run_id):
 def _validate_source_args(conn, run_id, tool, payload):
     from . import harness_policy, research_handoff
     searchable = isinstance(payload, dict) and 'query' in payload and (research_handoff.active(conn, run_id) or harness_policy.current(conn, run_id))
-    windowed = isinstance(payload, dict) and 'max_segments' in payload and _read_view_v2(conn, run_id)
+    windowed = isinstance(payload, dict) and (
+        ('max_segments' in payload and _read_view_v2(conn, run_id))
+        or ('segment_ids' in payload and (_read_view_v2(conn, run_id) or harness_policy.current(conn, run_id)))
+    )
     if errors := schema.validate(payload, source_spec(tool, searchable=searchable, windowed=windowed)['inputSchema']):
         raise SchemaInvalid(', '.join(errors[:4]))
     if any(isinstance(v, str) and not v.strip() or type(v) is int and v < 0 for v in payload.values()):
         raise SchemaInvalid('Source text and references must be nonempty, and indices nonnegative')
+    if isinstance(payload, dict) and 'segment_ids' in payload:
+        sids = payload['segment_ids']
+        if not isinstance(sids, list) or not sids or any(not isinstance(s, str) or not s.strip() for s in sids):
+            raise SchemaInvalid('segment_ids must be a nonempty list of segment_id strings')
+        if len(set(sids)) != len(sids):
+            raise SchemaInvalid('segment_ids must not contain duplicates')
 
 
 def tool_specs():
@@ -88,8 +97,15 @@ def source_spec(name, *, searchable=False, windowed=False):
         desc += " For a long original, list matching paragraph locators using query (a literal word or phrase), then read a selected segment_id for its exact words and receipt."
         props["query"] = {"type": "string", "minLength": 1, "maxLength": 160}
     if windowed:
-        desc += " Pass max_segments (1-32) with segment_id for a contiguous 8 KiB window (follow next_segment_id; pass located segment_ids & open gaps to subagents without borrowing receipts)."
+        desc += " Pass max_segments (1-32) with segment_id for a contiguous 8 KiB window, or segment_ids (1-16 distinct IDs) to batch-read non-contiguous paragraphs in one call (each gets its own receipt)."
         props["max_segments"] = {"type": "integer", "minimum": 1, "maximum": 32}
+        props["segment_ids"] = {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1, "maxLength": 64},
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": True,
+        }
     return {**spec, "description": desc, "inputSchema": {**schema, "properties": props}}
 
 
@@ -1149,6 +1165,47 @@ def _pin(src, *, include_parsing=True):
 
 def _read(conn, src, args, identity):
     sid = src['source_id']
+    if 'segment_ids' in args:
+        if any(k in args for k in ('query', 'start', 'segment_id', 'max_segments')):
+            raise SchemaInvalid('segment_ids cannot be combined with query, start, segment_id, or max_segments')
+        req_ids = [s.strip() for s in args['segment_ids']]
+        rows = [_segment(conn, sid, seg_id) for seg_id in req_ids]
+        seg_bytes = (store.loads(src, 'provenance_json', {}).get('parsing') or {}).get('segment_bytes')
+        header = {
+            **_pin(src, include_parsing=False),
+            'read_view_version': '2',
+            'scope': identity['scope'],
+            'task_id': identity['task_id'],
+            'lease_id': identity['lease_id'],
+            'principal': identity['thread_id'],
+        }
+        packed, remaining = [], []
+        for idx, row in enumerate(rows):
+            if _sha(row['text']) != row['text_sha256'] or len(row['text']) != row['char_count']:
+                raise VersionImmutable('The stored paragraph no longer matches its parsed digest')
+            item = {
+                'segment_id': row['segment_id'],
+                'label': row['label'],
+                'text': row['text'],
+                'text_sha256': row['text_sha256'],
+                'receipt_id': ids.new_id('receipt'),
+                **({'original_bytes': seg_bytes[row['segment_id']]} if isinstance(seg_bytes, dict) and row['segment_id'] in seg_bytes else {}),
+            }
+            cand_rem = req_ids[idx + 1:]
+            probe = {**header, 'segments_read': [*packed, item], **({'remaining_segment_ids': cand_rem} if cand_rem else {})}
+            if len(ids.canonical_json(probe).encode('utf-8')) > WINDOW_BYTES:
+                remaining = req_ids[idx:]
+                break
+            packed.append(item)
+        if not packed:
+            return {
+                **header,
+                'segments_read': [],
+                'window_overflow': True,
+                'remaining_segment_ids': req_ids,
+                'hint': 'First requested segment exceeds 8 KiB batch window; read directly with gx_read_source(source_ref, segment_id).',
+            }
+        return {**header, 'segments_read': packed, **({'remaining_segment_ids': remaining} if remaining else {})}
     if 'query' in args:
         if 'segment_id' in args or 'max_segments' in args:
             raise SchemaInvalid('query finds candidate paragraphs; read a named segment separately')
@@ -1591,7 +1648,7 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
             return idem.response
         if not idem.fresh:
             raise OutcomeUnknown('The original scoped evidence operation is awaiting reconciliation')
-        src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify=tool == READ and 'segment_id' in payload,
+        src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify=tool == READ and ('segment_id' in payload or 'segment_ids' in payload),
                       can_read_artifact=can_read_artifact if tool == READ else None, allow_retracted=tool == READ)
         if tool == READ:
             answer = _read(conn, src, payload, identity)
@@ -1680,7 +1737,7 @@ def read_for_subagent(
         'scope': scope,
         'context_ref': task['context_ref'],
     }
-    src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify='segment_id' in payload,
+    src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify='segment_id' in payload or 'segment_ids' in payload,
                   can_read_artifact=can_read_artifact, allow_retracted=True)
     answer = _read(conn, src, payload, identity)
     store.append_event(
@@ -1699,7 +1756,7 @@ def read_for_subagent(
             'scope': scope,
             'segment_id': payload.get('segment_id'),
             'query': payload.get('query'),
-            **({'delivered_segments': [s['segment_id'] for s in source_read_segments(answer)]} if 'max_segments' in payload else {}),
+            **({'delivered_segments': [s['segment_id'] for s in source_read_segments(answer)]} if ('max_segments' in payload or 'segment_ids' in payload) else {}),
         },
         evidence_level='EXECUTION_OBSERVED',
     )

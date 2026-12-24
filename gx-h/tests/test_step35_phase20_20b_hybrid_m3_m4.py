@@ -247,6 +247,13 @@ class Phase20Batch20BTests(unittest.TestCase):
                 # Idempotent restart with identical sharing policy succeeds; mutating sharing policy raises VersionImmutable!
                 snap_again = v6_goal.start(s2.conn, sharing_spec, run_key="p20b-run2", current=s2.conn.execute("SELECT * FROM runs WHERE run_id=?", (s2.run_id,)).fetchone())
                 self.assertEqual(snap_again["run_id"], s2.run_id)
+                # CLI research --run-key resume check (_same_goal) accepts original CLI spec without resolved auto-drafts,
+                # and still rejects mutated project_draft_sharing policy!
+                from gx_core.p0 import research as _research_mod
+                saved_p0_spec = json.loads(s2.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (s2.run_id,)).fetchone()["inputs_json"])["inputs"]["p0_spec"]
+                cli_replay_spec = {k: v for k, v in saved_p0_spec.items() if k != "project_drafts"}
+                self.assertTrue(_research_mod._same_goal(saved_p0_spec, cli_replay_spec))
+                self.assertFalse(_research_mod._same_goal(saved_p0_spec, {**cli_replay_spec, "project_draft_sharing": {"mode": "closed_project_runs", "max_drafts": 3}}))
                 with self.assertRaises(VersionImmutable):
                     v6_goal.start(
                         s2.conn,

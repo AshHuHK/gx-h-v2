@@ -85,6 +85,17 @@ def _same_goal(saved, requested):
         requested = {key: value for key, value in requested.items() if key != "task_card"}
         if requested["objective"] != saved.get("objective"):
             requested["objective"] = _task_goal(card, indent_continuations=False)
+    if "project_draft_sharing" in saved and "project_draft_sharing" in requested and "project_drafts" in saved:
+        # Auto-admitted project_draft_sharing grants are resolved at start-time and frozen in DB;
+        # strip only auto-admitted entries when replaying the original CLI spec before live DB resolution.
+        saved_explicit = [
+            g for g in (saved.get("project_drafts") or ())
+            if not (isinstance(g, dict) and g.get("sharing_mode") == "project_authorized")
+        ]
+        if "project_drafts" not in requested and not saved_explicit:
+            saved = {k: v for k, v in saved.items() if k != "project_drafts"}
+        elif "project_drafts" in requested and saved_explicit != saved.get("project_drafts"):
+            saved = {**saved, "project_drafts": saved_explicit}
     return saved == requested
 
 

@@ -635,6 +635,8 @@ def _new_task(tx, row, *, previous=None, verified_nodes=None, proofs=(), observa
     cursor = tx.execute("SELECT coalesce(max(event_id),0) FROM events WHERE run_id=?", (rid,)).fetchone()[0]
     from . import harness_policy
     if previous is not None and harness_policy.active(tx, rid):
+        grant_tools = (json.loads(row["grant_json"]) or {}).get("tools") or []
+        mod_can_read = (not grant_tools) or ("gx_read_artifact" in grant_tools)
         cc = module_hierarchy.reconstruct_continuity_context(
             tx,
             rid,
@@ -642,6 +644,7 @@ def _new_task(tx, row, *, previous=None, verified_nodes=None, proofs=(), observa
             goal_version=row["goal_version"],
             through_cursor=cursor,
             authorized_refs=set(brief.get("evidence_refs") or ()),
+            can_read_artifacts=mod_can_read,
         )
         if cc.get("prior_decisions") or cc.get("newly_arrived_answers") or cc.get("open_questions_to_verify"):
             brief["continuity_context"] = cc

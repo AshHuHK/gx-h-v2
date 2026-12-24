@@ -272,8 +272,15 @@ def _diagnostic(observed, disposition, arguments, *, tool=None):
         else _tool_declared_fields(tool)
     )
     field = fold_public_field(raw_field, allowed_subkeys=allowed_params, tool=tool, declared_fields=declared_fields)
+    has_received_metrics = False
+    issue_count = 0
     if route == "v6_native" and isinstance(correction, Correction):
         reason, field = correction.reason, correction.field
+        corr_ctx = correction.context if isinstance(correction.context, dict) else {}
+        has_received_metrics = bool(corr_ctx.get("received_metrics"))
+        issues_val = corr_ctx.get("issues")
+        if isinstance(issues_val, list) and len(issues_val) > 1:
+            issue_count = len(issues_val)
     profile = json.loads(bound.get("effective_profile_json") or "{}") or {}
     # A verified child belongs to a seat but its effective menu was not observed.
     digest = profile.get("dynamic_tools_sha256") if route != "native_child" else None
@@ -281,6 +288,8 @@ def _diagnostic(observed, disposition, arguments, *, tool=None):
         "path": route, "code": code,
         "reason": reason, "field": field,
         **({"unlisted_reason": True} if unlisted_reason else {}),
+        **({"has_received_metrics": True} if has_received_metrics else {}),
+        **({"issue_count": issue_count} if issue_count > 1 else {}),
         "stage": info.get("validation_stage") if info.get("validation_stage") in
                  ("manifest", "validate", "bind", "tool", "dependencies") else None,
         "root_key": bound.get("root_key"), "role": bound.get("role"),

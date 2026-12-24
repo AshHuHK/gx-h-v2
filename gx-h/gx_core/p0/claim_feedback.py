@@ -52,15 +52,16 @@ def explain(error, reason, field, **context):
 def received_metric_details(conn, binding, evidence_refs, metrics=None, *, limit=8):
     """Return uniquely-matched, already-received metric locators/units for this actor.
 
-    Strictly scoped to already-authorized ``evidence_refs`` whose delivery is confirmed for
-    ``binding['thread_id']``. For ``module_report_bundle`` sources, ONLY explicit endpoint
-    receipts (``v623_exposure.received`` keyed by ``(report_ref, metric_ref)``) qualify
-    (partial byte pages never suffice). For other artifacts, requires either an explicit
-    endpoint receipt or confirmed full-JSON delivery (``unit='json'``). Never probes
-    unauthorized artifacts, never auto-fills values, and omits any ``metric_id`` that
-    collides across multiple distinct measurements (``metric_ref`` / unit / source / scope).
+    Strictly scoped to already-authorized same-run ``evidence_refs`` whose artifact kind is
+    verified in ``artifacts`` (fail-closed if missing or cross-run). For ``module_report_bundle``
+    sources, ONLY explicit endpoint receipts (``v623_exposure.received`` with exact ``row_matches``
+    or ``metric_ref`` match) qualify (partial byte pages never suffice). For other known-kind
+    same-run artifacts, requires either an endpoint receipt or confirmed full-JSON delivery
+    (``unit='json'``). Never parses or probes unrelated uncited sources, never auto-fills values,
+    and omits any ``metric_id`` that collides across distinct measurements (including unavailable
+    ``gx.metric_unavailable/1`` entries, matching ``v621_metrics`` ambiguity rules).
     """
-    from . import v621_metrics, v623_exposure
+    from . import v621_metrics, v623_endpoints, v623_exposure
 
     run_id = binding.get("run_id")
     thread_id = binding.get("thread_id")
@@ -69,7 +70,6 @@ def received_metric_details(conn, binding, evidence_refs, metrics=None, *, limit
     cited_list = list(dict.fromkeys(r for r in evidence_refs if isinstance(r, str) and r))
     if not cited_list:
         return []
-    cited_set = set(cited_list)
     marks = ",".join("?" for _ in cited_list)
     art_kinds = {
         r[0]: r[1]
@@ -78,8 +78,59 @@ def received_metric_details(conn, binding, evidence_refs, metrics=None, *, limit
             (run_id, *sorted(cited_list)),
         ).fetchall()
     }
+    valid_cited = [ref for ref in cited_list if ref in art_kinds]
+    if not valid_cited:
+        return []
+    valid_cited_set = set(valid_cited)
+
+    # Parse each authorized same-run cited source at most once, retaining both SCHEMA and MISSING rows.
+    pairs = []
+    schema_by_source = {ref: [] for ref in valid_cited}
+    if metrics is None:
+        cache = {}
+        for ref in valid_cited:
+            try:
+                entries = v621_metrics._cited(conn, run_id, [ref], cache)
+            except Exception:
+                continue
+            for m in entries:
+                if not isinstance(m, dict):
+                    continue
+                pairs.append((ref, m))
+                if m.get("schema") == v621_metrics.SCHEMA and isinstance(m.get("metric_ref"), str) and m.get("metric_ref"):
+                    schema_by_source[ref].append(m)
+    else:
+        for m in metrics:
+            if not isinstance(m, dict):
+                continue
+            src = m.get("source_ref") or m.get("artifact_ref")
+            if isinstance(src, str) and src in valid_cited_set:
+                target = src
+            elif len(cited_list) == 1 and cited_list[0] in valid_cited_set:
+                target = cited_list[0]
+            else:
+                continue
+            pairs.append((target, m))
+            if m.get("schema") == v621_metrics.SCHEMA and isinstance(m.get("metric_ref"), str) and m.get("metric_ref"):
+                schema_by_source[target].append(m)
+    if not pairs:
+        return []
+
+    # Build per-source compact-row lookup strictly for cited sources so v623_exposure.received
+    # never touches unrelated sources while preserving exact row_matches verification.
+    source_rows = {}
+    for ref, entries in schema_by_source.items():
+        if not entries:
+            continue
+        try:
+            compact = v623_endpoints.compact_rows(entries)
+            source_rows[ref] = {m["metric_ref"]: row for m, row in zip(entries, compact, strict=True)}
+        except Exception:
+            # Minimal entries (e.g. missing display) still allow explicit metric_ref matching without dropping other sources.
+            source_rows[ref] = {m["metric_ref"]: None for m in entries}
+
     received_eps = set()
-    if binding.get("task_id") and binding.get("lease_id") and binding.get("turn_id"):
+    if source_rows and binding.get("task_id") and binding.get("lease_id") and binding.get("turn_id"):
         try:
             received_eps = set(
                 v623_exposure.received(
@@ -90,6 +141,7 @@ def received_metric_details(conn, binding, evidence_refs, metrics=None, *, limit
                     thread_id=thread_id,
                     turn_id=binding["turn_id"],
                     by_source=True,
+                    source_rows=source_rows,
                 ).keys()
             )
         except Exception:
@@ -103,35 +155,19 @@ def received_metric_details(conn, binding, evidence_refs, metrics=None, *, limit
             "AND json_extract(payload_json,'$.range_spec.unit')='json'",
             (run_id, thread_id),
         ).fetchall()
-        if r[0] in cited_set
+        if r[0] in valid_cited_set
     }
-    pairs = []
-    if metrics is None:
-        cache = {}
-        for ref in cited_list:
-            try:
-                entries = v621_metrics._cited(conn, run_id, [ref], cache)
-            except Exception:
-                continue
-            for m in entries:
-                pairs.append((ref, m))
-    else:
-        for m in metrics:
-            if not isinstance(m, dict):
-                continue
-            src = m.get("source_ref") or m.get("artifact_ref")
-            if isinstance(src, str) and src in cited_set:
-                pairs.append((src, m))
-            elif len(cited_list) == 1:
-                pairs.append((cited_list[0], m))
-    if not pairs:
-        return []
-    # Track uniqueness across ALL cited valid metrics so collisions (even with unreceived copies) are omitted.
+
+    # Track uniqueness across ALL cited SCHEMA and MISSING entries so ambiguity strictly matches
+    # v621_metrics.py (where unavailable copies with the same metric_id still trigger ambiguity).
     all_sig_by_id = {}
     ambiguous = set()
     received_by_id = {}
     for cited_ref, m in pairs:
-        if not isinstance(m, dict) or m.get("schema") != v621_metrics.SCHEMA:
+        if cited_ref not in art_kinds:
+            continue
+        m_schema = m.get("schema")
+        if m_schema not in (v621_metrics.SCHEMA, v621_metrics.MISSING):
             continue
         mid = m.get("metric_id")
         if not (isinstance(mid, str) and v621_metrics.NAME.fullmatch(mid)):
@@ -141,14 +177,16 @@ def received_metric_details(conn, binding, evidence_refs, metrics=None, *, limit
         identity = (
             ("mref", mref)
             if isinstance(mref, str) and mref
-            else ("sig", unit, m.get("artifact_ref") or cited_ref, m.get("scope"), m.get("object_id") or m.get("candidate_id"))
+            else ("sig", m_schema, unit, m.get("artifact_ref") or cited_ref, m.get("scope"), m.get("object_id") or m.get("candidate_id"))
         )
         if mid in all_sig_by_id and all_sig_by_id[mid] != identity:
             ambiguous.add(mid)
         else:
             all_sig_by_id[mid] = identity
+        if m_schema != v621_metrics.SCHEMA:
+            continue
         via_ep = isinstance(mref, str) and (cited_ref, mref) in received_eps
-        via_full_json = art_kinds.get(cited_ref) != "module_report_bundle" and cited_ref in full_json_delivered
+        via_full_json = art_kinds[cited_ref] != "module_report_bundle" and cited_ref in full_json_delivered
         if via_ep or via_full_json:
             received_by_id.setdefault(mid, (unit, cited_ref))
     out = []

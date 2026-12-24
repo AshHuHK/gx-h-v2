@@ -308,8 +308,13 @@ def recovered_reads(conn, root, delivery, original_turn, call_ids, text):
                                               json.loads(row["request_json"])["arguments"],row,body, stage="RECOVERY_INPUT_ACKNOWLEDGED")
 
 
-def received(conn, *, run_id, task_id, lease_id, thread_id, turn_id, aliases=None, by_source=False):
-    """Resolve only trusted values on this actor's acknowledged native turns up to the requested turn."""
+def received(conn, *, run_id, task_id, lease_id, thread_id, turn_id, aliases=None, by_source=False, source_rows=None):
+    """Resolve only trusted values on this actor's acknowledged native turns up to the requested turn.
+
+    When ``source_rows`` is supplied (mapping ``source_ref -> {metric_ref: compact_row_or_None}``),
+    only proofs whose ``source_ref`` appears in ``source_rows`` are examined, preserving exact
+    ``endpoints.row_matches`` verification without reading or registering any unrelated sources.
+    """
     result, cache = {}, {}
     query = """SELECT e.event_id,e.payload_json FROM events e WHERE e.run_id=? AND e.kind=? AND e.actor=?
         AND json_extract(e.payload_json,'$.task_id')=? AND json_extract(e.payload_json,'$.lease_id')=?
@@ -320,11 +325,28 @@ def received(conn, *, run_id, task_id, lease_id, thread_id, turn_id, aliases=Non
     for event in conn.execute(query, (run_id, EVENT, thread_id, task_id, lease_id, turn_id)):
         receipt = json.loads(event["payload_json"])
         for proof in receipt.pop("endpoints"):
-            source = proof["source_ref"]
+            if not isinstance(proof, dict):
+                continue
+            source = proof.get("source_ref")
+            if not isinstance(source, str) or not source:
+                continue
+            if source_rows is not None and source not in source_rows:
+                continue
             delivery = {**receipt, "source_ref": source, "event_id": event["event_id"]}
             if external := proof.get("external_endpoint"):
                 ref = external["metric_ref"]
                 delivery["external_endpoint"] = external
+            elif source_rows is not None:
+                expected_rows = source_rows[source]
+                ref = next(
+                    (
+                        r
+                        for r, row in expected_rows.items()
+                        if r == proof.get("metric_ref")
+                        or (row is not None and endpoints.row_matches(row, proof.get("row")))
+                    ),
+                    None,
+                )
             elif aliases is not None:
                 # The decision owner resolved the visible immutable sources before the writer.
                 ref = proof.get("metric_ref") or aliases.get(source + "#" + proof["row"]["key"])

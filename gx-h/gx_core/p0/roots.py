@@ -1033,6 +1033,13 @@ class Roots:
                 if int(attempt or 1) == 1 and v62_native.module_scope(frozen) and "gx_task_context" in tool_names
                 else frozen
             )
+            delivery_frozen = v6_native.project_brief_for_delivery(
+                self.conn,
+                self.run_id,
+                delivery_frozen,
+                tool_names=tool_names,
+                authorized_refs=set(self._task_allowed_refs(task, frozen)),
+            )
             brief = v6_native.PREFIX + ids.canonical_json(delivery_frozen)
         else:
             task_id = task["task_id"]
@@ -1580,7 +1587,14 @@ class Roots:
         }
         t_input["lead_continuation"] = lc_saved
         self.conn.execute("UPDATE tasks SET input_json=? WHERE task_id=?", (store._j(t_input), task["task_id"]))
-        brief = v6_native.PREFIX + ids.canonical_json(frozen)
+        delivery_frozen = v6_native.project_brief_for_delivery(
+            self.conn,
+            self.run_id,
+            frozen,
+            tool_names=orig_tool_names or new_tool_names,
+            authorized_refs=set(self._task_allowed_refs(task, frozen)),
+        )
+        brief = v6_native.PREFIX + ids.canonical_json(delivery_frozen)
         self.conn.execute(
             "UPDATE p0_roots SET task_id=?, attempt=?, lease_id=?, brief=?, tool_names_json=?, state='bound', goal_desired=NULL "
             "WHERE root_key=?",
@@ -1636,6 +1650,9 @@ class Roots:
                 goal_version=brief_obj.get("goal_version"),
                 through_cursor=(brief_obj.get("trigger") or {}).get("through_cursor"),
                 authorized_refs=set(self._task_allowed_refs(task, brief_obj)),
+                can_read_artifacts=v6_native.can_read_artifacts_from_tools(
+                    json.loads(row["tool_names_json"] or "[]"), brief_obj
+                ),
             )
             t_input["brief"] = brief_obj
             t_input["lead_continuation"] = {**lc, "fallback_used": True}
@@ -1695,6 +1712,13 @@ class Roots:
             )
             if int(attempt) == 1 and v62_native.module_scope(frozen) and "gx_task_context" in tool_names
             else frozen
+        )
+        delivery_frozen = v6_native.project_brief_for_delivery(
+            self.conn,
+            self.run_id,
+            delivery_frozen,
+            tool_names=orig_tool_names or tool_names,
+            authorized_refs=set(self._task_allowed_refs(task, frozen)),
         )
         brief = v6_native.PREFIX + ids.canonical_json(delivery_frozen)
         encoded_tools = ids.canonical_json(tool_names)
@@ -1774,6 +1798,9 @@ class Roots:
                 f"module:{mid}",
                 goal_version=brief_obj.get("goal_version"),
                 authorized_refs=set(self._task_allowed_refs(task, brief_obj)),
+                can_read_artifacts=v6_native.can_read_artifacts_from_tools(
+                    json.loads(row["tool_names_json"] or "[]"), brief_obj
+                ),
             )
             t_input["brief"] = brief_obj
             t_input["module_continuation"] = {**mc, "fallback_used": True}
@@ -1843,6 +1870,9 @@ class Roots:
         from . import v62_modules
         frozen = v62_modules.delivery_context(self.conn, self.run_id, frozen, attempt)
         tool_names = [tool["name"] for tool in v6_native.tool_specs(WORKER_TOOLS, frozen, conn=self.conn, run_id=self.run_id)]
+        orig_tool_names = json.loads(orig["tool_names_json"] or "[]")
+        if orig_tool_names and set(tool_names) != set(orig_tool_names):
+            return None
         delivery_frozen = (
             v6_native.compact_brief_operations(
                 self.conn,
@@ -1853,6 +1883,13 @@ class Roots:
             )
             if int(attempt) == 1 and v62_native.module_scope(frozen) and "gx_task_context" in tool_names
             else frozen
+        )
+        delivery_frozen = v6_native.project_brief_for_delivery(
+            self.conn,
+            self.run_id,
+            delivery_frozen,
+            tool_names=orig_tool_names or tool_names,
+            authorized_refs=set(self._task_allowed_refs(task, frozen)),
         )
         brief = v6_native.PREFIX + ids.canonical_json(delivery_frozen)
         encoded_tools = ids.canonical_json(tool_names)
@@ -1928,6 +1965,9 @@ class Roots:
                     brief_obj["scope"],
                     goal_version=brief_obj.get("goal_version"),
                     authorized_refs=set(self._task_allowed_refs(task, brief_obj)),
+                    can_read_artifacts=v6_native.can_read_artifacts_from_tools(
+                        json.loads(row["tool_names_json"] or "[]"), brief_obj
+                    ),
                 )
             t_input["brief"] = brief_obj
             t_input["guidance_continuation"] = {**gc, "fallback_used": True}

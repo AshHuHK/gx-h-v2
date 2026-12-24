@@ -606,6 +606,7 @@ def reconstruct_continuity_context(
     through_cursor: int | None = None,
     excluded_branch_ids: set[str] | frozenset[str] | None = None,
     authorized_refs: set[str] | frozenset[str] | None = None,
+    can_read_artifacts: bool = True,
 ) -> dict[str, Any]:
     """Reconstruct the four continuity items from durable SQLite records when resuming or switching threads:
     1. prior_decisions (what was decided / modified / excluded)
@@ -886,7 +887,13 @@ def reconstruct_continuity_context(
         "newly_arrived_answers": newly_arrived,
         **({"authorized_read_hints": authorized_read_hints} if authorized_read_hints else {}),
     }
-    return project_continuity_readability(conn, run_id, result, authorized_refs=authorized_refs)
+    return project_continuity_readability(
+        conn,
+        run_id,
+        result,
+        authorized_refs=authorized_refs,
+        can_read_artifacts=can_read_artifacts,
+    )
 
 
 def record_thread_resumed(

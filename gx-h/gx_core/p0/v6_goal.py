@@ -1503,6 +1503,16 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
             brief["research_topic_page"] = {
                 k: topic_page[k] for k in ("snapshot_head_seq", "before_topic_event", "has_more", "topic")
             }
+        lead_can_read = True
+        try:
+            from . import host_policy
+            planner_prof = host_policy.p0_role_for_run(run, "planner")
+            if isinstance(planner_prof, dict):
+                prof_tools = planner_prof.get("tools")
+                if isinstance(prof_tools, list) and prof_tools and "gx_read_artifact" not in prof_tools:
+                    lead_can_read = False
+        except Exception:
+            lead_can_read = True
         if prior is not None:
             cc = module_hierarchy.reconstruct_continuity_context(
                 conn,
@@ -1511,6 +1521,7 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                 goal_version=goal["goal_version"],
                 through_cursor=cursor,
                 excluded_branch_ids=module_branches,
+                can_read_artifacts=lead_can_read,
             )
             if cc.get("prior_decisions") or cc.get("newly_arrived_answers") or cc.get("open_questions_to_verify"):
                 brief["continuity_context"] = cc
@@ -1543,6 +1554,7 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                 rid,
                 brief["continuity_context"],
                 authorized_refs={r for r in brief["evidence_refs"] if isinstance(r, str) and ids.kind_of(r) == "artifact"},
+                can_read_artifacts=lead_can_read,
             )
     if harness_policy.enabled(brief):
         from . import research_closeout

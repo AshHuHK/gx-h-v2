@@ -779,13 +779,26 @@ def deliver(conn, brief, limit, *, staged=None):
     the authorized packet, including all of its released results. Its content digest
     makes concurrent preparation/retry converge on the same bytes.
     """
-    from .v6_native import PREFIX, has_open_branch, has_recipe_source
+    from .v6_native import PREFIX, annotate_settlement_receipts_for_delivery, has_open_branch, has_recipe_source
     room = limit - len(PREFIX.encode("utf-8"))
     if _size(brief) <= room:
         # Always return an isolated copy so downstream packet formatting never mutates the full snapshot.
         out_pkt = deepcopy(brief)
         _fit_fast_discovery_area(out_pkt)
-        return brief, out_pkt
+        if conn is not None:
+            annotated = annotate_settlement_receipts_for_delivery(conn, brief["run_id"], out_pkt)
+            if _size(annotated) <= room:
+                out_pkt = annotated
+            else:
+                compact_ann = annotate_settlement_receipts_for_delivery(
+                    conn, brief["run_id"], out_pkt, include_summary_location=False
+                )
+                if _size(compact_ann) <= room:
+                    out_pkt = compact_ann
+                else:
+                    out_pkt = None
+        if out_pkt is not None and _size(out_pkt) <= room:
+            return brief, out_pkt
     raw = ids.canonical_json(brief)
     sha = ids.sha256_of_obj(brief)
     publication = dict(
@@ -1570,6 +1583,16 @@ def deliver(conn, brief, limit, *, staged=None):
             overview["citation_help"] = CITATION_HELP
             if _size(packet) > room:
                 del overview["citation_help"]
+    if conn is not None and "scientific_settlements" in packet:
+        annotated = annotate_settlement_receipts_for_delivery(conn, brief["run_id"], packet)
+        if _size(annotated) <= room:
+            packet = annotated
+        else:
+            compact_ann = annotate_settlement_receipts_for_delivery(
+                conn, brief["run_id"], packet, include_summary_location=False
+            )
+            if _size(compact_ann) <= room:
+                packet = compact_ann
     return full, packet
 
 

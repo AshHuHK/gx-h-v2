@@ -1252,6 +1252,120 @@ def _read_handle_hint(meta, *, read_v2=False, allow_compact_endpoints=True, repo
     return "bytes"
 
 
+def can_read_artifacts_from_tools(tool_names=None, packet=None) -> bool:
+    """Return False if the effective tool menu or packet allowed_tools explicitly excludes gx_read_artifact."""
+    if isinstance(tool_names, (list, tuple, set, frozenset)) and tool_names:
+        if "gx_read_artifact" not in tool_names:
+            return False
+    if isinstance(packet, dict):
+        allowed_packet_tools = packet.get("allowed_tools")
+        if isinstance(allowed_packet_tools, list) and allowed_packet_tools and "gx_read_artifact" not in allowed_packet_tools:
+            return False
+    return True
+
+
+def annotate_settlement_receipts_for_delivery(conn, run_id, packet, *, include_summary_location: bool = True):
+    """Attach read_with='proof_only' to scientific_settlements[].receipt on a delivery copy ONLY.
+
+    Never mutates authoritative settlement records or the input packet in place; preserves
+    artifact_ref provenance and only includes summary_location when the delivered page
+    contains a matching nodes[].verification summary.
+    """
+    if (
+        conn is None
+        or not run_id
+        or not isinstance(packet, dict)
+        or not harness_policy.enabled(packet)
+        or not isinstance(packet.get("scientific_settlements"), list)
+        or not packet["scientific_settlements"]
+    ):
+        return packet
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_sci_verification_receipts'"
+    ).fetchone():
+        return packet
+    proof_only_refs = {
+        r[0]
+        for r in conn.execute(
+            "SELECT receipt_artifact_ref FROM p0_sci_verification_receipts "
+            "WHERE run_id=? AND receipt_artifact_ref IS NOT NULL",
+            (run_id,),
+        ).fetchall()
+    }
+    if not proof_only_refs:
+        return packet
+    from . import v62_sources
+    jobs_with_summary = {
+        str(n.get("job_id"))
+        for n in (packet.get("nodes") or ())
+        if isinstance(n, dict) and n.get("job_id") and isinstance(n.get("verification"), dict)
+    }
+    changed = False
+    new_settlements = []
+    for entry in packet["scientific_settlements"]:
+        if isinstance(entry, dict) and isinstance(entry.get("receipt"), dict):
+            rcpt = entry["receipt"]
+            aref = rcpt.get("artifact_ref")
+            if isinstance(aref, str) and aref in proof_only_refs and "read_with" not in rcpt:
+                desc = dict(v62_sources.read_descriptor(None, kind="sci_verification_receipt", proof_only=True))
+                if not include_summary_location or str(entry.get("job_id") or "") not in jobs_with_summary:
+                    desc.pop("summary_location", None)
+                new_settlements.append({**entry, "receipt": {**rcpt, **desc}})
+                changed = True
+                continue
+        new_settlements.append(entry)
+    if not changed:
+        return packet
+    return {**packet, "scientific_settlements": new_settlements}
+
+
+def project_brief_for_delivery(conn, run_id, packet, *, tool_names=None, authorized_refs=None):
+    """Apply final-menu continuity readability and settlement proof_only markers to a delivery copy."""
+    if not isinstance(packet, dict) or not harness_policy.enabled(packet):
+        return packet
+    out = packet
+    if isinstance(out.get("continuity_context"), dict):
+        from . import module_hierarchy
+        can_read = can_read_artifacts_from_tools(tool_names, out)
+        auth_set = (
+            set(authorized_refs)
+            if authorized_refs is not None
+            else {r for r in (out.get("evidence_refs") or ()) if isinstance(r, str)}
+        )
+        out = {
+            **out,
+            "continuity_context": module_hierarchy.project_continuity_readability(
+                conn,
+                run_id,
+                out["continuity_context"],
+                authorized_refs=auth_set,
+                can_read_artifacts=can_read,
+            ),
+        }
+    return annotate_settlement_receipts_for_delivery(conn, run_id, out)
+
+
+def _slim_module_budget_for_delivery(current):
+    """Fold already-SETTLED reservation rows on a module delivery copy without altering ledger truth."""
+    if not isinstance(current, dict) or not isinstance(current.get("reservations"), list):
+        return current
+    settled = 0
+    remaining = []
+    for item in current["reservations"]:
+        if isinstance(item, dict) and item.get("status") == "SETTLED":
+            settled += 1
+        else:
+            remaining.append(item)
+    if settled == 0:
+        return current
+    return {
+        **current,
+        "reservations": remaining,
+        "settled_reservations_count": settled,
+        "reservations_note": "reservations lists non-SETTLED rows only; settled_reservations_count counts already-SETTLED entries.",
+    }
+
+
 def current_context(conn, row, *, topic_page=None, reader_id=None, include_operations=False):
     packet = brief(row)
     scope = packet.get("scope", "run")
@@ -1281,6 +1395,8 @@ def current_context(conn, row, *, topic_page=None, reader_id=None, include_opera
         from . import pi_materials, v62_budget
         packet = pi_materials.specification_context(conn, row["run_id"], packet)
         current = v62_budget.view_for_scope(conn, row["run_id"], scope)
+        if _context_slim_enabled() and harness_policy.enabled(packet):
+            current = _slim_module_budget_for_delivery(current)
     elif scope.startswith("branch:"):
         from .v6_jobs import branch_exposure
         limits = packet["budget"]["limits"]
@@ -1380,18 +1496,16 @@ def current_context(conn, row, *, topic_page=None, reader_id=None, include_opera
             out["claims"] = slim_delivery_claims(out["claims"])
         effective_reader = reader_id or row["thread_id"]
         is_child_reader = bool(reader_id and reader_id != row["thread_id"])
-        can_read_tool = True
+        parsed_tools = None
         raw_tool_names = _row_get(row, "tool_names_json")
         if isinstance(raw_tool_names, str) and raw_tool_names.strip():
             try:
-                parsed_tools = json.loads(raw_tool_names)
-                if isinstance(parsed_tools, list) and parsed_tools and "gx_read_artifact" not in parsed_tools:
-                    can_read_tool = False
+                maybe_tools = json.loads(raw_tool_names)
+                if isinstance(maybe_tools, list):
+                    parsed_tools = maybe_tools
             except ValueError:
                 pass
-        allowed_packet_tools = packet.get("allowed_tools")
-        if isinstance(allowed_packet_tools, list) and allowed_packet_tools and "gx_read_artifact" not in allowed_packet_tools:
-            can_read_tool = False
+        can_read_tool = can_read_artifacts_from_tools(parsed_tools, packet)
         auth_entries = authorized_readable_entries(conn, row)
         auth_refs = [ref for ref, _ in auth_entries]
         auth_meta = {ref: meta for ref, meta in auth_entries}
@@ -1405,6 +1519,7 @@ def current_context(conn, row, *, topic_page=None, reader_id=None, include_opera
                 authorized_refs=auth_ref_set,
                 can_read_artifacts=can_read_tool,
             )
+        out = annotate_settlement_receipts_for_delivery(conn, row["run_id"], out)
         read_set = {r[0] for r in conn.execute(
             "SELECT DISTINCT subject_id FROM events WHERE run_id=? AND kind='gx.evidence.delivered' "
             "AND json_extract(payload_json,'$.observed_stage')='TOOL_OUTPUT_CONFIRMED' AND json_extract(payload_json,'$.reader_id')=? "
@@ -1463,17 +1578,28 @@ def current_context(conn, row, *, topic_page=None, reader_id=None, include_opera
                 for rep in out.get(group_key) or ():
                     if isinstance(rep, dict) and isinstance(rep.get("report_ref"), str) and isinstance(rep.get("read_guide"), dict):
                         guides_by_ref[rep["report_ref"]] = rep["read_guide"]
+            analysis_methods_in_output = bool(out.get("analysis_methods")) and not (is_topic_query and scope == "run")
             for m in out.get("analysis_methods") or ():
                 if (
                     isinstance(m, dict)
                     and isinstance(m.get("reuse_code_from"), str)
                     and m["reuse_code_from"] in auth_ref_set
                 ):
-                    reusable_analysis_outputs.append({
-                        "ref": m["reuse_code_from"],
-                        **({"output_filename": m["output_filename"]} if m.get("output_filename") else {}),
-                        **({"inputs": list(m["inputs"])} if isinstance(m.get("inputs"), list) else {}),
-                    })
+                    if analysis_methods_in_output:
+                        entry = {"ref": m["reuse_code_from"]}
+                    else:
+                        raw_inputs = m.get("inputs")
+                        all_inputs_auth = (
+                            isinstance(raw_inputs, list)
+                            and bool(raw_inputs)
+                            and all(isinstance(i, str) and i in auth_ref_set for i in raw_inputs)
+                        )
+                        entry = {
+                            "ref": m["reuse_code_from"],
+                            **({"output_filename": m["output_filename"]} if m.get("output_filename") and all_inputs_auth else {}),
+                            **({"inputs": list(raw_inputs)} if all_inputs_auth else {}),
+                        }
+                    reusable_analysis_outputs.append(entry)
                     if len(reusable_analysis_outputs) >= 4:
                         break
             # Prioritize unread reports / newly arrived outputs / partial derived items first.

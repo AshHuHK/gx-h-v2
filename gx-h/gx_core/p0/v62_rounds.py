@@ -196,6 +196,8 @@ def _reference(conn, rid, ref, scope, cursor):
         return None  # A raw material or module suggestion has no acquired-measurement record.
     fact = v62_outputs.classify(conn, rid, ref, scope=scope, through_event=cursor)
     nature = fact.get("nature")
+    if nature == "community_lead" or "community_lead" in fact.get("upstream_natures", ()):
+        return None
     if fact.get("record_kind") in ("job_output", "supplied_observation"):
         if "model_prediction" in fact.get("upstream_natures", []):
             nature = "model_prediction"

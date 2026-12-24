@@ -145,6 +145,8 @@ def qualified_ground(fact, claim, *, require_acquisition=False):
                 and fact.get("direction") in ("supports", "opposes")
                 and fact.get("applicability") == claim["scope"])
     kind = fact.get("record_nature")
+    if kind == "community_lead" or "community_lead" in fact.get("output_provenance", {}).get("upstream_natures", ()):
+        return False
     if (require_acquisition and kind in ("observed", "analysis")
             and not fact.get("output_provenance", {}).get("original_inputs_grounded")):
         return False

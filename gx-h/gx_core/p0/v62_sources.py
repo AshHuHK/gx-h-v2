@@ -1234,8 +1234,79 @@ def _save(conn, kind, doc, identity):
     return result.artifact_ref
 
 
-def _nature(src, *, reviewed):
+COMMUNITY_LEAD_KINDS = frozenset({"community_lead", "community_workflow_leads"})
+COMMUNITY_LEAD_CAPABILITIES = frozenset({"social-source-intake", "social-workflow-search"})
+COMMUNITY_LEAD_SCHEMAS = frozenset({"gx.social_workflow_leads/1"})
+_COMMUNITY_LEAD_MAX_JSON_BYTES = 512 * 1024
+
+
+def is_community_lead_metadata(provenance=None, *, kind=None, capability_id=None, payload=None):
+    """True when metadata, artifact kind, capability, or JSON body identifies a non-primary community lead."""
+    if isinstance(kind, str) and kind.strip().lower() in COMMUNITY_LEAD_KINDS:
+        return True
+    if isinstance(capability_id, str) and capability_id.strip().lower() in COMMUNITY_LEAD_CAPABILITIES:
+        return True
+    for doc in (provenance, payload):
+        if not isinstance(doc, dict):
+            continue
+        if (doc.get("evidence_kind") or "").strip().lower() == "community_lead":
+            return True
+        if (doc.get("disposition") or "").strip().lower() == "requires_primary_source_followup":
+            return True
+        if (doc.get("role") or "").strip().lower() == "community_lead":
+            return True
+        if (doc.get("schema") or "").strip() in COMMUNITY_LEAD_SCHEMAS:
+            return True
+        ext = doc.get("external_source")
+        if isinstance(ext, dict) and (ext.get("evidence_kind") or "").strip().lower() == "community_lead":
+            return True
+    return False
+
+
+def is_community_lead_artifact(conn, run_id, artifact_ref, *, provenance=None, kind=None, job_id=None, media_type=None):
+    """Check whether an artifact in ``run_id`` is a community lead (never promotable to formal_evidence)."""
+    if is_community_lead_metadata(provenance, kind=kind):
+        return True
+    if conn is None or not artifact_ref:
+        return False
+    row = conn.execute(
+        "SELECT kind, job_id, media_type, rel_path, bytes, provenance_json FROM artifacts "
+        "WHERE artifact_ref=? AND (run_id=? OR run_id IS NULL) LIMIT 1",
+        (artifact_ref, run_id),
+    ).fetchone()
+    if row is None:
+        return False
+    art_kind = kind or row["kind"]
+    art_job = job_id or row["job_id"]
+    art_prov = store.loads(row, "provenance_json", {})
+    cap_id = None
+    if art_job:
+        jrow = conn.execute("SELECT capability_id FROM jobs WHERE job_id=? LIMIT 1", (art_job,)).fetchone()
+        cap_id = jrow["capability_id"] if jrow else None
+    if is_community_lead_metadata(art_prov, kind=art_kind, capability_id=cap_id):
+        return True
+    mt = (media_type or row["media_type"] or "").lower()
+    rp = (row["rel_path"] or "").lower()
+    size = int(row["bytes"] or 0)
+    if (mt.startswith("application/json") or mt.endswith("+json") or rp.endswith(".json")) and 0 < size <= _COMMUNITY_LEAD_MAX_JSON_BYTES:
+        try:
+            raw = ArtifactService(conn).read_bytes(artifact_ref)
+            body = json.loads(raw.decode("utf-8"))
+            if is_community_lead_metadata(payload=body):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _nature(src, *, reviewed, conn=None):
     provenance = store.loads(src, 'provenance_json', {})
+    if is_community_lead_metadata(provenance) or (
+        conn is not None
+        and src.get('blob_artifact_ref')
+        and is_community_lead_artifact(conn, src['namespace'], src['blob_artifact_ref'], provenance=provenance)
+    ):
+        return 'community_lead'
     if provenance.get('source_kind') == 'pi_material':
         return 'supplied_information'
     role = (provenance.get('role') or '').lower()
@@ -1292,7 +1363,7 @@ def _extract(conn, src, args, identity, cursor, permitted_targets):
                'char_start':start if matched or 'char_start' in args else None,
                'char_end':end if matched or 'char_end' in args else None, 'found_in':elsewhere}
     doc = {**_pin(src), **locator, 'schema':'gx.v62.source_extraction.1', 'evidence_id':evid,
-           'source_class':'source_extraction', 'record_nature':_nature(src, reviewed=False), 'status':status,
+           'source_class':'source_extraction', 'record_nature':_nature(src, reviewed=False, conn=conn), 'status':status,
            'anchor_status':anchor, 'direction':args['direction'], 'claim':args['claim'], 'claim_grain':grain,
            'evidence_type':args.get('evidence_type', 'REVIEW'), 'applicability':args['applicability'],
            'limitations':args.get('limitations'), 'target_claim':target,
@@ -1443,7 +1514,7 @@ def _review(conn, src, extract, args, identity):
     verdict = args['verdict']
     status = 'REVIEWED' if verdict == 'SUPPORTED' else 'DISPUTED'
     doc = {**extract, 'schema':'gx.v62.evidence_review.1', 'source_class':'reviewed_source_evidence',
-           'record_nature':_nature(src, reviewed=True), 'evidence_ref':args['evidence_ref'], 'review_id':review_id,
+           'record_nature':_nature(src, reviewed=True, conn=conn), 'evidence_ref':args['evidence_ref'], 'review_id':review_id,
            'status':status, 'verdict':verdict, 'note':args['note'], 'review_receipt_id':args['receipt_id'],
            'reviewer':identity, 'independence':proof}
     ref = _save(conn, REVIEW_RECORD, doc, identity)
@@ -1686,7 +1757,7 @@ def report_quotation(conn, run_id, scope, finding, reads):
             if seg is None:
                 continue
             base = dict(schema='gx.source_quotation/1', **_pin(src), segment_id=seg['segment_id'],
-                        text_sha256=seg['text_sha256'], receipt_id=pair['receipt_id'], record_nature=_nature(src, reviewed=False))
+                        text_sha256=seg['text_sha256'], receipt_id=pair['receipt_id'], record_nature=_nature(src, reviewed=False, conn=conn))
             if text == seg['text']:
                 return dict(**base, quote_sha256=seg['text_sha256'], source_span=[0,len(text)], finding_span=[0,len(text)])
             for ref in sorted(extracted):

@@ -1771,11 +1771,12 @@ def project_affected_branches(
     }
 
     # Live retraction check (strictly within visible refs)
+    changed_list = tuple(changed_refs or ())
     retracted_refs: set[str] = set()
     try:
         from . import v62_sources
         eq = v62_sources.EvidenceQuery.current(conn, run_id, "LEAD")
-        probe_refs = set(changed_refs) | set(visible_transforms) | {r for rs in node_outputs.values() for r in rs}
+        probe_refs = set(changed_list) | set(visible_transforms) | {r for rs in node_outputs.values() for r in rs}
         if vis is not None:
             probe_refs &= vis
         for pref in probe_refs:
@@ -1784,7 +1785,7 @@ def project_affected_branches(
     except Exception:
         pass
 
-    seed_refs = sorted({r for r in (changed_refs or ()) if isinstance(r, str) and r and (vis is None or r in vis)} | retracted_refs)
+    seed_refs = sorted({r for r in changed_list if isinstance(r, str) and r and (vis is None or r in vis)} | retracted_refs)
     output_to_nodes: dict[str, list[str]] = {}
     for nid, outs in node_outputs.items():
         for oref in outs:

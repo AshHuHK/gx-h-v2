@@ -1564,24 +1564,46 @@ def classify(conn, run_id, artifact_ref, *, scope="run", through_event=None):
                                   "Previously published named output selected at successor admission"))
             result["dependencies"]["data"].append("sha256:" + pub["sha256"])
         elif pub["kind"] == "derived_transform":
-            from . import python_transform
+            from . import python_transform, v62_sources
             rec = python_transform.transform_record(conn, run_id, ref)
             parent_pins = []
+            upstream_natures = set()
             if rec:
                 for pref in rec.get("parent_artifact_refs", ()):
                     psha = (rec.get("parent_sha256s") or {}).get(pref)
                     if psha:
                         parent_pins.append(_pin(pref, psha))
+                    try:
+                        pinfo = read(pref, cursor, source_scope)
+                        if pinfo.get("nature") and pinfo["nature"] != "unclassified":
+                            upstream_natures.add(pinfo["nature"])
+                        upstream_natures.update(pinfo.get("upstream_natures") or ())
+                    except Exception:
+                        if v62_sources.is_community_lead_artifact(conn, run_id, pref):
+                            upstream_natures.add("community_lead")
             result.update(
                 nature="analysis",
                 record_kind="derived_transform",
                 data_refs=_unique_pins(parent_pins),
+                upstream_natures=sorted(upstream_natures),
                 reason="Derived data transformation via gx_python_transform; not a scientific model prediction or experimental observation",
             )
+            if "community_lead" in upstream_natures:
+                result["original_inputs_grounded"] = False
+                result["independence_complete"] = False
             result["dependencies"]["data"].append("sha256:" + pub["sha256"])
         elif not pub["job_id"]:
+            from . import v62_sources
             _observation(conn, run_id, ref, pub, source_scope, cursor, result,
                          lambda parent, at: read(parent, at, source_scope))
+            if (
+                v62_sources.is_community_lead_artifact(conn, run_id, ref, kind=pub["kind"], media_type=pub["media_type"])
+                or "community_lead" in result.get("upstream_natures", ())
+            ):
+                result["nature"] = "community_lead"
+                result["original_inputs_grounded"] = False
+                result["independence_complete"] = False
+                result["upstream_natures"] = sorted(set(result.get("upstream_natures") or ()) | {"community_lead"})
         elif record := manifest.read_manifest(conn, pub["job_id"], missing_ok=True):
             # Consumption of a report in another scope cannot add a sibling's acquisition
             # to the Job. Rebuild its input provenance using its actual admission owner.
@@ -1619,7 +1641,14 @@ def _classify_job(conn, run_id, pub, ref, record, result, read):
             or item["kind"] != pub["kind"] or item["bytes"] != pub["bytes"]
             or item.get("runner_sha256", item["sha256"]) != item["sha256"]):
         raise SchemaInvalid("Actual output does not match its completed Job and runner receipts")
+    from . import v62_sources
     nature = _frozen_nature(admission, item)
+    cap_id = (admission.get("capability") or {}).get("capability_id")
+    is_community = v62_sources.is_community_lead_metadata(kind=pub["kind"], capability_id=cap_id) or v62_sources.is_community_lead_artifact(
+        conn, run_id, ref, kind=pub["kind"], job_id=pub["job_id"], media_type=pub["media_type"]
+    )
+    if is_community:
+        nature = "community_lead"
     fixture = admission["reproducibility"]["level"] == "deterministic_synthetic_cpu"
     result.update(record_kind="test_fixture" if fixture else "job_output", nature=nature,
                   admission_sha256=record["admission_hash"], completion_sha256=record["manifest_hash"],
@@ -1658,6 +1687,8 @@ def _classify_job(conn, run_id, pub, ref, record, result, read):
         sources.append(_pin(ref, pub["sha256"]))
         deps["data"].add("sha256:" + pub["sha256"])
     upstream = {v for p in parents for v in [p["nature"], *p["upstream_natures"]]}
+    if nature == "community_lead":
+        upstream.add("community_lead")
     unknown = {v for p in parents for v in p["unknown_dependencies"]} if parents else set(AXES)
     if admission.get("external_data_paths"):
         unknown.add("source")
@@ -1667,7 +1698,9 @@ def _classify_job(conn, run_id, pub, ref, record, result, read):
         result["original_inputs_grounded"] = (
             bool(parents) and all(p["original_inputs_grounded"] for p in parents)
             and result["record_kind"] != "test_fixture"
-            and nature in {"analysis", "observed"} and "model_prediction" not in upstream
+            and nature in {"analysis", "observed"}
+            and "model_prediction" not in upstream
+            and "community_lead" not in upstream
         )
     scopes = {s for p in parents for s in p["applicability_scopes"]}
     result.update(dependencies={k: sorted(v) for k, v in deps.items()}, unknown_dependencies=sorted(unknown),
@@ -1676,7 +1709,9 @@ def _classify_job(conn, run_id, pub, ref, record, result, read):
                   applicability_scopes=sorted(scopes), declaration_name=item["declaration_name"],
                   independence_complete=bool(sources) and not unknown and len(scopes) == 1
                       and all(p["independence_complete"] for p in parents)
-                      and nature != "model_prediction" and "model_prediction" not in upstream
+                      and nature not in {"model_prediction", "community_lead"}
+                      and "model_prediction" not in upstream
+                      and "community_lead" not in upstream
                       and result["record_kind"] != "test_fixture",
                   reason="Verified output bytes, prospective OutputDecl and admitted source inputs")
 

@@ -345,7 +345,28 @@ def _cited_sources(conn, rid, close, final):
     return originals, links
 
 
-def _reference_sections(query, originals, facts):
+def _render_delivered_summary(conn, rid, text, *, metrics=(), render_version=None):
+    """Expand {{metric:...}} citations in delivered summaries via the unified metric renderer."""
+    if not isinstance(text, str) or "{{metric:" not in text:
+        return text
+    from . import v621_metrics, v623_endpoints
+    by_ref = {
+        m["metric_ref"]: m
+        for m in metrics
+        if isinstance(m, dict) and m.get("schema") == v621_metrics.SCHEMA and m.get("metric_ref")
+    }
+    tag_refs = sorted(set(re.findall(r"\{\{metric:(gxa_[^:}|\s]+):", text)))
+    for src_ref in tag_refs:
+        try:
+            for item in v623_endpoints.registered(conn, rid, src_ref):
+                if item.get("schema") == v621_metrics.SCHEMA and item.get("metric_ref"):
+                    by_ref.setdefault(item["metric_ref"], item)
+        except Exception:
+            continue
+    return v621_metrics.render_accepted_text(text, list(by_ref.values()), render_version=render_version)
+
+
+def _reference_sections(query, originals, facts, *, summary_metrics=(), render_version=None):
     from . import evidence_delivery
     from .report_view import ClaimLink, Reference
     references, links = [], []
@@ -366,11 +387,16 @@ def _reference_sections(query, originals, facts):
                 locator = r["range_spec"]
                 finding = (query.assess(locator["report_ref"], "ENDORSE_QUALITATIVE", finding_refs=locator["finding_refs"])
                            if locator.get("report_ref") and locator.get("finding_refs") else use)
+                raw_summary = r.get("text") if r["delivery_kind"] == "SUMMARY" else None
+                rendered_summary = _render_delivered_summary(
+                    query.conn, query.scope_id, raw_summary,
+                    metrics=summary_metrics, render_version=render_version,
+                )
                 references.append(Reference(source_ref=ref, source_sha256=r["sha256"],
                     delivery_kind=r["delivery_kind"], status=finding.status, reason_code=finding.reason_code,
                     reader_seat=r["reader_seat"], recipient_seat=r["recipient_seat"], event_seq=r["event_seq"],
                     parser_version=r["parser_version"], range_spec=r["range_spec"],
-                    summary=r.get("text") if r["delivery_kind"] == "SUMMARY" else None))
+                    summary=rendered_summary))
     for fact in facts:
         source = fact["source_ref"]
         if (query.assess(source, "ENDORSE_QUALITATIVE").status == "ELIGIBLE"
@@ -540,7 +566,16 @@ def _build_view(conn, rid, directory, invocation, close, query, *, signoff_curso
             for ref in handoff["source_refs"]:
                 count_refs.setdefault(ref, handoff["report_ref"])
                 originals.add(ref)
-    references, claims = _reference_sections(query, originals, bound)
+    summary_metrics = [
+        entry["reading"] for entry in final.get("used_endpoints", ())
+        if isinstance(entry, dict) and isinstance(entry.get("reading"), dict)
+        and entry["reading"].get("schema") == v621_metrics.SCHEMA
+    ]
+    summary_render_version = final.get("render_version") or v621_metrics.writing_renderer(query.rule_version)
+    references, claims = _reference_sections(
+        query, originals, bound,
+        summary_metrics=summary_metrics, render_version=summary_render_version,
+    )
     close_query = (query if query.as_of_seq == close["closed_event"]
                    else v62_sources.EvidenceQuery(conn, rid, close["closed_event"], query.rule_version, "LEAD"))
     reviews = [v62_sources.source_endorsement(conn, rid, close["closed_event"], ref, as_of_seq=query.as_of_seq,

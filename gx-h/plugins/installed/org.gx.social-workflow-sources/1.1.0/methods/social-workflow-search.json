@@ -1,0 +1,75 @@
+{
+  "manifest": {
+    "capability_id": "social-workflow-search",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--query={param.query}",
+        "--sources={param.sources}",
+        "--xhs-port={param.xhs_port}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "parameter_defaults": {
+      "sources": "wechat,xhs",
+      "xhs_port": 1954
+    },
+    "method_card": {
+      "family": "community_source_search",
+      "objective": "Probe read-only community workflow clues (WeChat Sogou public search via Clash and local loopback-1954 XHS channel status) with honest disconnected/gated reporting and primary-source fallback.",
+      "mechanism": "Use inputs=[] and parameter query (plus optional sources='wechat,xhs'). Strictly distinguishes OK_COMMUNITY_LEADS, LIVE_SEARCH_ZERO_HITS, CHANNEL_NOT_CONNECTED, VERIFICATION_OR_LOGIN_WALL_FAIL_CLOSED, and PROXY_UNAVAILABLE_FAIL_CLOSED. Never fakes READY_READONLY empty results, never launches browsers, never reads cookies, and never bypasses CAPTCHA/login gates.",
+      "estimator": "workflow-leads.json records per-source transport/channel status, SHA-256, extracted primary_source_candidates, and fallback_methods.",
+      "training_data_lineage": "Read-only public search metadata and loopback status inspection; no trained model."
+    },
+    "applicable_domain": {
+      "gx.method_contract/1": {
+        "parameter_specs": {
+          "query": {
+            "type": "str",
+            "description": "Non-empty community workflow search query (up to 300 characters)."
+          },
+          "sources": {
+            "type": "str",
+            "description": "Comma-separated sources from: wechat, xhs (default 'wechat,xhs')."
+          },
+          "xhs_port": {
+            "type": "int",
+            "min": 1954,
+            "max": 1954,
+            "description": "Restricted loopback broker port (1954)."
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.social-workflow-sources/1.1.0/methods/social_sources_v2.py",
+      "sha256": "232e3bc020d0d3102927f5c7f281e492573ebca1ab48074824a0915dd126c946"
+    },
+    "licence": "GX release source. Original community materials retain their respective rights.",
+    "licence_basis": "Read-only public search snippets and loopback status metadata; strict fail-closed compliance.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 60
+    },
+    "weights": [],
+    "required_data": [],
+    "outputs": [
+      {
+        "name": "workflow-leads.json",
+        "kind": "file:community_workflow_leads",
+        "nature": "analysis",
+        "required": true,
+        "media_type": "application/json"
+      }
+    ],
+    "limitations": "Always tagged evidence_kind='community_lead' and cannot substantiate experimental claims independently. Unconnected, verification-gated, or proxy-unavailable sources fail closed and route to social-source-intake@2, literature-query@5, arxiv-search@2, and github-source-readonly@1."
+  },
+  "entry_script": "methods/social_sources_v2.py"
+}

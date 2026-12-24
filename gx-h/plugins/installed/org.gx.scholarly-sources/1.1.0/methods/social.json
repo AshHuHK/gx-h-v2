@@ -1,0 +1,62 @@
+{
+  "manifest": {
+    "capability_id": "social-source-intake",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "--implementation",
+        "{data.0}",
+        "--source",
+        "{in.source}",
+        "--out",
+        "{out.dir}"
+      ]
+    },
+    "method_card": {
+      "family": "community_source_intake",
+      "objective": "Register an authorized WeChat article or Xiaohongshu note export as a community_lead and extract primary scholarly identifiers for independent follow-up.",
+      "mechanism": "Supply one JSON source with a public WeChat/Xiaohongshu url plus optional exported text, title, author, and captured_at; parameters={}. Extracts DOI (incl. 10.1038/10.1101/10.64898), PMCID, PMID, arXiv IDs, and bioRxiv/medRxiv URLs with literature-original@5 follow-up pointers. Offline only; no account/cookie access.",
+      "estimator": "community-lead.json records canonical link, SHA-256 digest, paragraph locators, evidence_kind='community_lead', and primary_source_candidates.",
+      "training_data_lineage": "User-supplied community exports; no trained model."
+    },
+    "applicable_domain": {
+      "gx.method_contract/1": {
+        "parameter_specs": {}
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.scholarly-sources/1.1.0/methods/social_v2.py",
+      "sha256": "e490695b86899ef623b2092c92e692e770839442f69f08637023784cf1694ec5"
+    },
+    "licence": "GX release source. Original community materials retain their respective rights.",
+    "licence_basis": "User-authorized local plain-text/JSON exports only.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 60
+    },
+    "weights": [],
+    "required_data": [
+      "{harness}/plugins/installed/org.gx.scholarly-sources/1.1.0/methods/social_v2.py"
+    ],
+    "outputs": [
+      {
+        "name": "community-lead.json",
+        "kind": "file:community_lead",
+        "nature": "analysis",
+        "source_roles": [
+          "source"
+        ],
+        "required": true,
+        "media_type": "application/json"
+      }
+    ],
+    "limitations": "Always remains evidence_kind='community_lead' (disposition='requires_primary_source_followup') and NEVER qualifies as formal_evidence even after independent review. Verify cited studies via literature-original@5."
+  },
+  "entry_script": "bin/scholarly_v2.py"
+}

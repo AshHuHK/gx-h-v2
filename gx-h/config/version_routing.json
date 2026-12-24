@@ -609,12 +609,13 @@
       ]
     },
     "literature-query": {
-      "candidate_newer_version": "literature-query@4",
-      "default_when_flag_off": "literature-query@3",
+      "candidate_newer_version": "literature-query@5",
+      "default_when_flag_off": "literature-query@4",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "Declarative parameter_specs (required query) for zero-input public literature discovery; @2/@1 preserved for historical replay.",
+      "verification_summary": "Unified scholarly search across Nature Portfolio (curated ISSN allowlist), bioRxiv/medRxiv (incl. 10.64898 DOIs), arXiv, Europe PMC and Crossref with work_cluster_id deduplication; @4-@1 preserved for replay.",
       "verified_versions": [
+        "literature-query@5",
         "literature-query@4",
         "literature-query@3",
         "literature-query@2",
@@ -622,12 +623,13 @@
       ]
     },
     "literature-page": {
-      "candidate_newer_version": "literature-page@4",
-      "default_when_flag_off": "literature-page@3",
+      "candidate_newer_version": "literature-page@5",
+      "default_when_flag_off": "literature-page@4",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "Declarative parameter_specs (required action in [next, replay]) for verified search-snapshot continuation and offline replay.",
+      "verification_summary": "Multi-provider cursor/offset continuation and zero-network deterministic offline replay over gx.scholarly-page-snapshot/3; @4-@1 preserved for replay.",
       "verified_versions": [
+        "literature-page@5",
         "literature-page@4",
         "literature-page@3",
         "literature-page@2",
@@ -635,16 +637,61 @@
       ]
     },
     "literature-original": {
-      "candidate_newer_version": "literature-original@4",
-      "default_when_flag_off": "literature-original@3",
+      "candidate_newer_version": "literature-original@5",
+      "default_when_flag_off": "literature-original@4",
       "compatibility_confirmed": true,
       "historical_bindings_preserved": true,
-      "verification_summary": "Declarative parameter_specs (required pmcid) for open JATS acquisition with family-level physical receipt matching.",
+      "verification_summary": "Multi-source original acquisition (open JATS XML, versioned arXiv PDF, or honest ABSTRACT_ONLY record) with disable_cross_node_reuse=true and Clash fail-closed; legacy PMCID @4-@1 preserved.",
       "verified_versions": [
+        "literature-original@5",
         "literature-original@4",
         "literature-original@3",
         "literature-original@2",
         "literature-original@1"
+      ]
+    },
+    "arxiv-search": {
+      "candidate_newer_version": "arxiv-search@2",
+      "default_when_flag_off": "arxiv-search@1",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Upgraded arXiv Atom API search with pagination, category/date/sort filters, offline replay and Clash fail-closed; @1 preserved.",
+      "verified_versions": [
+        "arxiv-search@2",
+        "arxiv-search@1"
+      ]
+    },
+    "arxiv-fetch": {
+      "candidate_newer_version": "arxiv-fetch@2",
+      "default_when_flag_off": "arxiv-fetch@1",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Versioned arXiv vN PDF acquisition with optional candidates slot, disable_cross_node_reuse=true and Clash fail-closed; @1 preserved.",
+      "verified_versions": [
+        "arxiv-fetch@2",
+        "arxiv-fetch@1"
+      ]
+    },
+    "social-source-intake": {
+      "candidate_newer_version": "social-source-intake@2",
+      "default_when_flag_off": "social-source-intake@1",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Authorized WeChat/Xiaohongshu community lead intake with DOI (incl. 10.64898), PMCID, PMID, and arXiv extraction plus community_lead anti-laundering labeling; @1 preserved.",
+      "verified_versions": [
+        "social-source-intake@2",
+        "social-source-intake@1"
+      ]
+    },
+    "social-workflow-search": {
+      "candidate_newer_version": "social-workflow-search@2",
+      "default_when_flag_off": "social-workflow-search@1",
+      "compatibility_confirmed": true,
+      "historical_bindings_preserved": true,
+      "verification_summary": "Audited read-only community clue probe with honest CHANNEL_NOT_CONNECTED vs LIVE_SEARCH_ZERO_HITS vs VERIFICATION_OR_LOGIN_WALL_FAIL_CLOSED status and Clash enforcement; @1 preserved.",
+      "verified_versions": [
+        "social-workflow-search@2",
+        "social-workflow-search@1"
       ]
     },
     "bindcraft2-binder-design": {

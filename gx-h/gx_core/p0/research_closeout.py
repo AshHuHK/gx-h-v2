@@ -79,17 +79,19 @@ def prepare_nomination(conn, task, args):
         raise SchemaInvalid("Identify the material and its relevance with nonempty text")
     if "candidate_id" in args:
         from ..artifacts import ArtifactService
-        from adapters.scientific.publication_coverage import _aliases
+        from adapters.scientific.publication_coverage import SCHOLARLY_CANDIDATE_SCHEMAS, _aliases
         source = conn.execute("SELECT kind FROM artifacts WHERE artifact_ref=? AND run_id=? AND published=1",
                               (ref, rid)).fetchone()
         if not source or source[0] != "scholarly_candidates":
             raise SchemaInvalid("A candidate ID requires a published candidate list")
         doc = ArtifactService(conn).read_json(ref)
-        if not isinstance(doc,dict) or doc.get("schema") != "gx.scholarly-candidates/1":
+        if not isinstance(doc, dict) or doc.get("schema") not in SCHOLARLY_CANDIDATE_SCHEMAS:
             raise SchemaInvalid("Select a typed scholarly candidate publication")
+        _match_fields = ("doi", "pmcid", "pmid", "arxiv_id", "biorxiv_doi", "medrxiv_doi", "published_doi", "record_key")
         try:
             paper = next((p for p in doc["candidates"] if any(v == args["candidate_id"].casefold()
-                         for field,v in _aliases(p) if field in ("doi","pmcid","pmid"))), None)
+                         for field, v in _aliases(p) if field in _match_fields)
+                         or (isinstance(p.get("record_key"), str) and p["record_key"].casefold() == args["candidate_id"].casefold())), None)
         except (KeyError, AttributeError, TypeError) as error:
             raise SchemaInvalid("Invalid publication identifiers in the candidate artifact") from error
         if not paper:
@@ -108,8 +110,11 @@ def prepare_nomination(conn, task, args):
             if record := research_report_facts.query_record_for_ref(conn, rid, ref):
                 payload["query_record"] = record
     if paper:
-        payload["upstream_claims_fetchable"] = bool(paper.get("fetchable_pmcids"))
-        payload["identifiers"] = [v for field,v in _aliases(paper) if field in ("doi","pmcid","pmid")]
+        _match_fields = ("doi", "pmcid", "pmid", "arxiv_id", "biorxiv_doi", "medrxiv_doi", "published_doi", "record_key")
+        payload["upstream_claims_fetchable"] = bool(
+            paper.get("fetchable_pmcids") or paper.get("fulltext_availability") in ("open_jats", "open_pdf")
+        )
+        payload["identifiers"] = sorted({v for field, v in _aliases(paper) if field in _match_fields})
     if "fetch_job" in args and (not paper or args["fetch_job"] not in {
             job for job, status in _fetch_jobs(conn, rid, ref, payload["identifiers"])}):
         raise ScopeDenied("A fetch Job must be bound to this exact candidate and list")

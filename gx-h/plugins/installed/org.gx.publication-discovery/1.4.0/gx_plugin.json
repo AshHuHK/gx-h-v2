@@ -1,0 +1,39 @@
+{
+  "id": "org.gx.publication-discovery",
+  "version": "1.4.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [
+    {
+      "id": "literature-query",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "literature-page",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "literature-original",
+      "contract": "capability",
+      "version": "1.0"
+    },
+    {
+      "id": "publication-methods",
+      "contract": "goal_method",
+      "version": "1.0"
+    }
+  ],
+  "description": "Unified academic literature discovery across Nature Portfolio (ISSN-verified), bioRxiv, medRxiv (incl. 10.64898 DOIs), arXiv, Europe PMC and Crossref with work_cluster_id deduplication, offline replay, and multi-source original acquisition.",
+  "labels": {
+    "gx_capability_collections": "public_sources",
+    "gx_catalog_kind": "research",
+    "gx_catalog_aliases": "Nature,Nature Portfolio,bioRxiv,medRxiv,arXiv,Europe PMC,Crossref,preprint,academic literature search,文献检索,自然期刊,自然系,预印本,论文检索",
+    "gx_capability_tags": "literature_search,nature_portfolio,biorxiv,medrxiv,arxiv,europepmc,crossref,public_sources",
+    "gx_capability_tags_zh": "文献检索,自然系期刊,预印本,论文全文获取"
+  }
+}

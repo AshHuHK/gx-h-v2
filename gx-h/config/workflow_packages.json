@@ -619,6 +619,22 @@
     {
       "path": "org.gx.model-iggm/1.0.0",
       "sha256": "156f9805bb30c8a9efe84482bd2830b005583412b4e0d37dcb47cc3bf04731c0"
+    },
+    {
+      "path": "org.gx.publication-discovery/1.4.0",
+      "sha256": "8fba35302b7470803e8932f748dfb81add219e88cd90760f2d1344a0e0d141ee"
+    },
+    {
+      "path": "org.gx.arxiv-sources/1.1.0",
+      "sha256": "a62905fc7c8b4019c11a05a940d7ee0d21da32abe0e923acd0f80eda9e56ab10"
+    },
+    {
+      "path": "org.gx.scholarly-sources/1.1.0",
+      "sha256": "22df62deaf32750df095761551da11e66001ec6642e79d6cf003bb752be63322"
+    },
+    {
+      "path": "org.gx.social-workflow-sources/1.1.0",
+      "sha256": "6d15d9a04101b04d3728f8a986cc2a48c82b7c1c4d63b4c992ff314d54e1b89b"
     }
   ],
   "archived_methods": {
@@ -1093,13 +1109,23 @@
         "arxiv-search@1",
         "arxiv-fetch@1"
       ],
+      "org.gx.arxiv-sources@1.1.0": [
+        "arxiv-search@2",
+        "arxiv-fetch@2"
+      ],
       "org.gx.scholarly-sources@1.0.0": [
         "scholarly-search@1",
         "scholarly-fetch@1",
         "social-source-intake@1"
       ],
+      "org.gx.scholarly-sources@1.1.0": [
+        "social-source-intake@2"
+      ],
       "org.gx.social-workflow-sources@1.0.0": [
         "social-workflow-search@1"
+      ],
+      "org.gx.social-workflow-sources@1.1.0": [
+        "social-workflow-search@2"
       ],
       "org.gx.open-repo-sources@1.0.0": [
         "github-source-readonly@1",
@@ -1126,6 +1152,11 @@
         "literature-query@4",
         "literature-original@4",
         "literature-page@4"
+      ],
+      "org.gx.publication-discovery@1.4.0": [
+        "literature-query@5",
+        "literature-original@5",
+        "literature-page@5"
       ]
     },
     "public_databases": {
@@ -1717,7 +1748,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "0ffacdc7c2598cbdd35887e9d9c6f929829d62a72fd6c40f60e49988737c34c4",
-    "sha256": "bb455a332246b82246b991e457a1b88483b252cc74662d75a73bc863f782bf8d"
+    "invalidation_key": "27c40d0f7e3ea5dceee6ad6e96b7d256b7fb53ecea493e6f21066c2a90177493",
+    "sha256": "963008bd7a79bd57a7a844061eb27b9770ac61322d6438f1d423057b1e4046f0"
   }
 }

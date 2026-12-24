@@ -12,9 +12,21 @@ from ..persistence import store
 from . import manifest, v621_assignment, v622_sources, v62_catalog, v62_outputs, v62_sources
 
 
-def declared(record):
-    return next((d for d in record["admission"].get("output_declarations", ())
-                 if d.get("acquired_material")), None)
+def declared_all(record):
+    return [d for d in record["admission"].get("output_declarations", ())
+            if d.get("acquired_material")]
+
+
+def declared(record, *, produced_names=None):
+    decls = declared_all(record)
+    if not decls:
+        return None
+    if len(decls) == 1:
+        return decls[0]
+    if produced_names is None:
+        produced_names = {o["output_name"] for o in (record.get("completion") or {}).get("outputs", ())}
+    matched = [d for d in decls if d["name"] in produced_names]
+    return matched[0] if len(matched) == 1 else None
 
 
 def prepare(conn, node, job_id):
@@ -22,11 +34,17 @@ def prepare(conn, node, job_id):
     if not manifest.acquires_material(conn, job_id):
         return None
     record = manifest.read_manifest(conn, job_id)
-    decl = declared(record)
-    rules = decl["acquired_material"]
+    decls = declared_all(record)
+    if not decls:
+        return None
     rid = node["run_id"]
     outputs, _ = v62_outputs.recorded_outputs(conn, rid, job_id, record=record, check_publications=True)
     by_name = {o["output_name"]: o for o in outputs}
+    matched = [d for d in decls if d["name"] in by_name]
+    if len(matched) != 1:
+        raise SchemaInvalid("An acquisition Job must produce exactly one declared original artifact")
+    decl = matched[0]
+    rules = decl["acquired_material"]
     raw, descriptor = by_name[decl["name"]], by_name[rules["metadata_output"]]
     if raw["nature"] != "observed" or record["admission"]["reproducibility"]["level"] == "deterministic_synthetic_cpu":
         raise SchemaInvalid("An acquired original requires an observed archive transfer")

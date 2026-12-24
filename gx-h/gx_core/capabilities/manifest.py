@@ -505,11 +505,17 @@ def _outputs_problems(manifest: Mapping[str, Any]) -> list[str]:
         if acquired := output.get("acquired_material"):
             others = [candidate for candidate in outputs if candidate["name"] == acquired["metadata_output"]
                       and candidate["name"] != name and candidate["required"]]
-            if (not output["required"] or output.get("nature") != "observed" or not is_raw_output(output)
-                    or not acquired["role"].strip() or len(others) != 1
-                    or sum("acquired_material" in candidate for candidate in outputs) != 1):
-                found.append(f"outputs[{index}].acquired_material requires one observed raw original, "
-                             "a material role and a separate required metadata output")
+            acquired_candidates = [candidate for candidate in outputs if "acquired_material" in candidate]
+            if len(acquired_candidates) == 1:
+                valid_cardinality = bool(output["required"])
+            else:
+                meta_names = {c["acquired_material"].get("metadata_output") for c in acquired_candidates
+                              if isinstance(c.get("acquired_material"), dict)}
+                valid_cardinality = (not output["required"] and len(meta_names) == 1)
+            if (not valid_cardinality or output.get("nature") != "observed" or not is_raw_output(output)
+                    or not acquired["role"].strip() or len(others) != 1):
+                found.append(f"outputs[{index}].acquired_material requires observed raw original output(s) "
+                             "(one required, or mutually exclusive optional formats), a material role and a separate required metadata output")
         origins = output.get("source_roles")
         if origins is not None and (not output.get("nature") or not origins or len(origins) != len(set(origins))
                 or any(not _declared_input(role, roles, grouped) for role in origins)):

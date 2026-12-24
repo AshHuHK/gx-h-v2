@@ -1,0 +1,129 @@
+{
+  "manifest": {
+    "capability_id": "literature-query",
+    "version": "5",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "query",
+        "--out",
+        "{out.dir}",
+        "--query={param.query}",
+        "--providers={param.providers}",
+        "--page-size={param.page_size}",
+        "--categories={param.categories}",
+        "--date-from={param.date_from}",
+        "--date-to={param.date_to}",
+        "--sort-by={param.sort_by}",
+        "--sort-order={param.sort_order}"
+      ]
+    },
+    "parameter_defaults": {
+      "providers": "europepmc,crossref,nature_portfolio,biorxiv,arxiv",
+      "page_size": 10,
+      "categories": "",
+      "date_from": "",
+      "date_to": "",
+      "sort_by": "relevance",
+      "sort_order": "descending"
+    },
+    "method_card": {
+      "family": "public_literature_search",
+      "objective": "Search Nature Portfolio (ISSN-verified), bioRxiv, medRxiv, arXiv, Europe PMC and Crossref from a scientific question alone.",
+      "mechanism": "Use inputs=[] and parameter query (plus optional providers subset such as 'nature_portfolio,biorxiv,medrxiv,arxiv', page_size, categories, date_from/date_to, sort_by). All outbound HTTPS requests traverse Clash 127.0.0.1:7890 fail-closed. Returns gx.scholarly-candidates/2 with explicit article_type, peer_review_status, Nature Portfolio ISSN verification, and work_cluster_id linking preprints to published editions without double-counting.",
+      "estimator": "Per provider: status, hits, returned count, continuation cursor, and raw SHA-256. Merged view deduplicates same-edition listings and clusters preprint+published editions under one work_cluster_id.",
+      "training_data_lineage": "Official public scholarly APIs (Europe PMC, Crossref, bioRxiv/medRxiv API, arXiv Atom API); no trained model."
+    },
+    "applicable_domain": {
+      "gx.method_contract/1": {
+        "parameter_specs": {
+          "query": {
+            "type": "str",
+            "description": "Non-empty scientific literature search query (at most 600 characters)."
+          },
+          "providers": {
+            "type": "str",
+            "description": "Comma-separated providers from: nature_portfolio, biorxiv, medrxiv, arxiv, europepmc, crossref (or 'all')."
+          },
+          "page_size": {
+            "type": "int",
+            "min": 1,
+            "max": 25,
+            "description": "Records per provider page (1-25, default 10)."
+          },
+          "categories": {
+            "type": "str",
+            "description": "Optional comma-separated arXiv categories (e.g. 'q-bio.BM,cs.LG')."
+          },
+          "date_from": {
+            "type": "str",
+            "description": "Optional inclusive lower date bound (YYYY-MM-DD)."
+          },
+          "date_to": {
+            "type": "str",
+            "description": "Optional inclusive upper date bound (YYYY-MM-DD)."
+          },
+          "sort_by": {
+            "type": "str",
+            "choices": [
+              "relevance",
+              "date"
+            ],
+            "description": "Result sort order axis ('relevance' or 'date')."
+          },
+          "sort_order": {
+            "type": "str",
+            "choices": [
+              "descending",
+              "ascending"
+            ],
+            "description": "Sort direction ('descending' or 'ascending')."
+          }
+        },
+        "output_slots": {
+          "candidates.json": {
+            "object_type": "literature.candidate_set/2"
+          },
+          "search-snapshot.json": {
+            "object_type": "literature.search_snapshot/3"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.publication-discovery/1.4.0/methods/unified_scholarly.py",
+      "sha256": "475d3998ca439ca56c9c32173516b4c089a786fac61a2643ff11d21d2e047c12"
+    },
+    "licence": "GX release source. Original materials retain their respective licences.",
+    "licence_basis": "Public Europe PMC, Crossref, bioRxiv/medRxiv API, and arXiv Atom API metadata terms.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 120
+    },
+    "weights": [],
+    "required_data": [],
+    "outputs": [
+      {
+        "name": "candidates.json",
+        "kind": "file:scholarly_candidates",
+        "nature": "analysis",
+        "required": true,
+        "media_type": "application/json"
+      },
+      {
+        "name": "search-snapshot.json",
+        "kind": "file:scholarly_snapshot",
+        "nature": "analysis",
+        "required": true,
+        "media_type": "application/json"
+      }
+    ],
+    "limitations": "One bounded page per provider per Job. Preprints are explicitly unreviewed and clustered with published editions via work_cluster_id. Nature Portfolio membership is strictly verified by curated ISSN allowlist. Proxy unavailability fails closed."
+  },
+  "entry_script": "methods/unified_scholarly.py"
+}

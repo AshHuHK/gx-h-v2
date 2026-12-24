@@ -1560,7 +1560,14 @@ def _compile(conn, node, refs, *, graph_inputs=None):
             identity["independent_node"] = node["node_id"]
     requested_manifest_ref = inputs_ref
     original = None
-    if _is_publication_original(cap) and identity["version"] == 2 and not spec.get("independent_repeat") and not disable_reuse:
+    if (
+        _is_publication_original(cap)
+        and identity["version"] == 2
+        and not spec.get("independent_repeat")
+        and not disable_reuse
+        and "candidates" in inputs
+        and "pmcid" in identity.get("parameters", {})
+    ):
         original = _original_receipt(conn, node, inputs["candidates"], identity)
         if original:
             # The physical execution used the prior search page. Preserve both selections

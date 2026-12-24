@@ -1,0 +1,121 @@
+{
+  "manifest": {
+    "capability_id": "literature-original",
+    "version": "5",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "original",
+        "--out",
+        "{out.dir}",
+        "--candidates={in.candidates?}",
+        "--record-key={param.record_key}",
+        "--identifier={param.identifier}"
+      ]
+    },
+    "parameter_defaults": {
+      "record_key": "",
+      "identifier": ""
+    },
+    "method_card": {
+      "family": "public_literature_acquisition",
+      "objective": "Acquire an open scholarly original (PMC/Nature/bioRxiv JATS XML or versioned arXiv PDF) or honest abstract/metadata record for gx_read_source.",
+      "mechanism": "Supply either (inputs=[candidates.json], record_key=...) from literature-query@5/literature-page@5 OR standalone (inputs=[], identifier='PMC...' | 'arXiv:...vN' | '10.64898/...' | '10.1038/...'). Downloads strictly over Clash 127.0.0.1:7890 without bypassing paywalls; produces exactly one registered original (article.xml, article.pdf, or honest ABSTRACT_ONLY article-record.md) plus acquisition.json.",
+      "estimator": "Verifies JATS front-matter accession or PDF signature and records exact URL, retrieval timestamp, fulltext_status, peer_review_status, and SHA-256 digest.",
+      "training_data_lineage": "Official public full-text and metadata APIs; no trained model."
+    },
+    "applicable_domain": {
+      "gx.method_contract/1": {
+        "disable_cross_node_reuse": true,
+        "parameter_specs": {
+          "record_key": {
+            "type": "str",
+            "description": "Candidate record_key from candidates.json (optional when standalone identifier is provided)."
+          },
+          "identifier": {
+            "type": "str",
+            "description": "Canonical scholarly identifier: PMCID, versioned arXiv ID (arXiv:2401.12345v2), DOI (incl. 10.1038/..., 10.1101/..., 10.64898/...), or PMID:..."
+          }
+        },
+        "input_slots": {
+          "candidates": {
+            "object_type": "literature.candidate_set/2"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.publication-discovery/1.4.0/methods/unified_scholarly.py",
+      "sha256": "475d3998ca439ca56c9c32173516b4c089a786fac61a2643ff11d21d2e047c12"
+    },
+    "licence": "GX release source. Original materials retain their respective licences.",
+    "licence_basis": "Public Open Access JATS XML, arXiv PDFs, and public bibliographic metadata; no paywall bypass.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 120
+    },
+    "weights": [],
+    "required_data": [],
+    "outputs": [
+      {
+        "name": "article.xml",
+        "kind": "file:journal_article",
+        "nature": "observed",
+        "source_roles": [
+          "candidates"
+        ],
+        "required": false,
+        "media_type": "application/xml",
+        "acquired_material": {
+          "metadata_output": "acquisition.json",
+          "role": "paper"
+        }
+      },
+      {
+        "name": "article.pdf",
+        "kind": "file:preprint",
+        "nature": "observed",
+        "source_roles": [
+          "candidates"
+        ],
+        "required": false,
+        "media_type": "application/pdf",
+        "acquired_material": {
+          "metadata_output": "acquisition.json",
+          "role": "paper"
+        }
+      },
+      {
+        "name": "article-record.md",
+        "kind": "file:scholarly_article_record",
+        "nature": "observed",
+        "source_roles": [
+          "candidates"
+        ],
+        "required": false,
+        "media_type": "text/markdown",
+        "acquired_material": {
+          "metadata_output": "acquisition.json",
+          "role": "paper"
+        }
+      },
+      {
+        "name": "acquisition.json",
+        "kind": "file:acquisition_descriptor",
+        "nature": "analysis",
+        "source_roles": [
+          "candidates"
+        ],
+        "required": true,
+        "media_type": "application/json"
+      }
+    ],
+    "limitations": "Never bypasses publisher paywalls or login gates. When open full text is unavailable, returns an explicit ABSTRACT_ONLY/METADATA_ONLY article-record.md so downstream reasoning cannot treat an abstract as full-text evidence. Cross-node reuse is fail-closed disabled in v5."
+  },
+  "entry_script": "methods/unified_scholarly.py"
+}

@@ -1032,13 +1032,16 @@ def _probe_fields(conn, run_id, snapshot, ops, allowed, local, *, scope_info=Non
                     installed_by_cap = {row["capability_version"]: row for row in catalog_index.installed_methods()}
                 card = installed_by_cap.get(op["capability"])
                 if card is not None:
-                    roles = list(card.get("inputs") or [])
+                    card_manifest = card.get("manifest") if isinstance(card.get("manifest"), dict) else None
+                    opt_roles = manifest.optional_input_roles(card_manifest) if card_manifest else set()
+                    roles = [r for r in (card.get("inputs") or []) if r not in opt_roles]
                     if roles:
                         visible = snapshot.get("materials", [])
                         choices.append({"field": prefix + ".inputs", "roles": roles,
                                         "options": [item["artifact_ref"] for item in visible]})
                     continue
-            roles = manifest.ordered_input_roles(method)
+            opt_roles = manifest.optional_input_roles(method)
+            roles = [r for r in manifest.ordered_input_roles(method) if r not in opt_roles]
             if roles or "{inputs.json}" in method["entry"]["argv_template"]:
                 visible = snapshot.get("materials", [])
                 binding = local.get(op["capability"])

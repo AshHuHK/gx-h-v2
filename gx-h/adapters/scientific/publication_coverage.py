@@ -7,18 +7,45 @@ from gx_core.errors import GxError
 from gx_core.p0 import manifest
 
 
+SCHOLARLY_CANDIDATE_SCHEMAS = frozenset({"gx.scholarly-candidates/1", "gx.scholarly-candidates/2"})
+_ALIAS_FIELDS = ("doi", "pmcid", "pmid", "arxiv_id", "biorxiv_doi", "medrxiv_doi", "published_doi")
+
+
 def _aliases(paper):
     aliases = []
-    for field, values in paper["identifiers"].items():
-        if field in ("doi", "pmcid", "pmid"):
-            for value in values:
-                if value:
-                    aliases.append((field, value.casefold()))
-    for row in paper["records"]:
+    cluster = paper.get("work_cluster_id")
+    if isinstance(cluster, str) and cluster.strip():
+        aliases.append(("work_cluster", cluster.strip().casefold()))
+    legacy_ids = paper.get("identifiers")
+    if isinstance(legacy_ids, dict):
+        for field, values in legacy_ids.items():
+            if field in _ALIAS_FIELDS:
+                seq = values if isinstance(values, (list, tuple)) else ([values] if isinstance(values, str) else [])
+                for value in seq:
+                    if isinstance(value, str) and value.strip():
+                        aliases.append((field, value.strip().casefold()))
+    canonical_ids = paper.get("canonical_ids")
+    if isinstance(canonical_ids, dict):
+        for field in _ALIAS_FIELDS:
+            val = canonical_ids.get(field)
+            seq = val if isinstance(val, (list, tuple)) else ([val] if isinstance(val, str) else [])
+            for value in seq:
+                if isinstance(value, str) and value.strip():
+                    norm = value.strip().casefold()
+                    target_field = "doi" if field in ("biorxiv_doi", "medrxiv_doi", "published_doi") else field
+                    aliases.append((target_field, norm))
+                    if target_field != field:
+                        aliases.append((field, norm))
+    rec_key = paper.get("record_key")
+    if isinstance(rec_key, str) and rec_key.strip() and not aliases:
+        aliases.append(("record_key", rec_key.strip().casefold()))
+    for row in paper.get("records") or ():
+        if not isinstance(row, dict):
+            continue
         ids = row.get("identifiers", {})
-        if ids.get("source") and ids.get("id"):
-            aliases.append(("source:" + ids["source"].casefold(), str(ids["id"])))
-    return aliases
+        if isinstance(ids, dict) and ids.get("source") and ids.get("id"):
+            aliases.append(("source:" + str(ids["source"]).casefold(), str(ids["id"])))
+    return list(dict.fromkeys(aliases))
 
 
 def _keys(pages):
@@ -44,7 +71,7 @@ def _keys(pages):
 
 def query_record(document):
     """Expose the exact observed search scope, including unsuccessful pages and continuation."""
-    if not isinstance(document, dict) or document.get("schema") != "gx.scholarly-candidates/1":
+    if not isinstance(document, dict) or document.get("schema") not in SCHOLARLY_CANDIDATE_SCHEMAS:
         raise ValueError("Unknown search record")
     if (not isinstance(document.get("query"), str) or not document["query"].strip()
             or not isinstance(document.get("sources"), list) or not document["sources"]):
@@ -65,14 +92,28 @@ def summarize(pages, originals):
     linked = defaultdict(list)
     selected_from = defaultdict(list)
     for original in originals:
-        accession = ("pmcid", original["accession"].casefold())
-        if accession in keys:
-            linked[keys[accession]].append(original)
+        acc_low = str(original["accession"]).casefold()
+        candidates_acc = [
+            ("pmcid", acc_low),
+            ("doi", acc_low),
+            ("arxiv_id", acc_low),
+            ("biorxiv_doi", acc_low),
+            ("medrxiv_doi", acc_low),
+            ("record_key", acc_low),
+        ]
+        if acc_low.startswith("arxiv:"):
+            candidates_acc.append(("arxiv_id", acc_low.removeprefix("arxiv:")))
+        if acc_low.startswith("doi:"):
+            candidates_acc.append(("doi", acc_low.removeprefix("doi:")))
+        matched_root = next((keys[c] for c in candidates_acc if c in keys), None)
+        if matched_root is not None:
+            linked[matched_root].append(original)
         for ref in original["input_candidates"]:
             selected_from[ref].append(original["job_id"])
 
     def access(keys_seen, opened, abstracts):
-        full = keys_seen.intersection(linked)
+        full = {k for k in keys_seen.intersection(linked)
+                if any(o.get("text_coverage") != "ABSTRACT_ONLY" for o in linked[k])}
         copies = [o for key in full for o in linked[key]]
         locations = {(copy["sha256"], segment) for copy in copies for segment in copy["segment_ids"]}
         return {
@@ -96,13 +137,24 @@ def summarize(pages, originals):
                 continue
             key = keys[aliases[0]]
             all_keys.add(key)
-            for row in paper["records"]:
-                seen, opened, abstracts = by_source[row["provider"]]
+            rows = paper.get("records")
+            if isinstance(rows, list) and rows:
+                for row in rows:
+                    seen, opened, abstracts = by_source[row["provider"]]
+                    seen.add(key)
+                    if row.get("marked_open_access") or row.get("open_jats_candidate") or row.get("fulltext_availability") in ("open_jats", "open_pdf"):
+                        opened.add(key)
+                        all_open.add(key)
+                    if row.get("abstract_returned") or paper.get("abstract_returned"):
+                        abstracts.add(key)
+                        all_abstract.add(key)
+            elif isinstance(paper.get("provider"), str):
+                seen, opened, abstracts = by_source[paper["provider"]]
                 seen.add(key)
-                if row.get("marked_open_access") or row.get("open_jats_candidate"):
+                if paper.get("fulltext_availability") in ("open_jats", "open_pdf") or paper.get("fetchable_pmcids"):
                     opened.add(key)
                     all_open.add(key)
-                if row.get("abstract_returned"):
+                if paper.get("abstract_returned") or paper.get("abstract"):
                     abstracts.add(key)
                     all_abstract.add(key)
         windows = [{**source, "scientific_access": access(*by_source[source["provider"]])}
@@ -144,7 +196,7 @@ def report(conn, run_id):
     for ref, job, digest in candidates:
         try:
             doc = json.loads(assets.read_bytes(ref, expected_sha256=digest))
-            if doc["schema"] != "gx.scholarly-candidates/1":
+            if doc.get("schema") not in SCHOLARLY_CANDIDATE_SCHEMAS:
                 raise ValueError("Unrecognized scholarly candidate schema")
             # Only parse the report's public projection. Other domain plugins can publish this file kind.
             page = {key: doc[key] for key in ("query", "sources", "candidates", "source_mode")}
@@ -153,7 +205,10 @@ def report(conn, run_id):
                     raise ValueError("Missing provider name")
             for paper in page["candidates"]:
                 _aliases(paper)
-                if any(not isinstance(row["provider"], str) for row in paper["records"]):
+                recs = paper.get("records")
+                if recs is not None and any(not isinstance(row["provider"], str) for row in recs):
+                    raise ValueError("Missing candidate provider")
+                if recs is None and not isinstance(paper.get("provider"), str):
                     raise ValueError("Missing candidate provider")
             pages.append({**page, "merged": doc.get("merged"), "job_id": job, "artifact_ref": ref})
         except (OSError, GxError, ValueError, KeyError, TypeError, AttributeError) as error:
@@ -171,11 +226,11 @@ def report(conn, run_id):
           AND r.text_sha256=json_extract(c.result_json,'$.text_sha256')
         ORDER BY c.rowid""", (run_id,)):
         received[item[0]].append(item[1])
-    for source in conn.execute("""SELECT source_id,blob_artifact_ref,blob_sha256,provenance_json
+    for source in conn.execute("""SELECT source_id,blob_artifact_ref,blob_sha256,provenance_json,text_coverage
         FROM sources WHERE namespace=? AND json_extract(provenance_json,'$.source_kind')='job_acquired'
         AND json_extract(provenance_json,'$.external_source.kind')='article'
-        AND json_extract(provenance_json,'$.source_identity_status')='matched_accession' ORDER BY rowid""", (run_id,)):
-        source_id, ref, digest, raw = source
+        AND json_extract(provenance_json,'$.source_identity_status') IN ('matched_accession','snapshot_only') ORDER BY rowid""", (run_id,)):
+        source_id, ref, digest, raw, text_coverage = source
         provenance = json.loads(raw)
         job = provenance["job_id"]
         try:
@@ -197,6 +252,8 @@ def report(conn, run_id):
             "read_receipts": len(segments),
             "distinct_locations": len(unique),
             "segment_ids": unique,
+            "text_coverage": text_coverage,
+            "source_identity_status": provenance.get("source_identity_status"),
         })
     result = summarize(pages, originals)
     result["unavailable"] = gaps

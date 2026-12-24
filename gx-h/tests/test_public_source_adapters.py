@@ -69,7 +69,7 @@ class PublicSourceAdaptersTests(unittest.TestCase):
             zn = study.call(lead, "gx_query_catalog", {"kind": "all", "query": "Zenodo"}, "zn")
             self.assertIn("zenodo-source-readonly@1", [r["reference"] for r in zn["items"][:5]])
             soc = study.call(lead, "gx_query_catalog", {"kind": "all", "query": "實戰線索"}, "soc")
-            self.assertIn("social-workflow-search@1", [r["reference"] for r in soc["items"][:5]])
+            self.assertIn("social-workflow-search@2", [r["reference"] for r in soc["items"][:5]])
 
     def test_social_adapter_fails_closed_on_offline_1954_non_json_and_captcha_without_blocking(self):
         mod = runpy.run_path(str(SOCIAL_SCRIPT))

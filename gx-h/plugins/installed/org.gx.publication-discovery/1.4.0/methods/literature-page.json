@@ -1,0 +1,93 @@
+{
+  "manifest": {
+    "capability_id": "literature-page",
+    "version": "5",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "page",
+        "--out",
+        "{out.dir}",
+        "--snapshot",
+        "{in.snapshot}",
+        "--action",
+        "{param.action}"
+      ]
+    },
+    "method_card": {
+      "family": "public_literature_search",
+      "objective": "Continue unified scholarly search to the next page ('next') or deterministically reproduce a page strictly offline ('replay').",
+      "mechanism": "Supply search-snapshot.json (gx.scholarly-page-snapshot/3) from literature-query@5 or literature-page@5 and parameter action='next' or 'replay'. Replay uses only archived response bytes with zero network access.",
+      "estimator": "Per-provider cursor/offset continuation and deterministic bit-identical offline replay over archived SHA-256 response payloads.",
+      "training_data_lineage": "Archived provider responses and official public APIs; no trained model."
+    },
+    "applicable_domain": {
+      "gx.method_contract/1": {
+        "parameter_specs": {
+          "action": {
+            "type": "str",
+            "choices": [
+              "next",
+              "replay"
+            ],
+            "description": "Fetch next cursor/offset page ('next') or reproduce saved snapshot strictly offline ('replay')."
+          }
+        },
+        "input_slots": {
+          "snapshot": {
+            "object_type": "literature.search_snapshot/3"
+          }
+        },
+        "output_slots": {
+          "candidates.json": {
+            "object_type": "literature.candidate_set/2"
+          },
+          "search-snapshot.json": {
+            "object_type": "literature.search_snapshot/3"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.publication-discovery/1.4.0/methods/unified_scholarly.py",
+      "sha256": "475d3998ca439ca56c9c32173516b4c089a786fac61a2643ff11d21d2e047c12"
+    },
+    "licence": "GX release source. Original materials retain their respective licences.",
+    "licence_basis": "Public Europe PMC, Crossref, bioRxiv/medRxiv API, and arXiv Atom API metadata terms.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 120
+    },
+    "weights": [],
+    "required_data": [],
+    "outputs": [
+      {
+        "name": "candidates.json",
+        "kind": "file:scholarly_candidates",
+        "nature": "analysis",
+        "source_roles": [
+          "snapshot"
+        ],
+        "required": true,
+        "media_type": "application/json"
+      },
+      {
+        "name": "search-snapshot.json",
+        "kind": "file:scholarly_snapshot",
+        "nature": "analysis",
+        "source_roles": [
+          "snapshot"
+        ],
+        "required": true,
+        "media_type": "application/json"
+      }
+    ],
+    "limitations": "One bounded page per provider per Job. Unknown continuation or network failures fail honestly and cannot support a global negative."
+  },
+  "entry_script": "methods/unified_scholarly.py"
+}

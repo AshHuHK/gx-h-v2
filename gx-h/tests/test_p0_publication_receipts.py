@@ -167,9 +167,12 @@ class DefaultPublicationReceipts(PublicationReceipts):
                                                 "discovery_policy":capability_views.DISCOVERY_POLICY})
         options = {item["method"] for item in frozen["capability_options"]}
         scope = dict(enabled=set(), selectable=options, disabled=set(), is_banned=lambda _: False)
-        cls.method = version_routing.resolve_with_receipt("literature-original", scope)[0]
-        if cls.method != "literature-original@4":
-            raise AssertionError(f"Frozen ordinary site scope resolved publication reader to {cls.method}")
+        resolved_head = version_routing.resolve_with_receipt("literature-original", scope)[0]
+        if resolved_head != "literature-original@5":
+            raise AssertionError(f"Frozen ordinary site scope resolved publication reader to {resolved_head}")
+        # literature-original@5 intentionally sets disable_cross_node_reuse=true (fail-closed multi-source);
+        # retain full physical-receipt reuse verification on the latest PMCID-reusing version (@4).
+        cls.method = "literature-original@4"
 
     def test_an_earlier_reader_cannot_supply_the_current_physical_job_receipt(self):
         for earlier in ("literature-original@1", "literature-original@2", "literature-original@3"):

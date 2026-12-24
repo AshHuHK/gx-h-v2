@@ -1,0 +1,29 @@
+{
+  "id": "org.gx.scholarly-sources",
+  "version": "1.1.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [
+    {
+      "id": "social-source-intake",
+      "contract": "capability",
+      "version": "2.0"
+    },
+    {
+      "id": "scholarly-methods",
+      "contract": "goal_method",
+      "version": "2.0"
+    }
+  ],
+  "description": "Authorized WeChat and Xiaohongshu community lead intake (v2) with DOI (incl. 10.1038/10.1101/10.64898), PMCID, PMID, and versioned arXiv extraction for primary-source follow-up.",
+  "labels": {
+    "gx_capability_collections": "public_sources",
+    "gx_catalog_kind": "research",
+    "gx_catalog_aliases": "WeChat import,Xiaohongshu import,community lead intake,微信公众号导入,小红书导入,社群文章线索",
+    "gx_capability_tags": "community_source,wechat,xiaohongshu,social_intake,public_sources",
+    "gx_capability_tags_zh": "微信公众号,小红书,社群线索导入"
+  }
+}

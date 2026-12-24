@@ -1,0 +1,84 @@
+{
+  "manifest": {
+    "capability_id": "arxiv-fetch",
+    "version": "2",
+    "kind": "SCIENTIFIC_TOOL",
+    "env_id": "control-plane-python",
+    "entry": {
+      "argv_template": [
+        "{env.python}",
+        "-I",
+        "-B",
+        "{entry_script}",
+        "fetch",
+        "--out",
+        "{out.dir}",
+        "--candidates={in.candidates?}",
+        "--arxiv-id={param.arxiv_id}"
+      ]
+    },
+    "method_card": {
+      "family": "public_literature_acquisition",
+      "objective": "Acquire the exact versioned arXiv PDF revision (vN) over Clash for gx_read_source.",
+      "mechanism": "Supply versioned arxiv_id (including vN, e.g. '2401.12345v2') with optional candidates.json from arxiv-search@2. Downloads over Clash 127.0.0.1:7890 fail-closed and verifies %PDF- signature and SHA-256.",
+      "estimator": "article.pdf contains original PDF bytes registered for gx_read_source; acquisition.json pins accession, URL, retrieval time, and SHA-256.",
+      "training_data_lineage": "Public arXiv preprints; no trained model."
+    },
+    "applicable_domain": {
+      "gx.method_contract/1": {
+        "disable_cross_node_reuse": true,
+        "parameter_specs": {
+          "arxiv_id": {
+            "type": "str",
+            "description": "Versioned arXiv accession including vN (e.g. '2401.12345v2')."
+          }
+        },
+        "input_slots": {
+          "candidates": {
+            "object_type": "literature.candidate_set/2"
+          }
+        }
+      }
+    },
+    "source": {
+      "path": "{harness}/plugins/installed/org.gx.arxiv-sources/1.1.0/methods/arxiv_v2.py",
+      "sha256": "7461c6f861a7ed149b8a5f8903f18a98438e4d566c392116f445fb80eaa42b00"
+    },
+    "licence": "GX release source. Original materials retain their respective licences.",
+    "licence_basis": "Public arXiv preprints under their respective distribution licences.",
+    "resources": {
+      "cpu_threads": 1,
+      "wall_seconds": 90
+    },
+    "weights": [],
+    "required_data": [],
+    "outputs": [
+      {
+        "name": "article.pdf",
+        "kind": "file:preprint",
+        "nature": "observed",
+        "source_roles": [
+          "candidates"
+        ],
+        "required": true,
+        "media_type": "application/pdf",
+        "acquired_material": {
+          "metadata_output": "acquisition.json",
+          "role": "paper"
+        }
+      },
+      {
+        "name": "acquisition.json",
+        "kind": "file:acquisition_descriptor",
+        "nature": "analysis",
+        "source_roles": [
+          "candidates"
+        ],
+        "required": true,
+        "media_type": "application/json"
+      }
+    ],
+    "limitations": "Versioned PDFs only (up to 32 MiB). Preprint status is unreviewed. Embedded-text extraction can miss figures or tables."
+  },
+  "entry_script": "methods/arxiv_v2.py"
+}

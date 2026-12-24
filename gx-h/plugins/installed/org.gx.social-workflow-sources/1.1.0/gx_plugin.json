@@ -1,0 +1,29 @@
+{
+  "id": "org.gx.social-workflow-sources",
+  "version": "1.1.0",
+  "api_version": "1.0",
+  "kind": "bundle",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "labels": {
+    "gx_capability_collections": "public_sources",
+    "gx_catalog_kind": "research",
+    "gx_catalog_aliases": "social workflow sources,WeChat search,XHS readonly,微信公众号检索,小红书只读,社群线索,实战经验贴",
+    "gx_capability_tags": "community_source,social_workflow_sources,wechat,xiaohongshu,public_sources",
+    "gx_capability_tags_zh": "微信公众号检索,小红书只读,社群线索"
+  },
+  "extensions": [
+    {
+      "id": "social-workflow-search",
+      "version": "2.0",
+      "contract": "capability"
+    },
+    {
+      "id": "social-workflow-methods",
+      "version": "2.0",
+      "contract": "goal_method"
+    }
+  ],
+  "description": "Audited read-only community workflow clue probe (v2) with honest CHANNEL_NOT_CONNECTED vs LIVE_SEARCH_ZERO_HITS vs VERIFICATION_OR_LOGIN_WALL_FAIL_CLOSED status and mandatory Clash proxy enforcement."
+}

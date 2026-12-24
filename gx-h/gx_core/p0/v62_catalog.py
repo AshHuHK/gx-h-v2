@@ -668,6 +668,75 @@ def _module_summary(row):
             **({"research_roles": list(row["research_roles"])} if row.get("research_roles") else {})}
 
 
+def catalog_module_row(
+    mod,
+    *,
+    method_rows=None,
+    active_choices=None,
+    is_banned=None,
+    installed_methods=None,
+    autonomous: bool = False,
+    harness_current: bool = False,
+):
+    """Single shared module catalog projection (replaces duplicate catalog_index/capability_summary assembly).
+
+    Reads only the frozen Run grant + verified static declaration (zero plugin imports, zero extra SQL).
+    """
+    summary = _module_summary(mod)
+    ref = f"{mod['module_id']}@{mod['version']}"
+    row = {
+        **summary,
+        "reference": ref,
+        "kind": "module",
+        "category": "module",
+        "outputs": [mod["output"]] if mod.get("output") else [],
+        "status": "available",
+        "digest": mod.get("declaration_sha256") or "",
+    }
+    if mod.get("module_id") == "ad_hoc":
+        decl = mod
+    else:
+        decl = _static_module_declaration(mod, mod["module_id"], mod["version"])
+        if decl is None and isinstance(mod.get("input_roles"), list):
+            decl = mod
+    if isinstance(decl, dict):
+        if isinstance(decl.get("input_roles"), (list, tuple)):
+            row["input_roles"] = list(decl["input_roles"])
+        if "published_inputs_only" in decl:
+            row["published_inputs_only"] = bool(decl["published_inputs_only"])
+        if isinstance(decl.get("tools"), (list, tuple)):
+            from . import v62_modules
+            eff_tools, eff_choices = v62_modules.project_delegation_options(
+                decl,
+                active_choices=active_choices or {},
+                is_banned=is_banned or (lambda _c: False),
+                installed_methods=installed_methods or (),
+                autonomous=autonomous,
+                harness_current=harness_current,
+                depth=1,
+            )
+            row["tools"] = eff_tools
+            row["can_python_transform"] = "gx_python_transform" in eff_tools
+            row["readonly"] = ("gx_decide_revision" not in eff_tools and "gx_python_transform" not in eff_tools)
+            if method_rows is not None:
+                if mod.get("module_id") == "ad_hoc":
+                    auth_caps = [m["capability_version"] for m in method_rows if isinstance(m, dict) and m.get("capability_version")]
+                elif decl.get("method_profiles"):
+                    auth_caps = [
+                        m["capability_version"]
+                        for m in method_rows
+                        if isinstance(m, dict) and m.get("capability_version") and _fits_profile(m, decl["method_profiles"])
+                    ]
+                else:
+                    granted = {m["capability_version"] for m in method_rows if isinstance(m, dict) and m.get("capability_version")}
+                    auth_caps = [c for c in (decl.get("capabilities") or ()) if c in granted]
+                sel_caps = sorted(c for c in eff_choices if c not in set(auth_caps))
+                row["authorized_capabilities"] = auth_caps
+                row["selectable_capabilities"] = sel_caps
+                row["effective_method_count"] = len(auth_caps) + len(sel_caps)
+    return row
+
+
 def _method_summary(row):
     from ..capabilities import contract as capability_contract
     method = row.get("method") or {}

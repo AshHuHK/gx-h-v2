@@ -1904,11 +1904,22 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         )
         base_rows.extend(dict(r, kind=resource_kind) for r in records)
     modules = v62_catalog.module_choices(inputs.get("research_catalog") or {})
+    snap_methods = _snapshot(include_archived=False).methods if modules else ()
+    modern_policy = harness_policy.enabled(inputs)
+    current_policy = inputs.get("harness_policy") == harness_policy.VERSION
     for mod in modules:
         if scope == "run" or (mod["module_id"], mod["version"]) == (brief.get("module_id"), brief.get("module_version")):
-            base_rows.append({**v62_catalog._module_summary(mod), "reference": mod["module_id"] + "@" + mod["version"],
-                              "kind": "module", "category": "module", "outputs": [mod["output"]], "status": "available",
-                              "digest": mod["declaration_sha256"]})
+            base_rows.append(
+                v62_catalog.catalog_module_row(
+                    mod,
+                    method_rows=active,
+                    active_choices=(scope_info.get("selectable") if isinstance(scope_info, dict) else {}),
+                    is_banned=(scope_info.get("is_banned") if isinstance(scope_info, dict) else None),
+                    installed_methods=snap_methods,
+                    autonomous=modern_policy,
+                    harness_current=current_policy,
+                )
+            )
     unavailable_assets = []
     public_method_survey = brief.get("catalog_access") == "public_methods"
     if scope == "run" or public_method_survey:
@@ -1923,7 +1934,6 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         if can_open_modules
         else {}
     )
-    modern_policy = harness_policy.enabled(inputs)
     base_rows = [
         _annotate_row_views_and_workflow(
             r,
@@ -2088,6 +2098,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             "input_slot_specs", "input_object_types", "grouped_item_object_type", "grouped_inputs",
             "resource_form", "implementation_mode", "step_purposes",
             "executable_workflow", "linked_knowledge", "runnable_entry", "entry_action",
+            "can_python_transform", "readonly", "authorized_capabilities", "selectable_capabilities", "effective_method_count",
             "selection_weight", "selection_tier", "default_route", "eval_card", "workflow_card",
         ):
             if k in row and row[k] is not None:
@@ -2236,6 +2247,10 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         ) if key in row}
         if row["kind"] == "recipe" and "entry" in row:
             summary["entry"] = row["entry"]
+        if row["kind"] == "module":
+            for mkey in ("focuses", "input_roles", "published_inputs_only", "can_python_transform", "readonly", "effective_method_count"):
+                if mkey in row:
+                    summary[mkey] = row[mkey]
         summary.update(
             purpose=str(row.get("purpose", ""))[:160],
             execution_granted=row.get("execution_granted", row["status"] == "available"),

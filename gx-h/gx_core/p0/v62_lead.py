@@ -632,10 +632,42 @@ def _trim_decision_delta(packet, room):
     packet.pop("decision_delta", None)
 
 
-def _cap_module_catalog(items, *, cs_bytes: int, cap_limit: int, accept_fn=None) -> list:
-    """Keep leading `module_catalog` entries within `cs_bytes + _size(kept) <= cap_limit` (and optional `accept_fn`)."""
+def _order_module_catalog_for_cap(items, context_pkt: dict | None) -> list:
+    """Sort `module_catalog` by relevance BEFORE capping so `_cap_module_catalog` drops the least-relevant tail."""
+    if not items or len(items) <= 1 or not isinstance(context_pkt, dict):
+        return list(items or ())
+    from . import capability_summary as _cs
+    signals = _cs.extract_discovery_signals(context_pkt)
+    if not (signals.get("goal_words") or signals.get("discriminating_words") or signals.get("required_outputs") or signals.get("needed_roles")):
+        return list(items)
+    vis_mats = _cs.normalize_visible_materials(context_pkt)
+    rows = []
+    by_idx = {}
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        ref = f"{item.get('module_id', '')}@{item.get('version', '')}"
+        rows.append({
+            **item,
+            "reference": ref,
+            "kind": "module",
+            "category": "module",
+            "outputs": [item["output"]] if item.get("output") else [],
+            "status": "available",
+            "_orig_idx": idx,
+        })
+        by_idx[idx] = item
+    if len(rows) != len(items):
+        return list(items)
+    ranked = _cs.rank_discovery_candidates(rows, signals, vis_mats, ranking_mode="a2", routing_families={})
+    return [by_idx[entry["row"]["_orig_idx"]] for entry in ranked]
+
+
+def _cap_module_catalog(items, *, cs_bytes: int, cap_limit: int, accept_fn=None, context_pkt: dict | None = None) -> list:
+    """Keep leading `module_catalog` entries (sorted by relevance when context is provided) within `cap_limit`."""
+    ordered = _order_module_catalog_for_cap(items, context_pkt) if context_pkt is not None else items
     kept: list = []
-    for mod_item in items:
+    for mod_item in ordered:
         if cs_bytes + _size(kept + [mod_item]) > cap_limit:
             break
         if accept_fn is not None and not accept_fn(mod_item):
@@ -676,7 +708,7 @@ def _fit_fast_discovery_area(out_pkt: dict) -> None:
         else:
             cs_sz = _size(raw_cs) if has_cs_dict else 0
             out_pkt["module_catalog"] = _cap_module_catalog(
-                out_pkt["module_catalog"], cs_bytes=cs_sz, cap_limit=cap_limit,
+                out_pkt["module_catalog"], cs_bytes=cs_sz, cap_limit=cap_limit, context_pkt=out_pkt,
             )
 
     if has_nonempty_cs:
@@ -1527,6 +1559,7 @@ def deliver(conn, brief, limit, *, staged=None):
                 cs_bytes=cs_bytes,
                 cap_limit=_cs_cap.MAX_SUMMARY_BYTES,
                 accept_fn=lambda item: append("module_catalog", item),
+                context_pkt=brief,
             )
             continue
         if key == "claims" and predictions:

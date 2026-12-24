@@ -487,7 +487,7 @@ def module_tools(read_tools, brief, decide):
                           "The selection applies only to new work in this module."})
     if "gx_python_transform" in allowed:
         from . import python_transform
-        available.append(python_transform.tool_spec())
+        available.append(python_transform.tool_spec(allow_reuse=harness_policy.named_method_inputs(brief), allow_draft_ref=False))
     if "gx_request_guidance" in allowed:
         from . import module_guidance
         available.append(module_guidance.request_tool_spec())

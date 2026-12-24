@@ -209,6 +209,10 @@
       "sha256": "07c5bea3395e88864b3c46e937737ec57dc9fbd77667d267170d030aa81b34df"
     },
     {
+      "path": "org.gx.research-survey/1.2.0",
+      "sha256": "831000d0ef3cc1c0273f6ab22e4d9512d496140bc3feb46d5c62d4797705809f"
+    },
+    {
       "path": "org.gx.model-rfd4/1.3.0",
       "sha256": "9863bf3c36a0cedb921734aefbea5139b3ab7b07cc4f1386d7ed843c2b3b333f"
     },
@@ -1681,29 +1685,39 @@
   },
   "default_research_module_versions": {
     "gx.evidence/6.2": {
-      "data_inventory": "1"
+      "data_inventory": "1",
+      "hypothesis_space": "1",
+      "offline_literature_mechanism": "1"
     },
     "gx.evidence/6.2.1": {
-      "data_inventory": "2"
+      "data_inventory": "2",
+      "hypothesis_space": "1",
+      "offline_literature_mechanism": "1"
     },
     "gx.evidence/6.2.2": {
-      "data_inventory": "2"
+      "data_inventory": "2",
+      "hypothesis_space": "1",
+      "offline_literature_mechanism": "1"
     },
     "gx.evidence/6.2.4": {
       "data_inventory": "3",
       "method_workflow_survey": "2",
       "scholarly_page_investigation": "2",
       "publication_discovery": "2",
-      "discriminating_experiment": "1"
+      "discriminating_experiment": "1",
+      "hypothesis_space": "2",
+      "offline_literature_mechanism": "2"
     },
     "gx.evidence/6.2.3": {
-      "data_inventory": "3"
+      "data_inventory": "3",
+      "hypothesis_space": "1",
+      "offline_literature_mechanism": "1"
     }
   },
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "56cec11c69273387f97aa7c2f3e4658a0b6188a67b5e9d3cbc5a89e4a3a46f4b",
-    "sha256": "f8c6aad915bc7ee3752bcec0b4c2db19fc64356a0abf0849848992a1285814f6"
+    "invalidation_key": "0ffacdc7c2598cbdd35887e9d9c6f929829d62a72fd6c40f60e49988737c34c4",
+    "sha256": "bb455a332246b82246b991e457a1b88483b252cc74662d75a73bc863f782bf8d"
   }
 }

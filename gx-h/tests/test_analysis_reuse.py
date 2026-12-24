@@ -70,8 +70,11 @@ class AnalysisReuse(ClaimStudy):
         self.assertNotIn("reuse_code_from", legacy["properties"])
         self.assertIn("code", legacy["required"])
         self.assertIn("reuse_code_from", python_transform.tool_spec(allow_reuse=True)["inputSchema"]["properties"])
-        with self.assertRaises((ScopeDenied, SchemaInvalid)):
-            self.reuse("before-accept", self.source)
+        # Phase 20A: same-task direct author may immediately reuse their own committed transform before task acceptance.
+        same_task = self.reuse("same-task-immediate", self.source)
+        self.assertEqual(same_task["reuse_code_from"], self.ref)
+        self.assertEqual(same_task["script_sha256"], self.original["script_sha256"])
+        self.assertEqual(same_task["input_binding_mode"], "exact_same_inputs")
         later = self.advance_with(self.source, self.ref, "later", [8, 7, 10])
         with self.assertRaises(SchemaInvalid):
             self.call("gx_python_transform", dict(inputs=[later], output_filename="empty.json"), "neither")
@@ -79,7 +82,7 @@ class AnalysisReuse(ClaimStudy):
                              ("raw", {"reuse_code_from": self.source}), ("unknown", {"reuse_code_from": "unknown"})):
             with self.subTest(key=key), self.assertRaises((ScopeDenied, SchemaInvalid)):
                 self.reuse(key, later, **changes)
-        self.assertEqual(len(self.s.rows("SELECT transform_id FROM p0_derived_transforms")), 1)
+        self.assertEqual(len(self.s.rows("SELECT transform_id FROM p0_derived_transforms")), 2)
 
     def test_preview_preserves_slot_order_when_a_new_block_replaces_an_operand(self):
         later = self.advance_with(self.source, self.ref, "later", [8, 7, 10])

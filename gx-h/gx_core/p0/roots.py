@@ -3267,6 +3267,10 @@ class Roots:
                         patched[group_key] = cleaned_reports
             if patched is not None:
                 answer = patched
+            if not args and "gx_python_transform" in child_tools:
+                from . import python_transform
+                if rt_hint := python_transform.runtime_hint(include_domain_libs=True):
+                    answer = {**answer, "transform_runtime": rt_hint}
         self._record_child_tool_read(tid, turn, call_id, "gx_task_context", parent)
         return answer
 
@@ -3477,8 +3481,9 @@ class Roots:
                     if tool == "gx_read_artifact":
                         self._artifact_access(row, args["ref"])
                     cached = json.loads(receipt["result_json"])
-                    from . import project_drafts
+                    from . import project_drafts, python_transform
                     project_drafts.check_live_receipt(self.conn, self.run_id, tool, cached, artifact_ref=args.get("ref") if tool == "gx_read_artifact" else None)
+                    python_transform.check_live_receipt(self.conn, self.run_id, tool, cached, recipient=tid)
                     return cached
                 self.heartbeats.observed(tid, turn)
                 from . import research_handoff
@@ -3496,7 +3501,15 @@ class Roots:
                                 pool_id=pool_id,
                             )
                         include_ops = self._parse_module_context_args(packet, arguments)
-                        return v6_native.current_context(self.conn, row, include_operations=include_ops)
+                        out = v6_native.current_context(self.conn, row, include_operations=include_ops)
+                        if (
+                            isinstance(out, dict)
+                            and not arguments
+                            and prepared_transform_runtime is not None
+                            and "gx_python_transform" in {spec["name"] for spec in tools}
+                        ):
+                            out = {**out, "transform_runtime": prepared_transform_runtime}
+                        return out
                     answer = v62_native.perform_read(self, row, p, packet, read)
                 elif lead and tool == "gx_task_context" and (not args or (
                         packet.get("scope","run") == "run" and harness_policy.enabled(packet))):

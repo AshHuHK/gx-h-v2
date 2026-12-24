@@ -919,20 +919,29 @@ _L2_ALLOWED_TOOLS = frozenset({
 })
 
 
-def delegation_options(conn, run_id, declaration, *, depth=1):
-    """Intersect the template's research methods with frozen site/PI choices and current bans."""
-    from . import capability_views, catalog_index, harness_policy, intent, python_transform, v62_catalog, v62_native
+def project_delegation_options(
+    declaration,
+    *,
+    active_choices,
+    is_banned,
+    installed_methods,
+    autonomous: bool,
+    harness_current: bool,
+    depth: int = 1,
+):
+    """Pure effective tools & selectable-method intersection shared by live opens and static projections."""
+    from . import python_transform, v62_catalog, v62_native
 
-    tools = list(declaration["tools"])
+    tools = list(declaration.get("tools") or ())
     if "gx_read_artifact" in tools and "gx_read_source" not in tools:
         tools.append("gx_read_source")
     if (v62_native.SKILL_READERS.issubset(tools) and v62_native.PROPOSE_SKILL not in tools
-            and harness_policy.current(conn, run_id) and depth < 2):
+            and harness_current and depth < 2):
         tools.append(v62_native.PROPOSE_SKILL)
-    if (harness_policy.active(conn, run_id) and "gx_decide_revision" in tools
+    if (autonomous and "gx_decide_revision" in tools
             and python_transform.TOOL_NAME not in tools):
         tools.append(python_transform.TOOL_NAME)
-    if harness_policy.active(conn, run_id) and "gx_submit_module_report" in tools and depth < 2:
+    if autonomous and "gx_submit_module_report" in tools and depth < 2:
         from . import module_guidance
         if module_guidance.REQUEST_TOOL not in tools:
             tools.append(module_guidance.REQUEST_TOOL)
@@ -944,24 +953,52 @@ def delegation_options(conn, run_id, declaration, *, depth=1):
         tools = [t for t in tools if t not in (v62_native.OPEN, v62_native.CANCEL, v62_native.PROPOSE_SKILL, "gx_request_guidance")]
     if "gx_decide_revision" not in tools:
         return tools, {}
-    choices = capability_views.active_options(conn, run_id, v62_catalog._inputs(conn, run_id))
-    bans = intent.active_items(conn, run_id, intent.BAN_TYPES)
-    choices = {cap: pin for cap, pin in choices.items()
-               if not intent.forbidden_capability(*cap.rsplit("@", 1), bans)}
-    if declaration["module_id"] != "ad_hoc":
+    choices = {cap: pin for cap, pin in (active_choices or {}).items()
+               if not is_banned(cap)}
+    if declaration.get("module_id") != "ad_hoc":
         profiles = declaration.get("method_profiles")
         if profiles:
-            eligible = {m["capability_version"] for m in catalog_index.installed_methods()
+            eligible = {m["capability_version"] for m in (installed_methods or ())
                         if (choice := choices.get(m["capability_version"]))
                         and m["portable_sha256"] == choice["digest"]
                         and (not choice.get("provider_digest") or m.get("provider_sha256") == choice["provider_digest"])
                         and v62_catalog._fits_profile(m, profiles)}
         else:
-            eligible = set(declaration.get("declared_capabilities", declaration["capabilities"]))
+            eligible = set(declaration.get("declared_capabilities", declaration.get("capabilities") or ()))
         choices = {cap: pin for cap, pin in choices.items() if cap in eligible}
     if choices and "gx_select_capability" not in tools and depth < 2:
         tools.append("gx_select_capability")
     return tools, choices
+
+
+def delegation_options(conn, run_id, declaration, *, depth=1):
+    """Intersect the template's research methods with frozen site/PI choices and current bans."""
+    from . import capability_views, catalog_index, harness_policy, intent, v62_catalog
+
+    autonomous = harness_policy.active(conn, run_id)
+    harness_current = harness_policy.current(conn, run_id)
+    if "gx_decide_revision" not in list(declaration["tools"]):
+        return project_delegation_options(
+            declaration,
+            active_choices={},
+            is_banned=lambda _cap: False,
+            installed_methods=(),
+            autonomous=autonomous,
+            harness_current=harness_current,
+            depth=depth,
+        )
+    choices = capability_views.active_options(conn, run_id, v62_catalog._inputs(conn, run_id))
+    bans = intent.active_items(conn, run_id, intent.BAN_TYPES)
+    installed = catalog_index.installed_methods() if (declaration["module_id"] != "ad_hoc" and declaration.get("method_profiles")) else ()
+    return project_delegation_options(
+        declaration,
+        active_choices=choices,
+        is_banned=lambda cap: intent.forbidden_capability(*cap.rsplit("@", 1), bans),
+        installed_methods=installed,
+        autonomous=autonomous,
+        harness_current=harness_current,
+        depth=depth,
+    )
 
 
 _RESERVE_LEAD_API_CALLS = 2
@@ -1735,7 +1772,7 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     parent_materials = parent_snapshot.get("materials") if is_l2 else None
     current = harness_policy.current(conn, run_id)
     immediate = ()
-    if current and not is_consultation and (payload["module_id"], payload["module_version"]) == ("ad_hoc", "1"):
+    if current and not is_consultation and not is_l2:
         from . import derived_handoff
         missing = set(refs) - set(json.loads(task["visible_refs_json"]))
         immediate = derived_handoff.immediate_refs(conn, ident, missing)

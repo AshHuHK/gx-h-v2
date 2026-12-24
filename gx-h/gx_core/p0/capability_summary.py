@@ -372,6 +372,11 @@ def normalize_visible_materials(brief: dict[str, Any]) -> list[dict[str, Any]]:
                 "media_type": str(item["media_type"]) if isinstance(item.get("media_type"), str) and item["media_type"] else None,
                 "source_schema": str(item["source_schema"]) if isinstance(item.get("source_schema"), str) and item["source_schema"] else None,
                 "object_type": str(ot) if isinstance(ot, str) and ot else None,
+                "published": (
+                    bool(item["published"])
+                    if "published" in item and item["published"] is not None
+                    else (True if (item.get("publication") is not None or item.get("original_input")) else None)
+                ),
             }
             merged[key] = rec
             order.append(key)
@@ -834,18 +839,28 @@ def evaluate_material_fit(
                 _record(str(sname), st, rsn)
 
     elif kind == "module":
-        mod_roles = row.get("input_roles") or ()
+        # Align with v62b_handoff.select_materials: input_roles is a per-item allowlist (plus '*' wildcard),
+        # never an all-required slot set; omitted/unknown input_roles stays neutral (cost=(0,1)).
+        mod_roles = row.get("input_roles")
+        published_only = bool(row.get("published_inputs_only"))
         if isinstance(mod_roles, (list, tuple)) and mod_roles:
-            for r in mod_roles:
-                if not isinstance(r, str) or not r:
-                    continue
-                role_matches = [m for m in visible_materials if m.get("role") == r]
-                if len(role_matches) > 1 or (len(role_matches) == 1 and role_matches[0].get("basename_collision")):
-                    _record(r, "ambiguous_material", "duplicate_basename_materials")
-                elif len(role_matches) == 0 and visible_materials:
-                    _record(r, "needs_binding", "module_input_role_unbound")
-                elif not visible_materials:
-                    _record(r, "missing", "missing_required_role")
+            role_set = {r for r in mod_roles if isinstance(r, str) and r}
+            if role_set:
+                eligible_mats = [
+                    m for m in visible_materials
+                    if not published_only or m.get("published") is not False
+                ]
+                if "*" in role_set:
+                    if eligible_mats:
+                        _record("*", "matched", "wildcard_allowed")
+                    elif visible_materials and published_only:
+                        _record("published_inputs", "needs_binding", "published_inputs_only")
+                else:
+                    role_matches = [m for m in eligible_mats if m.get("role") in role_set]
+                    if role_matches:
+                        _record("input_roles", "matched", "module_allowlist_matched")
+                    elif visible_materials:
+                        _record("input_roles", "needs_binding", "module_input_role_unbound")
 
     if missing_slots:
         primary = "missing"
@@ -972,12 +987,18 @@ def _contract_gap_fit_score(row: dict[str, Any], signals: dict[str, Any]) -> int
             if req in out_tokens or any(req in tok or tok in req for tok in out_tokens if len(tok) >= 3 and len(req) >= 3):
                 hits.add(f"out:{req}")
 
-    # B2-C9: research_roles gap matching (never uses runtime module_role!)
+    # B2-C9: research_roles (and declared module focuses) gap matching (never uses runtime module_role!)
     row_roles = {
         catalog_index._fold(r)
         for r in (row.get("research_roles") or ())
         if isinstance(r, str) and r.strip()
     }
+    if row.get("kind") == "module":
+        for f in (row.get("focuses") or ()):
+            if isinstance(f, str) and f.strip():
+                cf = catalog_index._fold(f.strip())
+                if cf and cf not in catalog_index._GENERIC_TERMS:
+                    row_roles.add(cf)
     if row_roles:
         needed_roles = signals.get("needed_roles") or frozenset()
         for nr in needed_roles:
@@ -1096,9 +1117,12 @@ def score_discovery_candidate(
     weight = _declared_weight(row)
     cost = _same_scale_cost(row)
 
+    exact_id_hit = 1 if explicit_hit >= 2 else 0
+    alias_hit = 1 if explicit_hit == 1 else 0
     return (
-        -explicit_hit,
+        -exact_id_hit,
         -gap_fit,
+        -alias_hit,
         disc_rel,
         material_fit["cost"],
         (-pos_score, -pos_hits),
@@ -1710,7 +1734,10 @@ def _build_compact_card(
             **({"kind": "module"} if unified else {}),
             "ref": ref,
             "cost": r.get("cost_class") or "medium",
-            **({"purpose": str(r.get("purpose") or "")[:56]} if r.get("purpose") else {}),
+            **({"py": True} if r.get("can_python_transform") else {}),
+            **({"methods": int(r["effective_method_count"])} if isinstance(r.get("effective_method_count"), int) and r["effective_method_count"] > 0 else {}),
+            **({"ro": True} if r.get("readonly") else {}),
+            **({"purpose": str(r.get("purpose") or "")[:48]} if r.get("purpose") else {}),
         }
         if ea.get("callable") is True and ea.get("action") == "open_module":
             card["entry"] = "gx_open_module"
@@ -2096,21 +2123,25 @@ def build_summary(
             )
         )
 
-        # Granted research modules (zero extra SQL — read directly from immutable run inputs)
+        # Granted research modules via shared v62_catalog.catalog_module_row (zero extra SQL, zero plugin imports)
         module_rows: list[dict[str, Any]] = []
         if not is_module:
+            mod_autonomous = harness_policy.enabled(inputs)
+            mod_current = inputs.get("harness_policy") == harness_policy.VERSION
+            mod_choices = scope_info.get("selectable") if isinstance(scope_info, dict) else {}
+            mod_banned = scope_info.get("is_banned") if isinstance(scope_info, dict) else None
             for mod in v62_catalog.module_choices(inputs.get("research_catalog") or {}):
-                msum = v62_catalog._module_summary(mod)
-                module_rows.append({
-                    **msum,
-                    "reference": f"{mod['module_id']}@{mod['version']}",
-                    "kind": "module",
-                    "category": "module",
-                    "outputs": [mod["output"]] if mod.get("output") else [],
-                    "input_roles": list(mod.get("input_roles") or ()),
-                    "status": "available",
-                    "digest": mod.get("declaration_sha256") or "",
-                })
+                module_rows.append(
+                    v62_catalog.catalog_module_row(
+                        mod,
+                        method_rows=active,
+                        active_choices=mod_choices,
+                        is_banned=mod_banned,
+                        installed_methods=snap.methods,
+                        autonomous=mod_autonomous,
+                        harness_current=mod_current,
+                    )
+                )
 
         # Reference-only assets (Run Lead or public_methods survey)
         ref_only_count = 0

@@ -275,27 +275,55 @@ def require_target(conn, run_id, macro):
     return offers
 
 
+def apply_bound_ops(conn, run_id, definition, digest, arguments, answer, *, require_single_branch: bool = False):
+    """Shared M5 bound-step alias rewrite for both recipe_stages.bound_ops and v6_macro_recipes.expand.
+
+    Skips already-bound steps, redirects ops onto the bound branch, rewrites inputs/depends_on,
+    updates evidence_gate producer_node & producer_version, and clears submission metadata.
+    """
+    slots = {step["slot"]: step for step in definition["steps"]}
+    prefix, bindings, branch = arguments["prefix"], arguments["inputs"], arguments["branch"]
+    nodes = _bound_nodes(conn, run_id, definition["reference"], digest, prefix, branch, slots, bindings)
+    if not nodes:
+        return {}
+    if require_single_branch:
+        members = {
+            conn.execute("SELECT branch_id FROM v6_nodes WHERE node_id=?", (nid,)).fetchone()[0]
+            for nid in nodes.values()
+        }
+        if len(members) != 1:
+            raise SchemaInvalid("This prefix and branch alias identify multiple graphs; choose a unique instance prefix")
+        real_branch = next(iter(members))
+    else:
+        real_branch = conn.execute(
+            "SELECT branch_id FROM v6_nodes WHERE node_id=?", (next(iter(nodes.values())),)
+        ).fetchone()[0]
+    aliases = {"local:" + prefix + "-" + slot: nid for slot, nid in nodes.items()}
+    remaining = []
+    for op in answer["ops"]:
+        if op["node"] in aliases:
+            continue
+        op["branch"] = real_branch
+        for field in ("inputs", "depends_on"):
+            op[field] = [aliases.get(value, value) for value in op[field]]
+        if (gate := op.get("evidence_gate")) and gate["producer_node"] in aliases:
+            gate["producer_node"] = aliases[gate["producer_node"]]
+            gate["producer_version"] = conn.execute(
+                "SELECT version FROM v6_nodes WHERE node_id=?", (gate["producer_node"],)
+            ).fetchone()[0]
+        remaining.append(op)
+    answer.update(ops=remaining, bound_steps=nodes)
+    answer.pop("submission", None)
+    return nodes
+
+
 def expand(conn, run_id, definition, digest, arguments, answer, *, visible_refs=None):
     from . import v62_outputs, v62_reports, v62_rounds
     macro = definition["macro"]
     offers = require_target(conn, run_id, macro)
-    slots = {step["slot"]: step for step in definition["steps"]}
     prefix, bindings = arguments["prefix"], arguments["inputs"]
     branch = arguments["branch"]
-    nodes = _bound_nodes(conn, run_id, definition["reference"], digest, prefix, branch, slots, bindings)
-    if nodes:
-        members = {conn.execute("SELECT branch_id FROM v6_nodes WHERE node_id=?", (nid,)).fetchone()[0]
-                   for nid in nodes.values()}
-        if len(members) != 1:
-            raise SchemaInvalid("This prefix and branch alias identify multiple graphs; choose a unique instance prefix")
-        known = {"local:" + prefix + "-" + slot: nid for slot, nid in nodes.items()}
-        remaining = [op for op in answer["ops"] if op["node"] not in known]
-        for op in remaining:
-            op["branch"] = next(iter(members))
-            for field in ("inputs", "depends_on"):
-                op[field] = [known.get(value, value) for value in op[field]]
-        answer.update(ops=remaining, bound_steps=nodes)
-        answer.pop("submission", None)
+    apply_bound_ops(conn, run_id, definition, digest, arguments, answer, require_single_branch=True)
     version = conn.execute("SELECT goal_version FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()[0]
     # The prefix names one instance across the transition from local branch alias to durable branch ID.
     from . import harness_policy, recipe_instances

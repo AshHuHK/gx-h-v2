@@ -501,6 +501,16 @@ def _rebind_reused_inputs(
         rebound_roles = {r: {"index": s["index"], "artifact_ref": input_refs[s["index"]]} for s in slots for r in s["roles"]}
         return list(input_refs), rebound_roles, "exact_same_inputs"
 
+    def _reuse_slot_ot(slot_ot, bound_roles_for_slot):
+        """Enforce object_type mismatch when target input is typed; allow untyped same-run explicit rebind."""
+        if slot_ot is None:
+            return None
+        for rname in bound_roles_for_slot:
+            meta = input_roles.get(rname)
+            if isinstance(meta, dict) and input_object_types.get(meta.get("artifact_ref")) is None:
+                return None
+        return slot_ot
+
     # Case 2: Original declared roles on ALL slots -> canonical _bind_draft_inputs
     if declared_role_names and all(s["roles"] for s in slots):
         if set(input_roles) != declared_role_names:
@@ -509,7 +519,7 @@ def _rebind_reused_inputs(
                 details={"field": "input_roles", "reason": "missing_declared_input_roles", "original_slots": slot_descriptors},
             )
         ordered, bound_roles = _bind_draft_inputs(
-            [{"roles": s["roles"], "object_type": s["object_type"]} for s in slots],
+            [{"roles": s["roles"], "object_type": _reuse_slot_ot(s["object_type"], s["roles"])} for s in slots],
             input_refs, input_roles, input_object_types,
         )
         return ordered, bound_roles, "declared_roles"
@@ -529,13 +539,10 @@ def _rebind_reused_inputs(
                 "Missing declared input_roles for reused transform.",
                 details={"field": "input_roles", "reason": "missing_declared_input_roles", "original_slots": slot_descriptors},
             )
-        effective_slots = [
-            {
-                "roles": (s["roles"] if s["roles"] else ([f"{slot_key_prefix}{s['index']}"] if f"{slot_key_prefix}{s['index']}" in input_roles else [])),
-                "object_type": s["object_type"],
-            }
-            for s in slots
-        ]
+        effective_slots = []
+        for s in slots:
+            eff_roles = s["roles"] if s["roles"] else ([f"{slot_key_prefix}{s['index']}"] if f"{slot_key_prefix}{s['index']}" in input_roles else [])
+            effective_slots.append({"roles": eff_roles, "object_type": _reuse_slot_ot(s["object_type"], eff_roles)})
         ordered, raw_bound = _bind_draft_inputs(effective_slots, input_refs, input_roles, input_object_types)
         # Strip temporary slot_<i> keys so we never invent fake role names in INPUT_BY_ROLE.
         clean_roles = {k: v for k, v in raw_bound.items() if k in declared_role_names}
@@ -2095,3 +2102,88 @@ def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
             },
         )
     return result
+
+
+def reconnection_friction_metrics(conn, run_id: str) -> dict[str, Any]:
+    """Compute Phase 21 reconnection friction telemetry purely from existing tables (zero new tables)."""
+    direct_calls = 0
+    reuse_calls = 0
+    draft_calls = 0
+    verbatim_reposts = 0
+    seen_scripts_by_scope: dict[str, set[str]] = {}
+
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_derived_transforms'").fetchone():
+        rows = conn.execute(
+            """SELECT t.scope, t.script_sha256, n.request_json
+               FROM p0_derived_transforms t
+               LEFT JOIN p0_v6_native_calls n USING(thread_id, turn_id, call_id)
+               WHERE t.run_id=?
+               ORDER BY t.rowid ASC""",
+            (run_id,),
+        ).fetchall()
+        for r in rows:
+            try:
+                req = json.loads(r["request_json"]) if r["request_json"] else {}
+            except Exception:
+                req = {}
+            args = req.get("arguments") if isinstance(req, dict) else {}
+            if not isinstance(args, dict):
+                args = {}
+            scope_key = str(r["scope"] or "run")
+            sha = str(r["script_sha256"] or "")
+            if args.get("draft_ref"):
+                draft_calls += 1
+            elif args.get("reuse_code_from"):
+                reuse_calls += 1
+            else:
+                direct_calls += 1
+                if sha and sha in seen_scripts_by_scope.setdefault(scope_key, set()):
+                    verbatim_reposts += 1
+            if sha:
+                seen_scripts_by_scope.setdefault(scope_key, set()).add(sha)
+
+    pending_script_slots = 0
+    rebind_ambiguity_refusals = 0
+    if (
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_root_calls'").fetchone()
+        and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_roots'").fetchone()
+    ):
+        for r in conn.execute(
+            """SELECT DISTINCT c.thread_id, c.turn_id, c.call_id, c.result_json, n.request_json
+               FROM p0_root_calls c
+               JOIN p0_v6_native_calls n USING(thread_id, turn_id, call_id)
+               JOIN p0_roots rt ON rt.thread_id=c.thread_id
+               WHERE rt.run_id=?""",
+            (run_id,),
+        ):
+            try:
+                req = json.loads(r["request_json"]) if r["request_json"] else {}
+                res = json.loads(r["result_json"]) if r["result_json"] else {}
+            except Exception:
+                continue
+            tool = req.get("tool") if isinstance(req, dict) else None
+            if tool == "gx_query_catalog" and isinstance(res, dict):
+                hv = res.get("hybrid_workflow_view")
+                if isinstance(hv, dict) and isinstance(hv.get("unsatisfied_input_slots"), list):
+                    pending_script_slots += len(hv["unsatisfied_input_slots"])
+            elif tool == TOOL_NAME and isinstance(res, dict):
+                if res.get("reason") == "ambiguous_reuse_input_binding":
+                    rebind_ambiguity_refusals += 1
+
+    draft_failures = 0
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone():
+        row = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE run_id=? AND kind=?", (run_id, EVENT_DRAFT_FAILED)
+        ).fetchone()
+        draft_failures = int(row[0]) if row else 0
+
+    return {
+        "run_id": run_id,
+        "direct_code_calls": direct_calls,
+        "reuse_code_calls": reuse_calls,
+        "draft_ref_calls": draft_calls,
+        "verbatim_script_reposts": verbatim_reposts,
+        "pending_script_slots": pending_script_slots,
+        "rebind_ambiguity_refusals": rebind_ambiguity_refusals,
+        "draft_execution_failures": draft_failures,
+    }

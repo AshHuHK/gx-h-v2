@@ -164,26 +164,7 @@ def validate_target(conn, run_id, doc, bindings):
 
 
 def bound_ops(conn, run_id, doc, digest, args, answer):
-    slots = {s["slot"]:s for s in doc["steps"]}
-    bound = v6_macro_recipes._bound_nodes(conn, run_id, doc["reference"], digest, args["prefix"],
-                                         args["branch"], slots, args["inputs"])
-    if not bound:
-        return
-    aliases = {"local:"+args["prefix"]+"-"+s:n for s,n in bound.items()}
-    real_branch = conn.execute("SELECT branch_id FROM v6_nodes WHERE node_id=?",(next(iter(bound.values())),)).fetchone()[0]
-    remaining = []
-    for op in answer["ops"]:
-        if op["node"] in aliases:
-            continue
-        op["branch"] = real_branch
-        for k in ("inputs","depends_on"):
-            op[k] = [aliases.get(ref,ref) for ref in op[k]]
-        if (gate := op.get("evidence_gate")) and gate["producer_node"] in aliases:
-            gate["producer_node"] = aliases[gate["producer_node"]]
-            gate["producer_version"] = conn.execute("SELECT version FROM v6_nodes WHERE node_id=?",(gate["producer_node"],)).fetchone()[0]
-        remaining.append(op)
-    answer.update(ops=remaining,bound_steps=bound)
-    answer.pop("submission",None)
+    v6_macro_recipes.apply_bound_ops(conn, run_id, doc, digest, args, answer, require_single_branch=False)
 
 
 def _aligned_step_inputs(step, spec):

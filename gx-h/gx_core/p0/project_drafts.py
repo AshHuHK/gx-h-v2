@@ -1,7 +1,7 @@
 """Workspace-scoped project transform drafts (`gx.project_transform_draft/1`) & zero-table revocation."""
 from __future__ import annotations
 from contextlib import closing
-import hashlib, json, mimetypes, re
+import ast, hashlib, json, mimetypes, re
 from pathlib import Path
 from typing import Any
 from ..capabilities import contract as capability_contract
@@ -13,6 +13,12 @@ SCHEMA, REVOKE_EVENT = "gx.project_transform_draft/1", "gx.project_draft.revoked
 _ID_RE, _HEX64 = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"), re.compile(r"^[0-9a-f]{64}$")
 _FIELDS = frozenset({"schema", "draft_id", "source_project", "source_run_id", "source_goal_version", "source_closed_event", "source_transform_id", "source_artifact_ref", "script_sha256", "source_identity_sha256", "declared_input_slots", "output_filename", "media_type", "output_object_type", "description", "draft_sha256"})
 _SUMMARY_KEYS = ("draft_id", "draft_sha256", "source_identity_sha256", "declared_input_slots", "output_filename", "output_object_type", "description")
+_PROJECT_SHARED_SUMMARY_KEYS = ("draft_id", "draft_sha256", "source_identity_sha256", "declared_input_slots", "media_type", "output_object_type")
+_SHARING_MODES = frozenset({"closed_project_runs"})
+_SHARING_FIELDS = frozenset({"mode", "source_run_ids", "max_drafts", "allow_source_inspection"})
+_GRANT_SHARING_MODE = "project_authorized"
+_PRIOR_REF_RE = re.compile(r"\bgxa_[0-9a-z]{8,}\b")
+_RUNTIME_INPUT_NAMES = frozenset({"INPUTS", "INPUT_BY_ROLE", "INPUT_PATH", "INPUT_MANIFEST", "INPUT_DIR"})
 
 def source_identity(doc: dict[str, Any]) -> str:
     return ids.sha256_of_obj([doc[k] for k in ("source_project", "source_run_id", "source_goal_version", "source_transform_id", "source_artifact_ref", "script_sha256")])
@@ -85,14 +91,101 @@ def revoke(conn, source_identity_sha256: str, *, target_run_id: str | None = Non
         eid = store.append_event(conn, run_id=None, kind=REVOKE_EVENT, actor="gx-p0-operator", subject_kind="project_draft", subject_id=source_identity_sha256, payload={"source_identity_sha256": source_identity_sha256, "target_run_id": target_run_id, "reason": str(reason or "")})
     return {"event_id": eid, "source_identity_sha256": source_identity_sha256, "target_run_id": target_run_id, "revoked": True}
 
+def _extract_grant_options(raw: Any) -> tuple[Any, bool, str | None]:
+    """Strip optional grant-level allow_source_inspection and sharing_mode before /1 validation."""
+    if not isinstance(raw, dict):
+        return raw, False, None
+    allow_inspect = False
+    sharing_mode: str | None = None
+    cleaned = dict(raw)
+    if "allow_source_inspection" in cleaned:
+        val = cleaned.pop("allow_source_inspection")
+        if type(val) is not bool:
+            raise SchemaInvalid("allow_source_inspection must be a boolean")
+        allow_inspect = val
+    if "sharing_mode" in cleaned:
+        sm = cleaned.pop("sharing_mode")
+        if sm is not None and sm != _GRANT_SHARING_MODE:
+            raise SchemaInvalid(f"Unsupported project draft sharing_mode {sm!r}")
+        sharing_mode = sm
+    return cleaned, allow_inspect, sharing_mode
+
+
 def _extract_allow_source_inspection(raw: Any) -> tuple[Any, bool]:
     """Strip optional grant-level allow_source_inspection bool before /1 manifest validation."""
-    if not isinstance(raw, dict) or "allow_source_inspection" not in raw:
-        return raw, False
-    val = raw["allow_source_inspection"]
-    if type(val) is not bool:
-        raise SchemaInvalid("allow_source_inspection must be a boolean")
-    return {k: v for k, v in raw.items() if k != "allow_source_inspection"}, val
+    cleaned, allow_inspect, _ = _extract_grant_options(raw)
+    return cleaned, allow_inspect
+
+
+def audit_script_portability(script: str, doc: dict[str, Any]) -> tuple[bool, str]:
+    """Layer 2 anti-smuggling audit: require genuine input-driven portable logic, zero hardcoded prior refs."""
+    if not isinstance(script, str) or not script.strip():
+        return False, "empty_script"
+    try:
+        tree = ast.parse(script)
+    except SyntaxError:
+        return False, "invalid_python_syntax"
+    reads_runtime_input = False
+    writes_runtime_output = False
+    source_run_id = str(doc.get("source_run_id") or "").strip()
+    source_art_ref = str(doc.get("source_artifact_ref") or "").strip()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            if node.id in _RUNTIME_INPUT_NAMES:
+                reads_runtime_input = True
+            if node.id == "OUTPUT_PATH":
+                writes_runtime_output = True
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            val = node.value
+            if val in _RUNTIME_INPUT_NAMES:
+                reads_runtime_input = True
+            if val == "OUTPUT_PATH":
+                writes_runtime_output = True
+            if _PRIOR_REF_RE.search(val):
+                return False, "hardcoded_prior_artifact_ref"
+            if source_run_id and len(source_run_id) >= 6 and source_run_id in val:
+                return False, "hardcoded_source_run_id"
+            if source_art_ref and source_art_ref in val:
+                return False, "hardcoded_source_artifact_ref"
+            if "/gx.db" in val or val.endswith("gx.db") or "/runs/" in val:
+                return False, "hardcoded_workspace_path"
+    if not reads_runtime_input or not writes_runtime_output:
+        return False, "non_portable_constant_output"
+    for slot in doc.get("declared_input_slots") or ():
+        for role in slot.get("roles") or ():
+            if not isinstance(role, str) or len(role) > 48:
+                return False, "suspicious_slot_role_name"
+    return True, "verified_portable"
+
+
+def validate_sharing_config(raw: Any) -> dict[str, Any]:
+    """Validate explicit start-time project_draft_sharing authorization."""
+    if not isinstance(raw, dict):
+        raise SchemaInvalid("project_draft_sharing must be an object with mode='closed_project_runs'")
+    extra = set(raw) - _SHARING_FIELDS
+    if extra:
+        raise SchemaInvalid("Unsupported project_draft_sharing fields: " + ", ".join(sorted(extra)))
+    mode = raw.get("mode")
+    if mode not in _SHARING_MODES:
+        raise SchemaInvalid("project_draft_sharing.mode must be 'closed_project_runs'")
+    source_run_ids = None
+    if "source_run_ids" in raw and raw["source_run_ids"] is not None:
+        sids = raw["source_run_ids"]
+        if not isinstance(sids, list) or any(not isinstance(r, str) or not r.strip() for r in sids):
+            raise SchemaInvalid("project_draft_sharing.source_run_ids must be a list of non-empty run IDs")
+        source_run_ids = list(dict.fromkeys(r.strip() for r in sids))
+    max_drafts = raw.get("max_drafts", 16)
+    if type(max_drafts) is not int or not (1 <= max_drafts <= 64):
+        raise SchemaInvalid("project_draft_sharing.max_drafts must be an integer between 1 and 64")
+    allow_inspect = raw.get("allow_source_inspection", False)
+    if type(allow_inspect) is not bool:
+        raise SchemaInvalid("project_draft_sharing.allow_source_inspection must be a boolean")
+    return {
+        "mode": mode,
+        **({"source_run_ids": source_run_ids} if source_run_ids is not None else {}),
+        "max_drafts": max_drafts,
+        "allow_source_inspection": allow_inspect,
+    }
 
 
 def _parent_slot_metadata(conn, doc: dict[str, Any]) -> tuple[list[str], list[dict[str, Any]]]:
@@ -124,7 +217,7 @@ def _parent_slot_metadata(conn, doc: dict[str, Any]) -> tuple[list[str], list[di
 
 
 def verify_grant(conn, draft_doc: dict[str, Any], *, target_project: str, target_run_id: str | None = None, as_of: int | None = None) -> tuple[dict[str, Any], str]:
-    clean_doc, allow_inspect = _extract_allow_source_inspection(draft_doc)
+    clean_doc, allow_inspect, sharing_mode = _extract_grant_options(draft_doc)
     doc = validate_draft(clean_doc)
     if doc["source_project"] != target_project:
         raise ScopeDenied("Project draft belongs to a different project", details={"reason": "draft_project_mismatch"})
@@ -132,43 +225,132 @@ def verify_grant(conn, draft_doc: dict[str, Any], *, target_project: str, target
         raise ScopeDenied("Project draft has been revoked", details={"reason": "project_draft_revoked", "source_identity_sha256": doc["source_identity_sha256"]})
     if target_run_id and (first := conn.execute("SELECT min(event_id) FROM events WHERE run_id=?", (target_run_id,)).fetchone()[0]) is not None and doc["source_closed_event"] >= int(first):
         raise ScopeDenied("Project draft source must close before target run admission", details={"reason": "draft_source_not_prior"})
-    run, _gver, _cev, _rec, script = _verified_source(conn, doc["source_run_id"], doc["source_artifact_ref"], expect=doc, as_of=as_of)
+    run, _gver, _cev, rec, script = _verified_source(conn, doc["source_run_id"], doc["source_artifact_ref"], expect=doc, as_of=as_of)
     if run["project_ref"] != target_project:
         raise ScopeDenied("Project draft source run belongs to a different project", details={"reason": "draft_project_mismatch"})
-    return ({**doc, "allow_source_inspection": True} if allow_inspect else doc), script
+    if sharing_mode == _GRANT_SHARING_MODE:
+        # Layer 2 canonical slot re-verification & portability gate against sealed source!
+        from ..artifacts.service import object_types_for_refs
+        parents = list(rec["parent_artifact_refs"])
+        ots = object_types_for_refs(conn, doc["source_run_id"], parents)
+        art = conn.execute("SELECT provenance_json FROM artifacts WHERE run_id=? AND artifact_ref=?", (doc["source_run_id"], doc["source_artifact_ref"])).fetchone()
+        prov = json.loads(art[0]) if (art and art[0]) else {}
+        expected_slots = [
+            {"roles": sorted(role for role, rs in (prov.get("input_roles") or {}).items() if isinstance(rs, dict) and rs.get("index") == i), "object_type": ots.get(r)}
+            for i, r in enumerate(parents)
+        ]
+        if doc["declared_input_slots"] != expected_slots:
+            raise ScopeDenied("Auto-shared project draft slots disagree with sealed source", details={"reason": "draft_slot_reverification_failed"})
+        ok_port, port_reason = audit_script_portability(script, doc)
+        if not ok_port:
+            raise ScopeDenied(f"Auto-shared project draft failed portability audit ({port_reason})", details={"reason": port_reason})
+    out = dict(doc)
+    if allow_inspect:
+        out["allow_source_inspection"] = True
+    if sharing_mode is not None:
+        out["sharing_mode"] = sharing_mode
+    return out, script
 
 def admit_grants(conn, spec: dict[str, Any], *, base: Path | None = None, verify_live: bool = True) -> list[dict[str, Any]] | None:
     from ..orchestration import service
     from . import harness_policy
-    if "project_drafts" not in spec:
+    has_explicit = "project_drafts" in spec
+    has_sharing = "project_draft_sharing" in spec
+    if not has_explicit and not has_sharing:
         return None
     if verify_live and (spec.get("historical_replay") or spec.get("study_class") == "historical_replay" or not harness_policy.enabled(spec)):
         raise SchemaInvalid("project_drafts requires a current-policy non-historical Goal")
-    if not isinstance(entries := spec["project_drafts"], list):
-        raise SchemaInvalid("project_drafts must be a list")
-    out, seen = [], set()
-    for raw_entry in entries:
-        e, allow_inspect = _extract_allow_source_inspection(raw_entry)
-        if isinstance(e, dict) and e.get("schema") == SCHEMA:
-            raw_doc, exp_sha = e, e.get("draft_sha256")
-        elif isinstance(e, dict) and set(e) == {"path", "sha256"} and isinstance(e["path"], str) and isinstance(e["sha256"], str) and _HEX64.fullmatch(e["sha256"]):
-            p = ((base / e["path"]) if base is not None else Path(e["path"])).resolve()
-            if service._forbidden(p) is not None or not p.is_file():
-                raise SchemaInvalid("Project draft path is outside allowed scope or missing")
-            try:
-                raw_doc, exp_sha = json.loads(p.read_text(encoding="utf-8")), e["sha256"]
-            except ValueError as exc:
-                raise SchemaInvalid(f"Invalid project draft JSON: {exc}") from exc
-        else:
-            raise SchemaInvalid("project_drafts entries must be {path, sha256, allow_source_inspection?} or canonical draft manifests")
-        doc = validate_draft(raw_doc, expected_sha256=exp_sha)
-        if doc["draft_id"] in seen:
-            raise SchemaInvalid(f"Duplicate draft_id {doc['draft_id']!r} in project_drafts")
-        seen.add(doc["draft_id"])
-        record = {**doc, "allow_source_inspection": True} if allow_inspect else doc
-        if verify_live:
-            verify_grant(conn, record, target_project=str(spec.get("project") or ""))
-        out.append(record)
+    sharing_cfg = validate_sharing_config(spec["project_draft_sharing"]) if has_sharing else None
+    out, seen, seen_identities = [], set(), set()
+    if has_explicit:
+        if not isinstance(entries := spec["project_drafts"], list):
+            raise SchemaInvalid("project_drafts must be a list")
+        for raw_entry in entries:
+            e, allow_inspect, sharing_mode = _extract_grant_options(raw_entry)
+            if isinstance(e, dict) and e.get("schema") == SCHEMA:
+                raw_doc, exp_sha = e, e.get("draft_sha256")
+            elif isinstance(e, dict) and set(e) == {"path", "sha256"} and isinstance(e["path"], str) and isinstance(e["sha256"], str) and _HEX64.fullmatch(e["sha256"]):
+                p = ((base / e["path"]) if base is not None else Path(e["path"])).resolve()
+                if service._forbidden(p) is not None or not p.is_file():
+                    raise SchemaInvalid("Project draft path is outside allowed scope or missing")
+                try:
+                    raw_doc, exp_sha = json.loads(p.read_text(encoding="utf-8")), e["sha256"]
+                except ValueError as exc:
+                    raise SchemaInvalid(f"Invalid project draft JSON: {exc}") from exc
+            else:
+                raise SchemaInvalid("project_drafts entries must be {path, sha256, allow_source_inspection?} or canonical draft manifests")
+            doc = validate_draft(raw_doc, expected_sha256=exp_sha)
+            if doc["draft_id"] in seen:
+                raise SchemaInvalid(f"Duplicate draft_id {doc['draft_id']!r} in project_drafts")
+            seen.add(doc["draft_id"])
+            seen_identities.add(doc["source_identity_sha256"])
+            record = dict(doc)
+            if allow_inspect:
+                record["allow_source_inspection"] = True
+            if sharing_mode is not None:
+                record["sharing_mode"] = sharing_mode
+            if verify_live:
+                verify_grant(conn, record, target_project=str(spec.get("project") or ""))
+            out.append(record)
+    if sharing_cfg is not None and verify_live and conn is not None:
+        from . import operator, python_transform, research_report
+        target_project = str(spec.get("project") or "")
+        ctx = operator.local_context(conn)
+        operator.authorize_project(ctx, target_project)
+        if not ctx.principal.may_access_project(target_project):
+            raise ScopeDenied("Caller is not authorized to share drafts from this project", details={"reason": "draft_project_mismatch"})
+        allow_rids = set(sharing_cfg["source_run_ids"]) if "source_run_ids" in sharing_cfg else None
+        run_rows = conn.execute(
+            "SELECT run_id FROM runs WHERE project_ref=? ORDER BY rowid DESC", (target_project,)
+        ).fetchall()
+        dedup_sigs: set[str] = {
+            ids.sha256_of_obj([g["script_sha256"], g["declared_input_slots"]]) for g in out
+        }
+        added = 0
+        for rr in run_rows:
+            if added >= sharing_cfg["max_drafts"]:
+                break
+            rid = rr["run_id"]
+            if allow_rids is not None and rid not in allow_rids:
+                continue
+            goal = conn.execute("SELECT status FROM v6_goals WHERE run_id=?", (rid,)).fetchone()
+            close = research_report.completed_close(conn, rid) if (goal and goal["status"] == "CLOSED") else None
+            if not close:
+                continue
+            for row in python_transform._authored(conn, rid, int(close["goal_version"]), ref=None):
+                if added >= sharing_cfg["max_drafts"]:
+                    break
+                try:
+                    raw_doc = export_draft(conn, rid, row["artifact_ref"])
+                except (ScopeDenied, SchemaInvalid):
+                    continue
+                sid = raw_doc["source_identity_sha256"]
+                if sid in seen_identities or is_revoked(conn, sid, None):
+                    continue
+                sig = ids.sha256_of_obj([raw_doc["script_sha256"], raw_doc["declared_input_slots"]])
+                if sig in dedup_sigs:
+                    continue
+                # Opaque neutral draft_id prevents smuggling prior task/file hints via draft_id.
+                base_did = f"proj_draft_{sid[:12]}"
+                did, suffix = base_did, 2
+                while did in seen:
+                    did = f"{base_did}_{suffix}"
+                    suffix += 1
+                try:
+                    doc = export_draft(conn, rid, row["artifact_ref"], draft_id=did)
+                    record = {
+                        **doc,
+                        "sharing_mode": _GRANT_SHARING_MODE,
+                        **({"allow_source_inspection": True} if sharing_cfg["allow_source_inspection"] else {}),
+                    }
+                    verify_grant(conn, record, target_project=target_project)
+                except (ScopeDenied, SchemaInvalid):
+                    continue
+                seen.add(did)
+                seen_identities.add(sid)
+                dedup_sigs.add(sig)
+                out.append(record)
+                added += 1
     return out
 
 def run_grants(conn, run_id: str) -> tuple[str, list[dict[str, Any]]]:
@@ -264,7 +446,13 @@ def live_summaries(
     for g in run_grants(conn, run_id)[1]:
         if is_revoked(conn, g["source_identity_sha256"], run_id):
             continue
-        item = {k: g[k] for k in _SUMMARY_KEYS if k in g}
+        is_shared = g.get("sharing_mode") == _GRANT_SHARING_MODE
+        keys = _PROJECT_SHARED_SUMMARY_KEYS if is_shared else _SUMMARY_KEYS
+        item = {k: g[k] for k in keys if k in g}
+        if is_shared:
+            # Layer 1 anti-smuggling: never leak output_filename, description, source_run_id, or example filenames.
+            item["sharing_mode"] = _GRANT_SHARING_MODE
+            item["portable_verified"] = True
         try:
             slot_media_types, _ = _parent_slot_metadata(conn, g)
         except Exception:
@@ -289,7 +477,12 @@ def draft_detail(
     if not isinstance(draft_id, str) or not draft_id.strip():
         raise SchemaInvalid("draft_ref must be a non-empty draft_id", details={"field": "draft_ref"})
     grant, script = verify_run_draft(conn, run_id, draft_id)
-    detail: dict[str, Any] = {k: grant[k] for k in _SUMMARY_KEYS if k in grant}
+    is_shared = grant.get("sharing_mode") == _GRANT_SHARING_MODE
+    keys = _PROJECT_SHARED_SUMMARY_KEYS if is_shared else _SUMMARY_KEYS
+    detail: dict[str, Any] = {k: grant[k] for k in keys if k in grant}
+    if is_shared:
+        detail["sharing_mode"] = _GRANT_SHARING_MODE
+        detail["portable_verified"] = True
     slot_media_types, hints = _parent_slot_metadata(conn, grant)
     if slot_media_types:
         detail["slot_media_types"] = slot_media_types
@@ -299,7 +492,14 @@ def draft_detail(
     if grant.get("allow_source_inspection") is True:
         detail["source_inspection_authorized"] = True
         if hints:
-            detail["input_slot_hints"] = hints
+            if is_shared:
+                # Layer 1 anti-smuggling: strip example_filename and source_role even on authorized inspection!
+                detail["input_slot_hints"] = [
+                    {k: h[k] for k in ("index", "kind", "media_type", "object_type") if k in h}
+                    for h in hints
+                ]
+            else:
+                detail["input_slot_hints"] = hints
         detail["script"] = script
     return {"project_draft_detail": detail}
 
@@ -310,6 +510,11 @@ def check_live_receipt(conn, run_id: str, tool: str | None, result: Any, *, arti
         tool, artifact_ref = nc[0], artifact_ref or nc[1]
     if tool == "gx_python_transform" and isinstance(result, dict) and result.get("draft_ref"):
         verify_run_draft(conn, run_id, result["draft_ref"], expected_sha256=result.get("draft_sha256"))
+    elif tool == "gx_query_catalog" and isinstance(result, dict):
+        hv = result.get("hybrid_workflow_view")
+        if isinstance(hv, dict) and isinstance(hv.get("matching_project_drafts"), list):
+            if any(isinstance(i, dict) and i.get("source_identity_sha256") and is_revoked(conn, i["source_identity_sha256"], run_id) for i in hv["matching_project_drafts"]):
+                raise ScopeDenied("Cached catalog view references a revoked project draft", details={"reason": "project_draft_revoked"})
     elif tool == "gx_task_context" and isinstance(result, dict):
         if isinstance(result.get("project_drafts"), list):
             if any(isinstance(i, dict) and i.get("source_identity_sha256") and is_revoked(conn, i["source_identity_sha256"], run_id) for i in result["project_drafts"]):

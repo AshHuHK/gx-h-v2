@@ -1697,3 +1697,164 @@ def project_evidence_layers(
         observation=observation,
         judgment=judgment,
     )
+
+
+def project_affected_branches(
+    conn: sqlite3.Connection,
+    run_id: str,
+    changed_refs: Iterable[str],
+    *,
+    visible_refs: set[str] | frozenset[str] | None = None,
+    as_of_seq: int | None = None,
+) -> dict[str, Any]:
+    """Read-only M4 affected-branch projection along visible lineage, pure-wait depends_on, gates, and retractions.
+
+    Strictly intersects with `visible_refs` when provided so module-private nodes/artifacts are never exposed.
+    """
+    vis = set(visible_refs) if visible_refs is not None else None
+    jobs_by_id, _verif_by_job, node_edges_by_node, consumers_by_ref, _manifests_by_job, transforms_by_ref = _run_lineage_index(
+        conn, run_id, as_of_seq=as_of_seq
+    )
+    _, _, nodes_by_id = run_jobs_and_receipts_at(conn, run_id, as_of_seq=as_of_seq)
+
+    # Map each node_id -> published artifact refs visible in this scope
+    node_outputs: dict[str, list[str]] = {}
+    job_to_node = {jinfo.get("job_id"): jinfo.get("node_id") for jinfo in jobs_by_id.values() if jinfo.get("job_id") and jinfo.get("node_id")}
+    if _has_table(conn, "artifacts"):
+        for arow in conn.execute("SELECT artifact_ref, job_id, published FROM artifacts WHERE run_id=?", (run_id,)):
+            aref = arow["artifact_ref"]
+            if vis is not None and aref not in vis:
+                continue
+            nid = job_to_node.get(arow["job_id"])
+            if nid:
+                node_outputs.setdefault(nid, []).append(aref)
+
+    # Identify module-owned branches in one query so module-private nodes are never exposed to outer scopes.
+    module_branch_ids: set[str] = set()
+    if _has_table(conn, "v62_modules"):
+        module_branch_ids = {
+            r[0]
+            for r in conn.execute(
+                "SELECT branch_id FROM v62_modules WHERE run_id=? AND branch_id IS NOT NULL",
+                (run_id,),
+            )
+            if isinstance(r[0], str) and r[0]
+        }
+
+    # Filter nodes to strictly visible/public nodes when vis is bounded:
+    # a node is visible if at least one of its outputs is in vis, or all its explicit inputs are in vis and its branch is run-scoped.
+    visible_node_ids: set[str] = set()
+    node_wait_children: dict[str, list[tuple[str, str]]] = {}
+    for nid, ninfo in nodes_by_id.items():
+        if vis is not None:
+            outs = node_outputs.get(nid) or []
+            edge_refs = [e["ref"] for e in (node_edges_by_node.get(nid) or ()) if isinstance(e.get("ref"), str)]
+            # Exclude nodes belonging to private module branches unless outputs are explicitly visible
+            if ninfo.get("branch_id") in module_branch_ids and not outs:
+                continue
+            if not outs and edge_refs and not all(r in vis for r in edge_refs):
+                continue
+        visible_node_ids.add(nid)
+        spec = ninfo.get("spec") if isinstance(ninfo.get("spec"), dict) else {}
+        for dep in spec.get("depends_on") or ():
+            if isinstance(dep, str) and dep in nodes_by_id:
+                node_wait_children.setdefault(dep, []).append((nid, "pure_wait_depends_on"))
+        gate = spec.get("evidence_gate")
+        if isinstance(gate, dict) and isinstance(gate.get("producer_node"), str):
+            node_wait_children.setdefault(gate["producer_node"], []).append((nid, "evidence_gate"))
+
+    visible_transforms: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {
+        tref: tup for tref, tup in transforms_by_ref.items() if vis is None or tref in vis
+    }
+
+    # Live retraction check (strictly within visible refs)
+    retracted_refs: set[str] = set()
+    try:
+        from . import v62_sources
+        eq = v62_sources.EvidenceQuery.current(conn, run_id, "LEAD")
+        probe_refs = set(changed_refs) | set(visible_transforms) | {r for rs in node_outputs.values() for r in rs}
+        if vis is not None:
+            probe_refs &= vis
+        for pref in probe_refs:
+            if eq.source(pref).reason_code == "SOURCE_RETRACTED":
+                retracted_refs.add(pref)
+    except Exception:
+        pass
+
+    seed_refs = sorted({r for r in (changed_refs or ()) if isinstance(r, str) and r and (vis is None or r in vis)} | retracted_refs)
+    affected_nodes: dict[str, str] = {}
+    affected_transforms: dict[str, str] = {}
+    visited_refs: set[str] = set()
+    ref_queue: list[tuple[str, str]] = [(r, "retracted_origin" if r in retracted_refs else "data_dependency") for r in seed_refs]
+    node_queue: list[tuple[str, str]] = []
+
+    while ref_queue or node_queue:
+        while ref_queue:
+            cur_ref, reason = ref_queue.pop(0)
+            if cur_ref in visited_refs:
+                continue
+            visited_refs.add(cur_ref)
+            if cur_ref in visible_transforms and cur_ref not in affected_transforms:
+                affected_transforms[cur_ref] = reason
+            for c in consumers_by_ref.get(cur_ref, ()):
+                if c.get("kind") == "derived_transform":
+                    tref = c.get("artifact_ref")
+                    if isinstance(tref, str) and tref in visible_transforms and tref not in affected_transforms:
+                        affected_transforms[tref] = reason
+                        ref_queue.append((tref, reason))
+                else:
+                    nid = c.get("node_id")
+                    if isinstance(nid, str) and nid in visible_node_ids and nid not in affected_nodes:
+                        affected_nodes[nid] = reason
+                        node_queue.append((nid, reason))
+        while node_queue:
+            cur_nid, reason = node_queue.pop(0)
+            for out_ref in node_outputs.get(cur_nid, ()):
+                if out_ref not in visited_refs:
+                    ref_queue.append((out_ref, reason))
+            for child_nid, edge_reason in node_wait_children.get(cur_nid, ()):
+                if child_nid in visible_node_ids and child_nid not in affected_nodes:
+                    eff_reason = edge_reason if reason == "data_dependency" else reason
+                    affected_nodes[child_nid] = eff_reason
+                    node_queue.append((child_nid, eff_reason))
+
+    unaffected_nodes = []
+    for nid in sorted(visible_node_ids):
+        if nid in affected_nodes:
+            continue
+        ninfo = nodes_by_id[nid]
+        if ninfo.get("job_status") == "SUCCEEDED" or any(r in node_outputs.get(nid, ()) for r in node_outputs.get(nid, ())):
+            unaffected_nodes.append({
+                "node_id": nid,
+                "job_id": ninfo.get("job_id"),
+                "capability": ninfo.get("capability"),
+                "outputs": sorted(node_outputs.get(nid, ())),
+            })
+    unaffected_transforms = [
+        {"artifact_ref": tref, "transform_id": prod.get("transform_id"), "script_sha256": prod.get("script_sha256")}
+        for tref, (prod, _) in sorted(visible_transforms.items())
+        if tref not in affected_transforms
+    ]
+    return {
+        "changed_refs": seed_refs,
+        "retracted_refs": sorted(retracted_refs),
+        "affected_nodes": [
+            {
+                "node_id": nid,
+                "job_id": nodes_by_id[nid].get("job_id"),
+                "capability": nodes_by_id[nid].get("capability"),
+                "reason": affected_nodes[nid],
+            }
+            for nid in sorted(affected_nodes)
+        ],
+        "affected_transforms": [
+            {
+                "artifact_ref": tref,
+                "transform_id": visible_transforms[tref][0].get("transform_id"),
+                "reason": affected_transforms[tref],
+            }
+            for tref in sorted(affected_transforms)
+        ],
+        "unaffected_valid_nodes": unaffected_nodes,
+        "unaffected_valid_transforms": unaffected_transforms,
+    }

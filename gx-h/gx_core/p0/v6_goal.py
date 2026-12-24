@@ -114,6 +114,7 @@ def cli_spec(args):
         "discovery_ranking_mode",
         "discovery_layout_mode",
         "project_drafts",
+        "project_draft_sharing",
     }
     if not isinstance(raw, dict) or set(raw) - allowed:
         raise SchemaInvalid("Goal config accepts only " + ", ".join(sorted(allowed)))
@@ -125,9 +126,12 @@ def cli_spec(args):
     if not isinstance(files, list):
         raise SchemaInvalid("input_files must be an array")
     base = args.goal_config.resolve().parent if args.goal_config else Path.cwd()
-    if "project_drafts" in raw:
+    if "project_drafts" in raw or "project_draft_sharing" in raw:
         from . import project_drafts
-        spec["project_drafts"] = project_drafts.admit_grants(None, spec, base=base, verify_live=False)
+        if "project_draft_sharing" in raw:
+            spec["project_draft_sharing"] = project_drafts.validate_sharing_config(raw["project_draft_sharing"])
+        if "project_drafts" in raw:
+            spec["project_drafts"] = project_drafts.admit_grants(None, spec, base=base, verify_live=False)
     prepared = []
     acquisition_files = {}
     for entry in files:
@@ -220,7 +224,14 @@ def start(conn, spec, *, run_key, current):
             if v621_policy.for_start(spec) != prior["inputs"].get("evidence_policy", v621_policy.LEGACY):
                 raise VersionImmutable("This run key already fixed its evidence policy")
         prior_spec = prior["inputs"].get("p0_spec") or {}
-        if ("project_drafts" in spec) != ("project_drafts" in prior_spec) or (draft_grants is not None and draft_grants != prior["inputs"].get("project_drafts")):
+        if ("project_draft_sharing" in spec) != ("project_draft_sharing" in prior_spec) or (
+            spec.get("project_draft_sharing") != prior_spec.get("project_draft_sharing")
+        ):
+            raise VersionImmutable("This run key already fixed its project draft sharing policy")
+        if "project_draft_sharing" not in spec and (
+            ("project_drafts" in spec) != ("project_drafts" in prior_spec)
+            or (draft_grants is not None and draft_grants != prior["inputs"].get("project_drafts"))
+        ):
             raise VersionImmutable("This run key already fixed its project drafts")
         for mode_key, mode_label in (
             ("discovery_ranking_mode", "discovery ranking mode"),

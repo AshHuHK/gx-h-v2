@@ -4,7 +4,7 @@ from functools import lru_cache
 import json
 import re
 import unicodedata
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from .. import config
 from ..artifacts import ArtifactService
@@ -1186,6 +1186,184 @@ def prewarm_for_query(conn, run_id, args=None):
             return
 
 
+def _project_hybrid_workflow_view(
+    conn,
+    run_id: str,
+    scope: str,
+    brief: dict[str, Any],
+    row: dict[str, Any],
+    recipe_def: dict[str, Any],
+    recipe_graph: dict[str, Any] | None,
+    materials: list[dict[str, Any]],
+    available_tools: set[str] | frozenset[str] | None,
+    *,
+    slice_payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Single-call read-only hybrid workflow detail projection (Phase 20B).
+
+    Strictly scoped to visible objects in this seat: never modifies v6_recipes step format,
+    never exposes module-private nodes, and never leaks revoked or unauthorized project_drafts.
+    """
+    from . import object_envelope, project_drafts, v62_reports
+
+    vis_refs = {m["artifact_ref"] for m in materials if isinstance(m, dict) and isinstance(m.get("artifact_ref"), str)}
+    tools_set = set(available_tools) if available_tools is not None else (
+        {"gx_decide_revision", "gx_instantiate_recipe", "gx_python_transform", "gx_open_module"}
+        if scope == "run" else set(brief.get("allowed_tools") or ())
+    )
+    pub_inputs = (recipe_graph or {}).get("inputs") if isinstance(recipe_graph, dict) else {}
+    if not isinstance(pub_inputs, dict):
+        pub_inputs = {}
+
+    # 1) Match visible artifacts & visible derived_transforms against recipe input slots
+    mat_by_ref = {m["artifact_ref"]: m for m in materials if isinstance(m, dict) and isinstance(m.get("artifact_ref"), str)}
+    art_meta: dict[str, dict[str, Any]] = {}
+    if vis_refs:
+        marks = ",".join("?" for _ in vis_refs)
+        for arow in conn.execute(
+            f"SELECT artifact_ref, kind, media_type, provenance_json FROM artifacts WHERE run_id=? AND artifact_ref IN ({marks})",
+            (run_id, *sorted(vis_refs)),
+        ):
+            try:
+                prov = json.loads(arow["provenance_json"]) if arow["provenance_json"] else {}
+            except Exception:
+                prov = {}
+            art_meta[arow["artifact_ref"]] = {
+                "kind": arow["kind"],
+                "media_type": str(arow["media_type"] or "").lower(),
+                "object_type": prov.get("object_type") if isinstance(prov, dict) else None,
+            }
+
+    def _slot_fits(slot_meta: dict[str, Any], cand_ot: str | None, cand_mt: str | None) -> bool:
+        s_ot = slot_meta.get("object_type")
+        if s_ot:
+            return cand_ot == s_ot
+        s_mt = str(slot_meta.get("media_type") or slot_meta.get("inferred_media_type") or "").lower()
+        if s_mt and cand_mt:
+            return cand_mt == s_mt
+        return True
+
+    slot_candidates: dict[str, list[str]] = {}
+    unsatisfied_slots: list[dict[str, Any]] = []
+    for slot_name, smeta in sorted(pub_inputs.items()):
+        if not isinstance(smeta, dict):
+            continue
+        matched = [
+            ref for ref in sorted(vis_refs)
+            if _slot_fits(smeta, (art_meta.get(ref) or {}).get("object_type") or (mat_by_ref.get(ref) or {}).get("object_type"),
+                          (art_meta.get(ref) or {}).get("media_type"))
+        ]
+        slot_candidates[slot_name] = matched[:8]
+        if not matched:
+            unsatisfied_slots.append({
+                "slot": slot_name,
+                **{k: smeta[k] for k in ("kind", "media_type", "inferred_media_type", "object_type") if smeta.get(k) is not None},
+            })
+
+    # 2) Visible derived_transform bridges + pure-wait depends_on edges from public graph
+    jobs_by_id, _, _, consumers_by_ref, _, transforms_by_ref = object_envelope._run_lineage_index(conn, run_id)
+    visible_bridges: list[dict[str, Any]] = []
+    for tref, (prod, _) in sorted(transforms_by_ref.items()):
+        if tref not in vis_refs:
+            continue
+        am = art_meta.get(tref) or {}
+        fits = [s for s, refs in slot_candidates.items() if tref in refs]
+        downstream_jobs = [
+            {"node_id": c.get("node_id"), "capability": c.get("capability"), "role": c.get("role")}
+            for c in consumers_by_ref.get(tref, ())
+            if c.get("kind") != "derived_transform" and c.get("node_id")
+        ]
+        visible_bridges.append({
+            "artifact_ref": tref,
+            "transform_id": prod.get("transform_id"),
+            **({"media_type": am["media_type"]} if am.get("media_type") else {}),
+            **({"object_type": am["object_type"]} if am.get("object_type") else {}),
+            "fits_recipe_slots": fits,
+            **({"downstream_jobs": downstream_jobs[:4]} if downstream_jobs else {}),
+        })
+
+    pure_wait_edges: list[dict[str, str]] = []
+    for st in (recipe_graph or {}).get("steps") or ():
+        if not isinstance(st, dict):
+            continue
+        data_ups = {p["step"] for p in (st.get("inputs") or ()) if isinstance(p, dict) and isinstance(p.get("step"), str)}
+        for dep in st.get("depends_on") or ():
+            if isinstance(dep, str) and dep not in data_ups:
+                pure_wait_edges.append({"step": str(st["slot"]), "waits_on": dep})
+
+    # 3) Matching authorized project_drafts (Run Lead ONLY — Module Leads never receive draft_ref!)
+    matching_drafts: list[dict[str, Any]] = []
+    if scope == "run":
+        for ds in project_drafts.live_summaries(conn, run_id, visible_refs=vis_refs):
+            d_ot = ds.get("output_object_type")
+            d_mt = str(ds.get("media_type") or "").lower() or None
+            fills = [
+                slot_name for slot_name, smeta in sorted(pub_inputs.items())
+                if isinstance(smeta, dict) and _slot_fits(smeta, d_ot, d_mt)
+            ]
+            matching_drafts.append({
+                **ds,
+                "fills_recipe_slots": fills,
+                "bridge_fit": "fills_unsatisfied_slot" if any(u["slot"] in fills for u in unsatisfied_slots) else ("fills_slot" if fills else "post_or_side_analysis"),
+            })
+
+    # 4) Public macro module handoffs (public contract + released visible reports ONLY; zero private module nodes!)
+    public_handoffs: list[dict[str, Any]] = []
+    gov = (recipe_graph or {}).get("governance_obligations") if isinstance(recipe_graph, dict) else {}
+    macro_pub = gov.get("macro") if isinstance(gov, dict) else None
+    if isinstance(macro_pub, dict) and isinstance(macro_pub.get("modules"), list):
+        released = set(v62_reports.released_report_refs(conn, run_id)) & vis_refs
+        reports_by_mod: dict[str, list[str]] = {}
+        for rrow in conn.execute(
+            "SELECT m.module_id, m.module_version, r.report_ref FROM v62_module_reports r "
+            "JOIN v62_modules m ON m.run_id=r.run_id AND m.module_instance_id=r.module_instance_id WHERE r.run_id=?",
+            (run_id,),
+        ):
+            if rrow["report_ref"] in released:
+                key = f"{rrow['module_id']}@{rrow['module_version']}"
+                reports_by_mod.setdefault(key, []).append(rrow["report_ref"])
+        for m in macro_pub["modules"]:
+            mref = f"{m['module_id']}@{m['module_version']}"
+            public_handoffs.append({
+                "slot": m["slot"],
+                "module": mref,
+                "capabilities": list(m.get("capabilities") or ()),
+                "wake_on": list(m.get("wake_on") or ()),
+                "released_report_refs": sorted(reports_by_mod.get(mref, ())),
+            })
+
+    # 5) Menu-matched concrete next actions (no guessing across multiple catalog calls)
+    next_actions: list[dict[str, Any]] = []
+    ref_str = str(row["reference"])
+    if not unsatisfied_slots and "gx_instantiate_recipe" in tools_set and slice_payload is None:
+        next_actions.append({"action": "instantiate_full_recipe", "tool": "gx_instantiate_recipe", "reference": ref_str})
+    if "gx_decide_revision" in tools_set:
+        if slice_payload is None:
+            next_actions.append({"action": "slice_and_compose", "tool": "gx_query_catalog", "reference": ref_str, "hint": "Pass slice_steps=[...] to extract add_node_templates for a subset of compute steps."})
+        else:
+            next_actions.append({"action": "submit_sliced_nodes", "tool": "gx_decide_revision", "submittable_slots": [t["slot"] for t in (slice_payload.get("add_node_templates") or ()) if t.get("submittable")]})
+    if "gx_python_transform" in tools_set and (unsatisfied_slots or matching_drafts):
+        next_actions.append({
+            "action": "bridge_with_python_transform",
+            "tool": "gx_python_transform",
+            **({"draft_refs": [d["draft_id"] for d in matching_drafts[:4]]} if matching_drafts else {}),
+            **({"target_slots": [u["slot"] for u in unsatisfied_slots]} if unsatisfied_slots else {}),
+        })
+    if public_handoffs and "gx_open_module" in tools_set:
+        next_actions.append({"action": "delegate_public_module", "tool": "gx_open_module", "modules": [h["module"] for h in public_handoffs]})
+
+    return {
+        "slot_candidates": slot_candidates,
+        "unsatisfied_input_slots": unsatisfied_slots,
+        **({"promoted_inputs": slice_payload["promoted_inputs"]} if isinstance(slice_payload, dict) and slice_payload.get("promoted_inputs") else {}),
+        "visible_transform_bridges": visible_bridges,
+        **({"pure_wait_edges": pure_wait_edges} if pure_wait_edges else {}),
+        **({"matching_project_drafts": matching_drafts} if matching_drafts else {}),
+        **({"public_module_handoffs": public_handoffs} if public_handoffs else {}),
+        "next_actions": next_actions,
+    }
+
+
 def _detail_dispatch_preview(conn, run_id, scope, row, version_facts, *, scope_info=None):
     """Read-only advisory preview of how bare-name vs explicit-pin dispatch resolves in this caller's scope.
 
@@ -2011,9 +2189,17 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             vis_keys = recipe_views.visible_recipe_keys(base_rows, recipe_defs)
             can_decide = ("gx_decide_revision" in available_tools if available_tools is not None
                           else (scope == "run" or "gx_decide_revision" in (brief.get("allowed_tools") or ())))
-            return {**revision, **recipe_views.slice_recipe(
+            sliced = recipe_views.slice_recipe(
                 recipe_defs[rkey], row["digest"], args["slice_steps"], reference=row["reference"], base_rows=base_rows,
-                visible_keys=vis_keys, named_inputs=harness_policy.named_method_inputs(inputs), can_decide=can_decide)}
+                visible_keys=vis_keys, named_inputs=harness_policy.named_method_inputs(inputs), can_decide=can_decide)
+            slice_graph = recipe_views.project_recipe_graph(
+                recipe_defs[rkey], row["digest"], reference=row["reference"], base_rows=base_rows, visible_keys=vis_keys
+            )
+            hybrid = _project_hybrid_workflow_view(
+                conn, run_id, scope, brief, row, recipe_defs[rkey], slice_graph, materials, available_tools,
+                slice_payload=sliced,
+            ) if current else None
+            return {**revision, **sliced, **({"hybrid_workflow_view": hybrid} if hybrid is not None else {})}
         if row["kind"] == "module":
             spec = v62_catalog.resolve(conn, run_id, row["module_id"], row["version"], allow_static=True)
             if scope != "run":
@@ -2158,6 +2344,14 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             slot_ots = [*(row.get("input_object_types") or {}).values(), row.get("grouped_item_object_type"),
                         *((spec.get("output_object_types") or {}).values() if isinstance(spec, dict) else ())]
             pack_sigs = _pt.pack_signatures_for_namespaces({ot.split(".", 1)[0] for ot in slot_ots if isinstance(ot, str) and "." in ot})
+        hybrid_view = (
+            _project_hybrid_workflow_view(
+                conn, run_id, scope, brief, row, recipe_defs[(row["reference"], row["digest"])],
+                recipe_graph, materials, available_tools,
+            )
+            if current and row["kind"] == "recipe" and recipe_graph is not None and (row["reference"], row["digest"]) in recipe_defs
+            else None
+        )
         return {**revision, **facts_view, **extra_meta, **version_facts,
                 "kind": row["kind"], "reference": row["reference"], "spec": spec, "status": row["status"],
                 "execution_granted": row.get("execution_granted", row["status"] == "available"), "provider": row.get("provider"),
@@ -2167,6 +2361,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 **({"dispatch_example": dispatch_example} if dispatch_example is not None else {}),
                 **({"dispatch_preview": dispatch_preview} if dispatch_preview is not None else {}),
                 **({"recipe_graph": recipe_graph} if recipe_graph is not None else {}),
+                **({"hybrid_workflow_view": hybrid_view} if hybrid_view is not None else {}),
                 **({"rsi_hints": rsi_hints} if rsi_hints else {}),
                 **({"domain_pack_signatures": pack_sigs} if pack_sigs else {}),
                 **({"execution_health": observations.get(row["reference"], {"status": "unobserved"})}

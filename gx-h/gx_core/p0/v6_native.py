@@ -673,7 +673,7 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
                         " Default gx_read_artifact(ref) (omit offset) returns full JSON in 1 call (<=24 KB) and confirms full-body delivery. "
                         "JSON artifacts only: view='index' (opt. json_pointer, offset=next_offset) returns {entries,truncated,next_offset}; "
                         "json_pointer (RFC 6901, e.g. '/nodes/0') returns {schema,value,fragment_sha256,...} (read .value; missing paths return nearest parent index; empty json_pointer reads normally); "
-                        "large module_report_bundle: json_pointer='/researcher_statement' reads author reasoning in 1 call (interpretation only, not full-body receipt), endpoint_offset=0 reads verified numbers, follow next_offset only when full raw bytes are needed; "
+                        "large module_report_bundle: json_pointer='/researcher_statement' targets author reasoning (interpretation only, not full-body receipt; falls back to index if >24 KB), endpoint_offset=0 reads verified numbers, follow next_offset only when full raw bytes are needed; "
                         "for non-JSON files omit view/json_pointer and use offset=0 (or for >24 KB byte paging).")
     if brief and v62_native.module_scope(brief):
         decision = _legacy_goal_tools()[0]
@@ -1106,14 +1106,31 @@ def slim_delivery_brief(delivery):
     return {**delivery, "claims": slimmed}
 
 
-def authorized_readable_entries(conn, row, *, limit=None):
-    """Return authorized, non-private-branch, non-proof-only readable (artifact_ref, meta) entries for row."""
-    run_id = row["run_id"]
-    task_id = row["task_id"]
+def _row_get(row, key, default=None):
+    if isinstance(row, dict):
+        return row.get(key, default)
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+
+
+def authorized_readable_entries(conn, row, *, run_id=None, limit=None, require_artifact_row=False):
+    """Return authorized, non-private-branch, non-proof-only readable (artifact_ref, meta) entries for row.
+
+    Explicitly accepts ``run_id`` (falling back to ``_row_get(row, 'run_id')``) and tolerates minimal binding
+    dicts lacking ``task_id`` (failing closed on any ``pi_private_branch`` row when ``task_id`` is absent).
+    When ``require_artifact_row=True`` (used by ``Roots._authorized_refs_for_binding``), orphan refs without
+    an ``artifacts`` table row are strictly excluded via INNER JOIN.
+    """
+    eff_run_id = run_id if run_id is not None else _row_get(row, "run_id")
+    task_id = _row_get(row, "task_id")
     has_artifacts = bool(
         conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifacts'").fetchone()
     )
     if not has_artifacts:
+        if require_artifact_row:
+            return []
         rows = conn.execute(
             "SELECT artifact_ref FROM p0_root_artifact_reads WHERE root_key=? ORDER BY rowid DESC",
             (row["root_key"],),
@@ -1129,22 +1146,23 @@ def authorized_readable_entries(conn, row, *, limit=None):
             if limit is not None and len(out) >= limit:
                 break
         return out
+    join_kw = "JOIN" if require_artifact_row else "LEFT JOIN"
     sql = (
         "SELECT r.artifact_ref, a.run_id AS art_run_id, a.kind, a.media_type, a.rel_path, a.bytes, "
         "json_extract(a.provenance_json,'$.pi_private_branch') AS private_branch "
-        "FROM p0_root_artifact_reads r LEFT JOIN artifacts a USING(artifact_ref) "
+        f"FROM p0_root_artifact_reads r {join_kw} artifacts a USING(artifact_ref) "
         "WHERE r.root_key=? ORDER BY r.rowid DESC"
     )
     rows = conn.execute(sql, (row["root_key"],)).fetchall()
     proof_only = set()
-    if conn.execute(
+    if eff_run_id is not None and conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_sci_verification_receipts'"
     ).fetchone():
         proof_only = {
             r[0]
             for r in conn.execute(
                 "SELECT receipt_artifact_ref FROM p0_sci_verification_receipts WHERE run_id=? AND receipt_artifact_ref IS NOT NULL",
-                (run_id,),
+                (eff_run_id,),
             ).fetchall()
         }
     out = []
@@ -1154,16 +1172,19 @@ def authorized_readable_entries(conn, row, *, limit=None):
         if not ref or ref in seen or ref in proof_only:
             continue
         art_run = r["art_run_id"]
-        if art_run is not None and art_run != run_id:
+        if eff_run_id is not None and art_run is not None and art_run != eff_run_id:
             continue
         private = r["private_branch"]
-        if private and not conn.execute(
-            """SELECT 1 FROM v6_decision_tasks d
-               LEFT JOIN v62_modules m USING(run_id,scope) WHERE d.run_id=? AND d.task_id=?
-               AND (d.scope='branch:' || ? OR m.branch_id=?)""",
-            (run_id, task_id, private, private),
-        ).fetchone():
-            continue
+        if private:
+            if not eff_run_id or not task_id:
+                continue
+            if not conn.execute(
+                """SELECT 1 FROM v6_decision_tasks d
+                   LEFT JOIN v62_modules m USING(run_id,scope) WHERE d.run_id=? AND d.task_id=?
+                   AND (d.scope='branch:' || ? OR m.branch_id=?)""",
+                (eff_run_id, task_id, private, private),
+            ).fetchone():
+                continue
         seen.add(ref)
         meta = (
             {
@@ -1181,16 +1202,28 @@ def authorized_readable_entries(conn, row, *, limit=None):
     return out
 
 
-def _read_handle_hint(meta, *, read_v2=False, allow_compact_endpoints=True):
+def _read_handle_hint(meta, *, read_v2=False, allow_compact_endpoints=True, report_guide=None):
     from .v6_goal import _is_json_artifact
     if not isinstance(meta, dict):
         return "bytes"
     kind = meta.get("kind") or ""
     size = meta.get("bytes")
     budget = contracts.response_limits()["max_response_bytes"]
-    if kind == "module_report_bundle" and read_v2 and (size is None or size > budget):
-        ep = "endpoint_offset=0+endpoint_view=compact" if allow_compact_endpoints else "endpoint_offset=0"
-        return f"json_pointer:/researcher_statement|{ep}|bytes"
+    if kind == "module_report_bundle" and (size is None or size > budget):
+        if isinstance(report_guide, dict) and report_guide:
+            parts = []
+            if isinstance(report_guide.get("author_reasoning"), dict) and report_guide["author_reasoning"].get("json_pointer"):
+                parts.append(f"json_pointer:{report_guide['author_reasoning']['json_pointer']}")
+            if isinstance(report_guide.get("verified_readings"), dict) and "endpoint_offset" in report_guide["verified_readings"]:
+                ep = (
+                    "endpoint_offset=0+endpoint_view=compact"
+                    if (allow_compact_endpoints and report_guide["verified_readings"].get("endpoint_view") == "compact")
+                    else "endpoint_offset=0"
+                )
+                parts.append(ep)
+            parts.append("bytes")
+            return "|".join(parts)
+        return "json_index|json_pointer|bytes" if read_v2 else "bytes"
     if _is_json_artifact(meta):
         if size is not None and size <= budget:
             return "json"
@@ -1203,8 +1236,12 @@ def current_context(conn, row, *, topic_page=None, reader_id=None, include_opera
     scope = packet.get("scope", "run")
     is_topic_query = bool(topic_page)
     has_folded_ops = "folded_read_operations" in packet or "folded_prior_operations" in packet
-    expand_ops = has_folded_ops and (
-        bool(include_operations) or (not is_topic_query and not harness_policy.enabled(packet))
+    legacy_expand_hint = any(
+        isinstance(packet.get(k), dict) and packet[k].get("full_history_via") == "gx_task_context"
+        for k in ("folded_read_operations", "folded_prior_operations")
+    )
+    expand_ops = has_folded_ops and not is_topic_query and (
+        bool(include_operations) or not harness_policy.enabled(packet) or legacy_expand_hint
     )
     if expand_ops:
         ctx_row = conn.execute(
@@ -1383,9 +1420,26 @@ def current_context(conn, row, *, topic_page=None, reader_id=None, include_opera
                             **({"total_bytes": total_b} if total_b is not None else {}),
                         })
         readable_handles = []
-        if harness_policy.enabled(packet):
+        can_read_tool = True
+        raw_tool_names = _row_get(row, "tool_names_json")
+        if isinstance(raw_tool_names, str) and raw_tool_names.strip():
+            try:
+                parsed_tools = json.loads(raw_tool_names)
+                if isinstance(parsed_tools, list) and parsed_tools and "gx_read_artifact" not in parsed_tools:
+                    can_read_tool = False
+            except ValueError:
+                pass
+        allowed_packet_tools = packet.get("allowed_tools")
+        if isinstance(allowed_packet_tools, list) and allowed_packet_tools and "gx_read_artifact" not in allowed_packet_tools:
+            can_read_tool = False
+        if harness_policy.enabled(packet) and can_read_tool:
             read_v2 = packet.get("read_view_version") == "2"
             partial_by_ref = {item["ref"]: item for item in partial_derived}
+            guides_by_ref = {}
+            for group_key in ("module_report_index", "module_reports"):
+                for rep in out.get(group_key) or ():
+                    if isinstance(rep, dict) and isinstance(rep.get("report_ref"), str) and isinstance(rep.get("read_guide"), dict):
+                        guides_by_ref[rep["report_ref"]] = rep["read_guide"]
             # Prioritize unread reports / newly arrived outputs / partial derived items first.
             priority_refs = []
             for p_item in partial_derived:
@@ -1405,7 +1459,12 @@ def current_context(conn, row, *, topic_page=None, reader_id=None, include_opera
                 handle = {
                     "ref": href,
                     **({"kind": meta["kind"]} if meta.get("kind") else {}),
-                    "read_with": _read_handle_hint(meta, read_v2=read_v2, allow_compact_endpoints=not is_child_reader),
+                    "read_with": _read_handle_hint(
+                        meta,
+                        read_v2=read_v2,
+                        allow_compact_endpoints=not is_child_reader,
+                        report_guide=guides_by_ref.get(href),
+                    ),
                 }
                 if href in partial_by_ref:
                     handle["next_offset"] = partial_by_ref[href]["next_offset"]

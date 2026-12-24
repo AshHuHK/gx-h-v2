@@ -3196,24 +3196,25 @@ class Roots:
                 patched["decision_delta"] = v62_rounds.filter_decision_delta_for_tools(
                     answer["decision_delta"], child_tools
                 )
-            if isinstance(answer.get("module_reports"), list):
-                cleaned_reports = []
-                reports_changed = False
-                for rep in answer["module_reports"]:
-                    if (
-                        isinstance(rep, dict)
-                        and isinstance(rep.get("read_guide"), dict)
-                        and isinstance(rep["read_guide"].get("verified_readings"), dict)
-                        and "endpoint_view" in rep["read_guide"]["verified_readings"]
-                    ):
-                        vr = {k: v for k, v in rep["read_guide"]["verified_readings"].items() if k != "endpoint_view"}
-                        cleaned_reports.append({**rep, "read_guide": {**rep["read_guide"], "verified_readings": vr}})
-                        reports_changed = True
-                    else:
-                        cleaned_reports.append(rep)
-                if reports_changed:
-                    patched = dict(answer) if patched is None else patched
-                    patched["module_reports"] = cleaned_reports
+            for group_key in ("module_reports", "module_report_index"):
+                if isinstance(answer.get(group_key), list):
+                    cleaned_reports = []
+                    reports_changed = False
+                    for rep in answer[group_key]:
+                        if (
+                            isinstance(rep, dict)
+                            and isinstance(rep.get("read_guide"), dict)
+                            and isinstance(rep["read_guide"].get("verified_readings"), dict)
+                            and "endpoint_view" in rep["read_guide"]["verified_readings"]
+                        ):
+                            vr = {k: v for k, v in rep["read_guide"]["verified_readings"].items() if k != "endpoint_view"}
+                            cleaned_reports.append({**rep, "read_guide": {**rep["read_guide"], "verified_readings": vr}})
+                            reports_changed = True
+                        else:
+                            cleaned_reports.append(rep)
+                    if reports_changed:
+                        patched = dict(answer) if patched is None else patched
+                        patched[group_key] = cleaned_reports
             if patched is not None:
                 answer = patched
         self._record_child_tool_read(tid, turn, call_id, "gx_task_context", parent)
@@ -3545,7 +3546,16 @@ class Roots:
         )
 
     def _authorized_refs_for_binding(self, binding, *, limit=12):
-        return [ref for ref, _ in v6_native.authorized_readable_entries(self.conn, binding, limit=limit)]
+        return [
+            ref
+            for ref, _ in v6_native.authorized_readable_entries(
+                self.conn,
+                binding,
+                run_id=self.run_id,
+                limit=limit,
+                require_artifact_row=True,
+            )
+        ]
 
     def _artifact_access(self, binding, ref, *, metadata=False):
         columns = "media_type,rel_path,kind,bytes,sha256" if metadata else "media_type,rel_path,kind"

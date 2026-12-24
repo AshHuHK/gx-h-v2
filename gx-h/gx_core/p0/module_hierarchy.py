@@ -583,9 +583,9 @@ def project_continuity_readability(
 
     if has_historical_only:
         out["readability_note"] = (
-            "decision_ref and historical_evidence_refs are archival provenance only (not readable via "
-            "gx_read_artifact in this task); call gx_read_artifact only on refs in authorized_read_hints "
-            "or authorized_read_locators."
+            "decision_ref and historical_evidence_refs are archival provenance only and do not grant "
+            "read access. authorized_read_hints and authorized_read_locators list only a subset of "
+            "readable refs; other authorized originals in this task remain readable via gx_read_artifact as needed."
         )
     else:
         out.pop("readability_note", None)

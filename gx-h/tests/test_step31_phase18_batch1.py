@@ -141,6 +141,23 @@ class TestStep31Phase18Batch1(unittest.TestCase):
         with self.assertRaises(SchemaInvalid):
             stub._child_task_context("mod-sub-1", "turn-1", "call-3", {"bad": 1}, None, mod_row, "oauth", set())
 
+        # 7) Pre-Phase18 folded brief (full_history_via='gx_task_context') still auto-expands on {} for safe in-flight resume,
+        #    while topic_page never expands folded operations even if include_operations=True is passed.
+        pre_p18_pkt = {
+            **folded_pkt,
+            "folded_prior_operations": {
+                **folded_pkt["folded_prior_operations"],
+                "full_history_via": "gx_task_context",
+            },
+        }
+        pre_p18_row = {**mod_row, "brief": v6_native.PREFIX + json.dumps(pre_p18_pkt)}
+        pre_p18_ctx = v6_native.current_context(conn, pre_p18_row)
+        self.assertEqual(pre_p18_ctx["operations"], orig_ops)
+        self.assertNotIn("folded_prior_operations", pre_p18_ctx)
+        topic_ctx = v6_native.current_context(conn, mod_row, topic_page={"refresh_topics": True}, include_operations=True)
+        self.assertIn("folded_prior_operations", topic_ctx)
+        self.assertEqual(len(topic_ctx["operations"]), 2)
+
         # 5) Legacy (non-harness_policy) packet still rejects args & auto-hydrates on default call
         legacy_pkt = {k: v for k, v in folded_pkt.items() if k != "harness_policy"}
         with self.assertRaises(SchemaInvalid):
@@ -248,6 +265,10 @@ class TestStep31Phase18Batch1(unittest.TestCase):
         self.assertEqual(cc_proj["decision_rationale_and_evidence"]["historical_evidence_refs"], [hist_art, receipt_art])
         self.assertEqual([h["ref"] for h in cc_proj["authorized_read_hints"]], [readable_mat])
         self.assertIn("readability_note", cc_proj)
+        # Architect BLOCK & Codex P2 #2 guard: readability_note MUST NOT restrict reading to partial hint subsets
+        self.assertNotIn("only on refs", cc_proj["readability_note"])
+        self.assertIn("subset", cc_proj["readability_note"])
+        self.assertIn("remain readable", cc_proj["readability_note"])
 
         # 3) artifact_not_authorized refusal available_refs uses the same unified helper (never exposes receipt_art or priv_art)
         with self.assertRaises(ScopeDenied) as exc:
@@ -257,6 +278,35 @@ class TestStep31Phase18Batch1(unittest.TestCase):
         self.assertNotIn(receipt_art, avail)
         self.assertNotIn(priv_art, avail)
         self.assertNotIn(hist_art, avail)
+
+        # 4) Claude BLOCK regression: minimal binding dict lacking run_id/task_id (e.g. grid_brief) MUST return
+        #    structured ScopeDenied with available_refs (never KeyError!), AND orphan refs without an artifacts row
+        #    MUST be excluded by _authorized_refs_for_binding (require_artifact_row=True).
+        minimal_binding = {"root_key": lead_row["root_key"]}
+        with self.assertRaises(ScopeDenied) as min_exc:
+            study.roots._artifact_access(minimal_binding, hist_art, metadata=True)
+        min_avail = min_exc.exception.details.get("available_refs") or []
+        self.assertIn(readable_mat, min_avail)
+        self.assertNotIn(priv_art, min_avail)
+        self.assertNotIn(receipt_art, min_avail)
+
+        # Isolated orphan check (no artifacts row) under require_artifact_row=True
+        import sqlite3 as _sq
+        mem = _sq.connect(":memory:")
+        mem.row_factory = _sq.Row
+        mem.execute("CREATE TABLE p0_root_artifact_reads(root_key TEXT, artifact_ref TEXT)")
+        mem.execute("CREATE TABLE artifacts(artifact_ref TEXT, run_id TEXT, kind TEXT, media_type TEXT, rel_path TEXT, bytes INT, provenance_json TEXT)")
+        mem.execute("INSERT INTO artifacts VALUES('gxa_real','r1','job_output','application/json','a.json',10,'{}')")
+        mem.execute("INSERT INTO p0_root_artifact_reads VALUES('rk1','gxa_real')")
+        mem.execute("INSERT INTO p0_root_artifact_reads VALUES('rk1','gxa_orphan_missing')")
+        strict_refs = [r for r, _ in v6_native.authorized_readable_entries(mem, {"root_key": "rk1"}, run_id="r1", require_artifact_row=True)]
+        self.assertEqual(strict_refs, ["gxa_real"])
+        mem.close()
+
+        # 5) Codex P2 #2: when root tool menu lacks gx_read_artifact, current_context MUST NOT emit readable_handles
+        no_read_row = {**lead_row, "tool_names_json": json.dumps(["gx_task_context", "gx_submit_module_report"])}
+        no_read_ctx = v6_native.current_context(conn, no_read_row)
+        self.assertNotIn("readable_handles", no_read_ctx["authorized_read_locators"])
 
     def test_03_module_report_read_guide_subagent_strip_and_full_body_redline(self):
         bundle_v623 = {
@@ -317,12 +367,13 @@ class TestStep31Phase18Batch1(unittest.TestCase):
         self.assertTrue(preview.get("truncated"))
         self.assertIn("read_guide", preview)
 
-        # 4) Subagent _child_task_context strips root-only endpoint_view='compact' from read_guide
+        # 4) Subagent _child_task_context strips root-only endpoint_view='compact' from BOTH module_reports AND module_report_index
         study = w2._open_wave25_study(self)
         conn, rid = study.conn, study.run_id
         lead_row = dict(conn.execute("SELECT * FROM p0_roots WHERE task_id=?", (study.lead.task_id,)).fetchone())
         pkt = v6_native.brief(lead_row)
         pkt["module_reports"] = [{"report_ref": "gxa_rep_1", "status": "COMPLETE", "read_guide": guide_v2}]
+        pkt["module_report_index"] = [{"report_ref": "gxa_rep_idx_only", "status": "COMPLETE", "read_guide": guide_v2}]
         patched_lead = {**lead_row, "brief": v6_native.PREFIX + json.dumps(pkt)}
         stub = object.__new__(roots.Roots)
         stub.conn = conn
@@ -336,6 +387,29 @@ class TestStep31Phase18Batch1(unittest.TestCase):
             {"endpoint_offset": 0},
         )
         self.assertNotIn("endpoint_view", child_ctx["module_reports"][0]["read_guide"]["verified_readings"])
+        self.assertEqual(
+            child_ctx["module_report_index"][0]["read_guide"]["verified_readings"],
+            {"endpoint_offset": 0},
+        )
+        self.assertNotIn("endpoint_view", child_ctx["module_report_index"][0]["read_guide"]["verified_readings"])
+
+        # Codex P2 #1: report_handle_hint derives from actual report_guide (GX-authored / 0-metric report never told endpoint_offset)
+        no_metrics_guide = v62_reports.report_read_guide({**bundle_v623, "verified_metrics": []}, read_v2=True)
+        self.assertNotIn("verified_readings", no_metrics_guide)
+        hint_no_m = v6_native._read_handle_hint(
+            {"kind": "module_report_bundle", "media_type": "application/json", "bytes": 45000},
+            read_v2=True,
+            allow_compact_endpoints=True,
+            report_guide=no_metrics_guide,
+        )
+        self.assertEqual(hint_no_m, "json_pointer:/researcher_statement|bytes")
+        hint_gx = v6_native._read_handle_hint(
+            {"kind": "module_report_bundle", "media_type": "application/json", "bytes": 45000},
+            read_v2=True,
+            allow_compact_endpoints=True,
+            report_guide=v62_reports.report_read_guide({**bundle_v623, "author": {"kind": "GX"}, "verified_metrics": []}, read_v2=True),
+        )
+        self.assertEqual(hint_gx, "json_index|json_pointer|bytes")
 
         # 5) RED-LINE GUARD: reading /researcher_statement via json_pointer NEVER establishes full-body coverage!
         arts = ArtifactService(conn)

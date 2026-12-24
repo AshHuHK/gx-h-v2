@@ -1542,7 +1542,7 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                 conn,
                 rid,
                 brief["continuity_context"],
-                authorized_refs=set(brief["evidence_refs"]),
+                authorized_refs={r for r in brief["evidence_refs"] if isinstance(r, str) and ids.kind_of(r) == "artifact"},
             )
     if harness_policy.enabled(brief):
         from . import research_closeout

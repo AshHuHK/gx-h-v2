@@ -249,7 +249,10 @@ def tool_spec(*, allow_reuse=False, allow_draft_ref=False) -> dict[str, Any]:
         spec["inputSchema"]["required"].remove("code")
         spec["inputSchema"]["properties"]["reuse_code_from"] = {
             "type": "string", "minLength": 1,
-            "description": "Prior accepted Lead output ref in analysis_methods. Bind new inputs in the same order.",
+            "description": (
+                "Prior accepted Lead output ref in analysis_methods. That ref is also readable via gx_read_artifact "
+                "if inputs are unchanged; use reuse_code_from to re-run the script on new inputs in the same order."
+            ),
         }
     if allow_draft_ref:
         spec["inputSchema"]["required"] = [r for r in spec["inputSchema"]["required"] if r != "code"]

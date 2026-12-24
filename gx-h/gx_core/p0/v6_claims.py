@@ -435,6 +435,50 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
                 check_note = {'requested_grade': req_grade, 'status': 'UNVERIFIED_DRAFT_ANNOTATION', 'reason': str(exc)}
             else:
                 explain(exc, 'claim_grade', 'evidence_check')
+                if (v621_policy.enabled(conn, run_id) and harness_policy.named_method_inputs(brief)
+                        and isinstance(exc, SchemaInvalid)):
+                    src_refs = [s['artifact_ref'] for s in sources]
+                    try:
+                        claim_feedback.require_sources(conn, run_id, src_refs, thread_id)
+                        from . import v621_metrics
+                        grade_text = {k: payload[k] for k in ('statement', 'scope', 'criteria', 'limitations', 'rationale')}
+                        prev_ref = payload.get('previous_claim_ref')
+                        if prev_ref and prev_ref in visible:
+                            prev_doc = read_revision(conn, run_id, prev_ref)
+                            if isinstance(prev_doc, dict) and (task['scope'] == 'run' or prev_doc.get('decision_scope') == task['scope']):
+                                if prev_doc.get('scope') == grade_text['scope']:
+                                    del grade_text['scope']
+                                if prev_doc.get('criteria') == grade_text['criteria'] and not payload.get('prediction'):
+                                    del grade_text['criteria']
+                        grade_trusted = {}
+                        for fact in sources:
+                            if payload['scope'] in fact.get('output_provenance', {}).get('applicability_scopes', ()):
+                                grade_trusted['scope'] = payload['scope']
+                            if (fact.get('source_class') == 'reviewed_source_evidence' and fact.get('claim') == payload['statement']
+                                    and v62_maturity.qualified_ground(fact, payload, require_acquisition=True)):
+                                grade_trusted.update(statement=fact['claim'], scope=fact['applicability'])
+                        v621_metrics.render_fields(
+                            conn, run_id, src_refs, grade_text,
+                            allowed_context=grade_trusted,
+                            prediction=payload.get('prediction'),
+                            structure_notes=v621_policy.live_science(conn, run_id),
+                            qualitative_statement=payload['level'] in ('open', 'insufficient') and not (
+                                payload.get('prediction') or payload.get('previous_claim_ref')),
+                            batch_feedback=True,
+                        )
+                    except ScopeDenied:
+                        pass
+                    except SchemaInvalid as render_exc:
+                        rcorr = getattr(render_exc, 'claim_correction', None)
+                        gcorr = getattr(exc, 'claim_correction', None)
+                        if rcorr is not None and gcorr is not None:
+                            r_issues = list(rcorr.context.get('issues') or ())
+                            if not r_issues:
+                                r_issues = [dict(field=rcorr.field, reason=rcorr.reason)]
+                            gcorr.context['issues'] = [dict(field='evidence_check', reason='claim_grade'), *r_issues]
+                            if 'available_metrics' in rcorr.context:
+                                gcorr.context['available_metrics'] = rcorr.context['available_metrics']
+                            claim_feedback.attach_received_metrics(conn, binding, src_refs, gcorr)
                 raise
     enriched = v62_maturity.enrolled(conn, run_id)
     pins = method_pin = scope_feedback = None
@@ -516,6 +560,10 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
                     and not any(v62_maturity.qualified_ground(s, payload, require_acquisition=True) for s in sources)
                     and not (current_policy and _exploratory_analysis_ground(sources, payload['scope'], registered=registered))):
                 issues.append(dict(field='level', reason='claim_ground'))
+            if correction is not None and harness_policy.named_method_inputs(brief):
+                claim_feedback.attach_received_metrics(
+                    conn, binding, [f['artifact_ref'] for f in sources], correction
+                )
             raise
     verified = list(selected.values()) if current_policy else []
     qualitative_notes = (

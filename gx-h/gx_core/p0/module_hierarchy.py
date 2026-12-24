@@ -481,6 +481,7 @@ def project_continuity_readability(
     *,
     authorized_refs: set[str] | frozenset[str] | None = None,
     proof_only_refs: set[str] | frozenset[str] | None = None,
+    can_read_artifacts: bool = True,
 ) -> dict[str, Any]:
     """Pure presentation projection separating archival historical citations from currently readable refs.
 
@@ -570,8 +571,10 @@ def project_continuity_readability(
             has_historical_only = True
         out["decision_rationale_and_evidence"] = _partition_ev(latest)
 
-    # Filter authorized_read_hints strictly to refs readable right now (never proof-only or out-of-scope).
-    if isinstance(out.get("authorized_read_hints"), list):
+    # Filter authorized_read_hints strictly to refs readable right now (never proof-only, out-of-scope, or when tool absent).
+    if not can_read_artifacts:
+        out.pop("authorized_read_hints", None)
+    elif isinstance(out.get("authorized_read_hints"), list):
         filtered_hints = [
             h for h in out["authorized_read_hints"]
             if isinstance(h, dict) and isinstance(h.get("ref"), str) and h["ref"] in readable_set
@@ -586,6 +589,8 @@ def project_continuity_readability(
             "decision_ref and historical_evidence_refs are archival provenance only and do not grant "
             "read access. authorized_read_hints and authorized_read_locators list only a subset of "
             "readable refs; other authorized originals in this task remain readable via gx_read_artifact as needed."
+            if can_read_artifacts
+            else "decision_ref and historical_evidence_refs are archival provenance only and do not grant read access."
         )
     else:
         out.pop("readability_note", None)

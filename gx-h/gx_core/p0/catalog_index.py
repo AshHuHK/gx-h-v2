@@ -1974,7 +1974,15 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
     if reference := args.get("reference"):
         matches = [r for r in rows if r["reference"] == reference or r.get("proposal_ref") == reference]
         if not matches:
-            raise ScopeDenied("Catalogue reference is unavailable within this scope")
+            raise ScopeDenied(
+                "Catalogue reference is unavailable within this scope",
+                details={
+                    "reason": "catalog_reference_unavailable",
+                    "field": "reference",
+                    "suggested_tool": "gx_query_catalog",
+                    "recovery_hint": "Call gx_query_catalog without reference (e.g. kind or query) to list entries available in this scope.",
+                },
+            )
         if len(matches) > 1:
             message = "Multiple catalogue entries match; specify the kind and exact provider"
             if any(r.get("proposal_ref") for r in matches):

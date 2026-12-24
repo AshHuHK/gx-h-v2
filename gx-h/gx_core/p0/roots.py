@@ -2919,6 +2919,7 @@ class Roots:
                 "delegatable_capabilities",
                 "summary_location",
                 "suggested_tool",
+                "recovery_hint",
                 "options",
                 "choices",
                 "missing_fields",

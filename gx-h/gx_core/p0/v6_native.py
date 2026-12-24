@@ -1146,6 +1146,8 @@ def authorized_readable_entries(conn, row, *, run_id=None, limit=None, require_a
             if limit is not None and len(out) >= limit:
                 break
         return out
+    if require_artifact_row and eff_run_id is None:
+        return []
     join_kw = "JOIN" if require_artifact_row else "LEFT JOIN"
     sql = (
         "SELECT r.artifact_ref, a.run_id AS art_run_id, a.kind, a.media_type, a.rel_path, a.bytes, "
@@ -1155,16 +1157,24 @@ def authorized_readable_entries(conn, row, *, run_id=None, limit=None, require_a
     )
     rows = conn.execute(sql, (row["root_key"],)).fetchall()
     proof_only = set()
-    if eff_run_id is not None and conn.execute(
+    if conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_sci_verification_receipts'"
     ).fetchone():
-        proof_only = {
-            r[0]
-            for r in conn.execute(
-                "SELECT receipt_artifact_ref FROM p0_sci_verification_receipts WHERE run_id=? AND receipt_artifact_ref IS NOT NULL",
-                (eff_run_id,),
-            ).fetchall()
-        }
+        if eff_run_id is not None:
+            proof_only = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT receipt_artifact_ref FROM p0_sci_verification_receipts WHERE run_id=? AND receipt_artifact_ref IS NOT NULL",
+                    (eff_run_id,),
+                ).fetchall()
+            }
+        else:
+            proof_only = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT receipt_artifact_ref FROM p0_sci_verification_receipts WHERE receipt_artifact_ref IS NOT NULL"
+                ).fetchall()
+            }
     out = []
     seen = set()
     for r in rows:
@@ -1172,7 +1182,7 @@ def authorized_readable_entries(conn, row, *, run_id=None, limit=None, require_a
         if not ref or ref in seen or ref in proof_only:
             continue
         art_run = r["art_run_id"]
-        if eff_run_id is not None and art_run is not None and art_run != eff_run_id:
+        if art_run is not None and (eff_run_id is None or art_run != eff_run_id):
             continue
         private = r["private_branch"]
         if private:
@@ -1359,6 +1369,18 @@ def current_context(conn, row, *, topic_page=None, reader_id=None, include_opera
             out["claims"] = slim_delivery_claims(out["claims"])
         effective_reader = reader_id or row["thread_id"]
         is_child_reader = bool(reader_id and reader_id != row["thread_id"])
+        can_read_tool = True
+        raw_tool_names = _row_get(row, "tool_names_json")
+        if isinstance(raw_tool_names, str) and raw_tool_names.strip():
+            try:
+                parsed_tools = json.loads(raw_tool_names)
+                if isinstance(parsed_tools, list) and parsed_tools and "gx_read_artifact" not in parsed_tools:
+                    can_read_tool = False
+            except ValueError:
+                pass
+        allowed_packet_tools = packet.get("allowed_tools")
+        if isinstance(allowed_packet_tools, list) and allowed_packet_tools and "gx_read_artifact" not in allowed_packet_tools:
+            can_read_tool = False
         auth_entries = authorized_readable_entries(conn, row)
         auth_refs = [ref for ref, _ in auth_entries]
         auth_meta = {ref: meta for ref, meta in auth_entries}
@@ -1370,6 +1392,7 @@ def current_context(conn, row, *, topic_page=None, reader_id=None, include_opera
                 row["run_id"],
                 out["continuity_context"],
                 authorized_refs=auth_ref_set,
+                can_read_artifacts=can_read_tool,
             )
         read_set = {r[0] for r in conn.execute(
             "SELECT DISTINCT subject_id FROM events WHERE run_id=? AND kind='gx.evidence.delivered' "
@@ -1420,18 +1443,7 @@ def current_context(conn, row, *, topic_page=None, reader_id=None, include_opera
                             **({"total_bytes": total_b} if total_b is not None else {}),
                         })
         readable_handles = []
-        can_read_tool = True
-        raw_tool_names = _row_get(row, "tool_names_json")
-        if isinstance(raw_tool_names, str) and raw_tool_names.strip():
-            try:
-                parsed_tools = json.loads(raw_tool_names)
-                if isinstance(parsed_tools, list) and parsed_tools and "gx_read_artifact" not in parsed_tools:
-                    can_read_tool = False
-            except ValueError:
-                pass
-        allowed_packet_tools = packet.get("allowed_tools")
-        if isinstance(allowed_packet_tools, list) and allowed_packet_tools and "gx_read_artifact" not in allowed_packet_tools:
-            can_read_tool = False
+        reusable_analysis_outputs = []
         if harness_policy.enabled(packet) and can_read_tool:
             read_v2 = packet.get("read_view_version") == "2"
             partial_by_ref = {item["ref"]: item for item in partial_derived}
@@ -1440,6 +1452,19 @@ def current_context(conn, row, *, topic_page=None, reader_id=None, include_opera
                 for rep in out.get(group_key) or ():
                     if isinstance(rep, dict) and isinstance(rep.get("report_ref"), str) and isinstance(rep.get("read_guide"), dict):
                         guides_by_ref[rep["report_ref"]] = rep["read_guide"]
+            for m in out.get("analysis_methods") or ():
+                if (
+                    isinstance(m, dict)
+                    and isinstance(m.get("reuse_code_from"), str)
+                    and m["reuse_code_from"] in auth_ref_set
+                ):
+                    reusable_analysis_outputs.append({
+                        "ref": m["reuse_code_from"],
+                        **({"output_filename": m["output_filename"]} if m.get("output_filename") else {}),
+                        **({"inputs": list(m["inputs"])} if isinstance(m.get("inputs"), list) else {}),
+                    })
+                    if len(reusable_analysis_outputs) >= 4:
+                        break
             # Prioritize unread reports / newly arrived outputs / partial derived items first.
             priority_refs = []
             for p_item in partial_derived:
@@ -1474,6 +1499,7 @@ def current_context(conn, row, *, topic_page=None, reader_id=None, include_opera
             "already_read_count": len(auth_refs) - len(unread),
             "unread_refs": unread[:24],
             **({"readable_handles": readable_handles} if readable_handles else {}),
+            **({"reusable_analysis_outputs": reusable_analysis_outputs} if reusable_analysis_outputs else {}),
             **({"partial_derived_refs": partial_derived[:12]} if partial_derived else {}),
         }
         if is_topic_query and scope == "run":

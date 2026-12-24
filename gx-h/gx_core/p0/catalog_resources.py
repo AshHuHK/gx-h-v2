@@ -287,7 +287,15 @@ def query(conn, run_id, brief, kind, args, methods, choices):
         for card in rows:
             if card["reference"] == reference:
                 return {"reference":reference, "kind":kind, "spec":card}
-        raise ScopeDenied("Catalogue reference is unavailable within this scope")
+        raise ScopeDenied(
+            "Catalogue reference is unavailable within this scope",
+            details={
+                "reason": "catalog_reference_unavailable",
+                "field": "reference",
+                "suggested_tool": "gx_query_catalog",
+                "recovery_hint": "Call gx_query_catalog without reference (e.g. kind or query) to list entries available in this scope.",
+            },
+        )
     search = args.get("query", "").casefold()
     matches = []
     for row in sorted(rows, key=lambda card:card["reference"]):

@@ -654,7 +654,8 @@ class Phase21BScholarlyAndSocialTests(unittest.TestCase):
         self.assertIn(b"Body version 1 text", body)
         self.assertIn("preprint_version:v1", desc["acquisition"])
         self.assertNotIn("preprint_version:v2", desc["acquisition"])
-        self.assertEqual(desc["external_source"]["accession"], "10.64898/2026.05.01.700001@v1")
+        self.assertEqual(desc["external_source"]["accession"], "10.64898/2026.05.01.700001")
+        self.assertTrue(desc["source"].endswith("@v1"))
         self.assertIn("v1.source.xml", desc["external_source"]["url"])
 
         # 4) If upstream ONLY lists v2 when candidate pinned v1 -> MUST fail closed (never stamp v1 XML as v2!)

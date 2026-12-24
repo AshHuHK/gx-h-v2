@@ -1790,7 +1790,7 @@ def acquire_original(
                     "applicability": "Open preprint JATS XML (unreviewed). Do not double-count alongside its published journal edition.",
                     "external_source": {
                         "kind": "article",
-                        "accession": f"{preprint_doi}@v{resolved_ver}" if resolved_ver else preprint_doi,
+                        "accession": preprint_doi,
                         "version": "sha256:" + digest,
                         "retrieved_at": utc_now(),
                         "url": chosen_jats_url,

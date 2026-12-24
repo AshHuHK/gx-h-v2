@@ -169,7 +169,13 @@ def summarize(pages, originals):
     selected_from = defaultdict(list)
     for original in originals:
         acc_low = str(original["accession"]).casefold()
-        candidates_acc = [
+        pver = str(original.get("preprint_version") or "").strip().casefold()
+        if pver and not pver.startswith("v"):
+            pver = f"v{pver}"
+        candidates_acc = []
+        if pver and "@v" not in acc_low:
+            candidates_acc.append(("doi@ver", f"{acc_low}@{pver}"))
+        candidates_acc.extend([
             ("doi@ver", acc_low),
             ("pmcid", acc_low),
             ("doi", acc_low),
@@ -177,7 +183,7 @@ def summarize(pages, originals):
             ("biorxiv_doi", acc_low),
             ("medrxiv_doi", acc_low),
             ("record_key", acc_low),
-        ]
+        ])
         if "@v" in acc_low:
             base_acc = acc_low.split("@v", 1)[0]
             candidates_acc.extend([("doi", base_acc), ("biorxiv_doi", base_acc), ("medrxiv_doi", base_acc)])
@@ -378,6 +384,17 @@ def report(conn, run_id):
         inputs = [p["artifact_ref"] for p in receipt["admission"]["inputs"]]
         segments = received[source_id]
         unique = sorted(set(segments))
+        preprint_ver = None
+        desc_ref = provenance.get("descriptor_ref")
+        if isinstance(desc_ref, str) and desc_ref:
+            try:
+                ddoc = assets.read_json(desc_ref)
+                for tag in (ddoc.get("acquisition") or ()):
+                    if isinstance(tag, str) and tag.startswith("preprint_version:"):
+                        preprint_ver = tag.split(":", 1)[1].strip()
+                        break
+            except Exception:
+                pass
         originals.append({
             "accession": provenance["external_source"]["accession"],
             "sha256": digest,
@@ -389,6 +406,7 @@ def report(conn, run_id):
             "segment_ids": unique,
             "text_coverage": text_coverage,
             "source_identity_status": provenance.get("source_identity_status"),
+            **({"preprint_version": preprint_ver} if preprint_ver else {}),
         })
     result = summarize(pages, originals)
     result["unavailable"] = gaps

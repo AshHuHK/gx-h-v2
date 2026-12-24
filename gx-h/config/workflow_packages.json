@@ -622,7 +622,7 @@
     },
     {
       "path": "org.gx.publication-discovery/1.4.0",
-      "sha256": "ac1184504349cbbb68a554afc36b7cf1620a3ed84fffb77b301c6915f3e9dfc8"
+      "sha256": "52fe4de8f1765cb761187352a98ad00231ea6caa6aaa93bbb2c6e2e9b8dbe1f0"
     },
     {
       "path": "org.gx.arxiv-sources/1.1.0",
@@ -1748,7 +1748,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "72be3e67580330617656fd8ce9552a3d27c8bb7835b3e18ec99641e5531d12fc",
-    "sha256": "44c73f819b63fd87eedb88214b22226342b333ccc02476cf4f3fb43e45f55d26"
+    "invalidation_key": "250ed241cd5e6d959b922e3becf8ea6990ca20fa521c39772025d8b5b903e329",
+    "sha256": "3ed35eadc7b58f0a199a45cac91895f352529da42d52ea06b672ad33f4b3e60c"
   }
 }

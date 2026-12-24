@@ -485,6 +485,359 @@ class Phase21BScholarlyAndSocialTests(unittest.TestCase):
                     refs = [item["reference"] for item in res.get("items", ())]
                     self.assertIn(expected_ref, refs, f"Query {q!r} did not recall {expected_ref}; got {refs}")
 
+    def test_07_identity_mutual_exclusion_version_lock_and_order_independence(self):
+        """Codex #1 & Architect #1 regressions:
+        - Mixed record_key + identifier MUST fail closed BEFORE any download.
+        - Old preprint candidate encountering newer upstream version MUST either fetch the exact pinned
+          version or fail closed (NEVER stamp v1 body as v2).
+        - Candidate page with both bioRxiv preprint (carrying published_doi) and published journal edition
+          MUST select the journal edition in BOTH list orders when queried by journal DOI.
+        """
+        import importlib.util as _ilu
+        plug_path = HARNESS_ROOT / "plugins/installed/org.gx.publication-discovery/1.4.0/plugin.py"
+        # Load plugin.py with relative-import package context bound to our imported us
+        plug_src = plug_path.read_text(encoding="utf-8").replace(
+            "from .methods import unified_scholarly as us", "pass"
+        )
+        plug_ns = {"us": us}
+        exec(compile(plug_src, str(plug_path), "exec"), plug_ns)
+        _norm_params = plug_ns["_normalize_original_params"]
+
+        arxiv_cand = {
+            "provider": "arxiv",
+            "providers": ["arxiv"],
+            "record_key": "arxiv:2603.26378v2",
+            "title": "Preprint A",
+            "journal": "arXiv",
+            "version": "v2",
+            "article_type": "preprint",
+            "peer_review_status": "preprint_unreviewed",
+            "work_cluster_id": "cluster_A",
+            "canonical_ids": {"arxiv_id": "2603.26378v2"},
+            "fulltext_availability": "open_pdf",
+            "records": [{"provider": "arxiv", "rank": 1, "identifiers": {"arxiv_id": "2603.26378v2"}}],
+        }
+        bx_v1_cand = {
+            "provider": "biorxiv",
+            "providers": ["biorxiv"],
+            "record_key": "biorxiv:10.64898/2026.05.01.700001@v1",
+            "title": "Preprint B v1",
+            "journal": "bioRxiv",
+            "version": "v1",
+            "article_type": "preprint",
+            "peer_review_status": "preprint_unreviewed",
+            "work_cluster_id": "cluster_B",
+            "canonical_ids": {
+                "doi": "10.64898/2026.05.01.700001",
+                "biorxiv_doi": "10.64898/2026.05.01.700001",
+                "published_doi": "10.1038/s41586-026-00099-1",
+            },
+            "fulltext_availability": "open_jats",
+            "records": [{
+                "provider": "biorxiv",
+                "rank": 1,
+                "biorxiv_jatsxml_url": "https://www.biorxiv.org/content/10.64898/2026.05.01.700001v1.source.xml",
+                "identifiers": {"doi": "10.64898/2026.05.01.700001"},
+            }],
+        }
+        nature_cand = {
+            "provider": "nature_portfolio",
+            "providers": ["nature_portfolio"],
+            "record_key": "nature_portfolio:PMC9900001",
+            "title": "Published Journal Edition B",
+            "journal": "Nature",
+            "version": "published",
+            "article_type": "primary_research",
+            "peer_review_status": "peer_reviewed_journal",
+            "work_cluster_id": "cluster_B",
+            "canonical_ids": {
+                "doi": "10.1038/s41586-026-00099-1",
+                "pmcid": "PMC9900001",
+            },
+            "fulltext_availability": "open_jats",
+            "records": [{
+                "provider": "nature_portfolio",
+                "rank": 1,
+                "open_jats_candidate": True,
+                "identifiers": {"doi": "10.1038/s41586-026-00099-1", "pmcid": "PMC9900001"},
+            }],
+        }
+        doc_preprint_first = {
+            "schema": "gx.scholarly-candidates/2",
+            "candidates": [arxiv_cand, bx_v1_cand, nature_cand],
+        }
+        doc_journal_first = {
+            "schema": "gx.scholarly-candidates/2",
+            "candidates": [nature_cand, bx_v1_cand, arxiv_cand],
+        }
+
+        # 1) Mixed record_key + identifier MUST fail closed BEFORE any download!
+        calls = []
+        def _must_not_download(url, **kw):
+            calls.append(url)
+            raise AssertionError(f"Download should never be attempted on mixed params: {url}")
+
+        with self.assertRaises(ValueError):
+            _norm_params({"record_key": "arxiv:2603.26378v2", "identifier": "PMC12345678"})
+        with self.assertRaises(ValueError):
+            us.acquire_original(
+                candidates_doc=doc_preprint_first,
+                record_key="arxiv:2603.26378v2",
+                identifier="PMC12345678",
+                download=_must_not_download,
+            )
+        with self.assertRaises(ValueError):
+            us.acquire_original(
+                candidates_doc=None,
+                record_key="arxiv:2603.26378v2",
+                identifier=None,
+                download=_must_not_download,
+            )
+        self.assertEqual(calls, [])
+
+        # 2) Order-independence: journal DOI selects Nature journal edition in BOTH candidate orders!
+        t1 = us.resolve_original_target(candidates_doc=doc_preprint_first, identifier="10.1038/s41586-026-00099-1")
+        t2 = us.resolve_original_target(candidates_doc=doc_journal_first, identifier="10.1038/s41586-026-00099-1")
+        self.assertEqual(t1["candidate"]["record_key"], "nature_portfolio:PMC9900001")
+        self.assertEqual(t2["candidate"]["record_key"], "nature_portfolio:PMC9900001")
+        self.assertEqual(t1["article_type"], "primary_research")
+        self.assertEqual(t2["article_type"], "primary_research")
+        # Preprint DOI selects bioRxiv preprint in BOTH orders
+        tp1 = us.resolve_original_target(candidates_doc=doc_preprint_first, identifier="10.64898/2026.05.01.700001")
+        tp2 = us.resolve_original_target(candidates_doc=doc_journal_first, identifier="10.64898/2026.05.01.700001")
+        self.assertEqual(tp1["candidate"]["record_key"], "biorxiv:10.64898/2026.05.01.700001@v1")
+        self.assertEqual(tp2["candidate"]["record_key"], "biorxiv:10.64898/2026.05.01.700001@v1")
+
+        # 3) Version coherence: v1 candidate encountering upstream [v1, v2] fetches EXACT v1 (never stamps v1 body as v2!)
+        jats_v1 = (
+            b"<article><front><article-meta>"
+            b"<article-id pub-id-type='doi'>10.64898/2026.05.01.700001</article-id>"
+            b"<title-group><article-title>Preprint B v1</article-title></title-group>"
+            b"</article-meta></front><body><p>Body version 1 text</p></body></article>"
+        )
+        both_versions_json = json.dumps({
+            "collection": [
+                {
+                    "doi": "10.64898/2026.05.01.700001",
+                    "version": "1",
+                    "title": "Preprint B v1",
+                    "date": "2026-05-01",
+                    "server": "biorxiv",
+                    "jatsxml": "https://www.biorxiv.org/content/10.64898/2026.05.01.700001v1.source.xml",
+                },
+                {
+                    "doi": "10.64898/2026.05.01.700001",
+                    "version": "2",
+                    "title": "Preprint B v2 revised",
+                    "date": "2026-05-20",
+                    "server": "biorxiv",
+                    "jatsxml": "https://www.biorxiv.org/content/10.64898/2026.05.01.700001v2.source.xml",
+                },
+            ]
+        }).encode("utf-8")
+
+        def _dl_v1_v2(url, **kw):
+            if "api.biorxiv.org" in url:
+                return both_versions_json
+            if "v1.source.xml" in url:
+                return jats_v1
+            if "europepmc" in url:
+                return json.dumps({"resultList": {"result": []}}).encode("utf-8")
+            raise AssertionError(f"Unexpected URL fetched: {url}")
+
+        fname, body, desc = us.acquire_original(
+            candidates_doc=doc_preprint_first,
+            record_key="biorxiv:10.64898/2026.05.01.700001@v1",
+            download=_dl_v1_v2,
+        )
+        self.assertEqual(fname, "article.xml")
+        self.assertIn(b"Body version 1 text", body)
+        self.assertIn("preprint_version:v1", desc["acquisition"])
+        self.assertNotIn("preprint_version:v2", desc["acquisition"])
+        self.assertEqual(desc["external_source"]["accession"], "10.64898/2026.05.01.700001@v1")
+        self.assertIn("v1.source.xml", desc["external_source"]["url"])
+
+        # 4) If upstream ONLY lists v2 when candidate pinned v1 -> MUST fail closed (never stamp v1 XML as v2!)
+        only_v2_json = json.dumps({
+            "collection": [{
+                "doi": "10.64898/2026.05.01.700001",
+                "version": "2",
+                "title": "Preprint B v2 revised",
+                "date": "2026-05-20",
+                "server": "biorxiv",
+                "jatsxml": "https://www.biorxiv.org/content/10.64898/2026.05.01.700001v2.source.xml",
+            }]
+        }).encode("utf-8")
+        with self.assertRaises(ValueError):
+            us.acquire_original(
+                candidates_doc=doc_preprint_first,
+                record_key="biorxiv:10.64898/2026.05.01.700001@v1",
+                download=lambda url, **kw: only_v2_json if "api.biorxiv.org" in url else json.dumps({"resultList": {"result": []}}).encode("utf-8"),
+            )
+
+    def test_08_proxy_zero_hit_parse_error_vs_genuine_paywalled_metadata(self):
+        """Codex #2 regressions:
+        - Negative 1: ProxyUnavailable propagates immediately (never masquerades as verified metadata).
+        - Negative 2: Genuine zero-hit fails closed (never fabricates METADATA_ONLY verified record).
+        - Negative 3: Malformed JSON / parse failure raises ValueError (never swallowed).
+        - Positive: Genuine matched paywalled journal metadata degrades honestly to ABSTRACT_ONLY/METADATA_ONLY.
+        """
+
+        # Negative 1: ProxyUnavailable on PMID / DOI MUST propagate!
+        def _proxy_down(url, **kw):
+            raise us.ProxyUnavailable("Clash proxy unreachable")
+
+        with self.assertRaises(us.ProxyUnavailable):
+            us.acquire_original(identifier="PMID:12345678", download=_proxy_down)
+        with self.assertRaises(us.ProxyUnavailable):
+            us.acquire_original(identifier="10.1038/s41586-025-00001-1", download=_proxy_down)
+
+        # Negative 2: Zero hits MUST fail closed (no fake verified public metadata!)
+        def _zero_hits(url, **kw):
+            if "europepmc" in url:
+                return json.dumps({"resultList": {"result": []}}).encode("utf-8")
+            raise us.UpstreamUnavailable("404 Not Found")
+
+        with self.assertRaises(ValueError):
+            us.acquire_original(identifier="PMID:99999999", download=_zero_hits)
+
+        # Negative 3: Malformed JSON parse error MUST fail closed!
+        def _bad_json(url, **kw):
+            return b"<html>not json gateway error</html>"
+
+        with self.assertRaises(ValueError):
+            us.acquire_original(identifier="PMID:12345678", download=_bad_json)
+
+        # Positive: Genuine matched paywalled Nature article with metadata & abstract -> honest ABSTRACT_ONLY
+        def _paywalled_matched(url, **kw):
+            if "europepmc" in url:
+                return json.dumps({
+                    "resultList": {
+                        "result": [{
+                            "doi": "10.1038/s41586-025-09999-x",
+                            "title": "Paywalled Nature Study",
+                            "journalTitle": "Nature",
+                            "journalIssn": "0028-0836",
+                            "firstPublicationDate": "2025-11-01",
+                            "isOpenAccess": "N",
+                            "inEPMC": "N",
+                            "abstractText": "Verified public abstract of a paywalled Nature primary research paper.",
+                            "pubTypeList": {"pubType": ["Journal Article"]},
+                        }]
+                    }
+                }).encode("utf-8")
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        fname, md_bytes, desc = us.acquire_original(
+            identifier="10.1038/s41586-025-09999-x",
+            download=_paywalled_matched,
+        )
+        self.assertEqual(fname, "article-record.md")
+        self.assertIn(b"Verified public abstract", md_bytes)
+        self.assertIn("fulltext_status:ABSTRACT_ONLY", desc["acquisition"])
+        self.assertIn("paywall_or_access_limit:true", desc["acquisition"])
+
+    def test_09_publication_coverage_per_edition_isolation_and_coverage_types(self):
+        """Architect #1 regression:
+        - Reading ONLY bioRxiv preprint MUST NOT credit verified_full_text or located_full_text to journal edition.
+        - Reading BOTH preprint and journal edition credits both edition windows while counting 1 unique study.
+        - Distinguishes snapshot_only, PARTIAL, ABSTRACT_ONLY, and verified FULL_TEXT cleanly.
+        """
+        bx_paper = {
+            "provider": "biorxiv",
+            "record_key": "biorxiv:10.64898/2026.07.01.700009@v2",
+            "version": "v2",
+            "article_type": "preprint",
+            "work_cluster_id": "cluster_same_study",
+            "canonical_ids": {
+                "doi": "10.64898/2026.07.01.700009",
+                "biorxiv_doi": "10.64898/2026.07.01.700009",
+                "published_doi": "10.1038/s41586-026-00009-9",
+            },
+            "fulltext_availability": "open_jats",
+            "abstract_returned": True,
+            "records": [{"provider": "biorxiv", "marked_open_access": True, "abstract_returned": True}],
+        }
+        nat_paper = {
+            "provider": "nature_portfolio",
+            "record_key": "nature_portfolio:PMC9900009",
+            "version": "published",
+            "article_type": "primary_research",
+            "work_cluster_id": "cluster_same_study",
+            "canonical_ids": {
+                "doi": "10.1038/s41586-026-00009-9",
+                "pmcid": "PMC9900009",
+            },
+            "fulltext_availability": "open_jats",
+            "abstract_returned": True,
+            "records": [{"provider": "nature_portfolio", "marked_open_access": True, "abstract_returned": True}],
+        }
+        page = {
+            "job_id": "j_search",
+            "artifact_ref": "gxa_cands",
+            "query": "binder",
+            "source_mode": "live_search",
+            "sources": [
+                {"provider": "biorxiv", "status": "hits"},
+                {"provider": "nature_portfolio", "status": "hits"},
+            ],
+            "candidates": [bx_paper, nat_paper],
+        }
+        preprint_orig = {
+            "accession": "10.64898/2026.07.01.700009@v2",
+            "sha256": "a" * 64,
+            "job_id": "j_bx",
+            "artifact_ref": "gxa_bx",
+            "input_candidates": ["gxa_cands"],
+            "read_receipts": 1,
+            "distinct_locations": 1,
+            "segment_ids": ["p1"],
+            "text_coverage": "FULL_TEXT",
+            "source_identity_status": "matched_accession",
+        }
+        # Case A: ONLY preprint acquired and read -> journal window MUST stay 0 / 0!
+        cov_a = publication_coverage.summarize([page], [preprint_orig])
+        by_src_a = {w["provider"]: w["scientific_access"] for w in cov_a["windows"][0]["sources"]}
+        self.assertEqual(by_src_a["biorxiv"]["verified_full_text"], 1)
+        self.assertEqual(by_src_a["biorxiv"]["located_full_text"], 1)
+        self.assertEqual(by_src_a["nature_portfolio"]["verified_full_text"], 0)
+        self.assertEqual(by_src_a["nature_portfolio"]["located_full_text"], 0)
+        self.assertEqual(cov_a["unique_publications"]["count"], 1)
+        self.assertEqual(cov_a["unique_publications"]["verified_full_text"], 1)
+
+        # Case B: BOTH preprint AND journal edition acquired and read -> both edition windows 1/1, unique_publications STILL 1!
+        journal_orig = {
+            "accession": "PMC9900009",
+            "sha256": "b" * 64,
+            "job_id": "j_nat",
+            "artifact_ref": "gxa_nat",
+            "input_candidates": ["gxa_cands"],
+            "read_receipts": 2,
+            "distinct_locations": 2,
+            "segment_ids": ["p1", "p2"],
+            "text_coverage": "FULL_TEXT",
+            "source_identity_status": "matched_accession",
+        }
+        cov_b = publication_coverage.summarize([page], [preprint_orig, journal_orig])
+        by_src_b = {w["provider"]: w["scientific_access"] for w in cov_b["windows"][0]["sources"]}
+        self.assertEqual(by_src_b["biorxiv"]["verified_full_text"], 1)
+        self.assertEqual(by_src_b["nature_portfolio"]["verified_full_text"], 1)
+        self.assertEqual(cov_b["unique_publications"]["count"], 1)
+        self.assertEqual(cov_b["unique_publications"]["verified_full_text"], 1)
+        self.assertEqual(cov_b["unique_publications"]["located_full_text"], 1)
+        self.assertEqual(cov_b["unique_publications"]["distinct_editions"], 2)
+
+        # Case C: snapshot_only and PARTIAL MUST NOT count as verified_full_text!
+        snap_orig = {**preprint_orig, "source_identity_status": "snapshot_only"}
+        partial_orig = {**journal_orig, "text_coverage": "PARTIAL"}
+        cov_c = publication_coverage.summarize([page], [snap_orig, partial_orig])
+        by_src_c = {w["provider"]: w["scientific_access"] for w in cov_c["windows"][0]["sources"]}
+        self.assertEqual(by_src_c["biorxiv"]["verified_full_text"], 0)
+        self.assertEqual(by_src_c["biorxiv"]["snapshot_only"], 1)
+        self.assertEqual(by_src_c["nature_portfolio"]["verified_full_text"], 0)
+        self.assertEqual(by_src_c["nature_portfolio"]["partial_text"], 1)
+        self.assertEqual(cov_c["unique_publications"]["verified_full_text"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

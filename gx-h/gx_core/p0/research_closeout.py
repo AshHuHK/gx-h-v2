@@ -87,7 +87,7 @@ def prepare_nomination(conn, task, args):
         doc = ArtifactService(conn).read_json(ref)
         if not isinstance(doc, dict) or doc.get("schema") not in SCHOLARLY_CANDIDATE_SCHEMAS:
             raise SchemaInvalid("Select a typed scholarly candidate publication")
-        _match_fields = ("doi", "pmcid", "pmid", "arxiv_id", "biorxiv_doi", "medrxiv_doi", "published_doi", "record_key")
+        _match_fields = ("doi", "pmcid", "pmid", "arxiv_id", "biorxiv_doi", "medrxiv_doi", "record_key")
         try:
             paper = next((p for p in doc["candidates"] if any(v == args["candidate_id"].casefold()
                          for field, v in _aliases(p) if field in _match_fields)
@@ -110,7 +110,7 @@ def prepare_nomination(conn, task, args):
             if record := research_report_facts.query_record_for_ref(conn, rid, ref):
                 payload["query_record"] = record
     if paper:
-        _match_fields = ("doi", "pmcid", "pmid", "arxiv_id", "biorxiv_doi", "medrxiv_doi", "published_doi", "record_key")
+        _match_fields = ("doi", "pmcid", "pmid", "arxiv_id", "biorxiv_doi", "medrxiv_doi", "record_key")
         payload["upstream_claims_fetchable"] = bool(
             paper.get("fetchable_pmcids") or paper.get("fulltext_availability") in ("open_jats", "open_pdf")
         )

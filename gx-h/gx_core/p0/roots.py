@@ -3193,7 +3193,7 @@ class Roots:
         if self.mode.decision_root(parent) and harness_policy.current(self.conn, self.run_id):
             rv = answer.get("schema") if isinstance(answer, dict) else None
             extra = ({"read_view": rv, **{k: answer[k] for k in ("json_pointer", "pointer", "structure_kind", "start_line", "end_line_returned", "query") if k in answer}}
-                     if rv in ("gx.artifact.json_index/1", "gx.artifact.json_projection/1", "gx.artifact.text_index/1", "gx.artifact.text_search/1", "gx.artifact.text_lines/1") else {})
+                     if rv in ("gx.artifact.json_index/1", "gx.artifact.json_projection/1", "gx.artifact.text_index/1", "gx.artifact.text_search/1", "gx.artifact.text_search_batch/1", "gx.artifact.text_lines/1") else {})
             if (art := self.conn.execute("SELECT kind,sha256 FROM artifacts WHERE run_id=? AND artifact_ref=?", (self.run_id, args["ref"])).fetchone()) and art["kind"] == "research_brief" and "endpoint_offset" not in args:
                 from . import recipe_holdout
                 extra.update(recipe_holdout.brief_delivery_note(self.conn, args["ref"], art["sha256"], answer, args))
@@ -3500,7 +3500,7 @@ class Roots:
                                 call_id=call_id,
                                 pool_id=pool_id,
                             )
-                        include_ops, force_full = self._parse_module_context_args(packet, arguments)
+                        include_ops, _force_full = self._parse_module_context_args(packet, arguments)
                         out = v6_native.current_context(self.conn, row, include_operations=include_ops)
                         is_default_ctx = not arguments or set(arguments) <= {"full"}
                         if (
@@ -3510,8 +3510,6 @@ class Roots:
                             and "gx_python_transform" in {spec["name"] for spec in tools}
                         ):
                             out = {**out, "transform_runtime": prepared_transform_runtime}
-                        if isinstance(out, dict) and not include_ops:
-                            out = v6_native.project_context_delta(self.conn, row, turn, out, force_full=force_full)
                         return out
                     answer = v62_native.perform_read(self, row, p, packet, read)
                 elif lead and tool == "gx_task_context" and (not args or (
@@ -3776,13 +3774,18 @@ class Roots:
         if "json_pointer" in args and isinstance(args["json_pointer"], str) and not args["json_pointer"].strip():
             norm_args = {k: v for k, v in args.items() if k != "json_pointer"}
         wants_json_view = "view" in norm_args or "json_pointer" in norm_args
-        wants_text_view = "query" in norm_args or "start_line" in norm_args or "end_line" in norm_args
+        wants_text_view = "query" in norm_args or "queries" in norm_args or "start_line" in norm_args or "end_line" in norm_args
         wants_endpoint = "endpoint_offset" in norm_args or "endpoint_view" in norm_args
         if wants_text_view:
             from . import evidence_delivery, v62_sources
             if not v62_sources._read_view_v2(self.conn, self.run_id) or not isinstance(ref, str) or not ref.strip():
                 raise SchemaInvalid("Text search/line read requires read_view_version='2' and nonempty ref", details={"field": "ref", "reason": "invalid_parameter"})
-            if "query" in norm_args:
+            if "queries" in norm_args:
+                extra_keys = norm_args.keys() - {"ref", "queries"}
+                if extra_keys or not isinstance(norm_args["queries"], list) or not (1 <= len(norm_args["queries"]) <= 12):
+                    bad = sorted(extra_keys)[0] if extra_keys else "queries"
+                    raise SchemaInvalid("Batch text search accepts ref and queries (1-12 nonempty strings)", details={"field": bad, "reason": "invalid_parameter"})
+            elif "query" in norm_args:
                 extra_keys = norm_args.keys() - {"ref", "query", "offset"}
                 q_off = norm_args.get("offset", 0)
                 if extra_keys or not isinstance(norm_args["query"], str) or not norm_args["query"].strip() or type(q_off) is not int or q_off < 0:
@@ -3803,6 +3806,7 @@ class Roots:
                 media_type=allowed["media_type"],
                 rel_path=allowed["rel_path"],
                 query=norm_args.get("query"),
+                queries=norm_args.get("queries"),
                 start_line=norm_args.get("start_line"),
                 end_line=norm_args.get("end_line"),
                 offset=norm_args.get("offset", 0),

@@ -467,7 +467,10 @@ def module_tools(read_tools, brief, decide):
                 "full": {"type": "boolean"},
             }
             desc = tool.get("description", "")
-            hint = " Pass include_operations=true to expand folded historical operations, or full=true for complete context."
+            hint = (
+                " Pass include_operations=true to expand folded historical operations. "
+                "Repeat calls auto-compact unchanged blocks (omit full; pass full=true only to re-expand)."
+            )
             tool = {
                 **tool,
                 "description": desc if hint in desc else desc + hint,
@@ -768,10 +771,16 @@ def perform_read(roots, row, params, packet, execute):
         answer.update(open_peers=research_handoff.peers(roots.conn, row["run_id"], instance["scope"]),
                       peer_hints=research_handoff.inbox(roots.conn, row["run_id"], instance["scope"]))
     if tool == "gx_task_context":
-        from . import harness_policy, research_topics
-        roots._allow_refs(row["root_key"], [s["artifact_ref"] for s in answer.get("specifications", ())])
+        from . import harness_policy, research_topics, v6_native
+        specs = answer.get("specifications") if isinstance(answer, dict) else ()
+        if isinstance(specs, list):
+            roots._allow_refs(row["root_key"], [s["artifact_ref"] for s in specs if isinstance(s, dict) and s.get("artifact_ref")])
         if harness_policy.enabled(packet):
             answer.update(research_topics.context(roots.conn, instance))
+        include_ops = bool(isinstance(args, dict) and args.get("include_operations") is True)
+        force_full = bool(isinstance(args, dict) and args.get("full") is True)
+        if isinstance(answer, dict) and not include_ops:
+            answer = v6_native.project_context_delta(roots.conn, row, params["turnId"], answer, force_full=force_full)
     sources = [ref] if ref else []
     artifacts = list(sources)
     pins = {}

@@ -145,8 +145,9 @@ JSON_INDEX_SCHEMA, JSON_PROJECTION_SCHEMA = "gx.artifact.json_index/1", "gx.arti
 JSON_READ_VIEW_SCHEMAS = (JSON_INDEX_SCHEMA, JSON_PROJECTION_SCHEMA)
 TEXT_INDEX_SCHEMA = "gx.artifact.text_index/1"
 TEXT_SEARCH_SCHEMA = "gx.artifact.text_search/1"
+TEXT_SEARCH_BATCH_SCHEMA = "gx.artifact.text_search_batch/1"
 TEXT_LINES_SCHEMA = "gx.artifact.text_lines/1"
-TEXT_READ_VIEW_SCHEMAS = (TEXT_INDEX_SCHEMA, TEXT_SEARCH_SCHEMA, TEXT_LINES_SCHEMA)
+TEXT_READ_VIEW_SCHEMAS = (TEXT_INDEX_SCHEMA, TEXT_SEARCH_SCHEMA, TEXT_SEARCH_BATCH_SCHEMA, TEXT_LINES_SCHEMA)
 ALL_STRUCTURED_READ_VIEW_SCHEMAS = (*JSON_READ_VIEW_SCHEMAS, *TEXT_READ_VIEW_SCHEMAS)
 
 
@@ -281,19 +282,20 @@ def build_text_read_view(
     rel_path=None,
     view=None,
     query=None,
+    queries=None,
     start_line=None,
     end_line=None,
     offset: int = 0,
     budget: int = 24000,
 ):
-    """Build bounded content-derived text index, literal search hits, or exact verbatim line range."""
+    """Build bounded content-derived text index, literal search hits (single or batch), or exact verbatim line range."""
     from ..errors import SchemaInvalid
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise SchemaInvalid(
             "This artifact is binary and cannot be indexed or line-searched as UTF-8 text; use raw offset pagination.",
-            details={"field": "view" if view else ("query" if query else "start_line"), "reason": "artifact_not_text"},
+            details={"field": "view" if view else ("queries" if queries is not None else ("query" if query else "start_line")), "reason": "artifact_not_text"},
         ) from exc
 
     raw_lines = raw_bytes.splitlines(keepends=True)
@@ -360,6 +362,52 @@ def build_text_read_view(
             "byte_start": byte_start, "byte_end": byte_end,
             "text": "".join(selected), "truncated": trunc,
             **({"next_line": next_ln} if next_ln is not None else {}),
+        }
+        return {**out, "fragment_sha256": ids.sha256_of_obj(out)}
+
+    if queries is not None:
+        if not isinstance(queries, list) or not (1 <= len(queries) <= 12):
+            raise SchemaInvalid("queries must be a list of 1 to 12 nonempty strings", details={"field": "queries", "reason": "invalid_parameter"})
+        needles = []
+        for q in queries:
+            if not isinstance(q, str) or not q.strip() or len(q.strip()) > 200:
+                raise SchemaInvalid("Each item in queries must be a nonempty string up to 200 characters", details={"field": "queries", "reason": "invalid_parameter"})
+            needles.append(q.strip())
+        lines_lower = [ln.lower() for ln in lines]
+        per_q_budget = max(1400, min(4096, budget // max(1, len(needles))))
+        results = []
+        for needle in needles:
+            nl = needle.lower()
+            all_hits = [i for i, lnl in enumerate(lines_lower) if nl in lnl]
+            matches, trunc = [], False
+            for idx in all_hits[:12]:
+                ent = {
+                    "line": idx + 1,
+                    "byte_offset": byte_starts[idx],
+                    "preview": lines[idx].rstrip("\r\n")[:220],
+                }
+                probe_q = {"query": needle, "total_matches": len(all_hits), "matches": [*matches, ent], "truncated": True}
+                if matches and size(probe_q) > per_q_budget:
+                    trunc = True
+                    break
+                matches.append(ent)
+            if len(matches) < len(all_hits):
+                trunc = True
+            cand_entry = {"query": needle, "total_matches": len(all_hits), "matches": matches, "truncated": trunc}
+            probe_all = {
+                "schema": TEXT_SEARCH_BATCH_SCHEMA, "artifact_ref": ref, "sha256": sha,
+                "read_view_version": "2", "total_lines": total_lines, "total_bytes": total_bytes,
+                "results": [*results, cand_entry], "fragment_sha256": "0" * 64,
+            }
+            if results and size(probe_all) > budget:
+                # Fit summary-only counts for remaining queries cleanly without dropping any query
+                cand_entry = {"query": needle, "total_matches": len(all_hits), "matches": matches[:2], "truncated": len(all_hits) > 2}
+            results.append(cand_entry)
+        out = {
+            "schema": TEXT_SEARCH_BATCH_SCHEMA, "artifact_ref": ref, "sha256": sha,
+            "read_view_version": "2", "total_lines": total_lines, "total_bytes": total_bytes,
+            "results": results,
+            "hint": "Read verbatim lines with gx_read_artifact(ref, start_line=..., end_line=...) or paginate one query with gx_read_artifact(ref, query=..., offset=...).",
         }
         return {**out, "fragment_sha256": ids.sha256_of_obj(out)}
 

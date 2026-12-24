@@ -2039,6 +2039,7 @@ def _project_entry_action(
                 "select_then_execute",
                 requires_selection=True,
                 atomic_select_via="gx_decide_revision",
+                **({"selection_tool": "gx_select_capability"} if can_select else {}),
                 entry_tool="gx_decide_revision",
                 exact_target={"op": "add_node", "capability": cap},
             )
@@ -2153,7 +2154,7 @@ def _compact_catalog_list_item(item: dict, row: dict) -> dict:
                 cf["env_probe_policy"] = v["env_probe_policy"]
             out[k] = cf
             continue
-        if k == "digest" and isinstance(v, str) and len(v) > 16:
+        if not is_recipe and k == "digest" and isinstance(v, str) and len(v) > 16:
             out[k] = v[:16]
             continue
         if k == "purpose" and isinstance(v, str) and len(v) > 100:
@@ -2161,8 +2162,6 @@ def _compact_catalog_list_item(item: dict, row: dict) -> dict:
             continue
         if k == "match_reason" and isinstance(v, str) and len(v) > 72:
             out[k] = v[:69].rstrip() + "..."
-            continue
-        if k == "execution_granted" and v is False and item.get("status") != "available":
             continue
         out[k] = v
     return out

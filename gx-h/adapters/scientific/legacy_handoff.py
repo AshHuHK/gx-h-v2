@@ -25,11 +25,8 @@ VERSIONED_PORT_METADATA = {
     "macrocycle-target-prep@4": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
     "macrocycle-target-prep@5": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
     "arxiv-search@1": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
-    "arxiv-search@2": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
     "arxiv-fetch@1": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
-    "arxiv-fetch@2": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
     "social-workflow-search@1": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
-    "social-workflow-search@2": {"default_purpose": PURPOSE_AUDIT_READONLY, "governed_structural": False},
     # Backbone-compatible sequence design / bridge / stage1 capabilities
     "mpnn-sequence-design@1": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},
     "mpnn-sequence-design@2": {"default_purpose": PURPOSE_BACKBONE, "governed_structural": True},

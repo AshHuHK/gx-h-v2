@@ -761,38 +761,74 @@ def _parse_arxiv_rows(raw: bytes, *, snapshot_sha: str, offset: int, page_size: 
     return rows, total, next_cursor
 
 
-def _parse_biorxiv_detail(raw: bytes) -> dict:
+def _norm_preprint_ver(val) -> str | None:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if s.lower().startswith("v"):
+        s = s[1:].strip()
+    return s if s.isdigit() and int(s) >= 1 else None
+
+
+def _extract_jats_url_version(url: str | None) -> str | None:
+    if not isinstance(url, str) or not url.strip():
+        return None
+    m = re.search(r"(?:[./_-]|^)v([1-9][0-9]*)(?:\.(?:source|full)\.xml|\.xml\b|[/?#]|$)", url, re.I)
+    return m.group(1) if m else None
+
+
+def _parse_biorxiv_detail(raw: bytes, *, requested_version: str | None = None) -> dict:
     doc = json.loads(raw.decode("utf-8"))
-    coll = doc.get("collection") or []
-    if not isinstance(coll, list) or not coll:
+    if not isinstance(doc, dict):
+        raise ValueError("Invalid bioRxiv/medRxiv detail payload (expected JSON object)")
+    coll = doc.get("collection")
+    if coll is None:
         return {}
-    # Pick highest numeric version if multiple versions exist
-    def _vkey(item):
-        try:
-            return int(item.get("version") or 0)
-        except (TypeError, ValueError):
-            return 0
-    latest = max((c for c in coll if isinstance(c, dict)), key=_vkey, default={})
-    published = latest.get("published")
+    if not isinstance(coll, list):
+        raise ValueError("Invalid bioRxiv/medRxiv collection field")
+    items = [c for c in coll if isinstance(c, dict)]
+    if not items:
+        return {}
+    req_v = _norm_preprint_ver(requested_version)
+    if req_v is not None:
+        matched = [c for c in items if _norm_preprint_ver(c.get("version")) == req_v]
+        if not matched:
+            avail = sorted({_norm_preprint_ver(c.get("version")) or "?" for c in items})
+            raise ValueError(
+                f"Requested preprint version v{req_v} is not available in upstream metadata "
+                f"(available versions: {avail}); re-select the current candidate"
+            )
+        chosen = matched[-1]
+    else:
+        def _vkey(item):
+            v = _norm_preprint_ver(item.get("version"))
+            return int(v) if v else 0
+        chosen = max(items, key=_vkey)
+    ver = _norm_preprint_ver(chosen.get("version"))
+    published = chosen.get("published")
     pub_doi = normalize_doi(published) if (isinstance(published, str) and published.strip().upper() != "NA") else None
-    jats = latest.get("jatsxml")
+    jats = chosen.get("jatsxml")
     if isinstance(jats, str):
         jats = jats.strip()
         sp = urlsplit(jats)
         if sp.scheme != "https" or sp.hostname not in ("www.biorxiv.org", "www.medrxiv.org"):
             jats = None
+        else:
+            url_v = _extract_jats_url_version(jats)
+            if ver and url_v and url_v != ver:
+                raise ValueError(f"bioRxiv/medRxiv JATS URL version v{url_v} conflicts with metadata version v{ver}")
     else:
         jats = None
     return {
-        "doi": normalize_doi(latest.get("doi")),
-        "title": " ".join(str(latest.get("title") or "").split()) or None,
-        "version": str(latest.get("version")).strip() if latest.get("version") is not None else None,
-        "date": str(latest.get("date")).strip() if latest.get("date") else None,
-        "category": str(latest.get("category")).strip() if latest.get("category") else None,
-        "abstract": _strip_html(latest.get("abstract")),
+        "doi": normalize_doi(chosen.get("doi")),
+        "title": " ".join(str(chosen.get("title") or "").split()) or None,
+        "version": ver,
+        "date": str(chosen.get("date")).strip() if chosen.get("date") else None,
+        "category": str(chosen.get("category")).strip() if chosen.get("category") else None,
+        "abstract": _strip_html(chosen.get("abstract")),
         "published_doi": pub_doi,
         "jatsxml": jats,
-        "server": str(latest.get("server") or "").strip().lower() or None,
+        "server": str(chosen.get("server") or "").strip().lower() or None,
     }
 
 
@@ -1280,21 +1316,32 @@ def _validate_jats_bytes(raw: bytes, expected_ids: set[str]) -> tuple[ET.Element
 def _lookup_epmc_by_doi_or_id(identifier: str, download) -> dict | None:
     doi = normalize_doi(identifier)
     pmcid = normalize_pmcid(identifier)
+    pmid = None
     if pmcid:
         q = f"PMCID:{pmcid}"
     elif doi:
         q = f'DOI:"{doi}"'
-    elif re.fullmatch(r"PMID\s*:\s*([0-9]{1,9})", identifier, re.I):
-        pmid = identifier.split(":", 1)[1].strip()
+    elif m_pmid := re.fullmatch(r"PMID\s*:\s*([0-9]{1,9})", identifier, re.I):
+        pmid = m_pmid.group(1).strip()
         q = f"EXT_ID:{pmid} AND SRC:MED"
     else:
         return None
     url = EPMC_BASE + "/search?" + urlencode({"query": q, "format": "json", "pageSize": 3, "resultType": "core"})
+    raw = download(url)  # ProxyUnavailable and UpstreamUnavailable propagate directly (never swallowed).
     try:
-        raw = download(url)
-        recs = (json.loads(raw.decode("utf-8")).get("resultList") or {}).get("result") or []
-    except Exception:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Europe PMC metadata lookup returned invalid JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("Europe PMC metadata lookup returned non-object JSON")
+    result_list = payload.get("resultList")
+    if result_list is not None and not isinstance(result_list, dict):
+        raise ValueError("Europe PMC metadata lookup returned invalid resultList")
+    recs = (result_list or {}).get("result")
+    if recs is None:
         return None
+    if not isinstance(recs, list):
+        raise ValueError("Europe PMC metadata lookup returned non-list result")
     for rec in recs:
         if not isinstance(rec, dict):
             continue
@@ -1302,7 +1349,7 @@ def _lookup_epmc_by_doi_or_id(identifier: str, download) -> dict | None:
             return rec
         if doi and normalize_doi(rec.get("doi")) == doi:
             return rec
-        if not pmcid and not doi:
+        if pmid and str(rec.get("pmid") or rec.get("id") or "").strip() == pmid:
             return rec
     return None
 
@@ -1344,7 +1391,32 @@ def _render_abstract_record_md(meta: dict) -> bytes:
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
+_OWN_CANDIDATE_ID_FIELDS = ("doi", "pmcid", "pmid", "arxiv_id", "biorxiv_doi", "medrxiv_doi")
+
+
+def _candidate_own_identifiers(cand: dict) -> set[str]:
+    """Return ONLY this edition's own identifiers (strictly excluding published_doi cross-edition links)."""
+    cids = cand.get("canonical_ids") or {}
+    vals: set[str] = set()
+    rk = str(cand.get("record_key") or "").strip()
+    if rk:
+        vals.add(rk.casefold())
+    for field in _OWN_CANDIDATE_ID_FIELDS:
+        val = cids.get(field)
+        if isinstance(val, str) and val.strip():
+            v = val.strip().casefold()
+            vals.add(v)
+            if field == "pmid":
+                vals.add(f"pmid:{v}")
+    return vals
+
+
 def _select_candidate(candidates_doc: dict | None, record_key: str | None, identifier: str | None) -> dict | None:
+    if record_key and identifier:
+        raise ValueError(
+            "record_key and identifier are mutually exclusive: supply either record_key (from candidates.json) "
+            "or identifier, never both"
+        )
     if not candidates_doc:
         return None
     if candidates_doc.get("schema") != CANDIDATES_SCHEMA:
@@ -1356,15 +1428,118 @@ def _select_candidate(candidates_doc: dict | None, record_key: str | None, ident
                 return c
         raise ValueError(f"record_key {record_key!r} is absent from candidates.json")
     if identifier:
-        needle = identifier.strip().casefold()
-        for c in cands:
-            cids = c.get("canonical_ids") or {}
-            vals = {str(v).casefold() for v in cids.values() if v}
-            vals.add(str(c.get("record_key", "")).casefold())
-            if needle in vals or needle.removeprefix("doi:") in vals or needle.removeprefix("arxiv:") in vals:
-                return c
-        raise ValueError(f"identifier {identifier!r} is absent from candidates.json")
+        raw = identifier.strip()
+        needles = {raw.casefold()}
+        if norm_doi := normalize_doi(raw):
+            needles.add(norm_doi.casefold())
+        if norm_pmc := normalize_pmcid(raw):
+            needles.add(norm_pmc.casefold())
+        if norm_ax := normalize_arxiv_id(raw):
+            needles.add(norm_ax.casefold())
+        if m_pm := re.fullmatch(r"PMID\s*:\s*([0-9]{1,9})", raw, re.I):
+            needles.add(f"pmid:{m_pm.group(1)}")
+            needles.add(m_pm.group(1))
+        matches = [c for c in cands if _candidate_own_identifiers(c).intersection(needles)]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            keys = [m.get("record_key") for m in matches]
+            raise ValueError(f"identifier {identifier!r} matches multiple editions {keys}; pass an explicit record_key")
+        raise ValueError(f"identifier {identifier!r} is absent from candidates.json (matched strictly against each edition's own IDs)")
     raise ValueError("Supply record_key or identifier")
+
+
+def resolve_original_target(
+    *,
+    candidates_doc: dict | None = None,
+    record_key: str | None = None,
+    identifier: str | None = None,
+) -> dict:
+    """Single shared identity resolution used by both plugin binding/validation and acquisition."""
+    rk = (record_key or "").strip() or None
+    ident = (identifier or "").strip() or None
+    if rk and ident:
+        raise ValueError(
+            "record_key and identifier are mutually exclusive: pass either (candidates.json + record_key) "
+            "or identifier, never both"
+        )
+    if candidates_doc is not None:
+        cand = _select_candidate(candidates_doc, rk, ident)
+        assert cand is not None
+        cids = dict(cand.get("canonical_ids") or {})
+        pmcid = normalize_pmcid(cids.get("pmcid"))
+        arxiv_id = normalize_arxiv_id(cids.get("arxiv_id"))
+        doi = normalize_doi(cids.get("doi"))
+        biorxiv_doi = normalize_doi(cids.get("biorxiv_doi")) or (
+            doi if (doi and BIORXIV_PREFIX_RE.match(doi) and cand.get("article_type") == "preprint") else None
+        )
+        medrxiv_doi = normalize_doi(cids.get("medrxiv_doi"))
+        pmid = str(cids.get("pmid") or "").strip() or None
+        pinned_version = _norm_preprint_ver(cand.get("version")) if cand.get("article_type") == "preprint" else None
+        cand_jats_url = next((r.get("biorxiv_jatsxml_url") for r in cand.get("records", ()) if r.get("biorxiv_jatsxml_url")), None)
+        if pinned_version and cand_jats_url:
+            url_v = _extract_jats_url_version(cand_jats_url)
+            if url_v and url_v != pinned_version:
+                raise ValueError(
+                    f"Candidate {cand.get('record_key')!r} has mismatched JATS URL version v{url_v} vs version v{pinned_version}"
+                )
+        return {
+            "mode": "candidate",
+            "candidate": cand,
+            "pmcid": pmcid,
+            "arxiv_id": arxiv_id,
+            "doi": doi,
+            "biorxiv_doi": biorxiv_doi,
+            "medrxiv_doi": medrxiv_doi,
+            "pmid": pmid,
+            "pinned_preprint_version": pinned_version,
+            "cand_jats_url": cand_jats_url,
+            "article_type": cand.get("article_type") or ("preprint" if (arxiv_id or biorxiv_doi or medrxiv_doi) else "unknown"),
+            "peer_review_status": cand.get("peer_review_status") or ("preprint_unreviewed" if (arxiv_id or biorxiv_doi or medrxiv_doi) else "unknown"),
+            "work_cluster_id": cand.get("work_cluster_id"),
+            "title": cand.get("title"),
+            "journal": cand.get("journal"),
+            "pub_date": cand.get("publication_date"),
+            "abstract": cand.get("abstract"),
+            "published_doi": normalize_doi(cids.get("published_doi")),
+            "raw_ident": None,
+        }
+    if rk:
+        raise ValueError("record_key requires a candidates.json input; omit record_key for standalone identifier")
+    if not ident:
+        raise ValueError("Supply either (candidates.json + record_key/identifier) or a standalone identifier")
+    pmcid = normalize_pmcid(ident)
+    doi = normalize_doi(ident) if not pmcid else None
+    m_pmid = re.fullmatch(r"PMID\s*:\s*([0-9]{1,9})", ident, re.I)
+    pmid = m_pmid.group(1) if m_pmid else None
+    arxiv_id = normalize_arxiv_id(ident) if (not pmcid and not doi and not pmid) else None
+    if not (pmcid or doi or pmid or arxiv_id):
+        raise ValueError(
+            "Standalone identifier must be a valid PMCID, DOI (incl. 10.64898/10.1101/10.1038), PMID:<digits>, or arXiv ID"
+        )
+    biorxiv_doi = doi if (doi and BIORXIV_PREFIX_RE.match(doi)) else None
+    is_preprint = bool(arxiv_id or biorxiv_doi)
+    return {
+        "mode": "standalone",
+        "candidate": None,
+        "pmcid": pmcid,
+        "arxiv_id": arxiv_id,
+        "doi": doi,
+        "biorxiv_doi": biorxiv_doi,
+        "medrxiv_doi": None,
+        "pmid": pmid,
+        "pinned_preprint_version": None,
+        "cand_jats_url": None,
+        "article_type": "preprint" if is_preprint else "unknown",
+        "peer_review_status": "preprint_unreviewed" if is_preprint else "unknown",
+        "work_cluster_id": None,
+        "title": None,
+        "journal": None,
+        "pub_date": None,
+        "abstract": None,
+        "published_doi": None,
+        "raw_ident": ident,
+    }
 
 
 def acquire_original(
@@ -1378,35 +1553,47 @@ def acquire_original(
 
     Returns (filename, raw_bytes, acquisition_descriptor).
     """
-    cand = _select_candidate(candidates_doc, record_key, identifier) if candidates_doc else None
-    cids = dict((cand or {}).get("canonical_ids") or {})
-    raw_ident = (identifier or "").strip()
-    if not cand and not raw_ident:
-        raise ValueError("Supply either (candidates.json + record_key/identifier) or a standalone identifier")
-
-    # Parse standalone identifier hints
-    pmcid = normalize_pmcid(cids.get("pmcid")) or normalize_pmcid(raw_ident)
-    arxiv_id = normalize_arxiv_id(cids.get("arxiv_id")) or (
-        normalize_arxiv_id(raw_ident) if (raw_ident.lower().startswith("arxiv:") or (not pmcid and not normalize_doi(raw_ident) and normalize_arxiv_id(raw_ident))) else None
+    target = resolve_original_target(
+        candidates_doc=candidates_doc,
+        record_key=record_key,
+        identifier=identifier,
     )
-    doi = normalize_doi(cids.get("doi")) or normalize_doi(raw_ident)
-    biorxiv_doi = normalize_doi(cids.get("biorxiv_doi")) or (doi if (doi and BIORXIV_PREFIX_RE.match(doi)) else None)
-    medrxiv_doi = normalize_doi(cids.get("medrxiv_doi"))
-    article_type = (cand or {}).get("article_type") or ("preprint" if (arxiv_id or biorxiv_doi or medrxiv_doi) else "unknown")
-    peer_review = (cand or {}).get("peer_review_status") or ("preprint_unreviewed" if article_type == "preprint" else "unknown")
-    work_cluster_id = (cand or {}).get("work_cluster_id")
-    title = (cand or {}).get("title")
-    journal = (cand or {}).get("journal")
-    pub_date = (cand or {}).get("publication_date")
-    abstract = (cand or {}).get("abstract")
-    published_doi = normalize_doi(cids.get("published_doi"))
-    jats_url = next((r.get("biorxiv_jatsxml_url") for r in (cand or {}).get("records", ()) if r.get("biorxiv_jatsxml_url")), None)
+    cand = target["candidate"]
+    pmcid = target["pmcid"]
+    arxiv_id = target["arxiv_id"]
+    doi = target["doi"]
+    biorxiv_doi = target["biorxiv_doi"]
+    medrxiv_doi = target["medrxiv_doi"]
+    pmid = target["pmid"]
+    pinned_preprint_ver = target["pinned_preprint_version"]
+    cand_jats_url = target["cand_jats_url"]
+    article_type = target["article_type"]
+    peer_review = target["peer_review_status"]
+    work_cluster_id = target["work_cluster_id"]
+    title = target["title"]
+    journal = target["journal"]
+    pub_date = target["pub_date"]
+    abstract = target["abstract"]
+    published_doi = target["published_doi"]
+    raw_ident = target["raw_ident"]
 
-    # 1) If we have a DOI (or PMID) without PMCID and not pure arXiv, query Europe PMC to see if open JATS exists!
+    # Verified metadata exists if selected from a frozen candidate page OR confirmed by an upstream hit.
+    metadata_verified = cand is not None
+    last_upstream_error: Exception | None = None
+
+    # 1) If we have a journal DOI or PMID without PMCID and not arXiv/bioRxiv-only, query Europe PMC.
     epmc_rec = None
-    if not pmcid and not arxiv_id and (doi or raw_ident.upper().startswith("PMID:")):
-        epmc_rec = _lookup_epmc_by_doi_or_id(doi or raw_ident, download)
+    if not pmcid and not arxiv_id and (doi or pmid):
+        lookup_id = doi or f"PMID:{pmid}"
+        try:
+            epmc_rec = _lookup_epmc_by_doi_or_id(lookup_id, download)
+        except ProxyUnavailable:
+            raise
+        except (UpstreamUnavailable, ValueError) as exc:
+            last_upstream_error = exc
+            epmc_rec = None
         if epmc_rec:
+            metadata_verified = True
             if epmc_rec.get("pmcid") and epmc_rec.get("isOpenAccess") == "Y" and epmc_rec.get("inEPMC") == "Y":
                 pmcid = normalize_pmcid(epmc_rec.get("pmcid"))
             title = title or (" ".join(str(epmc_rec.get("title") or "").split()) or None)
@@ -1431,7 +1618,8 @@ def acquire_original(
             _, ids_map = _validate_jats_bytes(raw, {pmcid})
         except ProxyUnavailable:
             raise
-        except (UpstreamUnavailable, ValueError):
+        except (UpstreamUnavailable, ValueError) as exc:
+            last_upstream_error = exc
             raw = None
         if raw is not None:
             digest = sha256(raw).hexdigest()
@@ -1458,6 +1646,22 @@ def acquire_original(
                 },
             }
             return "article.xml", raw, desc
+        if not metadata_verified:
+            try:
+                pmc_meta = _lookup_epmc_by_doi_or_id(pmcid, download)
+            except ProxyUnavailable:
+                raise
+            except (UpstreamUnavailable, ValueError) as exc:
+                last_upstream_error = exc
+                pmc_meta = None
+            if pmc_meta:
+                metadata_verified = True
+                title = title or (" ".join(str(pmc_meta.get("title") or "").split()) or None)
+                abstract = abstract or _strip_html(pmc_meta.get("abstractText"))
+                pub_date = pub_date or pmc_meta.get("firstPublicationDate")
+                journal = journal or ((pmc_meta.get("journalInfo") or {}).get("journal") or {}).get("title") or pmc_meta.get("journalTitle")
+                if not doi and pmc_meta.get("doi"):
+                    doi = normalize_doi(pmc_meta.get("doi"))
 
     # 3) Attempt Versioned arXiv PDF
     if arxiv_id:
@@ -1480,21 +1684,20 @@ def acquire_original(
         if not raw.lstrip().startswith(b"%PDF-"):
             raise ValueError(f"Versioned arXiv endpoint {pdf_url} did not return a PDF")
         digest = sha256(raw).hexdigest()
-        pubs = [f"{ARXIV_ARCHIVE}/abs/{resolved_arxiv}"]
-        if published_doi:
-            pubs.append(f"https://doi.org/{published_doi}")
         acq_tags = [
             "fulltext_status:FULL_TEXT_PDF",
             "article_type:preprint",
             "peer_review_status:preprint_unreviewed",
         ]
+        if published_doi:
+            acq_tags.append(f"related_published_doi:{published_doi}")
         if work_cluster_id:
             acq_tags.append(f"work_cluster_id:{work_cluster_id}")
         desc = {
             "source": f"arXiv:{resolved_arxiv}",
             "data": f"{pdf_url}#sha256={digest}",
             "sha256": digest,
-            "publication": pubs if len(pubs) > 1 else pubs[0],
+            "publication": f"{ARXIV_ARCHIVE}/abs/{resolved_arxiv}",
             "acquisition": acq_tags,
             "applicability": "Versioned arXiv preprint PDF (unreviewed). Embedded-text page extraction may miss figures/tables.",
             "external_source": {
@@ -1517,85 +1720,120 @@ def acquire_original(
             api_url = f"{BIORXIV_API_BASE}/{srv}/{preprint_doi}/na/json"
             try:
                 raw_api = download(api_url)
-                parsed = _parse_biorxiv_detail(raw_api)
+                parsed = _parse_biorxiv_detail(raw_api, requested_version=pinned_preprint_ver)
                 if parsed:
                     bx_meta = parsed
                     bx_url = api_url
+                    metadata_verified = True
                     journal = journal or srv
                     break
             except ProxyUnavailable:
                 raise
-            except (UpstreamUnavailable, ValueError):
+            except ValueError as exc:
+                # Explicit pinned-version mismatch or parse error MUST fail closed immediately!
+                if "Requested preprint version" in str(exc) or "conflicts with metadata version" in str(exc):
+                    raise
+                last_upstream_error = exc
                 continue
-        title = title or bx_meta.get("title")
-        abstract = abstract or bx_meta.get("abstract")
-        pub_date = pub_date or bx_meta.get("date")
-        published_doi = published_doi or bx_meta.get("published_doi")
-        jats_url = jats_url or bx_meta.get("jatsxml")
-        if jats_url:
+            except UpstreamUnavailable as exc:
+                last_upstream_error = exc
+                continue
+        # Version, URL, body, and receipt MUST all come from the exact same version selection!
+        resolved_ver = bx_meta.get("version") or pinned_preprint_ver
+        if pinned_preprint_ver and resolved_ver and resolved_ver != pinned_preprint_ver:
+            raise ValueError(
+                f"Preprint version mismatch: candidate pinned v{pinned_preprint_ver} but upstream resolved v{resolved_ver}; "
+                "re-select the current candidate"
+            )
+        if bx_meta:
+            title = bx_meta.get("title") or title
+            abstract = bx_meta.get("abstract") or abstract
+            pub_date = bx_meta.get("date") or pub_date
+            published_doi = bx_meta.get("published_doi") or published_doi
+        chosen_jats_url = bx_meta.get("jatsxml")
+        if not chosen_jats_url and cand_jats_url:
+            url_v = _extract_jats_url_version(cand_jats_url)
+            if resolved_ver and url_v and url_v != resolved_ver:
+                raise ValueError(
+                    f"Candidate JATS URL version v{url_v} mismatches resolved preprint version v{resolved_ver}; "
+                    "re-select the current candidate"
+                )
+            chosen_jats_url = cand_jats_url
+        if chosen_jats_url:
             try:
-                raw_xml = download(jats_url, accept="application/xml")
+                raw_xml = download(chosen_jats_url, accept="application/xml")
                 _validate_jats_bytes(raw_xml, {preprint_doi})
             except ProxyUnavailable:
                 raise
-            except (UpstreamUnavailable, ValueError):
+            except (UpstreamUnavailable, ValueError) as exc:
+                last_upstream_error = exc
                 raw_xml = None
             if raw_xml is not None:
                 digest = sha256(raw_xml).hexdigest()
-                pubs = [f"https://doi.org/{preprint_doi}"]
-                if published_doi and published_doi != preprint_doi:
-                    pubs.append(f"https://doi.org/{published_doi}")
                 acq_tags = [
                     "fulltext_status:FULL_TEXT_JATS",
                     "article_type:preprint",
                     "peer_review_status:preprint_unreviewed",
                 ]
-                if bx_meta.get("version"):
-                    acq_tags.append(f"preprint_version:v{bx_meta['version']}")
+                if resolved_ver:
+                    acq_tags.append(f"preprint_version:v{resolved_ver}")
+                if published_doi and published_doi != preprint_doi:
+                    acq_tags.append(f"related_published_doi:{published_doi}")
                 if work_cluster_id:
                     acq_tags.append(f"work_cluster_id:{work_cluster_id}")
                 desc = {
-                    "source": f"{(bx_meta.get('server') or 'bioRxiv')}:{preprint_doi}",
-                    "data": f"{jats_url}#sha256={digest}",
+                    "source": f"{(bx_meta.get('server') or 'bioRxiv')}:{preprint_doi}" + (f"@v{resolved_ver}" if resolved_ver else ""),
+                    "data": f"{chosen_jats_url}#sha256={digest}",
                     "sha256": digest,
-                    "publication": pubs if len(pubs) > 1 else pubs[0],
+                    "publication": f"https://doi.org/{preprint_doi}",
                     "acquisition": acq_tags,
                     "applicability": "Open preprint JATS XML (unreviewed). Do not double-count alongside its published journal edition.",
                     "external_source": {
                         "kind": "article",
-                        "accession": preprint_doi,
+                        "accession": f"{preprint_doi}@v{resolved_ver}" if resolved_ver else preprint_doi,
                         "version": "sha256:" + digest,
                         "retrieved_at": utc_now(),
-                        "url": jats_url,
+                        "url": chosen_jats_url,
                     },
                 }
                 return "article.xml", raw_xml, desc
-        # Fall through to honest ABSTRACT_ONLY record with bx_url if full JATS XML wasn't reachable!
         fallback_url = bx_url or f"https://api.biorxiv.org/details/biorxiv/{preprint_doi}/na/json"
     else:
         # 5) Journal DOI without open PMCID -> query Crossref if metadata/abstract still missing (NEVER bypass paywall!)
         fallback_url = f"https://api.crossref.org/works/{doi}" if doi else f"{EPMC_BASE}/search"
-        if doi and (not title or not abstract):
+        if doi and (not metadata_verified or not title or not abstract):
             try:
                 raw_cr = download(f"{CROSSREF_BASE}/{doi}")
-                msg = (json.loads(raw_cr.decode("utf-8")) or {}).get("message") or {}
-                title = title or (" ".join(msg.get("title") or ()).strip() or None)
-                abstract = abstract or _strip_html(msg.get("abstract"))
-                issns = [n for x in (msg.get("ISSN") or ()) if (n := normalize_issn(x))]
-                is_np, _, np_j = is_nature_portfolio(issns)
-                journal = journal or np_j or (" ".join(msg.get("container-title") or ()).strip() or None)
-                if article_type == "unknown":
-                    article_type, peer_review = classify_article_type(
-                        provider="crossref", catalogue_types=[msg.get("type")] if msg.get("type") else [], journal=journal, title=title
-                    )
-                dates = ((msg.get("issued") or {}).get("date-parts") or [[]])[0]
-                pub_date = pub_date or ("-".join(str(n) for n in dates) if dates else None)
+                cr_doc = json.loads(raw_cr.decode("utf-8"))
+                msg = (cr_doc if isinstance(cr_doc, dict) else {}).get("message")
+                if not isinstance(msg, dict):
+                    raise ValueError("Crossref work response missing message object")
+                cr_doi = normalize_doi(msg.get("DOI"))
+                if cr_doi and cr_doi.casefold() == doi.casefold():
+                    metadata_verified = True
+                    title = title or (" ".join(msg.get("title") or ()).strip() or None)
+                    abstract = abstract or _strip_html(msg.get("abstract"))
+                    issns = [n for x in (msg.get("ISSN") or ()) if (n := normalize_issn(x))]
+                    is_np, _, np_j = is_nature_portfolio(issns)
+                    journal = journal or np_j or (" ".join(msg.get("container-title") or ()).strip() or None)
+                    if article_type == "unknown":
+                        article_type, peer_review = classify_article_type(
+                            provider="crossref", catalogue_types=[msg.get("type")] if msg.get("type") else [], journal=journal, title=title
+                        )
+                    dates = ((msg.get("issued") or {}).get("date-parts") or [[]])[0]
+                    pub_date = pub_date or ("-".join(str(n) for n in dates) if dates else None)
             except ProxyUnavailable:
                 raise
-            except (UpstreamUnavailable, ValueError):
-                pass
+            except (UpstreamUnavailable, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                last_upstream_error = exc
 
-    accession = preprint_doi or doi or pmcid or raw_ident or (cand or {}).get("record_key") or "unknown"
+    accession = preprint_doi or doi or pmcid or (f"PMID:{pmid}" if pmid else None) or raw_ident or (cand or {}).get("record_key") or "unknown"
+    # Fail closed if NO verified metadata was obtained (distinguish transport/parse error vs genuine zero hits!)
+    if not metadata_verified:
+        if last_upstream_error is not None:
+            raise last_upstream_error
+        raise ValueError(f"No verified public metadata found for {accession!r} (zero hits)")
+
     status = "ABSTRACT_ONLY" if abstract else "METADATA_ONLY"
     md_bytes = _render_abstract_record_md({
         "title": title,
@@ -1612,24 +1850,21 @@ def acquire_original(
         "abstract": abstract,
     })
     digest = sha256(md_bytes).hexdigest()
-    pubs = []
-    if doi or preprint_doi:
-        pubs.append(f"https://doi.org/{doi or preprint_doi}")
-    if published_doi and f"https://doi.org/{published_doi}" not in pubs:
-        pubs.append(f"https://doi.org/{published_doi}")
     acq_tags = [
         f"fulltext_status:{status}",
         "paywall_or_access_limit:true",
         f"article_type:{article_type}",
         f"peer_review_status:{peer_review}",
     ]
+    if published_doi and published_doi != (doi or preprint_doi):
+        acq_tags.append(f"related_published_doi:{published_doi}")
     if work_cluster_id:
         acq_tags.append(f"work_cluster_id:{work_cluster_id}")
     desc = {
         "source": f"ScholarlyRecord:{accession}",
         "data": f"{fallback_url}#sha256={digest}",
         "sha256": digest,
-        "publication": (pubs if len(pubs) > 1 else pubs[0]) if pubs else None,
+        "publication": f"https://doi.org/{doi or preprint_doi}" if (doi or preprint_doi) else None,
         "acquisition": acq_tags,
         "applicability": (
             f"{status}: Open full text was unavailable without paywall/login; GX returned verified public "

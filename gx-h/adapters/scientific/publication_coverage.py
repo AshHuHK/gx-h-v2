@@ -8,36 +8,51 @@ from gx_core.p0 import manifest
 
 
 SCHOLARLY_CANDIDATE_SCHEMAS = frozenset({"gx.scholarly-candidates/1", "gx.scholarly-candidates/2"})
-_ALIAS_FIELDS = ("doi", "pmcid", "pmid", "arxiv_id", "biorxiv_doi", "medrxiv_doi", "published_doi")
+_OWN_ALIAS_FIELDS = ("doi", "pmcid", "pmid", "arxiv_id", "biorxiv_doi", "medrxiv_doi")
+
+
+def _edition_version_tag(paper):
+    ver = paper.get("version")
+    if isinstance(ver, str) and ver.strip():
+        v = ver.strip().casefold()
+        if v not in ("published", "unknown"):
+            return v if v.startswith("v") else f"v{v}"
+    return None
 
 
 def _aliases(paper):
+    """Return ONLY this edition's own identifiers (strictly excluding work_cluster_id and published_doi).
+
+    Keeping edition identity separate from study-level work_cluster_id guarantees that reading a
+    preprint never credits verified_full_text or located_full_text to its published journal edition.
+    """
     aliases = []
-    cluster = paper.get("work_cluster_id")
-    if isinstance(cluster, str) and cluster.strip():
-        aliases.append(("work_cluster", cluster.strip().casefold()))
+    ver_tag = _edition_version_tag(paper)
+    is_preprint = paper.get("article_type") == "preprint"
     legacy_ids = paper.get("identifiers")
     if isinstance(legacy_ids, dict):
         for field, values in legacy_ids.items():
-            if field in _ALIAS_FIELDS:
+            if field in _OWN_ALIAS_FIELDS:
                 seq = values if isinstance(values, (list, tuple)) else ([values] if isinstance(values, str) else [])
                 for value in seq:
                     if isinstance(value, str) and value.strip():
                         aliases.append((field, value.strip().casefold()))
     canonical_ids = paper.get("canonical_ids")
     if isinstance(canonical_ids, dict):
-        for field in _ALIAS_FIELDS:
+        for field in _OWN_ALIAS_FIELDS:
             val = canonical_ids.get(field)
             seq = val if isinstance(val, (list, tuple)) else ([val] if isinstance(val, str) else [])
             for value in seq:
                 if isinstance(value, str) and value.strip():
                     norm = value.strip().casefold()
-                    target_field = "doi" if field in ("biorxiv_doi", "medrxiv_doi", "published_doi") else field
+                    target_field = "doi" if field in ("biorxiv_doi", "medrxiv_doi") else field
+                    if is_preprint and ver_tag and field in ("doi", "biorxiv_doi", "medrxiv_doi"):
+                        aliases.append((f"{target_field}@ver", f"{norm}@{ver_tag}"))
                     aliases.append((target_field, norm))
                     if target_field != field:
                         aliases.append((field, norm))
     rec_key = paper.get("record_key")
-    if isinstance(rec_key, str) and rec_key.strip() and not aliases:
+    if isinstance(rec_key, str) and rec_key.strip():
         aliases.append(("record_key", rec_key.strip().casefold()))
     for row in paper.get("records") or ():
         if not isinstance(row, dict):
@@ -48,8 +63,26 @@ def _aliases(paper):
     return list(dict.fromkeys(aliases))
 
 
-def _keys(pages):
-    # A later window or another source can bridge a DOI-only and a PMCID-only record.
+def _cluster_aliases(paper):
+    """Return study-level clustering anchors (links preprint + published journal edition as ONE study)."""
+    anchors = list(_aliases(paper))
+    cluster = paper.get("work_cluster_id")
+    if isinstance(cluster, str) and cluster.strip():
+        anchors.append(("work_cluster", cluster.strip().casefold()))
+    cids = paper.get("canonical_ids")
+    if isinstance(cids, dict):
+        pub_doi = cids.get("published_doi")
+        if isinstance(pub_doi, str) and pub_doi.strip():
+            anchors.append(("doi", pub_doi.strip().casefold()))
+        ax = cids.get("arxiv_id")
+        if isinstance(ax, str) and ax.strip():
+            base = ax.strip().casefold().split("v", 1)[0]
+            if base:
+                anchors.append(("arxiv_base", base))
+    return list(dict.fromkeys(anchors))
+
+
+def _union_find(pages, alias_fn):
     parent = {}
 
     def root(key):
@@ -61,12 +94,22 @@ def _keys(pages):
 
     for page in pages:
         for paper in page["candidates"]:
-            aliases = _aliases(paper)
+            aliases = alias_fn(paper)
             if aliases:
                 first = root(aliases[0])
                 for alias in aliases[1:]:
                     parent[root(alias)] = first
     return {key: root(key) for key in parent}
+
+
+def _keys(pages):
+    """Per-edition identity map: merges same-edition duplicates without conflating preprint vs journal."""
+    return _union_find(pages, _aliases)
+
+
+def _cluster_keys(pages):
+    """Study-level identity map: deduplicates preprint + journal editions for independent study counts."""
+    return _union_find(pages, _cluster_aliases)
 
 
 def query_record(document):
@@ -87,13 +130,47 @@ def query_record(document):
     return {"query":document["query"], "source_mode":document.get("source_mode"), "sources":sources}
 
 
+def _is_verified_full_text_original(original):
+    """True only for verified full-text originals (excludes snapshot_only, PARTIAL, ABSTRACT_ONLY, METADATA_ONLY)."""
+    if original.get("source_identity_status") == "snapshot_only":
+        return False
+    cov = original.get("text_coverage")
+    if cov is None:
+        return True
+    return str(cov).upper() == "FULL_TEXT"
+
+
+def _is_partial_text_original(original):
+    if original.get("source_identity_status") == "snapshot_only":
+        return False
+    return str(original.get("text_coverage") or "").upper() == "PARTIAL"
+
+
+def _is_snapshot_only_original(original):
+    return original.get("source_identity_status") == "snapshot_only"
+
+
+def _is_abstract_only_original(original):
+    return str(original.get("text_coverage") or "").upper() == "ABSTRACT_ONLY"
+
+
 def summarize(pages, originals):
-    keys = _keys(pages)
+    edition_keys = _keys(pages)
+    cluster_keys = _cluster_keys(pages)
+    edition_to_cluster = {}
+    for page in pages:
+        for paper in page["candidates"]:
+            ea = _aliases(paper)
+            ca = _cluster_aliases(paper)
+            if ea and ca:
+                edition_to_cluster[edition_keys[ea[0]]] = cluster_keys[ca[0]]
+
     linked = defaultdict(list)
     selected_from = defaultdict(list)
     for original in originals:
         acc_low = str(original["accession"]).casefold()
         candidates_acc = [
+            ("doi@ver", acc_low),
             ("pmcid", acc_low),
             ("doi", acc_low),
             ("arxiv_id", acc_low),
@@ -101,31 +178,65 @@ def summarize(pages, originals):
             ("medrxiv_doi", acc_low),
             ("record_key", acc_low),
         ]
+        if "@v" in acc_low:
+            base_acc = acc_low.split("@v", 1)[0]
+            candidates_acc.extend([("doi", base_acc), ("biorxiv_doi", base_acc), ("medrxiv_doi", base_acc)])
         if acc_low.startswith("arxiv:"):
             candidates_acc.append(("arxiv_id", acc_low.removeprefix("arxiv:")))
         if acc_low.startswith("doi:"):
             candidates_acc.append(("doi", acc_low.removeprefix("doi:")))
-        matched_root = next((keys[c] for c in candidates_acc if c in keys), None)
+        matched_root = next((edition_keys[c] for c in candidates_acc if c in edition_keys), None)
         if matched_root is not None:
             linked[matched_root].append(original)
         for ref in original["input_candidates"]:
             selected_from[ref].append(original["job_id"])
 
-    def access(keys_seen, opened, abstracts):
-        full = {k for k in keys_seen.intersection(linked)
-                if any(o.get("text_coverage") != "ABSTRACT_ONLY" for o in linked[k])}
-        copies = [o for key in full for o in linked[key]]
-        locations = {(copy["sha256"], segment) for copy in copies for segment in copy["segment_ids"]}
-        return {
-            "count": len(keys_seen),
-            "marked_open_access": len(opened),
+    def access(keys_seen, opened, abstracts, *, by_cluster=False):
+        if by_cluster:
+            group_of = lambda k: edition_to_cluster.get(k, k)
+            seen_groups = {group_of(k) for k in keys_seen}
+            opened_groups = {group_of(k) for k in opened}
+            abstracts_groups = {group_of(k) for k in abstracts}
+            grouped_linked = defaultdict(list)
+            for ek in keys_seen:
+                if ek in linked:
+                    grouped_linked[group_of(ek)].extend(linked[ek])
+        else:
+            seen_groups = set(keys_seen)
+            opened_groups = set(opened)
+            abstracts_groups = set(abstracts)
+            grouped_linked = {ek: list(linked[ek]) for ek in keys_seen if ek in linked}
+
+        full = {g for g in seen_groups.intersection(grouped_linked)
+                if any(_is_verified_full_text_original(o) for o in grouped_linked[g])}
+        partial = {g for g in seen_groups.intersection(grouped_linked) - full
+                   if any(_is_partial_text_original(o) for o in grouped_linked[g])}
+        snap_only = {g for g in seen_groups.intersection(grouped_linked) - full - partial
+                     if any(_is_snapshot_only_original(o) for o in grouped_linked[g])}
+        abstract_linked = {g for g in seen_groups.intersection(grouped_linked) - full - partial - snap_only
+                           if any(_is_abstract_only_original(o) for o in grouped_linked[g])}
+        abstract_set = (abstracts_groups | abstract_linked) - full - partial - snap_only
+
+        full_copies = [o for g in full for o in grouped_linked[g] if _is_verified_full_text_original(o)]
+        locations = {(copy["sha256"], segment) for copy in full_copies for segment in copy["segment_ids"]}
+        out = {
+            "count": len(seen_groups),
+            "marked_open_access": len(opened_groups),
             "verified_full_text": len(full),
-            "abstract_only": len(abstracts - full),
-            "unknown_or_metadata_only": len(keys_seen - full - abstracts),
-            "located_full_text": sum(any(o["read_receipts"] for o in linked[key]) for key in full),
-            "located_read_receipts": sum(copy["read_receipts"] for copy in copies),
+            "partial_text": len(partial),
+            "snapshot_only": len(snap_only),
+            "abstract_only": len(abstract_set),
+            "unknown_or_metadata_only": len(seen_groups - full - partial - snap_only - abstract_set),
+            "located_full_text": sum(
+                any(o["read_receipts"] for o in grouped_linked[g] if _is_verified_full_text_original(o))
+                for g in full
+            ),
+            "located_read_receipts": sum(copy["read_receipts"] for copy in full_copies),
             "distinct_original_locations": len(locations),
         }
+        if by_cluster:
+            out["distinct_editions"] = len(keys_seen)
+        return out
 
     all_keys, all_open, all_abstract = set(), set(), set()
     views = []
@@ -135,7 +246,7 @@ def summarize(pages, originals):
             aliases = _aliases(paper)
             if not aliases:
                 continue
-            key = keys[aliases[0]]
+            key = edition_keys[aliases[0]]
             all_keys.add(key)
             rows = paper.get("records")
             if isinstance(rows, list) and rows:
@@ -157,7 +268,7 @@ def summarize(pages, originals):
                 if paper.get("abstract_returned") or paper.get("abstract"):
                     abstracts.add(key)
                     all_abstract.add(key)
-        windows = [{**source, "scientific_access": access(*by_source[source["provider"]])}
+        windows = [{**source, "scientific_access": access(*by_source[source["provider"]], by_cluster=False)}
                    for source in page["sources"]]
         views.append({
             "job_id": page["job_id"],
@@ -172,14 +283,15 @@ def summarize(pages, originals):
         "schema": "gx.publication-coverage/1",
         "windows": views,
         "originals": originals,
-        "unique_publications": access(all_keys, all_open, all_abstract),
+        "unique_publications": access(all_keys, all_open, all_abstract, by_cluster=True),
         "live_search_jobs": sum(p["source_mode"] == "live_search" for p in pages),
         "replay_jobs": sum(p["source_mode"] == "snapshot_replay" for p in pages),
         "interpretation": (
-            "Window counts describe the listing. scientific_access matches its papers to verified transfers "
-            "and received paragraphs anywhere in this Run. original_job_ids_from_this_output lists transfers "
-            "made using this particular candidate output. Stable identifiers link representations across "
-            "queries and providers. Older windows without abstract metadata contribute to unknown coverage."
+            "Window counts describe each edition strictly by its own canonical identifiers so reading a preprint "
+            "never credits verified_full_text or located_full_text to its published journal edition. "
+            "unique_publications clusters preprint and published editions via work_cluster_id / published_doi "
+            "to prevent double-counting independent studies, while distinguishing verified full text, partial text, "
+            "snapshot-only, and abstract-only coverage."
         ),
     }
 
@@ -215,17 +327,40 @@ def report(conn, run_id):
             gaps.append({"job_id": job, "artifact_ref": ref, "reason": str(error)})
     originals = []
     received = defaultdict(list)
-    for item in conn.execute("""SELECT r.source_id,r.segment_id FROM p0_roots root
+    for row in conn.execute("""SELECT root.thread_id, c.result_json
+        FROM p0_roots root
         JOIN p0_root_calls c ON c.thread_id=root.thread_id
         JOIN p0_v6_native_calls n USING(thread_id,turn_id,call_id)
-        JOIN source_reads r ON r.receipt_id=json_extract(c.result_json,'$.receipt_id') AND r.principal=root.thread_id
-        JOIN sources s ON s.source_id=r.source_id AND s.namespace=root.run_id
         WHERE root.run_id=? AND json_extract(n.request_json,'$.tool')='gx_read_source'
-          AND s.blob_artifact_ref=json_extract(c.result_json,'$.source_ref')
-          AND r.segment_id=json_extract(c.result_json,'$.segment_id')
-          AND r.text_sha256=json_extract(c.result_json,'$.text_sha256')
         ORDER BY c.rowid""", (run_id,)):
-        received[item[0]].append(item[1])
+        thread_id, raw_res = row
+        try:
+            res_doc = json.loads(raw_res or "{}")
+        except Exception:
+            continue
+        if not isinstance(res_doc, dict):
+            continue
+        items_to_check = []
+        if isinstance(res_doc.get("segments"), list):
+            src_ref = res_doc.get("source_ref")
+            for seg in res_doc["segments"]:
+                if isinstance(seg, dict):
+                    items_to_check.append((seg.get("source_ref") or src_ref, seg.get("receipt_id"), seg.get("segment_id"), seg.get("text_sha256")))
+        else:
+            items_to_check.append((res_doc.get("source_ref"), res_doc.get("receipt_id"), res_doc.get("segment_id"), res_doc.get("text_sha256")))
+        for src_ref, rid, seg_id, txt_sha in items_to_check:
+            if not (src_ref and rid and seg_id and txt_sha):
+                continue
+            hit = conn.execute(
+                """SELECT r.source_id, r.segment_id
+                   FROM source_reads r
+                   JOIN sources s ON s.source_id=r.source_id AND s.namespace=?
+                   WHERE r.receipt_id=? AND r.principal=? AND s.blob_artifact_ref=?
+                     AND r.segment_id=? AND r.text_sha256=?""",
+                (run_id, rid, thread_id, src_ref, seg_id, txt_sha),
+            ).fetchone()
+            if hit:
+                received[hit[0]].append(hit[1])
     for source in conn.execute("""SELECT source_id,blob_artifact_ref,blob_sha256,provenance_json,text_coverage
         FROM sources WHERE namespace=? AND json_extract(provenance_json,'$.source_kind')='job_acquired'
         AND json_extract(provenance_json,'$.external_source.kind')='article'

@@ -69,8 +69,9 @@ class Phase14Batch1aTests(unittest.TestCase):
         read_spec = next(s for s in specs if s["name"] == "gx_read_artifact")
         desc = read_spec["description"]
         self.assertIn("subagents omit endpoint_view", desc)
-        self.assertIn("JSON artifacts only", desc)
-        self.assertIn("for non-JSON files omit view/json_pointer", desc)
+        self.assertIn("JSON: view='index'", desc)
+        self.assertIn("UTF-8 text/CSV/XML/CIF:", desc)
+        self.assertIn("omit them and use offset=0 for raw byte paging", desc)
 
     def test_project_refusal_hides_private_branch_internal_reason_and_exposes_safe_hints(self):
         roots = object.__new__(Roots)

@@ -683,13 +683,14 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
                         view={"type": "string", "enum": ["index"]},
                         json_pointer={"type": "string", "minLength": 1},
                         query={"type": "string", "minLength": 1, "maxLength": 200},
+                        queries={"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 200}, "minItems": 1, "maxItems": 12},
                         start_line={"type": "integer", "minimum": 1},
                         end_line={"type": "integer", "minimum": 1},
                     )
                     tool["description"] += (
-                        " Default gx_read_artifact(ref) (omit offset) returns full JSON in 1 call (<=24 KB) and confirms full-body delivery. "
+                        " Default gx_read_artifact(ref) returns full JSON (<=24 KB). "
                         "JSON: view='index' (opt. json_pointer, offset) or json_pointer (RFC 6901). "
-                        "UTF-8 text/CSV/XML/CIF: view='index' (headings/columns), query (matching lines), or start_line/end_line (verbatim range); "
+                        "UTF-8 text/CSV/XML/CIF: view='index', query/queries (1-12), or start_line/end_line; "
                         "omit them and use offset=0 for raw byte paging.")
     if brief and v62_native.module_scope(brief):
         decision = _legacy_goal_tools()[0]
@@ -713,9 +714,10 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
         context = next((spec for spec in catalog if spec["name"] == "gx_task_context"),None)
         if context:
             context["description"] += (
-                " Reads peer findings (folded forwards + originals). For earlier pages pass before_topic_event + "
+                " Reads peer findings (folded forwards + originals). Repeat calls auto-compact unchanged blocks "
+                "(omit full; pass full=true only to re-expand). Earlier pages: before_topic_event + "
                 "snapshot_head_seq (opt. research_topic); refresh_topics=true resets. "
-                "Pass draft_ref alone to inspect one authorized project_draft (slot hints and source when permitted)."
+                "Pass draft_ref alone for one authorized project_draft."
             )
             context["inputSchema"]["properties"].update(
                 before_topic_event={"type": "integer", "minimum": 1},
@@ -1755,6 +1757,8 @@ _CONTEXT_DELTA_ALWAYS_FULL = frozenset({
     "retracted_sources",
     "uncited_own_reviews",
     "delivered_endpoint_sources",
+    "project_drafts",
+    "authorized_read_locators",
     "context_mode",
     "baseline_call_id",
     "full_context_via",
@@ -1762,13 +1766,56 @@ _CONTEXT_DELTA_ALWAYS_FULL = frozenset({
 })
 
 
+def _confirmed_context_turns(conn, run_id, thread_id, turn_id):
+    """Return turn_ids confirmed still in this live thread's acknowledged history up through turn_id."""
+    from . import v62_sources
+    valid = set(v62_sources.receipt_turns(conn, run_id, thread_id, turn_id)) | {turn_id}
+    # Walk sequential acknowledged turn/start deliveries on this exact persistent (run_id, thread_id),
+    # stopping safely if any thread compaction/rollback interrupted history.
+    try:
+        rows = conn.execute(
+            """SELECT rowid, event_id, turn_id, state
+               FROM p0_root_deliveries
+               WHERE run_id=? AND thread_id=? AND method='turn/start'
+               ORDER BY rowid""",
+            (run_id, thread_id),
+        ).fetchall()
+    except Exception:
+        return valid
+    cur_idx = None
+    for idx, drow in enumerate(rows):
+        if drow["turn_id"] == turn_id and drow["state"] == "acknowledged":
+            cur_idx = idx
+            break
+    if cur_idx is None:
+        return valid
+    # Check if any compaction/rollback event occurred on this thread; if so, restrict to current/resume lineage only.
+    try:
+        compacted = conn.execute(
+            """SELECT 1 FROM events
+               WHERE run_id=? AND actor=? AND kind IN ('thread.compacted', 'thread.rolled_back', 'p0.thread.compacted')
+               LIMIT 1""",
+            (run_id, thread_id),
+        ).fetchone()
+        if compacted:
+            return valid
+    except Exception:
+        return valid
+    seq_prefixes = ("start:", "lead_turn:", "module_turn:", "guidance:", "resume:")
+    for drow in rows[: cur_idx + 1]:
+        ev_id = str(drow["event_id"] or "")
+        if drow["state"] == "acknowledged" and drow["turn_id"] and ev_id.startswith(seq_prefixes):
+            valid.add(drow["turn_id"])
+    return valid
+
+
 def project_context_delta(conn, row, turn_id, full_out, *, force_full=False):
     """Return a baseline-confirmed top-level key delta when strictly smaller and safe; else full_out.
 
     Safety invariants:
-    - Never activates on force_full=True, first call on a task/lease, topic_page views, or non-harness scopes.
+    - Never activates on force_full=True, first call on a thread/scope, topic_page views, or non-harness scopes.
     - Reconstructs prior key hashes ONLY across acknowledged turn lineage on the exact same
-      (thread_id, task_id, lease_id); any ambiguity immediately falls back to full_out.
+      (run_id, thread_id, scope, module_instance_id); any ambiguity immediately falls back to full_out.
     - Keeps exact original top-level key names (replacing unchanged bulky keys with compact
       {'unchanged': True, 'sha256': <16-hex>} only when strictly smaller).
     - Emits delta ONLY when canonical UTF-8 byte length is strictly smaller than full_out.
@@ -1779,11 +1826,12 @@ def project_context_delta(conn, row, turn_id, full_out, *, force_full=False):
         return full_out
     if not harness_policy.enabled(full_out):
         return full_out
-    from . import v62_sources
-    run_id, tid, task_id, lease_id = row["run_id"], row["thread_id"], row["task_id"], row["lease_id"]
-    # Confirmed native context generation: current turn plus acknowledged resume ancestors on this thread.
+    run_id, tid = row["run_id"], row["thread_id"]
+    cur_scope = full_out.get("scope")
+    cur_mod_id = full_out.get("module_instance_id")
+    # Confirmed native context generation: current turn plus acknowledged continuous turns on this thread.
     try:
-        valid_turns = set(v62_sources.receipt_turns(conn, run_id, tid, turn_id)) | {turn_id}
+        valid_turns = _confirmed_context_turns(conn, run_id, tid, turn_id)
     except Exception:
         return full_out
     prior_rows = conn.execute(
@@ -1797,7 +1845,7 @@ def project_context_delta(conn, row, turn_id, full_out, *, force_full=False):
     ).fetchall()
     if not prior_rows:
         return full_out
-    # Replay only confirmed full/delta gx_task_context responses belonging to THIS exact (task_id, lease_id) and lineage.
+    # Replay only confirmed full/delta gx_task_context responses belonging to THIS exact thread, scope, and lineage.
     baseline_hashes = None
     last_call_id = None
     for prow in prior_rows:
@@ -1813,7 +1861,7 @@ def project_context_delta(conn, row, turn_id, full_out, *, force_full=False):
             return full_out
         if not isinstance(prev_doc, dict) or prev_doc.get("context_view") == "topic_page":
             continue
-        if prev_doc.get("task_id") and prev_doc.get("task_id") != task_id:
+        if prev_doc.get("scope") != cur_scope or prev_doc.get("module_instance_id") != cur_mod_id:
             continue
         if prev_doc.get("context_mode") == "delta":
             if baseline_hashes is None or prev_doc.get("baseline_call_id") != last_call_id:

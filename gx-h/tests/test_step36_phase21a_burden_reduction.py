@@ -219,6 +219,69 @@ class Phase21ABurdenReductionTests(unittest.TestCase):
                 self.assertEqual(c4.get("baseline_call_id"), "ctx-3-full")
                 self.assertLess(len(ids.canonical_json(c4).encode("utf-8")), c1_bytes)
 
+                # Call 5 (Cross-turn persistent thread): acknowledged module_turn/lead_turn on same thread MUST delta!
+                # Simulate sequential acknowledged turn/start rows in p0_root_deliveries for this live thread.
+                lead_tid = lead.thread
+                root_row = s.conn.execute("SELECT * FROM p0_roots WHERE thread_id=?", (lead_tid,)).fetchone()
+                t1_id = s.conn.execute(
+                    "SELECT turn_id FROM p0_root_calls WHERE thread_id=? ORDER BY rowid DESC LIMIT 1",
+                    (lead_tid,),
+                ).fetchone()[0]
+                t2_id = "turn-cross-wake-2"
+                s.conn.execute(
+                    """INSERT OR IGNORE INTO p0_root_deliveries
+                       (run_id, event_id, thread_id, client_id, text_sha256, human, interrupt, state, method, turn_id)
+                       VALUES (?, ?, ?, 'c1', 'h1', 0, 0, 'acknowledged', 'turn/start', ?),
+                              (?, ?, ?, 'c2', 'h2', 0, 0, 'acknowledged', 'turn/start', ?)""",
+                    (
+                        s.run_id, f"start:{root_row['root_key']}", lead_tid, t1_id,
+                        s.run_id, "lead_turn:gxt_next_wake:a1", lead_tid, t2_id,
+                    ),
+                )
+                s.conn.commit()
+                full_next = dict(c3)
+                full_next["task_id"] = "gxt_next_wake"
+                delta_cross = v6_native.project_context_delta(s.conn, dict(root_row), t2_id, full_next, force_full=False)
+                self.assertEqual(delta_cross.get("context_mode"), "delta")
+                self.assertTrue(delta_cross["capability_summary"].get("unchanged"))
+                # Negative control: if thread.compacted event exists on this thread, cross-turn MUST fail-safe to full!
+                from gx_core.persistence import store
+                with store.transaction(s.conn):
+                    store.append_event(
+                        s.conn,
+                        run_id=s.run_id,
+                        kind="thread.compacted",
+                        actor=lead_tid,
+                        subject_kind="thread",
+                        subject_id=lead_tid,
+                        payload={},
+                    )
+                after_compact = v6_native.project_context_delta(s.conn, dict(root_row), t2_id, full_next, force_full=False)
+                self.assertNotIn("context_mode", after_compact)
+
+    def test_05_batch_text_queries_single_roundtrip(self):
+        """gx_read_artifact(queries=[...]) searches multiple literals in 1 call within budget and fails closed on binary."""
+        from gx_core.p0 import evidence_delivery
+        sample = (
+            "data_1VYM\n"
+            "_cell.length_a 101.5\n"
+            "ATOM 1 N GLU A 1 256 10.0 20.0 30.0\n"
+            "ATOM 2 N GLU B 1 256 11.0 21.0 31.0\n"
+            "ATOM 3 N GLU C 1 256 12.0 22.0 32.0\n"
+        ).encode("utf-8")
+        res = evidence_delivery.build_text_read_view(
+            sample, "gxa_cif", "a" * 64, rel_path="1VYM.cif",
+            queries=["GLU A 1 256", "GLU B 1 256", "GLU C 1 256", "MISSING_TOKEN"],
+        )
+        self.assertEqual(res["schema"], "gx.artifact.text_search_batch/1")
+        self.assertEqual(len(res["results"]), 4)
+        self.assertEqual(res["results"][0]["matches"][0]["line"], 3)
+        self.assertEqual(res["results"][1]["matches"][0]["line"], 4)
+        self.assertEqual(res["results"][2]["matches"][0]["line"], 5)
+        self.assertEqual(res["results"][3]["total_matches"], 0)
+        with self.assertRaises(SchemaInvalid):
+            evidence_delivery.build_text_read_view(b"\x89PNG\r\n\x1a\n\xff\xfe", "gxa_bin", "b" * 64, queries=["PNG"])
+
     def test_04_catalog_compact_list_vs_full_detail_and_endpoint_no_autoswap_hint(self):
         """Compact list drops bloated redundant keys while exact reference keeps full detail; endpoint_not_received never auto-swaps."""
         with tempfile.TemporaryDirectory(prefix="gx_p21a_cat_") as tmp:

@@ -46,6 +46,11 @@ def _normalize_original_params(parameters):
         raise ValueError(f"{ORIGINAL} does not accept parameter(s): {unknown}")
     record_key = str(given.get("record_key", "") or "").strip()
     identifier = str(given.get("identifier", "") or "").strip()
+    if record_key and identifier:
+        raise ValueError(
+            f"{ORIGINAL} requires mutually exclusive modes: pass either record_key (with candidates.json) "
+            "or identifier, never both"
+        )
     if not record_key and not identifier:
         raise ValueError(f"{ORIGINAL} requires either record_key (from candidates.json) or a standalone identifier (PMCID/DOI/PMID/arXiv ID)")
     return {"record_key": record_key, "identifier": identifier}
@@ -88,13 +93,21 @@ def validate(ctx, method, inputs, parameters, *, producers):
             _require_v5_output(ctx, ref, producers, "candidates.json")
             if ref not in producers:
                 doc = ctx.read_json(ref)
-                us._select_candidate(doc, norm["record_key"] or None, norm["identifier"] or None)
+                us.resolve_original_target(
+                    candidates_doc=doc,
+                    record_key=norm["record_key"] or None,
+                    identifier=norm["identifier"] or None,
+                )
         else:
-            if not norm["identifier"]:
-                raise ValueError(f"{ORIGINAL} with inputs=[] requires standalone parameter identifier (PMCID, DOI, PMID, or arXiv ID)")
-            ident = norm["identifier"]
-            if not (us.normalize_pmcid(ident) or us.normalize_doi(ident) or us.normalize_arxiv_id(ident) or ident.upper().startswith("PMID:")):
-                raise ValueError("Standalone identifier must be a valid PMCID, DOI (incl. 10.64898/10.1101/10.1038), PMID:<digits>, or arXiv ID")
+            if norm["record_key"]:
+                raise ValueError(
+                    f"{ORIGINAL} with inputs=[] forbids record_key; pass standalone identifier or bind candidates.json"
+                )
+            us.resolve_original_target(
+                candidates_doc=None,
+                record_key=None,
+                identifier=norm["identifier"] or None,
+            )
         return
     raise ValueError(f"Unknown publication-discovery v5 method: {method}")
 

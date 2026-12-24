@@ -310,6 +310,13 @@ def _diagnostic(observed, disposition, arguments, *, tool=None):
         payload.pop("rejected_shape", None)
         payload["shape_omitted"] = True
         raw_out = json.dumps(payload, separators=(",", ":"))
+    if len(raw_out.encode("utf-8")) > _DIAG_MAX_BYTES:
+        payload.pop("has_received_metrics", None)
+        payload.pop("issue_count", None)
+        raw_out = json.dumps(payload, separators=(",", ":"))
+    if len(raw_out.encode("utf-8")) > _DIAG_MAX_BYTES:
+        minimal = {"path": route, "code": code, "reason": reason, "field": field, "truncated": True}
+        raw_out = json.dumps(minimal, separators=(",", ":"))
     return raw_out
 
 

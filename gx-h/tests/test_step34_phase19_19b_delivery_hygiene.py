@@ -331,6 +331,72 @@ class TestStep34Phase19Batch19BDeliveryAndHygiene(unittest.TestCase):
         self.assertNotIn("val 3.0", diag_raw)
         self.assertLessEqual(len(diag_raw.encode("utf-8")), 1024)
 
+        # Synthetic 700-char pool_id + presence bits MUST still respect hard <=1024 B cap!
+        oversized_raw = response_attribution._diagnostic(
+            {
+                "path": "v6_native",
+                "code": "SCHEMA_INVALID",
+                "correction": corr,
+                "binding": lead_row,
+                "pool_id": "p" * 700,
+            },
+            "SCHEMA_INVALID",
+            {"statement": "val 3.0"},
+            tool="gx_stage_claim",
+        )
+        self.assertLessEqual(len(oversized_raw.encode("utf-8")), 1024)
+        self.assertEqual(json.loads(oversized_raw)["reason"], "claim_grade")
+
+    def test_05_f5_end_to_end_new_row_and_refresh_respect_actual_menu_without_mutating_snapshot(self):
+        study = w2._open_wave25_study(self)
+        conn = study.conn
+        mat0 = study.materials[0]
+        task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (study.lead.task_id,)).fetchone()
+        t_input = store.loads(task, "input_json", {})
+        t_input["brief"]["continuity_context"] = {
+            "scope": "run",
+            "prior_decisions": [{"decision_ref": "gxa_dec_prev", "evidence_refs": [mat0, "gxa_hist_only"]}],
+            "authorized_read_hints": [{"ref": mat0, "media_type": "text/plain", "read_views": ["raw"]}],
+        }
+        orig_brief_snapshot = deepcopy(t_input["brief"])
+        with store.transaction(conn):
+            conn.execute("UPDATE tasks SET input_json=? WHERE task_id=?", (store._j(t_input), task["task_id"]))
+        refreshed_task = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task["task_id"],)).fetchone()
+
+        # 1) Actual menu WITH gx_read_artifact: first-screen + refresh preserve authorized_read_hints
+        with store.transaction(conn):
+            row_with = study.roots._new_row(task=refreshed_task, lease=None, attempt=2)
+        pkt_with = v6_native.brief(row_with)
+        self.assertTrue(pkt_with["continuity_context"].get("authorized_read_hints"))
+        self.assertIn("gx_read_artifact", pkt_with["continuity_context"].get("readability_note", ""))
+        self.assertIn("gx_read_artifact", study.roots._settings(row_with, new=True)["developerInstructions"])
+
+        # 2) Actual menu WITHOUT gx_read_artifact: _new_row first-screen, _settings, and current_context ALL omit read hints
+        orig_specs = v6_native.tool_specs
+
+        def specs_without_read(*a, **kw):
+            return [t for t in orig_specs(*a, **kw) if t.get("name") != "gx_read_artifact"]
+
+        with mock.patch("gx_core.p0.v6_native.tool_specs", side_effect=specs_without_read):
+            with store.transaction(conn):
+                row_no = study.roots._new_row(task=refreshed_task, lease=None, attempt=3)
+            pkt_no = v6_native.brief(row_no)
+            self.assertNotIn("authorized_read_hints", pkt_no["continuity_context"])
+            self.assertNotIn("gx_read_artifact", pkt_no["continuity_context"].get("readability_note", ""))
+            settings_no = study.roots._settings(row_no, new=True)
+            self.assertNotIn("gx_read_artifact", settings_no["developerInstructions"])
+            ctx_no = v6_native.current_context(conn, row_no)
+            self.assertNotIn("authorized_read_hints", ctx_no["continuity_context"])
+            self.assertNotIn("gx_read_artifact", ctx_no["continuity_context"].get("readability_note", ""))
+
+        # Stored immutable task snapshot is completely untouched!
+        stored_after = store.loads(
+            conn.execute("SELECT input_json FROM tasks WHERE task_id=?", (task["task_id"],)).fetchone(),
+            "input_json",
+            {},
+        )["brief"]
+        self.assertEqual(stored_after, orig_brief_snapshot)
+
 
 if __name__ == "__main__":
     unittest.main()

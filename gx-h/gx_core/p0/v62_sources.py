@@ -1293,7 +1293,7 @@ def _save(conn, kind, doc, identity):
 
 COMMUNITY_LEAD_KINDS = frozenset({"community_lead", "community_workflow_leads"})
 COMMUNITY_LEAD_CAPABILITIES = frozenset({"social-source-intake", "social-workflow-search"})
-COMMUNITY_LEAD_SCHEMAS = frozenset({"gx.social_workflow_leads/1"})
+COMMUNITY_LEAD_SCHEMAS = frozenset({"gx.social_workflow_leads/1", "gx.social_workflow_leads/2", "gx.community-lead/2"})
 _COMMUNITY_LEAD_MAX_JSON_BYTES = 512 * 1024
 
 
@@ -1358,10 +1358,11 @@ def is_community_lead_artifact(conn, run_id, artifact_ref, *, provenance=None, k
 
 def _nature(src, *, reviewed, conn=None):
     provenance = store.loads(src, 'provenance_json', {})
+    blob_ref = src['blob_artifact_ref'] if (isinstance(src, dict) and 'blob_artifact_ref' in src) or (hasattr(src, 'keys') and 'blob_artifact_ref' in src.keys()) else None
     if is_community_lead_metadata(provenance) or (
         conn is not None
-        and src.get('blob_artifact_ref')
-        and is_community_lead_artifact(conn, src['namespace'], src['blob_artifact_ref'], provenance=provenance)
+        and blob_ref
+        and is_community_lead_artifact(conn, src['namespace'], blob_ref, provenance=provenance)
     ):
         return 'community_lead'
     if provenance.get('source_kind') == 'pi_material':

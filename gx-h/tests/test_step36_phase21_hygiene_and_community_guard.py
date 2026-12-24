@@ -220,6 +220,20 @@ class Phase21Commit1HygieneAndCommunityGuardTests(unittest.TestCase):
         }
         self.assertEqual(v62_sources._nature(src_no_prov, reviewed=True, conn=conn), "community_lead")
 
+        # Real sqlite3.Row regression check: _nature MUST work on sqlite3.Row (which has no .get() method!)
+        sql_row_comm = conn.execute(
+            "SELECT ? AS namespace, ? AS blob_artifact_ref, ? AS provenance_json",
+            (run_id, lead_ref, "{}"),
+        ).fetchone()
+        self.assertEqual(v62_sources._nature(sql_row_comm, reviewed=False, conn=conn), "community_lead")
+        self.assertEqual(v62_sources._nature(sql_row_comm, reviewed=True, conn=conn), "community_lead")
+        sql_row_primary = conn.execute(
+            "SELECT ? AS namespace, ? AS blob_artifact_ref, ? AS provenance_json",
+            (run_id, "gxa_non_comm_primary", json.dumps({"role": "published_paper"})),
+        ).fetchone()
+        self.assertEqual(v62_sources._nature(sql_row_primary, reviewed=False, conn=conn), "module_suggestion")
+        self.assertEqual(v62_sources._nature(sql_row_primary, reviewed=True, conn=conn), "formal_evidence")
+
         # 2) v62_maturity.qualified_ground MUST reject BOTH reviewed community_lead AND derived_transform from it
         claim = {"statement": "Compound X gives 10x gain", "scope": "in_vitro", "maturity_lineage": ["gxh_1@1"]}
         reviewed_comm_fact = {

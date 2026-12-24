@@ -891,6 +891,83 @@ class Phase20Batch20ADiscoveryAndCatalogTests(unittest.TestCase):
                         if v is not None:
                             os.environ[k] = v
 
+                # 5) Codex R02 #1: [C, C, J, J] vs [J1, C1, J2, C2] (>=2 bijections) MUST use compatible solution
+                #    [C1, C2, J1, J2] (every slot type-compatible!) on BOTH _bind_draft_inputs AND same-run reuse!
+                #    Tested for media_type-only AND object_type-only, plus verifying all-same-type order preserved.
+                slots_ccjj_mt = [{"roles": [], "object_type": None}] * 4
+                sigs_ccjj_mt = [
+                    {"object_type": None, "media_type": "text/csv"},
+                    {"object_type": None, "media_type": "text/csv"},
+                    {"object_type": None, "media_type": "application/json"},
+                    {"object_type": None, "media_type": "application/json"},
+                ]
+                cand_jcjc_mt = [
+                    {"object_type": None, "media_type": "application/json"},
+                    {"object_type": None, "media_type": "text/csv"},
+                    {"object_type": None, "media_type": "application/json"},
+                    {"object_type": None, "media_type": "text/csv"},
+                ]
+                ord_mt, _, mode_mt = python_transform._bind_draft_inputs(
+                    slots_ccjj_mt, ["J1", "C1", "J2", "C2"], {}, {},
+                    slot_sigs=sigs_ccjj_mt, cand_sigs=cand_jcjc_mt, return_mode=True,
+                )
+                self.assertEqual(ord_mt, ["C1", "C2", "J1", "J2"])
+                self.assertEqual(mode_mt, "positional_unverified")
+
+                slots_ccjj_ot = [
+                    {"roles": [], "object_type": "demo.csv/1"},
+                    {"roles": [], "object_type": "demo.csv/1"},
+                    {"roles": [], "object_type": "demo.json/1"},
+                    {"roles": [], "object_type": "demo.json/1"},
+                ]
+                ot_map = {"J1": "demo.json/1", "C1": "demo.csv/1", "J2": "demo.json/1", "C2": "demo.csv/1"}
+                ord_ot, _, mode_ot = python_transform._bind_draft_inputs(
+                    slots_ccjj_ot, ["J1", "C1", "J2", "C2"], {}, ot_map, return_mode=True,
+                )
+                self.assertEqual(ord_ot, ["C1", "C2", "J1", "J2"])
+                self.assertEqual(mode_ot, "positional_unverified")
+
+                # Real same-run gx_python_transform reuse on [CSV, CSV, JSON, JSON] receiving [j1, csv_a, j2, csv_d]
+                # MUST reorder to [csv_a, csv_d, j1, j2] and compute exact asymmetric value!
+                asym_4 = (
+                    "import csv, json\nfrom pathlib import Path\n"
+                    "c0 = sum(int(r['x']) for r in csv.DictReader(Path(INPUTS[0]['path']).open()))\n"
+                    "c1 = sum(int(r['x']) for r in csv.DictReader(Path(INPUTS[1]['path']).open()))\n"
+                    "j0 = int(json.loads(Path(INPUTS[2]['path']).read_text()).get('offset', json.loads(Path(INPUTS[2]['path']).read_text()).get('v')))\n"
+                    "j1 = int(json.loads(Path(INPUTS[3]['path']).read_text()).get('offset', json.loads(Path(INPUTS[3]['path']).read_text()).get('v')))\n"
+                    "Path(OUTPUT_PATH).write_text(json.dumps({'val': 1000*c0 + 100*c1 + 10*j0 + j1}))\n"
+                )
+                orig_4 = study.call(
+                    study.lead,
+                    "gx_python_transform",
+                    {"inputs": [m_csv_a, m_csv_d, m_json_a, m_json_c], "code": asym_4, "output_filename": "orig4.json"},
+                    "orig-4",
+                )
+                reb_4 = study.call(
+                    study.lead,
+                    "gx_python_transform",
+                    {"inputs": [m_j1, m_csv_a, m_j2, m_csv_d], "reuse_code_from": orig_4["artifact_ref"], "output_filename": "reb4.json"},
+                    "reb-4",
+                )
+                self.assertEqual(reb_4["input_binding_mode"], "positional_unverified")
+                self.assertEqual(reb_4["parent_artifact_refs"], [m_csv_a, m_csv_d, m_j1, m_j2])
+                # c0=30, c1=300, j0=1, j1=2 -> 30000 + 30000 + 10 + 2 = 60012
+                self.assertEqual(study.read_json_artifact(study.lead, reb_4["artifact_ref"], "rd-reb4")["val"], 60012)
+
+                # 6) Codex R02 #2: Pinning slot_0=score MUST NOT relax unpinned slot_1=time type constraint!
+                with self.assertRaises(SchemaInvalid) as cm_unpinned_ot:
+                    python_transform._solve_slot_bijection(
+                        [{"roles": [], "object_type": "demo.score/1"}, {"roles": [], "object_type": "demo.time/1"}],
+                        [{"object_type": "demo.score/1", "media_type": "application/json"}, {"object_type": "demo.time/1", "media_type": "application/json"}],
+                        ["ref_score", "ref_untyped"],
+                        {"slot_0": {"index": 0, "artifact_ref": "ref_score"}},
+                        {"ref_score": "demo.score/1"},
+                        [{"object_type": "demo.score/1", "media_type": "application/json"}, {"object_type": None, "media_type": "application/json"}],
+                        allow_untyped_rebind=True,
+                    )
+                self.assertEqual(cm_unpinned_ot.exception.details.get("reason"), "input_contract_mismatch")
+                self.assertEqual(cm_unpinned_ot.exception.details.get("slot"), 1)
+
     def test_08_l2_submodule_not_is_l2_isolation_and_a2_a3_unified_discovery_delivery(self):
         """R02 fixes (Claude §3.2 + Architect §1.3):
         1. Explicit L2 sub-module coverage for v62_modules.py:1772 (`not is_l2`): L1 opens L2 ad_hoc using

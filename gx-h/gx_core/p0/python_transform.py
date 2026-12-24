@@ -609,11 +609,12 @@ def _solve_slot_bijection(
         return ordered, bound_roles, mode
 
     # Step 2: Solve remaining unpinned slots against remaining candidates
+    # Never relax unpinned slots with allow_untyped_rebind (strictly scoped to caller-pinned slots only).
     adj = [
         [
             c_idx
             for c_idx, ref in enumerate(rem_refs)
-            if _sigs_compatible(orig_sigs[u], cand_sig_by_ref[ref], allow_untyped_rebind=allow_untyped_rebind)
+            if _sigs_compatible(orig_sigs[u], cand_sig_by_ref[ref], allow_untyped_rebind=False)
         ]
         for u in unpinned_slots
     ]
@@ -695,19 +696,12 @@ def _solve_slot_bijection(
                 },
             )
 
-    # (d) Distinct fresh unnamed same-type inputs: place any uniquely-determined slots in their exact match,
-    # keep caller's positional order for the ambiguous remainder, and honestly label `positional_unverified`.
+    # (d) Distinct fresh unnamed inputs with >=2 compatible bijections: use the first full compatible
+    # bijection solutions[0] directly (preserving caller order within each compatible type class while
+    # guaranteeing every slot satisfies _sigs_compatible), and honestly label `positional_unverified`.
     ordered_opt = list(pinned)
-    used_rem: set[int] = set()
-    undet_set = set(undet_u_indices)
-    for u_idx in range(len(unpinned_slots)):
-        if u_idx not in undet_set:
-            c_idx = solutions[0][u_idx]
-            ordered_opt[unpinned_slots[u_idx]] = rem_refs[c_idx]
-            used_rem.add(c_idx)
-    rem_pos_iter = iter([rem_refs[c_idx] for c_idx in range(len(rem_refs)) if c_idx not in used_rem])
-    for u_idx in undet_u_indices:
-        ordered_opt[unpinned_slots[u_idx]] = next(rem_pos_iter)
+    for u_idx, c_idx in enumerate(solutions[0]):
+        ordered_opt[unpinned_slots[u_idx]] = rem_refs[c_idx]
     ordered = [r for r in ordered_opt if r is not None]
     bound_roles = {r: {"index": i, "artifact_ref": ordered[i]} for i, s in enumerate(slots) for r in s["roles"]}
     return ordered, bound_roles, "positional_unverified"

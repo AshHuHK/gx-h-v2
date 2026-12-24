@@ -1785,11 +1785,22 @@ def project_affected_branches(
         pass
 
     seed_refs = sorted({r for r in (changed_refs or ()) if isinstance(r, str) and r and (vis is None or r in vis)} | retracted_refs)
+    output_to_nodes: dict[str, list[str]] = {}
+    for nid, outs in node_outputs.items():
+        for oref in outs:
+            output_to_nodes.setdefault(oref, []).append(nid)
     affected_nodes: dict[str, str] = {}
     affected_transforms: dict[str, str] = {}
     visited_refs: set[str] = set()
     ref_queue: list[tuple[str, str]] = [(r, "retracted_origin" if r in retracted_refs else "data_dependency") for r in seed_refs]
     node_queue: list[tuple[str, str]] = []
+    # Directly changed/retracted job outputs also invalidate their producer node and its gate/wait dependents.
+    for r in seed_refs:
+        prod_reason = "retracted_origin" if r in retracted_refs else "output_changed"
+        for prod_nid in output_to_nodes.get(r, ()):
+            if prod_nid in visible_node_ids and prod_nid not in affected_nodes:
+                affected_nodes[prod_nid] = prod_reason
+                node_queue.append((prod_nid, prod_reason))
 
     while ref_queue or node_queue:
         while ref_queue:
@@ -1840,7 +1851,7 @@ def project_affected_branches(
     unaffected_transforms = [
         {"artifact_ref": tref, "transform_id": prod.get("transform_id"), "script_sha256": prod.get("script_sha256")}
         for tref, (prod, _) in sorted(visible_transforms.items())
-        if tref not in affected_transforms
+        if tref not in affected_transforms and tref not in retracted_refs
     ]
     return {
         "changed_refs": seed_refs,

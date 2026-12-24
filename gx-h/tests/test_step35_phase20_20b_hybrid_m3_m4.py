@@ -672,6 +672,29 @@ class Phase20Batch20BTests(unittest.TestCase):
                     m4_neg = object_envelope.project_affected_branches(mconn2, "r_m4", [])
                 self.assertEqual([n["node_id"] for n in m4_neg["unaffected_valid_nodes"]], ["n_ok"])
 
+                # Codex R02 direct output retraction: changed_refs=[gxa_A] (output of node_a) MUST invalidate
+                # producer node_a AND its evidence_gate child node_b AND pure_wait_depends_on child node_c!
+                mconn3 = sqlite3.connect(":memory:")
+                mconn3.row_factory = sqlite3.Row
+                self.addCleanup(mconn3.close)
+                mconn3.execute("CREATE TABLE artifacts (run_id TEXT, artifact_ref TEXT, job_id TEXT, published INTEGER)")
+                mconn3.execute("INSERT INTO artifacts VALUES ('r_dir', 'gxa_A', 'j_a', 1)")
+                mconn3.execute("INSERT INTO artifacts VALUES ('r_dir', 'gxa_B', 'j_b', 1)")
+                mconn3.execute("INSERT INTO artifacts VALUES ('r_dir', 'gxa_C', 'j_c', 1)")
+                mconn3.execute("INSERT INTO artifacts VALUES ('r_dir', 'gxa_D', 'j_d', 1)")
+                fj3 = {f"j_{x}": {"job_id": f"j_{x}", "node_id": f"n_{x}", "status": "SUCCEEDED"} for x in ("a", "b", "c", "d")}
+                fn3 = {
+                    "n_a": {"node_id": "n_a", "branch_id": "b1", "status": "SUCCEEDED", "job_id": "j_a", "capability": "c@1", "spec": {}},
+                    "n_b": {"node_id": "n_b", "branch_id": "b1", "status": "SUCCEEDED", "job_id": "j_b", "capability": "c@1", "spec": {"evidence_gate": {"producer_node": "n_a"}}},
+                    "n_c": {"node_id": "n_c", "branch_id": "b1", "status": "SUCCEEDED", "job_id": "j_c", "capability": "c@1", "spec": {"depends_on": ["n_a"]}},
+                    "n_d": {"node_id": "n_d", "branch_id": "b2", "status": "SUCCEEDED", "job_id": "j_d", "capability": "c@1", "spec": {}},
+                }
+                with patch.object(object_envelope, "_run_lineage_index", return_value=(fj3, {}, {}, {}, {}, {})), \
+                     patch.object(object_envelope, "run_jobs_and_receipts_at", return_value=(fj3, {}, fn3)):
+                    m4_dir = object_envelope.project_affected_branches(mconn3, "r_dir", ["gxa_A"])
+                self.assertEqual({n["node_id"] for n in m4_dir["affected_nodes"]}, {"n_a", "n_b", "n_c"})
+                self.assertEqual([n["node_id"] for n in m4_dir["unaffected_valid_nodes"]], ["n_d"])
+
                 # Codex native-entry friction count check: trigger real ambiguous_reuse_input_binding through native entrypoint!
                 f_same1 = root / "same1.json"
                 f_same1.write_text(json.dumps({"v": 1}), encoding="utf-8")

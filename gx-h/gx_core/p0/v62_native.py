@@ -120,8 +120,10 @@ def evidence_tool(name, version):
     return spec
 
 
-def module_instructions(brief, *, native_v2_available=None, pool_id=None, seat_category=None):
+def module_instructions(brief, *, native_v2_available=None, pool_id=None, seat_category=None, granted_tools=None):
     tools = set(brief["allowed_tools"])
+    if granted_tools:
+        tools = tools & set(granted_tools)
     instructions = [
         "You own the delegated local research module in the frozen GX brief. Work within its focus, "
         "input references, methods, budget and requested delivery. PI terms in specifications are accessible "

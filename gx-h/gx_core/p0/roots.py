@@ -1945,7 +1945,16 @@ class Roots:
         if self.mode.decision_root(row):
             frozen = v6_native.brief(row)
             available = v6_native.tool_specs(WORKER_TOOLS, frozen, conn=self.conn, run_id=self.run_id)
-        return profiles.selected_tools(available, names)
+        selected = profiles.selected_tools(available, names)
+        if self.mode.decision_root(row):
+            from . import python_transform
+            can_read_artifacts = any(t.get("name") == "gx_read_artifact" for t in selected)
+            selected = [
+                python_transform.project_tool_spec_for_menu(t, can_read_artifacts=can_read_artifacts)
+                if t.get("name") == python_transform.TOOL_NAME else t
+                for t in selected
+            ]
+        return selected
 
     def _declared_fields_for(self, row, tool, *, denied_args=frozenset()):
         """Return host-authored active inputSchema top-level keys for this exact seat and tool."""

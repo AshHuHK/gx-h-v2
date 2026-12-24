@@ -160,17 +160,52 @@ exec(compile(_user_code, "<gx_python_transform>", "exec"), _ns, _ns)
 '''
 
 
+_WAIT_HINT = (
+    "For slow scripts, avoid short yields or 1s wait loops: do independent work first or wait 30-60s "
+    "(returns immediately when done; never re-run on wait timeout)."
+)
+_SAME_CELL_READ_HINT = (
+    "If you intend to inspect a small output immediately, you may call gx_read_artifact on the returned "
+    "artifact_ref in the same exec cell (stop on failure; index large outputs first)."
+)
+_REUSE_DESC_WITH_READ = (
+    "Prior accepted Lead output ref in analysis_methods. That ref is also readable via gx_read_artifact "
+    "if inputs are unchanged; use reuse_code_from to re-run the script on new inputs in the same order."
+)
+_REUSE_DESC_NO_READ = "Prior accepted Lead output ref in analysis_methods. Bind new inputs in the same order."
+
+
+def project_tool_spec_for_menu(spec: dict[str, Any], *, can_read_artifacts: bool) -> dict[str, Any]:
+    """Project gx_python_transform wording strictly from the final delivered tool menu."""
+    if not isinstance(spec, dict) or spec.get("name") != TOOL_NAME:
+        return spec
+    out = dict(spec)
+    desc = str(out.get("description") or "")
+    if can_read_artifacts:
+        if _SAME_CELL_READ_HINT not in desc:
+            out["description"] = (desc + " " + _SAME_CELL_READ_HINT).strip()
+    else:
+        out["description"] = desc.replace(" " + _SAME_CELL_READ_HINT, "").replace(_SAME_CELL_READ_HINT, "").strip()
+        schema_obj = out.get("inputSchema")
+        if isinstance(schema_obj, dict) and isinstance(schema_obj.get("properties"), dict):
+            props = dict(schema_obj["properties"])
+            reuse_prop = props.get("reuse_code_from")
+            if isinstance(reuse_prop, dict) and "gx_read_artifact" in str(reuse_prop.get("description") or ""):
+                props["reuse_code_from"] = {**reuse_prop, "description": _REUSE_DESC_NO_READ}
+                out["inputSchema"] = {**schema_obj, "properties": props}
+    return out
+
+
 def tool_spec(*, allow_reuse=False, allow_draft_ref=False) -> dict[str, Any]:
     spec = {
         "type": "function",
         "name": TOOL_NAME,
         "description": (
-            "Run offline Python on visible read-only copies (60s, 16 MiB). Write OUTPUT_PATH. "
-            "Use INPUTS[i]['path'] or INPUT_PATH_BY_ROLE[role] for portable code (avoiding filename collisions). "
-            "Each input has index, artifact_ref, path, filename, media_type, kind, sha256 (and object_type when declared). "
-            "Also INPUT_MAP, INPUT_BY_NAME, INPUT_BY_ROLE, INPUT_DIR, OUTPUT_DIR and mounted read-only domain libraries. "
-            "Returns an immediately usable derived_transform artifact_ref, sha256 and provenance, not prediction evidence. "
-            "Registered formal metrics are independently recomputed."
+            f"Run offline Python on visible read-only copies (60s, 16 MiB). Write OUTPUT_PATH. {_WAIT_HINT} "
+            "Use INPUTS[i]['path'] or INPUT_PATH_BY_ROLE[role] (each input has index, artifact_ref, path, filename, "
+            "media_type, kind, sha256, optional object_type); also INPUT_MAP, INPUT_BY_NAME, INPUT_BY_ROLE, "
+            "INPUT_DIR, OUTPUT_DIR and mounted domain libraries. Returns derived_transform artifact_ref, sha256 "
+            "and provenance (not prediction evidence); registered formal metrics are recomputed."
         ),
         "inputSchema": {
             "type": "object",

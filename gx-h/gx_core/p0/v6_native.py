@@ -450,9 +450,19 @@ def decision_instructions(packet, *, granted_tools, tools, use_v2, pool_id, seat
     """Build the prompt from the frozen grant and the tools available on this call."""
     from . import pi_method_scope, pools, v6_goal
     working = packet.get("pi_method_scope", {}).get("policy") == pi_method_scope.POLICY_WORKING_PLAN
+    effective_names = (
+        {t for t in granted_tools if isinstance(t, str)}
+        if granted_tools
+        else {t.get("name") for t in (tools or ()) if isinstance(t, dict) and isinstance(t.get("name"), str)}
+    )
+    can_read_artifacts = (not effective_names) or ("gx_read_artifact" in effective_names)
     if v62_native.module_scope(packet):
         instructions = v62_native.module_instructions(
-            packet, native_v2_available=use_v2, pool_id=pool_id, seat_category=seat_category
+            packet,
+            native_v2_available=use_v2,
+            pool_id=pool_id,
+            seat_category=seat_category,
+            granted_tools=effective_names or None,
         )
     elif packet.get("scope", "").startswith("branch:"):
         instructions = BRANCH_INSTRUCTIONS
@@ -523,9 +533,10 @@ def decision_instructions(packet, *, granted_tools, tools, use_v2, pool_id, seat
             if packet.get("scope") == "run" and harness_policy.named_method_inputs(packet):
                 if packet.get("capability_summary", {}).get("counts", {}).get("authorized") == 0:
                     instructions += " No preauthorized plug-in methods. You can analyze supplied observations directly."
+                read_tables_hint = " Read new tables with gx_read_artifact." if can_read_artifacts else ""
                 instructions += (
-                    " Reuse prior results. Combine methods or write a check. Revise affected steps as evidence changes. "
-                    "Read new tables with gx_read_artifact. For a staged claim cite its claim_ref in decision.evidence_refs. "
+                    f" Reuse prior results. Combine methods or write a check. Revise affected steps as evidence changes."
+                    f"{read_tables_hint} For a staged claim cite its claim_ref in decision.evidence_refs. "
                     "To wait for data use ops=[] and omit mode and reconsider_when (or supply explicit reconsider_when). "
                     "Update a claim via previous_claim_ref or propose a competing explanation.")
         else:

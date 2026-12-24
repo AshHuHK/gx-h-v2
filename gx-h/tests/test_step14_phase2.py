@@ -1228,6 +1228,7 @@ class TestStep14Phase2(unittest.TestCase):
                 raw_a, spec_a = s.materials[:2]
                 # 1. Pre-tx transform_runtime cache warm + live GX_DISABLE_DOMAIN_PACKS toggle!
                 python_transform._PROBED_PACKAGES_CACHE = None
+                python_transform._RUNTIME_ENV_IDENTITY_CACHE = None
                 in_tx_observations: list[bool] = []
                 orig_warm = python_transform.warm_runtime_hint_cache
 
@@ -1282,7 +1283,8 @@ class TestStep14Phase2(unittest.TestCase):
                     ctx_no_xform = s.call(s.lead, "gx_task_context", {}, "ctx-no-xform")
                 self.assertNotIn("transform_runtime", ctx_no_xform)
 
-                # Module seat (even WITH gx_python_transform) MUST NOT receive transform_runtime
+                # Module seat WITH gx_python_transform receives transform_runtime (Phase 20A R03 contract);
+                # read-only module seat WITHOUT gx_python_transform MUST NOT receive transform_runtime.
                 s.call(s.lead, v62_native.QUERY, {"kind": "all", "limit": 5}, "q0-dr")
                 mod_open = s.call(
                     s.lead,
@@ -1304,9 +1306,36 @@ class TestStep14Phase2(unittest.TestCase):
                 )
                 mod_a = s.bind(mod_open["task_id"])
                 mod_ctx = s.call(mod_a, "gx_task_context", {}, "ctx-mod")
-                self.assertNotIn("transform_runtime", mod_ctx)
+                self.assertIn("transform_runtime", mod_ctx)
+                self.assertIn("runtime_env_sha256", mod_ctx["transform_runtime"])
+                self.assertEqual(mod_ctx["transform_runtime"]["probed_packages"].get("numpy"), "1.26.4")
                 s.call(mod_a, "gx_read_artifact", {"ref": raw_a}, "mod-read-a")
                 s.report(mod_a, raw_a, text="Checked.")
+                lead = s.next_actor("run")
+
+                mod_ro_open = s.call(
+                    lead,
+                    "gx_open_module",
+                    {
+                        "module_id": "ad_hoc",
+                        "module_version": "1",
+                        "round": 2,
+                        "focus": "Read-only inspect raw_a.",
+                        "expected_delivery": "Read-only summary.",
+                        "input_refs": [raw_a],
+                        "operation_key": "mod-rt-ro-check",
+                        "capabilities": [],
+                        "method_choices": [],
+                        "tools": ["gx_task_context", "gx_read_artifact", "gx_submit_module_report"],
+                        "sub_budget": {"api_calls": 2, "tokens": 2000, "worker_tasks": 1},
+                    },
+                    "open-mod-rt-ro",
+                )
+                mod_ro = s.bind(mod_ro_open["task_id"])
+                mod_ro_ctx = s.call(mod_ro, "gx_task_context", {}, "ctx-mod-ro")
+                self.assertNotIn("transform_runtime", mod_ro_ctx)
+                s.call(mod_ro, "gx_read_artifact", {"ref": raw_a}, "mod-ro-read-a")
+                s.report(mod_ro, raw_a, text="Read-only checked.")
                 lead = s.next_actor("run")
 
                 # 2. Experience #7: numpy + Bio ORIGIN_UNPROVEN vs VERIFIED_ORIGIN dual-side E2E

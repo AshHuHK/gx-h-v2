@@ -411,45 +411,306 @@ def _effective_artifact_sig(assets: ArtifactService, ref: str, object_types: dic
     }
 
 
-def _sigs_compatible(orig_sig: dict[str, Any], cand_sig: dict[str, Any]) -> bool:
-    if orig_sig["object_type"] is not None and cand_sig["object_type"] != orig_sig["object_type"]:
-        return False
-    if orig_sig["media_type"] and cand_sig["media_type"] and orig_sig["media_type"] != cand_sig["media_type"]:
+def _sigs_compatible(orig_sig: dict[str, Any], cand_sig: dict[str, Any], *, allow_untyped_rebind: bool = False) -> bool:
+    orig_ot = orig_sig.get("object_type")
+    cand_ot = cand_sig.get("object_type")
+    if orig_ot is not None:
+        if cand_ot is None:
+            if not allow_untyped_rebind:
+                return False
+        elif cand_ot != orig_ot:
+            return False
+    orig_mt = str(orig_sig.get("media_type") or "").lower()
+    cand_mt = str(cand_sig.get("media_type") or "").lower()
+    if orig_mt and cand_mt and orig_mt != cand_mt:
         return False
     return True
+
+
+def _find_compatible_bijections(adj: list[list[int]], *, limit: int = 2) -> list[tuple[int, ...]]:
+    """Return up to `limit` complete slot->candidate bijections (each a tuple of candidate indices)."""
+    n = len(adj)
+    if n == 0:
+        return [()]
+    if any(not row for row in adj):
+        return []
+    used = [False] * n
+    assign = [-1] * n
+    solutions: list[tuple[int, ...]] = []
+
+    def dfs(i: int) -> None:
+        if len(solutions) >= limit:
+            return
+        if i == n:
+            solutions.append(tuple(assign))
+            return
+        for j in adj[i]:
+            if not used[j]:
+                used[j] = True
+                assign[i] = j
+                dfs(i + 1)
+                used[j] = False
+                if len(solutions) >= limit:
+                    return
+
+    dfs(0)
+    return solutions
 
 
 def _count_compatible_bijections(orig_sigs: list[dict[str, Any]], cand_sigs: list[dict[str, Any]], *, limit: int = 2) -> int:
     n = len(orig_sigs)
     if n != len(cand_sigs):
         return 0
-    if n <= 1:
-        return 1 if (n == 0 or _sigs_compatible(orig_sigs[0], cand_sigs[0])) else 0
-    # Fast check: if any two original slots are mutually compatible with the same two candidates,
-    # count >= 2 immediately; bounded DFS up to `limit` avoids factorial blowup.
     adj = [[j for j in range(n) if _sigs_compatible(orig_sigs[i], cand_sigs[j])] for i in range(n)]
-    if any(not row for row in adj):
-        return 0
-    used = [False] * n
-    found = 0
+    return len(_find_compatible_bijections(adj, limit=limit))
 
-    def dfs(i: int) -> None:
-        nonlocal found
-        if found >= limit:
-            return
-        if i == n:
-            found += 1
-            return
-        for j in adj[i]:
-            if not used[j]:
-                used[j] = True
-                dfs(i + 1)
-                used[j] = False
-                if found >= limit:
-                    return
 
-    dfs(0)
-    return found
+def _undetermined_unpinned_indices(adj: list[list[int]], base_sol: tuple[int, ...]) -> list[int]:
+    """Identify ONLY the unpinned slot indices that admit >1 distinct candidate across valid bijections."""
+    n = len(adj)
+    undetermined: list[int] = []
+    for u in range(n):
+        base_c = base_sol[u]
+        if len(adj[u]) <= 1:
+            continue
+        # Test whether assigning any alternative candidate c != base_c to slot u extends to a valid bijection
+        alt_possible = False
+        for alt_c in adj[u]:
+            if alt_c == base_c:
+                continue
+            sub_adj = [
+                ([alt_c] if i == u else [c for c in adj[i] if c != alt_c])
+                for i in range(n)
+            ]
+            if _find_compatible_bijections(sub_adj, limit=1):
+                alt_possible = True
+                break
+        if alt_possible:
+            undetermined.append(u)
+    return undetermined
+
+
+def _solve_slot_bijection(
+    slots: list[dict[str, Any]],
+    orig_sigs: list[dict[str, Any]],
+    input_refs: list[str],
+    input_roles: dict[str, dict[str, Any]],
+    input_object_types: dict[str, str],
+    cand_sigs: list[dict[str, Any]],
+    *,
+    slot_descriptors: list[dict[str, Any]] | None = None,
+    allow_untyped_rebind: bool = False,
+    swap_orig_parents: list[str] | None = None,
+) -> tuple[list[str], dict[str, dict[str, Any]], str]:
+    """Unified slot-binding solver shared by same-run reuse and cross-run project_drafts.
+
+    1) Pin explicitly supplied declared roles and temporary `slot_i` mappings first.
+    2) Solve remaining unpinned slots against remaining unclaimed candidates:
+       - 0 solutions -> raise SchemaInvalid pointing to conflicting slot.
+       - 1 solution  -> apply the ACTUAL permuted mapping (and infer uniquely-determined declared roles).
+       - >=2 solutions -> refuse on missing ambiguous declared roles, partial `slot_i` pinning, or
+         same-run pure same-set swap, naming ONLY the undetermined slots; otherwise preserve positional
+         order for ambiguous unnamed fresh inputs and honestly label `positional_unverified`.
+    """
+    n = len(slots)
+    if len(input_refs) != n:
+        raise SchemaInvalid(
+            "Bind the exact declared number of input slots.",
+            details={"field": "inputs", "expected_count": n, "actual_count": len(input_refs)},
+        )
+    declared_role_names: set[str] = {r for s in slots for r in s["roles"]}
+    slot_key_prefix = "_slot_" if any(f"slot_{i}" in declared_role_names for i in range(n)) else "slot_"
+    synth_key_for = {i: f"{slot_key_prefix}{i}" for i in range(n) if not slots[i]["roles"]}
+    allowed_keys = declared_role_names | set(synth_key_for.values())
+    unknown_keys = set(input_roles) - allowed_keys
+    if unknown_keys:
+        raise SchemaInvalid(
+            f"Unknown reuse input_roles key(s): {', '.join(sorted(unknown_keys))}",
+            details={
+                "field": "input_roles",
+                "reason": "unknown_reuse_slot",
+                **({"original_slots": slot_descriptors} if slot_descriptors else {}),
+            },
+        )
+
+    descriptors = slot_descriptors or [
+        {
+            "slot": synth_key_for.get(i, slots[i]["roles"][0] if slots[i]["roles"] else f"slot_{i}"),
+            "index": i,
+            "declared_roles": list(slots[i]["roles"]),
+            "media_type": str(orig_sigs[i].get("media_type") or ""),
+            "object_type": slots[i].get("object_type"),
+        }
+        for i in range(n)
+    ]
+
+    # Step 1: Pin explicitly mapped slots (declared roles and/or temporary slot_i keys)
+    pinned: list[str | None] = [None] * n
+    claimed: set[str] = set()
+    used_synth = False
+    cand_sig_by_ref = {ref: cand_sigs[idx] for idx, ref in enumerate(input_refs)}
+    for i, slot in enumerate(slots):
+        s_roles = slot["roles"]
+        if s_roles:
+            present = [r for r in s_roles if r in input_roles]
+            if present:
+                if len(present) != len(s_roles):
+                    raise SchemaInvalid(
+                        "Co-located slot roles must all be provided together and share one unique physical input.",
+                        details={"field": "input_roles", "slot": i, "original_slots": descriptors},
+                    )
+                refs = {input_roles[r]["artifact_ref"] for r in s_roles}
+                if len(refs) != 1 or (ref := next(iter(refs))) in claimed:
+                    raise SchemaInvalid(
+                        "Co-located slot roles must share one unique physical input",
+                        details={"field": "input_roles", "slot": i, "original_slots": descriptors},
+                    )
+                pinned[i] = ref
+                claimed.add(ref)
+        else:
+            skey = synth_key_for[i]
+            if skey in input_roles:
+                ref = input_roles[skey]["artifact_ref"]
+                if ref in claimed:
+                    raise SchemaInvalid(
+                        "Each input slot must bind a distinct physical input.",
+                        details={"field": "input_roles", "slot": i, "original_slots": descriptors},
+                    )
+                pinned[i] = ref
+                claimed.add(ref)
+                used_synth = True
+
+    # Validate object_type compatibility on every explicitly pinned slot
+    for i, ref in enumerate(pinned):
+        if ref is None:
+            continue
+        req_ot = slots[i].get("object_type")
+        cand_ot = input_object_types.get(ref)
+        if req_ot is not None:
+            if cand_ot is None:
+                if not allow_untyped_rebind:
+                    raise SchemaInvalid(
+                        f"Slot {i} requires object_type {req_ot!r}",
+                        details={"field": "inputs", "slot": i, "original_slots": descriptors},
+                    )
+            elif cand_ot != req_ot:
+                raise SchemaInvalid(
+                    f"Slot {i} requires object_type {req_ot!r}",
+                    details={"field": "inputs", "slot": i, "original_slots": descriptors},
+                )
+
+    unpinned_slots = [i for i in range(n) if pinned[i] is None]
+    rem_refs = [r for r in input_refs if r not in claimed]
+
+    if not unpinned_slots:
+        ordered = [r for r in pinned if r is not None]
+        bound_roles = {r: {"index": i, "artifact_ref": ordered[i]} for i, s in enumerate(slots) for r in s["roles"]}
+        mode = "explicit_slot_mapping" if used_synth else "declared_roles"
+        return ordered, bound_roles, mode
+
+    # Step 2: Solve remaining unpinned slots against remaining candidates
+    adj = [
+        [
+            c_idx
+            for c_idx, ref in enumerate(rem_refs)
+            if _sigs_compatible(orig_sigs[u], cand_sig_by_ref[ref], allow_untyped_rebind=allow_untyped_rebind)
+        ]
+        for u in unpinned_slots
+    ]
+    solutions = _find_compatible_bijections(adj, limit=2)
+    if not solutions:
+        conflict_u = next((unpinned_slots[idx] for idx, row in enumerate(adj) if not row), unpinned_slots[0])
+        req_ot = slots[conflict_u].get("object_type")
+        req_mt = str(orig_sigs[conflict_u].get("media_type") or "")
+        msg = (
+            f"Slot {conflict_u} requires object_type {req_ot!r}"
+            if req_ot is not None
+            else (f"Slot {conflict_u} requires media_type {req_mt!r}" if req_mt else f"No compatible input matches slot {conflict_u}")
+        )
+        raise SchemaInvalid(
+            msg,
+            details={"field": "inputs", "slot": conflict_u, "reason": "input_contract_mismatch", "original_slots": descriptors},
+        )
+
+    if len(solutions) == 1:
+        # UNIQUE BIJECTION: actually permute unpinned candidates into their uniquely matched slots!
+        ordered_opt = list(pinned)
+        for u_idx, c_idx in enumerate(solutions[0]):
+            ordered_opt[unpinned_slots[u_idx]] = rem_refs[c_idx]
+        ordered = [r for r in ordered_opt if r is not None]
+        bound_roles = {r: {"index": i, "artifact_ref": ordered[i]} for i, s in enumerate(slots) for r in s["roles"]}
+        unpinned_had_roles = any(slots[u]["roles"] for u in unpinned_slots)
+        if used_synth:
+            mode = "explicit_slot_mapping"
+        elif unpinned_had_roles:
+            mode = "unambiguous_inferred_roles"
+        else:
+            mode = "unambiguous_positional"
+        return ordered, bound_roles, mode
+
+    # >= 2 compatible bijections: identify ONLY the undetermined slots
+    undet_u_indices = _undetermined_unpinned_indices(adj, solutions[0])
+    undet_slot_indices = [unpinned_slots[u_idx] for u_idx in undet_u_indices]
+    undet_descriptors = [descriptors[i] for i in undet_slot_indices]
+
+    # (a) Unpinned declared roles that remain ambiguous -> ask ONLY for those roles
+    if any(slots[i]["roles"] for i in undet_slot_indices):
+        raise SchemaInvalid(
+            "Rebinding ambiguous named-role slots requires passing their declared input_roles.",
+            details={
+                "field": "input_roles",
+                "reason": "missing_declared_input_roles",
+                "undetermined_slots": undet_descriptors,
+                "original_slots": descriptors,
+            },
+        )
+
+    # (b) Caller supplied partial input_roles / slot_i pinning yet left >=2 ambiguous unpinned slots -> refuse!
+    if input_roles:
+        raise SchemaInvalid(
+            "Partial slot mapping leaves multiple ambiguous slots; specify the remaining undetermined slot keys in input_roles.",
+            details={
+                "field": "input_roles",
+                "reason": "ambiguous_reuse_input_binding",
+                "undetermined_slots": undet_descriptors,
+                "original_slots": descriptors,
+            },
+        )
+
+    # (c) Same-run pure same-set swap of unnamed same-type inputs -> refuse!
+    if swap_orig_parents is not None and set(input_refs) == set(swap_orig_parents) and input_refs != swap_orig_parents:
+        swapped_indices = [i for i in range(n) if input_refs[i] != swap_orig_parents[i]]
+        if _count_compatible_bijections(
+            [orig_sigs[i] for i in swapped_indices],
+            [cand_sigs[i] for i in swapped_indices],
+            limit=2,
+        ) >= 2:
+            raise SchemaInvalid(
+                "Refusing silent same-type input swap on unnamed transform; pass input_roles with slot_0/slot_1 to confirm intended slot binding.",
+                details={
+                    "field": "input_roles",
+                    "reason": "ambiguous_reuse_input_binding",
+                    "undetermined_slots": undet_descriptors,
+                    "original_slots": descriptors,
+                },
+            )
+
+    # (d) Distinct fresh unnamed same-type inputs: place any uniquely-determined slots in their exact match,
+    # keep caller's positional order for the ambiguous remainder, and honestly label `positional_unverified`.
+    ordered_opt = list(pinned)
+    used_rem: set[int] = set()
+    undet_set = set(undet_u_indices)
+    for u_idx in range(len(unpinned_slots)):
+        if u_idx not in undet_set:
+            c_idx = solutions[0][u_idx]
+            ordered_opt[unpinned_slots[u_idx]] = rem_refs[c_idx]
+            used_rem.add(c_idx)
+    rem_pos_iter = iter([rem_refs[c_idx] for c_idx in range(len(rem_refs)) if c_idx not in used_rem])
+    for u_idx in undet_u_indices:
+        ordered_opt[unpinned_slots[u_idx]] = next(rem_pos_iter)
+    ordered = [r for r in ordered_opt if r is not None]
+    bound_roles = {r: {"index": i, "artifact_ref": ordered[i]} for i, s in enumerate(slots) for r in s["roles"]}
+    return ordered, bound_roles, "positional_unverified"
 
 
 def _rebind_reused_inputs(
@@ -461,7 +722,7 @@ def _rebind_reused_inputs(
     input_roles: dict[str, dict[str, Any]],
     input_object_types: dict[str, str],
 ) -> tuple[list[str], dict[str, dict[str, Any]], str]:
-    """Bind new inputs onto a reused transform safely without adding friction to first exploration."""
+    """Bind new inputs onto a reused transform using the unified slot-bijection solver."""
     if len(input_refs) != len(orig_parents):
         raise SchemaInvalid(
             "Rebind the original number of inputs in order.",
@@ -496,84 +757,25 @@ def _rebind_reused_inputs(
         for s in slots
     ]
 
-    # Case 1: Identical ordered physical refs with no explicit remapping
+    # Identical ordered physical refs with no explicit remapping
     if input_refs == orig_parents and not input_roles:
         rebound_roles = {r: {"index": s["index"], "artifact_ref": input_refs[s["index"]]} for s in slots for r in s["roles"]}
         return list(input_refs), rebound_roles, "exact_same_inputs"
 
-    def _reuse_slot_ot(slot_ot, bound_roles_for_slot):
-        """Enforce object_type mismatch when target input is typed; allow untyped same-run explicit rebind."""
-        if slot_ot is None:
-            return None
-        for rname in bound_roles_for_slot:
-            meta = input_roles.get(rname)
-            if isinstance(meta, dict) and input_object_types.get(meta.get("artifact_ref")) is None:
-                return None
-        return slot_ot
-
-    # Case 2: Original declared roles on ALL slots -> canonical _bind_draft_inputs
-    if declared_role_names and all(s["roles"] for s in slots):
-        if set(input_roles) != declared_role_names:
-            raise SchemaInvalid(
-                "Rebinding this named-role transform requires matching its declared input_roles.",
-                details={"field": "input_roles", "reason": "missing_declared_input_roles", "original_slots": slot_descriptors},
-            )
-        ordered, bound_roles = _bind_draft_inputs(
-            [{"roles": s["roles"], "object_type": _reuse_slot_ot(s["object_type"], s["roles"])} for s in slots],
-            input_refs, input_roles, input_object_types,
-        )
-        return ordered, bound_roles, "declared_roles"
-
-    # Case 3: Caller explicitly supplied input_roles (declared roles and/or temporary slot_0..slot_N keys)
-    if input_roles:
-        synth_keys = {f"{slot_key_prefix}{s['index']}" for s in slots if not s["roles"]}
-        allowed_keys = declared_role_names | synth_keys
-        unknown_keys = set(input_roles) - allowed_keys
-        if unknown_keys:
-            raise SchemaInvalid(
-                f"Unknown reuse input_roles key(s): {', '.join(sorted(unknown_keys))}",
-                details={"field": "input_roles", "reason": "unknown_reuse_slot", "original_slots": slot_descriptors},
-            )
-        if declared_role_names - set(input_roles):
-            raise SchemaInvalid(
-                "Missing declared input_roles for reused transform.",
-                details={"field": "input_roles", "reason": "missing_declared_input_roles", "original_slots": slot_descriptors},
-            )
-        effective_slots = []
-        for s in slots:
-            eff_roles = s["roles"] if s["roles"] else ([f"{slot_key_prefix}{s['index']}"] if f"{slot_key_prefix}{s['index']}" in input_roles else [])
-            effective_slots.append({"roles": eff_roles, "object_type": _reuse_slot_ot(s["object_type"], eff_roles)})
-        ordered, raw_bound = _bind_draft_inputs(effective_slots, input_refs, input_roles, input_object_types)
-        # Strip temporary slot_<i> keys so we never invent fake role names in INPUT_BY_ROLE.
-        clean_roles = {k: v for k, v in raw_bound.items() if k in declared_role_names}
-        mode = "explicit_slot_mapping" if synth_keys.intersection(input_roles) else "declared_roles"
-        return ordered, clean_roles, mode
-
-    # Case 4: No input_roles supplied on changed inputs
-    if declared_role_names:
-        raise SchemaInvalid(
-            "Rebinding a transform that declared input_roles requires passing those input_roles.",
-            details={"field": "input_roles", "reason": "missing_declared_input_roles", "original_slots": slot_descriptors},
-        )
-    for i, s in enumerate(slots):
-        if s["object_type"] is not None and input_object_types.get(input_refs[i]) != s["object_type"]:
-            raise SchemaInvalid(
-                f"Slot {i} requires object_type {s['object_type']!r}",
-                details={"field": "inputs", "slot": i, "original_slots": slot_descriptors},
-            )
     cand_sigs = [_effective_artifact_sig(assets, r, input_object_types) for r in input_refs]
-    # Counterexample A guard: pure same-set swap of unnamed same-type inputs (e.g. [A, B] -> [B, A])
-    # without explicit slot mapping is refused so baseline/candidate never silently invert.
-    if set(input_refs) == set(orig_parents) and input_refs != orig_parents:
-        swapped_indices = [i for i in range(len(slots)) if input_refs[i] != orig_parents[i]]
-        if _count_compatible_bijections([orig_sigs[i] for i in swapped_indices], [cand_sigs[i] for i in swapped_indices]) >= 2:
-            raise SchemaInvalid(
-                "Refusing silent same-type input swap on unnamed transform; pass input_roles with slot_0/slot_1 to confirm intended slot binding.",
-                details={"field": "input_roles", "reason": "ambiguous_reuse_input_binding", "original_slots": slot_descriptors},
-            )
-    bijections = _count_compatible_bijections(orig_sigs, cand_sigs, limit=2)
-    binding_mode = "unambiguous_positional" if (len(slots) <= 1 or bijections == 1) else "positional_unverified"
-    return list(input_refs), {}, binding_mode
+    # Allow untyped same-run explicit rebind ONLY when caller passed input_roles explicitly.
+    allow_untyped = bool(input_roles)
+    return _solve_slot_bijection(
+        [{"roles": s["roles"], "object_type": s["object_type"]} for s in slots],
+        orig_sigs,
+        input_refs,
+        input_roles,
+        input_object_types,
+        cand_sigs,
+        slot_descriptors=slot_descriptors,
+        allow_untyped_rebind=allow_untyped,
+        swap_orig_parents=orig_parents,
+    )
 
 
 def _reuse_script(conn, task, thread_id, lease_id, ref, inputs, input_roles, input_object_types, actor_kind, visible):
@@ -1420,22 +1622,34 @@ def _script_pkg_digests(code: str, domain_packs: dict[str, Any]) -> dict[str, st
         digests.update(entries)
     return digests
 
-def _bind_draft_inputs(slots, input_refs, input_roles, input_object_types):
-    if len(input_refs) != len(slots) or set(input_roles) != {r for s in slots for r in s["roles"]}:
-        raise SchemaInvalid("Bind exact declared draft input slots and roles", details={"field": "inputs"})
-    chosen, claimed = [None] * len(slots), set()
-    for i, slot in enumerate(slots):
-        if slot["roles"]:
-            refs = {input_roles[r]["artifact_ref"] for r in slot["roles"]}
-            if len(refs) != 1 or (ref := next(iter(refs))) in claimed:
-                raise SchemaInvalid("Co-located slot roles must share one unique physical input", details={"field": "input_roles"})
-            claimed.add(ref); chosen[i] = ref
-    rem = iter([r for r in input_refs if r not in claimed])
-    ordered = [r if r is not None else next(rem) for r in chosen]
-    for i, slot in enumerate(slots):
-        if slot["object_type"] is not None and input_object_types.get(ordered[i]) != slot["object_type"]:
-            raise SchemaInvalid(f"Slot {i} requires object_type {slot['object_type']!r}", details={"field": "inputs", "slot": i})
-    return ordered, {r: {"index": i, "artifact_ref": ordered[i]} for i, s in enumerate(slots) for r in s["roles"]}
+def _bind_draft_inputs(
+    slots,
+    input_refs,
+    input_roles,
+    input_object_types,
+    *,
+    slot_sigs: list[dict[str, Any]] | None = None,
+    cand_sigs: list[dict[str, Any]] | None = None,
+    return_mode: bool = False,
+):
+    eff_slot_sigs = slot_sigs if slot_sigs is not None else [
+        {"object_type": s.get("object_type"), "media_type": str(s.get("media_type") or "").lower()}
+        for s in slots
+    ]
+    eff_cand_sigs = cand_sigs if cand_sigs is not None else [
+        {"object_type": input_object_types.get(r), "media_type": ""}
+        for r in input_refs
+    ]
+    ordered, bound_roles, mode = _solve_slot_bijection(
+        slots,
+        eff_slot_sigs,
+        input_refs,
+        input_roles,
+        input_object_types,
+        eff_cand_sigs,
+        allow_untyped_rebind=False,
+    )
+    return (ordered, bound_roles, mode) if return_mode else (ordered, bound_roles)
 
 _SIG_KEYS = ("parent_artifact_refs", "reuse_code_from", "draft_ref", "draft_sha256", "script_sha256", "output_filename", "media_type", "input_roles", "object_type", "reader_package_digests", "formal_metric_submission_sha256")
 
@@ -1605,8 +1819,30 @@ def prepare(
         if actor_kind != "root" or scope != "run" or not harness_policy.current(conn, run_id) or not v621_policy.science_execution(conn, run_id):
             raise ScopeDenied("draft_ref is restricted to the direct Run Lead on current-policy studies", details={"field": "draft_ref"})
         grant, code = project_drafts.verify_run_draft(conn, run_id, draft_ref)
-        input_refs, input_roles = _bind_draft_inputs(grant["declared_input_slots"], input_refs, input_roles, input_object_types)
-        source = {"draft_ref": draft_ref, "draft_sha256": grant["draft_sha256"], "source_identity_sha256": grant["source_identity_sha256"]}
+        slot_mts, _ = project_drafts._parent_slot_metadata(conn, grant)
+        draft_slot_sigs = [
+            {
+                "object_type": s.get("object_type"),
+                "media_type": str(slot_mts[i]).lower() if i < len(slot_mts) else "",
+            }
+            for i, s in enumerate(grant["declared_input_slots"])
+        ]
+        cand_sigs = [_effective_artifact_sig(ArtifactService(conn), r, input_object_types) for r in input_refs]
+        input_refs, input_roles, binding_mode = _bind_draft_inputs(
+            grant["declared_input_slots"],
+            input_refs,
+            input_roles,
+            input_object_types,
+            slot_sigs=draft_slot_sigs,
+            cand_sigs=cand_sigs,
+            return_mode=True,
+        )
+        source = {
+            "draft_ref": draft_ref,
+            "draft_sha256": grant["draft_sha256"],
+            "source_identity_sha256": grant["source_identity_sha256"],
+            "input_binding_mode": binding_mode,
+        }
     elif method_ref:
         code, input_refs, input_roles, binding_mode = _reuse_script(
             conn, task, thread_id, lease_id, method_ref, input_refs, input_roles, input_object_types, actor_kind, visible,
@@ -1716,10 +1952,11 @@ def prepare(
             "TMPDIR": str(home_dir),
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONNOUSERSITE": "1",
-            "OMP_NUM_THREADS": "1",
-            "OPENBLAS_NUM_THREADS": "1",
-            "MKL_NUM_THREADS": "1",
-            "NUMEXPR_NUM_THREADS": "1",
+            **{
+                k: os.environ[k]
+                for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+                if k in os.environ
+            },
             "GX_INPUTS_JSON": str(manifest_path),
             "GX_INPUT_DIR": str(in_dir),
             "GX_OUTPUT_DIR": str(out_dir),
@@ -2144,6 +2381,7 @@ def reconnection_friction_metrics(conn, run_id: str) -> dict[str, Any]:
 
     pending_script_slots = 0
     rebind_ambiguity_refusals = 0
+    counted_refusal_keys: set[tuple[str, str, str]] = set()
     if (
         conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_root_calls'").fetchone()
         and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_roots'").fetchone()
@@ -2168,6 +2406,33 @@ def reconnection_friction_metrics(conn, run_id: str) -> dict[str, Any]:
                     pending_script_slots += len(hv["unsatisfied_input_slots"])
             elif tool == TOOL_NAME and isinstance(res, dict):
                 if res.get("reason") == "ambiguous_reuse_input_binding":
+                    key = (str(r["thread_id"] or ""), str(r["turn_id"] or ""), str(r["call_id"] or ""))
+                    if key not in counted_refusal_keys:
+                        counted_refusal_keys.add(key)
+                        rebind_ambiguity_refusals += 1
+
+    # Also read native callback refusal diagnostics from p0_response_tools (where rejected prepare() calls land).
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_response_tools'").fetchone():
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(p0_response_tools)")}
+        if "diagnostic_json" in cols:
+            source_filter = "AND source IN ('GX', 'GX_UNLINKED')" if "source" in cols else ""
+            for r in conn.execute(
+                f"SELECT thread_id, turn_id, call_id, diagnostic_json FROM p0_response_tools "
+                f"WHERE run_id=? AND tool=? {source_filter} ORDER BY rowid ASC",
+                (run_id, TOOL_NAME),
+            ):
+                key = (str(r["thread_id"] or ""), str(r["turn_id"] or ""), str(r["call_id"] or ""))
+                if key in counted_refusal_keys:
+                    continue
+                raw_diag = r["diagnostic_json"]
+                if not raw_diag:
+                    continue
+                try:
+                    diag = json.loads(raw_diag)
+                except Exception:
+                    continue
+                if isinstance(diag, dict) and diag.get("reason") == "ambiguous_reuse_input_binding":
+                    counted_refusal_keys.add(key)
                     rebind_ambiguity_refusals += 1
 
     draft_failures = 0

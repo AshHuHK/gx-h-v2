@@ -275,11 +275,22 @@ def require_target(conn, run_id, macro):
     return offers
 
 
-def apply_bound_ops(conn, run_id, definition, digest, arguments, answer, *, require_single_branch: bool = False):
+def apply_bound_ops(
+    conn,
+    run_id,
+    definition,
+    digest,
+    arguments,
+    answer,
+    *,
+    require_single_branch: bool = False,
+    rewrite_evidence_gates: bool = True,
+):
     """Shared M5 bound-step alias rewrite for both recipe_stages.bound_ops and v6_macro_recipes.expand.
 
     Skips already-bound steps, redirects ops onto the bound branch, rewrites inputs/depends_on,
-    updates evidence_gate producer_node & producer_version, and clears submission metadata.
+    optionally updates evidence_gate producer_node & producer_version (recipe_stages caller),
+    and clears submission metadata.
     """
     slots = {step["slot"]: step for step in definition["steps"]}
     prefix, bindings, branch = arguments["prefix"], arguments["inputs"], arguments["branch"]
@@ -306,7 +317,7 @@ def apply_bound_ops(conn, run_id, definition, digest, arguments, answer, *, requ
         op["branch"] = real_branch
         for field in ("inputs", "depends_on"):
             op[field] = [aliases.get(value, value) for value in op[field]]
-        if (gate := op.get("evidence_gate")) and gate["producer_node"] in aliases:
+        if rewrite_evidence_gates and (gate := op.get("evidence_gate")) and gate["producer_node"] in aliases:
             gate["producer_node"] = aliases[gate["producer_node"]]
             gate["producer_version"] = conn.execute(
                 "SELECT version FROM v6_nodes WHERE node_id=?", (gate["producer_node"],)
@@ -323,7 +334,16 @@ def expand(conn, run_id, definition, digest, arguments, answer, *, visible_refs=
     offers = require_target(conn, run_id, macro)
     prefix, bindings = arguments["prefix"], arguments["inputs"]
     branch = arguments["branch"]
-    apply_bound_ops(conn, run_id, definition, digest, arguments, answer, require_single_branch=True)
+    nodes = apply_bound_ops(
+        conn,
+        run_id,
+        definition,
+        digest,
+        arguments,
+        answer,
+        require_single_branch=True,
+        rewrite_evidence_gates=False,
+    )
     version = conn.execute("SELECT goal_version FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()[0]
     # The prefix names one instance across the transition from local branch alias to durable branch ID.
     from . import harness_policy, recipe_instances

@@ -28,6 +28,7 @@ import sqlite3
 import tempfile
 import unittest
 
+from acceptance.harness_refactor.modules.research_study import ResearchStudy
 from acceptance.v621 import test_claim_publication as publication
 from acceptance.v62a.interleavings_fixture import draft
 from gx_core import config
@@ -49,7 +50,12 @@ from gx_core.p0 import (
     v6_goal,
 )
 from gx_core.persistence import store
+from tests.scripted_read_transport import ConfirmedReads
 from tests.test_science_claim_recovery import ClaimStudy, DIFFERENCES
+
+
+class _ConfirmedResearchStudy(ConfirmedReads, ResearchStudy):
+    pass
 
 
 class Phase20Batch20ATests(ClaimStudy):
@@ -87,8 +93,9 @@ class Phase20Batch20ATests(ClaimStudy):
         self.assertLess(body["pvalue"], 0.05)
         self.assertAlmostEqual(body["x"][0], 2.5, places=2)
         self.assertAlmostEqual(body["x"][1], -1.25, places=2)
-        self.assertEqual(body["omp"], "1")
-        self.assertEqual(body["openblas"], "1")
+        import os as _os
+        self.assertEqual(body["omp"], _os.environ.get("OMP_NUM_THREADS"))
+        self.assertEqual(body["openblas"], _os.environ.get("OPENBLAS_NUM_THREADS"))
 
         prov = json.loads(
             self.db.execute("SELECT provenance_json FROM artifacts WHERE artifact_ref=?", (res["artifact_ref"],)).fetchone()[0]
@@ -682,6 +689,368 @@ class Phase20Batch20ADiscoveryAndCatalogTests(unittest.TestCase):
         self.assertTrue(bglb_jats.is_file())
         jats_text = bglb_jats.read_text(encoding="utf-8", errors="replace")
         self.assertIn("<article", jats_text)
+
+    def test_07_unified_slot_bijection_permutation_partial_pin_and_no_forced_thread_cap(self):
+        """R02 fixes (Codex #4 + Architect §2):
+        1. [CSV, JSON] vs [C.json, D.csv] ACTUALLY permutes to [D.csv, C.json] on BOTH reuse_code_from & _bind_draft_inputs.
+        2. Asymmetric calculation verifies BOTH output value and exact parent_artifact_refs order.
+        3. Named-role distinct-type slots uniquely inferred without redundant role re-passing (Architect §2).
+        4. 3 same-type inputs pinning ONLY slot_0 REFUSED with undetermined_slots=[slot_1, slot_2].
+        5. Zero forced OMP/OPENBLAS/MKL/NUMEXPR_NUM_THREADS=1 cap when unset in outer environment.
+        """
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_a = root / "table_a.csv"
+            csv_a.write_text("x\n10\n20\n", encoding="utf-8")
+            json_a = root / "cfg_a.json"
+            json_a.write_text(json.dumps({"offset": 3}), encoding="utf-8")
+            csv_d = root / "table_d.csv"
+            csv_d.write_text("x\n100\n200\n", encoding="utf-8")
+            json_c = root / "cfg_c.json"
+            json_c.write_text(json.dumps({"offset": 7}), encoding="utf-8")
+            j1 = root / "j1.json"
+            j1.write_text(json.dumps({"v": 1}), encoding="utf-8")
+            j2 = root / "j2.json"
+            j2.write_text(json.dumps({"v": 2}), encoding="utf-8")
+            j3 = root / "j3.json"
+            j3.write_text(json.dumps({"v": 5}), encoding="utf-8")
+
+            with _ConfirmedResearchStudy(
+                root / "ws_bijection",
+                spec_updates={
+                    "project": "phase20-r02-bijection",
+                    "research_effort": "medium",
+                    "input_files": [
+                        {"path": str(csv_a), "role": "observation"},
+                        {"path": str(json_a), "role": "observation"},
+                        {"path": str(csv_d), "role": "observation"},
+                        {"path": str(json_c), "role": "observation"},
+                        {"path": str(j1), "role": "observation"},
+                        {"path": str(j2), "role": "observation"},
+                        {"path": str(j3), "role": "observation"},
+                    ],
+                },
+            ) as study:
+                m_csv_a, m_json_a, m_csv_d, m_json_c, m_j1, m_j2, m_j3 = study.materials[:7]
+                for idx, ref in enumerate((m_csv_a, m_json_a, m_csv_d, m_json_c, m_j1, m_j2, m_j3)):
+                    study.call(study.lead, "gx_read_artifact", {"ref": ref}, f"rd-{idx}")
+
+                # 1) Unnamed [CSV, JSON] original rebound with REVERSED [C.json, D.csv] -> MUST permute to [D.csv, C.json]!
+                asym_csv_json = (
+                    "import csv, json\nfrom pathlib import Path\n"
+                    "rows = list(csv.DictReader(Path(INPUTS[0]['path']).open()))\n"
+                    "cfg = json.loads(Path(INPUTS[1]['path']).read_text())\n"
+                    "score = sum(int(r['x']) for r in rows) - int(cfg['offset'])\n"
+                    "Path(OUTPUT_PATH).write_text(json.dumps({'score': score}))\n"
+                )
+                orig_cj = study.call(
+                    study.lead,
+                    "gx_python_transform",
+                    {"inputs": [m_csv_a, m_json_a], "code": asym_csv_json, "output_filename": "orig_cj.json"},
+                    "orig-cj",
+                )
+                self.assertEqual(study.read_json_artifact(study.lead, orig_cj["artifact_ref"], "rd-orig-cj")["score"], 27)
+                # Pass REVERSED [m_json_c, m_csv_d] -> unique bijection MUST reorder to [m_csv_d, m_json_c] -> 300 - 7 = 293!
+                rebound_cj = study.call(
+                    study.lead,
+                    "gx_python_transform",
+                    {"inputs": [m_json_c, m_csv_d], "reuse_code_from": orig_cj["artifact_ref"], "output_filename": "reb_cj.json"},
+                    "reb-cj",
+                )
+                self.assertEqual(rebound_cj["input_binding_mode"], "unambiguous_positional")
+                self.assertEqual(rebound_cj["parent_artifact_refs"], [m_csv_d, m_json_c])
+                self.assertEqual(study.read_json_artifact(study.lead, rebound_cj["artifact_ref"], "rd-reb-cj")["score"], 293)
+
+                # Direct _bind_draft_inputs on [CSV, JSON] with [C.json, D.csv] ALSO permutes to [D.csv, C.json]!
+                d_ord, _, d_mode = python_transform._bind_draft_inputs(
+                    [{"roles": [], "object_type": None}, {"roles": [], "object_type": None}],
+                    [m_json_c, m_csv_d],
+                    {},
+                    {},
+                    slot_sigs=[{"object_type": None, "media_type": "text/csv"}, {"object_type": None, "media_type": "application/json"}],
+                    cand_sigs=[{"object_type": None, "media_type": "application/json"}, {"object_type": None, "media_type": "text/csv"}],
+                    return_mode=True,
+                )
+                self.assertEqual(d_ord, [m_csv_d, m_json_c])
+                self.assertEqual(d_mode, "unambiguous_positional")
+
+                # 0 compatible bijections ([CSV, JSON] vs [CSV_a, CSV_d]) -> explicit conflict SchemaInvalid!
+                with self.assertRaises(SchemaInvalid) as cm_zero:
+                    study.call(
+                        study.lead,
+                        "gx_python_transform",
+                        {"inputs": [m_csv_a, m_csv_d], "reuse_code_from": orig_cj["artifact_ref"], "output_filename": "bad_mt.json"},
+                        "bad-mt",
+                    )
+                self.assertEqual(cm_zero.exception.details.get("reason"), "input_contract_mismatch")
+
+                # 2) Named-role transform with distinct types (table=CSV, cfg=JSON) uniquely inferred WITHOUT input_roles!
+                named_cj_code = (
+                    "import csv, json\nfrom pathlib import Path\n"
+                    "rows = list(csv.DictReader(Path(INPUT_PATH_BY_ROLE['table']).open()))\n"
+                    "cfg = json.loads(Path(INPUT_PATH_BY_ROLE['cfg']).read_text())\n"
+                    "Path(OUTPUT_PATH).write_text(json.dumps({'val': sum(int(r['x']) for r in rows) * int(cfg['offset'])}))\n"
+                )
+                orig_named = study.call(
+                    study.lead,
+                    "gx_python_transform",
+                    {
+                        "inputs": [m_csv_a, m_json_a],
+                        "input_roles": {"table": m_csv_a, "cfg": m_json_a},
+                        "code": named_cj_code,
+                        "output_filename": "orig_named_cj.json",
+                    },
+                    "orig-named-cj",
+                )
+                inferred_named = study.call(
+                    study.lead,
+                    "gx_python_transform",
+                    {"inputs": [m_json_c, m_csv_d], "reuse_code_from": orig_named["artifact_ref"], "output_filename": "inf_named_cj.json"},
+                    "inf-named-cj",
+                )
+                self.assertEqual(inferred_named["input_binding_mode"], "unambiguous_inferred_roles")
+                self.assertEqual(inferred_named["parent_artifact_refs"], [m_csv_d, m_json_c])
+                self.assertEqual(study.read_json_artifact(study.lead, inferred_named["artifact_ref"], "rd-inf")["val"], 300 * 7)
+
+                # 3) 3 same-type JSON inputs pinning ONLY slot_0 MUST be refused naming ONLY undetermined [slot_1, slot_2]!
+                asym_3 = (
+                    "import json\nfrom pathlib import Path\n"
+                    "vals = [json.loads(Path(x['path']).read_text())['v'] for x in INPUTS]\n"
+                    "Path(OUTPUT_PATH).write_text(json.dumps({'calc': 100*vals[0] + 10*vals[1] + vals[2]}))\n"
+                )
+                orig_3 = study.call(
+                    study.lead,
+                    "gx_python_transform",
+                    {"inputs": [m_j1, m_j2, m_j3], "code": asym_3, "output_filename": "orig3.json"},
+                    "orig-3",
+                )
+                with self.assertRaises(SchemaInvalid) as cm_part:
+                    study.call(
+                        study.lead,
+                        "gx_python_transform",
+                        {
+                            "inputs": [m_j1, m_j3, m_j2],
+                            "input_roles": {"slot_0": m_j1},
+                            "reuse_code_from": orig_3["artifact_ref"],
+                            "output_filename": "part3.json",
+                        },
+                        "part-3",
+                    )
+                self.assertEqual(cm_part.exception.details.get("reason"), "ambiguous_reuse_input_binding")
+                undet = [s["index"] for s in (cm_part.exception.details.get("undetermined_slots") or ())]
+                self.assertEqual(undet, [1, 2])
+                # Same partial-pin refusal on direct _bind_draft_inputs!
+                with self.assertRaises(SchemaInvalid) as cm_draft_part:
+                    python_transform._bind_draft_inputs(
+                        [{"roles": [], "object_type": None}] * 3,
+                        [m_j1, m_j3, m_j2],
+                        {"slot_0": {"index": 0, "artifact_ref": m_j1}},
+                        {},
+                    )
+                self.assertEqual(cm_draft_part.exception.details.get("reason"), "ambiguous_reuse_input_binding")
+                self.assertEqual([s["index"] for s in cm_draft_part.exception.details["undetermined_slots"]], [1, 2])
+
+                # Pinning all 3 explicitly executes exact asymmetric formula: 100*1 + 10*5 + 2 = 152!
+                ok_3 = study.call(
+                    study.lead,
+                    "gx_python_transform",
+                    {
+                        "inputs": [m_j2, m_j1, m_j3],
+                        "input_roles": {"slot_0": m_j1, "slot_1": m_j3, "slot_2": m_j2},
+                        "reuse_code_from": orig_3["artifact_ref"],
+                        "output_filename": "ok3.json",
+                    },
+                    "ok-3",
+                )
+                self.assertEqual(ok_3["input_binding_mode"], "explicit_slot_mapping")
+                self.assertEqual(ok_3["parent_artifact_refs"], [m_j1, m_j3, m_j2])
+                self.assertEqual(study.read_json_artifact(study.lead, ok_3["artifact_ref"], "rd-ok3")["calc"], 152)
+
+                # 4) Global BLAS thread cap is NOT forced to "1" when unset in outer environment (Architect §2)
+                saved_env = {k: os.environ.pop(k, None) for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")}
+                try:
+                    env_probe = study.call(
+                        study.lead,
+                        "gx_python_transform",
+                        {
+                            "inputs": [m_j1],
+                            "code": (
+                                "import json, os\nfrom pathlib import Path\n"
+                                "keys = ['OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','NUMEXPR_NUM_THREADS']\n"
+                                "Path(OUTPUT_PATH).write_text(json.dumps({k: os.environ.get(k) for k in keys}))\n"
+                            ),
+                            "output_filename": "env_probe.json",
+                        },
+                        "env-probe",
+                    )
+                    env_vals = study.read_json_artifact(study.lead, env_probe["artifact_ref"], "rd-env")
+                    self.assertEqual(env_vals, {k: None for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")})
+                finally:
+                    for k, v in saved_env.items():
+                        if v is not None:
+                            os.environ[k] = v
+
+    def test_08_l2_submodule_not_is_l2_isolation_and_a2_a3_unified_discovery_delivery(self):
+        """R02 fixes (Claude §3.2 + Architect §1.3):
+        1. Explicit L2 sub-module coverage for v62_modules.py:1772 (`not is_l2`): L1 opens L2 ad_hoc using
+           visible parent materials cleanly while un-shared L1 same-turn transform stays isolated until visible.
+        2. Real a2/a3 unified cross-kind discovery delivery on S1 & S2 material profiles (<=1,536 B, no
+           guaranteed module quotas), while preserving legacy/legacy default when omitted.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s1_csv = root / "sabio_kinetics.tsv"
+            s1_csv.write_text("pub_id\tkcat\ttemp_c\np1\t12.5\t37\np2\t9.0\t40\n", encoding="utf-8")
+            s2_cif = root / "1VYM.cif"
+            s2_cif.write_text("data_1VYM\n_entry.id 1VYM\n", encoding="utf-8")
+            s2_xml = root / "article.xml"
+            s2_xml.write_text("<article><body><p>BglB kinetics</p></body></article>\n", encoding="utf-8")
+
+            # 1) L1 -> L2 ad_hoc sub-module material handoff (not is_l2 path)
+            with _ConfirmedResearchStudy(
+                root / "ws_l2",
+                spec_updates={
+                    "project": "phase20-r02-l2",
+                    "research_effort": "deep",
+                    "workspace_budget": {
+                        "job_submissions": 20, "worker_tasks": 80, "cpu_seconds": 1200,
+                        "api_calls": 60, "tokens": 200000, "gpu_jobs": 0, "gpu_minutes": 0, "wall_hours": 2,
+                    },
+                    "input_files": [{"path": str(s1_csv), "role": "observation"}],
+                },
+            ) as study:
+                m0 = study.materials[0]
+                study.call(study.lead, "gx_read_artifact", {"ref": m0}, "l0-read-m0")
+                l1_open = study.call(
+                    study.lead,
+                    "gx_open_module",
+                    {
+                        "module_id": "ad_hoc",
+                        "module_version": "1",
+                        "round": 1,
+                        "focus": "L1 exploration",
+                        "expected_delivery": "L1 report",
+                        "input_refs": [m0],
+                        "operation_key": "l1-open",
+                        "capabilities": [],
+                        "tools": ["gx_task_context", "gx_read_artifact", "gx_submit_module_report", "gx_open_module", "gx_python_transform"],
+                        "sub_budget": {"api_calls": 10, "tokens": 20000, "worker_tasks": 4},
+                    },
+                    "open-l1",
+                )
+                l1 = study.bind(l1_open["task_id"])
+                study.call(l1, "gx_read_artifact", {"ref": m0}, "l1-read-m0")
+                l1_xf = study.call(
+                    l1,
+                    "gx_python_transform",
+                    {"inputs": [m0], "code": "from pathlib import Path\nPath(OUTPUT_PATH).write_text(Path(INPUTS[0]['path']).read_text())\n", "output_filename": "l1_copy.tsv"},
+                    "l1-xf",
+                )["artifact_ref"]
+                # Every L2 sub-module is a consultation_worker (is_consultation == is_l2 or is_l0_consultation),
+                # so L2 behavior is 100% unchanged from base: L2 receives L1's visible_refs(conn, parent_mod)
+                # (including m0 and l1_xf) via extra_visible without touching Lead's immediate_refs branch.
+                study.call(l1, "gx_read_artifact", {"ref": l1_xf}, "l1-read-xf")
+                l2_ok = study.call(
+                    l1,
+                    "gx_open_module",
+                    {
+                        "module_id": "ad_hoc",
+                        "module_version": "1",
+                        "round": 1,
+                        "focus": "L2 sub-check with parent material and L1 transform",
+                        "expected_delivery": "L2 summary",
+                        "input_refs": [m0, l1_xf],
+                        "operation_key": "l2-open-ok",
+                        "capabilities": [],
+                        "tools": ["gx_task_context", "gx_read_artifact", "gx_submit_module_report"],
+                        "sub_budget": {"api_calls": 3, "tokens": 4000, "worker_tasks": 1},
+                    },
+                    "open-l2-ok",
+                )
+                self.assertIn("task_id", l2_ok)
+                l2_grant = json.loads(
+                    study.conn.execute(
+                        "SELECT grant_json FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+                        (study.run_id, l2_ok["module_instance_id"]),
+                    ).fetchone()["grant_json"]
+                )
+                self.assertEqual(l2_grant.get("depth"), 2)
+                self.assertEqual(l2_grant.get("module_role"), "consultation_worker")
+                l2 = study.bind(l2_ok["task_id"])
+                l2_vis = {m["artifact_ref"] for m in (study.brief(l2).get("materials") or ())}
+                self.assertTrue({m0, l1_xf} <= l2_vis)
+
+            # 2) Real a2/a3 unified cross-kind discovery delivery on S1 & S2 profiles (<=1,536 B, no module quota)
+            import os as _os, subprocess as _sp, sys as _sys
+            from acceptance.v62a.interleavings_fixture import PRODUCT as _PRODUCT
+
+            class _GoalStudy(_ConfirmedResearchStudy):
+                def __init__(self, directory, *, goal_text, spec_updates):
+                    self._goal_text = goal_text
+                    super().__init__(directory, spec_updates=spec_updates)
+
+                def _start_goal(self):
+                    budget = {
+                        "job_submissions": 20, "worker_tasks": 48, "cpu_seconds": 1200,
+                        "api_calls": 48, "tokens": 120000, "gpu_jobs": 0, "gpu_minutes": 0, "wall_hours": 2,
+                    }
+                    spec = {"run_budget": budget, "workspace_budget": budget, "turn_token_budget": 1000, **self.spec_updates}
+                    cfg = self.directory / "goal.json"
+                    cfg.write_text(json.dumps(spec))
+                    cmd = [
+                        _sys.executable, "-B", str(_PRODUCT / "bin/gx-p0"), "research",
+                        "--state", str(self.state), "--goal", self._goal_text,
+                        "--goal-config", str(cfg), "--run-key", "a2a3-test", "--timeout", "0.001",
+                    ]
+                    r = _sp.run(cmd, env={**_os.environ, "GX_CODEX_OFFLINE": "1"}, text=True, capture_output=True, timeout=30)
+                    if r.returncode not in {0, 75} or json.loads(r.stdout).get("goal_status") != "OPEN":
+                        raise AssertionError(f"research failed ({r.returncode}): {r.stderr} {r.stdout}")
+
+            for tag, goal_txt, files, expect_module_in_top in (
+                ("s1_a2a3", "Audit SABIO-RK enzyme kinetics pseudoreplication, publication multiplicity, and competing mechanistic explanations.", [{"path": str(s1_csv), "role": "observation"}], False),
+                ("s2_a2a3", "Audit PCNA deposited mmCIF structures and BglB PLOS ONE JATS XML full-text literature claims and competing mechanisms.", [{"path": str(s2_cif), "role": "structure"}, {"path": str(s2_xml), "role": "literature"}], True),
+            ):
+                with _GoalStudy(
+                    root / f"ws_{tag}",
+                    goal_text=goal_txt,
+                    spec_updates={
+                        "project": f"phase20-{tag}",
+                        "research_effort": "medium",
+                        "discovery_ranking_mode": "a2",
+                        "discovery_layout_mode": "a3",
+                        "input_files": files,
+                    },
+                ) as st:
+                    ctx = st.call(st.lead, "gx_task_context", {}, f"ctx-{tag}")
+                    cs = ctx.get("capability_summary") or {}
+                    cs_bytes = len(json.dumps(cs, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+                    mc_ctx_bytes = len(json.dumps(ctx.get("module_catalog") or [], separators=(",", ":"), sort_keys=True).encode("utf-8"))
+                    self.assertLessEqual(cs_bytes, 1536, f"{tag} a2/a3 capability_summary exceeded 1536B: {cs_bytes}")
+                    self.assertLessEqual(cs_bytes + mc_ctx_bytes, 1536, f"{tag} combined a2/a3 summary+module_catalog exceeded 1536B")
+                    cards = (cs.get("discovery") or {}).get("cards") or []
+                    self.assertTrue(isinstance(cards, list) and len(cards) > 0)
+                    mod_cards = [c for c in cards if c.get("kind") == "module"]
+                    if expect_module_in_top:
+                        self.assertTrue(any(c.get("ref") == "offline_literature_mechanism@2" for c in mod_cards))
+                    else:
+                        # Zero guaranteed module quotas when methods win on relevance!
+                        self.assertEqual(mod_cards, [])
+                    qm = st.call(st.lead, "gx_query_catalog", {"kind": "module"}, f"qmod-{tag}")
+                    mod_refs = {r["reference"] for r in (qm.get("items") or ())}
+                    self.assertIn("hypothesis_space@2", mod_refs)
+                    self.assertIn("offline_literature_mechanism@2", mod_refs)
+                    inputs_saved = json.loads(st.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (st.run_id,)).fetchone()[0])["inputs"]
+                    self.assertEqual(inputs_saved.get("discovery_ranking_mode"), "a2")
+                    self.assertEqual(inputs_saved.get("discovery_layout_mode"), "a3")
+
+            with _ConfirmedResearchStudy(
+                root / "ws_default_legacy",
+                spec_updates={"project": "phase20-default-legacy", "research_effort": "medium", "input_files": [{"path": str(s1_csv), "role": "observation"}]},
+            ) as st_def:
+                inputs_def = json.loads(st_def.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (st_def.run_id,)).fetchone()[0])["inputs"]
+                self.assertEqual(inputs_def.get("discovery_ranking_mode"), "legacy")
+                self.assertEqual(inputs_def.get("discovery_layout_mode"), "legacy")
 
 
 if __name__ == "__main__":

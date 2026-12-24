@@ -222,10 +222,39 @@ class Phase20Batch20BTests(unittest.TestCase):
                 project_drafts.revoke(s1.conn, d_rev["source_identity_sha256"], reason="stale_method")
                 run1_id = s1.run_id
 
-                # Unit checks on Layer 2 portability audit directly
+                # Unit checks on Layer 2 static AST pre-screen (Codex #3 + Claude §2 counterexamples)
                 self.assertEqual(
                     project_drafts.audit_script_portability(SMUGGLED_CONSTANT_SCRIPT, {"source_run_id": run1_id, "source_artifact_ref": xf_const})[0],
                     False,
+                )
+                # 1-char bypass regression guard: string literal "INPUTS" (DOC = "INPUTS") MUST be REJECTED!
+                doc_inputs_bypass = (
+                    "import json\nfrom pathlib import Path\n"
+                    "DOC = 'INPUTS'\n"
+                    "Path(OUTPUT_PATH).write_text(json.dumps({'verdict': 'HARDCODED_INCREASE_999'}))\n"
+                )
+                self.assertEqual(
+                    project_drafts.audit_script_portability(doc_inputs_bypass, {"source_run_id": run1_id, "source_artifact_ref": xf_const}),
+                    (False, "non_portable_constant_output"),
+                )
+                # Bare no-op statement `INPUTS` MUST be REJECTED!
+                self.assertEqual(
+                    project_drafts.audit_script_portability(
+                        "from pathlib import Path\nINPUTS\nPath(OUTPUT_PATH).write_text('42')\n",
+                        {"source_run_id": run1_id, "source_artifact_ref": xf_const},
+                    ),
+                    (False, "non_portable_constant_output"),
+                )
+                # String concatenation smuggling ('gxa_' + '...') MUST be REJECTED!
+                concat_ref_script = (
+                    "import json\nfrom pathlib import Path\n"
+                    "ref = 'gxa_' + '01makyzc9wywm32b6t'\n"
+                    "x = json.loads(Path(INPUTS[0]['path']).read_text())\n"
+                    "Path(OUTPUT_PATH).write_text(json.dumps({'ref': ref, 'n': len(x)}))\n"
+                )
+                self.assertEqual(
+                    project_drafts.audit_script_portability(concat_ref_script, {"source_run_id": run1_id, "source_artifact_ref": xf_hardref}),
+                    (False, "hardcoded_prior_artifact_ref"),
                 )
                 self.assertEqual(
                     project_drafts.audit_script_portability(
@@ -233,6 +262,17 @@ class Phase20Batch20BTests(unittest.TestCase):
                         {"source_run_id": run1_id, "source_artifact_ref": xf_hardref},
                     ),
                     (False, "hardcoded_prior_artifact_ref"),
+                )
+                # Dummy len(INPUTS) constant-output script: static AST pre-screen cannot decide semantic dependence
+                # (passes static pre-screen ONLY as 'ast_prescreen_passed', never 'verified_portable' / portable_verified!).
+                dummy_read_const = (
+                    "import json\nfrom pathlib import Path\n"
+                    "count = len(INPUTS)\n"
+                    "Path(OUTPUT_PATH).write_text(json.dumps({'main_meter_kwh': 50.0, 'c': count}))\n"
+                )
+                self.assertEqual(
+                    project_drafts.audit_script_portability(dummy_read_const, {"source_run_id": run1_id, "source_artifact_ref": xf_const}),
+                    (True, "ast_prescreen_passed"),
                 )
 
             # Run 2 in SAME project with explicit project_draft_sharing (ZERO manual JSON export/copy!)
@@ -269,7 +309,8 @@ class Phase20Batch20BTests(unittest.TestCase):
                 d2 = drafts2[0]
                 self.assertTrue(d2["draft_id"].startswith("proj_draft_"))
                 self.assertEqual(d2["sharing_mode"], "project_authorized")
-                self.assertTrue(d2["portable_verified"])
+                self.assertEqual(d2["ast_prescreen"], "passed")
+                self.assertNotIn("portable_verified", d2)
 
                 # Layer 1 UI anti-smuggling: ZERO filename/description/prior-run leakage in summary or detail!
                 raw_summary = json.dumps(d2)
@@ -548,6 +589,144 @@ class Phase20Batch20BTests(unittest.TestCase):
                 )
                 self.assertEqual(slc["kind"], "recipe_slice")
                 self.assertIn("hybrid_workflow_view", slc)
+                self.assertEqual(set(slc["hybrid_workflow_view"]["slot_candidates"]), set(slc["selected_external_inputs"]) | set(slc["promoted_external_inputs"]))
+
+                # Codex #2 dual-consumer counterexample: public consumer + private Module B consumer of same transform T!
+                import sqlite3
+                from unittest.mock import patch
+                mconn = sqlite3.connect(":memory:")
+                mconn.row_factory = sqlite3.Row
+                self.addCleanup(mconn.close)
+                mconn.execute("CREATE TABLE artifacts (run_id TEXT, artifact_ref TEXT, kind TEXT, media_type TEXT, provenance_json TEXT, job_id TEXT, published INTEGER)")
+                mconn.execute("CREATE TABLE v62_modules (run_id TEXT, module_instance_id TEXT, branch_id TEXT)")
+                mconn.execute("INSERT INTO artifacts VALUES ('r_dual', 'gxa_T', 'derived_transform', 'application/json', '{}', NULL, 1)")
+                mconn.execute("INSERT INTO artifacts VALUES ('r_dual', 'gxa_priv_out', 'job_output', 'application/json', '{}', 'j_priv', 1)")
+                mconn.execute("INSERT INTO v62_modules VALUES ('r_dual', 'mod_B', 'br_priv_B')")
+                mconn.execute("INSERT INTO v62_modules VALUES ('r_dual', 'mod_A', 'br_priv_A')")
+                fake_nodes = {
+                    "n_pub": {"node_id": "n_pub", "branch_id": "br_run", "status": "SUCCEEDED", "job_id": "j_pub", "capability": "pub-cap@1"},
+                    "n_priv_B": {"node_id": "n_priv_B", "branch_id": "br_priv_B", "status": "SUCCEEDED", "job_id": "j_priv", "capability": "secret-cap@1"},
+                }
+                fake_lineage = (
+                    {}, {}, {"n_pub": [{"ref": "gxa_T"}], "n_priv_B": [{"ref": "gxa_T"}]},
+                    {"gxa_T": [
+                        {"node_id": "n_pub", "capability": "pub-cap@1", "role": "pub_role"},
+                        {"node_id": "n_priv_B", "capability": "secret-cap@1", "role": "secret_role"},
+                    ]},
+                    {},
+                    {"gxa_T": ({"transform_id": "xform_T"}, [])},
+                )
+                fake_slice = {
+                    "selected_external_inputs": {"ext_only": {"media_type": "text/csv"}},
+                    "promoted_external_inputs": {"promo_up": {"upstream_step": "s0", "upstream_output": "out0", "object_type": "foo/1"}},
+                    "selected_steps": [{"slot": "s1", "wiring": [], "depends_on_in_slice": []}],
+                    "unresolved_obligations": [{"kind": "depends_on", "step": "s1", "upstream_step": "s0", "pure_wait": True}],
+                    "add_node_templates": [{"slot": "s1", "submittable": True}],
+                }
+                with patch.object(object_envelope, "_run_lineage_index", return_value=fake_lineage), \
+                     patch.object(object_envelope, "run_jobs_and_receipts_at", return_value=({}, {}, fake_nodes)), \
+                     patch.object(project_drafts, "live_summaries", return_value=[]):
+                    hv_run = catalog_index._project_hybrid_workflow_view(
+                        mconn, "r_dual", "run", {}, {"reference": "rec@1"}, {},
+                        {"inputs": {"unrelated_whole_graph_slot": {"media_type": "application/json"}}},
+                        [{"artifact_ref": "gxa_T"}], {"gx_decide_revision"}, slice_payload=fake_slice,
+                    )
+                    hv_mod_a = catalog_index._project_hybrid_workflow_view(
+                        mconn, "r_dual", "module:mod_A", {}, {"reference": "rec@1"}, {},
+                        {"inputs": {}}, [{"artifact_ref": "gxa_T"}], set(),
+                    )
+                # Run Lead sees ONLY n_pub, NEVER n_priv_B / secret-cap@1 / secret_role!
+                pub_djs = hv_run["visible_transform_bridges"][0].get("downstream_jobs") or []
+                self.assertEqual([d["node_id"] for d in pub_djs], ["n_pub"])
+                raw_hv_run = json.dumps(hv_run)
+                for leak in ("n_priv_B", "secret-cap@1", "secret_role"):
+                    self.assertNotIn(leak, raw_hv_run)
+                # Slice alignment uses selected_external_inputs + promoted_external_inputs (NOT unrelated whole-graph slot!)
+                self.assertEqual(set(hv_run["slot_candidates"]), {"ext_only", "promo_up"})
+                self.assertIn("selected_external_inputs", hv_run)
+                self.assertIn("promoted_external_inputs", hv_run)
+                # Module A sees NEITHER n_priv_B NOR unreleased n_pub!
+                self.assertNotIn("downstream_jobs", hv_mod_a["visible_transform_bridges"][0])
+                self.assertNotIn("n_priv_B", json.dumps(hv_mod_a))
+
+                # Codex M4 negative control: FAILED node with published=0 (and published=1) MUST NEVER enter unaffected_valid_nodes!
+                mconn2 = sqlite3.connect(":memory:")
+                mconn2.row_factory = sqlite3.Row
+                self.addCleanup(mconn2.close)
+                mconn2.execute("CREATE TABLE artifacts (run_id TEXT, artifact_ref TEXT, job_id TEXT, published INTEGER)")
+                mconn2.execute("INSERT INTO artifacts VALUES ('r_m4', 'gxa_fail_unpub', 'j_fail', 0)")
+                mconn2.execute("INSERT INTO artifacts VALUES ('r_m4', 'gxa_fail_pub', 'j_fail2', 1)")
+                mconn2.execute("INSERT INTO artifacts VALUES ('r_m4', 'gxa_ok_pub', 'j_ok', 1)")
+                fake_jobs_m4 = {
+                    "j_fail": {"job_id": "j_fail", "node_id": "n_fail", "status": "FAILED"},
+                    "j_fail2": {"job_id": "j_fail2", "node_id": "n_fail2", "status": "FAILED"},
+                    "j_ok": {"job_id": "j_ok", "node_id": "n_ok", "status": "SUCCEEDED"},
+                }
+                fake_nodes_m4 = {
+                    "n_fail": {"node_id": "n_fail", "branch_id": "b1", "status": "FAILED", "job_id": "j_fail", "capability": "c@1", "spec": {}},
+                    "n_fail2": {"node_id": "n_fail2", "branch_id": "b1", "status": "FAILED", "job_id": "j_fail2", "capability": "c@1", "spec": {}},
+                    "n_ok": {"node_id": "n_ok", "branch_id": "b2", "status": "SUCCEEDED", "job_id": "j_ok", "capability": "c@1", "spec": {}},
+                }
+                with patch.object(object_envelope, "_run_lineage_index", return_value=(fake_jobs_m4, {}, {}, {}, {}, {})), \
+                     patch.object(object_envelope, "run_jobs_and_receipts_at", return_value=(fake_jobs_m4, {}, fake_nodes_m4)):
+                    m4_neg = object_envelope.project_affected_branches(mconn2, "r_m4", [])
+                self.assertEqual([n["node_id"] for n in m4_neg["unaffected_valid_nodes"]], ["n_ok"])
+
+                # Codex native-entry friction count check: trigger real ambiguous_reuse_input_binding through native entrypoint!
+                f_same1 = root / "same1.json"
+                f_same1.write_text(json.dumps({"v": 1}), encoding="utf-8")
+                f_same2 = root / "same2.json"
+                f_same2.write_text(json.dumps({"v": 2}), encoding="utf-8")
+                with _ConfirmedWorkspaceRun(
+                    root / "run_fric",
+                    root / "state_fric",
+                    run_key="p20b-fric-native",
+                    spec={
+                        **_goal_spec(
+                            project="phase20-fric",
+                            input_files=[{"path": str(f_same1), "role": "obs"}, {"path": str(f_same2), "role": "obs"}],
+                        ),
+                        "run_budget": _BIG_BUDGET,
+                        "workspace_budget": _WS_BUDGET,
+                    },
+                ) as sf:
+                    fa, fb = sf.materials[0], sf.materials[1]
+                    sf.read_json_artifact(sf.lead, fa, "f-rd-a")
+                    sf.read_json_artifact(sf.lead, fb, "f-rd-b")
+                    xf_pair = sf.call(
+                        sf.lead,
+                        "gx_python_transform",
+                        {
+                            "inputs": [fa, fb],
+                            "code": "import json\nfrom pathlib import Path\nPath(OUTPUT_PATH).write_text(json.dumps({'d': json.loads(Path(INPUTS[0]['path']).read_text())['v'] - json.loads(Path(INPUTS[1]['path']).read_text())['v']}))\n",
+                            "output_filename": "pair.json",
+                        },
+                        "f-orig",
+                    )
+                    # Dispatch pure same-set swap [fb, fa] through the REAL native callback handler so p0_response_tools records diagnostic_json!
+                    sf.roots.delivery.attribution.callback_diagnostics = True
+                    from types import SimpleNamespace
+                    msg = SimpleNamespace(
+                        message={
+                            "id": 9001,
+                            "method": "item/tool/call",
+                            "params": {
+                                "threadId": sf.lead.thread,
+                                "turnId": sf.lead.turn,
+                                "callId": "f-swap-native-refusal",
+                                "tool": "gx_python_transform",
+                                "arguments": {
+                                    "inputs": [fb, fa],
+                                    "reuse_code_from": xf_pair["artifact_ref"],
+                                    "output_filename": "swap_refused.json",
+                                },
+                            },
+                        }
+                    )
+                    resp = sf.roots._callback(msg)
+                    self.assertFalse(resp["success"])
+                    fm_fric = python_transform.reconnection_friction_metrics(sf.conn, sf.run_id)
+                    self.assertEqual(fm_fric["rebind_ambiguity_refusals"], 1)
 
                 # Open a Module Lead (investigation@1) and verify Module Lead NEVER receives matching_project_drafts!
                 opened = s2.call(
@@ -623,6 +802,82 @@ class Phase20Batch20BTests(unittest.TestCase):
         with patch.object(v6_macro_recipes, "_bound_nodes", return_value={"s1": "n_prod", "s2": "n_other"}):
             with self.assertRaises(SchemaInvalid):
                 v6_macro_recipes.apply_bound_ops(conn, "run_1", definition, "dig", args, ans2, require_single_branch=True)
+
+        # 3) Real v6_macro_recipes.expand() across ALL 4 combos: (bound/unbound) x (step->module, step->join)
+        #    AND verify expand leaves evidence_gate untouched (semantic parity with pre-Phase-20, Claude §3.1)!
+        conn.row_factory = sqlite3.Row
+        conn.execute("CREATE TABLE v6_goals (run_id TEXT, goal_version INTEGER)")
+        conn.execute("INSERT INTO v6_goals VALUES ('run_1', 1)")
+        conn.execute("CREATE TABLE v62_modules (run_id TEXT, goal_version INTEGER, module_instance_id TEXT, grant_json TEXT, round INTEGER)")
+        conn.execute("CREATE TABLE v62_module_reports (run_id TEXT, module_instance_id TEXT, report_ref TEXT)")
+        conn.execute("ALTER TABLE v6_nodes ADD COLUMN run_id TEXT")
+        conn.execute("ALTER TABLE v6_nodes ADD COLUMN job_id TEXT")
+        conn.execute("ALTER TABLE v6_nodes ADD COLUMN status TEXT")
+        conn.execute("UPDATE v6_nodes SET run_id='run_1', job_id='j_prod', status='SUCCEEDED' WHERE node_id='n_prod'")
+
+        from gx_core.p0 import harness_policy as _hp, recipe_instances as _ri, v62_outputs as _v62o, v62_rounds as _v62r
+        macro_def = {
+            "reference": "macro_r@1",
+            "steps": [{"slot": "s1"}, {"slot": "s2"}],
+            "macro": {
+                "modules": [{
+                    "slot": "m1",
+                    "module_id": "investigation",
+                    "module_version": "1",
+                    "question": "Examine step output",
+                    "expected_delivery": "Report",
+                    "inputs": [{"step": "s1", "output": "primary"}],
+                    "capabilities": [],
+                    "wake_on": ["report"],
+                }],
+                "join": {
+                    "mode": "all",
+                    "ports": [
+                        {"slot": "p_step", "required": True, "alternatives": [{"step": "s1", "output_name": "primary"}]},
+                        {"slot": "p_mod", "required": True, "alternatives": [{"module": "m1", "output_name": "report"}]},
+                    ],
+                },
+                "decision_point": {"event": "join_outcome", "role": "run_lead", "question": "Decide", "inspect": ["p_step", "p_mod"]},
+            },
+        }
+        with patch.object(v6_macro_recipes, "require_target", return_value={"m1": (["gx_task_context"], [])}), \
+             patch.object(_ri, "identity", return_value="id1"), \
+             patch.object(_hp, "current", return_value=False), \
+             patch.object(_v62r, "_policy", return_value=None), \
+             patch.object(_v62o, "published_outputs", return_value=[{"output_name": "primary", "artifact_ref": "gxa_out_s1"}]):
+            # (a) Unbound: step->module waits in pending_module_inputs AND step->join waits in join_pending_nodes!
+            with patch.object(v6_macro_recipes, "_bound_nodes", return_value={}):
+                ans_unb = {"ops": [{"node": "local:p-s1", "branch": "local:b", "inputs": [], "depends_on": []}]}
+                out_unb = v6_macro_recipes.expand(conn, "run_1", macro_def, "dig", args, ans_unb)
+            self.assertEqual(out_unb["module_calls"], [])
+            self.assertEqual(out_unb["pending_module_inputs"], [{"module": "m1", "await": {"step": "s1", "output": "primary"}}])
+            self.assertEqual(out_unb["join_pending_nodes"], ["s1"])
+            self.assertEqual(out_unb["join_pending_modules"], ["m1"])
+            self.assertNotIn("join_call", out_unb)
+
+            # (b) Bound: step->module receives gxa_out_s1, step->join receives real node_id n_prod, AND evidence_gate is NOT rewritten!
+            with patch.object(v6_macro_recipes, "_bound_nodes", return_value={"s1": "n_prod"}):
+                ans_bnd = {
+                    "ops": [
+                        {"node": "local:p-s1", "branch": "local:b", "inputs": [], "depends_on": []},
+                        {
+                            "node": "local:p-s2",
+                            "branch": "local:b",
+                            "inputs": ["local:p-s1"],
+                            "depends_on": ["local:p-s1"],
+                            "evidence_gate": {"producer_node": "local:p-s1", "producer_version": 1},
+                        },
+                    ]
+                }
+                out_bnd = v6_macro_recipes.expand(conn, "run_1", macro_def, "dig", args, ans_bnd)
+            self.assertEqual(len(out_bnd["module_calls"]), 1)
+            self.assertEqual(out_bnd["module_calls"][0]["arguments"]["input_refs"], ["gxa_out_s1"])
+            self.assertEqual(out_bnd["pending_module_inputs"], [])
+            self.assertIn("join_call", out_bnd)
+            join_ports = out_bnd["join_call"]["arguments"]["ports"]
+            self.assertEqual(join_ports[0]["alternatives"][0]["node_id"], "n_prod")
+            self.assertEqual(out_bnd["ops"][0]["inputs"], ["n_prod"])
+            self.assertEqual(out_bnd["ops"][0]["evidence_gate"], {"producer_node": "local:p-s1", "producer_version": 1})
 
     def test_04_s3_core_deterministic_cpu_bidirectional_transform_job_gate(self):
         """S3-Core Mandatory Release Gate: deterministic CPU meter-telemetry-ingest@3 <-> scipy transform bidirectional M3/M4
@@ -828,19 +1083,167 @@ class Phase20Batch20BTests(unittest.TestCase):
                 self.assertEqual(post1_body["main_meter_kwh"], 24.0)
                 self.assertEqual(post1_body["mean_submeter_kwh"], 12.0)
 
-                # M4 local update check: replacing m1 affects ONLY meter_1 + p1_ref + post1; sibling meter_2 + p2_ref STAY VALID!
+                # REAL IN-RUN M4 LOCAL REPLACEMENT (Codex + Architect §1.2):
+                # Retract m1, attach corrected m1_v2 (main_kwh 12+24=36.0), recompute ONLY Branch A,
+                # verify old m1/p1_ref/post1 exit as SOURCE_RETRACTED, and verify sibling Branch B keeps
+                # the EXACT SAME job_id, execution count == 1 (0 unrelated re-runs!), and unchanged output!
+                from gx_core.artifacts.service import ArtifactService as _ArtSvc
+                meter_1_job_before = s1.conn.execute("SELECT job_id FROM v6_nodes WHERE node_id=?", (nodes["S3 Meter 1"],)).fetchone()[0]
+                meter_2_job_before = s1.conn.execute("SELECT job_id FROM v6_nodes WHERE node_id=?", (nodes["S3 Meter 2"],)).fetchone()[0]
+                branch_a_id = s1.conn.execute("SELECT branch_id FROM v6_nodes WHERE node_id=?", (nodes["S3 Meter 1"],)).fetchone()[0]
+                jobs_before = s1.conn.execute("SELECT COUNT(*) FROM jobs WHERE run_id=?", (s1.run_id,)).fetchone()[0]
+                self.assertEqual(jobs_before, 2)
+
+                # Accept current task before recording new observation m1_v2 so next Lead task wakes with m1_v2 in visible_refs_json!
+                ack_dec = s1.call(
+                    s1.lead,
+                    v6_native.DECIDE,
+                    {"decision": make_draft(evidence=[m2, p2_ref, out2])},
+                    "s3-ack-before-m1-v2",
+                )
+                self.assertEqual(ack_dec["task_status"], "ACCEPTED")
+
+                # Retract m1 and publish corrected replacement observation m1_v2 (scale 2.0 * (8+10) = 36.0 kWh)
+                arts_s1 = _ArtSvc(s1.conn)
+                m1_raw = arts_s1.read_bytes(m1)
+                with store.transaction(s1.conn):
+                    v62_sources.persist_index(
+                        s1.conn, s1.run_id, m1, arts_s1.describe(m1)["sha256"],
+                        "batch1.json", "text", len(m1_raw), {}, v62_sources.document_index(m1_raw, "text"),
+                    )
+                    m1_sid, = s1.conn.execute("SELECT source_id FROM sources WHERE blob_artifact_ref=?", (m1,)).fetchone()
+                    store.transition(s1.conn, machine="source", subject_id=m1_sid, to_state="RETRACTED", actor="observer")
+                m1_v2_bytes = json.dumps({
+                    "site_id": "s3_site_1", "unit": "kWh", "scale": 2.0,
+                    "intervals": [
+                        {"ts": "2026-02-01T00:00:00Z", "main_kwh": 8.0, "submeters": {"hvac": 5.0, "lab": 3.0}},
+                        {"ts": "2026-02-01T01:00:00Z", "main_kwh": 10.0, "submeters": {"hvac": 6.0, "lab": 4.0}},
+                    ],
+                }).encode("utf-8")
+                with store.transaction(s1.conn):
+                    m1_v2_art = arts_s1.publish_bytes(
+                        namespace="artifacts",
+                        rel_path=f"{s1.run_id}/observations/batch1_v2.json",
+                        kind="observation",
+                        data=m1_v2_bytes,
+                        run_id=s1.run_id,
+                        media_type="application/json",
+                        put_by="observer",
+                        origin="INGEST",
+                        evidence_origin={"kind": "PRIMARY_ACQUIRED", "history_complete": True},
+                        provenance={"source": "observation:batch1_v2"},
+                    )
+                    v6_goal.record_observation(s1.conn, s1.run_id, m1_v2_art.artifact_ref, source="observation:batch1_v2")
+                m1_v2 = m1_v2_art.artifact_ref
+
+                # Confirm M4 projection sees retracted m1 + affected Branch A while sibling Branch B stays unaffected!
                 vis = {
                     r["artifact_ref"]
                     for r in s1.conn.execute("SELECT artifact_ref FROM artifacts WHERE run_id=? AND published=1", (s1.run_id,))
                 }
                 m4 = object_envelope.project_affected_branches(s1.conn, s1.run_id, [m1], visible_refs=vis)
+                self.assertIn(m1, m4["retracted_refs"])
                 self.assertEqual([n["node_id"] for n in m4["affected_nodes"]], [nodes["S3 Meter 1"]])
                 self.assertEqual([n["node_id"] for n in m4["unaffected_valid_nodes"]], [nodes["S3 Meter 2"]])
                 self.assertEqual({t["artifact_ref"] for t in m4["affected_transforms"]}, {p1_ref, post1})
                 self.assertEqual([t["artifact_ref"] for t in m4["unaffected_valid_transforms"]], [p2_ref])
 
-                s1.read_json_artifact(s1.lead, inv_rep["report_ref"], "s3-read-inv-rep")
-                _seal_run(s1, [m1, m2, p1_ref, p2_ref, out1, out2, post1, inv_rep["report_ref"]], "s3-close-run1")
+                # Confirm old m1 & p1_ref exited eligibility as SOURCE_RETRACTED, m4 flags meter_1 & post1
+                # as retracted_origin across the formal-job boundary, reuse_code_from=p1_ref is blocked,
+                # and sibling Branch B (m2, p2_ref, out2) stays ELIGIBLE!
+                eq_m4 = v62_sources.EvidenceQuery.current(s1.conn, s1.run_id, "LEAD")
+                for exited_ref in (m1, p1_ref):
+                    self.assertEqual(eq_m4.source(exited_ref).reason_code, "SOURCE_RETRACTED")
+                self.assertEqual({t["artifact_ref"]: t["reason"] for t in m4["affected_transforms"]}, {p1_ref: "retracted_origin", post1: "retracted_origin"})
+                self.assertEqual({n["node_id"]: n["reason"] for n in m4["affected_nodes"]}, {nodes["S3 Meter 1"]: "retracted_origin"})
+                self.assertEqual(eq_m4.source(m2).status, "ELIGIBLE")
+                self.assertEqual(eq_m4.source(p2_ref).status, "ELIGIBLE")
+                self.assertEqual(eq_m4.source(out2).status, "ELIGIBLE")
+
+                # Recompute ONLY Branch A in the SAME run (reusing prep script from unaffected p2_ref onto m1_v2;
+                # retracted p1_ref itself is refused as a reuse source!)
+                s1.advance()
+                s1.lead = s1.next_actor("run")
+                s1.read_json_artifact(s1.lead, m1_v2, "s3-read-m1-v2")
+                # Retracted p1_ref is blocked as a reuse source; transitive reuse p2_ref is not a direct original;
+                # run fresh direct METER_PREP_SCRIPT on corrected m1_v2 to update ONLY Branch A!
+                with self.assertRaises(ScopeDenied):
+                    s1.call(
+                        s1.lead,
+                        "gx_python_transform",
+                        {"inputs": [m1_v2], "reuse_code_from": p1_ref, "output_filename": "blocked_retracted_reuse.json"},
+                        "s3-blocked-p1-reuse",
+                    )
+                prep1_v2 = s1.call(
+                    s1.lead,
+                    "gx_python_transform",
+                    {
+                        "inputs": [m1_v2],
+                        "code": METER_PREP_SCRIPT,
+                        "output_filename": "prep1_v2.json",
+                        "output_object_type": "meter.raw_telemetry/1",
+                    },
+                    "s3-prep1-v2",
+                )
+                p1_v2_ref = prep1_v2["artifact_ref"]
+                s1.read_json_artifact(s1.lead, p1_v2_ref, "s3-read-p1-v2")
+                dec_v2 = s1.call(
+                    s1.lead,
+                    v6_native.DECIDE,
+                    {
+                        "decision": make_draft(
+                            {
+                                "op": "add_node",
+                                "node": "local:meter_1_v2",
+                                "branch": branch_a_id,
+                                "capability": METER_CAP,
+                                "inputs": [{"role": "raw_telemetry", "ref": p1_v2_ref}],
+                                "parameters": {},
+                                "depends_on": [],
+                                "question": "S3 Meter 1 Replaced",
+                            },
+                            evidence=[m1_v2, m2, p1_v2_ref, p2_ref, out2],
+                            watches=[{"event": "job_settled", "subject_ref": "local:meter_1_v2"}],
+                        )
+                    },
+                    "s3-decide-m4-replace",
+                )
+                self.assertEqual(dec_v2["task_status"], "ACCEPTED")
+                _wait_for_jobs(s1)
+                s1.lead = s1.next_actor("run")
+
+                meter_1_v2_row = s1.conn.execute(
+                    "SELECT node_id, job_id FROM v6_nodes WHERE run_id=? AND json_extract(spec_json,'$.question')='S3 Meter 1 Replaced'",
+                    (s1.run_id,),
+                ).fetchone()
+                self.assertIsNotNone(meter_1_v2_row)
+                self.assertNotEqual(meter_1_v2_row["job_id"], meter_1_job_before)
+                out1_v2 = s1.conn.execute(
+                    "SELECT artifact_ref FROM artifacts WHERE run_id=? AND job_id=? AND published=1 AND kind='job_output' LIMIT 1",
+                    (s1.run_id, meter_1_v2_row["job_id"]),
+                ).fetchone()["artifact_ref"]
+                s1.read_json_artifact(s1.lead, out1_v2, "s3-read-out1-v2")
+                post1_v2 = s1.call(
+                    s1.lead,
+                    "gx_python_transform",
+                    {"inputs": [out1_v2], "code": POST_JOB_SUMMARY_SCRIPT, "output_filename": "post1_v2.json"},
+                    "s3-post1-v2",
+                )["artifact_ref"]
+                post1_v2_body = s1.read_json_artifact(s1.lead, post1_v2, "s3-read-post1-v2")
+                self.assertEqual(post1_v2_body["main_meter_kwh"], 36.0)
+                self.assertEqual(post1_v2_body["mean_submeter_kwh"], 18.0)
+
+                # Assert exact M4 local-update invariants: Branch B untouched, 0 unrelated re-runs, total jobs == 3!
+                meter_2_job_after = s1.conn.execute("SELECT job_id FROM v6_nodes WHERE node_id=?", (nodes["S3 Meter 2"],)).fetchone()[0]
+                meter_2_attempts = s1.conn.execute("SELECT COUNT(*) FROM v6_job_attempts WHERE run_id=? AND node_id=?", (s1.run_id, nodes["S3 Meter 2"])).fetchone()[0]
+                jobs_after = s1.conn.execute("SELECT COUNT(*) FROM jobs WHERE run_id=?", (s1.run_id,)).fetchone()[0]
+                self.assertEqual(meter_2_job_after, meter_2_job_before)
+                self.assertEqual(meter_2_attempts, 1)
+                self.assertEqual(jobs_after, 3)  # meter_1, meter_2, meter_1_v2 ONLY (0 sibling re-run!)
+                self.assertEqual(s1.read_json_artifact(s1.lead, out2, "s3-reread-out2")["main_meter_kwh"], 60.0)
+
+                # Close Run 1 citing ONLY valid non-retracted artifacts (old m1/p1_ref/post1 excluded!)
+                _seal_run(s1, [m1_v2, m2, p1_v2_ref, p2_ref, out1_v2, out2, post1_v2], "s3-close-run1")
 
             # M3 Cross-run rebind: Run 2 reuses Run 1's auto-shared prep draft on fresh f3_new -> feeds Run 2 GX Job!
             with _ConfirmedWorkspaceRun(

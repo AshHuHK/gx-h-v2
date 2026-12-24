@@ -70,6 +70,7 @@ _REASONS = frozenset({
     "transform_output_empty", "transform_output_too_large", "transform_credential_refused",
     "transform_invalid_json", "transform_invalid_jsonl", "transform_dependency_mutated",
     "project_draft_unauthorized", "project_draft_revoked",
+    "ambiguous_reuse_input_binding", "missing_declared_input_roles", "unknown_reuse_slot",
     "duplicate_physical_input_ref", "derived_origin_retracted",
     "invalid_pi_quantity", "invalid_catalog_kind", "invalid_slice_steps", "invalid_pagination",
     "pointer_not_found", "capability_exceeds_parent_grant", "consultation_gpu_forbidden",

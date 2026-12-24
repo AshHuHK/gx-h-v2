@@ -1717,16 +1717,19 @@ def project_affected_branches(
     )
     _, _, nodes_by_id = run_jobs_and_receipts_at(conn, run_id, as_of_seq=as_of_seq)
 
-    # Map each node_id -> published artifact refs visible in this scope
+    # Map each node_id -> published artifact refs visible in this scope (strictly published=1)
     node_outputs: dict[str, list[str]] = {}
-    job_to_node = {jinfo.get("job_id"): jinfo.get("node_id") for jinfo in jobs_by_id.values() if jinfo.get("job_id") and jinfo.get("node_id")}
+    job_to_nodes: dict[str, list[str]] = {}
+    for nid, ninfo in nodes_by_id.items():
+        jid = ninfo.get("job_id")
+        if isinstance(jid, str) and jid:
+            job_to_nodes.setdefault(jid, []).append(nid)
     if _has_table(conn, "artifacts"):
-        for arow in conn.execute("SELECT artifact_ref, job_id, published FROM artifacts WHERE run_id=?", (run_id,)):
+        for arow in conn.execute("SELECT artifact_ref, job_id FROM artifacts WHERE run_id=? AND published=1", (run_id,)):
             aref = arow["artifact_ref"]
             if vis is not None and aref not in vis:
                 continue
-            nid = job_to_node.get(arow["job_id"])
-            if nid:
+            for nid in job_to_nodes.get(arow["job_id"], ()):
                 node_outputs.setdefault(nid, []).append(aref)
 
     # Identify module-owned branches in one query so module-private nodes are never exposed to outer scopes.
@@ -1823,12 +1826,16 @@ def project_affected_branches(
         if nid in affected_nodes:
             continue
         ninfo = nodes_by_id[nid]
-        if ninfo.get("job_status") == "SUCCEEDED" or any(r in node_outputs.get(nid, ()) for r in node_outputs.get(nid, ())):
+        jinfo = jobs_by_id.get(ninfo.get("job_id")) if ninfo.get("job_id") else None
+        outs = node_outputs.get(nid) or ()
+        node_ok = ninfo.get("status") in ("SUCCEEDED", "REUSED")
+        job_ok = (jinfo is None) or (jinfo.get("status") == "SUCCEEDED")
+        if node_ok and job_ok and outs and not any(r in retracted_refs for r in outs):
             unaffected_nodes.append({
                 "node_id": nid,
                 "job_id": ninfo.get("job_id"),
                 "capability": ninfo.get("capability"),
-                "outputs": sorted(node_outputs.get(nid, ())),
+                "outputs": sorted(outs),
             })
     unaffected_transforms = [
         {"artifact_ref": tref, "transform_id": prod.get("transform_id"), "script_sha256": prod.get("script_sha256")}

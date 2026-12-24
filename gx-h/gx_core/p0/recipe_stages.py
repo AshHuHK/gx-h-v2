@@ -164,7 +164,9 @@ def validate_target(conn, run_id, doc, bindings):
 
 
 def bound_ops(conn, run_id, doc, digest, args, answer):
-    v6_macro_recipes.apply_bound_ops(conn, run_id, doc, digest, args, answer, require_single_branch=False)
+    v6_macro_recipes.apply_bound_ops(
+        conn, run_id, doc, digest, args, answer, require_single_branch=False, rewrite_evidence_gates=True
+    )
 
 
 def _aligned_step_inputs(step, spec):

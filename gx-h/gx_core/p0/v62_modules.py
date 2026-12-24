@@ -1772,7 +1772,9 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     parent_materials = parent_snapshot.get("materials") if is_l2 else None
     current = harness_policy.current(conn, run_id)
     immediate = ()
-    if current and not is_consultation and not is_l2:
+    # Note: is_consultation == (is_l2 or is_l0_consultation), so every L2 sub-module is
+    # already a consultation worker using extra_visible = visible_refs(conn, parent_mod).
+    if current and not is_consultation:
         from . import derived_handoff
         missing = set(refs) - set(json.loads(task["visible_refs_json"]))
         immediate = derived_handoff.immediate_refs(conn, ident, missing)

@@ -1186,6 +1186,84 @@ def prewarm_for_query(conn, run_id, args=None):
             return
 
 
+def _seat_visible_node_ids(
+    conn,
+    run_id: str,
+    scope: str,
+    brief: dict[str, Any],
+    vis_refs: set[str],
+    nodes_by_id: dict[str, dict[str, Any]],
+    node_edges_by_node: dict[str, list[dict[str, Any]]],
+) -> set[str]:
+    """Return ONLY node_ids legitimately visible to this caller's seat (zero private consumer leaks)."""
+    from . import object_envelope
+
+    module_branches: dict[str, str] = {}
+    own_mid = scope.split(":", 1)[1] if isinstance(scope, str) and scope.startswith("module:") else None
+    own_branch_id: str | None = None
+    if object_envelope._has_table(conn, "v62_modules"):
+        for mrow in conn.execute(
+            "SELECT module_instance_id, branch_id FROM v62_modules WHERE run_id=? AND branch_id IS NOT NULL",
+            (run_id,),
+        ):
+            bid = mrow["branch_id"]
+            mid = mrow["module_instance_id"]
+            if isinstance(bid, str) and bid:
+                module_branches[bid] = str(mid or "")
+                if own_mid is not None and mid == own_mid:
+                    own_branch_id = bid
+
+    node_pub_vis_outputs: dict[str, set[str]] = {}
+    if vis_refs and object_envelope._has_table(conn, "artifacts"):
+        job_to_nodes: dict[str, list[str]] = {}
+        for nid, ninfo in nodes_by_id.items():
+            jid = ninfo.get("job_id")
+            if isinstance(jid, str) and jid:
+                job_to_nodes.setdefault(jid, []).append(nid)
+        marks = ",".join("?" for _ in vis_refs)
+        for arow in conn.execute(
+            f"SELECT artifact_ref, job_id FROM artifacts WHERE run_id=? AND published=1 AND artifact_ref IN ({marks})",
+            (run_id, *sorted(vis_refs)),
+        ):
+            for nid in job_to_nodes.get(arow["job_id"], ()):
+                node_pub_vis_outputs.setdefault(nid, set()).add(arow["artifact_ref"])
+
+    brief_nodes = brief.get("nodes") if isinstance(brief, dict) and isinstance(brief.get("nodes"), list) else None
+    brief_node_ids: set[str] | None = None
+    if brief_nodes is not None:
+        brief_node_ids = {
+            n["node_id"]
+            for n in brief_nodes
+            if isinstance(n, dict)
+            and isinstance(n.get("node_id"), str)
+            and (scope != "run" or "commission" in n or n.get("branch_id") not in module_branches)
+        }
+
+    visible: set[str] = set()
+    for nid, ninfo in nodes_by_id.items():
+        has_vis_pub_out = bool(node_pub_vis_outputs.get(nid))
+        bid = ninfo.get("branch_id")
+        if scope == "run":
+            if isinstance(bid, str) and bid in module_branches and not has_vis_pub_out:
+                continue
+            if brief_node_ids is not None and nid not in brief_node_ids and not has_vis_pub_out:
+                continue
+            if not has_vis_pub_out:
+                edge_refs = [e["ref"] for e in (node_edges_by_node.get(nid) or ()) if isinstance(e.get("ref"), str)]
+                if edge_refs and not all(r in vis_refs for r in edge_refs):
+                    continue
+            visible.add(nid)
+        else:
+            if own_branch_id is not None and bid == own_branch_id:
+                visible.add(nid)
+            elif has_vis_pub_out:
+                visible.add(nid)
+            elif own_branch_id is None and brief_node_ids is not None and nid in brief_node_ids:
+                if not (isinstance(bid, str) and bid in module_branches and module_branches[bid] != own_mid):
+                    visible.add(nid)
+    return visible
+
+
 def _project_hybrid_workflow_view(
     conn,
     run_id: str,
@@ -1202,7 +1280,8 @@ def _project_hybrid_workflow_view(
     """Single-call read-only hybrid workflow detail projection (Phase 20B).
 
     Strictly scoped to visible objects in this seat: never modifies v6_recipes step format,
-    never exposes module-private nodes, and never leaks revoked or unauthorized project_drafts.
+    never exposes module-private nodes or another seat's private consumers, and never leaks
+    revoked or unauthorized project_drafts.
     """
     from . import object_envelope, project_drafts, v62_reports
 
@@ -1211,11 +1290,22 @@ def _project_hybrid_workflow_view(
         {"gx_decide_revision", "gx_instantiate_recipe", "gx_python_transform", "gx_open_module"}
         if scope == "run" else set(brief.get("allowed_tools") or ())
     )
-    pub_inputs = (recipe_graph or {}).get("inputs") if isinstance(recipe_graph, dict) else {}
-    if not isinstance(pub_inputs, dict):
-        pub_inputs = {}
 
-    # 1) Match visible artifacts & visible derived_transforms against recipe input slots
+    # Align slot scope with slice_payload when slicing (selected_external_inputs + promoted_external_inputs)
+    # rather than evaluating unrelated whole-recipe inputs.
+    if isinstance(slice_payload, dict):
+        pub_inputs: dict[str, Any] = {}
+        sel_ext = slice_payload.get("selected_external_inputs")
+        if isinstance(sel_ext, dict):
+            pub_inputs.update({k: v for k, v in sel_ext.items() if isinstance(v, dict)})
+        promo_ext = slice_payload.get("promoted_external_inputs")
+        if isinstance(promo_ext, dict):
+            pub_inputs.update({k: v for k, v in promo_ext.items() if isinstance(v, dict)})
+    else:
+        raw_inputs = (recipe_graph or {}).get("inputs") if isinstance(recipe_graph, dict) else {}
+        pub_inputs = raw_inputs if isinstance(raw_inputs, dict) else {}
+
+    # 1) Match visible artifacts & visible derived_transforms against active recipe/slice input slots
     mat_by_ref = {m["artifact_ref"]: m for m in materials if isinstance(m, dict) and isinstance(m.get("artifact_ref"), str)}
     art_meta: dict[str, dict[str, Any]] = {}
     if vis_refs:
@@ -1257,11 +1347,15 @@ def _project_hybrid_workflow_view(
         if not matched:
             unsatisfied_slots.append({
                 "slot": slot_name,
-                **{k: smeta[k] for k in ("kind", "media_type", "inferred_media_type", "object_type") if smeta.get(k) is not None},
+                **{k: smeta[k] for k in ("kind", "media_type", "inferred_media_type", "object_type", "upstream_step", "upstream_output") if smeta.get(k) is not None},
             })
 
-    # 2) Visible derived_transform bridges + pure-wait depends_on edges from public graph
-    jobs_by_id, _, _, consumers_by_ref, _, transforms_by_ref = object_envelope._run_lineage_index(conn, run_id)
+    # 2) Seat-filtered visible derived_transform bridges + pure-wait depends_on edges
+    _, _, node_edges_by_node, consumers_by_ref, _, transforms_by_ref = object_envelope._run_lineage_index(conn, run_id)
+    _, _, nodes_by_id = object_envelope.run_jobs_and_receipts_at(conn, run_id)
+    visible_node_ids = _seat_visible_node_ids(
+        conn, run_id, scope, brief, vis_refs, nodes_by_id, node_edges_by_node
+    )
     visible_bridges: list[dict[str, Any]] = []
     for tref, (prod, _) in sorted(transforms_by_ref.items()):
         if tref not in vis_refs:
@@ -1271,7 +1365,9 @@ def _project_hybrid_workflow_view(
         downstream_jobs = [
             {"node_id": c.get("node_id"), "capability": c.get("capability"), "role": c.get("role")}
             for c in consumers_by_ref.get(tref, ())
-            if c.get("kind") != "derived_transform" and c.get("node_id")
+            if c.get("kind") != "derived_transform"
+            and isinstance(c.get("node_id"), str)
+            and c["node_id"] in visible_node_ids
         ]
         visible_bridges.append({
             "artifact_ref": tref,
@@ -1283,13 +1379,25 @@ def _project_hybrid_workflow_view(
         })
 
     pure_wait_edges: list[dict[str, str]] = []
-    for st in (recipe_graph or {}).get("steps") or ():
-        if not isinstance(st, dict):
-            continue
-        data_ups = {p["step"] for p in (st.get("inputs") or ()) if isinstance(p, dict) and isinstance(p.get("step"), str)}
-        for dep in st.get("depends_on") or ():
-            if isinstance(dep, str) and dep not in data_ups:
-                pure_wait_edges.append({"step": str(st["slot"]), "waits_on": dep})
+    if isinstance(slice_payload, dict):
+        for st in slice_payload.get("selected_steps") or ():
+            if not isinstance(st, dict):
+                continue
+            data_ups = {w["step"] for w in (st.get("wiring") or ()) if isinstance(w, dict) and w.get("kind") == "in_slice_step" and isinstance(w.get("step"), str)}
+            for dep in st.get("depends_on_in_slice") or ():
+                if isinstance(dep, str) and dep not in data_ups:
+                    pure_wait_edges.append({"step": str(st["slot"]), "waits_on": dep})
+        for ob in slice_payload.get("unresolved_obligations") or ():
+            if isinstance(ob, dict) and ob.get("kind") == "depends_on" and ob.get("pure_wait"):
+                pure_wait_edges.append({"step": str(ob["step"]), "waits_on": str(ob["upstream_step"])})
+    else:
+        for st in (recipe_graph or {}).get("steps") or ():
+            if not isinstance(st, dict):
+                continue
+            data_ups = {p["step"] for p in (st.get("inputs") or ()) if isinstance(p, dict) and isinstance(p.get("step"), str)}
+            for dep in st.get("depends_on") or ():
+                if isinstance(dep, str) and dep not in data_ups:
+                    pure_wait_edges.append({"step": str(st["slot"]), "waits_on": dep})
 
     # 3) Matching authorized project_drafts (Run Lead ONLY — Module Leads never receive draft_ref!)
     matching_drafts: list[dict[str, Any]] = []
@@ -1355,7 +1463,8 @@ def _project_hybrid_workflow_view(
     return {
         "slot_candidates": slot_candidates,
         "unsatisfied_input_slots": unsatisfied_slots,
-        **({"promoted_inputs": slice_payload["promoted_inputs"]} if isinstance(slice_payload, dict) and slice_payload.get("promoted_inputs") else {}),
+        **({"selected_external_inputs": slice_payload["selected_external_inputs"]} if isinstance(slice_payload, dict) and slice_payload.get("selected_external_inputs") else {}),
+        **({"promoted_external_inputs": slice_payload["promoted_external_inputs"]} if isinstance(slice_payload, dict) and slice_payload.get("promoted_external_inputs") else {}),
         "visible_transform_bridges": visible_bridges,
         **({"pure_wait_edges": pure_wait_edges} if pure_wait_edges else {}),
         **({"matching_project_drafts": matching_drafts} if matching_drafts else {}),

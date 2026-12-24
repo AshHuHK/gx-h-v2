@@ -117,37 +117,63 @@ def _extract_allow_source_inspection(raw: Any) -> tuple[Any, bool]:
     return cleaned, allow_inspect
 
 
+def _fold_const_str(node: ast.AST) -> str | None:
+    """Fold constant string expressions (literals, '+' concatenation, f-string literal pieces)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _fold_const_str(node.left), _fold_const_str(node.right)
+        if left is not None and right is not None:
+            return left + right
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for v in node.values:
+            if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                parts.append(v.value)
+            elif isinstance(v, ast.FormattedValue):
+                inner = _fold_const_str(v.value)
+                if inner is not None:
+                    parts.append(inner)
+        if parts:
+            return "".join(parts)
+    return None
+
+
 def audit_script_portability(script: str, doc: dict[str, Any]) -> tuple[bool, str]:
-    """Layer 2 anti-smuggling audit: require genuine input-driven portable logic, zero hardcoded prior refs."""
+    """Layer 2 static AST pre-screen: require runtime input/output Name loads and zero hardcoded prior refs.
+
+    This is a fast static pre-screen only; it does NOT claim proof of semantic input dependence.
+    """
     if not isinstance(script, str) or not script.strip():
         return False, "empty_script"
     try:
         tree = ast.parse(script)
     except SyntaxError:
         return False, "invalid_python_syntax"
+    bare_expr_names = {
+        id(stmt.value)
+        for stmt in ast.walk(tree)
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Name)
+    }
     reads_runtime_input = False
     writes_runtime_output = False
     source_run_id = str(doc.get("source_run_id") or "").strip()
     source_art_ref = str(doc.get("source_artifact_ref") or "").strip()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Name):
-            if node.id in _RUNTIME_INPUT_NAMES:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if id(node) not in bare_expr_names and node.id in _RUNTIME_INPUT_NAMES:
                 reads_runtime_input = True
-            if node.id == "OUTPUT_PATH":
+            if id(node) not in bare_expr_names and node.id == "OUTPUT_PATH":
                 writes_runtime_output = True
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            val = node.value
-            if val in _RUNTIME_INPUT_NAMES:
-                reads_runtime_input = True
-            if val == "OUTPUT_PATH":
-                writes_runtime_output = True
-            if _PRIOR_REF_RE.search(val):
+        folded = _fold_const_str(node)
+        if folded is not None:
+            if _PRIOR_REF_RE.search(folded):
                 return False, "hardcoded_prior_artifact_ref"
-            if source_run_id and len(source_run_id) >= 6 and source_run_id in val:
+            if source_run_id and len(source_run_id) >= 6 and source_run_id in folded:
                 return False, "hardcoded_source_run_id"
-            if source_art_ref and source_art_ref in val:
+            if source_art_ref and source_art_ref in folded:
                 return False, "hardcoded_source_artifact_ref"
-            if "/gx.db" in val or val.endswith("gx.db") or "/runs/" in val:
+            if "/gx.db" in folded or folded.endswith("gx.db") or "/runs/" in folded:
                 return False, "hardcoded_workspace_path"
     if not reads_runtime_input or not writes_runtime_output:
         return False, "non_portable_constant_output"
@@ -155,7 +181,7 @@ def audit_script_portability(script: str, doc: dict[str, Any]) -> tuple[bool, st
         for role in slot.get("roles") or ():
             if not isinstance(role, str) or len(role) > 48:
                 return False, "suspicious_slot_role_name"
-    return True, "verified_portable"
+    return True, "ast_prescreen_passed"
 
 
 def validate_sharing_config(raw: Any) -> dict[str, Any]:
@@ -451,8 +477,9 @@ def live_summaries(
         item = {k: g[k] for k in keys if k in g}
         if is_shared:
             # Layer 1 anti-smuggling: never leak output_filename, description, source_run_id, or example filenames.
+            # Label static AST screening honestly (not semantic portability verification).
             item["sharing_mode"] = _GRANT_SHARING_MODE
-            item["portable_verified"] = True
+            item["ast_prescreen"] = "passed"
         try:
             slot_media_types, _ = _parent_slot_metadata(conn, g)
         except Exception:
@@ -482,7 +509,7 @@ def draft_detail(
     detail: dict[str, Any] = {k: grant[k] for k in keys if k in grant}
     if is_shared:
         detail["sharing_mode"] = _GRANT_SHARING_MODE
-        detail["portable_verified"] = True
+        detail["ast_prescreen"] = "passed"
     slot_media_types, hints = _parent_slot_metadata(conn, grant)
     if slot_media_types:
         detail["slot_media_types"] = slot_media_types

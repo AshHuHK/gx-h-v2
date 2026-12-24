@@ -1766,12 +1766,49 @@ _CONTEXT_DELTA_ALWAYS_FULL = frozenset({
 })
 
 
-def _confirmed_context_turns(conn, run_id, thread_id, turn_id):
-    """Return turn_ids confirmed still in this live thread's acknowledged history up through turn_id."""
+_COMPACTION_EVENT_KINDS = (
+    "thread.compacted",
+    "thread.rolled_back",
+    "thread.reverted",
+    "p0.thread.compacted",
+    "p0.thread.reverted",
+)
+
+
+def _confirmed_context_lineage(conn, run_id, thread_id, turn_id):
+    """Return (valid_turns, min_call_rowid) confirmed post-compaction on this live thread.
+
+    If ANY native compaction or rollback occurred on this thread:
+    - When an exact integer last_call_rowid is recorded on the latest compaction/revert event,
+      ALL calls at or before that rowid (including pre-compaction resume: ancestors) are cut off;
+      only post-compaction calls in the current generation may establish a new delta baseline.
+    - When compaction/revert occurred without an exact cutoff rowid, returns (set(), None) so
+      project_context_delta fails safe to full_out immediately (never omits across compaction!).
+    """
     from . import v62_sources
+    # Check compaction/revert FIRST so pre-compaction resume: ancestors can NEVER slip through!
+    min_call_rowid = 0
+    try:
+        comp_row = conn.execute(
+            """SELECT payload_json FROM events
+               WHERE run_id=? AND (actor=? OR subject_id=?) AND kind IN ('thread.compacted', 'thread.rolled_back', 'thread.reverted', 'p0.thread.compacted', 'p0.thread.reverted')
+               ORDER BY event_id DESC LIMIT 1""",
+            (run_id, thread_id, thread_id),
+        ).fetchone()
+    except Exception:
+        return set(), None
+    if comp_row is not None:
+        try:
+            payload = json.loads(comp_row[0] or "{}")
+        except Exception:
+            payload = {}
+        cutoff = payload.get("last_call_rowid") if isinstance(payload, dict) else None
+        if type(cutoff) is not int or cutoff < 0:
+            # Unknown compaction cutoff -> fail safe to full immediately!
+            return set(), None
+        min_call_rowid = cutoff
+
     valid = set(v62_sources.receipt_turns(conn, run_id, thread_id, turn_id)) | {turn_id}
-    # Walk sequential acknowledged turn/start deliveries on this exact persistent (run_id, thread_id),
-    # stopping safely if any thread compaction/rollback interrupted history.
     try:
         rows = conn.execute(
             """SELECT rowid, event_id, turn_id, state
@@ -1781,32 +1818,20 @@ def _confirmed_context_turns(conn, run_id, thread_id, turn_id):
             (run_id, thread_id),
         ).fetchall()
     except Exception:
-        return valid
+        return valid, min_call_rowid
     cur_idx = None
     for idx, drow in enumerate(rows):
         if drow["turn_id"] == turn_id and drow["state"] == "acknowledged":
             cur_idx = idx
             break
     if cur_idx is None:
-        return valid
-    # Check if any compaction/rollback event occurred on this thread; if so, restrict to current/resume lineage only.
-    try:
-        compacted = conn.execute(
-            """SELECT 1 FROM events
-               WHERE run_id=? AND actor=? AND kind IN ('thread.compacted', 'thread.rolled_back', 'p0.thread.compacted')
-               LIMIT 1""",
-            (run_id, thread_id),
-        ).fetchone()
-        if compacted:
-            return valid
-    except Exception:
-        return valid
+        return valid, min_call_rowid
     seq_prefixes = ("start:", "lead_turn:", "module_turn:", "guidance:", "resume:")
     for drow in rows[: cur_idx + 1]:
         ev_id = str(drow["event_id"] or "")
         if drow["state"] == "acknowledged" and drow["turn_id"] and ev_id.startswith(seq_prefixes):
             valid.add(drow["turn_id"])
-    return valid
+    return valid, min_call_rowid
 
 
 def project_context_delta(conn, row, turn_id, full_out, *, force_full=False):
@@ -1814,6 +1839,8 @@ def project_context_delta(conn, row, turn_id, full_out, *, force_full=False):
 
     Safety invariants:
     - Never activates on force_full=True, first call on a thread/scope, topic_page views, or non-harness scopes.
+    - Cuts off ALL pre-compaction/pre-revert baselines (including resume: ancestors); when compaction
+      generation cannot be verified, fails safe to full_out immediately.
     - Reconstructs prior key hashes ONLY across acknowledged turn lineage on the exact same
       (run_id, thread_id, scope, module_instance_id); any ambiguity immediately falls back to full_out.
     - Keeps exact original top-level key names (replacing unchanged bulky keys with compact
@@ -1829,19 +1856,22 @@ def project_context_delta(conn, row, turn_id, full_out, *, force_full=False):
     run_id, tid = row["run_id"], row["thread_id"]
     cur_scope = full_out.get("scope")
     cur_mod_id = full_out.get("module_instance_id")
-    # Confirmed native context generation: current turn plus acknowledged continuous turns on this thread.
+    # Confirmed native context generation: current turn plus acknowledged continuous post-compaction turns.
     try:
-        valid_turns = _confirmed_context_turns(conn, run_id, tid, turn_id)
+        valid_turns, min_call_rowid = _confirmed_context_lineage(conn, run_id, tid, turn_id)
     except Exception:
+        return full_out
+    if not valid_turns or min_call_rowid is None:
         return full_out
     prior_rows = conn.execute(
         """SELECT c.rowid, c.call_id, c.turn_id, c.result_json, n.request_json
            FROM p0_root_calls c
            JOIN p0_v6_native_calls n USING(thread_id, call_id, turn_id)
            WHERE c.thread_id=?
+             AND c.rowid > ?
              AND json_extract(n.request_json, '$.tool')='gx_task_context'
            ORDER BY c.rowid""",
-        (tid,),
+        (tid, min_call_rowid),
     ).fetchall()
     if not prior_rows:
         return full_out

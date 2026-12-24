@@ -1308,6 +1308,8 @@ def is_community_lead_metadata(provenance=None, *, kind=None, capability_id=None
             continue
         if (doc.get("evidence_kind") or "").strip().lower() == "community_lead":
             return True
+        if (doc.get("record_nature") or "").strip().lower() == "community_lead":
+            return True
         if (doc.get("disposition") or "").strip().lower() == "requires_primary_source_followup":
             return True
         if (doc.get("role") or "").strip().lower() == "community_lead":
@@ -1320,12 +1322,21 @@ def is_community_lead_metadata(provenance=None, *, kind=None, capability_id=None
     return False
 
 
-def is_community_lead_artifact(conn, run_id, artifact_ref, *, provenance=None, kind=None, job_id=None, media_type=None):
-    """Check whether an artifact in ``run_id`` is a community lead (never promotable to formal_evidence)."""
+def is_community_lead_artifact(conn, run_id, artifact_ref, *, provenance=None, kind=None, job_id=None, media_type=None, _seen=None):
+    """Check whether an artifact in ``run_id`` is a community lead (never promotable to formal_evidence).
+
+    For trusted extraction/review records (EXTRACTION, REVIEW_RECORD), also follows their
+    trusted source_ref / evidence_ref so community_lead restrictions persist through extraction
+    and review into derived transforms, while never affecting independent primary acquisitions.
+    """
     if is_community_lead_metadata(provenance, kind=kind):
         return True
     if conn is None or not artifact_ref:
         return False
+    seen = set(_seen or ())
+    if artifact_ref in seen or len(seen) >= 4:
+        return False
+    seen.add(artifact_ref)
     row = conn.execute(
         "SELECT kind, job_id, media_type, rel_path, bytes, provenance_json FROM artifacts "
         "WHERE artifact_ref=? AND (run_id=? OR run_id IS NULL) LIMIT 1",
@@ -1342,6 +1353,7 @@ def is_community_lead_artifact(conn, run_id, artifact_ref, *, provenance=None, k
         cap_id = jrow["capability_id"] if jrow else None
     if is_community_lead_metadata(art_prov, kind=art_kind, capability_id=cap_id):
         return True
+    body = None
     mt = (media_type or row["media_type"] or "").lower()
     rp = (row["rel_path"] or "").lower()
     size = int(row["bytes"] or 0)
@@ -1352,7 +1364,35 @@ def is_community_lead_artifact(conn, run_id, artifact_ref, *, provenance=None, k
             if is_community_lead_metadata(payload=body):
                 return True
         except Exception:
-            pass
+            body = None
+    # Follow trusted extraction/review source_ref or evidence_ref so reviewed community leads retain restriction.
+    if art_kind in (EXTRACTION, REVIEW_RECORD):
+        refs_to_follow = []
+        for doc in (art_prov, body):
+            if isinstance(doc, dict):
+                for key in ("source_ref", "evidence_ref"):
+                    val = doc.get(key)
+                    if isinstance(val, str) and val.strip() and val not in seen:
+                        refs_to_follow.append(val.strip())
+                ev_orig = doc.get("evidence_origin")
+                if isinstance(ev_orig, dict):
+                    for sref in ev_orig.get("source_refs") or ():
+                        if isinstance(sref, str) and sref.strip() and sref not in seen:
+                            refs_to_follow.append(sref.strip())
+                src_id = doc.get("source_id")
+                if isinstance(src_id, str) and src_id.strip():
+                    srow = conn.execute(
+                        "SELECT blob_artifact_ref, provenance_json FROM sources WHERE namespace=? AND source_id=? LIMIT 1",
+                        (run_id, src_id.strip()),
+                    ).fetchone()
+                    if srow is not None:
+                        if is_community_lead_metadata(store.loads(srow, "provenance_json", {})):
+                            return True
+                        if srow["blob_artifact_ref"] and srow["blob_artifact_ref"] not in seen:
+                            refs_to_follow.append(srow["blob_artifact_ref"])
+        for parent_ref in refs_to_follow:
+            if is_community_lead_artifact(conn, run_id, parent_ref, _seen=seen):
+                return True
     return False
 
 

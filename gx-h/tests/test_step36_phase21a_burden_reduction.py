@@ -244,8 +244,62 @@ class Phase21ABurdenReductionTests(unittest.TestCase):
                 delta_cross = v6_native.project_context_delta(s.conn, dict(root_row), t2_id, full_next, force_full=False)
                 self.assertEqual(delta_cross.get("context_mode"), "delta")
                 self.assertTrue(delta_cross["capability_summary"].get("unchanged"))
-                # Negative control: if thread.compacted event exists on this thread, cross-turn MUST fail-safe to full!
+                # Negative control (Codex #4): resume:<prev_turn_id> AFTER compaction MUST cut off ALL
+                # pre-compaction baselines (including resume ancestors!) and return FULL context, then
+                # cleanly resume delta ONLY after a fresh post-compaction baseline call!
+                from gx_core.p0.root_delivery import RootDelivery
                 from gx_core.persistence import store
+
+                t_resume = f"resume:{t1_id}"
+                s.conn.execute(
+                    """INSERT OR IGNORE INTO p0_root_deliveries
+                       (run_id, event_id, thread_id, client_id, text_sha256, human, interrupt, state, method, turn_id)
+                       VALUES (?, ?, ?, 'c3', 'h3', 0, 0, 'acknowledged', 'turn/start', ?)""",
+                    (s.run_id, f"resume:{t1_id}", lead_tid, t_resume),
+                )
+                s.conn.commit()
+                # Before compaction, resume:<t1_id> safely deltas against t1_id
+                before_compact = v6_native.project_context_delta(s.conn, dict(root_row), t_resume, full_next, force_full=False)
+                self.assertEqual(before_compact.get("context_mode"), "delta")
+
+                # Fire real RootDelivery.observe('thread/compacted', ...) -> records exact last_call_rowid cutoff!
+                class _StubRoots:
+                    def __init__(self, conn, run_id, bound_row):
+                        self.conn = conn
+                        self.run_id = run_id
+                        self._row = bound_row
+                    def _binding(self, tid):
+                        return self._row if tid == self._row["thread_id"] else None
+
+                rd = RootDelivery(_StubRoots(s.conn, s.run_id, dict(root_row)))
+                rd.observe("thread/compacted", {"threadId": lead_tid, "turnId": t_resume})
+
+                # Immediately after compaction, resume:<t1_id> MUST return FULL context (materials NOT unchanged)!
+                after_compact_resume = v6_native.project_context_delta(s.conn, dict(root_row), t_resume, full_next, force_full=False)
+                self.assertNotIn("context_mode", after_compact_resume)
+                self.assertNotEqual(after_compact_resume.get("capability_summary", {}).get("unchanged"), True)
+                self.assertIsInstance(after_compact_resume.get("materials"), list)
+
+                # Record a fresh post-compaction full baseline call in p0_root_calls -> subsequent call resumes delta!
+                s.conn.execute(
+                    "INSERT INTO p0_v6_native_calls(thread_id, turn_id, call_id, request_json) VALUES(?,?,?,?)",
+                    (lead_tid, t_resume, "ctx-post-compact-full", json.dumps({"tool": "gx_task_context", "arguments": {}})),
+                )
+                s.conn.execute(
+                    "INSERT INTO p0_root_calls(thread_id, call_id, turn_id, request_sha, result_json) VALUES(?,?,?,?,?)",
+                    (lead_tid, "ctx-post-compact-full", t_resume, ids.sha256_of_obj(after_compact_resume), ids.canonical_json(after_compact_resume)),
+                )
+                s.conn.commit()
+                after_fresh_base = v6_native.project_context_delta(s.conn, dict(root_row), t_resume, full_next, force_full=False)
+                self.assertEqual(after_fresh_base.get("context_mode"), "delta")
+                self.assertEqual(after_fresh_base.get("baseline_call_id"), "ctx-post-compact-full")
+
+                # Fire item/completed contextCompaction -> again cuts off immediately!
+                rd.observe("item/completed", {"threadId": lead_tid, "turnId": t_resume, "item": {"type": "contextCompaction"}})
+                after_item_compact = v6_native.project_context_delta(s.conn, dict(root_row), t_resume, full_next, force_full=False)
+                self.assertNotIn("context_mode", after_item_compact)
+
+                # Unlocated compaction event (missing last_call_rowid) MUST fail safe to full immediately!
                 with store.transaction(s.conn):
                     store.append_event(
                         s.conn,
@@ -256,8 +310,8 @@ class Phase21ABurdenReductionTests(unittest.TestCase):
                         subject_id=lead_tid,
                         payload={},
                     )
-                after_compact = v6_native.project_context_delta(s.conn, dict(root_row), t2_id, full_next, force_full=False)
-                self.assertNotIn("context_mode", after_compact)
+                after_unlocated = v6_native.project_context_delta(s.conn, dict(root_row), t_resume, full_next, force_full=False)
+                self.assertNotIn("context_mode", after_unlocated)
 
     def test_05_batch_text_queries_single_roundtrip(self):
         """gx_read_artifact(queries=[...]) searches multiple literals in 1 call within budget and fails closed on binary."""

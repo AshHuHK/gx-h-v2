@@ -23,12 +23,14 @@ def _edition_version_tag(paper):
 def _aliases(paper):
     """Return ONLY this edition's own identifiers (strictly excluding work_cluster_id and published_doi).
 
-    Keeping edition identity separate from study-level work_cluster_id guarantees that reading a
-    preprint never credits verified_full_text or located_full_text to its published journal edition.
+    When a preprint carries an explicit version tag (e.g. v1 vs v2), edition keys stay strictly
+    version-scoped (doi@ver) and exclude bare DOI so v1 receipts NEVER credit an unread v2 edition;
+    bare DOI belongs strictly in _cluster_aliases for study-level deduplication.
     """
     aliases = []
     ver_tag = _edition_version_tag(paper)
     is_preprint = paper.get("article_type") == "preprint"
+    version_scoped_preprint = bool(is_preprint and ver_tag)
     legacy_ids = paper.get("identifiers")
     if isinstance(legacy_ids, dict):
         for field, values in legacy_ids.items():
@@ -36,7 +38,11 @@ def _aliases(paper):
                 seq = values if isinstance(values, (list, tuple)) else ([values] if isinstance(values, str) else [])
                 for value in seq:
                     if isinstance(value, str) and value.strip():
-                        aliases.append((field, value.strip().casefold()))
+                        norm = value.strip().casefold()
+                        if version_scoped_preprint and field in ("doi", "biorxiv_doi", "medrxiv_doi", "pmcid", "pmid"):
+                            aliases.append((f"{field}@ver", f"{norm}@{ver_tag}"))
+                        else:
+                            aliases.append((field, norm))
     canonical_ids = paper.get("canonical_ids")
     if isinstance(canonical_ids, dict):
         for field in _OWN_ALIAS_FIELDS:
@@ -46,34 +52,39 @@ def _aliases(paper):
                 if isinstance(value, str) and value.strip():
                     norm = value.strip().casefold()
                     target_field = "doi" if field in ("biorxiv_doi", "medrxiv_doi") else field
-                    if is_preprint and ver_tag and field in ("doi", "biorxiv_doi", "medrxiv_doi"):
+                    if version_scoped_preprint and field in ("doi", "biorxiv_doi", "medrxiv_doi", "pmcid", "pmid"):
                         aliases.append((f"{target_field}@ver", f"{norm}@{ver_tag}"))
-                    aliases.append((target_field, norm))
-                    if target_field != field:
-                        aliases.append((field, norm))
+                        if target_field != field:
+                            aliases.append((f"{field}@ver", f"{norm}@{ver_tag}"))
+                    else:
+                        aliases.append((target_field, norm))
+                        if target_field != field:
+                            aliases.append((field, norm))
     rec_key = paper.get("record_key")
     if isinstance(rec_key, str) and rec_key.strip():
         aliases.append(("record_key", rec_key.strip().casefold()))
-    for row in paper.get("records") or ():
-        if not isinstance(row, dict):
-            continue
-        ids = row.get("identifiers", {})
-        if isinstance(ids, dict) and ids.get("source") and ids.get("id"):
-            aliases.append(("source:" + str(ids["source"]).casefold(), str(ids["id"])))
+    if not version_scoped_preprint:
+        for row in paper.get("records") or ():
+            if not isinstance(row, dict):
+                continue
+            ids = row.get("identifiers", {})
+            if isinstance(ids, dict) and ids.get("source") and ids.get("id"):
+                aliases.append(("source:" + str(ids["source"]).casefold(), str(ids["id"])))
     return list(dict.fromkeys(aliases))
 
 
 def _cluster_aliases(paper):
-    """Return study-level clustering anchors (links preprint + published journal edition as ONE study)."""
+    """Return study-level clustering anchors (links preprint versions + published journal edition as ONE study)."""
     anchors = list(_aliases(paper))
     cluster = paper.get("work_cluster_id")
     if isinstance(cluster, str) and cluster.strip():
         anchors.append(("work_cluster", cluster.strip().casefold()))
     cids = paper.get("canonical_ids")
     if isinstance(cids, dict):
-        pub_doi = cids.get("published_doi")
-        if isinstance(pub_doi, str) and pub_doi.strip():
-            anchors.append(("doi", pub_doi.strip().casefold()))
+        for field in ("doi", "biorxiv_doi", "medrxiv_doi", "published_doi"):
+            dval = cids.get(field)
+            if isinstance(dval, str) and dval.strip():
+                anchors.append(("doi", dval.strip().casefold()))
         ax = cids.get("arxiv_id")
         if isinstance(ax, str) and ax.strip():
             base = ax.strip().casefold().split("v", 1)[0]
@@ -168,29 +179,36 @@ def summarize(pages, originals):
     linked = defaultdict(list)
     selected_from = defaultdict(list)
     for original in originals:
-        acc_low = str(original["accession"]).casefold()
+        acc_low = str(original["accession"]).casefold().strip()
         pver = str(original.get("preprint_version") or "").strip().casefold()
         if pver and not pver.startswith("v"):
             pver = f"v{pver}"
-        candidates_acc = []
-        if pver and "@v" not in acc_low:
-            candidates_acc.append(("doi@ver", f"{acc_low}@{pver}"))
-        candidates_acc.extend([
-            ("doi@ver", acc_low),
-            ("pmcid", acc_low),
-            ("doi", acc_low),
-            ("arxiv_id", acc_low),
-            ("biorxiv_doi", acc_low),
-            ("medrxiv_doi", acc_low),
-            ("record_key", acc_low),
-        ])
-        if "@v" in acc_low:
-            base_acc = acc_low.split("@v", 1)[0]
-            candidates_acc.extend([("doi", base_acc), ("biorxiv_doi", base_acc), ("medrxiv_doi", base_acc)])
-        if acc_low.startswith("arxiv:"):
-            candidates_acc.append(("arxiv_id", acc_low.removeprefix("arxiv:")))
-        if acc_low.startswith("doi:"):
-            candidates_acc.append(("doi", acc_low.removeprefix("doi:")))
+        explicit_ver = None
+        base_doi = acc_low.removeprefix("doi:")
+        if "@v" in base_doi:
+            base_part, ver_part = base_doi.split("@v", 1)
+            base_doi = base_part
+            explicit_ver = f"v{ver_part}"
+        elif pver:
+            explicit_ver = pver
+        if explicit_ver:
+            # Versioned original: match strictly by exact version tag (never fall back to bare DOI across versions!).
+            ver_acc = f"{base_doi}@{explicit_ver}"
+            candidates_acc = [
+                ("doi@ver", ver_acc),
+                ("biorxiv_doi@ver", ver_acc),
+                ("medrxiv_doi@ver", ver_acc),
+                ("record_key", acc_low),
+            ]
+        else:
+            candidates_acc = [
+                ("pmcid", acc_low),
+                ("doi", base_doi),
+                ("arxiv_id", acc_low.removeprefix("arxiv:")),
+                ("biorxiv_doi", base_doi),
+                ("medrxiv_doi", base_doi),
+                ("record_key", acc_low),
+            ]
         matched_root = next((edition_keys[c] for c in candidates_acc if c in edition_keys), None)
         if matched_root is not None:
             linked[matched_root].append(original)
@@ -333,6 +351,7 @@ def report(conn, run_id):
             gaps.append({"job_id": job, "artifact_ref": ref, "reason": str(error)})
     originals = []
     received = defaultdict(list)
+    from gx_core.p0 import v62_sources
     for row in conn.execute("""SELECT root.thread_id, c.result_json
         FROM p0_roots root
         JOIN p0_root_calls c ON c.thread_id=root.thread_id
@@ -346,15 +365,12 @@ def report(conn, run_id):
             continue
         if not isinstance(res_doc, dict):
             continue
-        items_to_check = []
-        if isinstance(res_doc.get("segments"), list):
-            src_ref = res_doc.get("source_ref")
-            for seg in res_doc["segments"]:
-                if isinstance(seg, dict):
-                    items_to_check.append((seg.get("source_ref") or src_ref, seg.get("receipt_id"), seg.get("segment_id"), seg.get("text_sha256")))
-        else:
-            items_to_check.append((res_doc.get("source_ref"), res_doc.get("receipt_id"), res_doc.get("segment_id"), res_doc.get("text_sha256")))
-        for src_ref, rid, seg_id, txt_sha in items_to_check:
+        src_ref_top = res_doc.get("source_ref")
+        for seg in v62_sources.source_read_segments(res_doc):
+            src_ref = seg.get("source_ref") or src_ref_top
+            rid = seg.get("receipt_id")
+            seg_id = seg.get("segment_id")
+            txt_sha = seg.get("text_sha256")
             if not (src_ref and rid and seg_id and txt_sha):
                 continue
             hit = conn.execute(

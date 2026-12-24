@@ -2157,8 +2157,8 @@ def _compact_catalog_list_item(item: dict, row: dict) -> dict:
         if not is_recipe and k == "digest" and isinstance(v, str) and len(v) > 16:
             out[k] = v[:16]
             continue
-        if k == "purpose" and isinstance(v, str) and len(v) > 100:
-            out[k] = v[:97].rstrip() + "..."
+        if k == "purpose" and isinstance(v, str) and len(v) > 160:
+            out[k] = v[:157].rstrip() + "..."
             continue
         if k == "match_reason" and isinstance(v, str) and len(v) > 72:
             out[k] = v[:69].rstrip() + "..."

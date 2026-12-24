@@ -773,7 +773,7 @@ def _norm_preprint_ver(val) -> str | None:
 def _extract_jats_url_version(url: str | None) -> str | None:
     if not isinstance(url, str) or not url.strip():
         return None
-    m = re.search(r"(?:[./_-]|^)v([1-9][0-9]*)(?:\.(?:source|full)\.xml|\.xml\b|[/?#]|$)", url, re.I)
+    m = re.search(r"(?:[./_-]|[0-9]|^)v([1-9][0-9]*)(?:\.(?:source|full)\.xml|\.xml\b|[/?#]|$)", url, re.I)
     return m.group(1) if m else None
 
 
@@ -1279,7 +1279,43 @@ def discover(
 # Multi-source original acquisition (JATS XML / PDF / honest ABSTRACT_ONLY)
 # ---------------------------------------------------------------------------
 
-def _validate_jats_bytes(raw: bytes, expected_ids: set[str]) -> tuple[ET.Element, dict[str, str]]:
+def _extract_jats_article_version(article: ET.Element, ids_map: dict[str, str]) -> str | None:
+    """Extract an explicit preprint/article version number from JATS XML front-matter when present."""
+    for attr in ("article-version", "version"):
+        if v := _norm_preprint_ver(article.get(attr)):
+            return v
+    front = article.find("{*}front/{*}article-meta")
+    if front is not None:
+        for attr in ("article-version", "version"):
+            if v := _norm_preprint_ver(front.get(attr)):
+                return v
+        for el in front.findall(".//{*}article-version"):
+            txt = "".join(el.itertext()).strip()
+            if v := _norm_preprint_ver(txt):
+                return v
+            if m := re.search(r"\bv(?:ersion)?\s*([1-9][0-9]*)\b", txt, re.I):
+                return m.group(1)
+        for cm in front.findall(".//{*}custom-meta"):
+            mname = "".join((cm.find("{*}meta-name").itertext() if cm.find("{*}meta-name") is not None else ())).strip().lower()
+            if mname in ("version", "article-version", "preprint-version", "biorxiv-version", "medrxiv-version"):
+                mval = "".join((cm.find("{*}meta-value").itertext() if cm.find("{*}meta-value") is not None else ())).strip()
+                if v := _norm_preprint_ver(mval):
+                    return v
+    for kind in ("doi", "publisher-id", "elocation-id"):
+        raw_val = ids_map.get(kind) or ""
+        if m := re.search(r"(?:[./_-]|[0-9])v([1-9][0-9]*)$", raw_val.strip(), re.I):
+            return m.group(1)
+    return None
+
+
+def _validate_jats_bytes(
+    raw: bytes,
+    expected_ids: set[str],
+    *,
+    expected_preprint_version: str | None = None,
+    require_matching_version: bool = False,
+    expected_doi: str | None = None,
+) -> tuple[ET.Element, dict[str, str]]:
     try:
         article = ET.fromstring(raw)
     except ET.ParseError as exc:
@@ -1310,6 +1346,21 @@ def _validate_jats_bytes(raw: bytes, expected_ids: set[str]) -> tuple[ET.Element
             found_norm.add(val.casefold())
     if expected_ids and not found_norm.intersection({e.casefold() for e in expected_ids}):
         raise ValueError(f"JATS accession mismatch: expected one of {sorted(expected_ids)}, found {sorted(found_norm)}")
+    if expected_doi and found_map.get("doi"):
+        jats_doi = normalize_doi(found_map["doi"])
+        if jats_doi and jats_doi.casefold() != expected_doi.casefold():
+            raise ValueError(f"JATS DOI mismatch: expected {expected_doi!r}, found {jats_doi!r}")
+    req_ver = _norm_preprint_ver(expected_preprint_version)
+    if req_ver is not None:
+        found_ver = _extract_jats_article_version(article, found_map)
+        if found_ver is not None and found_ver != req_ver:
+            raise ValueError(
+                f"JATS XML version v{found_ver} conflicts with pinned preprint version v{req_ver}"
+            )
+        if require_matching_version and found_ver != req_ver:
+            raise ValueError(
+                f"JATS XML does not prove pinned preprint version v{req_ver} (found version: {found_ver!r})"
+            )
     return article, found_map
 
 
@@ -1581,9 +1632,12 @@ def acquire_original(
     metadata_verified = cand is not None
     last_upstream_error: Exception | None = None
 
-    # 1) If we have a journal DOI or PMID without PMCID and not arXiv/bioRxiv-only, query Europe PMC.
+    # 1) If we have a journal DOI or PMID without PMCID and not a bioRxiv/medRxiv/arXiv preprint, query Europe PMC.
+    # Never let EPMC hijack a pinned preprint version via a different-version PMCID!
+    preprint_doi_hint = medrxiv_doi or biorxiv_doi
+    is_pinned_preprint = bool(pinned_preprint_ver or (preprint_doi_hint and BIORXIV_PREFIX_RE.match(preprint_doi_hint)))
     epmc_rec = None
-    if not pmcid and not arxiv_id and (doi or pmid):
+    if not pmcid and not arxiv_id and not is_pinned_preprint and (doi or pmid):
         lookup_id = doi or f"PMID:{pmid}"
         try:
             epmc_rec = _lookup_epmc_by_doi_or_id(lookup_id, download)
@@ -1610,15 +1664,30 @@ def acquire_original(
             if not doi and epmc_rec.get("doi"):
                 doi = normalize_doi(epmc_rec.get("doi"))
 
-    # 2) Attempt Open PMC JATS XML (highest fidelity, verified front-matter accession!)
+    # 2) Attempt Open PMC JATS XML (highest fidelity, verified front-matter accession & version!)
     if pmcid:
         url = f"{EPMC_BASE}/{pmcid}/fullTextXML"
         try:
             raw = download(url, accept="application/xml")
-            _, ids_map = _validate_jats_bytes(raw, {pmcid})
+            _, ids_map = _validate_jats_bytes(
+                raw,
+                {pmcid},
+                expected_preprint_version=pinned_preprint_ver,
+                require_matching_version=bool(pinned_preprint_ver),
+                expected_doi=preprint_doi_hint or doi,
+            )
         except ProxyUnavailable:
             raise
-        except (UpstreamUnavailable, ValueError) as exc:
+        except ValueError as exc:
+            last_upstream_error = exc
+            raw = None
+            # Explicit version/DOI conflict on a non-preprint-fallback channel must fail closed!
+            if (
+                ("conflicts with pinned preprint version" in str(exc) or "DOI mismatch" in str(exc))
+                and not (preprint_doi_hint and BIORXIV_PREFIX_RE.match(preprint_doi_hint))
+            ):
+                raise
+        except UpstreamUnavailable as exc:
             last_upstream_error = exc
             raw = None
         if raw is not None:
@@ -1674,7 +1743,10 @@ def acquire_original(
             if not parsed_rows or not ARXIV_VERSIONED_RE.fullmatch(parsed_rows[0]["canonical_ids"]["arxiv_id"]):
                 raise ValueError(f"Could not resolve a versioned arXiv revision for {arxiv_id!r}")
             r0 = parsed_rows[0]
-            resolved_arxiv = r0["canonical_ids"]["arxiv_id"]
+            r0_id = r0["canonical_ids"]["arxiv_id"]
+            if r0_id.split("v", 1)[0].casefold() != resolved_arxiv.casefold():
+                raise ValueError(f"arXiv lookup ID mismatch: requested {resolved_arxiv!r}, received {r0_id!r}")
+            resolved_arxiv = r0_id
             title = title or r0.get("title")
             abstract = abstract or r0.get("abstract")
             pub_date = pub_date or r0.get("publication_date")
@@ -1722,6 +1794,11 @@ def acquire_original(
                 raw_api = download(api_url)
                 parsed = _parse_biorxiv_detail(raw_api, requested_version=pinned_preprint_ver)
                 if parsed:
+                    returned_doi = parsed.get("doi")
+                    if not returned_doi or returned_doi.casefold() != preprint_doi.casefold():
+                        raise ValueError(
+                            f"bioRxiv/medRxiv detail DOI mismatch: requested {preprint_doi!r}, received {returned_doi!r}"
+                        )
                     bx_meta = parsed
                     bx_url = api_url
                     metadata_verified = True
@@ -1730,8 +1807,12 @@ def acquire_original(
             except ProxyUnavailable:
                 raise
             except ValueError as exc:
-                # Explicit pinned-version mismatch or parse error MUST fail closed immediately!
-                if "Requested preprint version" in str(exc) or "conflicts with metadata version" in str(exc):
+                # Explicit pinned-version mismatch, DOI mismatch, or parse error MUST fail closed immediately!
+                if (
+                    "Requested preprint version" in str(exc)
+                    or "conflicts with metadata version" in str(exc)
+                    or "DOI mismatch" in str(exc)
+                ):
                     raise
                 last_upstream_error = exc
                 continue
@@ -1762,10 +1843,24 @@ def acquire_original(
         if chosen_jats_url:
             try:
                 raw_xml = download(chosen_jats_url, accept="application/xml")
-                _validate_jats_bytes(raw_xml, {preprint_doi})
+                _validate_jats_bytes(
+                    raw_xml,
+                    {preprint_doi},
+                    expected_preprint_version=resolved_ver,
+                    expected_doi=preprint_doi,
+                )
             except ProxyUnavailable:
                 raise
-            except (UpstreamUnavailable, ValueError) as exc:
+            except ValueError as exc:
+                if (
+                    "conflicts with pinned preprint version" in str(exc)
+                    or "DOI mismatch" in str(exc)
+                    or "accession mismatch" in str(exc)
+                ):
+                    raise
+                last_upstream_error = exc
+                raw_xml = None
+            except UpstreamUnavailable as exc:
                 last_upstream_error = exc
                 raw_xml = None
             if raw_xml is not None:
@@ -1856,6 +1951,8 @@ def acquire_original(
         f"article_type:{article_type}",
         f"peer_review_status:{peer_review}",
     ]
+    if pinned_preprint_ver:
+        acq_tags.append(f"preprint_version:v{pinned_preprint_ver}")
     if published_doi and published_doi != (doi or preprint_doi):
         acq_tags.append(f"related_published_doi:{published_doi}")
     if work_cluster_id:

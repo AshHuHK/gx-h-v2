@@ -839,6 +839,379 @@ class Phase21BScholarlyAndSocialTests(unittest.TestCase):
         self.assertEqual(by_src_c["nature_portfolio"]["partial_text"], 1)
         self.assertEqual(cov_c["unique_publications"]["verified_full_text"], 0)
 
+    def test_10_preprint_version_isolation_and_batch_segments_read_report(self):
+        """Codex #1 & Architect #1 regressions:
+        - Same-DOI v1 and v2 preprint editions MUST NEVER share edition identity: delivering ONLY v1
+          gives v1=1/1, v2=0/0, unique_publications.count=1, distinct_editions=2 in BOTH page orders;
+          single v2-only page gives 0/0.
+        - publication_coverage.report() reads native segments_read via v62_sources.source_read_segments:
+          directory preview -> 0 receipts, single read -> 1 receipt, batch read of 2 valid segments -> 2 receipts.
+        """
+        doi = "10.64898/2026.07.01.700009"
+        p_v1 = {
+            "provider": "biorxiv",
+            "record_key": f"biorxiv:{doi}@v1",
+            "version": "v1",
+            "article_type": "preprint",
+            "work_cluster_id": "cluster_v1v2",
+            "canonical_ids": {"doi": doi, "biorxiv_doi": doi},
+            "identifiers": {"doi": doi},
+            "fulltext_availability": "open_jats",
+            "abstract_returned": True,
+            "records": [{"provider": "biorxiv", "marked_open_access": True, "abstract_returned": True, "identifiers": {"source": "PPR", "id": "PPR700009"}}],
+        }
+        p_v2 = {
+            "provider": "biorxiv",
+            "record_key": f"biorxiv:{doi}@v2",
+            "version": "v2",
+            "article_type": "preprint",
+            "work_cluster_id": "cluster_v1v2",
+            "canonical_ids": {"doi": doi, "biorxiv_doi": doi},
+            "identifiers": {"doi": doi},
+            "fulltext_availability": "open_jats",
+            "abstract_returned": True,
+            "records": [{"provider": "biorxiv", "marked_open_access": True, "abstract_returned": True, "identifiers": {"source": "PPR", "id": "PPR700009"}}],
+        }
+        page_v1 = {
+            "job_id": "j_page_v1",
+            "artifact_ref": "gxa_page_v1",
+            "query": "v1",
+            "source_mode": "snapshot_replay",
+            "sources": [{"provider": "biorxiv", "status": "hits"}],
+            "candidates": [p_v1],
+        }
+        page_v2 = {
+            "job_id": "j_page_v2",
+            "artifact_ref": "gxa_page_v2",
+            "query": "v2",
+            "source_mode": "snapshot_replay",
+            "sources": [{"provider": "biorxiv", "status": "hits"}],
+            "candidates": [p_v2],
+        }
+        orig_v1 = {
+            "accession": doi,
+            "preprint_version": "v1",
+            "sha256": "1" * 64,
+            "job_id": "j_orig_v1",
+            "artifact_ref": "gxa_orig_v1",
+            "input_candidates": ["gxa_page_v1"],
+            "read_receipts": 1,
+            "distinct_locations": 1,
+            "segment_ids": ["p1"],
+            "text_coverage": "FULL_TEXT",
+            "source_identity_status": "matched_accession",
+        }
+
+        # Both page orders MUST isolate v1 (1/1) from v2 (0/0) while clustering into 1 study / 2 editions!
+        for pages_ordered in ([page_v1, page_v2], [page_v2, page_v1]):
+            cov = publication_coverage.summarize(pages_ordered, [orig_v1])
+            by_ref = {w["candidates_ref"]: w["sources"][0]["scientific_access"] for w in cov["windows"]}
+            self.assertEqual(by_ref["gxa_page_v1"]["verified_full_text"], 1)
+            self.assertEqual(by_ref["gxa_page_v1"]["located_full_text"], 1)
+            self.assertEqual(by_ref["gxa_page_v2"]["verified_full_text"], 0)
+            self.assertEqual(by_ref["gxa_page_v2"]["located_full_text"], 0)
+            self.assertEqual(cov["unique_publications"]["count"], 1)
+            self.assertEqual(cov["unique_publications"]["distinct_editions"], 2)
+
+        # Single v2-only page with v1 original -> strictly 0/0!
+        cov_v2_only = publication_coverage.summarize([page_v2], [orig_v1])
+        acc_v2 = cov_v2_only["windows"][0]["sources"][0]["scientific_access"]
+        self.assertEqual(acc_v2["verified_full_text"], 0)
+        self.assertEqual(acc_v2["located_full_text"], 0)
+
+        # Real SQLite publication_coverage.report() check: directory preview (0) vs single read (1) vs batch segments_read (2)
+        import hashlib
+        from gx_core.artifacts.service import ArtifactService
+        from gx_core.persistence import store
+
+        def _run_report_scenario(read_payloads: list[dict]) -> dict:
+            with tempfile.TemporaryDirectory(prefix="gx_pubcov_") as tmp:
+                db_path = Path(tmp) / "state" / "gx.db"
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+                conn = store.open_store(db_path)
+                try:
+                    conn.execute("PRAGMA foreign_keys=OFF")
+                    run_id = "gxr_cov_batch"
+                    arts = ArtifactService(conn)
+                    cand_bytes = json.dumps({
+                        "schema": "gx.scholarly-candidates/2",
+                        "query": "test",
+                        "source_mode": "live_search",
+                        "sources": [{"provider": "biorxiv", "status": "hits"}],
+                        "candidates": [p_v1],
+                    }).encode("utf-8")
+                    cand_sha = hashlib.sha256(cand_bytes).hexdigest()
+                    xml_bytes = b"<article><body><p>Seg 1</p><p>Seg 2</p></body></article>"
+                    xml_sha = hashlib.sha256(xml_bytes).hexdigest()
+                    desc_bytes = json.dumps({"acquisition": ["preprint_version:v1", "fulltext_status:FULL_TEXT_JATS"]}).encode("utf-8")
+                    desc_sha = hashlib.sha256(desc_bytes).hexdigest()
+                    with store.transaction(conn):
+                        conn.execute(
+                            "INSERT INTO runs(run_id, project_ref, objective, status, inputs_json, created_at, updated_at) "
+                            "VALUES(?,?,?,?,?,?,?)",
+                            (run_id, "proj", "obj", "RUNNING", "{}", "2026-12-24T00:00:00Z", "2026-12-24T00:00:00Z"),
+                        )
+                        conn.execute(
+                            "INSERT INTO jobs(job_id, run_id, task_id, capability_id, capability_version, status, "
+                            "idempotency_key, submit_intent_json, input_manifest_ref, outcome_json, created_at) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                            ("j_q", run_id, "t1", "literature-query", "5", "SUCCEEDED", "ik_q", "{}", "im_q", "{}", "2026-12-24T00:00:00Z"),
+                        )
+                        pub_c = arts.publish_bytes(
+                            namespace=run_id, rel_path="candidates.json", kind="scholarly_candidates",
+                            data=cand_bytes, expected_sha256=cand_sha, media_type="application/json",
+                            run_id=run_id, job_id="j_q", actor="w", origin="JOB_OUTPUT",
+                        )
+                        pub_x = arts.publish_bytes(
+                            namespace=run_id, rel_path="article.xml", kind="scholarly_original",
+                            data=xml_bytes, expected_sha256=xml_sha, media_type="application/xml",
+                            run_id=run_id, job_id="j_o", actor="w", origin="JOB_OUTPUT",
+                        )
+                        pub_d = arts.publish_bytes(
+                            namespace=run_id, rel_path="acquisition.json", kind="acquisition_descriptor",
+                            data=desc_bytes, expected_sha256=desc_sha, media_type="application/json",
+                            run_id=run_id, job_id="j_o", actor="w", origin="JOB_OUTPUT",
+                        )
+                        from gx_core.domain import ids as gx_ids
+                        adm_obj = {"job_id": "j_o", "run_id": run_id, "inputs": [{"artifact_ref": pub_c.artifact_ref}]}
+                        adm_sha = gx_ids.sha256_of_obj(adm_obj)
+                        comp_obj = {"job_id": "j_o", "admission_sha256": adm_sha, "status": "SUCCEEDED"}
+                        comp_sha = gx_ids.sha256_of_obj(comp_obj)
+                        conn.execute(
+                            "INSERT INTO p0_execution_manifests(job_id, admission_json, admission_sha256, completion_json, completion_sha256) "
+                            "VALUES(?,?,?,?,?)",
+                            ("j_o", gx_ids.canonical_json(adm_obj), adm_sha, gx_ids.canonical_json(comp_obj), comp_sha),
+                        )
+                        conn.execute(
+                            "INSERT INTO jobs(job_id, run_id, task_id, capability_id, capability_version, status, "
+                            "idempotency_key, submit_intent_json, input_manifest_ref, outcome_json, created_at) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                            ("j_o", run_id, "t1", "literature-original", "5", "SUCCEEDED", "ik_o", "{}", "im_o", "{}", "2026-12-24T00:00:00Z"),
+                        )
+                        prov = {
+                            "source_kind": "job_acquired",
+                            "job_id": "j_o",
+                            "completion_sha256": comp_sha,
+                            "descriptor_ref": pub_d.artifact_ref,
+                            "source_identity_status": "matched_accession",
+                            "external_source": {"kind": "article", "accession": doi},
+                        }
+                        conn.execute(
+                            "INSERT INTO sources(source_id, namespace, status, kind, tier, title, identifiers_json, "
+                            "blob_artifact_ref, blob_sha256, bytes, media_type, parser, parser_version, text_coverage, "
+                            "segments_count, sha256, origin, provenance_json, created_at, updated_at) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (
+                                "src_1", run_id, "READY", "article", "PRIMARY", "Preprint v1", json.dumps({"doi": doi}),
+                                pub_x.artifact_ref, xml_sha, len(xml_bytes), "application/xml", "jats", "v1", "FULL_TEXT",
+                                2, xml_sha, "JOB_OUTPUT", json.dumps(prov), "2026-12-24T00:00:00Z", "2026-12-24T00:00:00Z",
+                            ),
+                        )
+                        conn.execute(
+                            "INSERT INTO p0_roots(root_key, run_id, thread_id, cwd, role, model, effort, brief, state) "
+                            "VALUES(?,?,?,?,?,?,?,?,?)",
+                            ("lead", run_id, "th_1", tmp, "lead", "gpt-5.4", "medium", "brief", "active"),
+                        )
+                        for idx, (seg_id, rid, tsha) in enumerate((
+                            ("p1", "rcpt_1", "a" * 64),
+                            ("p2", "rcpt_2", "b" * 64),
+                        )):
+                            conn.execute(
+                                "INSERT INTO source_reads(receipt_id, source_id, segment_id, text_sha256, rendered, task_id, lease_id, principal, delivered_at) "
+                                "VALUES(?,?,?,?,?,?,?,?,?)",
+                                (rid, "src_1", seg_id, tsha, "text", "t1", "l1", "th_1", "2026-12-24T00:00:00Z"),
+                            )
+                        for cidx, res_obj in enumerate(read_payloads):
+                            cid = f"call_{cidx}"
+                            rendered = json.dumps({
+                                k: (pub_x.artifact_ref if v == "__SRC__" else v)
+                                for k, v in res_obj.items()
+                            })
+                            rendered = rendered.replace("__SRC__", pub_x.artifact_ref)
+                            conn.execute(
+                                "INSERT INTO p0_v6_native_calls(thread_id, turn_id, call_id, request_json) VALUES(?,?,?,?)",
+                                ("th_1", "turn_1", cid, json.dumps({"tool": "gx_read_source", "arguments": {"source_ref": pub_x.artifact_ref}})),
+                            )
+                            conn.execute(
+                                "INSERT INTO p0_root_calls(thread_id, call_id, turn_id, request_sha, result_json) VALUES(?,?,?,?,?)",
+                                ("th_1", cid, "turn_1", "d" * 64, rendered),
+                            )
+                    return publication_coverage.report(conn, run_id)
+                finally:
+                    conn.close()
+
+        # 1) Directory preview (no receipt_id) -> 0 receipts!
+        rep_preview = _run_report_scenario([{"source_ref": "__SRC__", "segments": [{"segment_id": "p1", "label": "Intro"}]}])
+        self.assertEqual(rep_preview["originals"][0]["read_receipts"], 0)
+        self.assertEqual(rep_preview["windows"][0]["sources"][0]["scientific_access"]["located_full_text"], 0)
+
+        # 2) Two single-segment reads -> 2 receipts, 2 distinct locations
+        rep_single2 = _run_report_scenario([
+            {"source_ref": "__SRC__", "segment_id": "p1", "receipt_id": "rcpt_1", "text_sha256": "a" * 64},
+            {"source_ref": "__SRC__", "segment_id": "p2", "receipt_id": "rcpt_2", "text_sha256": "b" * 64},
+        ])
+        self.assertEqual(rep_single2["originals"][0]["read_receipts"], 2)
+        self.assertEqual(rep_single2["originals"][0]["distinct_locations"], 2)
+        self.assertEqual(rep_single2["windows"][0]["sources"][0]["scientific_access"]["located_full_text"], 1)
+
+        # 3) Single batch gx_read_source returning segments_read with 2 valid receipts -> exact parity (2 receipts, 2 locations)!
+        rep_batch = _run_report_scenario([{
+            "source_ref": "__SRC__",
+            "segments_read": [
+                {"source_ref": "__SRC__", "segment_id": "p1", "receipt_id": "rcpt_1", "text_sha256": "a" * 64},
+                {"source_ref": "__SRC__", "segment_id": "p2", "receipt_id": "rcpt_2", "text_sha256": "b" * 64},
+            ],
+        }])
+        self.assertEqual(rep_batch["originals"][0]["read_receipts"], 2)
+        self.assertEqual(rep_batch["originals"][0]["distinct_locations"], 2)
+        self.assertEqual(rep_batch["originals"][0]["segment_ids"], ["p1", "p2"])
+        self.assertEqual(
+            rep_batch["windows"][0]["sources"][0]["scientific_access"],
+            rep_single2["windows"][0]["sources"][0]["scientific_access"],
+        )
+
+    def test_11_pinned_preprint_epmc_no_hijack_jats_url_ver_and_biorxiv_doi_mismatch(self):
+        """Codex #2 regressions:
+        1) Frozen v1 bioRxiv candidate MUST NOT be hijacked by Europe PMC returning a newer v2 PMCID
+           (both when pmcid is absent and when pmcid is pre-attached on the candidate).
+        2) _extract_jats_url_version parses digit-preceded '...700009v2.source.xml' as '2' and rejects mismatch.
+        3) api.biorxiv.org returning article B's DOI/abstract for article A MUST raise ValueError (never hand B to A).
+        """
+        doi_a = "10.64898/2026.07.01.700009"
+        doi_b = "10.64898/2026.07.01.999999"
+
+        # 2) Digit-preceded JATS URL version extraction & conflict rejection
+        self.assertEqual(
+            us._extract_jats_url_version(f"https://www.biorxiv.org/content/{doi_a}v2.source.xml"),
+            "2",
+        )
+        self.assertEqual(
+            us._extract_jats_url_version(f"https://www.biorxiv.org/content/{doi_a}v1.source.xml"),
+            "1",
+        )
+        bad_url_detail = json.dumps({
+            "collection": [{
+                "doi": doi_a,
+                "version": "1",
+                "title": "Preprint A v1",
+                "server": "biorxiv",
+                "jatsxml": f"https://www.biorxiv.org/content/{doi_a}v2.source.xml",
+            }]
+        }).encode("utf-8")
+        with self.assertRaises(ValueError):
+            us._parse_biorxiv_detail(bad_url_detail, requested_version="1")
+
+        # 1a) Frozen v1 candidate (no pmcid) + mock EPMC returning newer v2 PMCID -> MUST fetch exact v1, NEVER v2!
+        jats_v1 = (
+            f"<article><front><article-meta>"
+            f"<article-id pub-id-type='doi'>{doi_a}</article-id>"
+            f"<article-version>1</article-version>"
+            f"</article-meta></front><body><p>Exact V1 body</p></body></article>"
+        ).encode("utf-8")
+        jats_v2_pmc = (
+            f"<article><front><article-meta>"
+            f"<article-id pub-id-type='pmc'>PMC999888</article-id>"
+            f"<article-id pub-id-type='doi'>{doi_a}</article-id>"
+            f"<article-version>2</article-version>"
+            f"</article-meta></front><body><p>Wrong V2 body from EPMC</p></body></article>"
+        ).encode("utf-8")
+        cand_v1_no_pmc = {
+            "schema": "gx.scholarly-candidates/2",
+            "candidates": [{
+                "provider": "biorxiv",
+                "record_key": f"biorxiv:{doi_a}@v1",
+                "version": "v1",
+                "article_type": "preprint",
+                "peer_review_status": "preprint_unreviewed",
+                "canonical_ids": {"doi": doi_a, "biorxiv_doi": doi_a},
+                "records": [{"provider": "biorxiv", "biorxiv_jatsxml_url": f"https://www.biorxiv.org/content/{doi_a}v1.source.xml"}],
+            }],
+        }
+        cand_v1_with_pmc = {
+            "schema": "gx.scholarly-candidates/2",
+            "candidates": [{
+                "provider": "biorxiv",
+                "record_key": f"biorxiv:{doi_a}@v1",
+                "version": "v1",
+                "article_type": "preprint",
+                "peer_review_status": "preprint_unreviewed",
+                "canonical_ids": {"doi": doi_a, "biorxiv_doi": doi_a, "pmcid": "PMC999888"},
+                "records": [{"provider": "biorxiv", "biorxiv_jatsxml_url": f"https://www.biorxiv.org/content/{doi_a}v1.source.xml"}],
+            }],
+        }
+        bx_v1_v2 = json.dumps({
+            "collection": [
+                {"doi": doi_a, "version": "1", "title": "A v1", "server": "biorxiv", "jatsxml": f"https://www.biorxiv.org/content/{doi_a}v1.source.xml"},
+                {"doi": doi_a, "version": "2", "title": "A v2", "server": "biorxiv", "jatsxml": f"https://www.biorxiv.org/content/{doi_a}v2.source.xml"},
+            ]
+        }).encode("utf-8")
+
+        def _mock_epmc_hijack(url, **kw):
+            if "europepmc.org" in url and "/search?" in url:
+                return json.dumps({
+                    "resultList": {"result": [{"doi": doi_a, "pmcid": "PMC999888", "isOpenAccess": "Y", "inEPMC": "Y"}]}
+                }).encode("utf-8")
+            if "PMC999888/fullTextXML" in url:
+                return jats_v2_pmc
+            if "api.biorxiv.org" in url:
+                return bx_v1_v2
+            if "v1.source.xml" in url:
+                return jats_v1
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        # Without PMCID on candidate: EPMC is skipped; exact v1 JATS returned!
+        fname1, body1, desc1 = us.acquire_original(
+            candidates_doc=cand_v1_no_pmc, record_key=f"biorxiv:{doi_a}@v1", download=_mock_epmc_hijack
+        )
+        self.assertEqual(fname1, "article.xml")
+        self.assertIn(b"Exact V1 body", body1)
+        self.assertNotIn(b"Wrong V2 body", body1)
+        self.assertIn("preprint_version:v1", desc1["acquisition"])
+
+        # With PMCID pre-attached on candidate: PMC JATS declaring v2 is REJECTED, falls through to exact bioRxiv v1!
+        fname2, body2, desc2 = us.acquire_original(
+            candidates_doc=cand_v1_with_pmc, record_key=f"biorxiv:{doi_a}@v1", download=_mock_epmc_hijack
+        )
+        self.assertEqual(fname2, "article.xml")
+        self.assertIn(b"Exact V1 body", body2)
+        self.assertNotIn(b"Wrong V2 body", body2)
+        self.assertIn("preprint_version:v1", desc2["acquisition"])
+
+        # If ONLY PMC JATS exists (no bioRxiv fallback) and declares v2 against pinned v1 -> fails closed!
+        cand_pmc_only_v1 = {
+            "schema": "gx.scholarly-candidates/2",
+            "candidates": [{
+                "provider": "europepmc",
+                "record_key": "europepmc:PMC999888@v1",
+                "version": "v1",
+                "article_type": "preprint",
+                "peer_review_status": "preprint_unreviewed",
+                "canonical_ids": {"pmcid": "PMC999888"},
+                "records": [{"provider": "europepmc"}],
+            }],
+        }
+        with self.assertRaises(ValueError):
+            us.acquire_original(
+                candidates_doc=cand_pmc_only_v1, record_key="europepmc:PMC999888@v1", download=_mock_epmc_hijack
+            )
+
+        # 3) bioRxiv detail returning article B's DOI/abstract when asked for article A -> MUST raise ValueError!
+        wrong_doi_payload = json.dumps({
+            "collection": [{
+                "doi": doi_b,
+                "version": "1",
+                "title": "Article B unrelated",
+                "abstract": "Article B secret abstract that must never be handed to A",
+                "server": "biorxiv",
+            }]
+        }).encode("utf-8")
+        with self.assertRaises(ValueError) as ctx_doi:
+            us.acquire_original(
+                identifier=doi_a,
+                download=lambda url, **kw: wrong_doi_payload if "api.biorxiv.org" in url else (_ for _ in ()).throw(AssertionError(f"Unexpected {url}")),
+            )
+        self.assertIn("DOI mismatch", str(ctx_doi.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

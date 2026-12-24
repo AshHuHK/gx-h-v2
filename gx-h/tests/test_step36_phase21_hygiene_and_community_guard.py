@@ -276,6 +276,138 @@ class Phase21Commit1HygieneAndCommunityGuardTests(unittest.TestCase):
         self.assertEqual(v62_sources._nature(primary_src, reviewed=True, conn=conn), "formal_evidence")
         self.assertEqual(v62_sources._nature(primary_src, reviewed=False, conn=conn), "module_suggestion")
 
+    def test_04_community_lead_extraction_and_review_retain_restriction_through_transform(self):
+        """Codex #3 regression: community_lead -> extraction -> review -> derived_transform MUST retain
+        upstream_natures=['community_lead'] and fail require_acquisition=True/False, while independent
+        primary paper acquisition -> review -> transform stays unrestricted.
+        """
+        conn, _ = self._fresh_conn()
+        run_id = "gxr_comm_review_tf"
+        arts = ArtifactService(conn)
+
+        lead_bytes = json.dumps({
+            "schema": "gx.community-lead/2",
+            "evidence_kind": "community_lead",
+            "disposition": "requires_primary_source_followup",
+            "title": "Community post",
+        }).encode("utf-8")
+        lead_sha = hashlib.sha256(lead_bytes).hexdigest()
+
+        primary_bytes = b"<article><body><p>Primary peer-reviewed paper text.</p></body></article>"
+        primary_sha = hashlib.sha256(primary_bytes).hexdigest()
+
+        with store.transaction(conn):
+            self._insert_run(conn, run_id, "test community review transform guard")
+            pub_lead = arts.publish_bytes(
+                namespace=run_id, rel_path="lead.json", kind="community_lead",
+                data=lead_bytes, expected_sha256=lead_sha, media_type="application/json",
+                run_id=run_id, actor="tester", origin="INGEST",
+                provenance={"evidence_kind": "community_lead"},
+            )
+            pub_primary = arts.publish_bytes(
+                namespace=run_id, rel_path="primary.xml", kind="scholarly_original",
+                data=primary_bytes, expected_sha256=primary_sha, media_type="application/xml",
+                run_id=run_id, actor="tester", origin="INGEST",
+                provenance={"role": "published_paper"},
+            )
+
+            # 1) Extraction & Review of community_lead (both with record_nature='community_lead' AND with omitted record_nature!)
+            ext_comm_bytes = json.dumps({
+                "schema": "gx.v62.source_extraction.1",
+                "record_nature": "community_lead",
+                "source_ref": pub_lead.artifact_ref,
+                "quote": "10x gain",
+            }).encode("utf-8")
+            ext_comm_sha = hashlib.sha256(ext_comm_bytes).hexdigest()
+            pub_ext_comm = arts.publish_bytes(
+                namespace=run_id, rel_path="ext_comm.json", kind=v62_sources.EXTRACTION,
+                data=ext_comm_bytes, expected_sha256=ext_comm_sha, media_type="application/json",
+                run_id=run_id, actor="th_1", origin="BACKEND", provenance={},
+            )
+            rev_comm_bytes = json.dumps({
+                "schema": "gx.v62.evidence_review.1",
+                "record_nature": "community_lead",
+                "source_ref": pub_lead.artifact_ref,
+                "evidence_ref": pub_ext_comm.artifact_ref,
+                "verdict": "SUPPORTED",
+            }).encode("utf-8")
+            rev_comm_sha = hashlib.sha256(rev_comm_bytes).hexdigest()
+            pub_rev_comm = arts.publish_bytes(
+                namespace=run_id, rel_path="rev_comm.json", kind=v62_sources.REVIEW_RECORD,
+                data=rev_comm_bytes, expected_sha256=rev_comm_sha, media_type="application/json",
+                run_id=run_id, actor="th_2", origin="BACKEND", provenance={},
+            )
+            # Review omitting record_nature still traces back through evidence_ref -> source_ref -> community_lead!
+            rev_stripped_bytes = json.dumps({
+                "schema": "gx.v62.evidence_review.1",
+                "evidence_ref": pub_ext_comm.artifact_ref,
+                "verdict": "SUPPORTED",
+            }).encode("utf-8")
+            rev_stripped_sha = hashlib.sha256(rev_stripped_bytes).hexdigest()
+            pub_rev_stripped = arts.publish_bytes(
+                namespace=run_id, rel_path="rev_stripped.json", kind=v62_sources.REVIEW_RECORD,
+                data=rev_stripped_bytes, expected_sha256=rev_stripped_sha, media_type="application/json",
+                run_id=run_id, actor="th_2", origin="BACKEND", provenance={},
+            )
+
+            # 2) Independent primary paper extraction & review (must NOT be flagged community_lead!)
+            rev_prim_bytes = json.dumps({
+                "schema": "gx.v62.evidence_review.1",
+                "record_nature": "formal_evidence",
+                "source_ref": pub_primary.artifact_ref,
+                "verdict": "SUPPORTED",
+            }).encode("utf-8")
+            rev_prim_sha = hashlib.sha256(rev_prim_bytes).hexdigest()
+            pub_rev_prim = arts.publish_bytes(
+                namespace=run_id, rel_path="rev_prim.json", kind=v62_sources.REVIEW_RECORD,
+                data=rev_prim_bytes, expected_sha256=rev_prim_sha, media_type="application/json",
+                run_id=run_id, actor="th_2", origin="BACKEND", provenance={},
+            )
+
+            # 3) Derived transforms built on top of each review/extraction
+            tf_refs = {}
+            for tag, parent_ref, parent_sha in (
+                ("from_ext_comm", pub_ext_comm.artifact_ref, ext_comm_sha),
+                ("from_rev_comm", pub_rev_comm.artifact_ref, rev_comm_sha),
+                ("from_rev_stripped", pub_rev_stripped.artifact_ref, rev_stripped_sha),
+                ("from_rev_prim", pub_rev_prim.artifact_ref, rev_prim_sha),
+            ):
+                b = json.dumps({"tag": tag, "val": 1}).encode("utf-8")
+                s = hashlib.sha256(b).hexdigest()
+                pub = arts.publish_bytes(
+                    namespace=run_id, rel_path=f"tf_{tag}.json", kind="derived_transform",
+                    data=b, expected_sha256=s, media_type="application/json",
+                    run_id=run_id, actor="th_1", origin="BACKEND", provenance={},
+                )
+                conn.execute(
+                    "INSERT INTO p0_derived_transforms(transform_id, run_id, scope, task_id, thread_id, turn_id, "
+                    "call_id, operation_key, artifact_ref, artifact_sha256, parent_refs_json, parent_sha256s_json, "
+                    "script_sha256, output_filename, media_type, bytes, created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        f"gxtf_{tag}", run_id, "run", "gxt_1", "th_1", "tu_1",
+                        f"call_{tag}", f"op_{tag}", pub.artifact_ref, s,
+                        json.dumps([parent_ref]), json.dumps({parent_ref: parent_sha}),
+                        "0" * 64, f"tf_{tag}.json", "application/json", len(b), "2026-12-24T00:00:00Z",
+                    ),
+                )
+                tf_refs[tag] = pub.artifact_ref
+
+        claim = {"statement": "Compound X works", "scope": "in_vitro", "maturity_lineage": ["gxh_1@1"]}
+        for tag in ("from_ext_comm", "from_rev_comm", "from_rev_stripped"):
+            cls = v62_outputs.classify(conn, run_id, tf_refs[tag])
+            self.assertIn("community_lead", cls["upstream_natures"], f"{tag} dropped community_lead!")
+            self.assertFalse(cls.get("original_inputs_grounded", False))
+            self.assertFalse(cls.get("independence_complete", False))
+            fact = {"source_class": "job_output", "record_nature": cls["nature"], "output_provenance": cls}
+            self.assertFalse(v62_maturity.qualified_ground(fact, claim, require_acquisition=True))
+            self.assertFalse(v62_maturity.qualified_ground(fact, claim, require_acquisition=False))
+
+        # Independent primary paper follow-up remains unrestricted (NOT tagged community_lead!)
+        cls_prim = v62_outputs.classify(conn, run_id, tf_refs["from_rev_prim"])
+        self.assertNotIn("community_lead", cls_prim["upstream_natures"])
+        self.assertNotEqual(cls_prim["nature"], "community_lead")
+
 
 if __name__ == "__main__":
     unittest.main()

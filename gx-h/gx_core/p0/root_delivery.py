@@ -1218,13 +1218,40 @@ class RootDelivery:
     def observe(self, method, params):
         """Called on the owning connection. Never initiate an RPC inside a callback."""
         if method not in ("turn/started", "rawResponse/completed", "rawResponseItem/completed", "item/started",
-                          "item/completed", "thread/tokenUsage/updated", "turn/completed"):
+                          "item/completed", "thread/tokenUsage/updated", "turn/completed",
+                          "thread/compacted", "thread/reverted", "thread/rolledBack"):
             return
         if method == "rawResponseItem/completed" and not response_attribution.is_tool_item(params.get("item") or {}):
             return
-        thread_id = params.get("threadId")
+        thread_id = params.get("threadId") or (params.get("thread") or {}).get("id")
         turn_id = params.get("turnId") or (params.get("turn") or {}).get("id")
-        if not thread_id or not turn_id or not self.roots._binding(thread_id):
+        if not thread_id or not self.roots._binding(thread_id):
+            return
+        is_compaction = (
+            method in ("thread/compacted", "thread/reverted", "thread/rolledBack")
+            or (method in ("item/started", "item/completed") and (params.get("item") or {}).get("type") == "contextCompaction")
+        )
+        if is_compaction:
+            with store.transaction(
+                self.conn, transaction_owner="RootDelivery", operation="observe_compaction", run_id=self.run_id,
+            ):
+                last_call = self.conn.execute(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM p0_root_calls WHERE thread_id=?",
+                    (thread_id,),
+                ).fetchone()[0]
+                ev_kind = "p0.thread.reverted" if method in ("thread/reverted", "thread/rolledBack") else "p0.thread.compacted"
+                store.append_event(
+                    self.conn,
+                    run_id=self.run_id,
+                    kind=ev_kind,
+                    actor=thread_id,
+                    subject_kind="thread",
+                    subject_id=thread_id,
+                    payload={"method": method, "turn_id": turn_id, "last_call_rowid": int(last_call)},
+                )
+            if method in ("thread/compacted", "thread/reverted", "thread/rolledBack"):
+                return
+        if not turn_id:
             return
         if method in ("turn/started", "rawResponse/completed", "rawResponseItem/completed"):
             self._evidence(method, params, thread_id, turn_id)

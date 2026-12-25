@@ -1264,6 +1264,41 @@
       }
     },
     {
+      "capability_version": "deposited-polymer-record-qc@3",
+      "provider": "org.gx.polymer-record-qc@1.1.0",
+      "portable_sha256": "84d36e2f59a4197b6a11d855f16f7b6834fafb82ead5cda62c690f585e34aba1",
+      "provider_sha256": "5e88574940a09d4e53002f9a5b87d0aa83762b8860a3fbf660037c3144f2c824",
+      "views": [
+        "evaluation"
+      ],
+      "resource_form": "evaluation",
+      "implementation_mode": "deterministic_algorithm",
+      "step_purposes": [
+        "structure_qc",
+        "calibration"
+      ],
+      "taxonomy_paths": [
+        {
+          "domain": "structural_biology",
+          "domain_zh": "结构生物学",
+          "activity": "structure_evaluation",
+          "activity_zh": "结构评测",
+          "task": "deposited_structure_qc",
+          "task_zh": "实验结构质控与校准"
+        }
+      ],
+      "object_tags": [
+        "protein",
+        "deposited_structure"
+      ],
+      "produces": {
+        "entity_type": "structure_qc_report"
+      },
+      "acts_on": {
+        "evaluated_entity": "protein_structure"
+      }
+    },
+    {
       "capability_version": "dltkcat-activity@2",
       "provider": "org.gx.glycosidase-activity@1.1.0",
       "portable_sha256": "61931e5cca548c7f1504ea72ce2f2f2a5753e4178f38ffc916bfefdbfcf6a761",

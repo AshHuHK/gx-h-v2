@@ -749,3 +749,60 @@ def check_adopted_module(conn, rid, key, module_id, refs):
             WHERE reference=? AND digest=?""", (instance["recipe"], instance["digest"])).fetchone()
     if row and row[0]:
         Holdout(conn, instance["inputs"][row[0]]).require_development(refs)
+
+
+def active_holdout_refs(conn, rid, *, through_cursor=None):
+    """Return all artifact refs currently bound as recipe evaluation holdouts in `rid`."""
+    from . import research_joins
+    from ..capabilities import contract as capability_contract
+
+    held: list[str] = []
+    # 1. Adopted recipe instances registered via research_joins
+    for rec in research_joins._records(conn, rid, through=through_cursor).values():
+        instance = rec.get("instance") if isinstance(rec, dict) else None
+        if not isinstance(instance, dict):
+            continue
+        rref, rdig = instance.get("recipe"), instance.get("digest")
+        inputs_map = instance.get("inputs")
+        if not (rref and rdig and isinstance(inputs_map, dict)):
+            continue
+        row = conn.execute(
+            f"SELECT json_extract(definition_json,'$.evaluation.holdout_input') FROM {recipe_archive.RECORDS} "
+            "WHERE reference=? AND digest=?",
+            (rref, rdig),
+        ).fetchone()
+        if row and row[0] and isinstance(inputs_map.get(row[0]), str):
+            held.append(inputs_map[row[0]])
+    # 2. Evaluation nodes explicitly dispatched with recipe_decision in this run
+    for def_raw, spec_raw in conn.execute(
+        f"SELECT s.definition_json, n.spec_json FROM v6_nodes n JOIN {recipe_archive.RECORDS} s "
+        "ON s.reference=json_extract(n.spec_json,'$.recipe_decision.recipe') "
+        "AND s.digest=json_extract(n.spec_json,'$.recipe_decision.digest') "
+        "WHERE n.run_id=? AND json_type(s.definition_json,'$.evaluation')='object' "
+        "AND json_extract(s.definition_json,'$.evaluation.step')=json_extract(n.spec_json,'$.recipe_decision.step')",
+        (rid,),
+    ).fetchall():
+        try:
+            definition = json.loads(def_raw)
+            spec = json.loads(spec_raw)
+            evaluation = definition["evaluation"]
+            step = next(s for s in definition["steps"] if s["slot"] == evaluation["step"])
+            index = step["inputs"].index({"input": evaluation["holdout_input"]})
+            edges = capability_contract.spec_input_edges(spec)
+            if 0 <= index < len(edges) and isinstance(edges[index].ref, str):
+                held.append(edges[index].ref)
+        except Exception:
+            continue
+    return list(dict.fromkeys(held))
+
+
+def overlaps_active_holdout(conn, rid, refs, *, through_cursor=None) -> bool:
+    """True iff any ref in `refs` shares material ancestry with an active recipe evaluation holdout."""
+    ref_list = [r for r in (refs or ()) if isinstance(r, str) and r]
+    if not ref_list:
+        return False
+    for held_ref in active_holdout_refs(conn, rid, through_cursor=through_cursor):
+        checker = Holdout(conn, held_ref)
+        if any(checker.overlaps(r) for r in ref_list):
+            return True
+    return False

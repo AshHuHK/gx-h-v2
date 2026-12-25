@@ -133,6 +133,10 @@
       "sha256": "9c2c30524aa079981718ff3e902b12501305870cf61197ea4d0e2218ecc6d61b"
     },
     {
+      "path": "org.gx.polymer-record-qc/1.1.0",
+      "sha256": "5e88574940a09d4e53002f9a5b87d0aa83762b8860a3fbf660037c3144f2c824"
+    },
+    {
       "path": "org.gx.biophys-filter/1.0.0",
       "sha256": "7f58c3cb5bbd572a7d0072098136f3ae5d57b1d4aab88aec69c893f7cc202dde"
     },
@@ -1225,6 +1229,9 @@
       "org.gx.polymer-record-qc@1.0.0": [
         "deposited-polymer-record-qc@1"
       ],
+      "org.gx.polymer-record-qc@1.1.0": [
+        "deposited-polymer-record-qc@3"
+      ],
       "org.gx.natural-food-fold@1.0.0": [
         "natural-food-fold@1"
       ],
@@ -1748,7 +1755,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "81f2ffe6e1aa1f1b2941ec242bc38b951ad663315e6a49db9f8e3a433ab30c61",
-    "sha256": "73d8e4ea1af063f33aa5e910e3fcbd22244fa6a04e2669fc3a8a8c019e3a667e"
+    "invalidation_key": "98c6eaee6371a9c802d10474bd63828f6051e3f7584831618ce551925b74ccd5",
+    "sha256": "de4ea73403eb7519c092f6a9345322c6cffababb614f8e0a59677639df938daa"
   }
 }

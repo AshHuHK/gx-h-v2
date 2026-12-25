@@ -1639,12 +1639,23 @@ def current_context(conn, row, *, topic_page=None, reader_id=None, include_opera
                 if href in partial_by_ref:
                     handle["next_offset"] = partial_by_ref[href]["next_offset"]
                 readable_handles.append(handle)
+        reusable_public_jobs = []
+        if harness_policy.enabled(packet) and not (is_topic_query and scope == "run"):
+            from . import v6_jobs
+            reusable_public_jobs = v6_jobs.reusable_public_job_outputs(
+                conn,
+                row["run_id"],
+                scope=scope,
+                authorized_refs=auth_refs,
+                through_cursor=packet.get("snapshot_head_seq"),
+            )
         out["authorized_read_locators"] = {
             "authorized_count": len(auth_refs),
             "already_read_count": len(auth_refs) - len(unread),
             "unread_refs": unread[:24],
             **({"readable_handles": readable_handles} if readable_handles else {}),
             **({"reusable_analysis_outputs": reusable_analysis_outputs} if reusable_analysis_outputs else {}),
+            **({"reusable_public_job_outputs": reusable_public_jobs} if reusable_public_jobs else {}),
             **({"partial_derived_refs": partial_derived[:12]} if partial_derived else {}),
         }
         if is_topic_query and scope == "run":

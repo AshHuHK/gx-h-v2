@@ -909,6 +909,156 @@ def method_identity(conn, run_id, cap, method, entries, params, *, science_contr
     return identity
 
 
+def _completed_job_reusable(conn, job_id, *, record=None) -> bool:
+    """Single shared completed-job eligibility gate for reuse adoption and exec_key occupancy.
+
+    A completed physical Job may be adopted as REUSED (or hold exec_key occupancy) ONLY when it
+    has NO runtime dependency conflict AND satisfies the strict comparable-observation gate
+    for every runtime dependency declared at admission. Unverified completed jobs neither get
+    adopted nor block a fresh execution.
+    """
+    if not job_id:
+        return False
+    if execution.has_runtime_dependency_conflict(conn, job_id):
+        return False
+    return execution.runtime_dependencies_verified_for_reuse(conn, job_id, record=record)
+
+
+def reusable_public_job_outputs(
+    conn,
+    run_id,
+    *,
+    scope,
+    authorized_refs,
+    through_cursor=None,
+    limit: int = 12,
+):
+    """Read-only single-predicate helper returning cross-seat reusable completed public job outputs.
+
+    Enforces the EXACT reuse eligibility contract:
+    1. Only settled `SUCCEEDED` or `REUSED` nodes (NEVER `RUNNING` / `PENDING` / `FAILED`).
+    2. Caller scope is not an `isolated` module.
+    3. Exact same `_reuse_scope(conn, node, input_refs, identity, method_manifest=...) == {"public_inputs": ...}`
+       predicate (same-Run public originals, deterministic/seeded, pinned program/required_data,
+       non-isolated producer, not `independent_repeat`, not `disable_cross_node_reuse`, excludes
+       Lead-derived transforms even when explicitly granted to a module!).
+    4. `_completed_job_reusable(conn, job_id)` is True (strict comparable-observation dep check).
+    5. All inputs in `authorized_refs`, no retracted transforms, and verified artifact bytes.
+    6. Excludes any job whose inputs or outputs overlap an active recipe evaluation holdout.
+    7. Read-only advisory projection: NEVER mutates `v62_modules.verified_jobs` or `visible_refs`.
+       Output `result_ref` is included ONLY when already present in `authorized_refs`.
+    """
+    from . import python_transform, recipe_holdout
+
+    if isinstance(scope, str) and scope.startswith("module:"):
+        mod = conn.execute(
+            "SELECT grant_json FROM v62_modules WHERE run_id=? AND scope=?",
+            (run_id, scope),
+        ).fetchone()
+        if mod and json.loads(mod["grant_json"]).get("communication") == "isolated":
+            return []
+
+    auth_set = {r for r in (authorized_refs or ()) if isinstance(r, str) and r}
+    if not auth_set:
+        return []
+
+    assets = storage.artifact_service(conn)
+    rows = conn.execute(
+        "SELECT n.*, a.identity_json, a.request_json, a.reused_from "
+        "FROM v6_nodes n JOIN v6_job_attempts a USING(node_id) "
+        "WHERE n.run_id=? AND n.status IN ('SUCCEEDED','REUSED') "
+        "AND n.job_id IS NOT NULL AND n.result_ref IS NOT NULL "
+        "ORDER BY n.rowid ASC",
+        (run_id,),
+    ).fetchall()
+
+    retracted = set()
+    if hasattr(python_transform, "retracted_refs"):
+        try:
+            retracted = set(python_transform.retracted_refs(conn, run_id))
+        except Exception:
+            retracted = set()
+
+    seen_exec_keys: set[str] = set()
+    out: list[dict] = []
+    for row in rows:
+        ek = row["exec_key"]
+        if not ek or ek in seen_exec_keys:
+            continue
+        if through_cursor is not None:
+            settled_ev = conn.execute(
+                "SELECT MIN(event_id) FROM events WHERE run_id=? AND kind='v6.node.settled' AND subject_id=?",
+                (run_id, row["node_id"]),
+            ).fetchone()
+            if settled_ev and settled_ev[0] is not None and int(settled_ev[0]) > int(through_cursor):
+                continue
+        if not _completed_job_reusable(conn, row["job_id"]):
+            continue
+        try:
+            identity = json.loads(row["identity_json"])
+            spec = json.loads(row["spec_json"])
+            request = json.loads(row["request_json"])
+        except Exception:
+            continue
+        if identity.get("version") != 2 or "public_inputs" not in identity:
+            continue
+        cap = spec.get("capability")
+        if not cap:
+            continue
+        try:
+            method_manifest = registry.candidate(conn, cap)["manifest"]
+        except Exception:
+            continue
+        # Extract true input artifact refs from the frozen input manifest (fall back to public_inputs)
+        input_refs: list[str] = []
+        im_ref = request.get("input_manifest_ref")
+        if isinstance(im_ref, str) and im_ref:
+            try:
+                im_doc = assets.read_input_manifest(im_ref)
+                input_refs = [e["artifact_ref"] for e in im_doc.get("entries", ()) if isinstance(e.get("artifact_ref"), str)]
+            except Exception:
+                continue
+        if not input_refs:
+            input_refs = [r for r in identity.get("public_inputs") or () if isinstance(r, str)]
+        if not input_refs:
+            continue
+        # Single authoritative reuse predicate: MUST resolve to {"public_inputs": ...}
+        rscope = _reuse_scope(conn, row, input_refs, identity, method_manifest=method_manifest)
+        if "public_inputs" not in rscope:
+            continue
+        if not set(input_refs).issubset(auth_set):
+            continue
+        res_ref = row["result_ref"]
+        if (set(input_refs) | {res_ref}) & retracted:
+            continue
+        try:
+            python_transform.require_no_retracted_transforms(conn, run_id, [*input_refs, res_ref], recipient="LEAD")
+        except Exception:
+            continue
+        # Active recipe holdout fence: never surface holdout-overlapping jobs as reusable hints
+        if recipe_holdout.overlaps_active_holdout(conn, run_id, [*input_refs, res_ref], through_cursor=through_cursor):
+            continue
+        verified = assets.verify(res_ref)
+        if not verified.get("ok"):
+            continue
+        seen_exec_keys.add(ek)
+        item = {
+            "node_id": row["node_id"],
+            "job_id": row["job_id"],
+            "status": row["status"],
+            "capability": cap,
+            "input_refs": list(input_refs),
+            "exec_key": ek,
+            "reusable_across_seats": True,
+        }
+        if res_ref in auth_set:
+            item["result_ref"] = res_ref
+        out.append(item)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def _reuse_scope(conn, node, refs, identity, *, method_manifest=None):
     """Public Run originals can move between seats. A derived or private input stays within its branch."""
     spec = json.loads(node["spec_json"])
@@ -1839,7 +1989,11 @@ def fence_admission(conn, request, request_sha, key, job_id, amounts, runtime, m
     equivalent = next(
         (
             r for r in eq_candidates
-            if not (r["job_id"] and execution.has_runtime_dependency_conflict(conn, r["job_id"]))
+            if (
+                _completed_job_reusable(conn, r["job_id"])
+                if r["status"] in ("SUCCEEDED", "REUSED")
+                else not (r["job_id"] and execution.has_runtime_dependency_conflict(conn, r["job_id"]))
+            )
         ),
         None,
     )
@@ -2269,12 +2423,20 @@ def _active(conn, node, service):
                 raise SchemaInvalid("Subscribed Job result differs from its frozen execution")
             execution.require_current(conn, view["job_id"])
             rt_conflict = execution.runtime_dependency_conflict(proof["admission"], completion)
+            rt_verified = execution.runtime_dependencies_verified_for_reuse(conn, view["job_id"], record=proof)
             if rt_conflict:
                 status = "BLOCKED"
                 result, failure, dependency = (
                     None,
                     "runtime_dependency_conflict: subscribed physical Job observed conflicting runtime dependencies",
                     rt_conflict,
+                )
+            elif not rt_verified:
+                status = "BLOCKED"
+                result, failure, dependency = (
+                    None,
+                    "runtime_dependency_unverified: subscribed physical Job lacked comparable verified runtime dependency observations",
+                    {"reason": "runtime_dependency_unverified", "job_id": view["job_id"]},
                 )
             else:
                 source = {"node_id": subscribed, "job_id": view["job_id"], "result_ref": result}
@@ -2387,7 +2549,11 @@ def _run_node(conn, node, service, window):
     source = next(
         (
             cand for cand in source_candidates
-            if not (cand["job_id"] and execution.has_runtime_dependency_conflict(conn, cand["job_id"]))
+            if (
+                _completed_job_reusable(conn, cand["job_id"])
+                if cand["status"] in ("SUCCEEDED", "REUSED")
+                else not (cand["job_id"] and execution.has_runtime_dependency_conflict(conn, cand["job_id"]))
+            )
         ),
         None,
     )

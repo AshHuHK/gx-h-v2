@@ -626,6 +626,9 @@ def _calibration_match(conn, run_id, step, bindings, source):
     if proof["manifest_hash"] != source["completion_sha256"]:
         return False
     v6_jobs.confirmed_result_identity(conn, source["node_id"], proof)
+    if (manifest.runtime_dependency_conflict(proof["admission"], proof["completion"]) is not None
+            or not manifest.runtime_dependencies_verified_for_reuse(conn, source["job_id"], record=proof)):
+        return False
     if method["manifest"].get("weights"):
         return False  # A model Job is a new measurement unless its full calibration environment can be compared.
     if any("authorized_lookup" in port or "input" not in port for port in step["inputs"]):

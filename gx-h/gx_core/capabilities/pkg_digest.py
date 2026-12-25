@@ -337,6 +337,86 @@ def runtime_dependency_conflict(
     return out
 
 
+def runtime_dependencies_verified_for_reuse(
+    admission: Mapping[str, Any] | None,
+    completion: Mapping[str, Any] | None,
+) -> bool:
+    """Strict comparable-observation reuse gate for dependency-declaring jobs.
+
+    Unlike :func:`runtime_dependency_conflict` (which returns ``None`` when
+    observations are absent or incomparable so ordinary non-reuse execution is
+    never blocked), adopting a completed Job result as ``REUSED`` or recipe
+    calibration requires positive, non-``None``, comparable observations at
+    BOTH launch (``at_launch``) and finish (``at_finish``) matching every
+    declared runtime dependency in ``admission["method_dependencies"]``:
+    - ``package_content_sha256:<pkg>`` under the exact matching ``digest_spec``
+    - ``python_pkg:<pkg>`` version in ``dists``
+    - ``python`` interpreter version
+
+    Returns ``True`` when admission declared no Python/package runtime
+    dependencies (and no conflict exists), and ``False`` whenever declared
+    dependencies lack comparable verified launch + finish observations.
+    """
+    if runtime_dependency_conflict(admission, completion) is not None:
+        return False
+    adm_deps = _extract_admitted_deps(admission)
+    adm_spec, adm_pkgs = _extract_admitted_pkg_digests(admission)
+    adm_req_versions = {
+        k[len("python_pkg:"):]: v
+        for k, v in adm_deps.items()
+        if isinstance(k, str) and k.startswith("python_pkg:") and isinstance(v, str) and v
+    }
+    adm_python = (
+        adm_deps.get("python")
+        if isinstance(adm_deps.get("python"), str) and adm_deps.get("python")
+        else None
+    )
+    if not adm_pkgs and not adm_req_versions and not adm_python:
+        return True
+    if not isinstance(completion, Mapping):
+        return False
+    rt = completion.get("runtime_dependencies")
+    if not isinstance(rt, Mapping):
+        return False
+    if rt.get("mutated_during_execution") or rt.get("unobserved_reason"):
+        return False
+    at_launch = rt.get("at_launch")
+    at_finish = rt.get("at_finish")
+    if not isinstance(at_launch, Mapping) or not isinstance(at_finish, Mapping):
+        return False
+    for snap in (at_launch, at_finish):
+        if snap.get("unobserved_reason"):
+            return False
+        if adm_pkgs:
+            snap_spec = snap.get("digest_spec") or snap.get("package_content_digest_spec") or rt.get("digest_spec") or rt.get("package_content_digest_spec")
+            if not adm_spec or snap_spec != adm_spec:
+                return False
+            snap_pkgs: dict[str, str] = {}
+            nested = snap.get("package_content_sha256")
+            if isinstance(nested, Mapping):
+                for k, v in nested.items():
+                    if isinstance(k, str) and k and isinstance(v, str) and v:
+                        snap_pkgs[k] = v
+            prefix = "package_content_sha256:"
+            for k, v in snap.items():
+                if isinstance(k, str) and k.startswith(prefix) and isinstance(v, str) and v:
+                    snap_pkgs[k[len(prefix):]] = v
+            for pkg, expected_sha in adm_pkgs.items():
+                if snap_pkgs.get(pkg) != expected_sha:
+                    return False
+        if adm_req_versions:
+            obs_dists = snap.get("dists")
+            if not isinstance(obs_dists, Mapping):
+                return False
+            for pkg, expected_ver in adm_req_versions.items():
+                if obs_dists.get(pkg) != expected_ver:
+                    return False
+        if adm_python:
+            if snap.get("python") != adm_python:
+                return False
+    return True
+
+
 def _cli_main(argv: list[str]) -> int:
     names = json.loads(argv[1]) if len(argv) > 1 else []
     digest_pkgs = json.loads(argv[2]) if len(argv) > 2 else []

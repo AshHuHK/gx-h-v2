@@ -986,6 +986,52 @@ def has_runtime_dependency_conflict(conn, job_id) -> bool:
     return runtime_dependency_conflict(admission, completion) is not None
 
 
+def runtime_dependencies_verified_for_reuse(conn, job_id, *, record=None) -> bool:
+    """True iff a completed physical Job satisfies the comparable-observation reuse gate.
+
+    - Jobs whose admission declares no runtime dependencies return True (when no conflict exists).
+    - Jobs whose admission declares ``package_content_sha256:*``, ``python_pkg:*``, or ``python``
+      under ``method_dependencies`` MUST have verified non-conflicting comparable launch and
+      finish observations under the exact matching ``digest_spec``.
+    - Missing manifest rows for historical pre-manifest jobs fall back to inspecting
+      ``v6_job_attempts.identity_json``: if any declared runtime dependencies exist without
+      a verifiable manifest, return False (fail-closed for reuse, never blocking fresh runs).
+    """
+    from ..capabilities import pkg_digest
+    if not job_id:
+        return False
+    proof = record
+    if proof is None:
+        row = conn.execute(
+            "SELECT admission_json, completion_json FROM p0_execution_manifests WHERE job_id=?",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            # Historical pre-manifest job: allow reuse ONLY if no runtime dependencies were declared.
+            att = conn.execute(
+                "SELECT a.identity_json FROM v6_nodes n JOIN v6_job_attempts a USING(node_id) "
+                "WHERE n.job_id=? AND a.reused_from IS NULL ORDER BY n.rowid LIMIT 1",
+                (job_id,),
+            ).fetchone()
+            if att is None:
+                return True
+            ident = json.loads(att["identity_json"])
+            return pkg_digest.runtime_dependencies_verified_for_reuse(
+                {"method_dependencies": ident.get("method_dependencies") or {}},
+                None,
+            )
+        if not row["completion_json"]:
+            return False
+        admission = store.loads(row, "admission_json")
+        completion = store.loads(row, "completion_json")
+    else:
+        admission = proof.get("admission")
+        completion = proof.get("completion")
+        if completion is None:
+            return False
+    return pkg_digest.runtime_dependencies_verified_for_reuse(admission, completion)
+
+
 def read_manifest(conn, job_id, *, missing_ok=False):
     row = conn.execute("SELECT * FROM p0_execution_manifests WHERE job_id=?", (job_id,)).fetchone()
     if row is None:

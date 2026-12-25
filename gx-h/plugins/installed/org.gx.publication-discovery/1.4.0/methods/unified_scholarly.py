@@ -528,7 +528,10 @@ def _parse_epmc_rows(provider: str, raw: bytes, *, snapshot_sha: str, biorxiv_en
         if isinstance(pub_types, str):
             pub_types = [pub_types]
         pub_date = rec.get("firstPublicationDate") or rec.get("pubYear")
-        abstract = _strip_html(rec.get("abstractText"))
+        epmc_abstract = _strip_html(rec.get("abstractText"))
+        abstract = epmc_abstract
+        abstract_version_verified = bool(epmc_abstract)
+        search_snippet: str | None = None
         open_jats = bool(pmcid and rec.get("isOpenAccess") == "Y" and rec.get("inEPMC") == "Y")
         article_type, peer_review = classify_article_type(
             provider=provider,
@@ -552,14 +555,35 @@ def _parse_epmc_rows(provider: str, raw: bytes, *, snapshot_sha: str, biorxiv_en
                 canonical_ids[f"{server}_doi"] = doi
             if biorxiv_enrich and doi and doi in biorxiv_enrich:
                 ed = biorxiv_enrich[doi]
+                # Project version, title, date, published_doi, jatsxml, and abstract CONSISTENTLY
+                # from the exact same-DOI, version-selected bioRxiv/medRxiv record. Never stamp an
+                # unversioned Europe PMC abstract onto a versioned preprint record!
                 if ed.get("version"):
                     version = f"v{ed['version']}" if not str(ed["version"]).startswith("v") else str(ed["version"])
+                if ed.get("title"):
+                    title = ed["title"]
+                if ed.get("date"):
+                    pub_date = ed["date"]
                 if ed.get("published_doi"):
                     canonical_ids["published_doi"] = ed["published_doi"]
                 if ed.get("jatsxml"):
                     jats_url = ed["jatsxml"]
-                if not abstract and ed.get("abstract"):
-                    abstract = _strip_html(ed["abstract"])
+                ed_abs = _strip_html(ed.get("abstract"))
+                if ed_abs:
+                    abstract = ed_abs
+                    abstract_version_verified = True
+                    if epmc_abstract and epmc_abstract != ed_abs:
+                        search_snippet = epmc_abstract
+                else:
+                    abstract = None
+                    abstract_version_verified = False
+                    search_snippet = epmc_abstract
+            else:
+                # Without a verified same-DOI detail record, keep unversioned EPMC text strictly as
+                # an exploratory search_snippet — never as a version-verified abstract.
+                abstract = None
+                abstract_version_verified = False
+                search_snippet = epmc_abstract
         elif article_type != "preprint":
             version = "published"
         if open_jats:
@@ -607,6 +631,8 @@ def _parse_epmc_rows(provider: str, raw: bytes, *, snapshot_sha: str, biorxiv_en
             "open_jats_candidate": open_jats,
             "biorxiv_jatsxml_url": jats_url,
             "abstract": abstract,
+            "abstract_version_verified": abstract_version_verified,
+            **({"search_snippet": search_snippet} if search_snippet else {}),
             "abstract_returned": bool(abstract),
             "fulltext_availability": fulltext_avail,
             "source_snapshot_ref": f"sha256:{snapshot_sha}",
@@ -777,7 +803,13 @@ def _extract_jats_url_version(url: str | None) -> str | None:
     return m.group(1) if m else None
 
 
-def _parse_biorxiv_detail(raw: bytes, *, requested_version: str | None = None) -> dict:
+def _parse_biorxiv_detail(
+    raw: bytes,
+    *,
+    requested_version: str | None = None,
+    expected_doi: str | None = None,
+    strict_doi: bool = False,
+) -> dict:
     doc = json.loads(raw.decode("utf-8"))
     if not isinstance(doc, dict):
         raise ValueError("Invalid bioRxiv/medRxiv detail payload (expected JSON object)")
@@ -789,6 +821,20 @@ def _parse_biorxiv_detail(raw: bytes, *, requested_version: str | None = None) -
     items = [c for c in coll if isinstance(c, dict)]
     if not items:
         return {}
+    if expected_doi:
+        exp_norm = normalize_doi(expected_doi) or expected_doi.strip()
+        same_doi = [
+            c for c in items
+            if (normalize_doi(c.get("doi")) or "").casefold() == exp_norm.casefold()
+        ]
+        if not same_doi:
+            if strict_doi:
+                got = sorted({normalize_doi(c.get("doi")) or str(c.get("doi") or "") for c in items})
+                raise ValueError(
+                    f"bioRxiv/medRxiv detail DOI mismatch: requested {expected_doi!r}, received {got!r}"
+                )
+            return {}
+        items = same_doi
     req_v = _norm_preprint_ver(requested_version)
     if req_v is not None:
         matched = [c for c in items if _norm_preprint_ver(c.get("version")) == req_v]
@@ -878,8 +924,8 @@ def _enrich_biorxiv_rows(
             if sha256(raw).hexdigest() != call.get("sha256"):
                 raise ValueError(f"Archived {provider} detail digest mismatch for {doi}")
             try:
-                parsed = _parse_biorxiv_detail(raw)
-                if parsed:
+                parsed = _parse_biorxiv_detail(raw, expected_doi=doi, strict_doi=False)
+                if parsed and parsed.get("doi") and parsed["doi"].casefold() == doi.casefold():
                     enrich_map[doi] = parsed
             except Exception:
                 pass
@@ -968,16 +1014,26 @@ def merge_and_cluster_candidates(provider_groups: list[tuple[str, list[dict]]]) 
             return (
                 1 if r.get("nature_portfolio", {}).get("member") else 0,
                 2 if r.get("fulltext_availability") == "open_jats" else (1 if r.get("fulltext_availability") == "open_pdf" else 0),
-                1 if r.get("abstract_returned") else 0,
                 1 if r.get("version") else 0,
+                1 if r.get("abstract_version_verified", r.get("abstract_returned")) else 0,
             )
         best = max(provenance, key=_score)
         cids: dict[str, str] = {}
-        for field in ("doi", "pmcid", "pmid", "arxiv_id", "biorxiv_doi", "medrxiv_doi", "published_doi"):
-            for r in provenance:
+        for field in ("doi", "pmcid", "pmid", "arxiv_id", "biorxiv_doi", "medrxiv_doi"):
+            for r in (best, *provenance):
                 v = (r.get("canonical_ids") or {}).get(field)
                 if v and field not in cids:
                     cids[field] = v
+        # Keep published_doi strictly coherent with the selected versioned/best record.
+        best_pub_doi = (best.get("canonical_ids") or {}).get("published_doi")
+        if best_pub_doi:
+            cids["published_doi"] = best_pub_doi
+        elif not best.get("version"):
+            for r in provenance:
+                v = (r.get("canonical_ids") or {}).get("published_doi")
+                if v:
+                    cids["published_doi"] = v
+                    break
         # Legacy-compatible identifiers dict
         legacy_ids = {
             kind: sorted({(r.get("canonical_ids") or {}).get(kind) for r in provenance if (r.get("canonical_ids") or {}).get(kind)})
@@ -992,6 +1048,7 @@ def merge_and_cluster_candidates(provider_groups: list[tuple[str, list[dict]]]) 
         best_avail = max((r.get("fulltext_availability", "metadata_only") for r in provenance), key=lambda a: avail_rank.get(a, 0))
         providers_seen = list(dict.fromkeys(r["provider"] for r in provenance))
         np_info = next((r["nature_portfolio"] for r in provenance if r.get("nature_portfolio", {}).get("member")), best["nature_portfolio"])
+        best_snippet = best.get("search_snippet") or next((r.get("search_snippet") for r in provenance if r.get("search_snippet")), None)
         cand = {
             "provider": best["provider"],
             "providers": providers_seen,
@@ -1010,10 +1067,12 @@ def merge_and_cluster_candidates(provider_groups: list[tuple[str, list[dict]]]) 
             "nature_portfolio": np_info,
             "fulltext_availability": best_avail,
             "abstract": best.get("abstract"),
-            "abstract_returned": any(r.get("abstract_returned") for r in provenance),
+            "abstract_version_verified": best.get("abstract_version_verified", bool(best.get("abstract"))),
+            **({"search_snippet": best_snippet} if best_snippet else {}),
+            "abstract_returned": bool(best.get("abstract")),
             "source_snapshot_ref": best["source_snapshot_ref"],
             "records": [
-                {k: v for k, v in r.items() if k not in ("abstract",)}
+                {k: v for k, v in r.items() if k not in ("abstract", "search_snippet")}
                 for r in provenance
             ],
         }
@@ -1551,7 +1610,7 @@ def resolve_original_target(
             "title": cand.get("title"),
             "journal": cand.get("journal"),
             "pub_date": cand.get("publication_date"),
-            "abstract": cand.get("abstract"),
+            "abstract": cand.get("abstract") if cand.get("abstract_version_verified", True) else None,
             "published_doi": normalize_doi(cids.get("published_doi")),
             "raw_ident": None,
         }
@@ -1792,13 +1851,13 @@ def acquire_original(
             api_url = f"{BIORXIV_API_BASE}/{srv}/{preprint_doi}/na/json"
             try:
                 raw_api = download(api_url)
-                parsed = _parse_biorxiv_detail(raw_api, requested_version=pinned_preprint_ver)
+                parsed = _parse_biorxiv_detail(
+                    raw_api,
+                    requested_version=pinned_preprint_ver,
+                    expected_doi=preprint_doi,
+                    strict_doi=True,
+                )
                 if parsed:
-                    returned_doi = parsed.get("doi")
-                    if not returned_doi or returned_doi.casefold() != preprint_doi.casefold():
-                        raise ValueError(
-                            f"bioRxiv/medRxiv detail DOI mismatch: requested {preprint_doi!r}, received {returned_doi!r}"
-                        )
                     bx_meta = parsed
                     bx_url = api_url
                     metadata_verified = True
@@ -1828,7 +1887,9 @@ def acquire_original(
             )
         if bx_meta:
             title = bx_meta.get("title") or title
-            abstract = bx_meta.get("abstract") or abstract
+            # Always take abstract from the freshly selected same-version record; only retain candidate
+            # abstract if candidate was already version-verified for the exact same resolved version.
+            abstract = bx_meta.get("abstract") or (abstract if (pinned_preprint_ver and resolved_ver == pinned_preprint_ver) else None)
             pub_date = bx_meta.get("date") or pub_date
             published_doi = bx_meta.get("published_doi") or published_doi
         chosen_jats_url = bx_meta.get("jatsxml")

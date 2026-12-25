@@ -1212,6 +1212,146 @@ class Phase21BScholarlyAndSocialTests(unittest.TestCase):
             )
         self.assertIn("DOI mismatch", str(ctx_doi.exception))
 
+    def test_12_discover_replay_acquire_consistent_version_and_doi_isolation(self):
+        """Codex R03 #1 end-to-end regressions (discover -> snapshot replay -> acquire_original):
+        1) When Europe PMC has unversioned v1 summary and bioRxiv detail has [v1, v2] with distinct
+           abstracts (and also when v2 lacks an abstract), discover and offline snapshot replay MUST
+           project A@v2 consistently from v2 (never stamping EPMC v1 summary as v2's verified abstract),
+           including when bioRxiv detail subsequently returns empty collection during acquire_original.
+        2) When Europe PMC returns A without abstract and bioRxiv detail erroneously returns ONLY B
+           (with B's abstract and B's published_doi), discover and replay MUST reject B so A inherits
+           zero fields from B, and acquire_original fails closed on DOI mismatch.
+        """
+        doi_a = "10.64898/2026.08.15.710001"
+        doi_b = "10.64898/2026.08.15.719999"
+        pub_b = "10.1038/s41586-026-99999-9"
+
+        # Case 1A: EPMC gives old v1 abstract; detail gives both v1 and v2 with distinct abstracts
+        epmc_a_v1 = json.dumps({
+            "hitCount": 1,
+            "resultList": {"result": [{
+                "source": "PPR", "id": "PPR710001", "doi": doi_a,
+                "title": "Preprint A title v1", "journalTitle": "bioRxiv",
+                "firstPublicationDate": "2026-08-15", "abstractText": "SUMMARY_V1_OLD_UNVERSIONED",
+            }]},
+        }).encode("utf-8")
+        detail_a_v1_v2 = json.dumps({
+            "collection": [
+                {
+                    "doi": doi_a, "version": "1", "title": "Preprint A title v1",
+                    "date": "2026-08-15", "server": "biorxiv", "abstract": "SUMMARY_V1_DETAIL",
+                },
+                {
+                    "doi": doi_a, "version": "2", "title": "Preprint A title v2 revised",
+                    "date": "2026-08-25", "server": "biorxiv", "abstract": "SUMMARY_V2_REVISED",
+                },
+            ]
+        }).encode("utf-8")
+
+        def _dl_case1a(url, **kw):
+            if "europepmc" in url:
+                return epmc_a_v1
+            if "api.biorxiv.org" in url:
+                return detail_a_v1_v2
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        cands_live, snap_1a = us.discover(query="testA", providers=("biorxiv",), download=_dl_case1a)
+        cands_replay, _ = us.discover(
+            query="", action="replay", snapshot=snap_1a,
+            download=lambda url, **kw: (_ for _ in ()).throw(AssertionError(f"Replay must not hit network: {url}")),
+        )
+        for doc in (cands_live, cands_replay):
+            self.assertEqual(len(doc["candidates"]), 1)
+            c = doc["candidates"][0]
+            self.assertEqual(c["record_key"], f"biorxiv:{doi_a}@v2")
+            self.assertEqual(c["version"], "v2")
+            self.assertEqual(c["title"], "Preprint A title v2 revised")
+            self.assertEqual(c["abstract"], "SUMMARY_V2_REVISED")
+            self.assertTrue(c["abstract_version_verified"])
+            self.assertNotIn("SUMMARY_V1", c["abstract"])
+
+        # Subsequent acquire_original when detail API returns empty collection: degrades to article-record.md
+        # carrying SUMMARY_V2_REVISED + preprint_version:v2 (NEVER SUMMARY_V1!).
+        empty_detail = json.dumps({"collection": []}).encode("utf-8")
+        fn_1a, md_1a, desc_1a = us.acquire_original(
+            candidates_doc=cands_replay,
+            record_key=f"biorxiv:{doi_a}@v2",
+            download=lambda url, **kw: empty_detail if "api.biorxiv.org" in url else (_ for _ in ()).throw(AssertionError(url)),
+        )
+        self.assertEqual(fn_1a, "article-record.md")
+        self.assertIn(b"SUMMARY_V2_REVISED", md_1a)
+        self.assertNotIn(b"SUMMARY_V1", md_1a)
+        self.assertIn("preprint_version:v2", desc_1a["acquisition"])
+        self.assertIn("fulltext_status:ABSTRACT_ONLY", desc_1a["acquisition"])
+
+        # Case 1B: EPMC gives unversioned v1 abstract, bioRxiv v2 detail has NO abstract ->
+        # search_snippet keeps exploratory text, verified abstract is None, and fallback acquire_original
+        # produces honest METADATA_ONLY (NEVER stamps unversioned v1 text as v2 abstract!).
+        detail_a_v2_no_abs = json.dumps({
+            "collection": [{
+                "doi": doi_a, "version": "2", "title": "Preprint A title v2 no-abs",
+                "date": "2026-08-25", "server": "biorxiv", "abstract": "",
+            }]
+        }).encode("utf-8")
+        cands_1b, snap_1b = us.discover(
+            query="testA", providers=("biorxiv",),
+            download=lambda url, **kw: epmc_a_v1 if "europepmc" in url else detail_a_v2_no_abs,
+        )
+        cands_1b_rep, _ = us.discover(query="", action="replay", snapshot=snap_1b, download=lambda *a, **k: (_ for _ in ()).throw(AssertionError()))
+        for doc in (cands_1b, cands_1b_rep):
+            c = doc["candidates"][0]
+            self.assertEqual(c["version"], "v2")
+            self.assertIsNone(c["abstract"])
+            self.assertFalse(c["abstract_version_verified"])
+            self.assertEqual(c.get("search_snippet"), "SUMMARY_V1_OLD_UNVERSIONED")
+        fn_1b, md_1b, desc_1b = us.acquire_original(
+            candidates_doc=cands_1b_rep,
+            record_key=f"biorxiv:{doi_a}@v2",
+            download=lambda url, **kw: empty_detail if "api.biorxiv.org" in url else (_ for _ in ()).throw(AssertionError(url)),
+        )
+        self.assertEqual(fn_1b, "article-record.md")
+        self.assertNotIn(b"SUMMARY_V1_OLD_UNVERSIONED", md_1b)
+        self.assertIn("fulltext_status:METADATA_ONLY", desc_1b["acquisition"])
+        self.assertIn("preprint_version:v2", desc_1b["acquisition"])
+
+        # Case 2: EPMC returns A with NO abstract; bioRxiv detail returns ONLY B (with B's abstract & published_doi) ->
+        # A MUST inherit ZERO fields from B in both discover and replay, and acquire_original rejects B with DOI mismatch!
+        epmc_a_no_abs = json.dumps({
+            "hitCount": 1,
+            "resultList": {"result": [{
+                "source": "PPR", "id": "PPR710001", "doi": doi_a,
+                "title": "Preprint A clean title", "journalTitle": "bioRxiv",
+                "firstPublicationDate": "2026-08-15",
+            }]},
+        }).encode("utf-8")
+        detail_only_b = json.dumps({
+            "collection": [{
+                "doi": doi_b, "version": "3", "title": "Wrong Article B",
+                "date": "2026-08-28", "server": "biorxiv",
+                "abstract": "SECRET_ABSTRACT_OF_B", "published": pub_b,
+            }]
+        }).encode("utf-8")
+        cands_2, snap_2 = us.discover(
+            query="testA", providers=("biorxiv",),
+            download=lambda url, **kw: epmc_a_no_abs if "europepmc" in url else detail_only_b,
+        )
+        cands_2_rep, _ = us.discover(query="", action="replay", snapshot=snap_2, download=lambda *a, **k: (_ for _ in ()).throw(AssertionError()))
+        for doc in (cands_2, cands_2_rep):
+            self.assertEqual(len(doc["candidates"]), 1)
+            c = doc["candidates"][0]
+            self.assertEqual(c["canonical_ids"]["doi"], doi_a)
+            self.assertIsNone(c["version"])
+            self.assertIsNone(c["abstract"])
+            self.assertNotIn("published_doi", c["canonical_ids"])
+            self.assertEqual(c["title"], "Preprint A clean title")
+        with self.assertRaises(ValueError) as ctx_b:
+            us.acquire_original(
+                candidates_doc=cands_2_rep,
+                record_key=cands_2_rep["candidates"][0]["record_key"],
+                download=lambda url, **kw: detail_only_b if "api.biorxiv.org" in url else (_ for _ in ()).throw(AssertionError(url)),
+            )
+        self.assertIn("DOI mismatch", str(ctx_b.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

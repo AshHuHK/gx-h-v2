@@ -1110,13 +1110,30 @@ class Roots:
     _supports_settle_wait = True
 
     def _claim(self, task_id, *, wait_for_settle=False):
-        decision = self._claim_once(task_id, wait_for_settle=wait_for_settle)
+        if wait_for_settle and not self.conn.in_transaction:
+            # P22-3: settle any ready metering reservations BEFORE checking optional pre-claim yield,
+            # and raise HoldActive strictly OUTSIDE any DB transaction (holding no lease, attempt, or slot).
+            from . import metering
+            metering.maintain(self.conn, self.run_id)
+            task = self.conn.execute(
+                "SELECT * FROM tasks WHERE task_id=? AND run_id=?",
+                (task_id, self.run_id),
+            ).fetchone()
+            if task and task["status"] == "READY" and records.dependencies_satisfied(self.conn, task_id)[0]:
+                seat = seat_routing.seat_for_task(self.conn, self.run, task)
+                settling_tid = self._predecessor_thread_settling(task, seat)
+                if settling_tid is not None:
+                    raise HoldActive(
+                        "waiting for predecessor thread to settle before same-thread resume",
+                        details={"reason": "lead_resume_settling", "thread_id": settling_tid, "task_id": task_id},
+                    )
+        decision = self._claim_once(task_id, wait_for_settle=False)
         if not isinstance(decision, DispatchPreparation):
             return decision
         if self.conn.in_transaction:
             raise RuntimeError("finish the GX writer before preparing a scientific assignment")
         prepared = decision.prepare()
-        return self._claim_once(task_id, preparation=(decision.basis, prepared), wait_for_settle=wait_for_settle)
+        return self._claim_once(task_id, preparation=(decision.basis, prepared), wait_for_settle=False)
 
     def _claim_once(self, task_id, *, preparation=None, wait_for_settle=False):
         with store.transaction(self.conn):
@@ -1424,7 +1441,10 @@ class Roots:
         }
 
     def _predecessor_thread_settling(self, task, seat):
-        """Return predecessor thread_id if this scope's latest same-pool GX_ACCEPTED turn is still actively finishing."""
+        """Return predecessor thread_id ONLY when an identical-menu clean GX_ACCEPTED predecessor is
+        briefly (<15s from original recorded_at) awaiting its single final settlement/HELD release
+        AND yielding will not starve competing READY tasks on the last available slot.
+        """
         if self.terminal_products is None:
             return None
         if not self.mode.decision_task(task) or not harness_policy.active(self.conn, self.run_id):
@@ -1451,7 +1471,7 @@ class Roots:
             ).fetchone()
             if hrow and hrow["last_thread_id"]:
                 rrow = self.conn.execute(
-                    f"SELECT r.thread_id, r.wait_job_id, {pool_sel} "
+                    f"SELECT r.thread_id, r.wait_job_id, r.lease_id, r.tool_names_json, r.state, {pool_sel} "
                     "FROM p0_roots r WHERE r.run_id=? AND r.thread_id=? AND r.task_id<>? AND r.state<>'archived_main'",
                     (self.run_id, hrow["last_thread_id"], task["task_id"]),
                 ).fetchone()
@@ -1462,31 +1482,96 @@ class Roots:
                 gv_clause = " AND d.goal_version=?"
                 params.append(int(brief_obj["goal_version"]))
             rrow = self.conn.execute(
-                f"SELECT r.thread_id, r.wait_job_id, {pool_sel} "
+                f"SELECT r.thread_id, r.wait_job_id, r.lease_id, r.tool_names_json, r.state, {pool_sel} "
                 "FROM p0_roots r JOIN v6_decision_tasks d ON d.run_id=r.run_id AND d.task_id=r.task_id "
                 f"WHERE r.run_id=? AND d.scope=? AND r.task_id<>? AND r.thread_id IS NOT NULL "
                 f"AND r.state<>'archived_main'{gv_clause} "
                 "ORDER BY r.rowid DESC LIMIT 1",
                 params,
             ).fetchone()
-        if rrow is None or not rrow["thread_id"] or rrow["wait_job_id"]:
+        if rrow is None or not rrow["thread_id"] or rrow["wait_job_id"] or rrow["state"] == "archived_main":
             return None
         tid = rrow["thread_id"]
         if expected_pool and rrow["pool_id"] and rrow["pool_id"] != expected_pool:
             return None
+        # Never wait if predecessor still holds a live lease or has a 'sending' delivery.
+        if rrow["lease_id"]:
+            live_lease = self.conn.execute(
+                "SELECT 1 FROM leases l JOIN tasks t ON t.task_id=l.task_id "
+                "WHERE l.lease_id=? AND l.released_at IS NULL AND t.status IN ('CLAIMED','RUNNING') AND t.task_id<>?",
+                (rrow["lease_id"], task["task_id"]),
+            ).fetchone()
+            if live_lease is not None:
+                return None
+        if self.conn.execute(
+            "SELECT 1 FROM p0_root_deliveries WHERE thread_id=? AND state='sending' LIMIT 1",
+            (tid,),
+        ).fetchone():
+            return None
+        # Identical dynamic tool menu check (exact parity with _rebind_for_lead / _rebind_for_module):
+        # never waste time waiting when a legitimate tool-menu upgrade requires a fresh thread!
+        orig_tool_names = json.loads(rrow["tool_names_json"] or "[]")
+        new_tool_names = [
+            tool["name"]
+            for tool in v6_native.tool_specs(WORKER_TOOLS, brief_obj, conn=self.conn, run_id=self.run_id)
+        ]
+        if scope == "run":
+            optional_dynamic = {"gx_delegate_branch"}
+            if (set(new_tool_names) - set(orig_tool_names) - optional_dynamic) or (set(orig_tool_names) - set(new_tool_names)):
+                return None
+        else:
+            if orig_tool_names and set(new_tool_names) != set(orig_tool_names):
+                return None
+        # Clean GX_ACCEPTED terminal within fixed 15.0s cap strictly from original recorded_at (never extended).
         term = self.conn.execute("SELECT * FROM p0_root_terminals WHERE thread_id=?", (tid,)).fetchone()
         if term is None or term["reason"] != "GX_ACCEPTED":
             return None
         age = clock.age_seconds(term["recorded_at"]) if term["recorded_at"] else 999.0
         if age < 0 or age >= 15.0:
             return None
+        # Narrow single-settlement eligibility: active same turn, pending terminal product,
+        # single HELD reservation (never >1), or missing terminal_status on that exact turn.
         key = (tid, term["turn_id"])
         active_same_turn = self.active_turns.get(tid) == term["turn_id"]
         product_pending = key in self.terminal_products.due or key in self.terminal_products.fresh
-        if not active_same_turn and not product_pending:
+        held_count = int(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM p0_root_deliveries d JOIN budget_reservations r USING(reservation_ref) "
+                "WHERE d.thread_id=? AND r.status='HELD'",
+                (tid,),
+            ).fetchone()[0]
+        )
+        if held_count > 1:
+            return None
+        usage_row = self.conn.execute(
+            "SELECT terminal_status FROM p0_root_turn_usage WHERE thread_id=? AND turn_id=?",
+            (tid, term["turn_id"]),
+        ).fetchone()
+        awaiting_terminal_status = usage_row is None or not usage_row["terminal_status"]
+        if not (active_same_turn or product_pending or held_count == 1 or awaiting_terminal_status):
             return None
         ok_term, prev_term = module_hierarchy._resumable_terminal_state(self.conn, tid)
         if ok_term and not active_same_turn and (prev_term is None or prev_term.get("goal_checked_at")):
+            return None
+        # Last-slot anti-starvation guard against scheduling/dispatch.py READY pool headroom:
+        # forfeit optional yield immediately if only <=1 slot remains while competing READY tasks exist!
+        try:
+            from .team_admission import peek_claim_capacity
+            capacity, unavailable = peek_claim_capacity(self.conn, self.run_id, task["task_id"])
+            snap = snapshot.load(self.conn, self.run_id, now=clock.now_iso())
+            admit = scheduler.admit_claim(snap, task["task_id"], root_capacity=capacity, unavailable=unavailable)
+            if not admit.admitted:
+                return None
+            other_ready = any(
+                t.task_id != task["task_id"]
+                and t.status == "READY"
+                and t.task_id not in unavailable
+                and records.dependencies_satisfied(self.conn, t.task_id)[0]
+                for t in snap.tasks
+            )
+            if admit.capacity.slots <= 1 and other_ready:
+                return None
+        except Exception:
             return None
         return tid
 

@@ -274,6 +274,46 @@ def require_capacity(conn, binding):
     return bounds
 
 
+def peek_claim_capacity(conn, run_id, task_id):
+    """Read-only snapshot of `(root_capacity, unavailable)` for pre-claim anti-starvation checks outside a tx."""
+    run = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    inputs = store.loads(run, "inputs_json", {}).get("inputs", {}) if run else {}
+    from . import workspace
+    limit = inputs.get("p0_spec", {}).get("max_parallel_roots", config.limits()["run_budget"]["max_parallel_workers"])
+    workspace_limit = workspace.max_parallel_roots(conn)
+    team = conn.execute(
+        "SELECT g.* FROM p0_task_teams a JOIN p0_teams g USING(run_id,team_id) WHERE a.run_id=? AND a.task_id=?",
+        (run_id, task_id),
+    ).fetchone()
+    if team and team["status"] == "paused":
+        return (0, 0), frozenset()
+    occupied = _occupancy(conn, None)
+    run_roots = [r for r in occupied if r["run_id"] == run_id]
+    eff_limit = min(limit, max(0, workspace_limit - (len(occupied) - len(run_roots))))
+    if team:
+        team_occ = sum(1 for r in run_roots if r["team_id"] == team["team_id"])
+        eff_limit = min(eff_limit, max(0, team["max_parallel_roots"] - team_occ + len(run_roots)))
+    used = Counter(row["team_id"] for row in occupied if row["run_id"] == run_id)
+    blocked = [
+        t["team_id"]
+        for t in conn.execute("SELECT team_id,status,max_parallel_roots FROM p0_teams WHERE run_id=?", (run_id,))
+        if t["status"] == "paused" or used[t["team_id"]] >= t["max_parallel_roots"]
+    ]
+    unavailable = (
+        frozenset(
+            row[0]
+            for row in conn.execute(
+                "SELECT a.task_id FROM p0_task_teams a JOIN tasks t USING(task_id) WHERE a.run_id=? AND t.status='READY' "
+                "AND a.team_id IN (SELECT value FROM json_each(?))",
+                (run_id, ids.canonical_json(blocked)),
+            )
+        )
+        if blocked
+        else frozenset()
+    )
+    return (eff_limit, len(run_roots)), unavailable
+
+
 def claim_capacity(conn, run_id, task_id):
     """An overdue task can keep a slot only if its team could actually claim it."""
     bounds, occupied = _capacity(conn, {"run_id":run_id, "task_id":task_id})

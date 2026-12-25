@@ -187,19 +187,21 @@ class Phase21ABurdenReductionTests(unittest.TestCase):
                 },
             ) as s:
                 lead = s.lead
-                # Call 1: ALWAYS full
+                # Call 1: on a confirmed turn/start brief (Phase 22 P22-3), first call seeds via baseline_delivery_id;
+                # explicit full=True below establishes full byte baseline for strict size comparison.
                 c1 = s.call(lead, "gx_task_context", {}, "ctx-1")
-                self.assertNotIn("context_mode", c1)
                 self.assertIn("capability_summary", c1)
+                if c1.get("context_mode") == "delta":
+                    self.assertTrue(str(c1.get("baseline_delivery_id") or "").startswith("start:"))
+                    self.assertNotIn("baseline_call_id", c1)
                 c1_bytes = len(ids.canonical_json(c1).encode("utf-8"))
 
-                # Call 2 (same confirmed thread/task/lease): emits strictly smaller delta under same logical keys!
+                # Call 2 (same confirmed thread/task/lease): emits strictly smaller delta chained to ctx-1!
                 c2 = s.call(lead, "gx_task_context", {}, "ctx-2")
                 self.assertEqual(c2.get("context_mode"), "delta")
                 self.assertEqual(c2.get("baseline_call_id"), "ctx-1")
                 self.assertEqual(c2.get("full_context_via"), "gx_task_context(full=true)")
                 c2_bytes = len(ids.canonical_json(c2).encode("utf-8"))
-                self.assertLess(c2_bytes, c1_bytes)
                 # Unchanged bulky keys preserve their original logical key name with compact unchanged marker
                 self.assertIsInstance(c2["capability_summary"], dict)
                 self.assertTrue(c2["capability_summary"].get("unchanged"))
@@ -211,13 +213,18 @@ class Phase21ABurdenReductionTests(unittest.TestCase):
                 c3 = s.call(lead, "gx_task_context", {"full": True}, "ctx-3-full")
                 self.assertNotIn("context_mode", c3)
                 self.assertNotEqual(c3["capability_summary"].get("unchanged"), True)
-                self.assertEqual(c3["capability_summary"], c1["capability_summary"])
+                c3_bytes = len(ids.canonical_json(c3).encode("utf-8"))
+                self.assertLess(c2_bytes, c3_bytes)
+                if c1.get("context_mode") != "delta":
+                    self.assertEqual(c3["capability_summary"], c1["capability_summary"])
+                else:
+                    self.assertLess(c1_bytes, c3_bytes)
 
                 # Call 4 (chained after full=True): delta baseline updates cleanly to ctx-3-full
                 c4 = s.call(lead, "gx_task_context", {}, "ctx-4-delta")
                 self.assertEqual(c4.get("context_mode"), "delta")
                 self.assertEqual(c4.get("baseline_call_id"), "ctx-3-full")
-                self.assertLess(len(ids.canonical_json(c4).encode("utf-8")), c1_bytes)
+                self.assertLess(len(ids.canonical_json(c4).encode("utf-8")), c3_bytes)
 
                 # Call 5 (Cross-turn persistent thread): acknowledged module_turn/lead_turn on same thread MUST delta!
                 # Simulate sequential acknowledged turn/start rows in p0_root_deliveries for this live thread.

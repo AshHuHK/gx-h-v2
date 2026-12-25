@@ -2219,7 +2219,7 @@ def _recover_brief_text_for_sha(conn, run_id, thread_id, expected_sha256):
     return None
 
 
-def _delivery_anchors_for_thread(conn, run_id, thread_id, *, need_values: bool = False):
+def _delivery_anchors_for_thread(conn, run_id, thread_id, *, need_values: bool = False, min_event_id: int = 0):
     """Build verified `baseline_delivery_id -> {hashes, values?, scope, module_instance_id}` map for a thread."""
     anchors = {}
     rows = conn.execute(
@@ -2233,12 +2233,24 @@ def _delivery_anchors_for_thread(conn, run_id, thread_id, *, need_values: bool =
         ev_id = drow["event_id"]
         sha = drow["text_sha256"]
         tel_row = conn.execute(
-            """SELECT payload_json FROM events
+            """SELECT event_id, payload_json FROM events
                WHERE run_id=? AND kind='gx.native_input.delivery_telemetry'
                  AND subject_kind='native_input' AND subject_id=?
                ORDER BY event_id DESC LIMIT 1""",
             (run_id, ev_id),
         ).fetchone()
+        if min_event_id > 0:
+            if tel_row is None or int(tel_row["event_id"]) <= int(min_event_id):
+                continue
+            asg_row = conn.execute(
+                """SELECT event_id FROM events
+                   WHERE run_id=? AND kind='gx.native_input.assigned'
+                     AND subject_kind='native_input' AND subject_id=?
+                   ORDER BY event_id DESC LIMIT 1""",
+                (run_id, ev_id),
+            ).fetchone()
+            if asg_row is None or int(asg_row["event_id"]) <= int(min_event_id):
+                continue
         tel = json.loads(tel_row["payload_json"]) if tel_row is not None else None
         text = _recover_brief_text_for_sha(conn, run_id, thread_id, sha)
         if text is not None:
@@ -2271,6 +2283,99 @@ def _delivery_anchors_for_thread(conn, run_id, thread_id, *, need_values: bool =
                 "module_instance_id": mid,
             }
     return anchors
+
+
+_NON_SEED_DELIVERY_PREFIXES = ("resume:", "wake:", "human:", "steer:", "transport:", "correction:")
+
+
+def _verified_turn_start_brief_anchor(conn, row, turn_id, cur_scope, cur_mod_id, *, min_event_id: int = 0):
+    """Return `(event_id, key_hashes)` ONLY for this turn's unique confirmed `turn/start` brief delivery.
+
+    Strict P22-3 safety invariants:
+    - NEVER seeds from `turn/steer` (direct or race-downgraded), `resume:`, `wake:`, `human:`, or `sending`.
+    - Requires BOTH `gx.native_input.assigned` (`is_brief_delivery=True`) AND `gx.native_input.delivery_telemetry`
+      (`status='confirmed'`, `delivered_via='turn_start'`, `is_brief_delivery=True`) strictly AFTER `min_event_id`
+      (catching `last_call_rowid == 0` pre-first-call compaction and mid-delivery compaction!).
+    - Matches `(run_id, thread_id, turn_id, task_id, attempt, scope, module_instance_id)` and exact UTF-8
+      SHA-256 of `PREFIX + brief_json`.
+    - Truncated/paginated `full_brief_ref` placeholder fields (`[]`) naturally hash to `sha256([])` and will
+      NEVER match populated `full_out` fields, so populated fields are always emitted FULL.
+    """
+    run_id = row["run_id"]
+    thread_id = row["thread_id"]
+    task_id = row["task_id"]
+    attempt = row["attempt"]
+    if not (run_id and thread_id and turn_id and task_id):
+        return None
+    drows = conn.execute(
+        """SELECT event_id, text_sha256, state, method
+           FROM p0_root_deliveries
+           WHERE run_id=? AND thread_id=? AND turn_id=? AND state='acknowledged' AND method='turn/start'
+           ORDER BY rowid ASC""",
+        (run_id, thread_id, turn_id),
+    ).fetchall()
+    if len(drows) != 1:
+        return None
+    drow = drows[0]
+    ev_id = str(drow["event_id"] or "")
+    sha = str(drow["text_sha256"] or "")
+    if not ev_id or not sha or ev_id.startswith(_NON_SEED_DELIVERY_PREFIXES):
+        return None
+    asg_row = conn.execute(
+        """SELECT event_id, payload_json FROM events
+           WHERE run_id=? AND kind='gx.native_input.assigned'
+             AND subject_kind='native_input' AND subject_id=?
+           ORDER BY event_id DESC LIMIT 1""",
+        (run_id, ev_id),
+    ).fetchone()
+    tel_row = conn.execute(
+        """SELECT event_id, payload_json FROM events
+           WHERE run_id=? AND kind='gx.native_input.delivery_telemetry'
+             AND subject_kind='native_input' AND subject_id=?
+           ORDER BY event_id DESC LIMIT 1""",
+        (run_id, ev_id),
+    ).fetchone()
+    if asg_row is None or tel_row is None:
+        return None
+    if int(asg_row["event_id"]) <= int(min_event_id) or int(tel_row["event_id"]) <= int(min_event_id):
+        return None
+    try:
+        asg = json.loads(asg_row["payload_json"] or "{}")
+        tel = json.loads(tel_row["payload_json"] or "{}")
+    except Exception:
+        return None
+    if not (
+        isinstance(asg, dict)
+        and isinstance(tel, dict)
+        and asg.get("is_brief_delivery") is True
+        and tel.get("is_brief_delivery") is True
+        and tel.get("status") == "confirmed"
+        and tel.get("delivered_via") == "turn_start"
+        and asg.get("task_id") == task_id
+        and tel.get("task_id") == task_id
+        and int(asg.get("attempt") or 0) == int(attempt)
+        and int(tel.get("attempt") or 0) == int(attempt)
+        and asg.get("thread_id") == thread_id
+        and tel.get("thread_id") == thread_id
+        and tel.get("turn_id") == turn_id
+        and asg.get("text_sha256") == sha
+        and tel.get("text_sha256") == sha
+        and asg.get("scope") == cur_scope
+        and tel.get("scope") == cur_scope
+    ):
+        return None
+    text = _recover_brief_text_for_sha(conn, run_id, thread_id, sha)
+    if text is None:
+        return None
+    try:
+        doc = json.loads(text[len(PREFIX):])
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    if doc.get("scope") != cur_scope or doc.get("module_instance_id") != cur_mod_id:
+        return None
+    return ev_id, {k: _canonical_sha256(v) for k, v in doc.items()}
 
 
 def reconstruct_context_packet(conn, run_id, thread_id, call_id):
@@ -2311,36 +2416,40 @@ _COMPACTION_EVENT_KINDS = (
 
 
 def _confirmed_context_lineage(conn, run_id, thread_id, turn_id):
-    """Return (valid_turns, min_call_rowid) confirmed post-compaction on this live thread.
+    """Return `(valid_turns, min_call_rowid, min_event_id)` confirmed post-compaction on this live thread.
 
     If ANY native compaction or rollback occurred on this thread:
-    - When an exact integer last_call_rowid is recorded on the latest compaction/revert event,
-      ALL calls at or before that rowid (including pre-compaction resume: ancestors) are cut off;
-      only post-compaction calls in the current generation may establish a new delta baseline.
-    - When compaction/revert occurred without an exact cutoff rowid, returns (set(), None) so
-      project_context_delta fails safe to full_out immediately (never omits across compaction!).
+    - `min_event_id` is always the monotonic integer `events.event_id` of the latest compaction/revert
+      event (catching BOTH `last_call_rowid == 0` pre-first-call compaction and mid-delivery compaction!).
+    - When an exact integer `last_call_rowid` is recorded on the latest compaction/revert event,
+      ALL calls at or before that rowid (including pre-compaction `resume:` ancestors) are cut off;
+      only post-compaction calls/deliveries in the current generation may establish a delta baseline.
+    - When compaction/revert occurred without an exact cutoff rowid, returns `(set(), None, None)` so
+      `project_context_delta` fails safe to `full_out` immediately (never omits across compaction!).
     """
     from . import v62_sources
     # Check compaction/revert FIRST so pre-compaction resume: ancestors can NEVER slip through!
     min_call_rowid = 0
+    min_event_id = 0
     try:
         comp_row = conn.execute(
-            """SELECT payload_json FROM events
+            """SELECT event_id, payload_json FROM events
                WHERE run_id=? AND (actor=? OR subject_id=?) AND kind IN ('thread.compacted', 'thread.rolled_back', 'thread.reverted', 'p0.thread.compacted', 'p0.thread.reverted')
                ORDER BY event_id DESC LIMIT 1""",
             (run_id, thread_id, thread_id),
         ).fetchone()
     except Exception:
-        return set(), None
+        return set(), None, None
     if comp_row is not None:
+        min_event_id = int(comp_row["event_id"])
         try:
-            payload = json.loads(comp_row[0] or "{}")
+            payload = json.loads(comp_row["payload_json"] or "{}")
         except Exception:
             payload = {}
         cutoff = payload.get("last_call_rowid") if isinstance(payload, dict) else None
         if type(cutoff) is not int or cutoff < 0:
             # Unknown compaction cutoff -> fail safe to full immediately!
-            return set(), None
+            return set(), None, None
         min_call_rowid = cutoff
 
     valid = set(v62_sources.receipt_turns(conn, run_id, thread_id, turn_id)) | {turn_id}
@@ -2353,31 +2462,33 @@ def _confirmed_context_lineage(conn, run_id, thread_id, turn_id):
             (run_id, thread_id),
         ).fetchall()
     except Exception:
-        return valid, min_call_rowid
+        return valid, min_call_rowid, min_event_id
     cur_idx = None
     for idx, drow in enumerate(rows):
         if drow["turn_id"] == turn_id and drow["state"] == "acknowledged":
             cur_idx = idx
             break
     if cur_idx is None:
-        return valid, min_call_rowid
+        return valid, min_call_rowid, min_event_id
     seq_prefixes = ("start:", "lead_turn:", "module_turn:", "guidance:", "resume:")
     for drow in rows[: cur_idx + 1]:
         ev_id = str(drow["event_id"] or "")
         if drow["state"] == "acknowledged" and drow["turn_id"] and ev_id.startswith(seq_prefixes):
             valid.add(drow["turn_id"])
-    return valid, min_call_rowid
+    return valid, min_call_rowid, min_event_id
 
 
 def project_context_delta(conn, row, turn_id, full_out, *, force_full=False):
     """Return a baseline-confirmed top-level key delta when strictly smaller and safe; else full_out.
 
     Safety invariants:
-    - Never activates on force_full=True, first call on a thread/scope, topic_page views, or non-harness scopes.
-    - Cuts off ALL pre-compaction/pre-revert baselines (including resume: ancestors); when compaction
-      generation cannot be verified, fails safe to full_out immediately.
-    - Reconstructs prior key hashes ONLY across acknowledged turn lineage on the exact same
-      (run_id, thread_id, scope, module_instance_id); any ambiguity immediately falls back to full_out.
+    - Never activates on force_full=True, topic_page views, or non-harness scopes.
+    - Cuts off ALL pre-compaction/pre-revert baselines via BOTH `min_call_rowid` and monotonic
+      `events.event_id > min_event_id` (catching `last_call_rowid == 0` and mid-delivery compaction!).
+    - Reconstructs prior key hashes across acknowledged post-compaction `gx_task_context` calls on
+      `(run_id, thread_id, scope, module_instance_id)`; when no valid prior call exists yet, seeds
+      ONLY from the current turn's unique confirmed `turn/start` brief (`baseline_delivery_id`, NEVER
+      `turn/steer`, `resume:`, `wake:`, `human:`, or `sending`).
     - Keeps exact original top-level key names (replacing unchanged bulky keys with compact
       {'unchanged': True, 'sha256': <16-hex>} only when strictly smaller).
     - Emits delta ONLY when canonical UTF-8 byte length is strictly smaller than full_out.
@@ -2393,12 +2504,12 @@ def project_context_delta(conn, row, turn_id, full_out, *, force_full=False):
     cur_mod_id = full_out.get("module_instance_id")
     # Confirmed native context generation: current turn plus acknowledged continuous post-compaction turns.
     try:
-        valid_turns, min_call_rowid = _confirmed_context_lineage(conn, run_id, tid, turn_id)
+        valid_turns, min_call_rowid, min_event_id = _confirmed_context_lineage(conn, run_id, tid, turn_id)
     except Exception:
         return full_out
-    if not valid_turns or min_call_rowid is None:
+    if not valid_turns or min_call_rowid is None or min_event_id is None:
         return full_out
-    anchors = _delivery_anchors_for_thread(conn, run_id, tid, need_values=False)
+    anchors = _delivery_anchors_for_thread(conn, run_id, tid, need_values=False, min_event_id=min_event_id)
     replay = replay_context_delta_chain(
         conn,
         run_id,
@@ -2412,13 +2523,25 @@ def project_context_delta(conn, row, turn_id, full_out, *, force_full=False):
     )
     baseline_hashes = replay["final_hashes"]
     last_call_id = replay["last_call_id"]
+    baseline_delivery_id = None
     if not baseline_hashes or last_call_id is None:
-        return full_out
+        # First-call turn/start-only seeding (never steer/resume/wake/human/sending)
+        seeded = _verified_turn_start_brief_anchor(
+            conn, row, turn_id, cur_scope, cur_mod_id, min_event_id=min_event_id,
+        )
+        if seeded is None:
+            return full_out
+        baseline_delivery_id, baseline_hashes = seeded
+        last_call_id = None
 
     full_bytes = len(ids.canonical_json(full_out).encode("utf-8"))
     delta = {
         "context_mode": "delta",
-        "baseline_call_id": last_call_id,
+        **(
+            {"baseline_call_id": last_call_id}
+            if last_call_id is not None
+            else {"baseline_delivery_id": baseline_delivery_id}
+        ),
         "full_context_via": "gx_task_context(full=true)",
     }
     omitted_any = False

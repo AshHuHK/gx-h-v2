@@ -1284,11 +1284,48 @@ def report_read_guide(bundle, *, read_v2=True, allow_compact_endpoints=True):
     return guide
 
 
-def _index_entry(bundle, ref, *, read_v2=True):
+def compact_report_handoff(bundle, *, authorized_refs=None, max_refs=8):
+    """Shared authorized compact handoff projection for both v62_reports and v62_lead.deliver().
+
+    Projects ONLY:
+    - `artifact_refs` (author-explicit `bundle["artifact_refs"]` ∩ provenance-verified `bundle["sources"]`
+      ∩ reader's `authorized_refs`), bounded to `max_refs`, plus `artifact_refs_omitted` when truncated;
+    - `gaps_count` (reusing exact v62_reports.py:956 count semantics) when non-zero;
+    - `next_steps_count` when non-zero.
+    Zero unverified prose, zero unauthorized ref expansion.
+    """
+    if not isinstance(bundle, dict):
+        return {}
+    verified_sources = {
+        s["artifact_ref"]
+        for s in (bundle.get("sources") or ())
+        if isinstance(s, dict) and isinstance(s.get("artifact_ref"), str) and s["artifact_ref"]
+    }
+    allowed = verified_sources if authorized_refs is None else (verified_sources & set(authorized_refs))
+    raw_refs = [r for r in (bundle.get("artifact_refs") or ()) if isinstance(r, str) and r]
+    kept = list(dict.fromkeys(r for r in raw_refs if r in allowed))
+    out = {}
+    if kept:
+        out["artifact_refs"] = kept[:max_refs]
+        if len(kept) > max_refs:
+            out["artifact_refs_omitted"] = len(kept) - max_refs
+    gaps_count = sum(1 for g in (bundle.get("gaps") or ()) if isinstance(g, str) and g.strip())
+    if gaps_count:
+        out["gaps_count"] = gaps_count
+    next_steps_count = sum(1 for n in (bundle.get("next_steps") or ()) if isinstance(n, str) and n.strip())
+    if next_steps_count:
+        out["next_steps_count"] = next_steps_count
+    return out
+
+
+def _index_entry(bundle, ref, *, read_v2=True, authorized_refs=None):
     # All released counterevidence and its original citation links remain discoverable by
     # the Lead, even when the native packet cannot fit one summary per report.
     from . import research_handoff
     entry = {**_base(bundle, ref)}
+    handoff = compact_report_handoff(bundle, authorized_refs=authorized_refs)
+    for k, v in handoff.items():
+        entry[k] = v
     if (authored := research_handoff.message_preview(bundle)) is not None:
         entry["researcher_message"] = authored
     if authored is not None or "commission" in bundle:
@@ -1319,12 +1356,38 @@ def _compact(index):
     return entry
 
 
+def _fit_compact_handoff(target, index, fits_fn):
+    """Attach authorized compact artifact_refs (+ omitted count) and gaps/next_steps counts within budget."""
+    for count_key in ("gaps_count", "next_steps_count"):
+        if count_key in index and count_key not in target:
+            target[count_key] = index[count_key]
+            if not fits_fn():
+                del target[count_key]
+    if index.get("artifact_refs") and "artifact_refs" not in target:
+        all_refs = list(index["artifact_refs"])
+        base_omitted = int(index.get("artifact_refs_omitted") or 0)
+        for k in range(len(all_refs), 0, -1):
+            target["artifact_refs"] = all_refs[:k]
+            omitted = base_omitted + (len(all_refs) - k)
+            if omitted:
+                target["artifact_refs_omitted"] = omitted
+            else:
+                target.pop("artifact_refs_omitted", None)
+            if fits_fn():
+                return
+        target.pop("artifact_refs", None)
+        target.pop("artifact_refs_omitted", None)
+
+
 def _preview(bundle, index, limit):
     base = _base(bundle, index["report_ref"])
     narrative_fields = ("findings", "next_steps", "artifact_refs") if "gaps_attribution" in bundle else (
         "findings", "gaps", "next_steps", "artifact_refs")
     full = {**base, **{k: bundle[k] for k in narrative_fields},
             "truncated": False}
+    for k in ("gaps_count", "next_steps_count"):
+        if k in index:
+            full[k] = index[k]
     from . import v623_endpoints as endpoints
     from . import evidence_statistics
     if stats := evidence_statistics.project(bundle, index["report_ref"]):
@@ -1370,6 +1433,8 @@ def _preview(bundle, index, limit):
         room = limit - _size(preview) + _size(counter)
         if not _fit_string(counter, "text", text, room):
             return None
+    # Priority: counterevidence/verified endpoints -> compact artifact_refs + gaps_count -> partial/proofs -> researcher_message/read_guide -> prose
+    _fit_compact_handoff(preview, index, lambda: _size(preview) <= limit)
     if "partial_handoff" in index:
         preview["partial_handoff"] = index["partial_handoff"]
         if _size(preview) > limit:
@@ -2320,12 +2385,13 @@ def report_views(conn, run_id, *, per_report_bytes=4096, total_bytes=16384, thro
                             store.loads(module, "snapshot_json"), for_projection=True)
         except StaleRevision:
             bundle["applicability"] = "historical_revalidation_required"
-        index = _index_entry(bundle, ref, read_v2=read_v2)
+        released_refs = {s["artifact_ref"] for s in bundle["sources"]}
+        auth_for_report = (set(lead_refs) | released_refs) if lead_refs else None
+        index = _index_entry(bundle, ref, read_v2=read_v2, authorized_refs=auth_for_report)
         if "partial_handoff" in bundle:
             # The Lead authored the commission. Its wording belongs on this scope's packet only.
             index["partial_handoff"] = {**bundle["partial_handoff"], "expected_delivery": _excerpt(module["expected_delivery"]),
                                        "next_step": bundle["next_steps"][0]}
-            released_refs = {s["artifact_ref"] for s in bundle["sources"]}
             index["partial_handoff"].update(scoped_partial_progress(conn, bundle, set(lead_refs) | released_refs,
                 lead_event=store.loads(row, "receipt_json")["event_id"]))
             originals = [ref for ref in store.loads(module, "grant_json")["input_refs"]

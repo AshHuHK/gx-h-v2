@@ -166,16 +166,17 @@ def attach_pinned_handoff_header(conn, brief, cursor=None, *, hypothesis_section
 
 def attach_reports(conn, brief, cursor, policy):
     from . import v62_reports
+    released = v62_reports.released_evidence_refs(conn, brief["run_id"], through_cursor=cursor)
+    same_cursor_refs = set(brief["evidence_refs"]) | set(released)
     reports, report_index = v62_reports.report_views(conn, brief["run_id"], through_cursor=cursor,
                                                      per_report_bytes=policy["report_bytes"], total_bytes=policy["brief_bytes"],
-                                                     lead_refs=set(brief["evidence_refs"]))
+                                                     lead_refs=same_cursor_refs)
     brief["module_reports"] = reports
     if report_index:
         brief["module_report_index"] = report_index
     short_answers = v62_reports.consultation_short_answers(conn, brief["run_id"], through_cursor=cursor)
     if short_answers:
         brief["consultation_answers"] = short_answers
-    released = v62_reports.released_evidence_refs(conn, brief["run_id"], through_cursor=cursor)
     brief["evidence_refs"] = list(dict.fromkeys([*brief["evidence_refs"], *released]))
     escalations = v62_reports.subagent_rejection_escalations(conn, brief["run_id"])
     if escalations:
@@ -425,12 +426,27 @@ def _trim_continuity_context(packet, room):
             return
 
     # 3. Compact open_questions_to_verify to preserve pending IDs (including in_flight_job node_id/job_id)
-    #    before trimming concise question excerpts.
+    #    before trimming concise question excerpts. For module_report_gap items, attribution keys
+    #    (report_ref, author_kind, evidence_status/gaps_attribution) travel ATOMICALLY with description
+    #    and degrade to an attributed locator/count (zero raw prose) in the strict stage — never unattributed prose.
     if isinstance(cc.get("open_questions_to_verify"), list):
         id_keys = ("kind", "module_instance_id", "gap_ref", "node_id", "job_id", "branch_id", "status", "communication")
+        gap_attr_keys = ("kind", "module_instance_id", "report_ref", "author_kind", "evidence_status", "gaps_attribution", "gaps_count", "pending_endpoints")
         compact_open = []
         for item in cc["open_questions_to_verify"]:
             if not isinstance(item, dict):
+                continue
+            if item.get("kind") == "module_report_gap":
+                report_ref = item.get("report_ref")
+                author_kind = item.get("author_kind")
+                ev_status = item.get("evidence_status") or item.get("gaps_attribution")
+                if not (isinstance(report_ref, str) and report_ref and isinstance(author_kind, str) and author_kind and isinstance(ev_status, str) and ev_status):
+                    continue  # Never emit unattributed module_report_gap prose
+                row = {k: item[k] for k in gap_attr_keys if k in item and item[k] is not None}
+                row.setdefault("evidence_status", ev_status)
+                if item.get("description") and not item.get("pending_endpoints"):
+                    row["description"] = _excerpt(str(item["description"]), 96)
+                compact_open.append(row)
                 continue
             row = {k: item[k] for k in id_keys if k in item and item[k] is not None}
             if item.get("capability"):
@@ -444,10 +460,16 @@ def _trim_continuity_context(packet, room):
         if _size(packet) <= room:
             return
         strict_id_keys = ("kind", "module_instance_id", "gap_ref", "node_id", "job_id", "status")
-        id_only = [
-            {k: item[k] for k in strict_id_keys if k in item and item[k] is not None}
-            for item in compact_open
-        ]
+        id_only = []
+        for item in compact_open:
+            if item.get("kind") == "module_report_gap":
+                # Degrade atomically to attributed locator/count with ZERO prose description
+                loc = {k: item[k] for k in gap_attr_keys if k in item and item[k] is not None}
+                if "gaps_count" not in loc:
+                    loc["gaps_count"] = 1
+                id_only.append(loc)
+            else:
+                id_only.append({k: item[k] for k in strict_id_keys if k in item and item[k] is not None})
         cc["open_questions_to_verify"] = id_only
         if _size(packet) <= room:
             return
@@ -1346,7 +1368,48 @@ def deliver(conn, brief, limit, *, staged=None):
         if _size(packet) > room:
             _trim_decision_delta(packet, room)
     if brief.get("continuity_context"):
-        packet["continuity_context"] = brief["continuity_context"]
+        cc_copy = json.loads(ids.canonical_json(brief["continuity_context"]))
+        # Anti-laundering protection: if any report still has pending_endpoints in the final delivered
+        # packet (or was omitted while pending_endpoints=True in report_index), ensure its module_report_gap
+        # items carry ONLY an attributed locator/count (zero raw prose description!).
+        pending_rep_refs = {
+            r.get("report_ref")
+            for r in packet.get("module_reports", ())
+            if isinstance(r, dict) and r.get("pending_endpoints") and isinstance(r.get("report_ref"), str)
+        }
+        pending_rep_refs.update(
+            e.get("report_ref")
+            for e in report_index
+            if isinstance(e, dict)
+            and e.get("pending_endpoints")
+            and isinstance(e.get("report_ref"), str)
+            and (e["report_ref"] not in placed or placed[e["report_ref"]].get("pending_endpoints"))
+        )
+        if pending_rep_refs and isinstance(cc_copy.get("open_questions_to_verify"), list):
+            sanitized_open = []
+            seen_pending_reps: set[str] = set()
+            for item in cc_copy["open_questions_to_verify"]:
+                if isinstance(item, dict) and item.get("kind") == "module_report_gap" and item.get("report_ref") in pending_rep_refs:
+                    rref = item["report_ref"]
+                    if rref in seen_pending_reps:
+                        continue
+                    seen_pending_reps.add(rref)
+                    idx_entry = next((e for e in report_index if isinstance(e, dict) and e.get("report_ref") == rref), {})
+                    loc = {
+                        "kind": "module_report_gap",
+                        **({"module_instance_id": item["module_instance_id"]} if item.get("module_instance_id") else {}),
+                        "report_ref": rref,
+                        "author_kind": item.get("author_kind") or "MODULE",
+                        "evidence_status": item.get("evidence_status") or "AUTHOR_INTERPRETATION",
+                        "gaps_attribution": item.get("gaps_attribution") or "AUTHOR_INTERPRETATION",
+                        "gaps_count": int(item.get("gaps_count") or idx_entry.get("gaps_count") or 1),
+                        "pending_endpoints": True,
+                    }
+                    sanitized_open.append(loc)
+                else:
+                    sanitized_open.append(item)
+            cc_copy["open_questions_to_verify"] = sanitized_open
+        packet["continuity_context"] = cc_copy
         if _size(packet) > room:
             _trim_continuity_context(packet, room)
     for report in [*adverse, *ordinary]:
@@ -1376,8 +1439,13 @@ def deliver(conn, brief, limit, *, staged=None):
                             break
                     if not summary[field]:
                         del summary[field]
-    # Keep verbatim words and bound authorship next to the report, after named endpoint allocation.
+    # Keep compact authorized handoff pointers & gap counts BEFORE researcher_message/read_guide,
+    # strictly following: counterevidence/verified endpoints -> compact artifact_refs + gaps_count -> researcher_message/read_guide -> prose.
+    from . import v62_reports as _v62_reports
     indexed_reports = {entry["report_ref"]: entry for entry in report_index}
+    for row in packet["module_reports"]:
+        original = indexed_reports.get(row["report_ref"], {})
+        _v62_reports._fit_compact_handoff(row, original, lambda: _size(packet) <= room)
     for row in packet["module_reports"]:
         original = indexed_reports.get(row["report_ref"], {})
         if handoff := original.get("partial_handoff"):

@@ -1231,6 +1231,77 @@ def authorized_readable_entries(conn, row, *, run_id=None, limit=None, require_a
     return out
 
 
+def _handle_covered_read_views(handle: dict) -> set[str]:
+    """Return the exact set of read_views covered by one `authorized_read_locators.readable_handles` entry."""
+    covered: set[str] = set()
+    rw = handle.get("read_with") if isinstance(handle, dict) else None
+    if not isinstance(rw, str) or not rw:
+        return covered
+    for token in rw.split("|"):
+        tok = token.strip()
+        if not tok:
+            continue
+        if tok == "bytes":
+            covered.add("raw")
+        elif tok == "json":
+            covered.update({"raw", "json_index", "json_pointer"})
+        elif tok == "json_index":
+            covered.add("json_index")
+        elif tok == "json_pointer" or tok.startswith("json_pointer:"):
+            covered.add("json_pointer")
+    return covered
+
+
+def _dedup_continuity_read_hints(out: dict) -> None:
+    """Packet-local superset-equivalence dedup of `continuity_context.authorized_read_hints`.
+
+    Drops a hint ONLY when the SAME final delivered packet carries a `readable_handles` entry
+    for that ref whose `read_with` covers a superset of the hint's `read_views` AND the hint
+    carries no extra metadata beyond `{ref, media_type, read_views}`. Preserves hints whenever
+    `readable_handles` is absent or narrower. Never mutates caller-owned dicts in place.
+    """
+    cc = out.get("continuity_context")
+    arl = out.get("authorized_read_locators")
+    if not (isinstance(cc, dict) and isinstance(cc.get("authorized_read_hints"), list) and isinstance(arl, dict)):
+        return
+    handles = arl.get("readable_handles")
+    if not isinstance(handles, list) or not handles:
+        return
+    covered_by_ref = {
+        h["ref"]: _handle_covered_read_views(h)
+        for h in handles
+        if isinstance(h, dict) and isinstance(h.get("ref"), str)
+    }
+    if not covered_by_ref:
+        return
+    kept = []
+    changed = False
+    for hint in cc["authorized_read_hints"]:
+        if not isinstance(hint, dict):
+            kept.append(hint)
+            continue
+        ref = hint.get("ref")
+        views = hint.get("read_views")
+        extra_keys = set(hint.keys()) - {"ref", "media_type", "read_views"}
+        if (
+            isinstance(ref, str)
+            and ref in covered_by_ref
+            and isinstance(views, list)
+            and not extra_keys
+            and set(views).issubset(covered_by_ref[ref])
+        ):
+            changed = True
+            continue
+        kept.append(hint)
+    if changed:
+        new_cc = dict(cc)
+        if kept:
+            new_cc["authorized_read_hints"] = kept
+        else:
+            new_cc.pop("authorized_read_hints", None)
+        out["continuity_context"] = new_cc
+
+
 def _read_handle_hint(meta, *, read_v2=False, allow_compact_endpoints=True, report_guide=None):
     from .v6_goal import _is_json_artifact
     if not isinstance(meta, dict):
@@ -1658,6 +1729,7 @@ def current_context(conn, row, *, topic_page=None, reader_id=None, include_opera
             **({"reusable_public_job_outputs": reusable_public_jobs} if reusable_public_jobs else {}),
             **({"partial_derived_refs": partial_derived[:12]} if partial_derived else {}),
         }
+        _dedup_continuity_read_hints(out)
         if is_topic_query and scope == "run":
             _topic_keys = (
                 "run_id", "scope", "goal_version", "snapshot_head_seq",

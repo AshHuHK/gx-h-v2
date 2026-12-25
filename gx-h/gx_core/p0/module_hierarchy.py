@@ -571,6 +571,17 @@ def project_continuity_readability(
             has_historical_only = True
         out["decision_rationale_and_evidence"] = _partition_ev(latest)
 
+    # Filter module_report_gap items strictly to released report_refs readable right now
+    if isinstance(out.get("open_questions_to_verify"), list):
+        out["open_questions_to_verify"] = [
+            item for item in out["open_questions_to_verify"]
+            if not (
+                isinstance(item, dict)
+                and item.get("kind") == "module_report_gap"
+                and (not isinstance(item.get("report_ref"), str) or item["report_ref"] not in readable_set)
+            )
+        ]
+
     # Filter authorized_read_hints strictly to refs readable right now (never proof-only, out-of-scope, or when tool absent).
     if not can_read_artifacts:
         out.pop("authorized_read_hints", None)
@@ -783,11 +794,92 @@ def reconstruct_continuity_context(
                 "description": grow["description"],
             })
 
-    # 4: Newly arrived answers (settled jobs with original job_id, short answers, guidance replies, counterevidence)
-    newly_arrived: list[dict[str, Any]] = []
+    # Released, visible, non-superseded module report gaps surfaced into open_questions_to_verify
+    # with mandatory attribution (report_ref, author_kind, evidence_status=AUTHOR_INTERPRETATION).
+    # When a report has pending_endpoints (v623 bundle with verified_metrics), emit ONLY an attributed
+    # locator/count entry — zero raw prose — preserving anti-laundering protection.
     cursor_bound = through_cursor if through_cursor is not None else int(
         conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events WHERE run_id=?", (run_id,)).fetchone()[0]
     )
+    if not mid:
+        from ..artifacts import ArtifactService
+        _art_svc = ArtifactService(conn)
+        _seen_gap_keys: set[tuple[str, str]] = set()
+        _mod_gaps_added = 0
+        _max_mod_gaps = 6
+        _released_mod_rows = list(v62_reports._released_rows(conn, run_id, cursor_bound))
+        for rrow in reversed(_released_mod_rows):
+            if _mod_gaps_added >= _max_mod_gaps:
+                break
+            rref = rrow["report_ref"]
+            if not isinstance(rref, str) or not rref:
+                continue
+            if authorized_refs is not None and rref not in authorized_refs:
+                continue
+            if goal_version is not None:
+                m_gv = conn.execute(
+                    "SELECT goal_version, status FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+                    (run_id, rrow["module_instance_id"]),
+                ).fetchone()
+                if m_gv is not None and m_gv["goal_version"] is not None and int(m_gv["goal_version"]) != int(goal_version):
+                    continue
+                if m_gv is not None and m_gv["status"] in ("CANCELLED", "STALE", "SUPERSEDED"):
+                    continue
+            try:
+                bundle = _art_svc.read_json(rref)
+            except Exception:
+                continue
+            if not isinstance(bundle, dict):
+                continue
+            raw_gaps = [g.strip() for g in (bundle.get("gaps") or ()) if isinstance(g, str) and g.strip()]
+            if not raw_gaps:
+                continue
+            author_kind = ((bundle.get("author") or {}).get("kind") if isinstance(bundle.get("author"), dict) else None) or "MODULE"
+            gaps_attr = bundle.get("gaps_attribution") if isinstance(bundle.get("gaps_attribution"), str) and bundle.get("gaps_attribution") else "AUTHOR_INTERPRETATION"
+            pending_ep = (
+                bundle.get("schema") == "gx.v623.module_report_bundle.1"
+                and bool(bundle.get("verified_metrics"))
+            )
+            if pending_ep:
+                dkey = (rref, "__pending_endpoints__")
+                if dkey in _seen_gap_keys:
+                    continue
+                _seen_gap_keys.add(dkey)
+                open_questions.append({
+                    "kind": "module_report_gap",
+                    "module_instance_id": rrow["module_instance_id"],
+                    "report_ref": rref,
+                    "author_kind": author_kind,
+                    "evidence_status": "AUTHOR_INTERPRETATION",
+                    "gaps_attribution": gaps_attr,
+                    "gaps_count": len(raw_gaps),
+                    "pending_endpoints": True,
+                })
+                _mod_gaps_added += 1
+            else:
+                per_rep = 0
+                for gtxt in raw_gaps:
+                    if _mod_gaps_added >= _max_mod_gaps or per_rep >= 2:
+                        break
+                    dkey = (rref, gtxt)
+                    if dkey in _seen_gap_keys:
+                        continue
+                    _seen_gap_keys.add(dkey)
+                    excerpt = gtxt if len(gtxt) <= 200 else gtxt[:197] + "..."
+                    open_questions.append({
+                        "kind": "module_report_gap",
+                        "module_instance_id": rrow["module_instance_id"],
+                        "report_ref": rref,
+                        "author_kind": author_kind,
+                        "evidence_status": "AUTHOR_INTERPRETATION",
+                        "gaps_attribution": gaps_attr,
+                        "description": excerpt,
+                    })
+                    _mod_gaps_added += 1
+                    per_rep += 1
+
+    # 4: Newly arrived answers (settled jobs with original job_id, short answers, guidance replies, counterevidence)
+    newly_arrived: list[dict[str, Any]] = []
     node_ev_rows = conn.execute(
         "SELECT event_id, subject_id, payload_json FROM events "
         "WHERE run_id=? AND kind='v6.node.settled' AND event_id>? AND event_id<=? ORDER BY event_id",

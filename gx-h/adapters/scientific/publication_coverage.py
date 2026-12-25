@@ -79,12 +79,23 @@ def _cluster_aliases(paper):
     cluster = paper.get("work_cluster_id")
     if isinstance(cluster, str) and cluster.strip():
         anchors.append(("work_cluster", cluster.strip().casefold()))
-    cids = paper.get("canonical_ids")
-    if isinstance(cids, dict):
-        for field in ("doi", "biorxiv_doi", "medrxiv_doi", "published_doi"):
+    cid_sources = []
+    if isinstance(paper.get("canonical_ids"), dict):
+        cid_sources.append(paper["canonical_ids"])
+    for rec in paper.get("records") or ():
+        if isinstance(rec, dict) and isinstance(rec.get("canonical_ids"), dict):
+            cid_sources.append(rec["canonical_ids"])
+    for cids in cid_sources:
+        for field in ("doi", "biorxiv_doi", "medrxiv_doi", "published_doi", "related_preprint_doi"):
             dval = cids.get(field)
             if isinstance(dval, str) and dval.strip():
                 anchors.append(("doi", dval.strip().casefold()))
+        for list_field in ("related_work_dois", "related_preprint_dois", "published_dois"):
+            vals = cids.get(list_field)
+            if isinstance(vals, (list, tuple)):
+                for dval in vals:
+                    if isinstance(dval, str) and dval.strip():
+                        anchors.append(("doi", dval.strip().casefold()))
         ax = cids.get("arxiv_id")
         if isinstance(ax, str) and ax.strip():
             base = ax.strip().casefold().split("v", 1)[0]

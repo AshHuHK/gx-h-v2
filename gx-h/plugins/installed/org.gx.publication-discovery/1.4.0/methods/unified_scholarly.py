@@ -665,20 +665,31 @@ def _parse_crossref_rows(raw: bytes, *, snapshot_sha: str) -> tuple[list[dict], 
         dates = ((rec.get("issued") or {}).get("date-parts") or [[]])[0]
         pub_date = "-".join(str(n) for n in dates) if dates else None
         abstract = _strip_html(rec.get("abstract"))
-        # Relation extraction for preprint <-> published linking
+        # Relation extraction for preprint <-> published linking (preserve ALL explicit relation DOIs)
         relation = rec.get("relation") or {}
-        canonical_ids: dict[str, str] = {"doi": doi}
+        canonical_ids: dict[str, Any] = {"doi": doi}
+        rel_pub_dois: list[str] = []
+        rel_pre_dois: list[str] = []
         if isinstance(relation, dict):
             for rel_key in ("is-preprint-of",):
                 for item in relation.get(rel_key) or ():
                     if isinstance(item, dict) and item.get("id-type") == "doi":
                         if pdoi := normalize_doi(item.get("id")):
-                            canonical_ids["published_doi"] = pdoi
+                            if pdoi not in rel_pub_dois:
+                                rel_pub_dois.append(pdoi)
             for rel_key in ("has-preprint",):
                 for item in relation.get(rel_key) or ():
                     if isinstance(item, dict) and item.get("id-type") == "doi":
                         if bdoi := normalize_doi(item.get("id")):
-                            canonical_ids["related_preprint_doi"] = bdoi
+                            if bdoi not in rel_pre_dois:
+                                rel_pre_dois.append(bdoi)
+        if rel_pub_dois:
+            canonical_ids["published_doi"] = rel_pub_dois[0]
+        if rel_pre_dois:
+            canonical_ids["related_preprint_doi"] = rel_pre_dois[0]
+        all_rel_dois = sorted({*rel_pub_dois, *rel_pre_dois})
+        if all_rel_dois:
+            canonical_ids["related_work_dois"] = all_rel_dois
         is_preprint_type = str(ctype or "").casefold() == "posted-content"
         if is_preprint_type and BIORXIV_PREFIX_RE.match(doi):
             canonical_ids["biorxiv_doi"] = doi
@@ -956,20 +967,35 @@ def _record_identity_keys(row: dict) -> set[tuple[str, str]]:
 
 
 def _work_cluster_anchors(cand: dict) -> set[str]:
-    """Cross-edition work anchors: links a preprint AND its published journal edition into ONE work_cluster_id."""
-    cids = cand.get("canonical_ids") or {}
+    """Cross-edition work anchors: links a preprint AND its published journal edition into ONE work_cluster_id.
+
+    Consumes explicit work-relation DOIs (single-valued and list-valued) from both top-level
+    canonical_ids and merged provenance records, strictly for study-level clustering only.
+    """
     anchors: set[str] = set()
-    for field in ("doi", "published_doi", "related_preprint_doi", "biorxiv_doi", "medrxiv_doi"):
-        if cids.get(field):
-            anchors.add("doi:" + cids[field].casefold())
-    if cids.get("pmcid"):
-        anchors.add("pmcid:" + cids["pmcid"].casefold())
-    if cids.get("pmid"):
-        anchors.add("pmid:" + cids["pmid"].casefold())
-    if cids.get("arxiv_id"):
-        base = strip_arxiv_version(cids["arxiv_id"])
-        if base:
-            anchors.add("arxiv_base:" + base.casefold())
+    cid_sources = [cand.get("canonical_ids") or {}]
+    for rec in cand.get("records") or ():
+        if isinstance(rec, dict) and isinstance(rec.get("canonical_ids"), dict):
+            cid_sources.append(rec["canonical_ids"])
+    for cids in cid_sources:
+        for field in ("doi", "published_doi", "related_preprint_doi", "biorxiv_doi", "medrxiv_doi"):
+            val = cids.get(field)
+            if isinstance(val, str) and val.strip():
+                anchors.add("doi:" + val.strip().casefold())
+        for list_field in ("related_work_dois", "related_preprint_dois", "published_dois"):
+            vals = cids.get(list_field)
+            if isinstance(vals, (list, tuple)):
+                for val in vals:
+                    if isinstance(val, str) and val.strip():
+                        anchors.add("doi:" + val.strip().casefold())
+        if isinstance(cids.get("pmcid"), str) and cids["pmcid"].strip():
+            anchors.add("pmcid:" + cids["pmcid"].strip().casefold())
+        if isinstance(cids.get("pmid"), str) and cids["pmid"].strip():
+            anchors.add("pmid:" + cids["pmid"].strip().casefold())
+        if isinstance(cids.get("arxiv_id"), str) and cids["arxiv_id"].strip():
+            base = strip_arxiv_version(cids["arxiv_id"])
+            if base:
+                anchors.add("arxiv_base:" + base.casefold())
     if not anchors:
         anchors.add("rk:" + str(cand.get("record_key", "")).casefold())
     return anchors
@@ -1059,21 +1085,29 @@ def merge_and_cluster_candidates(provider_groups: list[tuple[str, list[dict]]]) 
                 v = (r.get("canonical_ids") or {}).get(field)
                 if v and field not in cids:
                     cids[field] = v
-        # Keep cross-edition relations strictly separate from own acquirable identifiers.
-        best_pub_doi = (best.get("canonical_ids") or {}).get("published_doi")
-        if best_pub_doi:
-            cids["published_doi"] = best_pub_doi
-        elif not best.get("version"):
-            for r in provenance:
-                v = (r.get("canonical_ids") or {}).get("published_doi")
-                if v:
-                    cids["published_doi"] = v
-                    break
+        # Collect ALL explicit work-relation DOIs across all merged provenance rows (independent of
+        # which source won display selection `best`), strictly separate from own acquirable IDs.
+        all_rel_dois: set[str] = set()
         for r in (best, *provenance):
-            rel_pre = (r.get("canonical_ids") or {}).get("related_preprint_doi")
-            if rel_pre and "related_preprint_doi" not in cids:
-                cids["related_preprint_doi"] = rel_pre
-                break
+            rcids = r.get("canonical_ids") or {}
+            pub_v = normalize_doi(rcids.get("published_doi"))
+            if pub_v:
+                if "published_doi" not in cids:
+                    cids["published_doi"] = pub_v
+                all_rel_dois.add(pub_v)
+            pre_v = normalize_doi(rcids.get("related_preprint_doi"))
+            if pre_v:
+                if "related_preprint_doi" not in cids:
+                    cids["related_preprint_doi"] = pre_v
+                all_rel_dois.add(pre_v)
+            for list_field in ("related_work_dois", "related_preprint_dois", "published_dois"):
+                vals = rcids.get(list_field)
+                if isinstance(vals, (list, tuple)):
+                    for v in vals:
+                        if nv := normalize_doi(v):
+                            all_rel_dois.add(nv)
+        if all_rel_dois:
+            cids["related_work_dois"] = sorted(all_rel_dois)
         # Legacy-compatible identifiers dict
         legacy_ids = {
             kind: sorted({(r.get("canonical_ids") or {}).get(kind) for r in provenance if (r.get("canonical_ids") or {}).get(kind)})

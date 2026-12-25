@@ -1525,6 +1525,186 @@ class Phase21BScholarlyAndSocialTests(unittest.TestCase):
         self.assertIn("fulltext_status:METADATA_ONLY", desc_leg["acquisition"])
         self.assertIn("preprint_version:v2", desc_leg["acquisition"])
 
+    def test_14_unidirectional_work_relations_cross_page_and_multi_source_dedup(self):
+        """Codex R05 #1 regressions:
+        1) One-sided B declares has-preprint -> A (and multiple has-preprint links preserved!), A has NO published_doi:
+           - Single page (3 providers), split into 2 pages ([B_page, A_page] and [A_page, B_page]), and offline replay
+             ALL yield unique_publications.count == 1 and distinct_editions == 2!
+           - Reading ONLY A NEVER credits verified_full_text or located_full_text to journal B!
+        2) One-sided Crossref posted-content A declares is-preprint-of -> B while bioRxiv A v2 detail omits published_doi:
+           - Combined with EPMC B in BOTH provider orders (and split across 2 pages & replay) ALL yield
+             unique_publications.count == 1, distinct_editions == 2, distinct_work_clusters == 1!
+           - Reading ONLY A STILL never credits journal B!
+        3) Negative control: removing ALL explicit relation links keeps unique_publications.count == 2!
+        """
+        doi_a1 = "10.64898/2026.08.15.710001"
+        doi_a2 = "10.64898/2026.08.15.710002"
+        doi_b = "10.1038/s41586-026-99999-9"
+
+        epmc_b = json.dumps({
+            "hitCount": 1,
+            "resultList": {"result": [{
+                "source": "MED", "id": "40099999", "pmid": "40099999", "doi": doi_b,
+                "title": "JOURNAL_B", "journalTitle": "Nature", "journalIssn": "0028-0836",
+                "firstPublicationDate": "2026-09-10", "isOpenAccess": "N", "inEPMC": "N",
+                "pubTypeList": {"pubType": ["Journal Article"]}, "abstractText": "JOURNAL_ABS_B",
+            }]},
+        }).encode("utf-8")
+        epmc_a1 = json.dumps({
+            "hitCount": 1,
+            "resultList": {"result": [{
+                "source": "PPR", "id": "PPR710001", "doi": doi_a1,
+                "title": "DRAFT_A1", "journalTitle": "bioRxiv", "firstPublicationDate": "2026-08-15",
+            }]},
+        }).encode("utf-8")
+        detail_a1_no_pub = json.dumps({
+            "collection": [{
+                "doi": doi_a1, "version": "2", "title": "DRAFT_A1_V2",
+                "date": "2026-08-20", "server": "biorxiv", "abstract": "DRAFT_ABS_A1_V2",
+                "published": "NA",
+            }]
+        }).encode("utf-8")
+
+        # 1) ONLY B declares has-preprint (including multiple has-preprint DOIs: [doi_a1, doi_a2] so first is not overwritten!)
+        cr_b_has_pre = json.dumps({
+            "message": {
+                "total-results": 1,
+                "items": [{
+                    "DOI": doi_b, "type": "journal-article", "ISSN": ["0028-0836"],
+                    "title": ["JOURNAL_B"], "container-title": ["Nature"],
+                    "issued": {"date-parts": [[2026, 9, 10]]},
+                    "relation": {"has-preprint": [
+                        {"id-type": "doi", "id": doi_a1},
+                        {"id-type": "doi", "id": doi_a2},
+                    ]},
+                }],
+            }
+        }).encode("utf-8")
+
+        def _dl_case1(url, **kw):
+            if "api.crossref.org" in url:
+                return cr_b_has_pre
+            if "api.biorxiv.org" in url:
+                return detail_a1_no_pub
+            if "europepmc" in url and "SRC%3APPR" in url:
+                return epmc_a1
+            return epmc_b
+
+        def _page(doc, jid, ref):
+            return {**doc, "job_id": jid, "artifact_ref": ref}
+
+        orig_a1_read = {
+            "accession": doi_a1,
+            "preprint_version": "v2",
+            "sha256": "a" * 64,
+            "job_id": "j_orig_a1",
+            "artifact_ref": "gxa_orig_a1",
+            "input_candidates": ["gxa_p_a"],
+            "read_receipts": 1,
+            "distinct_locations": 1,
+            "segment_ids": ["p1"],
+            "text_coverage": "FULL_TEXT",
+            "source_identity_status": "matched_accession",
+        }
+
+        # Single-page + replay
+        c1_all, s1_all = us.discover(query="q1", providers=("europepmc", "crossref", "biorxiv"), download=_dl_case1)
+        c1_all_rep, _ = us.discover(query="", action="replay", snapshot=s1_all, download=lambda *a, **k: (_ for _ in ()).throw(AssertionError()))
+        for doc in (c1_all, c1_all_rep):
+            self.assertEqual(doc["distinct_work_clusters"], 1)
+            # Multiple has-preprint DOIs BOTH preserved in related_work_dois!
+            jb = next(c for c in doc["candidates"] if c["article_type"] == "primary_research")
+            self.assertIn(doi_a1, jb["canonical_ids"].get("related_work_dois", ()))
+            self.assertIn(doi_a2, jb["canonical_ids"].get("related_work_dois", ()))
+            cov = publication_coverage.summarize([_page(doc, "j1", "gxa_all")], [orig_a1_read])
+            self.assertEqual(cov["unique_publications"]["count"], 1)
+            self.assertEqual(cov["unique_publications"]["distinct_editions"], 2)
+            by_src = {w["provider"]: w["scientific_access"] for w in cov["windows"][0]["sources"]}
+            self.assertEqual(by_src["biorxiv"]["verified_full_text"], 1)
+            self.assertEqual(by_src["biorxiv"]["located_full_text"], 1)
+            self.assertEqual(by_src["europepmc"]["verified_full_text"], 0)
+            self.assertEqual(by_src["europepmc"]["located_full_text"], 0)
+
+        # Split into 2 separate pages (B page vs A page) in BOTH orders + offline replay!
+        c1_b, s1_b = us.discover(query="qb", providers=("europepmc", "crossref"), download=_dl_case1)
+        c1_a, s1_a = us.discover(query="qa", providers=("biorxiv",), download=_dl_case1)
+        c1_b_rep, _ = us.discover(query="", action="replay", snapshot=s1_b, download=lambda *a, **k: (_ for _ in ()).throw(AssertionError()))
+        c1_a_rep, _ = us.discover(query="", action="replay", snapshot=s1_a, download=lambda *a, **k: (_ for _ in ()).throw(AssertionError()))
+        for pb, pa in ((c1_b, c1_a), (c1_b_rep, c1_a_rep)):
+            for ordered in ([_page(pb, "jb", "gxa_p_b"), _page(pa, "ja", "gxa_p_a")], [_page(pa, "ja", "gxa_p_a"), _page(pb, "jb", "gxa_p_b")]):
+                cov = publication_coverage.summarize(ordered, [orig_a1_read])
+                self.assertEqual(cov["unique_publications"]["count"], 1)
+                self.assertEqual(cov["unique_publications"]["distinct_editions"], 2)
+                b_win = next(w for w in cov["windows"] if w["candidates_ref"] == "gxa_p_b")
+                a_win = next(w for w in cov["windows"] if w["candidates_ref"] == "gxa_p_a")
+                self.assertEqual(b_win["sources"][0]["scientific_access"]["verified_full_text"], 0)
+                self.assertEqual(b_win["sources"][0]["scientific_access"]["located_full_text"], 0)
+                self.assertEqual(a_win["sources"][0]["scientific_access"]["verified_full_text"], 1)
+                self.assertEqual(a_win["sources"][0]["scientific_access"]["located_full_text"], 1)
+
+        # 2) ONLY Crossref posted-content A declares is-preprint-of -> B while bioRxiv A v2 omits published_doi!
+        cr_a_is_pre = json.dumps({
+            "message": {
+                "total-results": 1,
+                "items": [{
+                    "DOI": doi_a1, "type": "posted-content",
+                    "title": ["DRAFT_A1"], "container-title": ["bioRxiv"],
+                    "issued": {"date-parts": [[2026, 8, 15]]},
+                    "relation": {"is-preprint-of": [{"id-type": "doi", "id": doi_b}]},
+                }],
+            }
+        }).encode("utf-8")
+
+        def _dl_case2(url, **kw):
+            if "api.crossref.org" in url:
+                return cr_a_is_pre
+            if "api.biorxiv.org" in url:
+                return detail_a1_no_pub
+            if "europepmc" in url and "SRC%3APPR" in url:
+                return epmc_a1
+            return epmc_b
+
+        # Both provider orders + replay + split pages
+        for provs in (("europepmc", "crossref", "biorxiv"), ("biorxiv", "crossref", "europepmc")):
+            c2, s2 = us.discover(query="q2", providers=provs, download=_dl_case2)
+            c2_rep, _ = us.discover(query="", action="replay", snapshot=s2, download=lambda *a, **k: (_ for _ in ()).throw(AssertionError()))
+            for doc in (c2, c2_rep):
+                self.assertEqual(doc["distinct_work_clusters"], 1)
+                cov = publication_coverage.summarize([_page(doc, "j2", "gxa_p_a")], [orig_a1_read])
+                self.assertEqual(cov["unique_publications"]["count"], 1)
+                self.assertEqual(cov["unique_publications"]["distinct_editions"], 2)
+                by_src = {w["provider"]: w["scientific_access"] for w in cov["windows"][0]["sources"]}
+                self.assertEqual(by_src["biorxiv"]["verified_full_text"], 1)
+                self.assertEqual(by_src["europepmc"]["verified_full_text"], 0)
+                self.assertEqual(by_src["europepmc"]["located_full_text"], 0)
+
+        c2_b, _ = us.discover(query="qb2", providers=("europepmc",), download=_dl_case2)
+        c2_a, _ = us.discover(query="qa2", providers=("crossref", "biorxiv"), download=_dl_case2)
+        for ordered in ([_page(c2_b, "jb2", "gxa_p_b"), _page(c2_a, "ja2", "gxa_p_a")], [_page(c2_a, "ja2", "gxa_p_a"), _page(c2_b, "jb2", "gxa_p_b")]):
+            cov = publication_coverage.summarize(ordered, [orig_a1_read])
+            self.assertEqual(cov["unique_publications"]["count"], 1)
+            self.assertEqual(cov["unique_publications"]["distinct_editions"], 2)
+
+        # 3) Negative control: removing ALL explicit relation links MUST keep 2 independent studies!
+        cr_b_no_rel = json.dumps({
+            "message": {
+                "total-results": 1,
+                "items": [{
+                    "DOI": doi_b, "type": "journal-article", "ISSN": ["0028-0836"],
+                    "title": ["JOURNAL_B"], "container-title": ["Nature"],
+                    "issued": {"date-parts": [[2026, 9, 10]]},
+                }],
+            }
+        }).encode("utf-8")
+        c_neg, _ = us.discover(
+            query="qneg", providers=("europepmc", "crossref", "biorxiv"),
+            download=lambda url, **kw: cr_b_no_rel if "api.crossref.org" in url else (detail_a1_no_pub if "api.biorxiv.org" in url else (epmc_a1 if "SRC%3APPR" in url else epmc_b)),
+        )
+        self.assertEqual(c_neg["distinct_work_clusters"], 2)
+        cov_neg = publication_coverage.summarize([_page(c_neg, "jneg", "gxa_neg")], [])
+        self.assertEqual(cov_neg["unique_publications"]["count"], 2)
+        self.assertEqual(cov_neg["unique_publications"]["distinct_editions"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

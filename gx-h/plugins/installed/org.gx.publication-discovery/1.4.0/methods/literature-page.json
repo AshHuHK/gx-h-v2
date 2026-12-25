@@ -55,7 +55,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.publication-discovery/1.4.0/methods/unified_scholarly.py",
-      "sha256": "5d14f58d7c041148e7fe567940ae3cd2109b5852f8ace1e2fe3c69921fbce414"
+      "sha256": "808aaefa91616bd501e5de6b77f26a1f982206f724892a29dbe6ab6f3a08be4f"
     },
     "licence": "GX release source. Original materials retain their respective licences.",
     "licence_basis": "Public Europe PMC, Crossref, bioRxiv/medRxiv API, and arXiv Atom API metadata terms.",

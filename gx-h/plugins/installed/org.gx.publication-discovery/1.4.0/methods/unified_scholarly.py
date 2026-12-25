@@ -678,7 +678,7 @@ def _parse_crossref_rows(raw: bytes, *, snapshot_sha: str) -> tuple[list[dict], 
                 for item in relation.get(rel_key) or ():
                     if isinstance(item, dict) and item.get("id-type") == "doi":
                         if bdoi := normalize_doi(item.get("id")):
-                            canonical_ids["biorxiv_doi"] = bdoi
+                            canonical_ids["related_preprint_doi"] = bdoi
         is_preprint_type = str(ctype or "").casefold() == "posted-content"
         if is_preprint_type and BIORXIV_PREFIX_RE.match(doi):
             canonical_ids["biorxiv_doi"] = doi
@@ -959,7 +959,7 @@ def _work_cluster_anchors(cand: dict) -> set[str]:
     """Cross-edition work anchors: links a preprint AND its published journal edition into ONE work_cluster_id."""
     cids = cand.get("canonical_ids") or {}
     anchors: set[str] = set()
-    for field in ("doi", "published_doi", "biorxiv_doi", "medrxiv_doi"):
+    for field in ("doi", "published_doi", "related_preprint_doi", "biorxiv_doi", "medrxiv_doi"):
         if cids.get(field):
             anchors.add("doi:" + cids[field].casefold())
     if cids.get("pmcid"):
@@ -975,10 +975,43 @@ def _work_cluster_anchors(cand: dict) -> set[str]:
     return anchors
 
 
-def _next_action_hint(cand: dict) -> dict:
+def _candidate_own_edition_ids(cand: dict) -> dict[str, str | None]:
+    """Single shared own-edition identity resolver (strictly excludes cross-edition relations).
+
+    Used identically by _next_action_hint, _candidate_own_identifiers, and resolve_original_target:
+    - Cross-edition relations (published_doi on preprints; related_preprint_doi / has-preprint on
+      published journal editions) belong ONLY in work_cluster anchors, NEVER in own acquirable IDs.
+    - Non-preprint journal editions NEVER adopt biorxiv_doi/medrxiv_doi/arxiv_id as own IDs.
+    """
     cids = cand.get("canonical_ids") or {}
+    is_preprint = cand.get("article_type") == "preprint"
+    pmcid = normalize_pmcid(cids.get("pmcid"))
+    doi = normalize_doi(cids.get("doi"))
+    pmid = str(cids.get("pmid") or "").strip() or None
+    if is_preprint:
+        arxiv_id = normalize_arxiv_id(cids.get("arxiv_id"))
+        biorxiv_doi = normalize_doi(cids.get("biorxiv_doi")) or (
+            doi if (doi and BIORXIV_PREFIX_RE.match(doi)) else None
+        )
+        medrxiv_doi = normalize_doi(cids.get("medrxiv_doi"))
+    else:
+        arxiv_id = None
+        biorxiv_doi = None
+        medrxiv_doi = None
+    return {
+        "pmcid": pmcid,
+        "doi": doi,
+        "pmid": pmid,
+        "arxiv_id": arxiv_id,
+        "biorxiv_doi": biorxiv_doi,
+        "medrxiv_doi": medrxiv_doi,
+    }
+
+
+def _next_action_hint(cand: dict) -> dict:
+    own = _candidate_own_edition_ids(cand)
     avail = cand.get("fulltext_availability")
-    ident = cids.get("pmcid") or cids.get("arxiv_id") or cids.get("biorxiv_doi") or cids.get("medrxiv_doi") or cids.get("doi") or cand["record_key"]
+    ident = own["pmcid"] or own["arxiv_id"] or own["biorxiv_doi"] or own["medrxiv_doi"] or own["doi"] or cand["record_key"]
     return {
         "capability": "literature-original@5",
         "parameters": {"record_key": cand["record_key"]},
@@ -1018,13 +1051,15 @@ def merge_and_cluster_candidates(provider_groups: list[tuple[str, list[dict]]]) 
                 1 if r.get("abstract_version_verified", r.get("abstract_returned")) else 0,
             )
         best = max(provenance, key=_score)
+        is_best_preprint = best.get("article_type") == "preprint"
+        own_fields = ("doi", "pmcid", "pmid", "arxiv_id", "biorxiv_doi", "medrxiv_doi") if is_best_preprint else ("doi", "pmcid", "pmid")
         cids: dict[str, str] = {}
-        for field in ("doi", "pmcid", "pmid", "arxiv_id", "biorxiv_doi", "medrxiv_doi"):
+        for field in own_fields:
             for r in (best, *provenance):
                 v = (r.get("canonical_ids") or {}).get(field)
                 if v and field not in cids:
                     cids[field] = v
-        # Keep published_doi strictly coherent with the selected versioned/best record.
+        # Keep cross-edition relations strictly separate from own acquirable identifiers.
         best_pub_doi = (best.get("canonical_ids") or {}).get("published_doi")
         if best_pub_doi:
             cids["published_doi"] = best_pub_doi
@@ -1034,6 +1069,11 @@ def merge_and_cluster_candidates(provider_groups: list[tuple[str, list[dict]]]) 
                 if v:
                     cids["published_doi"] = v
                     break
+        for r in (best, *provenance):
+            rel_pre = (r.get("canonical_ids") or {}).get("related_preprint_doi")
+            if rel_pre and "related_preprint_doi" not in cids:
+                cids["related_preprint_doi"] = rel_pre
+                break
         # Legacy-compatible identifiers dict
         legacy_ids = {
             kind: sorted({(r.get("canonical_ids") or {}).get(kind) for r in provenance if (r.get("canonical_ids") or {}).get(kind)})
@@ -1505,14 +1545,14 @@ _OWN_CANDIDATE_ID_FIELDS = ("doi", "pmcid", "pmid", "arxiv_id", "biorxiv_doi", "
 
 
 def _candidate_own_identifiers(cand: dict) -> set[str]:
-    """Return ONLY this edition's own identifiers (strictly excluding published_doi cross-edition links)."""
-    cids = cand.get("canonical_ids") or {}
+    """Return ONLY this edition's own identifiers (strictly excluding cross-edition relations)."""
+    own = _candidate_own_edition_ids(cand)
     vals: set[str] = set()
     rk = str(cand.get("record_key") or "").strip()
     if rk:
         vals.add(rk.casefold())
     for field in _OWN_CANDIDATE_ID_FIELDS:
-        val = cids.get(field)
+        val = own.get(field)
         if isinstance(val, str) and val.strip():
             v = val.strip().casefold()
             vals.add(v)
@@ -1577,22 +1617,28 @@ def resolve_original_target(
         cand = _select_candidate(candidates_doc, rk, ident)
         assert cand is not None
         cids = dict(cand.get("canonical_ids") or {})
-        pmcid = normalize_pmcid(cids.get("pmcid"))
-        arxiv_id = normalize_arxiv_id(cids.get("arxiv_id"))
-        doi = normalize_doi(cids.get("doi"))
-        biorxiv_doi = normalize_doi(cids.get("biorxiv_doi")) or (
-            doi if (doi and BIORXIV_PREFIX_RE.match(doi) and cand.get("article_type") == "preprint") else None
-        )
-        medrxiv_doi = normalize_doi(cids.get("medrxiv_doi"))
-        pmid = str(cids.get("pmid") or "").strip() or None
-        pinned_version = _norm_preprint_ver(cand.get("version")) if cand.get("article_type") == "preprint" else None
-        cand_jats_url = next((r.get("biorxiv_jatsxml_url") for r in cand.get("records", ()) if r.get("biorxiv_jatsxml_url")), None)
+        own = _candidate_own_edition_ids(cand)
+        pmcid = own["pmcid"]
+        arxiv_id = own["arxiv_id"]
+        doi = own["doi"]
+        biorxiv_doi = own["biorxiv_doi"]
+        medrxiv_doi = own["medrxiv_doi"]
+        pmid = own["pmid"]
+        is_preprint_cand = cand.get("article_type") == "preprint"
+        pinned_version = _norm_preprint_ver(cand.get("version")) if is_preprint_cand else None
+        cand_jats_url = next((r.get("biorxiv_jatsxml_url") for r in cand.get("records", ()) if r.get("biorxiv_jatsxml_url")), None) if is_preprint_cand else None
         if pinned_version and cand_jats_url:
             url_v = _extract_jats_url_version(cand_jats_url)
             if url_v and url_v != pinned_version:
                 raise ValueError(
                     f"Candidate {cand.get('record_key')!r} has mismatched JATS URL version v{url_v} vs version v{pinned_version}"
                 )
+        # For versioned preprints, require explicit abstract_version_verified=True (fail closed on legacy candidates lacking the flag).
+        abs_verified = (
+            cand.get("abstract_version_verified") is True
+            if (is_preprint_cand and pinned_version)
+            else cand.get("abstract_version_verified", True)
+        )
         return {
             "mode": "candidate",
             "candidate": cand,
@@ -1610,7 +1656,7 @@ def resolve_original_target(
             "title": cand.get("title"),
             "journal": cand.get("journal"),
             "pub_date": cand.get("publication_date"),
-            "abstract": cand.get("abstract") if cand.get("abstract_version_verified", True) else None,
+            "abstract": cand.get("abstract") if abs_verified else None,
             "published_doi": normalize_doi(cids.get("published_doi")),
             "raw_ident": None,
         }

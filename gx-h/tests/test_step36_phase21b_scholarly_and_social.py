@@ -1352,6 +1352,179 @@ class Phase21BScholarlyAndSocialTests(unittest.TestCase):
             )
         self.assertIn("DOI mismatch", str(ctx_b.exception))
 
+    def test_13_crossref_has_preprint_never_hijacks_journal_edition_and_legacy_unverified_preprint(self):
+        """Codex R04 #1 regressions:
+        1) Bidirectional cluster (EPMC journal B + Crossref journal B with has-preprint->A + bioRxiv A v2):
+           - Both editions cluster into ONE work_cluster_id.
+           - Journal B keeps standalone_identifier=B, has NO own biorxiv_doi, selects B on identifier=B,
+             and acquires ONLY journal B's JOURNAL_ABSTRACT (NEVER requests bioRxiv A or stamps DRAFT_ABSTRACT
+             with Nature/peer_reviewed_journal!).
+           - Preprint A keeps standalone_identifier=A, selects ONLY A on identifier=A, and acquires ONLY A's
+             DRAFT_ABSTRACT with preprint_version:v2 / preprint_unreviewed.
+           - Crossref-only journal B with has-preprint->A likewise NEVER requests bioRxiv A!
+        2) Compatibility guard: a legacy /2 versioned preprint candidate missing abstract_version_verified
+           fails closed to METADATA_ONLY (never stamps unverified OLD_V1 as v2) when detail is empty.
+        """
+        doi_a = "10.64898/2026.08.15.710001"
+        doi_b = "10.1038/s41586-026-99999-9"
+
+        epmc_journal_b = json.dumps({
+            "hitCount": 1,
+            "resultList": {"result": [{
+                "source": "MED", "id": "40099999", "pmid": "40099999", "doi": doi_b,
+                "title": "JOURNAL_TITLE_B", "journalTitle": "Nature",
+                "journalIssn": "0028-0836", "firstPublicationDate": "2026-09-10",
+                "isOpenAccess": "N", "inEPMC": "N",
+                "pubTypeList": {"pubType": ["Journal Article"]},
+                "abstractText": "JOURNAL_ABSTRACT_B",
+            }]},
+        }).encode("utf-8")
+        crossref_journal_b = json.dumps({
+            "message": {
+                "total-results": 1,
+                "items": [{
+                    "DOI": doi_b,
+                    "type": "journal-article",
+                    "ISSN": ["0028-0836"],
+                    "title": ["JOURNAL_TITLE_B"],
+                    "container-title": ["Nature"],
+                    "issued": {"date-parts": [[2026, 9, 10]]},
+                    "relation": {"has-preprint": [{"id-type": "doi", "id": doi_a}]},
+                }],
+            }
+        }).encode("utf-8")
+        epmc_biorxiv_a = json.dumps({
+            "hitCount": 1,
+            "resultList": {"result": [{
+                "source": "PPR", "id": "PPR710001", "doi": doi_a,
+                "title": "DRAFT_TITLE_A", "journalTitle": "bioRxiv",
+                "firstPublicationDate": "2026-08-15",
+            }]},
+        }).encode("utf-8")
+        detail_biorxiv_a = json.dumps({
+            "collection": [{
+                "doi": doi_a, "version": "2", "title": "DRAFT_TITLE_A",
+                "date": "2026-08-20", "server": "biorxiv",
+                "abstract": "DRAFT_ABSTRACT_A", "published": doi_b,
+            }]
+        }).encode("utf-8")
+
+        def _dl_disc(url, **kw):
+            if "api.crossref.org" in url:
+                return crossref_journal_b
+            if "api.biorxiv.org" in url:
+                return detail_biorxiv_a
+            if "europepmc" in url and "SRC%3APPR" in url:
+                return epmc_biorxiv_a
+            if "europepmc" in url:
+                return epmc_journal_b
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        cands_live, snap = us.discover(query="biCluster", providers=("europepmc", "crossref", "biorxiv"), download=_dl_disc)
+        cands_rep, _ = us.discover(
+            query="", action="replay", snapshot=snap,
+            download=lambda *a, **k: (_ for _ in ()).throw(AssertionError("Replay must not call network")),
+        )
+
+        for doc in (cands_live, cands_rep):
+            self.assertEqual(len(doc["candidates"]), 2)
+            by_type = {c["article_type"]: c for c in doc["candidates"]}
+            cand_j = by_type["primary_research"]
+            cand_p = by_type["preprint"]
+            # Same study cluster, strictly isolated edition identities & standalone_identifiers!
+            self.assertEqual(cand_j["work_cluster_id"], cand_p["work_cluster_id"])
+            self.assertEqual(cand_j["next_action"]["standalone_identifier"], doi_b)
+            self.assertEqual(cand_p["next_action"]["standalone_identifier"], doi_a)
+            self.assertNotIn("biorxiv_doi", cand_j["canonical_ids"])
+            self.assertEqual(cand_j["canonical_ids"].get("related_preprint_doi"), doi_a)
+            self.assertEqual(cand_p["canonical_ids"].get("published_doi"), doi_b)
+
+            # Selecting by identifier hits strictly the matching edition (never ambiguous!)
+            sel_j = us.resolve_original_target(candidates_doc=doc, identifier=doi_b)
+            sel_p = us.resolve_original_target(candidates_doc=doc, identifier=doi_a)
+            self.assertEqual(sel_j["candidate"]["record_key"], cand_j["record_key"])
+            self.assertEqual(sel_p["candidate"]["record_key"], cand_p["record_key"])
+            self.assertIsNone(sel_j["biorxiv_doi"])
+
+        # Acquire journal B -> MUST NEVER call api.biorxiv.org or return DRAFT_ABSTRACT_A!
+        cand_j_rk = next(c["record_key"] for c in cands_rep["candidates"] if c["article_type"] == "primary_research")
+        cand_p_rk = next(c["record_key"] for c in cands_rep["candidates"] if c["article_type"] == "preprint")
+        called_j = []
+        def _dl_acq_j(url, **kw):
+            called_j.append(url)
+            if "api.biorxiv.org" in url:
+                raise AssertionError(f"Journal acquisition MUST NEVER touch bioRxiv: {url}")
+            if "europepmc" in url:
+                return epmc_journal_b
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        fn_j, md_j, desc_j = us.acquire_original(candidates_doc=cands_rep, record_key=cand_j_rk, download=_dl_acq_j)
+        self.assertEqual(fn_j, "article-record.md")
+        self.assertIn(b"JOURNAL_TITLE_B", md_j)
+        self.assertIn(b"JOURNAL_ABSTRACT_B", md_j)
+        self.assertNotIn(b"DRAFT_TITLE_A", md_j)
+        self.assertNotIn(b"DRAFT_ABSTRACT_A", md_j)
+        self.assertEqual(desc_j["external_source"]["accession"], doi_b)
+        self.assertIn("peer_review_status:peer_reviewed_journal", desc_j["acquisition"])
+
+        # Acquire preprint A -> fetches ONLY bioRxiv A with DRAFT_ABSTRACT_A & preprint_version:v2!
+        fn_p, md_p, desc_p = us.acquire_original(
+            candidates_doc=cands_rep,
+            record_key=cand_p_rk,
+            download=lambda url, **kw: detail_biorxiv_a if "api.biorxiv.org" in url else (_ for _ in ()).throw(AssertionError(url)),
+        )
+        self.assertEqual(fn_p, "article-record.md")
+        self.assertIn(b"DRAFT_TITLE_A", md_p)
+        self.assertIn(b"DRAFT_ABSTRACT_A", md_p)
+        self.assertNotIn(b"JOURNAL_ABSTRACT_B", md_p)
+        self.assertEqual(desc_p["external_source"]["accession"], doi_a)
+        self.assertIn("preprint_version:v2", desc_p["acquisition"])
+        self.assertIn("peer_review_status:preprint_unreviewed", desc_p["acquisition"])
+
+        # Crossref-only journal B (has-preprint->A) MUST ALSO never touch bioRxiv A!
+        cands_cr, _ = us.discover(query="crOnly", providers=("crossref",), download=lambda url, **kw: crossref_journal_b)
+        self.assertEqual(len(cands_cr["candidates"]), 1)
+        cr_rk = cands_cr["candidates"][0]["record_key"]
+        self.assertEqual(cands_cr["candidates"][0]["next_action"]["standalone_identifier"], doi_b)
+        fn_cr, md_cr, desc_cr = us.acquire_original(
+            candidates_doc=cands_cr,
+            record_key=cr_rk,
+            download=lambda url, **kw: (
+                (_ for _ in ()).throw(AssertionError(f"Crossref journal MUST NOT hit bioRxiv: {url}"))
+                if "api.biorxiv.org" in url
+                else (json.dumps({"resultList": {"result": []}}).encode("utf-8") if "europepmc" in url else json.dumps({"message": {"DOI": doi_b, "title": ["JOURNAL_TITLE_B"], "ISSN": ["0028-0836"], "type": "journal-article"}}).encode("utf-8"))
+            ),
+        )
+        self.assertEqual(fn_cr, "article-record.md")
+        self.assertEqual(desc_cr["external_source"]["accession"], doi_b)
+        self.assertNotIn(b"DRAFT_ABSTRACT_A", md_cr)
+
+        # 2) Legacy /2 versioned preprint candidate missing abstract_version_verified -> fails closed to METADATA_ONLY!
+        legacy_unverified_doc = {
+            "schema": "gx.scholarly-candidates/2",
+            "candidates": [{
+                "provider": "biorxiv",
+                "record_key": f"biorxiv:{doi_a}@v2",
+                "title": "Legacy A v2",
+                "journal": "bioRxiv",
+                "version": "v2",
+                "article_type": "preprint",
+                "peer_review_status": "preprint_unreviewed",
+                "canonical_ids": {"doi": doi_a, "biorxiv_doi": doi_a},
+                "abstract": "OLD_V1_UNVERIFIED_LEGACY",
+                "records": [{"provider": "biorxiv"}],
+            }],
+        }
+        fn_leg, md_leg, desc_leg = us.acquire_original(
+            candidates_doc=legacy_unverified_doc,
+            record_key=f"biorxiv:{doi_a}@v2",
+            download=lambda url, **kw: json.dumps({"collection": []}).encode("utf-8"),
+        )
+        self.assertEqual(fn_leg, "article-record.md")
+        self.assertNotIn(b"OLD_V1_UNVERIFIED_LEGACY", md_leg)
+        self.assertIn("fulltext_status:METADATA_ONLY", desc_leg["acquisition"])
+        self.assertIn("preprint_version:v2", desc_leg["acquisition"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -998,8 +998,14 @@ class RootDelivery:
                 if metrics["fold_state"] == "entry_only"
                 else ("budget_omitted" if brief_doc.get("full_brief_ref") else "no_capability_summary_in_brief")
             )
+        try:
+            from . import recipe_holdout
+            disclosed_refs, brief_key_sha16 = recipe_holdout.packet_disclosure_summary(brief_doc)
+        except Exception:
+            disclosed_refs, brief_key_sha16 = None, {}
         payload = {
             "status": "confirmed",
+            "is_brief_delivery": True,
             "delivered_via": delivered_via,
             "event_id": row["event_id"],
             "task_id": frozen_task_id,
@@ -1010,6 +1016,8 @@ class RootDelivery:
             "text_sha256": row["text_sha256"],
             **metrics,
             **({"omit_reason": omit_reason} if omit_reason and metrics["fold_state"] != "full_cards" else {}),
+            **({"unverified_exposure": True} if disclosed_refs is None else {"disclosed_refs": disclosed_refs}),
+            **({"brief_key_sha16": brief_key_sha16} if brief_key_sha16 else {}),
         }
         store.append_event(
             self.conn,

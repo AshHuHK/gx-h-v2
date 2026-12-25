@@ -762,7 +762,15 @@ def perform_read(roots, row, params, packet, execute):
             raise OutcomeUnknown("The recorded module operation and native receipt disagree")
         if tool in ("gx_task_context",research_handoff.HINT):
             from . import research_topics
-            return research_topics.check_receipt(roots.conn,instance,tool,answer)
+            return research_topics.check_receipt(
+                roots.conn,
+                instance,
+                tool,
+                answer,
+                thread_id=first.get("thread_id"),
+                turn_id=first.get("turn_id"),
+                call_id=first.get("call_id"),
+            )
         return answer
     if not entry.fresh:
         raise OutcomeUnknown("Await reconciliation of the original module tool operation")

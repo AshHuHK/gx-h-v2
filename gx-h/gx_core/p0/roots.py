@@ -3477,7 +3477,15 @@ class Roots:
                         instance = v62_native.authorize_read(self.conn, row, packet, tool, turn, args.get("ref"))
                         if tool in ("gx_task_context","gx_send_research_hint"):
                             from . import research_topics
-                            return research_topics.check_receipt(self.conn,instance,tool,json.loads(receipt["result_json"]))
+                            return research_topics.check_receipt(
+                                self.conn,
+                                instance,
+                                tool,
+                                json.loads(receipt["result_json"]),
+                                thread_id=tid,
+                                turn_id=turn,
+                                call_id=call_id,
+                            )
                     if tool == "gx_read_artifact":
                         self._artifact_access(row, args["ref"])
                     cached = json.loads(receipt["result_json"])

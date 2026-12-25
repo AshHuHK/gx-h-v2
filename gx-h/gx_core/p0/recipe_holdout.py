@@ -6,7 +6,56 @@ from ..errors import SchemaInvalid
 from . import manifest, recipe_archive
 
 _UNVERIFIED_EXPOSURE = object()
-_BRIEF_LIST_KEYS = ("observations", "module_reports", "research_topic_findings", "research_topics", "entries")
+_BRIEF_LIST_KEYS = (
+    "observations",
+    "module_reports",
+    "module_report_index",
+    "research_topic_findings",
+    "research_topics",
+    "entries",
+)
+_CONTINUITY_LIST_KEYS = ("open_questions_to_verify", "newly_arrived_answers")
+_EXPOSURE_KEYS = (*_BRIEF_LIST_KEYS, "continuity_context")
+_LOCATOR_ONLY_FIELDS = frozenset({
+    "kind",
+    "module_instance_id",
+    "module_id",
+    "module_version",
+    "round",
+    "version",
+    "goal_version",
+    "report_ref",
+    "author_kind",
+    "evidence_status",
+    "gaps_attribution",
+    "gaps_count",
+    "next_steps_count",
+    "status",
+    "applicability",
+    "truncated",
+    "pending_endpoints",
+    "endpoint_total",
+    "read_guide",
+    "artifact_refs",
+    "artifact_refs_omitted",
+    "delivered_artifacts",
+    "has_counterevidence",
+    "node_id",
+    "job_id",
+    "branch_id",
+    "flag_ref",
+    "origin_kind",
+    "fingerprint",
+    "event_id",
+    "gap_ref",
+    "communication",
+    "capability",
+    "guidance_id",
+    "result_ref",
+    "source_refs",
+    "located_segments",
+    "comparison_endpoint_keys",
+})
 _WS = re.compile(r"\S")
 
 
@@ -112,45 +161,238 @@ def check_ports(definition, evaluation):
                                 "Send evaluation evidence to the final decision or Join.")
 
 
-def _brief_contents(packet):
-    def topic_sources(entries):
-        for entry in entries:
-            if entry.get("interpretation") or entry.get("question"):
-                yield from entry.get("original_source_refs", entry.get("source_refs", ()))
+def _nonempty_str(val) -> bool:
+    return isinstance(val, str) and bool(val.strip())
 
-    for obs in packet.get("observations", ()):
-        if "observation" in obs or obs.get("verified_metrics") or obs.get("endpoint_rows"):
-            yield obs.get("artifact_ref")
-    for report in packet.get("module_reports", ()):
-        if any(report.get(k) for k in ("findings", "counterevidence", "researcher_message", "endpoint_rows", "verified_metrics")):
-            yield report.get("report_ref")
-    yield from topic_sources(packet.get("research_topic_findings", ()))
-    for page in packet.get("research_topics", ()):
-        yield from topic_sources(page["entries"])
-    if "topic" in packet:
-        yield from topic_sources(packet.get("entries", ()))
+
+def _continuity_open_item_refs(item):
+    if not isinstance(item, dict):
+        yield _UNVERIFIED_EXPOSURE
+        return
+    if item.get("kind") == "module_report_gap":
+        has_prose = _nonempty_str(item.get("description")) or _nonempty_str(item.get("question"))
+        if has_prose:
+            rref = item.get("report_ref")
+            yield rref if _nonempty_str(rref) else _UNVERIFIED_EXPOSURE
+
+
+def _continuity_answer_item_refs(item):
+    if not isinstance(item, dict):
+        yield _UNVERIFIED_EXPOSURE
+        return
+    kind = item.get("kind")
+    if kind == "substantive_counterevidence" and _nonempty_str(item.get("summary")):
+        emitted = False
+        for k in ("report_ref", "flag_ref"):
+            if _nonempty_str(item.get(k)):
+                yield item[k]
+                emitted = True
+        srefs = item.get("source_refs")
+        if isinstance(srefs, list):
+            for sr in srefs:
+                if _nonempty_str(sr):
+                    yield sr
+                    emitted = True
+        if not emitted:
+            yield _UNVERIFIED_EXPOSURE
+    elif kind == "consultation_answer" and _nonempty_str(item.get("answer")):
+        emitted = False
+        if _nonempty_str(item.get("report_ref")):
+            yield item["report_ref"]
+            emitted = True
+        srefs = item.get("source_refs")
+        if isinstance(srefs, list):
+            for sr in srefs:
+                if _nonempty_str(sr):
+                    yield sr
+                    emitted = True
+        if not emitted:
+            yield _UNVERIFIED_EXPOSURE
+
+
+def _brief_contents(packet):
+    """Yield disclosed artifact refs from a packet; malformed exposure structures yield _UNVERIFIED_EXPOSURE."""
+    if not isinstance(packet, dict):
+        yield _UNVERIFIED_EXPOSURE
+        return
+
+    def topic_sources(entries):
+        if not isinstance(entries, list):
+            yield _UNVERIFIED_EXPOSURE
+            return
+        for entry in entries:
+            if not isinstance(entry, dict):
+                yield _UNVERIFIED_EXPOSURE
+                continue
+            if entry.get("interpretation") or entry.get("question"):
+                refs = entry.get("original_source_refs", entry.get("source_refs", ()))
+                if not isinstance(refs, (list, tuple)):
+                    yield _UNVERIFIED_EXPOSURE
+                    continue
+                for r in refs:
+                    yield r if _nonempty_str(r) else _UNVERIFIED_EXPOSURE
+
+    if "observations" in packet and packet["observations"] is not None:
+        obs_list = packet["observations"]
+        if not isinstance(obs_list, list):
+            yield _UNVERIFIED_EXPOSURE
+        else:
+            for obs in obs_list:
+                if not isinstance(obs, dict):
+                    yield _UNVERIFIED_EXPOSURE
+                    continue
+                if "observation" in obs or obs.get("verified_metrics") or obs.get("endpoint_rows"):
+                    aref = obs.get("artifact_ref")
+                    yield aref if _nonempty_str(aref) else _UNVERIFIED_EXPOSURE
+
+    if "module_reports" in packet and packet["module_reports"] is not None:
+        rep_list = packet["module_reports"]
+        if not isinstance(rep_list, list):
+            yield _UNVERIFIED_EXPOSURE
+        else:
+            for report in rep_list:
+                if not isinstance(report, dict):
+                    yield _UNVERIFIED_EXPOSURE
+                    continue
+                if any(
+                    report.get(k)
+                    for k in ("findings", "counterevidence", "researcher_message", "endpoint_rows", "verified_metrics", "short_answer")
+                ):
+                    rref = report.get("report_ref")
+                    yield rref if _nonempty_str(rref) else _UNVERIFIED_EXPOSURE
+
+    if "module_report_index" in packet and packet["module_report_index"] is not None:
+        idx_list = packet["module_report_index"]
+        if not isinstance(idx_list, list):
+            yield _UNVERIFIED_EXPOSURE
+        else:
+            for entry in idx_list:
+                if not isinstance(entry, dict):
+                    yield _UNVERIFIED_EXPOSURE
+                    continue
+                # Pure locator/count entries (report_ref, artifact_refs, gaps_count, read_guide) do not disclose prose.
+                if any(entry.get(k) for k in ("counterevidence", "researcher_message", "short_answer")):
+                    rref = entry.get("report_ref")
+                    yield rref if _nonempty_str(rref) else _UNVERIFIED_EXPOSURE
+
+    if "research_topic_findings" in packet and packet["research_topic_findings"] is not None:
+        yield from topic_sources(packet["research_topic_findings"])
+
+    if "research_topics" in packet and packet["research_topics"] is not None:
+        pages = packet["research_topics"]
+        if not isinstance(pages, list):
+            yield _UNVERIFIED_EXPOSURE
+        else:
+            for page in pages:
+                if not isinstance(page, dict) or not isinstance(page.get("entries"), list):
+                    yield _UNVERIFIED_EXPOSURE
+                    continue
+                yield from topic_sources(page["entries"])
+
+    if "topic" in packet and "entries" in packet:
+        yield from topic_sources(packet["entries"])
+
+    if "continuity_context" in packet and packet["continuity_context"] is not None:
+        cc = packet["continuity_context"]
+        if not isinstance(cc, dict):
+            yield _UNVERIFIED_EXPOSURE
+        else:
+            if "open_questions_to_verify" in cc and cc["open_questions_to_verify"] is not None:
+                oqs = cc["open_questions_to_verify"]
+                if not isinstance(oqs, list):
+                    yield _UNVERIFIED_EXPOSURE
+                else:
+                    for item in oqs:
+                        yield from _continuity_open_item_refs(item)
+            if "newly_arrived_answers" in cc and cc["newly_arrived_answers"] is not None:
+                ans = cc["newly_arrived_answers"]
+                if not isinstance(ans, list):
+                    yield _UNVERIFIED_EXPOSURE
+                else:
+                    for item in ans:
+                        yield from _continuity_answer_item_refs(item)
+
+
+def packet_disclosure_summary(doc):
+    """Compute immutable `(disclosed_refs | None, brief_key_sha16)` for a confirmed brief packet.
+
+    Returns `(None, key_sha16)` when `_UNVERIFIED_EXPOSURE` is encountered so callers fail conservative.
+    """
+    from . import v6_native
+    if not isinstance(doc, dict):
+        return None, {}
+    key_sha16 = {k: v6_native._canonical_sha256(v)[:16] for k, v in doc.items()}
+    refs = set()
+    for item in _brief_contents(doc):
+        if item is _UNVERIFIED_EXPOSURE:
+            return None, key_sha16
+        if _nonempty_str(item):
+            refs.add(item)
+    return sorted(refs), key_sha16
 
 
 def _json_list_spans(raw, keys):
+    """Yield `(path_key, elem, start_byte, end_byte)` for top-level list keys and nested `continuity_context` lists."""
     text, dec = raw.decode("utf-8"), json.JSONDecoder()
     bpos = (lambda c: c) if len(raw) == len(text) else (lambda c: len(text[:c].encode("utf-8")))
     skip = lambda p: m.start() + 1 if (m := _WS.search(text, p)) and text[m.start()] == "," else p
+
+    def _scan_object_lists(obj_start, allowed_keys, prefix=""):
+        i = obj_start + 1
+        while (m := _WS.search(text, i)) and text[m.start()] != "}":
+            k, i = dec.raw_decode(text, m.start())
+            m = _WS.search(text, text.index(":", i) + 1)
+            if not m:
+                return len(text)
+            if k in allowed_keys and text[m.start()] == "[":
+                i = m.start() + 1
+                while (m := _WS.search(text, i)) and text[m.start()] != "]":
+                    elem, i = dec.raw_decode(text, m.start())
+                    yield (prefix + k), elem, bpos(m.start()), bpos(i)
+                    i = skip(i)
+                i = m.start() + 1 if m else len(text)
+            elif not prefix and k == "continuity_context" and text[m.start()] == "{":
+                i = yield from _scan_object_lists(m.start(), _CONTINUITY_LIST_KEYS, prefix="continuity_context.")
+            else:
+                _, i = dec.raw_decode(text, m.start())
+            i = skip(i)
+        return m.start() + 1 if m else len(text)
+
     if not (m := _WS.search(text)) or text[m.start()] != "{":
         return
+    yield from _scan_object_lists(m.start(), keys)
+
+
+def _json_dict_field_spans(raw_slice: bytes, fields: tuple[str, ...]) -> list[tuple[str, int, int]]:
+    """Return `(field_name, start_byte, end_byte)` within a single JSON object byte slice."""
+    text, dec = raw_slice.decode("utf-8"), json.JSONDecoder()
+    bpos = (lambda c: c) if len(raw_slice) == len(text) else (lambda c: len(text[:c].encode("utf-8")))
+    skip = lambda p: m.start() + 1 if (m := _WS.search(text, p)) and text[m.start()] == "," else p
+    out = []
+    if not (m := _WS.search(text)) or text[m.start()] != "{":
+        return out
     i = m.start() + 1
     while (m := _WS.search(text, i)) and text[m.start()] != "}":
         k, i = dec.raw_decode(text, m.start())
         m = _WS.search(text, text.index(":", i) + 1)
-        if k in keys and m and text[m.start()] == "[":
-            i = m.start() + 1
-            while (m := _WS.search(text, i)) and text[m.start()] != "]":
-                elem, i = dec.raw_decode(text, m.start())
-                yield k, elem, bpos(m.start()), bpos(i)
-                i = skip(i)
-            i = m.start() + 1 if m else len(text)
-        else:
-            _, i = dec.raw_decode(text, m.start())
+        if not m:
+            break
+        val_start = m.start()
+        _, i = dec.raw_decode(text, val_start)
+        if k in fields:
+            out.append((k, bpos(val_start), bpos(i)))
         i = skip(i)
+    return out
+
+
+def _collect_brief_refs_or_none(items):
+    refs = set()
+    for item in items:
+        if item is _UNVERIFIED_EXPOSURE:
+            return None
+        if _nonempty_str(item):
+            refs.add(item)
+    return sorted(refs)
 
 
 def brief_delivery_refs(conn, ref, sha, body, arguments=None):
@@ -159,7 +401,15 @@ def brief_delivery_refs(conn, ref, sha, body, arguments=None):
     from . import evidence_delivery
     if not isinstance(body, dict) or "endpoint_offset" in (arguments or {}):
         return []
-    subpkt = lambda d, k, xs: {"topic": d["topic"], "entries": xs} if k == "entries" and "topic" in d else {k: xs}
+
+    def subpkt(d, k, xs):
+        if k == "entries" and "topic" in d:
+            return {"topic": d["topic"], "entries": xs}
+        if k.startswith("continuity_context."):
+            subk = k.removeprefix("continuity_context.")
+            return {"continuity_context": {subk: xs}}
+        return {k: xs}
+
     rv = body.get("schema")
     if rv in evidence_delivery.JSON_READ_VIEW_SCHEMAS:
         if rv == evidence_delivery.JSON_INDEX_SCHEMA and body.get("structure_kind") == "fixed_schema":
@@ -169,12 +419,29 @@ def brief_delivery_refs(conn, ref, sha, body, arguments=None):
             target = evidence_delivery.resolve_json_pointer(doc, ptr)
             toks = [t.replace("~1", "/").replace("~0", "~") for t in ptr[1:].split("/")] if ptr else []
             if not toks:
-                return sorted(set(_brief_contents(doc)))
+                return _collect_brief_refs_or_none(_brief_contents(doc))
             if toks[0] in _BRIEF_LIST_KEYS and isinstance(doc.get(toks[0]), list):
                 sec = doc[toks[0]]
-                sub = [sec[int(toks[1])]] if len(toks) >= 2 and toks[1].isdigit() and int(toks[1]) < len(sec) else sec
-                return sorted(set(_brief_contents(subpkt(doc, toks[0], sub))))
-            return sorted(set(_brief_contents(target))) if isinstance(target, dict) else []
+                if len(toks) >= 2 and toks[1].isdigit() and int(toks[1]) < len(sec):
+                    elem = sec[int(toks[1])]
+                    if len(toks) >= 3 and toks[2] in _LOCATOR_ONLY_FIELDS:
+                        return []
+                    return _collect_brief_refs_or_none(_brief_contents(subpkt(doc, toks[0], [elem])))
+                return _collect_brief_refs_or_none(_brief_contents(subpkt(doc, toks[0], sec)))
+            if toks[0] == "continuity_context" and isinstance(doc.get("continuity_context"), dict):
+                cc = doc["continuity_context"]
+                if len(toks) == 1:
+                    return _collect_brief_refs_or_none(_brief_contents({"continuity_context": cc}))
+                if toks[1] in _CONTINUITY_LIST_KEYS and isinstance(cc.get(toks[1]), list):
+                    sec = cc[toks[1]]
+                    if len(toks) >= 3 and toks[2].isdigit() and int(toks[2]) < len(sec):
+                        elem = sec[int(toks[2])]
+                        if len(toks) >= 4 and toks[3] in _LOCATOR_ONLY_FIELDS:
+                            return []
+                        return _collect_brief_refs_or_none(_brief_contents({"continuity_context": {toks[1]: [elem]}}))
+                    return _collect_brief_refs_or_none(_brief_contents({"continuity_context": {toks[1]: sec}}))
+                return []
+            return _collect_brief_refs_or_none(_brief_contents(target)) if isinstance(target, dict) else []
         except Exception:
             return None
     if ArtifactService.is_byte_page(body, ref, sha):
@@ -188,12 +455,31 @@ def brief_delivery_refs(conn, ref, sha, body, arguments=None):
             if not isinstance(doc, dict):
                 return []
             if start <= 0 and end >= len(raw):
-                return sorted(set(_brief_contents(doc)))
-            return sorted({r for k, el, s, e in _json_list_spans(raw, _BRIEF_LIST_KEYS) if max(start, s) < min(end, e)
-                           for r in _brief_contents(subpkt(doc, k, [el]))})
+                return _collect_brief_refs_or_none(_brief_contents(doc))
+            found = set()
+            for k, el, s, e in _json_list_spans(raw, _BRIEF_LIST_KEYS):
+                if not (max(start, s) < min(end, e)):
+                    continue
+                if k.startswith("continuity_context.") and isinstance(el, dict):
+                    # Locator-only byte overlaps do not disclose prose; require overlap with prose fields.
+                    prose_fields = ("description", "question", "summary", "answer")
+                    fspans = _json_dict_field_spans(raw[s:e], prose_fields)
+                    if fspans and not any(max(start, s + fs) < min(end, s + fe) for _, fs, fe in fspans):
+                        continue
+                elif k == "module_report_index" and isinstance(el, dict):
+                    prose_fields = ("counterevidence", "researcher_message", "short_answer")
+                    fspans = _json_dict_field_spans(raw[s:e], prose_fields)
+                    if fspans and not any(max(start, s + fs) < min(end, s + fe) for _, fs, fe in fspans):
+                        continue
+                for r in _brief_contents(subpkt(doc, k, [el])):
+                    if r is _UNVERIFIED_EXPOSURE:
+                        return None
+                    if _nonempty_str(r):
+                        found.add(r)
+            return sorted(found)
         except Exception:
             return None
-    return sorted(set(_brief_contents(body)))
+    return _collect_brief_refs_or_none(_brief_contents(body))
 
 
 def brief_delivery_note(conn, ref, sha, body, arguments=None):
@@ -202,7 +488,6 @@ def brief_delivery_note(conn, ref, sha, body, arguments=None):
 
 
 def _exposure_refs(conn, rid):
-    from hashlib import sha256
     from . import v6_native
     bound, emit = set(), lambda d: (_UNVERIFIED_EXPOSURE,) if d is None else d
     is_fixed = lambda rv, sk: rv == "gx.artifact.json_index/1" and sk == "fixed_schema"
@@ -233,12 +518,144 @@ def _exposure_refs(conn, rid):
             v = {**p, "schema": p["read_view"]} if p.get("read_view") else {"schema": "gx.artifact.json_index/1", "pointer": ""}
             yield from emit(brief_delivery_refs(conn, ref, None, v))
     yield from (r[0] for r in conn.execute("SELECT DISTINCT subject_id FROM events WHERE run_id=? AND kind='v6.child.source_read' AND json_type(payload_json,'$.segment_id')='text' AND (json_type(payload_json,'$.delivered_segments') IS NULL OR json_array_length(payload_json,'$.delivered_segments')>0)", (rid,)))
-    for body, digest in conn.execute("SELECT DISTINCT r.brief,d.text_sha256 FROM p0_roots r JOIN p0_root_deliveries d USING(run_id,thread_id) WHERE r.run_id=? AND d.state='acknowledged' AND d.method='turn/start'", (rid,)):
-        if body.startswith(v6_native.PREFIX) and sha256(body.encode()).hexdigest() == digest:
-            yield from _brief_contents(json.loads(body[len(v6_native.PREFIX):]))
-    for body, in conn.execute("SELECT c.result_json FROM p0_roots r JOIN p0_v6_native_calls n USING(thread_id) JOIN p0_root_calls c USING(thread_id,turn_id,call_id) WHERE r.run_id=? AND json_extract(n.request_json,'$.tool') IN ('gx_task_context','gx_send_research_hint')", (rid,)):
-        if isinstance(packet := json.loads(body), dict):
+
+    # Confirmed scientific brief deliveries across BOTH turn/start and turn/steer (direct or race-downgraded).
+    # Invariant: compaction/rollback only cuts off future delta baselines; it NEVER erases historical disclosures!
+    brief_deliveries = conn.execute(
+        """SELECT d.event_id, d.thread_id, d.turn_id, d.text_sha256, d.method
+           FROM p0_root_deliveries d
+           WHERE d.run_id=? AND d.state='acknowledged' AND d.method IN ('turn/start', 'turn/steer')
+           ORDER BY d.rowid ASC""",
+        (rid,),
+    ).fetchall()
+    for drow in brief_deliveries:
+        ev_id, tid, digest = drow["event_id"], drow["thread_id"], drow["text_sha256"]
+        assign_row = conn.execute(
+            """SELECT payload_json FROM events
+               WHERE run_id=? AND kind='gx.native_input.assigned'
+                 AND subject_kind='native_input' AND subject_id=?
+               ORDER BY event_id ASC LIMIT 1""",
+            (rid, ev_id),
+        ).fetchone()
+        assigned = json.loads(assign_row["payload_json"]) if assign_row is not None else None
+        if isinstance(assigned, dict) and assigned.get("is_brief_delivery") is False:
+            continue
+        tel_row = conn.execute(
+            """SELECT payload_json FROM events
+               WHERE run_id=? AND kind='gx.native_input.delivery_telemetry'
+                 AND subject_kind='native_input' AND subject_id=?
+               ORDER BY event_id DESC LIMIT 1""",
+            (rid, ev_id),
+        ).fetchone()
+        tel = json.loads(tel_row["payload_json"]) if tel_row is not None else None
+        if (
+            isinstance(tel, dict)
+            and tel.get("status") == "confirmed"
+            and tel.get("text_sha256") == digest
+            and (tel.get("unverified_exposure") is True or isinstance(tel.get("disclosed_refs"), list))
+        ):
+            yield from emit(None if tel.get("unverified_exposure") is True else tel["disclosed_refs"])
+            continue
+        recovered = v6_native._recover_brief_text_for_sha(conn, rid, tid, digest)
+        is_brief_candidate = (
+            (isinstance(assigned, dict) and assigned.get("is_brief_delivery") is True)
+            or (isinstance(tel, dict) and tel.get("is_brief_delivery") is True)
+            or (recovered is not None)
+            or (assigned is None and str(ev_id).startswith(("start:", "lead_turn:", "module_turn:", "guidance:")))
+        )
+        if not is_brief_candidate:
+            continue
+        if recovered is not None:
+            try:
+                doc = json.loads(recovered[len(v6_native.PREFIX):])
+            except Exception:
+                yield _UNVERIFIED_EXPOSURE
+                continue
+            yield from _brief_contents(doc)
+        else:
+            # Known brief delivery whose historical bytes were overwritten without immutable disclosed_refs.
+            yield _UNVERIFIED_EXPOSURE
+
+    # gx_send_research_hint responses (never delta-compressed).
+    for (body,) in conn.execute(
+        """SELECT c.result_json FROM p0_roots r
+           JOIN p0_v6_native_calls n USING(thread_id)
+           JOIN p0_root_calls c USING(thread_id,turn_id,call_id)
+           WHERE r.run_id=? AND json_extract(n.request_json,'$.tool')='gx_send_research_hint'""",
+        (rid,),
+    ):
+        try:
+            packet = json.loads(body)
+        except Exception:
+            yield _UNVERIFIED_EXPOSURE
+            continue
+        if isinstance(packet, dict):
             yield from _brief_contents(packet)
+
+    # gx_task_context responses: replay delta chains forward per thread using shared state machine.
+    ctx_threads = [
+        r[0]
+        for r in conn.execute(
+            """SELECT DISTINCT c.thread_id FROM p0_roots r
+               JOIN p0_v6_native_calls n USING(thread_id)
+               JOIN p0_root_calls c USING(thread_id,turn_id,call_id)
+               WHERE r.run_id=? AND json_extract(n.request_json,'$.tool')='gx_task_context'""",
+            (rid,),
+        ).fetchall()
+    ]
+    for tid in ctx_threads:
+        anchors = v6_native._delivery_anchors_for_thread(conn, rid, tid, need_values=False)
+        replay = v6_native.replay_context_delta_chain(
+            conn,
+            rid,
+            tid,
+            delivery_anchors=anchors,
+            track_values=False,
+        )
+        handled_rowids = set()
+        for rec in replay["records"]:
+            handled_rowids.add(rec["rowid"])
+            pkt = rec["packet"]
+            if not isinstance(pkt, dict):
+                yield _UNVERIFIED_EXPOSURE
+                continue
+            if not rec["is_delta"]:
+                yield from _brief_contents(pkt)
+                continue
+            # Delta packet: only truly delivered non-marker exposure keys add disclosure here;
+            # verified unchanged markers were already yielded by their confirmed anchor above.
+            for k in _EXPOSURE_KEYS:
+                if k not in pkt:
+                    continue
+                val = pkt[k]
+                if v6_native.is_unchanged_marker(val):
+                    if rec["valid"] and k in rec["verified_keys"]:
+                        continue
+                    yield _UNVERIFIED_EXPOSURE
+                elif isinstance(val, dict) and val.get("unchanged") is True:
+                    yield _UNVERIFIED_EXPOSURE
+                else:
+                    sub = {"topic": pkt.get("topic"), "entries": val} if k == "entries" else {k: val}
+                    yield from _brief_contents(sub)
+
+        # Also inspect topic_page / non-chain gx_task_context responses skipped by replay_context_delta_chain.
+        for prow in conn.execute(
+            """SELECT c.rowid, c.result_json FROM p0_v6_native_calls n
+               JOIN p0_root_calls c USING(thread_id,turn_id,call_id)
+               WHERE c.thread_id=? AND json_extract(n.request_json,'$.tool')='gx_task_context'
+               ORDER BY c.rowid ASC""",
+            (tid,),
+        ):
+            if prow["rowid"] in handled_rowids:
+                continue
+            try:
+                pkt = json.loads(prow["result_json"])
+            except Exception:
+                yield _UNVERIFIED_EXPOSURE
+                continue
+            if isinstance(pkt, dict):
+                yield from _brief_contents(pkt)
+
     # A prior computation on these data also precludes a first independent evaluation,
     # including a completed evaluation which the current actor has not opened.
     yield from (r[0] for r in conn.execute("""SELECT DISTINCT json_extract(i.value,'$.artifact_ref')
@@ -252,7 +669,8 @@ def _exposure_refs(conn, rid):
                WHERE t.run_id=?""", (rid,)))
 
 
-def assessment(conn, rid, definition, ref):
+def assessment_with_diagnostics(conn, rid, definition, ref):
+    """Run holdout assessment and separately disclose whether `_UNVERIFIED_EXPOSURE` triggered downgrade."""
     from . import recipe_stages
     history = recipe_stages.evaluation_material(conn, definition, ref)
     reasons = []
@@ -261,9 +679,31 @@ def assessment(conn, rid, definition, ref):
     material = Holdout(conn, ref)
     if history == "differs_from_source_evaluation" and material.overlaps(recipe_stages.source_evaluation_ref(conn, definition)):
         reasons.append("shares_source_evaluation_material")
-    if any(seen is _UNVERIFIED_EXPOSURE or material.overlaps(seen) for seen in _exposure_refs(conn, rid)):
+    real_overlap = False
+    unverified_triggered = False
+    for seen in _exposure_refs(conn, rid):
+        if seen is _UNVERIFIED_EXPOSURE:
+            unverified_triggered = True
+        elif material.overlaps(seen):
+            real_overlap = True
+    if real_overlap or unverified_triggered:
         reasons.append("prior_target_exposure")
-    return {"material_history": history, "classification": "exploratory" if reasons else "confirmatory", "reasons": reasons}
+    grade = {
+        "material_history": history,
+        "classification": "exploratory" if reasons else "confirmatory",
+        "reasons": reasons,
+    }
+    diagnostics = {
+        "real_overlap": real_overlap,
+        "unverified_exposure_present": unverified_triggered,
+        "downgraded_only_by_unverified_exposure": bool(unverified_triggered and not real_overlap and history == "differs_from_source_evaluation"),
+    }
+    return grade, diagnostics
+
+
+def assessment(conn, rid, definition, ref):
+    grade, _ = assessment_with_diagnostics(conn, rid, definition, ref)
+    return grade
 
 
 def at_admission(conn, rid, node_id):

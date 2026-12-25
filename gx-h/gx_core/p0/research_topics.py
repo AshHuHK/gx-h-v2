@@ -795,9 +795,15 @@ def context(conn, member):
                                for k,v in _subscriptions(conn,member).items()]}
 
 
-def check_receipt(conn, member, tool, answer):
-    """Replayed native callbacks still obey the live material and blind-review scope."""
-    from . import harness_policy, research_handoff
+def check_receipt(conn, member, tool, answer, *, thread_id=None, turn_id=None, call_id=None):
+    """Replayed native callbacks still obey the live material and blind-review scope.
+
+    For historical `gx_task_context` delta receipts whose topic/peer fields were replaced by
+    unchanged markers, reconstructs the exact call-time full view via `v6_native.reconstruct_context_packet`
+    for validation against current authorization, then returns the original `answer` dict untouched
+    (preserving `result_sha256`). Unverifiable delta markers fail closed with `ScopeDenied`.
+    """
+    from . import harness_policy, research_handoff, v6_native
     if (tool == research_handoff.HINT and "topic" in answer and "hint_id" in answer
             and harness_policy.current(conn,member["run_id"])):
         if isolated(member):
@@ -805,20 +811,40 @@ def check_receipt(conn, member, tool, answer):
         sent = _messages(conn,member["run_id"],member["goal_version"],answer["topic"])
         _permitted_parent(sent,answer["hint_id"],visible_refs(conn,member))
         return answer
-    topic_receipt = "entries" in answer and "topic" in answer
-    if not topic_receipt and "research_topics" not in answer:
+
+    view = answer
+    if tool == "gx_task_context" and isinstance(answer, dict) and answer.get("context_mode") == "delta":
+        _topic_peer_keys = ("research_topics", "available_research_topics", "peer_hints", "open_peers")
+        has_marker = any(
+            isinstance(answer.get(k), dict) and answer[k].get("unchanged") is True
+            for k in _topic_peer_keys
+        )
+        if has_marker:
+            if not (isinstance(thread_id, str) and thread_id and isinstance(call_id, str) and call_id):
+                raise ScopeDenied("Cannot verify historical delta receipt against current module scope")
+            reconstructed = v6_native.reconstruct_context_packet(conn, member["run_id"], thread_id, call_id)
+            if not isinstance(reconstructed, dict):
+                raise ScopeDenied("Cannot verify historical delta receipt against current module scope")
+            view = reconstructed
+
+    topic_receipt = "entries" in view and "topic" in view
+    if not topic_receipt and "research_topics" not in view:
         return answer
     if isolated(member):
-        if topic_receipt or any(answer.get(key) for key in ("research_topics","available_research_topics","peer_hints","open_peers")):
+        if topic_receipt or any(view.get(key) for key in ("research_topics","available_research_topics","peer_hints","open_peers")):
             raise ScopeDenied("Peer communication is outside the current independent assignment")
         return answer
     visible = visible_refs(conn,member)
     messages = _messages(conn,member["run_id"],member["goal_version"])
     required = {m["hint_id"]: set(m["visibility_refs"]) for m in messages}
     subs = _subscriptions(conn, member)
-    pages = [answer] if topic_receipt else answer["research_topics"]
+    pages = [view] if topic_receipt else view["research_topics"]
+    if not isinstance(pages, list):
+        raise ScopeDenied("Cannot verify malformed topic receipt against current module scope")
     for page in pages:
-        topic_name = page.get("topic") if isinstance(page, dict) else None
+        if not isinstance(page, dict) or not isinstance(page.get("entries"), list):
+            raise ScopeDenied("Cannot verify malformed topic receipt against current module scope")
+        topic_name = page.get("topic")
         sub = subs.get(topic_name) if isinstance(topic_name, str) else None
         delivered = set(sub["ever_delivered"]) if sub else set()
         if sub is not None and sub["active_hints"] is None and isinstance(topic_name, str):
@@ -827,6 +853,8 @@ def check_receipt(conn, member, tool, answer):
             _, proven_ever, _ = _delivered_from_receipts(conn, member, topic_name, by_id, roots)
             delivered.update(proven_ever)
         for entry in page["entries"]:
+            if not isinstance(entry, dict):
+                raise ScopeDenied("Cannot verify malformed topic entry against current module scope")
             if (entry.get("action") == "withdrawn"
                     and set(entry) <= {"event_id", "topic", "action", "replaces"}
                     and isinstance(entry.get("replaces"), str)
@@ -840,11 +868,12 @@ def check_receipt(conn, member, tool, answer):
                 raise ScopeDenied("The original receipt contains material outside the current grant")
     if tool == "gx_task_context":
         inbox = research_handoff.inbox(conn,member["run_id"],member["scope"])
-        if any(hint not in inbox
-               for hint in answer.get("peer_hints",[])):
+        peer_hints = view.get("peer_hints", [])
+        if not isinstance(peer_hints, list) or any(hint not in inbox for hint in peer_hints):
             raise ScopeDenied("The original receipt contains a private peer hint")
         names = {m["topic"] for m in messages if set(m["visibility_refs"]) <= visible}
-        if not set(answer.get("available_research_topics",[])) <= names:
+        avail_topics = view.get("available_research_topics", [])
+        if not isinstance(avail_topics, list) or not set(avail_topics) <= names:
             raise ScopeDenied("The original receipt names a topic outside the current grant")
     return answer
 

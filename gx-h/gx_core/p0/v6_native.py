@@ -1750,10 +1750,15 @@ def _attach_closeout_and_locator_hints(conn, row, packet, out):
 
 
 _CONTEXT_DELTA_ALWAYS_FULL = frozenset({
+    "scope",
+    "module_instance_id",
     "trigger",
     "research_progress",
     "research_topic_page",
     "research_topic_findings",
+    "research_topics",
+    "peer_hints",
+    "available_research_topics",
     "retracted_sources",
     "uncited_own_reviews",
     "delivered_endpoint_sources",
@@ -1761,9 +1766,456 @@ _CONTEXT_DELTA_ALWAYS_FULL = frozenset({
     "authorized_read_locators",
     "context_mode",
     "baseline_call_id",
+    "baseline_delivery_id",
     "full_context_via",
     "context_view",
 })
+
+_DELTA_CONTROL_KEYS = frozenset({
+    "context_mode",
+    "baseline_call_id",
+    "baseline_delivery_id",
+    "full_context_via",
+})
+
+_UNCHANGED_SHA16_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
+def is_unchanged_marker(val) -> bool:
+    """Return True iff `val` is a well-formed context-delta unchanged marker with exact 16-hex SHA-256 prefix."""
+    return (
+        isinstance(val, dict)
+        and set(val) == {"unchanged", "sha256"}
+        and val.get("unchanged") is True
+        and isinstance(val.get("sha256"), str)
+        and bool(_UNCHANGED_SHA16_RE.fullmatch(val["sha256"]))
+    )
+
+
+def _canonical_sha256(val) -> str:
+    return hashlib.sha256(ids.canonical_json(val).encode("utf-8")).hexdigest()
+
+
+def _is_non_context_query_args(args) -> bool:
+    return isinstance(args, dict) and (
+        "draft_ref" in args
+        or any(k in args for k in ("before_topic_event", "snapshot_head_seq", "research_topic", "refresh_topics"))
+    )
+
+
+def _scope_for_thread_fallback(conn, run_id, thread_id):
+    """Recover verified `(scope, module_instance_id)` for a thread when legacy deltas folded `scope`."""
+    row = conn.execute(
+        """SELECT t.scope FROM p0_roots r
+           JOIN v6_decision_tasks t ON t.run_id=r.run_id AND t.task_id=r.task_id
+           WHERE r.run_id=? AND r.thread_id=? LIMIT 1""",
+        (run_id, thread_id),
+    ).fetchone()
+    if row is None or not isinstance(row["scope"], str):
+        return None, None
+    sc = row["scope"]
+    if sc.startswith("module:"):
+        return sc, sc.removeprefix("module:")
+    return sc, None
+
+
+def replay_context_delta_chain(
+    conn,
+    run_id,
+    thread_id,
+    *,
+    min_call_rowid: int = 0,
+    max_call_rowid: int | None = None,
+    valid_turns: set[str] | frozenset[str] | None = None,
+    filter_scope: str | None = None,
+    filter_module_instance_id: str | None = None,
+    delivery_anchors: dict[str, dict] | None = None,
+    track_values: bool = False,
+):
+    """Single authoritative forward state-machine replay for `gx_task_context` FULL/delta streams.
+
+    Shared by `v6_native.project_context_delta`, `recipe_holdout._exposure_refs`, and
+    `research_topics.check_receipt`.
+
+    Invariants:
+    - Each valid non-`topic_page` FULL call establishes a clean full anchor (healing any earlier
+      broken link for subsequent calls, without retroactively validating earlier broken calls).
+    - Each `delta` step compares every `is_unchanged_marker` strictly against the **immediately
+      preceding** reconstructed state (supporting `FULL(A) -> delta(B) -> delta(marker(B))`),
+      replaces keys carrying real values, and deletes keys absent from the delta packet.
+    - `topic_page` and draft queries never reset or mutate full state.
+    - Legacy Phase 21 delta packets that folded `scope` or `module_instance_id` into unchanged
+      markers are validated against immediately preceding state and thread binding.
+
+    Returns a dict:
+      - `records`: list of per-call step dicts (`rowid`, `call_id`, `turn_id`, `is_delta`,
+        `valid`, `packet`, `verified_keys`, `unverified_keys`, `reconstructed` [if track_values],
+        `scope`, `module_instance_id`)
+      - `final_hashes`: `dict[str, str] | None` (canonical SHA-256 or 16-hex prefix per key)
+      - `final_values`: `dict[str, Any] | None` (when `track_values=True`)
+      - `last_call_id`: `str | None`
+      - `last_delivery_id`: `str | None`
+    """
+    sql = """SELECT c.rowid, c.call_id, c.turn_id, c.result_json, n.request_json
+             FROM p0_root_calls c
+             JOIN p0_v6_native_calls n USING(thread_id, call_id, turn_id)
+             WHERE c.thread_id=?
+               AND c.rowid > ?
+               AND json_extract(n.request_json, '$.tool')='gx_task_context'"""
+    params = [thread_id, int(min_call_rowid)]
+    if max_call_rowid is not None:
+        sql += " AND c.rowid <= ?"
+        params.append(int(max_call_rowid))
+    sql += " ORDER BY c.rowid ASC"
+    prior_rows = conn.execute(sql, params).fetchall()
+
+    anchors = delivery_anchors or {}
+    fallback_scope = None
+    fallback_mod_id = None
+    fallback_loaded = False
+
+    def _get_fallback_scope():
+        nonlocal fallback_scope, fallback_mod_id, fallback_loaded
+        if not fallback_loaded:
+            fallback_scope, fallback_mod_id = _scope_for_thread_fallback(conn, run_id, thread_id)
+            fallback_loaded = True
+        return fallback_scope, fallback_mod_id
+
+    state_hashes: dict[str, str] | None = None
+    state_values: dict | None = None
+    last_call_id: str | None = None
+    last_delivery_id: str | None = None
+    last_scope: str | None = None
+    last_mod_id: str | None = None
+    records = []
+
+    for prow in prior_rows:
+        if valid_turns is not None and prow["turn_id"] not in valid_turns:
+            continue
+        try:
+            req = json.loads(prow["request_json"])
+            args = req.get("arguments") or {}
+            if _is_non_context_query_args(args):
+                continue
+            prev_doc = json.loads(prow["result_json"])
+        except Exception:
+            records.append({
+                "rowid": prow["rowid"],
+                "call_id": prow["call_id"],
+                "turn_id": prow["turn_id"],
+                "is_delta": False,
+                "valid": False,
+                "packet": None,
+                "verified_keys": set(),
+                "unverified_keys": set(),
+                "reconstructed": None,
+                "scope": None,
+                "module_instance_id": None,
+            })
+            state_hashes = None
+            state_values = None
+            last_call_id = None
+            last_delivery_id = None
+            continue
+        if not isinstance(prev_doc, dict) or prev_doc.get("context_view") == "topic_page":
+            continue
+
+        is_delta = prev_doc.get("context_mode") == "delta"
+        if not is_delta:
+            doc_scope = prev_doc.get("scope")
+            doc_mod_id = prev_doc.get("module_instance_id")
+            if filter_scope is not None and (doc_scope != filter_scope or doc_mod_id != filter_module_instance_id):
+                continue
+            state_hashes = {k: _canonical_sha256(v) for k, v in prev_doc.items()}
+            state_values = dict(prev_doc) if track_values else None
+            last_call_id = prow["call_id"]
+            last_delivery_id = None
+            last_scope = doc_scope
+            last_mod_id = doc_mod_id
+            records.append({
+                "rowid": prow["rowid"],
+                "call_id": prow["call_id"],
+                "turn_id": prow["turn_id"],
+                "is_delta": False,
+                "valid": True,
+                "packet": prev_doc,
+                "verified_keys": set(),
+                "unverified_keys": set(),
+                "reconstructed": dict(state_values) if track_values and state_values is not None else None,
+                "scope": doc_scope,
+                "module_instance_id": doc_mod_id,
+            })
+            continue
+
+        # Delta packet: resolve predecessor anchor (prior gx_task_context call OR confirmed turn/start delivery).
+        base_cid = prev_doc.get("baseline_call_id")
+        base_did = prev_doc.get("baseline_delivery_id")
+        pred_hashes = None
+        pred_values = None
+        pred_scope = None
+        pred_mod_id = None
+        anchor_ok = False
+        if isinstance(base_cid, str) and base_cid and base_did is None:
+            if state_hashes is not None and base_cid == last_call_id:
+                pred_hashes = state_hashes
+                pred_values = state_values
+                pred_scope = last_scope
+                pred_mod_id = last_mod_id
+                anchor_ok = True
+        elif isinstance(base_did, str) and base_did and base_cid is None:
+            anc = anchors.get(base_did)
+            if isinstance(anc, dict) and isinstance(anc.get("hashes"), dict):
+                pred_hashes = dict(anc["hashes"])
+                pred_values = dict(anc["values"]) if track_values and isinstance(anc.get("values"), dict) else None
+                pred_scope = anc.get("scope")
+                pred_mod_id = anc.get("module_instance_id")
+                anchor_ok = True
+
+        # Resolve effective scope/module_instance_id (handling legacy folded markers cleanly).
+        raw_scope = prev_doc.get("scope")
+        raw_mod = prev_doc.get("module_instance_id")
+        if is_unchanged_marker(raw_scope):
+            if anchor_ok and pred_hashes is not None and "scope" in pred_hashes and pred_hashes["scope"].startswith(raw_scope["sha256"]):
+                eff_scope = pred_scope if pred_scope is not None else _get_fallback_scope()[0]
+            else:
+                eff_scope = None
+        else:
+            eff_scope = raw_scope
+        if is_unchanged_marker(raw_mod):
+            if anchor_ok and pred_hashes is not None and "module_instance_id" in pred_hashes and pred_hashes["module_instance_id"].startswith(raw_mod["sha256"]):
+                eff_mod = pred_mod_id if pred_mod_id is not None else _get_fallback_scope()[1]
+            else:
+                eff_mod = None
+        else:
+            eff_mod = raw_mod
+
+        if filter_scope is not None:
+            # If this delta clearly belongs to a different scope (non-marker mismatch), ignore without breaking state.
+            if not is_unchanged_marker(raw_scope) and eff_scope != filter_scope:
+                continue
+            if not is_unchanged_marker(raw_mod) and eff_mod != filter_module_instance_id:
+                continue
+
+        verified_keys = set()
+        unverified_keys = set()
+        if not anchor_ok or pred_hashes is None:
+            for k, v in prev_doc.items():
+                if k in _DELTA_CONTROL_KEYS:
+                    continue
+                if isinstance(v, dict) and v.get("unchanged") is True:
+                    unverified_keys.add(k)
+            state_hashes = None
+            state_values = None
+            last_call_id = None
+            last_delivery_id = None
+            records.append({
+                "rowid": prow["rowid"],
+                "call_id": prow["call_id"],
+                "turn_id": prow["turn_id"],
+                "is_delta": True,
+                "valid": False,
+                "packet": prev_doc,
+                "verified_keys": verified_keys,
+                "unverified_keys": unverified_keys,
+                "reconstructed": None,
+                "scope": eff_scope,
+                "module_instance_id": eff_mod,
+            })
+            continue
+
+        # Forward state-machine step: keys present with real values replace state; absent keys are deleted!
+        next_hashes: dict[str, str] = {}
+        next_values: dict | None = {} if (track_values and pred_values is not None) else None
+        step_ok = True
+        for k, v in prev_doc.items():
+            if k in _DELTA_CONTROL_KEYS:
+                continue
+            if is_unchanged_marker(v):
+                prev_h = pred_hashes.get(k)
+                if isinstance(prev_h, str) and prev_h.startswith(v["sha256"]):
+                    next_hashes[k] = prev_h
+                    verified_keys.add(k)
+                    if next_values is not None:
+                        if k in pred_values:
+                            next_values[k] = pred_values[k]
+                        else:
+                            next_values = None
+                else:
+                    unverified_keys.add(k)
+                    step_ok = False
+            elif isinstance(v, dict) and v.get("unchanged") is True:
+                # Malformed marker (e.g. non-16-hex sha256 or extra keys): never treat as valid unchanged!
+                unverified_keys.add(k)
+                step_ok = False
+            else:
+                next_hashes[k] = _canonical_sha256(v)
+                if next_values is not None:
+                    next_values[k] = v
+
+        if filter_scope is not None and (eff_scope != filter_scope or eff_mod != filter_module_instance_id):
+            step_ok = False
+
+        if step_ok:
+            state_hashes = next_hashes
+            state_values = next_values
+            last_call_id = prow["call_id"]
+            last_delivery_id = None
+            last_scope = eff_scope
+            last_mod_id = eff_mod
+        else:
+            state_hashes = None
+            state_values = None
+            last_call_id = None
+            last_delivery_id = None
+
+        records.append({
+            "rowid": prow["rowid"],
+            "call_id": prow["call_id"],
+            "turn_id": prow["turn_id"],
+            "is_delta": True,
+            "valid": step_ok,
+            "packet": prev_doc,
+            "verified_keys": verified_keys,
+            "unverified_keys": unverified_keys,
+            "reconstructed": dict(next_values) if (step_ok and next_values is not None) else None,
+            "scope": eff_scope,
+            "module_instance_id": eff_mod,
+        })
+
+    return {
+        "records": records,
+        "final_hashes": state_hashes,
+        "final_values": state_values,
+        "last_call_id": last_call_id,
+        "last_delivery_id": last_delivery_id,
+    }
+
+
+def _recover_brief_text_for_sha(conn, run_id, thread_id, expected_sha256):
+    """Recover exact PREFIX+JSON brief text matching `expected_sha256` from durable snapshots (never guessing)."""
+    if not expected_sha256:
+        return None
+    for row in conn.execute(
+        "SELECT brief FROM p0_roots WHERE run_id=? AND thread_id=?",
+        (run_id, thread_id),
+    ):
+        text = row["brief"]
+        if isinstance(text, str) and text.startswith(PREFIX) and hashlib.sha256(text.encode("utf-8")).hexdigest() == expected_sha256:
+            return text
+    for row in conn.execute(
+        "SELECT input_json FROM tasks WHERE run_id=? AND input_json LIKE '%previous_root%'",
+        (run_id,),
+    ):
+        try:
+            inp = json.loads(row["input_json"])
+        except Exception:
+            continue
+        if not isinstance(inp, dict):
+            continue
+        for key in ("lead_continuation", "module_continuation", "guidance_continuation"):
+            cont = inp.get(key)
+            if isinstance(cont, dict):
+                prev = cont.get("previous_root")
+                if isinstance(prev, dict):
+                    text = prev.get("brief")
+                    if isinstance(text, str) and text.startswith(PREFIX) and hashlib.sha256(text.encode("utf-8")).hexdigest() == expected_sha256:
+                        return text
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_module_hierarchy'").fetchone():
+        for row in conn.execute(
+            "SELECT previous_root_json FROM p0_module_hierarchy WHERE run_id=? AND previous_root_json IS NOT NULL",
+            (run_id,),
+        ):
+            try:
+                prev = json.loads(row["previous_root_json"])
+            except Exception:
+                continue
+            if isinstance(prev, dict):
+                text = prev.get("brief")
+                if isinstance(text, str) and text.startswith(PREFIX) and hashlib.sha256(text.encode("utf-8")).hexdigest() == expected_sha256:
+                    return text
+    return None
+
+
+def _delivery_anchors_for_thread(conn, run_id, thread_id, *, need_values: bool = False):
+    """Build verified `baseline_delivery_id -> {hashes, values?, scope, module_instance_id}` map for a thread."""
+    anchors = {}
+    rows = conn.execute(
+        """SELECT d.event_id, d.turn_id, d.text_sha256, d.method
+           FROM p0_root_deliveries d
+           WHERE d.run_id=? AND d.thread_id=? AND d.state='acknowledged' AND d.method='turn/start'
+           ORDER BY d.rowid ASC""",
+        (run_id, thread_id),
+    ).fetchall()
+    for drow in rows:
+        ev_id = drow["event_id"]
+        sha = drow["text_sha256"]
+        tel_row = conn.execute(
+            """SELECT payload_json FROM events
+               WHERE run_id=? AND kind='gx.native_input.delivery_telemetry'
+                 AND subject_kind='native_input' AND subject_id=?
+               ORDER BY event_id DESC LIMIT 1""",
+            (run_id, ev_id),
+        ).fetchone()
+        tel = json.loads(tel_row["payload_json"]) if tel_row is not None else None
+        text = _recover_brief_text_for_sha(conn, run_id, thread_id, sha)
+        if text is not None:
+            try:
+                doc = json.loads(text[len(PREFIX):])
+            except Exception:
+                doc = None
+            if isinstance(doc, dict):
+                anchors[ev_id] = {
+                    "hashes": {k: _canonical_sha256(v) for k, v in doc.items()},
+                    "values": doc,
+                    "scope": doc.get("scope"),
+                    "module_instance_id": doc.get("module_instance_id"),
+                }
+                continue
+        if (
+            not need_values
+            and isinstance(tel, dict)
+            and tel.get("status") == "confirmed"
+            and tel.get("delivered_via") == "turn_start"
+            and tel.get("text_sha256") == sha
+            and isinstance(tel.get("brief_key_sha16"), dict)
+        ):
+            sc = tel.get("scope")
+            mid = sc.removeprefix("module:") if isinstance(sc, str) and sc.startswith("module:") else None
+            anchors[ev_id] = {
+                "hashes": dict(tel["brief_key_sha16"]),
+                "values": None,
+                "scope": sc,
+                "module_instance_id": mid,
+            }
+    return anchors
+
+
+def reconstruct_context_packet(conn, run_id, thread_id, call_id):
+    """Reconstruct the full call-time `gx_task_context` dict for `(thread_id, call_id)` via forward replay.
+
+    Returns `dict` when verified, or `None` when the delta chain cannot be proven back to a FULL anchor.
+    """
+    target = conn.execute(
+        "SELECT rowid FROM p0_root_calls WHERE thread_id=? AND call_id=? LIMIT 1",
+        (thread_id, call_id),
+    ).fetchone()
+    if target is None:
+        return None
+    anchors = _delivery_anchors_for_thread(conn, run_id, thread_id, need_values=True)
+    replay = replay_context_delta_chain(
+        conn,
+        run_id,
+        thread_id,
+        max_call_rowid=int(target["rowid"]),
+        delivery_anchors=anchors,
+        track_values=True,
+    )
+    for rec in reversed(replay["records"]):
+        if rec["call_id"] == call_id:
+            if rec["valid"] and isinstance(rec["reconstructed"], dict):
+                return rec["reconstructed"]
+            return None
+    return None
 
 
 _COMPACTION_EVENT_KINDS = (
@@ -1863,60 +2315,20 @@ def project_context_delta(conn, row, turn_id, full_out, *, force_full=False):
         return full_out
     if not valid_turns or min_call_rowid is None:
         return full_out
-    prior_rows = conn.execute(
-        """SELECT c.rowid, c.call_id, c.turn_id, c.result_json, n.request_json
-           FROM p0_root_calls c
-           JOIN p0_v6_native_calls n USING(thread_id, call_id, turn_id)
-           WHERE c.thread_id=?
-             AND c.rowid > ?
-             AND json_extract(n.request_json, '$.tool')='gx_task_context'
-           ORDER BY c.rowid""",
-        (tid, min_call_rowid),
-    ).fetchall()
-    if not prior_rows:
-        return full_out
-    # Replay only confirmed full/delta gx_task_context responses belonging to THIS exact thread, scope, and lineage.
-    baseline_hashes = None
-    last_call_id = None
-    for prow in prior_rows:
-        if prow["turn_id"] not in valid_turns:
-            continue
-        try:
-            req = json.loads(prow["request_json"])
-            args = req.get("arguments") or {}
-            if isinstance(args, dict) and ("draft_ref" in args or any(k in args for k in ("before_topic_event", "snapshot_head_seq", "research_topic", "refresh_topics"))):
-                continue
-            prev_doc = json.loads(prow["result_json"])
-        except Exception:
-            return full_out
-        if not isinstance(prev_doc, dict) or prev_doc.get("context_view") == "topic_page":
-            continue
-        if prev_doc.get("scope") != cur_scope or prev_doc.get("module_instance_id") != cur_mod_id:
-            continue
-        if prev_doc.get("context_mode") == "delta":
-            if baseline_hashes is None or prev_doc.get("baseline_call_id") != last_call_id:
-                # Uncertain baseline chain: fail safe to full!
-                return full_out
-            next_hashes = dict(baseline_hashes)
-            for k, v in prev_doc.items():
-                if k in ("context_mode", "baseline_call_id", "full_context_via"):
-                    continue
-                if isinstance(v, dict) and set(v) == {"unchanged", "sha256"} and v.get("unchanged") is True:
-                    if k not in baseline_hashes or not baseline_hashes[k].startswith(str(v["sha256"])):
-                        return full_out
-                else:
-                    next_hashes[k] = hashlib.sha256(ids.canonical_json(v).encode("utf-8")).hexdigest()
-            # Drop keys absent from prev_doc (they were removed from context)
-            for k in list(next_hashes):
-                if k not in prev_doc:
-                    del next_hashes[k]
-            baseline_hashes = next_hashes
-        else:
-            baseline_hashes = {
-                k: hashlib.sha256(ids.canonical_json(v).encode("utf-8")).hexdigest()
-                for k, v in prev_doc.items()
-            }
-        last_call_id = prow["call_id"]
+    anchors = _delivery_anchors_for_thread(conn, run_id, tid, need_values=False)
+    replay = replay_context_delta_chain(
+        conn,
+        run_id,
+        tid,
+        min_call_rowid=min_call_rowid,
+        valid_turns=valid_turns,
+        filter_scope=cur_scope,
+        filter_module_instance_id=cur_mod_id,
+        delivery_anchors=anchors,
+        track_values=False,
+    )
+    baseline_hashes = replay["final_hashes"]
+    last_call_id = replay["last_call_id"]
     if not baseline_hashes or last_call_id is None:
         return full_out
 
@@ -1928,8 +2340,9 @@ def project_context_delta(conn, row, turn_id, full_out, *, force_full=False):
     }
     omitted_any = False
     for k, v in full_out.items():
-        cur_sha = hashlib.sha256(ids.canonical_json(v).encode("utf-8")).hexdigest()
-        if k in _CONTEXT_DELTA_ALWAYS_FULL or baseline_hashes.get(k) != cur_sha:
+        cur_sha = _canonical_sha256(v)
+        prev_h = baseline_hashes.get(k)
+        if k in _CONTEXT_DELTA_ALWAYS_FULL or not (isinstance(prev_h, str) and (prev_h == cur_sha or cur_sha.startswith(prev_h))):
             delta[k] = v
         else:
             marker = {"unchanged": True, "sha256": cur_sha[:16]}

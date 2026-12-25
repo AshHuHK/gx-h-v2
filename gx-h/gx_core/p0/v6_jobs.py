@@ -2381,13 +2381,10 @@ def _subscribe(conn, node, source, spec, request, evidence):
         if spec.get("evidence_gate"):
             v62_evidence.fence(tx, receiver, evidence)
         execution.require_current(tx, sender["job_id"])
-        if physical["status"] == "SUCCEEDED" and not _completed_job_reusable(tx, sender["job_id"]):
-            # The physical Job already completed without comparable verified reuse eligibility
-            # (or over retracted primary sources); refuse subscription so this node runs fresh.
-            return "waiting"
-        if execution.has_runtime_dependency_conflict(tx, sender["job_id"]):
-            # The physical Job already completed with a runtime dependency conflict before this
-            # latecomer subscribed; refuse subscription so it can obtain a fresh physical Job.
+        if not _job_occupies_exec_key(tx, sender):
+            # Physical Job already completed without comparable verified reuse eligibility
+            # (or over retracted primary sources / runtime dependency conflict); refuse
+            # subscription so this node can obtain a fresh physical Job.
             return "waiting"
         physical_owner = source["reused_from"] or sender["node_id"]
         tx.execute("UPDATE v6_nodes SET status='RUNNING',job_id=? WHERE node_id=?",
@@ -2605,16 +2602,18 @@ def _run_node(conn, node, service, window):
     _prospective(conn, request)
     identity = json.loads(attempt["identity_json"])
     current_contract = identity["version"] == 2
-    has_declined_reuse = bool(
-        conn.execute(
-            "SELECT 1 FROM events WHERE run_id=? AND kind='v6.node.reuse_declined' AND subject_id=? LIMIT 1",
+    declined_job_ids = {
+        json.loads(r[0]).get("declined_job_id")
+        for r in conn.execute(
+            "SELECT payload_json FROM events WHERE run_id=? AND kind='v6.node.reuse_declined' AND subject_id=?",
             (node["run_id"], node["node_id"]),
-        ).fetchone()
-    )
+        )
+        if r[0]
+    }
     from . import v62_sources
     retracted_sources = set(v62_sources.retracted_source_refs(conn, node["run_id"]))
     inputs_retracted = bool(retracted_sources and (set(refs) | set(bound_refs)) & retracted_sources)
-    if has_declined_reuse or inputs_retracted:
+    if inputs_retracted:
         source = None
     else:
         source_candidates = conn.execute(
@@ -2625,7 +2624,13 @@ def _run_node(conn, node, service, window):
             "AND j.status <> 'CREATED'))) ORDER BY (n.result_ref IS NULL),n.rowid",
             (node["run_id"], node["node_id"], attempt["exec_key"], current_contract, current_contract),
         ).fetchall()
-        source = next((cand for cand in source_candidates if _job_occupies_exec_key(conn, cand)), None)
+        source = next(
+            (
+                cand for cand in source_candidates
+                if cand["job_id"] not in declined_job_ids and _job_occupies_exec_key(conn, cand)
+            ),
+            None,
+        )
     if paper := request["binding"].get("publication_receipt"):
         source = conn.execute("""SELECT n.*,a.reused_from FROM v6_nodes n JOIN v6_job_attempts a USING(node_id)
             WHERE n.run_id=? AND n.node_id=? AND n.status='SUCCEEDED' AND n.result_ref=? AND n.exec_key=?""",

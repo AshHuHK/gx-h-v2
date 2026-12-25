@@ -507,18 +507,106 @@ class Phase22P1QcReuseTests(unittest.TestCase):
                 with store.transaction(s.conn):
                     s.conn.execute("UPDATE v6_nodes SET status='SUCCEEDED' WHERE node_id=?", (n1,))
 
-                # (c2): RUNNING subscriber whose physical Job later finishes SUCCEEDED without comparable
-                # runtime observations (NO conflict) MUST NOT settle as terminal BLOCKED (R03 §3.2):
+                # (c2-a) Codex + Architect R02 regression — qualified replacement n2 ALREADY SUCCEEDED:
+                # When a second subscriber detaches from unverified job1 while a qualified replacement n2
+                # ALREADY SUCCEEDED with the same exec_key, it MUST converge immediately as REUSED from n2
+                # (ZERO waiting deadlock, ZERO duplicate physical run, NEVER re-subscribing to job1!).
+                jobs_before_c2a = s.conn.execute("SELECT COUNT(*) FROM jobs WHERE run_id=?", (s.run_id,)).fetchone()[0]
+                s.next_actor("run")
+                dec_c2a = make_draft(
+                    {
+                        "op": "add_node",
+                        "branch": row1["branch_id"],
+                        "node": "local:n_sub_adopt_succ",
+                        "capability": "deposited-polymer-record-qc@3",
+                        "inputs": [cif_ref],
+                        "parameters": {},
+                        "question": "Detached subscriber adopting already-succeeded replacement n2",
+                    },
+                    evidence=(),
+                )
+                r_c2a = s.call(s.lead, v6_native.DECIDE, {"decision": dec_c2a}, "d_c2a")
+                n_sub_succ = r_c2a["aliases"]["local:n_sub_adopt_succ"]
+                v6_jobs._compile(s.conn, v6_jobs._node(s.conn, s.run_id, n_sub_succ), [cif_ref])
+                with store.transaction(s.conn):
+                    s.conn.execute("UPDATE v6_nodes SET status='RUNNING', job_id=? WHERE node_id=?", (job1, n_sub_succ))
+                    s.conn.execute("UPDATE v6_job_attempts SET reused_from=? WHERE node_id=?", (n1, n_sub_succ))
+                adv_c2a = v6_jobs.advance(s.conn, s.run_id)
+                self.assertEqual(adv_c2a.get("reused"), 1)
+                self.assertEqual(adv_c2a.get("waiting", 0), 0)
+                c2a_row = v6_jobs._node(s.conn, s.run_id, n_sub_succ)
+                self.assertEqual(c2a_row["status"], "REUSED")
+                self.assertEqual(c2a_row["job_id"], row2["job_id"])
+                self.assertEqual(
+                    s.conn.execute("SELECT reused_from FROM v6_job_attempts WHERE node_id=?", (n_sub_succ,)).fetchone()["reused_from"],
+                    n2,
+                )
+                self.assertEqual(
+                    s.conn.execute("SELECT COUNT(*) FROM jobs WHERE run_id=?", (s.run_id,)).fetchone()[0],
+                    jobs_before_c2a,
+                )
+
+                # (c2-b) Codex + Architect R02 regression — qualified replacement currently RUNNING:
+                # When replacement n2 is RUNNING (in-flight) while a detached subscriber retries, it MUST
+                # subscribe cleanly to n2 (NEVER back to declined job1!), and settle REUSED once n2 finishes!
+                s.next_actor("run")
+                dec_c2b = make_draft(
+                    {
+                        "op": "add_node",
+                        "branch": row1["branch_id"],
+                        "node": "local:n_sub_adopt_run",
+                        "capability": "deposited-polymer-record-qc@3",
+                        "inputs": [cif_ref],
+                        "parameters": {},
+                        "question": "Detached subscriber subscribing to in-flight replacement n2",
+                    },
+                    evidence=(),
+                )
+                r_c2b = s.call(s.lead, v6_native.DECIDE, {"decision": dec_c2b}, "d_c2b")
+                n_sub_run = r_c2b["aliases"]["local:n_sub_adopt_run"]
+                v6_jobs._compile(s.conn, v6_jobs._node(s.conn, s.run_id, n_sub_run), [cif_ref])
+                with store.transaction(s.conn):
+                    # Temporarily model n2's verified job as in-flight RUNNING (and hide n_sub_succ from candidates)
+                    s.conn.execute("UPDATE v6_nodes SET status='CANCELLED' WHERE node_id=?", (n_sub_succ,))
+                    s.conn.execute("UPDATE v6_nodes SET status='RUNNING', result_ref=NULL WHERE node_id=?", (n2,))
+                    s.conn.execute("UPDATE jobs SET status='RUNNING' WHERE job_id=?", (row2["job_id"],))
+                    s.conn.execute("UPDATE v6_nodes SET status='RUNNING', job_id=? WHERE node_id=?", (job1, n_sub_run))
+                    s.conn.execute("UPDATE v6_job_attempts SET reused_from=? WHERE node_id=?", (n1, n_sub_run))
+                svc_c2b = v6_jobs.JobService(s.conn)
+                out_c2b = v6_jobs._active(s.conn, v6_jobs._node(s.conn, s.run_id, n_sub_run), svc_c2b)
+                self.assertEqual(out_c2b, "subscribed")
+                mid_c2b = v6_jobs._node(s.conn, s.run_id, n_sub_run)
+                self.assertEqual(mid_c2b["status"], "RUNNING")
+                self.assertEqual(mid_c2b["job_id"], row2["job_id"])
+                self.assertEqual(
+                    s.conn.execute("SELECT reused_from FROM v6_job_attempts WHERE node_id=?", (n_sub_run,)).fetchone()["reused_from"],
+                    n2,
+                )
+                # Once replacement n2 completes SUCCEEDED -> detached subscriber converges as REUSED (zero extra job!)
+                with store.transaction(s.conn):
+                    s.conn.execute("UPDATE jobs SET status='SUCCEEDED' WHERE job_id=?", (row2["job_id"],))
+                    s.conn.execute("UPDATE v6_nodes SET status='SUCCEEDED', result_ref=? WHERE node_id=?", (row2["result_ref"], n2))
+                out_c2b_end = v6_jobs._active(s.conn, v6_jobs._node(s.conn, s.run_id, n_sub_run), svc_c2b)
+                self.assertEqual(out_c2b_end, "settled")
+                end_c2b = v6_jobs._node(s.conn, s.run_id, n_sub_run)
+                self.assertEqual(end_c2b["status"], "REUSED")
+                self.assertEqual(end_c2b["job_id"], row2["job_id"])
+                self.assertEqual(
+                    s.conn.execute("SELECT COUNT(*) FROM jobs WHERE run_id=?", (s.run_id,)).fetchone()[0],
+                    jobs_before_c2a,
+                )
+
+                # (c2-c): RUNNING subscriber whose physical Job finishes SUCCEEDED without comparable
+                # runtime observations when NO qualified replacement exists MUST NOT settle as BLOCKED (R03 §3.2):
                 # it MUST detach, emit v6.node.reuse_declined preserving source provenance, and run ONE
                 # fresh physical job cleanly within existing authorization & budget (never re-subscribing)!
-                # First ensure n2's verified job does not satisfy reuse for this isolated subscriber test
-                # by also removing observed runtime_dependencies on n2's job so ONLY a fresh physical run can succeed.
                 comp2_row = s.conn.execute(
                     "SELECT completion_json FROM p0_execution_manifests WHERE job_id=?", (row2["job_id"],)
                 ).fetchone()
                 comp2 = json.loads(comp2_row["completion_json"])
                 comp2["runtime_dependencies"] = []
                 with store.transaction(s.conn):
+                    s.conn.execute("UPDATE v6_nodes SET status='CANCELLED' WHERE node_id=?", (n_sub_run,))
                     s.conn.execute(
                         "UPDATE p0_execution_manifests SET completion_json=?, completion_sha256=? WHERE job_id=?",
                         (ids.canonical_json(comp2), ids.sha256_of_obj(comp2), row2["job_id"]),

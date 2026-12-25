@@ -1511,17 +1511,18 @@ class Roots:
         # Identical dynamic tool menu check (exact parity with _rebind_for_lead / _rebind_for_module):
         # never waste time waiting when a legitimate tool-menu upgrade requires a fresh thread!
         orig_tool_names = json.loads(rrow["tool_names_json"] or "[]")
-        new_tool_names = [
-            tool["name"]
-            for tool in v6_native.tool_specs(WORKER_TOOLS, brief_obj, conn=self.conn, run_id=self.run_id)
-        ]
-        if scope == "run":
-            optional_dynamic = {"gx_delegate_branch"}
-            if (set(new_tool_names) - set(orig_tool_names) - optional_dynamic) or (set(orig_tool_names) - set(new_tool_names)):
-                return None
-        else:
-            if orig_tool_names and set(new_tool_names) != set(orig_tool_names):
-                return None
+        if orig_tool_names:
+            new_tool_names = [
+                tool["name"]
+                for tool in v6_native.tool_specs(WORKER_TOOLS, brief_obj, conn=self.conn, run_id=self.run_id)
+            ]
+            if scope == "run":
+                optional_dynamic = {"gx_delegate_branch"}
+                if (set(new_tool_names) - set(orig_tool_names) - optional_dynamic) or (set(orig_tool_names) - set(new_tool_names)):
+                    return None
+            else:
+                if set(new_tool_names) != set(orig_tool_names):
+                    return None
         # Clean GX_ACCEPTED terminal within fixed 15.0s cap strictly from original recorded_at (never extended).
         term = self.conn.execute("SELECT * FROM p0_root_terminals WHERE thread_id=?", (tid,)).fetchone()
         if term is None or term["reason"] != "GX_ACCEPTED":
@@ -1529,8 +1530,11 @@ class Roots:
         age = clock.age_seconds(term["recorded_at"]) if term["recorded_at"] else 999.0
         if age < 0 or age >= 15.0:
             return None
+        # Never wait if a DIFFERENT turn is currently active on the predecessor thread.
+        if tid in self.active_turns and self.active_turns.get(tid) != term["turn_id"]:
+            return None
         # Narrow single-settlement eligibility: active same turn, pending terminal product,
-        # single HELD reservation (never >1), or missing terminal_status on that exact turn.
+        # single HELD reservation (never >1), or missing terminal_status for an acknowledged delivery on that exact turn.
         key = (tid, term["turn_id"])
         active_same_turn = self.active_turns.get(tid) == term["turn_id"]
         product_pending = key in self.terminal_products.due or key in self.terminal_products.fresh
@@ -1543,11 +1547,17 @@ class Roots:
         )
         if held_count > 1:
             return None
+        has_ack_delivery = bool(
+            self.conn.execute(
+                "SELECT 1 FROM p0_root_deliveries WHERE thread_id=? AND turn_id=? AND state='acknowledged' LIMIT 1",
+                (tid, term["turn_id"]),
+            ).fetchone()
+        )
         usage_row = self.conn.execute(
             "SELECT terminal_status FROM p0_root_turn_usage WHERE thread_id=? AND turn_id=?",
             (tid, term["turn_id"]),
         ).fetchone()
-        awaiting_terminal_status = usage_row is None or not usage_row["terminal_status"]
+        awaiting_terminal_status = has_ack_delivery and (usage_row is None or not usage_row["terminal_status"])
         if not (active_same_turn or product_pending or held_count == 1 or awaiting_terminal_status):
             return None
         ok_term, prev_term = module_hierarchy._resumable_terminal_state(self.conn, tid)
@@ -1555,24 +1565,29 @@ class Roots:
             return None
         # Last-slot anti-starvation guard against scheduling/dispatch.py READY pool headroom:
         # forfeit optional yield immediately if only <=1 slot remains while competing READY tasks exist!
-        try:
-            from .team_admission import peek_claim_capacity
-            capacity, unavailable = peek_claim_capacity(self.conn, self.run_id, task["task_id"])
-            snap = snapshot.load(self.conn, self.run_id, now=clock.now_iso())
-            admit = scheduler.admit_claim(snap, task["task_id"], root_capacity=capacity, unavailable=unavailable)
-            if not admit.admitted:
+        has_run_and_task = bool(
+            self.conn.execute("SELECT 1 FROM runs WHERE run_id=?", (self.run_id,)).fetchone()
+            and self.conn.execute("SELECT 1 FROM tasks WHERE task_id=?", (task["task_id"],)).fetchone()
+        )
+        if has_run_and_task:
+            try:
+                from .team_admission import peek_claim_capacity
+                capacity, unavailable = peek_claim_capacity(self.conn, self.run_id, task["task_id"])
+                snap = snapshot.load(self.conn, self.run_id, now=clock.now_iso())
+                admit = scheduler.admit_claim(snap, task["task_id"], root_capacity=capacity, unavailable=unavailable)
+                if not admit.admitted:
+                    return None
+                other_ready = any(
+                    t.task_id != task["task_id"]
+                    and t.status == "READY"
+                    and t.task_id not in unavailable
+                    and records.dependencies_satisfied(self.conn, t.task_id)[0]
+                    for t in snap.tasks
+                )
+                if admit.capacity.slots <= 1 and other_ready:
+                    return None
+            except Exception:
                 return None
-            other_ready = any(
-                t.task_id != task["task_id"]
-                and t.status == "READY"
-                and t.task_id not in unavailable
-                and records.dependencies_satisfied(self.conn, t.task_id)[0]
-                for t in snap.tasks
-            )
-            if admit.capacity.slots <= 1 and other_ready:
-                return None
-        except Exception:
-            return None
         return tid
 
     def _clear_settled_terminal_for_resume(self, orig_tid):

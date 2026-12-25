@@ -1099,7 +1099,7 @@ class Phase20Batch20ADiscoveryAndCatalogTests(unittest.TestCase):
                         "input_files": files,
                     },
                 ) as st:
-                    ctx = st.call(st.lead, "gx_task_context", {}, f"ctx-{tag}")
+                    ctx = st.call(st.lead, "gx_task_context", {"full": True}, f"ctx-{tag}")
                     cs = ctx.get("capability_summary") or {}
                     cs_bytes = len(json.dumps(cs, separators=(",", ":"), sort_keys=True).encode("utf-8"))
                     mc_ctx_bytes = len(json.dumps(ctx.get("module_catalog") or [], separators=(",", ":"), sort_keys=True).encode("utf-8"))

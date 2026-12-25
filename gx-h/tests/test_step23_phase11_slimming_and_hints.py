@@ -318,8 +318,8 @@ class TestStep23Phase11E1DeliveryClaimSlimming(unittest.TestCase):
                 len(ids.canonical_json(stored_before).encode("utf-8")),
             )
 
-            # gx_task_context returns the exact same slimmed claim view
-            ctx_doc = study.call(actor, "gx_task_context", {}, ctx_call_key)
+            # gx_task_context(full=True) returns the exact same slimmed claim view
+            ctx_doc = study.call(actor, "gx_task_context", {"full": True}, ctx_call_key)
             c_ctx = next(c for c in ctx_doc["claims"] if c["claim_revision_id"] == stored_before["claim_revision_id"])
             self.assertEqual(c_ctx, c_deliv)
 
@@ -386,7 +386,7 @@ class TestStep23Phase11E1DeliveryClaimSlimming(unittest.TestCase):
         #    while a NEW delivery created with GX_STAGE62_CONTEXT_SLIM=0 emits full list & metrics on BOTH paths!
         with patch.dict(os.environ, {"GX_STAGE62_CONTEXT_SLIM": "0"}):
             # Old task lead3 retains its already-frozen brief text
-            ctx_old = study.call(lead3, "gx_task_context", {}, "ctx-e1-old-frozen")
+            ctx_old = study.call(lead3, "gx_task_context", {"full": True}, "ctx-e1-old-frozen")
             self.assertIsInstance(ctx_old["claims"][0]["source_records"], dict)
             # Trigger a new Lead delivery under GX_STAGE62_CONTEXT_SLIM=0
             study.call(lead3, "gx_decide_revision", {"decision": decision_draft(evidence=[tr_ref, mean_ref])}, "e1-dec-before-off")
@@ -398,7 +398,7 @@ class TestStep23Phase11E1DeliveryClaimSlimming(unittest.TestCase):
             brief4 = json.loads(root4["brief"][len(v6_native.PREFIX):])
             self.assertIsInstance(brief4["claims"][0]["source_records"], list)
             self.assertIn("metrics", brief4["claims"][0])
-            ctx_off = study.call(lead4, "gx_task_context", {}, "ctx-e1-slim-off")
+            ctx_off = study.call(lead4, "gx_task_context", {"full": True}, "ctx-e1-slim-off")
             self.assertIsInstance(ctx_off["claims"][0]["source_records"], list)
             self.assertIn("metrics", ctx_off["claims"][0])
 

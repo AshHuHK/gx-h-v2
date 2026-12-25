@@ -465,7 +465,7 @@ class Phase22P1QcReuseTests(unittest.TestCase):
                 # Strip runtime_dependencies from Job 1's completion manifest (simulating legacy/unobserved worker)
                 mrow = s.conn.execute("SELECT completion_json FROM p0_execution_manifests WHERE job_id=?", (job1,)).fetchone()
                 comp = json.loads(mrow["completion_json"])
-                comp.pop("runtime_dependencies", None)
+                orig_rt_deps = comp.pop("runtime_dependencies", None)
                 comp_json = ids.canonical_json(comp)
                 comp_sha = ids.sha256_of_obj(comp)
                 with store.transaction(s.conn):
@@ -499,27 +499,113 @@ class Phase22P1QcReuseTests(unittest.TestCase):
                 att2 = s.conn.execute("SELECT reused_from FROM v6_job_attempts WHERE node_id=?", (n2,)).fetchone()
                 self.assertIsNone(att2["reused_from"])
 
-                # (c): RUNNING subscriber to unverified Job 1 MUST NOT settle as REUSED!
+                # (c1): Physical Job already SUCCEEDED (unverified) while logical sender node is still RUNNING ->
+                # unified _job_occupies_exec_key MUST return False and _subscribe MUST refuse subscription!
                 with store.transaction(s.conn):
-                    att1 = s.conn.execute("SELECT * FROM v6_job_attempts WHERE node_id=?", (n1,)).fetchone()
+                    s.conn.execute("UPDATE v6_nodes SET status='RUNNING' WHERE node_id=?", (n1,))
+                self.assertFalse(v6_jobs._job_occupies_exec_key(s.conn, v6_jobs._node(s.conn, s.run_id, n1)))
+                with store.transaction(s.conn):
+                    s.conn.execute("UPDATE v6_nodes SET status='SUCCEEDED' WHERE node_id=?", (n1,))
+
+                # (c2): RUNNING subscriber whose physical Job later finishes SUCCEEDED without comparable
+                # runtime observations (NO conflict) MUST NOT settle as terminal BLOCKED (R03 §3.2):
+                # it MUST detach, emit v6.node.reuse_declined preserving source provenance, and run ONE
+                # fresh physical job cleanly within existing authorization & budget (never re-subscribing)!
+                # First ensure n2's verified job does not satisfy reuse for this isolated subscriber test
+                # by also removing observed runtime_dependencies on n2's job so ONLY a fresh physical run can succeed.
+                comp2_row = s.conn.execute(
+                    "SELECT completion_json FROM p0_execution_manifests WHERE job_id=?", (row2["job_id"],)
+                ).fetchone()
+                comp2 = json.loads(comp2_row["completion_json"])
+                comp2["runtime_dependencies"] = []
+                with store.transaction(s.conn):
+                    s.conn.execute(
+                        "UPDATE p0_execution_manifests SET completion_json=?, completion_sha256=? WHERE job_id=?",
+                        (ids.canonical_json(comp2), ids.sha256_of_obj(comp2), row2["job_id"]),
+                    )
+                s.next_actor("run")
+                dec3 = make_draft(
+                    {
+                        "op": "add_node",
+                        "branch": row1["branch_id"],
+                        "node": "local:n_sub",
+                        "capability": "deposited-polymer-record-qc@3",
+                        "inputs": [cif_ref],
+                        "parameters": {},
+                        "question": "Subscriber to unverified running job",
+                    },
+                    evidence=(),
+                )
+                r3 = s.call(s.lead, v6_native.DECIDE, {"decision": dec3}, "d3")
+                n_sub = r3["aliases"]["local:n_sub"]
+                # Compile n_sub's attempt then attach it as a RUNNING subscriber to unverified job1
+                att1 = s.conn.execute("SELECT * FROM v6_job_attempts WHERE node_id=?", (n1,)).fetchone()
+                sub_node_pre = v6_jobs._node(s.conn, s.run_id, n_sub)
+                v6_jobs._compile(s.conn, sub_node_pre, [cif_ref])
+                with store.transaction(s.conn):
+                    s.conn.execute(
+                        "UPDATE v6_nodes SET status='RUNNING', job_id=? WHERE node_id=?",
+                        (job1, n_sub),
+                    )
+                    s.conn.execute(
+                        "UPDATE v6_job_attempts SET reused_from=? WHERE node_id=?",
+                        (n1, n_sub),
+                    )
+                svc = v6_jobs.JobService(s.conn)
+                outcome = v6_jobs._active(s.conn, v6_jobs._node(s.conn, s.run_id, n_sub), svc)
+                self.assertEqual(outcome, "dispatched")
+                declined_ev = s.conn.execute(
+                    "SELECT payload_json FROM events WHERE run_id=? AND kind='v6.node.reuse_declined' AND subject_id=?",
+                    (s.run_id, n_sub),
+                ).fetchone()
+                self.assertIsNotNone(declined_ev)
+                self.assertEqual(json.loads(declined_ev["payload_json"])["declined_job_id"], job1)
+                self.assertEqual(json.loads(declined_ev["payload_json"])["physical_owner"], n1)
+                sub_settled = s.settle(n_sub)
+                self.assertEqual(sub_settled["status"], "SUCCEEDED")
+                self.assertNotEqual(sub_settled["job_id"], job1)
+                self.assertIsNotNone(sub_settled["result_ref"])
+                sub_att = s.conn.execute("SELECT reused_from FROM v6_job_attempts WHERE node_id=?", (n_sub,)).fetchone()
+                self.assertIsNone(sub_att["reused_from"])
+
+                # (c3): True runtime_dependency_conflict on subscribed physical job STILL settles as BLOCKED!
+                comp_conflict = json.loads(comp_json)
+                mut_rt = json.loads(json.dumps(orig_rt_deps or {}))
+                mut_rt["mutated_during_execution"] = True
+                comp_conflict["runtime_dependencies"] = mut_rt
+                comp_conflict["runtime_dependency_conflict"] = {
+                    "mutated_during_execution": True,
+                    "mismatches": [{"package": "biopython", "expected": "admitted", "observed": "mutated"}],
+                }
+                with store.transaction(s.conn):
+                    s.conn.execute(
+                        "UPDATE p0_execution_manifests SET completion_json=?, completion_sha256=? WHERE job_id=?",
+                        (ids.canonical_json(comp_conflict), ids.sha256_of_obj(comp_conflict), job1),
+                    )
                     s.conn.execute(
                         "INSERT INTO v6_nodes(node_id,run_id,branch_id,version,decision_ref,operation_key,status,spec_json,exec_key,job_id,result_ref) "
-                        "VALUES('node_sub_unv',?,?,?,?,?,'RUNNING',?,?,?,NULL)",
-                        (s.run_id, row1["branch_id"], row1["version"], row1["decision_ref"], "op_sub_unv",
+                        "VALUES('node_sub_conflict',?,?,?,?,?,'RUNNING',?,?,?,NULL)",
+                        (s.run_id, row1["branch_id"], row1["version"], row1["decision_ref"], "op_sub_conflict",
                          row1["spec_json"], row1["exec_key"], job1),
                     )
                     s.conn.execute(
                         "INSERT INTO v6_job_attempts(node_id,run_id,operation_key,plan_key,exec_key,identity_json,request_json,request_sha256,reused_from) "
-                        "VALUES('node_sub_unv',?,'op_sub_unv',?,?,?,?,?,?)",
+                        "VALUES('node_sub_conflict',?,'op_sub_conflict',?,?,?,?,?,?)",
                         (s.run_id, att1["plan_key"], att1["exec_key"], att1["identity_json"],
                          att1["request_json"], att1["request_sha256"], n1),
                     )
                 fake_svc = mock.Mock()
                 fake_svc.status.return_value = {"job_id": job1, "terminal": True, "status": "SUCCEEDED"}
-                v6_jobs._active(s.conn, v6_jobs._node(s.conn, s.run_id, "node_sub_unv"), fake_svc)
-                sub_row = s.conn.execute("SELECT status, result_ref FROM v6_nodes WHERE node_id='node_sub_unv'").fetchone()
-                self.assertEqual(sub_row["status"], "BLOCKED")
-                self.assertIsNone(sub_row["result_ref"])
+                v6_jobs._active(s.conn, v6_jobs._node(s.conn, s.run_id, "node_sub_conflict"), fake_svc)
+                conf_row = s.conn.execute("SELECT status, result_ref FROM v6_nodes WHERE node_id='node_sub_conflict'").fetchone()
+                self.assertEqual(conf_row["status"], "BLOCKED")
+                self.assertIsNone(conf_row["result_ref"])
+                # Restore unverified manifest for (d) calibration test
+                with store.transaction(s.conn):
+                    s.conn.execute(
+                        "UPDATE p0_execution_manifests SET completion_json=?, completion_sha256=? WHERE job_id=?",
+                        (comp_json, comp_sha, job1),
+                    )
 
                 # (d): v6_recipes._calibration_match MUST return False on unverified Job 1!
                 step = {
@@ -766,6 +852,40 @@ class Phase22P1QcReuseTests(unittest.TestCase):
                     s.conn, s.run_id, scope=f"module:{mid}", authorized_refs=[pub_cif, hold_cif],
                 )
                 self.assertEqual([x["node_id"] for x in visible_reusables], [row_pub["node_id"]])
+
+                # Retracted primary source via v62_sources -> excluded from BOTH hints AND reuse adoption,
+                # while the original artifact remains directly readable!
+                pub_art = s.conn.execute("SELECT sha256, bytes FROM artifacts WHERE artifact_ref=?", (pub_cif,)).fetchone()
+                with store.transaction(s.conn):
+                    s.conn.execute(
+                        "INSERT INTO sources(source_id, namespace, status, kind, tier, title, version, accessed_at, "
+                        "blob_artifact_ref, blob_sha256, bytes, media_type, license, license_basis, parser, "
+                        "parser_version, text_coverage, segments_count, retraction_status, sha256, origin, created_at, updated_at) "
+                        "VALUES('src_ret_pub', ?, 'RETRACTED', 'structure', 'T1', '1VYM', 1, '2026-01-01T00:00:00Z', "
+                        "?, ?, ?, 'chemical/x-mmcif', 'CC0-1.0', 'declared', 'raw', '1', 'FULL', 1, 'RETRACTED', ?, 'uploaded', "
+                        "'2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                        (s.run_id, pub_cif, pub_art["sha256"], int(pub_art["bytes"]), pub_art["sha256"]),
+                    )
+                from gx_core.p0 import v62_sources
+                self.assertIn(pub_cif, v62_sources.retracted_source_refs(s.conn, s.run_id))
+                self.assertFalse(v6_jobs._completed_job_reusable(s.conn, row_pub["job_id"]))
+                self.assertEqual(
+                    v6_jobs.reusable_public_job_outputs(
+                        s.conn, s.run_id, scope=f"module:{mid}", authorized_refs=[pub_cif, hold_cif],
+                    ),
+                    [],
+                )
+                # Original source artifact remains directly readable via gx_read_artifact!
+                raw_read = s.call(s.lead, "gx_read_artifact", {"ref": pub_cif, "offset": 0}, "read-retracted-orig")
+                self.assertIn("data_1VYM", raw_read.get("text") or raw_read.get("content") or str(raw_read))
+                with store.transaction(s.conn):
+                    s.conn.execute("DELETE FROM sources WHERE source_id='src_ret_pub'")
+                self.assertEqual(
+                    [x["node_id"] for x in v6_jobs.reusable_public_job_outputs(
+                        s.conn, s.run_id, scope=f"module:{mid}", authorized_refs=[pub_cif, hold_cif],
+                    )],
+                    [row_pub["node_id"]],
+                )
 
                 # Isolated module -> ALWAYS returns []!
                 self.assertEqual(

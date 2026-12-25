@@ -913,15 +913,50 @@ def _completed_job_reusable(conn, job_id, *, record=None) -> bool:
     """Single shared completed-job eligibility gate for reuse adoption and exec_key occupancy.
 
     A completed physical Job may be adopted as REUSED (or hold exec_key occupancy) ONLY when it
-    has NO runtime dependency conflict AND satisfies the strict comparable-observation gate
-    for every runtime dependency declared at admission. Unverified completed jobs neither get
-    adopted nor block a fresh execution.
+    has NO runtime dependency conflict, satisfies the strict comparable-observation gate for every
+    runtime dependency declared at admission, AND does not reference any retracted primary source.
+    Unverified or retracted-source completed jobs neither get adopted nor block a fresh execution.
     """
     if not job_id:
         return False
     if execution.has_runtime_dependency_conflict(conn, job_id):
         return False
-    return execution.runtime_dependencies_verified_for_reuse(conn, job_id, record=record)
+    if not execution.runtime_dependencies_verified_for_reuse(conn, job_id, record=record):
+        return False
+    try:
+        proof = record if record is not None else execution.read_manifest(conn, job_id)
+    except Exception:
+        return False
+    if isinstance(proof, dict) and isinstance(proof.get("admission"), dict):
+        adm = proof["admission"]
+        rid = adm.get("run_id")
+        if rid:
+            from . import v62_sources
+            retracted_src = set(v62_sources.retracted_source_refs(conn, rid))
+            if retracted_src:
+                pinned_refs = {
+                    e.get("artifact_ref")
+                    for e in (*(adm.get("inputs") or ()), *((proof.get("completion") or {}).get("outputs") or ()))
+                    if isinstance(e, dict) and isinstance(e.get("artifact_ref"), str)
+                }
+                if pinned_refs & retracted_src:
+                    return False
+    return True
+
+
+def _job_occupies_exec_key(conn, node_row) -> bool:
+    """Unified physical-status occupancy & reuse eligibility check across fence_admission, _run_node, and _subscribe."""
+    job_id = node_row["job_id"]
+    if not job_id:
+        return False
+    if node_row["status"] in ("SUCCEEDED", "REUSED"):
+        return _completed_job_reusable(conn, job_id)
+    phys = conn.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+    if phys is not None and phys["status"] == "SUCCEEDED":
+        # Physical job already finished SUCCEEDED while logical node is still settling:
+        # enforce the EXACT same comparable-observation & retraction gate!
+        return _completed_job_reusable(conn, job_id)
+    return not execution.has_runtime_dependency_conflict(conn, job_id)
 
 
 def reusable_public_job_outputs(
@@ -948,7 +983,7 @@ def reusable_public_job_outputs(
     7. Read-only advisory projection: NEVER mutates `v62_modules.verified_jobs` or `visible_refs`.
        Output `result_ref` is included ONLY when already present in `authorized_refs`.
     """
-    from . import python_transform, recipe_holdout
+    from . import python_transform, recipe_holdout, v62_sources
 
     if isinstance(scope, str) and scope.startswith("module:"):
         mod = conn.execute(
@@ -972,12 +1007,7 @@ def reusable_public_job_outputs(
         (run_id,),
     ).fetchall()
 
-    retracted = set()
-    if hasattr(python_transform, "retracted_refs"):
-        try:
-            retracted = set(python_transform.retracted_refs(conn, run_id))
-        except Exception:
-            retracted = set()
+    retracted = set(v62_sources.retracted_source_refs(conn, run_id))
 
     seen_exec_keys: set[str] = set()
     out: list[dict] = []
@@ -1022,9 +1052,9 @@ def reusable_public_job_outputs(
             input_refs = [r for r in identity.get("public_inputs") or () if isinstance(r, str)]
         if not input_refs:
             continue
-        # Single authoritative reuse predicate: MUST resolve to {"public_inputs": ...}
+        # Single authoritative reuse predicate: MUST resolve to exact single-key {"public_inputs": ...}
         rscope = _reuse_scope(conn, row, input_refs, identity, method_manifest=method_manifest)
-        if "public_inputs" not in rscope:
+        if not isinstance(rscope, dict) or set(rscope.keys()) != {"public_inputs"}:
             continue
         if not set(input_refs).issubset(auth_set):
             continue
@@ -1060,7 +1090,11 @@ def reusable_public_job_outputs(
 
 
 def _reuse_scope(conn, node, refs, identity, *, method_manifest=None):
-    """Public Run originals can move between seats. A derived or private input stays within its branch."""
+    """Public Run originals can move between seats. A derived or private input stays within its branch.
+
+    Contract: always returns a single-key dict (`{"independent_node": ...}`, `{"private_branch": ...}`,
+    or `{"public_inputs": ...}`) so exact single-key checks remain unambiguous.
+    """
     spec = json.loads(node["spec_json"])
     disable_reuse = capability_contract.manifest_disable_cross_node_reuse(method_manifest)
     if (spec.get("independent_repeat") or disable_reuse or any(rule["mode"] == "unknown" for rule in identity["randomness"])
@@ -1986,17 +2020,7 @@ def fence_admission(conn, request, request_sha, key, job_id, amounts, runtime, m
         "OR (status='CANCEL_REQUESTED' AND job_id IS NOT NULL)) ORDER BY rowid",
         (node["run_id"], attempt["exec_key"], node["node_id"], may_reuse),
     ).fetchall()
-    equivalent = next(
-        (
-            r for r in eq_candidates
-            if (
-                _completed_job_reusable(conn, r["job_id"])
-                if r["status"] in ("SUCCEEDED", "REUSED")
-                else not (r["job_id"] and execution.has_runtime_dependency_conflict(conn, r["job_id"]))
-            )
-        ),
-        None,
-    )
+    equivalent = next((r for r in eq_candidates if _job_occupies_exec_key(conn, r)), None)
     if equivalent:
         raise ResourceDenied(
             "Equivalent workload already has an owner", details={"equivalent": equivalent[0]}
@@ -2357,6 +2381,10 @@ def _subscribe(conn, node, source, spec, request, evidence):
         if spec.get("evidence_gate"):
             v62_evidence.fence(tx, receiver, evidence)
         execution.require_current(tx, sender["job_id"])
+        if physical["status"] == "SUCCEEDED" and not _completed_job_reusable(tx, sender["job_id"]):
+            # The physical Job already completed without comparable verified reuse eligibility
+            # (or over retracted primary sources); refuse subscription so this node runs fresh.
+            return "waiting"
         if execution.has_runtime_dependency_conflict(tx, sender["job_id"]):
             # The physical Job already completed with a runtime dependency conflict before this
             # latecomer subscribed; refuse subscription so it can obtain a fresh physical Job.
@@ -2385,7 +2413,7 @@ def _reuse_fence(conn, node, source, request, *, manifest_doc=None, graph_inputs
     return check["receipt_fence"]
 
 
-def _active(conn, node, service):
+def _active(conn, node, service, window=None):
     """Recover by accepted execution identity. OUTCOME_UNKNOWN keeps its hold and remains active."""
     view = service.status(node["job_id"])
     if node["status"] == "CANCEL_REQUESTED" and not view["terminal"]:
@@ -2423,7 +2451,7 @@ def _active(conn, node, service):
                 raise SchemaInvalid("Subscribed Job result differs from its frozen execution")
             execution.require_current(conn, view["job_id"])
             rt_conflict = execution.runtime_dependency_conflict(proof["admission"], completion)
-            rt_verified = execution.runtime_dependencies_verified_for_reuse(conn, view["job_id"], record=proof)
+            rt_verified = _completed_job_reusable(conn, view["job_id"], record=proof)
             if rt_conflict:
                 status = "BLOCKED"
                 result, failure, dependency = (
@@ -2432,12 +2460,51 @@ def _active(conn, node, service):
                     rt_conflict,
                 )
             elif not rt_verified:
-                status = "BLOCKED"
-                result, failure, dependency = (
-                    None,
-                    "runtime_dependency_unverified: subscribed physical Job lacked comparable verified runtime dependency observations",
-                    {"reason": "runtime_dependency_unverified", "job_id": view["job_id"]},
-                )
+                # Per R03 §3.2: missing/incomparable observations (no conflict) MUST NOT fail/block
+                # the subscriber. Detach cleanly from this shared source, preserve provenance of the
+                # declined source, and fall through to ONE fresh independent execution within the
+                # subscriber's existing authorization & budget (never re-subscribing to the same source).
+                detached = False
+                with _tx(conn, node["run_id"], "decline_unverified_subscription") as tx:
+                    current = _node(tx, node["run_id"], node["node_id"])
+                    cur_sub = tx.execute(
+                        "SELECT reused_from FROM v6_job_attempts WHERE node_id=?", (node["node_id"],)
+                    ).fetchone()
+                    if (
+                        current["status"] == "RUNNING"
+                        and current["job_id"] == view["job_id"]
+                        and cur_sub is not None
+                        and cur_sub["reused_from"] == subscribed
+                    ):
+                        tx.execute(
+                            "UPDATE v6_nodes SET status='PENDING', job_id=NULL WHERE node_id=?",
+                            (node["node_id"],),
+                        )
+                        tx.execute(
+                            "UPDATE v6_job_attempts SET reused_from=NULL WHERE node_id=?",
+                            (node["node_id"],),
+                        )
+                        store.append_event(
+                            tx,
+                            kind="v6.node.reuse_declined",
+                            actor="gx",
+                            run_id=node["run_id"],
+                            subject_kind="node",
+                            subject_id=node["node_id"],
+                            prev_state="RUNNING",
+                            new_state="PENDING",
+                            payload={
+                                "declined_job_id": view["job_id"],
+                                "physical_owner": subscribed,
+                                "reason": "runtime_dependency_unverified",
+                            },
+                        )
+                        detached = True
+                if detached:
+                    fresh_node = _node(conn, node["run_id"], node["node_id"])
+                    eff_window = window if window is not None else research_window.for_run(conn, node["run_id"])
+                    return _run_node(conn, fresh_node, service, eff_window)
+                return "waiting"
             else:
                 source = {"node_id": subscribed, "job_id": view["job_id"], "result_ref": result}
                 try:
@@ -2471,7 +2538,7 @@ def _active(conn, node, service):
 
 def _run_node(conn, node, service, window):
     if node["job_id"]:
-        return _active(conn, node, service)
+        return _active(conn, node, service, window=window)
     if node["status"] == "CANCEL_REQUESTED":
         return "cancelled" if _finish(conn, node, "CANCELLED") else "waiting"
     _live(node, "PENDING")
@@ -2538,25 +2605,27 @@ def _run_node(conn, node, service, window):
     _prospective(conn, request)
     identity = json.loads(attempt["identity_json"])
     current_contract = identity["version"] == 2
-    source_candidates = conn.execute(
-        "SELECT n.*,a.reused_from FROM v6_nodes n JOIN v6_job_attempts a USING(node_id) "
-        "WHERE n.run_id=? AND n.node_id<>? AND n.exec_key=? AND n.job_id IS NOT NULL AND "
-        "(((n.status='SUCCEEDED' OR (? AND n.status='REUSED')) AND n.result_ref IS NOT NULL) OR "
-        "(? AND n.status='RUNNING' AND EXISTS (SELECT 1 FROM jobs j WHERE j.job_id=n.job_id "
-        "AND j.status <> 'CREATED'))) ORDER BY (n.result_ref IS NULL),n.rowid",
-        (node["run_id"], node["node_id"], attempt["exec_key"], current_contract, current_contract),
-    ).fetchall()
-    source = next(
-        (
-            cand for cand in source_candidates
-            if (
-                _completed_job_reusable(conn, cand["job_id"])
-                if cand["status"] in ("SUCCEEDED", "REUSED")
-                else not (cand["job_id"] and execution.has_runtime_dependency_conflict(conn, cand["job_id"]))
-            )
-        ),
-        None,
+    has_declined_reuse = bool(
+        conn.execute(
+            "SELECT 1 FROM events WHERE run_id=? AND kind='v6.node.reuse_declined' AND subject_id=? LIMIT 1",
+            (node["run_id"], node["node_id"]),
+        ).fetchone()
     )
+    from . import v62_sources
+    retracted_sources = set(v62_sources.retracted_source_refs(conn, node["run_id"]))
+    inputs_retracted = bool(retracted_sources and (set(refs) | set(bound_refs)) & retracted_sources)
+    if has_declined_reuse or inputs_retracted:
+        source = None
+    else:
+        source_candidates = conn.execute(
+            "SELECT n.*,a.reused_from FROM v6_nodes n JOIN v6_job_attempts a USING(node_id) "
+            "WHERE n.run_id=? AND n.node_id<>? AND n.exec_key=? AND n.job_id IS NOT NULL AND "
+            "(((n.status='SUCCEEDED' OR (? AND n.status='REUSED')) AND n.result_ref IS NOT NULL) OR "
+            "(? AND n.status='RUNNING' AND EXISTS (SELECT 1 FROM jobs j WHERE j.job_id=n.job_id "
+            "AND j.status <> 'CREATED'))) ORDER BY (n.result_ref IS NULL),n.rowid",
+            (node["run_id"], node["node_id"], attempt["exec_key"], current_contract, current_contract),
+        ).fetchall()
+        source = next((cand for cand in source_candidates if _job_occupies_exec_key(conn, cand)), None)
     if paper := request["binding"].get("publication_receipt"):
         source = conn.execute("""SELECT n.*,a.reused_from FROM v6_nodes n JOIN v6_job_attempts a USING(node_id)
             WHERE n.run_id=? AND n.node_id=? AND n.status='SUCCEEDED' AND n.result_ref=? AND n.exec_key=?""",

@@ -436,12 +436,16 @@ def _trim_continuity_context(packet, room):
         for item in cc["open_questions_to_verify"]:
             if not isinstance(item, dict):
                 continue
-            if item.get("kind") == "module_report_gap":
+            is_report_authored_prose = (
+                item.get("kind") == "module_report_gap"
+                or (isinstance(item.get("report_ref"), str) and bool(item.get("report_ref")) and bool(item.get("description")))
+            )
+            if is_report_authored_prose:
                 report_ref = item.get("report_ref")
                 author_kind = item.get("author_kind")
                 ev_status = item.get("evidence_status") or item.get("gaps_attribution")
                 if not (isinstance(report_ref, str) and report_ref and isinstance(author_kind, str) and author_kind and isinstance(ev_status, str) and ev_status):
-                    continue  # Never emit unattributed module_report_gap prose
+                    continue  # Never emit unattributed module-authored prose
                 row = {k: item[k] for k in gap_attr_keys if k in item and item[k] is not None}
                 row.setdefault("evidence_status", ev_status)
                 if item.get("description") and not item.get("pending_endpoints"):
@@ -462,7 +466,7 @@ def _trim_continuity_context(packet, room):
         strict_id_keys = ("kind", "module_instance_id", "gap_ref", "node_id", "job_id", "status")
         id_only = []
         for item in compact_open:
-            if item.get("kind") == "module_report_gap":
+            if item.get("kind") == "module_report_gap" or (isinstance(item.get("report_ref"), str) and item.get("report_ref")):
                 # Degrade atomically to attributed locator/count with ZERO prose description
                 loc = {k: item[k] for k in gap_attr_keys if k in item and item[k] is not None}
                 if "gaps_count" not in loc:

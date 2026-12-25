@@ -64,6 +64,48 @@ class Phase22P2HandoffContinuityTests(unittest.TestCase):
         self.assertEqual(preview["gaps_count"], 2)
         self.assertTrue(preview.get("artifact_refs"))
         self.assertTrue(set(preview["artifact_refs"]).issubset(auth))
+        self.assertEqual(len(preview["artifact_refs"]), len(set(preview["artifact_refs"])))
+        self.assertEqual(len(preview["artifact_refs"]) + preview.get("artifact_refs_omitted", 0), len(refs))
+
+        # Codex R01 #2 regression: full, tight-truncated (900 B / 450 B), repeated-head, and unauthorized-first
+        # previews MUST share the SAME authorized deduplicated list and compute exact omitted counts!
+        compact_bundle = {
+            **bundle,
+            "findings": [{"text": "Short finding", "source_refs": [refs[0]]}],
+            "next_steps": ["CC" * 700],
+            "researcher_statement": {"findings": [], "qualitative_notes": [], "gaps": [], "next_steps": []},
+        }
+        idx_c = v62_reports._index_entry(compact_bundle, "gxa_rep_c", authorized_refs=auth)
+        self.assertEqual(idx_c["artifact_refs"], refs[:8])
+        self.assertEqual(idx_c["artifact_refs_omitted"], 2)
+        for lim in (20000, 900, 450):
+            pv = v62_reports._preview(compact_bundle, idx_c, limit=lim)
+            self.assertIsNotNone(pv)
+            self.assertTrue(set(pv["artifact_refs"]).issubset(auth))
+            self.assertEqual(len(pv["artifact_refs"]), len(set(pv["artifact_refs"])))
+            self.assertEqual(len(pv["artifact_refs"]) + pv.get("artifact_refs_omitted", 0), 10)
+
+        # Repeated first item (10x refs[0] + refs[1..9]) under 450 B MUST deliver multiple distinct refs, never 1!
+        rep_bundle = {**compact_bundle, "artifact_refs": [refs[0]] * 10 + refs[1:]}
+        idx_rep = v62_reports._index_entry(rep_bundle, "gxa_rep_dup", authorized_refs=auth)
+        pv_rep = v62_reports._preview(rep_bundle, idx_rep, limit=450)
+        self.assertIsNotNone(pv_rep)
+        self.assertGreater(len(pv_rep["artifact_refs"]), 1)
+        self.assertEqual(len(pv_rep["artifact_refs"]), len(set(pv_rep["artifact_refs"])))
+        self.assertEqual(len(pv_rep["artifact_refs"]) + pv_rep.get("artifact_refs_omitted", 0), 10)
+
+        # Unauthorized items placed FIRST MUST be filtered out in BOTH full and truncated previews!
+        unauth_first_bundle = {
+            **compact_bundle,
+            "artifact_refs": [unauth_ref, unverified_ref, unauth_ref, *refs[:5]],
+        }
+        idx_uf = v62_reports._index_entry(unauth_first_bundle, "gxa_rep_uf", authorized_refs=auth)
+        for lim in (20000, 450):
+            pv_uf = v62_reports._preview(unauth_first_bundle, idx_uf, limit=lim)
+            self.assertIsNotNone(pv_uf)
+            self.assertNotIn(unauth_ref, pv_uf["artifact_refs"])
+            self.assertNotIn(unverified_ref, pv_uf["artifact_refs"])
+            self.assertEqual(len(pv_uf["artifact_refs"]) + pv_uf.get("artifact_refs_omitted", 0), 5)
 
         # v62_lead.deliver() tight-packet path preserves compact artifact_refs + gaps_count BEFORE researcher_message!
         with tempfile.TemporaryDirectory() as td:

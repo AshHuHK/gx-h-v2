@@ -1381,10 +1381,13 @@ def _fit_compact_handoff(target, index, fits_fn):
 
 def _preview(bundle, index, limit):
     base = _base(bundle, index["report_ref"])
-    narrative_fields = ("findings", "next_steps", "artifact_refs") if "gaps_attribution" in bundle else (
-        "findings", "gaps", "next_steps", "artifact_refs")
+    narrative_fields = ("findings", "next_steps") if "gaps_attribution" in bundle else (
+        "findings", "gaps", "next_steps")
     full = {**base, **{k: bundle[k] for k in narrative_fields},
+            "artifact_refs": list(index.get("artifact_refs") or ()),
             "truncated": False}
+    if "artifact_refs_omitted" in index:
+        full["artifact_refs_omitted"] = index["artifact_refs_omitted"]
     for k in ("gaps_count", "next_steps_count"):
         if k in index:
             full[k] = index[k]

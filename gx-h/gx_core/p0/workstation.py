@@ -113,14 +113,18 @@ def _db_identity(conn: sqlite3.Connection | None) -> str:
     except Exception:
         pass
     # In-memory DB: bind a unique persistent UUID in SQLite temp schema so closing conn A and
-    # reusing Python's memory address `id(conn)` for conn B ALWAYS yields a distinct identity!
+    # reusing Python's memory address `id(conn)` for conn B ALWAYS yields a distinct identity,
+    # without leaving an implicit transaction open on default-isolation SQLite connections!
     try:
+        was_in_tx = bool(conn.in_transaction)
         conn.execute("CREATE TEMP TABLE IF NOT EXISTS _gx_conn_identity (id TEXT NOT NULL)")
         cid_row = conn.execute("SELECT id FROM temp._gx_conn_identity LIMIT 1").fetchone()
         if cid_row is not None and cid_row[0]:
             return f"mem:{cid_row[0]}"
         new_id = uuid.uuid4().hex
         conn.execute("INSERT INTO temp._gx_conn_identity(id) VALUES(?)", (new_id,))
+        if not was_in_tx and conn.in_transaction:
+            conn.commit()
         return f"mem:{new_id}"
     except Exception:
         return f"mem:{os.getpid()}:{uuid.uuid4().hex}"
@@ -227,6 +231,40 @@ def _is_world_traversable(path: Path) -> bool:
     return True
 
 
+def _walk_dir_fd_strict(root_dir: Path):
+    """Yield `(dir_path, filenames, dirfd)` strictly via `dir_fd` + `O_NOFOLLOW` with ZERO silent `OSError` skips."""
+    def _step(dir_path: Path, dirfd: int):
+        sub_dirs: list[str] = []
+        files: list[str] = []
+        for name in os.listdir(dirfd):
+            try:
+                st = os.lstat(name, dir_fd=dirfd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                sub_dirs.append(name)
+            else:
+                files.append(name)
+        yield dir_path, files, dirfd
+        for sub in sub_dirs:
+            try:
+                subfd = os.open(sub, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dirfd)
+            except FileNotFoundError:
+                continue
+            try:
+                yield from _step(dir_path / sub, subfd)
+            finally:
+                os.close(subfd)
+
+    topfd = os.open(str(root_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield from _step(root_dir, topfd)
+    finally:
+        os.close(topfd)
+
+
 def _enforce_projection_acl(root_dir: Path, gid: int) -> None:
     """Apply `0750`/`0550`/`0440 root:seat_gid` on root & read-only projections using dir_fd + O_NOFOLLOW."""
     resolved_root = root_dir.resolve()
@@ -241,7 +279,7 @@ def _enforce_projection_acl(root_dir: Path, gid: int) -> None:
         if not ro_dir.is_dir() or ro_dir.is_symlink():
             continue
         file_mode = 0o550 if ro_name == "bin" else 0o440
-        for _dp, _dirs, files, dirfd in os.fwalk(ro_dir, follow_symlinks=False):
+        for _dp, files, dirfd in _walk_dir_fd_strict(ro_dir):
             os.fchown(dirfd, 0, gid)
             os.fchmod(dirfd, 0o550)
             for fn in files:
@@ -324,21 +362,21 @@ def _enforce_workstation_permissions(
     except OSError:
         return False
 
-    # 4. Writable work/, home/, tmp/ owned exclusively by seat_uid:seat_gid via dir_fd + O_NOFOLLOW.
+    # 4. Writable work/, home/, tmp/ owned exclusively by seat_uid:seat_gid via strict dir_fd + O_NOFOLLOW.
     try:
         for rw_name in ("work", "home", "tmp"):
             rw_dir = resolved_root / rw_name
             rw_dir.mkdir(parents=True, exist_ok=True)
             if rw_dir.is_symlink():
                 return False
-            for dp, _dirs, files, dirfd in os.fwalk(rw_dir, follow_symlinks=False):
+            for dp, files, dirfd in _walk_dir_fd_strict(rw_dir):
                 os.fchown(dirfd, uid, gid)
-                if Path(dp) == rw_dir:
+                if dp == rw_dir:
                     os.fchmod(dirfd, 0o700)
                 for fn in files:
                     try:
                         st = os.lstat(fn, dir_fd=dirfd)
-                    except OSError:
+                    except FileNotFoundError:
                         continue
                     if not stat.S_ISLNK(st.st_mode):
                         os.chown(fn, uid, gid, dir_fd=dirfd, follow_symlinks=False)

@@ -856,6 +856,27 @@ PYEOF
                         self.assertEqual(os.stat(ws1.root_dir).st_mode & 0o777, 0o750)
                         self.assertEqual(os.stat(ws1.root_dir / "objects").st_mode & 0o777, 0o550)
                         self.assertEqual(os.stat(ws1.root_dir / "index.jsonl").st_mode & 0o777, 0o440)
+                        # Child-directory EIO / EACCES failures during ACL traversal MUST propagate (zero silent skips)!
+                        import errno as _errno
+                        real_lstat = os.lstat
+                        real_open = os.open
+                        for err_code in (_errno.EIO, _errno.EACCES):
+                            def _fail_subdir_lstat(p, *a, _ec=err_code, **kw):
+                                if kw.get("dir_fd") is not None and str(p) == art_b.artifact_ref:
+                                    raise OSError(_ec, "injected child dir lstat failure")
+                                return real_lstat(p, *a, **kw)
+                            with patch.object(os, "lstat", side_effect=_fail_subdir_lstat):
+                                with self.assertRaises(OSError) as acl_err:
+                                    workstation._enforce_projection_acl(ws1.root_dir, os.stat(ws1.root_dir).st_gid)
+                            self.assertEqual(acl_err.exception.errno, err_code)
+                            def _fail_subdir_open(p, *a, _ec=err_code, **kw):
+                                if kw.get("dir_fd") is not None and str(p) == art_b.artifact_ref:
+                                    raise OSError(_ec, "injected child dir open failure")
+                                return real_open(p, *a, **kw)
+                            with patch.object(os, "open", side_effect=_fail_subdir_open):
+                                with self.assertRaises(OSError) as open_err:
+                                    workstation._enforce_projection_acl(ws1.root_dir, os.stat(ws1.root_dir).st_gid)
+                            self.assertEqual(open_err.exception.errno, err_code)
 
                     # (b) Unregistered module scope MUST fail closed; registered canonical v62_modules branch MUST enforce
                     #     v62_modules.require_active + v6_jobs._module_grant + cross-scope replay block!

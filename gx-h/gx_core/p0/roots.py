@@ -2633,6 +2633,49 @@ class Roots:
             on_started(thread,turn,message_id)
         return turn
 
+    def _partition_retracted_recovery_calls(self, thread, turn, calls, unconfirmed):
+        """Partition recovered calls into still-valid receipts and redacted retracted notices.
+
+        Keeps `_send_saved_turn` strictly fail-closed (zero delivery on retracted calls when called
+        directly), while preventing a single retracted transform from wedging `Roots.dispatch` recovery:
+        valid work is delivered unchanged, retracted transform calls are omitted from `receipts` (zero
+        body, zero stdout_excerpt, zero old values) and surfaced only via a minimal redacted notice in
+        `unresolved`, and non-retraction `ScopeDenied` errors propagate unchanged.
+        """
+        from . import python_transform
+        valid_calls = []
+        merged_unconfirmed = list(unconfirmed)
+        seen_unconfirmed = {
+            (entry["call_id"] if isinstance(entry, dict) else entry)
+            for entry in merged_unconfirmed
+        }
+        for call_id in calls:
+            saved = self.conn.execute(
+                "SELECT result_json FROM p0_root_calls WHERE thread_id=? AND turn_id=? AND call_id=?",
+                (thread, turn, call_id),
+            ).fetchone()
+            if saved:
+                res = json.loads(saved[0])
+                try:
+                    python_transform.check_live_receipt(
+                        self.conn, self.run_id, None, res, recipient=thread, call_key=(thread, turn, call_id),
+                    )
+                except ScopeDenied as exc:
+                    details = exc.details or {}
+                    reason = details.get("reason")
+                    if reason in ("source_retracted", "derived_origin_retracted"):
+                        if call_id not in seen_unconfirmed:
+                            seen_unconfirmed.add(call_id)
+                            notice = {"call_id": call_id, "status": "retracted", "reason": reason}
+                            ref = details.get("artifact_ref")
+                            if isinstance(ref, str) and ref:
+                                notice["artifact_ref"] = ref
+                            merged_unconfirmed.append(notice)
+                        continue
+                    raise
+            valid_calls.append(call_id)
+        return valid_calls, merged_unconfirmed
+
     def _restore_transport_turn(self, row):
         """Reconcile a disconnected, previously acknowledged turn of this exact task owner."""
         thread = row["thread_id"]
@@ -2646,7 +2689,10 @@ class Roots:
         handoff = store.loads(reissued, "payload_json", {}) if reissued else {}
         if handoff.get("turn_id") == turn:
             # The new lease committed before the recovery message was acknowledged.
-            return self._send_saved_turn(row, turn, handoff["calls"], handoff.get("unconfirmed_calls", ()), terminal=True)
+            valid_calls, merged_unconfirmed = self._partition_retracted_recovery_calls(
+                thread, turn, handoff["calls"], handoff.get("unconfirmed_calls", ()),
+            )
+            return self._send_saved_turn(row, turn, valid_calls, merged_unconfirmed, terminal=True)
         if not latest["disconnected"]:
             # Prefer a recovered continuation over a pre-disconnect start ACK.
             if handoff and latest["event_id"].startswith("transport:"):
@@ -2688,6 +2734,7 @@ class Roots:
             AND json_type(result_json,'$.decision_refusal') IS NULL ORDER BY rowid""", (thread, turn))
         calls = [r["call_id"] for r in saved if r["call_id"] not in received]
         unconfirmed = [entry for entry in unconfirmed if entry["call_id"] not in calls]
+        calls, unconfirmed = self._partition_retracted_recovery_calls(thread, turn, calls, unconfirmed)
         if not terminal and not calls and not unconfirmed:
             return {**row, "turn_id":turn}
         current = self.delivery.active(thread)

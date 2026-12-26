@@ -2637,18 +2637,33 @@ class Roots:
         """Partition recovered calls into still-valid receipts and redacted retracted notices.
 
         Keeps `_send_saved_turn` strictly fail-closed (zero delivery on retracted calls when called
-        directly), while preventing a single retracted transform from wedging `Roots.dispatch` recovery:
-        valid work is delivered unchanged, retracted transform calls are omitted from `receipts` (zero
-        body, zero stdout_excerpt, zero old values) and surfaced only via a minimal redacted notice in
-        `unresolved`, and non-retraction `ScopeDenied` errors propagate unchanged.
+        directly), while preventing a retracted transform or read of a retracted artifact from wedging
+        `Roots.dispatch` recovery: valid work is delivered unchanged, retracted calls are omitted from
+        `receipts` (zero body, zero stdout_excerpt, zero old values) and surfaced only via a minimal
+        redacted notice in `unresolved`. Project-draft authorization runs first across both active and
+        previously partitioned calls so dual revocation+retraction always propagates unchanged.
         """
-        from . import python_transform
+        from . import project_drafts, python_transform
         valid_calls = []
         merged_unconfirmed = list(unconfirmed)
         seen_unconfirmed = {
             (entry["call_id"] if isinstance(entry, dict) else entry)
             for entry in merged_unconfirmed
         }
+        # Re-check project-draft authorization for calls already partitioned into unconfirmed
+        # (e.g. post-lease-reissue retry where revocation happened after handoff commit).
+        for entry in merged_unconfirmed:
+            uc_id = entry.get("call_id") if isinstance(entry, dict) else (entry if isinstance(entry, str) else None)
+            if not uc_id:
+                continue
+            saved_uc = self.conn.execute(
+                "SELECT result_json FROM p0_root_calls WHERE thread_id=? AND turn_id=? AND call_id=?",
+                (thread, turn, uc_id),
+            ).fetchone()
+            if saved_uc:
+                project_drafts.check_live_receipt(
+                    self.conn, self.run_id, None, json.loads(saved_uc[0]), call_key=(thread, turn, uc_id),
+                )
         for call_id in calls:
             saved = self.conn.execute(
                 "SELECT result_json FROM p0_root_calls WHERE thread_id=? AND turn_id=? AND call_id=?",
@@ -2656,6 +2671,9 @@ class Roots:
             ).fetchone()
             if saved:
                 res = json.loads(saved[0])
+                project_drafts.check_live_receipt(
+                    self.conn, self.run_id, None, res, call_key=(thread, turn, call_id),
+                )
                 try:
                     python_transform.check_live_receipt(
                         self.conn, self.run_id, None, res, recipient=thread, call_key=(thread, turn, call_id),

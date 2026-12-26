@@ -1749,20 +1749,24 @@ def _record_draft_execution_failure(
         return
 
 
-def _recorded_tool(conn, call_key: tuple[str, str, str]) -> str | None:
-    """Return the recorded native tool name for (thread_id, turn_id, call_id), or None if absent/unparseable."""
+def _recorded_call(conn, call_key: tuple[str, str, str]) -> tuple[str | None, str | None]:
+    """Return (tool, arguments.ref) from p0_v6_native_calls for (thread_id, turn_id, call_id)."""
     rec = conn.execute(
         "SELECT request_json FROM p0_v6_native_calls WHERE thread_id=? AND turn_id=? AND call_id=?",
         call_key,
     ).fetchone()
     if rec is None:
-        return None
+        return None, None
     try:
         doc = json.loads(rec[0])
     except Exception:
-        return None
-    tool = doc.get("tool") if isinstance(doc, dict) else None
-    return tool if isinstance(tool, str) and tool else None
+        return None, None
+    if not isinstance(doc, dict):
+        return None, None
+    tool = doc.get("tool")
+    args = doc.get("arguments")
+    ref = args.get("ref") if isinstance(args, dict) else None
+    return (tool if isinstance(tool, str) and tool else None), (ref if isinstance(ref, str) and ref else None)
 
 
 def _looks_like_transform_receipt(result: dict[str, Any]) -> bool:
@@ -1782,16 +1786,20 @@ def check_live_receipt(
     recipient: str = "LEAD",
     call_key: tuple[str, str, str] | None = None,
 ) -> None:
-    """Re-verify source retraction and origin eligibility before returning or redelivering a cached transform receipt."""
-    if not isinstance(result, dict):
-        return
-    if tool is None and call_key is not None:
-        recorded = _recorded_tool(conn, call_key)
-        if recorded is not None:
-            tool = recorded
-        elif _looks_like_transform_receipt(result):
+    """Re-verify source retraction and origin eligibility before returning or redelivering a cached receipt."""
+    recorded_tool = recorded_ref = None
+    if call_key is not None:
+        recorded_tool, recorded_ref = _recorded_call(conn, call_key)
+    if tool is None:
+        if recorded_tool is not None:
+            tool = recorded_tool
+        elif isinstance(result, dict) and _looks_like_transform_receipt(result):
             tool = TOOL_NAME
-    if tool != TOOL_NAME:
+    if tool == "gx_read_artifact":
+        if recorded_ref:
+            _require_no_retracted_transform_inputs(conn, run_id, [recorded_ref], recipient=recipient)
+        return
+    if tool != TOOL_NAME or not isinstance(result, dict):
         return
     check_refs: list[str] = []
     parents = result.get("parent_artifact_refs")

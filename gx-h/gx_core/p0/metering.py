@@ -908,7 +908,7 @@ def _by_provider(conn, run_id, threads, turns, adjustments):
 def _inspect(conn, run_id, *, include_responses):
     from . import meter_limits, metering_report, response_attribution
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='p0_meter_turns'").fetchone():
-        return {"threads":[],"turns":[],"adjustments":[],"interrupts":[],"risk":{},"cost_report":None,"by_provider":{}}
+        return {"threads":[],"turns":[],"adjustments":[],"interrupts":[],"risk":{},"cost_report":None,"usage_summary":None,"by_provider":{}}
     def rows(sql):
         return [dict(r) for r in conn.execute(sql,(run_id,))]
     result = {"threads":rows("SELECT * FROM p0_meter_threads WHERE run_id=? ORDER BY thread_id"),
@@ -944,6 +944,9 @@ def _inspect(conn, run_id, *, include_responses):
             "WHERE d.run_id=? ORDER BY a.event_id"))
     result["cost_report"] = metering_report.classified_cost(conn, run_id, result["threads"], result["turns"],
                                                           result["adjustments"])
+    result["usage_summary"] = metering_report.usage_summary(
+        result["cost_report"], result["risk"], adjustments=result["adjustments"],
+    )
     from . import operator_usage
     result["unresolved_cases"], result["unresolved_alerts"] = operator_usage.inspect(conn, run_id)
     accounts = {r["thread_id"]:r for r in result["cost_report"]["threads"]}

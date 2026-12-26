@@ -246,8 +246,26 @@ def require_references(conn, binding, scope, refs, visible):
         try:
             leaves = derived_handoff.require_origins(conn, run, [ref], recipient=binding["thread_id"],
                                                      owner=binding, visible=visible)
-            if leaves and leaves.keys() <= visible and derived_handoff.immediate_refs(conn, binding, [ref]):
-                return "analysis", None
+            if leaves and leaves.keys() <= visible:
+                if derived_handoff.immediate_refs(conn, binding, [ref]):
+                    return "analysis", None
+                # Owned derived artifact has visible upstream origins but lacks full-body delivery receipt.
+                from . import evidence_delivery, v62_sources
+                receipts = evidence_delivery.receipt_metadata(
+                    conn, run, v62_sources.head_seq(conn), binding["thread_id"], ref,
+                    kinds=("DOCUMENT", "RAW_SPAN"),
+                    pool_id=evidence_delivery.receipt_pool(conn, run, binding["thread_id"]),
+                )
+                matched = [
+                    f for f in receipts
+                    if (f.get("task_id"), f.get("lease_id"), f.get("thread_id"))
+                    == (binding["task_id"], binding["lease_id"], binding["thread_id"])
+                ]
+                _, next_off, total_bytes = derived_handoff.missing_full_body_offset(conn, ref, matched)
+                gap = {"ref": ref, "next_offset": 0 if next_off is None else next_off}
+                if total_bytes is not None:
+                    gap["total_bytes"] = total_bytes
+                return "own_unfrozen", gap
         except ScopeDenied as exc:
             if (exc.details or {}).get("reason") == "derived_delivery_required":
                 missing = (exc.details or {}).get("missing_full_body") or ()
@@ -271,6 +289,10 @@ def require_references(conn, binding, scope, refs, visible):
             if "total_bytes" in gap:
                 entry["total_bytes"] = gap["total_bytes"]
             missing_offsets.append(entry)
-    extra = {"missing_full_body": missing_offsets} if missing_offsets else {}
+    extra = {}
+    if missing_offsets:
+        extra["missing_full_body"] = missing_offsets
+    if any(st == "unavailable" for st in statuses):
+        extra["presented_evidence_count"] = len(visible)
     raise explain(ScopeDenied("claim cites evidence outside the presented context"),
                   "claim_references", "evidence_refs", references=rows, omitted_count=len(refs) - len(rows), **extra)

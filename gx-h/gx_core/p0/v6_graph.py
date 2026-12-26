@@ -290,6 +290,7 @@ def compile_graph(conn, request, previous, visible_refs, capabilities, *, module
         elif op == "add_node":
             if spec["capability"] not in capabilities:
                 raise ScopeDenied("Capability is outside the Run's pinned catalog", details={
+                    "field": f"ops[{index}].capability", "reason": "capability_not_in_catalog",
                     "node": source["node"], "capability": spec["capability"],
                     "correction": "Select an allowed method before adding the node or choose an active method."})
             if module is not None:

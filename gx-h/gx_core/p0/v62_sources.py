@@ -73,15 +73,28 @@ def _validate_source_args(conn, run_id, tool, payload):
         or ('segment_ids' in payload and (_read_view_v2(conn, run_id) or harness_policy.current(conn, run_id)))
     )
     if errors := schema.validate(payload, source_spec(tool, searchable=searchable, windowed=windowed)['inputSchema']):
-        raise SchemaInvalid(', '.join(errors[:4]))
+        raise SchemaInvalid(', '.join(errors[:4]), details={'reason': 'invalid_parameter'})
     if any(isinstance(v, str) and not v.strip() or type(v) is int and v < 0 for v in payload.values()):
-        raise SchemaInvalid('Source text and references must be nonempty, and indices nonnegative')
+        bad_field = next(
+            (k for k, v in payload.items() if (isinstance(v, str) and not v.strip()) or (type(v) is int and v < 0)),
+            None,
+        )
+        raise SchemaInvalid(
+            'Source text and references must be nonempty, and indices nonnegative',
+            details={'reason': 'invalid_parameter', **({'field': bad_field} if bad_field else {})},
+        )
     if isinstance(payload, dict) and 'segment_ids' in payload:
         sids = payload['segment_ids']
         if not isinstance(sids, list) or not sids or any(not isinstance(s, str) or not s.strip() for s in sids):
-            raise SchemaInvalid('segment_ids must be a nonempty list of segment_id strings')
+            raise SchemaInvalid(
+                'segment_ids must be a nonempty list of segment_id strings',
+                details={'reason': 'invalid_parameter', 'field': 'segment_ids'},
+            )
         if len(set(sids)) != len(sids):
-            raise SchemaInvalid('segment_ids must not contain duplicates')
+            raise SchemaInvalid(
+                'segment_ids must not contain duplicates',
+                details={'reason': 'invalid_parameter', 'field': 'segment_ids'},
+            )
 
 
 def tool_specs():
@@ -1116,9 +1129,15 @@ def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False
     row = conn.execute('SELECT * FROM sources WHERE source_id IN (?,?) ORDER BY created_at LIMIT 1',
                        (sid, old_sid)).fetchone()
     if material['origin'] == 'JOB_OUTPUT' and (not row or row['origin'] != 'JOB_OUTPUT'):
-        raise ScopeDenied('This acquired output has no verified document registration')
+        raise ScopeDenied(
+            'This acquired output has no verified document registration',
+            details={'field': 'source_ref', 'reason': 'source_not_registered'},
+        )
     if require_index and not row:
-        raise SchemaInvalid("Use gx_read_source to locate the exact original paragraph or table cell")
+        raise SchemaInvalid(
+            "Use gx_read_source to locate the exact original paragraph or table cell",
+            details={'field': 'source_ref', 'reason': 'source_index_required', 'suggested_tool': 'gx_read_source'},
+        )
     if not row or verify:
         raw = ArtifactService(conn).read_bytes(ref, expected_sha256=digest)
     if not row:
@@ -1137,7 +1156,10 @@ def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False
 def _segment(conn, sid, segment_id):
     seg = conn.execute('SELECT * FROM source_segments WHERE source_id=? AND segment_id=?', (sid, segment_id)).fetchone()
     if not seg:
-        raise SchemaInvalid('The source version has no such paragraph locator')
+        raise SchemaInvalid(
+            'The source version has no such paragraph locator',
+            details={'field': 'segment_id', 'reason': 'unknown_source_segment', 'suggested_tool': 'gx_read_source'},
+        )
     if _sha(seg['text']) != seg['text_sha256'] or len(seg['text']) != seg['char_count']:
         raise VersionImmutable('The stored paragraph no longer matches its parsed digest')
     return seg
@@ -1167,7 +1189,10 @@ def _read(conn, src, args, identity):
     sid = src['source_id']
     if 'segment_ids' in args:
         if any(k in args for k in ('query', 'start', 'segment_id', 'max_segments')):
-            raise SchemaInvalid('segment_ids cannot be combined with query, start, segment_id, or max_segments')
+            raise SchemaInvalid(
+                'segment_ids cannot be combined with query, start, segment_id, or max_segments',
+                details={'field': 'segment_ids', 'reason': 'invalid_parameter'},
+            )
         req_ids = [s.strip() for s in args['segment_ids']]
         rows = [_segment(conn, sid, seg_id) for seg_id in req_ids]
         seg_bytes = (store.loads(src, 'provenance_json', {}).get('parsing') or {}).get('segment_bytes')
@@ -1208,7 +1233,10 @@ def _read(conn, src, args, identity):
         return {**header, 'segments_read': packed, **({'remaining_segment_ids': remaining} if remaining else {})}
     if 'query' in args:
         if 'segment_id' in args or 'max_segments' in args:
-            raise SchemaInvalid('query finds candidate paragraphs; read a named segment separately')
+            raise SchemaInvalid(
+                'query finds candidate paragraphs; read a named segment separately',
+                details={'field': 'query', 'reason': 'invalid_parameter'},
+            )
         start = min(args.get('start', 0), src['segments_count'])
         sql = """SELECT segment_id,label,kind,char_count,ordinal FROM source_segments WHERE source_id=?
             AND ordinal>=? AND (instr(lower(label),lower(?))>0 OR instr(lower(text),lower(?))>0)
@@ -1220,7 +1248,10 @@ def _read(conn, src, args, identity):
             'next_start':rows[PAGE]['ordinal'] if len(rows)>PAGE else None}
     if 'segment_id' not in args:
         if 'max_segments' in args:
-            raise SchemaInvalid('max_segments requires a starting segment_id')
+            raise SchemaInvalid(
+                'max_segments requires a starting segment_id',
+                details={'field': 'max_segments', 'reason': 'invalid_parameter'},
+            )
         start = min(args.get('start', 0), src['segments_count'])
         rows = conn.execute('SELECT segment_id,label,kind,char_count FROM source_segments '
                             'WHERE source_id=? AND ordinal>=? ORDER BY ordinal LIMIT ?', (sid, start, PAGE))
@@ -1228,7 +1259,10 @@ def _read(conn, src, args, identity):
         return {**_pin(src), 'segments':[dict(r) for r in rows], 'segments_count':src['segments_count'],
                 'next_start':next_start if next_start < src['segments_count'] else None}
     if 'start' in args:
-        raise SchemaInvalid('start applies to a listing, while segment_id reads one original paragraph')
+        raise SchemaInvalid(
+            'start applies to a listing, while segment_id reads one original paragraph',
+            details={'field': 'start', 'reason': 'invalid_parameter'},
+        )
     if 'max_segments' in args:
         limit, first = args['max_segments'], _segment(conn, sid, args['segment_id'])
         rows = conn.execute('SELECT * FROM source_segments WHERE source_id=? AND ordinal>=? ORDER BY ordinal LIMIT ?', (sid, first['ordinal'], limit + 1)).fetchall()
@@ -1267,7 +1301,15 @@ def _receipt(conn, src, segment_id, receipt_id, identity, *, required=True):
     if not delivery:
         if not required:
             return None
-        raise ScopeDenied('A read receipt from this task, principal and lease for this exact source paragraph is required')
+        raise ScopeDenied(
+            'A read receipt from this task, principal and lease for this exact source paragraph is required',
+            details={
+                'field': 'receipt_id',
+                'reason': 'source_read_receipt_required',
+                'suggested_tool': 'gx_read_source',
+                'recovery_hint': 'Read this exact source_ref and segment_id with gx_read_source in this lease and pass the returned receipt_id.',
+            },
+        )
     return seg
 
 
@@ -1429,7 +1471,10 @@ def _target(conn, target, identity, cursor, permitted):
             "AND subject_kind='hypothesis' AND subject_id=? AND event_id<=? "
             "AND json_extract(payload_json,'$.claim_revision_id')=?", (identity['run_id'], record['hypothesis_id'],
              cursor, record['claim_revision_id'])).fetchone()):
-        raise ScopeDenied('The target must be an explicitly assigned, published claim revision in this frozen scope')
+        raise ScopeDenied(
+            'The target must be an explicitly assigned, published claim revision in this frozen scope',
+            details={'field': 'target_claim_ref', 'reason': 'target_claim_not_visible'},
+        )
     return {k: record[k] for k in ('claim_revision_id', 'statement', 'scope')}
 
 
@@ -1438,13 +1483,26 @@ def _extract(conn, src, args, identity, cursor, permitted_targets):
     grain = args.get('claim_grain', 'FINDING')
     abstract = src['text_coverage'] == 'ABSTRACT_ONLY' or seg['kind'] == 'abstract'
     if abstract and (grain == 'METHOD_DETAIL' or args.get('method')):
-        raise SchemaInvalid('Abstract-only coverage cannot substantiate a method detail')
+        raise SchemaInvalid(
+            'Abstract-only coverage cannot substantiate a method detail',
+            details={
+                'field': 'claim_grain',
+                'reason': 'abstract_only_method_detail',
+                'recovery_hint': 'Use full-text coverage for METHOD_DETAIL/method fields, or record an abstract-level FINDING without method.',
+            },
+        )
     if re.fullmatch(r'\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\s*%?\s*', args['confidence_basis'], re.I):
-        raise SchemaInvalid('Confidence basis must state scientific grounds for this interpretation')
+        raise SchemaInvalid(
+            'Confidence basis must state scientific grounds for this interpretation',
+            details={'field': 'confidence_basis', 'reason': 'invalid_confidence_basis'},
+        )
     quote = args['quote']
     text = seg['text']
     if ('char_start' in args) != ('char_end' in args):
-        raise SchemaInvalid('A quoted span supplies both character offsets or omits both')
+        raise SchemaInvalid(
+            'A quoted span supplies both character offsets or omits both',
+            details={'field': 'char_start', 'reason': 'invalid_quote_offsets'},
+        )
     start = args.get('char_start', text.find(quote))
     end = args.get('char_end', start + len(quote))
     matched = 0 <= start < end <= len(text) and text[start:end] == quote
@@ -1577,7 +1635,10 @@ def _scope_grants(conn, run_id, scope, ref, cursor):
 def _independent(conn, author, reviewer):
     from ..governance import reviews
     if any(author[k] == reviewer[k] for k in ('task_id', 'lease_id', 'thread_id', 'context_ref')):
-        raise ScopeDenied('Independent review needs a different task, lease, principal and frozen context')
+        raise ScopeDenied(
+            'Independent review needs a different task, lease, principal and frozen context',
+            details={'field': 'evidence_ref', 'reason': 'independent_review_required'},
+        )
     proof = reviews.explain_independence(conn, author_task_id=author['task_id'], author_lease_id=author['lease_id'],
         author_principal=author['thread_id'], reviewer_task_id=reviewer['task_id'], reviewer_lease_id=reviewer['lease_id'])
     if proof['level'] == reviews.CLIENT_REPORTED_ONLY:
@@ -1591,22 +1652,34 @@ def _independent(conn, author, reviewer):
                 AND d.turn_id=? AND d.method='turn/start' AND d.state='acknowledged'""",
                 tuple(who[k] for k in ('run_id','task_id','lease_id','thread_id','turn_id'))).fetchone()
             if not row:
-                raise ScopeDenied('Independent review requires the two original native worker bindings')
+                raise ScopeDenied(
+                    'Independent review requires the two original native worker bindings',
+                    details={'field': 'evidence_ref', 'reason': 'independent_review_required'},
+                )
         proof['level'] = reviews.FRESH_CONTEXT_SAME_HOST
         proof['why'] = 'Distinct native Goal Roots, leased tasks and acknowledged turns in independent frozen contexts'
     if proof['level'] not in contracts.sufficient_independence():
-        raise ScopeDenied('Source review did not establish an independent worker: ' + proof['why'])
+        raise ScopeDenied(
+            'Source review did not establish an independent worker: ' + proof['why'],
+            details={'field': 'evidence_ref', 'reason': 'independent_review_required'},
+        )
     return proof
 
 
 def _review(conn, src, extract, args, identity):
     if extract['status'] != 'LOCATOR_VERIFIED':
-        raise SchemaInvalid('A source extraction with an unresolved quote cannot become reviewed evidence')
+        raise SchemaInvalid(
+            'A source extraction with an unresolved quote cannot become reviewed evidence',
+            details={'field': 'evidence_ref', 'reason': 'unresolved_source_quote'},
+        )
     seg = _receipt(conn, src, extract['segment_id'], args['receipt_id'], identity)
     start, end, quote = extract['char_start'], extract['char_end'], extract['quote']
     if (seg['text_sha256'] != extract['text_sha256'] or seg['text'][start:end] != quote
             or _sha(quote) != args['quote_sha256_seen'] or args['quote_sha256_seen'] != extract['quote_sha256']):
-        raise SchemaInvalid('The reviewer must identify the exact quote delivered in the original source paragraph')
+        raise SchemaInvalid(
+            'The reviewer must identify the exact quote delivered in the original source paragraph',
+            details={'field': 'quote_sha256_seen', 'reason': 'quote_mismatch'},
+        )
     proof = _independent(conn, extract['extractor'], identity)
     review_id = ids.new_id('review')
     verdict = args['verdict']
@@ -1641,7 +1714,10 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
     with store.transaction(conn, transaction_owner='GoalSourceEvidence', operation='source_tool', run_id=run_id):
         root, task, _, _ = v6_decisions.authority(conn, **native)
         if tool not in json.loads(root['tool_names_json'] or '[]'):
-            raise ScopeDenied('This scientific assignment has no grant for the requested source tool')
+            raise ScopeDenied(
+                'This scientific assignment has no grant for the requested source tool',
+                details={'reason': 'source_tool_not_granted'},
+            )
         scope = task['scope']
         packet = store.loads(task, 'snapshot_json')
         visible = set(json.loads(task['visible_refs_json']))
@@ -1653,21 +1729,33 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
                                   (run_id, scope)).fetchone()
             grant = json.loads(module['grant_json'])
             if tool not in grant['tools'] or tool not in packet['allowed_tools']:
-                raise ScopeDenied('This tool is outside the active module grant')
+                raise ScopeDenied(
+                    'This tool is outside the active module grant',
+                    details={'reason': 'source_tool_not_granted'},
+                )
             visible &= {m['artifact_ref'] for m in packet['materials']}
             permitted_targets = set(grant.get('target_claim_refs', ()))
         elif (scope != 'run' or tool not in packet.get('source_tools', ())
               or (packet.get('research_effort') != 'deep' and not harness_policy.enabled(packet))):
-            raise ScopeDenied('This decision has no delegated source evidence tool')
+            raise ScopeDenied(
+                'This decision has no delegated source evidence tool',
+                details={'reason': 'source_tool_not_granted'},
+            )
         extract = None
         if tool == REVIEW:
             eref = payload['evidence_ref']
             owned = _owned(conn, run_id, eref)
             if not owned or owned['kind'] != EXTRACTION:
-                raise ScopeDenied('The referenced extraction is unavailable in this scientific scope')
+                raise ScopeDenied(
+                    'The referenced extraction is unavailable in this scientific scope',
+                    details={'field': 'evidence_ref', 'reason': 'evidence_ref_not_visible'},
+                )
             origin_scope = store.loads(owned, 'payload_json')['scope']
             if origin_scope != scope and (eref not in visible or not _publication(conn, run_id, eref, owned, task['event_cursor'])):
-                raise ScopeDenied('Cross-scope review requires an explicitly delegated, released source extraction')
+                raise ScopeDenied(
+                    'Cross-scope review requires an explicitly delegated, released source extraction',
+                    details={'field': 'evidence_ref', 'reason': 'evidence_ref_not_visible'},
+                )
             extract = _document(conn, eref, owned)
             sref = extract['source_ref']
         else:
@@ -1675,7 +1763,14 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
             if sref != payload['source_ref']:
                 payload = {**payload, 'source_ref':sref}
         if sref not in visible:
-            raise ScopeDenied('The original source is outside the frozen inputs of this assignment')
+            raise ScopeDenied(
+                'The original source is outside the frozen inputs of this assignment',
+                details={
+                    'field': 'source_ref' if tool != REVIEW else 'evidence_ref',
+                    'reason': 'source_not_visible',
+                    'recovery_hint': 'Cite only a registered source_ref present in this task scope.',
+                },
+            )
         if module:
             from . import recipe_holdout
             recipe_holdout.check_adopted_module(conn, run_id, module["open_key"], module["module_instance_id"], [sref])

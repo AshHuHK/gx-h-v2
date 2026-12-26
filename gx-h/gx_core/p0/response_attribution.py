@@ -78,6 +78,14 @@ _REASONS = frozenset({
     "endpoint_not_received", "endpoint_ambiguous", "duplicate_endpoint",
     "PI_METHOD_INTERPRETATION_REQUIRED", "CATALOG_SURVEY_REQUIRED",
     "future_snapshot_head_seq", "topic_page_snapshot_required", "pi_quantity_binding_changed",
+    "invalid_watch_subject", "watch_subject_ambiguous", "inherited_claim_not_visible",
+    "catalog_reference_unavailable", "catalog_grant_required", "capability_not_in_catalog",
+    "module_scope_mismatch", "tool_not_granted",
+    "source_read_receipt_required", "source_index_required", "unknown_source_segment",
+    "target_claim_not_visible", "abstract_only_method_detail", "invalid_confidence_basis",
+    "invalid_quote_offsets", "independent_review_required", "unresolved_source_quote",
+    "quote_mismatch", "source_tool_not_granted", "source_not_visible",
+    "invalid_object_type", "duplicate_json_key", "non_finite_json_number",
 })
 _DECLARED_TOP_FIELDS = frozenset({
     "decision", "mode", "reconsider_when", "module_id", "module_version", "question", "expected_output",
@@ -88,6 +96,7 @@ _DECLARED_TOP_FIELDS = frozenset({
     "statement", "scope", "criteria", "limitations", "rationale", "level", "evidence_refs", "hypothesis_refs",
     "hypothesis_ref", "previous_claim_ref", "prediction", "evidence_check", "chain_pairs",
     "before_topic_event", "snapshot_head_seq", "research_topic", "refresh_topics", "request_diagnostic_help",
+    "objects", "draft_ref", "include_operations",
     "calibration_scope", "calibration_parameters", "independent_repeat", "method_choices", "sub_budget",
     "consultation_kind", "claim",
 })
@@ -502,6 +511,56 @@ def callback_report(conn, run_id):
     return [dict(root_key=k[0], pool_id=k[1], dynamic_tools_sha256=k[2], tool=k[3], **v) for k, v in groups.items()]
 
 
+def callback_summary(conn, run_id):
+    """Aggregate authoritative GX callback outcomes cleanly apart from MODEL shadow rows and GX_UNLINKED."""
+    rows = callback_report(conn, run_id)
+    by_tool = {}
+    totals = Counter()
+    for row in rows:
+        tool = row["tool"]
+        bucket = by_tool.setdefault(tool, Counter())
+        attempts = int(row.get("attempts", 0))
+        unlinked = int(row.get("unlinked", 0))
+        linked = max(0, attempts - unlinked)
+        known = int(row.get("known_reason", 0))
+        unknown = int(row.get("unknown_reason", 0))
+        unobserved = int(row.get("unobserved", 0))
+        without_receipt = int(row.get("without_receipt", 0))
+        shadow_suppressed = int(row.get("gx_accepted_with_model_failed", 0))
+        for dst in (bucket, totals):
+            dst["gx_attempts"] += attempts
+            dst["gx_linked_attempts"] += linked
+            dst["gx_unlinked_attempts"] += unlinked
+            dst["gx_rejected_known_reason"] += known
+            dst["gx_rejected_unknown_reason"] += unknown
+            dst["gx_rejected_total"] += known + unknown
+            dst["gx_unobserved"] += unobserved
+            dst["gx_without_receipt"] += without_receipt
+            dst["gx_accepted_with_model_failed"] += shadow_suppressed
+    model_shadow_rows = 0
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_response_tools'").fetchone():
+        model_shadow_rows = int(conn.execute(
+            "SELECT count(*) FROM p0_response_tools WHERE run_id=? AND source='MODEL'", (run_id,),
+        ).fetchone()[0])
+    return {
+        "gx_attempts": totals["gx_attempts"],
+        "gx_linked_attempts": totals["gx_linked_attempts"],
+        "gx_unlinked_attempts": totals["gx_unlinked_attempts"],
+        "gx_rejected_total": totals["gx_rejected_total"],
+        "gx_rejected_known_reason": totals["gx_rejected_known_reason"],
+        "gx_rejected_unknown_reason": totals["gx_rejected_unknown_reason"],
+        "gx_unobserved": totals["gx_unobserved"],
+        "gx_without_receipt": totals["gx_without_receipt"],
+        "gx_accepted_with_model_failed": totals["gx_accepted_with_model_failed"],
+        "model_shadow_rows": model_shadow_rows,
+        "by_tool": {tool: dict(counts) for tool, counts in sorted(by_tool.items())},
+        "shadow_note": (
+            "gx_accepted_with_model_failed counts authoritative GX ACCEPTED calls whose MODEL shadow row "
+            "was intentionally suppressed (e.g., FINAL_TOOLS); MODEL shadow rows are diagnostic only and never failures."
+        ),
+    }
+
+
 def _tool_class(tool):
     name, namespace = tool['tool'], tool.get('namespace')
     # science_grid@3 exposes its terminal submission directly to the model.
@@ -615,10 +674,11 @@ def main():
     parser.add_argument('database', type=Path, help='GX SQLite database')
     parser.add_argument('run_id', help='GX Run ID')
     parser.add_argument('--callbacks', action='store_true', help='Group passive callback diagnostics by seat and tool')
+    parser.add_argument('--callback-summary', action='store_true', help='Summarize authoritative GX callbacks separately from MODEL shadow rows')
     args = parser.parse_args()
     with closing(sqlite3.connect(args.database.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
         conn.row_factory = sqlite3.Row
-        projection = callback_report if args.callbacks else report
+        projection = callback_summary if args.callback_summary else (callback_report if args.callbacks else report)
         print(json.dumps(projection(conn, args.run_id), separators=(',', ':')))
 
 

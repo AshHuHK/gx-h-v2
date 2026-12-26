@@ -172,3 +172,41 @@ def classified_cost(conn, run_id, threads, reservations, adjustments):
             "UNATTRIBUTED_DELTA":{"tokens":sum(item["unattributed_delta"] or 0 for item in accounts)},
             "possibly_understated_estimate_refs":possibly_understated,
             "threads":accounts, "turn_receipts":by_turn}
+
+
+def usage_summary(cost_report, risk, *, adjustments=()):
+    """Side-by-side non-additive projection of attributed evidence, provisional exposure, and budget risk."""
+    if not isinstance(cost_report, dict):
+        return None
+    risk_view = risk if isinstance(risk, dict) else {}
+    est = cost_report.get("ESTIMATED") if isinstance(cost_report.get("ESTIMATED"), dict) else {}
+    prov = cost_report.get("PROVIDER_CONFIRMED") if isinstance(cost_report.get("PROVIDER_CONFIRMED"), dict) else {}
+    unattr = cost_report.get("UNATTRIBUTED_DELTA") if isinstance(cost_report.get("UNATTRIBUTED_DELTA"), dict) else {}
+    unres = cost_report.get("UNRESOLVED") if isinstance(cost_report.get("UNRESOLVED"), dict) else {}
+    turn_receipts = cost_report.get("turn_receipts") if isinstance(cost_report.get("turn_receipts"), list) else []
+    understated = cost_report.get("possibly_understated_estimate_refs") or ()
+    adjs = adjustments or ()
+    return {
+        "attributed_tokens": prov.get("tokens"),
+        "provisional_exposure_tokens": est.get("tokens"),
+        "provisional_budget_tokens": est.get("provisional_budget_tokens"),
+        "settled_tokens": risk_view.get("settled_tokens"),
+        "reserved_tokens": risk_view.get("reserved_tokens"),
+        "observed_in_flight_tokens": risk_view.get("observed_in_flight_tokens"),
+        "net_risk_tokens": risk_view.get("committed_tokens"),
+        "unattributed_delta_tokens": unattr.get("tokens"),
+        "unresolved_reservation_count": len(unres.get("reservation_refs") or ()),
+        "possibly_understated_estimate_count": len(understated),
+        "disputed_turn_count": sum(1 for item in turn_receipts if isinstance(item, dict) and item.get("disputed")),
+        "late_receipt_adjustment_count": sum(
+            1 for item in adjs if isinstance(item, dict) and item.get("basis") == "TURN_RECEIPT"
+        ),
+        "checkpoint_adjustment_count": sum(
+            1 for item in adjs if isinstance(item, dict) and item.get("basis") == "THREAD_BUDGET_CHECKPOINT"
+        ),
+        "non_additive_note": (
+            "attributed_tokens, provisional_exposure_tokens, settled_tokens, and net_risk_tokens "
+            "measure distinct accounting views and must not be assumed equal or summed; "
+            "provisional_budget_tokens overlaps observed evidence and is not a provider upper bound."
+        ),
+    }

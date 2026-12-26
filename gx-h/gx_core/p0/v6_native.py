@@ -713,11 +713,13 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
         catalog = deepcopy(catalog)
         context = next((spec for spec in catalog if spec["name"] == "gx_task_context"),None)
         if context:
+            from . import object_discovery
             context["description"] += (
                 " Reads peer findings (folded forwards + originals). Repeat calls auto-compact unchanged blocks "
                 "(omit full; pass full=true only to re-expand). Earlier pages: before_topic_event + "
                 "snapshot_head_seq (opt. research_topic); refresh_topics=true resets. "
-                "Pass draft_ref alone for one authorized project_draft."
+                "Pass draft_ref alone for one authorized project_draft. "
+                "Pass objects={object_type?,producer_capability?,semantic_key?,cursor?,limit?} alone to browse authorized declared-type objects."
             )
             context["inputSchema"]["properties"].update(
                 before_topic_event={"type": "integer", "minimum": 1},
@@ -725,6 +727,7 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
                 research_topic={"type": "string", "minLength": 1, "maxLength": 128},
                 refresh_topics={"type": "boolean"},
                 draft_ref={"type": "string", "minLength": 1, "maxLength": 128},
+                objects=object_discovery.OBJECTS_PARAM_SCHEMA,
                 full={"type": "boolean"},
             )
     evidence_run = bool(brief and brief.get("research_evidence_version"))
@@ -1882,6 +1885,7 @@ def _canonical_sha256(val) -> str:
 def _is_non_context_query_args(args) -> bool:
     return isinstance(args, dict) and (
         "draft_ref" in args
+        or "objects" in args
         or any(k in args for k in ("before_topic_event", "snapshot_head_seq", "research_topic", "refresh_topics"))
     )
 
@@ -2000,7 +2004,7 @@ def replay_context_delta_chain(
             last_call_id = None
             last_delivery_id = None
             continue
-        if not isinstance(prev_doc, dict) or prev_doc.get("context_view") == "topic_page":
+        if not isinstance(prev_doc, dict) or prev_doc.get("context_view") in ("topic_page", "objects_page"):
             continue
 
         is_delta = prev_doc.get("context_mode") == "delta"
@@ -2478,11 +2482,20 @@ def _confirmed_context_lineage(conn, run_id, thread_id, turn_id):
     return valid, min_call_rowid, min_event_id
 
 
-def project_context_delta(conn, row, turn_id, full_out, *, force_full=False):
+def project_context_delta(
+    conn,
+    row,
+    turn_id,
+    full_out,
+    *,
+    force_full=False,
+    always_full_keys=(),
+    full_context_via="gx_task_context(full=true)",
+):
     """Return a baseline-confirmed top-level key delta when strictly smaller and safe; else full_out.
 
     Safety invariants:
-    - Never activates on force_full=True, topic_page views, or non-harness scopes.
+    - Never activates on force_full=True, topic_page/objects_page views, or non-harness scopes.
     - Cuts off ALL pre-compaction/pre-revert baselines via BOTH `min_call_rowid` and monotonic
       `events.event_id > min_event_id` (catching `last_call_rowid == 0` and mid-delivery compaction!).
     - Reconstructs prior key hashes across acknowledged post-compaction `gx_task_context` calls on
@@ -2491,11 +2504,12 @@ def project_context_delta(conn, row, turn_id, full_out, *, force_full=False):
       `turn/steer`, `resume:`, `wake:`, `human:`, or `sending`).
     - Keeps exact original top-level key names (replacing unchanged bulky keys with compact
       {'unchanged': True, 'sha256': <16-hex>} only when strictly smaller).
+    - Keys in `always_full_keys` (e.g. explicitly requested `operations`) are never folded.
     - Emits delta ONLY when canonical UTF-8 byte length is strictly smaller than full_out.
     """
     if force_full or not isinstance(full_out, dict):
         return full_out
-    if full_out.get("context_view") == "topic_page":
+    if full_out.get("context_view") in ("topic_page", "objects_page"):
         return full_out
     if not harness_policy.enabled(full_out):
         return full_out
@@ -2542,13 +2556,14 @@ def project_context_delta(conn, row, turn_id, full_out, *, force_full=False):
             if last_call_id is not None
             else {"baseline_delivery_id": baseline_delivery_id}
         ),
-        "full_context_via": "gx_task_context(full=true)",
+        "full_context_via": full_context_via,
     }
+    keep_full = _CONTEXT_DELTA_ALWAYS_FULL | frozenset(always_full_keys or ())
     omitted_any = False
     for k, v in full_out.items():
         cur_sha = _canonical_sha256(v)
         prev_h = baseline_hashes.get(k)
-        if k in _CONTEXT_DELTA_ALWAYS_FULL or not (isinstance(prev_h, str) and (prev_h == cur_sha or cur_sha.startswith(prev_h))):
+        if k in keep_full or not (isinstance(prev_h, str) and (prev_h == cur_sha or cur_sha.startswith(prev_h))):
             delta[k] = v
         else:
             marker = {"unchanged": True, "sha256": cur_sha[:16]}

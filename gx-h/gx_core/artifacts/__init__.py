@@ -1,5 +1,23 @@
 """Artifact storage: staging, hashing, validation, atomic publish, bounded reads."""
 
+from .canonical_json import (
+    CANONICAL_JSON_VERSION,
+    canonical_json_bytes,
+    canonical_json_sha256,
+    parse_strict_json,
+    validate_canonical_json_value,
+)
 from .service import STAGING_DIRNAME, ArtifactService, PreparedPublication, PublishedArtifact, document_origin
 
-__all__ = ["ArtifactService", "PreparedPublication", "PublishedArtifact", "STAGING_DIRNAME", "document_origin"]
+__all__ = [
+    "ArtifactService",
+    "CANONICAL_JSON_VERSION",
+    "PreparedPublication",
+    "PublishedArtifact",
+    "STAGING_DIRNAME",
+    "canonical_json_bytes",
+    "canonical_json_sha256",
+    "document_origin",
+    "parse_strict_json",
+    "validate_canonical_json_value",
+]

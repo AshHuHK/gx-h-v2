@@ -460,16 +460,19 @@ def module_tools(read_tools, brief, decide):
             properties = {**original["properties"], "operation_key": {"type": "string", "minLength": 1}}
             tool = {**tool, "inputSchema": {**original, "properties": properties}}
         elif tool["name"] == "gx_task_context" and harness_policy.enabled(brief):
+            from . import object_discovery
             original = tool["inputSchema"]
             properties = {
                 **original.get("properties", {}),
                 "include_operations": {"type": "boolean"},
                 "full": {"type": "boolean"},
+                "objects": object_discovery.OBJECTS_PARAM_SCHEMA,
             }
             desc = tool.get("description", "")
             hint = (
                 " Pass include_operations=true to expand folded historical operations. "
-                "Repeat calls auto-compact unchanged blocks (omit full; pass full=true only to re-expand)."
+                "Repeat calls auto-compact unchanged blocks (omit full; pass full=true only to re-expand). "
+                "Pass objects={object_type?,producer_capability?,semantic_key?,cursor?,limit?} alone to browse authorized declared-type objects."
             )
             tool = {
                 **tool,
@@ -624,11 +627,11 @@ def authorize_source(roots, row, params):
     required = "gx_read_source" if proposal else tool
     if (packet.get("scope") != "run" or required not in packet.get("source_tools", ()) or
             (not harness_policy.enabled(packet) and packet.get("research_effort") != "deep")):
-        raise ScopeDenied("This decision has no delegated source evidence tool")
+        raise ScopeDenied("This decision has no delegated source evidence tool", details={"reason": "source_tool_not_granted"})
     _, task, _, _ = v6_decisions.authority(roots.conn, run_id=row["run_id"], task_id=row["task_id"],
                                           lease_id=row["lease_id"], thread_id=params["threadId"], turn_id=turn)
     if task["scope"] != "run" or required not in store.loads(task, "snapshot_json").get("source_tools", ()):
-        raise ScopeDenied("The source tool is outside the live Lead grant")
+        raise ScopeDenied("The source tool is outside the live Lead grant", details={"reason": "source_tool_not_granted"})
 
 
 def perform_source(roots, row, params):
@@ -660,16 +663,23 @@ def authorize_read(conn, row, packet, tool, turn, ref=None):
     task, instance = v6_decisions.module_authority(conn, run_id=row["run_id"], task_id=row["task_id"],
                                                    lease_id=row["lease_id"], thread_id=row["thread_id"], turn_id=turn)
     if packet["scope"] != task["scope"]:
-        raise ScopeDenied("The frozen module packet belongs to another decision")
+        raise ScopeDenied("The frozen module packet belongs to another decision", details={"reason": "module_scope_mismatch"})
     grant = json.loads(instance["grant_json"])
     from . import research_handoff
     grant_tool = "gx_task_context" if tool == research_handoff.HINT and packet.get("researcher_handoff") else tool
     required = SKILL_READERS | {PROPOSE_SKILL} if tool == PROPOSE_SKILL else {grant_tool}
     if not required.issubset(packet["allowed_tools"]) or not required.issubset(grant["tools"]):
-        raise ScopeDenied("Tool is outside the module grant")
+        raise ScopeDenied("Tool is outside the module grant", details={"reason": "tool_not_granted"})
     if ref is not None:
         if ref not in v62_modules.visible_refs(conn, instance):
-            raise ScopeDenied("Reference is outside this module's assigned inputs and results")
+            raise ScopeDenied(
+                "Reference is outside this module's assigned inputs and results",
+                details={
+                    "field": "ref",
+                    "reason": "artifact_not_authorized",
+                    "recovery_hint": "Read only artifact refs present in this module's visible inputs or results.",
+                },
+            )
         from . import recipe_holdout
         recipe_holdout.check_adopted_module(conn, row["run_id"], instance["open_key"], instance["module_instance_id"], [ref])
     return instance
@@ -761,7 +771,10 @@ def perform_read(roots, row, params, packet, execute):
         if ids.sha256_of_obj(answer) != first["result_sha256"]:
             raise OutcomeUnknown("The recorded module operation and native receipt disagree")
         if tool in ("gx_task_context",research_handoff.HINT):
-            from . import research_topics
+            from . import object_discovery, research_topics
+            if tool == "gx_task_context" and isinstance(answer, dict) and answer.get("context_view") == object_discovery.CONTEXT_VIEW:
+                object_discovery.check_live_receipt(roots.conn, row, answer, module_instance=instance)
+                return answer
             return research_topics.check_receipt(
                 roots.conn,
                 instance,
@@ -775,10 +788,11 @@ def perform_read(roots, row, params, packet, execute):
     if not entry.fresh:
         raise OutcomeUnknown("Await reconciliation of the original module tool operation")
     answer = (research_handoff.send(roots.conn, instance, args, params) if tool == research_handoff.HINT else execute(args))
-    if packet.get("researcher_handoff") and tool == "gx_task_context":
+    is_objects_query = tool == "gx_task_context" and isinstance(args, dict) and "objects" in args
+    if packet.get("researcher_handoff") and tool == "gx_task_context" and not is_objects_query:
         answer.update(open_peers=research_handoff.peers(roots.conn, row["run_id"], instance["scope"]),
                       peer_hints=research_handoff.inbox(roots.conn, row["run_id"], instance["scope"]))
-    if tool == "gx_task_context":
+    if tool == "gx_task_context" and not is_objects_query:
         from . import harness_policy, research_topics, v6_native
         specs = answer.get("specifications") if isinstance(answer, dict) else ()
         if isinstance(specs, list):
@@ -787,8 +801,20 @@ def perform_read(roots, row, params, packet, execute):
             answer.update(research_topics.context(roots.conn, instance))
         include_ops = bool(isinstance(args, dict) and args.get("include_operations") is True)
         force_full = bool(isinstance(args, dict) and args.get("full") is True)
-        if isinstance(answer, dict) and not include_ops:
-            answer = v6_native.project_context_delta(roots.conn, row, params["turnId"], answer, force_full=force_full)
+        if isinstance(answer, dict):
+            answer = v6_native.project_context_delta(
+                roots.conn,
+                row,
+                params["turnId"],
+                answer,
+                force_full=force_full,
+                always_full_keys=("operations",) if include_ops else (),
+                full_context_via=(
+                    "gx_task_context(full=true, include_operations=true)"
+                    if include_ops
+                    else "gx_task_context(full=true)"
+                ),
+            )
     sources = [ref] if ref else []
     artifacts = list(sources)
     pins = {}

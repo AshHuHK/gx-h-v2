@@ -3322,9 +3322,26 @@ class Roots:
         lead = self.mode.decision_root(parent)
         packet = v6_native.brief(parent) if lead else {}
         if lead and v62_native.module_scope(packet):
+            if harness_policy.enabled(packet) and isinstance(args, dict) and "objects" in args:
+                if set(args) != {"objects"}:
+                    raise SchemaInvalid(
+                        "objects cannot be combined with other gx_task_context arguments",
+                        details={"field": "objects", "reason": "invalid_parameter"},
+                    )
+                from . import object_discovery, v62_modules
+                inst = v62_modules._module(self.conn, self.run_id, packet["scope"])
+                return object_discovery.query_authorized_objects(self.conn, parent, args["objects"], module_instance=inst)
             include_ops, _force_full = self._parse_module_context_args(packet, args)
             answer = v6_native.current_context(self.conn, parent, reader_id=tid, include_operations=include_ops)
         elif lead and (not args or (packet.get("scope", "run") == "run" and harness_policy.enabled(packet))):
+            if isinstance(args, dict) and "objects" in args:
+                if set(args) != {"objects"}:
+                    raise SchemaInvalid(
+                        "objects cannot be combined with other gx_task_context arguments",
+                        details={"field": "objects", "reason": "invalid_parameter"},
+                    )
+                from . import object_discovery
+                return object_discovery.query_authorized_objects(self.conn, parent, args["objects"])
             topic_args = {k: v for k, v in (args or {}).items() if k != "full"} if isinstance(args, dict) else args
             answer = v6_native.current_context(self.conn, parent, topic_page=topic_args if packet.get("scope", "run") == "run" else None, reader_id=tid)
         elif not args:
@@ -3589,9 +3606,12 @@ class Roots:
                     if tool == "gx_read_artifact":
                         self._artifact_access(row, args["ref"])
                     cached = json.loads(receipt["result_json"])
-                    from . import project_drafts, python_transform
+                    from . import object_discovery, project_drafts, python_transform, v62_modules
                     project_drafts.check_live_receipt(self.conn, self.run_id, tool, cached, artifact_ref=args.get("ref") if tool == "gx_read_artifact" else None)
                     python_transform.check_live_receipt(self.conn, self.run_id, tool, cached, recipient=tid)
+                    if tool == "gx_task_context":
+                        inst = v62_modules._module(self.conn, self.run_id, packet["scope"]) if module else None
+                        object_discovery.check_live_receipt(self.conn, row, cached, module_instance=inst)
                     return cached
                 self.heartbeats.observed(tid, turn)
                 from . import research_handoff
@@ -3607,6 +3627,17 @@ class Roots:
                                 turn_id=turn,
                                 call_id=call_id,
                                 pool_id=pool_id,
+                            )
+                        if harness_policy.enabled(packet) and isinstance(arguments, dict) and "objects" in arguments:
+                            if set(arguments) != {"objects"}:
+                                raise SchemaInvalid(
+                                    "objects cannot be combined with other gx_task_context arguments",
+                                    details={"field": "objects", "reason": "invalid_parameter"},
+                                )
+                            from . import object_discovery, v62_modules
+                            inst = v62_modules._module(self.conn, self.run_id, packet["scope"])
+                            return object_discovery.query_authorized_objects(
+                                self.conn, row, arguments["objects"], module_instance=inst,
                             )
                         include_ops, _force_full = self._parse_module_context_args(packet, arguments)
                         out = v6_native.current_context(self.conn, row, include_operations=include_ops)
@@ -3626,11 +3657,19 @@ class Roots:
                         if set(args) != {"draft_ref"}:
                             raise SchemaInvalid(
                                 "draft_ref cannot be combined with other gx_task_context arguments",
-                                details={"field": "draft_ref"},
+                                details={"field": "draft_ref", "reason": "invalid_parameter"},
                             )
                         from . import project_drafts
                         vis_refs = set(v6_native.task_refs(self.conn, row))
                         answer = project_drafts.draft_detail(self.conn, self.run_id, args["draft_ref"], visible_refs=vis_refs)
+                    elif isinstance(args, dict) and "objects" in args:
+                        if set(args) != {"objects"}:
+                            raise SchemaInvalid(
+                                "objects cannot be combined with other gx_task_context arguments",
+                                details={"field": "objects", "reason": "invalid_parameter"},
+                            )
+                        from . import object_discovery
+                        answer = object_discovery.query_authorized_objects(self.conn, row, args["objects"])
                     else:
                         if isinstance(args, dict) and "full" in args and type(args["full"]) is not bool:
                             raise SchemaInvalid("full must be a boolean", details={"field": "full", "reason": "invalid_parameter"})

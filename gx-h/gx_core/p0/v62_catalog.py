@@ -863,11 +863,17 @@ def query(conn, run_id, brief, args, *, can_instantiate_recipe=False, available_
                 f"SELECT 1 FROM {recipe_archive.RECORDS} LIMIT 1").fetchone():
             from . import catalog_resources
             return catalog_resources.query(conn, run_id, brief, kind, args, _methods(conn, run_id, inputs), ())
-        raise ScopeDenied("Research catalog query requires a module-enabled Run or a saved recipe")
+        raise ScopeDenied(
+            "Research catalog query requires a module-enabled Run or a saved recipe",
+            details={"reason": "catalog_grant_required"},
+        )
     scope = brief.get("scope")
     module_scope = isinstance(scope, str) and scope.startswith("module:")
     if scope != "run" and not module_scope:
-        raise ScopeDenied("This task has no module catalog grant")
+        raise ScopeDenied(
+            "This task has no module catalog grant",
+            details={"reason": "catalog_grant_required"},
+        )
     reference = args.get("reference")
     choices = []
     if scope == "run" and catalog.get("choices"):
@@ -885,7 +891,10 @@ def query(conn, run_id, brief, args, *, can_instantiate_recipe=False, available_
             from .v62_modules import require_active
             grant = json.loads(require_active(conn, run_id, scope)["grant_json"])
             if grant.get("catalog_access") != "public_methods" or "gx_query_catalog" not in grant["tools"]:
-                raise ScopeDenied("Public method discovery is outside the module grant")
+                raise ScopeDenied(
+                    "Public method discovery is outside the module grant",
+                    details={"reason": "catalog_grant_required"},
+                )
         if survey or public_lead:
             bans = intent.active_items(conn, run_id, intent.BAN_TYPES)
             cards = {r["capability_version"]: r for r in catalog.get("public_methods", ())
@@ -937,7 +946,10 @@ def query(conn, run_id, brief, args, *, can_instantiate_recipe=False, available_
                     return {"kind": kind, "reference": reference, "spec": spec}
         entries = [_module_summary(row) for row in rows]
     if reference is not None:
-        raise ScopeDenied("Catalog reference is unavailable in this task's grant")
+        raise ScopeDenied(
+            "Catalog reference is unavailable in this task's grant",
+            details={"field": "reference", "reason": "catalog_reference_unavailable"},
+        )
     category = args.get("category")
     search = args.get("query", "").casefold()
     matches = [entry for entry in entries

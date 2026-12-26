@@ -44,6 +44,7 @@ def resource_report(conn, run_id, *, meter=None):
                         "unresolved": receipts["UNRESOLVED"]["reservation_refs"],
                         "possibly_understated": receipts["possibly_understated_estimate_refs"]}
                        if receipts is not None else None),
+            "token_usage_summary": usage.get("usage_summary"),
             # Native token receipts carry no tariff, subscription price or USD invoice.
             "provider_charge": {"unit": "USD", "amount": usage.get("provider_money_cost"),
                                 "source": "provider_money_cost"},

@@ -792,6 +792,57 @@ class ArtifactService:
         finally:
             shutil.rmtree(staging, ignore_errors=True)
 
+    def publish_canonical_json_object(
+        self,
+        *,
+        namespace: str,
+        rel_path: str,
+        kind: str,
+        object_type: str,
+        value: Any,
+        exclude_display_keys: Sequence[str] = (),
+        semantic_key: str | None = None,
+        provenance: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> PublishedArtifact:
+        """Validate and publish a newly declared GX structured JSON object using exact canonical UTF-8 bytes.
+
+        Rejects duplicate JSON keys and non-finite floats, preserves array ordering and numeric
+        representations, leaves raw external imports and historical artifacts untouched, and binds
+        validated `object_type` + `canonical_json_version` in provenance.
+        """
+        from ..capabilities import contract as capability_contract
+        from .canonical_json import CANONICAL_JSON_VERSION, canonical_json_sha256
+
+        validated_type = capability_contract.validate_object_type(object_type, where="object_type")
+        payload, digest = canonical_json_sha256(
+            value,
+            exclude_display_keys=exclude_display_keys,
+            require_object=True,
+        )
+        prov = dict(provenance) if isinstance(provenance, dict) else {}
+        prov["object_type"] = validated_type
+        prov["canonical_json_version"] = CANONICAL_JSON_VERSION
+        if semantic_key is not None:
+            if not isinstance(semantic_key, str) or not semantic_key.strip():
+                raise SchemaInvalid(
+                    "semantic_key must be a nonempty string when supplied",
+                    details={"reason": "invalid_parameter", "field": "semantic_key"},
+                )
+            prov["canonical_object_key"] = semantic_key.strip()
+        kwargs.pop("media_type", None)
+        kwargs.pop("expected_sha256", None)
+        return self.publish_bytes(
+            namespace=namespace,
+            rel_path=rel_path,
+            kind=kind,
+            data=payload,
+            media_type="application/json",
+            expected_sha256=digest,
+            provenance=prov,
+            **kwargs,
+        )
+
     # ------------------------------------------------------------------------- put
 
     def put(

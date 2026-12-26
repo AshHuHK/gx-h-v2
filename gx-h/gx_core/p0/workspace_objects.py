@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 from typing import Any, Sequence
 import uuid
 
@@ -319,46 +320,72 @@ def _assert_no_symlink_components(path: Path, root: Path) -> None:
 
 
 def _write_readonly_file(target: Path, data: bytes, *, boundary: Path | None = None) -> None:
+    """Write an immutable projected file with `0440` mode via `dir_fd` + `O_NOFOLLOW` (zero `0444`/symlink race)."""
+    base_dir = boundary.resolve() if boundary is not None else target.parent.resolve()
     if boundary is not None:
         _assert_no_symlink_components(target, boundary)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.is_symlink():
-        raise ScopeDenied("Refusing to write through symlink", details={"reason": "artifact_not_authorized"})
-    if target.exists():
-        try:
-            fd = os.open(str(target), os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                with os.fdopen(fd, "rb") as _rfh:
-                    cur_bytes = _rfh.read()
-            except Exception:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-                raise
-            if len(cur_bytes) == len(data) and hashlib.sha256(cur_bytes).hexdigest() == hashlib.sha256(data).hexdigest():
-                os.chmod(target, 0o444)
-                return
-        except OSError:
-            pass
-        try:
-            os.chmod(target, 0o600)
-            target.unlink()
-        except OSError:
-            pass
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o444)
+        rel_parent = target.parent.resolve().relative_to(base_dir)
+    else:
+        target.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+        rel_parent = Path(".")
+
+    pfd = os.open(str(base_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-    except Exception:
+        for part in rel_parent.parts:
+            if part in ("", "."):
+                continue
+            try:
+                os.mkdir(part, 0o750, dir_fd=pfd)
+            except FileExistsError:
+                pass
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pfd)
+            os.close(pfd)
+            pfd = nxt
+
+        fname = target.name
         try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
+            st = os.lstat(fname, dir_fd=pfd)
+            if stat.S_ISLNK(st.st_mode):
+                raise ScopeDenied("Refusing to write through symlink", details={"reason": "artifact_not_authorized"})
+            rfd = os.open(fname, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=pfd)
+            try:
+                with os.fdopen(rfd, "rb") as _rfh:
+                    cur_bytes = _rfh.read()
+                if len(cur_bytes) == len(data) and hashlib.sha256(cur_bytes).hexdigest() == hashlib.sha256(data).hexdigest():
+                    cfd = os.open(fname, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=pfd)
+                    try:
+                        os.fchmod(cfd, 0o440)
+                    finally:
+                        os.close(cfd)
+                    return
+            except OSError:
+                pass
+            try:
+                os.unlink(fname, dir_fd=pfd)
+            except OSError:
+                pass
+        except FileNotFoundError:
             pass
-        raise
-    os.chmod(tmp, 0o444)
-    os.replace(tmp, target)
+
+        tmp_name = f".{fname}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o440, dir_fd=pfd)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            cfd = os.open(tmp_name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=pfd)
+            try:
+                os.fchmod(cfd, 0o440)
+            finally:
+                os.close(cfd)
+            os.replace(tmp_name, fname, src_dir_fd=pfd, dst_dir_fd=pfd)
+        except Exception:
+            try:
+                os.unlink(tmp_name, dir_fd=pfd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(pfd)
 
 
 def _chmod_tree_writable(path: Path) -> None:

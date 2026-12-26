@@ -606,7 +606,7 @@ python3 src/run_prep.py {fetched['object_path']}
 python3 - <<'PYEOF'
 import os
 uid = os.getuid()
-assert 60000 <= uid < 62500, f"expected ordinary per-Run uid in 60000..62499, got {{uid}}"
+assert 200_000_000 <= uid < 300_000_000, f"expected ordinary per-Run uid in 200M..299.9M, got {{uid}}"
 for target in ({str(host_sentinel)!r}, {str(db_file)!r}):
     try:
         open(target, "rb").read(1)
@@ -800,27 +800,44 @@ PYEOF
                             inputs=[str(r2_other)], op_id="list-op-1", actor="lead-2", root_dir=ws2.root_dir,
                         )
 
-                    # 10. R04 Final Seal Regressions:
-                    # (a) Collision-free monotonic per-seat UID/GID allocation (100 ordinary Runs + 100 blind seats -> 0 collisions)
-                    #     AND 0750/0550/0440 root:seat_gid projection permissions verified!
+                    # 10. R04/R05 Final Seal Regressions:
+                    # (a) Host-wide collision-free & non-exhausting UID/GID allocation across TWO independent state DBs
+                    #     + >2,600 historical Runs (proves zero cross-DB collision AND zero 2,499-Run exhaustion!)
+                    #     + 0750/0550/0440 root:seat_gid projection permissions verified!
                     if os.geteuid() == 0:
-                        ord_uids = {
-                            workstation._resolve_seat_ids(conn, run_id=f"run_alloc_{i}", scope="run", actor="lead", blind=False)[0]
-                            for i in range(100)
-                        }
-                        blind_uids = {
-                            workstation._resolve_seat_ids(conn, run_id=rid1, scope=f"module:m{i}", actor=f"blind-{i}", blind=True)[0]
-                            for i in range(100)
-                        }
-                        self.assertEqual(len(ord_uids), 100)
-                        self.assertEqual(len(blind_uids), 100)
-                        self.assertEqual(len(ord_uids & blind_uids), 0)
+                        db_a = store.connect(tmp / "state_a" / "gx.db")
+                        db_b = store.connect(tmp / "state_b" / "gx.db")
+                        try:
+                            iso_reg = tmp / "test_seat_ids.db"
+                            with patch.dict(os.environ, {"GX_SEAT_UID_REGISTRY": str(iso_reg)}):
+                                ua_ord = workstation._resolve_seat_ids(db_a, run_id="same_run_1", scope="run", actor="lead", blind=False)
+                                ub_ord = workstation._resolve_seat_ids(db_b, run_id="same_run_1", scope="run", actor="lead", blind=False)
+                                ua_bl = workstation._resolve_seat_ids(db_a, run_id="same_run_1", scope="module:b1", actor="b1", blind=True)
+                                ub_bl = workstation._resolve_seat_ids(db_b, run_id="same_run_1", scope="module:b1", actor="b1", blind=True)
+                                self.assertNotEqual(ua_ord[0], ub_ord[0])
+                                self.assertNotEqual(ua_bl[0], ub_bl[0])
+                                self.assertEqual(len({ua_ord[0], ub_ord[0], ua_bl[0], ub_bl[0]}), 4)
+                                # Simulate 2,600 historical runs already allocated -> #2,601 succeeds cleanly!
+                                import sqlite3 as _sq
+                                rc = _sq.connect(str(iso_reg))
+                                try:
+                                    rc.execute(
+                                        "INSERT INTO host_seat_ids(seat_key, uid, created_at) VALUES(?,?,?)",
+                                        ("hist:2600", 200_002_600, clock.now_iso()),
+                                    )
+                                    rc.commit()
+                                finally:
+                                    rc.close()
+                                u_after = workstation._resolve_seat_ids(db_a, run_id="run_2601", scope="run", actor="lead", blind=False)
+                                self.assertEqual(u_after[0], 200_002_601)
+                        finally:
+                            db_a.close()
+                            db_b.close()
                         self.assertEqual(os.stat(ws1.root_dir).st_mode & 0o777, 0o750)
                         self.assertEqual(os.stat(ws1.root_dir / "objects").st_mode & 0o777, 0o550)
                         self.assertEqual(os.stat(ws1.root_dir / "index.jsonl").st_mode & 0o777, 0o440)
 
-                    # (b) Module seat binds to its own canonical module branch (NEVER shares Lead's ws_{run_id}!),
-                    #     regardless of whether Lead or module submits first!
+                    # (b) Canonical module branch ownership + v6_jobs._module_grant enforcement + cross-scope replay block!
                     st_mod = workspace_steps.submit_step(
                         conn, rid2, capability="meter-telemetry-ingest@3",
                         inputs={"raw_telemetry": str(r2_raw)}, op_id="mod-branch-op-1",
@@ -829,17 +846,61 @@ PYEOF
                     )
                     self.assertNotEqual(st_mod["branch_id"], st2["branch_id"])
                     self.assertIn("mod_iso_1", st_mod["branch_id"])
-                    # And when a v62_modules row exists, module seat binds directly to its canonical branch_id!
+                    self.assertIn(st_mod["status"], ("SUCCEEDED", "REUSED"))
+                    # Canonical v62_modules branch tagged with module_instance_id so BOTH v62_modules.require_active
+                    # AND v6_jobs._module_grant execute authentically with zero mocks!
+                    from gx_core.p0 import v62_catalog
                     has_canon = False
                     with store.transaction(conn):
                         b_dec = conn.execute("SELECT decision_ref FROM v6_branches WHERE run_id=? LIMIT 1", (rid2,)).fetchone()
                         parent_t = conn.execute("SELECT task_id FROM v6_decision_tasks WHERE run_id=? LIMIT 1", (rid2,)).fetchone()
                         parent_c = conn.execute("SELECT context_ref FROM research_contexts WHERE run_id=? LIMIT 1", (rid2,)).fetchone()
                         parent_b = conn.execute("SELECT budget_ref FROM budgets WHERE run_id=? LIMIT 1", (rid2,)).fetchone()
-                        if b_dec and parent_t and parent_c and parent_b:
+                        run_row2 = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (rid2,)).fetchone()
+                        goal_row2 = conn.execute("SELECT goal_version, capabilities_json, limits_json FROM v6_goals WHERE run_id=?", (rid2,)).fetchone()
+                        if b_dec and parent_t and parent_c and parent_b and run_row2 and goal_row2:
+                            r_in = json.loads(run_row2["inputs_json"])
+                            cat = r_in.setdefault("inputs", {}).setdefault("research_catalog", {})
+                            choices = list(v62_catalog.module_choices(cat))
+                            if choices:
+                                choice = choices[0]
+                            else:
+                                choice = {
+                                    "module_id": "focus_mod",
+                                    "version": "1",
+                                    "plugin": "test.focus",
+                                    "declaration_sha256": "a" * 64,
+                                    "name": "Focus Module",
+                                    "kind": "focus",
+                                }
+                                cat.setdefault("modules", []).append(choice)
+                                conn.execute("UPDATE runs SET inputs_json=? WHERE run_id=?", (json.dumps(r_in), rid2))
+                            live_methods = json.loads(goal_row2["capabilities_json"])
+                            mod_caps = ["meter-telemetry-ingest@3"]
+                            asset_pins = {
+                                k: (list(v) if v is not None else None)
+                                for k, v in v6_decisions._capability_pins(conn, mod_caps).items()
+                            }
+                            mod_grant = {
+                                "plugin": choice["plugin"],
+                                "declaration_sha256": choice["declaration_sha256"],
+                                "capabilities": mod_caps,
+                            }
+                            mod_snap = {
+                                "module_id": choice["module_id"],
+                                "module_version": choice["version"],
+                                "materials": [],
+                                "target_claims": [],
+                                "method_pins": {"meter-telemetry-ingest@3": live_methods["meter-telemetry-ingest@3"]},
+                                "asset_pins": asset_pins,
+                            }
+                            canon_spec = {
+                                "budget_limits": json.loads(goal_row2["limits_json"] or "{}"),
+                                "module_instance_id": "mod_canon_99",
+                            }
                             conn.execute(
                                 "INSERT OR IGNORE INTO v6_branches(branch_id, run_id, decision_ref, spec_json, status) VALUES(?,?,?,?,?)",
-                                ("mod_canonical_b1", rid2, b_dec["decision_ref"], json.dumps({"budget_limits": {"max_jobs": 64}}), "OPEN"),
+                                ("mod_canonical_b1", rid2, b_dec["decision_ref"], json.dumps(canon_spec), "OPEN"),
                             )
                             conn.execute(
                                 """INSERT INTO v62_modules(
@@ -851,24 +912,96 @@ PYEOF
                                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                                 (
                                     "mod_canon_99", rid2, "module:mod_canon_99", "mod_canonical_b1",
-                                    "focus_mod", "1", 1, 1, "test", "summary", "OPEN",
+                                    choice["module_id"], choice["version"], int(goal_row2["goal_version"]),
+                                    1, "test", "summary", "OPEN",
                                     parent_t["task_id"], parent_c["context_ref"], "ok1", "0" * 64,
-                                    "{}", "{}", parent_b["budget_ref"], "{}", "{}",
+                                    "{}", json.dumps(mod_grant),
+                                    parent_b["budget_ref"], "{}", json.dumps(mod_snap),
                                     "{}",
                                 ),
                             )
                             has_canon = True
                     self.assertTrue(has_canon)
+                    # Granted capability succeeds with a FRESH job on canonical module branch under v6_jobs._module_grant!
+                    r2_mod_doc = dict(raw_doc, site_id="site_mod_canon")
+                    r2_mod_raw = ws2.work_dir / "raw" / "m2_mod.json"
+                    r2_mod_raw.write_text(json.dumps(r2_mod_doc), encoding="utf-8")
                     st_mod_canon = workspace_steps.submit_step(
                         conn, rid2, capability="meter-telemetry-ingest@3",
-                        inputs={"raw_telemetry": str(r2_raw)}, op_id="mod-canon-op-1",
+                        inputs={"raw_telemetry": str(r2_mod_raw)}, op_id="mod-canon-op-1",
                         actor="mod-canon-worker", scope="module:mod_canon_99",
                         root_dir=ws2.root_dir, wait=True, timeout_s=60.0,
                     )
                     self.assertEqual(st_mod_canon["branch_id"], "mod_canonical_b1")
+                    self.assertEqual(st_mod_canon["status"], "SUCCEEDED")
+                    # Explicit branch override on a module seat MUST be rejected!
+                    with self.assertRaises(ScopeDenied) as ov_err:
+                        workspace_steps.submit_step(
+                            conn, rid2, capability="meter-telemetry-ingest@3",
+                            inputs={"raw_telemetry": str(r2_raw)}, op_id="mod-override-op",
+                            actor="mod-canon-worker", scope="module:mod_canon_99",
+                            branch_id=st2["branch_id"], root_dir=ws2.root_dir,
+                        )
+                    self.assertEqual((ov_err.exception.details or {}).get("reason"), "module_branch_mismatch")
+                    # Lead targeting a module-owned branch MUST be rejected!
+                    with self.assertRaises(ScopeDenied) as lead_ov_err:
+                        workspace_steps.submit_step(
+                            conn, rid2, capability="meter-telemetry-ingest@3",
+                            inputs={"raw_telemetry": str(r2_raw)}, op_id="lead-hijack-mod-branch",
+                            actor="lead-2", scope="run",
+                            branch_id="mod_canonical_b1", root_dir=ws2.root_dir,
+                        )
+                    self.assertEqual((lead_ov_err.exception.details or {}).get("reason"), "module_branch_mismatch")
+                    # Cross-scope replay (module replaying Lead's op_id) MUST be rejected!
+                    with self.assertRaises(ScopeDenied) as xscope_err:
+                        workspace_steps.submit_step(
+                            conn, rid2, capability="meter-telemetry-ingest@3",
+                            inputs={"raw_telemetry": str(r2_raw)}, op_id="b-r2",
+                            actor="mod-canon-worker", scope="module:mod_canon_99",
+                            root_dir=ws2.root_dir,
+                        )
+                    self.assertEqual((xscope_err.exception.details or {}).get("reason"), "scope_branch_mismatch")
+                    # Ungranted capability on canonical module branch MUST be rejected/blocked by v6_jobs._module_grant!
+                    r2_spec = ws2.work_dir / "raw" / "m2_spec.json"
+                    r2_spec.write_text(json.dumps({"site_id": "site_mod_canon", "expected_channels": ["hvac"], "tolerance_kwh": 1.0}), encoding="utf-8")
+                    series_canon = next(v for v in st_mod_canon["outputs"].values() if v["name"].endswith(".json"))
+                    try:
+                        st_ungranted = workspace_steps.submit_step(
+                            conn, rid2, capability="meter-energy-balance@3",
+                            inputs={"telemetry_series": series_canon["artifact_ref"], "meter_spec": str(r2_spec)},
+                            op_id="mod-ungranted-op",
+                            actor="mod-canon-worker", scope="module:mod_canon_99",
+                            root_dir=ws2.root_dir, wait=True, timeout_s=30.0,
+                        )
+                        self.assertIn(st_ungranted["status"], ("FAILED", "BLOCKED", "PENDING"))
+                        self.assertIsNone(st_ungranted["job_id"])
+                    except ScopeDenied:
+                        pass
 
-                    # (c) Even if a foreign op_id row lands between pre-check and transaction (simulated via
-                    #     inserting during `_normalize_step_inputs`), the transactional `again` recheck blocks blind replay!
+                    # (c) Concurrent identical-file submission race (P2-01): second caller racing with same raw file
+                    #     succeeds idempotently via content-SHA replay match, while blind racer is rejected!
+                    race_op_ok = "conc-identical-op-1"
+                    orig_norm_ok = workspace_steps._normalize_step_inputs
+                    inj_ok = {"done": False}
+                    def _inject_identical_winner(*a, **kw):
+                        res = orig_norm_ok(*a, **kw)
+                        if not inj_ok["done"]:
+                            inj_ok["done"] = True
+                            # Commit winner before caller 2 enters write transaction (different snapshot ref, same bytes!).
+                            workspace_steps.submit_step(
+                                conn, rid2, capability="meter-telemetry-ingest@3",
+                                inputs={"raw_telemetry": str(r2_raw)}, op_id=race_op_ok,
+                                actor="lead-2", scope="run", root_dir=ws2.root_dir, wait=False,
+                            )
+                        return res
+                    with patch.object(workspace_steps, "_normalize_step_inputs", side_effect=_inject_identical_winner):
+                        st_conc = workspace_steps.submit_step(
+                            conn, rid2, capability="meter-telemetry-ingest@3",
+                            inputs={"raw_telemetry": str(r2_raw)}, op_id=race_op_ok,
+                            actor="lead-2", scope="run", root_dir=ws2.root_dir, wait=True, timeout_s=60.0,
+                        )
+                    self.assertIn(st_conc["status"], ("SUCCEEDED", "REUSED"))
+
                     race_op = "blind-race-op-1"
                     orig_norm = workspace_steps._normalize_step_inputs
                     injected = {"done": False}
@@ -876,7 +1009,6 @@ PYEOF
                         res = orig_norm(*a, **kw)
                         if not injected["done"]:
                             injected["done"] = True
-                            # Seed a foreign actor's workspace_steps row under race_op before transaction opens.
                             with store.transaction(conn):
                                 svc_r = ArtifactService(conn)
                                 act_r = svc_r.publish_bytes(

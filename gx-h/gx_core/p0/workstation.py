@@ -62,6 +62,59 @@ def redact_url(url: str) -> str:
     return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
 
 
+def _mapped_uid_ranges() -> list[tuple[int, int]]:
+    """Read kernel-mapped UID intervals `[lo, hi]` from `/proc/self/uid_map`."""
+    ranges: list[tuple[int, int]] = []
+    try:
+        for line in Path("/proc/self/uid_map").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 3:
+                start = int(parts[0])
+                length = int(parts[2])
+                if length > 0:
+                    ranges.append((start, start + length - 1))
+    except OSError:
+        return [(0, 4_294_967_294)]
+    return ranges or [(0, 4_294_967_294)]
+
+
+def _seat_uid_pool(*, blind: bool) -> tuple[int, int]:
+    """Return a wide non-system `(lo, hi)` kernel UID pool validated against `/proc/self/uid_map`.
+
+    Standard Linux hosts (`0..4294967294`) receive 100,000,000 ordinary seats (`200_000_000..299_999_999`)
+    and 100,000,000 blind seats (`300_000_000..399_999_999`) — avoiding `/etc/passwd`, `nobody`, and
+    container subuid defaults while never exhausting over host lifetime.
+    """
+    mapped = _mapped_uid_ranges()
+    pref = (300_000_000, 399_999_999) if blind else (200_000_000, 299_999_999)
+    if any(lo <= pref[0] and hi >= pref[1] for lo, hi in mapped):
+        return pref
+    # Constrained userns fallback: carve upper mapped range cleanly above UID 10000.
+    best_lo, best_hi = max(mapped, key=lambda r: r[1] - r[0])
+    start = max(best_lo, 10_000)
+    span = best_hi - start
+    if span < 200:
+        raise ScopeDenied(
+            "Kernel uid_map has insufficient unprivileged UID range for seat isolation",
+            details={"reason": "workstation_isolation_unavailable"},
+        )
+    mid = start + span // 2
+    return (mid + 1, best_hi) if blind else (start, mid)
+
+
+def _db_identity(conn: sqlite3.Connection | None) -> str:
+    """Stable host-scoped database identity so separate state DBs NEVER collide in the seat registry."""
+    if conn is None:
+        return f"noconn:{os.getpid()}"
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+        if row and row[2]:
+            return str(Path(row[2]).resolve())
+    except Exception:
+        pass
+    return f"mem:{os.getpid()}:{id(conn)}"
+
+
 def _resolve_seat_ids(
     conn: sqlite3.Connection | None,
     *,
@@ -70,51 +123,85 @@ def _resolve_seat_ids(
     actor: str,
     blind: bool,
 ) -> tuple[int, int] | None:
-    """When running as root, allocate a guaranteed-unique kernel (uid, gid=uid) per Run and per blind seat.
+    """When running as root, allocate a host-wide unique kernel (uid, gid=uid) per (DB, Run) and per blind seat.
 
-    Uses monotonic SQLite allocation in `workspace_seat_ids` (60001..62499 for ordinary Runs, 62501..64999
-    for blind seats) so two independent seats NEVER collide, AND `gid=uid` enables `0750`/`0550`/`0440`
-    `root:seat_gid` kernel read isolation on `objects/`, `runs/`, and `index.jsonl`!
+    Stored in a single `0600 root:root` host registry (`/var/tmp/gx-workstations/.seat_ids.db`) covering
+    the entire kernel UID/filesystem namespace so:
+    1. Two independent state DBs on the same host NEVER allocate the same UID/GID.
+    2. Wide 100M+ pools per class NEVER exhaust across historical runs.
+    3. `gid = uid` enforces `0750`/`0550`/`0440 root:seat_gid` kernel read isolation between seats.
     """
     if os.geteuid() != 0:
         return None
     if os.environ.get("GX_WORKSTATION_ALLOW_ROOT_EXEC") == "1":
         return None
-    seat_key = f"blind:{run_id}:{scope}:{actor}" if blind else f"run:{run_id}"
-    lo, hi = (62501, 64999) if blind else (60001, 62499)
+    db_id = _db_identity(conn)
+    seat_key = f"{db_id}|blind:{run_id}:{scope}:{actor}" if blind else f"{db_id}|run:{run_id}"
+    lo, hi = _seat_uid_pool(blind=blind)
 
-    if conn is not None:
-        conn.execute(
-            """CREATE TABLE IF NOT EXISTS workspace_seat_ids (
+    reg_path = Path(os.environ.get("GX_SEAT_UID_REGISTRY") or "/var/tmp/gx-workstations/.seat_ids.db")
+    reg_path.parent.mkdir(mode=0o711, parents=True, exist_ok=True)
+    os.chmod(reg_path.parent, 0o711)
+    rconn = sqlite3.connect(str(reg_path), timeout=15.0, isolation_level=None)
+    try:
+        try:
+            for suf in ("", "-wal", "-shm"):
+                p = Path(str(reg_path) + suf)
+                if p.exists() and not p.is_symlink():
+                    os.chown(p, 0, 0)
+                    os.chmod(p, 0o600)
+        except OSError:
+            pass
+        rconn.execute("PRAGMA journal_mode=WAL")
+        rconn.execute("PRAGMA busy_timeout=15000")
+        rconn.execute(
+            """CREATE TABLE IF NOT EXISTS host_seat_ids (
                    seat_key TEXT PRIMARY KEY,
                    uid INTEGER NOT NULL UNIQUE,
                    created_at TEXT NOT NULL
                )"""
         )
-        row = conn.execute("SELECT uid FROM workspace_seat_ids WHERE seat_key=?", (seat_key,)).fetchone()
+        row = rconn.execute("SELECT uid FROM host_seat_ids WHERE seat_key=?", (seat_key,)).fetchone()
         if row is not None:
             uid = int(row[0])
             return uid, uid
-        with store.transaction(conn, transaction_owner="Workstation", operation="alloc_seat_uid", run_id=run_id):
-            row = conn.execute("SELECT uid FROM workspace_seat_ids WHERE seat_key=?", (seat_key,)).fetchone()
+        rconn.execute("BEGIN IMMEDIATE")
+        try:
+            row = rconn.execute("SELECT uid FROM host_seat_ids WHERE seat_key=?", (seat_key,)).fetchone()
             if row is not None:
+                rconn.execute("COMMIT")
                 uid = int(row[0])
                 return uid, uid
-            max_row = conn.execute(
-                "SELECT COALESCE(MAX(uid), ?) FROM workspace_seat_ids WHERE uid>=? AND uid<=?",
+            max_row = rconn.execute(
+                "SELECT COALESCE(MAX(uid), ?) FROM host_seat_ids WHERE uid>=? AND uid<=?",
                 (lo - 1, lo, hi),
             ).fetchone()
             nxt = int(max_row[0]) + 1
             if nxt > hi:
-                raise ScopeDenied("Exhausted workstation seat UID pool", details={"reason": "workstation_isolation_unavailable"})
-            conn.execute(
-                "INSERT INTO workspace_seat_ids(seat_key, uid, created_at) VALUES(?,?,?)",
+                rconn.execute("ROLLBACK")
+                raise ScopeDenied(
+                    "Exhausted host workstation seat UID pool",
+                    details={"reason": "workstation_isolation_unavailable"},
+                )
+            rconn.execute(
+                "INSERT INTO host_seat_ids(seat_key, uid, created_at) VALUES(?,?,?)",
                 (seat_key, nxt, clock.now_iso()),
             )
-            return nxt, nxt
-    seed = hashlib.sha256(seat_key.encode("utf-8")).hexdigest()[:8]
-    uid = lo + (int(seed, 16) % (hi - lo + 1))
-    return uid, uid
+            rconn.execute("COMMIT")
+        except Exception:
+            try:
+                rconn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        for suf in ("", "-wal", "-shm"):
+            p = Path(str(reg_path) + suf)
+            if p.exists() and not p.is_symlink():
+                os.chown(p, 0, 0)
+                os.chmod(p, 0o600)
+        return nxt, nxt
+    finally:
+        rconn.close()
 
 
 def _is_world_traversable(path: Path) -> bool:
@@ -571,8 +658,9 @@ def fetch_url(
         url.strip(), proxies=proxies, timeout_s=float(timeout_s), max_bytes=max_bytes,
     )
     work_dir = root_dir / "work"
-    raw_dir = work_dir / "raw"
-    raw_dir.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    if work_dir.is_symlink():
+        raise ScopeDenied("Refusing to write into symlink work_dir", details={"reason": "artifact_not_authorized"})
     if output:
         dest = Path(output)
         if not dest.is_absolute():
@@ -580,14 +668,17 @@ def fetch_url(
         dest = workspace_objects._ensure_within(dest, work_dir, label="work_dir")
     else:
         url_name = Path(urlsplit(final_url).path).name or "downloaded.bin"
-        dest = raw_dir / workspace_objects._safe_filename(url_name, fallback="downloaded.bin")
-    dest.parent.mkdir(parents=True, exist_ok=True)
+        dest = work_dir / "raw" / workspace_objects._safe_filename(url_name, fallback="downloaded.bin")
     workspace_objects._assert_no_symlink_components(dest, work_dir)
-    # Traverse work_dir -> dest.parent via dir_fd + O_NOFOLLOW to prevent symlink-swap TOCTOU.
+    # Create & traverse work_dir -> dest.parent purely via dir_fd + O_NOFOLLOW (zero pathname TOCTOU).
     rel_parent = dest.parent.resolve().relative_to(work_dir.resolve())
     pfd = os.open(str(work_dir.resolve()), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for part in rel_parent.parts:
+            try:
+                os.mkdir(part, 0o755, dir_fd=pfd)
+            except FileExistsError:
+                pass
             nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pfd)
             os.close(pfd)
             pfd = nxt
@@ -708,19 +799,20 @@ class WorkstationSession:
     def work_dir(self) -> Path:
         return self.root_dir / "work"
 
+    def _apply_projection_acl(self, conn: sqlite3.Connection | None = None) -> None:
+        c = conn or self.conn
+        unpriv_ids = _resolve_seat_ids(
+            c, run_id=self.run_id, scope=self.scope, actor=self.actor, blind=self.blind,
+        )
+        if unpriv_ids is not None:
+            _enforce_projection_acl(self.root_dir, unpriv_ids[1])
+
     def refresh_views(self, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
         c = conn or self.conn
         info = workspace_objects.project_workspace_views(
             c, self.run_id, self.root_dir, blind=self.blind, blind_refs=self.blind_refs,
         )
-        unpriv_ids = _resolve_seat_ids(
-            c, run_id=self.run_id, scope=self.scope, actor=self.actor, blind=self.blind,
-        )
-        if unpriv_ids is not None:
-            try:
-                _enforce_projection_acl(self.root_dir, unpriv_ids[1])
-            except OSError:
-                pass
+        self._apply_projection_acl(c)
         return info
 
     def start_bridge(self) -> Path:
@@ -811,7 +903,7 @@ class WorkstationSession:
                 blind=self.blind,
                 blind_refs=self.blind_refs,
             )
-            self.refresh_views(conn=rpc_conn)
+            self._apply_projection_acl(rpc_conn)
             return res
         if method == "objects":
             ot = params.get("object_type")
@@ -878,10 +970,10 @@ class WorkstationSession:
                 wait=bool(params.get("wait", False)),
                 timeout_s=float(params.get("timeout_s", 3600.0)),
             )
-            self.refresh_views(conn=rpc_conn)
+            self._apply_projection_acl(rpc_conn)
             return res
         if method == "step_status":
-            return workspace_steps.step_status(
+            res = workspace_steps.step_status(
                 rpc_conn,
                 self.run_id,
                 op_id=params.get("op_id"),
@@ -891,6 +983,8 @@ class WorkstationSession:
                 blind=self.blind,
                 blind_refs=self.blind_refs,
             )
+            self._apply_projection_acl(rpc_conn)
+            return res
         raise SchemaInvalid(f"Unknown workstation RPC method {method!r}")
 
     def exec_command(
@@ -969,6 +1063,15 @@ class WorkstationSession:
                 "Refusing to execute arbitrary workstation command as root when unprivileged UID isolation is unavailable",
                 details={"reason": "workstation_isolation_unavailable"},
             )
+        elif self.blind:
+            unshare_bin = shutil.which("unshare")
+            if not unshare_bin:
+                raise ScopeDenied(
+                    "Blind workstation requires kernel network namespace isolation (`unshare` unavailable)",
+                    details={"reason": "blind_isolation_violation"},
+                )
+            argv = [unshare_bin, "--user", "--net", "/bin/bash", "-lc", command]
+            isolation_mode = "non_root_blind_netns"
         else:
             isolation_mode = "non_root_pgroup"
 

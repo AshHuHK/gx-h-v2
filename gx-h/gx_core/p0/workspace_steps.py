@@ -483,6 +483,147 @@ def _validate_replay_inputs(
     _conflict()
 
 
+def _resolve_authorized_branch(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    scope: str,
+    branch_id: str | None,
+) -> tuple[str, str | None]:
+    """Resolve and validate the authorized `(eff_branch, canonical_module_instance_id)` for `(run_id, scope)`.
+
+    - Module seats (`scope.startswith("module:")`) MUST use their canonical `v62_modules.branch_id` when registered
+      (and active via `v62_modules.require_active`), rejecting explicit overrides to any foreign branch.
+    - Non-module seats (`scope == "run"`) cannot target a branch owned by a `v62_modules` module or another Run.
+    """
+    has_mods = workspace_objects._table_exists(conn, "v62_modules")
+    if isinstance(scope, str) and scope.startswith("module:"):
+        mod_id = scope.split(":", 1)[1].strip()
+        if not mod_id:
+            raise ScopeDenied("Empty module scope is not authorized", details={"reason": "module_branch_mismatch"})
+        mrow = (
+            conn.execute(
+                "SELECT module_instance_id, scope, branch_id FROM v62_modules WHERE run_id=? AND (scope=? OR module_instance_id=?) LIMIT 1",
+                (run_id, scope, mod_id),
+            ).fetchone()
+            if has_mods
+            else None
+        )
+        if mrow is not None:
+            from . import v62_modules
+            v62_modules.require_active(conn, run_id, mrow["scope"])
+            canon_branch = str(mrow["branch_id"])
+            if isinstance(branch_id, str) and branch_id.strip() and branch_id.strip() != canon_branch:
+                raise ScopeDenied(
+                    f"Module seat {scope!r} cannot target non-canonical branch {branch_id!r}",
+                    details={"reason": "module_branch_mismatch", "branch_id": branch_id, "expected_branch_id": canon_branch},
+                )
+            return canon_branch, str(mrow["module_instance_id"])
+        fallback_b = f"ws_{run_id}_mod_{mod_id}"
+        if isinstance(branch_id, str) and branch_id.strip() and branch_id.strip() not in (fallback_b, mod_id):
+            raise ScopeDenied(
+                f"Module seat {scope!r} cannot override branch to {branch_id!r}",
+                details={"reason": "module_branch_mismatch", "branch_id": branch_id},
+            )
+        return fallback_b, None
+
+    if isinstance(branch_id, str) and branch_id.strip():
+        raw_b = branch_id.strip()
+        if has_mods:
+            mod_owner = conn.execute(
+                "SELECT scope FROM v62_modules WHERE run_id=? AND branch_id=? LIMIT 1",
+                (run_id, raw_b),
+            ).fetchone()
+            if mod_owner is not None:
+                raise ScopeDenied(
+                    f"Branch {raw_b!r} is owned by module {mod_owner['scope']!r}",
+                    details={"reason": "module_branch_mismatch", "branch_id": raw_b},
+                )
+        owner_row = conn.execute("SELECT run_id, spec_json FROM v6_branches WHERE branch_id=?", (raw_b,)).fetchone()
+        if owner_row is not None:
+            if owner_row["run_id"] != run_id:
+                raise ScopeDenied(
+                    f"Branch {raw_b!r} belongs to another Run",
+                    details={"reason": "branch_owned_by_other_run", "branch_id": raw_b},
+                )
+            try:
+                bspec = json.loads(owner_row["spec_json"] or "{}")
+            except Exception:
+                bspec = {}
+            if isinstance(bspec, dict) and bspec.get("module_instance_id"):
+                raise ScopeDenied(
+                    f"Branch {raw_b!r} is owned by module {bspec['module_instance_id']!r}",
+                    details={"reason": "module_branch_mismatch", "branch_id": raw_b},
+                )
+            return raw_b, None
+        return (raw_b if raw_b.startswith(f"ws_{run_id}") else f"ws_{run_id}_{raw_b}"), None
+    return f"ws_{run_id}", None
+
+
+def _verify_replay_match(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    saved_doc: Mapping[str, Any],
+    capability: str,
+    params_dict: Mapping[str, Any],
+    branch_id: str | None,
+    eff_branch: str,
+    scope: str,
+    actor: str,
+    blind: bool,
+    blind_refs: Sequence[str],
+    inputs: Mapping[str, Any] | Sequence[Any] | None,
+    root_dir: Path | None,
+    op_id: str,
+    saved_actor_fallback: str | None = None,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Validate ownership, scope/branch authorization, and read-only input/param equivalence on replay."""
+    owner_actor = saved_doc.get("actor") or saved_actor_fallback
+    if blind and owner_actor != actor:
+        raise ScopeDenied(
+            f"Blind seat cannot replay foreign workspace step op_id={op_id!r}",
+            details={"reason": "blind_isolation_violation", "op_id": op_id},
+        )
+    saved_scope = saved_doc.get("scope")
+    saved_eff_branch = saved_doc.get("branch_id")
+    if (saved_scope is not None and saved_scope != scope) or (saved_eff_branch is not None and saved_eff_branch != eff_branch):
+        raise ScopeDenied(
+            f"Scope {scope!r} cannot replay workspace step op_id={op_id!r} owned by scope {saved_scope!r}",
+            details={"reason": "blind_isolation_violation" if blind else "scope_branch_mismatch", "op_id": op_id},
+        )
+    saved_cap = saved_doc.get("capability")
+    saved_params = saved_doc.get("parameters")
+    saved_branch = saved_doc.get("requested_branch_id")
+    if saved_cap and (capability.strip() not in (saved_cap, saved_cap.split("@", 1)[0])):
+        raise SchemaInvalid(
+            f"Conflicting workspace step replay for op_id={op_id!r}",
+            details={"reason": "workspace_step_invalid", "op_id": op_id},
+        )
+    if saved_params is not None and saved_params != params_dict:
+        raise SchemaInvalid(
+            f"Conflicting workspace step replay for op_id={op_id!r}",
+            details={"reason": "workspace_step_invalid", "op_id": op_id},
+        )
+    if saved_branch != branch_id:
+        raise SchemaInvalid(
+            f"Conflicting workspace step replay for op_id={op_id!r}",
+            details={"reason": "workspace_step_invalid", "op_id": op_id},
+        )
+    saved_res = [r for r in (saved_doc.get("resolutions") or ()) if isinstance(r, Mapping)]
+    _validate_replay_inputs(
+        conn,
+        run_id,
+        inputs,
+        saved_res,
+        root_dir=root_dir,
+        blind=blind,
+        blind_refs=blind_refs,
+        op_id=op_id,
+    )
+    return str(saved_cap or capability), [dict(r) for r in saved_res]
+
+
 def submit_step(
     conn: sqlite3.Connection,
     run_id: str,
@@ -514,6 +655,7 @@ def submit_step(
     if not isinstance(params_dict, dict):
         raise SchemaInvalid("parameters must be an object")
     eff_op_id = (op_id.strip() if isinstance(op_id, str) and op_id.strip() else "wsop_" + uuid.uuid4().hex[:16])
+    eff_branch, canon_mod_id = _resolve_authorized_branch(conn, run_id, scope=scope, branch_id=branch_id)
 
     # 1. Pre-check idempotency by (run_id, op_id) BEFORE sealing mutable files or mutating Run state!
     has_ws_table = workspace_objects._table_exists(conn, "workspace_steps")
@@ -533,43 +675,22 @@ def submit_step(
             saved_doc = json.loads(ArtifactService(conn).read_bytes(existing["activity_ref"]).decode("utf-8"))
         except Exception:
             saved_doc = {}
-        # Enforce blind seat ownership BEFORE returning any existing op details or outputs!
-        if blind and saved_doc.get("actor") != actor:
-            raise ScopeDenied(
-                f"Blind seat cannot replay foreign workspace step op_id={eff_op_id!r}",
-                details={"reason": "blind_isolation_violation", "op_id": eff_op_id},
-            )
-        saved_cap = saved_doc.get("capability")
-        saved_params = saved_doc.get("parameters")
-        saved_branch = saved_doc.get("requested_branch_id")
-        if saved_cap and (capability.strip() not in (saved_cap, saved_cap.split("@", 1)[0])):
-            raise SchemaInvalid(
-                f"Conflicting workspace step replay for op_id={eff_op_id!r}",
-                details={"reason": "workspace_step_invalid", "op_id": eff_op_id},
-            )
-        if saved_params is not None and saved_params != params_dict:
-            raise SchemaInvalid(
-                f"Conflicting workspace step replay for op_id={eff_op_id!r}",
-                details={"reason": "workspace_step_invalid", "op_id": eff_op_id},
-            )
-        if saved_branch != branch_id:
-            raise SchemaInvalid(
-                f"Conflicting workspace step replay for op_id={eff_op_id!r}",
-                details={"reason": "workspace_step_invalid", "op_id": eff_op_id},
-            )
-        saved_res = [r for r in (saved_doc.get("resolutions") or ()) if isinstance(r, Mapping)]
-        _validate_replay_inputs(
+        resolved_cap, resolutions = _verify_replay_match(
             conn,
             run_id,
-            inputs,
-            saved_res,
-            root_dir=root_dir,
+            saved_doc=saved_doc,
+            capability=capability,
+            params_dict=params_dict,
+            branch_id=branch_id,
+            eff_branch=eff_branch,
+            scope=scope,
+            actor=actor,
             blind=blind,
             blind_refs=blind_refs,
+            inputs=inputs,
+            root_dir=root_dir,
             op_id=eff_op_id,
         )
-        resolved_cap = str(saved_cap or capability)
-        resolutions = [dict(r) for r in saved_res]
         node_id = str(existing["node_id"])
     else:
         resolved_cap = _ensure_capability_granted(conn, run_id, capability)
@@ -589,35 +710,11 @@ def submit_step(
             "input_role_order": role_order,
             "parameters": params_dict,
             "branch_id": branch_id,
+            "scope": scope,
+            "eff_branch": eff_branch,
         }
         req_sha = ids.sha256_of_obj(req_sig)
 
-        # Globally unique Run-scoped (or canonical module-assigned!) branch_id (`v6_branches.branch_id` is DB-wide PK).
-        if isinstance(scope, str) and scope.startswith("module:") and not (isinstance(branch_id, str) and branch_id.strip()):
-            mod_id = scope.split(":", 1)[1]
-            mod_branch = None
-            if workspace_objects._table_exists(conn, "v62_modules"):
-                mrow = conn.execute(
-                    "SELECT branch_id FROM v62_modules WHERE run_id=? AND (scope=? OR module_instance_id=?) LIMIT 1",
-                    (run_id, scope, mod_id),
-                ).fetchone()
-                if mrow is not None and mrow["branch_id"]:
-                    mod_branch = str(mrow["branch_id"])
-            eff_branch = mod_branch or f"ws_{run_id}_mod_{mod_id}"
-        elif isinstance(branch_id, str) and branch_id.strip():
-            raw_b = branch_id.strip()
-            owner_row = conn.execute("SELECT run_id FROM v6_branches WHERE branch_id=?", (raw_b,)).fetchone()
-            if owner_row is not None:
-                if owner_row["run_id"] != run_id:
-                    raise ScopeDenied(
-                        f"Branch {raw_b!r} belongs to another Run",
-                        details={"reason": "branch_owned_by_other_run", "branch_id": raw_b},
-                    )
-                eff_branch = raw_b
-            else:
-                eff_branch = raw_b if raw_b.startswith(f"ws_{run_id}") else f"ws_{run_id}_{raw_b}"
-        else:
-            eff_branch = f"ws_{run_id}"
         node_id = "wsn_" + ids.sha256_of_obj([run_id, eff_op_id])[:16]
         node_spec: dict[str, Any] = {
             "op": "add_node",
@@ -648,19 +745,38 @@ def submit_step(
             # Re-check idempotency inside transaction against concurrent callers.
             if has_ws_table:
                 again = conn.execute(
-                    """SELECT s.request_sha, s.node_id, a.put_by
+                    """SELECT s.request_sha, s.node_id, s.activity_ref, a.put_by
                        FROM workspace_steps s
                        JOIN artifacts a ON a.run_id=s.run_id AND a.artifact_ref=s.activity_ref
                        WHERE s.run_id=? AND s.op_id=?""",
                     (run_id, eff_op_id),
                 ).fetchone()
                 if again is not None:
-                    if blind and again["put_by"] != actor:
-                        raise ScopeDenied(
-                            f"Blind seat cannot replay foreign workspace step op_id={eff_op_id!r}",
-                            details={"reason": "blind_isolation_violation", "op_id": eff_op_id},
-                        )
-                    if again["request_sha"] != req_sha:
+                    again_doc: dict[str, Any] = {}
+                    try:
+                        again_doc = json.loads(ArtifactService(conn).read_bytes(again["activity_ref"]).decode("utf-8"))
+                    except Exception:
+                        again_doc = {}
+                    # Always enforce blind actor ownership + scope/branch match + content-equivalent replay
+                    # (handles concurrent identical raw-file submissions cleanly without false workspace_step_invalid!).
+                    _verify_replay_match(
+                        conn,
+                        run_id,
+                        saved_doc=again_doc,
+                        capability=capability,
+                        params_dict=params_dict,
+                        branch_id=branch_id,
+                        eff_branch=eff_branch,
+                        scope=scope,
+                        actor=actor,
+                        blind=blind,
+                        blind_refs=blind_refs,
+                        inputs=inputs,
+                        root_dir=root_dir,
+                        op_id=eff_op_id,
+                        saved_actor_fallback=again["put_by"],
+                    )
+                    if not again_doc and again["request_sha"] != req_sha:
                         raise SchemaInvalid(
                             f"Conflicting workspace step replay for op_id={eff_op_id!r}",
                             details={"reason": "workspace_step_invalid", "op_id": eff_op_id},
@@ -717,25 +833,31 @@ def submit_step(
                 branches = graph.setdefault("branches", {})
                 nodes = graph.setdefault("nodes", {})
                 if eff_branch not in branches:
-                    existing_b = conn.execute("SELECT run_id FROM v6_branches WHERE branch_id=?", (eff_branch,)).fetchone()
-                    if existing_b is not None and existing_b["run_id"] != run_id:
-                        raise ScopeDenied(
-                            f"Branch {eff_branch!r} belongs to another Run",
-                            details={"reason": "branch_owned_by_other_run", "branch_id": eff_branch},
-                        )
-                    b_spec = {
-                        "op": "open_branch",
-                        "branch": eff_branch,
-                        "question": f"Workspace shared branch {eff_branch}",
-                        "budget_limits": json.loads(goal["limits_json"] or "{}"),
-                        "state": "OPEN",
-                    }
-                    if isinstance(scope, str) and scope.startswith("module:"):
-                        mod_id = scope.split(":", 1)[1]
-                        if mod_id:
-                            b_spec["module_instance_id"] = mod_id
-                    branches[eff_branch] = b_spec
-                    if existing_b is None:
+                    existing_b = conn.execute("SELECT run_id, spec_json FROM v6_branches WHERE branch_id=?", (eff_branch,)).fetchone()
+                    if existing_b is not None:
+                        if existing_b["run_id"] != run_id:
+                            raise ScopeDenied(
+                                f"Branch {eff_branch!r} belongs to another Run",
+                                details={"reason": "branch_owned_by_other_run", "branch_id": eff_branch},
+                            )
+                        existing_spec = json.loads(existing_b["spec_json"] or "{}")
+                        if canon_mod_id and existing_spec.get("module_instance_id") != canon_mod_id:
+                            raise ScopeDenied(
+                                f"Canonical module branch {eff_branch!r} is missing module_instance_id={canon_mod_id!r}",
+                                details={"reason": "module_branch_mismatch", "branch_id": eff_branch},
+                            )
+                        branches[eff_branch] = existing_spec
+                    else:
+                        b_spec = {
+                            "op": "open_branch",
+                            "branch": eff_branch,
+                            "question": f"Workspace shared branch {eff_branch}",
+                            "budget_limits": json.loads(goal["limits_json"] or "{}"),
+                            "state": "OPEN",
+                        }
+                        if canon_mod_id:
+                            b_spec["module_instance_id"] = canon_mod_id
+                        branches[eff_branch] = b_spec
                         conn.execute(
                             """INSERT INTO v6_branches(branch_id, run_id, status, decision_ref, spec_json)
                                VALUES(?, ?, 'OPEN', ?, ?)""",

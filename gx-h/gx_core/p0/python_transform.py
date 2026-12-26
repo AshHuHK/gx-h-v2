@@ -869,6 +869,46 @@ def require_no_retracted_transforms(conn, run_id: str, refs, *, recipient: str =
             )
 
 
+def _require_no_retracted_transform_inputs(conn, run_id: str, refs, *, recipient: str = "LEAD") -> None:
+    """Reject any retracted input or output artifact at gx_python_transform boundaries.
+
+    Unlike `require_no_retracted_transforms` (which intentionally scopes to `kind='derived_transform'`
+    for job-execution callers that keep same-run primary settlement semantics), transform boundaries
+    must also reject cross-Goal / upstream-job-input retracted INGEST/JOB_OUTPUT inputs and cached
+    transform results, while keeping zero-parent `inputs=[]` pure computations usable.
+    """
+    unique_refs = list(dict.fromkeys(r for r in (refs or ()) if isinstance(r, str) and r))
+    if not unique_refs:
+        return
+    marks = ",".join("?" for _ in unique_refs)
+    derived_refs = {
+        r[0]
+        for r in conn.execute(
+            f"SELECT artifact_ref FROM artifacts WHERE run_id=? AND kind=? AND artifact_ref IN ({marks})",
+            (run_id, ARTIFACT_KIND, *unique_refs),
+        ).fetchall()
+    }
+    from . import v62_sources
+    query = v62_sources.EvidenceQuery.current(conn, run_id, recipient)
+    mcache: dict = {}
+    lcache: dict = {}
+    tcache: dict = {}
+    for ref in unique_refs:
+        if v62_sources.instance_retracted(
+            conn, run_id, ref, scope=recipient, eq=query,
+            _manifest_cache=mcache, _local_retracted_cache=lcache, _table_cache=tcache,
+        ):
+            if ref in derived_refs:
+                raise ScopeDenied(
+                    f"Derived transform {ref} depends on a retracted source and cannot be used",
+                    details={"reason": "derived_origin_retracted", "artifact_ref": ref},
+                )
+            raise ScopeDenied(
+                f"Transform input {ref} is retracted or derived from a retracted source",
+                details={"reason": "source_retracted", "artifact_ref": ref},
+            )
+
+
 def scope_refs(conn, run_id: str, scope: str, *, through_event: int | None = None) -> list[str]:
     """Return all derived_transform artifact_refs created within ``scope`` (and released to Lead when scope=='run').
 
@@ -1713,9 +1753,15 @@ def check_live_receipt(conn, run_id: str, tool: str | None, result: Any, *, reci
     """Re-verify source retraction and origin eligibility before returning a cached transform receipt."""
     if tool != TOOL_NAME or not isinstance(result, dict):
         return
+    check_refs: list[str] = []
     parents = result.get("parent_artifact_refs")
-    if isinstance(parents, list) and parents:
-        require_no_retracted_transforms(conn, run_id, parents, recipient=recipient)
+    if isinstance(parents, list):
+        check_refs.extend(r for r in parents if isinstance(r, str) and r)
+    out_ref = result.get("artifact_ref")
+    if isinstance(out_ref, str) and out_ref:
+        check_refs.append(out_ref)
+    if check_refs:
+        _require_no_retracted_transform_inputs(conn, run_id, check_refs, recipient=recipient)
     if ref := result.get("reuse_code_from"):
         from . import derived_handoff
         require_no_retracted_transforms(conn, run_id, [ref], recipient=recipient)
@@ -1740,7 +1786,9 @@ def _match_idempotent(conn, run_id: str, scope: str, op_key: str, req_sig: dict[
     if sig["reader_package_digests"] is None or req_cmp["reader_package_digests"] is None or sig != req_cmp or env_mismatch:
         raise IdempotencyConflict("operation_key was already used for a different or unverifiable gx_python_transform request", details={"operation_key": op_key})
     # Re-verify current source retraction & origin eligibility BEFORE returning cached hit.
-    require_no_retracted_transforms(conn, run_id, sig["parent_artifact_refs"], recipient=recipient)
+    _require_no_retracted_transform_inputs(
+        conn, run_id, [*(sig["parent_artifact_refs"] or ()), row["artifact_ref"]], recipient=recipient,
+    )
     if ref := prov.get("reuse_code_from"):
         from . import derived_handoff
         require_no_retracted_transforms(conn, run_id, [ref], recipient=recipient)
@@ -1808,7 +1856,7 @@ def prepare(
             f"gx_python_transform input artifact(s) outside authorized visibility: {', '.join(denied)}",
             details={"field": "inputs", "denied_refs": denied},
         )
-    require_no_retracted_transforms(conn, run_id, input_refs, recipient=actor_thread_id or thread_id)
+    _require_no_retracted_transform_inputs(conn, run_id, input_refs, recipient=actor_thread_id or thread_id)
 
     from ..artifacts.service import object_types_for_refs
     input_object_types = object_types_for_refs(conn, run_id, input_refs)
@@ -2146,7 +2194,7 @@ def commit(conn, prepared: dict[str, Any]) -> dict[str, Any]:
     """Persist the derived_transform artifact and provenance inside the native receipt transaction."""
     run_id, scope = prepared["run_id"], prepared["scope"]
     eff_thread = prepared.get("actor_thread_id") or prepared.get("thread_id") or "LEAD"
-    require_no_retracted_transforms(
+    _require_no_retracted_transform_inputs(
         conn,
         run_id,
         (prepared.get("req_sig") or {}).get("parent_artifact_refs") or prepared.get("parent_artifact_refs") or (),

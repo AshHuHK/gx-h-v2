@@ -1012,6 +1012,24 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                         writable=False, input_role_order=["table"],
                     )
                 self.assertEqual(zero_err.exception.details.get("reason"), "unexpected_inputs")
+                # Codex R04 non-blocking: grouped declarative method points error directly at invalid role 'typo'!
+                grouped_cap = {
+                    "capability_version": "synthetic-grouped@1",
+                    "manifest": {
+                        "id": "synthetic-grouped",
+                        "version": 1,
+                        "entry": {"argv_template": ["python3", "run.py", "{inputs.json}"]},
+                        "method_card": {"input_roles": [], "parameters": {}},
+                        "parameters_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+                    },
+                }
+                with self.assertRaises(SchemaInvalid) as grp_err:
+                    v6_jobs.bind_inputs(
+                        s_m5.conn, s_m5.run_id, "synthetic-grouped@1", grouped_cap, [cif_ref, bad_social_ref], {},
+                        writable=False, input_role_order=["input_A", "typo"],
+                    )
+                self.assertEqual(grp_err.exception.details.get("reason"), "unauthorized_slot_binding")
+                self.assertEqual(grp_err.exception.details.get("role"), "typo")
 
                 # social-source-intake@3 declarative bind_inputs invokes preserved provider.validate (rejects invalid params!)
                 with self.assertRaises(SchemaInvalid):
@@ -1368,6 +1386,7 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                         "sub_budget": {"api_calls": 4, "worker_tasks": 2}, "operation_key": "child-open-spec-race",
                     },
                 )
+                child_roots.active_turns[child_thread] = child_turn
                 plan_child_ts = v62_modules.prepare_open(
                     s.conn, run_id=child_rid, task_id=child_lead_row["task_id"], lease_id=child_lead_row["lease_id"],
                     thread_id=child_thread, turn_id=child_turn, call_id="child-open-ts-race",
@@ -1375,6 +1394,47 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                         "module_id": "ad_hoc", "module_version": "1", "focus": "Inspect transferred time series",
                         "expected_delivery": "Report", "round": 1, "input_refs": [child_ts_ref], "capabilities": [],
                         "sub_budget": {"api_calls": 4, "worker_tasks": 2}, "operation_key": "child-open-ts-race",
+                    },
+                )
+                # Codex R04 P1: before parent raw_ref retraction, run a real gx_python_transform on
+                # child_ts_ref (with op_key) and prepare a second transform plan for commit-race testing.
+                xf_code_bytes = (
+                    "import json; from pathlib import Path\n"
+                    "n = len(Path(INPUTS[0]['path']).read_bytes())\n"
+                    "Path(OUTPUT_PATH).write_text(json.dumps({'bytes': n}), encoding='utf-8')\n"
+                )
+                def _child_xf(call_id: str, args: dict):
+                    return child_roots._call({
+                        "threadId": child_thread,
+                        "turnId": child_turn,
+                        "tool": "gx_python_transform",
+                        "arguments": args,
+                        "callId": call_id,
+                    })
+
+                child_xf_res = _child_xf(
+                    "child-xf-call-1",
+                    {
+                        "inputs": [child_ts_ref],
+                        "code": xf_code_bytes,
+                        "output_filename": "child_ts_bytes.json",
+                        "operation_key": "child-xf-op-1",
+                    },
+                )
+                self.assertTrue(child_xf_res["artifact_ref"])
+                child_xf_prepared = python_transform.prepare(
+                    s.conn,
+                    run_id=child_rid,
+                    task_id=child_lead_row["task_id"],
+                    lease_id=child_lead_row["lease_id"],
+                    thread_id=child_thread,
+                    turn_id=child_turn,
+                    call_id="child-xf-prep-race",
+                    args={
+                        "inputs": [child_ts_ref],
+                        "code": xf_code_bytes,
+                        "output_filename": "child_ts_bytes_race.json",
+                        "operation_key": "child-xf-op-race",
                     },
                 )
 
@@ -1496,6 +1556,67 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                     c2_ret.exception.details,
                     {"reason": "derived_origin_retracted", "artifact_ref": consumer2["artifact_ref"]},
                 )
+                # Codex R04 P1: ALL FOUR child gx_python_transform paths on cross-Goal retracted child_ts_ref
+                # MUST reject with zero new p0_derived_transforms rows, while independent child_spec_dup still works!
+                xf_count_before = s.conn.execute(
+                    "SELECT COUNT(*) FROM p0_derived_transforms WHERE run_id=?", (child_rid,)
+                ).fetchone()[0]
+                # (1) Exact same call_id replay via child_roots._call -> rejected by check_live_receipt
+                with self.assertRaises(ScopeDenied):
+                    _child_xf(
+                        "child-xf-call-1",
+                        {
+                            "inputs": [child_ts_ref],
+                            "code": xf_code_bytes,
+                            "output_filename": "child_ts_bytes.json",
+                            "operation_key": "child-xf-op-1",
+                        },
+                    )
+                # (2) New call_id + same operation_key -> rejected by prepare / _match_idempotent
+                with self.assertRaises(ScopeDenied) as xf_idem_err:
+                    _child_xf(
+                        "child-xf-call-idem",
+                        {
+                            "inputs": [child_ts_ref],
+                            "code": xf_code_bytes,
+                            "output_filename": "child_ts_bytes.json",
+                            "operation_key": "child-xf-op-1",
+                        },
+                    )
+                self.assertEqual(xf_idem_err.exception.details, {"reason": "source_retracted", "artifact_ref": child_ts_ref})
+                # (3) Fresh operation_key call -> rejected by prepare
+                with self.assertRaises(ScopeDenied) as xf_new_err:
+                    _child_xf(
+                        "child-xf-call-fresh",
+                        {
+                            "inputs": [child_ts_ref],
+                            "code": xf_code_bytes,
+                            "output_filename": "child_ts_bytes_fresh.json",
+                            "operation_key": "child-xf-op-fresh",
+                        },
+                    )
+                self.assertEqual(xf_new_err.exception.details, {"reason": "source_retracted", "artifact_ref": child_ts_ref})
+                # (4) Commit of pre-retraction prepared transform plan -> rejected inside commit
+                with self.assertRaises(ScopeDenied) as xf_commit_err:
+                    with store.transaction(s.conn):
+                        python_transform.commit(s.conn, child_xf_prepared)
+                self.assertEqual(xf_commit_err.exception.details, {"reason": "source_retracted", "artifact_ref": child_ts_ref})
+                # Zero new p0_derived_transforms rows created!
+                xf_count_after = s.conn.execute(
+                    "SELECT COUNT(*) FROM p0_derived_transforms WHERE run_id=?", (child_rid,)
+                ).fetchone()[0]
+                self.assertEqual(xf_count_after, xf_count_before)
+                # Independent same-SHA child_spec_dup STILL computes cleanly!
+                dup_xf_res = _child_xf(
+                    "child-xf-dup-ok",
+                    {
+                        "inputs": [child_spec_dup],
+                        "code": xf_code_bytes,
+                        "output_filename": "child_dup_bytes.json",
+                        "operation_key": "child-xf-op-dup-ok",
+                    },
+                )
+                self.assertTrue(dup_xf_res["artifact_ref"])
 
     def test_06_literature_cross_plugin_arxiv_to_original_and_successor_cross_goal_adoption_m1_m3(self):
         """Items 2 & 4 (M1 + M3): arxiv-search@2 -> literature-original@5 cross-plugin handoff

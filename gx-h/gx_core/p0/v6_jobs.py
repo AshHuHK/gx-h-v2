@@ -178,9 +178,10 @@ def _validate_contract_inputs(mc, method, spec, *, has_custom_bind: bool) -> Non
                             details={"reason": "duplicate_input_role", "capability": mc.capability_version, "declared_input_roles": fixed_order})
     grouped = [r for r in roles if r not in set(fixed_order)]
     if grouped:
-        if mc.grouped_inputs is None or any(not manifest.GROUPED_ROLE.fullmatch(r) for r in grouped):
-            raise SchemaInvalid(f"Unknown input role(s) {grouped} for {mc.capability_version}; expected roles {fixed_order}",
-                                details={"reason": "unknown_input_role", "capability": mc.capability_version, "declared_input_roles": fixed_order, "unknown_roles": grouped})
+        unknown = grouped if mc.grouped_inputs is None else [r for r in grouped if not manifest.GROUPED_ROLE.fullmatch(r)]
+        if unknown:
+            raise SchemaInvalid(f"Unknown input role(s) {unknown} for {mc.capability_version}; expected roles {fixed_order}",
+                                details={"reason": "unknown_input_role", "capability": mc.capability_version, "declared_input_roles": fixed_order, "unknown_roles": unknown})
         if not (mc.grouped_inputs.min_count <= len(grouped) <= mc.grouped_inputs.max_count):
             raise SchemaInvalid(f"{mc.capability_version} requires {mc.grouped_inputs.min_count}–{mc.grouped_inputs.max_count} grouped inputs; got {len(grouped)}",
                                 details={"reason": "grouped_inputs_out_of_range", "capability": mc.capability_version})

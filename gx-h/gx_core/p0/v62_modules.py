@@ -1827,6 +1827,7 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         eq = v62_sources.EvidenceQuery.current(conn, run_id, "run") if has_sources else None
         mcache_h: dict = {}
         lcache_h: dict = {run_id: retracted} if has_sources else {}
+        tcache_h: dict = {"sources": has_sources}
         assets = ArtifactService(conn)
         kept_handoffs = []
         for h in handoffs:
@@ -1843,7 +1844,8 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
             if not rep or rep not in lead_visible:
                 continue
             if has_sources and v62_sources.instance_retracted(
-                conn, run_id, rep, scope="run", eq=eq, _manifest_cache=mcache_h, _local_retracted_cache=lcache_h,
+                conn, run_id, rep, scope="run", eq=eq,
+                _manifest_cache=mcache_h, _local_retracted_cache=lcache_h, _table_cache=tcache_h,
             ):
                 continue
             explicit_selected: list[str] = []
@@ -1867,7 +1869,8 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
                     if isinstance(r, str) and r in verified_sources and r in lead_visible and r not in retracted
                 ):
                     if has_sources and v62_sources.instance_retracted(
-                        conn, run_id, r, scope="run", eq=eq, _manifest_cache=mcache_h, _local_retracted_cache=lcache_h,
+                        conn, run_id, r, scope="run", eq=eq,
+                        _manifest_cache=mcache_h, _local_retracted_cache=lcache_h, _table_cache=tcache_h,
                     ):
                         continue
                     explicit_selected.append(r)

@@ -2768,6 +2768,9 @@ class Roots:
                     raise ScopeDenied("The interrupted turn no longer owns this task")
                 if cold_interruption and not self._paused_for_transport(owner, turn):
                     raise HoldActive("The worker was paused or parked while recovery was pending")
+                # Re-verify project-draft authorization & retraction inside the lease-reissue
+                # transaction after host RPCs (delivery.active) before releasing/reissuing the lease.
+                calls, unconfirmed = self._partition_retracted_recovery_calls(thread, turn, calls, unconfirmed)
                 old = store.validate_lease(self.conn, row["lease_id"], task_id=row["task_id"])
                 store.release_lease(self.conn, old["lease_id"])
                 lease = store.issue_lease(self.conn, task_id=row["task_id"], owner=old["owner"],
@@ -2782,6 +2785,7 @@ class Roots:
                     payload={"turn_id":turn,"prior_lease":old["lease_id"],"task_id":row["task_id"],
                              "thread_id":thread,"calls":calls,"unconfirmed_calls":unconfirmed})
             row = self._binding(thread)
+        calls, unconfirmed = self._partition_retracted_recovery_calls(thread, turn, calls, unconfirmed)
         return self._send_saved_turn(row, turn, calls, unconfirmed, terminal=terminal)
 
     def _send_saved_turn(self, row, turn, calls, unconfirmed=(), *, terminal):

@@ -443,6 +443,54 @@ class DecisionRootColdTransportRecovery(unittest.TestCase):
         self.assertEqual((err2.exception.details or {}).get("reason"), "project_draft_revoked")
         self.assertEqual(len([m for m, _ in f2.peer.sent if m == "turn/start"]), starts_before_2)
 
+        # Branch 3 (Codex R08 TOCTOU): draft revoked AFTER initial partition while delivery.active()
+        # RPC is in flight, before the lease-reissue transaction commits — must raise project_draft_revoked,
+        # commit ZERO lease_reissued events, and send ZERO turn/start.
+        cg3, f3, r3, draft3, _ = _setup_dual_case()
+        cg3.disconnect()
+        r3._ended_turn(f3.thread, cg3.turn)
+        f3.peer.turns[0].update(cg3.turn)
+        cg3.settle_first_turn()
+        cg3.thread["status"]["type"] = "idle"
+        r3.loaded.add(f3.thread)
+        r3.active_turns.pop(f3.thread, None)
+        starts_before_3 = len([m for m, _ in f3.peer.sent if m == "turn/start"])
+        orig_active = r3.delivery.active
+        revoked_mid_rpc = {"done": False}
+
+        def _active_with_concurrent_revoke(th):
+            res = orig_active(th)
+            if not revoked_mid_rpc["done"]:
+                revoked_mid_rpc["done"] = True
+                project_drafts.revoke(
+                    f3.db, draft3["source_identity_sha256"], target_run_id=r3.run_id, reason="mid-active-rpc"
+                )
+            return res
+
+        def _real_revoke_check_grant(conn, doc, *, target_project, target_run_id=None, as_of=None):
+            if project_drafts.is_revoked(conn, doc["source_identity_sha256"], target_run_id, as_of=as_of):
+                raise ScopeDenied(
+                    "Project draft has been revoked",
+                    details={"reason": "project_draft_revoked", "source_identity_sha256": doc["source_identity_sha256"]},
+                )
+            return doc, "pass"
+
+        with (
+            patch.object(v6_branch_budget, "available_tokens", side_effect=lambda _c, _r, _b, avail: avail),
+            patch.object(project_drafts, "verify_grant", side_effect=_real_revoke_check_grant),
+            patch.object(r3.delivery, "active", side_effect=_active_with_concurrent_revoke),
+        ):
+            with self.assertRaises(ScopeDenied) as err3:
+                r3.dispatch(f3.task)
+        self.assertTrue(revoked_mid_rpc["done"])
+        self.assertEqual((err3.exception.details or {}).get("reason"), "project_draft_revoked")
+        self.assertEqual(len([m for m, _ in f3.peer.sent if m == "turn/start"]), starts_before_3)
+        reissued_cnt = f3.db.execute(
+            "SELECT count(*) FROM events WHERE run_id=? AND kind='p0.transport.lease_reissued'",
+            (r3.run_id,),
+        ).fetchone()[0]
+        self.assertEqual(reissued_cnt, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

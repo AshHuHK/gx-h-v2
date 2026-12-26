@@ -489,6 +489,15 @@ python3 src/run_prep.py {fetched['object_path']}
                     )
                     self.assertTrue(r3_auto["op_id"].startswith("wsop_"))
                     self.assertIn(r3_auto["status"], ("SUCCEEDED", "REUSED"), r3_auto)
+                    # Same-turn closeout: Lead's own settled workspace_step with visible result_ref is NOT stale late_evidence;
+                    # a different actor or unseen result_ref STILL triggers late_evidence fail-closed!
+                    from gx_core.p0 import v62_rounds
+                    all_vis = {
+                        r1["result_ref"], r2["result_ref"], r3["result_ref"], r3_auto["result_ref"],
+                    }
+                    self.assertIsNone(v62_rounds.late_evidence(conn, rid, 0, closing_actor="workstation", visible_refs=all_vis))
+                    self.assertIsNotNone(v62_rounds.late_evidence(conn, rid, 0, closing_actor="other-seat", visible_refs=all_vis))
+                    self.assertIsNotNone(v62_rounds.late_evidence(conn, rid, 0, closing_actor="workstation", visible_refs=set()))
                     # Total jobs for ingest == 1 (ZERO upstream reruns!)
                     ingest_jobs = conn.execute(
                         "SELECT count(*) FROM jobs WHERE run_id=? AND capability_id='meter-telemetry-ingest'",

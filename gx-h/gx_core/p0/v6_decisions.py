@@ -1367,7 +1367,13 @@ def _require_close_context(conn, run_id, task, root, turn_id, decision):
         cursor = packet["trigger"]["through_cursor"]
         if (packet["run_id"], packet["goal_version"], cursor) != (run_id, version, task["event_cursor"]):
             raise ScopeDenied("The delivered research brief and current Goal decision context disagree")
-        late = v62_rounds.late_evidence(conn, run_id, cursor)
+        late = v62_rounds.late_evidence(
+            conn,
+            run_id,
+            cursor,
+            closing_actor=root["thread_id"],
+            visible_refs=json.loads(task["visible_refs_json"] or "[]"),
+        )
         if late is not None:
             delivered_reviews = _own_close_reviews(conn, task, root, turn_id, decision)
             missing = delivered_reviews.difference(decision["evidence_refs"])

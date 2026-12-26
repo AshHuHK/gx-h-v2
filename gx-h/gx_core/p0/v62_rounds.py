@@ -596,14 +596,29 @@ def brief(conn, rid, cursor):
                                      **({"resolved_gaps": closed} if closed else {}))}
 
 
-def late_evidence(conn, rid, cursor):
+def late_evidence(conn, rid, cursor, *, closing_actor=None, visible_refs=None):
     """The normal Lead event view excludes historical Goals, private workers and accounting."""
-    from . import harness_policy, module_hierarchy, research_dialogue, v6_goal, v62_lead, v621_policy
+    from . import harness_policy, module_hierarchy, research_dialogue, v6_goal, v62_lead, v621_policy, workspace_objects
     private = v62_lead.branch_ids(conn, rid)
+    has_ws = bool(closing_actor) and workspace_objects._table_exists(conn, "workspace_steps")
+    vis_set = set(visible_refs) if visible_refs is not None else None
     for row in v6_goal._events(conn, rid, cursor):
         kind = row["kind"]
         if kind in ("v62.module.wake", "v6.node.settled", "v6.observation.added", "v62.claim.reassessed",
                     "v62.source.reviewed", "v6.claim.adopted", "v6.intent.changed"):
+            if kind == "v6.node.settled" and has_ws:
+                ws_row = conn.execute(
+                    """SELECT s.activity_ref, a.put_by
+                       FROM workspace_steps s
+                       JOIN artifacts a ON a.run_id=s.run_id AND a.artifact_ref=s.activity_ref
+                       WHERE s.run_id=? AND s.node_id=? LIMIT 1""",
+                    (rid, row["subject_id"]),
+                ).fetchone()
+                if ws_row is not None and ws_row["put_by"] == closing_actor:
+                    pl = store.loads(row, "payload_json")
+                    rref = pl.get("result_ref")
+                    if rref is None or (vis_set is not None and rref in vis_set):
+                        continue
             if kind == "v62.module.wake":
                 w_payload = store.loads(row, "payload_json")
                 w_mids = list(w_payload.get("module_instance_ids") or ())

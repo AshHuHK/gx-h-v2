@@ -135,7 +135,7 @@ def record_edges(
     dst_ref: str,
     edges: Sequence[dict[str, Any]],
 ) -> None:
-    """Record provenance/lineage edges in `workspace_edges` (idempotent per ordinal)."""
+    """Record provenance/lineage edges in `workspace_edges` (idempotent on exact match, fail-closed on conflict)."""
     if not edges or not _table_exists(conn, "workspace_edges"):
         return
     for idx, edge in enumerate(edges):
@@ -147,8 +147,20 @@ def record_edges(
         src_sha = edge.get("src_sha")
         locator = edge.get("locator")
         ordinal = int(edge.get("ordinal", idx))
+        existing = conn.execute(
+            """SELECT src_run, src_ref FROM workspace_edges
+               WHERE dst_run=? AND dst_ref=? AND relation=? AND ordinal=?""",
+            (dst_run, dst_ref, rel, ordinal),
+        ).fetchone()
+        if existing is not None:
+            if existing["src_run"] == src_run and existing["src_ref"] == src_ref:
+                continue
+            raise SchemaInvalid(
+                f"Conflicting workspace_edges lineage for ({dst_ref}, {rel}, ordinal={ordinal})",
+                details={"reason": "workspace_lineage_conflict", "dst_ref": dst_ref, "relation": rel, "ordinal": ordinal},
+            )
         conn.execute(
-            """INSERT OR IGNORE INTO workspace_edges
+            """INSERT INTO workspace_edges
                (dst_run, dst_ref, relation, ordinal, src_run, src_ref, src_sha, locator)
                VALUES(?,?,?,?,?,?,?,?)""",
             (
@@ -267,6 +279,27 @@ def shared_run_objects(
                 entry["fetch"] = prov["fetch"]
         items.append(entry)
     return items
+
+
+def _open_confined_nofollow(root: Path, target: Path, flags: int, mode: int = 0o600) -> int:
+    """Open `target` relative to `root` by walking every directory segment with O_DIRECTORY|O_NOFOLLOW (TOCTOU-safe)."""
+    resolved_root = root.resolve()
+    try:
+        rel = target.relative_to(root)
+    except ValueError:
+        rel = target.resolve().relative_to(resolved_root)
+    parts = rel.parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise ScopeDenied("Invalid confined workspace path", details={"reason": "artifact_not_authorized"})
+    dir_fd = os.open(str(resolved_root), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for seg in parts[:-1]:
+            nxt = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = nxt
+        return os.open(parts[-1], flags | os.O_NOFOLLOW, mode, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def _assert_no_symlink_components(path: Path, root: Path) -> None:
@@ -500,10 +533,22 @@ def seal_file(
     independent acquisitions of identical bytes keep distinct `artifact_ref` instances and
     independent retraction semantics.
     """
-    resolved = _ensure_within(path, work_root, label="work_dir") if work_root is not None else path.resolve()
-    if resolved.is_symlink() or not resolved.is_file():
-        raise SchemaInvalid(f"Workspace path is not a regular file: {path}")
-    fd = os.open(str(resolved), os.O_RDONLY | os.O_NOFOLLOW)
+    if work_root is not None:
+        resolved = _ensure_within(path, work_root, label="work_dir")
+        if resolved.is_symlink() or not resolved.is_file():
+            raise SchemaInvalid(f"Workspace path is not a regular file: {path}")
+        try:
+            fd = _open_confined_nofollow(work_root, resolved, os.O_RDONLY)
+        except OSError as exc:
+            raise ScopeDenied(
+                f"Confined symlink-safe open rejected for {path}: {exc}",
+                details={"reason": "artifact_not_authorized"},
+            ) from exc
+    else:
+        resolved = path.resolve()
+        if resolved.is_symlink() or not resolved.is_file():
+            raise SchemaInvalid(f"Workspace path is not a regular file: {path}")
+        fd = os.open(str(resolved), os.O_RDONLY | os.O_NOFOLLOW)
     try:
         with os.fdopen(fd, "rb") as fh:
             data = fh.read()

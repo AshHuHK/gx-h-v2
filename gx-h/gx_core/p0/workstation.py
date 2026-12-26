@@ -2,21 +2,23 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import pwd
+import shutil
 import signal
 import socket
 import socketserver
 import sqlite3
+import ssl
 import subprocess
 import sys
 import threading
 import time
 from typing import Any, Mapping, Sequence
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-import urllib.request
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 import uuid
 
 from ..artifacts import ArtifactService
@@ -59,17 +61,35 @@ def redact_url(url: str) -> str:
     return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
 
 
-def _resolve_unprivileged_ids() -> tuple[int, int] | None:
-    """When running as root, drop workstation child processes to unprivileged nobody:nogroup."""
+def _resolve_seat_ids(
+    *,
+    run_id: str,
+    scope: str,
+    actor: str,
+    blind: bool,
+) -> tuple[int, int] | None:
+    """When running as root, assign each Run (and every blind seat independently!) a distinct kernel UID.
+
+    - Ordinary seats of a Run share `uid = 60000 + h(run_id) % 2500` so collaborating seats in the same Run
+      share `work/`, while different Runs get distinct kernel UIDs.
+    - Every blind seat gets its OWN unique `uid = 62500 + h(run_id, scope, actor) % 2500` so blind seats are
+      kernel-isolated from ordinary seats AND from other blind seats!
+    """
     if os.geteuid() != 0:
         return None
     if os.environ.get("GX_WORKSTATION_ALLOW_ROOT_EXEC") == "1":
         return None
     try:
-        pw = pwd.getpwnam("nobody")
-        return int(pw.pw_uid), int(pw.pw_gid)
+        gid = int(pwd.getpwnam("nobody").pw_gid)
     except KeyError:
-        return None
+        gid = 65534
+    if blind:
+        seed = hashlib.sha256(f"blind:{run_id}:{scope}:{actor}".encode("utf-8")).hexdigest()[:8]
+        uid = 62500 + (int(seed, 16) % 2500)
+    else:
+        seed = hashlib.sha256(f"run:{run_id}".encode("utf-8")).hexdigest()[:8]
+        uid = 60000 + (int(seed, 16) % 2500)
+    return uid, gid
 
 
 def _is_world_traversable(path: Path) -> bool:
@@ -108,16 +128,10 @@ def _enforce_workstation_permissions(
         for suf in ("", "-wal", "-shm"):
             f = Path(str(db_p) + suf)
             if f.exists() and not f.is_symlink():
-                try:
-                    os.chmod(f, 0o600)
-                except OSError:
-                    pass
+                os.chmod(f, 0o600)
         art_dir = db_p.parent / "artifacts"
         if art_dir.is_dir() and not art_dir.is_symlink():
-            try:
-                os.chmod(art_dir, 0o700)
-            except OSError:
-                pass
+            os.chmod(art_dir, 0o700)
 
     # 2. Ensure ancestors between state_root/tmp and root_dir allow execute-only traverse (0o011) without listing.
     try:
@@ -389,6 +403,81 @@ if __name__ == "__main__":
     os.chmod(cli_path, 0o555)
 
 
+def _open_via_mandatory_proxy(
+    url: str,
+    *,
+    proxies: Mapping[str, str],
+    timeout_s: float,
+    max_bytes: int,
+    max_redirects: int = 8,
+) -> tuple[int, str, str | None, bytes, list[str]]:
+    """HTTP/HTTPS fetch physically routed ONLY through Clash proxy sockets (100% immune to NO_PROXY bypass)."""
+    current = url.strip()
+    redirects: list[str] = []
+    for _hop in range(max_redirects + 1):
+        parsed = urlsplit(current)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise SchemaInvalid(f"fetch supports only http:// or https:// URLs (got {parsed.scheme!r})")
+        if parsed.scheme not in proxies:
+            raise ScopeDenied(
+                f"Target scheme {parsed.scheme!r} lacks mandatory Clash proxy",
+                details={"reason": "proxy_required"},
+            )
+        p_parts = urlsplit(proxies[parsed.scheme])
+        if p_parts.scheme != "http" or not p_parts.hostname or not p_parts.port:
+            raise ConnectionError(f"Invalid Clash HTTP proxy endpoint for scheme {parsed.scheme!r}")
+
+        headers = {"User-Agent": "GX-Workstation/24", "Connection": "close"}
+        if parsed.scheme == "http":
+            conn = http.client.HTTPConnection(p_parts.hostname, p_parts.port, timeout=float(timeout_s))
+            target_uri = current
+            headers["Host"] = parsed.netloc
+        else:
+            ctx = ssl.create_default_context()
+            conn = http.client.HTTPSConnection(p_parts.hostname, p_parts.port, timeout=float(timeout_s), context=ctx)
+            conn.set_tunnel(parsed.hostname, parsed.port or 443)
+            target_uri = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+
+        try:
+            conn.request("GET", target_uri, headers=headers)
+            resp = conn.getresponse()
+            status_code = int(resp.status)
+            if status_code in (301, 302, 303, 307, 308):
+                loc = resp.getheader("Location")
+                if not loc:
+                    raise SchemaInvalid(f"Redirect response ({status_code}) missing Location header")
+                next_url = urljoin(current, loc)
+                hop_scheme = urlsplit(next_url).scheme
+                if hop_scheme not in ("http", "https") or hop_scheme not in proxies:
+                    raise ScopeDenied(
+                        f"Redirect target scheme {hop_scheme!r} lacks mandatory Clash proxy",
+                        details={"reason": "proxy_required"},
+                    )
+                redirects.append(redact_url(next_url))
+                current = next_url
+                continue
+
+            if status_code >= 400:
+                raise ConnectionError(f"HTTP error {status_code} fetching {redact_url(current)}")
+
+            raw_ct = resp.getheader("Content-Type")
+            content_type = raw_ct.split(";", 1)[0].strip().lower() if raw_ct else None
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                buf = resp.read(65536)
+                if not buf:
+                    break
+                total += len(buf)
+                if total > max_bytes:
+                    raise SchemaInvalid(f"Fetched payload exceeds max_bytes ({max_bytes})")
+                chunks.append(buf)
+            return status_code, current, content_type, b"".join(chunks), redirects
+        finally:
+            conn.close()
+    raise SchemaInvalid(f"Too many redirects (>{max_redirects}) fetching {redact_url(url)}")
+
+
 def fetch_url(
     conn: sqlite3.Connection,
     run_id: str,
@@ -402,7 +491,7 @@ def fetch_url(
     timeout_s: float = 60.0,
     max_bytes: int = 256 * 1024 * 1024,
 ) -> dict[str, Any]:
-    """Stream-download `url` strictly through Clash proxy (fail-closed) and auto-seal into ArtifactService."""
+    """Stream-download `url` strictly through Clash proxy (fail-closed, NO_PROXY-immune) and auto-seal."""
     if blind:
         raise ScopeDenied(
             "Blind seat cannot access external network or fetch URLs",
@@ -424,41 +513,10 @@ def fetch_url(
     if parsed.scheme not in proxies:
         raise ConnectionError(f"Clash proxy endpoint for scheme {parsed.scheme!r} is required for fetch")
 
-    redirects: list[str] = []
-
-    class _TrackingRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            hop = urlsplit(newurl)
-            if hop.scheme not in ("http", "https") or hop.scheme not in proxies:
-                raise ScopeDenied(
-                    f"Redirect target scheme {hop.scheme!r} lacks mandatory Clash proxy",
-                    details={"reason": "proxy_required"},
-                )
-            redirects.append(redact_url(newurl))
-            return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler(proxies),
-        _TrackingRedirect(),
-    )
-    req = urllib.request.Request(url.strip(), headers={"User-Agent": "GX-Workstation/24"})
     fetched_at = clock.now_iso()
-    chunks: list[bytes] = []
-    total = 0
-    with opener.open(req, timeout=float(timeout_s)) as resp:
-        status_code = int(getattr(resp, "status", 200) or 200)
-        final_url = str(resp.geturl() or url.strip())
-        content_type = resp.headers.get_content_type() if resp.headers else None
-        while True:
-            buf = resp.read(65536)
-            if not buf:
-                break
-            total += len(buf)
-            if total > max_bytes:
-                raise SchemaInvalid(f"Fetched payload exceeds max_bytes ({max_bytes})")
-            chunks.append(buf)
-
-    data = b"".join(chunks)
+    status_code, final_url, content_type, data, redirects = _open_via_mandatory_proxy(
+        url.strip(), proxies=proxies, timeout_s=float(timeout_s), max_bytes=max_bytes,
+    )
     work_dir = root_dir / "work"
     raw_dir = work_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -591,8 +649,11 @@ class WorkstationSession:
             return self._socket_path
         # Keep Unix socket path short (<100 chars on Linux).
         sock_dir = Path("/tmp") / f"gx-ws-{os.getuid()}"
-        sock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        sock_name = hashlib.sha256(f"{self.run_id}:{self.scope}:{self.root_dir}:{os.getpid()}".encode()).hexdigest()[:24]
+        sock_dir.mkdir(mode=0o711, parents=True, exist_ok=True)
+        os.chmod(sock_dir, 0o711)
+        sock_name = hashlib.sha256(
+            f"{self.run_id}:{self.scope}:{self.actor}:{self.root_dir}:{os.getpid()}".encode()
+        ).hexdigest()[:24]
         sock_path = sock_dir / f"{sock_name}.sock"
         if sock_path.exists():
             sock_path.unlink()
@@ -774,7 +835,9 @@ class WorkstationSession:
 
         # Ensure bridge socket is up so commands/scripts can call `gx fetch`, `gx run`, `import gx`.
         sock_path = self.start_bridge()
-        unpriv_ids = _resolve_unprivileged_ids()
+        unpriv_ids = _resolve_seat_ids(
+            run_id=self.run_id, scope=self.scope, actor=self.actor, blind=self.blind,
+        )
         use_unpriv = _enforce_workstation_permissions(
             self.root_dir,
             db_path=self._db_path,
@@ -802,11 +865,22 @@ class WorkstationSession:
             "text": True,
             "start_new_session": True,
         }
+        argv = ["/bin/bash", "-lc", command]
         if use_unpriv and unpriv_ids is not None:
             popen_kwargs["user"] = unpriv_ids[0]
             popen_kwargs["group"] = unpriv_ids[1]
             popen_kwargs["extra_groups"] = []
-            isolation_mode = "unprivileged_uid_and_pgroup"
+            if self.blind:
+                unshare_bin = shutil.which("unshare")
+                if not unshare_bin:
+                    raise ScopeDenied(
+                        "Blind workstation requires kernel network namespace isolation (`unshare` unavailable)",
+                        details={"reason": "blind_isolation_violation"},
+                    )
+                argv = [unshare_bin, "--user", "--net", "/bin/bash", "-lc", command]
+                isolation_mode = "per_seat_uid_and_blind_netns"
+            else:
+                isolation_mode = "per_seat_uid_and_pgroup"
         elif os.geteuid() == 0 and os.environ.get("GX_WORKSTATION_ALLOW_ROOT_EXEC") != "1":
             raise ScopeDenied(
                 "Refusing to execute arbitrary workstation command as root when unprivileged UID isolation is unavailable",
@@ -816,7 +890,7 @@ class WorkstationSession:
             isolation_mode = "non_root_pgroup"
 
         t0 = time.monotonic()
-        proc = subprocess.Popen(["/bin/bash", "-lc", command], **popen_kwargs)
+        proc = subprocess.Popen(argv, **popen_kwargs)
         timed_out = False
         try:
             raw_out, raw_err = proc.communicate(timeout=eff_timeout)

@@ -597,14 +597,15 @@ python3 src/run_prep.py {fetched['object_path']}
                         workspace_objects.seal_file(conn, rid1, evil_link, actor="lead-1", work_root=ws1.work_dir)
                     evil_link.unlink()
 
-                    # 4. Kernel unprivileged UID isolation when running as root (P0-01)!
+                    # 4. Kernel per-seat distinct UID + blind kernel empty netns isolation when running as root (P0-01)!
                     if os.geteuid() == 0:
                         obj_b_path = ws1.root_dir / "objects" / art_b.artifact_ref / "dup.csv"
                         db_file = tmp / "state" / "gx.db"
                         iso_cmd = f"""
 python3 - <<'PYEOF'
 import os
-assert os.getuid() == 65534, f"expected nobody uid 65534, got {{os.getuid()}}"
+uid = os.getuid()
+assert 60000 <= uid < 62500, f"expected ordinary per-Run uid in 60000..62499, got {{uid}}"
 for target in ({str(host_sentinel)!r}, {str(db_file)!r}):
     try:
         open(target, "rb").read(1)
@@ -616,13 +617,50 @@ try:
     raise AssertionError("TAMPERED READ-ONLY OBJECT!")
 except PermissionError:
     pass
-print("KERNEL_ISOLATION_VERIFIED")
+print("KERNEL_ISOLATION_VERIFIED", uid)
 PYEOF
 """
                         iso_res = ws1.exec_command(iso_cmd)
                         self.assertEqual(iso_res["exit_code"], 0, iso_res["stderr"])
-                        self.assertEqual(iso_res["isolation_mode"], "unprivileged_uid_and_pgroup")
+                        self.assertEqual(iso_res["isolation_mode"], "per_seat_uid_and_pgroup")
                         self.assertIn("KERNEL_ISOLATION_VERIFIED", iso_res["stdout"])
+
+                        # Blind seat gets DIFFERENT kernel UID AND real kernel empty network namespace (unshare --user --net)!
+                        ws_blind_net = workstation.WorkstationSession(
+                            conn, rid1, workstation.workstation_dir_for_run(conn, rid1, blind=True, seat_tag="netns1"),
+                            actor="blind-net-1", scope="module:blind_audit", blind=True,
+                            blind_refs=[art_b.artifact_ref], check_proxy=False,
+                        )
+                        try:
+                            b_res = ws_blind_net.exec_command(f"""
+python3 - <<'PYEOF'
+import os, socket
+import gx
+objs = gx.objects()
+assert len(objs) == 1
+# Raw TCP even to localhost MUST fail with ENETUNREACH/ECONNREFUSED inside empty kernel netns!
+s = socket.socket()
+try:
+    s.connect(("127.0.0.1", 7890))
+    raise AssertionError("BLIND TCP CONNECTED!")
+except OSError as exc:
+    assert exc.errno in (101, 111), f"unexpected errno {{exc.errno}}"
+# Ordinary seat's 0700 work dir MUST be kernel-unreadable from blind seat!
+try:
+    os.listdir({str(ws1.work_dir)!r})
+    raise AssertionError("BLIND SEAT LISTED ORDINARY WORK DIR!")
+except PermissionError:
+    pass
+print("BLIND_NETNS_AND_UID_VERIFIED", os.readlink("/proc/self/ns/net"))
+PYEOF
+""")
+                            self.assertEqual(b_res["exit_code"], 0, b_res["stderr"])
+                            self.assertEqual(b_res["isolation_mode"], "per_seat_uid_and_blind_netns")
+                            self.assertIn("BLIND_NETNS_AND_UID_VERIFIED", b_res["stdout"])
+                            host_netns = os.readlink("/proc/self/ns/net")
+                            self.assertNotIn(host_netns, b_res["stdout"])
+                        finally:
+                            ws_blind_net.close()
 
                     # 5. Cross-Run branch ownership (P1-04): Run 1 & Run 2 get distinct Run-scoped branches!
                     window = {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T02:00:00Z"}
@@ -696,6 +734,89 @@ PYEOF
                             root_dir=ws1.root_dir,
                         )
                     self.assertEqual((dis_err.exception.details or {}).get("reason"), "capability_explicitly_disabled")
+
+                    # 9. R02 Adversarial Closures:
+                    # (a) Per-seat Unix socket attribution (P1-06): actor A vs actor B sharing same root_dir get DISTINCT sockets!
+                    ws1_b = workstation.WorkstationSession(
+                        conn, rid1, ws1.root_dir, actor="lead-1-peer", scope="run", check_proxy=False,
+                    )
+                    try:
+                        s_a = ws1.start_bridge()
+                        s_b = ws1_b.start_bridge()
+                        self.assertNotEqual(s_a, s_b)
+                    finally:
+                        ws1_b.close()
+
+                    # (b) Blind seat replay hijack blocked (P1-03)!
+                    with self.assertRaises(ScopeDenied) as bh_err:
+                        workspace_steps.submit_step(
+                            conn, rid1, capability="meter-telemetry-ingest@3",
+                            inputs={"raw_telemetry": st1["resolutions"][0]["artifact_ref"]},
+                            op_id="b-r1", actor="blind-hijack", root_dir=ws1.root_dir,
+                            blind=True, blind_refs=(),
+                        )
+                    self.assertEqual((bh_err.exception.details or {}).get("reason"), "blind_isolation_violation")
+
+                    # (c) Replay validation covers relative out/ path, objects/ path, omitted inputs, AND list inputs (P2-01)!
+                    rel_raw = "raw/m1.json"
+                    rep_rel = workspace_steps.submit_step(
+                        conn, rid1, capability="meter-telemetry-ingest@3",
+                        inputs={"raw_telemetry": rel_raw}, op_id="b-r1", actor="lead-1", root_dir=ws1.root_dir,
+                    )
+                    self.assertEqual(rep_rel["node_id"], st1["node_id"])
+                    obj_raw = str(ws1.root_dir / "objects" / st1["resolutions"][0]["artifact_ref"] / "m1.json")
+                    rep_obj = workspace_steps.submit_step(
+                        conn, rid1, capability="meter-telemetry-ingest@3",
+                        inputs={"raw_telemetry": obj_raw}, op_id="b-r1", actor="lead-1", root_dir=ws1.root_dir,
+                    )
+                    self.assertEqual(rep_obj["node_id"], st1["node_id"])
+                    # Omitted inputs on replay MUST conflict!
+                    with self.assertRaises(SchemaInvalid):
+                        workspace_steps.submit_step(
+                            conn, rid1, capability="meter-telemetry-ingest@3",
+                            inputs=None, op_id="b-r1", actor="lead-1", root_dir=ws1.root_dir,
+                        )
+                    # Positional list input replay: unchanged passes, changed item conflicts!
+                    st_list = workspace_steps.submit_step(
+                        conn, rid2, capability="meter-telemetry-ingest@3",
+                        inputs=[str(r2_raw)], op_id="list-op-1", actor="lead-2",
+                        root_dir=ws2.root_dir, wait=True, timeout_s=60.0,
+                    )
+                    st_list_ok = workspace_steps.submit_step(
+                        conn, rid2, capability="meter-telemetry-ingest@3",
+                        inputs=["raw/m2.json"], op_id="list-op-1", actor="lead-2", root_dir=ws2.root_dir,
+                    )
+                    self.assertEqual(st_list_ok["node_id"], st_list["node_id"])
+                    r2_other = ws2.work_dir / "raw" / "m2_other.json"
+                    r2_other.write_text('{"different": true}', encoding="utf-8")
+                    with self.assertRaises(SchemaInvalid):
+                        workspace_steps.submit_step(
+                            conn, rid2, capability="meter-telemetry-ingest@3",
+                            inputs=[str(r2_other)], op_id="list-op-1", actor="lead-2", root_dir=ws2.root_dir,
+                        )
+
+                    # (d) record_edges rejects conflicting lineage ordinal fail-closed (P2-02)!
+                    with self.assertRaises(SchemaInvalid):
+                        with store.transaction(conn):
+                            workspace_objects.record_edges(
+                                conn, dst_run=rid1, dst_ref=sp1.artifact_ref,
+                                edges=[{"relation": "test_rel", "ordinal": 0, "src_run": rid1, "src_ref": art_b.artifact_ref}],
+                            )
+                            workspace_objects.record_edges(
+                                conn, dst_run=rid1, dst_ref=sp1.artifact_ref,
+                                edges=[{"relation": "test_rel", "ordinal": 0, "src_run": rid1, "src_ref": sp2.artifact_ref}],
+                            )
+
+                    # (e) Mandatory Clash proxy immune to NO_PROXY="*" (P1-02)!
+                    with (
+                        patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "*"}),
+                        patch.object(profiles, "clash_env", return_value={"HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1"}),
+                    ):
+                        # Even if origin is localhost and NO_PROXY="*", fetch_url MUST try proxy port 1 and fail!
+                        with self.assertRaises(OSError):
+                            workstation.fetch_url(
+                                conn, rid1, "http://127.0.0.1:80/should-not-bypass", root_dir=ws1.root_dir,
+                            )
                 finally:
                     ws2.close()
                     ws1.close()

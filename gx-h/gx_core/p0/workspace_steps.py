@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sqlite3
 import time
@@ -98,22 +99,26 @@ def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capabi
         )
 
     # Never reverse an explicit Run-level capability withdrawal recorded via research.capabilities.changed!
-    prior_ev = conn.execute(
-        """SELECT payload_json FROM events
-           WHERE run_id=? AND kind=? AND subject_id=?
-           ORDER BY event_id DESC LIMIT 1""",
-        (run_id, capability_views.EVENT, chosen),
-    ).fetchone()
-    if prior_ev is not None:
-        ev_doc = json.loads(prior_ev["payload_json"] or "{}")
-        if ev_doc.get("disabled") == chosen:
-            raise ScopeDenied(
-                f"Capability {chosen!r} was explicitly disabled in this Run; refusing automatic re-enable",
-                details={"reason": "capability_explicitly_disabled", "capability": chosen},
-            )
+    # Re-verified atomically INSIDE capability_views.change's SQLite write transaction via `authority=`.
+    def _reject_if_withdrawn() -> None:
+        prior_ev = conn.execute(
+            """SELECT payload_json FROM events
+               WHERE run_id=? AND kind=? AND subject_id=?
+               ORDER BY event_id DESC LIMIT 1""",
+            (run_id, capability_views.EVENT, chosen),
+        ).fetchone()
+        if prior_ev is not None:
+            ev_doc = json.loads(prior_ev["payload_json"] or "{}")
+            if ev_doc.get("disabled") == chosen:
+                raise ScopeDenied(
+                    f"Capability {chosen!r} was explicitly disabled in this Run; refusing automatic re-enable",
+                    details={"reason": "capability_explicitly_disabled", "capability": chosen},
+                )
+
+    _reject_if_withdrawn()
 
     # Register & pin via GX's append-only capability_views.change (honors PI disables, Intent bans,
-    # and verified plugin provenance without ever mutating runs.inputs_json!).
+    # concurrent withdrawal atomically via `authority`, and verified plugin provenance!).
     from ..errors import StaleRevision
 
     chosen_row = cand_rows[-1]
@@ -123,6 +128,7 @@ def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capabi
         cur = capability_views.current(conn, run_id)
         if chosen in cur["active"]:
             return chosen
+        _reject_if_withdrawn()
         try:
             capability_views.change(
                 conn,
@@ -133,6 +139,7 @@ def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capabi
                 expected_revision=cur["revision"],
                 request_id=f"ws-pin:{chosen}:{cur['revision']}",
                 actor="workstation",
+                authority=_reject_if_withdrawn,
             )
             return chosen
         except StaleRevision:
@@ -339,6 +346,143 @@ def list_site_methods(query: str | None = None, *, limit: int = 50) -> list[dict
     return out
 
 
+def _inspect_input_readonly(
+    conn: sqlite3.Connection,
+    run_id: str,
+    ref_or_path: str,
+    *,
+    root_dir: Path | None,
+    blind: bool,
+    blind_refs: Sequence[str],
+) -> dict[str, Any]:
+    """Read-only mirror of `workspace_objects.resolve_ref_or_path` for side-effect-free replay validation."""
+    import hashlib as _hl
+
+    if not isinstance(ref_or_path, str) or not ref_or_path.strip():
+        raise SchemaInvalid("Input reference or workspace path must be a nonempty string")
+    raw = ref_or_path.strip()
+
+    if ":" in raw and not raw.startswith("/") and not raw.startswith("gxa_"):
+        left, right = raw.split(":", 1)
+        if right.startswith("gxa_") and left:
+            if blind:
+                raise ScopeDenied("Blind seat cannot reference cross-run objects", details={"reason": "blind_isolation_violation"})
+            return {"kind": "cross_run", "src_run": left, "src_ref": right}
+
+    if raw.startswith("gxa_") and "/" not in raw:
+        if blind and raw not in set(blind_refs):
+            raise ScopeDenied("Artifact outside blind seat refs", details={"reason": "blind_isolation_violation"})
+        return {"kind": "local_ref", "artifact_ref": raw}
+
+    if root_dir is None:
+        return {"kind": "raw_path", "raw": raw}
+
+    cand = Path(raw)
+    if not cand.is_absolute():
+        if (root_dir / cand).exists():
+            cand = root_dir / cand
+        else:
+            cand = root_dir / "work" / cand
+    resolved_root = root_dir.resolve()
+    resolved = workspace_objects._ensure_within(cand, resolved_root, label="workspace")
+    parts = resolved.relative_to(resolved_root).parts
+
+    if len(parts) >= 2 and parts[0] == "objects" and parts[1].startswith("gxa_"):
+        ref = parts[1]
+        if blind and ref not in set(blind_refs):
+            raise ScopeDenied("Artifact outside blind seat refs", details={"reason": "blind_isolation_violation"})
+        return {"kind": "local_ref", "artifact_ref": ref}
+
+    if len(parts) >= 4 and parts[0] == "runs" and parts[2] == "objects" and parts[3].startswith("gxa_"):
+        if blind:
+            raise ScopeDenied("Blind seat cannot reference cross-run objects", details={"reason": "blind_isolation_violation"})
+        return {"kind": "cross_run", "src_run": parts[1], "src_ref": parts[3]}
+
+    if parts and parts[0] == "work" and resolved.is_file():
+        fd = workspace_objects._open_confined_nofollow(root_dir / "work", resolved, os.O_RDONLY)
+        with os.fdopen(fd, "rb") as _fh:
+            sha = _hl.sha256(_fh.read()).hexdigest()
+        return {"kind": "work_file", "path": str(resolved), "sha256": sha}
+
+    return {"kind": "raw_path", "path": str(resolved)}
+
+
+def _matches_saved_resolution(obs: dict[str, Any], saved: Mapping[str, Any]) -> bool:
+    kind = obs.get("kind")
+    if kind == "local_ref":
+        return obs.get("artifact_ref") == saved.get("artifact_ref")
+    if kind == "cross_run":
+        return obs.get("src_run") == saved.get("src_run") and obs.get("src_ref") == saved.get("src_ref")
+    if kind == "work_file":
+        return (
+            bool(saved.get("path"))
+            and obs.get("path") == str(Path(saved["path"]).resolve())
+            and obs.get("sha256") == saved.get("sha256")
+        )
+    return False
+
+
+def _validate_replay_inputs(
+    conn: sqlite3.Connection,
+    run_id: str,
+    raw_inputs: Mapping[str, Any] | Sequence[Any] | None,
+    saved_res: Sequence[Mapping[str, Any]],
+    *,
+    root_dir: Path | None,
+    blind: bool,
+    blind_refs: Sequence[str],
+    op_id: str,
+) -> None:
+    """Verify incoming replay inputs (Mapping, Sequence, or None) match persisted step resolutions with zero writes."""
+    def _conflict() -> None:
+        raise SchemaInvalid(
+            f"Conflicting workspace step replay for op_id={op_id!r}",
+            details={"reason": "workspace_step_invalid", "op_id": op_id},
+        )
+
+    if raw_inputs is None:
+        if len(saved_res) != 0:
+            _conflict()
+        return
+
+    if isinstance(raw_inputs, Mapping):
+        saved_by_role: dict[str, Mapping[str, Any]] = {}
+        for item in saved_res:
+            role = item.get("role")
+            if not isinstance(role, str):
+                _conflict()
+            saved_by_role[role] = item
+        incoming_pairs: list[tuple[str, str]] = []
+        for role, val in raw_inputs.items():
+            if isinstance(val, (list, tuple)):
+                for i, v in enumerate(val):
+                    sub = f"{role}[{i}]" if len(val) > 1 or role not in saved_by_role else role
+                    incoming_pairs.append((sub, str(v)))
+            else:
+                incoming_pairs.append((role, str(val)))
+        if len(incoming_pairs) != len(saved_by_role) or {k for k, _ in incoming_pairs} != set(saved_by_role):
+            _conflict()
+        for role, val_s in incoming_pairs:
+            obs = _inspect_input_readonly(conn, run_id, val_s, root_dir=root_dir, blind=blind, blind_refs=blind_refs)
+            if not _matches_saved_resolution(obs, saved_by_role[role]):
+                _conflict()
+        return
+
+    if isinstance(raw_inputs, Sequence) and not isinstance(raw_inputs, (str, bytes)):
+        if len(raw_inputs) != len(saved_res):
+            _conflict()
+        for idx, val in enumerate(raw_inputs):
+            sr = saved_res[idx]
+            if "role" in sr and "index" not in sr:
+                _conflict()
+            obs = _inspect_input_readonly(conn, run_id, str(val), root_dir=root_dir, blind=blind, blind_refs=blind_refs)
+            if not _matches_saved_resolution(obs, sr):
+                _conflict()
+        return
+
+    _conflict()
+
+
 def submit_step(
     conn: sqlite3.Connection,
     run_id: str,
@@ -389,10 +533,15 @@ def submit_step(
             saved_doc = json.loads(ArtifactService(conn).read_bytes(existing["activity_ref"]).decode("utf-8"))
         except Exception:
             saved_doc = {}
+        # Enforce blind seat ownership BEFORE returning any existing op details or outputs!
+        if blind and saved_doc.get("actor") != actor:
+            raise ScopeDenied(
+                f"Blind seat cannot replay foreign workspace step op_id={eff_op_id!r}",
+                details={"reason": "blind_isolation_violation", "op_id": eff_op_id},
+            )
         saved_cap = saved_doc.get("capability")
         saved_params = saved_doc.get("parameters")
         saved_branch = saved_doc.get("requested_branch_id")
-        # Quick non-mutating conflict check before checking refs
         if saved_cap and (capability.strip() not in (saved_cap, saved_cap.split("@", 1)[0])):
             raise SchemaInvalid(
                 f"Conflicting workspace step replay for op_id={eff_op_id!r}",
@@ -408,32 +557,19 @@ def submit_step(
                 f"Conflicting workspace step replay for op_id={eff_op_id!r}",
                 details={"reason": "workspace_step_invalid", "op_id": eff_op_id},
             )
-        # Check inputs without sealing new workspace files: match exact bound refs or exact SHA-256 of paths.
-        saved_res = saved_doc.get("resolutions") or []
-        saved_refs = list(saved_doc.get("bound_refs") or ())
-        if isinstance(inputs, Mapping):
-            req_vals = [str(v) for _, v in sorted(inputs.items())]
-            saved_map = {r.get("role"): r for r in saved_res if isinstance(r, dict)}
-            if set(inputs.keys()) != set(saved_map.keys()):
-                raise SchemaInvalid(
-                    f"Conflicting workspace step replay for op_id={eff_op_id!r}",
-                    details={"reason": "workspace_step_invalid", "op_id": eff_op_id},
-                )
-            for rk, rv in inputs.items():
-                sv = str(rv).strip()
-                sr = saved_map[rk]
-                if sv == sr.get("artifact_ref"):
-                    continue
-                if sr.get("path") and Path(sv).resolve() == Path(sr["path"]).resolve() and Path(sv).is_file():
-                    import hashlib as _hl
-                    if _hl.sha256(Path(sv).read_bytes()).hexdigest() == sr.get("sha256"):
-                        continue
-                raise SchemaInvalid(
-                    f"Conflicting workspace step replay for op_id={eff_op_id!r}",
-                    details={"reason": "workspace_step_invalid", "op_id": eff_op_id},
-                )
+        saved_res = [r for r in (saved_doc.get("resolutions") or ()) if isinstance(r, Mapping)]
+        _validate_replay_inputs(
+            conn,
+            run_id,
+            inputs,
+            saved_res,
+            root_dir=root_dir,
+            blind=blind,
+            blind_refs=blind_refs,
+            op_id=eff_op_id,
+        )
         resolved_cap = str(saved_cap or capability)
-        resolutions = list(saved_res)
+        resolutions = [dict(r) for r in saved_res]
         node_id = str(existing["node_id"])
     else:
         resolved_cap = _ensure_capability_granted(conn, run_id, capability)
@@ -575,6 +711,10 @@ def submit_step(
                         "budget_limits": json.loads(goal["limits_json"] or "{}"),
                         "state": "OPEN",
                     }
+                    if isinstance(scope, str) and scope.startswith("module:"):
+                        mod_id = scope.split(":", 1)[1]
+                        if mod_id:
+                            b_spec["module_instance_id"] = mod_id
                     branches[eff_branch] = b_spec
                     if existing_b is None:
                         conn.execute(

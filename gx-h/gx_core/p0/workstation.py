@@ -13,6 +13,7 @@ import socket
 import socketserver
 import sqlite3
 import ssl
+import stat
 import subprocess
 import sys
 import threading
@@ -62,34 +63,58 @@ def redact_url(url: str) -> str:
 
 
 def _resolve_seat_ids(
+    conn: sqlite3.Connection | None,
     *,
     run_id: str,
     scope: str,
     actor: str,
     blind: bool,
 ) -> tuple[int, int] | None:
-    """When running as root, assign each Run (and every blind seat independently!) a distinct kernel UID.
+    """When running as root, allocate a guaranteed-unique kernel (uid, gid=uid) per Run and per blind seat.
 
-    - Ordinary seats of a Run share `uid = 60000 + h(run_id) % 2500` so collaborating seats in the same Run
-      share `work/`, while different Runs get distinct kernel UIDs.
-    - Every blind seat gets its OWN unique `uid = 62500 + h(run_id, scope, actor) % 2500` so blind seats are
-      kernel-isolated from ordinary seats AND from other blind seats!
+    Uses monotonic SQLite allocation in `workspace_seat_ids` (60001..62499 for ordinary Runs, 62501..64999
+    for blind seats) so two independent seats NEVER collide, AND `gid=uid` enables `0750`/`0550`/`0440`
+    `root:seat_gid` kernel read isolation on `objects/`, `runs/`, and `index.jsonl`!
     """
     if os.geteuid() != 0:
         return None
     if os.environ.get("GX_WORKSTATION_ALLOW_ROOT_EXEC") == "1":
         return None
-    try:
-        gid = int(pwd.getpwnam("nobody").pw_gid)
-    except KeyError:
-        gid = 65534
-    if blind:
-        seed = hashlib.sha256(f"blind:{run_id}:{scope}:{actor}".encode("utf-8")).hexdigest()[:8]
-        uid = 62500 + (int(seed, 16) % 2500)
-    else:
-        seed = hashlib.sha256(f"run:{run_id}".encode("utf-8")).hexdigest()[:8]
-        uid = 60000 + (int(seed, 16) % 2500)
-    return uid, gid
+    seat_key = f"blind:{run_id}:{scope}:{actor}" if blind else f"run:{run_id}"
+    lo, hi = (62501, 64999) if blind else (60001, 62499)
+
+    if conn is not None:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS workspace_seat_ids (
+                   seat_key TEXT PRIMARY KEY,
+                   uid INTEGER NOT NULL UNIQUE,
+                   created_at TEXT NOT NULL
+               )"""
+        )
+        row = conn.execute("SELECT uid FROM workspace_seat_ids WHERE seat_key=?", (seat_key,)).fetchone()
+        if row is not None:
+            uid = int(row[0])
+            return uid, uid
+        with store.transaction(conn, transaction_owner="Workstation", operation="alloc_seat_uid", run_id=run_id):
+            row = conn.execute("SELECT uid FROM workspace_seat_ids WHERE seat_key=?", (seat_key,)).fetchone()
+            if row is not None:
+                uid = int(row[0])
+                return uid, uid
+            max_row = conn.execute(
+                "SELECT COALESCE(MAX(uid), ?) FROM workspace_seat_ids WHERE uid>=? AND uid<=?",
+                (lo - 1, lo, hi),
+            ).fetchone()
+            nxt = int(max_row[0]) + 1
+            if nxt > hi:
+                raise ScopeDenied("Exhausted workstation seat UID pool", details={"reason": "workstation_isolation_unavailable"})
+            conn.execute(
+                "INSERT INTO workspace_seat_ids(seat_key, uid, created_at) VALUES(?,?,?)",
+                (seat_key, nxt, clock.now_iso()),
+            )
+            return nxt, nxt
+    seed = hashlib.sha256(seat_key.encode("utf-8")).hexdigest()[:8]
+    uid = lo + (int(seed, 16) % (hi - lo + 1))
+    return uid, uid
 
 
 def _is_world_traversable(path: Path) -> bool:
@@ -104,6 +129,46 @@ def _is_world_traversable(path: Path) -> bool:
     return True
 
 
+def _enforce_projection_acl(root_dir: Path, gid: int) -> None:
+    """Apply `0750`/`0550`/`0440 root:seat_gid` on root & read-only projections using dir_fd + O_NOFOLLOW."""
+    resolved_root = root_dir.resolve()
+    rfd = os.open(str(resolved_root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fchown(rfd, 0, gid)
+        os.fchmod(rfd, 0o750)
+    finally:
+        os.close(rfd)
+    for ro_name in ("objects", "runs", "pylib", "bin"):
+        ro_dir = resolved_root / ro_name
+        if not ro_dir.is_dir() or ro_dir.is_symlink():
+            continue
+        file_mode = 0o550 if ro_name == "bin" else 0o440
+        for _dp, _dirs, files, dirfd in os.fwalk(ro_dir, follow_symlinks=False):
+            os.fchown(dirfd, 0, gid)
+            os.fchmod(dirfd, 0o550)
+            for fn in files:
+                try:
+                    st = os.lstat(fn, dir_fd=dirfd)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    continue
+                ffd = os.open(fn, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dirfd)
+                try:
+                    os.fchown(ffd, 0, gid)
+                    os.fchmod(ffd, file_mode)
+                finally:
+                    os.close(ffd)
+    idx_file = resolved_root / "index.jsonl"
+    if idx_file.is_file() and not idx_file.is_symlink():
+        ffd = os.open(str(idx_file), os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            os.fchown(ffd, 0, gid)
+            os.fchmod(ffd, 0o440)
+        finally:
+            os.close(ffd)
+
+
 def _enforce_workstation_permissions(
     root_dir: Path,
     *,
@@ -112,10 +177,11 @@ def _enforce_workstation_permissions(
     unpriv_ids: tuple[int, int] | None,
 ) -> bool:
     """Apply OS-level isolation when running as root:
-    - Keep state DB (gx.db*) 0600 root:root and artifacts/ 0700 root:root (kernel-unreadable by nobody).
-    - Keep objects/, runs/, bin/, pylib/, index.jsonl root-owned 0555/0444 (kernel-immutable by nobody).
-    - Grant nobody:nogroup ownership ONLY to work/, home/, tmp/, and its dedicated Unix socket.
-    Returns True if unprivileged UID execution can traverse `root_dir`.
+    - Keep state DB (gx.db*) 0600 root:root and artifacts/ 0700 root:root (kernel-unreadable by seats).
+    - Keep root_dir 0750 and objects/, runs/, bin/, pylib/, index.jsonl 0550/0440 root:seat_gid
+      (kernel-immutable by this seat AND kernel-unreadable by any other seat).
+    - Grant seat_uid:seat_gid ownership ONLY to work/, home/, tmp/, and its dedicated 0600 Unix socket.
+    Returns True if unprivileged UID execution can traverse `root_dir.parent`.
     """
     if unpriv_ids is None or os.geteuid() != 0:
         return False
@@ -133,17 +199,15 @@ def _enforce_workstation_permissions(
         if art_dir.is_dir() and not art_dir.is_symlink():
             os.chmod(art_dir, 0o700)
 
-    # 2. Ensure ancestors between state_root/tmp and root_dir allow execute-only traverse (0o011) without listing.
+    # 2. Ensure ancestors above root_dir allow execute-only traverse (0o011) without listing.
     try:
-        for parent in [resolved_root, *resolved_root.parents]:
-            if str(parent) in ("/", "/tmp", "/inspire", "/inspire/ssd"):
+        for parent in resolved_root.parents:
+            if str(parent) in ("/", "/tmp", "/var", "/var/tmp", "/inspire", "/inspire/ssd"):
                 break
             st = parent.stat()
             if st.st_uid == 0 and not (st.st_mode & 0o001):
-                # Only open traverse bit on temp/state/workstation directories, NEVER on /root or secret homes.
                 if (
                     str(parent).startswith(("/tmp/", "/var/tmp/gx-workstations"))
-                    or parent == resolved_root
                     or parent.name in ("workstations", "state")
                     or (db_path and parent == Path(db_path).resolve().parent)
                     or (db_path and resolved_root.is_relative_to(Path(db_path).resolve().parent) and parent.is_relative_to(Path(db_path).resolve().parent))
@@ -152,49 +216,38 @@ def _enforce_workstation_permissions(
     except OSError:
         pass
 
-    if not _is_world_traversable(resolved_root):
+    if not _is_world_traversable(resolved_root.parent):
         return False
 
-    # 3. Root-owned read-only projections & shims (kernel-immutable by nobody!).
+    # 3. Root-owned seat-GID-only read-only projections & shims (0750/0550/0440 root:seat_gid ->
+    # kernel-immutable by this seat AND kernel-unreadable by any OTHER seat's UID/GID!).
     try:
-        os.chmod(resolved_root, 0o755)
-        for ro_name in ("objects", "runs", "pylib", "bin"):
-            ro_dir = resolved_root / ro_name
-            if ro_dir.is_dir() and not ro_dir.is_symlink():
-                for r_s, dirs, files in os.walk(ro_dir, followlinks=False):
-                    rp = Path(r_s)
-                    os.chown(rp, 0, 0)
-                    os.chmod(rp, 0o555)
-                    for fn in files:
-                        fp = rp / fn
-                        if not fp.is_symlink():
-                            os.chown(fp, 0, 0)
-                            os.chmod(fp, 0o555 if ro_name == "bin" else 0o444)
-        idx_file = resolved_root / "index.jsonl"
-        if idx_file.is_file() and not idx_file.is_symlink():
-            os.chown(idx_file, 0, 0)
-            os.chmod(idx_file, 0o444)
+        _enforce_projection_acl(resolved_root, gid)
     except OSError:
         return False
 
-    # 4. Writable work/, home/, tmp/ owned exclusively by nobody:nogroup.
+    # 4. Writable work/, home/, tmp/ owned exclusively by seat_uid:seat_gid via dir_fd + O_NOFOLLOW.
     try:
         for rw_name in ("work", "home", "tmp"):
             rw_dir = resolved_root / rw_name
             rw_dir.mkdir(parents=True, exist_ok=True)
-            for r_s, dirs, files in os.walk(rw_dir, followlinks=False):
-                rp = Path(r_s)
-                os.chown(rp, uid, gid)
-                if rp == rw_dir:
-                    os.chmod(rp, 0o700)
+            if rw_dir.is_symlink():
+                return False
+            for dp, _dirs, files, dirfd in os.fwalk(rw_dir, follow_symlinks=False):
+                os.fchown(dirfd, uid, gid)
+                if Path(dp) == rw_dir:
+                    os.fchmod(dirfd, 0o700)
                 for fn in files:
-                    fp = rp / fn
-                    if not fp.is_symlink():
-                        os.chown(fp, uid, gid)
+                    try:
+                        st = os.lstat(fn, dir_fd=dirfd)
+                    except OSError:
+                        continue
+                    if not stat.S_ISLNK(st.st_mode):
+                        os.chown(fn, uid, gid, dir_fd=dirfd, follow_symlinks=False)
     except OSError:
         return False
 
-    # 5. Bind Unix socket exclusively to nobody:nogroup inside 0711 traverse-only dir.
+    # 5. Bind Unix socket exclusively to seat_uid:seat_gid inside 0711 traverse-only dir.
     if socket_path is not None and socket_path.exists():
         try:
             os.chmod(socket_path.parent, 0o711)
@@ -530,20 +583,37 @@ def fetch_url(
         dest = raw_dir / workspace_objects._safe_filename(url_name, fallback="downloaded.bin")
     dest.parent.mkdir(parents=True, exist_ok=True)
     workspace_objects._assert_no_symlink_components(dest, work_dir)
-    if dest.is_symlink():
-        raise ScopeDenied("Refusing to write fetched payload through symlink", details={"reason": "artifact_not_authorized"})
-    tmp_dest = dest.with_name(f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-    fd = os.open(str(tmp_dest), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    # Traverse work_dir -> dest.parent via dir_fd + O_NOFOLLOW to prevent symlink-swap TOCTOU.
+    rel_parent = dest.parent.resolve().relative_to(work_dir.resolve())
+    pfd = os.open(str(work_dir.resolve()), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-    except Exception:
+        for part in rel_parent.parts:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pfd)
+            os.close(pfd)
+            pfd = nxt
         try:
-            tmp_dest.unlink(missing_ok=True)
-        except OSError:
+            st_dest = os.lstat(dest.name, dir_fd=pfd)
+            if stat.S_ISLNK(st_dest.st_mode):
+                raise ScopeDenied(
+                    "Refusing to write fetched payload through symlink",
+                    details={"reason": "artifact_not_authorized"},
+                )
+        except FileNotFoundError:
             pass
-        raise
-    os.replace(tmp_dest, dest)
+        tmp_name = f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=pfd)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp_name, dest.name, src_dir_fd=pfd, dst_dir_fd=pfd)
+        except Exception:
+            try:
+                os.unlink(tmp_name, dir_fd=pfd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(pfd)
 
     fetch_meta = {
         "provenance_level": "recorded_fetch",
@@ -638,10 +708,20 @@ class WorkstationSession:
     def work_dir(self) -> Path:
         return self.root_dir / "work"
 
-    def refresh_views(self) -> dict[str, Any]:
-        return workspace_objects.project_workspace_views(
-            self.conn, self.run_id, self.root_dir, blind=self.blind, blind_refs=self.blind_refs,
+    def refresh_views(self, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+        c = conn or self.conn
+        info = workspace_objects.project_workspace_views(
+            c, self.run_id, self.root_dir, blind=self.blind, blind_refs=self.blind_refs,
         )
+        unpriv_ids = _resolve_seat_ids(
+            c, run_id=self.run_id, scope=self.scope, actor=self.actor, blind=self.blind,
+        )
+        if unpriv_ids is not None:
+            try:
+                _enforce_projection_acl(self.root_dir, unpriv_ids[1])
+            except OSError:
+                pass
+        return info
 
     def start_bridge(self) -> Path:
         """Start the local per-seat Unix socket server bound to this session's identity."""
@@ -721,7 +801,7 @@ class WorkstationSession:
 
     def _dispatch_rpc_with_conn(self, rpc_conn: sqlite3.Connection, method: str, params: dict[str, Any]) -> Any:
         if method == "fetch":
-            return fetch_url(
+            res = fetch_url(
                 rpc_conn,
                 self.run_id,
                 params["url"],
@@ -731,6 +811,8 @@ class WorkstationSession:
                 blind=self.blind,
                 blind_refs=self.blind_refs,
             )
+            self.refresh_views(conn=rpc_conn)
+            return res
         if method == "objects":
             ot = params.get("object_type")
             inc_other = bool(params.get("include_other_runs", True)) and not self.blind
@@ -771,9 +853,7 @@ class WorkstationSession:
                 object_type=params.get("object_type"),
                 edges=edges,
             )
-            workspace_objects.project_workspace_views(
-                rpc_conn, self.run_id, self.root_dir, blind=self.blind, blind_refs=self.blind_refs,
-            )
+            self.refresh_views(conn=rpc_conn)
             safe = workspace_objects._safe_filename(p.name)
             return {
                 "artifact_ref": art.artifact_ref,
@@ -782,7 +862,7 @@ class WorkstationSession:
                 "object_path": str(self.root_dir / "objects" / art.artifact_ref / safe),
             }
         if method == "submit_step":
-            return workspace_steps.submit_step(
+            res = workspace_steps.submit_step(
                 rpc_conn,
                 self.run_id,
                 capability=params["capability"],
@@ -798,6 +878,8 @@ class WorkstationSession:
                 wait=bool(params.get("wait", False)),
                 timeout_s=float(params.get("timeout_s", 3600.0)),
             )
+            self.refresh_views(conn=rpc_conn)
+            return res
         if method == "step_status":
             return workspace_steps.step_status(
                 rpc_conn,
@@ -836,6 +918,7 @@ class WorkstationSession:
         # Ensure bridge socket is up so commands/scripts can call `gx fetch`, `gx run`, `import gx`.
         sock_path = self.start_bridge()
         unpriv_ids = _resolve_seat_ids(
+            self.conn,
             run_id=self.run_id, scope=self.scope, actor=self.actor, blind=self.blind,
         )
         use_unpriv = _enforce_workstation_permissions(

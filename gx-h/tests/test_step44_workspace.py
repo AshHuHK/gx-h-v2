@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from gx_core.artifacts import ArtifactService
 from gx_core.artifacts.service import authorized_object_type_records
+from gx_core.domain import clock
 from gx_core.errors import SchemaInvalid, ScopeDenied
 from gx_core.p0 import (
     object_discovery,
@@ -645,12 +646,16 @@ try:
     raise AssertionError("BLIND TCP CONNECTED!")
 except OSError as exc:
     assert exc.errno in (101, 111), f"unexpected errno {{exc.errno}}"
-# Ordinary seat's 0700 work dir MUST be kernel-unreadable from blind seat!
-try:
-    os.listdir({str(ws1.work_dir)!r})
-    raise AssertionError("BLIND SEAT LISTED ORDINARY WORK DIR!")
-except PermissionError:
-    pass
+# Ordinary seat's 0700 work dir AND 0750/0440 shared projections/index MUST be kernel-unreadable from blind seat!
+for forbidden_path in ({str(ws1.work_dir)!r}, {str(ws1.root_dir / "objects")!r}, {str(ws1.root_dir / "index.jsonl")!r}):
+    try:
+        if os.path.isdir(forbidden_path):
+            os.listdir(forbidden_path)
+        else:
+            open(forbidden_path, "rb").read(1)
+        raise AssertionError(f"BLIND SEAT ACCESSED ORDINARY PATH {{forbidden_path}}!")
+    except PermissionError:
+        pass
 print("BLIND_NETNS_AND_UID_VERIFIED", os.readlink("/proc/self/ns/net"))
 PYEOF
 """)
@@ -794,6 +799,107 @@ PYEOF
                             conn, rid2, capability="meter-telemetry-ingest@3",
                             inputs=[str(r2_other)], op_id="list-op-1", actor="lead-2", root_dir=ws2.root_dir,
                         )
+
+                    # 10. R04 Final Seal Regressions:
+                    # (a) Collision-free monotonic per-seat UID/GID allocation (100 ordinary Runs + 100 blind seats -> 0 collisions)
+                    #     AND 0750/0550/0440 root:seat_gid projection permissions verified!
+                    if os.geteuid() == 0:
+                        ord_uids = {
+                            workstation._resolve_seat_ids(conn, run_id=f"run_alloc_{i}", scope="run", actor="lead", blind=False)[0]
+                            for i in range(100)
+                        }
+                        blind_uids = {
+                            workstation._resolve_seat_ids(conn, run_id=rid1, scope=f"module:m{i}", actor=f"blind-{i}", blind=True)[0]
+                            for i in range(100)
+                        }
+                        self.assertEqual(len(ord_uids), 100)
+                        self.assertEqual(len(blind_uids), 100)
+                        self.assertEqual(len(ord_uids & blind_uids), 0)
+                        self.assertEqual(os.stat(ws1.root_dir).st_mode & 0o777, 0o750)
+                        self.assertEqual(os.stat(ws1.root_dir / "objects").st_mode & 0o777, 0o550)
+                        self.assertEqual(os.stat(ws1.root_dir / "index.jsonl").st_mode & 0o777, 0o440)
+
+                    # (b) Module seat binds to its own canonical module branch (NEVER shares Lead's ws_{run_id}!),
+                    #     regardless of whether Lead or module submits first!
+                    st_mod = workspace_steps.submit_step(
+                        conn, rid2, capability="meter-telemetry-ingest@3",
+                        inputs={"raw_telemetry": str(r2_raw)}, op_id="mod-branch-op-1",
+                        actor="mod-worker-1", scope="module:mod_iso_1",
+                        root_dir=ws2.root_dir, wait=True, timeout_s=60.0,
+                    )
+                    self.assertNotEqual(st_mod["branch_id"], st2["branch_id"])
+                    self.assertIn("mod_iso_1", st_mod["branch_id"])
+                    # And when a v62_modules row exists, module seat binds directly to its canonical branch_id!
+                    has_canon = False
+                    with store.transaction(conn):
+                        b_dec = conn.execute("SELECT decision_ref FROM v6_branches WHERE run_id=? LIMIT 1", (rid2,)).fetchone()
+                        parent_t = conn.execute("SELECT task_id FROM v6_decision_tasks WHERE run_id=? LIMIT 1", (rid2,)).fetchone()
+                        parent_c = conn.execute("SELECT context_ref FROM research_contexts WHERE run_id=? LIMIT 1", (rid2,)).fetchone()
+                        parent_b = conn.execute("SELECT budget_ref FROM budgets WHERE run_id=? LIMIT 1", (rid2,)).fetchone()
+                        if b_dec and parent_t and parent_c and parent_b:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO v6_branches(branch_id, run_id, decision_ref, spec_json, status) VALUES(?,?,?,?,?)",
+                                ("mod_canonical_b1", rid2, b_dec["decision_ref"], json.dumps({"budget_limits": {"max_jobs": 64}}), "OPEN"),
+                            )
+                            conn.execute(
+                                """INSERT INTO v62_modules(
+                                       module_instance_id, run_id, scope, branch_id, module_id, module_version,
+                                       goal_version, round, focus, expected_delivery, status,
+                                       parent_task_id, parent_context_ref, open_key, request_sha256,
+                                       receipt_json, grant_json, budget_ref, budget_json, snapshot_json,
+                                       wake_json
+                                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                (
+                                    "mod_canon_99", rid2, "module:mod_canon_99", "mod_canonical_b1",
+                                    "focus_mod", "1", 1, 1, "test", "summary", "OPEN",
+                                    parent_t["task_id"], parent_c["context_ref"], "ok1", "0" * 64,
+                                    "{}", "{}", parent_b["budget_ref"], "{}", "{}",
+                                    "{}",
+                                ),
+                            )
+                            has_canon = True
+                    self.assertTrue(has_canon)
+                    st_mod_canon = workspace_steps.submit_step(
+                        conn, rid2, capability="meter-telemetry-ingest@3",
+                        inputs={"raw_telemetry": str(r2_raw)}, op_id="mod-canon-op-1",
+                        actor="mod-canon-worker", scope="module:mod_canon_99",
+                        root_dir=ws2.root_dir, wait=True, timeout_s=60.0,
+                    )
+                    self.assertEqual(st_mod_canon["branch_id"], "mod_canonical_b1")
+
+                    # (c) Even if a foreign op_id row lands between pre-check and transaction (simulated via
+                    #     inserting during `_normalize_step_inputs`), the transactional `again` recheck blocks blind replay!
+                    race_op = "blind-race-op-1"
+                    orig_norm = workspace_steps._normalize_step_inputs
+                    injected = {"done": False}
+                    def _inject_race(*a, **kw):
+                        res = orig_norm(*a, **kw)
+                        if not injected["done"]:
+                            injected["done"] = True
+                            # Seed a foreign actor's workspace_steps row under race_op before transaction opens.
+                            with store.transaction(conn):
+                                svc_r = ArtifactService(conn)
+                                act_r = svc_r.publish_bytes(
+                                    namespace=f"{rid2}/race", rel_path="race.json", kind="workspace_step",
+                                    media_type="application/json", data=b"{}", run_id=rid2, actor="lead-2", origin="HOST_PUT",
+                                )
+                                conn.execute(
+                                    """INSERT INTO workspace_steps(
+                                           run_id, op_id, request_sha, activity_ref, node_id, generation, created_at
+                                       ) VALUES(?,?,?,?,?,?,?)""",
+                                    (rid2, race_op, "0" * 64, act_r.artifact_ref, st2["node_id"], 1, clock.now_iso()),
+                                )
+                        return res
+                    r2_ref = st2["resolutions"][0]["artifact_ref"]
+                    with patch.object(workspace_steps, "_normalize_step_inputs", side_effect=_inject_race):
+                        with self.assertRaises(ScopeDenied) as race_err:
+                            workspace_steps.submit_step(
+                                conn, rid2, capability="meter-telemetry-ingest@3",
+                                inputs={"raw_telemetry": r2_ref}, op_id=race_op,
+                                actor="blind-racer", scope="module:blind_race",
+                                root_dir=ws2.root_dir, blind=True, blind_refs=[r2_ref],
+                            )
+                    self.assertEqual((race_err.exception.details or {}).get("reason"), "blind_isolation_violation")
 
                     # (d) record_edges rejects conflicting lineage ordinal fail-closed (P2-02)!
                     with self.assertRaises(SchemaInvalid):

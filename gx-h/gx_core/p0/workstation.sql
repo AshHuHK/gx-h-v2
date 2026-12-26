@@ -26,3 +26,9 @@ CREATE TABLE IF NOT EXISTS workspace_edges (
 
 CREATE INDEX IF NOT EXISTS idx_workspace_edges_src
     ON workspace_edges(src_run, src_ref);
+
+CREATE TABLE IF NOT EXISTS workspace_seat_ids (
+    seat_key TEXT PRIMARY KEY,
+    uid INTEGER NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+);

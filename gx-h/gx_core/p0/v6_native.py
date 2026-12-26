@@ -3050,6 +3050,7 @@ def _call(roots, p, original=None):
                 blind=blind,
                 blind_refs=blind_refs,
             )
+            ws.refresh_views()
         else:
             raw_op_id = args.get("op_id")
             det_op_id = (
@@ -3073,6 +3074,7 @@ def _call(roots, p, original=None):
                 wait=bool(args.get("wait", False)),
                 timeout_s=float(args.get("timeout_s", 3600.0)),
             )
+            ws.refresh_views()
         # Grant newly created/sealed artifact refs to this Root AND its task visible_refs_json
         # immediately so same-turn gx_stage_claim / gx_decide / gx_read_artifact work seamlessly!
         new_refs = []

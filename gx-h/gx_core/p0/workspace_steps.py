@@ -592,8 +592,19 @@ def submit_step(
         }
         req_sha = ids.sha256_of_obj(req_sig)
 
-        # Globally unique Run-scoped branch_id (`v6_branches.branch_id` is a DB-wide PRIMARY KEY!).
-        if isinstance(branch_id, str) and branch_id.strip():
+        # Globally unique Run-scoped (or canonical module-assigned!) branch_id (`v6_branches.branch_id` is DB-wide PK).
+        if isinstance(scope, str) and scope.startswith("module:") and not (isinstance(branch_id, str) and branch_id.strip()):
+            mod_id = scope.split(":", 1)[1]
+            mod_branch = None
+            if workspace_objects._table_exists(conn, "v62_modules"):
+                mrow = conn.execute(
+                    "SELECT branch_id FROM v62_modules WHERE run_id=? AND (scope=? OR module_instance_id=?) LIMIT 1",
+                    (run_id, scope, mod_id),
+                ).fetchone()
+                if mrow is not None and mrow["branch_id"]:
+                    mod_branch = str(mrow["branch_id"])
+            eff_branch = mod_branch or f"ws_{run_id}_mod_{mod_id}"
+        elif isinstance(branch_id, str) and branch_id.strip():
             raw_b = branch_id.strip()
             owner_row = conn.execute("SELECT run_id FROM v6_branches WHERE branch_id=?", (raw_b,)).fetchone()
             if owner_row is not None:
@@ -637,10 +648,18 @@ def submit_step(
             # Re-check idempotency inside transaction against concurrent callers.
             if has_ws_table:
                 again = conn.execute(
-                    "SELECT request_sha, node_id FROM workspace_steps WHERE run_id=? AND op_id=?",
+                    """SELECT s.request_sha, s.node_id, a.put_by
+                       FROM workspace_steps s
+                       JOIN artifacts a ON a.run_id=s.run_id AND a.artifact_ref=s.activity_ref
+                       WHERE s.run_id=? AND s.op_id=?""",
                     (run_id, eff_op_id),
                 ).fetchone()
                 if again is not None:
+                    if blind and again["put_by"] != actor:
+                        raise ScopeDenied(
+                            f"Blind seat cannot replay foreign workspace step op_id={eff_op_id!r}",
+                            details={"reason": "blind_isolation_violation", "op_id": eff_op_id},
+                        )
                     if again["request_sha"] != req_sha:
                         raise SchemaInvalid(
                             f"Conflicting workspace step replay for op_id={eff_op_id!r}",

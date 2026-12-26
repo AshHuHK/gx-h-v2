@@ -96,7 +96,6 @@ _DECLARED_TOP_FIELDS = frozenset({
     "statement", "scope", "criteria", "limitations", "rationale", "level", "evidence_refs", "hypothesis_refs",
     "hypothesis_ref", "previous_claim_ref", "prediction", "evidence_check", "chain_pairs",
     "before_topic_event", "snapshot_head_seq", "research_topic", "refresh_topics", "request_diagnostic_help",
-    "objects", "draft_ref", "include_operations",
     "calibration_scope", "calibration_parameters", "independent_repeat", "method_choices", "sub_budget",
     "consultation_kind", "claim",
 })
@@ -156,7 +155,7 @@ def _tool_declared_fields(tool):
         }
         spec = next((s for s in v6_native.tool_specs(roots.WORKER_TOOLS, brief) if s["name"] == tool), None)
         props = (spec["inputSchema"].get("properties") or {}) if spec else {}
-        fields = frozenset(props.keys())
+        fields = frozenset(props.keys()) | ({"include_operations"} if tool == "gx_task_context" else set())
     elif tool != "gx_decide_revision":
         from .. import contracts
         if tool in contracts.mcp_tools().get("native_goal_tools", {}).get("tools", {}):

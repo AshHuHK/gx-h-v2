@@ -42,36 +42,11 @@ OBJECTS_PARAM_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
-        "object_type": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128,
-            "description": "Filter by declared semantic object_type '<namespace>.<name>/<major>'.",
-        },
-        "producer_capability": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 160,
-            "description": "Filter by exact producing capability_id@version.",
-        },
-        "semantic_key": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 256,
-            "description": "Filter by trusted provenance-declared semantic key (canonical_object_key/entity_key/semantic_key).",
-        },
-        "cursor": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 1024,
-            "description": "Opaque next_cursor from a previous objects page (pins snapshot cursor and filters).",
-        },
-        "limit": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": MAX_LIMIT,
-            "description": f"Page size (1..{MAX_LIMIT}, default {DEFAULT_LIMIT}).",
-        },
+        "object_type": {"type": "string", "minLength": 1, "maxLength": 128},
+        "producer_capability": {"type": "string", "minLength": 1, "maxLength": 160},
+        "semantic_key": {"type": "string", "minLength": 1, "maxLength": 256},
+        "cursor": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT},
     },
 }
 

@@ -820,6 +820,15 @@ class Phase23ADiagnosticsAndClaimRecoveryTests(unittest.TestCase):
                 self.assertIsNone(diag_unknown["reason"])
                 self.assertTrue(diag_unknown.get("unlisted_reason"))
 
+                # 4) Context-only fields (objects, include_operations) stay isolated to gx_task_context (never leak to gx_decide_revision)
+                self.assertEqual(response_attribution.fold_public_field("objects", tool="gx_task_context"), "objects")
+                self.assertEqual(
+                    response_attribution.fold_public_field("include_operations", tool="gx_task_context"),
+                    "include_operations",
+                )
+                self.assertIsNone(response_attribution.fold_public_field("objects", tool="gx_decide_revision"))
+                self.assertIsNone(response_attribution.fold_public_field("draft_ref", tool="gx_decide_revision"))
+
 
 if __name__ == "__main__":
     unittest.main()

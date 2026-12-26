@@ -1420,23 +1420,37 @@ class TestStep12RecipeScopeUnification(unittest.TestCase):
                     "xf-valid",
                 )["artifact_ref"]
 
-                # Unchanged macro/module handoff gates on same-turn transform x_valid:
-                # (a) ad_hoc@1 BEFORE gx_read_artifact -> ScopeDenied(derived_delivery_required)
-                with self.assertRaises(ScopeDenied) as ah_err:
-                    s.call(
-                        lead_r,
-                        v62_native.OPEN,
-                        {
-                            "module_id": "ad_hoc", "module_version": "1", "round": 2,
-                            "focus": "Ad hoc without readback", "expected_delivery": "Report",
-                            "input_refs": [x_valid], "operation_key": "open-ah-noread",
-                            "capabilities": [], "method_choices": [],
-                            "tools": ["gx_read_artifact", "gx_submit_module_report"],
-                            "sub_budget": {"api_calls": 4, "tokens": 4000, "worker_tasks": 2},
-                        },
-                        "open-ah-noread",
-                    )
-                self.assertEqual(ah_err.exception.details.get("reason"), "derived_delivery_required")
+                # Phase 23B-1: same-turn unread derived handoff to ad_hoc@1 SUCCEEDS (marked full_body_confirmed=False,
+                # 0 read receipts), while formal citation (derived_handoff.immediate_refs) STILL rejects!
+                ah_opened = s.call(
+                    lead_r,
+                    v62_native.OPEN,
+                    {
+                        "module_id": "ad_hoc", "module_version": "1", "round": 2,
+                        "focus": "Ad hoc without readback", "expected_delivery": "Report",
+                        "input_refs": [x_valid], "operation_key": "open-ah-noread",
+                        "capabilities": [], "method_choices": [],
+                        "tools": ["gx_read_artifact", "gx_submit_module_report"],
+                        "sub_budget": {"api_calls": 4, "tokens": 4000, "worker_tasks": 2},
+                    },
+                    "open-ah-noread",
+                )
+                ah_snap = json.loads(
+                    s.conn.execute(
+                        "SELECT snapshot_json FROM v62_modules WHERE module_instance_id=?",
+                        (ah_opened["module_instance_id"],),
+                    ).fetchone()[0]
+                )
+                self.assertFalse(ah_snap["materials"][0].get("full_body_confirmed", True))
+                s.call(
+                    lead_r,
+                    v62_native.CANCEL,
+                    {"module_instance_id": ah_opened["module_instance_id"], "reason": "Cleanup", "operation_key": "cancel-ah-noread"},
+                    "cancel-ah-noread",
+                )
+                with self.assertRaises(ScopeDenied) as cite_err:
+                    derived_handoff.immediate_refs(s.conn, _identity_for(s, lead_r, "cite-check"), (x_valid,))
+                self.assertEqual(cite_err.exception.details.get("reason"), "derived_delivery_required")
                 # (b) consultation (non-ad_hoc@1 / consultation branch) with same-turn transform -> ScopeDenied (frozen visible_refs)
                 with self.assertRaises(ScopeDenied):
                     s.call(

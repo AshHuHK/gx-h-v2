@@ -213,19 +213,19 @@ class Step20Phase8Track8CMenuSchemaTests(unittest.TestCase):
         self.assertEqual(lead_c_bytes, 4660, f"Lead gx_stage_claim inputSchema must stay 4,660 B (340 B headroom), got {lead_c_bytes}")
         if arm == "A0":
             self.assertEqual(lead_q_bytes, 4929)
-            self.assertEqual(mod_q_bytes, 1762)
+            self.assertEqual(mod_q_bytes, 1977)
             self.assertNotIn("description", lead_q["inputSchema"]["properties"]["limit"])
             self.assertNotIn("description", mod_q["inputSchema"]["properties"]["limit"])
             self.assertEqual(lead_c["description"], CLAIM_BASE_DESC)
         elif arm == "A1":
             self.assertLessEqual(lead_q_bytes, 4974, f"Expected <=4,974 B (>=26 B headroom), got {lead_q_bytes}")
-            self.assertEqual(mod_q_bytes, 1807, f"Expected 1,807 B (3,193 B headroom), got {mod_q_bytes}")
+            self.assertEqual(mod_q_bytes, 2022, f"Expected 2,022 B (2,978 B headroom), got {mod_q_bytes}")
             self.assertEqual(lead_q["inputSchema"]["properties"]["limit"].get("description"), LIMIT_HINT)
             self.assertEqual(mod_q["inputSchema"]["properties"]["limit"].get("description"), LIMIT_HINT)
             self.assertEqual(lead_c["description"], CLAIM_BASE_DESC)
         elif arm == "A2":
             self.assertLessEqual(lead_q_bytes, 4974, f"Expected <=4,974 B (>=26 B headroom), got {lead_q_bytes}")
-            self.assertEqual(mod_q_bytes, 1807, f"Expected 1,807 B (3,193 B headroom), got {mod_q_bytes}")
+            self.assertEqual(mod_q_bytes, 2022, f"Expected 2,022 B (2,978 B headroom), got {mod_q_bytes}")
             self.assertEqual(lead_q["inputSchema"]["properties"]["limit"].get("description"), LIMIT_HINT)
             self.assertEqual(mod_q["inputSchema"]["properties"]["limit"].get("description"), LIMIT_HINT)
             self.assertEqual(lead_c["description"], CLAIM_BASE_DESC + CLAIM_A2_SUFFIX)

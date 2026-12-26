@@ -3644,7 +3644,9 @@ class Roots:
                                 self.conn, row, arguments["objects"], module_instance=inst,
                             )
                         include_ops, _force_full = self._parse_module_context_args(packet, arguments)
-                        out = v6_native.current_context(self.conn, row, include_operations=include_ops)
+                        out = v6_native.current_context(
+                            self.conn, row, include_operations=include_ops, expand_verified_jobs=_force_full,
+                        )
                         is_default_ctx = not arguments or set(arguments) <= {"full"}
                         if (
                             isinstance(out, dict)

@@ -12,6 +12,11 @@ def validate(ctx, capability, inputs, parameters, *, producers):
     social_intake(ctx.read_bytes(inputs[0]))
 
 
+def bind(ctx, capability, refs, parameters):
+    validate(ctx, capability, refs, parameters, producers={})
+    return {"source": refs[0]}, {}
+
+
 def register(ctx):
     ctx.capabilities.add_manifest("methods/social.json")
-    ctx.goal_methods.register(SOCIAL, validate=validate)
+    ctx.goal_methods.register(SOCIAL, validate=validate, bind=bind)

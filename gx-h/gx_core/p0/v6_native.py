@@ -1424,6 +1424,15 @@ def project_brief_for_delivery(conn, run_id, packet, *, tool_names=None, authori
                 can_read_artifacts=can_read,
             ),
         }
+    if (
+        v62_native.module_scope(out)
+        and "gx_task_context" in (tool_names or ())
+        and isinstance(out.get("verified_jobs"), list)
+        and out["verified_jobs"]
+    ):
+        compact_jobs = v62_native._compact_verified_jobs(out["verified_jobs"])
+        if len(ids.canonical_json(compact_jobs)) < len(ids.canonical_json(out["verified_jobs"])):
+            out = {**out, "verified_jobs": compact_jobs}
     return annotate_settlement_receipts_for_delivery(conn, run_id, out)
 
 
@@ -1448,7 +1457,7 @@ def _slim_module_budget_for_delivery(current):
     }
 
 
-def current_context(conn, row, *, topic_page=None, reader_id=None, include_operations=False):
+def current_context(conn, row, *, topic_page=None, reader_id=None, include_operations=False, expand_verified_jobs=False):
     packet = brief(row)
     scope = packet.get("scope", "run")
     is_topic_query = bool(topic_page)
@@ -1460,7 +1469,13 @@ def current_context(conn, row, *, topic_page=None, reader_id=None, include_opera
     expand_ops = has_folded_ops and not is_topic_query and (
         bool(include_operations) or not harness_policy.enabled(packet) or legacy_expand_hint
     )
-    if expand_ops:
+    has_folded_jobs = (
+        bool(expand_verified_jobs)
+        and not is_topic_query
+        and isinstance(packet.get("verified_jobs"), list)
+        and any(isinstance(j, dict) and j.get("outputs_folded") for j in packet["verified_jobs"])
+    )
+    if expand_ops or has_folded_jobs:
         ctx_row = conn.execute(
             """SELECT rc.snapshot_json FROM v6_decision_tasks dt
                JOIN research_contexts rc ON rc.context_ref = dt.context_ref AND rc.run_id = dt.run_id
@@ -1469,10 +1484,12 @@ def current_context(conn, row, *, topic_page=None, reader_id=None, include_opera
         ).fetchone()
         if ctx_row and ctx_row["snapshot_json"]:
             snap = json.loads(ctx_row["snapshot_json"])
-            if isinstance(snap, dict) and isinstance(snap.get("operations"), list):
+            if expand_ops and isinstance(snap, dict) and isinstance(snap.get("operations"), list):
                 packet = {**packet, "operations": snap["operations"]}
                 packet.pop("folded_read_operations", None)
                 packet.pop("folded_prior_operations", None)
+            if has_folded_jobs and isinstance(snap, dict) and isinstance(snap.get("verified_jobs"), list):
+                packet = {**packet, "verified_jobs": snap["verified_jobs"]}
     if v62_native.module_scope(packet):
         from . import pi_materials, v62_budget
         packet = pi_materials.specification_context(conn, row["run_id"], packet)

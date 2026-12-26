@@ -56,9 +56,6 @@ def _normalize_original_params(parameters):
     return {"record_key": record_key, "identifier": identifier}
 
 
-CANDIDATE_SET_OBJECT_TYPE = "literature.candidate_set/2"
-
-
 def _require_v5_output(ctx, ref, producers, name):
     if ref in producers:
         if producers[ref] not in PAGE_METHODS:
@@ -72,17 +69,6 @@ def _require_v5_output(ctx, ref, producers, name):
             if getattr(error, "code", None) != "SCHEMA_INVALID":
                 raise
     raise ValueError(f"Use the verified {name} from a successful {QUERY}/{PAGE} Job in this Run")
-
-
-def _require_portable_candidates(ctx, ref, producers):
-    """Accept any verified literature.candidate_set/2 output (same-run Job or sealed successor transfer)."""
-    if ref in producers:
-        if not ctx.producer_declares_output_type(producers[ref], CANDIDATE_SET_OBJECT_TYPE):
-            raise ValueError(
-                f"Bind candidates.json from a method declaring output object_type {CANDIDATE_SET_OBJECT_TYPE}"
-            )
-        return
-    ctx.verified_object(ref, CANDIDATE_SET_OBJECT_TYPE)
 
 
 def validate(ctx, method, inputs, parameters, *, producers):
@@ -104,7 +90,7 @@ def validate(ctx, method, inputs, parameters, *, producers):
         norm = _normalize_original_params(parameters)
         if len(inputs) == 1:
             ref = inputs[0]
-            _require_portable_candidates(ctx, ref, producers)
+            _require_v5_output(ctx, ref, producers, "candidates.json")
             if ref not in producers:
                 doc = ctx.read_json(ref)
                 us.resolve_original_target(

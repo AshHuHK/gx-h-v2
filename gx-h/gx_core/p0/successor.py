@@ -256,7 +256,12 @@ def _spec(conn, directory, parent, close, mid, text, options):
         if "acquisition" in item:
             acquisitions[str(len(files))] = item["acquisition"]
         files.append(material)
-        sources.append({"name": Path(material["path"]).name, "role": material["role"], "sha256": material["sha256"]})
+        sources.append({
+            "name": Path(material["path"]).name,
+            "role": material["role"],
+            "sha256": material["sha256"],
+            **({"object_type": material["object_type"]} if "object_type" in material else {}),
+        })
     decision = research_report.closing_decision(conn, rid, close)
     predecessor = {"parent_run_id": rid, "parent_decision_ref": close["decision_ref"],
                    "parent_goal_version": close["goal_version"], "closed_event": close["closed_event"],

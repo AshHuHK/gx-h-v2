@@ -505,19 +505,40 @@ class Phase20Batch20ADiscoveryAndCatalogTests(unittest.TestCase):
                     )
                 self.assertEqual(cap_cm.exception.details.get("reason"), "capability_exceeds_parent_grant")
 
-                # 1) Named module (investigation@1) BEFORE full-body read -> derived_delivery_required (identical to ad_hoc!)
+                # 1) Phase 23B-1: Named module (investigation@1) BEFORE full-body read SUCCEEDS with
+                # full_body_confirmed=False (parity with ad_hoc@1), while formal citation STILL rejects!
+                nr_opened = study.call(
+                    lead,
+                    v62_native.OPEN,
+                    {
+                        "module_id": "investigation", "module_version": "1", "round": 1,
+                        "focus": "Investigate derived deltas", "expected_delivery": "Report",
+                        "input_refs": [xf_ref, m1, m2], "operation_key": "open-inv-noread",
+                        "capabilities": [],
+                        "sub_budget": {"api_calls": 6, "tokens": 12000, "worker_tasks": 2},
+                    },
+                    "open-inv-noread",
+                )
+                nr_snap = json.loads(
+                    study.conn.execute(
+                        "SELECT snapshot_json FROM v62_modules WHERE module_instance_id=?",
+                        (nr_opened["module_instance_id"],),
+                    ).fetchone()[0]
+                )
+                xf_mat = next(m for m in nr_snap["materials"] if m["artifact_ref"] == xf_ref)
+                self.assertFalse(xf_mat.get("full_body_confirmed", True))
+                study.call(
+                    lead,
+                    v62_native.CANCEL,
+                    {"module_instance_id": nr_opened["module_instance_id"], "reason": "Cleanup", "operation_key": "cancel-inv-noread"},
+                    "cancel-inv-noread",
+                )
+                from gx_core.p0 import derived_handoff as _derived_handoff
                 with self.assertRaises(ScopeDenied) as nr_cm:
-                    study.call(
-                        lead,
-                        v62_native.OPEN,
-                        {
-                            "module_id": "investigation", "module_version": "1", "round": 1,
-                            "focus": "Investigate derived deltas", "expected_delivery": "Report",
-                            "input_refs": [xf_ref, m1, m2], "operation_key": "open-inv-noread",
-                            "capabilities": [],
-                            "sub_budget": {"api_calls": 6, "tokens": 12000, "worker_tasks": 2},
-                        },
-                        "open-inv-noread",
+                    _derived_handoff.immediate_refs(
+                        study.conn,
+                        {"run_id": study.run_id, "task_id": lead.task_id, "lease_id": lead.lease_id, "thread_id": lead.thread},
+                        (xf_ref,),
                     )
                 self.assertEqual(nr_cm.exception.details.get("reason"), "derived_delivery_required")
 

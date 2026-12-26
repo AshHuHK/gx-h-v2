@@ -38,8 +38,6 @@ from ..persistence import store
 from . import atomic_select, budget_pool, catalog_index, python_transform, v624_operations
 
 EVENT_MISSING = "v625.prerequisite.missing"
-EVENT_BLOCKED = "v625.prerequisite.blocked"
-MAX_MATERIAL_RETRIES = 2
 
 # Non-material internal artifact kinds excluded from visible-material listings and fingerprints
 _INTERNAL_KINDS = frozenset({
@@ -138,6 +136,7 @@ def _contract_profile(method: dict[str, Any], role: str) -> dict[str, Any]:
     if isinstance(formats, str):
         formats = [formats]
     declared = [parsed_content_type(m).get_content_type() for m in [role_info.get("media_type"), *formats] if isinstance(m, str)]
+    explicit_json_only = bool(declared) and all(_material_format(m) == "json" for m in declared)
     explicit_json_media = any(_material_format(m) == "json" for m in declared)
     declared_object_type = capability_contract.manifest_input_object_types(method).get(role)
     is_prediction_port = (
@@ -151,9 +150,10 @@ def _contract_profile(method: dict[str, Any], role: str) -> dict[str, Any]:
             "accepts": accepts or f"Input artifact satisfying role '{role}' ({declared_object_type}) for {method.get('capability_id')}@{method.get('version')}",
             "declared_object_type": declared_object_type,
             "declared_media_types": declared,
+            "explicit_json_only": explicit_json_only,
             "explicit_json_media": explicit_json_media,
             "expects_json": explicit_json_media,
-            "strict_json_only": explicit_json_media,
+            "strict_json_only": explicit_json_only,
             "expects_structure": False,
             "expects_sequence": False,
             "expects_literature": False,
@@ -203,9 +203,10 @@ def _contract_profile(method: dict[str, Any], role: str) -> dict[str, Any]:
         "accepts": accepts or f"Input artifact satisfying role '{role}' for {method.get('capability_id')}@{method.get('version')}",
         "declared_object_type": None,
         "declared_media_types": declared,
+        "explicit_json_only": explicit_json_only,
         "explicit_json_media": explicit_json_media,
         "expects_json": expects_json,
-        "strict_json_only": explicit_json_media,
+        "strict_json_only": explicit_json_only,
         "expects_structure": expects_structure,
         "expects_sequence": expects_sequence,
         "expects_literature": expects_literature,
@@ -266,29 +267,9 @@ def validate_port_contracts(
                     },
                 )
 
-        if profile.get("explicit_json_media"):
-            raw = assets.read_bytes(ref, expected_sha256=meta["sha256"])
-            parsed_doc = None
-            try:
-                parsed_doc = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                parsed_doc = None
-            if not isinstance(parsed_doc, (dict, list)):
-                raise SchemaInvalid(
-                    f"{capability} port {profile['input_port']} declares JSON media_type, "
-                    f"but {ref} ({filename}, {media or ext or 'non-JSON'}) is not valid JSON.",
-                    details={
-                        "reason": "input_contract_mismatch",
-                        "capability": capability,
-                        "role": role,
-                        "input_port": profile["input_port"],
-                        "input_index": idx,
-                        "artifact_ref": ref,
-                        "expected_contract": profile["accepts"],
-                    },
-                )
-        elif profile.get("declared_media_types"):
-            expected_formats = {_material_format(m) for m in profile["declared_media_types"]}
+        declared_media = profile.get("declared_media_types") or []
+        if declared_media:
+            expected_formats = {_material_format(m) for m in declared_media}
             actual_fmt = _material_format(media) if media else ""
             if (
                 actual_fmt
@@ -298,7 +279,7 @@ def validate_port_contracts(
             ):
                 raise SchemaInvalid(
                     f"{capability} port {profile['input_port']} declares media_type "
-                    f"{', '.join(profile['declared_media_types'])}, "
+                    f"{', '.join(declared_media)}, "
                     f"but {ref} ({filename}) has incompatible media_type {media!r}.",
                     details={
                         "reason": "input_contract_mismatch",
@@ -310,6 +291,31 @@ def validate_port_contracts(
                         "expected_contract": profile["accepts"],
                     },
                 )
+            # Parse JSON strictly only when JSON is the sole declared format OR the input itself selected JSON.
+            must_parse_json = bool(profile.get("explicit_json_only")) or (
+                "json" in expected_formats and (actual_fmt == "json" or (not actual_fmt and ext == ".json"))
+            )
+            if must_parse_json:
+                raw = assets.read_bytes(ref, expected_sha256=meta["sha256"])
+                parsed_doc = None
+                try:
+                    parsed_doc = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    parsed_doc = None
+                if not isinstance(parsed_doc, (dict, list)):
+                    raise SchemaInvalid(
+                        f"{capability} port {profile['input_port']} declares JSON media_type, "
+                        f"but {ref} ({filename}, {media or ext or 'non-JSON'}) is not valid JSON.",
+                        details={
+                            "reason": "input_contract_mismatch",
+                            "capability": capability,
+                            "role": role,
+                            "input_port": profile["input_port"],
+                            "input_index": idx,
+                            "artifact_ref": ref,
+                            "expected_contract": profile["accepts"],
+                        },
+                    )
 
 
 def detect_field_spelling_fix(
@@ -1141,7 +1147,6 @@ def enrich_and_record_miss(
                     "capability": cap,
                     "input_port": profile["input_port"],
                     "retries_used": 0,
-                    "max_retries": MAX_MATERIAL_RETRIES,
                     "blocked": False,
                     "receipt": receipt,
                 },
@@ -1196,41 +1201,21 @@ def enrich_and_record_miss(
     details = dict(error.details or {})
     details.update(
         {
-            "reason": "prerequisite_blocked" if blocked else "prerequisite_missing",
+            "reason": "prerequisite_missing",
             "field": f"ops[{idx}].inputs",
             "capability": cap,
             "node": node_ref,
             "prerequisite_receipt": display_receipt,
             "reused_receipt": reused,
             "retries_used": retries_used,
-            "max_retries": MAX_MATERIAL_RETRIES,
         }
     )
-    if blocked:
-        details["prerequisite_block"] = {
-            "blocked": True,
-            "reason": "prerequisite_blocked",
-            "run_id": run_id,
-            "auth_view_digest": auth_digest,
-            "logical_key": logical_key,
-            "context_fingerprint": fp,
-            "retries_used": retries_used,
-            "max_retries": MAX_MATERIAL_RETRIES,
-            "first_event_id": first_event_id,
-            "block_event_id": block_event_id,
-        }
-        msg = (
-            f"PrerequisiteBlock recorded for {node_ref} ({cap} {profile['input_port']}): "
-            f"still missing required input after {retries_used}/{MAX_MATERIAL_RETRIES} materially changed retries. "
-            "Use prerequisite_receipt.conversion_entries or an alternative_direct_route."
-        )
-    else:
-        msg = (
-            f"Missing prerequisite for {node_ref} ({cap} {profile['input_port']}): {error.message} "
-            "See prerequisite_receipt for available_materials and conversion_entries."
-        )
+    msg = (
+        f"Missing prerequisite for {node_ref} ({cap} {profile['input_port']}): {error.message} "
+        "See prerequisite_receipt for available_materials and conversion_entries."
+    )
     out = SchemaInvalid(msg, details=details)
-    out.retryable = not blocked
+    out.retryable = True
     out.suggested_recovery = (
         "Run a conversion entry in prerequisite_receipt.conversion_entries (e.g. gx_python_transform) or choose "
         "an alternative_direct_route, then submit the corrected decision."
@@ -1276,11 +1261,9 @@ def active_receipts(conn: sqlite3.Connection, run_id: str, *, scope: str | None 
         out.append(
             {
                 "logical_key": row["logical_key"],
-                "blocked": bool(row["blocked"]),
+                "blocked": False,
                 "retries_used": row["retry_count"],
-                "max_retries": MAX_MATERIAL_RETRIES,
                 "first_event_id": row["first_event_id"],
-                "block_event_id": row["block_event_id"],
                 "receipt": receipt,
             }
         )

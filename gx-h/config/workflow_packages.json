@@ -134,7 +134,7 @@
     },
     {
       "path": "org.gx.polymer-record-qc/1.1.0",
-      "sha256": "2f44e6480be6f903eb9da43893fe9a6559b127b9df282ca69771c94e6c6591a5"
+      "sha256": "5e88574940a09d4e53002f9a5b87d0aa83762b8860a3fbf660037c3144f2c824"
     },
     {
       "path": "org.gx.biophys-filter/1.0.0",
@@ -626,7 +626,7 @@
     },
     {
       "path": "org.gx.publication-discovery/1.4.0",
-      "sha256": "5c90cd2a8e7761c7d9d54c16664f7601f5b3098fefa3e896e660d07e078d29a4"
+      "sha256": "7d2c0d1fc0adef31991d4cb88fe22dda4cfedbfa7c1f694d3e53c147a8256d4c"
     },
     {
       "path": "org.gx.arxiv-sources/1.1.0",
@@ -634,11 +634,23 @@
     },
     {
       "path": "org.gx.scholarly-sources/1.1.0",
-      "sha256": "a9040feace24d5eb0025f39b9831579985631e3da07ed16e148a5235917c6913"
+      "sha256": "22df62deaf32750df095761551da11e66001ec6642e79d6cf003bb752be63322"
     },
     {
       "path": "org.gx.social-workflow-sources/1.1.0",
       "sha256": "6d15d9a04101b04d3728f8a986cc2a48c82b7c1c4d63b4c992ff314d54e1b89b"
+    },
+    {
+      "path": "org.gx.polymer-record-qc/1.2.0",
+      "sha256": "17c2e4f4ca1a6b15f6591dbf3e6f9a2efafcaffb48ff46c9b9aedc84cf501e03"
+    },
+    {
+      "path": "org.gx.publication-discovery/1.5.0",
+      "sha256": "145eca3a8aafe767a1b2110ea2a8894bb7ace2c40a26f3de47a9aa6717162fee"
+    },
+    {
+      "path": "org.gx.scholarly-sources/1.2.0",
+      "sha256": "9b33f2df664423e3bcf885d3fe5d484d60f95f1ef618542ab1eb2c70ff9a7079"
     }
   ],
   "archived_methods": {
@@ -1161,6 +1173,14 @@
         "literature-query@5",
         "literature-original@5",
         "literature-page@5"
+      ],
+      "org.gx.publication-discovery@1.5.0": [
+        "literature-query@6",
+        "literature-original@6",
+        "literature-page@6"
+      ],
+      "org.gx.scholarly-sources@1.2.0": [
+        "social-source-intake@3"
       ]
     },
     "public_databases": {
@@ -1253,6 +1273,9 @@
       ],
       "org.gx.archival-molecule-qc@1.1.0": [
         "archival-fab-coverage@2"
+      ],
+      "org.gx.polymer-record-qc@1.2.0": [
+        "deposited-polymer-record-qc@4"
       ]
     },
     "macrocycle_design": {
@@ -1755,7 +1778,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "d976d599b8919ca11577de8666074060aba8cedb3e34ee63655e8106e9478764",
-    "sha256": "bc495e1fd73117421f0e0c28473fa6d3730afaa76709317dcd9876814ca35113"
+    "invalidation_key": "5e3af530e9ea51b3dc31f5a3cb0430bccdebac2890817b987cf027e9cad3f2a4",
+    "sha256": "bce8249217325b7a9c7df102dc37f42b5362b8a4f80f918ab93f1d449882c531"
   }
 }

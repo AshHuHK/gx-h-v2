@@ -168,9 +168,9 @@ class DefaultPublicationReceipts(PublicationReceipts):
         options = {item["method"] for item in frozen["capability_options"]}
         scope = dict(enabled=set(), selectable=options, disabled=set(), is_banned=lambda _: False)
         resolved_head = version_routing.resolve_with_receipt("literature-original", scope)[0]
-        if resolved_head != "literature-original@5":
+        if resolved_head != "literature-original@6":
             raise AssertionError(f"Frozen ordinary site scope resolved publication reader to {resolved_head}")
-        # literature-original@5 intentionally sets disable_cross_node_reuse=true (fail-closed multi-source);
+        # literature-original@6/@5 intentionally sets disable_cross_node_reuse=true (fail-closed multi-source);
         # retain full physical-receipt reuse verification on the latest PMCID-reusing version (@4).
         cls.method = "literature-original@4"
 

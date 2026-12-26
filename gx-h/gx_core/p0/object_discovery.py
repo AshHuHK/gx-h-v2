@@ -227,23 +227,14 @@ def _authorized_ref_set(
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'").fetchone():
         retracted = set(v62_sources.retracted_source_refs(conn, run_id))
         authorized -= retracted
-        if retracted and authorized:
-            # Exclude derived transforms whose upstream parent chain contains a retracted source.
-            d_marks = ",".join("?" for _ in authorized)
-            derived_candidates = [
-                r[0]
-                for r in conn.execute(
-                    f"SELECT artifact_ref FROM artifacts WHERE run_id=? AND kind='derived_transform' AND artifact_ref IN ({d_marks})",
-                    (run_id, *sorted(authorized)),
-                ).fetchall()
-            ]
-            if derived_candidates:
-                from . import derived_handoff
-                for dref in derived_candidates:
-                    try:
-                        derived_handoff.require_origins(conn, run_id, [dref])
-                    except ScopeDenied:
-                        authorized.discard(dref)
+        if authorized:
+            # Per-instance lineage retraction check (covers same-run primary retractions,
+            # cross-Goal transferred INGEST retractions, and derived transforms with retracted
+            # ancestors without banning independent same-SHA copies or parentless computations).
+            eq = v62_sources.EvidenceQuery.current(conn, run_id, scope)
+            for ref in tuple(authorized):
+                if eq.source(ref).reason_code == "SOURCE_RETRACTED":
+                    authorized.discard(ref)
     return run_id, scope, authorized
 
 
@@ -535,12 +526,15 @@ def check_live_receipt(
     module_instance: dict[str, Any] | None = None,
     call_key: tuple[str, str, str] | None = None,
 ) -> None:
-    """Re-verify that every artifact_ref in a replayed/redelivered objects_page remains authorized & non-retracted."""
+    """Re-verify that every artifact_ref in a replayed/redelivered objects_page remains authorized,
+    non-retracted (including cross-Goal ancestry), and consistent with server-attested type records."""
     if not isinstance(answer, dict) or answer.get("context_view") != CONTEXT_VIEW:
         return
     if call_key is not None and _is_objects_discovery_call(conn, call_key) is False:
         return
-    _, _, authorized = _authorized_ref_set(conn, row, module_instance=module_instance)
+    run_id, _, authorized = _authorized_ref_set(conn, row, module_instance=module_instance)
+    listed_items = [item for item in (answer.get("items") or ()) if isinstance(item, dict)]
+    listed_refs: list[str] = []
     for item in answer.get("items") or ():
         ref = item.get("artifact_ref") if isinstance(item, dict) else None
         if not isinstance(ref, str) or ref not in authorized:
@@ -548,6 +542,36 @@ def check_live_receipt(
                 "A previously listed object is no longer authorized in this scope",
                 details={"reason": "artifact_not_authorized", "field": "objects"},
             )
+        listed_refs.append(ref)
+    if listed_refs:
+        raw_seq = answer.get("snapshot_event_cursor")
+        snap_seq = raw_seq if type(raw_seq) is int and raw_seq >= 0 else None
+        live_records = artifact_service.authorized_object_type_records(
+            conn, run_id, listed_refs, include_derived=True, as_of_seq=snap_seq,
+        )
+        for item in listed_items:
+            ref = item["artifact_ref"]
+            rec = live_records.get(ref)
+            if rec is None:
+                raise ScopeDenied(
+                    "A previously listed object failed live server attestation",
+                    details={"reason": "artifact_attestation_invalid", "field": "objects", "artifact_ref": ref},
+                )
+            if "derived" in item and bool(item["derived"]) != bool(rec["derived"]):
+                raise ScopeDenied(
+                    "A previously listed object's derived attestation changed",
+                    details={"reason": "artifact_attestation_invalid", "field": "objects", "artifact_ref": ref},
+                )
+            if "type_source" in item and item["type_source"] != rec["type_source"]:
+                raise ScopeDenied(
+                    "A previously listed object's type_source attestation changed",
+                    details={"reason": "artifact_attestation_invalid", "field": "objects", "artifact_ref": ref},
+                )
+            if item.get("object_type") != rec["object_type"]:
+                raise ScopeDenied(
+                    "A previously listed object's attested object_type changed",
+                    details={"reason": "artifact_attestation_invalid", "field": "objects", "artifact_ref": ref},
+                )
 
 
 __all__ = [

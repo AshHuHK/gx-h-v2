@@ -123,6 +123,25 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                     prerequisites.validate_port_contracts(conn, rid, "ts-check@1", typed_method, ["structure"], [wrong_ot_ref], {})
                 self.assertEqual(bad_ot.exception.details.get("reason"), "input_contract_mismatch")
 
+                # 2b) Multi-format media_type declaration (text/csv + application/json) accepts CSV & rejects non-declared media
+                multi_fmt_method = {
+                    "capability_id": "multi-fmt",
+                    "version": "1",
+                    "entry": {"argv_template": ["python3", "run.py", "--in", "{in.table}"]},
+                    "inputs": [{"role": "table", "required": True}],
+                    "parameters": [],
+                    "method_card": {},
+                    "input_roles": {"table": {"media_types": ["text/csv", "application/json"]}},
+                }
+                prerequisites.validate_port_contracts(conn, rid, "multi-fmt@1", multi_fmt_method, ["table"], [csv_ref], {})
+                prerequisites.validate_port_contracts(conn, rid, "multi-fmt@1", multi_fmt_method, ["table"], [typed_ts_ref], {})
+                bad_json_ref = assets.publish_bytes(
+                    namespace=rid, rel_path="inputs/bad.json", kind="operator_input",
+                    media_type="application/json", data=b"{not valid json", run_id=rid, actor="pi",
+                ).artifact_ref
+                with self.assertRaises(SchemaInvalid):
+                    prerequisites.validate_port_contracts(conn, rid, "multi-fmt@1", multi_fmt_method, ["table"], [bad_json_ref], {})
+
                 # 3) check_existing_block is a no-op (never locks on pre-existing blocked=1 rows)
                 self.assertIsNone(
                     prerequisites.check_existing_block(
@@ -264,6 +283,19 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                     )
                 self.assertIn(t_ref, authorized_object_type_records(db, rid, [t_ref], include_derived=True))
 
+                # 4b) Tampering artifacts.provenance_json object_type breaks live replay check_live_receipt fail-closed!
+                orig_prov = db.execute("SELECT provenance_json FROM artifacts WHERE artifact_ref=?", (u_ref,)).fetchone()[0]
+                with store.transaction(db):
+                    db.execute(
+                        "UPDATE artifacts SET provenance_json=? WHERE artifact_ref=?",
+                        (json.dumps({"object_type": "stats.spoofed/1"}), u_ref),
+                    )
+                with self.assertRaises(ScopeDenied) as replay_err:
+                    object_discovery.check_live_receipt(db, lead_row, all_page)
+                self.assertEqual(replay_err.exception.details.get("reason"), "artifact_attestation_invalid")
+                with store.transaction(db):
+                    db.execute("UPDATE artifacts SET provenance_json=? WHERE artifact_ref=?", (orig_prov, u_ref))
+
                 # 5) Indirect parent retraction removes derived transform from fresh query AND check_live_receipt replay!
                 assets = ArtifactService(db)
                 raw_src = assets.read_bytes(src)
@@ -309,7 +341,7 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
         ]
         compacted = v62_native._compact_verified_jobs(heavy_jobs)
         self.assertTrue(compacted[0]["outputs_folded"])
-        self.assertEqual(compacted[0]["outputs"], [{"output_name": "summary.json", "artifact_ref": "gxa_1", "kind": "file:json_report"}])
+        self.assertEqual(compacted[0]["outputs"], ["gxa_1"])
         self.assertLess(len(ids.canonical_json(compacted)), len(ids.canonical_json(heavy_jobs)) * 0.4)
 
         # Part B: real cross-module explicit handoff (shared vs isolated)
@@ -368,10 +400,12 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
         # B received ONLY A's explicitly selected cif_ref (NOT unselected txt_ref, NOT manual copy!)
         self.assertEqual(grant_b["input_refs"], [cif_ref])
 
-        # Verify real module gx_task_context delivery: default folds heavy verified_jobs[*].outputs,
-        # full=True restores full payload verbatim, and repeated default call emits delta unchanged.
+        # Verify real module gx_task_context delivery:
+        # 1) Initial brief projected via project_brief_for_delivery folds outputs to artifact_ref list
+        #    while snapshot keeps full proofs; matching baseline emits 46-byte unchanged on first default read;
+        #    full=True restores full payload verbatim from snapshot!
         actor_b = study.next_actor(mod_b["scope"])
-        b_root = conn.execute("SELECT brief FROM p0_roots WHERE thread_id=?", (actor_b.thread,)).fetchone()
+        b_root = conn.execute("SELECT task_id, brief FROM p0_roots WHERE thread_id=?", (actor_b.thread,)).fetchone()
         b_brief = v6_native.brief(b_root)
         b_brief["verified_jobs"] = heavy_jobs
         with store.transaction(conn):
@@ -381,7 +415,7 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
             )
         ctx_default = study.call(actor_b, "gx_task_context", {}, "b-ctx-default")
         self.assertTrue(ctx_default["verified_jobs"][0]["outputs_folded"])
-        self.assertNotIn("evidence_statistics", ctx_default["verified_jobs"][0]["outputs"][0])
+        self.assertEqual(ctx_default["verified_jobs"][0]["outputs"], ["gxa_1"])
         ctx_repeat = study.call(actor_b, "gx_task_context", {}, "b-ctx-repeat")
         self.assertEqual(ctx_repeat.get("context_mode"), "delta")
         self.assertEqual(ctx_repeat["verified_jobs"].get("unchanged"), True)
@@ -389,6 +423,12 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
         self.assertNotIn("outputs_folded", ctx_full["verified_jobs"][0])
         self.assertIn("evidence_statistics", ctx_full["verified_jobs"][0]["outputs"][0])
         self.assertLess(len(ids.canonical_json(ctx_default)), len(ids.canonical_json(ctx_full)))
+        # Also verify project_brief_for_delivery folds initial module briefs consistently
+        proj_brief = v6_native.project_brief_for_delivery(
+            conn, rid, b_brief, tool_names=["gx_task_context", "gx_read_artifact"],
+        )
+        self.assertTrue(proj_brief["verified_jobs"][0]["outputs_folded"])
+        self.assertEqual(proj_brief["verified_jobs"][0]["outputs"], ["gxa_1"])
 
         # Red-line Isolation Negative Control 1: isolated Module C citing shared A receives ZERO automatic refs!
         mod_c = study.call(
@@ -477,6 +517,69 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
         )
         self.assertEqual(grant_d["input_refs"], [])
 
+        # Prepare -> Retract -> Commit race negative control + summary alignment (Architect/Codex P1-2)
+        from gx_core.errors import StaleRevision
+        lead3_row = conn.execute("SELECT * FROM p0_roots WHERE thread_id=?", (lead3.thread,)).fetchone()
+        plan_race = v62_modules.prepare_open(
+            conn,
+            run_id=rid,
+            task_id=lead3_row["task_id"],
+            lease_id=lead3_row["lease_id"],
+            thread_id=lead3.thread,
+            turn_id=lead3.turn,
+            call_id="race-open-1",
+            payload={
+                "module_id": "ad_hoc",
+                "module_version": "1",
+                "focus": "Race check before retraction",
+                "expected_delivery": "Report",
+                "round": 3,
+                "input_refs": [],
+                "capabilities": [],
+                "sub_budget": {"api_calls": 4, "worker_tasks": 2},
+                "operation_key": "open-race-retract",
+                "predecessor_module_instance_id": mod_a["module_instance_id"],
+            },
+        )
+        self.assertEqual(plan_race.grant["input_refs"], [cif_ref])
+        self.assertEqual(plan_race.grant["predecessor_handoff"][0]["artifact_refs"], [cif_ref])
+        assets = ArtifactService(conn)
+        raw_cif = assets.read_bytes(cif_ref)
+        with store.transaction(conn):
+            sid_cif = v62_sources.persist_index(
+                conn, rid, cif_ref, assets.describe(cif_ref)["sha256"], "target.cif", "text",
+                len(raw_cif), {}, v62_sources.document_index(raw_cif, "text"),
+            )
+            store.transition(conn, machine="source", subject_id=sid_cif, to_state="RETRACTED", actor="observer")
+        # Stale plan prepared before retraction MUST fail closed at commit_open!
+        with self.assertRaises(StaleRevision):
+            v62_modules.commit_open(conn, plan_race)
+        # Fresh prepare after retraction excludes retracted ref from BOTH grant AND predecessor_handoff summary!
+        plan_after = v62_modules.prepare_open(
+            conn,
+            run_id=rid,
+            task_id=lead3_row["task_id"],
+            lease_id=lead3_row["lease_id"],
+            thread_id=lead3.thread,
+            turn_id=lead3.turn,
+            call_id="race-open-2",
+            payload={
+                "module_id": "ad_hoc",
+                "module_version": "1",
+                "focus": "Fresh check after retraction",
+                "expected_delivery": "Report",
+                "round": 3,
+                "input_refs": [],
+                "capabilities": [],
+                "sub_budget": {"api_calls": 4, "worker_tasks": 2},
+                "operation_key": "open-after-retract",
+                "predecessor_module_instance_id": mod_a["module_instance_id"],
+            },
+        )
+        self.assertEqual(plan_after.grant["input_refs"], [])
+        self.assertFalse(plan_after.grant.get("predecessor_handoff"))
+        self.assertNotIn(cif_ref, json.dumps(plan_after.grant))
+
     def test_04_catalog_consumes_produces_filter_and_pilot_hook_pruning_m5(self):
         """Items 7 & 8: gx_query_catalog consumes/produces exact match before pagination
         (zero new tools/tables), and pruned pilot hooks (polymer-record-qc, scholarly-sources)
@@ -495,7 +598,7 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
         )
         prod_refs = {item["reference"] for item in prod_lit["items"]}
         self.assertIn("arxiv-search@2", prod_refs)
-        self.assertIn("literature-query@5", prod_refs)
+        self.assertIn("literature-query@6", prod_refs)
         for item in prod_lit["items"]:
             self.assertIn("matching_output_slots", item)
             self.assertIn("execution_granted", item)
@@ -504,9 +607,40 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
             lead, "gx_query_catalog", {"kind": "method", "consumes": "literature.candidate_set/2"}, "cat-cons-lit",
         )
         cons_refs = {item["reference"] for item in cons_lit["items"]}
-        self.assertIn("literature-original@5", cons_refs)
-        orig_card = next(i for i in cons_lit["items"] if i["reference"] == "literature-original@5")
+        self.assertIn("literature-original@6", cons_refs)
+        orig_card = next(i for i in cons_lit["items"] if i["reference"] == "literature-original@6")
         self.assertEqual(orig_card["matching_input_slots"], ["candidates"])
+
+        # Reference + consumes mismatch fails cleanly; reference + matching consumes attaches slots
+        with self.assertRaises(SchemaInvalid) as ref_mis:
+            study.call(
+                lead, "gx_query_catalog",
+                {"kind": "method", "reference": "literature-original@6", "consumes": "meter.time_series/1"},
+                "cat-ref-mismatch",
+            )
+        self.assertEqual(ref_mis.exception.details.get("reason"), "filter_mismatch")
+        ref_ok = study.call(
+            lead, "gx_query_catalog",
+            {"kind": "method", "reference": "literature-original@6", "consumes": "literature.candidate_set/2"},
+            "cat-ref-match",
+        )
+        self.assertEqual(ref_ok["matching_input_slots"], ["candidates"])
+
+        # Taxonomy integrity regression (Codex P1-7 / Architect P1-1): deposited_structure_qc resolves @4 (not @1)!
+        tax_qc = study.call(
+            lead, "gx_query_catalog",
+            {"kind": "method", "taxonomy_task": "deposited_structure_qc", "limit": 20},
+            "cat-tax-qc",
+        )
+        qc_refs = [item["reference"] for item in tax_qc["items"]]
+        self.assertIn("deposited-polymer-record-qc@4", qc_refs)
+        poly4_card = study.call(
+            lead, "gx_query_catalog",
+            {"kind": "method", "reference": "deposited-polymer-record-qc@4"},
+            "cat-poly4-card",
+        )
+        self.assertTrue(poly4_card.get("taxonomy_paths"))
+        self.assertTrue(poly4_card.get("object_tags"))
 
         prod_meter = study.call(
             lead, "gx_query_catalog", {"kind": "method", "produces": "meter.time_series/1"}, "cat-prod-meter",
@@ -522,25 +656,41 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
             study.call(lead, "gx_query_catalog", {"kind": "method", "consumes": "not_valid_type"}, "cat-bad-ot")
         self.assertEqual(bad_q.exception.details.get("reason"), "invalid_object_type")
 
-        # 2) M5 Pilot hook pruning equivalence via plugin_loader.bootstrap + live bound study
+        # 2) M5 Pilot hook pruning on NEW immutable versions + cold-resume verification of original production pins!
+        from gx_core import config as gx_config
+        from gx_core.plugins.catalog import Pin
+        wp = json.loads((gx_config.CONFIG_DIR / "workflow_packages.json").read_text())
+        orig_pins = [
+            Pin(p["path"].split("/")[0], p["path"].split("/")[1], p["sha256"])
+            for p in wp["plugins"]
+            if p["path"] in (
+                "org.gx.polymer-record-qc/1.1.0",
+                "org.gx.publication-discovery/1.4.0",
+                "org.gx.scholarly-sources/1.1.0",
+            )
+        ]
+        self.assertEqual(len(orig_pins), 3)
+        cold_reg = plugin_loader.bootstrap(selected=orig_pins, frozen_closure=orig_pins)
+        self.assertFalse(cold_reg.failures)
+
         reg = plugin_loader.bootstrap(selected=[
-            ("org.gx.polymer-record-qc", "1.1.0"),
-            ("org.gx.scholarly-sources", "1.1.0"),
+            ("org.gx.polymer-record-qc", "1.2.0"),
+            ("org.gx.scholarly-sources", "1.2.0"),
         ])
         self.assertFalse(reg.failures)
-        poly_loaded = reg.get("org.gx.polymer-record-qc", "1.1.0")
-        social_loaded = reg.get("org.gx.scholarly-sources", "1.1.0")
-        # Both pass-through validate & bind net-deleted on polymer-record-qc!
-        self.assertNotIn("deposited-polymer-record-qc@3", poly_loaded.contributions.goal_methods)
-        # Pass-through bind deleted on social-source-intake@2; real validate preserved!
-        social_hook = social_loaded.contributions.goal_methods["social-source-intake@2"]
+        poly_loaded = reg.get("org.gx.polymer-record-qc", "1.2.0")
+        social_loaded = reg.get("org.gx.scholarly-sources", "1.2.0")
+        # Both pass-through validate & bind net-deleted on polymer-record-qc@1.2.0!
+        self.assertNotIn("deposited-polymer-record-qc@4", poly_loaded.contributions.goal_methods)
+        # Pass-through bind deleted on social-source-intake@3; real validate preserved!
+        social_hook = social_loaded.contributions.goal_methods["social-source-intake@3"]
         self.assertIsNone(social_hook.bind)
         self.assertIsNotNone(social_hook.validate)
 
         poly_cap = json.loads(poly_loaded.read_file("methods/polymer-records.json"))
         social_cap = json.loads(social_loaded.read_file("methods/social.json"))
 
-        # Run inside a real study that binds both capabilities so plugin_goal.method() resolves live!
+        # Run inside a real study that binds both new immutable capabilities so plugin_goal.method() resolves live!
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cif_path = root / "sample.cif"
@@ -561,38 +711,44 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                     ),
                     "run_budget": s35._BIG_BUDGET,
                     "workspace_budget": s35._WS_BUDGET,
-                    "capabilities": ["deposited-polymer-record-qc@3", "social-source-intake@2"],
+                    "capabilities": ["deposited-polymer-record-qc@4", "social-source-intake@3"],
                 },
             ) as s_m5:
                 cif_ref, bad_social_ref = s_m5.materials[0], s_m5.materials[1]
-                self.assertIsNone(plugin_goal.method(s_m5.conn, s_m5.run_id, "deposited-polymer-record-qc@3"))
-                live_social = plugin_goal.method(s_m5.conn, s_m5.run_id, "social-source-intake@2")
+                self.assertIsNone(plugin_goal.method(s_m5.conn, s_m5.run_id, "deposited-polymer-record-qc@4"))
+                live_social = plugin_goal.method(s_m5.conn, s_m5.run_id, "social-source-intake@3")
                 self.assertIsNotNone(live_social)
                 self.assertIsNone(live_social.bind)
                 self.assertIsNotNone(live_social.validate)
 
-                # deposited-polymer-record-qc@3 declarative contract binds 1 input & rejects 0 / 2 / unexpected params
+                # deposited-polymer-record-qc@4 declarative contract binds 1 input & rejects 0 / 2 / unexpected params / unknown role
                 bound_poly, _ = v6_jobs.bind_inputs(
-                    s_m5.conn, s_m5.run_id, "deposited-polymer-record-qc@3", poly_cap, [cif_ref], {}, writable=False,
+                    s_m5.conn, s_m5.run_id, "deposited-polymer-record-qc@4", poly_cap, [cif_ref], {}, writable=False,
                 )
                 self.assertEqual(bound_poly, {"structure": cif_ref})
                 with self.assertRaises(SchemaInvalid):
                     v6_jobs.bind_inputs(
-                        s_m5.conn, s_m5.run_id, "deposited-polymer-record-qc@3", poly_cap, [], {}, writable=False,
+                        s_m5.conn, s_m5.run_id, "deposited-polymer-record-qc@4", poly_cap, [], {}, writable=False,
                     )
                 with self.assertRaises(SchemaInvalid):
                     v6_jobs.bind_inputs(
-                        s_m5.conn, s_m5.run_id, "deposited-polymer-record-qc@3", poly_cap, [cif_ref, bad_social_ref], {}, writable=False,
+                        s_m5.conn, s_m5.run_id, "deposited-polymer-record-qc@4", poly_cap, [cif_ref, bad_social_ref], {}, writable=False,
                     )
                 with self.assertRaises(SchemaInvalid):
                     v6_jobs.bind_inputs(
-                        s_m5.conn, s_m5.run_id, "deposited-polymer-record-qc@3", poly_cap, [cif_ref], {"bogus": 1}, writable=False,
+                        s_m5.conn, s_m5.run_id, "deposited-polymer-record-qc@4", poly_cap, [cif_ref], {"bogus": 1}, writable=False,
                     )
+                with self.assertRaises(SchemaInvalid) as bad_role:
+                    v6_jobs.bind_inputs(
+                        s_m5.conn, s_m5.run_id, "deposited-polymer-record-qc@4", poly_cap, [cif_ref], {},
+                        writable=False, input_role_order=["other"],
+                    )
+                self.assertEqual(bad_role.exception.details.get("reason"), "unauthorized_slot_binding")
 
-                # social-source-intake@2 declarative bind_inputs invokes preserved provider.validate (rejects invalid params!)
+                # social-source-intake@3 declarative bind_inputs invokes preserved provider.validate (rejects invalid params!)
                 with self.assertRaises(SchemaInvalid):
                     v6_jobs.bind_inputs(
-                        s_m5.conn, s_m5.run_id, "social-source-intake@2", social_cap, [bad_social_ref], {"platform": "not_real"}, writable=False,
+                        s_m5.conn, s_m5.run_id, "social-source-intake@3", social_cap, [bad_social_ref], {"platform": "not_real"}, writable=False,
                     )
 
     def test_05_meter_closed_loop_second_consumer_and_single_source_local_rerun_m1_m4(self):
@@ -801,6 +957,149 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                 self.assertEqual(assets.describe(ts_ref)["sha256"], ts_sha)
                 self.assertNotEqual(bal1_doc["status"], bal2_doc["status"])
 
+                # Codex P1-5: verified_object MUST NOT widen MethodContext._refs to hidden producer inputs!
+                scoped_ctx = v6_method_context.MethodContext(s.conn, s.run_id, [ts_ref], visible_refs={ts_ref})
+                with self.assertRaises(ScopeDenied):
+                    scoped_ctx.read_bytes(raw_ref)
+                _, meta_vo = scoped_ctx.verified_object(ts_ref, "meter.time_series/1")
+                self.assertEqual(meta_vo["capability_version"], "meter-telemetry-ingest@3")
+                with self.assertRaises(ScopeDenied):
+                    scoped_ctx.read_bytes(raw_ref)
+
+                # Codex P1-3: manifest completion_sha256 tamper fails closed AND pre-SUCCEEDED cursor hides method_contract
+                ts_jid = assets.describe(ts_ref)["job_id"]
+                pub_seq = s.conn.execute(
+                    "SELECT MIN(event_id) FROM events WHERE run_id=? AND kind='artifact.published' AND subject_id=?",
+                    (s.run_id, ts_ref),
+                ).fetchone()[0]
+                succ_seq = s.conn.execute(
+                    "SELECT MIN(event_id) FROM events WHERE run_id=? AND subject_kind='job' AND subject_id=? "
+                    "AND kind='job.transition' AND new_state='SUCCEEDED'",
+                    (s.run_id, ts_jid),
+                ).fetchone()[0]
+                if pub_seq < succ_seq:
+                    pre_rec = authorized_object_type_records(s.conn, s.run_id, [ts_ref], include_derived=True, as_of_seq=pub_seq)
+                    self.assertNotEqual(pre_rec[ts_ref]["type_source"], "method_contract")
+                orig_csha = s.conn.execute(
+                    "SELECT completion_sha256 FROM p0_execution_manifests WHERE job_id=?", (ts_jid,)
+                ).fetchone()[0]
+                with store.transaction(s.conn):
+                    s.conn.execute(
+                        "UPDATE p0_execution_manifests SET completion_sha256=? WHERE job_id=?", ("0" * 64, ts_jid)
+                    )
+                tamp_rec = authorized_object_type_records(s.conn, s.run_id, [ts_ref], include_derived=True)
+                self.assertNotEqual(tamp_rec[ts_ref]["type_source"], "method_contract")
+                with store.transaction(s.conn):
+                    s.conn.execute(
+                        "UPDATE p0_execution_manifests SET completion_sha256=? WHERE job_id=?", (orig_csha, ts_jid)
+                    )
+
+                # Real cross-Goal Meter successor transfer + object discovery + cross-Goal parent retraction (Codex P1-1, P2-4)
+                from gx_core.p0 import conversation, conversation_delivery, v62_outputs
+                lead4 = s.next_actor("run")
+                s.call(
+                    lead4,
+                    v6_native.DECIDE,
+                    {
+                        "decision": {
+                            "rationale": "Close parent meter run cleanly",
+                            "evidence_refs": [ts_ref, spec_loose_ref],
+                            "ops": [{"op": "close_run", "summary": "Meter run closed.", "claim_refs": [], "unresolved": []}],
+                        }
+                    },
+                    "dec-close-meter",
+                )
+                s.advance()
+                rec_ts = next(o for o in v62_outputs.published_outputs(s.conn, s.run_id, ts_jid) if o["artifact_ref"] == ts_ref)
+                pin = {
+                    "artifact_ref": ts_ref, "job_id": ts_jid, "role": "telemetry_series",
+                    "sha256": ts_sha, "output_name": rec_ts["output_name"],
+                }
+                conversation.send(
+                    s.conn, s.run_id, "Inspect transferred meter series", "msg-meter-succ",
+                    successor={
+                        "parent_outputs": [pin],
+                        "parent_material_refs": [spec_loose_ref],
+                        "input_files": [
+                            {"path": str(spec_tight_path), "role": "new_spec", "object_type": "meter.spec/1"},
+                            {"path": str(spec_loose_path), "role": "dup_spec", "object_type": "meter.spec/1"},
+                        ],
+                    },
+                )
+                opts = json.loads(
+                    s.conn.execute("SELECT successor_json FROM p0_conversation_messages WHERE message_id='msg-meter-succ'").fetchone()[0]
+                )
+                child_rid = conversation_delivery.start_successor(
+                    s.conn, s.state, s.run_id, "msg-meter-succ", "Inspect transferred meter series", opts, native_owner=True,
+                )["run_id"]
+                child_inputs = json.loads(s.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (child_rid,)).fetchone()[0])
+                # Codex P2-4: local item in selected_materials preserves object_type!
+                sel_by_role = {m["role"]: m for m in child_inputs["inputs"]["p0_spec"]["predecessor"]["selected_materials"]}
+                self.assertEqual(sel_by_role["telemetry_series"]["object_type"], "meter.time_series/1")
+                self.assertEqual(sel_by_role["new_spec"]["object_type"], "meter.spec/1")
+                child_ts_ref = next(f["artifact_ref"] for f in child_inputs["files"] if f["role"] == "telemetry_series")
+                child_spec_xfer = next(f["artifact_ref"] for f in child_inputs["files"] if f["role"] == "meter_spec")
+                child_spec_dup = next(f["artifact_ref"] for f in child_inputs["files"] if f["role"] == "dup_spec")
+                self.assertNotEqual(child_spec_xfer, child_spec_dup)
+                self.assertEqual(assets.describe(child_spec_xfer)["sha256"], assets.describe(child_spec_dup)["sha256"])
+
+                # Claude §6.4 + Codex P1-1: Real child Goal object discovery + live replay + cross-Goal retraction
+                # keeps independent same-SHA copy while excluding retracted transferred original!
+                from gx_core.p0 import object_discovery, roots as p0_roots, v6_goal
+                v6_goal.ensure_task(s.conn, child_rid)
+                child_task_id = s.conn.execute(
+                    "SELECT task_id FROM v6_decision_tasks WHERE run_id=? AND scope='run' ORDER BY rowid DESC LIMIT 1",
+                    (child_rid,),
+                ).fetchone()[0]
+                child_roots = p0_roots.Roots(s.conn, run_id=child_rid, cwd=s.roots.cwd)
+                child_lead_row = dict(child_roots._claim(child_task_id))
+                child_ts_page = object_discovery.query_authorized_objects(
+                    s.conn, child_lead_row, {"object_type": "meter.time_series/1"},
+                )
+                self.assertEqual([o["artifact_ref"] for o in child_ts_page["items"]], [child_ts_ref])
+                child_spec_page = object_discovery.query_authorized_objects(
+                    s.conn, child_lead_row, {"object_type": "meter.spec/1"},
+                )
+                spec_refs_before = {o["artifact_ref"] for o in child_spec_page["items"]}
+                self.assertIn(child_spec_xfer, spec_refs_before)
+                self.assertIn(child_spec_dup, spec_refs_before)
+                object_discovery.check_live_receipt(s.conn, child_lead_row, child_spec_page)
+
+                child_ctx = v6_method_context.MethodContext(s.conn, child_rid, [child_ts_ref])
+                _, child_vo = child_ctx.verified_object(child_ts_ref, "meter.time_series/1")
+                self.assertEqual(child_vo["source_kind"], "transferred_output")
+
+                # Retract parent spec_loose_ref in parent run: child local retracted_source_refs stays empty,
+                # yet child object_discovery & check_live_receipt MUST drop child_spec_xfer while keeping child_spec_dup!
+                loose_bytes = assets.read_bytes(spec_loose_ref)
+                with store.transaction(s.conn):
+                    sid_loose = v62_sources.persist_index(
+                        s.conn, s.run_id, spec_loose_ref, assets.describe(spec_loose_ref)["sha256"], "spec_loose.json", "text",
+                        len(loose_bytes), {}, v62_sources.document_index(loose_bytes, "text"),
+                    )
+                    store.transition(s.conn, machine="source", subject_id=sid_loose, to_state="RETRACTED", actor="observer")
+                self.assertEqual(list(v62_sources.retracted_source_refs(s.conn, child_rid)), [])
+                with self.assertRaises(ScopeDenied):
+                    object_discovery.check_live_receipt(s.conn, child_lead_row, child_spec_page)
+                child_spec_after = object_discovery.query_authorized_objects(
+                    s.conn, child_lead_row, {"object_type": "meter.spec/1"},
+                )
+                spec_refs_after = {o["artifact_ref"] for o in child_spec_after["items"]}
+                self.assertNotIn(child_spec_xfer, spec_refs_after)
+                self.assertIn(child_spec_dup, spec_refs_after)  # Independent same-SHA copy preserved!
+
+                # Cross-Goal retraction (Codex P1-1): retracting parent raw_ref MUST reject child verified_object!
+                raw_bytes = assets.read_bytes(raw_ref)
+                with store.transaction(s.conn):
+                    sid_raw = v62_sources.persist_index(
+                        s.conn, s.run_id, raw_ref, assets.describe(raw_ref)["sha256"], "raw.json", "text",
+                        len(raw_bytes), {}, v62_sources.document_index(raw_bytes, "text"),
+                    )
+                    store.transition(s.conn, machine="source", subject_id=sid_raw, to_state="RETRACTED", actor="observer")
+                with self.assertRaises(ScopeDenied) as xret:
+                    child_ctx.verified_object(child_ts_ref, "meter.time_series/1")
+                self.assertEqual(xret.exception.details.get("reason"), "source_retracted")
+
     def test_06_literature_cross_plugin_arxiv_to_original_and_successor_cross_goal_adoption_m1_m3(self):
         """Items 2 & 4 (M1 + M3): arxiv-search@2 -> literature-original@5 cross-plugin handoff
         works without producer whitelist; duplicate record_key & spoofed/unverified candidates
@@ -827,7 +1126,7 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                     ),
                     "run_budget": s35._BIG_BUDGET,
                     "workspace_budget": s35._WS_BUDGET,
-                    "capabilities": ["arxiv-search@2", "literature-original@5", "meter-telemetry-ingest@3"],
+                    "capabilities": ["arxiv-search@2", "literature-original@6", "meter-telemetry-ingest@3"],
                 },
             ) as s1:
                 conn, rid1 = s1.conn, s1.run_id
@@ -930,25 +1229,51 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                     "type_source": "method_contract",
                 })
 
-                pub_prov = plugin_goal.method(conn, rid1, "literature-original@5")
+                pub_prov = plugin_goal.method(conn, rid1, "literature-original@6")
                 self.assertIsNotNone(pub_prov)
 
                 # 1) Planning-time cross-plugin check: arxiv-search@2 ACCEPTED, unrelated meter-telemetry-ingest@3 REJECTED!
                 ctx_plan = v6_method_context.MethodContext(conn, rid1, ["node_arxiv"])
                 pub_prov.validate(
-                    ctx_plan, "literature-original@5", ["node_arxiv"],
+                    ctx_plan, "literature-original@6", ["node_arxiv"],
                     {"record_key": "arxiv:2401.12345v2"}, producers={"node_arxiv": "arxiv-search@2"},
                 )
                 with self.assertRaises(ValueError):
                     pub_prov.validate(
-                        ctx_plan, "literature-original@5", ["node_meter"],
+                        ctx_plan, "literature-original@6", ["node_meter"],
                         {"record_key": "arxiv:2401.12345v2"}, producers={"node_meter": "meter-telemetry-ingest@3"},
                     )
 
-                # 2) Completed-job cross-plugin bind: arxiv-search@2 candidates.json ACCEPTED by literature-original@5!
+                # 1b) Codex P1-6: named output slot validation at plan time rejects wrong output slot (search-snapshot.json)!
+                v6_jobs.validate_node(
+                    conn, rid1,
+                    {
+                        "capability": "literature-original@6",
+                        "inputs": ["node_arxiv"],
+                        "depends_on": ["node_arxiv"],
+                        "input_ports": [{"index": 0, "output": "candidates.json"}],
+                        "parameters": {"record_key": "arxiv:2401.12345v2"},
+                    },
+                    node_ids=[("node_arxiv", "arxiv-search@2")],
+                )
+                with self.assertRaises(SchemaInvalid) as bad_slot:
+                    v6_jobs.validate_node(
+                        conn, rid1,
+                        {
+                            "capability": "literature-original@6",
+                            "inputs": ["node_arxiv"],
+                            "depends_on": ["node_arxiv"],
+                            "input_ports": [{"index": 0, "output": "search-snapshot.json"}],
+                            "parameters": {"record_key": "arxiv:2401.12345v2"},
+                        },
+                        node_ids=[("node_arxiv", "arxiv-search@2")],
+                    )
+                self.assertEqual(bad_slot.exception.details.get("reason"), "input_contract_mismatch")
+
+                # 2) Completed-job cross-plugin bind: arxiv-search@2 candidates.json ACCEPTED by literature-original@6!
                 ctx_run1 = v6_method_context.MethodContext(conn, rid1, [cand_art.artifact_ref])
                 bound_orig, norm_params = pub_prov.bind(
-                    ctx_run1, "literature-original@5", [cand_art.artifact_ref], {"record_key": "arxiv:2401.12345v2"},
+                    ctx_run1, "literature-original@6", [cand_art.artifact_ref], {"record_key": "arxiv:2401.12345v2"},
                 )
                 self.assertEqual(bound_orig, {"candidates": cand_art.artifact_ref})
                 self.assertEqual(norm_params["record_key"], "arxiv:2401.12345v2")
@@ -963,18 +1288,19 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                 ctx_spoof = v6_method_context.MethodContext(conn, rid1, [spoof.artifact_ref])
                 with self.assertRaises(SchemaInvalid):
                     pub_prov.validate(
-                        ctx_spoof, "literature-original@5", [spoof.artifact_ref],
+                        ctx_spoof, "literature-original@6", [spoof.artifact_ref],
                         {"record_key": "arxiv:2401.12345v2"}, producers={},
                     )
 
                 # 4) Duplicate record_key REJECTED (order-independent) + candidate swap flips resolved target!
-                pub_methods_dir = str(
+                import importlib.util
+                pub_us_path = (
                     Path(__file__).resolve().parents[1]
-                    / "plugins" / "installed" / "org.gx.publication-discovery" / "1.4.0" / "methods"
+                    / "plugins" / "installed" / "org.gx.publication-discovery" / "1.5.0" / "methods" / "unified_scholarly.py"
                 )
-                if pub_methods_dir not in sys.path:
-                    sys.path.insert(0, pub_methods_dir)
-                us = import_module("unified_scholarly")
+                us_spec = importlib.util.spec_from_file_location("unified_scholarly_150_step42", pub_us_path)
+                us = importlib.util.module_from_spec(us_spec)
+                us_spec.loader.exec_module(us)
                 with self.assertRaisesRegex(ValueError, "multiple entries"):
                     us.resolve_original_target(candidates_doc=dup_cand_doc, record_key="arxiv:2401.12345v2")
                 target_a = us.resolve_original_target(candidates_doc=cand_doc, record_key="arxiv:2401.12345v2")
@@ -1049,7 +1375,7 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                     )
                 ctx_run2 = v6_method_context.MethodContext(conn, rid2, [t_art.artifact_ref])
                 bound_r2, _ = pub_prov.bind(
-                    ctx_run2, "literature-original@5", [t_art.artifact_ref], {"record_key": "arxiv:2401.12345v2"},
+                    ctx_run2, "literature-original@6", [t_art.artifact_ref], {"record_key": "arxiv:2401.12345v2"},
                 )
                 self.assertEqual(bound_r2, {"candidates": t_art.artifact_ref})
 
@@ -1063,7 +1389,7 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                     conn.execute("UPDATE runs SET inputs_json=? WHERE run_id=?", (ids.canonical_json(inputs_amb), rid2))
                 with self.assertRaises(SchemaInvalid) as amb_err:
                     pub_prov.validate(
-                        ctx_run2, "literature-original@5", [t_art.artifact_ref],
+                        ctx_run2, "literature-original@6", [t_art.artifact_ref],
                         {"record_key": "arxiv:2401.12345v2"}, producers={},
                     )
                 self.assertEqual(amb_err.exception.details.get("reason"), "ambiguous_transfer")

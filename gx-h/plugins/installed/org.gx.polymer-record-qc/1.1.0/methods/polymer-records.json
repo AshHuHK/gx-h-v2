@@ -31,7 +31,6 @@
         "mode": "deterministic"
       },
       "gx.method_contract/1": {
-        "parameter_specs": {},
         "runtime_dependencies": {
           "requirements": {
             "biopython": ">=1.78",

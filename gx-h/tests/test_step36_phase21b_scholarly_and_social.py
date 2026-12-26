@@ -318,9 +318,9 @@ class Phase21BScholarlyAndSocialTests(unittest.TestCase):
                     item["reference"]
                     for item in s.call(lead, "gx_query_catalog", {"kind": "all", "query": "literature", "limit": 20}, "q-lit").get("items", ())
                 }
-                self.assertIn("literature-query@5", opts)
-                self.assertIn("literature-page@5", opts)
-                self.assertIn("literature-original@5", opts)
+                self.assertIn("literature-query@6", opts)
+                self.assertIn("literature-page@6", opts)
+                self.assertIn("literature-original@6", opts)
 
                 # Execute real social-source-intake@2 Job inside GX runtime & verify anti-laundering!
                 dec = s.call(lead, "gx_decide_revision", {
@@ -474,11 +474,11 @@ class Phase21BScholarlyAndSocialTests(unittest.TestCase):
 
                 # 2) Alias recall across Nature, bioRxiv, arXiv, 预印本, 微信公众号, 小红书
                 for idx, (q, expected_ref) in enumerate((
-                    ("Nature", "literature-query@5"),
-                    ("bioRxiv", "literature-query@5"),
-                    ("arXiv", "literature-query@5"),
-                    ("预印本", "literature-query@5"),
-                    ("微信公众号", "social-source-intake@2"),
+                    ("Nature", "literature-query@6"),
+                    ("bioRxiv", "literature-query@6"),
+                    ("arXiv", "literature-query@6"),
+                    ("预印本", "literature-query@6"),
+                    ("微信公众号", "social-source-intake@3"),
                     ("小红书", "social-workflow-search@2"),
                 )):
                     res = s.call(lead, "gx_query_catalog", {"kind": "all", "query": q, "limit": 10}, f"q-alias-{idx}")

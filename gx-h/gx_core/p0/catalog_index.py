@@ -1679,11 +1679,10 @@ def _matching_object_type_slots(
     consumes_ot: str | None = None,
     produces_ot: str | None = None,
 ) -> tuple[bool, list[str], list[str], dict[str, str]]:
-    """Exact major-version object_type match across fixed/grouped input slots and declared output slots."""
+    """Exact major-version object_type match across declared fixed input slots and output slots."""
     from ..capabilities import contract as capability_contract
 
     in_types = row.get("input_object_types") or {}
-    grouped_ot = row.get("grouped_item_object_type")
     out_types: dict[str, str] = {}
     spec = row.get("_spec")
     if isinstance(spec, dict):
@@ -1700,8 +1699,6 @@ def _matching_object_type_slots(
             for role, ot in in_types.items():
                 if isinstance(ot, str) and capability_contract.object_types_compatible(ot, consumes_ot):
                     matched_in.append(str(role))
-        if isinstance(grouped_ot, str) and capability_contract.object_types_compatible(grouped_ot, consumes_ot):
-            matched_in.append("(grouped)")
         if not matched_in:
             return False, [], [], out_types
 
@@ -2391,6 +2388,23 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 "digest": r["digest"], **({"proposal_ref": r["proposal_ref"]} if r.get("proposal_ref") else {})}
                 for r in matches]})
         row = matches[0]
+        ref_matched_in: list[str] = []
+        ref_matched_out: list[str] = []
+        ref_out_types: dict[str, str] = {}
+        if consumes_ot is not None or produces_ot is not None:
+            ot_ok, ref_matched_in, ref_matched_out, ref_out_types = _matching_object_type_slots(
+                row, consumes_ot=consumes_ot, produces_ot=produces_ot,
+            )
+            if not ot_ok:
+                raise SchemaInvalid(
+                    f"Catalogue reference {reference!r} does not satisfy the requested object_type filter",
+                    details={
+                        "reason": "filter_mismatch",
+                        "reference": reference,
+                        **({"consumes": consumes_ot} if consumes_ot is not None else {}),
+                        **({"produces": produces_ot} if produces_ot is not None else {}),
+                    },
+                )
         if "slice_steps" in args:
             if row["kind"] != "recipe" or row.get("status") == "reference_only":
                 raise SchemaInvalid("slice_steps requires an exact authorized recipe with a saved or recovered definition")
@@ -2576,6 +2590,9 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 **({"hybrid_workflow_view": hybrid_view} if hybrid_view is not None else {}),
                 **({"rsi_hints": rsi_hints} if rsi_hints else {}),
                 **({"domain_pack_signatures": pack_sigs} if pack_sigs else {}),
+                **({"matching_input_slots": ref_matched_in} if consumes_ot is not None else {}),
+                **({"matching_output_slots": ref_matched_out} if produces_ot is not None else {}),
+                **({"output_object_types": ref_out_types} if ref_out_types and (consumes_ot is not None or produces_ot is not None) else {}),
                 **({"execution_health": observations.get(row["reference"], {"status": "unobserved"})}
                    if row["kind"] == "method" and scope == "run" and row["execution_granted"] else {})}
 

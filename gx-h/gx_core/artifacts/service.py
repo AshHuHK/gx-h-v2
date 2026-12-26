@@ -1795,29 +1795,42 @@ def _verified_job_contract_object_type(
     sha256: str,
     provenance_ot: str,
     manifest_cache: dict[str, tuple[dict[str, Any] | None, dict[str, str]]],
+    *,
+    as_of_seq: int | None = None,
 ) -> bool:
-    """Return True iff the sealed SUCCEEDED job manifest declared `provenance_ot` on this output slot."""
+    """Return True iff the sealed SUCCEEDED job manifest (verified via manifest.read_manifest and
+    respecting `as_of_seq` when supplied) declared `provenance_ot` on this output slot."""
     from ..capabilities import contract as capability_contract, registry as cap_registry
+    from ..p0 import manifest as p0_manifest
 
     if job_id not in manifest_cache:
         m_row = None
         out_types: dict[str, str] = {}
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_execution_manifests'").fetchone():
-            row = conn.execute(
-                "SELECT admission_json, completion_json FROM p0_execution_manifests WHERE job_id=?",
-                (job_id,),
-            ).fetchone()
-            if row and row["admission_json"] and row["completion_json"]:
-                try:
-                    adm = json.loads(row["admission_json"])
-                    comp = json.loads(row["completion_json"])
-                except Exception:
-                    adm, comp = None, None
+            try:
+                sealed_rec = p0_manifest.read_manifest(conn, job_id, missing_ok=True)
+            except Exception:
+                sealed_rec = None
+            if sealed_rec and isinstance(sealed_rec.get("admission"), dict) and isinstance(sealed_rec.get("completion"), dict):
+                adm = sealed_rec["admission"]
+                comp = sealed_rec["completion"]
+                succeeded_by_cursor = True
+                if as_of_seq is not None:
+                    succeeded_by_cursor = (
+                        conn.execute(
+                            """SELECT 1 FROM events
+                               WHERE run_id=? AND subject_kind='job' AND subject_id=?
+                                 AND kind='job.transition' AND new_state='SUCCEEDED'
+                                 AND event_id<=?
+                               LIMIT 1""",
+                            (run_id, job_id, int(as_of_seq)),
+                        ).fetchone()
+                        is not None
+                    )
                 if (
-                    isinstance(adm, dict)
-                    and isinstance(comp, dict)
-                    and adm.get("run_id") == run_id
+                    adm.get("run_id") == run_id
                     and comp.get("status") == "SUCCEEDED"
+                    and succeeded_by_cursor
                 ):
                     m_row = {"admission": adm, "completion": comp}
                     cap = adm.get("capability") or {}
@@ -1862,13 +1875,14 @@ def authorized_object_type_records(
 
     Unforgeable server-side invariants:
     - Derived transforms (`a.kind == 'derived_transform'` or `p0_derived_transforms` row) are cross-checked
-      against `p0_derived_transforms.artifact_sha256` and the `v625.transform.completed` event (`sha256`
-      and `object_type`); any conflict omits the ref fail-closed.
+      against `p0_derived_transforms.artifact_sha256` and ALL `v625.transform.completed` events (`transform_id`,
+      `sha256`, and `object_type`); any missing/conflicting row or event omits the ref fail-closed.
     - Verified derived transforms carry `derived=True` and `type_source='self_declared'` (when valid
       `object_type` is present) or `type_source='undeclared'` (when untyped, `object_type=None`).
-    - Non-derived artifacts require a valid `OBJECT_TYPE_RE` `object_type` in `provenance_json` and carry
-      `derived=False`, with `type_source='method_contract'` strictly when verified against a sealed
-      `SUCCEEDED` job manifest output slot, or `type_source='declared'` otherwise.
+    - Non-derived artifacts require `published=1` and a valid `OBJECT_TYPE_RE` `object_type` in `provenance_json`
+      and carry `derived=False`, with `type_source='method_contract'` strictly when verified via
+      `manifest.read_manifest` against a sealed `SUCCEEDED` job output slot (settled by `as_of_seq` when given),
+      or `type_source='declared'` otherwise.
     """
     uniq = list(dict.fromkeys(r for r in refs if isinstance(r, str) and r))
     if not uniq:
@@ -1881,7 +1895,7 @@ def authorized_object_type_records(
         is not None
     )
     if has_derived_table:
-        rows = conn.execute(
+        raw_rows = conn.execute(
             f"""SELECT a.artifact_ref, a.kind, a.origin, a.job_id, a.sha256, a.published,
                        json_extract(a.provenance_json, '$.object_type') AS ot,
                        t.transform_id AS dt_id, t.artifact_sha256 AS dt_sha
@@ -1892,7 +1906,7 @@ def authorized_object_type_records(
             (run_id, *uniq),
         ).fetchall()
     else:
-        rows = conn.execute(
+        raw_rows = conn.execute(
             f"""SELECT a.artifact_ref, a.kind, a.origin, a.job_id, a.sha256, a.published,
                        json_extract(a.provenance_json, '$.object_type') AS ot,
                        NULL AS dt_id, NULL AS dt_sha
@@ -1901,10 +1915,22 @@ def authorized_object_type_records(
             (run_id, *uniq),
         ).fetchall()
 
+    # Collapse rows by artifact_ref and reject fail-closed if multiple transform rows disagree.
+    by_ref: dict[str, sqlite3.Row] = {}
+    conflicted_refs: set[str] = set()
+    for r in raw_rows:
+        ref = r["artifact_ref"]
+        prev = by_ref.get(ref)
+        if prev is None:
+            by_ref[ref] = r
+        else:
+            if (prev["dt_id"], prev["dt_sha"]) != (r["dt_id"], r["dt_sha"]):
+                conflicted_refs.add(ref)
+
     derived_refs = [
-        r["artifact_ref"]
-        for r in rows
-        if r["kind"] == "derived_transform" or r["dt_id"] is not None
+        ref
+        for ref, r in by_ref.items()
+        if ref not in conflicted_refs and (r["kind"] == "derived_transform" or r["dt_id"] is not None)
     ]
     completed_events: dict[str, dict[str, Any]] = {}
     if include_derived and derived_refs:
@@ -1921,20 +1947,34 @@ def authorized_object_type_records(
                 ORDER BY event_id ASC""",
             ev_params,
         ).fetchall():
-            if ev["subject_id"] not in completed_events:
-                try:
-                    payload = json.loads(ev["payload_json"] or "{}")
-                except Exception:
-                    payload = None
-                if isinstance(payload, dict):
-                    completed_events[ev["subject_id"]] = payload
+            sid = ev["subject_id"]
+            if sid in conflicted_refs:
+                continue
+            try:
+                payload = json.loads(ev["payload_json"] or "{}")
+            except Exception:
+                payload = None
+            if not isinstance(payload, dict):
+                conflicted_refs.add(sid)
+                completed_events.pop(sid, None)
+                continue
+            prev_ev = completed_events.get(sid)
+            if prev_ev is None:
+                completed_events[sid] = payload
+            else:
+                if (
+                    prev_ev.get("transform_id") != payload.get("transform_id")
+                    or prev_ev.get("sha256") != payload.get("sha256")
+                    or prev_ev.get("object_type") != payload.get("object_type")
+                ):
+                    conflicted_refs.add(sid)
+                    completed_events.pop(sid, None)
 
     out: dict[str, dict[str, Any]] = {}
     manifest_cache: dict[str, tuple[dict[str, Any] | None, dict[str, str]]] = {}
-    for r in rows:
-        if not r["published"]:
+    for ref, r in by_ref.items():
+        if ref in conflicted_refs or not r["published"]:
             continue
-        ref = r["artifact_ref"]
         raw_ot = r["ot"]
         valid_ot = (
             raw_ot
@@ -1970,7 +2010,7 @@ def authorized_object_type_records(
         type_source = "declared"
         if r["origin"] == "JOB_OUTPUT" and r["job_id"]:
             if _verified_job_contract_object_type(
-                conn, run_id, r["job_id"], ref, r["sha256"], valid_ot, manifest_cache,
+                conn, run_id, r["job_id"], ref, r["sha256"], valid_ot, manifest_cache, as_of_seq=as_of_seq,
             ):
                 type_source = "method_contract"
         out[ref] = {

@@ -403,6 +403,46 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
                 "available_file_outputs": [{k: out[k] for k in ("name", "kind", "media_type") if k in out}
                                            for out in available],
                 "correction": "Bind a declared file output by its exact name."})
+        # Check selected named output's declared object_type against the consumer's input slot contract at plan time.
+        consumer_role = None
+        spec_edges = spec.get("input_edges")
+        if isinstance(spec_edges, list) and index < len(spec_edges) and isinstance(spec_edges[index], dict):
+            consumer_role = spec_edges[index].get("role")
+        elif isinstance(spec.get("input_role_order"), list) and index < len(spec["input_role_order"]):
+            consumer_role = spec["input_role_order"][index]
+        else:
+            try:
+                pos_roles = _roles(method, len(spec["inputs"]), spec.get("input_role_order"))
+                if index < len(pos_roles):
+                    consumer_role = pos_roles[index]
+            except Exception:
+                consumer_role = None
+        if isinstance(consumer_role, str):
+            consumer_ot = capability_contract.manifest_input_object_types(method).get(consumer_role)
+            if consumer_ot:
+                producer_out_ots = capability_contract.manifest_output_object_types(declaration)
+                producer_slot_ot = producer_out_ots.get(name)
+                if producer_slot_ot is None and name.endswith(".json"):
+                    producer_slot_ot = producer_out_ots.get(name[:-5])
+                if (
+                    (producer_slot_ot is not None and not capability_contract.object_types_compatible(producer_slot_ot, consumer_ot))
+                    or (producer_slot_ot is None and bool(producer_out_ots))
+                ):
+                    raise SchemaInvalid(
+                        f"Selected output {name!r} of {producers[producer]} "
+                        f"(object_type={producer_slot_ot!r}) does not satisfy {capability} "
+                        f"input role {consumer_role!r} (expects {consumer_ot!r})",
+                        details={
+                            "reason": "input_contract_mismatch",
+                            "capability": capability,
+                            "role": consumer_role,
+                            "input_index": index,
+                            "upstream": producer,
+                            "requested_output": name,
+                            "expected_object_type": consumer_ot,
+                            "actual_object_type": producer_slot_ot,
+                        },
+                    )
     assets = storage.artifact_service(conn)
     member_hint = (spec.get("parameters") or {}).get("parent_member_id")
     for ref in spec["inputs"]:
@@ -1395,12 +1435,29 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
         # Do NOT mutate caller's refs in place (which would desync input_role_order/input_edges).
         # validate_node atomically synchronizes (inputs, input_role_order, input_edges) via edge_origins.
     else:
-        if provider and provider.validate:
+        validate_fn = getattr(provider, "validate", None)
+        if validate_fn is not None:
             ctx = v6_method_context.MethodContext(conn, run_id, refs, writable=writable, visible_refs=visible_refs,
                                                   method_reference=cap)
-            v6_method_context.invoke(provider.validate, ctx, cap, list(ctx.inputs), params,
+            v6_method_context.invoke(validate_fn, ctx, cap, list(ctx.inputs), params,
                                      producers={}, _gx_stage="validate")
         if caller_edges is not None:
+            allowed_slots = {slot.role for slot in mc.fixed_slots}
+            if allowed_slots or mc.grouped_inputs is not None:
+                for edge in caller_edges:
+                    if edge.role in allowed_slots:
+                        continue
+                    if mc.grouped_inputs is not None and manifest.GROUPED_ROLE.fullmatch(edge.role):
+                        continue
+                    raise SchemaInvalid(
+                        f"{cap} does not declare input role {edge.role!r}",
+                        details={
+                            "reason": "unauthorized_slot_binding",
+                            "capability": cap,
+                            "role": edge.role,
+                            "allowed_roles": sorted(allowed_slots),
+                        },
+                    )
             bound = {
                 edge.role: v6_method_context.InputReference(refs[index], index)
                 for index, edge in enumerate(caller_edges)

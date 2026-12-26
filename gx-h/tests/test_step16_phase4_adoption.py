@@ -69,9 +69,9 @@ STAGE_4A1_FAMILIES = (
     ("meter-energy-balance", "meter-energy-balance@2", "meter-energy-balance@1", {"meter-energy-balance@1"}, False),
     ("derive-record-coverage", "derive-record-coverage@4", "derive-record-coverage@3", {"derive-record-coverage@3", "derive-record-coverage@2"}, True),
     ("run-record-coverage", "run-record-coverage@3", "run-record-coverage@2", {"run-record-coverage@2", "run-record-coverage@1"}, False),
-    ("literature-query", "literature-query@5", "literature-query@4", {"literature-query@4", "literature-query@3", "literature-query@2", "literature-query@1"}, True),
-    ("literature-page", "literature-page@5", "literature-page@4", {"literature-page@4", "literature-page@3", "literature-page@2", "literature-page@1"}, True),
-    ("literature-original", "literature-original@5", "literature-original@4", {"literature-original@4", "literature-original@3", "literature-original@2", "literature-original@1"}, "all_defaulted"),
+    ("literature-query", "literature-query@6", "literature-query@5", {"literature-query@5", "literature-query@4", "literature-query@3", "literature-query@2", "literature-query@1"}, True),
+    ("literature-page", "literature-page@6", "literature-page@5", {"literature-page@5", "literature-page@4", "literature-page@3", "literature-page@2", "literature-page@1"}, True),
+    ("literature-original", "literature-original@6", "literature-original@5", {"literature-original@5", "literature-original@4", "literature-original@3", "literature-original@2", "literature-original@1"}, "all_defaulted"),
 )
 
 

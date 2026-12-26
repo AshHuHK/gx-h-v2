@@ -128,7 +128,7 @@ def _enforce_workstation_permissions(
             if st.st_uid == 0 and not (st.st_mode & 0o001):
                 # Only open traverse bit on temp/state/workstation directories, NEVER on /root or secret homes.
                 if (
-                    str(parent).startswith("/tmp/")
+                    str(parent).startswith(("/tmp/", "/var/tmp/gx-workstations"))
                     or parent == resolved_root
                     or parent.name in ("workstations", "state")
                     or (db_path and parent == Path(db_path).resolve().parent)
@@ -807,6 +807,11 @@ class WorkstationSession:
             popen_kwargs["group"] = unpriv_ids[1]
             popen_kwargs["extra_groups"] = []
             isolation_mode = "unprivileged_uid_and_pgroup"
+        elif os.geteuid() == 0 and os.environ.get("GX_WORKSTATION_ALLOW_ROOT_EXEC") != "1":
+            raise ScopeDenied(
+                "Refusing to execute arbitrary workstation command as root when unprivileged UID isolation is unavailable",
+                details={"reason": "workstation_isolation_unavailable"},
+            )
         else:
             isolation_mode = "non_root_pgroup"
 
@@ -909,14 +914,28 @@ class WorkstationSession:
 
 
 def workstation_dir_for_run(conn: sqlite3.Connection, run_id: str, *, blind: bool = False, seat_tag: str = "shared") -> Path:
-    """Deterministic persistent workstation directory rooted beside the GX state DB."""
+    """Deterministic persistent workstation directory.
+
+    Places the workstation beside the state DB when traversable by the unprivileged execution UID;
+    when running as root under a 0700 parent directory (so state/ stays kernel-inaccessible to nobody!),
+    mounts the persistent workstation cleanly under `/var/tmp/gx-workstations/<state_hash>/<run_id>/<tag>`.
+    """
     db_path = conn.execute("PRAGMA database_list").fetchone()
+    tag = f"blind-{seat_tag}" if blind else "shared"
     if db_path and db_path[2]:
         state_root = Path(db_path[2]).resolve().parent
-    else:
-        state_root = Path("/tmp") / f"gx-workstations-{os.getuid()}"
-    tag = f"blind-{seat_tag}" if blind else "shared"
-    return state_root / "workstations" / run_id / tag
+        if os.geteuid() == 0 and os.environ.get("GX_WORKSTATION_ALLOW_ROOT_EXEC") != "1":
+            # Check whether state_root's ancestors outside /tmp/ are traversable by nobody.
+            if not str(state_root).startswith("/tmp/") and not _is_world_traversable(state_root):
+                state_hash = hashlib.sha256(str(state_root).encode("utf-8")).hexdigest()[:16]
+                base = Path("/var/tmp/gx-workstations")
+                base.mkdir(mode=0o711, parents=True, exist_ok=True)
+                os.chmod(base, 0o711)
+                return base / state_hash / run_id / tag
+        return state_root / "workstations" / run_id / tag
+    base = Path("/var/tmp/gx-workstations") / f"uid-{os.getuid()}"
+    base.mkdir(mode=0o711, parents=True, exist_ok=True)
+    return base / run_id / tag
 
 
 def exec_tool_spec() -> dict[str, Any]:

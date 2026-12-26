@@ -1446,53 +1446,35 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
             v6_method_context.invoke(validate_fn, ctx, cap, list(ctx.inputs), params,
                                      producers={}, _gx_stage="validate")
         if caller_edges is not None:
-            allowed_slots = {slot.role for slot in mc.fixed_slots}
             edge_roles = [edge.role for edge in caller_edges]
-            if len(set(edge_roles)) != len(edge_roles):
-                raise SchemaInvalid(
-                    f"Duplicate input role in {cap}: {edge_roles}",
-                    details={
-                        "reason": "duplicate_input_role",
-                        "capability": cap,
-                        "declared_input_roles": list(mc.ordered_fixed_roles),
-                    },
-                )
-            if allowed_slots or mc.grouped_inputs is not None:
-                grouped_roles = []
-                for edge in caller_edges:
-                    if edge.role in allowed_slots:
-                        continue
-                    if mc.grouped_inputs is not None and manifest.GROUPED_ROLE.fullmatch(edge.role):
-                        grouped_roles.append(edge.role)
-                        continue
+            if not mc.fixed_slots and mc.grouped_inputs is None:
+                if edge_roles:
                     raise SchemaInvalid(
-                        f"{cap} does not declare input role {edge.role!r}",
+                        f"{cap} takes no input artifacts; supply inputs=[]",
                         details={
-                            "reason": "unauthorized_slot_binding",
+                            "reason": "unexpected_inputs",
                             "capability": cap,
-                            "role": edge.role,
-                            "allowed_roles": sorted(allowed_slots),
+                            "input_count": len(edge_roles),
                         },
                     )
-                if mc.grouped_inputs is not None and not (
-                    mc.grouped_inputs.min_count <= len(grouped_roles) <= mc.grouped_inputs.max_count
-                ):
-                    raise SchemaInvalid(
-                        f"{cap} requires {mc.grouped_inputs.min_count}–{mc.grouped_inputs.max_count} grouped inputs; got {len(grouped_roles)}",
-                        details={"reason": "grouped_inputs_out_of_range", "capability": cap},
+            else:
+                try:
+                    _validate_contract_inputs(
+                        mc, declared, {"inputs": list(refs), "input_role_order": edge_roles}, has_custom_bind=False,
                     )
-                missing_req = [s.role for s in mc.fixed_slots if s.required and s.role not in set(edge_roles)]
-                if missing_req:
-                    raise SchemaInvalid(
-                        f"Capability requires missing input role(s) {missing_req} (ordered input roles: {list(mc.ordered_fixed_roles)})",
-                        details={
-                            "reason": "missing_input_role",
-                            "role": missing_req[0],
-                            "missing_roles": missing_req,
-                            "declared_input_roles": list(mc.ordered_fixed_roles),
-                            "input_count": len(refs),
-                        },
-                    )
+                except SchemaInvalid as exc:
+                    if (exc.details or {}).get("reason") == "unknown_input_role":
+                        unknown = (exc.details or {}).get("unknown_roles") or [edge_roles[0]]
+                        raise SchemaInvalid(
+                            f"{cap} does not declare input role {unknown[0]!r}",
+                            details={
+                                "reason": "unauthorized_slot_binding",
+                                "capability": cap,
+                                "role": unknown[0],
+                                "allowed_roles": sorted(s.role for s in mc.fixed_slots),
+                            },
+                        ) from exc
+                    raise
             bound = {
                 edge.role: v6_method_context.InputReference(refs[index], index)
                 for index, edge in enumerate(caller_edges)
@@ -1531,8 +1513,10 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
         _local_ret = set(v62_sources.retracted_source_refs(conn, run_id))
         _ret_mcache: dict = {}
         _ret_lcache: dict = {run_id: _local_ret}
+        _ret_tcache: dict = {"sources": True}
         _derived_bound = set()
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifacts'").fetchone():
+            _ret_tcache["artifacts"] = True
             _marks = ",".join("?" for _ in _bound_gxa)
             _derived_bound = {
                 r[0]
@@ -1548,7 +1532,8 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
             if _bref in _derived_bound or _bref in _local_ret:
                 continue
             if v62_sources.instance_retracted(
-                conn, run_id, _bref, scope="run", _manifest_cache=_ret_mcache, _local_retracted_cache=_ret_lcache,
+                conn, run_id, _bref, scope="run",
+                _manifest_cache=_ret_mcache, _local_retracted_cache=_ret_lcache, _table_cache=_ret_tcache,
             ):
                 raise ScopeDenied(
                     f"Input artifact {_bref} is retracted or derived from a retracted source",

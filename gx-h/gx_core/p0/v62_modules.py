@@ -89,10 +89,12 @@ def _assert_sources(conn, run_id, goal_version, grant, snapshot, *, for_projecti
         eq = v62_sources.EvidenceQuery.current(conn, run_id, "run") if has_sources else None
         mcache: dict = {}
         lcache: dict = {}
+        tcache: dict = {"sources": has_sources}
         assets = ArtifactService(conn)
         for rep_ref in predecessor_report_check_refs:
             if has_sources and v62_sources.instance_retracted(
-                conn, run_id, rep_ref, scope="run", eq=eq, _manifest_cache=mcache, _local_retracted_cache=lcache,
+                conn, run_id, rep_ref, scope="run", eq=eq,
+                _manifest_cache=mcache, _local_retracted_cache=lcache, _table_cache=tcache,
             ):
                 raise StaleRevision("A predecessor report referenced by handoff summary was retracted before commit")
             checked = assets.verify(rep_ref)
@@ -100,29 +102,36 @@ def _assert_sources(conn, run_id, goal_version, grant, snapshot, *, for_projecti
                 raise StaleRevision("A predecessor report referenced by handoff summary is no longer intact")
         for auto_ref in predecessor_auto_refs:
             if has_sources and v62_sources.instance_retracted(
-                conn, run_id, auto_ref, scope="run", eq=eq, _manifest_cache=mcache, _local_retracted_cache=lcache,
+                conn, run_id, auto_ref, scope="run", eq=eq,
+                _manifest_cache=mcache, _local_retracted_cache=lcache, _table_cache=tcache,
             ):
                 raise StaleRevision("An automatically handed-off predecessor material was retracted before commit")
             checked = assets.verify(auto_ref)
             if not checked.get("ok"):
                 raise StaleRevision("An automatically handed-off predecessor material is no longer intact")
         if has_sources:
+            checked_mat_refs: set[str] = set()
             for mat in snapshot.get("materials") or ():
                 if not isinstance(mat, dict):
                     continue
                 pin = mat.get("publication")
                 if isinstance(pin, dict) and isinstance(pin.get("report_ref"), str) and pin["report_ref"]:
+                    prep = pin["report_ref"]
+                    if prep not in checked_mat_refs:
+                        checked_mat_refs.add(prep)
+                        if v62_sources.instance_retracted(
+                            conn, run_id, prep, scope="run", eq=eq,
+                            _manifest_cache=mcache, _local_retracted_cache=lcache, _table_cache=tcache,
+                        ):
+                            raise StaleRevision("A delegated report was retracted before commit")
+                mref = mat.get("artifact_ref")
+                if isinstance(mref, str) and mref and mref not in checked_mat_refs:
+                    checked_mat_refs.add(mref)
                     if v62_sources.instance_retracted(
-                        conn, run_id, pin["report_ref"], scope="run", eq=eq,
-                        _manifest_cache=mcache, _local_retracted_cache=lcache,
-                    ):
-                        raise StaleRevision("A delegated report was retracted before commit")
-                    mref = mat.get("artifact_ref")
-                    if isinstance(mref, str) and mref and v62_sources.instance_retracted(
                         conn, run_id, mref, scope="run", eq=eq,
-                        _manifest_cache=mcache, _local_retracted_cache=lcache,
+                        _manifest_cache=mcache, _local_retracted_cache=lcache, _table_cache=tcache,
                     ):
-                        raise StaleRevision("A delegated report material was retracted before commit")
+                        raise StaleRevision("A delegated material was retracted before commit")
     v62b_handoff.require_claims(conn, run_id, snapshot.get("target_claims", ()))
     from . import capability_views
     for cap, pin in snapshot["method_pins"].items():
@@ -1890,6 +1899,25 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         parent_materials=parent_materials,
         predecessor_report_refs=predecessor_report_refs or None,
     )
+    if materials and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'").fetchone():
+        from . import v62_sources as _v62s_mat
+        _eq_mat = _v62s_mat.EvidenceQuery.current(conn, run_id, "run")
+        _mc_mat: dict = {}
+        _lc_mat: dict = {}
+        _tc_mat: dict = {"sources": True}
+        for _mref in dict.fromkeys(
+            m["artifact_ref"]
+            for m in materials
+            if isinstance(m, dict) and isinstance(m.get("artifact_ref"), str) and m["artifact_ref"]
+        ):
+            if _v62s_mat.instance_retracted(
+                conn, run_id, _mref, scope="run", eq=_eq_mat,
+                _manifest_cache=_mc_mat, _local_retracted_cache=_lc_mat, _table_cache=_tc_mat,
+            ):
+                raise ScopeDenied(
+                    f"Cannot delegate retracted material {_mref}",
+                    details={"reason": "source_retracted", "artifact_ref": _mref},
+                )
     # Conservatively mark ANY derived_transform material lacking confirmed full-body read delivery
     # by the delegating actor as full_body_confirmed=False (including prior-task transforms and
     # L1->L2 consultation handoffs); never signs a read receipt or alters visibility gates.

@@ -311,6 +311,26 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                 with self.assertRaises(ScopeDenied) as strip_t:
                     object_discovery.check_live_receipt(db, lead_row, stripped_ts)
                 self.assertEqual(strip_t.exception.details.get("reason"), "artifact_attestation_invalid")
+                # Codex R03 §3: non-bool 'derived' ("false"/1) or derived whole_job_reusable fails closed!
+                for bad_derived in ("false", 1):
+                    bad_d_page = {
+                        **all_page,
+                        "items": [{**it, "derived": bad_derived} for it in all_page["items"]],
+                    }
+                    with self.assertRaises(ScopeDenied) as bad_d_err:
+                        object_discovery.check_live_receipt(db, lead_row, bad_d_page)
+                    self.assertEqual(bad_d_err.exception.details.get("reason"), "artifact_attestation_invalid")
+                bad_reusable_page = {
+                    **all_page,
+                    "items": [
+                        ({**it, "source_summary": {**(it.get("source_summary") or {}), "whole_job_reusable": True}}
+                         if it.get("derived") else it)
+                        for it in all_page["items"]
+                    ],
+                }
+                with self.assertRaises(ScopeDenied) as bad_r_err:
+                    object_discovery.check_live_receipt(db, lead_row, bad_reusable_page)
+                self.assertEqual(bad_r_err.exception.details.get("reason"), "artifact_attestation_invalid")
 
                 # 4d) Codex P2-5: L1->L2 consultation handoff of unread derived transform marks full_body_confirmed=False!
                 l1_open = s.call(
@@ -975,6 +995,23 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                         writable=False, input_role_order=["structure", "structure"],
                     )
                 self.assertEqual(dup_role.exception.details.get("reason"), "duplicate_input_role")
+                # Codex R03 §2: zero-port declarative method rejects named input_role_order!
+                zero_port_cap = {
+                    "capability_version": "synthetic-zero-port@1",
+                    "manifest": {
+                        "id": "synthetic-zero-port",
+                        "version": 1,
+                        "entry": {"argv_template": ["python3", "run.py"]},
+                        "method_card": {"input_roles": [], "parameters": {}},
+                        "parameters_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+                    },
+                }
+                with self.assertRaises(SchemaInvalid) as zero_err:
+                    v6_jobs.bind_inputs(
+                        s_m5.conn, s_m5.run_id, "synthetic-zero-port@1", zero_port_cap, [cif_ref], {},
+                        writable=False, input_role_order=["table"],
+                    )
+                self.assertEqual(zero_err.exception.details.get("reason"), "unexpected_inputs")
 
                 # social-source-intake@3 declarative bind_inputs invokes preserved provider.validate (rejects invalid params!)
                 with self.assertRaises(SchemaInvalid):
@@ -1300,8 +1337,50 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                 _, child_vo = child_ctx.verified_object(child_ts_ref, "meter.time_series/1")
                 self.assertEqual(child_vo["source_kind"], "transferred_output")
 
-                # Retract parent spec_loose_ref in parent run: child local retracted_source_refs stays empty,
-                # yet child object_discovery & check_live_receipt MUST drop child_spec_xfer while keeping child_spec_dup!
+                # Codex R03 P1: bind child Lead and prepare explicit-input modules BEFORE retractions
+                # (split into Case A: spec_loose_ref retracted; Case B: raw_ref retracted; plus dup_spec control)
+                from gx_core.errors import StaleRevision
+                from gx_core.p0 import v62_modules
+                child_thread = child_lead_row["thread_id"] or child_roots._bind(
+                    child_lead_row, {"id": "script-child-" + child_lead_row["lease_id"], "cwd": child_lead_row["cwd"], "source": "appServer"}
+                )
+                child_turn = "turn-child-" + child_lead_row["lease_id"]
+                with store.transaction(s.conn):
+                    s.conn.execute(
+                        "INSERT INTO p0_root_deliveries(run_id,event_id,thread_id,client_id,text_sha256,"
+                        "human,interrupt,state,method,turn_id) VALUES(?,?,?,?,?,0,0,'acknowledged','turn/start',?)",
+                        (
+                            child_rid, child_turn, child_thread, child_lead_row["task_id"],
+                            ids.sha256_of_obj(child_lead_row["brief"]), child_turn,
+                        ),
+                    )
+                    store.append_event(
+                        s.conn, run_id=child_rid, kind="gx.native_input.assigned",
+                        subject_kind="native_input", subject_id=child_turn, actor=child_thread,
+                        payload={"task_id": child_lead_row["task_id"], "attempt": child_lead_row["attempt"], "thread_id": child_thread},
+                    )
+                plan_child_spec = v62_modules.prepare_open(
+                    s.conn, run_id=child_rid, task_id=child_lead_row["task_id"], lease_id=child_lead_row["lease_id"],
+                    thread_id=child_thread, turn_id=child_turn, call_id="child-open-spec-race",
+                    payload={
+                        "module_id": "ad_hoc", "module_version": "1", "focus": "Inspect transferred spec",
+                        "expected_delivery": "Report", "round": 1, "input_refs": [child_spec_xfer], "capabilities": [],
+                        "sub_budget": {"api_calls": 4, "worker_tasks": 2}, "operation_key": "child-open-spec-race",
+                    },
+                )
+                plan_child_ts = v62_modules.prepare_open(
+                    s.conn, run_id=child_rid, task_id=child_lead_row["task_id"], lease_id=child_lead_row["lease_id"],
+                    thread_id=child_thread, turn_id=child_turn, call_id="child-open-ts-race",
+                    payload={
+                        "module_id": "ad_hoc", "module_version": "1", "focus": "Inspect transferred time series",
+                        "expected_delivery": "Report", "round": 1, "input_refs": [child_ts_ref], "capabilities": [],
+                        "sub_budget": {"api_calls": 4, "worker_tasks": 2}, "operation_key": "child-open-ts-race",
+                    },
+                )
+
+                # Case A: Retract parent spec_loose_ref in parent run: child local retracted_source_refs stays empty,
+                # yet child object_discovery, check_live_receipt, bind_inputs, AND explicit module open (prepare & commit)
+                # MUST reject child_spec_xfer while keeping independent same-SHA child_spec_dup!
                 loose_bytes = assets.read_bytes(spec_loose_ref)
                 with store.transaction(s.conn):
                     sid_loose = v62_sources.persist_index(
@@ -1318,6 +1397,35 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                 spec_refs_after = {o["artifact_ref"] for o in child_spec_after["items"]}
                 self.assertNotIn(child_spec_xfer, spec_refs_after)
                 self.assertIn(child_spec_dup, spec_refs_after)  # Independent same-SHA copy preserved!
+                # Codex R03 P1 Case A (explicit module open on retracted child_spec_xfer):
+                with self.assertRaises(StaleRevision):
+                    v62_modules.commit_open(s.conn, plan_child_spec)
+                self.assertIsNone(
+                    s.conn.execute("SELECT 1 FROM v62_modules WHERE run_id=? AND open_key='child-open-spec-race'", (child_rid,)).fetchone()
+                )
+                with self.assertRaises(ScopeDenied) as prep_spec_ret:
+                    v62_modules.prepare_open(
+                        s.conn, run_id=child_rid, task_id=child_lead_row["task_id"], lease_id=child_lead_row["lease_id"],
+                        thread_id=child_thread, turn_id=child_turn, call_id="child-open-spec-fresh",
+                        payload={
+                            "module_id": "ad_hoc", "module_version": "1", "focus": "Fresh check on retracted spec",
+                            "expected_delivery": "Report", "round": 1, "input_refs": [child_spec_xfer], "capabilities": [],
+                            "sub_budget": {"api_calls": 4, "worker_tasks": 2}, "operation_key": "child-open-spec-fresh",
+                        },
+                    )
+                self.assertEqual(prep_spec_ret.exception.details, {"reason": "source_retracted", "artifact_ref": child_spec_xfer})
+                # Independent same-SHA copy child_spec_dup MUST succeed opening a module!
+                plan_dup_ok = v62_modules.prepare_open(
+                    s.conn, run_id=child_rid, task_id=child_lead_row["task_id"], lease_id=child_lead_row["lease_id"],
+                    thread_id=child_thread, turn_id=child_turn, call_id="child-open-dup-ok",
+                    payload={
+                        "module_id": "ad_hoc", "module_version": "1", "focus": "Open module on independent dup_spec",
+                        "expected_delivery": "Report", "round": 1, "input_refs": [child_spec_dup], "capabilities": [],
+                        "sub_budget": {"api_calls": 4, "worker_tasks": 2}, "operation_key": "child-open-dup-ok",
+                    },
+                )
+                dup_opened = v62_modules.commit_open(s.conn, plan_dup_ok)
+                self.assertTrue(dup_opened["module_instance_id"])
 
                 # Codex R02 P1-1: general v6_jobs.bind_inputs MUST reject cross-Goal retracted child_spec_xfer
                 # (both writable=False and writable=True) while allowing independent same-SHA child_spec_dup!
@@ -1336,9 +1444,9 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                 )
                 self.assertEqual(bound_dup, {"telemetry_series": child_ts_ref, "meter_spec": child_spec_dup})
 
-                # Cross-Goal retraction (Codex R02 P1-1 + P1-5): retracting parent raw_ref MUST reject
-                # child verified_object (without leaking hidden raw_ref!), drop child_ts_ref from fresh
-                # object_discovery, reject check_live_receipt on child_ts_page, AND reject bind_inputs!
+                # Case B: Cross-Goal retraction of parent raw_ref MUST reject child verified_object (without
+                # leaking hidden raw_ref!), drop child_ts_ref from query_authorized_objects & check_live_receipt,
+                # reject bind_inputs, reject explicit module open (prepare & commit), AND reject consumer2 transform!
                 raw_bytes = assets.read_bytes(raw_ref)
                 with store.transaction(s.conn):
                     sid_raw = v62_sources.persist_index(
@@ -1364,6 +1472,30 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                         [child_ts_ref, child_spec_dup], {}, writable=False,
                     )
                 self.assertEqual(bind_ts_ret.exception.details, {"reason": "source_retracted", "artifact_ref": child_ts_ref})
+                # Codex R03 P1 Case B (explicit module open on retracted child_ts_ref):
+                with self.assertRaises(StaleRevision):
+                    v62_modules.commit_open(s.conn, plan_child_ts)
+                self.assertIsNone(
+                    s.conn.execute("SELECT 1 FROM v62_modules WHERE run_id=? AND open_key='child-open-ts-race'", (child_rid,)).fetchone()
+                )
+                with self.assertRaises(ScopeDenied) as prep_ts_ret:
+                    v62_modules.prepare_open(
+                        s.conn, run_id=child_rid, task_id=child_lead_row["task_id"], lease_id=child_lead_row["lease_id"],
+                        thread_id=child_thread, turn_id=child_turn, call_id="child-open-ts-fresh",
+                        payload={
+                            "module_id": "ad_hoc", "module_version": "1", "focus": "Fresh check on retracted ts",
+                            "expected_delivery": "Report", "round": 1, "input_refs": [child_ts_ref], "capabilities": [],
+                            "sub_budget": {"api_calls": 4, "worker_tasks": 2}, "operation_key": "child-open-ts-fresh",
+                        },
+                    )
+                self.assertEqual(prep_ts_ret.exception.details, {"reason": "source_retracted", "artifact_ref": child_ts_ref})
+                # Codex R03 §1: python_transform.require_no_retracted_transforms catches consumer2 derived from ts_ref!
+                with self.assertRaises(ScopeDenied) as c2_ret:
+                    python_transform.require_no_retracted_transforms(s.conn, s.run_id, [consumer2["artifact_ref"]])
+                self.assertEqual(
+                    c2_ret.exception.details,
+                    {"reason": "derived_origin_retracted", "artifact_ref": consumer2["artifact_ref"]},
+                )
 
     def test_06_literature_cross_plugin_arxiv_to_original_and_successor_cross_goal_adoption_m1_m3(self):
         """Items 2 & 4 (M1 + M3): arxiv-search@2 -> literature-original@5 cross-plugin handoff

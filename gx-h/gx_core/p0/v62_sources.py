@@ -2022,6 +2022,7 @@ def instance_retracted(
     _seen=None,
     _manifest_cache=None,
     _local_retracted_cache=None,
+    _table_cache=None,
 ):
     """Read-only per-instance retraction check shared across discovery, replay, handoff, and binding.
 
@@ -2032,7 +2033,12 @@ def instance_retracted(
     """
     if conn is None or not isinstance(ref, str) or not ref or not isinstance(run_id, str) or not run_id:
         return False
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'").fetchone():
+    tcache = _table_cache if _table_cache is not None else {}
+    if "sources" not in tcache:
+        tcache["sources"] = bool(
+            conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'").fetchone()
+        )
+    if not tcache["sources"]:
         return False
     seen = _seen if _seen is not None else set()
     key = (run_id, ref)
@@ -2064,8 +2070,11 @@ def instance_retracted(
             if pair not in lineage_pairs:
                 lineage_pairs.append(pair)
 
-    has_artifacts = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifacts'").fetchone())
-    if not has_artifacts:
+    if "artifacts" not in tcache:
+        tcache["artifacts"] = bool(
+            conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifacts'").fetchone()
+        )
+    if not tcache["artifacts"]:
         return False
 
     for n_rid, n_ref in lineage_pairs:
@@ -2100,6 +2109,7 @@ def instance_retracted(
                         _seen=seen,
                         _manifest_cache=mcache,
                         _local_retracted_cache=local_cache,
+                        _table_cache=tcache,
                     ):
                         return True
         elif origin == "INGEST":
@@ -2119,6 +2129,7 @@ def instance_retracted(
                     _seen=seen,
                     _manifest_cache=mcache,
                     _local_retracted_cache=local_cache,
+                    _table_cache=tcache,
                 ):
                     return True
     return False

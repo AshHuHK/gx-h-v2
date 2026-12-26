@@ -855,8 +855,14 @@ def require_no_retracted_transforms(conn, run_id: str, refs, *, recipient: str =
         return
     from . import v62_sources
     query = v62_sources.EvidenceQuery.current(conn, run_id, recipient)
+    mcache: dict = {}
+    lcache: dict = {}
+    tcache: dict = {}
     for ref in transform_refs:
-        if query.source(ref).reason_code == "SOURCE_RETRACTED":
+        if v62_sources.instance_retracted(
+            conn, run_id, ref, scope=recipient, eq=query,
+            _manifest_cache=mcache, _local_retracted_cache=lcache, _table_cache=tcache,
+        ):
             raise ScopeDenied(
                 f"Derived transform {ref} depends on a retracted source and cannot be used",
                 details={"reason": "derived_origin_retracted", "artifact_ref": ref},

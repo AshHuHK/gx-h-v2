@@ -235,10 +235,11 @@ def _authorized_ref_set(
             eq = v62_sources.EvidenceQuery.current(conn, run_id, scope)
             mcache: dict[str, Any] = {}
             lcache: dict[str, set[str]] = {run_id: retracted}
+            tcache: dict[str, bool] = {"sources": True}
             for ref in tuple(authorized):
                 if v62_sources.instance_retracted(
                     conn, run_id, ref, scope=scope, eq=eq,
-                    _manifest_cache=mcache, _local_retracted_cache=lcache,
+                    _manifest_cache=mcache, _local_retracted_cache=lcache, _table_cache=tcache,
                 ):
                     authorized.discard(ref)
     return run_id, scope, authorized
@@ -563,12 +564,12 @@ def check_live_receipt(
                     "A previously listed object failed live server attestation",
                     details={"reason": "artifact_attestation_invalid", "field": "objects", "artifact_ref": ref},
                 )
-            if "derived" not in item or bool(item["derived"]) != bool(rec["derived"]):
+            if type(item.get("derived")) is not bool or item["derived"] is not bool(rec["derived"]):
                 raise ScopeDenied(
                     "A previously listed object's derived attestation changed",
                     details={"reason": "artifact_attestation_invalid", "field": "objects", "artifact_ref": ref},
                 )
-            if "type_source" not in item or item["type_source"] != rec["type_source"]:
+            if type(item.get("type_source")) is not str or item["type_source"] != rec["type_source"]:
                 raise ScopeDenied(
                     "A previously listed object's type_source attestation changed",
                     details={"reason": "artifact_attestation_invalid", "field": "objects", "artifact_ref": ref},
@@ -576,6 +577,11 @@ def check_live_receipt(
             if item.get("object_type") != rec["object_type"]:
                 raise ScopeDenied(
                     "A previously listed object's attested object_type changed",
+                    details={"reason": "artifact_attestation_invalid", "field": "objects", "artifact_ref": ref},
+                )
+            if rec["derived"] and isinstance(item.get("source_summary"), dict) and "whole_job_reusable" in item["source_summary"]:
+                raise ScopeDenied(
+                    "A derived object cannot carry whole_job_reusable on replay",
                     details={"reason": "artifact_attestation_invalid", "field": "objects", "artifact_ref": ref},
                 )
 

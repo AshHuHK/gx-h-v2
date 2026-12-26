@@ -134,7 +134,7 @@
     },
     {
       "path": "org.gx.polymer-record-qc/1.1.0",
-      "sha256": "5e88574940a09d4e53002f9a5b87d0aa83762b8860a3fbf660037c3144f2c824"
+      "sha256": "2f44e6480be6f903eb9da43893fe9a6559b127b9df282ca69771c94e6c6591a5"
     },
     {
       "path": "org.gx.biophys-filter/1.0.0",
@@ -626,7 +626,7 @@
     },
     {
       "path": "org.gx.publication-discovery/1.4.0",
-      "sha256": "7d2c0d1fc0adef31991d4cb88fe22dda4cfedbfa7c1f694d3e53c147a8256d4c"
+      "sha256": "5c90cd2a8e7761c7d9d54c16664f7601f5b3098fefa3e896e660d07e078d29a4"
     },
     {
       "path": "org.gx.arxiv-sources/1.1.0",
@@ -634,7 +634,7 @@
     },
     {
       "path": "org.gx.scholarly-sources/1.1.0",
-      "sha256": "22df62deaf32750df095761551da11e66001ec6642e79d6cf003bb752be63322"
+      "sha256": "a9040feace24d5eb0025f39b9831579985631e3da07ed16e148a5235917c6913"
     },
     {
       "path": "org.gx.social-workflow-sources/1.1.0",
@@ -1755,7 +1755,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "98c6eaee6371a9c802d10474bd63828f6051e3f7584831618ce551925b74ccd5",
-    "sha256": "de4ea73403eb7519c092f6a9345322c6cffababb614f8e0a59677639df938daa"
+    "invalidation_key": "d976d599b8919ca11577de8666074060aba8cedb3e34ee63655e8106e9478764",
+    "sha256": "bc495e1fd73117421f0e0c28473fa6d3730afaa76709317dcd9876814ca35113"
   }
 }

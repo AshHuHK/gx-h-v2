@@ -825,6 +825,10 @@ def query(conn, run_id, brief, args, *, can_instantiate_recipe=False, available_
         if key in args and not isinstance(args[key], str):
             raise SchemaInvalid(f"Catalog {key} must be text",
                                 details={"reason": "invalid_parameter", "field": key})
+    from ..capabilities import contract as capability_contract
+    for ot_key in ("consumes", "produces"):
+        if ot_key in args:
+            capability_contract.validate_object_type(args[ot_key], where=ot_key)
     if "slice_steps" in args:
         raw_slice = args["slice_steps"]
         if (not isinstance(raw_slice, list) or not raw_slice

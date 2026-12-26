@@ -67,6 +67,8 @@ DISCOVERY_TEXT_FILTER_KEYS = (
     "taxonomy_activity",
     "taxonomy_task",
     "object_tag",
+    "consumes",
+    "produces",
 )
 
 DISCOVERY_NON_TEXT_FILTER_KEYS = (

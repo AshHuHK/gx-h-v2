@@ -30,7 +30,7 @@ from typing import Any
 from ..artifacts.tabular import parsed_content_type
 from .. import budgets
 from ..artifacts import ArtifactService
-from ..capabilities import manifest, registry
+from ..capabilities import contract as capability_contract, manifest, registry
 from ..domain import clock, ids
 from ..errors import SchemaInvalid
 from ..jobs.service import JobService
@@ -138,9 +138,33 @@ def _contract_profile(method: dict[str, Any], role: str) -> dict[str, Any]:
     if isinstance(formats, str):
         formats = [formats]
     declared = [parsed_content_type(m).get_content_type() for m in [role_info.get("media_type"), *formats] if isinstance(m, str)]
+    explicit_json_media = any(_material_format(m) == "json" for m in declared)
+    declared_object_type = capability_contract.manifest_input_object_types(method).get(role)
+    is_prediction_port = (
+        role in ("prediction", "model_prediction", "predicted_structure", "prediction_evidence")
+        or role_info.get("requires_nature") == "model_prediction"
+    )
+    if declared_object_type:
+        return {
+            "role": role,
+            "input_port": f"in.{role}",
+            "accepts": accepts or f"Input artifact satisfying role '{role}' ({declared_object_type}) for {method.get('capability_id')}@{method.get('version')}",
+            "declared_object_type": declared_object_type,
+            "declared_media_types": declared,
+            "explicit_json_media": explicit_json_media,
+            "expects_json": explicit_json_media,
+            "strict_json_only": explicit_json_media,
+            "expects_structure": False,
+            "expects_sequence": False,
+            "expects_literature": False,
+            "expects_text_source": False,
+            "is_prediction_port": is_prediction_port,
+            "family": (method.get("method_card") or {}).get("family") or "",
+        }
     lower = " ".join((role, accepts, *declared)).lower()
     role_l = role.lower()
-    explicit_json_media = any(_material_format(m) == "json" for m in declared)
+    # Advisory-only relevance traits for sorting receipt.available_materials when no object_type is declared.
+    # Never used as a hard rejection gate in validate_port_contracts.
     _NON_STRUCT_JSON_ROLES = {
         "parent_cohort", "cohort", "candidate_cohort", "target_spec",
         "evaluation_criteria", "criteria", "request", "config", "manifest",
@@ -156,8 +180,6 @@ def _contract_profile(method: dict[str, Any], role: str) -> dict[str, Any]:
         "article", "literature", "notes", "text_source", "literature_source",
     }
     expects_literature = any(tok in lower for tok in ("literature", "citation", "paper", "article", "webpage", "url", "social"))
-    # Explicit coordinate structure ports (e.g. in.structure on af3-macrocycle-cofold-eval@1)
-    # remain structure ports even when their prose mentions companion files like "optional data.json".
     is_explicit_struct_port = (role_l in _EXPLICIT_STRUCTURE_ROLES) and not explicit_json_media
     expects_json = (
         explicit_json_media
@@ -175,17 +197,15 @@ def _contract_profile(method: dict[str, Any], role: str) -> dict[str, Any]:
         or any(tok in lower for tok in ("text/plain", "text/markdown", "text source", "plain text", "markdown", "passage", "document"))
         or expects_literature
     ) and not expects_structure
-    strict_json_only = expects_json and not expects_structure and not expects_sequence and not expects_text_source
-    is_prediction_port = (
-        role in ("prediction", "model_prediction", "predicted_structure", "prediction_evidence")
-        or role_info.get("requires_nature") == "model_prediction"
-    )
     return {
         "role": role,
         "input_port": f"in.{role}",
         "accepts": accepts or f"Input artifact satisfying role '{role}' for {method.get('capability_id')}@{method.get('version')}",
+        "declared_object_type": None,
+        "declared_media_types": declared,
+        "explicit_json_media": explicit_json_media,
         "expects_json": expects_json,
-        "strict_json_only": strict_json_only,
+        "strict_json_only": explicit_json_media,
         "expects_structure": expects_structure,
         "expects_sequence": expects_sequence,
         "expects_literature": expects_literature,
@@ -204,7 +224,10 @@ def validate_port_contracts(
     refs: list[str],
     producers: dict[str, str],
 ) -> None:
-    """Fast generic contract validation on concrete artifact inputs before Job submission."""
+    """Fast generic contract validation on explicit declared port contracts (object_type / media_type).
+
+    Never hard-rejects based on prose substring heuristics; advisory traits stay receipt-only.
+    """
     assets = ArtifactService(conn)
     for idx, (role, ref) in enumerate(zip(roles, refs)):
         if ref in producers:
@@ -215,39 +238,35 @@ def validate_port_contracts(
         ext = Path(filename).suffix.lower()
         media = parsed_content_type(meta.get("media_type")).get_content_type()
 
-        if profile["expects_structure"] and not profile["expects_text_source"] and not profile["expects_sequence"] and not profile["expects_json"]:
-            kind_l = (meta.get("kind") or "").lower()
-            fname_l = filename.lower()
-            is_struct_ext = fname_l.endswith((".cif", ".mmcif", ".pdb", ".ent", ".cif.gz", ".mmcif.gz", ".pdb.gz"))
-            is_struct_media = any(tok in media for tok in ("mmcif", "pdb", "cif"))
-            if kind_l in _LITERATURE_KINDS or (not is_struct_ext and not is_struct_media):
-                raw_head = b""
-                try:
-                    raw_head = assets.read_bytes(ref, expected_sha256=meta["sha256"])[:4096]
-                except Exception:
-                    raw_head = b""
-                head_txt = raw_head.decode("utf-8", errors="ignore")
-                has_coord_markers = (
-                    "_atom_site." in head_txt
-                    or head_txt.lstrip().startswith("data_")
-                    or any(line.startswith(("ATOM  ", "HETATM", "HEADER", "CRYST1", "MODEL ")) for line in head_txt.splitlines()[:40])
+        declared_ot = profile.get("declared_object_type")
+        if declared_ot:
+            actual_ot = meta.get("object_type")
+            if actual_ot is None:
+                prov_doc = meta.get("provenance")
+                if isinstance(prov_doc, dict):
+                    actual_ot = prov_doc.get("object_type")
+            if (
+                isinstance(actual_ot, str)
+                and capability_contract.OBJECT_TYPE_RE.fullmatch(actual_ot)
+                and not capability_contract.object_types_compatible(actual_ot, declared_ot)
+            ):
+                raise SchemaInvalid(
+                    f"{capability} port {profile['input_port']} declares object_type {declared_ot!r}, "
+                    f"but {ref} ({filename}) has incompatible object_type {actual_ot!r}.",
+                    details={
+                        "reason": "input_contract_mismatch",
+                        "capability": capability,
+                        "role": role,
+                        "input_port": profile["input_port"],
+                        "input_index": idx,
+                        "artifact_ref": ref,
+                        "expected_object_type": declared_ot,
+                        "actual_object_type": actual_ot,
+                        "expected_contract": profile["accepts"],
+                    },
                 )
-                if not has_coord_markers:
-                    raise SchemaInvalid(
-                        f"{capability} port {profile['input_port']} expects structure coordinates (mmCIF/PDB), "
-                        f"but {ref} ({filename or kind_l}, {media or ext or 'non-structure'}) is not a coordinate file.",
-                        details={
-                            "reason": "input_contract_mismatch",
-                            "capability": capability,
-                            "role": role,
-                            "input_port": profile["input_port"],
-                            "input_index": idx,
-                            "artifact_ref": ref,
-                            "expected_contract": profile["accepts"],
-                        },
-                    )
-        if profile["strict_json_only"]:
-            is_json_meta = media == "application/json" or media.endswith("+json") or ext == ".json"
+
+        if profile.get("explicit_json_media"):
             raw = assets.read_bytes(ref, expected_sha256=meta["sha256"])
             parsed_doc = None
             try:
@@ -256,7 +275,7 @@ def validate_port_contracts(
                 parsed_doc = None
             if not isinstance(parsed_doc, (dict, list)):
                 raise SchemaInvalid(
-                    f"{capability} port {profile['input_port']} expects JSON matching its contract, "
+                    f"{capability} port {profile['input_port']} declares JSON media_type, "
                     f"but {ref} ({filename}, {media or ext or 'non-JSON'}) is not valid JSON.",
                     details={
                         "reason": "input_contract_mismatch",
@@ -268,18 +287,19 @@ def validate_port_contracts(
                         "expected_contract": profile["accepts"],
                     },
                 )
-            # If the method's contract explicitly describes a JSON document with "sequences"
-            # (e.g., sequence-list request JSON) and the supplied JSON dict lacks it, flag early.
-            accepts_low = profile["accepts"].lower()
+        elif profile.get("declared_media_types"):
+            expected_formats = {_material_format(m) for m in profile["declared_media_types"]}
+            actual_fmt = _material_format(media) if media else ""
             if (
-                isinstance(parsed_doc, dict)
-                and role == "request"
-                and ("sequences" in accepts_low or "chains to search" in accepts_low)
-                and "sequences" not in parsed_doc
+                actual_fmt
+                and actual_fmt != "octet-stream"
+                and "octet-stream" not in expected_formats
+                and actual_fmt not in expected_formats
             ):
                 raise SchemaInvalid(
-                    f"{capability} port {profile['input_port']} expects a JSON request containing 'sequences', "
-                    f"but {ref} ({filename}) has top-level keys {sorted(parsed_doc.keys())[:10]}.",
+                    f"{capability} port {profile['input_port']} declares media_type "
+                    f"{', '.join(profile['declared_media_types'])}, "
+                    f"but {ref} ({filename}) has incompatible media_type {media!r}.",
                     details={
                         "reason": "input_contract_mismatch",
                         "capability": capability,
@@ -964,90 +984,8 @@ def check_existing_block(
     scope_info: dict[str, Any],
     has_python_transform: bool,
 ) -> None:
-    """Fail fast with persisted PrerequisiteBlock if an add_node hits an unchanged blocked dependency."""
-    if not _table_exists(conn):
-        return
-    ops = decision.get("ops") if isinstance(decision, dict) else None
-    if not isinstance(ops, list):
-        return
-    snapshot = json.loads(task["snapshot_json"] or "{}")
-    materials = _visible_material_records(conn, run_id, visible_refs, snapshot)
-    auth_digest = _auth_view_digest(scope_info, has_python_transform=has_python_transform, module=module)
-
-    for idx, op in enumerate(ops):
-        if not isinstance(op, dict) or op.get("op") != "add_node":
-            continue
-        raw_cap = op.get("capability")
-        if not isinstance(raw_cap, str):
-            continue
-        cap, _, _ = atomic_select.resolve_capability_ref(raw_cap, scope_info)
-        if not cap:
-            continue
-        rows = conn.execute(
-            "SELECT * FROM p0_prerequisite_blocks WHERE run_id=? AND auth_view_digest=? AND blocked=1",
-            (run_id, auth_digest),
-        ).fetchall()
-        if not rows:
-            continue
-        try:
-            from . import v624_operations
-            method = v624_operations._manifest_for_cap(conn, cap, scope_info=scope_info)
-        except Exception:
-            continue
-        for row in rows:
-            saved = json.loads(row["receipt_json"])
-            missing = saved.get("missing_prerequisite") or {}
-            if missing.get("capability") != cap:
-                continue
-            role = missing.get("role") or (manifest.ordered_input_roles(method)[0] if manifest.ordered_input_roles(method) else "input")
-            profile = _contract_profile(method, role)
-            fp = _context_fingerprint(
-                conn,
-                run_id=run_id,
-                capability=cap,
-                method=method,
-                profile=profile,
-                materials=materials,
-                scope_info=scope_info,
-                has_python_transform=has_python_transform,
-                module=module,
-            )
-            if fp != row["context_fingerprint"]:
-                # Material context changed -> allow re-evaluation!
-                continue
-            block_payload = {
-                "blocked": True,
-                "reason": "prerequisite_blocked",
-                "run_id": run_id,
-                "auth_view_digest": auth_digest,
-                "logical_key": row["logical_key"],
-                "context_fingerprint": fp,
-                "retries_used": row["retry_count"],
-                "max_retries": MAX_MATERIAL_RETRIES,
-                "block_event_id": row["block_event_id"],
-                "first_event_id": row["first_event_id"],
-            }
-            exc = SchemaInvalid(
-                f"PrerequisiteBlock active for {cap} ({missing.get('input_port')}): "
-                f"exhausted {MAX_MATERIAL_RETRIES} materially changed retries without resolving missing prerequisite. "
-                "Produce the missing artifact (e.g. via gx_python_transform or an upstream method) or take an "
-                "alternative/independent branch.",
-                details={
-                    "reason": "prerequisite_blocked",
-                    "field": f"ops[{idx}].inputs",
-                    "capability": cap,
-                    "node": op.get("node") or f"ops[{idx}]",
-                    "prerequisite_block": block_payload,
-                    "prerequisite_receipt": saved,
-                    "reused_receipt": True,
-                },
-            )
-            exc.retryable = False
-            exc.suggested_recovery = (
-                "Do not retry the same missing dependency unchanged. Run the conversion entry in "
-                "prerequisite_receipt.conversion_entries, choose an alternative_direct_route, or continue independent branches."
-            )
-            raise exc
+    """No-op: Phase 23B-1 removed cross-seat retry locks; changed requests always re-validate against the contract."""
+    return None
 
 
 def enrich_and_record_miss(
@@ -1224,59 +1162,26 @@ def enrich_and_record_miss(
                     updated_at=excluded.updated_at""",
                 (run_id, auth_digest, logical_key, fp, request_sha, first_event_id, ids.canonical_json(receipt), now),
             )
-        elif existing["blocked"]:
-            reused = True
-            blocked = True
-            retries_used = existing["retry_count"]
-            first_event_id = existing["first_event_id"]
-            block_event_id = existing["block_event_id"]
-            receipt = json.loads(existing["receipt_json"])
         elif existing["last_request_sha"] == request_sha:
-            # Identical request: reuse saved receipt without consuming a retry
+            # Identical request: reuse saved diagnostic receipt without incrementing attempt counter
             reused = True
             blocked = False
-            retries_used = existing["retry_count"]
+            retries_used = int(existing["retry_count"])
             first_event_id = existing["first_event_id"]
             receipt = json.loads(existing["receipt_json"])
         else:
-            # Materially changed retry within unchanged context
+            # Materially changed retry: re-evaluate against the real contract without locking
             retries_used = int(existing["retry_count"]) + 1
             first_event_id = existing["first_event_id"]
-            blocked = retries_used >= MAX_MATERIAL_RETRIES
-            if blocked:
-                block_event_id = store.append_event(
-                    tx,
-                    run_id=run_id,
-                    kind=EVENT_BLOCKED,
-                    actor=actor,
-                    subject_kind="prerequisite",
-                    subject_id=logical_key,
-                    evidence_level="EXECUTION_OBSERVED",
-                    payload={
-                        "scope": task["scope"],
-                        "source_scope": task["scope"],
-                        **({"module_instance_id": module["module_instance_id"]} if module is not None else {}),
-                        "auth_view_digest": auth_digest,
-                        "logical_key": logical_key,
-                        "context_fingerprint": fp,
-                        "capability": cap,
-                        "input_port": profile["input_port"],
-                        "retries_used": retries_used,
-                        "max_retries": MAX_MATERIAL_RETRIES,
-                        "blocked": True,
-                        "receipt": receipt,
-                    },
-                )
+            blocked = False
             tx.execute(
                 """UPDATE p0_prerequisite_blocks
-                SET last_request_sha=?, retry_count=?, blocked=?, block_event_id=COALESCE(?, block_event_id),
+                SET last_request_sha=?, retry_count=?, blocked=0, block_event_id=NULL,
                     receipt_json=?, updated_at=?
                 WHERE run_id=? AND auth_view_digest=? AND logical_key=?""",
                 (
                     request_sha,
                     retries_used,
-                    1 if blocked else 0,
-                    block_event_id,
                     ids.canonical_json(receipt),
                     now,
                     run_id,

@@ -1673,6 +1673,49 @@ def _method_rows(conn, run_id, brief, inputs, active_rows, *, reference=None, pr
         yield row
 
 
+def _matching_object_type_slots(
+    row: dict[str, Any],
+    *,
+    consumes_ot: str | None = None,
+    produces_ot: str | None = None,
+) -> tuple[bool, list[str], list[str], dict[str, str]]:
+    """Exact major-version object_type match across fixed/grouped input slots and declared output slots."""
+    from ..capabilities import contract as capability_contract
+
+    in_types = row.get("input_object_types") or {}
+    grouped_ot = row.get("grouped_item_object_type")
+    out_types: dict[str, str] = {}
+    spec = row.get("_spec")
+    if isinstance(spec, dict):
+        out_types.update(capability_contract.manifest_output_object_types(spec))
+    for out_item in row.get("outputs") or ():
+        if isinstance(out_item, dict):
+            oname, oot = out_item.get("name"), out_item.get("object_type")
+            if isinstance(oname, str) and isinstance(oot, str) and capability_contract.OBJECT_TYPE_RE.fullmatch(oot):
+                out_types.setdefault(oname, oot)
+
+    matched_in: list[str] = []
+    if consumes_ot is not None:
+        if isinstance(in_types, dict):
+            for role, ot in in_types.items():
+                if isinstance(ot, str) and capability_contract.object_types_compatible(ot, consumes_ot):
+                    matched_in.append(str(role))
+        if isinstance(grouped_ot, str) and capability_contract.object_types_compatible(grouped_ot, consumes_ot):
+            matched_in.append("(grouped)")
+        if not matched_in:
+            return False, [], [], out_types
+
+    matched_out: list[str] = []
+    if produces_ot is not None:
+        for out_name, ot in out_types.items():
+            if capability_contract.object_types_compatible(ot, produces_ot):
+                matched_out.append(str(out_name))
+        if not matched_out:
+            return False, [], [], out_types
+
+    return True, matched_in, matched_out, out_types
+
+
 def _outputs(row):
     result = {}
     outputs = row.get("outputs", ())
@@ -2209,6 +2252,9 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
     tax_activity = args.get("taxonomy_activity")
     tax_task = args.get("taxonomy_task")
     obj_tag = args.get("object_tag")
+    from ..capabilities import contract as _cap_contract_q
+    consumes_ot = _cap_contract_q.validate_object_type(args["consumes"], where="consumes") if "consumes" in args else None
+    produces_ot = _cap_contract_q.validate_object_type(args["produces"], where="produces") if "produces" in args else None
     active = v62_catalog._methods(conn, run_id, inputs)
     # Build ONE unified visible base set for this (scope, inputs), then narrow by kind/view/taxonomy.
     base_rows = []
@@ -2573,6 +2619,15 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             continue
         if obj_tag and not catalog_taxonomy.matches_object_tag(row, obj_tag):
             continue
+        matched_in_slots: list[str] = []
+        matched_out_slots: list[str] = []
+        row_out_types: dict[str, str] = {}
+        if consumes_ot is not None or produces_ot is not None:
+            ot_ok, matched_in_slots, matched_out_slots, row_out_types = _matching_object_type_slots(
+                row, consumes_ot=consumes_ot, produces_ot=produces_ot,
+            )
+            if not ot_ok:
+                continue
         fields = _fields(row)
         matches = _match(fields, words)
         pos_fields = _positive_fields(row)
@@ -2629,6 +2684,12 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             summary["input_object_types"] = row["input_object_types"]
         if row.get("grouped_item_object_type"):
             summary["grouped_item_object_type"] = row["grouped_item_object_type"]
+        if matched_in_slots:
+            summary["matching_input_slots"] = matched_in_slots
+        if matched_out_slots:
+            summary["matching_output_slots"] = matched_out_slots
+        if row_out_types and (consumes_ot is not None or produces_ot is not None):
+            summary["output_object_types"] = row_out_types
         if required:
             summary.update(required_outputs_missing=missing, output_fit="partial_or_missing" if missing else "declared",
                            matching_output_evidence=matched_outputs)

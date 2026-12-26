@@ -83,12 +83,13 @@ class DerivedHandoff(unittest.TestCase):
         ref = b["artifact_ref"]
         self.assertEqual(a["sha256"], b["sha256"])
         self.assertEqual(len({mid, self.src, ref}), 3)
-        # A result was produced but the peer did not confirm it.
+        # A result was produced without peer full-body confirmation:
+        # Phase 23B-1 allows handoff (marked full_body_confirmed=False, zero read receipts signed)
+        # while formal claim citation (`immediate_refs`) STILL requires confirmed full-body read!
         self.s.roots._call(dict(threadId=self.lead.thread, turnId=self.lead.turn, callId="unconfirmed",
                                 tool="gx_read_artifact", arguments={"ref": ref}))
         with self.assertRaisesRegex(ScopeDenied, "gx_read_artifact"):
-            self.delegate(ref, "early")
-        self.read(self.lead, ref, "confirm")
+            derived_handoff.immediate_refs(self.db, self.identity(self.lead), (ref,))
         opened = self.delegate(ref, "open")
         self.assertEqual(self.delegate(ref, "open"), opened)
         self.assertEqual(self.delegate(ref, "again"), opened)
@@ -96,7 +97,11 @@ class DerivedHandoff(unittest.TestCase):
         self.assertEqual(json.loads(grant)["input_refs"], [ref])
         item, = json.loads(snapshot)["materials"]
         self.assertEqual(item["role"], "derived_transform")
+        self.assertFalse(item.get("full_body_confirmed", True))
         self.assertEqual(item["publication"], {"derived_transform": b["transform_id"], "scope": "run", "sha256": b["sha256"]})
+        # Confirming full-body read satisfies formal citation (`immediate_refs`).
+        self.read(self.lead, ref, "confirm")
+        self.assertEqual(derived_handoff.immediate_refs(self.db, self.identity(self.lead), (ref,)), (ref,))
         self.assertNotIn(ref, json.loads(self.db.execute("SELECT visible_refs_json FROM v6_decision_tasks "
                                                        "WHERE task_id=?", (self.lead.task_id,)).fetchone()[0]))
         worker = self.s.bind(opened["task_id"])
@@ -114,10 +119,24 @@ class DerivedHandoff(unittest.TestCase):
         resumed = self.continue_turn(self.lead)
         with self.assertRaises(ScopeDenied):
             self.delegate(ref, "late")
-        # An unread transform still requires confirmed full-body gx_read_artifact!
+        # Formal citation (`immediate_refs`) STILL requires confirmed full-body gx_read_artifact!
         with self.assertRaisesRegex(ScopeDenied, "gx_read_artifact"):
-            self.delegate(unread, "unconfirmed", resumed)
-        # An already-confirmed full-body read from the prior turn on the SAME task/lease/thread is accepted!
+            derived_handoff.immediate_refs(self.db, self.identity(resumed), (unread,))
+        # Module handoff does NOT force full-body read (marks full_body_confirmed=False, no read receipt signed).
+        opened_unread = self.delegate(unread, "unconfirmed", resumed)
+        self.assertTrue(opened_unread["task_id"])
+        snap_unread = json.loads(
+            self.db.execute(
+                "SELECT snapshot_json FROM v62_modules WHERE module_instance_id=?",
+                (opened_unread["module_instance_id"],),
+            ).fetchone()[0]
+        )
+        self.assertFalse(snap_unread["materials"][0].get("full_body_confirmed", True))
+        # Formal citation STILL rejects unread even after handoff!
+        with self.assertRaisesRegex(ScopeDenied, "gx_read_artifact"):
+            derived_handoff.immediate_refs(self.db, self.identity(resumed), (unread,))
+        # An already-confirmed full-body read from the prior turn on the SAME task/lease/thread passes both!
+        self.assertEqual(derived_handoff.immediate_refs(self.db, self.identity(resumed), (ref,)), (ref,))
         self.assertTrue(self.delegate(ref, "ok", resumed)["task_id"])
 
     def test_replacement_lease_same_thread_does_not_inherit_instant_handoff(self):

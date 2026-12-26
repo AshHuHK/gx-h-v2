@@ -1752,6 +1752,7 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
             },
         )
     from . import module_guidance
+    new_comm = payload.get("communication") or "shared"
     handoffs = (
         module_guidance.predecessor_handoff(
             conn,
@@ -1759,25 +1760,77 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
             predecessor_module_instance_id=payload.get("predecessor_module_instance_id"),
             input_refs=refs,
         )
-        if autonomous and not is_l2
+        if autonomous and not is_l2 and new_comm != "isolated"
         else []
     )
+    predecessor_report_refs: dict[str, list[str]] = {}
     if handoffs:
+        from . import v62_sources
         lead_visible = set(json.loads(task["visible_refs_json"]))
+        retracted = (
+            set(v62_sources.retracted_source_refs(conn, run_id))
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'").fetchone()
+            else set()
+        )
+        assets = ArtifactService(conn)
+        kept_handoffs = []
         for h in handoffs:
+            pred_row = conn.execute(
+                "SELECT grant_json FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+                (run_id, h["predecessor_module_instance_id"]),
+            ).fetchone()
+            pred_grant = json.loads(pred_row["grant_json"]) if pred_row and pred_row["grant_json"] else {}
+            if (pred_grant.get("communication") or "shared") == "isolated":
+                continue
+            kept_handoffs.append(h)
             rep = h.get("report_ref")
-            if rep and rep in lead_visible and rep not in refs:
-                refs.append(rep)
+            if not rep or rep not in lead_visible or rep in refs:
+                continue
+            # Explicit predecessor handoff without manual Lead ID copying: expand ONLY
+            # author-explicit artifact_refs ∩ verified_sources ∩ lead_visible (excluding retracted,
+            # auto-reports, partial handoffs, diagnostic summaries, and short answers).
+            try:
+                bundle = assets.read_json(rep)
+            except Exception:
+                bundle = None
+            if (
+                isinstance(bundle, dict)
+                and (bundle.get("author") or {}).get("kind") == "MODULE"
+                and bundle.get("status") == "COMPLETE"
+                and not any(k in bundle for k in ("partial_handoff", "diagnostic_summary", "short_answer"))
+            ):
+                verified_sources = {
+                    s["artifact_ref"]
+                    for s in (bundle.get("sources") or ())
+                    if isinstance(s, dict) and isinstance(s.get("artifact_ref"), str) and s["artifact_ref"]
+                }
+                explicit_selected = []
+                for r in dict.fromkeys(
+                    r for r in (bundle.get("artifact_refs") or ())
+                    if isinstance(r, str) and r in verified_sources and r in lead_visible and r not in retracted
+                ):
+                    if retracted:
+                        from . import derived_handoff
+                        try:
+                            derived_handoff.require_origins(conn, run_id, [r])
+                        except ScopeDenied:
+                            continue
+                    explicit_selected.append(r)
+                if explicit_selected:
+                    predecessor_report_refs[rep] = explicit_selected
+        handoffs = kept_handoffs
     extra_visible = visible_refs(conn, parent_mod) if is_l2 else None
     parent_materials = parent_snapshot.get("materials") if is_l2 else None
     current = harness_policy.current(conn, run_id)
     immediate = ()
+    unreviewed_handoff: frozenset[str] = frozenset()
     # Note: is_consultation == (is_l2 or is_l0_consultation), so every L2 sub-module is
     # already a consultation worker using extra_visible = visible_refs(conn, parent_mod).
     if current and not is_consultation:
         from . import derived_handoff
         missing = set(refs) - set(json.loads(task["visible_refs_json"]))
-        immediate = derived_handoff.immediate_refs(conn, ident, missing)
+        immediate, unreviewed = derived_handoff.owned_handoff_refs(conn, ident, missing)
+        unreviewed_handoff = frozenset(unreviewed)
     materials = v62b_handoff.select_materials(
         conn,
         task,
@@ -1788,7 +1841,13 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         extra_visible=immediate or extra_visible,
         parent_module=parent_mod,
         parent_materials=parent_materials,
+        predecessor_report_refs=predecessor_report_refs or None,
     )
+    if unreviewed_handoff:
+        materials = [
+            ({**m, "full_body_confirmed": False} if m.get("artifact_ref") in unreviewed_handoff else m)
+            for m in materials
+        ]
     transform_check = None
     if current:
         transform_check = v62b_handoff.check_transforms(

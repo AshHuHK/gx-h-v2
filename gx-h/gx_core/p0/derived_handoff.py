@@ -137,6 +137,38 @@ def immediate_refs(conn, identity, requested):
     return requested
 
 
+def owned_handoff_refs(conn, identity, requested):
+    """Verify authorship, publish state, and digest for handoff without forcing full-body read delivery.
+
+    Strictly for module handoff / pass-through (never formal claim citation, which continues to call
+    `immediate_refs`). Never creates or signs any read receipt.
+    Returns `(admitted_refs, unreviewed_refs)` or `((), ())` if any ref is not an owned transform.
+    """
+    if not requested:
+        return (), ()
+    run, thread = identity["run_id"], identity["thread_id"]
+    unreviewed = []
+    ordered = tuple(requested)
+    for ref in ordered:
+        owned = owned_transform(conn, identity, ref)
+        if not owned:
+            return (), ()
+        receipts = evidence_delivery.receipt_metadata(
+            conn, run, v62_sources.head_seq(conn), thread, ref, kinds=("DOCUMENT", "RAW_SPAN"),
+            pool_id=evidence_delivery.receipt_pool(conn, run, thread))
+        matched = [
+            f for f in receipts
+            if f["reader_id"] == f["recipient_id"] == thread
+            and f["task_id"] == identity["task_id"]
+            and f["sha256"] == owned[0]
+            and f["observed_stage"] == "TOOL_OUTPUT_CONFIRMED"
+        ]
+        covered, _, _ = missing_full_body_offset(conn, ref, matched)
+        if not matched or not covered:
+            unreviewed.append(ref)
+    return ordered, tuple(unreviewed)
+
+
 def require_origins(conn, run_id, refs, *, recipient="LEAD", owner=None, visible=()):
     """Return private leaf pins for the caller's policy. Never expand a recipient's inputs.
 

@@ -195,6 +195,7 @@ def select_materials(
     extra_visible=None,
     parent_module=None,
     parent_materials=None,
+    predecessor_report_refs=None,
 ):
     """Expand a selected report only to its released sources allowed by the recipient's role grant."""
     originals = {m["artifact_ref"]: m for m in frozen["materials"]}
@@ -214,6 +215,7 @@ def select_materials(
     reports, anchors = ({}, {})
     if (
         published_only
+        or predecessor_report_refs
         or explicit - originals.keys()
         or any(originals.get(ref, {}).get("role") in _GX_RESULT_ROLES for ref in explicit)
     ):
@@ -232,6 +234,16 @@ def select_materials(
                     selected.setdefault(source, None)
                     if source not in reports:
                         anchors[source] = ref
+    if predecessor_report_refs:
+        for report_ref, chosen_refs in predecessor_report_refs.items():
+            if report_ref not in reports:
+                continue
+            verified_set = set(reports[report_ref]["source_refs"])
+            for source in chosen_refs:
+                if source in visible and source in verified_set:
+                    selected.setdefault(source, None)
+                    if source not in reports:
+                        anchors[source] = report_ref
 
     from . import pi_materials
     # Common specifications already travel to each recipient on their own channel.
@@ -338,8 +350,10 @@ def require_materials(conn, run_id, original_refs, materials, *, transform_check
     if transform_check:
         from . import derived_handoff
         check = transform_check
-        if check.immediate and not derived_handoff.immediate_refs(conn, check.owner, check.immediate):
-            raise StaleRevision("A transform is no longer available to the delegating Lead")
+        if check.immediate:
+            admitted_imm, _ = derived_handoff.owned_handoff_refs(conn, check.owner, check.immediate)
+            if set(admitted_imm) != set(check.immediate):
+                raise StaleRevision("A transform is no longer available to the delegating Lead")
         pins = derived_handoff.require_origins(conn, run_id, [m["artifact_ref"] for m in materials],
                                                owner=check.owner, visible=check.visible)
         if pins != {m["artifact_ref"]: m["sha256"] for m in check.leaves}:

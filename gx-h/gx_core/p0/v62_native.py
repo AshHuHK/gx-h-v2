@@ -359,6 +359,18 @@ def query_tool(brief):
             "type": "string",
             "description": "Optional cross-activity domain object tag filter declared by installed plugins.",
         },
+        "consumes": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Optional exact '<namespace>.<name>/<major>' object_type filter returning visible methods with a matching input slot.",
+        },
+        "produces": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Optional exact '<namespace>.<name>/<major>' object_type filter returning visible methods with a matching output slot.",
+        },
     })
     if brief.get("scope") == "run" and brief.get("pi_method_scope"):
         from . import pi_method_scope
@@ -391,7 +403,19 @@ def query_tool(brief):
             "items": {"type": "string", "minLength": 1},
             "description": "Read-only recipe slice: exact compute step slots to inspect with promoted external inputs, upstream closure hint, and unresolved obligations (kind='recipe' or 'all' + exact reference).",
         }
-    if not has_discovery:
+    if has_discovery:
+        fields = spec["inputSchema"]["properties"]
+        fields["consumes"] = {
+            "type": "string",
+            "minLength": 1,
+            "description": "Exact object_type (<namespace>.<name>/<major>) filter matching declared method input slots (read-only, pre-pagination).",
+        }
+        fields["produces"] = {
+            "type": "string",
+            "minLength": 1,
+            "description": "Exact object_type (<namespace>.<name>/<major>) filter matching declared method output slots (read-only, pre-pagination).",
+        }
+    else:
         fields = spec["inputSchema"]["properties"]
         fields["kind"]["enum"].remove("all")
         for key in (*catalog_taxonomy.DISCOVERY_NON_TEXT_FILTER_KEYS, *catalog_taxonomy.DISCOVERY_TEXT_FILTER_KEYS):
@@ -715,6 +739,25 @@ def cite_catalog_result(roots, row, answer, *, module_grant=None):
     return {**answer, "source_ref": ref}
 
 
+def _compact_verified_jobs(jobs: list[Any]) -> list[Any]:
+    """Fold heavy per-output evidence blobs inside default verified_jobs delivery while keeping
+    the proof skeleton and output artifact_refs intact. Full proofs remain in the frozen snapshot
+    and are returned verbatim by `gx_task_context(full=true)`."""
+    compacted: list[Any] = []
+    for entry in jobs:
+        if not isinstance(entry, dict) or not isinstance(entry.get("outputs"), list):
+            compacted.append(entry)
+            continue
+        slim_outputs = [
+            {k: item[k] for k in ("output_name", "artifact_ref", "kind") if k in item}
+            if isinstance(item, dict)
+            else item
+            for item in entry["outputs"]
+        ]
+        compacted.append({**entry, "outputs": slim_outputs, "outputs_folded": True})
+    return compacted
+
+
 def perform_read(roots, row, params, packet, execute):
     """The completed local operation and its native callback are saved in one transaction."""
     if not roots.conn.in_transaction:
@@ -802,6 +845,10 @@ def perform_read(roots, row, params, packet, execute):
         include_ops = bool(isinstance(args, dict) and args.get("include_operations") is True)
         force_full = bool(isinstance(args, dict) and args.get("full") is True)
         if isinstance(answer, dict):
+            if not force_full and isinstance(answer.get("verified_jobs"), list) and answer["verified_jobs"]:
+                compact_jobs = _compact_verified_jobs(answer["verified_jobs"])
+                if len(ids.canonical_json(compact_jobs)) < len(ids.canonical_json(answer["verified_jobs"])):
+                    answer = {**answer, "verified_jobs": compact_jobs}
             answer = v6_native.project_context_delta(
                 roots.conn,
                 row,

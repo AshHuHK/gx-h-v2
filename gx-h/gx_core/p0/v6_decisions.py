@@ -608,12 +608,6 @@ def prepare(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, dec
                     decision, exc, scope_info, original_decision=original_decision, source_indices=source_indices,
                 )
             raise
-        if updated and scope_info is not None and isinstance(decision, dict):
-            prerequisites.check_existing_block(
-                conn, run_id=run_id, task=task, goal_row=goal, module=module,
-                decision=decision, visible_refs=early_visible,
-                scope_info=scope_info, has_python_transform=has_xform,
-            )
         try:
             decision, implicit = v624_operations.normalize(
                 conn,

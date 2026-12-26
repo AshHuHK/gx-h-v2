@@ -1395,6 +1395,11 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
         # Do NOT mutate caller's refs in place (which would desync input_role_order/input_edges).
         # validate_node atomically synchronizes (inputs, input_role_order, input_edges) via edge_origins.
     else:
+        if provider and provider.validate:
+            ctx = v6_method_context.MethodContext(conn, run_id, refs, writable=writable, visible_refs=visible_refs,
+                                                  method_reference=cap)
+            v6_method_context.invoke(provider.validate, ctx, cap, list(ctx.inputs), params,
+                                     producers={}, _gx_stage="validate")
         if caller_edges is not None:
             bound = {
                 edge.role: v6_method_context.InputReference(refs[index], index)

@@ -1607,9 +1607,13 @@ def _select_candidate(candidates_doc: dict | None, record_key: str | None, ident
         raise ValueError(f"Expected {CANDIDATES_SCHEMA} candidates.json")
     cands = candidates_doc.get("candidates") or []
     if record_key:
-        for c in cands:
-            if c.get("record_key") == record_key:
-                return c
+        matches = [c for c in cands if c.get("record_key") == record_key]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise ValueError(
+                f"record_key {record_key!r} matches multiple entries in candidates.json; record_keys must be unique"
+            )
         raise ValueError(f"record_key {record_key!r} is absent from candidates.json")
     if identifier:
         raw = identifier.strip()

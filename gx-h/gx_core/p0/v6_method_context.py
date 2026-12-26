@@ -173,6 +173,143 @@ class MethodContext:
         self._verified_outputs.add((ref, capability))
         return row, frozen
 
+    def producer_declares_output_type(self, capability_version: str, expected_object_type: str) -> bool:
+        """Return True iff the registered capability manifest declares an output slot matching `expected_object_type`."""
+        from ..capabilities import contract as capability_contract, registry as cap_registry
+
+        expected = capability_contract.validate_object_type(expected_object_type, where="expected_object_type")
+        if not isinstance(capability_version, str) or "@" not in capability_version:
+            return False
+        try:
+            view = cap_registry.candidate(self._conn, capability_version)
+        except Exception:
+            return False
+        out_types = capability_contract.manifest_output_object_types(view.get("manifest") or {})
+        return any(capability_contract.object_types_compatible(ot, expected) is True for ot in out_types.values())
+
+    def verified_object(self, ref: str, expected_object_type: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Verify any portable typed artifact from either a current-run SUCCEEDED Job or a
+        verified successor transferred output (rejecting producer whitelisting and ambiguous transfers).
+
+        Verifies content integrity, GX execution receipt (or verified parent Job transfer chain),
+        non-derived origin, and exact major-version `object_types_compatible` match.
+        """
+        from ..artifacts import service as artifact_service
+        from ..capabilities import contract as capability_contract
+        from . import successor, v62_sources
+
+        expected = capability_contract.validate_object_type(expected_object_type, where="expected_object_type")
+        row = self.describe(ref)
+        checked = self._assets.verify(ref)
+        if not checked.get("ok") or checked.get("observed_sha256") != row["sha256"]:
+            raise SchemaInvalid("Artifact digest failed content integrity verification")
+
+        # Path 1: same-run SUCCEEDED Job output with verified manifest & declared output slot object_type.
+        if row["origin"] == "JOB_OUTPUT" and row["job_id"]:
+            receipt = manifest.read_manifest(self._conn, row["job_id"])
+            admitted, completed = receipt.get("admission"), receipt.get("completion")
+            if not admitted or admitted.get("run_id") != self._run or not completed or completed.get("status") != "SUCCEEDED":
+                raise SchemaInvalid("Expected a completed SUCCEEDED Job in the current Run")
+            matched_out = next(
+                (
+                    item
+                    for item in completed.get("outputs") or ()
+                    if item.get("artifact_ref") == ref
+                    and item.get("sha256") == row["sha256"]
+                    and item.get("runner_sha256", item.get("sha256")) == row["sha256"]
+                ),
+                None,
+            )
+            if matched_out is None:
+                raise SchemaInvalid("Artifact does not match the immutable Job completion receipt")
+            attested = artifact_service.authorized_object_type_records(
+                self._conn, self._run, [ref], include_derived=False,
+            ).get(ref)
+            actual_ot = attested["object_type"] if attested else None
+            if not attested or attested["type_source"] != "method_contract" or not capability_contract.object_types_compatible(actual_ot, expected):
+                raise SchemaInvalid(
+                    f"Job output {ref} does not satisfy verified contract object_type {expected!r}",
+                    details={"reason": "input_contract_mismatch", "expected_object_type": expected, "actual_object_type": actual_ot},
+                )
+            pin = admitted["capability"]
+            cap_ver = f"{pin['id']}@{pin['version']}"
+            frozen = {item["role"]: item for item in admitted.get("inputs") or ()}
+            self._refs.update(item["artifact_ref"] for item in frozen.values())
+            self._verified_outputs.add((ref, cap_ver))
+            return row, {
+                "source_kind": "job_output",
+                "run_id": self._run,
+                "job_id": row["job_id"],
+                "capability_version": cap_ver,
+                "output_name": matched_out.get("output_name"),
+                "object_type": actual_ot,
+                "sha256": row["sha256"],
+            }
+
+        # Path 2: verified successor transferred output from a sealed parent Run (rejecting ambiguous transfers).
+        if row["origin"] == "INGEST":
+            cursor = v62_sources.head_seq(self._conn, self._run)
+            transferred = successor.transferred_output(self._conn, self._run, ref, cursor)
+            if isinstance(transferred, dict):
+                if transferred.get("record_kind") == "ambiguous_transfer":
+                    raise SchemaInvalid(
+                        "Transferred artifact has ambiguous successor provenance",
+                        details={"reason": "ambiguous_transfer", "artifact_ref": ref},
+                    )
+                if transferred.get("sha256") != row["sha256"]:
+                    raise SchemaInvalid("Transferred artifact digest disagrees with successor transfer receipt")
+                parent_rid = transferred.get("run_id")
+                parent_job = transferred.get("job_id")
+                parent_ref = transferred.get("artifact_ref")
+                parent_out_name = transferred.get("output_name")
+                if not all(isinstance(v, str) and v for v in (parent_rid, parent_job, parent_ref, parent_out_name)):
+                    raise SchemaInvalid("Incomplete successor transfer provenance for typed object")
+                parent_receipt = manifest.read_manifest(self._conn, parent_job)
+                p_adm, p_comp = parent_receipt.get("admission"), parent_receipt.get("completion")
+                if not p_adm or p_adm.get("run_id") != parent_rid or not p_comp or p_comp.get("status") != "SUCCEEDED":
+                    raise SchemaInvalid("Parent transferred Job is not a verified SUCCEEDED Job")
+                if not any(
+                    item.get("artifact_ref") == parent_ref
+                    and item.get("output_name") == parent_out_name
+                    and item.get("sha256") == row["sha256"]
+                    and item.get("runner_sha256", item.get("sha256")) == row["sha256"]
+                    for item in p_comp.get("outputs") or ()
+                ):
+                    raise SchemaInvalid("Transferred artifact does not match sealed parent Job output")
+                parent_rec = artifact_service.authorized_object_type_records(
+                    self._conn, parent_rid, [parent_ref], include_derived=False,
+                ).get(parent_ref)
+                local_ot = artifact_service.object_types_for_refs(
+                    self._conn, self._run, [ref], exclude_derived=True,
+                ).get(ref)
+                parent_ot = parent_rec["object_type"] if parent_rec else None
+                if (
+                    not parent_rec
+                    or parent_rec["type_source"] != "method_contract"
+                    or not capability_contract.object_types_compatible(parent_ot, expected)
+                    or (local_ot is not None and not capability_contract.object_types_compatible(local_ot, expected))
+                ):
+                    raise SchemaInvalid(
+                        f"Transferred object {ref} does not satisfy verified contract object_type {expected!r}",
+                        details={"reason": "input_contract_mismatch", "expected_object_type": expected, "actual_object_type": parent_ot},
+                    )
+                pin = p_adm["capability"]
+                cap_ver = f"{pin['id']}@{pin['version']}"
+                return row, {
+                    "source_kind": "transferred_output",
+                    "run_id": parent_rid,
+                    "job_id": parent_job,
+                    "capability_version": cap_ver,
+                    "output_name": parent_out_name,
+                    "object_type": parent_ot,
+                    "sha256": row["sha256"],
+                }
+
+        raise SchemaInvalid(
+            f"Expected a verified {expected} output from a SUCCEEDED Job or sealed successor transfer",
+            details={"reason": "input_contract_mismatch", "expected_object_type": expected},
+        )
+
     def sibling_job_output(self, anchor_ref: str, output_name: str, *, role: str | None = None) -> str:
         """Sanctioned read-only lookup of one exact named sibling output from the same SUCCEEDED Job.
 

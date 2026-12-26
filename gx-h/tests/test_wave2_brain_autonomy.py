@@ -272,7 +272,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         self.assertEqual(worker_brief["budget"]["available"]["gpu_jobs"], 4)
         self.assertEqual(worker_brief["budget"]["budget_estimates"], {"cpu_seconds": 19200, "gpu_jobs": 2})
 
-        # 1) First miss: module calls af3-msa-template-search@1 with raw .cif (wrong contract)
+        # 1) First miss: module calls af3-msa-template-search@1 omitting required request input
         #    and WITHOUT separately calling gx_select_capability first!
         bad_decision = {
             "rationale": "Run MSA search on visible target structure.",
@@ -281,7 +281,7 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                     "op": "add_node",
                     "node": "local:msa",
                     "capability": "af3-msa-template-search@1",
-                    "inputs": [cif_ref],
+                    "inputs": [],
                     "question": "Search MSA for receptor.",
                 }
             ],
@@ -306,7 +306,11 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         xform_entry = next((e for e in conv["entries"] if e["kind"] == "python_transform"), None)
         self.assertIsNotNone(xform_entry, conv)
         self.assertEqual(xform_entry["tool"], python_transform.TOOL_NAME)
-        self.assertIn(cif_ref, xform_entry["minimal_call"]["arguments"]["inputs"])
+        suggested_refs = list(xform_entry["minimal_call"]["arguments"]["inputs"]) + [
+            c["artifact_ref"] if isinstance(c, dict) else c
+            for c in (xform_entry.get("candidate_inputs") or [])
+        ]
+        self.assertIn(cif_ref, suggested_refs)
         # Because af3-msa-template-search@3 accepts mmCIF directly, it appears as an alternative direct route!
         alt_caps = [r["capability"] for r in conv["alternative_direct_routes"]]
         self.assertIn("af3-msa-template-search@3", alt_caps)
@@ -460,42 +464,45 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
                 op["parameters"] = extra_param
             return study.call(actor, v6_native.DECIDE, {"decision": {"rationale": "Try MSA", "ops": [op]}}, call_id)
 
-        # Initial miss (retries_used = 0)
+        # Initial miss (retries_used = 0): missing required request input triggers prerequisite receipt
         with self.assertRaises(SchemaInvalid) as e0:
-            attempt_msa(w1, [cif_ref], "miss-0")
+            attempt_msa(w1, [], "miss-0")
         self.assertEqual(e0.exception.details["reason"], "prerequisite_missing")
         self.assertEqual(e0.exception.details["retries_used"], 0)
         self.assertFalse(e0.exception.details["reused_receipt"])
 
         # Identical request -> reuses receipt without incrementing retry count
         with self.assertRaises(SchemaInvalid) as e_dup:
-            attempt_msa(w1, [cif_ref], "miss-dup")
+            attempt_msa(w1, [], "miss-dup")
         self.assertTrue(e_dup.exception.details["reused_receipt"])
         self.assertEqual(e_dup.exception.details["retries_used"], 0)
 
-        # Materially changed retry #1 on Seat 1 (different input file txt_ref)
+        # Materially changed retry #1 on Seat 1 (different parameter threads=2)
         with self.assertRaises(SchemaInvalid) as e1:
-            attempt_msa(w1, [txt_ref], "miss-retry-1")
+            attempt_msa(w1, [], "miss-retry-1", extra_param={"threads": 2})
         self.assertEqual(e1.exception.details["reason"], "prerequisite_missing")
         self.assertEqual(e1.exception.details["retries_used"], 1)
         self.assertNotIn("prerequisite_block", e1.exception.details)
 
-        # Materially changed retry #2 on Seat 2 (CROSS-SEAT same Run + same auth view!) -> triggers PrerequisiteBlock
+        # Materially changed retry #2 on Seat 2 (Phase 23B-1: re-evaluates cleanly without locking!)
         with self.assertRaises(SchemaInvalid) as e2:
-            attempt_msa(w2, [cif_ref], "miss-retry-2-seat2", extra_param={"threads": 4})
-        self.assertEqual(e2.exception.details["reason"], "prerequisite_blocked")
+            attempt_msa(w2, [], "miss-retry-2-seat2", extra_param={"threads": 4})
+        self.assertEqual(e2.exception.details["reason"], "prerequisite_missing")
         self.assertEqual(e2.exception.details["retries_used"], 2)
-        self.assertTrue(e2.exception.details["prerequisite_block"]["blocked"])
+        self.assertNotIn("prerequisite_block", e2.exception.details)
+        self.assertTrue(e2.exception.retryable)
 
-        # Cold DB reopen (restart/reconnect) retains PrerequisiteBlock!
+        # Cold DB reopen retains non-blocking receipt history (blocked=0) and even legacy blocked=1 never locks!
         with closing(store.open_store(study.state / "gx.db")) as cold:
             row = cold.execute(
                 "SELECT blocked, retry_count FROM p0_prerequisite_blocks WHERE run_id=?",
                 (study.run_id,),
             ).fetchone()
-            self.assertEqual((row["blocked"], row["retry_count"]), (1, 2))
+            self.assertEqual((row["blocked"], row["retry_count"]), (0, 2))
+            cold.execute("UPDATE p0_prerequisite_blocks SET blocked=1 WHERE run_id=?", (study.run_id,))
+            cold.commit()
 
-        # Adding an UNRELATED literature paper must NOT reset retry_count or clear PrerequisiteBlock!
+        # Adding an UNRELATED literature paper keeps evaluation non-blocking and contract-driven
         lit_art = ArtifactService(study.conn).put(
             run_id=study.run_id,
             content="Unrelated review paper discussing enzyme immobilization kinetics.",
@@ -506,9 +513,9 @@ class Wave25BrainAutonomyTests(unittest.TestCase):
         ).artifact_ref
         v6_goal.record_observation(study.conn, study.run_id, lit_art, source="unrelated-paper-2026")
         with self.assertRaises(SchemaInvalid) as e_still:
-            attempt_msa(w1, [cif_ref], "after-unrelated-lit")
-        self.assertEqual(e_still.exception.details["reason"], "prerequisite_blocked")
-        self.assertTrue(e_still.exception.details["prerequisite_block"]["blocked"])
+            attempt_msa(w1, [], "after-unrelated-lit")
+        self.assertEqual(e_still.exception.details["reason"], "prerequisite_missing")
+        self.assertNotIn("prerequisite_block", e_still.exception.details)
 
         # Independent ready branch/method (af3-msa-template-search@3 on cif_ref) STILL dispatches unimpeded!
         independent = study.call(

@@ -8,8 +8,7 @@
   "dependencies": [],
   "labels": {"gx_capability_collections": "archived_structure"},
   "extensions": [
-    {"id": "deposited-polymer-record-qc", "contract": "capability", "version": "3.0"},
-    {"id": "polymer-record-inventory", "contract": "goal_method", "version": "1.1"}
+    {"id": "deposited-polymer-record-qc", "contract": "capability", "version": "3.0"}
   ],
   "description": "Index deposited polypeptide numbering, resolved positions, alternate conformers and explicit disulfide records with declared deterministic domain and Biopython/NumPy dependency closure."
 }

@@ -134,11 +134,14 @@ def _output_materials(conn, rid, close, selections):
         output = inventory[job].get(pin["output_name"])
         if not output or output["artifact_ref"] != ref or output["sha256"] != pin["sha256"]:
             raise SchemaInvalid("The selected parent Job, named output, artifact and digest must agree")
+        from ..artifacts import service as artifact_service
         fact = v62_outputs.classify(conn, rid, ref, through_event=close["closed_event"])
+        ot = artifact_service.object_types_for_refs(conn, rid, [ref], exclude_derived=True).get(ref)
         origin = {"run_id": rid, "job_id": job, "output_name": pin["output_name"], "artifact_ref": ref,
-                  "sha256": output["sha256"], "nature": fact["nature"], "record_kind": fact["record_kind"]}
+                  "sha256": output["sha256"], "nature": fact["nature"], "record_kind": fact["record_kind"],
+                  **({"object_type": ot} if ot else {})}
         selected.append({"name": Path(pin["output_name"]).name, "sha256": pin["sha256"], "role": pin["role"],
-                         "artifact_ref": ref, "source_output": origin})
+                         "artifact_ref": ref, "source_output": origin, **({"object_type": ot} if ot else {})})
     return selected
 
 
@@ -221,18 +224,27 @@ def _spec(conn, directory, parent, close, mid, text, options):
     for ref in prior:
         if ref not in public:
             raise SchemaInvalid("The selected material is outside the parent Goal's public originals")
+    from ..artifacts import service as artifact_service
     outputs = _output_materials(conn, rid, close, options.get("parent_outputs", []))
     for item in [public[ref] for ref in prior] + uploaded + outputs:
         ref = item["artifact_ref"]
         entry = _freeze(stage, item["name"], item["sha256"],
                         lambda stream: assets.copy_verified(ref, stream, expected_sha256=item["sha256"]))
         origin = item.get("source_output") or transferred_output(conn, rid, ref, close["closed_event"])
+        ot = (
+            item.get("object_type")
+            or (origin.get("object_type") if isinstance(origin, dict) else None)
+            or artifact_service.object_types_for_refs(conn, rid, [ref], exclude_derived=True).get(ref)
+        )
+        if isinstance(origin, dict) and ot and "object_type" not in origin:
+            origin = {**origin, "object_type": ot}
         descriptor = None if origin else _prior_descriptor(conn, rid, ref)
         if descriptor:
             acquisitions[str(len(files))] = _pin(stage, "acquisition.json", ids.canonical_json(descriptor).encode())["path"]
-        files.append({**entry, "role": item.get("role") or "material"})
+        files.append({**entry, "role": item.get("role") or "material", **({"object_type": ot} if ot else {})})
         sources.append({"parent_artifact_ref": ref, "sha256": entry["sha256"], "name": item["name"],
-                        "role": files[-1]["role"], **({"source_output": origin} if origin else {})})
+                        "role": files[-1]["role"], **({"object_type": ot} if ot else {}),
+                        **({"source_output": origin} if origin else {})})
     # Early conversation journals stored the original local options. An already queued
     # start keeps its frozen specification; an inbox-only request pins its inputs once here.
     # Its request_digest below still binds the unchanged, originally recorded envelope.
@@ -240,7 +252,7 @@ def _spec(conn, directory, parent, close, mid, text, options):
                          and Path(item["path"]).parent == stage / item["sha256"] for item in local):
         local = freeze_files(directory, options)["input_files"]
     for item in local:
-        material = {key: item[key] for key in ("path", "role", "sha256", "media_type") if key in item}
+        material = {key: item[key] for key in ("path", "role", "sha256", "media_type", "object_type") if key in item}
         if "acquisition" in item:
             acquisitions[str(len(files))] = item["acquisition"]
         files.append(material)

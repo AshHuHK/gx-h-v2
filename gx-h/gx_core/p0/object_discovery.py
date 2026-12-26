@@ -12,8 +12,10 @@ Design invariants:
     ∩ `v6_native.authorized_readable_entries` (non-proof-only, non-foreign private branch)
     ∩ live module `visible_refs` & `recipe_holdout` (when scope is `module:*`)
     \\ retracted primary sources
-- Batched declared-type lookup via `artifacts.service.object_types_for_refs(..., exclude_derived=True)`:
-  legacy/untyped and derived artifacts are never guessed or returned (they keep existing read paths).
+- Batched server-attested type lookup via `artifacts.service.authorized_object_type_records(..., include_derived=True)`:
+  lists declared non-derived objects (`derived=False`, `type_source='method_contract'|'declared'`) alongside
+  verified published derived transforms (`derived=True`, `type_source='self_declared'|'undeclared'`),
+  while legacy untyped non-derived artifacts keep existing read paths.
 - Cursor-exact job status: replays `events` strictly `<= as_of_seq` (never leaks post-cursor settlement).
 - Single-predicate reuse hint: delegates exclusively to `v6_jobs.reusable_public_job_outputs(..., through_cursor=as_of_seq)`
   and emits `whole_job_reusable: true` ONLY when that single authoritative predicate affirms the exact
@@ -225,6 +227,23 @@ def _authorized_ref_set(
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'").fetchone():
         retracted = set(v62_sources.retracted_source_refs(conn, run_id))
         authorized -= retracted
+        if retracted and authorized:
+            # Exclude derived transforms whose upstream parent chain contains a retracted source.
+            d_marks = ",".join("?" for _ in authorized)
+            derived_candidates = [
+                r[0]
+                for r in conn.execute(
+                    f"SELECT artifact_ref FROM artifacts WHERE run_id=? AND kind='derived_transform' AND artifact_ref IN ({d_marks})",
+                    (run_id, *sorted(authorized)),
+                ).fetchall()
+            ]
+            if derived_candidates:
+                from . import derived_handoff
+                for dref in derived_candidates:
+                    try:
+                        derived_handoff.require_origins(conn, run_id, [dref])
+                    except ScopeDenied:
+                        authorized.discard(dref)
     return run_id, scope, authorized
 
 
@@ -366,13 +385,15 @@ def query_authorized_objects(
 
     published_seq = _published_watermarks(conn, run_id, authorized, as_of_seq=as_of_seq)
     published_refs = set(published_seq)
-    attested_types = artifact_service.object_types_for_refs(
-        conn, run_id, sorted(published_refs), exclude_derived=True,
+    # Single-query server-attested classification: includes verified published derived transforms
+    # alongside declared non-derived objects, with unforgeable `derived` and `type_source` flags.
+    attested_records = artifact_service.authorized_object_type_records(
+        conn, run_id, sorted(published_refs), include_derived=True, as_of_seq=as_of_seq,
     )
 
     items: list[dict[str, Any]] = []
-    if attested_types:
-        typed_refs = sorted(attested_types)
+    if attested_records:
+        typed_refs = sorted(attested_records)
         marks = ",".join("?" for _ in typed_refs)
         art_rows = conn.execute(
             f"""SELECT artifact_ref, kind, media_type, bytes, origin, job_id, provenance_json
@@ -392,9 +413,10 @@ def query_authorized_objects(
 
         for arow in art_rows:
             ref = arow["artifact_ref"]
-            ot = attested_types.get(ref)
-            if not ot:
+            rec = attested_records.get(ref)
+            if rec is None:
                 continue
+            ot = rec["object_type"]
             if req_type is not None and ot != req_type:
                 continue
             try:
@@ -414,13 +436,15 @@ def query_authorized_objects(
                 source_summary["producer_capability"] = prod_cap
             if jmeta and jmeta.get("job_status") is not None:
                 source_summary["job_status"] = jmeta["job_status"]
-            if ref in reusable_refs:
+            if not rec["derived"] and ref in reusable_refs:
                 source_summary["whole_job_reusable"] = True
             if isinstance(prov.get("role"), str) and prov["role"].strip():
                 source_summary["role"] = prov["role"].strip()
             entry: dict[str, Any] = {
                 "artifact_ref": ref,
-                "object_type": ot,
+                **({"object_type": ot} if ot is not None else {}),
+                "derived": bool(rec["derived"]),
+                "type_source": rec["type_source"],
                 "kind": arow["kind"],
                 "media_type": arow["media_type"],
                 "bytes": int(arow["bytes"]),
@@ -469,11 +493,12 @@ def query_authorized_objects(
         "total_authorized_matching": total,
         "next_cursor": next_cursor,
         "note": (
-            "Lists only authorized, non-retracted, declared-type objects published at or before "
-            "snapshot_event_cursor. Discovery does not read content, expand authority, or imply "
-            "scientific equivalence; whole_job_reusable is emitted only when affirmed by GX's "
-            "single reuse predicate. When paginating with next_cursor, repeat the same filter "
-            "fields. Pass artifact_ref explicitly to read or bind."
+            "Lists only authorized, non-retracted, declared-type objects and verified derived transforms "
+            "published at or before snapshot_event_cursor. Discovery does not read content, expand authority, "
+            "or imply scientific equivalence; derived and type_source are server-attested, and "
+            "whole_job_reusable is emitted only for non-derived outputs affirmed by GX's single reuse predicate. "
+            "When paginating with next_cursor, repeat the same filter fields. Pass artifact_ref explicitly "
+            "to read or bind."
         ),
     }
 

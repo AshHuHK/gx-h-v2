@@ -61,6 +61,7 @@ class Track1DispatchReopenPITests(unittest.TestCase):
                     namespace=run_id,
                     rel_path="inputs/paper.txt",
                     kind="literature_note",
+                    media_type="text/plain",
                     data=(
                         "Background: GABARAP macrocycle affinity measurements reported in Table 1.\n"
                         "Methods: SPR binding assay at pH 7.4.\n"
@@ -73,6 +74,7 @@ class Track1DispatchReopenPITests(unittest.TestCase):
                     namespace=run_id,
                     rel_path="inputs/target.pdb",
                     kind="pdb",
+                    media_type="chemical/x-pdb",
                     data=(
                         "ATOM      1  N   MET A   1      11.104  13.207   2.100  1.00 20.00           N\n"
                         "END\n"
@@ -105,6 +107,7 @@ class Track1DispatchReopenPITests(unittest.TestCase):
                     "input_roles": {
                         "target_pdb": {
                             "description": "Target protein PDB or mmCIF coordinate structure file",
+                            "media_types": ["chemical/x-pdb", "chemical/x-mmcif"],
                         }
                     },
                 }

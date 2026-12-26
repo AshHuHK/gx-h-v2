@@ -51,7 +51,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.publication-discovery/1.4.0/methods/unified_scholarly.py",
-      "sha256": "808aaefa91616bd501e5de6b77f26a1f982206f724892a29dbe6ab6f3a08be4f"
+      "sha256": "b0f75df22cfdcf99f7a1e8dbaf188cd934244509d6ae51cbbb5557100a7ad21d"
     },
     "licence": "GX release source. Original materials retain their respective licences.",
     "licence_basis": "Public Open Access JATS XML, arXiv PDFs, and public bibliographic metadata; no paywall bypass.",

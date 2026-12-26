@@ -2729,7 +2729,8 @@ class Roots:
                 from . import object_discovery, project_drafts
                 res = json.loads(saved[0])
                 project_drafts.check_live_receipt(self.conn, self.run_id, None, res, call_key=(thread, turn, call_id))
-                object_discovery.check_live_receipt(self.conn, row, res)
+                if self.mode.decision_root(row):
+                    object_discovery.check_live_receipt(self.conn, row, res, call_key=(thread, turn, call_id))
                 receipts.append({"call_id":call_id, "result":res})
         target = "start" if terminal else "steer"
         # Older lease handoffs stored bare failed call IDs. Retain their original

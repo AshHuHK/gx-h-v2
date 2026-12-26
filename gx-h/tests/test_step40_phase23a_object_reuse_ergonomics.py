@@ -13,9 +13,11 @@ import unittest
 from gx_core import budgets
 from gx_core.artifacts import (
     CANONICAL_JSON_VERSION,
+    MAX_SEMANTIC_KEY_LEN,
     ArtifactService,
     canonical_json_bytes,
     canonical_json_sha256,
+    document_origin,
     parse_strict_json,
 )
 from gx_core.domain import clock, ids
@@ -177,6 +179,93 @@ class Phase23ACanonicalJsonTests(unittest.TestCase):
                 self.assertNotIn("canonical_object_key", prov3)
                 self.assertNotIn("entity_key", prov3)
                 self.assertEqual(prov3["role"], "ok")
+
+                # Single-variable conflict checks: evidence_origin, origin, job_id, and provenance bool-vs-int
+                parent_a = svc.publish_bytes(
+                    namespace=f"{run_id}/raw", rel_path="parent_a.json", kind="raw_input",
+                    data=b'{"src":"A"}', media_type="application/json", run_id=run_id, actor="pi", origin="BACKEND",
+                )
+                parent_b = svc.publish_bytes(
+                    namespace=f"{run_id}/raw", rel_path="parent_b.json", kind="raw_input",
+                    data=b'{"src":"B"}', media_type="application/json", run_id=run_id, actor="pi", origin="BACKEND",
+                )
+                base_kwargs = dict(
+                    namespace=f"{run_id}/tables",
+                    rel_path="table_lineage.json",
+                    kind="summary_table",
+                    object_type="stats.summary_table/1",
+                    value={"rows": [{"k": "mean", "v": 1.0}]},
+                    semantic_key="table:lineage",
+                    provenance={"flags": [True], "role": "derived"},
+                    run_id=run_id,
+                    job_id="job_alpha",
+                    actor="worker_a",
+                    origin="BACKEND",
+                    evidence_origin=document_origin([parent_a.artifact_ref]),
+                )
+                lin_first = svc.publish_canonical_json_object(**base_kwargs)
+                self.assertFalse(lin_first.reused)
+                orig_bytes = Path(lin_first.path).read_bytes()
+                orig_ev_count = conn.execute(
+                    "SELECT count(*) FROM events WHERE run_id=? AND subject_id=? AND kind='artifact.published'",
+                    (run_id, lin_first.artifact_ref),
+                ).fetchone()[0]
+                self.assertEqual(orig_ev_count, 1)
+
+                # 1) Different evidence_origin parents -> canonical_object_conflict
+                # 2) Different origin (BACKEND -> HOST_PUT) -> canonical_object_conflict
+                # 3) Different job_id -> canonical_object_conflict
+                # 4) Provenance bool vs int ([True] -> [1]) -> canonical_object_conflict
+                for label, override in (
+                    ("evidence_origin", {"evidence_origin": document_origin([parent_b.artifact_ref])}),
+                    ("origin", {"origin": "HOST_PUT"}),
+                    ("job_id", {"job_id": "job_beta"}),
+                    ("prov_bool_vs_int", {"provenance": {"flags": [1], "role": "derived"}}),
+                ):
+                    with self.subTest(conflict=label):
+                        with self.assertRaises(SchemaInvalid) as conf_err:
+                            svc.publish_canonical_json_object(**{**base_kwargs, **override})
+                        self.assertEqual(conf_err.exception.details.get("reason"), "canonical_object_conflict")
+                        self.assertEqual(conf_err.exception.details.get("artifact_ref"), lin_first.artifact_ref)
+
+                # Original file, artifact row, and single artifact.published event pointing to parent_a remain intact
+                self.assertEqual(Path(lin_first.path).read_bytes(), orig_bytes)
+                ev_rows = conn.execute(
+                    "SELECT json_extract(payload_json, '$.evidence_origin.parents') FROM events "
+                    "WHERE run_id=? AND subject_id=? AND kind='artifact.published'",
+                    (run_id, lin_first.artifact_ref),
+                ).fetchall()
+                self.assertEqual(len(ev_rows), 1)
+                self.assertEqual(json.loads(ev_rows[0][0]), [parent_a.artifact_ref])
+
+                # Exact identical retry still reuses cleanly
+                lin_retry = svc.publish_canonical_json_object(**base_kwargs)
+                self.assertTrue(lin_retry.reused)
+                self.assertEqual(lin_retry.artifact_ref, lin_first.artifact_ref)
+
+                # Publisher enforces the same 256-char normalized semantic_key cap as object_discovery queries
+                too_long_key = "表" * (MAX_SEMANTIC_KEY_LEN + 1)
+                with self.assertRaises(SchemaInvalid) as long_err:
+                    svc.publish_canonical_json_object(
+                        namespace=f"{run_id}/tables", rel_path="table_long_key.json",
+                        kind="summary_table", object_type="stats.summary_table/1",
+                        value={"k": 1}, semantic_key=too_long_key,
+                        run_id=run_id, actor="worker_a", origin="BACKEND",
+                    )
+                self.assertEqual(long_err.exception.details.get("reason"), "invalid_parameter")
+                self.assertEqual(long_err.exception.details.get("field"), "semantic_key")
+
+                # Normal publish_bytes retains original same-path idempotent semantics
+                plain_1 = svc.publish_bytes(
+                    namespace=f"{run_id}/raw", rel_path="plain_same.json", kind="raw_input",
+                    data=b'{"x":1}', media_type="application/json", run_id=run_id, actor="pi", origin="BACKEND",
+                )
+                plain_2 = svc.publish_bytes(
+                    namespace=f"{run_id}/raw", rel_path="plain_same.json", kind="raw_input",
+                    data=b'{"x":1}', media_type="application/json", run_id=run_id, actor="pi", origin="HOST_PUT",
+                )
+                self.assertTrue(plain_2.reused)
+                self.assertEqual(plain_2.artifact_ref, plain_1.artifact_ref)
 
 
 class Phase23AMeteringAndCallbackTests(unittest.TestCase):
@@ -743,6 +832,7 @@ class Phase23AContextDeltaAndObjectDiscoveryTests(unittest.TestCase):
                 )
                 self.assertEqual(len(p1["items"]), 1)
                 self.assertIsNotNone(p1["next_cursor"])
+                self.assertIn("repeat the same filter", p1["note"])
                 p2 = study.call(
                     study.lead,
                     "gx_task_context",
@@ -964,6 +1054,147 @@ class Phase23AContextDeltaAndObjectDiscoveryTests(unittest.TestCase):
         )
         self.assertEqual(diag["reason"], "artifact_not_authorized")
         self.assertEqual(diag["field"], "ref")
+
+    def test_send_saved_turn_does_not_misclassify_ordinary_json_read_and_checks_mixed_and_unrecorded_receipts(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            with ResearchStudy(tmp) as study:
+                conn, rid = study.conn, study.run_id
+                svc = ArtifactService(conn)
+                # Publish ordinary JSON whose payload happens to look like an objects_page
+                ordinary = svc.publish_bytes(
+                    namespace=f"{rid}/docs",
+                    rel_path="ordinary_looks_like_page.json",
+                    kind="summary_note",
+                    data=json.dumps({"context_view": "objects_page", "items": [{"n": 2}]}).encode("utf-8"),
+                    media_type="application/json",
+                    run_id=rid,
+                    actor="lead",
+                    origin="BACKEND",
+                )
+                typed_obj = svc.publish_canonical_json_object(
+                    namespace=f"{rid}/tables",
+                    rel_path="real_obj.json",
+                    kind="summary_table",
+                    object_type="stats.summary_table/1",
+                    value={"rows": [{"k": "x", "v": 1}]},
+                    semantic_key="table:real",
+                    run_id=rid,
+                    actor="lead",
+                    origin="BACKEND",
+                )
+                lead_row = dict(conn.execute("SELECT * FROM p0_roots WHERE thread_id=?", (study.lead.thread,)).fetchone())
+                dt = conn.execute(
+                    "SELECT rc.*, dt.visible_refs_json FROM v6_decision_tasks dt "
+                    "JOIN research_contexts rc ON rc.context_ref=dt.context_ref AND rc.run_id=dt.run_id "
+                    "WHERE dt.run_id=? AND dt.task_id=?",
+                    (rid, lead_row["task_id"]),
+                ).fetchone()
+                cur_seq = v62_sources.head_seq(conn, rid)
+                new_ctx = f"{dt['context_ref']}_mixed"
+                vis = sorted(set(json.loads(dt["visible_refs_json"])) | {ordinary.artifact_ref, typed_obj.artifact_ref})
+                with store.transaction(conn):
+                    conn.execute(
+                        "INSERT INTO research_contexts(context_ref,run_id,version,previous_context_ref,"
+                        "snapshot_json,sha256,event_cursor,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (new_ctx, rid, int(dt["version"]) + 90, dt["context_ref"],
+                         dt["snapshot_json"], dt["sha256"], cur_seq, "test", dt["created_at"]),
+                    )
+                    conn.execute(
+                        "UPDATE v6_decision_tasks SET context_ref=?, visible_refs_json=? WHERE run_id=? AND task_id=?",
+                        (new_ctx, json.dumps(vis), rid, lead_row["task_id"]),
+                    )
+                study.roots._allow_refs(lead_row["root_key"], [ordinary.artifact_ref, typed_obj.artifact_ref])
+
+                # 1) Read ordinary JSON via real gx_read_artifact + verify exact call_id replay
+                read_call_id = "p23-ordinary-json-read"
+                read_res = study.call(study.lead, "gx_read_artifact", {"ref": ordinary.artifact_ref}, read_call_id)
+                self.assertEqual(read_res, {"context_view": "objects_page", "items": [{"n": 2}]})
+                replay_read = study.roots._call({
+                    "threadId": study.lead.thread,
+                    "turnId": study.lead.turn,
+                    "callId": read_call_id,
+                    "tool": "gx_read_artifact",
+                    "arguments": {"ref": ordinary.artifact_ref},
+                })
+                self.assertEqual(replay_read, read_res)
+
+                # 2) Also perform a real gx_task_context(objects=...) discovery call in the same turn
+                obj_call_id = "p23-real-obj-page"
+                obj_res = study.call(
+                    study.lead, "gx_task_context", {"objects": {"object_type": "stats.summary_table/1"}}, obj_call_id,
+                )
+                self.assertEqual([i["artifact_ref"] for i in obj_res["items"]], [typed_obj.artifact_ref])
+
+                # Spy terminal delivery so _send_saved_turn can be verified cleanly
+                delivered: list[tuple[str, str, str]] = []
+                orig_delivery = study.roots.delivery
+
+                class _SpyDelivery:
+                    def __init__(self):
+                        self._rows = {}
+
+                    def deliver(self, thread_id, text, *, event_id):
+                        import hashlib
+                        turn_id = f"rec_turn_{len(delivered) + 1}"
+                        delivered.append((thread_id, event_id, text))
+                        self._rows[event_id] = {
+                            "state": "acknowledged",
+                            "run_id": rid,
+                            "thread_id": thread_id,
+                            "turn_id": turn_id,
+                            "method": "turn/steer",
+                            "text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                        }
+                        return {"turn_id": turn_id}
+
+                    def _get(self, event_id):
+                        return self._rows.get(event_id)
+
+                study.roots.delivery = _SpyDelivery()
+                try:
+                    # 2a) Ordinary JSON receipt alone MUST deliver cleanly (never misclassified as objects_page!)
+                    study.roots._send_saved_turn(lead_row, study.lead.turn, [read_call_id], terminal=False)
+                    self.assertEqual(len(delivered), 1)
+
+                    # 2b) Mixed receipts [ordinary JSON read, real objects_page] while authorized -> delivers cleanly
+                    study.roots._send_saved_turn(lead_row, study.lead.turn, [read_call_id, obj_call_id], terminal=False)
+                    self.assertEqual(len(delivered), 2)
+
+                    # 2c) Revoke typed_obj -> mixed turn MUST fail closed while ordinary JSON read alone still delivers!
+                    with store.transaction(conn):
+                        conn.execute(
+                            "DELETE FROM p0_root_artifact_reads WHERE root_key=? AND artifact_ref=?",
+                            (lead_row["root_key"], typed_obj.artifact_ref),
+                        )
+                    with self.assertRaises(ScopeDenied):
+                        study.roots._send_saved_turn(
+                            lead_row, study.lead.turn, [read_call_id, obj_call_id], terminal=False,
+                        )
+                    self.assertEqual(len(delivered), 2)
+                    study.roots._send_saved_turn(lead_row, study.lead.turn, [read_call_id], terminal=False)
+                    self.assertEqual(len(delivered), 3)
+
+                    # 2d) Missing p0_v6_native_calls audit row for an objects_page-shaped receipt fails closed conservatively!
+                    unrecorded_call_id = "p23-unrecorded-obj-page"
+                    with store.transaction(conn):
+                        conn.execute(
+                            "INSERT INTO p0_root_calls VALUES(?,?,?,?,?)",
+                            (
+                                study.lead.thread,
+                                unrecorded_call_id,
+                                study.lead.turn,
+                                "d" * 64,
+                                ids.canonical_json({"context_view": "objects_page", "items": [{"artifact_ref": typed_obj.artifact_ref}]}),
+                            ),
+                        )
+                    with self.assertRaises(ScopeDenied):
+                        study.roots._send_saved_turn(
+                            lead_row, study.lead.turn, [unrecorded_call_id], terminal=False,
+                        )
+                    self.assertEqual(len(delivered), 3)
+                finally:
+                    study.roots.delivery = orig_delivery
 
 
 class Phase23ADiagnosticsAndClaimRecoveryTests(unittest.TestCase):

@@ -33,6 +33,7 @@ import json
 import sqlite3
 from typing import Any
 
+from ..artifacts import canonical_json as canonical_json_mod
 from ..artifacts import service as artifact_service
 from ..capabilities import contract as capability_contract
 from ..domain import ids
@@ -51,7 +52,7 @@ OBJECTS_PARAM_SCHEMA: dict[str, Any] = {
     "properties": {
         "object_type": {"type": "string", "minLength": 1, "maxLength": 128},
         "producer_capability": {"type": "string", "minLength": 1, "maxLength": 160},
-        "semantic_key": {"type": "string", "minLength": 1, "maxLength": 256},
+        "semantic_key": {"type": "string", "minLength": 1, "maxLength": canonical_json_mod.MAX_SEMANTIC_KEY_LEN},
         "cursor": {"type": "string", "minLength": 1, "maxLength": 1024},
         "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT},
     },
@@ -136,7 +137,7 @@ def validate_objects_query(raw: Any) -> dict[str, Any]:
             )
         capability_contract.validate_object_type(ot, where="objects.object_type")
         filters["object_type"] = ot
-    for key, max_len in (("producer_capability", 160), ("semantic_key", 256)):
+    for key, max_len in (("producer_capability", 160), ("semantic_key", canonical_json_mod.MAX_SEMANTIC_KEY_LEN)):
         if key in raw and raw[key] is not None:
             val = raw[key]
             if not isinstance(val, str) or not val.strip() or len(val) > max_len:
@@ -471,9 +472,34 @@ def query_authorized_objects(
             "Lists only authorized, non-retracted, declared-type objects published at or before "
             "snapshot_event_cursor. Discovery does not read content, expand authority, or imply "
             "scientific equivalence; whole_job_reusable is emitted only when affirmed by GX's "
-            "single reuse predicate. Pass artifact_ref explicitly to read or bind."
+            "single reuse predicate. When paginating with next_cursor, repeat the same filter "
+            "fields. Pass artifact_ref explicitly to read or bind."
         ),
     }
+
+
+def _is_objects_discovery_call(
+    conn: sqlite3.Connection,
+    call_key: tuple[str, str, str],
+) -> bool | None:
+    """Return True if p0_v6_native_calls recorded a gx_task_context(objects=...) call,
+    False if it recorded a different tool or call shape (e.g. gx_read_artifact),
+    or None if no parseable native call record exists (caller fails closed)."""
+    rec = conn.execute(
+        "SELECT request_json FROM p0_v6_native_calls WHERE thread_id=? AND turn_id=? AND call_id=?",
+        call_key,
+    ).fetchone()
+    if rec is None:
+        return None
+    try:
+        req = json.loads(rec[0])
+    except Exception:
+        return None
+    if not isinstance(req, dict):
+        return None
+    tool = req.get("tool")
+    args = req.get("arguments")
+    return tool == "gx_task_context" and isinstance(args, dict) and "objects" in args
 
 
 def check_live_receipt(
@@ -482,9 +508,12 @@ def check_live_receipt(
     answer: Any,
     *,
     module_instance: dict[str, Any] | None = None,
+    call_key: tuple[str, str, str] | None = None,
 ) -> None:
     """Re-verify that every artifact_ref in a replayed/redelivered objects_page remains authorized & non-retracted."""
     if not isinstance(answer, dict) or answer.get("context_view") != CONTEXT_VIEW:
+        return
+    if call_key is not None and _is_objects_discovery_call(conn, call_key) is False:
         return
     _, _, authorized = _authorized_ref_set(conn, row, module_instance=module_instance)
     for item in answer.get("items") or ():

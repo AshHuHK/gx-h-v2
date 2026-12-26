@@ -24,6 +24,7 @@ from ..domain import ids
 from ..errors import SchemaInvalid
 
 CANONICAL_JSON_VERSION = "gx.canonical_json/1"
+MAX_SEMANTIC_KEY_LEN = 256
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -161,6 +162,7 @@ def canonical_json_sha256(
 
 __all__ = [
     "CANONICAL_JSON_VERSION",
+    "MAX_SEMANTIC_KEY_LEN",
     "canonical_json_bytes",
     "canonical_json_sha256",
     "parse_strict_json",

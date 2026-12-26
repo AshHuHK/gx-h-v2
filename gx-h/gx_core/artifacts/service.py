@@ -153,6 +153,28 @@ def _j(value: Any) -> str:
     return ids.canonical_json(value)
 
 
+_WORKFLOW_DOC_KINDS = frozenset({
+    "grid_input", "research_proposal", "research_evidence", "score_evaluation", "score_control",
+})
+
+
+def _effective_evidence_origin(
+    artifact_ref: str,
+    *,
+    origin: str | None,
+    job_id: str | None,
+    evidence_origin: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Normalize evidence_origin identically for initial registration and canonical-object retry checks."""
+    eff = evidence_origin
+    if origin == "JOB_OUTPUT" and job_id and eff is None:
+        eff = {"kind": "DERIVED_NEW_EVALUATION", "activity_id": job_id, "history_complete": True}
+    return {
+        "activity_id": artifact_ref,
+        **(eff or {"kind": "UNKNOWN", "reason_code": "ORIGIN_UNPROVEN", "history_complete": False}),
+    }
+
+
 @dataclass(frozen=True)
 class PreparedPublication:
     """A fully staged, fsynced, SHA-256-hashed file ready for atomic install inside a short write tx."""
@@ -544,10 +566,9 @@ class ArtifactService:
              artifact.sha256, schema_ref, origin, put_by or actor, _j(dict(provenance or {})),
              artifact.created_at),
         )
-        if origin == "JOB_OUTPUT" and job_id and evidence_origin is None:
-            evidence_origin = {"kind": "DERIVED_NEW_EVALUATION", "activity_id": job_id, "history_complete": True}
-        evidence_origin = {"activity_id": artifact.artifact_ref, **(evidence_origin or {
-            "kind": "UNKNOWN", "reason_code": "ORIGIN_UNPROVEN", "history_complete": False})}
+        evidence_origin = _effective_evidence_origin(
+            artifact.artifact_ref, origin=origin, job_id=job_id, evidence_origin=evidence_origin,
+        )
         store.append_event(
             self.conn, kind="artifact.published", actor=actor, run_id=run_id,
             subject_kind="artifact", subject_id=artifact.artifact_ref, evidence_level="EXECUTION_OBSERVED",
@@ -778,7 +799,7 @@ class ArtifactService:
     ) -> PublishedArtifact:
         """Same discipline for in-memory content: still staged, hashed, then moved."""
         payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
-        if (kind in {"grid_input", "research_proposal", "research_evidence", "score_evaluation", "score_control"}
+        if (kind in _WORKFLOW_DOC_KINDS
                 and kwargs.get("evidence_origin") is None
                 and kwargs.get("origin", "BACKEND") == "BACKEND"):
             from ..p0.v62_sources import workflow_document_origin
@@ -818,7 +839,7 @@ class ArtifactService:
         transaction, and leaves raw external imports and historical artifacts untouched.
         """
         from ..capabilities import contract as capability_contract
-        from .canonical_json import CANONICAL_JSON_VERSION, canonical_json_sha256
+        from .canonical_json import CANONICAL_JSON_VERSION, MAX_SEMANTIC_KEY_LEN, canonical_json_sha256
 
         if media_type != "application/json":
             raise SchemaInvalid(
@@ -850,31 +871,36 @@ class ArtifactService:
         prov["canonical_json_version"] = CANONICAL_JSON_VERSION
         norm_skey: str | None = None
         if semantic_key is not None:
-            if not isinstance(semantic_key, str) or not semantic_key.strip():
+            if (
+                not isinstance(semantic_key, str)
+                or not semantic_key.strip()
+                or len(semantic_key.strip()) > MAX_SEMANTIC_KEY_LEN
+            ):
                 raise SchemaInvalid(
-                    "semantic_key must be a nonempty string when supplied",
+                    f"semantic_key must be a nonempty string (<= {MAX_SEMANTIC_KEY_LEN} chars) when supplied",
                     details={"reason": "invalid_parameter", "field": "semantic_key"},
                 )
             norm_skey = semantic_key.strip()
             prov["canonical_object_key"] = norm_skey
         target_run_id = kwargs.get("run_id")
+        target_job_id = kwargs.get("job_id")
+        target_origin = kwargs.get("origin", "BACKEND")
+        target_evidence_origin = kwargs.get("evidence_origin")
+        publish_kwargs = dict(kwargs)
+        if (
+            kind in _WORKFLOW_DOC_KINDS
+            and target_evidence_origin is None
+            and target_origin == "BACKEND"
+        ):
+            from ..p0.v62_sources import workflow_document_origin
+            target_evidence_origin = workflow_document_origin(
+                self.conn, target_run_id, namespace, kind, payload,
+            )
+            publish_kwargs["evidence_origin"] = target_evidence_origin
+        expected_prov_json = _j(prov)
 
         def _verify_canonical_existing(existing: sqlite3.Row) -> None:
-            try:
-                old_prov = json.loads(existing["provenance_json"] or "{}")
-            except Exception:
-                old_prov = {}
-            old_clean = {k: v for k, v in old_prov.items() if k != "evidence_origin"}
-            new_clean = {k: v for k, v in prov.items() if k != "evidence_origin"}
-            if (
-                existing["run_id"] != target_run_id
-                or existing["kind"] != kind
-                or existing["media_type"] != "application/json"
-                or old_prov.get("object_type") != validated_type
-                or old_prov.get("canonical_json_version") != CANONICAL_JSON_VERSION
-                or old_prov.get("canonical_object_key") != norm_skey
-                or old_clean != new_clean
-            ):
+            def _conflict() -> None:
                 raise SchemaInvalid(
                     f"{namespace}/{rel_path} already exists with conflicting canonical object metadata",
                     details={
@@ -882,6 +908,49 @@ class ArtifactService:
                         "artifact_ref": existing["artifact_ref"],
                     },
                 )
+
+            try:
+                old_prov = json.loads(existing["provenance_json"] or "{}")
+            except Exception:
+                _conflict()
+            if (
+                not isinstance(old_prov, dict)
+                or existing["run_id"] != target_run_id
+                or existing["kind"] != kind
+                or existing["media_type"] != "application/json"
+                or existing["origin"] != target_origin
+                or existing["job_id"] != target_job_id
+                or old_prov.get("object_type") != validated_type
+                or old_prov.get("canonical_json_version") != CANONICAL_JSON_VERSION
+                or old_prov.get("canonical_object_key") != norm_skey
+                or _j(old_prov) != expected_prov_json
+            ):
+                _conflict()
+            ev_row = self.conn.execute(
+                """SELECT payload_json
+                   FROM events
+                   WHERE run_id IS ? AND subject_kind='artifact' AND subject_id=?
+                     AND kind='artifact.published'
+                   ORDER BY event_id ASC LIMIT 1""",
+                (existing["run_id"], existing["artifact_ref"]),
+            ).fetchone()
+            if ev_row is None:
+                _conflict()
+            try:
+                ev_payload = json.loads(ev_row["payload_json"] or "{}")
+            except Exception:
+                _conflict()
+            old_ev_origin = ev_payload.get("evidence_origin") if isinstance(ev_payload, dict) else None
+            if not isinstance(old_ev_origin, dict):
+                _conflict()
+            expected_ev_origin = _effective_evidence_origin(
+                existing["artifact_ref"],
+                origin=target_origin,
+                job_id=target_job_id,
+                evidence_origin=target_evidence_origin,
+            )
+            if _j(old_ev_origin) != _j(expected_ev_origin):
+                _conflict()
 
         return self.publish_bytes(
             namespace=namespace,
@@ -892,7 +961,7 @@ class ArtifactService:
             expected_sha256=digest,
             provenance=prov,
             verify_existing=_verify_canonical_existing,
-            **kwargs,
+            **publish_kwargs,
         )
 
     # ------------------------------------------------------------------------- put

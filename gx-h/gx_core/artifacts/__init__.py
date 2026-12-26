@@ -2,6 +2,7 @@
 
 from .canonical_json import (
     CANONICAL_JSON_VERSION,
+    MAX_SEMANTIC_KEY_LEN,
     canonical_json_bytes,
     canonical_json_sha256,
     parse_strict_json,
@@ -12,6 +13,7 @@ from .service import STAGING_DIRNAME, ArtifactService, PreparedPublication, Publ
 __all__ = [
     "ArtifactService",
     "CANONICAL_JSON_VERSION",
+    "MAX_SEMANTIC_KEY_LEN",
     "PreparedPublication",
     "PublishedArtifact",
     "STAGING_DIRNAME",

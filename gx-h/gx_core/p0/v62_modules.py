@@ -50,7 +50,7 @@ def _goal(conn, rid):
 
 
 def _assert_sources(conn, run_id, goal_version, grant, snapshot, *, for_projection=False, opening=False,
-                    transform_check=None, predecessor_auto_refs=()):
+                    transform_check=None, predecessor_auto_refs=(), predecessor_report_check_refs=()):
     from .manifest import check_capability
 
     goal = _goal(conn, run_id)
@@ -83,18 +83,46 @@ def _assert_sources(conn, run_id, goal_version, grant, snapshot, *, for_projecti
     live_inputs = set(json.loads(goal["materials_json"]))
     live_methods = json.loads(goal["capabilities_json"])
     v62b_handoff.require_materials(conn, run_id, live_inputs, snapshot["materials"], transform_check=transform_check)
-    if opening and predecessor_auto_refs:
+    if opening and (predecessor_auto_refs or predecessor_report_check_refs or snapshot.get("materials")):
         from . import v62_sources
         has_sources = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'").fetchone() is not None
         eq = v62_sources.EvidenceQuery.current(conn, run_id, "run") if has_sources else None
-        local_retracted = set(v62_sources.retracted_source_refs(conn, run_id)) if has_sources else set()
+        mcache: dict = {}
+        lcache: dict = {}
         assets = ArtifactService(conn)
+        for rep_ref in predecessor_report_check_refs:
+            if has_sources and v62_sources.instance_retracted(
+                conn, run_id, rep_ref, scope="run", eq=eq, _manifest_cache=mcache, _local_retracted_cache=lcache,
+            ):
+                raise StaleRevision("A predecessor report referenced by handoff summary was retracted before commit")
+            checked = assets.verify(rep_ref)
+            if not checked.get("ok"):
+                raise StaleRevision("A predecessor report referenced by handoff summary is no longer intact")
         for auto_ref in predecessor_auto_refs:
-            if auto_ref in local_retracted or (eq is not None and eq.source(auto_ref).reason_code == "SOURCE_RETRACTED"):
+            if has_sources and v62_sources.instance_retracted(
+                conn, run_id, auto_ref, scope="run", eq=eq, _manifest_cache=mcache, _local_retracted_cache=lcache,
+            ):
                 raise StaleRevision("An automatically handed-off predecessor material was retracted before commit")
             checked = assets.verify(auto_ref)
             if not checked.get("ok"):
                 raise StaleRevision("An automatically handed-off predecessor material is no longer intact")
+        if has_sources:
+            for mat in snapshot.get("materials") or ():
+                if not isinstance(mat, dict):
+                    continue
+                pin = mat.get("publication")
+                if isinstance(pin, dict) and isinstance(pin.get("report_ref"), str) and pin["report_ref"]:
+                    if v62_sources.instance_retracted(
+                        conn, run_id, pin["report_ref"], scope="run", eq=eq,
+                        _manifest_cache=mcache, _local_retracted_cache=lcache,
+                    ):
+                        raise StaleRevision("A delegated report was retracted before commit")
+                    mref = mat.get("artifact_ref")
+                    if isinstance(mref, str) and mref and v62_sources.instance_retracted(
+                        conn, run_id, mref, scope="run", eq=eq,
+                        _manifest_cache=mcache, _local_retracted_cache=lcache,
+                    ):
+                        raise StaleRevision("A delegated report material was retracted before commit")
     v62b_handoff.require_claims(conn, run_id, snapshot.get("target_claims", ()))
     from . import capability_views
     for cap, pin in snapshot["method_pins"].items():
@@ -798,6 +826,7 @@ class Opening:
     capabilities_inherited: bool = False
     transform_check: v62b_handoff.TransformCheck | None = None
     predecessor_auto_refs: tuple[str, ...] = ()
+    predecessor_report_check_refs: tuple[str, ...] = ()
 
 
 def _delegation_parent(conn, identity, *, allow_l1=True):
@@ -1787,6 +1816,8 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         has_sources = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'").fetchone() is not None
         retracted = set(v62_sources.retracted_source_refs(conn, run_id)) if has_sources else set()
         eq = v62_sources.EvidenceQuery.current(conn, run_id, "run") if has_sources else None
+        mcache_h: dict = {}
+        lcache_h: dict = {run_id: retracted} if has_sources else {}
         assets = ArtifactService(conn)
         kept_handoffs = []
         for h in handoffs:
@@ -1802,7 +1833,9 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
             # and non-retracted (keeping summary and material scopes strictly aligned).
             if not rep or rep not in lead_visible:
                 continue
-            if rep in retracted or (eq is not None and eq.source(rep).reason_code == "SOURCE_RETRACTED"):
+            if has_sources and v62_sources.instance_retracted(
+                conn, run_id, rep, scope="run", eq=eq, _manifest_cache=mcache_h, _local_retracted_cache=lcache_h,
+            ):
                 continue
             explicit_selected: list[str] = []
             try:
@@ -1824,7 +1857,9 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
                     r for r in (bundle.get("artifact_refs") or ())
                     if isinstance(r, str) and r in verified_sources and r in lead_visible and r not in retracted
                 ):
-                    if eq is not None and eq.source(r).reason_code == "SOURCE_RETRACTED":
+                    if has_sources and v62_sources.instance_retracted(
+                        conn, run_id, r, scope="run", eq=eq, _manifest_cache=mcache_h, _local_retracted_cache=lcache_h,
+                    ):
                         continue
                     explicit_selected.append(r)
                 if explicit_selected and rep not in refs:
@@ -1856,9 +1891,9 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         predecessor_report_refs=predecessor_report_refs or None,
     )
     # Conservatively mark ANY derived_transform material lacking confirmed full-body read delivery
-    # by the delegating actor as full_body_confirmed=False (including prior-task transforms that
-    # entered visible_refs without being read); never signs a read receipt.
-    if current and not is_consultation:
+    # by the delegating actor as full_body_confirmed=False (including prior-task transforms and
+    # L1->L2 consultation handoffs); never signs a read receipt or alters visibility gates.
+    if current and materials:
         from . import derived_handoff, evidence_delivery, v62_sources as _v62s
         mat_refs = [m.get("artifact_ref") for m in materials if isinstance(m, dict) and isinstance(m.get("artifact_ref"), str)]
         if mat_refs:
@@ -1903,6 +1938,11 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         ]
     predecessor_auto_refs = tuple(dict.fromkeys(
         r for rs in predecessor_report_refs.values() for r in rs if r in final_material_refs
+    ))
+    predecessor_report_check_refs = tuple(dict.fromkeys(
+        h["report_ref"]
+        for h in (handoffs or ())
+        if isinstance(h, dict) and isinstance(h.get("report_ref"), str) and h["report_ref"]
     ))
     transform_check = None
     if current:
@@ -1995,6 +2035,7 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         capabilities_inherited=capabilities_inherited,
         transform_check=transform_check,
         predecessor_auto_refs=predecessor_auto_refs,
+        predecessor_report_check_refs=predecessor_report_check_refs,
     )
 
 
@@ -2025,7 +2066,8 @@ def commit_open(conn, plan):
             raise StaleRevision("The delegating context changed")
         _assert_sources(tx, rid, plan.goal_version, plan.grant, plan.snapshot, opening=True,
                         transform_check=plan.transform_check,
-                        predecessor_auto_refs=plan.predecessor_auto_refs)
+                        predecessor_auto_refs=plan.predecessor_auto_refs,
+                        predecessor_report_check_refs=plan.predecessor_report_check_refs)
         version = v621_goal_scope.active(tx, rid)
         open_count = int(
             tx.execute(

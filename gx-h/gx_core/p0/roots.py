@@ -3334,7 +3334,9 @@ class Roots:
                 inst = v62_modules._module(self.conn, self.run_id, packet["scope"])
                 return object_discovery.query_authorized_objects(self.conn, parent, args["objects"], module_instance=inst)
             include_ops, _force_full = self._parse_module_context_args(packet, args)
-            answer = v6_native.current_context(self.conn, parent, reader_id=tid, include_operations=include_ops)
+            answer = v6_native.current_context(
+                self.conn, parent, reader_id=tid, include_operations=include_ops, expand_verified_jobs=_force_full,
+            )
         elif lead and (not args or (packet.get("scope", "run") == "run" and harness_policy.enabled(packet))):
             if isinstance(args, dict) and "objects" in args:
                 if set(args) != {"objects"}:

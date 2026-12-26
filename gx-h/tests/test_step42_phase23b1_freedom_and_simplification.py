@@ -296,6 +296,56 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                 with store.transaction(db):
                     db.execute("UPDATE artifacts SET provenance_json=? WHERE artifact_ref=?", (orig_prov, u_ref))
 
+                # 4c) Claude §5.2: stripped 'derived' or 'type_source' on replayed objects_page fails closed!
+                stripped_derived = {
+                    **all_page,
+                    "items": [{k: v for k, v in it.items() if k != "derived"} for it in all_page["items"]],
+                }
+                with self.assertRaises(ScopeDenied) as strip_d:
+                    object_discovery.check_live_receipt(db, lead_row, stripped_derived)
+                self.assertEqual(strip_d.exception.details.get("reason"), "artifact_attestation_invalid")
+                stripped_ts = {
+                    **all_page,
+                    "items": [{k: v for k, v in it.items() if k != "type_source"} for it in all_page["items"]],
+                }
+                with self.assertRaises(ScopeDenied) as strip_t:
+                    object_discovery.check_live_receipt(db, lead_row, stripped_ts)
+                self.assertEqual(strip_t.exception.details.get("reason"), "artifact_attestation_invalid")
+
+                # 4d) Codex P2-5: L1->L2 consultation handoff of unread derived transform marks full_body_confirmed=False!
+                l1_open = s.call(
+                    lead,
+                    "gx_open_module",
+                    {"question": "L1 holding src and unread t_ref", "expected_output": "Report", "input_refs": [src, t_ref]},
+                    "open-l1-with-src-and-tref",
+                )
+                l1_actor = s.next_actor(l1_open["scope"])
+                l1_row = db.execute("SELECT * FROM p0_roots WHERE thread_id=?", (l1_actor.thread,)).fetchone()
+                l2_plan = v62_modules.prepare_open(
+                    db,
+                    run_id=rid,
+                    task_id=l1_row["task_id"],
+                    lease_id=l1_row["lease_id"],
+                    thread_id=l1_actor.thread,
+                    turn_id=l1_actor.turn,
+                    call_id="open-l2-unread-derived",
+                    payload={
+                        "module_id": "ad_hoc",
+                        "module_version": "1",
+                        "round": 1,
+                        "focus": "L2 consultation unread derived check",
+                        "expected_delivery": "Report",
+                        "input_refs": [t_ref],
+                        "capabilities": [],
+                        "consultation_kind": "consultation",
+                        "tools": ["gx_read_artifact", "gx_submit_module_report"],
+                        "sub_budget": {"api_calls": 4, "tokens": 6000, "worker_tasks": 1},
+                        "operation_key": "open-l2-unread-derived",
+                    },
+                )
+                l2_xf_mat = next(m for m in l2_plan.snapshot["materials"] if m["artifact_ref"] == t_ref)
+                self.assertFalse(l2_xf_mat.get("full_body_confirmed", True))
+
                 # 5) Indirect parent retraction removes derived transform from fresh query AND check_live_receipt replay!
                 assets = ArtifactService(db)
                 raw_src = assets.read_bytes(src)
@@ -430,6 +480,47 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
         self.assertTrue(proj_brief["verified_jobs"][0]["outputs_folded"])
         self.assertEqual(proj_brief["verified_jobs"][0]["outputs"], ["gxa_1"])
 
+        # Architect R02-D: native child subagent _child_task_context(full=True) expands folded verified_jobs from snapshot!
+        rc_b = conn.execute(
+            "SELECT rc.* FROM v6_decision_tasks dt JOIN research_contexts rc "
+            "ON rc.context_ref=dt.context_ref AND rc.run_id=dt.run_id "
+            "WHERE dt.run_id=? AND dt.task_id=?",
+            (rid, b_root["task_id"]),
+        ).fetchone()
+        snap_b = json.loads(rc_b["snapshot_json"])
+        snap_b["verified_jobs"] = heavy_jobs
+        snap_b_json = ids.canonical_json(snap_b)
+        new_ctx_b = f"{rc_b['context_ref']}_sub_full"
+        with store.transaction(conn):
+            conn.execute(
+                "INSERT INTO research_contexts(context_ref,run_id,version,previous_context_ref,"
+                "snapshot_json,sha256,event_cursor,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    new_ctx_b, rid, int(rc_b["version"]) + 20, rc_b["context_ref"],
+                    snap_b_json, ids.sha256_of_obj(snap_b),
+                    rc_b["event_cursor"], "test", rc_b["created_at"],
+                ),
+            )
+            conn.execute(
+                "UPDATE v6_decision_tasks SET context_ref=? WHERE run_id=? AND task_id=?",
+                (new_ctx_b, rid, b_root["task_id"]),
+            )
+            conn.execute(
+                "UPDATE p0_roots SET brief=? WHERE thread_id=?",
+                (v6_native.PREFIX + ids.canonical_json(proj_brief), actor_b.thread),
+            )
+        parent_row_b = dict(conn.execute("SELECT * FROM p0_roots WHERE thread_id=?", (actor_b.thread,)).fetchone())
+        child_ctx_def = study.roots._child_task_context(
+            "child-tid-1", "turn-c1", "call-c1", {}, None, parent_row_b, None, None,
+        )
+        self.assertTrue(child_ctx_def["verified_jobs"][0]["outputs_folded"])
+        self.assertEqual(child_ctx_def["verified_jobs"][0]["outputs"], ["gxa_1"])
+        child_ctx_full = study.roots._child_task_context(
+            "child-tid-1", "turn-c1", "call-c2", {"full": True}, None, parent_row_b, None, None,
+        )
+        self.assertNotIn("outputs_folded", child_ctx_full["verified_jobs"][0])
+        self.assertIn("evidence_statistics", child_ctx_full["verified_jobs"][0]["outputs"][0])
+
         # Red-line Isolation Negative Control 1: isolated Module C citing shared A receives ZERO automatic refs!
         mod_c = study.call(
             lead2,
@@ -517,33 +608,174 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
         )
         self.assertEqual(grant_d["input_refs"], [])
 
-        # Prepare -> Retract -> Commit race negative control + summary alignment (Architect/Codex P1-2)
+        # Also open two more shared predecessors (mod_a2, mod_a3) citing ONLY cif_ref BEFORE any retractions,
+        # so we test ALL THREE Codex P1-2 / Architect C retraction cases cleanly (zero DB un-retract hacks):
+        #   (1) cited-only source (txt_ref) retracted
+        #   (2) report artifact itself (rep_a2) retracted
+        #   (3) selected source (cif_ref) retracted
+        mod_a2 = study.call(
+            lead3,
+            v62_native.OPEN,
+            {
+                "module_id": "ad_hoc", "module_version": "1", "focus": "Predecessor A2 for report self-retraction",
+                "expected_delivery": "Report", "round": 3, "input_refs": [cif_ref], "capabilities": [],
+                "sub_budget": {"api_calls": 4, "worker_tasks": 2}, "operation_key": "open-a2-rep-retract",
+            },
+            "open-a2-rep-retract",
+        )
+        actor_a2 = study.next_actor(mod_a2["scope"])
+        study.call(actor_a2, "gx_read_artifact", {"ref": cif_ref}, "a2-read-cif")
+        rep_a2 = study.call(
+            actor_a2,
+            "gx_submit_module_report",
+            {
+                "operation_key": "a2-submit-op", "status": "COMPLETE",
+                "findings": [{"text": "A2 finding citing cif_ref.", "source_refs": [cif_ref]}],
+                "gaps": [], "artifact_refs": [cif_ref], "next_steps": ["Done"],
+            },
+            "a2-submit",
+        )
+        mod_a3 = study.call(
+            lead3,
+            v62_native.OPEN,
+            {
+                "module_id": "ad_hoc", "module_version": "1", "focus": "Predecessor A3 for selected-source retraction",
+                "expected_delivery": "Report", "round": 3, "input_refs": [cif_ref], "capabilities": [],
+                "sub_budget": {"api_calls": 4, "worker_tasks": 2}, "operation_key": "open-a3-src-retract",
+            },
+            "open-a3-src-retract",
+        )
+        actor_a3 = study.next_actor(mod_a3["scope"])
+        study.call(actor_a3, "gx_read_artifact", {"ref": cif_ref}, "a3-read-cif")
+        rep_a3 = study.call(
+            actor_a3,
+            "gx_submit_module_report",
+            {
+                "operation_key": "a3-submit-op", "status": "COMPLETE",
+                "findings": [{"text": "A3 finding citing cif_ref.", "source_refs": [cif_ref]}],
+                "gaps": [], "artifact_refs": [cif_ref], "next_steps": ["Done"],
+            },
+            "a3-submit",
+        )
+        study.call(lead3, v6_native.DECIDE, {"decision": {"rationale": "Ack A2 and A3", "ops": []}}, "lead-ack-a23")
+        lead4 = study.next_actor("run")
+        lead4_row = conn.execute("SELECT * FROM p0_roots WHERE thread_id=?", (lead4.thread,)).fetchone()
         from gx_core.errors import StaleRevision
-        lead3_row = conn.execute("SELECT * FROM p0_roots WHERE thread_id=?", (lead3.thread,)).fetchone()
-        plan_race = v62_modules.prepare_open(
-            conn,
-            run_id=rid,
-            task_id=lead3_row["task_id"],
-            lease_id=lead3_row["lease_id"],
-            thread_id=lead3.thread,
-            turn_id=lead3.turn,
-            call_id="race-open-1",
+
+        # Case (1): Prepare -> Retract cited-only source (txt_ref) -> Commit race + explicit report rejection
+        plan_txt_race = v62_modules.prepare_open(
+            conn, run_id=rid, task_id=lead4_row["task_id"], lease_id=lead4_row["lease_id"],
+            thread_id=lead4.thread, turn_id=lead4.turn, call_id="race-open-txt-1",
             payload={
-                "module_id": "ad_hoc",
-                "module_version": "1",
-                "focus": "Race check before retraction",
-                "expected_delivery": "Report",
-                "round": 3,
-                "input_refs": [],
-                "capabilities": [],
+                "module_id": "ad_hoc", "module_version": "1",
+                "focus": "Race check before cited-only txt_ref retraction", "expected_delivery": "Report",
+                "round": 4, "input_refs": [], "capabilities": [],
+                "sub_budget": {"api_calls": 4, "worker_tasks": 2},
+                "operation_key": "open-race-txt-retract",
+                "predecessor_module_instance_id": mod_a["module_instance_id"],
+            },
+        )
+        self.assertEqual(plan_txt_race.grant["input_refs"], [cif_ref])
+        self.assertEqual(plan_txt_race.grant["predecessor_handoff"][0]["artifact_refs"], [cif_ref])
+        assets = ArtifactService(conn)
+        raw_txt = assets.read_bytes(txt_ref)
+        with store.transaction(conn):
+            sid_txt = v62_sources.persist_index(
+                conn, rid, txt_ref, assets.describe(txt_ref)["sha256"], "notes.txt", "text",
+                len(raw_txt), {}, v62_sources.document_index(raw_txt, "text"),
+            )
+            store.transition(conn, machine="source", subject_id=sid_txt, to_state="RETRACTED", actor="observer")
+        self.assertEqual(v62_sources.EvidenceQuery.current(conn, rid, "run").source(cif_ref).reason_code, "VERIFIED_ORIGIN")
+        self.assertEqual(v62_sources.EvidenceQuery.current(conn, rid, "run").source(rep_a["report_ref"]).reason_code, "SOURCE_RETRACTED")
+        with self.assertRaises(StaleRevision):
+            v62_modules.commit_open(conn, plan_txt_race)
+        self.assertIsNone(
+            conn.execute("SELECT 1 FROM v62_modules WHERE run_id=? AND open_key='open-race-txt-retract'", (rid,)).fetchone()
+        )
+        plan_after_txt = v62_modules.prepare_open(
+            conn, run_id=rid, task_id=lead4_row["task_id"], lease_id=lead4_row["lease_id"],
+            thread_id=lead4.thread, turn_id=lead4.turn, call_id="race-open-txt-2",
+            payload={
+                "module_id": "ad_hoc", "module_version": "1",
+                "focus": "Fresh check after txt_ref retraction", "expected_delivery": "Report",
+                "round": 4, "input_refs": [], "capabilities": [],
+                "sub_budget": {"api_calls": 4, "worker_tasks": 2},
+                "operation_key": "open-after-txt-retract",
+                "predecessor_module_instance_id": mod_a["module_instance_id"],
+            },
+        )
+        self.assertEqual(plan_after_txt.grant["input_refs"], [])
+        self.assertFalse(plan_after_txt.grant.get("predecessor_handoff"))
+        with self.assertRaises(ScopeDenied) as exp_rep_err:
+            v62_modules.prepare_open(
+                conn, run_id=rid, task_id=lead4_row["task_id"], lease_id=lead4_row["lease_id"],
+                thread_id=lead4.thread, turn_id=lead4.turn, call_id="race-open-exp-rep",
+                payload={
+                    "module_id": "ad_hoc", "module_version": "1",
+                    "focus": "Explicit retracted report must fail", "expected_delivery": "Report",
+                    "round": 4, "input_refs": [rep_a["report_ref"]], "capabilities": [],
+                    "sub_budget": {"api_calls": 4, "worker_tasks": 2},
+                    "operation_key": "open-explicit-retracted-report",
+                },
+            )
+        self.assertEqual(exp_rep_err.exception.details.get("reason"), "source_retracted")
+
+        # Case (2): Prepare -> Retract report artifact itself (rep_a2) -> Commit race + explicit report rejection
+        plan_rep_race = v62_modules.prepare_open(
+            conn, run_id=rid, task_id=lead4_row["task_id"], lease_id=lead4_row["lease_id"],
+            thread_id=lead4.thread, turn_id=lead4.turn, call_id="race-open-rep-1",
+            payload={
+                "module_id": "ad_hoc", "module_version": "1",
+                "focus": "Race check before report self-retraction", "expected_delivery": "Report",
+                "round": 4, "input_refs": [], "capabilities": [],
+                "sub_budget": {"api_calls": 4, "worker_tasks": 2},
+                "operation_key": "open-race-rep-retract",
+                "predecessor_module_instance_id": mod_a2["module_instance_id"],
+            },
+        )
+        self.assertEqual(plan_rep_race.grant["input_refs"], [cif_ref])
+        raw_rep2 = assets.read_bytes(rep_a2["report_ref"])
+        with store.transaction(conn):
+            sid_rep2 = v62_sources.persist_index(
+                conn, rid, rep_a2["report_ref"], assets.describe(rep_a2["report_ref"])["sha256"], "rep2.json", "text",
+                len(raw_rep2), {}, v62_sources.document_index(raw_rep2, "text"),
+            )
+            store.transition(conn, machine="source", subject_id=sid_rep2, to_state="RETRACTED", actor="observer")
+        with self.assertRaises(StaleRevision):
+            v62_modules.commit_open(conn, plan_rep_race)
+        self.assertIsNone(
+            conn.execute("SELECT 1 FROM v62_modules WHERE run_id=? AND open_key='open-race-rep-retract'", (rid,)).fetchone()
+        )
+        plan_after_rep2 = v62_modules.prepare_open(
+            conn, run_id=rid, task_id=lead4_row["task_id"], lease_id=lead4_row["lease_id"],
+            thread_id=lead4.thread, turn_id=lead4.turn, call_id="race-open-rep-2",
+            payload={
+                "module_id": "ad_hoc", "module_version": "1",
+                "focus": "Fresh check after rep_a2 retraction", "expected_delivery": "Report",
+                "round": 4, "input_refs": [], "capabilities": [],
+                "sub_budget": {"api_calls": 4, "worker_tasks": 2},
+                "operation_key": "open-after-rep2-retract",
+                "predecessor_module_instance_id": mod_a2["module_instance_id"],
+            },
+        )
+        self.assertEqual(plan_after_rep2.grant["input_refs"], [])
+        self.assertFalse(plan_after_rep2.grant.get("predecessor_handoff"))
+
+        # Case (3): Prepare -> Retract selected source (cif_ref) -> Commit race
+        plan_race = v62_modules.prepare_open(
+            conn, run_id=rid, task_id=lead4_row["task_id"], lease_id=lead4_row["lease_id"],
+            thread_id=lead4.thread, turn_id=lead4.turn, call_id="race-open-1",
+            payload={
+                "module_id": "ad_hoc", "module_version": "1",
+                "focus": "Race check before cif_ref retraction", "expected_delivery": "Report",
+                "round": 4, "input_refs": [], "capabilities": [],
                 "sub_budget": {"api_calls": 4, "worker_tasks": 2},
                 "operation_key": "open-race-retract",
-                "predecessor_module_instance_id": mod_a["module_instance_id"],
+                "predecessor_module_instance_id": mod_a3["module_instance_id"],
             },
         )
         self.assertEqual(plan_race.grant["input_refs"], [cif_ref])
         self.assertEqual(plan_race.grant["predecessor_handoff"][0]["artifact_refs"], [cif_ref])
-        assets = ArtifactService(conn)
         raw_cif = assets.read_bytes(cif_ref)
         with store.transaction(conn):
             sid_cif = v62_sources.persist_index(
@@ -551,29 +783,21 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                 len(raw_cif), {}, v62_sources.document_index(raw_cif, "text"),
             )
             store.transition(conn, machine="source", subject_id=sid_cif, to_state="RETRACTED", actor="observer")
-        # Stale plan prepared before retraction MUST fail closed at commit_open!
         with self.assertRaises(StaleRevision):
             v62_modules.commit_open(conn, plan_race)
-        # Fresh prepare after retraction excludes retracted ref from BOTH grant AND predecessor_handoff summary!
+        self.assertIsNone(
+            conn.execute("SELECT 1 FROM v62_modules WHERE run_id=? AND open_key='open-race-retract'", (rid,)).fetchone()
+        )
         plan_after = v62_modules.prepare_open(
-            conn,
-            run_id=rid,
-            task_id=lead3_row["task_id"],
-            lease_id=lead3_row["lease_id"],
-            thread_id=lead3.thread,
-            turn_id=lead3.turn,
-            call_id="race-open-2",
+            conn, run_id=rid, task_id=lead4_row["task_id"], lease_id=lead4_row["lease_id"],
+            thread_id=lead4.thread, turn_id=lead4.turn, call_id="race-open-2",
             payload={
-                "module_id": "ad_hoc",
-                "module_version": "1",
-                "focus": "Fresh check after retraction",
-                "expected_delivery": "Report",
-                "round": 3,
-                "input_refs": [],
-                "capabilities": [],
+                "module_id": "ad_hoc", "module_version": "1",
+                "focus": "Fresh check after cif_ref retraction", "expected_delivery": "Report",
+                "round": 4, "input_refs": [], "capabilities": [],
                 "sub_budget": {"api_calls": 4, "worker_tasks": 2},
                 "operation_key": "open-after-retract",
-                "predecessor_module_instance_id": mod_a["module_instance_id"],
+                "predecessor_module_instance_id": mod_a3["module_instance_id"],
             },
         )
         self.assertEqual(plan_after.grant["input_refs"], [])
@@ -744,6 +968,13 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                         writable=False, input_role_order=["other"],
                     )
                 self.assertEqual(bad_role.exception.details.get("reason"), "unauthorized_slot_binding")
+                # Codex R02 P2-3: duplicate input_role_order rejected instead of silently collapsed!
+                with self.assertRaises(SchemaInvalid) as dup_role:
+                    v6_jobs.bind_inputs(
+                        s_m5.conn, s_m5.run_id, "deposited-polymer-record-qc@4", poly_cap, [cif_ref, cif_ref], {},
+                        writable=False, input_role_order=["structure", "structure"],
+                    )
+                self.assertEqual(dup_role.exception.details.get("reason"), "duplicate_input_role")
 
                 # social-source-intake@3 declarative bind_inputs invokes preserved provider.validate (rejects invalid params!)
                 with self.assertRaises(SchemaInvalid):
@@ -1088,7 +1319,26 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                 self.assertNotIn(child_spec_xfer, spec_refs_after)
                 self.assertIn(child_spec_dup, spec_refs_after)  # Independent same-SHA copy preserved!
 
-                # Cross-Goal retraction (Codex P1-1): retracting parent raw_ref MUST reject child verified_object!
+                # Codex R02 P1-1: general v6_jobs.bind_inputs MUST reject cross-Goal retracted child_spec_xfer
+                # (both writable=False and writable=True) while allowing independent same-SHA child_spec_dup!
+                from gx_core.capabilities import registry as cap_reg
+                bal_cap = cap_reg.candidate(s.conn, "meter-energy-balance@3")
+                for w_flag in (False, True):
+                    with self.assertRaises(ScopeDenied) as bind_ret:
+                        v6_jobs.bind_inputs(
+                            s.conn, child_rid, "meter-energy-balance@3", bal_cap,
+                            [child_ts_ref, child_spec_xfer], {}, writable=w_flag,
+                        )
+                    self.assertEqual(bind_ret.exception.details, {"reason": "source_retracted", "artifact_ref": child_spec_xfer})
+                bound_dup, _ = v6_jobs.bind_inputs(
+                    s.conn, child_rid, "meter-energy-balance@3", bal_cap,
+                    [child_ts_ref, child_spec_dup], {}, writable=False,
+                )
+                self.assertEqual(bound_dup, {"telemetry_series": child_ts_ref, "meter_spec": child_spec_dup})
+
+                # Cross-Goal retraction (Codex R02 P1-1 + P1-5): retracting parent raw_ref MUST reject
+                # child verified_object (without leaking hidden raw_ref!), drop child_ts_ref from fresh
+                # object_discovery, reject check_live_receipt on child_ts_page, AND reject bind_inputs!
                 raw_bytes = assets.read_bytes(raw_ref)
                 with store.transaction(s.conn):
                     sid_raw = v62_sources.persist_index(
@@ -1098,7 +1348,22 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                     store.transition(s.conn, machine="source", subject_id=sid_raw, to_state="RETRACTED", actor="observer")
                 with self.assertRaises(ScopeDenied) as xret:
                     child_ctx.verified_object(child_ts_ref, "meter.time_series/1")
-                self.assertEqual(xret.exception.details.get("reason"), "source_retracted")
+                self.assertEqual(xret.exception.details, {"reason": "source_retracted", "artifact_ref": child_ts_ref})
+                self.assertNotIn(raw_ref, str(xret.exception))
+                self.assertEqual(
+                    object_discovery.query_authorized_objects(
+                        s.conn, child_lead_row, {"object_type": "meter.time_series/1"},
+                    )["items"],
+                    [],
+                )
+                with self.assertRaises(ScopeDenied):
+                    object_discovery.check_live_receipt(s.conn, child_lead_row, child_ts_page)
+                with self.assertRaises(ScopeDenied) as bind_ts_ret:
+                    v6_jobs.bind_inputs(
+                        s.conn, child_rid, "meter-energy-balance@3", bal_cap,
+                        [child_ts_ref, child_spec_dup], {}, writable=False,
+                    )
+                self.assertEqual(bind_ts_ret.exception.details, {"reason": "source_retracted", "artifact_ref": child_ts_ref})
 
     def test_06_literature_cross_plugin_arxiv_to_original_and_successor_cross_goal_adoption_m1_m3(self):
         """Items 2 & 4 (M1 + M3): arxiv-search@2 -> literature-original@5 cross-plugin handoff

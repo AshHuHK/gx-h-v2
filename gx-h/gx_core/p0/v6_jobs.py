@@ -972,15 +972,19 @@ def _completed_job_reusable(conn, job_id, *, record=None) -> bool:
         rid = adm.get("run_id")
         if rid:
             from . import v62_sources
-            retracted_src = set(v62_sources.retracted_source_refs(conn, rid))
-            if retracted_src:
-                pinned_refs = {
-                    e.get("artifact_ref")
-                    for e in (*(adm.get("inputs") or ()), *((proof.get("completion") or {}).get("outputs") or ()))
-                    if isinstance(e, dict) and isinstance(e.get("artifact_ref"), str)
-                }
-                if pinned_refs & retracted_src:
-                    return False
+            pinned_refs = {
+                e.get("artifact_ref")
+                for e in (*(adm.get("inputs") or ()), *((proof.get("completion") or {}).get("outputs") or ()))
+                if isinstance(e, dict) and isinstance(e.get("artifact_ref"), str)
+            }
+            if pinned_refs:
+                mcache: dict = {}
+                lcache: dict = {}
+                for pref in pinned_refs:
+                    if v62_sources.instance_retracted(
+                        conn, rid, pref, scope="run", _manifest_cache=mcache, _local_retracted_cache=lcache,
+                    ):
+                        return False
     return True
 
 
@@ -1443,11 +1447,23 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
                                      producers={}, _gx_stage="validate")
         if caller_edges is not None:
             allowed_slots = {slot.role for slot in mc.fixed_slots}
+            edge_roles = [edge.role for edge in caller_edges]
+            if len(set(edge_roles)) != len(edge_roles):
+                raise SchemaInvalid(
+                    f"Duplicate input role in {cap}: {edge_roles}",
+                    details={
+                        "reason": "duplicate_input_role",
+                        "capability": cap,
+                        "declared_input_roles": list(mc.ordered_fixed_roles),
+                    },
+                )
             if allowed_slots or mc.grouped_inputs is not None:
+                grouped_roles = []
                 for edge in caller_edges:
                     if edge.role in allowed_slots:
                         continue
                     if mc.grouped_inputs is not None and manifest.GROUPED_ROLE.fullmatch(edge.role):
+                        grouped_roles.append(edge.role)
                         continue
                     raise SchemaInvalid(
                         f"{cap} does not declare input role {edge.role!r}",
@@ -1456,6 +1472,25 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
                             "capability": cap,
                             "role": edge.role,
                             "allowed_roles": sorted(allowed_slots),
+                        },
+                    )
+                if mc.grouped_inputs is not None and not (
+                    mc.grouped_inputs.min_count <= len(grouped_roles) <= mc.grouped_inputs.max_count
+                ):
+                    raise SchemaInvalid(
+                        f"{cap} requires {mc.grouped_inputs.min_count}–{mc.grouped_inputs.max_count} grouped inputs; got {len(grouped_roles)}",
+                        details={"reason": "grouped_inputs_out_of_range", "capability": cap},
+                    )
+                missing_req = [s.role for s in mc.fixed_slots if s.required and s.role not in set(edge_roles)]
+                if missing_req:
+                    raise SchemaInvalid(
+                        f"Capability requires missing input role(s) {missing_req} (ordered input roles: {list(mc.ordered_fixed_roles)})",
+                        details={
+                            "reason": "missing_input_role",
+                            "role": missing_req[0],
+                            "missing_roles": missing_req,
+                            "declared_input_roles": list(mc.ordered_fixed_roles),
+                            "input_count": len(refs),
                         },
                     )
             bound = {
@@ -1486,6 +1521,39 @@ def bind_inputs(conn, run_id, cap, method, refs, parameters, *, writable, module
         explicit_index_by_role=explicit_index_by_role,
     )
     bound = {role: str(ref) for role, ref in bound.items()}
+    _bound_gxa = list(dict.fromkeys(r for r in bound.values() if isinstance(r, str) and r.startswith("gxa_")))
+    if (
+        conn is not None
+        and _bound_gxa
+        and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'").fetchone()
+    ):
+        from . import v62_sources
+        _local_ret = set(v62_sources.retracted_source_refs(conn, run_id))
+        _ret_mcache: dict = {}
+        _ret_lcache: dict = {run_id: _local_ret}
+        _derived_bound = set()
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifacts'").fetchone():
+            _marks = ",".join("?" for _ in _bound_gxa)
+            _derived_bound = {
+                r[0]
+                for r in conn.execute(
+                    f"SELECT artifact_ref FROM artifacts WHERE run_id=? AND kind='derived_transform' AND artifact_ref IN ({_marks})",
+                    (run_id, *_bound_gxa),
+                ).fetchall()
+            }
+        for _bref in _bound_gxa:
+            # Preserve canonical derived_origin_retracted (handled by require_no_retracted_transforms)
+            # and same-run local primary withdrawal semantics (handled by claim_dependencies + reuse refusal),
+            # while rejecting cross-Goal transferred / upstream-job-input retracted artifacts fail-closed.
+            if _bref in _derived_bound or _bref in _local_ret:
+                continue
+            if v62_sources.instance_retracted(
+                conn, run_id, _bref, scope="run", _manifest_cache=_ret_mcache, _local_retracted_cache=_ret_lcache,
+            ):
+                raise ScopeDenied(
+                    f"Input artifact {_bref} is retracted or derived from a retracted source",
+                    details={"reason": "source_retracted", "artifact_ref": _bref},
+                )
     edges = {
         role: replace(
             _bound_edge(cap, declared, ref, origins[role]),
@@ -2674,6 +2742,26 @@ def _run_node(conn, node, service, window):
     }
     from . import v62_sources
     retracted_sources = set(v62_sources.retracted_source_refs(conn, node["run_id"]))
+    _rn_mcache: dict = {}
+    _rn_lcache: dict = {node["run_id"]: retracted_sources}
+    all_node_refs = list(dict.fromkeys(r for r in (*refs, *bound_refs) if isinstance(r, str) and r))
+    # Reject cross-Goal / upstream-job-input retractions fail-closed before launch or reuse;
+    # same-run local primary retractions keep GX's existing reuse-refusal + claim_dependencies contract.
+    non_local_retracted = next(
+        (
+            r for r in all_node_refs
+            if r not in retracted_sources
+            and v62_sources.instance_retracted(
+                conn, node["run_id"], r, scope="run", _manifest_cache=_rn_mcache, _local_retracted_cache=_rn_lcache,
+            )
+        ),
+        None,
+    )
+    if non_local_retracted is not None:
+        raise ScopeDenied(
+            f"Input artifact {non_local_retracted} is retracted or derived from a retracted source",
+            details={"reason": "source_retracted", "artifact_ref": non_local_retracted},
+        )
     inputs_retracted = bool(retracted_sources and (set(refs) | set(bound_refs)) & retracted_sources)
     if inputs_retracted:
         source = None

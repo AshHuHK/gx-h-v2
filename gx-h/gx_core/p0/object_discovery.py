@@ -228,12 +228,18 @@ def _authorized_ref_set(
         retracted = set(v62_sources.retracted_source_refs(conn, run_id))
         authorized -= retracted
         if authorized:
-            # Per-instance lineage retraction check (covers same-run primary retractions,
-            # cross-Goal transferred INGEST retractions, and derived transforms with retracted
-            # ancestors without banning independent same-SHA copies or parentless computations).
+            # Shared per-instance retraction check covering local retractions, cross-Goal
+            # transferred INGEST/JOB_OUTPUT retractions, admitted job-input retractions,
+            # and derived transforms with retracted ancestors (preserving independent
+            # same-SHA copies and zero-parent computations).
             eq = v62_sources.EvidenceQuery.current(conn, run_id, scope)
+            mcache: dict[str, Any] = {}
+            lcache: dict[str, set[str]] = {run_id: retracted}
             for ref in tuple(authorized):
-                if eq.source(ref).reason_code == "SOURCE_RETRACTED":
+                if v62_sources.instance_retracted(
+                    conn, run_id, ref, scope=scope, eq=eq,
+                    _manifest_cache=mcache, _local_retracted_cache=lcache,
+                ):
                     authorized.discard(ref)
     return run_id, scope, authorized
 
@@ -557,12 +563,12 @@ def check_live_receipt(
                     "A previously listed object failed live server attestation",
                     details={"reason": "artifact_attestation_invalid", "field": "objects", "artifact_ref": ref},
                 )
-            if "derived" in item and bool(item["derived"]) != bool(rec["derived"]):
+            if "derived" not in item or bool(item["derived"]) != bool(rec["derived"]):
                 raise ScopeDenied(
                     "A previously listed object's derived attestation changed",
                     details={"reason": "artifact_attestation_invalid", "field": "objects", "artifact_ref": ref},
                 )
-            if "type_source" in item and item["type_source"] != rec["type_source"]:
+            if "type_source" not in item or item["type_source"] != rec["type_source"]:
                 raise ScopeDenied(
                     "A previously listed object's type_source attestation changed",
                     details={"reason": "artifact_attestation_invalid", "field": "objects", "artifact_ref": ref},

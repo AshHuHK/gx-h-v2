@@ -2012,6 +2012,118 @@ def default_evidence_query(conn, run_id, *, through_event=None):
     return EvidenceQuery(conn, run_id, cursor, v621_policy.pinned(conn, run_id), "LEAD")
 
 
+def instance_retracted(
+    conn,
+    run_id,
+    ref,
+    *,
+    scope="run",
+    eq=None,
+    _seen=None,
+    _manifest_cache=None,
+    _local_retracted_cache=None,
+):
+    """Read-only per-instance retraction check shared across discovery, replay, handoff, and binding.
+
+    Returns True iff `ref` itself is retracted (local or via cross-Goal transfer / DERIVED_SAME_SOURCE
+    ancestry) OR is a JOB_OUTPUT / transferred parent JOB_OUTPUT (or derived from one) whose sealed
+    manifest inputs include a retracted instance. Preserves independent same-SHA copies and zero-parent
+    computations, and never mutates caller visibility or _refs.
+    """
+    if conn is None or not isinstance(ref, str) or not ref or not isinstance(run_id, str) or not run_id:
+        return False
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'").fetchone():
+        return False
+    seen = _seen if _seen is not None else set()
+    key = (run_id, ref)
+    if key in seen:
+        return False
+    seen.add(key)
+
+    local_cache = _local_retracted_cache if _local_retracted_cache is not None else {}
+    if run_id not in local_cache:
+        local_cache[run_id] = set(retracted_source_refs(conn, run_id))
+    if ref in local_cache[run_id]:
+        return True
+
+    query = eq if (eq is not None and eq.scope_id == run_id) else EvidenceQuery.current(conn, run_id, scope)
+    assessment = query.source(ref)
+    if assessment.reason_code == "SOURCE_RETRACTED":
+        return True
+
+    # Walk lineage nodes (including ref itself) to check JOB_OUTPUT admitted inputs & transferred parent Jobs.
+    from . import manifest as p0_manifest, successor as p0_successor
+
+    mcache = _manifest_cache if _manifest_cache is not None else {}
+    lineage_pairs = [(run_id, ref)]
+    for node in assessment.provenance_basis.get("lineage") or ():
+        n_rid = node.get("scope_id")
+        n_ref = node.get("artifact_ref")
+        if isinstance(n_rid, str) and n_rid and isinstance(n_ref, str) and n_ref:
+            pair = (n_rid, n_ref)
+            if pair not in lineage_pairs:
+                lineage_pairs.append(pair)
+
+    has_artifacts = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifacts'").fetchone())
+    if not has_artifacts:
+        return False
+
+    for n_rid, n_ref in lineage_pairs:
+        if n_rid not in local_cache:
+            local_cache[n_rid] = set(retracted_source_refs(conn, n_rid))
+        if n_ref in local_cache[n_rid]:
+            return True
+        art = conn.execute(
+            "SELECT origin, job_id FROM artifacts WHERE run_id=? AND artifact_ref=? AND published=1",
+            (n_rid, n_ref),
+        ).fetchone()
+        if art is None:
+            continue
+        origin, job_id = art[0], art[1]
+        if origin == "JOB_OUTPUT" and job_id:
+            if job_id not in mcache:
+                try:
+                    mcache[job_id] = p0_manifest.read_manifest(conn, job_id, missing_ok=True)
+                except Exception:
+                    mcache[job_id] = None
+            receipt = mcache[job_id]
+            admitted = receipt.get("admission") if isinstance(receipt, dict) else None
+            if isinstance(admitted, dict) and admitted.get("run_id") == n_rid:
+                for inp in admitted.get("inputs") or ():
+                    inp_ref = inp.get("artifact_ref") if isinstance(inp, dict) else None
+                    if isinstance(inp_ref, str) and inp_ref and instance_retracted(
+                        conn,
+                        n_rid,
+                        inp_ref,
+                        scope="run",
+                        eq=query if n_rid == run_id else None,
+                        _seen=seen,
+                        _manifest_cache=mcache,
+                        _local_retracted_cache=local_cache,
+                    ):
+                        return True
+        elif origin == "INGEST":
+            try:
+                cur = head_seq(conn, n_rid)
+                transferred = p0_successor.transferred_output(conn, n_rid, n_ref, cur)
+            except Exception:
+                transferred = None
+            if isinstance(transferred, dict) and transferred.get("record_kind") != "ambiguous_transfer":
+                p_rid = transferred.get("run_id")
+                p_ref = transferred.get("artifact_ref")
+                if isinstance(p_rid, str) and p_rid and isinstance(p_ref, str) and p_ref and instance_retracted(
+                    conn,
+                    p_rid,
+                    p_ref,
+                    scope="run",
+                    _seen=seen,
+                    _manifest_cache=mcache,
+                    _local_retracted_cache=local_cache,
+                ):
+                    return True
+    return False
+
+
 from ..jobs import verification as _jobs_verification
 
 _jobs_verification.set_retraction_query_factory(

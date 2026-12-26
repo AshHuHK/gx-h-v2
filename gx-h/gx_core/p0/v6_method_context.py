@@ -203,11 +203,7 @@ class MethodContext:
         checked = self._assets.verify(ref)
         if not checked.get("ok") or checked.get("observed_sha256") != row["sha256"]:
             raise SchemaInvalid("Artifact digest failed content integrity verification")
-        has_sources = bool(
-            self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'").fetchone()
-        )
-        eq_run = v62_sources.EvidenceQuery.current(self._conn, self._run, "run") if has_sources else None
-        if eq_run is not None and eq_run.source(ref).reason_code == "SOURCE_RETRACTED":
+        if v62_sources.instance_retracted(self._conn, self._run, ref, scope="run"):
             raise ScopeDenied(
                 f"Artifact {ref} is retracted or derived from a retracted source",
                 details={"reason": "source_retracted", "artifact_ref": ref},
@@ -219,14 +215,6 @@ class MethodContext:
             admitted, completed = receipt.get("admission"), receipt.get("completion")
             if not admitted or admitted.get("run_id") != self._run or not completed or completed.get("status") != "SUCCEEDED":
                 raise SchemaInvalid("Expected a completed SUCCEEDED Job in the current Run")
-            if eq_run is not None:
-                for inp in admitted.get("inputs") or ():
-                    inp_ref = inp.get("artifact_ref") if isinstance(inp, dict) else None
-                    if isinstance(inp_ref, str) and inp_ref and eq_run.source(inp_ref).reason_code == "SOURCE_RETRACTED":
-                        raise ScopeDenied(
-                            f"Job input {inp_ref} for artifact {ref} has been retracted",
-                            details={"reason": "source_retracted", "artifact_ref": ref, "input_artifact_ref": inp_ref},
-                        )
             matched_out = next(
                 (
                     item
@@ -279,29 +267,10 @@ class MethodContext:
                 parent_out_name = transferred.get("output_name")
                 if not all(isinstance(v, str) and v for v in (parent_rid, parent_job, parent_ref, parent_out_name)):
                     raise SchemaInvalid("Incomplete successor transfer provenance for typed object")
-                eq_parent = v62_sources.EvidenceQuery.current(self._conn, parent_rid, "run") if has_sources else None
-                if eq_parent is not None and eq_parent.source(parent_ref).reason_code == "SOURCE_RETRACTED":
-                    raise ScopeDenied(
-                        f"Transferred parent artifact {parent_ref} has been retracted",
-                        details={"reason": "source_retracted", "artifact_ref": ref, "parent_artifact_ref": parent_ref},
-                    )
                 parent_receipt = manifest.read_manifest(self._conn, parent_job)
                 p_adm, p_comp = parent_receipt.get("admission"), parent_receipt.get("completion")
                 if not p_adm or p_adm.get("run_id") != parent_rid or not p_comp or p_comp.get("status") != "SUCCEEDED":
                     raise SchemaInvalid("Parent transferred Job is not a verified SUCCEEDED Job")
-                if eq_parent is not None:
-                    for inp in p_adm.get("inputs") or ():
-                        inp_ref = inp.get("artifact_ref") if isinstance(inp, dict) else None
-                        if isinstance(inp_ref, str) and inp_ref and eq_parent.source(inp_ref).reason_code == "SOURCE_RETRACTED":
-                            raise ScopeDenied(
-                                f"Transferred parent Job input {inp_ref} for {ref} has been retracted",
-                                details={
-                                    "reason": "source_retracted",
-                                    "artifact_ref": ref,
-                                    "parent_artifact_ref": parent_ref,
-                                    "input_artifact_ref": inp_ref,
-                                },
-                            )
                 if not any(
                     item.get("artifact_ref") == parent_ref
                     and item.get("output_name") == parent_out_name

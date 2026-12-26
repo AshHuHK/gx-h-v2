@@ -227,10 +227,29 @@ def select_materials(
             parent_module_instance_id=parent_module["module_instance_id"] if parent_module is not None else None,
         )
     selected = dict.fromkeys(requested)
+    from . import v62_sources
+    _rep_mcache: dict = {}
+    _rep_lcache: dict = {}
     for ref in requested:
         if ref in reports:
+            if v62_sources.instance_retracted(
+                conn, task["run_id"], ref, scope="run",
+                _manifest_cache=_rep_mcache, _local_retracted_cache=_rep_lcache,
+            ):
+                raise ScopeDenied(
+                    f"Cannot delegate retracted report {ref}",
+                    details={"reason": "source_retracted", "artifact_ref": ref},
+                )
             for source in reports[ref]["source_refs"]:
                 if source in visible:
+                    if v62_sources.instance_retracted(
+                        conn, task["run_id"], source, scope="run",
+                        _manifest_cache=_rep_mcache, _local_retracted_cache=_rep_lcache,
+                    ):
+                        raise ScopeDenied(
+                            f"Cannot delegate report {ref} citing retracted source {source}",
+                            details={"reason": "source_retracted", "artifact_ref": ref},
+                        )
                     selected.setdefault(source, None)
                     if source not in reports:
                         anchors[source] = ref

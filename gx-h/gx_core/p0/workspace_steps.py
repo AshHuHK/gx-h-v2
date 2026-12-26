@@ -519,13 +519,10 @@ def _resolve_authorized_branch(
                     details={"reason": "module_branch_mismatch", "branch_id": branch_id, "expected_branch_id": canon_branch},
                 )
             return canon_branch, str(mrow["module_instance_id"])
-        fallback_b = f"ws_{run_id}_mod_{mod_id}"
-        if isinstance(branch_id, str) and branch_id.strip() and branch_id.strip() not in (fallback_b, mod_id):
-            raise ScopeDenied(
-                f"Module seat {scope!r} cannot override branch to {branch_id!r}",
-                details={"reason": "module_branch_mismatch", "branch_id": branch_id},
-            )
-        return fallback_b, None
+        raise ScopeDenied(
+            f"Unregistered module scope {scope!r} is not authorized to submit workspace steps",
+            details={"reason": "module_not_registered", "scope": scope},
+        )
 
     if isinstance(branch_id, str) and branch_id.strip():
         raw_b = branch_id.strip()
@@ -669,12 +666,19 @@ def submit_step(
     )
 
     if existing is not None:
-        # Inspect persisted step record without sealing new files or mutating capabilities!
-        saved_doc: dict[str, Any] = {}
+        # Inspect persisted step record without sealing new files or mutating capabilities (fail-closed if unreadable!).
         try:
             saved_doc = json.loads(ArtifactService(conn).read_bytes(existing["activity_ref"]).decode("utf-8"))
-        except Exception:
-            saved_doc = {}
+        except Exception as exc:
+            raise ScopeDenied(
+                f"Workspace step receipt unreadable for op_id={eff_op_id!r}",
+                details={"reason": "workspace_step_corrupt", "op_id": eff_op_id},
+            ) from exc
+        if not isinstance(saved_doc, dict) or not saved_doc.get("scope") or not saved_doc.get("branch_id"):
+            raise ScopeDenied(
+                f"Workspace step receipt missing scope/branch provenance for op_id={eff_op_id!r}",
+                details={"reason": "workspace_step_corrupt", "op_id": eff_op_id},
+            )
         resolved_cap, resolutions = _verify_replay_match(
             conn,
             run_id,
@@ -752,14 +756,27 @@ def submit_step(
                     (run_id, eff_op_id),
                 ).fetchone()
                 if again is not None:
-                    again_doc: dict[str, Any] = {}
+                    # Enforce blind actor ownership BEFORE reading activity payload or returning any details!
+                    if blind and again["put_by"] != actor:
+                        raise ScopeDenied(
+                            f"Blind seat cannot replay foreign workspace step op_id={eff_op_id!r}",
+                            details={"reason": "blind_isolation_violation", "op_id": eff_op_id},
+                        )
                     try:
                         again_doc = json.loads(ArtifactService(conn).read_bytes(again["activity_ref"]).decode("utf-8"))
-                    except Exception:
-                        again_doc = {}
+                    except Exception as exc:
+                        raise ScopeDenied(
+                            f"Workspace step receipt unreadable for op_id={eff_op_id!r}",
+                            details={"reason": "workspace_step_corrupt", "op_id": eff_op_id},
+                        ) from exc
+                    if not isinstance(again_doc, dict) or not again_doc.get("scope") or not again_doc.get("branch_id"):
+                        raise ScopeDenied(
+                            f"Workspace step receipt missing scope/branch provenance for op_id={eff_op_id!r}",
+                            details={"reason": "workspace_step_corrupt", "op_id": eff_op_id},
+                        )
                     # Always enforce blind actor ownership + scope/branch match + content-equivalent replay
-                    # (handles concurrent identical raw-file submissions cleanly without false workspace_step_invalid!).
-                    _verify_replay_match(
+                    # AND adopt the committed winner's canonical `resolutions` provenance!
+                    resolved_cap, resolutions = _verify_replay_match(
                         conn,
                         run_id,
                         saved_doc=again_doc,
@@ -776,11 +793,6 @@ def submit_step(
                         op_id=eff_op_id,
                         saved_actor_fallback=again["put_by"],
                     )
-                    if not again_doc and again["request_sha"] != req_sha:
-                        raise SchemaInvalid(
-                            f"Conflicting workspace step replay for op_id={eff_op_id!r}",
-                            details={"reason": "workspace_step_invalid", "op_id": eff_op_id},
-                        )
                     node_id = str(again["node_id"])
                 else:
                     again = None
@@ -832,37 +844,37 @@ def submit_step(
 
                 branches = graph.setdefault("branches", {})
                 nodes = graph.setdefault("nodes", {})
-                if eff_branch not in branches:
-                    existing_b = conn.execute("SELECT run_id, spec_json FROM v6_branches WHERE branch_id=?", (eff_branch,)).fetchone()
-                    if existing_b is not None:
-                        if existing_b["run_id"] != run_id:
-                            raise ScopeDenied(
-                                f"Branch {eff_branch!r} belongs to another Run",
-                                details={"reason": "branch_owned_by_other_run", "branch_id": eff_branch},
-                            )
-                        existing_spec = json.loads(existing_b["spec_json"] or "{}")
-                        if canon_mod_id and existing_spec.get("module_instance_id") != canon_mod_id:
-                            raise ScopeDenied(
-                                f"Canonical module branch {eff_branch!r} is missing module_instance_id={canon_mod_id!r}",
-                                details={"reason": "module_branch_mismatch", "branch_id": eff_branch},
-                            )
-                        branches[eff_branch] = existing_spec
-                    else:
-                        b_spec = {
-                            "op": "open_branch",
-                            "branch": eff_branch,
-                            "question": f"Workspace shared branch {eff_branch}",
-                            "budget_limits": json.loads(goal["limits_json"] or "{}"),
-                            "state": "OPEN",
-                        }
-                        if canon_mod_id:
-                            b_spec["module_instance_id"] = canon_mod_id
-                        branches[eff_branch] = b_spec
-                        conn.execute(
-                            """INSERT INTO v6_branches(branch_id, run_id, status, decision_ref, spec_json)
-                               VALUES(?, ?, 'OPEN', ?, ?)""",
-                            (eff_branch, run_id, decision_ref, ids.canonical_json(b_spec)),
+                existing_b = conn.execute("SELECT run_id, spec_json FROM v6_branches WHERE branch_id=?", (eff_branch,)).fetchone()
+                if existing_b is not None:
+                    if existing_b["run_id"] != run_id:
+                        raise ScopeDenied(
+                            f"Branch {eff_branch!r} belongs to another Run",
+                            details={"reason": "branch_owned_by_other_run", "branch_id": eff_branch},
                         )
+                    existing_spec = json.loads(existing_b["spec_json"] or "{}")
+                    if canon_mod_id and existing_spec.get("module_instance_id") != canon_mod_id:
+                        raise ScopeDenied(
+                            f"Canonical module branch {eff_branch!r} is missing module_instance_id={canon_mod_id!r}",
+                            details={"reason": "module_branch_mismatch", "branch_id": eff_branch},
+                        )
+                    if eff_branch not in branches:
+                        branches[eff_branch] = existing_spec
+                elif eff_branch not in branches:
+                    b_spec = {
+                        "op": "open_branch",
+                        "branch": eff_branch,
+                        "question": f"Workspace shared branch {eff_branch}",
+                        "budget_limits": json.loads(goal["limits_json"] or "{}"),
+                        "state": "OPEN",
+                    }
+                    if canon_mod_id:
+                        b_spec["module_instance_id"] = canon_mod_id
+                    branches[eff_branch] = b_spec
+                    conn.execute(
+                        """INSERT INTO v6_branches(branch_id, run_id, status, decision_ref, spec_json)
+                           VALUES(?, ?, 'OPEN', ?, ?)""",
+                        (eff_branch, run_id, decision_ref, ids.canonical_json(b_spec)),
+                    )
                 nodes[node_id] = dict(node_spec, state="ACTIVE")
                 graph["version"] = next_version
                 graph_json = ids.canonical_json(graph)
@@ -914,11 +926,11 @@ def submit_step(
             time.sleep(max(0.05, float(poll_interval_s)))
             v6_jobs.advance(conn, run_id)
             state = _collect_node_outputs(conn, run_id, node_id, root_dir=root_dir)
-        if root_dir is not None:
-            workspace_objects.project_workspace_views(
-                conn, run_id, root_dir, blind=blind, blind_refs=blind_refs,
-            )
-            state = _collect_node_outputs(conn, run_id, node_id, root_dir=root_dir)
+    if root_dir is not None:
+        workspace_objects.project_workspace_views(
+            conn, run_id, root_dir, blind=blind, blind_refs=blind_refs,
+        )
+        state = _collect_node_outputs(conn, run_id, node_id, root_dir=root_dir)
 
     return {
         "op_id": eff_op_id,

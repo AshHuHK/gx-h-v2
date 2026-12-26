@@ -103,16 +103,27 @@ def _seat_uid_pool(*, blind: bool) -> tuple[int, int]:
 
 
 def _db_identity(conn: sqlite3.Connection | None) -> str:
-    """Stable host-scoped database identity so separate state DBs NEVER collide in the seat registry."""
+    """Stable host-scoped database identity so separate state DBs (and closed/reused in-memory DBs) NEVER collide."""
     if conn is None:
-        return f"noconn:{os.getpid()}"
+        return f"noconn:{os.getpid()}:{uuid.uuid4().hex}"
     try:
         row = conn.execute("PRAGMA database_list").fetchone()
         if row and row[2]:
             return str(Path(row[2]).resolve())
     except Exception:
         pass
-    return f"mem:{os.getpid()}:{id(conn)}"
+    # In-memory DB: bind a unique persistent UUID in SQLite temp schema so closing conn A and
+    # reusing Python's memory address `id(conn)` for conn B ALWAYS yields a distinct identity!
+    try:
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS _gx_conn_identity (id TEXT NOT NULL)")
+        cid_row = conn.execute("SELECT id FROM temp._gx_conn_identity LIMIT 1").fetchone()
+        if cid_row is not None and cid_row[0]:
+            return f"mem:{cid_row[0]}"
+        new_id = uuid.uuid4().hex
+        conn.execute("INSERT INTO temp._gx_conn_identity(id) VALUES(?)", (new_id,))
+        return f"mem:{new_id}"
+    except Exception:
+        return f"mem:{os.getpid()}:{uuid.uuid4().hex}"
 
 
 def _resolve_seat_ids(
@@ -236,7 +247,7 @@ def _enforce_projection_acl(root_dir: Path, gid: int) -> None:
             for fn in files:
                 try:
                     st = os.lstat(fn, dir_fd=dirfd)
-                except OSError:
+                except FileNotFoundError:
                     continue
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                     continue
@@ -1174,26 +1185,25 @@ class WorkstationSession:
 
 
 def workstation_dir_for_run(conn: sqlite3.Connection, run_id: str, *, blind: bool = False, seat_tag: str = "shared") -> Path:
-    """Deterministic persistent workstation directory.
+    """Deterministic persistent workstation directory uniquely scoped to `(db_identity, run_id, tag)`.
 
-    Places the workstation beside the state DB when traversable by the unprivileged execution UID;
-    when running as root under a 0700 parent directory (so state/ stays kernel-inaccessible to nobody!),
-    mounts the persistent workstation cleanly under `/var/tmp/gx-workstations/<state_hash>/<run_id>/<tag>`.
+    Hashes the exact resolved DB file path (never just its parent dir) so two DBs sharing a parent
+    directory and Run ID NEVER share a workstation directory. Mounts under
+    `/var/tmp/gx-workstations/<db_hash>/<run_id>/<tag>` when `state/` sits under a `0700` parent.
     """
     db_path = conn.execute("PRAGMA database_list").fetchone()
     tag = f"blind-{seat_tag}" if blind else "shared"
+    db_hash = hashlib.sha256(_db_identity(conn).encode("utf-8")).hexdigest()[:16]
     if db_path and db_path[2]:
         state_root = Path(db_path[2]).resolve().parent
         if os.geteuid() == 0 and os.environ.get("GX_WORKSTATION_ALLOW_ROOT_EXEC") != "1":
-            # Check whether state_root's ancestors outside /tmp/ are traversable by nobody.
             if not str(state_root).startswith("/tmp/") and not _is_world_traversable(state_root):
-                state_hash = hashlib.sha256(str(state_root).encode("utf-8")).hexdigest()[:16]
                 base = Path("/var/tmp/gx-workstations")
                 base.mkdir(mode=0o711, parents=True, exist_ok=True)
                 os.chmod(base, 0o711)
-                return base / state_hash / run_id / tag
-        return state_root / "workstations" / run_id / tag
-    base = Path("/var/tmp/gx-workstations") / f"uid-{os.getuid()}"
+                return base / db_hash / run_id / tag
+        return state_root / "workstations" / db_hash / run_id / tag
+    base = Path("/var/tmp/gx-workstations") / f"uid-{os.getuid()}" / db_hash
     base.mkdir(mode=0o711, parents=True, exist_ok=True)
     return base / run_id / tag
 

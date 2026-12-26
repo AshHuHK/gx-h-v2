@@ -830,6 +830,26 @@ PYEOF
                                     rc.close()
                                 u_after = workstation._resolve_seat_ids(db_a, run_id="run_2601", scope="run", actor="lead", blind=False)
                                 self.assertEqual(u_after[0], 200_002_601)
+                                # Two DB files sharing the SAME parent directory & Run ID MUST get distinct workstation dirs!
+                                db_same1 = store.connect(tmp / "shared_dir" / "a.db")
+                                db_same2 = store.connect(tmp / "shared_dir" / "b.db")
+                                try:
+                                    d1 = workstation.workstation_dir_for_run(db_same1, "same_run_1")
+                                    d2 = workstation.workstation_dir_for_run(db_same2, "same_run_1")
+                                    self.assertNotEqual(d1, d2)
+                                finally:
+                                    db_same1.close()
+                                    db_same2.close()
+                                # Sequential in-memory DBs MUST get distinct UIDs even if Python reuses memory address!
+                                m1 = _sq.connect(":memory:")
+                                u_m1 = workstation._resolve_seat_ids(m1, run_id="mem_run", scope="run", actor="lead", blind=False)
+                                m1.close()
+                                m2 = _sq.connect(":memory:")
+                                try:
+                                    u_m2 = workstation._resolve_seat_ids(m2, run_id="mem_run", scope="run", actor="lead", blind=False)
+                                    self.assertNotEqual(u_m1[0], u_m2[0])
+                                finally:
+                                    m2.close()
                         finally:
                             db_a.close()
                             db_b.close()
@@ -837,16 +857,16 @@ PYEOF
                         self.assertEqual(os.stat(ws1.root_dir / "objects").st_mode & 0o777, 0o550)
                         self.assertEqual(os.stat(ws1.root_dir / "index.jsonl").st_mode & 0o777, 0o440)
 
-                    # (b) Canonical module branch ownership + v6_jobs._module_grant enforcement + cross-scope replay block!
-                    st_mod = workspace_steps.submit_step(
-                        conn, rid2, capability="meter-telemetry-ingest@3",
-                        inputs={"raw_telemetry": str(r2_raw)}, op_id="mod-branch-op-1",
-                        actor="mod-worker-1", scope="module:mod_iso_1",
-                        root_dir=ws2.root_dir, wait=True, timeout_s=60.0,
-                    )
-                    self.assertNotEqual(st_mod["branch_id"], st2["branch_id"])
-                    self.assertIn("mod_iso_1", st_mod["branch_id"])
-                    self.assertIn(st_mod["status"], ("SUCCEEDED", "REUSED"))
+                    # (b) Unregistered module scope MUST fail closed; registered canonical v62_modules branch MUST enforce
+                    #     v62_modules.require_active + v6_jobs._module_grant + cross-scope replay block!
+                    with self.assertRaises(ScopeDenied) as unreg_err:
+                        workspace_steps.submit_step(
+                            conn, rid2, capability="meter-telemetry-ingest@3",
+                            inputs={"raw_telemetry": str(r2_raw)}, op_id="mod-branch-op-1",
+                            actor="mod-worker-1", scope="module:mod_iso_1",
+                            root_dir=ws2.root_dir, wait=True, timeout_s=60.0,
+                        )
+                    self.assertEqual((unreg_err.exception.details or {}).get("reason"), "module_not_registered")
                     # Canonical v62_modules branch tagged with module_instance_id so BOTH v62_modules.require_active
                     # AND v6_jobs._module_grant execute authentically with zero mocks!
                     from gx_core.p0 import v62_catalog
@@ -979,16 +999,15 @@ PYEOF
                         pass
 
                     # (c) Concurrent identical-file submission race (P2-01): second caller racing with same raw file
-                    #     succeeds idempotently via content-SHA replay match, while blind racer is rejected!
+                    #     succeeds idempotently AND adopts committed winner's canonical resolution artifact_ref!
                     race_op_ok = "conc-identical-op-1"
                     orig_norm_ok = workspace_steps._normalize_step_inputs
-                    inj_ok = {"done": False}
+                    inj_ok: dict[str, Any] = {"done": False, "winner": None}
                     def _inject_identical_winner(*a, **kw):
                         res = orig_norm_ok(*a, **kw)
                         if not inj_ok["done"]:
                             inj_ok["done"] = True
-                            # Commit winner before caller 2 enters write transaction (different snapshot ref, same bytes!).
-                            workspace_steps.submit_step(
+                            inj_ok["winner"] = workspace_steps.submit_step(
                                 conn, rid2, capability="meter-telemetry-ingest@3",
                                 inputs={"raw_telemetry": str(r2_raw)}, op_id=race_op_ok,
                                 actor="lead-2", scope="run", root_dir=ws2.root_dir, wait=False,
@@ -1001,6 +1020,18 @@ PYEOF
                             actor="lead-2", scope="run", root_dir=ws2.root_dir, wait=True, timeout_s=60.0,
                         )
                     self.assertIn(st_conc["status"], ("SUCCEEDED", "REUSED"))
+                    self.assertEqual(
+                        st_conc["resolutions"][0]["artifact_ref"],
+                        inj_ok["winner"]["resolutions"][0]["artifact_ref"],
+                    )
+                    # Nonblocking replay (`wait=False`) MUST also project output files onto disk!
+                    st_nb = workspace_steps.submit_step(
+                        conn, rid2, capability="meter-telemetry-ingest@3",
+                        inputs={"raw_telemetry": str(r2_raw)}, op_id=race_op_ok,
+                        actor="lead-2", scope="run", root_dir=ws2.root_dir, wait=False,
+                    )
+                    nb_out = next(v for v in st_nb["outputs"].values() if v["name"].endswith(".json"))
+                    self.assertTrue(Path(nb_out["path"]).is_file())
 
                     race_op = "blind-race-op-1"
                     orig_norm = workspace_steps._normalize_step_inputs
@@ -1028,7 +1059,7 @@ PYEOF
                             workspace_steps.submit_step(
                                 conn, rid2, capability="meter-telemetry-ingest@3",
                                 inputs={"raw_telemetry": r2_ref}, op_id=race_op,
-                                actor="blind-racer", scope="module:blind_race",
+                                actor="blind-racer", scope="module:mod_canon_99",
                                 root_dir=ws2.root_dir, blind=True, blind_refs=[r2_ref],
                             )
                     self.assertEqual((race_err.exception.details or {}).get("reason"), "blind_isolation_violation")

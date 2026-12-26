@@ -192,6 +192,28 @@ class Roots:
         self._product_tool_config = terminal_products.direct_tool_config({}) if self.terminal_products else {}
         self.heartbeats = activity.Heartbeats(self)
         self.account_provider = "openai"
+        self._workstations = {}
+
+    def workstation_session(self, *, scope="run", blind=False, blind_refs=(), actor="workstation"):
+        from . import workstation
+        key = (str(scope) if blind else "shared", bool(blind))
+        ws = self._workstations.get(key)
+        if ws is None:
+            seat_tag = ids.sha256_of_obj([scope])[:12] if blind else "shared"
+            ws_root = workstation.workstation_dir_for_run(self.conn, self.run_id, blind=blind, seat_tag=seat_tag)
+            ws = workstation.WorkstationSession(
+                self.conn,
+                self.run_id,
+                ws_root,
+                actor=actor,
+                scope=scope,
+                blind=blind,
+                blind_refs=blind_refs,
+            )
+            self._workstations[key] = ws
+        else:
+            ws.refresh_views()
+        return ws
 
     def pool_for_provider(self, provider):
         if provider and provider in self._provider_pools:
@@ -542,6 +564,12 @@ class Roots:
             raise
 
     def __exit__(self, *exc):
+        for ws in list(self._workstations.values()):
+            try:
+                ws.close()
+            except Exception:
+                pass
+        self._workstations.clear()
         first_err = self._close_all_clients()
         if first_err is not None and not exc[0]:
             raise first_err
@@ -2168,7 +2196,8 @@ class Roots:
             delegate = self._lead_allows_native_multi_agent(row, packet, seat)
         config, use_v2 = profiles.thread_config(
             main=main, effort=row["effort"], delegate=delegate, pool_id=pool_id, disabled_mcp=disabled_mcp,
-            access=v6_native.access_config() if lead else {}, product=product_tool_config if direct_product else {})
+            access=v6_native.access_config(workspace_api=int(packet.get("workspace_api") or 0)) if lead else {},
+            product=product_tool_config if direct_product else {})
         worker_context = self.worker.guidance(row["brief"])
         if lead:
             granted_tools = json.loads(row["tool_names_json"] or "[]")

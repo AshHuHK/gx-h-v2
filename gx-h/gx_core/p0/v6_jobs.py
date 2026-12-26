@@ -426,8 +426,8 @@ def validate_node(conn, run_id, spec, *, node_ids=(), limits=None, pending_bindi
                 if producer_slot_ot is None and name.endswith(".json"):
                     producer_slot_ot = producer_out_ots.get(name[:-5])
                 if (
-                    (producer_slot_ot is not None and not capability_contract.object_types_compatible(producer_slot_ot, consumer_ot))
-                    or (producer_slot_ot is None and bool(producer_out_ots))
+                    producer_slot_ot is not None
+                    and capability_contract.object_types_compatible(producer_slot_ot, consumer_ot) is False
                 ):
                     raise SchemaInvalid(
                         f"Selected output {name!r} of {producers[producer]} "
@@ -1779,10 +1779,22 @@ def _compile(conn, node, refs, *, graph_inputs=None):
         owner = conn.execute("""SELECT t.visible_refs_json,json_extract(d.request_json,'$.binding_extra_refs') AS extra
             FROM v6_decisions d JOIN v6_decision_tasks t USING(run_id,task_id)
             WHERE d.run_id=? AND d.decision_ref=?""", (node["run_id"], node["decision_ref"])).fetchone()
-        if not owner:
-            return set()
-        granted = set(json.loads(owner["visible_refs_json"])) | set(json.loads(owner["extra"] or "[]"))
-        return _binding_materials(conn, node["run_id"], node["branch_id"], spec.get("depends_on", ()), granted)
+        if owner:
+            granted = set(json.loads(owner["visible_refs_json"])) | set(json.loads(owner["extra"] or "[]"))
+            return _binding_materials(conn, node["run_id"], node["branch_id"], spec.get("depends_on", ()), granted)
+        ws_art = conn.execute(
+            "SELECT kind FROM artifacts WHERE run_id=? AND artifact_ref=?",
+            (node["run_id"], node["decision_ref"]),
+        ).fetchone()
+        if ws_art and ws_art["kind"] == "workspace_step":
+            try:
+                step_doc = storage.artifact_service(conn).read_json(node["decision_ref"])
+            except Exception:
+                step_doc = {}
+            granted = set(r for r in (step_doc.get("bound_refs") or ()) if isinstance(r, str))
+            granted.update(r for r in refs if isinstance(r, str))
+            return _binding_materials(conn, node["run_id"], node["branch_id"], spec.get("depends_on", ()), granted)
+        return set()
 
     condition_inputs = {}
     binding = {}
@@ -1999,7 +2011,11 @@ def branch_limits_auto_pooled(
             (b_row["decision_ref"],),
         ).fetchone()
         if not d_row:
-            return False
+            ws_art = conn.execute(
+                "SELECT kind FROM artifacts WHERE run_id=? AND artifact_ref=?",
+                (run_id, b_row["decision_ref"]),
+            ).fetchone()
+            return bool(ws_art and ws_art["kind"] == "workspace_step")
         req = json.loads(d_row["request_json"] or "{}")
         orig = req.get("original_decision")
         receipt = json.loads(d_row["receipt_json"] or "{}")

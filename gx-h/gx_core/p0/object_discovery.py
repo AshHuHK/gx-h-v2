@@ -384,9 +384,10 @@ def query_authorized_objects(
     published_seq = _published_watermarks(conn, run_id, authorized, as_of_seq=as_of_seq)
     published_refs = set(published_seq)
     # Single-query server-attested classification: includes verified published derived transforms
-    # alongside declared non-derived objects, with unforgeable `derived` and `type_source` flags.
+    # AND ordinary published untyped artifacts (`type_source='undeclared'`) alongside typed objects,
+    # while keeping malformed declarations and conflicted derived transforms excluded fail-closed.
     attested_records = artifact_service.authorized_object_type_records(
-        conn, run_id, sorted(published_refs), include_derived=True, as_of_seq=as_of_seq,
+        conn, run_id, sorted(published_refs), include_derived=True, include_untyped=True, as_of_seq=as_of_seq,
     )
 
     items: list[dict[str, Any]] = []
@@ -554,7 +555,7 @@ def check_live_receipt(
         raw_seq = answer.get("snapshot_event_cursor")
         snap_seq = raw_seq if type(raw_seq) is int and raw_seq >= 0 else None
         live_records = artifact_service.authorized_object_type_records(
-            conn, run_id, listed_refs, include_derived=True, as_of_seq=snap_seq,
+            conn, run_id, listed_refs, include_derived=True, include_untyped=True, as_of_seq=snap_seq,
         )
         for item in listed_items:
             ref = item["artifact_ref"]

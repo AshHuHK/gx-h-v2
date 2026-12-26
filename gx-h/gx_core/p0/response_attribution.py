@@ -87,6 +87,8 @@ _REASONS = frozenset({
     "quote_mismatch", "source_tool_not_granted", "source_not_visible",
     "invalid_object_type", "duplicate_json_key", "non_finite_json_number",
     "sha256_mismatch", "canonical_object_conflict",
+    "workspace_step_invalid", "workstation_error", "workstation_isolation_required",
+    "object_type_incompatible", "platform_slot_binding_mismatch",
 })
 _DECLARED_TOP_FIELDS = frozenset({
     "decision", "mode", "reconsider_when", "module_id", "module_version", "question", "expected_output",
@@ -130,6 +132,15 @@ def _tool_declared_fields(tool):
     if tool == "gx_python_transform":
         from . import python_transform
         props = python_transform.tool_spec(allow_reuse=True, allow_draft_ref=True)["inputSchema"].get("properties") or {}
+        fields = frozenset(props.keys())
+    elif tool in ("gx_exec", "gx_fetch", "gx_run_step"):
+        from . import workstation
+        spec_fn = {
+            "gx_exec": workstation.exec_tool_spec,
+            "gx_fetch": workstation.fetch_tool_spec,
+            "gx_run_step": workstation.run_step_tool_spec,
+        }[tool]
+        props = spec_fn()["inputSchema"].get("properties") or {}
         fields = frozenset(props.keys())
     elif tool == "gx_close_run":
         from . import v6_native
@@ -284,6 +295,7 @@ def _diagnostic(observed, disposition, arguments, *, tool=None):
     field = fold_public_field(raw_field, allowed_subkeys=allowed_params, tool=tool, declared_fields=declared_fields)
     has_received_metrics = False
     issue_count = 0
+    correction_ref_summary = None
     if route == "v6_native" and isinstance(correction, Correction):
         reason, field = correction.reason, correction.field
         corr_ctx = correction.context if isinstance(correction.context, dict) else {}
@@ -291,6 +303,29 @@ def _diagnostic(observed, disposition, arguments, *, tool=None):
         issues_val = corr_ctx.get("issues")
         if isinstance(issues_val, list) and len(issues_val) > 1:
             issue_count = len(issues_val)
+        if reason == "claim_references":
+            refs_rows = corr_ctx.get("references")
+            if isinstance(refs_rows, list) and refs_rows:
+                statuses = {item.get("status") for item in refs_rows if isinstance(item, dict) and item.get("status")}
+                bad = statuses - {"presented", "analysis"}
+                if corr_ctx.get("omitted_count"):
+                    correction_ref_summary = "mixed" if len(bad) > 1 else ("unknown" if not bad else next(iter(bad)))
+                elif bad == {"own_unfrozen"}:
+                    correction_ref_summary = "own_unfrozen"
+                elif bad == {"unavailable"}:
+                    correction_ref_summary = "unavailable"
+                elif len(bad) > 1:
+                    correction_ref_summary = "mixed"
+                else:
+                    correction_ref_summary = "unknown"
+    prev_claim_state = None
+    if tool == "gx_stage_claim" and isinstance(arguments, dict):
+        if "previous_claim_ref" not in arguments or arguments["previous_claim_ref"] is None:
+            prev_claim_state = "none"
+        elif isinstance(arguments["previous_claim_ref"], str) and arguments["previous_claim_ref"].strip():
+            prev_claim_state = "explicit"
+        else:
+            prev_claim_state = "invalid"
     profile = json.loads(bound.get("effective_profile_json") or "{}") or {}
     # A verified child belongs to a seat but its effective menu was not observed.
     digest = profile.get("dynamic_tools_sha256") if route != "native_child" else None
@@ -300,6 +335,8 @@ def _diagnostic(observed, disposition, arguments, *, tool=None):
         **({"unlisted_reason": True} if unlisted_reason else {}),
         **({"has_received_metrics": True} if has_received_metrics else {}),
         **({"issue_count": issue_count} if issue_count > 1 else {}),
+        **({"previous_claim_ref_state": prev_claim_state} if prev_claim_state is not None else {}),
+        **({"correction_ref_summary": correction_ref_summary} if correction_ref_summary is not None else {}),
         "stage": info.get("validation_stage") if info.get("validation_stage") in
                  ("manifest", "validate", "bind", "tool", "dependencies") else None,
         "root_key": bound.get("root_key"), "role": bound.get("role"),
@@ -698,7 +735,7 @@ def report(conn, run_id):
         row['tool_calls'] = []
     calls = [dict(row) for row in conn.execute(
         'SELECT t.thread_id,t.turn_id,t.call_id,t.source,t.tool,t.namespace,t.model_call_id,t.link,t.outcome,'
-        'm.response_id FROM p0_response_tools t LEFT JOIN p0_response_tools m ON m.thread_id=t.thread_id '
+        'm.response_id FROM p0_response_tools t LEFT JOIN p0_response_tools m ON m.run_id=t.run_id AND m.thread_id=t.thread_id '
         "AND m.turn_id=t.turn_id AND m.source='MODEL' AND m.call_id=t.model_call_id WHERE t.run_id=? AND t.source<>'GX_UNLINKED' ORDER BY t.rowid",
         (run_id,))]
     unlinked = []

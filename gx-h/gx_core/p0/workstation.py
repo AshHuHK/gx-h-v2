@@ -1,0 +1,802 @@
+"""Isolated autonomous research workstation, Clash-enforced fetch, and local GX bridge (Phase 24)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import socketserver
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Mapping, Sequence
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+import urllib.request
+
+from ..artifacts import ArtifactService
+from ..domain import clock, ids
+from ..errors import SchemaInvalid, ScopeDenied
+from ..persistence import store
+from . import profiles, workspace_objects, workspace_steps
+
+EXEC_TOOL = "gx_exec"
+FETCH_TOOL = "gx_fetch"
+RUN_STEP_TOOL = "gx_run_step"
+
+_SENSITIVE_QUERY_KEYS = frozenset({
+    "token", "access_token", "auth", "authorization", "key", "api_key", "apikey",
+    "secret", "sig", "signature", "x-amz-signature", "x-amz-security-token",
+    "x-amz-credential", "password", "passwd", "pwd", "cookie", "session",
+})
+_DEFAULT_EXEC_TIMEOUT_S = 300
+_MAX_EXEC_TIMEOUT_S = 1800
+_MAX_OUTPUT_CHARS = 32_000
+
+
+def redact_url(url: str) -> str:
+    """Strip userinfo credentials and redact sensitive query parameter values."""
+    parts = urlsplit(str(url))
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
+    if parts.query:
+        redacted_q = []
+        for k, v in parse_qsl(parts.query, keep_blank_values=True):
+            if k.lower() in _SENSITIVE_QUERY_KEYS:
+                fp = hashlib.sha256(v.encode("utf-8")).hexdigest()[:12]
+                redacted_q.append((k, f"<redacted:{fp}>"))
+            else:
+                redacted_q.append((k, v))
+        query = urlencode(redacted_q)
+    else:
+        query = ""
+    return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
+
+
+def _sanitized_workstation_env(
+    root_dir: Path,
+    *,
+    run_id: str,
+    blind: bool = False,
+    socket_path: Path | None = None,
+    check_proxy: bool = True,
+) -> dict[str, str]:
+    """Build a strictly isolated child environment (ZERO host credentials, ZERO host HOME, forced Clash or offline)."""
+    home_dir = root_dir / "home"
+    tmp_dir = root_dir / "tmp"
+    bin_dir = root_dir / "bin"
+    pylib_dir = root_dir / "pylib"
+    for d in (home_dir, tmp_dir, bin_dir, pylib_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    python_bin = str(Path(sys.executable).resolve().parent)
+    base_path = ":".join(dict.fromkeys([
+        str(bin_dir),
+        python_bin,
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]))
+    env: dict[str, str] = {
+        "PATH": base_path,
+        "HOME": str(home_dir),
+        "TMPDIR": str(tmp_dir),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": str(pylib_dir),
+        "GX_RUN_ID": run_id,
+        "GX_WORKSPACE_ROOT": str(root_dir),
+        "GX_WORK_DIR": str(root_dir / "work"),
+        "GX_OBJECTS_DIR": str(root_dir / "objects"),
+        "GX_INDEX_PATH": str(root_dir / "index.jsonl"),
+        "GX_BLIND_SEAT": "1" if blind else "0",
+    }
+    if not blind:
+        env["GX_RUNS_DIR"] = str(root_dir / "runs")
+    if socket_path is not None:
+        env["GX_WORKSTATION_SOCKET"] = str(socket_path)
+
+    if blind:
+        # Strict offline blind seat: zero external proxy, unroutable sentinel prevents accidental egress.
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            env[k] = "http://127.0.0.1:1"
+        env["NO_PROXY"] = ""
+        env["no_proxy"] = ""
+    else:
+        proxy_map = profiles.proxy_settings()
+        if check_proxy:
+            profiles.clash_env(check=True)
+        env.update(proxy_map)
+    return env
+
+
+def _install_client_shims(root_dir: Path) -> None:
+    """Install thin `gx.py` SDK and `bin/gx` CLI inside the workstation (zero DB or host credential access)."""
+    pylib_dir = root_dir / "pylib"
+    bin_dir = root_dir / "bin"
+    pylib_dir.mkdir(parents=True, exist_ok=True)
+    bin_dir.mkdir(parents=True, exist_ok=True)
+
+    sdk_src = '''"""Thin GX workstation client SDK (talks only to bound per-seat local Unix socket)."""
+from __future__ import annotations
+import json
+import os
+import socket
+import subprocess
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+
+def _rpc(method: str, params: dict[str, Any] | None = None) -> Any:
+    sock_path = os.environ.get("GX_WORKSTATION_SOCKET")
+    if not sock_path:
+        raise RuntimeError("GX_WORKSTATION_SOCKET is not set in this workstation environment")
+    req = (json.dumps({"method": method, "params": params or {}}, separators=(",", ":")) + "\\n").encode("utf-8")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(sock_path)
+        s.sendall(req)
+        s.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            buf = s.recv(65536)
+            if not buf:
+                break
+            chunks.append(buf)
+    resp = json.loads(b"".join(chunks).decode("utf-8"))
+    if not resp.get("ok"):
+        raise RuntimeError(f"GX RPC error ({resp.get('code', 'ERROR')}): {resp.get('error')}")
+    return resp["result"]
+
+
+def fetch(url: str, output: str | None = None) -> dict[str, Any]:
+    return _rpc("fetch", {"url": url, "output": output})
+
+
+def objects(object_type: str | None = None, include_other_runs: bool = True) -> list[dict[str, Any]]:
+    return _rpc("objects", {"object_type": object_type, "include_other_runs": include_other_runs})
+
+
+def methods(query: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    return _rpc("methods", {"query": query, "limit": limit})
+
+
+def seal(path: str, *, kind: str = "workspace_output", object_type: str | None = None, inputs: Sequence[str] = ()) -> dict[str, Any]:
+    return _rpc("seal", {"path": str(path), "kind": kind, "object_type": object_type, "inputs": list(inputs)})
+
+
+def submit(capability: str, inputs: Mapping[str, Any] | Sequence[Any] | None = None, *, params: Mapping[str, Any] | None = None, op_id: str | None = None, question: str | None = None) -> dict[str, Any]:
+    return _rpc("submit_step", {"capability": capability, "inputs": inputs, "parameters": dict(params or {}), "op_id": op_id, "question": question, "wait": False})
+
+
+def run(capability: str, inputs: Mapping[str, Any] | Sequence[Any] | None = None, *, params: Mapping[str, Any] | None = None, op_id: str | None = None, question: str | None = None, wait: bool = True, timeout_s: float = 3600.0) -> dict[str, Any]:
+    return _rpc("submit_step", {"capability": capability, "inputs": inputs, "parameters": dict(params or {}), "op_id": op_id, "question": question, "wait": bool(wait), "timeout_s": timeout_s})
+
+
+def status(*, op_id: str | None = None, node_id: str | None = None) -> dict[str, Any]:
+    return _rpc("step_status", {"op_id": op_id, "node_id": node_id})
+
+
+def step(cmd: Sequence[str] | str, *, inputs: Sequence[str] = (), outputs: Sequence[str] = (), cwd: str | None = None) -> list[dict[str, Any]]:
+    proc = subprocess.run(cmd, shell=isinstance(cmd, str), cwd=cwd or os.environ.get("GX_WORK_DIR"), check=True)
+    _ = proc
+    return [seal(out, inputs=inputs) for out in outputs]
+'''
+    cli_src = f'''#!{sys.executable}
+import argparse, json, sys
+import gx
+
+def _parse_kv(items):
+    out = {{}}
+    for item in items or ():
+        if "=" not in item:
+            raise SystemExit(f"Expected key=value, got {{item!r}}")
+        k, v = item.split("=", 1)
+        try:
+            out[k] = json.loads(v)
+        except Exception:
+            out[k] = v
+    return out
+
+def main():
+    p = argparse.ArgumentParser(prog="gx")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    f = sub.add_parser("fetch")
+    f.add_argument("url")
+    f.add_argument("-o", "--output", default=None)
+    o = sub.add_parser("objects")
+    o.add_argument("--type", dest="object_type", default=None)
+    m = sub.add_parser("methods")
+    m.add_argument("--query", default=None)
+    m.add_argument("--limit", type=int, default=50)
+    s = sub.add_parser("seal")
+    s.add_argument("path")
+    s.add_argument("--kind", default="workspace_output")
+    s.add_argument("--object-type", default=None)
+    r = sub.add_parser("run")
+    r.add_argument("capability")
+    r.add_argument("--input", action="append", default=[])
+    r.add_argument("--param", action="append", default=[])
+    r.add_argument("--op-id", default=None)
+    r.add_argument("--async", dest="async_mode", action="store_true")
+    st = sub.add_parser("status")
+    st.add_argument("--op-id", default=None)
+    st.add_argument("--node-id", default=None)
+    a = p.parse_args()
+    if a.cmd == "fetch":
+        res = gx.fetch(a.url, a.output)
+    elif a.cmd == "objects":
+        res = gx.objects(object_type=a.object_type)
+    elif a.cmd == "methods":
+        res = gx.methods(query=a.query, limit=a.limit)
+    elif a.cmd == "seal":
+        res = gx.seal(a.path, kind=a.kind, object_type=a.object_type)
+    elif a.cmd == "run":
+        inp = {{}}
+        for item in a.input:
+            k, v = item.split("=", 1)
+            inp[k] = v
+        res = gx.run(a.capability, inputs=inp, params=_parse_kv(a.param), op_id=a.op_id, wait=not a.async_mode)
+    elif a.cmd == "status":
+        res = gx.status(op_id=a.op_id, node_id=a.node_id)
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+if __name__ == "__main__":
+    main()
+'''
+    (pylib_dir / "gx.py").write_text(sdk_src, encoding="utf-8")
+    cli_path = bin_dir / "gx"
+    cli_path.write_text(cli_src, encoding="utf-8")
+    os.chmod(cli_path, 0o755)
+
+
+def fetch_url(
+    conn: sqlite3.Connection,
+    run_id: str,
+    url: str,
+    *,
+    root_dir: Path,
+    actor: str = "workstation",
+    output: str | None = None,
+    blind: bool = False,
+    blind_refs: Sequence[str] = (),
+    timeout_s: float = 60.0,
+    max_bytes: int = 256 * 1024 * 1024,
+) -> dict[str, Any]:
+    """Stream-download `url` strictly through Clash proxy (fail-closed) and auto-seal into ArtifactService."""
+    if blind:
+        raise ScopeDenied(
+            "Blind seat cannot access external network or fetch URLs",
+            details={"reason": "blind_isolation_violation"},
+        )
+    if not isinstance(url, str) or not url.strip():
+        raise SchemaInvalid("fetch requires a nonempty http(s) URL")
+    parsed = urlsplit(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise SchemaInvalid("fetch supports only http:// or https:// URLs")
+
+    # Mandatory fail-closed Clash proxy check (NEVER bypass proxy, NEVER direct fallback).
+    proxy_env = profiles.clash_env(check=True)
+    proxies: dict[str, str] = {}
+    if proxy_env.get("HTTP_PROXY"):
+        proxies["http"] = proxy_env["HTTP_PROXY"]
+    if proxy_env.get("HTTPS_PROXY"):
+        proxies["https"] = proxy_env["HTTPS_PROXY"]
+    if not proxies:
+        raise ConnectionError("Clash HTTP/HTTPS proxy endpoints are required for fetch")
+
+    redirects: list[str] = []
+
+    class _TrackingRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            redirects.append(redact_url(newurl))
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler(proxies),
+        _TrackingRedirect(),
+    )
+    req = urllib.request.Request(url.strip(), headers={"User-Agent": "GX-Workstation/24"})
+    fetched_at = clock.now_iso()
+    chunks: list[bytes] = []
+    total = 0
+    with opener.open(req, timeout=float(timeout_s)) as resp:
+        status_code = int(getattr(resp, "status", 200) or 200)
+        final_url = str(resp.geturl() or url.strip())
+        content_type = resp.headers.get_content_type() if resp.headers else None
+        while True:
+            buf = resp.read(65536)
+            if not buf:
+                break
+            total += len(buf)
+            if total > max_bytes:
+                raise SchemaInvalid(f"Fetched payload exceeds max_bytes ({max_bytes})")
+            chunks.append(buf)
+
+    data = b"".join(chunks)
+    work_dir = root_dir / "work"
+    raw_dir = work_dir / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    if output:
+        dest = Path(output)
+        if not dest.is_absolute():
+            dest = (root_dir / dest) if str(dest).startswith("work/") else (work_dir / dest)
+        dest = workspace_objects._ensure_within(dest, work_dir, label="work_dir")
+    else:
+        url_name = Path(urlsplit(final_url).path).name or "downloaded.bin"
+        dest = raw_dir / workspace_objects._safe_filename(url_name, fallback="downloaded.bin")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(data)
+
+    fetch_meta = {
+        "provenance_level": "verified",
+        "original_url": redact_url(url.strip()),
+        "final_url": redact_url(final_url),
+        "redirect_chain": redirects,
+        "status_code": status_code,
+        "fetched_at_utc": fetched_at,
+        "bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "proxy_used": True,
+    }
+    art = workspace_objects.seal_file(
+        conn,
+        run_id,
+        dest,
+        actor=actor,
+        work_root=work_dir,
+        kind="fetched_material",
+        media_type=content_type,
+        origin="HOST_PUT",
+        provenance={"fetch": fetch_meta},
+    )
+    workspace_objects.project_workspace_views(
+        conn, run_id, root_dir, blind=blind, blind_refs=blind_refs,
+    )
+    safe_name = workspace_objects._safe_filename(dest.name)
+    return {
+        "artifact_ref": art.artifact_ref,
+        "path": str(dest),
+        "object_path": str(root_dir / "objects" / art.artifact_ref / safe_name),
+        "sha256": art.sha256,
+        "bytes": len(data),
+        **fetch_meta,
+    }
+
+
+def _snapshot_tree_mtimes(directory: Path) -> dict[Path, tuple[int, int]]:
+    snap: dict[Path, tuple[int, int]] = {}
+    if not directory.is_dir():
+        return snap
+    for p in directory.rglob("*"):
+        if p.is_file() and not p.name.startswith("."):
+            try:
+                st = p.stat()
+                snap[p] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                continue
+    return snap
+
+
+class WorkstationSession:
+    """Isolated per-Run/per-Seat workstation with Unix-socket RPC bridge and auto-sealing."""
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        root_dir: Path,
+        *,
+        actor: str = "workstation",
+        scope: str = "run",
+        blind: bool = False,
+        blind_refs: Sequence[str] = (),
+        check_proxy: bool = True,
+    ) -> None:
+        self.conn = conn
+        try:
+            db_row = conn.execute("PRAGMA database_list").fetchone()
+            self._db_path = db_row[2] if db_row and db_row[2] else None
+        except Exception:
+            self._db_path = None
+        self.run_id = run_id
+        self.root_dir = Path(root_dir).resolve()
+        self.actor = actor
+        self.scope = scope
+        self.blind = bool(blind)
+        self.blind_refs = tuple(blind_refs)
+        self.check_proxy = check_proxy
+        self._lock = threading.Lock()
+        self._rpc_created_refs: list[str] = []
+        self._server: socketserver.UnixStreamServer | None = None
+        self._thread: threading.Thread | None = None
+        self._socket_path: Path | None = None
+
+        self.root_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _install_client_shims(self.root_dir)
+        self.refresh_views()
+
+    @property
+    def work_dir(self) -> Path:
+        return self.root_dir / "work"
+
+    def refresh_views(self) -> dict[str, Any]:
+        return workspace_objects.project_workspace_views(
+            self.conn, self.run_id, self.root_dir, blind=self.blind, blind_refs=self.blind_refs,
+        )
+
+    def start_bridge(self) -> Path:
+        """Start the local per-seat Unix socket server bound to this session's identity."""
+        if self._socket_path is not None:
+            return self._socket_path
+        # Keep Unix socket path short (<100 chars on Linux).
+        sock_dir = Path("/tmp") / f"gx-ws-{os.getuid()}"
+        sock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sock_name = hashlib.sha256(f"{self.run_id}:{self.scope}:{self.root_dir}:{os.getpid()}".encode()).hexdigest()[:24]
+        sock_path = sock_dir / f"{sock_name}.sock"
+        if sock_path.exists():
+            sock_path.unlink()
+
+        session = self
+
+        class _Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                raw = self.rfile.readline(1024 * 1024)
+                if not raw:
+                    return
+                try:
+                    req = json.loads(raw.decode("utf-8"))
+                    method = req.get("method")
+                    params = req.get("params") or {}
+                    result = session._dispatch_rpc(method, params)
+                    reply = {"ok": True, "result": result}
+                except Exception as exc:
+                    reply = {"ok": False, "code": type(exc).__name__, "error": str(exc)}
+                self.wfile.write((json.dumps(reply, separators=(",", ":")) + "\n").encode("utf-8"))
+
+        srv = socketserver.UnixStreamServer(str(sock_path), _Handler)
+        os.chmod(sock_path, 0o600)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        self._server = srv
+        self._thread = th
+        self._socket_path = sock_path
+        return sock_path
+
+    def close(self) -> None:
+        if self._server is not None:
+            try:
+                self._server.shutdown()
+                self._server.server_close()
+            except Exception:
+                pass
+            self._server = None
+        if self._socket_path is not None:
+            try:
+                self._socket_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._socket_path = None
+
+    def _dispatch_rpc(self, method: str, params: dict[str, Any]) -> Any:
+        from ..persistence import store
+
+        with self._lock:
+            rpc_conn = store.connect(self._db_path) if self._db_path else self.conn
+            try:
+                res = self._dispatch_rpc_with_conn(rpc_conn, method, params)
+                if isinstance(res, dict):
+                    if isinstance(res.get("artifact_ref"), str):
+                        self._rpc_created_refs.append(res["artifact_ref"])
+                    outs = res.get("outputs")
+                    if isinstance(outs, dict):
+                        for item in outs.values():
+                            if isinstance(item, dict) and isinstance(item.get("artifact_ref"), str):
+                                self._rpc_created_refs.append(item["artifact_ref"])
+                return res
+            finally:
+                if rpc_conn is not self.conn:
+                    rpc_conn.close()
+
+    def _dispatch_rpc_with_conn(self, rpc_conn: sqlite3.Connection, method: str, params: dict[str, Any]) -> Any:
+        if method == "fetch":
+            return fetch_url(
+                rpc_conn,
+                self.run_id,
+                params["url"],
+                root_dir=self.root_dir,
+                actor=self.actor,
+                output=params.get("output"),
+                blind=self.blind,
+                blind_refs=self.blind_refs,
+            )
+        if method == "objects":
+            ot = params.get("object_type")
+            inc_other = bool(params.get("include_other_runs", True)) and not self.blind
+            items = workspace_objects.shared_run_objects(
+                rpc_conn,
+                self.run_id,
+                include_retracted=False,
+                allowed_refs=list(self.blind_refs) if self.blind else None,
+            )
+            if inc_other:
+                for other_rid in workspace_objects.project_run_ids(rpc_conn, self.run_id)[1:]:
+                    items.extend(workspace_objects.shared_run_objects(rpc_conn, other_rid, include_retracted=False))
+            if ot:
+                items = [i for i in items if i.get("object_type") == ot]
+            return items
+        if method == "methods":
+            return workspace_steps.list_site_methods(
+                query=params.get("query"), limit=int(params.get("limit", 50)),
+            )
+        if method == "seal":
+            p = Path(params["path"])
+            if not p.is_absolute():
+                p = (self.root_dir / p) if str(p).startswith("work/") else (self.work_dir / p)
+            edges = []
+            for idx, raw_in in enumerate(params.get("inputs") or ()):
+                src_ref, _ = workspace_objects.resolve_ref_or_path(
+                    rpc_conn, self.run_id, str(raw_in), actor=self.actor,
+                    root_dir=self.root_dir, blind=self.blind, blind_refs=self.blind_refs,
+                )
+                edges.append({"relation": "script_input", "ordinal": idx, "src_run": self.run_id, "src_ref": src_ref})
+            art = workspace_objects.seal_file(
+                rpc_conn,
+                self.run_id,
+                p,
+                actor=self.actor,
+                work_root=self.work_dir,
+                kind=str(params.get("kind") or "workspace_output"),
+                object_type=params.get("object_type"),
+                edges=edges,
+            )
+            workspace_objects.project_workspace_views(
+                rpc_conn, self.run_id, self.root_dir, blind=self.blind, blind_refs=self.blind_refs,
+            )
+            safe = workspace_objects._safe_filename(p.name)
+            return {
+                "artifact_ref": art.artifact_ref,
+                "sha256": art.sha256,
+                "path": str(p),
+                "object_path": str(self.root_dir / "objects" / art.artifact_ref / safe),
+            }
+        if method == "submit_step":
+            return workspace_steps.submit_step(
+                rpc_conn,
+                self.run_id,
+                capability=params["capability"],
+                inputs=params.get("inputs"),
+                parameters=params.get("parameters"),
+                op_id=params.get("op_id"),
+                question=params.get("question"),
+                actor=self.actor,
+                scope=self.scope,
+                root_dir=self.root_dir,
+                blind=self.blind,
+                blind_refs=self.blind_refs,
+                wait=bool(params.get("wait", False)),
+                timeout_s=float(params.get("timeout_s", 3600.0)),
+            )
+        if method == "step_status":
+            return workspace_steps.step_status(
+                rpc_conn,
+                self.run_id,
+                op_id=params.get("op_id"),
+                node_id=params.get("node_id"),
+                root_dir=self.root_dir,
+                blind=self.blind,
+                blind_refs=self.blind_refs,
+            )
+        raise SchemaInvalid(f"Unknown workstation RPC method {method!r}")
+
+    def exec_command(
+        self,
+        command: str,
+        *,
+        cwd: str | None = None,
+        timeout_s: float = _DEFAULT_EXEC_TIMEOUT_S,
+        seal_outputs: Sequence[str] = (),
+        input_refs: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Run an arbitrary command inside the isolated workstation and auto-seal outputs under `work/out/`."""
+        if not isinstance(command, str) or not command.strip():
+            raise SchemaInvalid("command must be a nonempty string")
+        eff_timeout = max(1.0, min(float(timeout_s), float(_MAX_EXEC_TIMEOUT_S)))
+
+        run_cwd = self.work_dir
+        if cwd:
+            cand = Path(cwd)
+            if not cand.is_absolute():
+                cand = (self.root_dir / cand) if str(cand).startswith("work/") else (self.work_dir / cand)
+            run_cwd = workspace_objects._ensure_within(cand, self.work_dir, label="work_dir")
+            run_cwd.mkdir(parents=True, exist_ok=True)
+
+        # Ensure bridge socket is up so commands/scripts can call `gx fetch`, `gx run`, `import gx`.
+        sock_path = self.start_bridge()
+        env = _sanitized_workstation_env(
+            self.root_dir,
+            run_id=self.run_id,
+            blind=self.blind,
+            socket_path=sock_path,
+            check_proxy=self.check_proxy,
+        )
+        out_dir = self.work_dir / "out"
+        before_out = _snapshot_tree_mtimes(out_dir)
+        with self._lock:
+            self._rpc_created_refs.clear()
+
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(
+                ["/bin/bash", "-lc", command],
+                cwd=str(run_cwd),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=eff_timeout,
+            )
+            exit_code = int(proc.returncode)
+            stdout = (proc.stdout or "")[:_MAX_OUTPUT_CHARS]
+            stderr = (proc.stderr or "")[:_MAX_OUTPUT_CHARS]
+            timed_out = False
+        except subprocess.TimeoutExpired as exc:
+            exit_code = -9
+            stdout = ((exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")))[:_MAX_OUTPUT_CHARS]
+            stderr = ((exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")))[:_MAX_OUTPUT_CHARS]
+            timed_out = True
+        elapsed_s = round(time.monotonic() - t0, 3)
+
+        # Build parent provenance edges from explicitly passed input_refs.
+        edges: list[dict[str, Any]] = []
+        for idx, raw_in in enumerate(input_refs or ()):
+            src_ref, _ = workspace_objects.resolve_ref_or_path(
+                self.conn, self.run_id, str(raw_in), actor=self.actor,
+                root_dir=self.root_dir, blind=self.blind, blind_refs=self.blind_refs,
+            )
+            edges.append({"relation": "exec_input", "ordinal": idx, "src_run": self.run_id, "src_ref": src_ref})
+
+        # Auto-seal newly created or modified files under work/out/ + any explicitly named seal_outputs.
+        after_out = _snapshot_tree_mtimes(out_dir)
+        to_seal: list[Path] = [
+            p for p, stat_pair in sorted(after_out.items())
+            if before_out.get(p) != stat_pair
+        ]
+        for raw_out in seal_outputs or ():
+            p = Path(raw_out)
+            if not p.is_absolute():
+                p = (self.root_dir / p) if str(p).startswith("work/") else (self.work_dir / p)
+            resolved = workspace_objects._ensure_within(p, self.work_dir, label="work_dir")
+            if resolved.is_file() and resolved not in to_seal:
+                to_seal.append(resolved)
+
+        sealed: list[dict[str, Any]] = []
+        cmd_sha = hashlib.sha256(command.encode("utf-8")).hexdigest()
+        for out_path in to_seal:
+            art = workspace_objects.seal_file(
+                self.conn,
+                self.run_id,
+                out_path,
+                actor=self.actor,
+                work_root=self.work_dir,
+                kind="workspace_output",
+                origin="HOST_PUT",
+                provenance={
+                    "command_sha256": cmd_sha,
+                    "exit_code": exit_code,
+                    "executed_at_utc": clock.now_iso(),
+                    "provenance_level": "verified" if edges else "exploratory",
+                },
+                edges=edges,
+            )
+            safe = workspace_objects._safe_filename(out_path.name)
+            sealed.append({
+                "path": str(out_path),
+                "artifact_ref": art.artifact_ref,
+                "object_path": str(self.root_dir / "objects" / art.artifact_ref / safe),
+                "sha256": art.sha256,
+            })
+        if sealed:
+            self.refresh_views()
+        with self._lock:
+            rpc_refs = list(dict.fromkeys(self._rpc_created_refs))
+            self._rpc_created_refs.clear()
+        return {
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "elapsed_s": elapsed_s,
+            "cwd": str(run_cwd),
+            "stdout": stdout,
+            "stderr": stderr,
+            "sealed_outputs": sealed,
+            "rpc_artifact_refs": rpc_refs,
+            "work_dir": str(self.work_dir),
+            "objects_dir": str(self.root_dir / "objects"),
+            "runs_dir": None if self.blind else str(self.root_dir / "runs"),
+            "index_path": str(self.root_dir / "index.jsonl"),
+        }
+
+
+def workstation_dir_for_run(conn: sqlite3.Connection, run_id: str, *, blind: bool = False, seat_tag: str = "shared") -> Path:
+    """Deterministic persistent workstation directory rooted beside the GX state DB."""
+    db_path = conn.execute("PRAGMA database_list").fetchone()
+    if db_path and db_path[2]:
+        state_root = Path(db_path[2]).resolve().parent
+    else:
+        state_root = Path("/tmp") / f"gx-workstations-{os.getuid()}"
+    tag = f"blind-{seat_tag}" if blind else "shared"
+    return state_root / "workstations" / run_id / tag
+
+
+def exec_tool_spec() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "name": EXEC_TOOL,
+        "description": (
+            "Run any shell, Python, Bash, or custom workflow command inside this Run's isolated research "
+            "workstation (full multi-file coding, package installs, plotting, Clash-proxied downloads, and "
+            "`gx fetch` / `gx run` / `import gx` calls to all GX GPU/CPU plugins). Non-terminating: call as "
+            "many times as needed in the same turn. Files written to work/out/ are auto-sealed into objects/."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["command"],
+            "properties": {
+                "command": {"type": "string", "minLength": 1},
+                "cwd": {"type": "string", "minLength": 1},
+                "timeout_s": {"type": "number", "minimum": 1, "maximum": _MAX_EXEC_TIMEOUT_S},
+                "seal_outputs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                "input_refs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            },
+        },
+    }
+
+
+def fetch_tool_spec() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "name": FETCH_TOOL,
+        "description": (
+            "Download any public URL (PDB/mmCIF, FASTA, literature PDF, dataset, script) through Clash proxy "
+            "into work/raw/ and automatically seal it as a provenance-tracked first-class artifact_ref usable "
+            "by all plugins and code."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["url"],
+            "properties": {
+                "url": {"type": "string", "minLength": 1},
+                "output": {"type": "string", "minLength": 1},
+            },
+        },
+    }
+
+
+def run_step_tool_spec() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "name": RUN_STEP_TOOL,
+        "description": (
+            "Submit any site-installed GX CPU/GPU plugin method without ending the current turn. Accepts "
+            "artifact_refs, projected objects/ or runs/ paths, or work/ files (auto-snapshotted read-only). "
+            "Inherits GX GPU scheduling, budget accounting, idempotent op_id replay, and crash recovery."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["capability"],
+            "properties": {
+                "capability": {"type": "string", "minLength": 1},
+                "inputs": {"type": "object"},
+                "parameters": {"type": "object"},
+                "op_id": {"type": "string", "minLength": 1},
+                "question": {"type": "string", "minLength": 1},
+                "wait": {"type": "boolean"},
+                "timeout_s": {"type": "number", "minimum": 1, "maximum": 7200},
+            },
+        },
+    }

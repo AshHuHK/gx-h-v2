@@ -28,6 +28,8 @@ def add_command(commands):
                         help="Select brain pool mode (oauth, kimi, or mode-a)")
     parser.add_argument("--model-profile", type=Path, default=None,
                         help="Optional JSON model profile override")
+    parser.add_argument("--workspace-api", action="store_true",
+                        help="Enable Phase 24 unrestricted isolated workstation and shared object workspace (workspace_api=1)")
     parser.add_argument("--timeout", type=float, default=math.inf, help="Optional drive time in seconds")
     parser.set_defaults(input=None, capability=None)
 
@@ -61,6 +63,8 @@ def command(args, directory):
         parts.extend(["--brain-mode", args.brain_mode])
     if getattr(args, "model_profile", None):
         parts.extend(["--model-profile", str(args.model_profile.resolve())])
+    if getattr(args, "workspace_api", False):
+        parts.append("--workspace-api")
     if math.isfinite(args.timeout):
         parts.extend(["--timeout", str(args.timeout)])
     return shlex.join(parts)

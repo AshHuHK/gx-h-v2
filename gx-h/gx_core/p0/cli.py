@@ -519,6 +519,8 @@ def main(argv=None):
             sub.add_argument("--goal-config", type=Path, help="JSON project, resource caps, capabilities and input files")
             sub.add_argument("--research-effort", choices=("quick", "medium", "deep"),
                              help="Select the research delegation policy for a Goal")
+            sub.add_argument("--workspace-api", action="store_true",
+                             help="Enable Phase 24 unrestricted isolated workstation and shared object workspace (workspace_api=1)")
             sub.add_argument("--input", type=Path, action="append", help="Grant this immutable input to the Lead")
             sub.add_argument("--capability", action="append", help="Allow this installed method id@version")
             sub.add_argument("--brain-mode", choices=profiles.BRAIN_MODES, default=None,

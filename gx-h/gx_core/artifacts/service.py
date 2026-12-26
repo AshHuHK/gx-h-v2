@@ -1869,6 +1869,7 @@ def authorized_object_type_records(
     refs: Sequence[str],
     *,
     include_derived: bool = True,
+    include_untyped: bool = False,
     as_of_seq: int | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Single-query server-attested object_type + derived + type_source classification for authorized refs.
@@ -2005,7 +2006,16 @@ def authorized_object_type_records(
             }
             continue
 
+        if raw_ot is not None and valid_ot is None:
+            continue
         if valid_ot is None:
+            if not include_untyped:
+                continue
+            out[ref] = {
+                "object_type": None,
+                "derived": False,
+                "type_source": "undeclared",
+            }
             continue
         type_source = "declared"
         if r["origin"] == "JOB_OUTPUT" and r["job_id"]:

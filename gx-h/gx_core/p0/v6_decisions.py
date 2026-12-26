@@ -38,7 +38,9 @@ def compatible_head(conn, run_id, task, current):
     return not conn.execute("""SELECT 1 FROM v6_graph_versions g
         LEFT JOIN v6_decisions d ON d.run_id=g.run_id AND d.decision_ref=g.decision_ref
         LEFT JOIN v6_decision_tasks t ON t.task_id=d.task_id
+        LEFT JOIN artifacts a ON a.run_id=g.run_id AND a.artifact_ref=g.decision_ref
         WHERE g.run_id=? AND g.version>? AND g.version<=?
+          AND COALESCE(a.kind, '') <> 'workspace_step'
           AND (t.scope IS NULL OR t.scope NOT LIKE 'module:%' OR t.goal_version<>?) LIMIT 1""",
         (run_id, first, current["version"], task["goal_version"])).fetchone()
 

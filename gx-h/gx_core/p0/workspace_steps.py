@@ -1,0 +1,585 @@
+"""Non-terminating compute step submission sharing GX's graph, scheduler, and JobService (Phase 24)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sqlite3
+import time
+from typing import Any, Mapping, Sequence
+
+from ..artifacts import ArtifactService
+from ..capabilities import manifest as cap_manifest, registry, shipped
+from ..domain import clock, ids
+from ..errors import SchemaInvalid, ScopeDenied
+from ..persistence import store
+from . import workspace_objects
+
+INSTANCE = "gx.v6.instance"
+TERMINAL_NODE_STATES = frozenset({"SUCCEEDED", "REUSED", "FAILED", "CANCELLED"})
+
+
+def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capability: str) -> str:
+    """Resolve `raw_capability` (exact `cap@ver` or unversioned `cap`) and pin it into Run capabilities if site-available."""
+    if not isinstance(raw_capability, str) or not raw_capability.strip():
+        raise SchemaInvalid(
+            "capability must be a nonempty string",
+            details={"reason": "workspace_step_invalid", "field": "capability"},
+        )
+    cap_req = raw_capability.strip()
+
+    # Check explicit PI disabled/paused capabilities first (NEVER bypass user disables).
+    run_row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
+    inputs_doc = json.loads(run_row["inputs_json"]) if (run_row and run_row["inputs_json"]) else {}
+    run_inputs = inputs_doc.get("inputs") if isinstance(inputs_doc, dict) else {}
+    disabled_info = run_inputs.get("pi_disabled_capabilities") if isinstance(run_inputs, dict) else None
+    disabled_set: set[str] = set()
+    if isinstance(disabled_info, dict):
+        for bucket in ("disabled", "paused", "capabilities"):
+            vals = disabled_info.get(bucket)
+            if isinstance(vals, list):
+                disabled_set.update(str(v) for v in vals if isinstance(v, str))
+    p0_spec = run_inputs.get("p0_spec") if isinstance(run_inputs, dict) and isinstance(run_inputs.get("p0_spec"), dict) else {}
+    for k in ("disabled_capabilities", "paused_capabilities"):
+        vals = p0_spec.get(k)
+        if isinstance(vals, list):
+            disabled_set.update(str(v) for v in vals if isinstance(v, str))
+
+    goal_row = conn.execute("SELECT capabilities_json FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
+    if goal_row is None:
+        raise ScopeDenied(f"Run {run_id} has no initialized v6_goals record")
+    granted = json.loads(goal_row["capabilities_json"] or "{}")
+
+    if cap_req in disabled_set or cap_req.split("@", 1)[0] in disabled_set:
+        raise ScopeDenied(
+            f"Capability {cap_req!r} is explicitly disabled for this Run",
+            details={"reason": "capability_not_in_catalog", "capability": cap_req},
+        )
+    if cap_req in granted:
+        return cap_req
+
+    # Match unversioned name against already-granted capabilities.
+    if "@" not in cap_req:
+        matches = [k for k in granted if k.split("@", 1)[0] == cap_req]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            matches.sort(key=lambda s: int(s.split("@", 1)[1]) if s.split("@", 1)[1].isdigit() else 0)
+            return matches[-1]
+
+    # Open-by-default for workspace_api=1 runs: auto-discover & pin any installed active site method!
+    if workspace_objects.workspace_api_version(conn, run_id) < 1:
+        raise ScopeDenied(
+            f"Capability {cap_req!r} is not granted to this Run",
+            details={"reason": "capability_not_in_catalog", "capability": cap_req},
+        )
+
+    from ..plugins import goal as goal_plugins, static_catalog_index
+    from .driver import context as driver_context
+
+    idx = static_catalog_index.build_index()
+    active = idx.get("active_methods") or []
+    cand_rows = [
+        r for r in active
+        if r.get("capability_version") == cap_req
+        or ("@" not in cap_req and str(r.get("capability_version") or "").split("@", 1)[0] == cap_req)
+    ]
+    if not cand_rows:
+        raise SchemaInvalid(
+            f"Unknown site capability {cap_req!r}",
+            details={"reason": "capability_not_in_catalog", "capability": cap_req},
+        )
+    if "@" not in cap_req and len(cand_rows) > 1:
+        cand_rows.sort(
+            key=lambda r: int(str(r.get("capability_version") or "0@0").split("@", 1)[1])
+            if str(r.get("capability_version") or "0@0").split("@", 1)[1].isdigit()
+            else 0
+        )
+    chosen = str(cand_rows[-1]["capability_version"])
+    if chosen in disabled_set or chosen.split("@", 1)[0] in disabled_set:
+        raise ScopeDenied(
+            f"Capability {chosen!r} is explicitly disabled for this Run",
+            details={"reason": "capability_not_in_catalog", "capability": chosen},
+        )
+
+    # Register & pin via GX's append-only capability_views.change (honors PI disables, Intent bans,
+    # and verified plugin provenance without ever mutating runs.inputs_json!).
+    from ..errors import StaleRevision
+    from . import capability_views
+
+    chosen_row = cand_rows[-1]
+    chosen_provider = chosen_row.get("provider")
+    chosen_prov_sha = chosen_row.get("provider_sha256")
+    for _attempt in range(4):
+        cur = capability_views.current(conn, run_id)
+        if chosen in cur["active"]:
+            return chosen
+        try:
+            capability_views.change(
+                conn,
+                run_id,
+                enable=chosen,
+                provider=chosen_provider if isinstance(chosen_provider, str) and chosen_provider else None,
+                expected_provider_digest=chosen_prov_sha if isinstance(chosen_prov_sha, str) and chosen_prov_sha else None,
+                expected_revision=cur["revision"],
+                request_id=f"ws-pin:{chosen}:{cur['revision']}",
+                actor="workstation",
+            )
+            return chosen
+        except StaleRevision:
+            continue
+    raise ScopeDenied(
+        f"Capability {chosen!r} could not be pinned due to concurrent capability revisions",
+        details={"reason": "capability_not_in_catalog", "capability": chosen},
+    )
+
+
+def _normalize_step_inputs(
+    conn: sqlite3.Connection,
+    run_id: str,
+    capability: str,
+    raw_inputs: Mapping[str, Any] | Sequence[Any] | None,
+    *,
+    actor: str,
+    root_dir: Path | None,
+    blind: bool,
+    blind_refs: Sequence[str],
+) -> tuple[list[str], list[str] | None, list[dict[str, Any]] | None, list[dict[str, Any]]]:
+    """Resolve paths/refs and normalize into `(inputs_list, role_order, input_edges, resolutions)`."""
+    view = registry.candidate(conn, capability)
+    method = view["manifest"]
+    ordered_roles = list(cap_manifest.ordered_input_roles(method))
+    resolutions: list[dict[str, Any]] = []
+
+    if raw_inputs is None:
+        return [], None, None, resolutions
+
+    if isinstance(raw_inputs, Mapping):
+        role_map: list[tuple[str, str]] = []
+        for role, val in raw_inputs.items():
+            if not isinstance(role, str) or not role.strip():
+                raise SchemaInvalid("Input role name must be a nonempty string")
+            if isinstance(val, (list, tuple)):
+                for idx_i, item in enumerate(val):
+                    sub_role = f"{role}[{idx_i}]" if len(val) > 1 or role not in ordered_roles else role
+                    ref, info = workspace_objects.resolve_ref_or_path(
+                        conn, run_id, str(item), actor=actor, root_dir=root_dir, blind=blind, blind_refs=blind_refs,
+                    )
+                    role_map.append((sub_role, ref))
+                    resolutions.append({"role": sub_role, "artifact_ref": ref, **info})
+            else:
+                ref, info = workspace_objects.resolve_ref_or_path(
+                    conn, run_id, str(val), actor=actor, root_dir=root_dir, blind=blind, blind_refs=blind_refs,
+                )
+                role_map.append((role, ref))
+                resolutions.append({"role": role, "artifact_ref": ref, **info})
+        # Order fixed manifest roles first in manifest order, then any extra/grouped roles cleanly.
+        order_idx = {r: i for i, r in enumerate(ordered_roles)}
+        role_map.sort(key=lambda pair: (order_idx.get(pair[0], len(ordered_roles)), pair[0]))
+        refs_list = [ref for _, ref in role_map]
+        roles_list = [role for role, _ in role_map]
+        edges_list = [
+            {"role": role, "ref": ref, "seq": idx, "origin": "explicit"}
+            for idx, (role, ref) in enumerate(role_map)
+        ]
+        return refs_list, roles_list, edges_list, resolutions
+
+    if isinstance(raw_inputs, Sequence) and not isinstance(raw_inputs, (str, bytes)):
+        refs_list = []
+        for idx, item in enumerate(raw_inputs):
+            ref, info = workspace_objects.resolve_ref_or_path(
+                conn, run_id, str(item), actor=actor, root_dir=root_dir, blind=blind, blind_refs=blind_refs,
+            )
+            refs_list.append(ref)
+            resolutions.append({"index": idx, "artifact_ref": ref, **info})
+        return refs_list, None, None, resolutions
+
+    raise SchemaInvalid("inputs must be a mapping {role: path_or_ref} or a list of paths/refs")
+
+
+def _collect_node_outputs(
+    conn: sqlite3.Connection,
+    run_id: str,
+    node_id: str,
+    *,
+    root_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Return status, job_id, and named outputs (with workspace paths if projected) for `node_id`."""
+    node = conn.execute(
+        "SELECT node_id, branch_id, version, status, job_id, result_ref, spec_json FROM v6_nodes WHERE run_id=? AND node_id=?",
+        (run_id, node_id),
+    ).fetchone()
+    if node is None:
+        raise SchemaInvalid(f"Unknown workspace step node {node_id!r}")
+    outputs: dict[str, dict[str, Any]] = {}
+    job_id = node["job_id"]
+    if job_id:
+        art_rows = conn.execute(
+            """SELECT artifact_ref, kind, media_type, bytes, sha256, rel_path, provenance_json, published
+               FROM artifacts
+               WHERE run_id=? AND job_id=? AND published=1
+               ORDER BY rowid ASC""",
+            (run_id, job_id),
+        ).fetchall()
+        for r in art_rows:
+            if not workspace_objects._is_scientific_artifact_row(r):
+                continue
+            rel = str(r["rel_path"] or "")
+            name = Path(rel).name or r["artifact_ref"]
+            try:
+                prov = json.loads(r["provenance_json"] or "{}")
+            except Exception:
+                prov = {}
+            rel_key = rel.removeprefix("files/") if rel.startswith("files/") else (name or r["artifact_ref"])
+            out_name = prov.get("output_name") if isinstance(prov, dict) and isinstance(prov.get("output_name"), str) else rel_key
+            entry: dict[str, Any] = {
+                "artifact_ref": r["artifact_ref"],
+                "name": name,
+                "rel_path": rel,
+                "kind": r["kind"],
+                "media_type": r["media_type"],
+                "bytes": int(r["bytes"]),
+                "sha256": r["sha256"],
+            }
+            if root_dir is not None:
+                safe = workspace_objects._safe_filename(rel or f"{r['artifact_ref']}.bin")
+                entry["path"] = str(root_dir / "objects" / r["artifact_ref"] / safe)
+            outputs[out_name] = entry
+    elif node["result_ref"]:
+        r = conn.execute(
+            "SELECT artifact_ref, kind, media_type, bytes, sha256, rel_path FROM artifacts WHERE run_id=? AND artifact_ref=?",
+            (run_id, node["result_ref"]),
+        ).fetchone()
+        if r is not None:
+            rel = str(r["rel_path"] or "")
+            name = Path(rel).name or r["artifact_ref"]
+            entry = {
+                "artifact_ref": r["artifact_ref"],
+                "name": name,
+                "rel_path": rel,
+                "kind": r["kind"],
+                "media_type": r["media_type"],
+                "bytes": int(r["bytes"]),
+                "sha256": r["sha256"],
+            }
+            if root_dir is not None:
+                safe = workspace_objects._safe_filename(rel or f"{r['artifact_ref']}.bin")
+                entry["path"] = str(root_dir / "objects" / r["artifact_ref"] / safe)
+            outputs[name] = entry
+    return {
+        "node_id": node["node_id"],
+        "branch_id": node["branch_id"],
+        "status": node["status"],
+        "job_id": job_id,
+        "result_ref": node["result_ref"],
+        "outputs": outputs,
+    }
+
+
+def list_site_methods(query: str | None = None, *, limit: int = 50) -> list[dict[str, Any]]:
+    """Compact site method browser for workstation CLI/SDK (`gx methods`)."""
+    from ..plugins import static_catalog_index
+
+    idx = static_catalog_index.build_index()
+    active = idx.get("active_methods") or []
+    q = (query or "").strip().lower()
+    out: list[dict[str, Any]] = []
+    for row in active:
+        cv = str(row.get("capability_version") or "")
+        cat = str(row.get("plugin_category") or "")
+        tags = " ".join(str(t) for t in (row.get("capability_tags") or ()))
+        if q and q not in f"{cv} {cat} {tags}".lower():
+            continue
+        slots = [
+            {k: s[k] for k in ("role", "required", "optional") if k in s}
+            for s in (row.get("input_slot_specs") or ())
+            if isinstance(s, dict)
+        ]
+        outs = [
+            {k: o[k] for k in ("name", "kind", "object_type") if k in o}
+            for o in (row.get("outputs") or ())
+            if isinstance(o, dict)
+        ]
+        out.append({
+            "capability_version": cv,
+            "plugin_category": cat,
+            "cost_class": row.get("cost_class"),
+            "inputs": slots,
+            "outputs": outs,
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+def submit_step(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    capability: str,
+    inputs: Mapping[str, Any] | Sequence[Any] | None = None,
+    parameters: Mapping[str, Any] | None = None,
+    op_id: str | None = None,
+    question: str | None = None,
+    branch_id: str | None = None,
+    actor: str = "workstation",
+    scope: str = "run",
+    root_dir: Path | None = None,
+    blind: bool = False,
+    blind_refs: Sequence[str] = (),
+    wait: bool = False,
+    timeout_s: float = 3600.0,
+    poll_interval_s: float = 0.25,
+) -> dict[str, Any]:
+    """Commit one non-terminating compute node on GX's shared graph & advance through JobService.
+
+    Does NOT create a fake `v6_decisions` row and does NOT call `accept_product`, so the caller's
+    session turn stays open while inheriting full GX GPU/CPU scheduling, idempotency, budget
+    reservation, read-only input snapshots, and crash recovery.
+    """
+    from . import v6_jobs
+
+    params_dict = dict(parameters or {})
+    if not isinstance(params_dict, dict):
+        raise SchemaInvalid("parameters must be an object")
+    eff_op_id = (op_id.strip() if isinstance(op_id, str) and op_id.strip() else ids.new_id("wsop"))
+
+    # 1. Pre-check idempotency by (run_id, op_id) BEFORE re-sealing mutable files when request matches.
+    has_ws_table = workspace_objects._table_exists(conn, "workspace_steps")
+    existing = (
+        conn.execute(
+            "SELECT op_id, request_sha, activity_ref, node_id, generation FROM workspace_steps WHERE run_id=? AND op_id=?",
+            (run_id, eff_op_id),
+        ).fetchone()
+        if has_ws_table
+        else None
+    )
+
+    resolved_cap = _ensure_capability_granted(conn, run_id, capability)
+    refs_list, role_order, input_edges, resolutions = _normalize_step_inputs(
+        conn,
+        run_id,
+        resolved_cap,
+        inputs,
+        actor=actor,
+        root_dir=root_dir,
+        blind=blind,
+        blind_refs=blind_refs,
+    )
+    req_sig = {
+        "capability": resolved_cap,
+        "inputs": refs_list,
+        "input_role_order": role_order,
+        "parameters": params_dict,
+        "branch_id": branch_id,
+    }
+    req_sha = ids.sha256_of_obj(req_sig)
+
+    if existing is not None:
+        if existing["request_sha"] != req_sha:
+            raise SchemaInvalid(
+                f"Conflicting workspace step replay for op_id={eff_op_id!r}",
+                details={"reason": "workspace_step_invalid", "op_id": eff_op_id},
+            )
+        node_id = str(existing["node_id"])
+    else:
+        eff_branch = (branch_id.strip() if isinstance(branch_id, str) and branch_id.strip() else "ws_main")
+        node_id = "wsn_" + ids.sha256_of_obj([run_id, eff_op_id])[:16]
+        node_spec: dict[str, Any] = {
+            "op": "add_node",
+            "branch": eff_branch,
+            "node": node_id,
+            "capability": resolved_cap,
+            "inputs": refs_list,
+            "parameters": params_dict,
+            "depends_on": [],
+            "question": question or f"Workspace step {eff_op_id}: {resolved_cap}",
+        }
+        if role_order is not None:
+            node_spec["input_role_order"] = role_order
+        if input_edges is not None:
+            node_spec["input_edges"] = input_edges
+
+        # Validate against GX's canonical node/contract validator before touching graph state.
+        v6_jobs.validate_node(
+            conn,
+            run_id,
+            node_spec,
+            node_ids=(),
+            visible_refs=set(refs_list),
+        )
+
+        # Short atomic transaction: commit workspace_step artifact, graph version, node, outbox & checkpoint.
+        with store.transaction(conn, transaction_owner="WorkspaceStep", operation="commit_step", run_id=run_id):
+            # Re-check idempotency inside transaction against concurrent callers.
+            if has_ws_table:
+                again = conn.execute(
+                    "SELECT request_sha, node_id FROM workspace_steps WHERE run_id=? AND op_id=?",
+                    (run_id, eff_op_id),
+                ).fetchone()
+                if again is not None:
+                    if again["request_sha"] != req_sha:
+                        raise SchemaInvalid(
+                            f"Conflicting workspace step replay for op_id={eff_op_id!r}",
+                            details={"reason": "workspace_step_invalid", "op_id": eff_op_id},
+                        )
+                    node_id = str(again["node_id"])
+                else:
+                    again = None
+            else:
+                again = None
+
+            if again is None:
+                goal = conn.execute("SELECT status, limits_json FROM v6_goals WHERE run_id=?", (run_id,)).fetchone()
+                if goal is None or goal["status"] != "OPEN":
+                    raise ScopeDenied(f"Run {run_id} Goal is not OPEN for workspace step submission")
+
+                step_payload = {
+                    "schema": "gx.workspace.step/1",
+                    "op_id": eff_op_id,
+                    "run_id": run_id,
+                    "scope": scope,
+                    "actor": actor,
+                    "branch_id": eff_branch,
+                    "node_id": node_id,
+                    "capability": resolved_cap,
+                    "bound_refs": list(refs_list),
+                    "input_role_order": role_order,
+                    "input_edges": input_edges,
+                    "parameters": params_dict,
+                    "resolutions": resolutions,
+                    "request_sha": req_sha,
+                    "created_at": clock.now_iso(),
+                }
+                step_art = ArtifactService(conn).publish_bytes(
+                    namespace=f"{run_id}/workspace_steps",
+                    rel_path=f"{eff_op_id}.json",
+                    kind="workspace_step",
+                    media_type="application/json",
+                    data=ids.canonical_json(step_payload).encode("utf-8"),
+                    run_id=run_id,
+                    actor=actor,
+                    origin="BACKEND",
+                )
+                decision_ref = step_art.artifact_ref
+
+                head_row = conn.execute(
+                    "SELECT version, sha256, graph_json FROM v6_graph_versions WHERE run_id=? ORDER BY version DESC LIMIT 1",
+                    (run_id,),
+                ).fetchone()
+                graph = json.loads(head_row["graph_json"]) if head_row else {"branches": {}, "nodes": {}, "closed": False}
+                next_version = int(head_row["version"]) + 1 if head_row else 1
+                parent_sha = head_row["sha256"] if head_row else None
+
+                branches = graph.setdefault("branches", {})
+                nodes = graph.setdefault("nodes", {})
+                if eff_branch not in branches:
+                    b_spec = {
+                        "op": "open_branch",
+                        "branch": eff_branch,
+                        "question": f"Workspace shared branch {eff_branch}",
+                        "budget_limits": json.loads(goal["limits_json"] or "{}"),
+                        "state": "OPEN",
+                    }
+                    branches[eff_branch] = b_spec
+                    conn.execute(
+                        """INSERT OR IGNORE INTO v6_branches(branch_id, run_id, status, decision_ref, spec_json)
+                           VALUES(?, ?, 'OPEN', ?, ?)""",
+                        (eff_branch, run_id, decision_ref, ids.canonical_json(b_spec)),
+                    )
+                nodes[node_id] = dict(node_spec, state="ACTIVE")
+                graph["version"] = next_version
+                graph_json = ids.canonical_json(graph)
+                graph_sha = ids.sha256_of_obj(graph)
+                result_head = {"version": next_version, "sha256": graph_sha}
+
+                conn.execute(
+                    """INSERT INTO v6_graph_versions(run_id, version, sha256, parent_sha, graph_json, decision_ref)
+                       VALUES(?, ?, ?, ?, ?, ?)""",
+                    (run_id, next_version, graph_sha, parent_sha, graph_json, decision_ref),
+                )
+                op_key = "v6.node:" + ids.sha256_of_obj([run_id, node_id, graph_sha])
+                conn.execute(
+                    """INSERT INTO v6_nodes(node_id, run_id, branch_id, version, decision_ref, spec_json, operation_key)
+                       VALUES(?, ?, ?, ?, ?, ?, ?)""",
+                    (node_id, run_id, eff_branch, next_version, decision_ref, ids.canonical_json(node_spec), op_key),
+                )
+                dispatch = {
+                    "run_id": run_id,
+                    "node_id": node_id,
+                    "branch": eff_branch,
+                    "operation_key": op_key,
+                    "decision_ref": decision_ref,
+                    "op_digest": req_sha,
+                }
+                store.enqueue_outbox(conn, topic="v6.node", idempotency_key=op_key, payload=dispatch)
+                store.save_checkpoint(
+                    conn,
+                    run_id=run_id,
+                    workflow_id=INSTANCE,
+                    workflow_version=str(next_version),
+                    node="workspace_step",
+                    state={"head": result_head, "decision_ref": decision_ref},
+                )
+                if has_ws_table:
+                    conn.execute(
+                        """INSERT INTO workspace_steps(run_id, op_id, request_sha, activity_ref, node_id, generation, created_at)
+                           VALUES(?, ?, ?, ?, ?, 1, ?)""",
+                        (run_id, eff_op_id, req_sha, decision_ref, node_id, clock.now_iso()),
+                    )
+
+    # 2. Outside the SQLite write transaction: advance GX's real JobService scheduler!
+    v6_jobs.advance(conn, run_id)
+
+    deadline = time.monotonic() + float(timeout_s)
+    state = _collect_node_outputs(conn, run_id, node_id, root_dir=root_dir)
+    if wait:
+        while state["status"] not in TERMINAL_NODE_STATES and time.monotonic() < deadline:
+            time.sleep(max(0.05, float(poll_interval_s)))
+            v6_jobs.advance(conn, run_id)
+            state = _collect_node_outputs(conn, run_id, node_id, root_dir=root_dir)
+        if root_dir is not None:
+            workspace_objects.project_workspace_views(
+                conn, run_id, root_dir, blind=blind, blind_refs=blind_refs,
+            )
+            state = _collect_node_outputs(conn, run_id, node_id, root_dir=root_dir)
+
+    return {
+        "op_id": eff_op_id,
+        "capability": resolved_cap,
+        "resolutions": resolutions,
+        **state,
+    }
+
+
+def step_status(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    op_id: str | None = None,
+    node_id: str | None = None,
+    advance: bool = True,
+    root_dir: Path | None = None,
+    blind: bool = False,
+    blind_refs: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Query (and optionally advance) a submitted workspace step."""
+    from . import v6_jobs
+
+    target_node = node_id
+    eff_op_id = op_id
+    if target_node is None and op_id is not None and workspace_objects._table_exists(conn, "workspace_steps"):
+        row = conn.execute(
+            "SELECT node_id FROM workspace_steps WHERE run_id=? AND op_id=?",
+            (run_id, op_id),
+        ).fetchone()
+        if row is not None:
+            target_node = row["node_id"]
+    if not target_node:
+        raise SchemaInvalid(f"Unknown workspace step (op_id={op_id!r}, node_id={node_id!r})")
+    if advance:
+        v6_jobs.advance(conn, run_id)
+    if root_dir is not None:
+        workspace_objects.project_workspace_views(
+            conn, run_id, root_dir, blind=blind, blind_refs=blind_refs,
+        )
+    return {"op_id": eff_op_id, **_collect_node_outputs(conn, run_id, target_node, root_dir=root_dir)}

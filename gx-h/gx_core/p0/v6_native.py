@@ -123,8 +123,9 @@ _RESEARCH_INSTRUCTIONS = (
     "and reconsider_when for default wakes (when waiting with ops=[], omit mode or set mode=resolve). Use "
     "gx_python_transform whenever a method requires a structured input derived from visible materials. Run-scoped "
     "PI specifications are shared with modules automatically. Use their refs for transforms of the objective "
-    "or accepted conditions. The transform's "
-    "returned artifact_ref is immediately usable in the same turn. GX tracks dependencies, funds, results and "
+    "or accepted conditions. The transform's returned artifact_ref is immediately usable as a downstream "
+    "compute input in the same turn (formal citation still requires original grounds and confirmed body delivery). "
+    "GX tracks dependencies, funds, results and "
     "wake conditions. For an established method or recipe, bind this study's own inputs and judge its outputs "
     "anew. Read released researcher statements and consequential originals. Distinguish published observations, "
     "predictions, interpretations and technical failures. Repeated references to one sample remain one sample. "
@@ -223,12 +224,15 @@ def _legacy_goal_tools(version=None):
 
 
 def callback_for(name, *, conn=None, run_id=None):
-    from . import module_guidance, python_transform, v62_reports
+    from . import module_guidance, python_transform, v62_reports, workstation
     if name in (
         python_transform.TOOL_NAME,
         module_guidance.REQUEST_TOOL,
         module_guidance.REPLY_TOOL,
         v62_reports.FLAG_COUNTEREVIDENCE_TOOL,
+        workstation.EXEC_TOOL,
+        workstation.FETCH_TOOL,
+        workstation.RUN_STEP_TOOL,
     ):
         return call
     handler = registry.native_goal_handler_for(DECIDE if name == CLOSE else name)
@@ -473,7 +477,7 @@ def decision_instructions(packet, *, granted_tools, tools, use_v2, pool_id, seat
         instructions = _lead_instructions(CLOSE in granted_tools, full_guidance_delivered=complete)
         consult = v6_goal.short_consultation_guidance(
             use_native_subagent=bool(use_v2),
-            can_open_module=(pool_id == pools.KIMI_POOL and v62_native.OPEN in granted_tools),
+            can_open_module=(v62_native.OPEN in granted_tools),
             role="lead",
         )
         if consult:
@@ -517,6 +521,31 @@ def decision_instructions(packet, *, granted_tools, tools, use_v2, pool_id, seat
             " 可续用已有 Eval 核查。将实质反证、出处及受影响的判断送达最终决策人，由其决定补测或带分歧结题。"
             " 如需更正，可发布附原件出处的修订产物，沿现有授权只复算受影响的下游，保留原作业及其版本。"
         )
+    if packet.get("workspace_api") == 1:
+        is_blind = bool(
+            seat_category == "evidence_audit"
+            or packet.get("module_id") == "evidence_audit"
+            or module.get("communication") == "isolated"
+        )
+        if is_blind:
+            instructions += (
+                " [Workspace API v1 — Blind Isolated Seat]: You have a dedicated offline isolated workstation "
+                "(gx_exec / gx_run_step) with read-only access strictly to your blind package under objects/. "
+                "Write multi-file code freely in work/; outputs in work/out/ auto-seal."
+            )
+        else:
+            instructions += (
+                " [Workspace API v1 — Full Autonomous Workstation]: You have full research workstation freedom "
+                "via gx_exec (arbitrary shell, Python/Bash/R, multi-file projects, plotting, custom workflows, "
+                "`gx fetch` / `gx run` / `import gx`), gx_fetch (Clash-proxied download with auto-provenance), "
+                "and gx_run_step (submit any of the 215 site GX CPU/GPU plugins without ending this turn). "
+                "Shared workspace layout: work/ (persistent writable), objects/<ref>/ (read-only sealed outputs "
+                "of this Run), runs/<run_id>/objects/<ref>/ (read-only same-project prior Run objects), index.jsonl. "
+                "All published artifacts (typed and untyped) are cross-plugin reusable; files written to work/out/ "
+                "auto-seal, and files passed to GX plugins are snapshotted read-only for full reproducibility. "
+                "No manual registration or bureaucracy — focus purely on scientific rigor, reproducible code/workflows, "
+                "honest provenance, and verifiable conclusions."
+            )
     if v62_native.PROPOSE_SKILL in granted_tools:
         instructions += (
             " When a reusable procedure is missing, a specialist can distill it from an original passage. "
@@ -634,7 +663,17 @@ def lead_tool_names(brief, *, conn=None, run_id=None):
         names.add(v6_recipes.INSTANTIATE)
     if flags["modern"]:
         names.update({research_closeout.LINK, "gx_python_transform", "gx_flag_counterevidence"})
+    if (brief and brief.get("workspace_api") == 1) or (
+        conn is not None and run_id is not None and _workspace_api_enabled(conn, run_id)
+    ):
+        from . import workstation
+        names.update({workstation.EXEC_TOOL, workstation.FETCH_TOOL, workstation.RUN_STEP_TOOL})
     return frozenset(names)
+
+
+def _workspace_api_enabled(conn, run_id) -> bool:
+    from . import workspace_objects
+    return workspace_objects.workspace_api_version(conn, run_id) >= 1
 
 
 def catalog_query_packet(conn, row):
@@ -707,7 +746,17 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
             _open_tool_with_seat(spec) if spec["name"] == v62_native.OPEN else spec
             for spec in catalog
         ]
-        return catalog + ([contracts.native_goal_tool_spec(research_closeout.LINK)] if harness_policy.enabled(brief) else [])
+        ws_extra = []
+        if (brief and brief.get("workspace_api") == 1) or (
+            conn is not None and run_id is not None and _workspace_api_enabled(conn, run_id)
+        ):
+            from . import workspace_objects, workstation
+            blind = workspace_objects.is_blind_seat(scope=brief.get("scope"), packet=brief)
+            ws_extra.append(workstation.exec_tool_spec())
+            ws_extra.append(workstation.run_step_tool_spec())
+            if not blind:
+                ws_extra.append(workstation.fetch_tool_spec())
+        return catalog + ([contracts.native_goal_tool_spec(research_closeout.LINK)] if harness_policy.enabled(brief) else []) + ws_extra
     catalog = [spec for spec in read_tools if spec["name"] in ("gx_read_artifact", "gx_task_context")]
     if harness_policy.enabled(brief or {}) and brief.get("scope","run") == "run":
         catalog = deepcopy(catalog)
@@ -776,22 +825,40 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
         if (brief or {}).get("scope", "run") == "run":
             catalog.append(python_transform.tool_spec(allow_reuse=harness_policy.named_method_inputs(brief), allow_draft_ref=bool(conn is not None and project_drafts.run_grants(conn, run_id)[1])))
             catalog.append(v62_reports.flag_counterevidence_tool_spec())
+    if (brief and brief.get("workspace_api") == 1) or (
+        conn is not None and run_id is not None and _workspace_api_enabled(conn, run_id)
+    ):
+        from . import workstation
+        catalog.extend((workstation.exec_tool_spec(), workstation.fetch_tool_spec(), workstation.run_step_tool_spec()))
     return catalog
 
 
-def access_config():
-    # All research input arrives via the GX packet or a granted artifact. Never discover a
-    # workspace AGENTS.md, unrelated skills, host memories, other sessions, a shell or a browser.
-    return {"project_doc_max_bytes": 0, "skills.include_instructions": False,
-            "features.goals": False, "tools.experimental_request_user_input.enabled": False,
-            "features.skip_host_skill_discovery": True, "features.skill_search": False,
-            "features.memories": False, "features.memory_tool": False, "features.view_image": False,
-            "features.browser_use": False, "features.computer_use": False, "features.image_generation": False,
-            "features.js_repl": False, "features.tool_suggest": False, "features.tool_search": False,
-            "features.standalone_web_search": False, "include_environment_context": False,
-            "features.code_mode.enabled": False, "features.code_mode_only": False,
-            "features.code_mode.direct_only_tool_namespaces": ["gx"], "skills.bundled.enabled": False,
-            "include_apps_instructions": False}
+def access_config(*, workspace_api: int = 0):
+    # Preserve host discovery/credential isolation (project_doc_max_bytes, host memories,
+    # skip_host_skill_discovery, host env/apps context). For workspace_api>=1, unlock brain
+    # capabilities (view_image, code_mode, tool_search/suggest, workspace skills) while arbitrary
+    # shell/code/network runs inside the isolated WorkstationSession domain.
+    cfg = {"project_doc_max_bytes": 0, "skills.include_instructions": False,
+           "features.goals": False, "tools.experimental_request_user_input.enabled": False,
+           "features.skip_host_skill_discovery": True, "features.skill_search": False,
+           "features.memories": False, "features.memory_tool": False, "features.view_image": False,
+           "features.browser_use": False, "features.computer_use": False, "features.image_generation": False,
+           "features.js_repl": False, "features.tool_suggest": False, "features.tool_search": False,
+           "features.standalone_web_search": False, "include_environment_context": False,
+           "features.code_mode.enabled": False, "features.code_mode_only": False,
+           "features.code_mode.direct_only_tool_namespaces": ["gx"], "skills.bundled.enabled": False,
+           "include_apps_instructions": False}
+    if int(workspace_api or 0) >= 1:
+        cfg.update({
+            "features.view_image": True,
+            "features.code_mode.enabled": True,
+            "features.tool_search": True,
+            "features.tool_suggest": True,
+            "skills.include_instructions": True,
+            "features.skill_search": True,
+            "skills.bundled.enabled": True,
+        })
+    return cfg
 
 
 def record_access(settings, tools, response):
@@ -2956,6 +3023,103 @@ def _call(roots, p, original=None):
     elif tool == "gx_python_transform":
         from . import python_transform
         prepared = python_transform.prepare(roots.conn, **identity, args=args)
+    elif tool in ("gx_exec", "gx_fetch", "gx_run_step"):
+        from . import workspace_objects, workspace_steps, workstation
+        pkt = brief(row)
+        scope = str(pkt.get("scope") or "run")
+        blind = workspace_objects.is_blind_seat(scope=scope, packet=pkt)
+        blind_refs = tuple(task_refs(roots.conn, row)) if blind else ()
+        ws = roots.workstation_session(scope=scope, blind=blind, blind_refs=blind_refs, actor=thread)
+        if tool == workstation.EXEC_TOOL:
+            answer = ws.exec_command(
+                args.get("command", ""),
+                cwd=args.get("cwd"),
+                timeout_s=args.get("timeout_s", 300),
+                seal_outputs=args.get("seal_outputs") or (),
+                input_refs=args.get("input_refs") or (),
+            )
+        elif tool == workstation.FETCH_TOOL:
+            answer = workstation.fetch_url(
+                roots.conn,
+                roots.run_id,
+                args.get("url", ""),
+                root_dir=ws.root_dir,
+                actor=thread,
+                output=args.get("output"),
+                blind=blind,
+                blind_refs=blind_refs,
+            )
+        else:
+            answer = workspace_steps.submit_step(
+                roots.conn,
+                roots.run_id,
+                capability=args.get("capability", ""),
+                inputs=args.get("inputs"),
+                parameters=args.get("parameters"),
+                op_id=args.get("op_id"),
+                question=args.get("question"),
+                actor=thread,
+                scope=scope,
+                root_dir=ws.root_dir,
+                blind=blind,
+                blind_refs=blind_refs,
+                wait=bool(args.get("wait", False)),
+                timeout_s=float(args.get("timeout_s", 3600.0)),
+            )
+        # Grant newly created/sealed artifact refs to this Root AND its task visible_refs_json
+        # immediately so same-turn gx_stage_claim / gx_decide / gx_read_artifact work seamlessly!
+        new_refs = []
+        if isinstance(answer, dict):
+            if isinstance(answer.get("artifact_ref"), str):
+                new_refs.append(answer["artifact_ref"])
+            for nr in answer.get("rpc_artifact_refs") or ():
+                if isinstance(nr, str):
+                    new_refs.append(nr)
+            for item in answer.get("sealed_outputs") or ():
+                if isinstance(item, dict) and isinstance(item.get("artifact_ref"), str):
+                    new_refs.append(item["artifact_ref"])
+            for item in (answer.get("outputs") or {}).values() if isinstance(answer.get("outputs"), dict) else ():
+                if isinstance(item, dict) and isinstance(item.get("artifact_ref"), str):
+                    new_refs.append(item["artifact_ref"])
+        uniq_new_refs = list(dict.fromkeys(new_refs))
+        redacted_p = dict(p)
+        if tool == workstation.EXEC_TOOL:
+            redacted_p["arguments"] = {
+                "command_sha256": hashlib.sha256(str(args.get("command", "")).encode("utf-8")).hexdigest(),
+                **({"cwd": args["cwd"]} if isinstance(args.get("cwd"), str) else {}),
+            }
+        elif tool == workstation.FETCH_TOOL:
+            redacted_p["arguments"] = {
+                "url": workstation.redact_url(str(args.get("url", ""))),
+                **({"output": args["output"]} if isinstance(args.get("output"), str) else {}),
+            }
+        with store.transaction(roots.conn, transaction_owner="NativeRoot", operation="workspace_tool_receipt", run_id=roots.run_id):
+            existing = roots.conn.execute("SELECT * FROM p0_root_calls WHERE thread_id=? AND call_id=?",
+                                          (thread, call_id)).fetchone()
+            if existing:
+                return _replay_saved(roots, tool, existing, turn, request_sha)
+            if uniq_new_refs:
+                roots._allow_refs(row["root_key"], uniq_new_refs)
+                trow = roots.conn.execute(
+                    "SELECT visible_refs_json FROM v6_decision_tasks WHERE task_id=? AND run_id=?",
+                    (row["task_id"], roots.run_id),
+                ).fetchone()
+                if trow is not None:
+                    cur_vis = json.loads(trow["visible_refs_json"] or "[]")
+                    seen_vis = set(cur_vis)
+                    added = [r for r in uniq_new_refs if r not in seen_vis]
+                    if added:
+                        cur_vis.extend(added)
+                        roots.conn.execute(
+                            "UPDATE v6_decision_tasks SET visible_refs_json=? WHERE task_id=? AND run_id=?",
+                            (ids.canonical_json(cur_vis), row["task_id"], roots.run_id),
+                        )
+            record_call(roots.conn, redacted_p)
+            roots.conn.execute(
+                "INSERT INTO p0_root_calls VALUES(?,?,?,?,?)",
+                (thread, call_id, turn, request_sha, ids.canonical_json(answer)),
+            )
+        return answer
     elif tool == STAGE:
         task = roots.conn.execute("SELECT context_ref FROM v6_decision_tasks WHERE task_id=?", (row["task_id"],)).fetchone()
         answer = v6_claims.stage(roots.conn, **identity, context_ref=task[0], payload=args,

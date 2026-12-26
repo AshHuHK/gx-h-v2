@@ -2132,6 +2132,30 @@ def instance_retracted(
                     _table_cache=tcache,
                 ):
                     return True
+        if "workspace_edges" not in tcache:
+            tcache["workspace_edges"] = bool(
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_edges'"
+                ).fetchone()
+            )
+        if tcache["workspace_edges"]:
+            for w_row in conn.execute(
+                "SELECT src_run, src_ref FROM workspace_edges WHERE dst_run=? AND dst_ref=?",
+                (n_rid, n_ref),
+            ).fetchall():
+                w_rid, w_ref = w_row[0], w_row[1]
+                if isinstance(w_rid, str) and w_rid and isinstance(w_ref, str) and w_ref and instance_retracted(
+                    conn,
+                    w_rid,
+                    w_ref,
+                    scope="run",
+                    eq=query if w_rid == run_id else None,
+                    _seen=seen,
+                    _manifest_cache=mcache,
+                    _local_retracted_cache=local_cache,
+                    _table_cache=tcache,
+                ):
+                    return True
     return False
 
 

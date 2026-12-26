@@ -1,0 +1,489 @@
+"""Phase 24 Batch 1 regression & acceptance tests: unrestricted isolated workstation, shared Run/plugin
+object workspace, non-terminating gx run steps, universal untyped object discovery, H0/B, and rigor red lines."""
+from __future__ import annotations
+
+import http.server
+import json
+import os
+from pathlib import Path
+import socketserver
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from gx_core.artifacts import ArtifactService
+from gx_core.artifacts.service import authorized_object_type_records
+from gx_core.errors import SchemaInvalid, ScopeDenied
+from gx_core.p0 import (
+    object_discovery,
+    profiles,
+    response_attribution,
+    schema as p0_schema,
+    v62_sources,
+    v6_decisions,
+    v6_goal,
+    v6_jobs,
+    v6_native,
+    workspace_objects,
+    workspace_steps,
+    workstation,
+)
+from gx_core.persistence import store
+
+
+class _LocalRedirectHandler(http.server.BaseHTTPRequestHandler):
+    payload = b"hour,main_kwh,sub_a,sub_b\n1,10,5,3\n2,20,9,9\n"
+
+    def log_message(self, format, *args):  # noqa: A002
+        return
+
+    def do_GET(self):
+        # Handle proxy-style absolute URLs as well as origin-form paths for simulated Clash proxy!
+        path = self.path
+        if path.startswith("http://") or path.startswith("https://"):
+            from urllib.parse import urlsplit
+            path = urlsplit(path).path
+        if path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_address[1]}/data.csv?token=supersecret99")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/csv")
+        self.send_header("Content-Length", str(len(self.payload)))
+        self.end_headers()
+        self.wfile.write(self.payload)
+
+
+class Phase24WorkspaceFreedomAndRigorTests(unittest.TestCase):
+    def _open_db(self, tmp: Path):
+        db_path = tmp / "state" / "gx.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = store.open_store(db_path)
+        p0_schema.install(conn)
+        return conn
+
+    def _start_workspace_run(self, conn, *, run_key: str, project: str = "proj-p24", capabilities=None, workspace_api: int = 1):
+        from argparse import Namespace
+        spec = {
+            "project": project,
+            "mode": "goal",
+            "objective": f"Test workspace run {run_key}",
+            "workspace_api": workspace_api,
+            "workspace": {"objective_scope": "run"},
+        }
+        if capabilities:
+            spec["capabilities"] = list(capabilities)
+        snap = v6_goal.start(conn, spec, run_key=run_key, current=None)
+        return snap["run_id"]
+
+    def test_01_universal_untyped_object_discovery_and_sibling_slot_fix(self):
+        """Untyped published artifacts appear as type_source='undeclared' (malformed & conflicted derived
+        still excluded fail-closed); adding object_type to a sibling output slot no longer breaks an
+        untyped slot in v6_jobs.validate_node."""
+        with tempfile.TemporaryDirectory() as td:
+            conn = self._open_db(Path(td))
+            try:
+                rid = self._start_workspace_run(conn, run_key="p24-untyped-1")
+                svc = ArtifactService(conn)
+                csv_art = svc.publish_bytes(
+                    namespace=f"{rid}/data", rel_path="rows.csv", kind="csv_table",
+                    media_type="text/csv", data=b"a,b\n1,2\n", run_id=rid, actor="lead", origin="BACKEND",
+                )
+                typed_art = svc.publish_bytes(
+                    namespace=f"{rid}/data", rel_path="typed.json", kind="json_report",
+                    media_type="application/json", data=b'{"x":1}', run_id=rid, actor="lead", origin="BACKEND",
+                    provenance={"object_type": "meter.raw_telemetry/1"},
+                )
+                bad_ot_art = svc.publish_bytes(
+                    namespace=f"{rid}/data", rel_path="bad.json", kind="json_report",
+                    media_type="application/json", data=b'{"x":2}', run_id=rid, actor="lead", origin="BACKEND",
+                    provenance={"object_type": "NOT VALID TYPE!!!"},
+                )
+
+                # Default include_untyped=False keeps backward compat; include_untyped=True reveals csv_art!
+                strict_recs = authorized_object_type_records(conn, rid, [csv_art.artifact_ref, typed_art.artifact_ref, bad_ot_art.artifact_ref])
+                self.assertNotIn(csv_art.artifact_ref, strict_recs)
+                self.assertIn(typed_art.artifact_ref, strict_recs)
+                self.assertNotIn(bad_ot_art.artifact_ref, strict_recs)
+
+                open_recs = authorized_object_type_records(
+                    conn, rid, [csv_art.artifact_ref, typed_art.artifact_ref, bad_ot_art.artifact_ref],
+                    include_untyped=True,
+                )
+                self.assertEqual(
+                    open_recs[csv_art.artifact_ref],
+                    {"object_type": None, "derived": False, "type_source": "undeclared"},
+                )
+                self.assertEqual(open_recs[typed_art.artifact_ref]["object_type"], "meter.raw_telemetry/1")
+                # Malformed object_type stays excluded fail-closed!
+                self.assertNotIn(bad_ot_art.artifact_ref, open_recs)
+
+                # Sibling-slot contamination regression (Codex GXStep44 R01 counterexample):
+                # Producer has untyped `rows.csv` + typed sibling `summary.json`; consumer expects `table.rows/1`.
+                producer_manifest = {
+                    "capability_id": "prod-cap", "version": "1",
+                    "inputs": [],
+                    "outputs": [
+                        {"name": "rows.csv", "kind": "file:csv_table", "media_type": "text/csv"},
+                        {"name": "summary.json", "kind": "file:json_report", "media_type": "application/json", "object_type": "stats.summary/1"},
+                    ],
+                }
+                consumer_manifest = {
+                    "capability_id": "cons-cap", "version": "1",
+                    "inputs": [{"role": "table", "required": True, "object_type": "table.rows/1"}],
+                    "entry": {"argv_template": ["{input:table}"]},
+                    "outputs": [{"name": "out.json", "kind": "file:json_report", "media_type": "application/json"}],
+                    "parameters": {},
+                }
+                spec = {
+                    "op": "add_node", "node": "n2", "branch": "b1", "capability": "cons-cap@1",
+                    "inputs": ["n1"], "input_ports": [{"index": 0, "output": "rows.csv"}], "depends_on": ["n1"], "parameters": {},
+                }
+                with (
+                    patch.object(v6_jobs, "authorized_method", return_value=({"manifest": consumer_manifest, "bundle": {}}, None)),
+                    patch.object(v6_jobs.registry, "candidate", return_value={"manifest": producer_manifest, "bundle": {}}),
+                    patch.object(v6_jobs, "_validate_contract_inputs"),
+                    patch.object(v6_jobs.manifest, "effective_parameters", return_value={}),
+                ):
+                    # Must NOT raise input_contract_mismatch just because sibling summary.json has object_type!
+                    try:
+                        v6_jobs.validate_node(conn, rid, spec, node_ids={"n1": "prod-cap@1"})
+                    except SchemaInvalid as exc:
+                        self.assertNotEqual((exc.details or {}).get("reason"), "input_contract_mismatch")
+            finally:
+                conn.close()
+
+    def test_02_h0_telemetry_b_prompt_and_access_config_unlock(self):
+        """H0 records previous_claim_ref_state immune to 8-field truncation; B aligns lead guidance
+        to direct short checks; access_config(workspace_api=1) unlocks capabilities while keeping host guards."""
+        # H0: 12-key gx_stage_claim still records previous_claim_ref_state='explicit'
+        args_12 = {
+            "statement": "s", "level": "open", "scope": "sc", "criteria": "c",
+            "limitations": "l", "rationale": "r", "evidence_refs": ["gxa_1"],
+            "previous_claim_ref": "clm_prev_1", "chain_pairs": ["A:B"],
+            "hypothesis_refs": ["hyp_1@1"], "prediction": {"target": "x"}, "evidence_check": {"grade": "x"},
+        }
+        diag = json.loads(response_attribution._diagnostic(
+            {"path": "v6_native", "code": "SCHEMA_INVALID", "details": {"reason": "claim_references"}},
+            "SCHEMA_INVALID", args_12, tool="gx_stage_claim",
+        ))
+        self.assertEqual(diag["previous_claim_ref_state"], "explicit")
+
+        diag_none = json.loads(response_attribution._diagnostic(
+            {"path": "v6_native", "code": "SUCCESS", "details": {}},
+            "SUCCESS", {"statement": "s"}, tool="gx_stage_claim",
+        ))
+        self.assertEqual(diag_none["previous_claim_ref_state"], "none")
+
+        # B: lead short_consultation_guidance defaults to direct execution and gates gx_open_module on can_open_module
+        g_no_open = v6_goal.short_consultation_guidance(use_native_subagent=True, can_open_module=False, role="lead")
+        self.assertIn("directly in the current thread", g_no_open)
+        self.assertNotIn("gx_open_module", g_no_open)
+        g_with_open = v6_goal.short_consultation_guidance(use_native_subagent=True, can_open_module=True, role="lead")
+        self.assertIn("gx_open_module", g_with_open)
+
+        # access_config: legacy keeps all locked; workspace_api=1 unlocks capabilities while keeping host guards!
+        legacy_cfg = v6_native.access_config(workspace_api=0)
+        ws_cfg = v6_native.access_config(workspace_api=1)
+        self.assertFalse(legacy_cfg["features.view_image"])
+        self.assertTrue(ws_cfg["features.view_image"])
+        self.assertTrue(ws_cfg["features.code_mode.enabled"])
+        self.assertEqual(ws_cfg["project_doc_max_bytes"], 0)
+        self.assertTrue(ws_cfg["features.skip_host_skill_discovery"])
+        self.assertFalse(ws_cfg["features.memories"])
+
+    def test_03_workstation_fetch_exec_shared_runs_blind_and_clash_fail_closed(self):
+        """End-to-end isolated workstation: Clash-enforced fetch with URL redaction, arbitrary multi-file
+        code execution via gx_exec (zero host credential leak), cross-run shared objects, retraction
+        propagation across workspace_edges, Clash fail-closed, and strict blind-seat isolation."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            conn = self._open_db(tmp)
+            # Start simulated local proxy/origin HTTP server
+            server = socketserver.TCPServer(("127.0.0.1", 0), _LocalRedirectHandler)
+            port = server.server_address[1]
+            th = threading.Thread(target=server.serve_forever, daemon=True)
+            th.start()
+            try:
+                rid1 = self._start_workspace_run(conn, run_key="p24-run1", project="proj-shared")
+                rid2 = self._start_workspace_run(conn, run_key="p24-run2", project="proj-shared")
+                rid_other = self._start_workspace_run(conn, run_key="p24-other-proj", project="proj-shared")
+                with store.transaction(conn):
+                    conn.execute("UPDATE runs SET project_ref=? WHERE run_id=?", ("proj-other", rid_other))
+
+                fake_proxy_env = {
+                    "HTTP_PROXY": f"http://127.0.0.1:{port}",
+                    "HTTPS_PROXY": f"http://127.0.0.1:{port}",
+                    "ALL_PROXY": f"http://127.0.0.1:{port}",
+                    "NO_PROXY": "localhost,127.0.0.1,::1",
+                    "http_proxy": f"http://127.0.0.1:{port}",
+                    "https_proxy": f"http://127.0.0.1:{port}",
+                    "all_proxy": f"http://127.0.0.1:{port}",
+                    "no_proxy": "localhost,127.0.0.1,::1",
+                }
+                ws1 = workstation.WorkstationSession(
+                    conn, rid1, workstation.workstation_dir_for_run(conn, rid1),
+                    actor="lead-1", check_proxy=False,
+                )
+                try:
+                    # 1. Fail-closed when Clash is unavailable (MUST raise ConnectionError, NEVER direct fallback!)
+                    with patch.object(profiles, "clash_env", side_effect=ConnectionError("Clash unavailable")):
+                        with self.assertRaises(ConnectionError):
+                            workstation.fetch_url(
+                                conn, rid1, f"http://127.0.0.1:{port}/redirect", root_dir=ws1.root_dir,
+                            )
+
+                    # 2. Fetch through proxy with redirect + sensitive token redaction -> auto-sealed HOST_PUT!
+                    with patch.object(profiles, "clash_env", return_value=fake_proxy_env):
+                        fetched = workstation.fetch_url(
+                            conn, rid1, f"http://127.0.0.1:{port}/redirect", root_dir=ws1.root_dir,
+                        )
+                    self.assertTrue(fetched["artifact_ref"].startswith("gxa_"))
+                    self.assertNotIn("supersecret99", fetched["final_url"])
+                    self.assertIn("redacted", fetched["final_url"])
+                    self.assertTrue(Path(fetched["object_path"]).is_file())
+
+                    # 3. Arbitrary multi-file coding + `import gx` + zero host credential leak in gx_exec!
+                    with (
+                        patch.dict(os.environ, {"OPENAI_API_KEY": "sk-host-secret-must-not-leak", "KIMI_API_KEY": "kimi-secret"}),
+                        patch.object(profiles, "proxy_settings", return_value=fake_proxy_env),
+                    ):
+                        res = ws1.exec_command(
+                            f"""
+mkdir -p src out
+cat > src/helper.py <<'EOF'
+def parse_csv(path):
+    rows = [line.strip().split(',') for line in open(path).read().splitlines()[1:] if line.strip()]
+    return [{{'hour': int(r[0]), 'main': int(r[1]), 'sub': int(r[2]) + int(r[3])}} for r in rows]
+EOF
+cat > src/run_prep.py <<'EOF'
+import json, os, sys
+import gx
+from helper import parse_csv
+assert 'OPENAI_API_KEY' not in os.environ, 'HOST CREDENTIAL LEAKED!'
+assert 'KIMI_API_KEY' not in os.environ, 'HOST CREDENTIAL LEAKED!'
+rows = parse_csv(sys.argv[1])
+objs = gx.objects()
+assert len(objs) >= 1
+with open('out/summary.json', 'w') as fh:
+    json.dump({{'rows': rows, 'main_total': sum(r['main'] for r in rows), 'sub_total': sum(r['sub'] for r in rows)}}, fh)
+print('PREP_OK', len(objs))
+EOF
+python3 src/run_prep.py {fetched['object_path']}
+""",
+                            input_refs=[fetched["artifact_ref"]],
+                        )
+                    self.assertEqual(res["exit_code"], 0, res["stderr"])
+                    self.assertIn("PREP_OK", res["stdout"])
+                    self.assertEqual(len(res["sealed_outputs"]), 1)
+                    summary_ref = res["sealed_outputs"][0]["artifact_ref"]
+
+                    # 4. Run 2 (same project) automatically sees Run 1's objects under runs/<rid1>/objects/
+                    # and can resolve/import them; other project CANNOT see Run 1!
+                    ws2 = workstation.WorkstationSession(
+                        conn, rid2, workstation.workstation_dir_for_run(conn, rid2),
+                        actor="lead-2", check_proxy=False,
+                    )
+                    ws_other = workstation.WorkstationSession(
+                        conn, rid_other, workstation.workstation_dir_for_run(conn, rid_other),
+                        actor="lead-other", check_proxy=False,
+                    )
+                    try:
+                        cross_path = ws2.root_dir / "runs" / rid1 / "objects" / summary_ref / "summary.json"
+                        self.assertTrue(cross_path.is_file())
+                        imported_ref, info = workspace_objects.resolve_ref_or_path(
+                            conn, rid2, str(cross_path), actor="lead-2", root_dir=ws2.root_dir,
+                        )
+                        self.assertEqual(info["resolution"], "cross_run_path")
+                        # Idempotent re-import returns exact same local ref!
+                        imported_ref_2, _ = workspace_objects.resolve_ref_or_path(
+                            conn, rid2, f"{rid1}:{summary_ref}", actor="lead-2", root_dir=ws2.root_dir,
+                        )
+                        self.assertEqual(imported_ref_2, imported_ref)
+
+                        # Different project sees ZERO objects from rid1 and fails closed on import!
+                        self.assertFalse((ws_other.root_dir / "runs" / rid1).exists())
+                        with self.assertRaises(ScopeDenied):
+                            workspace_objects.import_cross_run_ref(conn, rid_other, rid1, summary_ref, actor="lead-other")
+
+                        # 5. Strict Blind Seat Isolation: ZERO other-run visibility, ZERO network fetch, ONLY blind_refs!
+                        ws_blind = workstation.WorkstationSession(
+                            conn, rid1, workstation.workstation_dir_for_run(conn, rid1, blind=True, seat_tag="audit1"),
+                            actor="blind-1", scope="module:blind_audit", blind=True, blind_refs=[fetched["artifact_ref"]],
+                            check_proxy=False,
+                        )
+                        try:
+                            self.assertFalse((ws_blind.root_dir / "runs").exists())
+                            self.assertTrue((ws_blind.root_dir / "objects" / fetched["artifact_ref"]).is_dir())
+                            self.assertFalse((ws_blind.root_dir / "objects" / summary_ref).exists())
+                            with self.assertRaises(ScopeDenied) as b_err:
+                                workstation.fetch_url(
+                                    conn, rid1, f"http://127.0.0.1:{port}/redirect",
+                                    root_dir=ws_blind.root_dir, blind=True,
+                                )
+                            self.assertEqual((b_err.exception.details or {}).get("reason"), "blind_isolation_violation")
+                        finally:
+                            ws_blind.close()
+
+                        # 6. Retraction propagation across workspace_edges (fetched -> summary -> cross-run import)
+                        # while preserving an independent same-SHA copy!
+                        raw_bytes = ArtifactService(conn).read_bytes(fetched["artifact_ref"])
+                        indep_copy = ArtifactService(conn).publish_bytes(
+                            namespace=f"{rid1}/independent", rel_path="indep.csv", kind="fetched_material",
+                            media_type="text/csv", data=raw_bytes, run_id=rid1, actor="lead-1", origin="HOST_PUT",
+                        )
+                        self.assertEqual(indep_copy.sha256, fetched["sha256"])
+                        with store.transaction(conn):
+                            sid = v62_sources.persist_index(
+                                conn, rid1, fetched["artifact_ref"], fetched["sha256"],
+                                "data.csv", "text", len(raw_bytes), {},
+                                v62_sources.document_index(raw_bytes, "text"),
+                            )
+                            store.transition(conn, machine="source", subject_id=sid, to_state="RETRACTED", actor="observer")
+                        self.assertTrue(v62_sources.instance_retracted(conn, rid1, fetched["artifact_ref"]))
+                        self.assertTrue(v62_sources.instance_retracted(conn, rid1, summary_ref))
+                        self.assertTrue(v62_sources.instance_retracted(conn, rid2, imported_ref))
+                        # Independent same-SHA copy stays NOT retracted!
+                        self.assertFalse(v62_sources.instance_retracted(conn, rid1, indep_copy.artifact_ref))
+                    finally:
+                        ws2.close()
+                        ws_other.close()
+                finally:
+                    ws1.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                conn.close()
+
+    def test_04_non_terminating_workspace_step_real_plugin_and_snapshot_immutability(self):
+        """Real installed plugin execution via workspace_steps.submit_step (`meter-telemetry-ingest@3` ->
+        `meter-energy-balance@3`) with ZERO fake v6_decisions, snapshot immutability when work/ is edited,
+        idempotent op_id replay, and local rerun on parameter change without rerunning upstream!"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            conn = self._open_db(tmp)
+            try:
+                # Start a workspace_api=1 Run with NO capabilities pre-listed: open-by-default auto-pins!
+                rid = self._start_workspace_run(conn, run_key="p24-real-step-1", project="proj-steps")
+                ws = workstation.WorkstationSession(
+                    conn, rid, workstation.workstation_dir_for_run(conn, rid),
+                    actor="lead-step", check_proxy=False,
+                )
+                try:
+                    # Write raw meter JSON + spec JSON inside work/ (via plain files, no manual registration!)
+                    raw_path = ws.work_dir / "out" / "raw.json"
+                    raw_path.parent.mkdir(parents=True, exist_ok=True)
+                    window = {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T02:00:00Z"}
+                    raw_doc = {
+                        "site_id": "site_alpha",
+                        "unit": "kWh",
+                        "window": window,
+                        "expected_channels": ["hvac", "lab"],
+                        "reported_loss_kwh": 0.0,
+                        "intervals": [
+                            {"ts": "2026-01-01T00:00:00Z", "main_kwh": 100.0, "submeters": {"hvac": 60.0, "lab": 38.0}},
+                            {"ts": "2026-01-01T01:00:00Z", "main_kwh": 100.0, "submeters": {"hvac": 60.0, "lab": 38.0}},
+                        ],
+                    }
+                    raw_path.write_text(json.dumps(raw_doc), encoding="utf-8")
+                    spec_path = ws.work_dir / "out" / "spec.json"
+                    spec_path.write_text(json.dumps({
+                        "site_id": "site_alpha", "unit": "kWh", "window": window,
+                        "expected_channels": ["hvac", "lab"], "tolerance_kwh": 5.0,
+                    }), encoding="utf-8")
+
+                    # Submit step 1 via real GX plugin `meter-telemetry-ingest@3` (auto-pinned, non-terminating!)
+                    r1 = workspace_steps.submit_step(
+                        conn, rid,
+                        capability="meter-telemetry-ingest@3",
+                        inputs={"raw_telemetry": str(raw_path)},
+                        op_id="ingest-1",
+                        root_dir=ws.root_dir,
+                        wait=True,
+                        timeout_s=120.0,
+                    )
+                    self.assertIn(r1["status"], ("SUCCEEDED", "REUSED"), r1)
+                    self.assertTrue(r1["outputs"], r1)
+                    series_out = next(iter(r1["outputs"].values()))
+                    self.assertTrue(Path(series_out["path"]).is_file())
+
+                    # ZERO fake v6_decisions rows created!
+                    self.assertEqual(conn.execute("SELECT count(*) FROM v6_decisions WHERE run_id=?", (rid,)).fetchone()[0], 0)
+
+                    # Mutate work/out/raw.json AFTER step 1 -> step 1's sealed snapshot & replay keep original SHA!
+                    raw_path.write_text('{"corrupted": true}', encoding="utf-8")
+                    # Idempotent replay with same op_id returns same node_id and job_id (ZERO extra job)!
+                    jobs_before = conn.execute("SELECT count(*) FROM jobs WHERE run_id=?", (rid,)).fetchone()[0]
+                    r1_replay = workspace_steps.submit_step(
+                        conn, rid,
+                        capability="meter-telemetry-ingest@3",
+                        inputs={"raw_telemetry": r1["resolutions"][0]["artifact_ref"]},
+                        op_id="ingest-1",
+                        root_dir=ws.root_dir,
+                        wait=True,
+                    )
+                    self.assertEqual(r1_replay["node_id"], r1["node_id"])
+                    self.assertEqual(r1_replay["job_id"], r1["job_id"])
+                    self.assertEqual(conn.execute("SELECT count(*) FROM jobs WHERE run_id=?", (rid,)).fetchone()[0], jobs_before)
+
+                    # Conflicting replay on same op_id MUST fail!
+                    with self.assertRaises(SchemaInvalid):
+                        workspace_steps.submit_step(
+                            conn, rid,
+                            capability="meter-telemetry-ingest@3",
+                            inputs={"raw_telemetry": str(spec_path)},
+                            op_id="ingest-1",
+                            root_dir=ws.root_dir,
+                        )
+
+                    # Step 2: feed step 1's output directly into `meter-energy-balance@3` via projected object path!
+                    r2 = workspace_steps.submit_step(
+                        conn, rid,
+                        capability="meter-energy-balance@3",
+                        inputs={"telemetry_series": series_out["path"], "meter_spec": str(spec_path)},
+                        op_id="balance-tol5",
+                        root_dir=ws.root_dir,
+                        wait=True,
+                        timeout_s=120.0,
+                    )
+                    self.assertIn(r2["status"], ("SUCCEEDED", "REUSED"), r2)
+                    bal_out = next(v for k, v in r2["outputs"].items() if k.endswith(".json"))
+                    bal_doc = json.loads(Path(bal_out["path"]).read_text(encoding="utf-8"))
+                    self.assertEqual(bal_doc["status"], "conserved")
+                    self.assertAlmostEqual(float(bal_doc["conservation_residual_kwh"]), -4.0, places=3)
+
+                    # Local parameter change (tolerance 5.0 -> 1.0): upstream ingest NOT re-run, only balance runs!
+                    spec_path.write_text(json.dumps({
+                        "site_id": "site_alpha", "unit": "kWh", "window": window,
+                        "expected_channels": ["hvac", "lab"], "tolerance_kwh": 1.0,
+                    }), encoding="utf-8")
+                    r3 = workspace_steps.submit_step(
+                        conn, rid,
+                        capability="meter-energy-balance@3",
+                        inputs={"telemetry_series": series_out["artifact_ref"], "meter_spec": str(spec_path)},
+                        op_id="balance-tol1",
+                        root_dir=ws.root_dir,
+                        wait=True,
+                        timeout_s=120.0,
+                    )
+                    self.assertIn(r3["status"], ("SUCCEEDED", "REUSED"), r3)
+                    bal3_out = next(v for k, v in r3["outputs"].items() if k.endswith(".json"))
+                    bal3_doc = json.loads(Path(bal3_out["path"]).read_text(encoding="utf-8"))
+                    self.assertEqual(bal3_doc["status"], "conservation_anomaly")
+                    self.assertAlmostEqual(float(bal3_doc["conservation_residual_kwh"]), -4.0, places=3)
+                    # Total jobs for ingest == 1 (ZERO upstream reruns!)
+                    ingest_jobs = conn.execute(
+                        "SELECT count(*) FROM jobs WHERE run_id=? AND capability_id='meter-telemetry-ingest'",
+                        (rid,),
+                    ).fetchone()[0]
+                    self.assertEqual(ingest_jobs, 1)
+                finally:
+                    ws.close()
+            finally:
+                conn.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

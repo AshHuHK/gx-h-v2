@@ -29,36 +29,33 @@ def effort_targets_for(effort_level: str | None) -> dict[str, int | bool | str |
 
 
 def short_consultation_guidance(*, use_native_subagent: bool, can_open_module: bool, role: str = "lead") -> str:
-    """Shared commitment-based delegation guidance for Lead and L1 module seats."""
-    if use_native_subagent:
-        reserve = (
-            "Reserve gx_open_module for stage Leads (L1), independent compute/parallel routes, "
-            "cross-pool specialists, or context-independent blind review."
-            if role == "lead"
-            else "You may execute familiar methods and simple checks directly without any waiver reason; "
-                 "reserve gx_open_module for cross-pool specialists, context-independent blind review, "
-                 "or when native subagents are unavailable."
-        )
+    """Shared commitment-based delegation guidance for Lead and L1 module seats (Experiment B)."""
+    base = (
+        "Complete routine short checks, format inspections, original lookups, and familiar steps directly "
+        "in the current thread without any waiver reason. Delegate only when independent judgment, "
+        "context isolation, heavy parallel reading, or parallel deliverables genuinely add value; "
+        "prefer continuing an existing owner when one already covers the thread. "
+        "Invoke gx_flag_counterevidence only if inspecting originals or calibration tables reveals "
+        "substantive counterevidence such as a sample/label swap or measurement error."
+    )
+    if use_native_subagent and can_open_module:
         return (
-            "For routine same-pool short checks of original records, method cards, formats, or adapters "
-            "without independent deliverables or context-isolation needs, give a Codex native subagent the "
-            "authorized refs and ask once for plain-text 'answer + citation' with zero formal GX module and "
-            "zero six-field report (invoke gx_flag_counterevidence ONLY if inspecting originals or calibration "
-            "tables reveals substantive counterevidence such as a sample/label swap or measurement error). "
-            + reserve
+            base
+            + " When delegation is warranted, use a Codex native subagent for lightweight same-pool checks "
+            "or gx_open_module for stage Leads (L1), independent compute/parallel routes, cross-pool "
+            "specialists, or context-independent blind review."
+        )
+    if use_native_subagent:
+        return (
+            base
+            + " When delegation is warranted, use a Codex native subagent with authorized refs for "
+            "independent or parallel same-pool checks."
         )
     if can_open_module:
-        prefix = (
-            "Read authorized originals directly or continue an appropriate authorized stage Lead. "
-            if role == "lead"
-            else "You may execute familiar authorized methods and simple checks directly without any waiver reason, "
-                 "or wait only for answers that change your current decision. "
-        )
         return (
-            prefix
-            + "For quick short lookups needing GX method cards or artifact reads without opening a stage Lead "
-            "or shell L1, call gx_open_module directly with consultation_kind='consultation' (zero GPU quota, "
-            "inline 'answer + citation', zero six-field report, zero closeout block)."
+            base
+            + " When delegation is warranted, use gx_open_module (or consultation_kind='consultation' "
+            "for isolated short lookups with zero GPU quota and no six-field report)."
         )
     return ""
 
@@ -115,6 +112,7 @@ def cli_spec(args):
         "discovery_layout_mode",
         "project_drafts",
         "project_draft_sharing",
+        "workspace_api",
     }
     if not isinstance(raw, dict) or set(raw) - allowed:
         raise SchemaInvalid("Goal config accepts only " + ", ".join(sorted(allowed)))
@@ -122,6 +120,8 @@ def cli_spec(args):
     _validate_discovery_modes(spec)
     if getattr(args, "historical_replay", False):
         spec["historical_replay"] = True
+    if getattr(args, "workspace_api", False) and not spec.get("historical_replay"):
+        spec["workspace_api"] = 1
     files = raw.get("input_files", [])
     if not isinstance(files, list):
         raise SchemaInvalid("input_files must be an array")
@@ -190,6 +190,10 @@ def start(conn, spec, *, run_key, current):
     if "research_window" in spec:
         research_window.validate(spec["research_window"])
     _validate_discovery_modes(spec)
+    if "workspace_api" in spec:
+        wapi = spec["workspace_api"]
+        if type(wapi) is not int or wapi not in (0, 1):
+            raise SchemaInvalid("workspace_api must be integer 0 or 1")
     if "closing_terms" in spec:
         from . import research_closeout
         if not harness_policy.enabled(spec):
@@ -245,6 +249,8 @@ def start(conn, spec, *, run_key, current):
             raise VersionImmutable("This run key granted different material bytes; supply a new run key")
         if any(a.get("object_type") != b.get("object_type") for a, b in zip(files, prior["files"])):
             raise VersionImmutable("This run key already fixed its material object_type declarations")
+        if "workspace_api" in spec and int(spec["workspace_api"]) != int(prior["inputs"].get("workspace_api", 0)):
+            raise VersionImmutable("This run key already fixed its workspace_api version")
         return snapshot(conn, current["run_id"])
 
     if spec.get("predecessor"):
@@ -277,6 +283,15 @@ def start(conn, spec, *, run_key, current):
         inputs["harness_policy"] = spec["harness_policy"]
         if not spec.get("historical_replay"):
             inputs["read_view_version"] = spec.get("read_view_version", "2")
+    raw_wapi = spec.get("workspace_api")
+    if raw_wapi is None and isinstance(spec.get("feature_flags"), dict):
+        ff_wapi = spec["feature_flags"].get("workspace_api")
+        if type(ff_wapi) is int and ff_wapi in (0, 1):
+            raw_wapi = ff_wapi
+        elif ff_wapi is True:
+            raw_wapi = 1
+    if raw_wapi == 1 and not spec.get("historical_replay"):
+        inputs["workspace_api"] = 1
     if spec.get("harness_policy") == harness_policy.VERSION and method_scope is not None:
         from . import pi_method_scope
         inputs["pi_method_groups"] = pi_method_scope.freeze_groups(
@@ -1387,6 +1402,25 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
             brief["read_view_version"] = rv
         from . import research_joins
         research_joins.attach(conn, rid, cursor, brief)
+    if data["inputs"].get("workspace_api") == 1:
+        brief["workspace_api"] = 1
+        from . import workspace_objects, workstation
+        if not workspace_objects.is_blind_seat(scope=str(brief.get("scope") or "run"), packet=brief):
+            ws_objs = workspace_objects.shared_run_objects(conn, rid, include_retracted=False)
+            seen_ev = set(brief.get("evidence_refs") or ())
+            for obj in ws_objs:
+                aref = obj.get("artifact_ref")
+                if isinstance(aref, str) and aref not in seen_ev:
+                    brief.setdefault("evidence_refs", []).append(aref)
+                    seen_ev.add(aref)
+            ws_dir = workstation.workstation_dir_for_run(conn, rid, blind=False)
+            brief["workstation"] = {
+                "root_dir": str(ws_dir),
+                "work_dir": str(ws_dir / "work"),
+                "objects_dir": str(ws_dir / "objects"),
+                "index_path": str(ws_dir / "index.jsonl"),
+                "shared_object_count": len(ws_objs),
+            }
     if harness_policy.enabled(data["inputs"]) and head:
         from . import v6_routes
         routes = v6_routes.projection(conn, rid, head, version=goal["goal_version"], through=cursor)

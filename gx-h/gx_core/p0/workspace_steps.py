@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import time
 from typing import Any, Mapping, Sequence
+import uuid
 
 from ..artifacts import ArtifactService
 from ..capabilities import manifest as cap_manifest, registry, shipped
@@ -15,7 +16,7 @@ from ..persistence import store
 from . import workspace_objects
 
 INSTANCE = "gx.v6.instance"
-TERMINAL_NODE_STATES = frozenset({"SUCCEEDED", "REUSED", "FAILED", "CANCELLED"})
+TERMINAL_NODE_STATES = frozenset({"SUCCEEDED", "REUSED", "FAILED", "CANCELLED", "BLOCKED", "SKIPPED_UPSTREAM_EMPTY"})
 
 
 def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capability: str) -> str:
@@ -265,7 +266,7 @@ def _collect_node_outputs(
                 safe = workspace_objects._safe_filename(rel or f"{r['artifact_ref']}.bin")
                 entry["path"] = str(root_dir / "objects" / r["artifact_ref"] / safe)
             outputs[name] = entry
-    return {
+    res_doc: dict[str, Any] = {
         "node_id": node["node_id"],
         "branch_id": node["branch_id"],
         "status": node["status"],
@@ -273,6 +274,24 @@ def _collect_node_outputs(
         "result_ref": node["result_ref"],
         "outputs": outputs,
     }
+    if node["status"] in ("FAILED", "BLOCKED", "CANCELLED", "SKIPPED_UPSTREAM_EMPTY"):
+        ev = conn.execute(
+            """SELECT reason, payload_json FROM events
+               WHERE run_id=? AND kind='v6.node.settled' AND subject_id=?
+               ORDER BY event_id DESC LIMIT 1""",
+            (run_id, node_id),
+        ).fetchone()
+        if ev is not None:
+            if ev["reason"]:
+                res_doc["reason"] = ev["reason"]
+            try:
+                pl = json.loads(ev["payload_json"] or "{}")
+            except Exception:
+                pl = {}
+            for k in ("failure", "dependency", "condition"):
+                if pl.get(k):
+                    res_doc[k] = pl[k]
+    return res_doc
 
 
 def list_site_methods(query: str | None = None, *, limit: int = 50) -> list[dict[str, Any]]:
@@ -341,7 +360,7 @@ def submit_step(
     params_dict = dict(parameters or {})
     if not isinstance(params_dict, dict):
         raise SchemaInvalid("parameters must be an object")
-    eff_op_id = (op_id.strip() if isinstance(op_id, str) and op_id.strip() else ids.new_id("wsop"))
+    eff_op_id = (op_id.strip() if isinstance(op_id, str) and op_id.strip() else "wsop_" + uuid.uuid4().hex[:16])
 
     # 1. Pre-check idempotency by (run_id, op_id) BEFORE re-sealing mutable files when request matches.
     has_ws_table = workspace_objects._table_exists(conn, "workspace_steps")

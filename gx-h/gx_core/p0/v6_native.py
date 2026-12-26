@@ -539,6 +539,7 @@ def decision_instructions(packet, *, granted_tools, tools, use_v2, pool_id, seat
                 "via gx_exec (arbitrary shell, Python/Bash/R, multi-file projects, plotting, custom workflows, "
                 "`gx fetch` / `gx run` / `import gx`), gx_fetch (Clash-proxied download with auto-provenance), "
                 "and gx_run_step (submit any of the 215 site GX CPU/GPU plugins without ending this turn). "
+                "Call gx_fetch, gx_exec, and gx_run_step directly on this thread (no need to spawn a child agent). "
                 "Shared workspace layout: work/ (persistent writable), objects/<ref>/ (read-only sealed outputs "
                 "of this Run), runs/<run_id>/objects/<ref>/ (read-only same-project prior Run objects), index.jsonl. "
                 "All published artifacts (typed and untyped) are cross-plugin reusable; files written to work/out/ "

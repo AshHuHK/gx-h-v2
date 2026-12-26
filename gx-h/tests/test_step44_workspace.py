@@ -473,6 +473,22 @@ python3 src/run_prep.py {fetched['object_path']}
                     bal3_doc = json.loads(Path(bal3_out["path"]).read_text(encoding="utf-8"))
                     self.assertEqual(bal3_doc["status"], "conservation_anomaly")
                     self.assertAlmostEqual(float(bal3_doc["conservation_residual_kwh"]), -4.0, places=3)
+                    # Also verify op_id=None auto-generates a valid workspace step op_id (live-run regression)!
+                    spec_path.write_text(json.dumps({
+                        "site_id": "site_alpha", "unit": "kWh", "window": window,
+                        "expected_channels": ["hvac", "lab"], "tolerance_kwh": 6.0,
+                    }), encoding="utf-8")
+                    r3_auto = workspace_steps.submit_step(
+                        conn, rid,
+                        capability="meter-energy-balance@3",
+                        inputs={"telemetry_series": series_out["artifact_ref"], "meter_spec": str(spec_path)},
+                        op_id=None,
+                        root_dir=ws.root_dir,
+                        wait=True,
+                        timeout_s=120.0,
+                    )
+                    self.assertTrue(r3_auto["op_id"].startswith("wsop_"))
+                    self.assertIn(r3_auto["status"], ("SUCCEEDED", "REUSED"), r3_auto)
                     # Total jobs for ingest == 1 (ZERO upstream reruns!)
                     ingest_jobs = conn.execute(
                         "SELECT count(*) FROM jobs WHERE run_id=? AND capability_id='meter-telemetry-ingest'",

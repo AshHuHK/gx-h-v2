@@ -21,6 +21,8 @@ TERMINAL_NODE_STATES = frozenset({"SUCCEEDED", "REUSED", "FAILED", "CANCELLED", 
 
 def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capability: str) -> str:
     """Resolve `raw_capability` (exact `cap@ver` or unversioned `cap`) and pin it into Run capabilities if site-available."""
+    from . import capability_views, pi_method_scope
+
     if not isinstance(raw_capability, str) or not raw_capability.strip():
         raise SchemaInvalid(
             "capability must be a nonempty string",
@@ -28,17 +30,11 @@ def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capabi
         )
     cap_req = raw_capability.strip()
 
-    # Check explicit PI disabled/paused capabilities first (NEVER bypass user disables).
+    # Check explicit PI disabled/paused capabilities via GX's canonical helper (NEVER bypass user disables).
+    disabled_set = set(pi_method_scope.pi_disabled_capabilities(conn, run_id))
     run_row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
     inputs_doc = json.loads(run_row["inputs_json"]) if (run_row and run_row["inputs_json"]) else {}
     run_inputs = inputs_doc.get("inputs") if isinstance(inputs_doc, dict) else {}
-    disabled_info = run_inputs.get("pi_disabled_capabilities") if isinstance(run_inputs, dict) else None
-    disabled_set: set[str] = set()
-    if isinstance(disabled_info, dict):
-        for bucket in ("disabled", "paused", "capabilities"):
-            vals = disabled_info.get(bucket)
-            if isinstance(vals, list):
-                disabled_set.update(str(v) for v in vals if isinstance(v, str))
     p0_spec = run_inputs.get("p0_spec") if isinstance(run_inputs, dict) and isinstance(run_inputs.get("p0_spec"), dict) else {}
     for k in ("disabled_capabilities", "paused_capabilities"):
         vals = p0_spec.get(k)
@@ -53,7 +49,7 @@ def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capabi
     if cap_req in disabled_set or cap_req.split("@", 1)[0] in disabled_set:
         raise ScopeDenied(
             f"Capability {cap_req!r} is explicitly disabled for this Run",
-            details={"reason": "capability_not_in_catalog", "capability": cap_req},
+            details={"reason": "pi_capability_restricted", "capability": cap_req},
         )
     if cap_req in granted:
         return cap_req
@@ -74,8 +70,7 @@ def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capabi
             details={"reason": "capability_not_in_catalog", "capability": cap_req},
         )
 
-    from ..plugins import goal as goal_plugins, static_catalog_index
-    from .driver import context as driver_context
+    from ..plugins import static_catalog_index
 
     idx = static_catalog_index.build_index()
     active = idx.get("active_methods") or []
@@ -99,13 +94,27 @@ def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capabi
     if chosen in disabled_set or chosen.split("@", 1)[0] in disabled_set:
         raise ScopeDenied(
             f"Capability {chosen!r} is explicitly disabled for this Run",
-            details={"reason": "capability_not_in_catalog", "capability": chosen},
+            details={"reason": "pi_capability_restricted", "capability": chosen},
         )
+
+    # Never reverse an explicit Run-level capability withdrawal recorded via research.capabilities.changed!
+    prior_ev = conn.execute(
+        """SELECT payload_json FROM events
+           WHERE run_id=? AND kind=? AND subject_id=?
+           ORDER BY event_id DESC LIMIT 1""",
+        (run_id, capability_views.EVENT, chosen),
+    ).fetchone()
+    if prior_ev is not None:
+        ev_doc = json.loads(prior_ev["payload_json"] or "{}")
+        if ev_doc.get("disabled") == chosen:
+            raise ScopeDenied(
+                f"Capability {chosen!r} was explicitly disabled in this Run; refusing automatic re-enable",
+                details={"reason": "capability_explicitly_disabled", "capability": chosen},
+            )
 
     # Register & pin via GX's append-only capability_views.change (honors PI disables, Intent bans,
     # and verified plugin provenance without ever mutating runs.inputs_json!).
     from ..errors import StaleRevision
-    from . import capability_views
 
     chosen_row = cand_rows[-1]
     chosen_provider = chosen_row.get("provider")
@@ -362,7 +371,7 @@ def submit_step(
         raise SchemaInvalid("parameters must be an object")
     eff_op_id = (op_id.strip() if isinstance(op_id, str) and op_id.strip() else "wsop_" + uuid.uuid4().hex[:16])
 
-    # 1. Pre-check idempotency by (run_id, op_id) BEFORE re-sealing mutable files when request matches.
+    # 1. Pre-check idempotency by (run_id, op_id) BEFORE sealing mutable files or mutating Run state!
     has_ws_table = workspace_objects._table_exists(conn, "workspace_steps")
     existing = (
         conn.execute(
@@ -373,35 +382,95 @@ def submit_step(
         else None
     )
 
-    resolved_cap = _ensure_capability_granted(conn, run_id, capability)
-    refs_list, role_order, input_edges, resolutions = _normalize_step_inputs(
-        conn,
-        run_id,
-        resolved_cap,
-        inputs,
-        actor=actor,
-        root_dir=root_dir,
-        blind=blind,
-        blind_refs=blind_refs,
-    )
-    req_sig = {
-        "capability": resolved_cap,
-        "inputs": refs_list,
-        "input_role_order": role_order,
-        "parameters": params_dict,
-        "branch_id": branch_id,
-    }
-    req_sha = ids.sha256_of_obj(req_sig)
-
     if existing is not None:
-        if existing["request_sha"] != req_sha:
+        # Inspect persisted step record without sealing new files or mutating capabilities!
+        saved_doc: dict[str, Any] = {}
+        try:
+            saved_doc = json.loads(ArtifactService(conn).read_bytes(existing["activity_ref"]).decode("utf-8"))
+        except Exception:
+            saved_doc = {}
+        saved_cap = saved_doc.get("capability")
+        saved_params = saved_doc.get("parameters")
+        saved_branch = saved_doc.get("requested_branch_id")
+        # Quick non-mutating conflict check before checking refs
+        if saved_cap and (capability.strip() not in (saved_cap, saved_cap.split("@", 1)[0])):
             raise SchemaInvalid(
                 f"Conflicting workspace step replay for op_id={eff_op_id!r}",
                 details={"reason": "workspace_step_invalid", "op_id": eff_op_id},
             )
+        if saved_params is not None and saved_params != params_dict:
+            raise SchemaInvalid(
+                f"Conflicting workspace step replay for op_id={eff_op_id!r}",
+                details={"reason": "workspace_step_invalid", "op_id": eff_op_id},
+            )
+        if saved_branch != branch_id:
+            raise SchemaInvalid(
+                f"Conflicting workspace step replay for op_id={eff_op_id!r}",
+                details={"reason": "workspace_step_invalid", "op_id": eff_op_id},
+            )
+        # Check inputs without sealing new workspace files: match exact bound refs or exact SHA-256 of paths.
+        saved_res = saved_doc.get("resolutions") or []
+        saved_refs = list(saved_doc.get("bound_refs") or ())
+        if isinstance(inputs, Mapping):
+            req_vals = [str(v) for _, v in sorted(inputs.items())]
+            saved_map = {r.get("role"): r for r in saved_res if isinstance(r, dict)}
+            if set(inputs.keys()) != set(saved_map.keys()):
+                raise SchemaInvalid(
+                    f"Conflicting workspace step replay for op_id={eff_op_id!r}",
+                    details={"reason": "workspace_step_invalid", "op_id": eff_op_id},
+                )
+            for rk, rv in inputs.items():
+                sv = str(rv).strip()
+                sr = saved_map[rk]
+                if sv == sr.get("artifact_ref"):
+                    continue
+                if sr.get("path") and Path(sv).resolve() == Path(sr["path"]).resolve() and Path(sv).is_file():
+                    import hashlib as _hl
+                    if _hl.sha256(Path(sv).read_bytes()).hexdigest() == sr.get("sha256"):
+                        continue
+                raise SchemaInvalid(
+                    f"Conflicting workspace step replay for op_id={eff_op_id!r}",
+                    details={"reason": "workspace_step_invalid", "op_id": eff_op_id},
+                )
+        resolved_cap = str(saved_cap or capability)
+        resolutions = list(saved_res)
         node_id = str(existing["node_id"])
     else:
-        eff_branch = (branch_id.strip() if isinstance(branch_id, str) and branch_id.strip() else "ws_main")
+        resolved_cap = _ensure_capability_granted(conn, run_id, capability)
+        refs_list, role_order, input_edges, resolutions = _normalize_step_inputs(
+            conn,
+            run_id,
+            resolved_cap,
+            inputs,
+            actor=actor,
+            root_dir=root_dir,
+            blind=blind,
+            blind_refs=blind_refs,
+        )
+        req_sig = {
+            "capability": resolved_cap,
+            "inputs": refs_list,
+            "input_role_order": role_order,
+            "parameters": params_dict,
+            "branch_id": branch_id,
+        }
+        req_sha = ids.sha256_of_obj(req_sig)
+
+        # Globally unique Run-scoped branch_id (`v6_branches.branch_id` is a DB-wide PRIMARY KEY!).
+        if isinstance(branch_id, str) and branch_id.strip():
+            raw_b = branch_id.strip()
+            owner_row = conn.execute("SELECT run_id FROM v6_branches WHERE branch_id=?", (raw_b,)).fetchone()
+            if owner_row is not None:
+                if owner_row["run_id"] != run_id:
+                    raise ScopeDenied(
+                        f"Branch {raw_b!r} belongs to another Run",
+                        details={"reason": "branch_owned_by_other_run", "branch_id": raw_b},
+                    )
+                eff_branch = raw_b
+            else:
+                eff_branch = raw_b if raw_b.startswith(f"ws_{run_id}") else f"ws_{run_id}_{raw_b}"
+        else:
+            eff_branch = f"ws_{run_id}"
         node_id = "wsn_" + ids.sha256_of_obj([run_id, eff_op_id])[:16]
         node_spec: dict[str, Any] = {
             "op": "add_node",
@@ -459,6 +528,7 @@ def submit_step(
                     "scope": scope,
                     "actor": actor,
                     "branch_id": eff_branch,
+                    "requested_branch_id": branch_id,
                     "node_id": node_id,
                     "capability": resolved_cap,
                     "bound_refs": list(refs_list),
@@ -492,6 +562,12 @@ def submit_step(
                 branches = graph.setdefault("branches", {})
                 nodes = graph.setdefault("nodes", {})
                 if eff_branch not in branches:
+                    existing_b = conn.execute("SELECT run_id FROM v6_branches WHERE branch_id=?", (eff_branch,)).fetchone()
+                    if existing_b is not None and existing_b["run_id"] != run_id:
+                        raise ScopeDenied(
+                            f"Branch {eff_branch!r} belongs to another Run",
+                            details={"reason": "branch_owned_by_other_run", "branch_id": eff_branch},
+                        )
                     b_spec = {
                         "op": "open_branch",
                         "branch": eff_branch,
@@ -500,11 +576,12 @@ def submit_step(
                         "state": "OPEN",
                     }
                     branches[eff_branch] = b_spec
-                    conn.execute(
-                        """INSERT OR IGNORE INTO v6_branches(branch_id, run_id, status, decision_ref, spec_json)
-                           VALUES(?, ?, 'OPEN', ?, ?)""",
-                        (eff_branch, run_id, decision_ref, ids.canonical_json(b_spec)),
-                    )
+                    if existing_b is None:
+                        conn.execute(
+                            """INSERT INTO v6_branches(branch_id, run_id, status, decision_ref, spec_json)
+                               VALUES(?, ?, 'OPEN', ?, ?)""",
+                            (eff_branch, run_id, decision_ref, ids.canonical_json(b_spec)),
+                        )
                 nodes[node_id] = dict(node_spec, state="ACTIVE")
                 graph["version"] = next_version
                 graph_json = ids.canonical_json(graph)
@@ -578,15 +655,17 @@ def step_status(
     node_id: str | None = None,
     advance: bool = True,
     root_dir: Path | None = None,
+    actor: str | None = None,
     blind: bool = False,
     blind_refs: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Query (and optionally advance) a submitted workspace step."""
+    """Query (and optionally advance) a submitted workspace step with blind-seat isolation enforcement."""
     from . import v6_jobs
 
     target_node = node_id
     eff_op_id = op_id
-    if target_node is None and op_id is not None and workspace_objects._table_exists(conn, "workspace_steps"):
+    has_ws = workspace_objects._table_exists(conn, "workspace_steps")
+    if target_node is None and op_id is not None and has_ws:
         row = conn.execute(
             "SELECT node_id FROM workspace_steps WHERE run_id=? AND op_id=?",
             (run_id, op_id),
@@ -595,6 +674,23 @@ def step_status(
             target_node = row["node_id"]
     if not target_node:
         raise SchemaInvalid(f"Unknown workspace step (op_id={op_id!r}, node_id={node_id!r})")
+    if blind:
+        # Strict blind isolation: blind seat may ONLY inspect steps it submitted itself!
+        owner = (
+            conn.execute(
+                """SELECT a.put_by FROM workspace_steps s
+                   JOIN artifacts a ON a.run_id=s.run_id AND a.artifact_ref=s.activity_ref
+                   WHERE s.run_id=? AND s.node_id=? LIMIT 1""",
+                (run_id, target_node),
+            ).fetchone()
+            if has_ws
+            else None
+        )
+        if owner is None or not actor or owner["put_by"] != actor:
+            raise ScopeDenied(
+                f"Blind seat cannot query foreign workspace step {target_node!r}",
+                details={"reason": "blind_isolation_violation", "node_id": target_node},
+            )
     if advance:
         v6_jobs.advance(conn, run_id)
     if root_dir is not None:

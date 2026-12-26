@@ -386,8 +386,10 @@ def query_authorized_objects(
     # Single-query server-attested classification: includes verified published derived transforms
     # AND ordinary published untyped artifacts (`type_source='undeclared'`) alongside typed objects,
     # while keeping malformed declarations and conflicted derived transforms excluded fail-closed.
+    from . import workspace_objects
+    allow_untyped = workspace_objects.workspace_api_version(conn, run_id) >= 1
     attested_records = artifact_service.authorized_object_type_records(
-        conn, run_id, sorted(published_refs), include_derived=True, include_untyped=True, as_of_seq=as_of_seq,
+        conn, run_id, sorted(published_refs), include_derived=True, include_untyped=allow_untyped, as_of_seq=as_of_seq,
     )
 
     items: list[dict[str, Any]] = []
@@ -554,8 +556,10 @@ def check_live_receipt(
     if listed_refs:
         raw_seq = answer.get("snapshot_event_cursor")
         snap_seq = raw_seq if type(raw_seq) is int and raw_seq >= 0 else None
+        from . import workspace_objects
+        allow_untyped = workspace_objects.workspace_api_version(conn, run_id) >= 1
         live_records = artifact_service.authorized_object_type_records(
-            conn, run_id, listed_refs, include_derived=True, include_untyped=True, as_of_seq=snap_seq,
+            conn, run_id, listed_refs, include_derived=True, include_untyped=allow_untyped, as_of_seq=snap_seq,
         )
         for item in listed_items:
             ref = item["artifact_ref"]

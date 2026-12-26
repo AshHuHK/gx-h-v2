@@ -616,9 +616,24 @@ def late_evidence(conn, rid, cursor, *, closing_actor=None, visible_refs=None):
                 ).fetchone()
                 if ws_row is not None and ws_row["put_by"] == closing_actor:
                     pl = store.loads(row, "payload_json")
+                    st = pl.get("status")
                     rref = pl.get("result_ref")
-                    if rref is None or (vis_set is not None and rref in vis_set):
+                    if st in ("SUCCEEDED", "REUSED") and rref is not None and vis_set is not None and rref in vis_set:
                         continue
+                    # For non-success terminal settlements (FAILED/BLOCKED/CANCELLED/SKIPPED_UPSTREAM_EMPTY),
+                    # exempt ONLY when a persisted p0_root_calls receipt on this closing thread explicitly
+                    # delivered this exact node_id + terminal status; never suppress unseen failures!
+                    if st in ("FAILED", "BLOCKED", "CANCELLED", "SKIPPED_UPSTREAM_EMPTY"):
+                        acked = conn.execute(
+                            """SELECT 1 FROM p0_root_calls
+                               WHERE thread_id=?
+                                 AND json_extract(result_json, '$.node_id')=?
+                                 AND json_extract(result_json, '$.status')=?
+                               LIMIT 1""",
+                            (closing_actor, row["subject_id"], st),
+                        ).fetchone()
+                        if acked is not None:
+                            continue
             if kind == "v62.module.wake":
                 w_payload = store.loads(row, "payload_json")
                 w_mids = list(w_payload.get("module_instance_ids") or ())

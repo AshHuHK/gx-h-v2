@@ -3051,13 +3051,19 @@ def _call(roots, p, original=None):
                 blind_refs=blind_refs,
             )
         else:
+            raw_op_id = args.get("op_id")
+            det_op_id = (
+                raw_op_id.strip()
+                if isinstance(raw_op_id, str) and raw_op_id.strip()
+                else "wsop_" + ids.sha256_of_obj([thread, turn, call_id])[:16]
+            )
             answer = workspace_steps.submit_step(
                 roots.conn,
                 roots.run_id,
                 capability=args.get("capability", ""),
                 inputs=args.get("inputs"),
                 parameters=args.get("parameters"),
-                op_id=args.get("op_id"),
+                op_id=det_op_id,
                 question=args.get("question"),
                 actor=thread,
                 scope=scope,

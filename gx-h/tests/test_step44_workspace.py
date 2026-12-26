@@ -120,26 +120,44 @@ class Phase24WorkspaceFreedomAndRigorTests(unittest.TestCase):
                 # Malformed object_type stays excluded fail-closed!
                 self.assertNotIn(bad_ot_art.artifact_ref, open_recs)
 
-                # Sibling-slot contamination regression (Codex GXStep44 R01 counterexample):
-                # Producer has untyped `rows.csv` + typed sibling `summary.json`; consumer expects `table.rows/1`.
+                # Sibling-slot contamination regression (Codex GXStep44 R01 counterexample)
+                # using real signed `gx.method_contract/1` slot declarations!
+                from gx_core.capabilities import contract as cap_contract
                 producer_manifest = {
                     "capability_id": "prod-cap", "version": "1",
                     "inputs": [],
                     "outputs": [
                         {"name": "rows.csv", "kind": "file:csv_table", "media_type": "text/csv"},
-                        {"name": "summary.json", "kind": "file:json_report", "media_type": "application/json", "object_type": "stats.summary/1"},
+                        {"name": "summary.json", "kind": "file:json_report", "media_type": "application/json"},
                     ],
+                    "applicable_domain": {
+                        "gx.method_contract/1": {
+                            "output_slots": {"summary.json": {"object_type": "stats.summary/1"}},
+                        }
+                    },
                 }
                 consumer_manifest = {
                     "capability_id": "cons-cap", "version": "1",
-                    "inputs": [{"role": "table", "required": True, "object_type": "table.rows/1"}],
-                    "entry": {"argv_template": ["{input:table}"]},
+                    "method_card": {},
+                    "inputs": [{"role": "table", "required": True}],
+                    "entry": {"argv_template": ["{in.table}"]},
                     "outputs": [{"name": "out.json", "kind": "file:json_report", "media_type": "application/json"}],
                     "parameters": {},
+                    "applicable_domain": {
+                        "gx.method_contract/1": {
+                            "input_slots": {"table": {"object_type": "table.rows/1"}},
+                        }
+                    },
                 }
-                spec = {
+                self.assertEqual(cap_contract.manifest_output_object_types(producer_manifest), {"summary.json": "stats.summary/1"})
+                self.assertEqual(cap_contract.manifest_input_object_types(consumer_manifest), {"table": "table.rows/1"})
+                spec_untyped = {
                     "op": "add_node", "node": "n2", "branch": "b1", "capability": "cons-cap@1",
                     "inputs": ["n1"], "input_ports": [{"index": 0, "output": "rows.csv"}], "depends_on": ["n1"], "parameters": {},
+                }
+                spec_incompatible = {
+                    "op": "add_node", "node": "n3", "branch": "b1", "capability": "cons-cap@1",
+                    "inputs": ["n1"], "input_ports": [{"index": 0, "output": "summary.json"}], "depends_on": ["n1"], "parameters": {},
                 }
                 with (
                     patch.object(v6_jobs, "authorized_method", return_value=({"manifest": consumer_manifest, "bundle": {}}, None)),
@@ -147,11 +165,12 @@ class Phase24WorkspaceFreedomAndRigorTests(unittest.TestCase):
                     patch.object(v6_jobs, "_validate_contract_inputs"),
                     patch.object(v6_jobs.manifest, "effective_parameters", return_value={}),
                 ):
-                    # Must NOT raise input_contract_mismatch just because sibling summary.json has object_type!
-                    try:
-                        v6_jobs.validate_node(conn, rid, spec, node_ids={"n1": "prod-cap@1"})
-                    except SchemaInvalid as exc:
-                        self.assertNotEqual((exc.details or {}).get("reason"), "input_contract_mismatch")
+                    # 1) Untyped rows.csv alongside typed sibling summary.json MUST pass!
+                    v6_jobs.validate_node(conn, rid, spec_untyped, node_ids={"n1": "prod-cap@1"})
+                    # 2) Incompatible typed summary.json (stats.summary/1 != table.rows/1) MUST fail!
+                    with self.assertRaises(SchemaInvalid) as bad_cm:
+                        v6_jobs.validate_node(conn, rid, spec_incompatible, node_ids={"n1": "prod-cap@1"})
+                    self.assertEqual((bad_cm.exception.details or {}).get("reason"), "input_contract_mismatch")
             finally:
                 conn.close()
 
@@ -506,6 +525,180 @@ python3 src/run_prep.py {fetched['object_path']}
                     self.assertEqual(ingest_jobs, 1)
                 finally:
                     ws.close()
+            finally:
+                conn.close()
+
+    def test_05_kernel_isolation_cross_run_branches_and_rigor_hardening(self):
+        """Regression coverage for GXStep45 R01 P0/P1/P2 audit findings:
+        - Kernel unprivileged UID isolation + 0600 DB + immutable objects/ + symlink rejection (P0-01/P1-01)
+        - Globally unique Run-scoped workspace branches across two Runs (P1-04)
+        - Unseen FAILED/BLOCKED/CANCELLED settlements NEVER suppressed by late_evidence (P1-05)
+        - Empty blind_refs=() fail-closed on resolve_ref_or_path & step_status + stale view pruning (P1-03)
+        - Explicitly disabled capability NEVER auto-re-enabled (P1-07)
+        - Independent same-SHA seal_file retraction + multi-version cross-run import coexistence (P2-02)
+        """
+        from gx_core.p0 import capability_views, v62_rounds
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            conn = self._open_db(tmp)
+            try:
+                rid1 = self._start_workspace_run(conn, run_key="p24-h-run1", project="proj-hard")
+                rid2 = self._start_workspace_run(conn, run_key="p24-h-run2", project="proj-hard")
+                ws1 = workstation.WorkstationSession(
+                    conn, rid1, workstation.workstation_dir_for_run(conn, rid1),
+                    actor="lead-1", check_proxy=False,
+                )
+                ws2 = workstation.WorkstationSession(
+                    conn, rid2, workstation.workstation_dir_for_run(conn, rid2),
+                    actor="lead-2", check_proxy=False,
+                )
+                try:
+                    # 1. Independent same-SHA sealing (P1-5 / P2-02): retracting #1 keeps #2 intact!
+                    f_same = ws1.work_dir / "raw" / "dup.csv"
+                    f_same.parent.mkdir(parents=True, exist_ok=True)
+                    f_same.write_text("x,y\n1,2\n", encoding="utf-8")
+                    art_a = workspace_objects.seal_file(conn, rid1, f_same, actor="lead-1", work_root=ws1.work_dir)
+                    art_b = workspace_objects.seal_file(conn, rid1, f_same, actor="lead-1", work_root=ws1.work_dir)
+                    self.assertNotEqual(art_a.artifact_ref, art_b.artifact_ref)
+                    self.assertEqual(art_a.sha256, art_b.sha256)
+                    ws1.refresh_views()
+                    self.assertTrue((ws1.root_dir / "objects" / art_a.artifact_ref / "dup.csv").is_file())
+                    with store.transaction(conn):
+                        sid = v62_sources.persist_index(
+                            conn, rid1, art_a.artifact_ref, art_a.sha256,
+                            "dup.csv", "text", 8, {}, v62_sources.document_index(b"x,y\n1,2\n", "text"),
+                        )
+                        store.transition(conn, machine="source", subject_id=sid, to_state="RETRACTED", actor="audit")
+                    self.assertTrue(v62_sources.instance_retracted(conn, rid1, art_a.artifact_ref))
+                    self.assertFalse(v62_sources.instance_retracted(conn, rid1, art_b.artifact_ref))
+                    # Stale projected view pruning (P1-2): retracted art_a disappears from objects/ on refresh!
+                    ws1.refresh_views()
+                    self.assertFalse((ws1.root_dir / "objects" / art_a.artifact_ref).exists())
+                    self.assertTrue((ws1.root_dir / "objects" / art_b.artifact_ref / "dup.csv").is_file())
+
+                    # 2. Cross-Run import of two different versions of same filename `spec.json` coexists (P2-02)!
+                    f_spec = ws1.work_dir / "raw" / "spec.json"
+                    f_spec.write_text('{"v": 1}', encoding="utf-8")
+                    sp1 = workspace_objects.seal_file(conn, rid1, f_spec, actor="lead-1", work_root=ws1.work_dir)
+                    f_spec.write_text('{"v": 2}', encoding="utf-8")
+                    sp2 = workspace_objects.seal_file(conn, rid1, f_spec, actor="lead-1", work_root=ws1.work_dir)
+                    imp1 = workspace_objects.import_cross_run_ref(conn, rid2, rid1, sp1.artifact_ref, actor="lead-2")
+                    imp2 = workspace_objects.import_cross_run_ref(conn, rid2, rid1, sp2.artifact_ref, actor="lead-2")
+                    self.assertNotEqual(imp1, imp2)
+
+                    # 3. Symlink escape rejected by seal_file / _ensure_within (P1-01)!
+                    host_sentinel = tmp / "host_secret.txt"
+                    host_sentinel.write_text("TOP_SECRET_CREDENTIAL", encoding="utf-8")
+                    os.chmod(host_sentinel, 0o600)
+                    evil_link = ws1.work_dir / "out" / "leak.txt"
+                    evil_link.symlink_to(host_sentinel)
+                    with self.assertRaises(ScopeDenied):
+                        workspace_objects.seal_file(conn, rid1, evil_link, actor="lead-1", work_root=ws1.work_dir)
+                    evil_link.unlink()
+
+                    # 4. Kernel unprivileged UID isolation when running as root (P0-01)!
+                    if os.geteuid() == 0:
+                        obj_b_path = ws1.root_dir / "objects" / art_b.artifact_ref / "dup.csv"
+                        db_file = tmp / "state" / "gx.db"
+                        iso_cmd = f"""
+python3 - <<'PYEOF'
+import os
+assert os.getuid() == 65534, f"expected nobody uid 65534, got {{os.getuid()}}"
+for target in ({str(host_sentinel)!r}, {str(db_file)!r}):
+    try:
+        open(target, "rb").read(1)
+        raise AssertionError(f"READ SUCCEEDED ON {{target}}")
+    except PermissionError:
+        pass
+try:
+    open({str(obj_b_path)!r}, "ab").write(b"tamper")
+    raise AssertionError("TAMPERED READ-ONLY OBJECT!")
+except PermissionError:
+    pass
+print("KERNEL_ISOLATION_VERIFIED")
+PYEOF
+"""
+                        iso_res = ws1.exec_command(iso_cmd)
+                        self.assertEqual(iso_res["exit_code"], 0, iso_res["stderr"])
+                        self.assertEqual(iso_res["isolation_mode"], "unprivileged_uid_and_pgroup")
+                        self.assertIn("KERNEL_ISOLATION_VERIFIED", iso_res["stdout"])
+
+                    # 5. Cross-Run branch ownership (P1-04): Run 1 & Run 2 get distinct Run-scoped branches!
+                    window = {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T02:00:00Z"}
+                    raw_doc = {
+                        "site_id": "site_alpha", "unit": "kWh", "window": window,
+                        "expected_channels": ["hvac"], "reported_loss_kwh": 0.0,
+                        "intervals": [
+                            {"ts": "2026-01-01T00:00:00Z", "main_kwh": 10.0, "submeters": {"hvac": 10.0}},
+                            {"ts": "2026-01-01T01:00:00Z", "main_kwh": 10.0, "submeters": {"hvac": 10.0}},
+                        ],
+                    }
+                    r1_raw = ws1.work_dir / "raw" / "m1.json"
+                    r1_raw.write_text(json.dumps(raw_doc), encoding="utf-8")
+                    r2_raw = ws2.work_dir / "raw" / "m2.json"
+                    r2_raw.write_text(json.dumps(raw_doc), encoding="utf-8")
+                    st1 = workspace_steps.submit_step(
+                        conn, rid1, capability="meter-telemetry-ingest@3",
+                        inputs={"raw_telemetry": str(r1_raw)}, op_id="b-r1", actor="lead-1",
+                        root_dir=ws1.root_dir, wait=True, timeout_s=60.0,
+                    )
+                    st2 = workspace_steps.submit_step(
+                        conn, rid2, capability="meter-telemetry-ingest@3",
+                        inputs={"raw_telemetry": str(r2_raw)}, op_id="b-r2", actor="lead-2",
+                        root_dir=ws2.root_dir, wait=True, timeout_s=60.0,
+                    )
+                    self.assertNotEqual(st1["branch_id"], st2["branch_id"])
+                    mismatched = conn.execute(
+                        "SELECT count(*) FROM v6_nodes n JOIN v6_branches b USING(branch_id) WHERE n.run_id <> b.run_id"
+                    ).fetchone()[0]
+                    self.assertEqual(mismatched, 0)
+
+                    # 6. Empty blind_refs=() denies resolve_ref_or_path AND foreign step_status (P1-03)!
+                    with self.assertRaises(ScopeDenied) as b_ref_err:
+                        workspace_objects.resolve_ref_or_path(
+                            conn, rid1, art_b.artifact_ref, actor="blind-empty",
+                            root_dir=ws1.root_dir, blind=True, blind_refs=(),
+                        )
+                    self.assertEqual((b_ref_err.exception.details or {}).get("reason"), "blind_isolation_violation")
+                    with self.assertRaises(ScopeDenied) as b_st_err:
+                        workspace_steps.step_status(
+                            conn, rid1, node_id=st1["node_id"], advance=False,
+                            actor="blind-empty", blind=True, blind_refs=(),
+                        )
+                    self.assertEqual((b_st_err.exception.details or {}).get("reason"), "blind_isolation_violation")
+
+                    # 7. Unseen FAILED / BLOCKED / CANCELLED settlements NEVER suppressed by late_evidence (P1-05)!
+                    last_ev = conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events WHERE run_id=?", (rid1,)).fetchone()[0]
+                    for bad_status in ("FAILED", "BLOCKED", "CANCELLED"):
+                        with store.transaction(conn):
+                            ev_id = store.append_event(
+                                conn, run_id=rid1, kind="v6.node.settled", actor="GX",
+                                subject_kind="node", subject_id=st1["node_id"],
+                                payload={"node_id": st1["node_id"], "status": bad_status, "result_ref": None},
+                            )
+                        self.assertEqual(
+                            v62_rounds.late_evidence(conn, rid1, last_ev, closing_actor="lead-1", visible_refs={st1["result_ref"]}),
+                            ev_id,
+                        )
+                        last_ev = ev_id
+
+                    # 8. Explicitly disabled capability NEVER auto-re-enabled (P1-07)!
+                    cur_cap = capability_views.current(conn, rid1)
+                    capability_views.change(
+                        conn, rid1, disable="meter-telemetry-ingest@3",
+                        expected_revision=cur_cap["revision"], request_id="pi-withdraw-1", actor="operator",
+                    )
+                    with self.assertRaises(ScopeDenied) as dis_err:
+                        workspace_steps.submit_step(
+                            conn, rid1, capability="meter-telemetry-ingest@3",
+                            inputs={"raw_telemetry": str(r1_raw)}, op_id="b-r1-after-disable", actor="lead-1",
+                            root_dir=ws1.root_dir,
+                        )
+                    self.assertEqual((dis_err.exception.details or {}).get("reason"), "capability_explicitly_disabled")
+                finally:
+                    ws2.close()
+                    ws1.close()
             finally:
                 conn.close()
 

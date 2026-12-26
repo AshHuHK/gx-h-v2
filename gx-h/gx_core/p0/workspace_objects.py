@@ -7,8 +7,10 @@ import mimetypes
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 from typing import Any, Sequence
+import uuid
 
 from ..artifacts import ArtifactService, PublishedArtifact
 from ..capabilities import contract as capability_contract
@@ -267,11 +269,41 @@ def shared_run_objects(
     return items
 
 
-def _write_readonly_file(target: Path, data: bytes) -> None:
+def _assert_no_symlink_components(path: Path, root: Path) -> None:
+    """Reject any symlink segment between `root` (exclusive) and `path` (inclusive)."""
+    cur = root.resolve()
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        rel = path.resolve().relative_to(cur)
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ScopeDenied(
+                f"Symlink component rejected inside workspace boundary: {part}",
+                details={"reason": "artifact_not_authorized"},
+            )
+
+
+def _write_readonly_file(target: Path, data: bytes, *, boundary: Path | None = None) -> None:
+    if boundary is not None:
+        _assert_no_symlink_components(target, boundary)
     target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_symlink():
+        raise ScopeDenied("Refusing to write through symlink", details={"reason": "artifact_not_authorized"})
     if target.exists():
         try:
-            if target.stat().st_size == len(data) and hashlib.sha256(target.read_bytes()).hexdigest() == hashlib.sha256(data).hexdigest():
+            fd = os.open(str(target), os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                with os.fdopen(fd, "rb") as _rfh:
+                    cur_bytes = _rfh.read()
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            if len(cur_bytes) == len(data) and hashlib.sha256(cur_bytes).hexdigest() == hashlib.sha256(data).hexdigest():
                 os.chmod(target, 0o444)
                 return
         except OSError:
@@ -281,10 +313,52 @@ def _write_readonly_file(target: Path, data: bytes) -> None:
             target.unlink()
         except OSError:
             pass
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    tmp.write_bytes(data)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o444)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     os.chmod(tmp, 0o444)
     os.replace(tmp, target)
+
+
+def _chmod_tree_writable(path: Path) -> None:
+    if not path.exists():
+        return
+    for root_s, dirs, files in os.walk(path, topdown=True, followlinks=False):
+        rp = Path(root_s)
+        try:
+            os.chmod(rp, 0o700)
+        except OSError:
+            pass
+        for fn in files:
+            fp = rp / fn
+            if not fp.is_symlink():
+                try:
+                    os.chmod(fp, 0o600)
+                except OSError:
+                    pass
+
+
+def _prune_stale_projected_dirs(base_dir: Path, keep_refs: set[str]) -> None:
+    if not base_dir.is_dir():
+        return
+    for child in list(base_dir.iterdir()):
+        if child.name.startswith("gxa_") and child.name not in keep_refs:
+            try:
+                if child.is_symlink() or child.is_file():
+                    child.unlink(missing_ok=True)
+                elif child.is_dir():
+                    _chmod_tree_writable(child)
+                    shutil.rmtree(child, ignore_errors=True)
+            except OSError:
+                pass
 
 
 def project_workspace_views(
@@ -323,7 +397,9 @@ def project_workspace_views(
                 run_batches.append((other_rid, runs_dir / other_rid / "objects", other_items))
 
     projected_count = 0
+    keep_by_base: dict[Path, set[str]] = {objects_dir: set()}
     for src_rid, base_dir, items in run_batches:
+        keep_refs = keep_by_base.setdefault(base_dir, set())
         for item in items:
             ref = item["artifact_ref"]
             name = item["name"]
@@ -333,16 +409,31 @@ def project_workspace_views(
                 raw = svc.read_bytes(ref, expected_sha256=item["sha256"])
             except Exception:
                 continue
-            _write_readonly_file(data_path, raw)
+            _write_readonly_file(data_path, raw, boundary=root_dir)
             meta = {k: v for k, v in item.items() if k != "rel_path"}
             meta["workspace_path"] = str(data_path)
-            _write_readonly_file(obj_dir / "meta.json", (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+            _write_readonly_file(obj_dir / "meta.json", (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"), boundary=root_dir)
+            keep_refs.add(ref)
             index_entries.append(meta)
             projected_count += 1
 
+    # Prune stale/retracted projected artifact dirs on refresh (ensures retracted/revoked refs vanish immediately).
+    for base_dir, keep_refs in keep_by_base.items():
+        _prune_stale_projected_dirs(base_dir, keep_refs)
+    if not blind and runs_dir.is_dir():
+        live_other_runs = set(project_run_ids(conn, run_id)[1:])
+        for rdir in list(runs_dir.iterdir()):
+            if rdir.name not in live_other_runs:
+                _chmod_tree_writable(rdir)
+                shutil.rmtree(rdir, ignore_errors=True)
+            else:
+                ob = rdir / "objects"
+                if ob not in keep_by_base and ob.is_dir():
+                    _prune_stale_projected_dirs(ob, set())
+
     index_path = root_dir / "index.jsonl"
     index_bytes = "".join(json.dumps(e, sort_keys=True) + "\n" for e in index_entries).encode("utf-8")
-    _write_readonly_file(index_path, index_bytes)
+    _write_readonly_file(index_path, index_bytes, boundary=root_dir)
     return {
         "root_dir": str(root_dir),
         "work_dir": str(work_dir),
@@ -356,6 +447,23 @@ def project_workspace_views(
 
 def _ensure_within(path: Path, root: Path, *, label: str = "work_root") -> Path:
     resolved_root = root.resolve()
+    # Reject any symlink segment inside root before resolving!
+    try:
+        rel_raw = path.relative_to(root)
+    except ValueError:
+        try:
+            rel_raw = path.relative_to(resolved_root)
+        except ValueError:
+            rel_raw = None
+    if rel_raw is not None:
+        cur = resolved_root
+        for part in rel_raw.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ScopeDenied(
+                    f"Symlink component escapes or violates authorized {label}",
+                    details={"reason": "artifact_not_authorized"},
+                )
     resolved = path.resolve()
     if resolved != resolved_root and resolved_root not in resolved.parents:
         raise ScopeDenied(
@@ -363,12 +471,10 @@ def _ensure_within(path: Path, root: Path, *, label: str = "work_root") -> Path:
             details={"reason": "artifact_not_authorized", "path": str(path)},
         )
     if path.is_symlink():
-        target = path.resolve()
-        if target != resolved_root and resolved_root not in target.parents:
-            raise ScopeDenied(
-                f"Symlink target escapes authorized {label}",
-                details={"reason": "artifact_not_authorized"},
-            )
+        raise ScopeDenied(
+            f"Symlink target rejected inside authorized {label}",
+            details={"reason": "artifact_not_authorized"},
+        )
     return resolved
 
 
@@ -386,12 +492,27 @@ def seal_file(
     origin: str = "HOST_PUT",
     provenance: dict[str, Any] | None = None,
     edges: Sequence[dict[str, Any]] = (),
+    instance_key: str | None = None,
 ) -> PublishedArtifact:
-    """Atomically snapshot a workspace file into immutable ArtifactService + workspace_edges."""
+    """Atomically snapshot a workspace file into immutable ArtifactService + workspace_edges.
+
+    Uses a unique per-instance namespace (`{run_id}/workspace/{instance_id}`) by default so two
+    independent acquisitions of identical bytes keep distinct `artifact_ref` instances and
+    independent retraction semantics.
+    """
     resolved = _ensure_within(path, work_root, label="work_dir") if work_root is not None else path.resolve()
-    if not resolved.is_file():
+    if resolved.is_symlink() or not resolved.is_file():
         raise SchemaInvalid(f"Workspace path is not a regular file: {path}")
-    data = resolved.read_bytes()
+    fd = os.open(str(resolved), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            data = fh.read()
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
     mt = media_type or mimetypes.guess_type(resolved.name)[0] or "application/octet-stream"
     prov = dict(provenance or {})
     if object_type is not None:
@@ -399,8 +520,8 @@ def seal_file(
         prov["object_type"] = object_type
     prov.setdefault("source_rel_path", str(resolved.relative_to(work_root.resolve())) if work_root is not None else resolved.name)
     safe_rel = rel_name or _safe_filename(resolved.name)
-    sha12 = hashlib.sha256(data).hexdigest()[:12]
-    ns = f"{run_id}/workspace/{sha12}"
+    inst_seg = instance_key or uuid.uuid4().hex[:12]
+    ns = f"{run_id}/workspace/{inst_seg}"
     svc = ArtifactService(conn)
     if conn.in_transaction:
         art = svc.publish_bytes(
@@ -501,10 +622,11 @@ def import_cross_run_ref(
         if isinstance(src_prov.get("fetch"), dict):
             new_prov["fetch"] = src_prov["fetch"]
     safe_name = _safe_filename(src_row["rel_path"] or f"{src_ref}.bin")
+    import_ns = f"{target_run_id}/imported/{src_run_id}/{src_ref}"
     edges = [{"relation": "cross_run_import", "src_run": src_run_id, "src_ref": src_ref, "src_sha": src_row["sha256"]}]
     if conn.in_transaction:
         art = svc.publish_bytes(
-            namespace=f"{target_run_id}/imported/{src_run_id}",
+            namespace=import_ns,
             rel_path=safe_name,
             kind=src_row["kind"],
             media_type=src_row["media_type"],
@@ -518,7 +640,7 @@ def import_cross_run_ref(
         return art.artifact_ref
     with store.transaction(conn, transaction_owner="Workspace", operation="import_cross_run_ref", run_id=target_run_id):
         art = svc.publish_bytes(
-            namespace=f"{target_run_id}/imported/{src_run_id}",
+            namespace=import_ns,
             rel_path=safe_name,
             kind=src_row["kind"],
             media_type=src_row["media_type"],
@@ -558,7 +680,7 @@ def resolve_ref_or_path(
 
     # 2. Direct local artifact_ref
     if raw.startswith("gxa_") and "/" not in raw:
-        if blind and blind_refs and raw not in set(blind_refs):
+        if blind and raw not in set(blind_refs):
             raise ScopeDenied(
                 f"Artifact {raw} is outside this blind seat's authorized refs",
                 details={"reason": "blind_isolation_violation", "artifact_ref": raw},

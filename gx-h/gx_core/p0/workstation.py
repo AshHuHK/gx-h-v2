@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
+import signal
 import socket
 import socketserver
 import sqlite3
@@ -15,6 +17,7 @@ import time
 from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import urllib.request
+import uuid
 
 from ..artifacts import ArtifactService
 from ..domain import clock, ids
@@ -56,13 +59,146 @@ def redact_url(url: str) -> str:
     return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
 
 
+def _resolve_unprivileged_ids() -> tuple[int, int] | None:
+    """When running as root, drop workstation child processes to unprivileged nobody:nogroup."""
+    if os.geteuid() != 0:
+        return None
+    if os.environ.get("GX_WORKSTATION_ALLOW_ROOT_EXEC") == "1":
+        return None
+    try:
+        pw = pwd.getpwnam("nobody")
+        return int(pw.pw_uid), int(pw.pw_gid)
+    except KeyError:
+        return None
+
+
+def _is_world_traversable(path: Path) -> bool:
+    cur = path.resolve()
+    for p in (cur, *cur.parents):
+        try:
+            st = p.stat()
+        except OSError:
+            return False
+        if not (st.st_mode & 0o001):
+            return False
+    return True
+
+
+def _enforce_workstation_permissions(
+    root_dir: Path,
+    *,
+    db_path: str | None,
+    socket_path: Path | None,
+    unpriv_ids: tuple[int, int] | None,
+) -> bool:
+    """Apply OS-level isolation when running as root:
+    - Keep state DB (gx.db*) 0600 root:root and artifacts/ 0700 root:root (kernel-unreadable by nobody).
+    - Keep objects/, runs/, bin/, pylib/, index.jsonl root-owned 0555/0444 (kernel-immutable by nobody).
+    - Grant nobody:nogroup ownership ONLY to work/, home/, tmp/, and its dedicated Unix socket.
+    Returns True if unprivileged UID execution can traverse `root_dir`.
+    """
+    if unpriv_ids is None or os.geteuid() != 0:
+        return False
+    uid, gid = unpriv_ids
+    resolved_root = root_dir.resolve()
+
+    # 1. Lock down host DB & raw artifact storage so unprivileged child can NEVER read/write them!
+    if db_path:
+        db_p = Path(db_path).resolve()
+        for suf in ("", "-wal", "-shm"):
+            f = Path(str(db_p) + suf)
+            if f.exists() and not f.is_symlink():
+                try:
+                    os.chmod(f, 0o600)
+                except OSError:
+                    pass
+        art_dir = db_p.parent / "artifacts"
+        if art_dir.is_dir() and not art_dir.is_symlink():
+            try:
+                os.chmod(art_dir, 0o700)
+            except OSError:
+                pass
+
+    # 2. Ensure ancestors between state_root/tmp and root_dir allow execute-only traverse (0o011) without listing.
+    try:
+        for parent in [resolved_root, *resolved_root.parents]:
+            if str(parent) in ("/", "/tmp", "/inspire", "/inspire/ssd"):
+                break
+            st = parent.stat()
+            if st.st_uid == 0 and not (st.st_mode & 0o001):
+                # Only open traverse bit on temp/state/workstation directories, NEVER on /root or secret homes.
+                if (
+                    str(parent).startswith("/tmp/")
+                    or parent == resolved_root
+                    or parent.name in ("workstations", "state")
+                    or (db_path and parent == Path(db_path).resolve().parent)
+                    or (db_path and resolved_root.is_relative_to(Path(db_path).resolve().parent) and parent.is_relative_to(Path(db_path).resolve().parent))
+                ):
+                    os.chmod(parent, st.st_mode | 0o011)
+    except OSError:
+        pass
+
+    if not _is_world_traversable(resolved_root):
+        return False
+
+    # 3. Root-owned read-only projections & shims (kernel-immutable by nobody!).
+    try:
+        os.chmod(resolved_root, 0o755)
+        for ro_name in ("objects", "runs", "pylib", "bin"):
+            ro_dir = resolved_root / ro_name
+            if ro_dir.is_dir() and not ro_dir.is_symlink():
+                for r_s, dirs, files in os.walk(ro_dir, followlinks=False):
+                    rp = Path(r_s)
+                    os.chown(rp, 0, 0)
+                    os.chmod(rp, 0o555)
+                    for fn in files:
+                        fp = rp / fn
+                        if not fp.is_symlink():
+                            os.chown(fp, 0, 0)
+                            os.chmod(fp, 0o555 if ro_name == "bin" else 0o444)
+        idx_file = resolved_root / "index.jsonl"
+        if idx_file.is_file() and not idx_file.is_symlink():
+            os.chown(idx_file, 0, 0)
+            os.chmod(idx_file, 0o444)
+    except OSError:
+        return False
+
+    # 4. Writable work/, home/, tmp/ owned exclusively by nobody:nogroup.
+    try:
+        for rw_name in ("work", "home", "tmp"):
+            rw_dir = resolved_root / rw_name
+            rw_dir.mkdir(parents=True, exist_ok=True)
+            for r_s, dirs, files in os.walk(rw_dir, followlinks=False):
+                rp = Path(r_s)
+                os.chown(rp, uid, gid)
+                if rp == rw_dir:
+                    os.chmod(rp, 0o700)
+                for fn in files:
+                    fp = rp / fn
+                    if not fp.is_symlink():
+                        os.chown(fp, uid, gid)
+    except OSError:
+        return False
+
+    # 5. Bind Unix socket exclusively to nobody:nogroup inside 0711 traverse-only dir.
+    if socket_path is not None and socket_path.exists():
+        try:
+            os.chmod(socket_path.parent, 0o711)
+            os.chown(socket_path, uid, gid)
+            os.chmod(socket_path, 0o600)
+        except OSError:
+            return False
+    return True
+
+
 def _sanitized_workstation_env(
     root_dir: Path,
     *,
     run_id: str,
     blind: bool = False,
     socket_path: Path | None = None,
-    check_proxy: bool = True,
+    check_proxy: bool = False,
+    unprivileged: bool = False,
 ) -> dict[str, str]:
     """Build a strictly isolated child environment (ZERO host credentials, ZERO host HOME, forced Clash or offline)."""
     home_dir = root_dir / "home"
@@ -72,14 +208,14 @@ def _sanitized_workstation_env(
     for d in (home_dir, tmp_dir, bin_dir, pylib_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    python_bin = str(Path(sys.executable).resolve().parent)
-    base_path = ":".join(dict.fromkeys([
-        str(bin_dir),
-        python_bin,
-        "/usr/local/bin",
-        "/usr/bin",
-        "/bin",
-    ]))
+    path_entries = [str(bin_dir)]
+    python_bin = Path(sys.executable).resolve().parent
+    if not unprivileged or _is_world_traversable(python_bin):
+        path_entries.append(str(python_bin))
+    for sys_bin in ("/opt/conda/bin", "/usr/local/bin", "/usr/bin", "/bin"):
+        if Path(sys_bin).is_dir():
+            path_entries.append(sys_bin)
+    base_path = ":".join(dict.fromkeys(path_entries))
     env: dict[str, str] = {
         "PATH": base_path,
         "HOME": str(home_dir),
@@ -185,15 +321,15 @@ def step(cmd: Sequence[str] | str, *, inputs: Sequence[str] = (), outputs: Seque
     _ = proc
     return [seal(out, inputs=inputs) for out in outputs]
 '''
-    cli_src = f'''#!{sys.executable}
+    cli_src = '''#!/usr/bin/env python3
 import argparse, json, sys
 import gx
 
 def _parse_kv(items):
-    out = {{}}
+    out = {}
     for item in items or ():
         if "=" not in item:
-            raise SystemExit(f"Expected key=value, got {{item!r}}")
+            raise SystemExit(f"Expected key=value, got {item!r}")
         k, v = item.split("=", 1)
         try:
             out[k] = json.loads(v)
@@ -235,7 +371,7 @@ def main():
     elif a.cmd == "seal":
         res = gx.seal(a.path, kind=a.kind, object_type=a.object_type)
     elif a.cmd == "run":
-        inp = {{}}
+        inp = {}
         for item in a.input:
             k, v = item.split("=", 1)
             inp[k] = v
@@ -247,10 +383,10 @@ def main():
 if __name__ == "__main__":
     main()
 '''
-    (pylib_dir / "gx.py").write_text(sdk_src, encoding="utf-8")
+    workspace_objects._write_readonly_file(pylib_dir / "gx.py", sdk_src.encode("utf-8"), boundary=root_dir)
     cli_path = bin_dir / "gx"
-    cli_path.write_text(cli_src, encoding="utf-8")
-    os.chmod(cli_path, 0o755)
+    workspace_objects._write_readonly_file(cli_path, cli_src.encode("utf-8"), boundary=root_dir)
+    os.chmod(cli_path, 0o555)
 
 
 def fetch_url(
@@ -285,13 +421,19 @@ def fetch_url(
         proxies["http"] = proxy_env["HTTP_PROXY"]
     if proxy_env.get("HTTPS_PROXY"):
         proxies["https"] = proxy_env["HTTPS_PROXY"]
-    if not proxies:
-        raise ConnectionError("Clash HTTP/HTTPS proxy endpoints are required for fetch")
+    if parsed.scheme not in proxies:
+        raise ConnectionError(f"Clash proxy endpoint for scheme {parsed.scheme!r} is required for fetch")
 
     redirects: list[str] = []
 
     class _TrackingRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
+            hop = urlsplit(newurl)
+            if hop.scheme not in ("http", "https") or hop.scheme not in proxies:
+                raise ScopeDenied(
+                    f"Redirect target scheme {hop.scheme!r} lacks mandatory Clash proxy",
+                    details={"reason": "proxy_required"},
+                )
             redirects.append(redact_url(newurl))
             return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -329,10 +471,24 @@ def fetch_url(
         url_name = Path(urlsplit(final_url).path).name or "downloaded.bin"
         dest = raw_dir / workspace_objects._safe_filename(url_name, fallback="downloaded.bin")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(data)
+    workspace_objects._assert_no_symlink_components(dest, work_dir)
+    if dest.is_symlink():
+        raise ScopeDenied("Refusing to write fetched payload through symlink", details={"reason": "artifact_not_authorized"})
+    tmp_dest = dest.with_name(f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    fd = os.open(str(tmp_dest), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+    except Exception:
+        try:
+            tmp_dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp_dest, dest)
 
     fetch_meta = {
-        "provenance_level": "verified",
+        "provenance_level": "recorded_fetch",
         "original_url": redact_url(url.strip()),
         "final_url": redact_url(final_url),
         "redirect_chain": redirects,
@@ -340,6 +496,7 @@ def fetch_url(
         "fetched_at_utc": fetched_at,
         "bytes": len(data),
         "sha256": hashlib.sha256(data).hexdigest(),
+        "proxy_endpoint": redact_url(proxies[parsed.scheme]),
         "proxy_used": True,
     }
     art = workspace_objects.seal_file(
@@ -587,6 +744,7 @@ class WorkstationSession:
                 op_id=params.get("op_id"),
                 node_id=params.get("node_id"),
                 root_dir=self.root_dir,
+                actor=self.actor,
                 blind=self.blind,
                 blind_refs=self.blind_refs,
             )
@@ -616,37 +774,66 @@ class WorkstationSession:
 
         # Ensure bridge socket is up so commands/scripts can call `gx fetch`, `gx run`, `import gx`.
         sock_path = self.start_bridge()
+        unpriv_ids = _resolve_unprivileged_ids()
+        use_unpriv = _enforce_workstation_permissions(
+            self.root_dir,
+            db_path=self._db_path,
+            socket_path=sock_path,
+            unpriv_ids=unpriv_ids,
+        )
         env = _sanitized_workstation_env(
             self.root_dir,
             run_id=self.run_id,
             blind=self.blind,
             socket_path=sock_path,
-            check_proxy=self.check_proxy,
+            check_proxy=False,
+            unprivileged=use_unpriv,
         )
         out_dir = self.work_dir / "out"
         before_out = _snapshot_tree_mtimes(out_dir)
         with self._lock:
             self._rpc_created_refs.clear()
 
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(run_cwd),
+            "env": env,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "start_new_session": True,
+        }
+        if use_unpriv and unpriv_ids is not None:
+            popen_kwargs["user"] = unpriv_ids[0]
+            popen_kwargs["group"] = unpriv_ids[1]
+            popen_kwargs["extra_groups"] = []
+            isolation_mode = "unprivileged_uid_and_pgroup"
+        else:
+            isolation_mode = "non_root_pgroup"
+
         t0 = time.monotonic()
+        proc = subprocess.Popen(["/bin/bash", "-lc", command], **popen_kwargs)
+        timed_out = False
         try:
-            proc = subprocess.run(
-                ["/bin/bash", "-lc", command],
-                cwd=str(run_cwd),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=eff_timeout,
-            )
+            raw_out, raw_err = proc.communicate(timeout=eff_timeout)
             exit_code = int(proc.returncode)
-            stdout = (proc.stdout or "")[:_MAX_OUTPUT_CHARS]
-            stderr = (proc.stderr or "")[:_MAX_OUTPUT_CHARS]
-            timed_out = False
-        except subprocess.TimeoutExpired as exc:
-            exit_code = -9
-            stdout = ((exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")))[:_MAX_OUTPUT_CHARS]
-            stderr = ((exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")))[:_MAX_OUTPUT_CHARS]
+            stdout = (raw_out or "")[:_MAX_OUTPUT_CHARS]
+            stderr = (raw_err or "")[:_MAX_OUTPUT_CHARS]
+        except subprocess.TimeoutExpired:
             timed_out = True
+            exit_code = -9
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            raw_out, raw_err = proc.communicate()
+            stdout = (raw_out or "")[:_MAX_OUTPUT_CHARS]
+            stderr = (raw_err or "")[:_MAX_OUTPUT_CHARS]
+        finally:
+            # Always reap/kill any lingering background descendant processes in this process group!
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
         elapsed_s = round(time.monotonic() - t0, 3)
 
         # Build parent provenance edges from explicitly passed input_refs.
@@ -687,7 +874,8 @@ class WorkstationSession:
                     "command_sha256": cmd_sha,
                     "exit_code": exit_code,
                     "executed_at_utc": clock.now_iso(),
-                    "provenance_level": "verified" if edges else "exploratory",
+                    "isolation_mode": isolation_mode,
+                    "provenance_level": "recorded_exec",
                 },
                 edges=edges,
             )
@@ -707,6 +895,7 @@ class WorkstationSession:
             "exit_code": exit_code,
             "timed_out": timed_out,
             "elapsed_s": elapsed_s,
+            "isolation_mode": isolation_mode,
             "cwd": str(run_cwd),
             "stdout": stdout,
             "stderr": stderr,

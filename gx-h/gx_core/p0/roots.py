@@ -196,10 +196,11 @@ class Roots:
 
     def workstation_session(self, *, scope="run", blind=False, blind_refs=(), actor="workstation"):
         from . import workstation
-        key = (str(scope) if blind else "shared", bool(blind))
+        norm_blind_refs = tuple(sorted(set(blind_refs))) if blind else ()
+        key = (str(scope), str(actor), bool(blind), norm_blind_refs)
         ws = self._workstations.get(key)
         if ws is None:
-            seat_tag = ids.sha256_of_obj([scope])[:12] if blind else "shared"
+            seat_tag = ids.sha256_of_obj([scope, actor, list(norm_blind_refs)])[:12] if blind else "shared"
             ws_root = workstation.workstation_dir_for_run(self.conn, self.run_id, blind=blind, seat_tag=seat_tag)
             ws = workstation.WorkstationSession(
                 self.conn,
@@ -208,7 +209,7 @@ class Roots:
                 actor=actor,
                 scope=scope,
                 blind=blind,
-                blind_refs=blind_refs,
+                blind_refs=norm_blind_refs,
             )
             self._workstations[key] = ws
         else:

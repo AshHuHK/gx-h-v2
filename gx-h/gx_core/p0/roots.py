@@ -2726,9 +2726,12 @@ class Roots:
             saved = self.conn.execute("SELECT result_json FROM p0_root_calls WHERE thread_id=? "
                                       "AND turn_id=? AND call_id=?", (thread,turn,call_id)).fetchone()
             if saved:
-                from . import object_discovery, project_drafts
+                from . import object_discovery, project_drafts, python_transform
                 res = json.loads(saved[0])
                 project_drafts.check_live_receipt(self.conn, self.run_id, None, res, call_key=(thread, turn, call_id))
+                python_transform.check_live_receipt(
+                    self.conn, self.run_id, None, res, recipient=thread, call_key=(thread, turn, call_id),
+                )
                 if self.mode.decision_root(row):
                     object_discovery.check_live_receipt(self.conn, row, res, call_key=(thread, turn, call_id))
                 receipts.append({"call_id":call_id, "result":res})

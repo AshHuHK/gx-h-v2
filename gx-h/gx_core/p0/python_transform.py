@@ -1749,9 +1749,49 @@ def _record_draft_execution_failure(
         return
 
 
-def check_live_receipt(conn, run_id: str, tool: str | None, result: Any, *, recipient: str = "LEAD") -> None:
-    """Re-verify source retraction and origin eligibility before returning a cached transform receipt."""
-    if tool != TOOL_NAME or not isinstance(result, dict):
+def _recorded_tool(conn, call_key: tuple[str, str, str]) -> str | None:
+    """Return the recorded native tool name for (thread_id, turn_id, call_id), or None if absent/unparseable."""
+    rec = conn.execute(
+        "SELECT request_json FROM p0_v6_native_calls WHERE thread_id=? AND turn_id=? AND call_id=?",
+        call_key,
+    ).fetchone()
+    if rec is None:
+        return None
+    try:
+        doc = json.loads(rec[0])
+    except Exception:
+        return None
+    tool = doc.get("tool") if isinstance(doc, dict) else None
+    return tool if isinstance(tool, str) and tool else None
+
+
+def _looks_like_transform_receipt(result: dict[str, Any]) -> bool:
+    return (
+        result.get("kind") == ARTIFACT_KIND
+        or result.get("artifact_class") == ARTIFACT_CLASS
+        or (isinstance(result.get("transform_id"), str) and result["transform_id"].startswith("xform_"))
+    )
+
+
+def check_live_receipt(
+    conn,
+    run_id: str,
+    tool: str | None,
+    result: Any,
+    *,
+    recipient: str = "LEAD",
+    call_key: tuple[str, str, str] | None = None,
+) -> None:
+    """Re-verify source retraction and origin eligibility before returning or redelivering a cached transform receipt."""
+    if not isinstance(result, dict):
+        return
+    if tool is None and call_key is not None:
+        recorded = _recorded_tool(conn, call_key)
+        if recorded is not None:
+            tool = recorded
+        elif _looks_like_transform_receipt(result):
+            tool = TOOL_NAME
+    if tool != TOOL_NAME:
         return
     check_refs: list[str] = []
     parents = result.get("parent_artifact_refs")

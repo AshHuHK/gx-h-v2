@@ -1401,6 +1401,7 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                 xf_code_bytes = (
                     "import json; from pathlib import Path\n"
                     "n = len(Path(INPUTS[0]['path']).read_bytes())\n"
+                    "print('checked-bytes', n)\n"
                     "Path(OUTPUT_PATH).write_text(json.dumps({'bytes': n}), encoding='utf-8')\n"
                 )
                 def _child_xf(call_id: str, args: dict):
@@ -1617,6 +1618,98 @@ class Phase23B1FreedomAndSimplificationTests(unittest.TestCase):
                     },
                 )
                 self.assertTrue(dup_xf_res["artifact_ref"])
+
+                # Codex R05 P1: Disconnect recovery (_send_saved_turn) MUST block retracted transform
+                # receipts (parent-retracted, output-only-retracted on inputs=[], and mixed batches)
+                # under BOTH terminal=False and terminal=True with ZERO deliver() calls, while clean
+                # independent copy & normal gx_read_artifact JSON continue recovering cleanly!
+                pure_code = (
+                    "import json; from pathlib import Path\n"
+                    "print('pure-secret', 42)\n"
+                    "Path(OUTPUT_PATH).write_text(json.dumps({'v': 42}), encoding='utf-8')\n"
+                )
+                pure_res = _child_xf(
+                    "child-xf-pure-1",
+                    {
+                        "inputs": [],
+                        "code": pure_code,
+                        "output_filename": "child_pure.json",
+                        "operation_key": "child-xf-op-pure",
+                    },
+                )
+                pure_out_ref = pure_res["artifact_ref"]
+                # Zero-parent pure transform reuse works before retraction
+                pure_reuse = _child_xf(
+                    "child-xf-pure-reuse-ok",
+                    {
+                        "inputs": [],
+                        "code": pure_code,
+                        "output_filename": "child_pure.json",
+                        "operation_key": "child-xf-op-pure",
+                    },
+                )
+                self.assertTrue(pure_reuse.get("reused"))
+                # Plain gx_read_artifact JSON call (must NOT be misclassified as transform receipt)
+                child_roots._call({
+                    "threadId": child_thread,
+                    "turnId": child_turn,
+                    "tool": "gx_read_artifact",
+                    "arguments": {"ref": child_spec_dup},
+                    "callId": "child-read-dup-1",
+                })
+                # Retract ONLY the pure transform output artifact (inputs=[] has no parent!)
+                pure_bytes = assets.read_bytes(pure_out_ref)
+                with store.transaction(s.conn):
+                    sid_pure = v62_sources.persist_index(
+                        s.conn, child_rid, pure_out_ref, assets.describe(pure_out_ref)["sha256"], "child_pure.json", "text",
+                        len(pure_bytes), {}, v62_sources.document_index(pure_bytes, "text"),
+                    )
+                    store.transition(s.conn, machine="source", subject_id=sid_pure, to_state="RETRACTED", actor="observer")
+
+                delivered_msgs: list[tuple[str, str]] = []
+
+                class _RecDelivery:
+                    def __init__(self):
+                        self._rows: dict[str, dict] = {}
+
+                    def _get(self, ev):
+                        return self._rows.get(ev)
+
+                    def deliver(self, tid, text, *, event_id):
+                        delivered_msgs.append((tid, text))
+                        row_d = {"event_id": event_id, "thread_id": tid, "state": "pending", "turn_id": "rec-turn-1"}
+                        self._rows[event_id] = row_d
+                        return row_d
+
+                orig_delivery = child_roots.delivery
+                child_roots.delivery = _RecDelivery()
+                try:
+                    child_binding = child_roots._binding(child_thread)
+                    for term_flag in (False, True):
+                        # (a) Parent-retracted transform receipt (single & mixed batch) -> ScopeDenied, 0 delivers
+                        for call_batch in (["child-xf-call-1"], ["child-xf-dup-ok", "child-xf-call-1"]):
+                            with self.assertRaises(ScopeDenied) as rec_parent_err:
+                                child_roots._send_saved_turn(child_binding, child_turn, call_batch, terminal=term_flag)
+                            self.assertEqual(
+                                rec_parent_err.exception.details,
+                                {"reason": "source_retracted", "artifact_ref": child_ts_ref},
+                            )
+                        # (b) Output-only-retracted pure transform receipt (single & mixed batch) -> ScopeDenied, 0 delivers
+                        for call_batch in (["child-xf-pure-1"], ["child-xf-dup-ok", "child-xf-pure-1"]):
+                            with self.assertRaises(ScopeDenied) as rec_out_err:
+                                child_roots._send_saved_turn(child_binding, child_turn, call_batch, terminal=term_flag)
+                            self.assertEqual(
+                                rec_out_err.exception.details,
+                                {"reason": "derived_origin_retracted", "artifact_ref": pure_out_ref},
+                            )
+                    self.assertEqual(len(delivered_msgs), 0)
+                    # (c) Clean independent copy + normal gx_read_artifact JSON recover & deliver cleanly!
+                    child_roots._send_saved_turn(
+                        child_binding, child_turn, ["child-xf-dup-ok", "child-read-dup-1"], terminal=False,
+                    )
+                    self.assertEqual(len(delivered_msgs), 1)
+                finally:
+                    child_roots.delivery = orig_delivery
 
     def test_06_literature_cross_plugin_arxiv_to_original_and_successor_cross_goal_adoption_m1_m3(self):
         """Items 2 & 4 (M1 + M3): arxiv-search@2 -> literature-original@5 cross-plugin handoff

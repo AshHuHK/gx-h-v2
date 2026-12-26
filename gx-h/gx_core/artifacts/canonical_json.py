@@ -3,12 +3,15 @@
 Design invariants:
 - Applies ONLY to newly published GX structured JSON objects that opt into this contract.
   External/raw imports and historical artifacts retain their original bytes and digests untouched.
-- Rejects duplicate JSON object keys on parse and rejects non-finite numbers (`NaN`, `Infinity`, `-Infinity`).
+- Rejects duplicate JSON object keys recursively at all nesting depths on parse and rejects
+  non-finite numbers (`NaN`, `Infinity`, `-Infinity`, and overflow literals like `1e400`) recursively.
 - Encodes using `domain.ids.canonical_json(doc).encode('utf-8')` with NO trailing newline:
   object key order and insignificant whitespace normalize identically, while array ordering,
   numeric types (`1` vs `1.0`), duplicate array items, and meaningful fields remain untouched.
 - Never globally sorts arrays, never rounds floats, never silently drops fields or fills defaults.
-- Display-only metadata keys are stripped ONLY when explicitly named in `exclude_display_keys`.
+- `exclude_display_keys` strips ONLY explicitly named **top-level** display-only metadata keys
+  (nested keys are never stripped); passing a bare string/bytes is rejected to prevent accidental
+  character-by-character iteration.
 """
 from __future__ import annotations
 
@@ -122,7 +125,19 @@ def canonical_json_bytes(
         doc = dict(value) if isinstance(value, Mapping) else value
         validate_canonical_json_value(doc)
 
-    excluded = {k for k in (exclude_display_keys or ()) if isinstance(k, str) and k}
+    if isinstance(exclude_display_keys, (str, bytes, bytearray)):
+        raise SchemaInvalid(
+            "exclude_display_keys must be a sequence/set of key names, not a bare string or bytes",
+            details={"reason": "invalid_parameter", "field": "exclude_display_keys"},
+        )
+    excluded: set[str] = set()
+    for item in exclude_display_keys or ():
+        if not isinstance(item, str) or not item.strip():
+            raise SchemaInvalid(
+                "Each entry in exclude_display_keys must be a nonempty string",
+                details={"reason": "invalid_parameter", "field": "exclude_display_keys"},
+            )
+        excluded.add(item)
     if excluded and isinstance(doc, dict):
         doc = {k: v for k, v in doc.items() if k not in excluded}
 

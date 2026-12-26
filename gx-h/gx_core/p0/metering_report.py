@@ -205,6 +205,8 @@ def usage_summary(cost_report, risk, *, adjustments=()):
             1 for item in adjs if isinstance(item, dict) and item.get("basis") == "THREAD_BUDGET_CHECKPOINT"
         ),
         "non_additive_note": (
+            "attributed_tokens aggregates provider-observed turn attribution across confidence classes "
+            "(including PROVIDER_CONFIRMED, PROVIDER_RECONCILED, and observed lower bounds on ESTIMATED turns); "
             "attributed_tokens, provisional_exposure_tokens, settled_tokens, and net_risk_tokens "
             "measure distinct accounting views and must not be assumed equal or summed; "
             "provisional_budget_tokens overlaps observed evidence and is not a provider upper bound."

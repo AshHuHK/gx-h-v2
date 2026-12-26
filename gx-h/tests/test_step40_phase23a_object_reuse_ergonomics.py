@@ -67,11 +67,19 @@ class Phase23ACanonicalJsonTests(unittest.TestCase):
             parse_strict_json('{"a": 1, "a": 2}')
         self.assertEqual(dup.exception.details.get("reason"), "duplicate_json_key")
 
-        for raw in ('{"a": NaN}', '{"a": Infinity}', '{"a": -Infinity}'):
+        for raw in ('{"a": NaN}', '{"a": Infinity}', '{"a": -Infinity}', '{"a": 1e400}'):
             with self.subTest(raw=raw):
                 with self.assertRaises(SchemaInvalid) as nf:
                     parse_strict_json(raw)
                 self.assertEqual(nf.exception.details.get("reason"), "non_finite_json_number")
+
+        # Bare string exclude_display_keys MUST be rejected (never iterated char-by-char!)
+        with self.assertRaises(SchemaInvalid) as bare_ex:
+            canonical_json_bytes({"title": "X", "t": 1, "i": 2}, exclude_display_keys="title")
+        self.assertEqual(bare_ex.exception.details.get("field"), "exclude_display_keys")
+        # Proper tuple strips ONLY top-level 'title' and preserves 't' and 'i'
+        kept = json.loads(canonical_json_bytes({"title": "X", "t": 1, "i": 2}, exclude_display_keys=("title",)))
+        self.assertEqual(kept, {"t": 1, "i": 2})
 
         for bad_val in (float("nan"), float("inf"), float("-inf")):
             with self.subTest(bad_val=bad_val):
@@ -122,6 +130,53 @@ class Phase23ACanonicalJsonTests(unittest.TestCase):
                 self.assertEqual(prov1["object_type"], "stats.summary_table/1")
                 self.assertEqual(prov1["canonical_json_version"], CANONICAL_JSON_VERSION)
                 self.assertEqual(prov1["canonical_object_key"], "table:alpha")
+
+                # Wrong expected_sha256 MUST fail (never silently ignored!)
+                with self.assertRaises(SchemaInvalid) as bad_sha:
+                    svc.publish_canonical_json_object(
+                        namespace=f"{run_id}/tables", rel_path="table_bad_sha.json",
+                        kind="summary_table", object_type="stats.summary_table/1",
+                        value={"k": 1}, expected_sha256="0" * 64,
+                        run_id=run_id, actor="worker_a", origin="BACKEND",
+                    )
+                self.assertEqual(bad_sha.exception.details.get("reason"), "sha256_mismatch")
+
+                # Same path + same bytes with DIFFERENT object_type or semantic_key MUST conflict!
+                with self.assertRaises(SchemaInvalid) as conf_type:
+                    svc.publish_canonical_json_object(
+                        namespace=f"{run_id}/tables", rel_path="table_a.json",
+                        kind="summary_table", object_type="stats.other_total/1",
+                        value={"title": "Run 1", "rows": [{"k": "mean", "v": 2.5}]},
+                        exclude_display_keys=("title",), semantic_key="table:beta",
+                        provenance={"role": "source_a"}, run_id=run_id, actor="worker_a", origin="BACKEND",
+                    )
+                self.assertEqual(conf_type.exception.details.get("reason"), "canonical_object_conflict")
+
+                # Exact idempotent retry reuses the same artifact_ref cleanly
+                retry = svc.publish_canonical_json_object(
+                    namespace=f"{run_id}/tables", rel_path="table_a.json",
+                    kind="summary_table", object_type="stats.summary_table/1",
+                    value={"title": "Run 1", "rows": [{"v": 2.5, "k": "mean"}]},
+                    exclude_display_keys=("title",), semantic_key="table:alpha",
+                    provenance={"role": "source_a", "entity_key": "smuggled_should_strip"},
+                    run_id=run_id, actor="worker_a", origin="BACKEND",
+                )
+                self.assertTrue(retry.reused)
+                self.assertEqual(retry.artifact_ref, a1.artifact_ref)
+                # Provenance-dict smuggled reserved keys never enter stored provenance
+                a3 = svc.publish_canonical_json_object(
+                    namespace=f"{run_id}/tables", rel_path="table_c.json",
+                    kind="summary_table", object_type="stats.summary_table/1",
+                    value={"k": 2},
+                    provenance={"canonical_object_key": "unvalidated", "entity_key": "unvalidated", "role": "ok"},
+                    run_id=run_id, actor="worker_c", origin="BACKEND",
+                )
+                prov3 = json.loads(
+                    conn.execute("SELECT provenance_json FROM artifacts WHERE artifact_ref=?", (a3.artifact_ref,)).fetchone()[0]
+                )
+                self.assertNotIn("canonical_object_key", prov3)
+                self.assertNotIn("entity_key", prov3)
+                self.assertEqual(prov3["role"], "ok")
 
 
 class Phase23AMeteringAndCallbackTests(unittest.TestCase):
@@ -193,20 +248,26 @@ class Phase23AMeteringAndCallbackTests(unittest.TestCase):
                     [
                         (run_id, "th1", "tu1", "c1", "GX", "gx_decide_revision", "gx", "c1", "call_id", "ACCEPTED", diag_ok),
                         (run_id, "th1", "tu1", "c1", "MODEL", "gx_decide_revision", "gx", "c1", "raw_item", "failed", None),
+                        (run_id, "th1", "tu1", "c_unpaired_m", "MODEL", "local_shell_call", None, "c_unpaired_m", "raw_item", "completed", None),
                         (run_id, "th1", "tu1", "c2", "GX", "gx_extract_evidence", "gx", "c2", "call_id", "SCOPE_DENIED", diag_rej),
                         (run_id, "th1", "", "c3", "GX_UNLINKED", "gx_read_artifact", "gx", None, None, "SCOPE_DENIED", diag_unlinked),
+                        (run_id, "th1", "tu1", "c4_nodiag", "GX", "gx_read_artifact", "gx", "c4_nodiag", "call_id", "SCOPE_DENIED", None),
                     ],
                 )
                 conn.commit()
                 cb = response_attribution.callback_summary(conn, run_id)
-                self.assertEqual(cb["gx_attempts"], 3)
-                self.assertEqual(cb["gx_linked_attempts"], 2)
+                self.assertEqual(cb["gx_attempts"], 4)
+                self.assertEqual(cb["gx_linked_attempts"], 3)
                 self.assertEqual(cb["gx_unlinked_attempts"], 1)
-                self.assertEqual(cb["gx_rejected_total"], 2)
+                self.assertEqual(cb["gx_rejected_total"], 3)
                 self.assertEqual(cb["gx_rejected_known_reason"], 1)
                 self.assertEqual(cb["gx_rejected_unknown_reason"], 1)
+                self.assertEqual(cb["gx_rejected_without_diagnostic"], 1)
+                self.assertEqual(cb["gx_unobserved"], 1)
                 self.assertEqual(cb["gx_accepted_with_model_failed"], 1)
-                self.assertEqual(cb["model_shadow_rows"], 1)
+                self.assertEqual(cb["model_rows_total"], 2)
+                self.assertEqual(cb["model_paired_gx_call_rows"], 1)
+                self.assertEqual(cb["model_unpaired_rows"], 1)
 
 
 class Phase23AContextDeltaAndObjectDiscoveryTests(unittest.TestCase):
@@ -584,10 +645,94 @@ class Phase23AContextDeltaAndObjectDiscoveryTests(unittest.TestCase):
                     {"primary_table", "recalibrated_table"},
                 )
 
-                # Independent repeat job output is discovered but whole_job_reusable is False
+                # Independent repeat job output is discovered but whole_job_reusable is NOT affirmed
                 repeat_item = next(i for i in page["items"] if i["artifact_ref"] == t_repeat.artifact_ref)
                 self.assertEqual(repeat_item["source_summary"]["producer_capability"], "stats-summary@1")
-                self.assertFalse(repeat_item["source_summary"]["whole_job_reusable"])
+                self.assertNotIn("whole_job_reusable", repeat_item["source_summary"])
+
+                # Cursor-exact job_status: post-cursor job.transition to SUCCEEDED must NOT mutate earlier cursor!
+                store.append_event(
+                    conn, run_id=rid, kind="job.transition", actor="runner",
+                    subject_kind="job", subject_id=jid_rep, prev_state="RUNNING", new_state="SUCCEEDED",
+                    payload={}, evidence_level="EXECUTION_OBSERVED",
+                )
+                page_after_job_ev = study.call(
+                    study.lead,
+                    "gx_task_context",
+                    {"objects": {"object_type": "stats.summary_table/1"}},
+                    "p23-obj-after-job-ev",
+                )
+                repeat_after = next(i for i in page_after_job_ev["items"] if i["artifact_ref"] == t_repeat.artifact_ref)
+                self.assertNotIn("job_status", repeat_after["source_summary"])
+
+                # Positive single-predicate whole_job_reusable=True delegation check
+                from unittest.mock import patch
+                from gx_core.p0 import v6_jobs
+                fake_reusable = [{"job_id": jid_rep, "result_ref": t_repeat.artifact_ref, "reusable_across_seats": True}]
+                with patch.object(v6_jobs, "reusable_public_job_outputs", return_value=fake_reusable):
+                    page_reusable = object_discovery.query_authorized_objects(
+                        conn, lead_row, {"object_type": "stats.summary_table/1"},
+                    )
+                rep_pos = next(i for i in page_reusable["items"] if i["artifact_ref"] == t_repeat.artifact_ref)
+                self.assertTrue(rep_pos["source_summary"].get("whole_job_reusable"))
+                auth_pos = next(i for i in page_reusable["items"] if i["artifact_ref"] == t_auth.artifact_ref)
+                self.assertNotIn("whole_job_reusable", auth_pos["source_summary"])
+
+                # 256-char CJK semantic_key cursor remains compact (<256 chars) and round-trips cleanly
+                cjk_key = "表" * 256
+                cjk_1 = svc.publish_canonical_json_object(
+                    namespace=f"{rid}/cjk", rel_path="cjk_1.json", kind="summary_table",
+                    object_type="stats.cjk_table/1", value={"n": 1}, semantic_key=cjk_key,
+                    run_id=rid, actor="lead", origin="BACKEND",
+                )
+                cjk_2 = svc.publish_canonical_json_object(
+                    namespace=f"{rid}/cjk", rel_path="cjk_2.json", kind="summary_table",
+                    object_type="stats.cjk_table/1", value={"n": 2}, semantic_key=cjk_key,
+                    run_id=rid, actor="lead", origin="BACKEND",
+                )
+                cjk_cur = v62_sources.head_seq(conn, rid)
+                dt_cjk = conn.execute(
+                    "SELECT rc.*, dt.visible_refs_json FROM v6_decision_tasks dt "
+                    "JOIN research_contexts rc ON rc.context_ref=dt.context_ref AND rc.run_id=dt.run_id "
+                    "WHERE dt.run_id=? AND dt.task_id=?",
+                    (rid, lead_row["task_id"]),
+                ).fetchone()
+                cjk_ctx = f"{dt_cjk['context_ref']}_cjk"
+                conn.execute(
+                    "INSERT INTO research_contexts(context_ref,run_id,version,previous_context_ref,"
+                    "snapshot_json,sha256,event_cursor,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (cjk_ctx, rid, int(dt_cjk["version"]) + 80, dt_cjk["context_ref"],
+                     dt_cjk["snapshot_json"], dt_cjk["sha256"], cjk_cur, "test", dt_cjk["created_at"]),
+                )
+                conn.execute(
+                    "UPDATE v6_decision_tasks SET context_ref=?, visible_refs_json=? WHERE run_id=? AND task_id=?",
+                    (cjk_ctx, json.dumps(sorted(set(json.loads(dt_cjk["visible_refs_json"])) | {cjk_1.artifact_ref, cjk_2.artifact_ref})),
+                     rid, lead_row["task_id"]),
+                )
+                study.roots._allow_refs(lead_row["root_key"], [cjk_1.artifact_ref, cjk_2.artifact_ref])
+                conn.commit()
+                cjk_p1 = object_discovery.query_authorized_objects(
+                    conn, lead_row, {"semantic_key": cjk_key, "limit": 1},
+                )
+                self.assertIsNotNone(cjk_p1["next_cursor"])
+                self.assertLess(len(cjk_p1["next_cursor"]), 256)
+                # Keyset continuation stability: revoking page 1's item MUST NOT skip page 2's item!
+                conn.execute(
+                    "DELETE FROM p0_root_artifact_reads WHERE root_key=? AND artifact_ref=?",
+                    (lead_row["root_key"], cjk_p1["items"][0]["artifact_ref"]),
+                )
+                conn.commit()
+                cjk_p2 = object_discovery.query_authorized_objects(
+                    conn, lead_row, {"semantic_key": cjk_key, "limit": 1, "cursor": cjk_p1["next_cursor"]},
+                )
+                self.assertEqual(len(cjk_p2["items"]), 1)
+                self.assertNotEqual(cjk_p2["items"][0]["artifact_ref"], cjk_p1["items"][0]["artifact_ref"])
+                # Restore lead task cursor back to cursor_now for subsequent checks
+                conn.execute(
+                    "UPDATE v6_decision_tasks SET context_ref=? WHERE run_id=? AND task_id=?",
+                    (new_ctx_ref, rid, lead_row["task_id"]),
+                )
+                conn.commit()
 
                 # Cursor pagination (limit=1 across 3 items) & mismatched filter rejection
                 p1 = study.call(
@@ -715,10 +860,88 @@ class Phase23AContextDeltaAndObjectDiscoveryTests(unittest.TestCase):
         mod_page = study.call(
             worker,
             "gx_task_context",
-            {"objects": {"object_type": "stats.summary_table/1"}},
+            {"objects": {"object_type": "stats.summary_table/1"}, "operation_key": "op-mod-objs-1"},
             "p23-mod-objs",
         )
         self.assertEqual([i["artifact_ref"] for i in mod_page["items"]], [t_shared.artifact_ref])
+
+        # Two real consumers (Lead + Module) both read the exact same discovered artifact_ref
+        lead_doc = study.call(study.lead, "gx_read_artifact", {"ref": t_shared.artifact_ref}, "p23-lead-read-shared")
+        mod_doc = study.call(worker, "gx_read_artifact", {"ref": t_shared.artifact_ref}, "p23-mod-read-shared")
+        self.assertEqual(lead_doc, {"rows": [{"k": "n", "v": 42}]})
+        self.assertEqual(mod_doc, lead_doc)
+
+        # Replay path 1: exact same call_id replay via real Roots._call while still authorized -> identical hash
+        same_call_req = {
+            "threadId": worker.thread,
+            "turnId": worker.turn,
+            "callId": "p23-mod-objs",
+            "tool": "gx_task_context",
+            "arguments": {"objects": {"object_type": "stats.summary_table/1"}, "operation_key": "op-mod-objs-1"},
+        }
+        replayed_ok = study.roots._call(same_call_req)
+        self.assertEqual(ids.sha256_of_obj(replayed_ok), ids.sha256_of_obj(mod_page))
+
+        # Replay path 2: different call_id, same operation_key replay via v62_native.perform_read -> identical hash
+        op_replay_ok = study.call(
+            worker,
+            "gx_task_context",
+            {"objects": {"object_type": "stats.summary_table/1"}, "operation_key": "op-mod-objs-1"},
+            "p23-mod-objs-op-replay-ok",
+        )
+        self.assertEqual(ids.sha256_of_obj(op_replay_ok), ids.sha256_of_obj(mod_page))
+
+        # Revoke module read access on t_shared -> ALL replay/redelivery paths MUST fail closed!
+        with store.transaction(conn):
+            conn.execute(
+                "DELETE FROM p0_root_artifact_reads WHERE root_key=? AND artifact_ref=?",
+                (mod_row["root_key"], t_shared.artifact_ref),
+            )
+        # 1) Exact call_id replay via real Roots._call (previously bypassed check_live_receipt!)
+        with self.assertRaises(ScopeDenied):
+            study.roots._call(same_call_req)
+        # 2) Same operation_key replay with new call_id via v62_native.perform_read!
+        with self.assertRaises(ScopeDenied):
+            study.call(
+                worker,
+                "gx_task_context",
+                {"objects": {"object_type": "stats.summary_table/1"}, "operation_key": "op-mod-objs-1"},
+                "p23-mod-objs-op-replay-revoked",
+            )
+        # 3) Reconnect / resume redelivery via real Roots._send_saved_turn!
+        with self.assertRaises(ScopeDenied):
+            study.roots._send_saved_turn(mod_row, worker.turn, ["p23-mod-objs"], terminal=False)
+        # 4) Fresh query returns empty (revoked item gone)
+        mod_after_revoke = study.call(
+            worker, "gx_task_context", {"objects": {"object_type": "stats.summary_table/1"}}, "p23-mod-objs-after-revoke",
+        )
+        self.assertEqual(mod_after_revoke["items"], [])
+
+        # Restore read access, then RETRACT primary source -> ALL 3 replay/redelivery paths MUST also fail closed!
+        study.roots._allow_refs(mod_row["root_key"], [t_shared.artifact_ref])
+        now_ts = clock.now_iso()
+        with store.transaction(conn):
+            conn.execute(
+                "INSERT INTO sources(source_id,namespace,status,kind,tier,title,version,"
+                "blob_artifact_ref,blob_sha256,bytes,media_type,parser,parser_version,"
+                "text_coverage,segments_count,retraction_status,sha256,origin,provenance_json,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("gxs_mod_retracted", rid, "RETRACTED", "article", "PRIMARY", "Retracted shared", t_shared.sha256,
+                 t_shared.artifact_ref, t_shared.sha256, t_shared.bytes, "application/json",
+                 "gx.offline.paragraphs.2", "2", "FULL_TEXT", 1, "RETRACTED",
+                 t_shared.sha256, "BACKEND", "{}", now_ts, now_ts),
+            )
+        with self.assertRaises(ScopeDenied):
+            study.roots._call(same_call_req)
+        with self.assertRaises(ScopeDenied):
+            study.call(
+                worker,
+                "gx_task_context",
+                {"objects": {"object_type": "stats.summary_table/1"}, "operation_key": "op-mod-objs-1"},
+                "p23-mod-objs-op-replay-retracted",
+            )
+        with self.assertRaises(ScopeDenied):
+            study.roots._send_saved_turn(mod_row, worker.turn, ["p23-mod-objs"], terminal=False)
 
         # Module attempting to read unauthorized t_lead_only gets structured reason='artifact_not_authorized' + field='ref'
         req = {

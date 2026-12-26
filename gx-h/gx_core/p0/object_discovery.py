@@ -10,18 +10,25 @@ Design invariants:
     ∩ published at or before frozen task `event_cursor` (0 is valid)
     ∩ `v6_decision_tasks.visible_refs_json`
     ∩ `v6_native.authorized_readable_entries` (non-proof-only, non-foreign private branch)
-    ∩ live module `visible_refs` (when scope is `module:*`)
+    ∩ live module `visible_refs` & `recipe_holdout` (when scope is `module:*`)
     \\ retracted primary sources
 - Batched declared-type lookup via `artifacts.service.object_types_for_refs(..., exclude_derived=True)`:
   legacy/untyped and derived artifacts are never guessed or returned (they keep existing read paths).
+- Cursor-exact job status: replays `events` strictly `<= as_of_seq` (never leaks post-cursor settlement).
+- Single-predicate reuse hint: delegates exclusively to `v6_jobs.reusable_public_job_outputs(..., through_cursor=as_of_seq)`
+  and emits `whole_job_reusable: true` ONLY when that single authoritative predicate affirms the exact
+  `artifact_ref` (omitted otherwise — zero parallel eligibility logic).
+- Keyset continuation cursor (`(last_published_event_id, last_artifact_ref)` + 16-hex filter digest):
+  compact (<160 bytes regardless of filter text length), stable against mid-pagination revocation,
+  and NEVER trusted as an authorization basis (every page recomputes live authorization intersection
+  and clamps `snapshot_seq <= task_cursor`).
 - Never calls `object_envelope.project_run_objects` per ref and NEVER exposes cross-seat
   `same_content_siblings`, raw filesystem paths (`rel_path`), or full lineage graphs.
-- Separates discovery, readability, declared object_type, and `whole_job_reusable` (which delegates
-  exclusively to `v6_jobs._completed_job_reusable` plus explicit independent-repeat / opt-out checks).
 """
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import sqlite3
 from typing import Any
@@ -36,7 +43,7 @@ CONTEXT_VIEW = "objects_page"
 DEFAULT_LIMIT = 12
 MAX_LIMIT = 24
 _ALLOWED_QUERY_KEYS = frozenset({"object_type", "producer_capability", "semantic_key", "cursor", "limit"})
-_SEMANTIC_KEY_PROVENANCE_FIELDS = ("canonical_object_key", "entity_key", "semantic_key")
+_SEMANTIC_KEY_PROVENANCE_FIELDS = ("canonical_object_key",)
 
 OBJECTS_PARAM_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -51,12 +58,28 @@ OBJECTS_PARAM_SCHEMA: dict[str, Any] = {
 }
 
 
-def _encode_cursor(snapshot_seq: int, offset: int, filters: dict[str, str]) -> str:
-    payload = ids.canonical_json({"v": 1, "s": int(snapshot_seq), "o": int(offset), "f": filters}).encode("utf-8")
+def _filter_hash(filters: dict[str, str]) -> str:
+    return hashlib.sha256(ids.canonical_json(filters).encode("utf-8")).hexdigest()[:16]
+
+
+def _encode_cursor(snapshot_seq: int, last_pub_seq: int, last_ref: str, filters: dict[str, str]) -> str:
+    """Encode an opaque keyset continuation token (unsigned; NEVER an authorization basis)."""
+    payload = ids.canonical_json({
+        "v": 2,
+        "s": int(snapshot_seq),
+        "p": int(last_pub_seq),
+        "r": str(last_ref),
+        "fh": _filter_hash(filters),
+    }).encode("utf-8")
     return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
 
 
-def _decode_cursor(token: str) -> tuple[int, int, dict[str, str]]:
+def _decode_cursor(token: str) -> tuple[int, int, str, str]:
+    """Decode keyset cursor into `(snapshot_seq, last_pub_seq, last_ref, filter_hash)`.
+
+    Security invariant: cursor payload is NEVER an authorization basis; callers always recompute
+    live scope authorization and clamp `snapshot_seq <= task_cursor`.
+    """
     if not isinstance(token, str) or not token or len(token) > 1024:
         raise SchemaInvalid(
             "objects.cursor must be an opaque cursor string returned by a prior objects page",
@@ -73,26 +96,21 @@ def _decode_cursor(token: str) -> tuple[int, int, dict[str, str]]:
         ) from exc
     if (
         not isinstance(doc, dict)
-        or doc.get("v") != 1
+        or doc.get("v") != 2
         or type(doc.get("s")) is not int
         or doc["s"] < 0
-        or type(doc.get("o")) is not int
-        or doc["o"] < 0
-        or not isinstance(doc.get("f"), dict)
+        or type(doc.get("p")) is not int
+        or doc["p"] < 0
+        or not isinstance(doc.get("r"), str)
+        or not doc["r"]
+        or not isinstance(doc.get("fh"), str)
+        or len(doc["fh"]) != 16
     ):
         raise SchemaInvalid(
             "Malformed objects.cursor payload",
             details={"reason": "invalid_pagination", "field": "objects.cursor"},
         )
-    filt = doc["f"]
-    if set(filt) - {"object_type", "producer_capability", "semantic_key"} or any(
-        not isinstance(v, str) or not v for v in filt.values()
-    ):
-        raise SchemaInvalid(
-            "Malformed objects.cursor filter state",
-            details={"reason": "invalid_pagination", "field": "objects.cursor"},
-        )
-    return doc["s"], doc["o"], dict(filt)
+    return doc["s"], doc["p"], doc["r"], doc["fh"]
 
 
 def validate_objects_query(raw: Any) -> dict[str, Any]:
@@ -141,15 +159,13 @@ def validate_objects_query(raw: Any) -> dict[str, Any]:
     cursor_token = raw.get("cursor")
     cursor_state = None
     if cursor_token is not None:
-        snap_seq, offset, cursor_filters = _decode_cursor(cursor_token)
-        if filters and filters != cursor_filters:
+        snap_seq, last_pub_seq, last_ref, cursor_fh = _decode_cursor(cursor_token)
+        if _filter_hash(filters) != cursor_fh:
             raise SchemaInvalid(
                 "objects.cursor filters do not match the current query parameters",
                 details={"reason": "invalid_pagination", "field": "objects.cursor"},
             )
-        if not filters:
-            filters = cursor_filters
-        cursor_state = (snap_seq, offset)
+        cursor_state = (snap_seq, last_pub_seq, last_ref)
 
     return {"filters": filters, "limit": limit, "cursor_state": cursor_state}
 
@@ -244,113 +260,75 @@ def _trusted_semantic_key(provenance: dict[str, Any]) -> str | None:
     return None
 
 
-def _job_reuse_info(
+def _cursor_job_metadata(
     conn: sqlite3.Connection,
     run_id: str,
     job_ids: set[str],
     *,
     as_of_seq: int,
-    caller_branch_id: str | None = None,
-    caller_isolated: bool = False,
 ) -> dict[str, dict[str, Any]]:
-    """Batch-load producer capability and conservative whole-job reuse eligibility for `job_ids`."""
+    """Batch-load producer capability and cursor-exact job status strictly at `event_id <= as_of_seq`."""
     if not job_ids:
         return {}
-    from ..capabilities import registry as cap_registry
-    from . import v6_jobs
-
     ordered = sorted(job_ids)
     marks = ",".join("?" for _ in ordered)
     jobs_meta: dict[str, dict[str, Any]] = {}
     for jrow in conn.execute(
-        f"SELECT job_id, capability_id, capability_version, status FROM jobs WHERE run_id=? AND job_id IN ({marks})",
+        f"SELECT job_id, capability_id, capability_version FROM jobs WHERE run_id=? AND job_id IN ({marks})",
         (run_id, *ordered),
     ).fetchall():
-        cap = f"{jrow['capability_id']}@{jrow['capability_version']}"
         jobs_meta[jrow["job_id"]] = {
-            "producer_capability": cap,
-            "job_status": jrow["status"],
-            "whole_job_reusable": False,
+            "producer_capability": f"{jrow['capability_id']}@{jrow['capability_version']}",
+            "job_status": None,
         }
-
-    # Check physical node metadata and reuse opt-outs / independent_repeat strictly <= as_of_seq.
-    has_nodes = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v6_nodes'").fetchone())
-    has_attempts = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v6_job_attempts'").fetchone())
-    nodes_by_job: dict[str, list[dict[str, Any]]] = {}
-    if has_nodes:
-        if has_attempts:
-            sql = (
-                f"SELECT n.node_id, n.branch_id, n.job_id, n.status, n.spec_json, a.identity_json "
-                f"FROM v6_nodes n LEFT JOIN v6_job_attempts a ON a.run_id=n.run_id AND a.node_id=n.node_id "
-                f"WHERE n.run_id=? AND n.job_id IN ({marks})"
-            )
-        else:
-            sql = (
-                f"SELECT node_id, branch_id, job_id, status, spec_json, NULL AS identity_json "
-                f"FROM v6_nodes WHERE run_id=? AND job_id IN ({marks})"
-            )
-        for nrow in conn.execute(sql, (run_id, *ordered)).fetchall():
-            nodes_by_job.setdefault(nrow["job_id"], []).append(dict(nrow))
-
-    settled_node_ids: set[str] = set()
-    all_nids = [n["node_id"] for nlist in nodes_by_job.values() for n in nlist]
-    if all_nids:
-        nmarks = ",".join("?" for _ in all_nids)
-        for erow in conn.execute(
-            f"""SELECT subject_id, new_state FROM events
-                WHERE run_id=? AND kind='v6.node.settled' AND event_id<=?
-                  AND subject_id IN ({nmarks})""",
-            (run_id, int(as_of_seq), *all_nids),
-        ).fetchall():
-            if erow["new_state"] in ("SUCCEEDED", "REUSED"):
-                settled_node_ids.add(erow["subject_id"])
-
-    disable_cache: dict[str, bool] = {}
-    for jid, meta in jobs_meta.items():
-        if meta["job_status"] != "SUCCEEDED":
+    if not jobs_meta:
+        return {}
+    # Cursor-exact job status replay (mirrors object_envelope.load_run_fact_pack, never reads post-cursor jobs.status).
+    for erow in conn.execute(
+        f"""SELECT subject_id, kind, new_state
+            FROM events
+            WHERE run_id=? AND subject_kind='job' AND event_id<=?
+              AND subject_id IN ({marks})
+            ORDER BY event_id ASC""",
+        (run_id, int(as_of_seq), *ordered),
+    ).fetchall():
+        meta = jobs_meta.get(erow["subject_id"])
+        if meta is None:
             continue
-        nlist = nodes_by_job.get(jid) or []
-        if not nlist:
-            continue
-        cap = meta["producer_capability"]
-        if cap not in disable_cache:
-            try:
-                method = cap_registry.candidate(conn, cap)
-                disable_cache[cap] = bool(
-                    method and capability_contract.manifest_disable_cross_node_reuse(method["manifest"])
-                )
-            except Exception:
-                disable_cache[cap] = True
-        if disable_cache[cap]:
-            continue
-        eligible_node = False
-        for nrow in nlist:
-            if nrow["node_id"] not in settled_node_ids:
-                continue
-            try:
-                spec = json.loads(nrow["spec_json"] or "{}")
-            except Exception:
-                continue
-            if spec.get("independent_repeat"):
-                continue
-            raw_ident = nrow.get("identity_json")
-            if raw_ident:
-                try:
-                    ident = json.loads(raw_ident)
-                except Exception:
-                    continue
-                if isinstance(ident, dict):
-                    if "independent_node" in ident:
-                        continue
-                    if "private_branch" in ident and ident["private_branch"] != caller_branch_id:
-                        continue
-            if caller_isolated and nrow.get("branch_id") != caller_branch_id:
-                continue
-            eligible_node = True
-            break
-        if eligible_node and v6_jobs._completed_job_reusable(conn, jid):
-            meta["whole_job_reusable"] = True
+        if meta["job_status"] is None:
+            meta["job_status"] = "CREATED"
+        if erow["kind"] == "job.transition" and erow["new_state"]:
+            meta["job_status"] = str(erow["new_state"])
     return jobs_meta
+
+
+def _authoritative_reusable_refs(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    scope: str,
+    authorized_refs: set[str],
+    as_of_seq: int,
+) -> set[str]:
+    """Single-predicate whole-job reuse lookup delegating exclusively to `v6_jobs.reusable_public_job_outputs`."""
+    if not authorized_refs:
+        return set()
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v6_job_attempts'").fetchone():
+        return set()
+    from . import v6_jobs
+    rows = v6_jobs.reusable_public_job_outputs(
+        conn,
+        run_id,
+        scope=scope,
+        authorized_refs=authorized_refs,
+        through_cursor=as_of_seq,
+        limit=max(len(authorized_refs), 1),
+    )
+    return {
+        item["result_ref"]
+        for item in rows
+        if isinstance(item, dict) and isinstance(item.get("result_ref"), str) and item.get("reusable_across_seats") is True
+    }
 
 
 def query_authorized_objects(
@@ -374,15 +352,16 @@ def query_authorized_objects(
     else:
         as_of_seq = task_cursor
 
-    offset = 0
+    after_key: tuple[int, str] | None = None
     if cursor_state is not None:
-        snap_seq, offset = cursor_state
+        snap_seq, last_pub_seq, last_ref = cursor_state
         if task_cursor is None or snap_seq > task_cursor:
             raise SchemaInvalid(
                 "objects.cursor snapshot exceeds this task's frozen event cursor",
                 details={"reason": "invalid_pagination", "field": "objects.cursor"},
             )
         as_of_seq = snap_seq
+        after_key = (last_pub_seq, last_ref)
 
     published_seq = _published_watermarks(conn, run_id, authorized, as_of_seq=as_of_seq)
     published_refs = set(published_seq)
@@ -401,21 +380,9 @@ def query_authorized_objects(
             (run_id, *typed_refs),
         ).fetchall()
         job_ids = {r["job_id"] for r in art_rows if r["job_id"]}
-        caller_branch_id = None
-        caller_isolated = False
-        if scope.startswith("module:"):
-            from . import v62_modules
-            inst = module_instance if module_instance is not None else v62_modules._module(conn, run_id, scope)
-            if inst is not None:
-                caller_branch_id = inst["branch_id"] if "branch_id" in inst.keys() else None
-                try:
-                    grant = json.loads(inst["grant_json"] or "{}")
-                    caller_isolated = grant.get("communication") == "isolated"
-                except Exception:
-                    caller_isolated = True
-        job_info = _job_reuse_info(
-            conn, run_id, job_ids, as_of_seq=as_of_seq,
-            caller_branch_id=caller_branch_id, caller_isolated=caller_isolated,
+        job_meta = _cursor_job_metadata(conn, run_id, job_ids, as_of_seq=as_of_seq)
+        reusable_refs = _authoritative_reusable_refs(
+            conn, run_id, scope=scope, authorized_refs=authorized, as_of_seq=as_of_seq,
         )
 
         req_type = filters.get("object_type")
@@ -437,20 +404,17 @@ def query_authorized_objects(
             if req_skey is not None and skey != req_skey:
                 continue
             jid = arow["job_id"]
-            jmeta = job_info.get(jid) if jid else None
+            jmeta = job_meta.get(jid) if jid else None
             prod_cap = jmeta["producer_capability"] if jmeta else None
             if req_cap is not None and prod_cap != req_cap:
                 continue
-            source_summary: dict[str, Any] = {
-                "origin": arow["origin"],
-                "whole_job_reusable": bool(
-                    arow["origin"] == "JOB_OUTPUT" and jmeta and jmeta.get("whole_job_reusable")
-                ),
-            }
+            source_summary: dict[str, Any] = {"origin": arow["origin"]}
             if prod_cap is not None:
                 source_summary["producer_capability"] = prod_cap
-            if jmeta and jmeta.get("job_status"):
+            if jmeta and jmeta.get("job_status") is not None:
                 source_summary["job_status"] = jmeta["job_status"]
+            if ref in reusable_refs:
+                source_summary["whole_job_reusable"] = True
             if isinstance(prov.get("role"), str) and prov["role"].strip():
                 source_summary["role"] = prov["role"].strip()
             entry: dict[str, Any] = {
@@ -468,13 +432,29 @@ def query_authorized_objects(
                 entry["semantic_key"] = skey
             items.append(entry)
 
-    # Filter first (done above), then deterministic sort, then slice.
+    # Filter first (above), then deterministic sort, then keyset continuation slice.
     items.sort(key=lambda item: (-int(item["published_event_id"]), item["artifact_ref"]))
     total = len(items)
-    page_items = items[offset : offset + limit]
+    if after_key is not None:
+        last_seq, last_ref = after_key
+        remaining = [
+            item for item in items
+            if (int(item["published_event_id"]) < last_seq)
+            or (int(item["published_event_id"]) == last_seq and item["artifact_ref"] > last_ref)
+        ]
+    else:
+        remaining = items
+
+    page_items = remaining[:limit]
+    has_more = len(remaining) > len(page_items)
     next_cursor = (
-        _encode_cursor(as_of_seq, offset + len(page_items), filters)
-        if offset + len(page_items) < total
+        _encode_cursor(
+            as_of_seq,
+            int(page_items[-1]["published_event_id"]),
+            page_items[-1]["artifact_ref"],
+            filters,
+        )
+        if has_more and page_items
         else None
     )
     return {
@@ -490,7 +470,8 @@ def query_authorized_objects(
         "note": (
             "Lists only authorized, non-retracted, declared-type objects published at or before "
             "snapshot_event_cursor. Discovery does not read content, expand authority, or imply "
-            "scientific equivalence; pass artifact_ref explicitly to read or bind."
+            "scientific equivalence; whole_job_reusable is emitted only when affirmed by GX's "
+            "single reuse predicate. Pass artifact_ref explicitly to read or bind."
         ),
     }
 
@@ -502,7 +483,7 @@ def check_live_receipt(
     *,
     module_instance: dict[str, Any] | None = None,
 ) -> None:
-    """Re-verify that every artifact_ref in a replayed objects_page remains authorized & non-retracted."""
+    """Re-verify that every artifact_ref in a replayed/redelivered objects_page remains authorized & non-retracted."""
     if not isinstance(answer, dict) or answer.get("context_view") != CONTEXT_VIEW:
         return
     _, _, authorized = _authorized_ref_set(conn, row, module_instance=module_instance)

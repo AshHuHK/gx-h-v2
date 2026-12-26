@@ -431,6 +431,7 @@ class ArtifactService:
         actor: str = "backend",
         origin: str | None = "BACKEND",
         put_by: str | None = None,
+        verify_existing: Callable[[sqlite3.Row], None] | None = None,
     ) -> PublishedArtifact:
         """staging -> hash -> validate -> atomic replace -> register. In that order.
 
@@ -495,6 +496,8 @@ class ArtifactService:
             if existing is not None:
                 if existing["sha256"] != sha256:
                     raise SchemaInvalid(f"{namespace}/{rel_path} already has a different immutable hash")
+                if verify_existing is not None:
+                    verify_existing(existing)
                 if not target.is_file():
                     raise ArtifactNotFound("the previously published file is missing",
                                            details={"artifact_ref": existing["artifact_ref"]})
@@ -802,36 +805,84 @@ class ArtifactService:
         value: Any,
         exclude_display_keys: Sequence[str] = (),
         semantic_key: str | None = None,
+        expected_sha256: str | None = None,
+        media_type: str = "application/json",
         provenance: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> PublishedArtifact:
         """Validate and publish a newly declared GX structured JSON object using exact canonical UTF-8 bytes.
 
-        Rejects duplicate JSON keys and non-finite floats, preserves array ordering and numeric
-        representations, leaves raw external imports and historical artifacts untouched, and binds
-        validated `object_type` + `canonical_json_version` in provenance.
+        Rejects duplicate JSON keys and non-finite floats, verifies caller-supplied `expected_sha256`,
+        strips reserved/unvalidated semantic keys from caller `provenance` before writing validated
+        fields, enforces atomic metadata-conflict checks on same-path reuse inside the single writer
+        transaction, and leaves raw external imports and historical artifacts untouched.
         """
         from ..capabilities import contract as capability_contract
         from .canonical_json import CANONICAL_JSON_VERSION, canonical_json_sha256
 
+        if media_type != "application/json":
+            raise SchemaInvalid(
+                f"publish_canonical_json_object requires media_type='application/json', got {media_type!r}",
+                details={"reason": "invalid_parameter", "field": "media_type"},
+            )
         validated_type = capability_contract.validate_object_type(object_type, where="object_type")
         payload, digest = canonical_json_sha256(
             value,
             exclude_display_keys=exclude_display_keys,
             require_object=True,
         )
-        prov = dict(provenance) if isinstance(provenance, dict) else {}
+        if expected_sha256 is not None:
+            if not isinstance(expected_sha256, str) or expected_sha256 != digest:
+                raise SchemaInvalid(
+                    f"Canonical JSON digest {digest} does not match expected_sha256 {expected_sha256!r}",
+                    details={"reason": "sha256_mismatch", "field": "expected_sha256"},
+                )
+        if provenance is not None and not isinstance(provenance, Mapping):
+            raise SchemaInvalid(
+                "provenance must be a mapping when supplied",
+                details={"reason": "invalid_parameter", "field": "provenance"},
+            )
+        reserved_prov_keys = frozenset({
+            "object_type", "canonical_json_version", "canonical_object_key", "entity_key", "semantic_key",
+        })
+        prov = {k: v for k, v in (provenance or {}).items() if k not in reserved_prov_keys}
         prov["object_type"] = validated_type
         prov["canonical_json_version"] = CANONICAL_JSON_VERSION
+        norm_skey: str | None = None
         if semantic_key is not None:
             if not isinstance(semantic_key, str) or not semantic_key.strip():
                 raise SchemaInvalid(
                     "semantic_key must be a nonempty string when supplied",
                     details={"reason": "invalid_parameter", "field": "semantic_key"},
                 )
-            prov["canonical_object_key"] = semantic_key.strip()
-        kwargs.pop("media_type", None)
-        kwargs.pop("expected_sha256", None)
+            norm_skey = semantic_key.strip()
+            prov["canonical_object_key"] = norm_skey
+        target_run_id = kwargs.get("run_id")
+
+        def _verify_canonical_existing(existing: sqlite3.Row) -> None:
+            try:
+                old_prov = json.loads(existing["provenance_json"] or "{}")
+            except Exception:
+                old_prov = {}
+            old_clean = {k: v for k, v in old_prov.items() if k != "evidence_origin"}
+            new_clean = {k: v for k, v in prov.items() if k != "evidence_origin"}
+            if (
+                existing["run_id"] != target_run_id
+                or existing["kind"] != kind
+                or existing["media_type"] != "application/json"
+                or old_prov.get("object_type") != validated_type
+                or old_prov.get("canonical_json_version") != CANONICAL_JSON_VERSION
+                or old_prov.get("canonical_object_key") != norm_skey
+                or old_clean != new_clean
+            ):
+                raise SchemaInvalid(
+                    f"{namespace}/{rel_path} already exists with conflicting canonical object metadata",
+                    details={
+                        "reason": "canonical_object_conflict",
+                        "artifact_ref": existing["artifact_ref"],
+                    },
+                )
+
         return self.publish_bytes(
             namespace=namespace,
             rel_path=rel_path,
@@ -840,6 +891,7 @@ class ArtifactService:
             media_type="application/json",
             expected_sha256=digest,
             provenance=prov,
+            verify_existing=_verify_canonical_existing,
             **kwargs,
         )
 

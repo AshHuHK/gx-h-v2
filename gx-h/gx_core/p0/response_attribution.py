@@ -86,6 +86,7 @@ _REASONS = frozenset({
     "invalid_quote_offsets", "independent_review_required", "unresolved_source_quote",
     "quote_mismatch", "source_tool_not_granted", "source_not_visible",
     "invalid_object_type", "duplicate_json_key", "non_finite_json_number",
+    "sha256_mismatch", "canonical_object_conflict",
 })
 _DECLARED_TOP_FIELDS = frozenset({
     "decision", "mode", "reconsider_when", "module_id", "module_version", "question", "expected_output",
@@ -511,36 +512,80 @@ def callback_report(conn, run_id):
 
 
 def callback_summary(conn, run_id):
-    """Aggregate authoritative GX callback outcomes cleanly apart from MODEL shadow rows and GX_UNLINKED."""
-    rows = callback_report(conn, run_id)
-    by_tool = {}
+    """Aggregate authoritative GX callback outcomes apart from MODEL rows and GX_UNLINKED.
+
+    Authoritative rejection counts (`gx_rejected_total`) are computed strictly from first-observation
+    `source IN ('GX','GX_UNLINKED')` outcome values regardless of whether `diagnostic_json` was written,
+    so missing diagnostics never hide a rejection. `model_rows_total` counts all `source='MODEL'` rows,
+    with `model_paired_gx_call_rows` and `model_unpaired_rows` separated cleanly.
+    """
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_response_tools'").fetchone():
+        return {
+            "gx_attempts": 0, "gx_linked_attempts": 0, "gx_unlinked_attempts": 0,
+            "gx_rejected_total": 0, "gx_rejected_known_reason": 0, "gx_rejected_unknown_reason": 0,
+            "gx_rejected_without_diagnostic": 0, "gx_unobserved": 0, "gx_without_receipt": 0,
+            "gx_accepted_with_model_failed": 0, "model_rows_total": 0,
+            "model_paired_gx_call_rows": 0, "model_unpaired_rows": 0, "by_tool": {},
+            "shadow_note": (
+                "gx_accepted_with_model_failed counts status divergence where authoritative GX outcome is "
+                "ACCEPTED while the same-key MODEL row recorded failed (not per-row proof of active suppression); "
+                "MODEL rows are diagnostic only and never trigger retries."
+            ),
+        }
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(p0_response_tools)")}
+    diagnostic = "t.diagnostic_json" if "diagnostic_json" in columns else "NULL"
+    model_rows = conn.execute(
+        "SELECT thread_id, turn_id, call_id, outcome FROM p0_response_tools WHERE run_id=? AND source='MODEL'",
+        (run_id,),
+    ).fetchall()
+    model_by_key = {(r[0], r[1], r[2]): r[3] for r in model_rows}
+    model_rows_total = len(model_rows)
+
+    by_tool: dict[str, Counter] = {}
     totals = Counter()
-    for row in rows:
-        tool = row["tool"]
+    seen: set[tuple[str, str, str]] = set()
+    paired_keys: set[tuple[str, str, str]] = set()
+
+    for row in conn.execute(
+        f"""SELECT t.thread_id, t.turn_id, t.call_id, t.tool, t.source, t.outcome, {diagnostic}, c.request_sha
+            FROM p0_response_tools t LEFT JOIN p0_root_calls c USING(thread_id, turn_id, call_id)
+            WHERE t.run_id=? AND t.source IN ('GX', 'GX_UNLINKED') ORDER BY t.rowid""",
+        (run_id,),
+    ):
+        thread, turn, call, tool, source, gx_out, raw, request_sha = row
+        key = (thread, turn, call)
+        if key in seen:
+            continue
+        seen.add(key)
+        if source == "GX" and key in model_by_key:
+            paired_keys.add(key)
         bucket = by_tool.setdefault(tool, Counter())
-        attempts = int(row.get("attempts", 0))
-        unlinked = int(row.get("unlinked", 0))
-        linked = max(0, attempts - unlinked)
-        known = int(row.get("known_reason", 0))
-        unknown = int(row.get("unknown_reason", 0))
-        unobserved = int(row.get("unobserved", 0))
-        without_receipt = int(row.get("without_receipt", 0))
-        shadow_suppressed = int(row.get("gx_accepted_with_model_failed", 0))
+        is_unlinked = source == "GX_UNLINKED"
+        is_rejected = gx_out not in ("SUCCESS", "ACCEPTED")
+        info = json.loads(raw) if raw else None
         for dst in (bucket, totals):
-            dst["gx_attempts"] += attempts
-            dst["gx_linked_attempts"] += linked
-            dst["gx_unlinked_attempts"] += unlinked
-            dst["gx_rejected_known_reason"] += known
-            dst["gx_rejected_unknown_reason"] += unknown
-            dst["gx_rejected_total"] += known + unknown
-            dst["gx_unobserved"] += unobserved
-            dst["gx_without_receipt"] += without_receipt
-            dst["gx_accepted_with_model_failed"] += shadow_suppressed
-    model_shadow_rows = 0
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_response_tools'").fetchone():
-        model_shadow_rows = int(conn.execute(
-            "SELECT count(*) FROM p0_response_tools WHERE run_id=? AND source='MODEL'", (run_id,),
-        ).fetchone()[0])
+            dst["gx_attempts"] += 1
+            if is_unlinked:
+                dst["gx_unlinked_attempts"] += 1
+            else:
+                dst["gx_linked_attempts"] += 1
+            if gx_out == "ACCEPTED" and model_by_key.get(key) == "failed":
+                dst["gx_accepted_with_model_failed"] += 1
+            if is_rejected:
+                dst["gx_rejected_total"] += 1
+            if info is None:
+                dst["gx_unobserved"] += 1
+                if is_rejected:
+                    dst["gx_rejected_without_diagnostic"] += 1
+            elif info.get("code") not in ("SUCCESS", "ACCEPTED") or is_rejected:
+                if info.get("reason"):
+                    dst["gx_rejected_known_reason"] += 1
+                else:
+                    dst["gx_rejected_unknown_reason"] += 1
+                if not request_sha or request_sha != info.get("request_sha"):
+                    dst["gx_without_receipt"] += 1
+
+    model_paired_gx_call_rows = sum(1 for r in model_rows if (r[0], r[1], r[2]) in paired_keys)
     return {
         "gx_attempts": totals["gx_attempts"],
         "gx_linked_attempts": totals["gx_linked_attempts"],
@@ -548,14 +593,18 @@ def callback_summary(conn, run_id):
         "gx_rejected_total": totals["gx_rejected_total"],
         "gx_rejected_known_reason": totals["gx_rejected_known_reason"],
         "gx_rejected_unknown_reason": totals["gx_rejected_unknown_reason"],
+        "gx_rejected_without_diagnostic": totals["gx_rejected_without_diagnostic"],
         "gx_unobserved": totals["gx_unobserved"],
         "gx_without_receipt": totals["gx_without_receipt"],
         "gx_accepted_with_model_failed": totals["gx_accepted_with_model_failed"],
-        "model_shadow_rows": model_shadow_rows,
+        "model_rows_total": model_rows_total,
+        "model_paired_gx_call_rows": model_paired_gx_call_rows,
+        "model_unpaired_rows": model_rows_total - model_paired_gx_call_rows,
         "by_tool": {tool: dict(counts) for tool, counts in sorted(by_tool.items())},
         "shadow_note": (
-            "gx_accepted_with_model_failed counts authoritative GX ACCEPTED calls whose MODEL shadow row "
-            "was intentionally suppressed (e.g., FINAL_TOOLS); MODEL shadow rows are diagnostic only and never failures."
+            "gx_accepted_with_model_failed counts status divergence where authoritative GX outcome is "
+            "ACCEPTED while the same-key MODEL row recorded failed (not per-row proof of active suppression); "
+            "MODEL rows are diagnostic only and never trigger retries."
         ),
     }
 

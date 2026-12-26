@@ -2726,9 +2726,10 @@ class Roots:
             saved = self.conn.execute("SELECT result_json FROM p0_root_calls WHERE thread_id=? "
                                       "AND turn_id=? AND call_id=?", (thread,turn,call_id)).fetchone()
             if saved:
-                from . import project_drafts
+                from . import object_discovery, project_drafts
                 res = json.loads(saved[0])
                 project_drafts.check_live_receipt(self.conn, self.run_id, None, res, call_key=(thread, turn, call_id))
+                object_discovery.check_live_receipt(self.conn, row, res)
                 receipts.append({"call_id":call_id, "result":res})
         target = "start" if terminal else "steer"
         # Older lease handoffs stored bare failed call IDs. Retain their original
@@ -3590,28 +3591,30 @@ class Roots:
                 packet = v6_native.brief(row) if lead else {}
                 module = v62_native.module_scope(packet)
                 if receipt:
+                    cached = json.loads(receipt["result_json"])
+                    from . import object_discovery, project_drafts, python_transform
                     if module:
                         instance = v62_native.authorize_read(self.conn, row, packet, tool, turn, args.get("ref"))
+                        if tool == "gx_task_context" and isinstance(cached, dict) and cached.get("context_view") == object_discovery.CONTEXT_VIEW:
+                            object_discovery.check_live_receipt(self.conn, row, cached, module_instance=instance)
+                            return cached
                         if tool in ("gx_task_context","gx_send_research_hint"):
                             from . import research_topics
                             return research_topics.check_receipt(
                                 self.conn,
                                 instance,
                                 tool,
-                                json.loads(receipt["result_json"]),
+                                cached,
                                 thread_id=tid,
                                 turn_id=turn,
                                 call_id=call_id,
                             )
                     if tool == "gx_read_artifact":
                         self._artifact_access(row, args["ref"])
-                    cached = json.loads(receipt["result_json"])
-                    from . import object_discovery, project_drafts, python_transform, v62_modules
                     project_drafts.check_live_receipt(self.conn, self.run_id, tool, cached, artifact_ref=args.get("ref") if tool == "gx_read_artifact" else None)
                     python_transform.check_live_receipt(self.conn, self.run_id, tool, cached, recipient=tid)
                     if tool == "gx_task_context":
-                        inst = v62_modules._module(self.conn, self.run_id, packet["scope"]) if module else None
-                        object_discovery.check_live_receipt(self.conn, row, cached, module_instance=inst)
+                        object_discovery.check_live_receipt(self.conn, row, cached)
                     return cached
                 self.heartbeats.observed(tid, turn)
                 from . import research_handoff

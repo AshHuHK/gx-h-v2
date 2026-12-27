@@ -894,8 +894,17 @@ def require_current(conn, job_id):
 
 
 def acquires_material(conn, job_id):
-    return conn.execute("""SELECT 1 FROM p0_execution_manifests m,json_each(m.admission_json,'$.output_declarations') d
-        WHERE m.job_id=? AND json_type(d.value,'$.acquired_material')='object' LIMIT 1""", (job_id,)).fetchone() is not None
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_execution_manifests'").fetchone():
+        return False
+    return conn.execute("""SELECT 1 FROM p0_execution_manifests m,
+        json_each(
+            CASE WHEN json_valid(m.admission_json) AND json_type(m.admission_json,'$.output_declarations')='array'
+                 THEN m.admission_json ELSE '{"output_declarations":[]}' END,
+            '$.output_declarations'
+        ) d
+        WHERE m.job_id=? AND d.type='object'
+          AND json_type(CASE WHEN d.type='object' THEN d.value ELSE '{}' END,'$.acquired_material')='object'
+        LIMIT 1""", (job_id,)).fetchone() is not None
 
 
 def prepare_launch(conn, job_id):

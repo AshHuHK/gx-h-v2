@@ -280,8 +280,8 @@ def _historical_facts(conn, run, ref, through):
     scopes = conn.execute("""SELECT DISTINCT json_extract(payload_json,'$.scope') FROM events
         WHERE run_id=? AND kind='v6.observation.added' AND event_id<=?
           AND json_extract(payload_json,'$.artifact_ref')=? AND json_type(payload_json,'$.acquisition')='object'
-        UNION SELECT json_extract(m.admission_json,'$.owner.branch_id') FROM artifacts a
-              JOIN p0_execution_manifests m USING(job_id) WHERE a.artifact_ref=?""", (run, through, ref, ref))
+        UNION SELECT CASE WHEN json_valid(m.admission_json) THEN json_extract(m.admission_json,'$.owner.branch_id') END
+              FROM artifacts a JOIN p0_execution_manifests m USING(job_id) WHERE a.artifact_ref=?""", (run, through, ref, ref))
     for scope in {row[0] or "run" for row in scopes} or {"run"}:
         yield v62_outputs.classify(conn, run, ref, scope=scope, through_event=through)
 
@@ -348,13 +348,23 @@ def _known_before(conn, reg, through):
     # New-policy lineage follows only the original inputs bound to this named output.
     # In particular, shared worker configuration is not a shared scientific material.
     job_edges = ("""
-        SELECT json_extract(i.value,'$.sha256'), json_extract(o.value,'$.artifact_ref')
-        FROM p0_execution_manifests m, json_each(m.completion_json,'$.outputs') o,
-             json_each(o.value,'$.source_inputs') i
+        SELECT CASE WHEN i.type='object' THEN json_extract(i.value,'$.sha256') END,
+               CASE WHEN o.type='object' THEN json_extract(o.value,'$.artifact_ref') END
+        FROM p0_execution_manifests m,
+             json_each(
+                 CASE WHEN json_valid(m.completion_json) AND json_type(m.completion_json,'$.outputs')='array'
+                      THEN m.completion_json ELSE '{"outputs":[]}' END, '$.outputs') o,
+             json_each(
+                 CASE WHEN o.type='object' AND json_type(o.value,'$.source_inputs')='array'
+                      THEN o.value ELSE '{"source_inputs":[]}' END, '$.source_inputs') i
+        WHERE o.type='object' AND i.type='object'
     """ if reg.get("policy") else """
-        SELECT json_extract(d.value,'$.sha256'), a.artifact_ref
-        FROM p0_execution_manifests m JOIN artifacts a USING(job_id), json_each(m.admission_json,'$.inputs') d
-        WHERE a.origin='JOB_OUTPUT' AND a.published=1 AND a.kind NOT IN ('job_stdout','job_stderr')
+        SELECT CASE WHEN d.type='object' THEN json_extract(d.value,'$.sha256') END, a.artifact_ref
+        FROM p0_execution_manifests m JOIN artifacts a USING(job_id),
+             json_each(
+                 CASE WHEN json_valid(m.admission_json) AND json_type(m.admission_json,'$.inputs')='array'
+                      THEN m.admission_json ELSE '{"inputs":[]}' END, '$.inputs') d
+        WHERE d.type='object' AND a.origin='JOB_OUTPUT' AND a.published=1 AND a.kind NOT IN ('job_stdout','job_stderr')
     """)
     candidates = conn.execute(f"""
         WITH RECURSIVE edges(input_sha, result_ref) AS (
@@ -442,8 +452,16 @@ def _failure_matches(conn, item, data):
     if item.get("job_id"):
         row = conn.execute("SELECT admission_json FROM p0_execution_manifests WHERE job_id=?",
                            (item["job_id"],)).fetchone()
-        if row and any(pin["sha256"] in data for pin in json.loads(row[0])["inputs"]):
-            return True
+        if row and row[0]:
+            try:
+                adm = json.loads(row[0])
+            except (TypeError, ValueError):
+                adm = {}
+            if isinstance(adm, dict) and any(
+                isinstance(pin, dict) and pin.get("sha256") in data
+                for pin in (adm.get("inputs") or ())
+            ):
+                return True
     row = conn.execute("SELECT spec_json FROM v6_nodes WHERE node_id=?", (item.get("node_id"),)).fetchone()
     if row:
         refs = json.loads(row[0]).get("inputs", [])

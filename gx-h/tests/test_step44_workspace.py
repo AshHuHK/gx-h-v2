@@ -2537,13 +2537,13 @@ PYEOF
                             {"role": "a", "artifact_ref": orig_struct, "sha256": orig_sha},
                             {"role": "b", "artifact_ref": target_ref, "sha256": tref_sha},
                         ],
-                        "output_declarations": [{"name": "aux.json", "source_roles": ["a", "b"], "metric_specs": {"e1": {"unit": "1"}, "e2": {"unit": "1"}}}],
+                        "output_declarations": [{"name": "aux.json", "kind": "file:json_report", "source_roles": ["a", "b"], "metric_specs": {"e1": {"unit": "1"}, "e2": {"unit": "1"}}}],
                     }
                     aux_adm_sha = _ids.sha256_of_obj(aux_adm)
                     aux_comp = {
                         "job_id": aux_job, "admission_sha256": aux_adm_sha, "status": "SUCCEEDED",
                         "outputs": [{
-                            "output_name": "aux.json", "declaration_name": "aux.json",
+                            "output_name": "aux.json", "declaration_name": "aux.json", "kind": "json_report",
                             "artifact_ref": aux_out.artifact_ref, "sha256": aux_out.sha256,
                             "claim_dependencies": {
                                 "e1": {"inputs": [{"role": "a", "artifact_ref": orig_struct, "sha256": orig_sha}], "metrics": ["e1"], "missing_roles": []},
@@ -2587,15 +2587,64 @@ PYEOF
                     ("UNKNOWN", "ORIGIN_UNPROVEN"),
                 )
                 self.assertEqual(eq2.endpoint_support(out_hp2, "controls_passed").status, "ELIGIBLE")
+
+                # Codex #1 R08 P1-01: stock molecular `macrocycle-closure-check@4` report export MUST NOT crash with
+                # sqlite3.OperationalError: malformed JSON when `admission.inputs[0]` is replaced by its bare string ref!
+                from acceptance.v623.test_close_metrics import EndpointClose
+                from gx_core.p0 import report_view, research_report
+                # Supersede stale task opened before st_hp/st_hp2 arrived so the new brief includes all settled jobs.
+                conn.execute("UPDATE tasks SET status='CANCELLED' WHERE run_id=? AND status IN ('READY','CLAIMED','RUNNING')", (rid,))
+                conn.commit()
+                close_actor = study.next_actor("run")
+                page = EndpointClose.read_page(self, study, close_actor, out_orig, 0, "read-mc-r09")
+                close_res = study.call(
+                    close_actor,
+                    "gx_close_run",
+                    {
+                        "conclusion": "Checked macrocycle closure on deposited structure.",
+                        "evidence_refs": [out_orig],
+                        "metric_refs": [f"{out_orig}#{r['key']}" for r in page["endpoint_rows"]],
+                        "unresolved": [],
+                    },
+                    "close-mc-r09",
+                )
+                self.assertEqual(close_res["outcome"], "adopted")
+                study.advance()
+                base_mc = research_report.export(conn, rid, work / "exp_mc_base", {})
+                bv, _ = report_view.cold_read_report(Path(base_mc["result"]))
+                report_view.verify_export(bv, Path(base_mc["result"]), Path(base_mc["report"]))
+
+                mal_db = Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent / "gx_mc_malformed_input.db"
+                mconn = store.open_store(mal_db)
+                try:
+                    conn.backup(mconn)
+                    orig_adm = json.loads(
+                        mconn.execute("SELECT admission_json FROM p0_execution_manifests WHERE job_id=?", (j1["job_id"],)).fetchone()[0]
+                    )
+                    orig_adm["inputs"] = [orig_struct, *(orig_adm.get("inputs") or [])[1:]]
+                    mconn.execute(
+                        "UPDATE p0_execution_manifests SET admission_json=? WHERE job_id=?",
+                        (json.dumps(orig_adm), j1["job_id"]),
+                    )
+                    mconn.commit()
+                    m_tbl = evidence_audit_closeout.build_evidence_table(mconn, rid)
+                    self.assertIsInstance(m_tbl.get("rows"), list)
+                    m_paths = research_report.export(mconn, rid, work / "exp_mc_mal", {})
+                    m_view, _ = report_view.cold_read_report(Path(m_paths["result"]))
+                    report_view.verify_export(m_view, Path(m_paths["result"]), Path(m_paths["report"]))
+                finally:
+                    mconn.close()
             finally:
                 ws.close()
                 conn.close()
 
     def test_09_r08_nested_endpoints_never_mask_sibling_artifact_hash_mismatch(self):
-        """Codex2 R07 P0-01: two-stage calibration where Stage 2 consumes Stage 1 whole-file (all nested
-        endpoints ELIGIBLE -> UPSTREAM_ENDPOINT_AMBIGUOUS) PLUS independent calibration input D; tampering D's
-        original bytes (`ARTIFACT_HASH_MISMATCH`) MUST exclude unbound `total` in BOTH input orders `[readings, D]`
-        and `[D, readings]` while retraction of Stage 1's left source still takes priority (`SOURCE_RETRACTED`)."""
+        """Codex2 R07 P0-01 + Architect/Codex/Codex2 R08 P0-01: 3-stage calibration chain (S1 -> S2 -> S3)
+        consuming whole-file upstream multi-endpoint outputs plus independent calibration inputs D (at S2) and E (at S3):
+        - Intact D: S2 and S3 unbound `total` are ELIGIBLE in BOTH input orders `[readings, D]` and `[D, readings]`.
+        - Tampered D (`ARTIFACT_HASH_MISMATCH`) OR `HOST_PUT` D (`ORIGIN_UNPROVEN`): BOTH S2 AND S3 (`total`,
+          `assess_scientific_row_custody`, `measurement_key`, AND `ENDORSE_QUALITATIVE`) fail closed identically in BOTH orders!
+        - Retracted S1 left source: BOTH S2 AND S3 flip to `INELIGIBLE / SOURCE_RETRACTED` in BOTH orders."""
         from gx_core.domain import ids as _ids
         from gx_core.p0 import v621_policy
 
@@ -2606,21 +2655,24 @@ PYEOF
                 p_l = tmp / "l.json"
                 p_r = tmp / "r.json"
                 p_d = tmp / "d.json"
+                p_e = tmp / "e.json"
                 p_l.write_text('{"v": 1}\n', encoding="utf-8")
                 p_r.write_text('{"v": 2}\n', encoding="utf-8")
                 p_d.write_text('{"v": 2}\n', encoding="utf-8")
+                p_e.write_text('{"v": 8}\n', encoding="utf-8")
                 snap = v6_goal.start(
                     conn,
                     {
                         "project": "proj-r08",
                         "mode": "goal",
-                        "objective": "R08 nested endpoints + sibling hash mismatch",
+                        "objective": "R09 3-stage whole-file custody + sibling hash/origin preservation",
                         "workspace_api": 1,
                         "workspace": {"objective_scope": "run"},
                         "input_files": [
                             {"role": "l", "path": str(p_l)},
                             {"role": "r", "path": str(p_r)},
                             {"role": "calib_d", "path": str(p_d)},
+                            {"role": "calib_e", "path": str(p_e)},
                         ],
                     },
                     run_key="r08-hash-mask",
@@ -2632,10 +2684,19 @@ PYEOF
                 l_ref, l_sha = in_by_role["l"]["artifact_ref"], in_by_role["l"]["sha256"]
                 r_ref, r_sha = in_by_role["r"]["artifact_ref"], in_by_role["r"]["sha256"]
                 d_ref, d_sha = in_by_role["calib_d"]["artifact_ref"], in_by_role["calib_d"]["sha256"]
+                e_ref, e_sha = in_by_role["calib_e"]["artifact_ref"], in_by_role["calib_e"]["sha256"]
                 svc = ArtifactService(conn)
                 with store.transaction(conn):
-                    j1, j2_rd, j2_dr = "job_r08_s1", "job_r08_s2_rd", "job_r08_s2_dr"
-                    for jid in (j1, j2_rd, j2_dr):
+                    d_hp = svc.publish_bytes(
+                        namespace=f"{rid}/d_hp", rel_path="d_hp.json", kind="raw_data",
+                        media_type="application/json", data=b'{"v": 2}\n',
+                        run_id=rid, actor="lead", origin="HOST_PUT",
+                    )
+                    j1 = "job_r09_s1"
+                    j2_rd, j2_dr = "job_r09_s2_rd", "job_r09_s2_dr"
+                    j3_rd, j3_dr = "job_r09_s3_rd", "job_r09_s3_dr"
+                    j2_hp_rd, j3_hp_rd = "job_r09_s2_hp_rd", "job_r09_s3_hp_rd"
+                    for jid in (j1, j2_rd, j2_dr, j3_rd, j3_dr, j2_hp_rd, j3_hp_rd):
                         conn.execute(
                             "INSERT INTO jobs(job_id, run_id, capability_id, capability_version, status, "
                             "idempotency_key, submit_intent_json, input_manifest_ref, created_at) "
@@ -2656,6 +2717,26 @@ PYEOF
                         namespace=f"{rid}/s2_dr", rel_path="s2.json", kind="analysis_output",
                         media_type="application/json", data=b'{"left": -5, "right": 1, "total": -4}\n',
                         run_id=rid, job_id=j2_dr, actor="lead", origin="JOB_OUTPUT",
+                    )
+                    s3_rd_out = svc.publish_bytes(
+                        namespace=f"{rid}/s3_rd", rel_path="s3.json", kind="analysis_output",
+                        media_type="application/json", data=b'{"left": -13, "right": -7, "total": -20}\n',
+                        run_id=rid, job_id=j3_rd, actor="lead", origin="JOB_OUTPUT",
+                    )
+                    s3_dr_out = svc.publish_bytes(
+                        namespace=f"{rid}/s3_dr", rel_path="s3.json", kind="analysis_output",
+                        media_type="application/json", data=b'{"left": -13, "right": -7, "total": -20}\n',
+                        run_id=rid, job_id=j3_dr, actor="lead", origin="JOB_OUTPUT",
+                    )
+                    s2_hp_out = svc.publish_bytes(
+                        namespace=f"{rid}/s2_hp", rel_path="s2.json", kind="analysis_output",
+                        media_type="application/json", data=b'{"left": -5, "right": 1, "total": -4}\n',
+                        run_id=rid, job_id=j2_hp_rd, actor="lead", origin="JOB_OUTPUT",
+                    )
+                    s3_hp_out = svc.publish_bytes(
+                        namespace=f"{rid}/s3_hp", rel_path="s3.json", kind="analysis_output",
+                        media_type="application/json", data=b'{"left": -13, "right": -7, "total": -20}\n',
+                        run_id=rid, job_id=j3_hp_rd, actor="lead", origin="JOB_OUTPUT",
                     )
                     s1_adm = {
                         "job_id": j1, "run_id": rid, "capability": {"id": "custom.calib", "version": "1"},
@@ -2687,28 +2768,27 @@ PYEOF
                     }
                     conn.execute("INSERT INTO p0_execution_manifests VALUES (?,?,?,?,?)",
                                  (j1, json.dumps(s1_adm), s1_adm_sha, json.dumps(s1_comp), _ids.sha256_of_obj(s1_comp)))
-                    pin_r = {"role": "readings", "artifact_ref": s1_out.artifact_ref, "sha256": s1_out.sha256}
-                    pin_d = {"role": "calib_d", "artifact_ref": d_ref, "sha256": d_sha}
-                    for jid, out_art, pair in ((j2_rd, s2_rd_out, [pin_r, pin_d]), (j2_dr, s2_dr_out, [pin_d, pin_r])):
+
+                    def _insert_stage(jid, out_art, fname, pair):
                         roles = [p["role"] for p in pair]
                         adm = {
                             "job_id": jid, "run_id": rid, "capability": {"id": "custom.calib", "version": "1"},
                             "science_contract": {
                                 "claim_dependencies": {
-                                    "s2.json": {
+                                    fname: {
                                         "left": {"required_roles": roles, "metrics": ["left"]},
                                         "right": {"required_roles": roles, "metrics": ["right"]},
                                     }
                                 }
                             },
                             "inputs": pair,
-                            "output_declarations": [{"name": "s2.json", "source_roles": roles, "metric_specs": {"left": {"unit": "1"}, "right": {"unit": "1"}}}],
+                            "output_declarations": [{"name": fname, "source_roles": roles, "metric_specs": {"left": {"unit": "1"}, "right": {"unit": "1"}}}],
                         }
                         adm_sha = _ids.sha256_of_obj(adm)
                         comp = {
                             "job_id": jid, "admission_sha256": adm_sha, "status": "SUCCEEDED",
                             "outputs": [{
-                                "output_name": "s2.json", "declaration_name": "s2.json",
+                                "output_name": fname, "declaration_name": fname,
                                 "artifact_ref": out_art.artifact_ref, "sha256": out_art.sha256,
                                 "claim_dependencies": {
                                     "left": {"inputs": pair, "metrics": ["left"], "missing_roles": []},
@@ -2719,32 +2799,58 @@ PYEOF
                         conn.execute("INSERT INTO p0_execution_manifests VALUES (?,?,?,?,?)",
                                      (jid, json.dumps(adm), adm_sha, json.dumps(comp), _ids.sha256_of_obj(comp)))
 
-                # 1) Intact D: unbound `total` is ELIGIBLE across both orders!
-                eq_ok = v62_sources.EvidenceQuery(conn, rid, v62_sources.head_seq(conn), v621_policy.pinned(conn, rid), "LEAD")
-                eq_ok.index_scientific_rows([
-                    {"measurement_key": "mk_rd_tot", "source_artifact_ref": s2_rd_out.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "total"},
-                    {"measurement_key": "mk_dr_tot", "source_artifact_ref": s2_dr_out.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "total"},
-                ])
-                self.assertEqual(eq_ok.assess(s2_rd_out.artifact_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_rd_tot"}).status, "ELIGIBLE")
-                self.assertEqual(eq_ok.assess(s2_dr_out.artifact_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_dr_tot"}).status, "ELIGIBLE")
+                    pin_s1 = {"role": "readings", "artifact_ref": s1_out.artifact_ref, "sha256": s1_out.sha256}
+                    pin_d = {"role": "calib_d", "artifact_ref": d_ref, "sha256": d_sha}
+                    pin_d_hp = {"role": "calib_d", "artifact_ref": d_hp.artifact_ref, "sha256": d_hp.sha256}
+                    pin_e = {"role": "calib_e", "artifact_ref": e_ref, "sha256": e_sha}
+                    _insert_stage(j2_rd, s2_rd_out, "s2.json", [pin_s1, pin_d])
+                    _insert_stage(j2_dr, s2_dr_out, "s2.json", [pin_d, pin_s1])
+                    _insert_stage(j3_rd, s3_rd_out, "s3.json", [{"role": "readings", "artifact_ref": s2_rd_out.artifact_ref, "sha256": s2_rd_out.sha256}, pin_e])
+                    _insert_stage(j3_dr, s3_dr_out, "s3.json", [pin_e, {"role": "readings", "artifact_ref": s2_dr_out.artifact_ref, "sha256": s2_dr_out.sha256}])
+                    _insert_stage(j2_hp_rd, s2_hp_out, "s2.json", [pin_s1, pin_d_hp])
+                    _insert_stage(j3_hp_rd, s3_hp_out, "s3.json", [{"role": "readings", "artifact_ref": s2_hp_out.artifact_ref, "sha256": s2_hp_out.sha256}, pin_e])
 
-                # 2) Tamper D's original bytes on disk (`ARTIFACT_HASH_MISMATCH`) while Stage 1 endpoints stay ELIGIBLE!
+                all_rows = [
+                    {"measurement_key": "mk_s2_rd", "source_artifact_ref": s2_rd_out.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "total"},
+                    {"measurement_key": "mk_s2_dr", "source_artifact_ref": s2_dr_out.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "total"},
+                    {"measurement_key": "mk_s3_rd", "source_artifact_ref": s3_rd_out.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "total"},
+                    {"measurement_key": "mk_s3_dr", "source_artifact_ref": s3_dr_out.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "total"},
+                    {"measurement_key": "mk_s2_hp", "source_artifact_ref": s2_hp_out.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "total"},
+                    {"measurement_key": "mk_s3_hp", "source_artifact_ref": s3_hp_out.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "total"},
+                ]
+                # 1) Intact D: S2 & S3 unbound `total` ELIGIBLE in both orders; HOST_PUT D -> UNKNOWN/ORIGIN_UNPROVEN at BOTH S2 & S3!
+                eq_ok = v62_sources.EvidenceQuery(conn, rid, v62_sources.head_seq(conn), v621_policy.pinned(conn, rid), "LEAD")
+                eq_ok.index_scientific_rows(all_rows)
+                for ref_x, mk_x in (
+                    (s2_rd_out.artifact_ref, "mk_s2_rd"), (s2_dr_out.artifact_ref, "mk_s2_dr"),
+                    (s3_rd_out.artifact_ref, "mk_s3_rd"), (s3_dr_out.artifact_ref, "mk_s3_dr"),
+                ):
+                    self.assertEqual(eq_ok.assess(ref_x, "REPORT_FORMAL_METRIC", measurement={"measurement_key": mk_x}).status, "ELIGIBLE")
+                for ref_x, mk_x in ((s2_hp_out.artifact_ref, "mk_s2_hp"), (s3_hp_out.artifact_ref, "mk_s3_hp")):
+                    r_mk = eq_ok.assess(ref_x, "REPORT_FORMAL_METRIC", measurement={"measurement_key": mk_x})
+                    r_end = eq_ok.assess(ref_x, "ENDORSE_QUALITATIVE")
+                    self.assertEqual((r_mk.status, r_mk.reason_code), ("UNKNOWN", "ORIGIN_UNPROVEN"))
+                    self.assertEqual((r_end.status, r_end.reason_code), ("UNKNOWN", "ORIGIN_UNPROVEN"))
+
+                # 2) Tamper D's original bytes (`ARTIFACT_HASH_MISMATCH`): BOTH S2 AND S3 fail closed in BOTH orders!
                 d_row = conn.execute("SELECT namespace, rel_path FROM artifacts WHERE artifact_ref=?", (d_ref,)).fetchone()
                 d_file = svc.resolve_path(d_row["namespace"], d_row["rel_path"])
                 d_file.chmod(0o644)
                 d_file.write_bytes(b'{"v": 5}\n')
                 eq_bad = v62_sources.EvidenceQuery(conn, rid, v62_sources.head_seq(conn), v621_policy.pinned(conn, rid), "LEAD")
-                eq_bad.index_scientific_rows([
-                    {"measurement_key": "mk_rd_tot", "source_artifact_ref": s2_rd_out.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "total"},
-                    {"measurement_key": "mk_dr_tot", "source_artifact_ref": s2_dr_out.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "total"},
-                ])
-                for ref_x, mk_x in ((s2_rd_out.artifact_ref, "mk_rd_tot"), (s2_dr_out.artifact_ref, "mk_dr_tot")):
+                eq_bad.index_scientific_rows(all_rows)
+                for ref_x, mk_x in (
+                    (s2_rd_out.artifact_ref, "mk_s2_rd"), (s2_dr_out.artifact_ref, "mk_s2_dr"),
+                    (s3_rd_out.artifact_ref, "mk_s3_rd"), (s3_dr_out.artifact_ref, "mk_s3_dr"),
+                ):
                     r_mk = eq_bad.assess(ref_x, "REPORT_FORMAL_METRIC", measurement={"measurement_key": mk_x})
                     r_row = eq_bad.assess_scientific_row_custody(ref_x, {"dimension": "total"})
-                    self.assertEqual((r_mk.status, r_mk.reason_code), ("UNKNOWN", "ARTIFACT_HASH_MISMATCH"))
-                    self.assertEqual((r_row.status, r_row.reason_code), ("UNKNOWN", "ARTIFACT_HASH_MISMATCH"))
+                    r_end = eq_bad.assess(ref_x, "ENDORSE_QUALITATIVE")
+                    self.assertEqual((r_mk.status, r_mk.reason_code), ("UNKNOWN", "ARTIFACT_HASH_MISMATCH"), mk_x)
+                    self.assertEqual((r_row.status, r_row.reason_code), ("UNKNOWN", "ARTIFACT_HASH_MISMATCH"), mk_x)
+                    self.assertEqual((r_end.status, r_end.reason_code), ("UNKNOWN", "ARTIFACT_HASH_MISMATCH"), mk_x)
 
-                # 3) Retract Stage 1's left source: SOURCE_RETRACTED takes priority over ARTIFACT_HASH_MISMATCH!
+                # 3) Retract S1 left source: SOURCE_RETRACTED takes priority at BOTH S2 AND S3 in BOTH orders!
                 l_bytes = svc.read_bytes(l_ref)
                 with store.transaction(conn):
                     sid_l = v62_sources.persist_index(
@@ -2753,13 +2859,15 @@ PYEOF
                     )
                     store.transition(conn, machine="source", subject_id=sid_l, to_state="RETRACTED", actor="audit")
                 eq_ret = v62_sources.EvidenceQuery(conn, rid, v62_sources.head_seq(conn), v621_policy.pinned(conn, rid), "LEAD")
-                eq_ret.index_scientific_rows([
-                    {"measurement_key": "mk_rd_tot", "source_artifact_ref": s2_rd_out.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "total"},
-                    {"measurement_key": "mk_dr_tot", "source_artifact_ref": s2_dr_out.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "total"},
-                ])
-                for ref_x, mk_x in ((s2_rd_out.artifact_ref, "mk_rd_tot"), (s2_dr_out.artifact_ref, "mk_dr_tot")):
+                eq_ret.index_scientific_rows(all_rows)
+                for ref_x, mk_x in (
+                    (s2_rd_out.artifact_ref, "mk_s2_rd"), (s2_dr_out.artifact_ref, "mk_s2_dr"),
+                    (s3_rd_out.artifact_ref, "mk_s3_rd"), (s3_dr_out.artifact_ref, "mk_s3_dr"),
+                ):
                     r_mk = eq_ret.assess(ref_x, "REPORT_FORMAL_METRIC", measurement={"measurement_key": mk_x})
-                    self.assertEqual((r_mk.status, r_mk.reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"))
+                    r_end = eq_ret.assess(ref_x, "ENDORSE_QUALITATIVE")
+                    self.assertEqual((r_mk.status, r_mk.reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"), mk_x)
+                    self.assertEqual((r_end.status, r_end.reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"), mk_x)
             finally:
                 conn.close()
 

@@ -198,9 +198,10 @@ def _read_admission(conn, job_id):
     if not row or not row[0]:
         return {}
     try:
-        return json.loads(row[0])
+        parsed = json.loads(row[0])
     except (TypeError, ValueError):
         return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def _read_admission_inputs(conn, job_id):

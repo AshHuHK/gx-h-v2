@@ -122,9 +122,13 @@ def comparison_keys(conn, metrics, comparisons):
                 continue
             job = (metric["job_id"], metric["admission_sha256"])
             if job not in parameters:
-                saved = conn.execute("""SELECT json_extract(admission_json,'$.parameters')
+                saved = conn.execute("""SELECT CASE WHEN json_valid(admission_json) THEN json_extract(admission_json,'$.parameters') END
                     FROM p0_execution_manifests WHERE job_id=? AND admission_sha256=?""", job).fetchone()
-                parameters[job] = json.loads(saved[0]) if saved and saved[0] is not None else None
+                try:
+                    parsed_p = json.loads(saved[0]) if saved and saved[0] is not None else None
+                except (TypeError, ValueError):
+                    parsed_p = None
+                parameters[job] = parsed_p if isinstance(parsed_p, dict) else None
             actual = parameters[job]
             expected = spec["parameters"]
             if actual is None:

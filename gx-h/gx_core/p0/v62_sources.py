@@ -1105,12 +1105,18 @@ class EvidenceQuery:
         }
         endpoint_outcomes = []
         for ep, outcome in per_endpoint.items():
-            entry = {"endpoint": ep, "status": outcome.status, "reason_code": outcome.reason_code}
-            if entry not in endpoint_outcomes:
-                endpoint_outcomes.append(entry)
-            for nested in outcome.provenance_basis.get("endpoint_outcomes", ()):
-                if nested not in endpoint_outcomes:
-                    endpoint_outcomes.append(nested)
+            nested_list = list(outcome.provenance_basis.get("endpoint_outcomes") or ())
+            if outcome.status == "UNKNOWN" and outcome.reason_code == "UPSTREAM_ENDPOINT_AMBIGUOUS" and nested_list:
+                for nested in nested_list:
+                    if nested not in endpoint_outcomes:
+                        endpoint_outcomes.append(nested)
+            else:
+                entry = {"endpoint": ep, "status": outcome.status, "reason_code": outcome.reason_code}
+                if entry not in endpoint_outcomes:
+                    endpoint_outcomes.append(entry)
+                for nested in nested_list:
+                    if nested not in endpoint_outcomes:
+                        endpoint_outcomes.append(nested)
         basis = {
             **source.provenance_basis,
             "ambiguous_endpoints": endpoints,
@@ -1188,11 +1194,24 @@ class EvidenceQuery:
             **({"implicit_roles": True} if binding.get("implicit_roles") else {}),
             **({"endpoint_outcomes": nested_endpoint_outcomes} if nested_endpoint_outcomes else {}),
         }
-        for state in ("INELIGIBLE", "UNKNOWN"):
-            if failed := next((p for p in inputs if p["status"] == state), None):
-                return Assessment(state, failed["reason_code"], basis)
+        # 1) Direct INELIGIBLE input takes absolute highest priority (independent of input order).
+        if failed := next((p for p in inputs if p["status"] == "INELIGIBLE"), None):
+            return Assessment("INELIGIBLE", failed["reason_code"], basis)
+        # 2) Any real unresolved UNKNOWN failure (e.g. ARTIFACT_HASH_MISMATCH, ORIGIN_UNPROVEN,
+        #    RECORDED_WORKSTATION_EXEC, DEPENDENCY_PIN_UNPROVEN) MUST take priority over a sibling
+        #    input's resolved UPSTREAM_ENDPOINT_AMBIGUOUS, at every recursion depth and input order!
+        def _is_resolved_ambiguity(pin):
+            return (
+                pin["status"] == "UNKNOWN"
+                and pin["reason_code"] == "UPSTREAM_ENDPOINT_AMBIGUOUS"
+                and bool(pin.get("endpoint_outcomes"))
+            )
+        if failed := next((p for p in inputs if p["status"] == "UNKNOWN" and not _is_resolved_ambiguity(p)), None):
+            return Assessment("UNKNOWN", failed["reason_code"], basis)
         if (not inputs and not binding.get("activity_output")) or basis["missing_roles"]:
             return Assessment("UNKNOWN", "CLAIM_DEPENDENCIES_UNPROVEN", basis)
+        if ambig := next((p for p in inputs if _is_resolved_ambiguity(p)), None):
+            return Assessment("UNKNOWN", ambig["reason_code"], basis)
         return Assessment("ELIGIBLE", "VERIFIED_ORIGIN", basis)
 
     def _metric_bindings(self, ref, metric_id):
@@ -1531,9 +1550,19 @@ class EvidenceQuery:
                 return Assessment("INELIGIBLE", bad["reason_code"], merged_basis)
             if any(o["status"] == "UNKNOWN" and o["reason_code"] == "RECORDED_WORKSTATION_EXEC" for o in ep_outcomes):
                 return Assessment("UNKNOWN", "RECORDED_WORKSTATION_EXEC", merged_basis)
+            if any(o["status"] == "UNKNOWN" and o["reason_code"] != "UPSTREAM_ENDPOINT_AMBIGUOUS" for o in ep_outcomes):
+                bad = next(o for o in ep_outcomes if o["status"] == "UNKNOWN" and o["reason_code"] != "UPSTREAM_ENDPOINT_AMBIGUOUS")
+                return Assessment("UNKNOWN", bad["reason_code"], merged_basis)
             if any(o["status"] == "UNKNOWN" for o in ep_outcomes):
                 bad = next(o for o in ep_outcomes if o["status"] == "UNKNOWN")
                 return Assessment("UNKNOWN", bad["reason_code"], merged_basis)
+            for p in sup.provenance_basis.get("inputs", ()):
+                if p.get("status") == "INELIGIBLE":
+                    return Assessment("INELIGIBLE", p["reason_code"], merged_basis)
+                if p.get("status") == "UNKNOWN" and not (
+                    p.get("reason_code") == "UPSTREAM_ENDPOINT_AMBIGUOUS" and p.get("endpoint_outcomes")
+                ):
+                    return Assessment("UNKNOWN", p["reason_code"], merged_basis)
             return result
         return sup
 

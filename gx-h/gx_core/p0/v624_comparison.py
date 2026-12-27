@@ -76,9 +76,13 @@ def _applicable_metrics(conn, task, binding, inventory):
         if job not in jobs:
             # The named output can project only the specimen role. Other admitted inputs
             # such as a coordinate map are still part of this particular comparison.
-            saved = conn.execute("""SELECT json_extract(admission_json,'$.inputs') FROM p0_execution_manifests
-                WHERE job_id=? AND admission_sha256=?""", job).fetchone()
-            admitted = json.loads(saved[0]) if saved and saved[0] else []
+            saved = conn.execute("""SELECT CASE WHEN json_valid(admission_json) THEN json_extract(admission_json,'$.inputs') END
+                FROM p0_execution_manifests WHERE job_id=? AND admission_sha256=?""", job).fetchone()
+            try:
+                raw_adm = json.loads(saved[0]) if saved and saved[0] else []
+            except (TypeError, ValueError):
+                raw_adm = []
+            admitted = [p for p in raw_adm if isinstance(p, dict)] if isinstance(raw_adm, list) else []
             if targets:
                 jobs[job] = len(admitted) == len(targets) and all(
                     p["artifact_ref"] == ref or p["role"] == binding["material_role"] and p["artifact_ref"] in assigned_refs

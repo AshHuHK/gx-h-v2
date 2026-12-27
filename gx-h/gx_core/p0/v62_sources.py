@@ -1319,23 +1319,10 @@ class EvidenceQuery:
         return None
 
     def _is_non_data_spec_input(self, pin):
-        """True only for non-data specification/criteria inputs published via HOST_PUT (`ORIGIN_UNPROVEN`)."""
-        if pin.get("reason_code") != "ORIGIN_UNPROVEN":
-            return False
-        role = str(pin.get("role") or "").lower()
-        if role in ("evaluation_criteria", "target_spec", "criteria", "target_specification", "method_spec"):
-            return True
-        ref = pin.get("artifact_ref")
-        if ref:
-            row = self.conn.execute(
-                "SELECT origin, kind FROM artifacts WHERE artifact_ref=? LIMIT 1", (ref,),
-            ).fetchone()
-            if row and row[0] == "HOST_PUT" and str(row[1] or "") in (
-                "gx_evaluation_criteria", "evaluation_criteria", "target_spec", "method_specification",
-                "knowledge_specification", "criteria",
-            ):
-                return True
-        return False
+        """Legacy/specification HOST_PUT or historical pre-v6.2.4 inputs (`ORIGIN_UNPROVEN`, `HISTORY_INCOMPLETE`)
+        are distinct from active data-custody failures (`SOURCE_RETRACTED`, `RECORDED_WORKSTATION_EXEC`,
+        `CLAIM_DEPENDENCIES_UNPROVEN`, `DEPENDENCY_PIN_UNPROVEN`, `ARTIFACT_HASH_MISMATCH`, etc.)."""
+        return pin.get("reason_code") in ("ORIGIN_UNPROVEN", "HISTORY_INCOMPLETE")
 
     def _formal_file_custody_gate(
         self,

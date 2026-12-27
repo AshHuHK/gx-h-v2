@@ -2190,7 +2190,9 @@ def _module_grant(conn, node, spec):
                 }
                 if (
                     workspace_objects.workspace_api_version(conn, node["run_id"]) >= 1
-                    and not workspace_objects.is_blind_seat(scope=module["scope"], packet=mod_pkt)
+                    and not workspace_objects.is_blind_seat(
+                        conn=conn, run_id=node["run_id"], scope=module["scope"], packet=mod_pkt,
+                    )
                 ):
                     has_ws_step = (
                         conn.execute(

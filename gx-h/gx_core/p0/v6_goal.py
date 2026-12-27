@@ -170,12 +170,10 @@ def cli_spec(args):
         spec["capabilities"] = args.capability
     if getattr(args, "command", None) == "research" and not spec.get("historical_replay"):
         from .capability_views import DISCOVERY_POLICY
-        from . import pi_method_scope, profiles
+        from . import pi_method_scope
         spec["discovery_policy"] = DISCOVERY_POLICY
         spec["harness_policy"] = harness_policy.VERSION
         spec.setdefault("method_scope_policy", pi_method_scope.POLICY_WORKING_PLAN)
-        if "budget_profile" not in spec and profiles.active_brain_mode() == "oauth":
-            spec["budget_profile"] = "oauth_research"
     return spec
 
 
@@ -196,14 +194,13 @@ def start(conn, spec, *, run_key, current):
         wapi = spec["workspace_api"]
         if type(wapi) is not int or wapi not in (0, 1):
             raise SchemaInvalid("workspace_api must be integer 0 or 1")
-    if (
-        "budget_profile" not in spec
-        and not spec.get("historical_replay")
-        and not spec.get("predecessor")
-    ):
+    if "budget_profile" in spec:
+        effective_budget_profile = spec["budget_profile"]
+    elif not spec.get("historical_replay") and not spec.get("predecessor"):
         from . import profiles
-        if profiles.active_brain_mode() == "oauth":
-            spec = {**spec, "budget_profile": "oauth_research"}
+        effective_budget_profile = "oauth_research" if profiles.active_brain_mode() == "oauth" else "p0"
+    else:
+        effective_budget_profile = "p0"
     if "closing_terms" in spec:
         from . import research_closeout
         if not harness_policy.enabled(spec):
@@ -289,6 +286,8 @@ def start(conn, spec, *, run_key, current):
         v6_prospective.validate_opening(spec, public)
     draft_extra = {"project_drafts": draft_grants} if draft_grants is not None else {}
     inputs = {"p0": True, "mode": "goal", "p0_spec": {**spec, **draft_extra}, "capability_catalog": public, **draft_extra}
+    if effective_budget_profile != "p0" or "budget_profile" in spec:
+        inputs["budget_profile"] = effective_budget_profile
     if harness_policy.enabled(spec):
         inputs["harness_policy"] = spec["harness_policy"]
         if not spec.get("historical_replay"):
@@ -421,7 +420,7 @@ def start(conn, spec, *, run_key, current):
         {
             "objective": spec["objective"],
             "project_ref": spec["project"],
-            "budget_profile": spec.get("budget_profile", "p0"),
+            "budget_profile": effective_budget_profile,
             "inputs": inputs,
             "input_files": files,
             "idempotency_key": workspace.start_key(spec["project"], run_key),
@@ -1415,7 +1414,9 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
     if data["inputs"].get("workspace_api") == 1:
         brief["workspace_api"] = 1
         from . import workspace_objects, workstation
-        if not workspace_objects.is_blind_seat(scope=str(brief.get("scope") or "run"), packet=brief):
+        if not workspace_objects.is_blind_seat(
+            conn=conn, run_id=rid, scope=str(brief.get("scope") or "run"), packet=brief,
+        ):
             ws_objs = workspace_objects.shared_run_objects(conn, rid, include_retracted=False)
             seen_ev = set(brief.get("evidence_refs") or ())
             for obj in ws_objs:

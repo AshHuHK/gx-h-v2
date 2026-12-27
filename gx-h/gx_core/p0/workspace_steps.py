@@ -160,6 +160,8 @@ def _normalize_step_inputs(
     root_dir: Path | None,
     blind: bool,
     blind_refs: Sequence[str],
+    allowed_private_branch: str | None = None,
+    authorized_refs: Sequence[str] = (),
 ) -> tuple[list[str], list[str] | None, list[dict[str, Any]] | None, list[dict[str, Any]]]:
     """Resolve paths/refs and normalize into `(inputs_list, role_order, input_edges, resolutions)`."""
     view = registry.candidate(conn, capability)
@@ -179,13 +181,29 @@ def _normalize_step_inputs(
                 for idx_i, item in enumerate(val):
                     sub_role = f"{role}[{idx_i}]" if len(val) > 1 or role not in ordered_roles else role
                     ref, info = workspace_objects.resolve_ref_or_path(
-                        conn, run_id, str(item), actor=actor, root_dir=root_dir, blind=blind, blind_refs=blind_refs,
+                        conn,
+                        run_id,
+                        str(item),
+                        actor=actor,
+                        root_dir=root_dir,
+                        blind=blind,
+                        blind_refs=blind_refs,
+                        allowed_private_branch=allowed_private_branch,
+                        authorized_refs=authorized_refs,
                     )
                     role_map.append((sub_role, ref))
                     resolutions.append({"role": sub_role, "artifact_ref": ref, **info})
             else:
                 ref, info = workspace_objects.resolve_ref_or_path(
-                    conn, run_id, str(val), actor=actor, root_dir=root_dir, blind=blind, blind_refs=blind_refs,
+                    conn,
+                    run_id,
+                    str(val),
+                    actor=actor,
+                    root_dir=root_dir,
+                    blind=blind,
+                    blind_refs=blind_refs,
+                    allowed_private_branch=allowed_private_branch,
+                    authorized_refs=authorized_refs,
                 )
                 role_map.append((role, ref))
                 resolutions.append({"role": role, "artifact_ref": ref, **info})
@@ -204,7 +222,15 @@ def _normalize_step_inputs(
         refs_list = []
         for idx, item in enumerate(raw_inputs):
             ref, info = workspace_objects.resolve_ref_or_path(
-                conn, run_id, str(item), actor=actor, root_dir=root_dir, blind=blind, blind_refs=blind_refs,
+                conn,
+                run_id,
+                str(item),
+                actor=actor,
+                root_dir=root_dir,
+                blind=blind,
+                blind_refs=blind_refs,
+                allowed_private_branch=allowed_private_branch,
+                authorized_refs=authorized_refs,
             )
             refs_list.append(ref)
             resolutions.append({"index": idx, "artifact_ref": ref, **info})
@@ -636,6 +662,7 @@ def submit_step(
     root_dir: Path | None = None,
     blind: bool = False,
     blind_refs: Sequence[str] = (),
+    authorized_refs: Sequence[str] = (),
     wait: bool = False,
     timeout_s: float = 3600.0,
     poll_interval_s: float = 0.25,
@@ -698,6 +725,7 @@ def submit_step(
         node_id = str(existing["node_id"])
     else:
         resolved_cap = _ensure_capability_granted(conn, run_id, capability)
+        allowed_priv_branch = workspace_objects.private_branch_for_scope(conn, run_id, scope)
         refs_list, role_order, input_edges, resolutions = _normalize_step_inputs(
             conn,
             run_id,
@@ -707,6 +735,8 @@ def submit_step(
             root_dir=root_dir,
             blind=blind,
             blind_refs=blind_refs,
+            allowed_private_branch=allowed_priv_branch,
+            authorized_refs=authorized_refs,
         )
         req_sig = {
             "capability": resolved_cap,

@@ -96,8 +96,9 @@ def _workspace_capacity(conn, run, plan):
     if budgets._funding_state(conn, child["budget_ref"]) != budgets.HELD:
         raise BudgetExceeded("The selected Run needs an open funding hold for a joint increase")
     run_target, current = child["new_limit"], child["current_limit"]
-    spec = store.loads(run, "inputs_json", {}).get("inputs", {}).get("p0_spec", {})
-    ceiling = budgets.profile(spec.get("budget_profile", "p0"))["limits"].get(key, 0)
+    run_inputs = store.loads(run, "inputs_json", {}).get("inputs", {})
+    spec = run_inputs.get("p0_spec", {})
+    ceiling = budgets.profile(run_inputs.get("budget_profile") or spec.get("budget_profile", "p0"))["limits"].get(key, 0)
     if current <= 0 or not current <= run_target <= ceiling:
         raise BudgetExceeded("The requested Run allotment must retain current funding and fit its configured profile")
     new_unallocated = summary["unallocated"][key] + target - plan["current_limit"]

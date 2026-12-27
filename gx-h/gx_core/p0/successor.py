@@ -189,6 +189,8 @@ def _spec(conn, directory, parent, close, mid, text, options):
     parent_wapi = workspace_objects.workspace_api_version(conn, rid)
     if parent_wapi >= 1:
         spec["workspace_api"] = parent_wapi
+    if "budget_profile" not in spec and isinstance(context["inputs"].get("budget_profile"), str):
+        spec["budget_profile"] = context["inputs"]["budget_profile"]
     # New studies inherit the live workspace budget; the parent bootstrap may predate a funded extension.
     from . import capability_views
     if context["inputs"].get("discovery_policy") == capability_views.DISCOVERY_POLICY:

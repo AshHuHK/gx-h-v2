@@ -3975,7 +3975,9 @@ class Roots:
             if workspace_objects.workspace_api_version(self.conn, self.run_id) >= 1:
                 pkt = v6_native.brief(binding) if v6_native.assigned(binding) else {}
                 scope = str(pkt.get("scope") or "run")
-                if not workspace_objects.is_blind_seat(scope=scope, packet=pkt, seat=binding):
+                if not workspace_objects.is_blind_seat(
+                    conn=self.conn, run_id=self.run_id, scope=scope, packet=pkt, seat=binding,
+                ):
                     branch_row = self.conn.execute(
                         """SELECT COALESCE(m.branch_id, CASE WHEN d.scope LIKE 'branch:%' THEN substr(d.scope, 8) END) AS bid
                            FROM v6_decision_tasks d

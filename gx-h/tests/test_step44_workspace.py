@@ -3992,6 +3992,22 @@ PYEOF
                     workspace_objects.import_cross_run_ref(conn, rid2, src_run_id=rid, src_ref=priv_art.artifact_ref, actor="lead")
                 with self.assertRaises(ScopeDenied):
                     workspace_objects.import_cross_run_ref(conn, rid2, src_run_id=rid, src_ref=rcpt_art.artifact_ref, actor="lead")
+                # Same-run resolve_ref_or_path enforces the exact same visibility boundary as shared views!
+                resolved_pub, _ = workspace_objects.resolve_ref_or_path(conn, rid, pub_art.artifact_ref, actor="lead")
+                self.assertEqual(resolved_pub, pub_art.artifact_ref)
+                with self.assertRaises(ScopeDenied):
+                    workspace_objects.resolve_ref_or_path(conn, rid, rcpt_art.artifact_ref, actor="lead")
+                with self.assertRaises(ScopeDenied):
+                    workspace_objects.resolve_ref_or_path(conn, rid, priv_art.artifact_ref, actor="lead")
+                # Own private branch can resolve its own private artifact; foreign branch cannot
+                resolved_own_priv, _ = workspace_objects.resolve_ref_or_path(
+                    conn, rid, priv_art.artifact_ref, actor="lead", allowed_private_branch="branch_secret",
+                )
+                self.assertEqual(resolved_own_priv, priv_art.artifact_ref)
+                with self.assertRaises(ScopeDenied):
+                    workspace_objects.resolve_ref_or_path(
+                        conn, rid, priv_art.artifact_ref, actor="lead", allowed_private_branch="other_branch",
+                    )
                 # Blind seat tools exclude gx_fetch; ordinary seat includes gx_fetch
                 self.assertEqual(
                     workspace_objects.workspace_tools_for_seat(conn, rid, scope="module:m1", packet={"module_id": "investigation", "module": {"communication": "shared"}}),
@@ -4003,6 +4019,30 @@ PYEOF
                 )
                 self.assertEqual(
                     workspace_objects.workspace_tools_for_seat(conn, rid, scope="module:m3", packet={"module_id": "investigation", "module": {"open_key": "recipe-holdout-1"}}),
+                    ("gx_exec", "gx_run_step"),
+                )
+                # Native callback registry: research_closeout.LINK MUST stay bound to v6_native.call!
+                import inspect as _inspect
+                from gx_core.p0 import research_closeout as _rc, seat_routing as _sr, v6_jobs as _v6j
+                self.assertIs(v6_native.callback_for(_rc.LINK), v6_native.call)
+                _inspect.signature(v6_native.callback_for(_rc.LINK)).bind(object(), {})
+                # Persisted seat_category='evidence_audit' with communication='shared' MUST remain blind!
+                with store.transaction(conn):
+                    _sr.persist_scope_seat(conn, rid, "module:m_audit_shared", {
+                        "pool_id": "default", "model_provider": "openai", "model": "gpt-5",
+                        "reasoning_effort": "high", "seat_category": "evidence_audit", "role": "audit",
+                    })
+                self.assertTrue(
+                    workspace_objects.is_blind_seat(
+                        conn=conn, run_id=rid, scope="module:m_audit_shared",
+                        packet={"module_id": "investigation", "module": {"communication": "shared"}},
+                    )
+                )
+                self.assertEqual(
+                    workspace_objects.workspace_tools_for_seat(
+                        conn, rid, scope="module:m_audit_shared",
+                        packet={"module_id": "investigation", "module": {"communication": "shared"}},
+                    ),
                     ("gx_exec", "gx_run_step"),
                 )
 
@@ -4022,16 +4062,22 @@ PYEOF
                         succ_spec = successor._spec(conn, Path(td) / "state", parent_row, {"goal_version": 1, "closed_event": 1, "decision_ref": "gxa_close"}, "m-succ", "Follow up", {})
                     self.assertEqual(succ_spec.get("workspace_api"), 1)
 
-                # --- (4) OAuth brain mode defaults budget_profile to oauth_research without breaking old replay ---
+                # --- (4) OAuth brain mode defaults budget_profile to oauth_research without mutating p0_spec ---
                 with tempfile.TemporaryDirectory() as td_o1, tempfile.TemporaryDirectory() as td_o2:
                     conn_o1 = self._open_db(Path(td_o1))
                     conn_o2 = self._open_db(Path(td_o2))
                     try:
                         with profiles.selection_scope(brain_mode="oauth"):
                             rid_oauth = self._start_workspace_run(conn_o1, run_key="b21-oauth-def", project="proj-oauth-def")
-                            row_o = conn_o1.execute("SELECT inputs_json, budget_json FROM runs WHERE run_id=?", (rid_oauth,)).fetchone()
-                            self.assertEqual(json.loads(row_o["inputs_json"])["inputs"]["p0_spec"].get("budget_profile"), "oauth_research")
+                            row_o = conn_o1.execute("SELECT * FROM runs WHERE run_id=?", (rid_oauth,)).fetchone()
+                            inp_o = json.loads(row_o["inputs_json"])["inputs"]
+                            self.assertEqual(inp_o.get("budget_profile"), "oauth_research")
+                            self.assertNotIn("budget_profile", inp_o["p0_spec"])
                             self.assertGreater(json.loads(row_o["budget_json"])["tokens"], 1_000_000_000)
+                            # Successor inherits effective frozen budget_profile="oauth_research"
+                            with patch.object(research_report, "closing_decision", return_value=fake_close_dec):
+                                succ_o = successor._spec(conn_o1, Path(td_o1) / "state", row_o, {"goal_version": 1, "closed_event": 1, "decision_ref": "gxa_close"}, "m-succ-o", "Follow up", {})
+                            self.assertEqual(succ_o.get("budget_profile"), "oauth_research")
                             # Explicit p0 still honored
                             spec_exp = {
                                 "project": "proj-oauth-exp", "mode": "goal", "objective": "Explicit p0",
@@ -4040,11 +4086,13 @@ PYEOF
                             snap_exp = v6_goal.start(conn_o2, spec_exp, run_key="b21-oauth-exp", current=None)
                             row_exp = conn_o2.execute("SELECT inputs_json FROM runs WHERE run_id=?", (snap_exp["run_id"],)).fetchone()
                             self.assertEqual(json.loads(row_exp["inputs_json"])["inputs"]["p0_spec"].get("budget_profile"), "p0")
+                            self.assertEqual(json.loads(row_exp["inputs_json"])["inputs"].get("budget_profile"), "p0")
                     finally:
                         conn_o1.close()
                         conn_o2.close()
-                # Replay backward compatibility when saved spec lacked budget_profile
-                self.assertTrue(research._same_goal({"objective": "Q", "project": "p"}, {"objective": "Q", "project": "p", "budget_profile": "oauth_research"}))
+                # Replay: omitted matches omitted; explicit oauth_research against legacy spec lacking budget_profile MUST reject!
+                self.assertTrue(research._same_goal({"objective": "Q", "project": "p"}, {"objective": "Q", "project": "p"}))
+                self.assertFalse(research._same_goal({"objective": "Q", "project": "p"}, {"objective": "Q", "project": "p", "budget_profile": "oauth_research"}))
                 self.assertFalse(research._same_goal({"objective": "Q", "project": "p"}, {"objective": "Q", "project": "p", "budget_profile": "tiny"}))
 
                 # --- (5) Report attribution distinguishes plugin job output vs direct workstation script ---
@@ -4319,8 +4367,23 @@ PYEOF
                 goal_row = conn.execute("SELECT goal_version FROM v6_goals WHERE run_id=?", (rid2,)).fetchone()
                 parent_b = conn.execute("SELECT budget_ref FROM runs WHERE run_id=?", (rid2,)).fetchone()
                 parent_c = conn.execute("SELECT context_ref FROM v6_decision_tasks WHERE task_id=?", (parent_bound["task_id"],)).fetchone()
-                mod_grant = {"tools": ["gx_task_context", "gx_read_artifact", "gx_submit_module_report"], "capabilities": [], "input_refs": []}
-                mod_snap = {"goal": "G", "instructions": "Work", "capabilities": [], "materials": [], "target_claims": [], "method_pins": {}, "asset_pins": {}}
+                inp2_doc = json.loads(conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (rid2,)).fetchone()["inputs_json"])
+                inp2_doc["inputs"]["research_catalog"] = {
+                    "modules": [{"module_id": "investigation", "version": "1", "plugin": "test@1", "declaration_sha256": "a" * 64}],
+                }
+                conn.execute("UPDATE runs SET inputs_json=? WHERE run_id=?", (json.dumps(inp2_doc), rid2))
+                mod_grant = {
+                    "tools": ["gx_task_context", "gx_read_artifact", "gx_submit_module_report"],
+                    "capabilities": [],
+                    "input_refs": [],
+                    "plugin": "test@1",
+                    "declaration_sha256": "a" * 64,
+                }
+                mod_snap = {
+                    "goal": "G", "instructions": "Work", "capabilities": [], "materials": [],
+                    "target_claims": [], "method_pins": {}, "asset_pins": {},
+                    "module_id": "investigation", "module_version": "1",
+                }
                 conn.execute(
                     """INSERT INTO v62_modules(
                            module_instance_id, run_id, scope, branch_id, module_id, module_version,
@@ -4350,6 +4413,78 @@ PYEOF
                 )
                 self.assertIn("[Workspace API v1 — Full Autonomous Workstation]", m_instr)
                 self.assertIn("cwd ALREADY inside work/", m_instr)
+                # (e) Module with persisted seat_category='evidence_audit' and communication='shared' MUST NOT bypass capability grants in v6_jobs._module_grant!
+                from gx_core.p0 import seat_routing as _sr2, v6_jobs as _v6j2
+                conn.execute(
+                    "INSERT OR IGNORE INTO v6_branches(branch_id, run_id, decision_ref, spec_json, status) VALUES(?,?,?,?,?)",
+                    ("b_mod_audit", rid2, b_art.artifact_ref, "{}", "OPEN"),
+                )
+                audit_grant = {
+                    "tools": ["gx_task_context", "gx_read_artifact", "gx_submit_module_report"],
+                    "capabilities": [],
+                    "input_refs": [],
+                    "communication": "shared",
+                    "plugin": "test@1",
+                    "declaration_sha256": "a" * 64,
+                }
+                conn.execute(
+                    """INSERT INTO v62_modules(
+                           module_instance_id, run_id, scope, branch_id, module_id, module_version,
+                           goal_version, round, focus, expected_delivery, status,
+                           parent_task_id, parent_context_ref, open_key, request_sha256,
+                           receipt_json, grant_json, budget_ref, budget_json, snapshot_json, wake_json
+                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ("mod_audit_b21", rid2, "module:mod_audit_b21", "b_mod_audit", "investigation", "1",
+                     int(goal_row["goal_version"]), 1, "audit", "report", "OPEN",
+                     parent_bound["task_id"], parent_c["context_ref"], "ok-audit-b21", "1" * 64,
+                     "{}", json.dumps(audit_grant), parent_b["budget_ref"], "{}", json.dumps(mod_snap), "{}"),
+                )
+                with store.transaction(conn):
+                    _sr2.persist_scope_seat(conn, rid2, "module:mod_audit_b21", {
+                        "pool_id": "default", "model_provider": "openai", "model": "gpt-5",
+                        "reasoning_effort": "high", "seat_category": "evidence_audit", "role": "audit",
+                    })
+                ws_step_art = svc.publish_bytes(
+                    namespace=f"{rid2}/ws", rel_path="step_audit.json", kind="workspace_step",
+                    media_type="application/json", data=b"{}", run_id=rid2, actor="audit", origin="BACKEND",
+                )
+                sample_cap = "synthetic-cap@1"
+                run_caps = json.loads(conn.execute("SELECT capabilities_json FROM v6_goals WHERE run_id=?", (rid2,)).fetchone()["capabilities_json"] or "{}")
+                if not run_caps:
+                    run_caps[sample_cap] = "0" * 64
+                    conn.execute("UPDATE v6_goals SET capabilities_json=? WHERE run_id=?", (json.dumps(run_caps), rid2))
+                else:
+                    sample_cap = next(iter(run_caps))
+                conn.execute(
+                    """INSERT OR IGNORE INTO workspace_steps(run_id, op_id, request_sha, activity_ref, node_id, generation, created_at)
+                       VALUES(?,?,?,?,?,1,'2026-12-27T00:00:00Z')""",
+                    (rid2, "op-audit-bypass-check", "2" * 64, ws_step_art.artifact_ref, "wsn_audit_check"),
+                )
+                conn.execute(
+                    """INSERT OR IGNORE INTO workspace_steps(run_id, op_id, request_sha, activity_ref, node_id, generation, created_at)
+                       VALUES(?,?,?,?,?,1,'2026-12-27T00:00:00Z')""",
+                    (rid2, "op-normal-ws-check", "3" * 64, ws_step_art.artifact_ref, "wsn_normal_check"),
+                )
+                conn.commit()
+                # Ordinary shared module with workspace_steps row IS admitted for active Run capability
+                fake_normal_node = {
+                    "run_id": rid2,
+                    "node_id": "wsn_normal_check",
+                    "branch_id": "b_mod_b21",
+                    "job_id": None,
+                    "branch_spec": json.dumps({"module_instance_id": "mod_b21_1"}),
+                }
+                _v6j2._module_grant(conn, fake_normal_node, {"capability": sample_cap})
+                # Audit seat (seat_category='evidence_audit', communication='shared') MUST be denied!
+                fake_audit_node = {
+                    "run_id": rid2,
+                    "node_id": "wsn_audit_check",
+                    "branch_id": "b_mod_audit",
+                    "job_id": None,
+                    "branch_spec": json.dumps({"module_instance_id": "mod_audit_b21"}),
+                }
+                with self.assertRaises(ScopeDenied):
+                    _v6j2._module_grant(conn, fake_audit_node, {"capability": sample_cap})
             finally:
                 conn.close()
 

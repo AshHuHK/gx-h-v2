@@ -1594,11 +1594,13 @@ class WorkstationSession:
             p = Path(params["path"])
             if not p.is_absolute():
                 p = (self.root_dir / p) if str(p).startswith("work/") else (self.work_dir / p)
+            allowed_pb = workspace_objects.private_branch_for_scope(rpc_conn, self.run_id, self.scope)
             edges = []
             for idx, raw_in in enumerate(params.get("inputs") or ()):
                 src_ref, _ = workspace_objects.resolve_ref_or_path(
                     rpc_conn, self.run_id, str(raw_in), actor=self.actor,
                     root_dir=self.root_dir, blind=self.blind, blind_refs=self.blind_refs,
+                    allowed_private_branch=allowed_pb,
                 )
                 edges.append({"relation": "script_input", "ordinal": idx, "src_run": self.run_id, "src_ref": src_ref})
             art = workspace_objects.seal_file(
@@ -1790,11 +1792,13 @@ class WorkstationSession:
         elapsed_s = round(time.monotonic() - t0, 3)
 
         # Build parent provenance edges from explicitly passed input_refs.
+        allowed_pb = workspace_objects.private_branch_for_scope(self.conn, self.run_id, self.scope)
         edges: list[dict[str, Any]] = []
         for idx, raw_in in enumerate(input_refs or ()):
             src_ref, _ = workspace_objects.resolve_ref_or_path(
                 self.conn, self.run_id, str(raw_in), actor=self.actor,
                 root_dir=self.root_dir, blind=self.blind, blind_refs=self.blind_refs,
+                allowed_private_branch=allowed_pb,
             )
             edges.append({"relation": "exec_input", "ordinal": idx, "src_run": self.run_id, "src_ref": src_ref})
 

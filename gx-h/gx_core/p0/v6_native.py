@@ -837,8 +837,18 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
     if (brief and brief.get("workspace_api") == 1) or (
         conn is not None and run_id is not None and _workspace_api_enabled(conn, run_id)
     ):
-        from . import workstation
-        catalog.extend((workstation.exec_tool_spec(), workstation.fetch_tool_spec(), workstation.run_step_tool_spec()))
+        from . import workspace_objects, workstation
+        ws_names = (
+            workspace_objects.workspace_tools_for_seat(conn, run_id, scope=(brief or {}).get("scope"), packet=brief)
+            if conn is not None and run_id is not None
+            else (("gx_exec", "gx_run_step") if workspace_objects.is_blind_seat(scope=(brief or {}).get("scope"), packet=brief) else ("gx_exec", "gx_run_step", "gx_fetch"))
+        )
+        spec_by_name = {
+            workstation.EXEC_TOOL: workstation.exec_tool_spec,
+            workstation.RUN_STEP_TOOL: workstation.run_step_tool_spec,
+            workstation.FETCH_TOOL: workstation.fetch_tool_spec,
+        }
+        catalog.extend(spec_by_name[name]() for name in ws_names)
     return catalog
 
 
@@ -2711,7 +2721,6 @@ def saved_result(receipt, turn, request_sha):
     return result
 
 
-@registry.native_goal_tool(research_closeout.LINK)
 def execute_workspace_tool(
     roots,
     parent_row,
@@ -2759,8 +2768,11 @@ def execute_workspace_tool(
 
     pkt = brief(parent_row)
     scope = str(pkt.get("scope") or "run")
-    blind = workspace_objects.is_blind_seat(scope=scope, packet=pkt, seat=parent_row)
-    blind_refs = tuple(task_refs(roots.conn, parent_row)) if blind else ()
+    blind = workspace_objects.is_blind_seat(
+        conn=roots.conn, run_id=roots.run_id, scope=scope, packet=pkt, seat=parent_row,
+    )
+    seat_refs = tuple(task_refs(roots.conn, parent_row))
+    blind_refs = seat_refs if blind else ()
     ws = roots.workstation_session(scope=scope, blind=blind, blind_refs=blind_refs, actor=thread)
 
     if tool == workstation.EXEC_TOOL:
@@ -2804,6 +2816,7 @@ def execute_workspace_tool(
             root_dir=ws.root_dir,
             blind=blind,
             blind_refs=blind_refs,
+            authorized_refs=seat_refs,
             wait=bool(effective_args.get("wait", False)),
             timeout_s=float(effective_args.get("timeout_s", 3600.0)),
         )
@@ -2884,6 +2897,7 @@ def execute_workspace_tool(
     return answer
 
 
+@registry.native_goal_tool(research_closeout.LINK)
 @registry.native_goal_tool(v6_recipes.WATCH)
 @registry.native_goal_tool(v6_recipes.SAVE)
 @registry.native_goal_tool(v6_recipes.INSTANTIATE)

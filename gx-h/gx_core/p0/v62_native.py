@@ -704,7 +704,9 @@ def authorize_read(conn, row, packet, tool, turn, ref=None):
         if ref not in v62_modules.visible_refs(conn, instance):
             shared_ok = (
                 wapi >= 1
-                and not workspace_objects.is_blind_seat(scope=instance["scope"], packet=mod_pkt)
+                and not workspace_objects.is_blind_seat(
+                    conn=conn, run_id=row["run_id"], scope=instance["scope"], packet=mod_pkt,
+                )
                 and workspace_objects.is_shareable_scientific_artifact(
                     conn, row["run_id"], ref, allowed_private_branch=instance["branch_id"],
                 ) is not None

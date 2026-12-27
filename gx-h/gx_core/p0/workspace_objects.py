@@ -70,18 +70,34 @@ def workspace_api_version(conn: sqlite3.Connection | None, run_id: str | None) -
     return int(raw) if type(raw) is int and raw > 0 else 0
 
 
+def _seat_category(seat: Any) -> str | None:
+    if isinstance(seat, Mapping):
+        val = seat.get("seat_category")
+        return val if isinstance(val, str) else None
+    if isinstance(seat, sqlite3.Row):
+        return seat["seat_category"] if "seat_category" in seat.keys() else None
+    return None
+
+
 def is_blind_seat(
     *,
+    conn: sqlite3.Connection | None = None,
+    run_id: str | None = None,
     scope: str | None = None,
     packet: dict[str, Any] | None = None,
-    seat: dict[str, Any] | None = None,
+    seat: Any = None,
     blind: bool | None = None,
 ) -> bool:
     """True when this seat requires strict physical blind/audit/holdout isolation."""
     if blind is True:
         return True
-    if isinstance(seat, dict) and seat.get("seat_category") == "evidence_audit":
+    if _seat_category(seat) == "evidence_audit":
         return True
+    if conn is not None and run_id and scope:
+        from . import seat_routing
+        persisted = seat_routing.load_scope_seat(conn, run_id, scope)
+        if _seat_category(persisted) == "evidence_audit":
+            return True
     if isinstance(packet, dict):
         if packet.get("module_id") == "evidence_audit":
             return True
@@ -103,15 +119,30 @@ def workspace_tools_for_seat(
     *,
     scope: str | None = None,
     packet: dict[str, Any] | None = None,
-    seat: dict[str, Any] | None = None,
+    seat: Any = None,
     blind: bool | None = None,
 ) -> tuple[str, ...]:
     """Return canonical Phase 24 workspace tools for a seat under `workspace_api=1`."""
     if workspace_api_version(conn, run_id) < 1:
         return ()
-    if is_blind_seat(scope=scope, packet=packet, seat=seat, blind=blind):
+    if is_blind_seat(conn=conn, run_id=run_id, scope=scope, packet=packet, seat=seat, blind=blind):
         return ("gx_exec", "gx_run_step")
     return ("gx_exec", "gx_run_step", "gx_fetch")
+
+
+def private_branch_for_scope(conn: sqlite3.Connection, run_id: str, scope: str | None) -> str | None:
+    """Return the branch_id whose `pi_private_branch` artifacts belong to `scope`, if any."""
+    if not isinstance(scope, str) or not scope:
+        return None
+    if scope.startswith("branch:"):
+        return scope.split(":", 1)[1].strip() or None
+    if scope.startswith("module:") and _table_exists(conn, "v62_modules"):
+        row = conn.execute(
+            "SELECT branch_id FROM v62_modules WHERE run_id=? AND scope=? LIMIT 1",
+            (run_id, scope),
+        ).fetchone()
+        return str(row["branch_id"]) if row and row["branch_id"] else None
+    return None
 
 
 def project_run_ids(conn: sqlite3.Connection, run_id: str) -> list[str]:
@@ -1031,6 +1062,8 @@ def resolve_ref_or_path(
     root_dir: Path | None = None,
     blind: bool = False,
     blind_refs: Sequence[str] = (),
+    allowed_private_branch: str | None = None,
+    authorized_refs: Sequence[str] = (),
 ) -> tuple[str, dict[str, Any]]:
     """Resolve an artifact ref, projected `objects/` or `runs/` path, or `work/` file into a sealed local `artifact_ref`."""
     from . import v62_sources
@@ -1046,26 +1079,48 @@ def resolve_ref_or_path(
             local_ref = import_cross_run_ref(conn, run_id, left, right, actor=actor, blind=blind)
             return local_ref, {"resolution": "cross_run_ref", "src_run": left, "src_ref": right}
 
-    # 2. Direct local artifact_ref
+    # 2. Direct local artifact_ref — uses the same unified visibility predicate as shared views & gx_read_artifact.
     if raw.startswith("gxa_") and "/" not in raw:
         if blind and raw not in set(blind_refs):
             raise ScopeDenied(
                 f"Artifact {raw} is outside this blind seat's authorized refs",
                 details={"reason": "blind_isolation_violation", "artifact_ref": raw},
             )
-        row = conn.execute(
-            "SELECT artifact_ref, sha256, kind FROM artifacts WHERE run_id=? AND artifact_ref=? AND published=1",
-            (run_id, raw),
-        ).fetchone()
-        if row is None:
-            raise ScopeDenied(
-                f"Artifact {raw} does not exist in run {run_id}",
-                details={"reason": "artifact_not_authorized", "artifact_ref": raw},
-            )
         if v62_sources.instance_retracted(conn, run_id, raw, scope="run"):
             raise ScopeDenied(
                 f"Artifact {raw} is retracted",
                 details={"reason": "source_retracted", "artifact_ref": raw},
+            )
+        if _is_proof_only_receipt_ref(conn, run_id, raw):
+            raise ScopeDenied(
+                f"Artifact {raw} is a proof-only verification receipt",
+                details={"reason": "proof_only_receipt", "artifact_ref": raw},
+            )
+        if blind:
+            row = conn.execute(
+                "SELECT artifact_ref, sha256, kind FROM artifacts WHERE run_id=? AND artifact_ref=? AND published=1",
+                (run_id, raw),
+            ).fetchone()
+        else:
+            row = is_shareable_scientific_artifact(
+                conn,
+                run_id,
+                raw,
+                src_run_id=run_id,
+                allowed_private_branch=allowed_private_branch,
+                include_retracted=False,
+            )
+            if row is None and authorized_refs and raw in set(authorized_refs):
+                cand_row = conn.execute(
+                    "SELECT artifact_ref, sha256, kind FROM artifacts WHERE run_id=? AND artifact_ref=? AND published=1",
+                    (run_id, raw),
+                ).fetchone()
+                if cand_row is not None and str(cand_row["kind"] or "") != "sci_verification_receipt":
+                    row = cand_row
+        if row is None:
+            raise ScopeDenied(
+                f"Artifact {raw} is not authorized in run {run_id}",
+                details={"reason": "artifact_not_authorized", "artifact_ref": raw},
             )
         return raw, {"resolution": "local_ref", "sha256": row["sha256"]}
 
@@ -1090,7 +1145,15 @@ def resolve_ref_or_path(
     if len(parts) >= 2 and parts[0] == "objects" and parts[1].startswith("gxa_"):
         ref = parts[1]
         return resolve_ref_or_path(
-            conn, run_id, ref, actor=actor, root_dir=root_dir, blind=blind, blind_refs=blind_refs,
+            conn,
+            run_id,
+            ref,
+            actor=actor,
+            root_dir=root_dir,
+            blind=blind,
+            blind_refs=blind_refs,
+            allowed_private_branch=allowed_private_branch,
+            authorized_refs=authorized_refs,
         )
 
     # 4. Projected cross-run object: runs/<src_run_id>/objects/<src_ref>/<name>

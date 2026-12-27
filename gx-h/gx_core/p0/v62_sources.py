@@ -839,14 +839,101 @@ class EvidenceQuery:
             self._manifest_cache[ref] = res
             return res
         admission = receipt.get("admission") or {}
-        decl_name = output.get("declaration_name", output.get("output_name"))
-        out_name = output.get("output_name") or ""
-        port = next(
-            (d for d in admission.get("output_declarations", ())
-             if d.get("name") == decl_name
-             or (out_name and d.get("name") and out_name.startswith(f"{d.get('name')}/"))),
-            {},
-        )
+        from . import v62_outputs
+        adm_schema = admission.get("schema")
+        comp_schema = completion.get("schema")
+        is_v2 = adm_schema == "gx.execution-manifest.admission/2" or comp_schema == "gx.execution-manifest.completion/2"
+        is_versioned = is_v2 or adm_schema == "gx.execution-manifest.admission/1" or comp_schema == "gx.execution-manifest.completion/1"
+        if is_v2 or (is_versioned and "output_declarations" in admission):
+            try:
+                binding = v62_outputs._binding(admission, output)
+            except (GxError, KeyError, TypeError):
+                res = {"job_id": job, "status": "unsealed", "reason": "binding_mismatch", "receipt": receipt, "output": None, "port": None}
+                self._manifest_cache[ref] = res
+                return res
+            if (
+                output.get("runner_sha256", output.get("sha256")) != output.get("sha256")
+                or any(output.get(k) != v for k, v in binding.items())
+            ):
+                res = {"job_id": job, "status": "unsealed", "reason": "binding_mismatch", "receipt": receipt, "output": None, "port": None}
+                self._manifest_cache[ref] = res
+                return res
+            port = next(
+                (d for d in admission.get("output_declarations", ()) if d.get("name") == binding["declaration_name"]),
+                {},
+            )
+        else:
+            decl_name = output.get("declaration_name", output.get("output_name"))
+            out_name = output.get("output_name") or ""
+            port = next(
+                (d for d in admission.get("output_declarations", ())
+                 if d.get("name") == decl_name
+                 or (out_name and d.get("name") and out_name.startswith(f"{d.get('name')}/"))),
+                {},
+            )
+        # Re-verify sealed claim_dependencies & endpoint_dependencies against frozen admission
+        # (reusing bind_claim_dependencies + endpoint_dependencies without external IO).
+        sc = admission.get("science_contract")
+        has_sc = "science_contract" in admission
+        has_cd = "claim_dependencies" in output
+        has_ed = "endpoint_dependencies" in output
+        if has_sc or has_ed or (is_v2 and has_cd):
+            if sc is not None and not isinstance(sc, dict):
+                res = {"job_id": job, "status": "unsealed", "reason": "incompatible_sealed_claims", "receipt": receipt, "output": None, "port": None}
+                self._manifest_cache[ref] = res
+                return res
+            cd_map = sc.get("claim_dependencies") if isinstance(sc, dict) else None
+            if cd_map is not None and not isinstance(cd_map, dict):
+                res = {"job_id": job, "status": "unsealed", "reason": "incompatible_sealed_claims", "receipt": receipt, "output": None, "port": None}
+                self._manifest_cache[ref] = res
+                return res
+            decl_key = (
+                port.get("name")
+                if (isinstance(cd_map, dict) and port.get("name") in cd_map)
+                else output.get("output_name")
+            )
+            declarations = cd_map.get(decl_key, {}) if isinstance(cd_map, dict) else {}
+            if not isinstance(declarations, dict):
+                res = {"job_id": job, "status": "unsealed", "reason": "incompatible_sealed_claims", "receipt": receipt, "output": None, "port": None}
+                self._manifest_cache[ref] = res
+                return res
+            try:
+                expected_claims = v62_outputs.bind_claim_dependencies(declarations, admission.get("inputs") or ())
+                expected_ep = (
+                    v62_outputs.endpoint_dependencies(port, admission.get("inputs") or (), expected_claims)
+                    if port else {}
+                )
+            except (GxError, AttributeError, KeyError, TypeError, ValueError):
+                res = {"job_id": job, "status": "unsealed", "reason": "incompatible_sealed_claims", "receipt": receipt, "output": None, "port": None}
+                self._manifest_cache[ref] = res
+                return res
+            pinned_claims = output.get("claim_dependencies", {})
+            claims_ok = True
+            if has_sc:
+                if not all(pinned_claims.get(k) == v for k, v in expected_claims.items()):
+                    claims_ok = False
+                else:
+                    extra_keys = set(pinned_claims) - set(expected_claims)
+                    if extra_keys and (is_versioned or (isinstance(sc, dict) and "claim_dependencies" in sc)):
+                        # Only legacy pre-endpoint_dependencies completions could mix inferred endpoint
+                        # names into claim_dependencies, and every extra key must match expected_ep exactly.
+                        if (
+                            has_ed
+                            or not port
+                            or not (extra_keys <= set(expected_ep))
+                            or not all(pinned_claims[k] == expected_ep[k] for k in extra_keys)
+                        ):
+                            claims_ok = False
+            elif is_v2 and has_cd:
+                if has_ed or not port or pinned_claims != expected_ep:
+                    claims_ok = False
+            ep_ok = True
+            if has_ed and (not port or output.get("endpoint_dependencies") != expected_ep):
+                ep_ok = False
+            if not claims_ok or not ep_ok:
+                res = {"job_id": job, "status": "unsealed", "reason": "incompatible_sealed_claims", "receipt": receipt, "output": None, "port": None}
+                self._manifest_cache[ref] = res
+                return res
         res = {"job_id": job, "status": "ok", "receipt": receipt, "output": output, "port": port}
         self._manifest_cache[ref] = res
         return res
@@ -870,7 +957,9 @@ class EvidenceQuery:
                 # Explicit retrospective projection only from the pinned method and sealed bindings.
                 cap = admission["capability"]
                 contract = compatible_contract(f"{cap['id']}@{cap['version']}")
-            declarations = contract.get("claim_dependencies", {}).get(output["output_name"], {})
+            cd_map = contract.get("claim_dependencies", {})
+            decl_key = port.get("name") if port.get("name") in cd_map else output["output_name"]
+            declarations = cd_map.get(decl_key, {})
             claims = bind_claim_dependencies(declarations, admission["inputs"])
             # Older completions mixed inferred endpoint names into this dictionary.
             # The domain's claim namespace comes from its own frozen declaration.
@@ -881,7 +970,7 @@ class EvidenceQuery:
                 self._incompatible_claim_refs.add(ref)
             elif contract or "science_contract" not in admission:
                 extra = historical_claim_declarations(
-                    admission, contract, output["output_name"], claims.keys(), self._read_sealed_input)
+                    admission, contract, decl_key, claims.keys(), self._read_sealed_input)
                 if extra:
                     claims.update(bind_claim_dependencies(extra, admission["inputs"]))
             # Older workers sealed the output declaration and its actual source
@@ -1382,7 +1471,9 @@ class EvidenceQuery:
             if metric and (delivered.get("metric_ref") == metric_ref or
                            v623_endpoints.row_matches(compact, delivered.get("row"))):
                 return metric
-            if pm["status"] == "unsealed":
+            if pm["status"] == "unsealed" or (
+                pm["status"] != "none" and not metric and delivered.get("metric_ref") == metric_ref
+            ):
                 row_d = delivered.get("row") if isinstance(delivered.get("row"), dict) else {}
                 rkey = str(row_d.get("key") or "")
                 mid = row_d.get("metric") or row_d.get("metric_id") or rkey or metric_ref
@@ -1398,7 +1489,7 @@ class EvidenceQuery:
                     or (rkey and (metric_ref == f"{ref}#{rkey}" or metric_ref.endswith(f"#{rkey}")))
                 ):
                     return stub
-                if unverified_fallback is None:
+                if pm["status"] == "unsealed" and unverified_fallback is None:
                     unverified_fallback = stub
         if pm["status"] == "unsealed" and unverified_fallback is not None:
             return unverified_fallback

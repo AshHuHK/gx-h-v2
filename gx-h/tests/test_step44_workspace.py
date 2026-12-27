@@ -2345,6 +2345,26 @@ PYEOF
                     "rehashed_null_pin_sha": lambda a, co: a["inputs"][0].update(sha256=None),
                     "rehashed_missing_pin_sha": lambda a, co: a["inputs"][0].pop("sha256", None),
                     "rehashed_empty_inputs": lambda a, co: a.update(inputs=[]),
+                    # R12 Architect + Codex #1 + Codex2 convergence: binding, claim_dependencies, unhashable & missing names!
+                    "rehashed_drop_source_input_ref": lambda a, co: co["outputs"][0]["source_inputs"].pop(1),
+                    "rehashed_empty_source_inputs": lambda a, co: co["outputs"][0].update(source_inputs=[]),
+                    "rehashed_missing_source_inputs": lambda a, co: co["outputs"][0].pop("source_inputs", None),
+                    "rehashed_null_source_inputs": lambda a, co: co["outputs"][0].update(source_inputs=None),
+                    "rehashed_empty_decls": lambda a, co: a.update(output_declarations=[]),
+                    "rehashed_drop_decl_ref_role": lambda a, co: a["output_declarations"][0].update(
+                        source_roles=[r for r in a["output_declarations"][0]["source_roles"] if r != "reference"]
+                    ),
+                    "rehashed_claim_drop_ref": lambda a, co: co["outputs"][0]["claim_dependencies"]["left"]["inputs"].pop(),
+                    "rehashed_claim_swap_right": lambda a, co: co["outputs"][0]["claim_dependencies"]["left"].update(
+                        inputs=list(co["outputs"][0]["claim_dependencies"]["right"]["inputs"])
+                    ),
+                    "rehashed_claim_null_inputs": lambda a, co: co["outputs"][0]["claim_dependencies"]["left"].update(inputs=None),
+                    "rehashed_claim_missing_inputs": lambda a, co: co["outputs"][0]["claim_dependencies"]["left"].pop("inputs", None),
+                    "rehashed_unhashable_source_role": lambda a, co: co["outputs"][0]["source_inputs"][0].update(role=["readings"]),
+                    "rehashed_unhashable_claim_sha": lambda a, co: co["outputs"][0]["claim_dependencies"]["left"]["inputs"][0].update(sha256={"k": 1}),
+                    "rehashed_missing_output_name": lambda a, co: co["outputs"][0].pop("output_name", None),
+                    "rehashed_missing_decl_name": lambda a, co: a["output_declarations"][0].pop("name", None),
+                    "rehashed_missing_decl_kind": lambda a, co: a["output_declarations"][0].pop("kind", None),
                 }
                 modes = (
                     "missing", "corrupt", "truncated", "truncated_admission",
@@ -2396,6 +2416,10 @@ PYEOF
                             if entry["source_ref"] == pub_a["artifact_ref"]:
                                 res_a = eq.assess(entry["source_ref"], "REPORT_FORMAL_METRIC", measurement=entry)
                                 self.assertEqual(res_a.status, "UNKNOWN", f"{mode}: {res_a}")
+                        # Fresh-query qualitative endorsement on Job A -> UNKNOWN (NEVER ELIGIBLE!)
+                        eq_end = v62_sources.EvidenceQuery(c, run, v62_sources.head_seq(c), v621_policy.pinned(c, run), "LEAD")
+                        end_a = eq_end.assess(pub_a["artifact_ref"], "ENDORSE_QUALITATIVE")
+                        self.assertEqual(end_a.status, "UNKNOWN", f"{mode}: {end_a}")
                         # Full report rebuild MUST succeed without crashing!
                         paths = research_report.export(c, run, directory / f"exp_{mode}", {})
                         doc = json.loads(Path(paths["result"]).read_bytes())
@@ -2648,7 +2672,11 @@ PYEOF
                 # dict `artifact_ref`, null `sha256`, removed `structure` pin, null/missing `inputs`/`output_declarations`),
                 # EVEN when BOTH `admission_sha256` AND `completion_sha256` are recomputed to match!
                 base_mal_dir = Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent
-                for mal_mode in ("bare_string", "scalar_inputs", "list_role", "dict_ref", "null_sha", "removed_structure", "null_inputs", "missing_inputs"):
+                for mal_mode in (
+                    "bare_string", "scalar_inputs", "list_role", "dict_ref", "null_sha", "removed_structure",
+                    "null_inputs", "missing_inputs",
+                    "comp_null_claim_inputs", "comp_partial_claim_inputs", "comp_unhashable_src_role", "comp_missing_output_name",
+                ):
                     for rehash_both in (False, True):
                         mal_db = base_mal_dir / f"gx_mc_mal_{mal_mode}_{int(rehash_both)}.db"
                         mconn = store.open_store(mal_db)
@@ -2661,6 +2689,7 @@ PYEOF
                             orig_adm = json.loads(mrow[0])
                             orig_comp = json.loads(mrow[1])
                             orig_inputs = list(orig_adm.get("inputs") or [])
+                            comp_out0 = orig_comp["outputs"][0]
                             if mal_mode == "bare_string":
                                 orig_adm["inputs"] = [orig_struct, *orig_inputs[1:]]
                             elif mal_mode == "scalar_inputs":
@@ -2675,8 +2704,18 @@ PYEOF
                                 orig_adm["inputs"] = [p for p in orig_inputs if p.get("role") != "structure"]
                             elif mal_mode == "null_inputs":
                                 orig_adm["inputs"] = None
-                            else:
+                            elif mal_mode == "missing_inputs":
                                 orig_adm.pop("inputs", None)
+                            elif mal_mode == "comp_null_claim_inputs":
+                                comp_out0["claim_dependencies"]["assessment"]["inputs"] = None
+                            elif mal_mode == "comp_partial_claim_inputs":
+                                comp_out0["claim_dependencies"]["assessment"]["inputs"] = [
+                                    p for p in comp_out0["claim_dependencies"]["assessment"]["inputs"] if p.get("role") != "structure"
+                                ]
+                            elif mal_mode == "comp_unhashable_src_role":
+                                comp_out0["source_inputs"][0]["role"] = ["structure"]
+                            else:
+                                comp_out0.pop("output_name", None)
                             if rehash_both:
                                 new_a_sha = _ids.sha256_of_obj(orig_adm)
                                 orig_comp["admission_sha256"] = new_a_sha
@@ -2687,8 +2726,8 @@ PYEOF
                                 )
                             else:
                                 mconn.execute(
-                                    "UPDATE p0_execution_manifests SET admission_json=? WHERE job_id=?",
-                                    (json.dumps(orig_adm), j1["job_id"]),
+                                    "UPDATE p0_execution_manifests SET admission_json=?, completion_json=? WHERE job_id=?",
+                                    (json.dumps(orig_adm), json.dumps(orig_comp), j1["job_id"]),
                                 )
                             mconn.commit()
                             m_tbl = evidence_audit_closeout.build_evidence_table(mconn, rid)
@@ -3114,6 +3153,205 @@ PYEOF
                 )
             finally:
                 conn.close()
+
+    def test_10_r12_two_hop_upstream_claim_and_endpoint_omissions_never_bypass_withdrawal(self):
+        """Codex #1 R12 P0-01 & P0-02: two-hop CPU calibration chain (`cite_all=False`, only downstream child cited,
+        upstream `ref_b` withdrawn, initial value `4 - 7 - 2 = -5`):
+        - Variant A (P0-01): upstream declares two claims (`data` + `calibration`) both covering `left`; deleting
+          `calibration` from upstream admission `science_contract.claim_dependencies` (with stale OR recomputed digests)
+          MUST fail closed to UNKNOWN and keep `-5` withheld in verified export (never ELIGIBLE!).
+        - Variant B (P0-02): upstream declares `left` via `source_roles` + `metric_specs` with no finer claims;
+          dropping `reference` from upstream completion `endpoint_dependencies.left.inputs` (or setting inputs=None /
+          missing / unhashable, with stale OR recomputed digests) MUST fail closed to UNKNOWN and keep `-5` withheld!"""
+        from contextlib import ExitStack, closing
+        from types import SimpleNamespace
+        from gx_core.domain import ids as _ids10
+        from gx_core.p0 import manifest as p0_manifest, report_view, research_report, v6_decisions, v6_goal, v6_jobs, v62_sources, v621_policy
+        from tests import test_endpoint_lineage_branches as ep_branches
+        from tests import test_v62_outputs as series
+        from tests import test_v6_named_ports as named_ports
+        from tests.test_enzyme_pipeline_v3 import lead, native_state
+        from tests.test_v6_decisions import bind_native_fixture, branch, draft
+
+        def _make_chain_pkg(pkg_dir: Path, *, with_two_claims: bool) -> Path:
+            pkg = ep_branches.package_at(pkg_dir, "left", False)
+            spec_p = pkg / "series.json"
+            spec = json.loads(spec_p.read_bytes())
+            out_decl = spec["manifest"]["outputs"][0]
+            out_decl["metric_specs"] = {
+                "left": dict(reader="json/1", op="decimal/1", pointer="/left", unit="1", places=0),
+            }
+            spec_p.write_text(json.dumps(spec), encoding="utf-8")
+            if with_two_claims:
+                contract = {
+                    "version": "two-claims-left/1",
+                    "claim_dependencies": {
+                        "mean.json": {
+                            "data": {"required_roles": ["readings"], "input_endpoints": {"readings": "left"}, "metrics": ["left"]},
+                            "calibration": {"required_roles": ["reference"], "metrics": ["left"]},
+                        }
+                    },
+                }
+                plugin_code = (
+                    f"def contract(capability):\n    return {contract!r}\n"
+                    'def validate(ctx, capability, refs, parameters, *, producers):\n'
+                    '    if len(refs) not in (2,3): raise ValueError("Expected 2 or 3 refs")\n'
+                    'def bind(ctx, capability, refs, parameters):\n'
+                    '    return dict(readings=refs[0], reference=refs[1], sibling=refs[-1]), parameters\n'
+                    'def register(ctx):\n    ctx.capabilities.add_manifest("series.json")\n'
+                    '    ctx.goal_methods.register("instrument-series@1", validate=validate, bind=bind, science_contract=contract)\n'
+                )
+            else:
+                plugin_code = (
+                    'def validate(ctx, capability, refs, parameters, *, producers):\n'
+                    '    if len(refs) not in (2,3): raise ValueError("Expected 2 or 3 refs")\n'
+                    'def bind(ctx, capability, refs, parameters):\n'
+                    '    return dict(readings=refs[0], reference=refs[1], sibling=refs[-1]), parameters\n'
+                    'def register(ctx):\n    ctx.capabilities.add_manifest("series.json")\n'
+                    '    ctx.goal_methods.register("instrument-series@1", validate=validate, bind=bind)\n'
+                )
+            (pkg / "plugin.py").write_text(plugin_code, encoding="utf-8")
+            return pkg
+
+        for variant, with_two_claims, muts in (
+            (
+                "p0_01_drop_adm_claim",
+                True,
+                {
+                    "drop_calibration_clause": lambda a, co: a["science_contract"]["claim_dependencies"]["mean.json"].pop("calibration"),
+                    "clear_science_contract": lambda a, co: a.update(science_contract={}),
+                    "delete_science_contract": lambda a, co: a.pop("science_contract", None),
+                },
+            ),
+            (
+                "p0_02_partial_ep_deps",
+                False,
+                {
+                    "drop_ep_reference": lambda a, co: co["outputs"][0]["endpoint_dependencies"]["left"].update(
+                        inputs=[p for p in co["outputs"][0]["endpoint_dependencies"]["left"]["inputs"] if p.get("role") != "reference"]
+                    ),
+                    "null_ep_inputs": lambda a, co: co["outputs"][0]["endpoint_dependencies"]["left"].update(inputs=None),
+                    "missing_ep_inputs": lambda a, co: co["outputs"][0]["endpoint_dependencies"]["left"].pop("inputs", None),
+                    "unhashable_ep_role": lambda a, co: co["outputs"][0]["endpoint_dependencies"]["left"]["inputs"][0].update(role=["readings"]),
+                },
+            ),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                with ExitStack() as resources:
+                    resources.enter_context(native_state(directory))
+                    db = resources.enter_context(closing(store.open_store(directory / "gx.db")))
+                    resources.enter_context(patch.object(series, "FIXTURE", _make_chain_pkg(directory, with_two_claims=with_two_claims)))
+                    (directory / "release").mkdir()
+                    (directory / "release/contracts").symlink_to(Path(series.__file__).resolve().parents[1] / "contracts")
+                    extra = []
+                    for name, value in (("ref_b", 7), ("ref_c", 1), ("subtract_d", 2)):
+                        orig = directory / f"{name}.json"
+                        orig.write_text(json.dumps({"value": value}), encoding="utf-8")
+                        extra.append({"role": name, "path": str(orig)})
+                    run, first = series.start_series_goal(
+                        SimpleNamespace(enterContext=resources.enter_context), db, directory,
+                        readings={"left": 4, "right": 4}, extra_files=extra,
+                    )
+                    files = json.loads(db.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run,)).fetchone()[0])["files"]
+                    refs = {f["role"]: f["artifact_ref"] for f in files}
+                    assets = ArtifactService(db)
+                    ref_b_ref = refs["ref_b"]
+                    raw_b = assets.read_bytes(ref_b_ref)
+                    sid_b = v62_sources.persist_index(
+                        db, run, ref_b_ref, assets.describe(ref_b_ref)["sha256"], "ref_b.json",
+                        "json", len(raw_b), {}, v62_sources.document_index(raw_b, "json"),
+                    )
+                    n0 = dict(
+                        op="add_node", node="local:step0", branch="local:b", capability=series.METHOD,
+                        inputs=[first, refs["ref_b"], refs["ref_c"]], parameters={}, depends_on=[],
+                        question="Upstream calibration.",
+                    )
+                    n1 = dict(
+                        op="add_node", node="local:step1", branch="local:b", capability=series.METHOD,
+                        inputs=["local:step0", refs["subtract_d"]], parameters={}, depends_on=["local:step0"],
+                        input_ports=[{"index": 0, "output": "mean.json"}],
+                        question="Downstream calibration.",
+                    )
+                    decision = draft({**branch("b"), "budget_limits": {"cpu_seconds": 100, "job_submissions": 2}}, n0, n1)
+                    aliases = v6_decisions.adopt(db, **bind_native_fixture(db, run, directory), decision=decision)["aliases"]
+                    nid0, nid1 = aliases["local:step0"], aliases["local:step1"]
+                    settled = named_ports.NamedOutputs.settle(
+                        SimpleNamespace(run=run, assertTrue=self.assertTrue, assertEqual=self.assertEqual, fail=self.fail),
+                        [nid0, nid1], db,
+                    )
+                    self.assertEqual(settled[nid0]["status"], "SUCCEEDED")
+                    self.assertEqual(settled[nid1]["status"], "SUCCEEDED")
+                    job0 = settled[nid0]["job_id"]
+                    pub1, = p0_manifest.read_manifest(db, settled[nid1]["job_id"])["completion"]["outputs"]
+                    child_ref = pub1["artifact_ref"]
+                    v6_goal.ensure_task(db, run)
+                    call = lead(db, run, directory)
+                    rows1 = call("gx_read_artifact", {"ref": child_ref, "endpoint_offset": 0})["endpoint_rows"]
+                    call("gx_decide_revision", {"decision": {
+                        "rationale": "Cite downstream calibrated left reading only.",
+                        "evidence_refs": [child_ref],
+                        "metric_refs": [f"{child_ref}#{r['key']}" for r in rows1],
+                        "ops": [{"op": "close_run", "reason": "Retain downstream calibration.", "claim_refs": [], "unresolved": []}],
+                    }})
+                    v6_jobs.advance(db, run)
+
+                    # Baseline before retraction: formal reading left = -5
+                    pre_paths = research_report.export(db, run, directory / "exp_pre", {})
+                    pre_doc = json.loads(Path(pre_paths["result"]).read_bytes())
+                    self.assertEqual([r["value"] for r in pre_doc["formal_readings"]], [-5], variant)
+                    child_ep = pre_doc["final_decision"]["used_endpoints"][0]
+
+                    # Withdraw upstream ref_b -> intact control withholds -5 as INELIGIBLE / SOURCE_RETRACTED!
+                    with store.transaction(db):
+                        store.transition(db, machine="source", subject_id=sid_b, to_state="RETRACTED", actor="auditor")
+                    intact_paths = research_report.export(db, run, directory / "exp_intact", {})
+                    intact_doc = json.loads(Path(intact_paths["result"]).read_bytes())
+                    self.assertEqual(intact_doc["formal_readings"], [], variant)
+                    self.assertEqual(intact_doc["final_decision"]["withheld_readings"][0]["reason_code"], "SOURCE_RETRACTED", variant)
+
+                    for mname, mut_fn in muts.items():
+                        for rehash in (False, True):
+                            copy_db = directory / f"gx_{mname}_{int(rehash)}.db"
+                            c = store.open_store(copy_db)
+                            try:
+                                db.backup(c)
+                                row0 = c.execute(
+                                    "SELECT admission_json, completion_json FROM p0_execution_manifests WHERE job_id=?",
+                                    (job0,),
+                                ).fetchone()
+                                adm0 = json.loads(row0[0])
+                                comp0 = json.loads(row0[1])
+                                mut_fn(adm0, comp0)
+                                if rehash:
+                                    a_sha = _ids10.sha256_of_obj(adm0)
+                                    comp0["admission_sha256"] = a_sha
+                                    c_sha = _ids10.sha256_of_obj(comp0)
+                                    c.execute(
+                                        "UPDATE p0_execution_manifests SET admission_json=?, admission_sha256=?, completion_json=?, completion_sha256=? WHERE job_id=?",
+                                        (json.dumps(adm0), a_sha, json.dumps(comp0), c_sha, job0),
+                                    )
+                                else:
+                                    c.execute(
+                                        "UPDATE p0_execution_manifests SET admission_json=?, completion_json=? WHERE job_id=?",
+                                        (json.dumps(adm0), json.dumps(comp0), job0),
+                                    )
+                                c.commit()
+                                eq = v62_sources.EvidenceQuery(c, run, v62_sources.head_seq(c), v621_policy.pinned(c, run), "LEAD")
+                                res_f = eq.assess(child_ref, "REPORT_FORMAL_METRIC", measurement=child_ep)
+                                self.assertEqual(res_f.status, "UNKNOWN", (variant, mname, rehash, res_f))
+                                eq_q = v62_sources.EvidenceQuery(c, run, v62_sources.head_seq(c), v621_policy.pinned(c, run), "LEAD")
+                                res_q = eq_q.assess(child_ref, "ENDORSE_QUALITATIVE")
+                                self.assertEqual(res_q.status, "UNKNOWN", (variant, mname, rehash, res_q))
+                                m_paths = research_report.export(c, run, directory / f"exp_{mname}_{int(rehash)}", {})
+                                m_doc = json.loads(Path(m_paths["result"]).read_bytes())
+                                self.assertEqual(m_doc["formal_readings"], [], (variant, mname, rehash, m_doc["formal_readings"]))
+                                self.assertEqual(len(m_doc["final_decision"].get("withheld_readings", ())), 1, (variant, mname, rehash))
+                                self.assertEqual(m_doc["final_decision"]["withheld_readings"][0]["status"], "UNASSESSED")
+                                mv, _ = report_view.cold_read_report(Path(m_paths["result"]))
+                                report_view.verify_export(mv, Path(m_paths["result"]), Path(m_paths["report"]))
+                            finally:
+                                c.close()
 
 
 if __name__ == "__main__":

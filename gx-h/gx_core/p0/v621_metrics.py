@@ -310,11 +310,13 @@ def from_output(conn, rid, ref, *, evidence_summary=None, assess_scope=False, sc
     if not sealed or not sealed["completion"] or sealed["completion"]["status"] != "SUCCEEDED":
         return []
     adm = sealed["admission"]
-    output = next((o for o in sealed["completion"]["outputs"] if o["artifact_ref"] == ref), None)
+    output = next((o for o in sealed["completion"]["outputs"] if o.get("artifact_ref") == ref), None)
     if not output:
         return []
-    name = output["output_name"]
-    decl = next((d for d in adm.get("output_declarations", []) if d["name"] == name), {})
+    name = output.get("output_name")
+    if not isinstance(name, str) or not name:
+        raise SchemaInvalid("Metric publication lacks a valid output_name")
+    decl = next((d for d in adm.get("output_declarations", []) if d.get("name") == name), {})
     specs = decl.get("metric_specs")
     if not specs and (evidence_summary is None or not decl or "declaration_name" not in output
                       or meta["bytes"] > 32_768 or not name.endswith(".json")):

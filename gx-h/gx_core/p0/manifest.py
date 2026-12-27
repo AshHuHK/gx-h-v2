@@ -1042,6 +1042,26 @@ def runtime_dependencies_verified_for_reuse(conn, job_id, *, record=None) -> boo
     return pkg_digest.runtime_dependencies_verified_for_reuse(admission, completion)
 
 
+def _valid_manifest_pin(pin, *, require_full=True):
+    """Validate a manifest input/operand pin without hashing unverified JSON types."""
+    if not isinstance(pin, dict):
+        return None
+    role = pin.get("role")
+    aref = pin.get("artifact_ref")
+    sha = pin.get("sha256")
+    if not isinstance(aref, str) or not aref:
+        return None
+    if require_full:
+        if not isinstance(role, str) or not role or not isinstance(sha, str) or not sha:
+            return None
+    else:
+        if role is not None and (not isinstance(role, str) or not role):
+            return None
+        if sha is not None and (not isinstance(sha, str) or not sha):
+            return None
+    return (role, aref, sha)
+
+
 def admission_structure_valid(admission, *, completion=None):
     """Verify minimum structural shape of a sealed admission (and optional completion) manifest."""
     if not isinstance(admission, dict):
@@ -1052,19 +1072,39 @@ def admission_structure_valid(admission, *, completion=None):
     is_adm_v2 = adm_schema == "gx.execution-manifest.admission/2"
     is_comp_v1 = comp_schema == "gx.execution-manifest.completion/1"
     is_comp_v2 = comp_schema == "gx.execution-manifest.completion/2"
+    is_versioned = bool(is_adm_v1 or is_adm_v2 or is_comp_v1 or is_comp_v2)
 
     # 1. `output_declarations`: explicit null/non-list is always invalid; key is required on v2 manifests.
     if "output_declarations" in admission:
         decls = admission["output_declarations"]
-        if not isinstance(decls, list) or not all(isinstance(d, dict) for d in decls):
+        if not isinstance(decls, list):
             return False
+        for d in decls:
+            if not isinstance(d, dict):
+                return False
+            if not isinstance(d.get("name"), str) or not d["name"]:
+                return False
+            if (is_adm_v2 or is_comp_v2) and (not isinstance(d.get("kind"), str) or not d["kind"]):
+                return False
+            if "source_roles" in d and d["source_roles"] is not None:
+                if not isinstance(d["source_roles"], list) or not all(isinstance(r, str) for r in d["source_roles"]):
+                    return False
+            if "metric_specs" in d and d["metric_specs"] is not None and not isinstance(d["metric_specs"], dict):
+                return False
     else:
         if is_adm_v2 or is_comp_v2:
             return False
         decls = None
 
+    if "science_contract" in admission and admission["science_contract"] is not None:
+        sc = admission["science_contract"]
+        if not isinstance(sc, dict):
+            return False
+        if "claim_dependencies" in sc and sc["claim_dependencies"] is not None and not isinstance(sc["claim_dependencies"], dict):
+            return False
+
     # 2. `inputs`: explicit null/non-list is always invalid; key & full string pins required on versioned/declared manifests.
-    require_inputs = bool(is_adm_v1 or is_adm_v2 or is_comp_v1 or is_comp_v2 or decls or admission.get("science_contract"))
+    require_inputs = bool(is_versioned or decls or admission.get("science_contract"))
     if "inputs" in admission:
         inputs = admission["inputs"]
         if not isinstance(inputs, list):
@@ -1077,26 +1117,10 @@ def admission_structure_valid(admission, *, completion=None):
     admitted_pins = set()
     if inputs is not None:
         for pin in inputs:
-            if not isinstance(pin, dict):
+            key = _valid_manifest_pin(pin, require_full=require_inputs)
+            if key is None:
                 return False
-            role = pin.get("role")
-            aref = pin.get("artifact_ref")
-            sha = pin.get("sha256")
-            if require_inputs:
-                if not isinstance(role, str) or not role:
-                    return False
-                if not isinstance(aref, str) or not aref:
-                    return False
-                if not isinstance(sha, str) or not sha:
-                    return False
-            else:
-                if role is not None and (not isinstance(role, str) or not role):
-                    return False
-                if not isinstance(aref, str) or not aref:
-                    return False
-                if sha is not None and (not isinstance(sha, str) or not sha):
-                    return False
-            admitted_pins.add((role, aref, sha))
+            admitted_pins.add(key)
 
     # 3. `completion.outputs`: explicit null/non-list is always invalid; key is required on versioned/declared manifests.
     if completion is not None:
@@ -1107,18 +1131,29 @@ def admission_structure_valid(admission, *, completion=None):
             if not isinstance(outs, list) or not all(isinstance(o, dict) for o in outs):
                 return False
         else:
-            if is_adm_v1 or is_adm_v2 or is_comp_v1 or is_comp_v2 or ("output_declarations" in admission):
+            if is_versioned or ("output_declarations" in admission):
                 return False
             outs = None
-        # 4. On versioned manifests, every operand pin recorded in completion outputs must exist in admitted inputs.
-        if outs is not None and (is_adm_v1 or is_adm_v2 or is_comp_v1 or is_comp_v2):
+        # 4. Validate output names, binding shapes, scalar pin types (never hash unverified JSON values),
+        #    and on versioned manifests enforce operand membership in admitted inputs.
+        if outs is not None:
             for out in outs:
+                if is_versioned:
+                    if not isinstance(out.get("output_name"), str) or not out["output_name"]:
+                        return False
+                    if not isinstance(out.get("artifact_ref"), str) or not out["artifact_ref"]:
+                        return False
+                    if not isinstance(out.get("sha256"), str) or not out["sha256"]:
+                        return False
+                elif "output_name" in out and (not isinstance(out["output_name"], str) or not out["output_name"]):
+                    return False
                 if "source_inputs" in out:
                     s_in = out["source_inputs"]
                     if not isinstance(s_in, list):
                         return False
                     for p in s_in:
-                        if not isinstance(p, dict) or (p.get("role"), p.get("artifact_ref"), p.get("sha256")) not in admitted_pins:
+                        pkey = _valid_manifest_pin(p, require_full=True)
+                        if pkey is None or (is_versioned and pkey not in admitted_pins):
                             return False
                 for dep_key in ("claim_dependencies", "endpoint_dependencies"):
                     if dep_key not in out:
@@ -1129,13 +1164,22 @@ def admission_structure_valid(admission, *, completion=None):
                     for binding in deps.values():
                         if not isinstance(binding, dict):
                             return False
-                        b_in = binding.get("inputs")
-                        if b_in is not None:
-                            if not isinstance(b_in, list):
+                        if "inputs" not in binding or not isinstance(binding["inputs"], list):
+                            return False
+                        for p in binding["inputs"]:
+                            pkey = _valid_manifest_pin(p, require_full=True)
+                            if pkey is None or (is_versioned and pkey not in admitted_pins):
                                 return False
-                            for p in b_in:
-                                if not isinstance(p, dict) or (p.get("role"), p.get("artifact_ref"), p.get("sha256")) not in admitted_pins:
-                                    return False
+                        if "metrics" in binding and (
+                            not isinstance(binding["metrics"], list)
+                            or not all(isinstance(m, str) for m in binding["metrics"])
+                        ):
+                            return False
+                        if "missing_roles" in binding and (
+                            not isinstance(binding["missing_roles"], list)
+                            or not all(isinstance(r, str) for r in binding["missing_roles"])
+                        ):
+                            return False
     return True
 
 

@@ -38,15 +38,20 @@ def freeze_declarations(declarations, inputs, *, optional_roles=()):
 
 def _binding(admission, output):
     """Identify one declaration, including the children of a declared directory."""
-    name = output["output_name"]
-    for item in admission["output_declarations"]:
+    name = output.get("output_name") if isinstance(output, dict) else None
+    out_kind = output.get("kind") if isinstance(output, dict) else None
+    if not isinstance(name, str) or not name or not isinstance(out_kind, str) or not out_kind:
+        raise SchemaInvalid("Published output does not match the name and kind of an admitted OutputDecl")
+    for item in admission.get("output_declarations") or ():
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not isinstance(item.get("kind"), str):
+            continue
         directory = capabilities.is_dir_output(item)
         if not (name.startswith(item["name"] + "/") if directory else name == item["name"]):
             continue
         kind = item["kind"]
         if directory or capabilities.is_raw_output(item):
             kind = kind.partition(":")[2] or "job_output_file"
-        if kind != output["kind"]:
+        if kind != out_kind:
             break
         roles = item.get("source_roles")
         return {"declaration_name": item["name"], "nature": item.get("nature", "unclassified"),

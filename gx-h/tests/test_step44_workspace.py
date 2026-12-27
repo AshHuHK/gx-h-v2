@@ -598,15 +598,16 @@ python3 src/run_prep.py {fetched['object_path']}
                         workspace_objects.seal_file(conn, rid1, evil_link, actor="lead-1", work_root=ws1.work_dir)
                     evil_link.unlink()
 
-                    # 4. Kernel per-seat distinct UID + blind kernel empty netns isolation when running as root (P0-01)!
+                    # 4. Kernel per-seat distinct UID + Clash-only netns + blind empty netns isolation when running as root (P0-01)!
                     if os.geteuid() == 0:
                         obj_b_path = ws1.root_dir / "objects" / art_b.artifact_ref / "dup.csv"
                         db_file = tmp / "state" / "gx.db"
                         iso_cmd = f"""
 python3 - <<'PYEOF'
 import os
-uid = os.getuid()
-assert 200_000_000 <= uid < 300_000_000, f"expected ordinary per-Run uid in 200M..299.9M, got {{uid}}"
+uid_line = open("/proc/self/uid_map").read().strip().splitlines()[0].split()
+outer_uid = int(uid_line[1])
+assert 200_000_000 <= outer_uid < 300_000_000, f"expected ordinary per-Run outer uid in 200M..299.9M, got {{outer_uid}} ({{uid_line}})"
 for target in ({str(host_sentinel)!r}, {str(db_file)!r}):
     try:
         open(target, "rb").read(1)
@@ -618,12 +619,12 @@ try:
     raise AssertionError("TAMPERED READ-ONLY OBJECT!")
 except PermissionError:
     pass
-print("KERNEL_ISOLATION_VERIFIED", uid)
+print("KERNEL_ISOLATION_VERIFIED", outer_uid)
 PYEOF
 """
                         iso_res = ws1.exec_command(iso_cmd)
                         self.assertEqual(iso_res["exit_code"], 0, iso_res["stderr"])
-                        self.assertEqual(iso_res["isolation_mode"], "per_seat_uid_and_pgroup")
+                        self.assertEqual(iso_res["isolation_mode"], "per_seat_uid_and_clash_netns")
                         self.assertIn("KERNEL_ISOLATION_VERIFIED", iso_res["stdout"])
 
                         # Blind seat gets DIFFERENT kernel UID AND real kernel empty network namespace (unshare --user --net)!
@@ -1110,6 +1111,194 @@ PYEOF
                 finally:
                     ws2.close()
                     ws1.close()
+            finally:
+                conn.close()
+
+    def test_06_phase24_batch2_clash_netns_provenance_and_watermark(self):
+        """Phase 24 Batch 2 acceptance tests:
+        1. Kernel-enforced Clash-only netns for ordinary arbitrary shell commands: HTTP via Clash proxy
+           bridge succeeds, raw external TCP gets ENETUNREACH (101), host localhost services get ECONNREFUSED,
+           and dead Clash fails closed when check_proxy=True.
+        2. Truthful workstation provenance: gx_fetch -> ELIGIBLE/RECORDED_FETCH (unblocking certified plugin
+           formal readings!), gx_exec -> UNKNOWN/RECORDED_WORKSTATION_EXEC (never faking VERIFIED_ORIGIN or
+           misleading ORIGIN_UNPROVEN!), cross-run import -> DERIVED_SAME_SOURCE, retraction propagation wins
+           everywhere, and historical Batch 1 HOST_PUT artifacts upcast read-only cleanly.
+        3. Incremental projection watermark skips redundant unchanged re-projections and invalidates on
+           new artifacts, retractions, or blind_refs changes.
+        """
+        with tempfile.TemporaryDirectory(prefix="gx-p24-b2-") as td:
+            tmp = Path(td)
+            conn = self._open_db(tmp)
+            try:
+                rid1 = self._start_workspace_run(conn, run_key="b2-run-1", project="proj-b2")
+                rid2 = self._start_workspace_run(conn, run_key="b2-run-2", project="proj-b2")
+
+                # Start (a) mock Clash HTTP proxy and (b) forbidden host-only localhost service on host netns.
+                clash_srv = socketserver.TCPServer(("127.0.0.1", 0), _LocalRedirectHandler)
+                clash_port = clash_srv.server_address[1]
+                clash_th = threading.Thread(target=clash_srv.serve_forever, daemon=True)
+                clash_th.start()
+
+                class _SecretHostHandler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, format, *args):  # noqa: A002
+                        return
+                    def do_GET(self):
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(b"HOST_INTERNAL_SECRET_SERVICE")
+
+                secret_srv = socketserver.TCPServer(("127.0.0.1", 0), _SecretHostHandler)
+                secret_port = secret_srv.server_address[1]
+                secret_th = threading.Thread(target=secret_srv.serve_forever, daemon=True)
+                secret_th.start()
+
+                proxy_env = {
+                    "HTTP_PROXY": f"http://127.0.0.1:{clash_port}",
+                    "HTTPS_PROXY": f"http://127.0.0.1:{clash_port}",
+                    "http_proxy": f"http://127.0.0.1:{clash_port}",
+                    "https_proxy": f"http://127.0.0.1:{clash_port}",
+                    "NO_PROXY": "localhost,127.0.0.1,::1",
+                    "no_proxy": "localhost,127.0.0.1,::1",
+                }
+                ws1 = workstation.WorkstationSession(
+                    conn, rid1, workstation.workstation_dir_for_run(conn, rid1),
+                    actor="lead-b2", check_proxy=True,
+                )
+                try:
+                    with (
+                        patch.object(profiles, "clash_env", return_value=proxy_env),
+                        patch.object(profiles, "proxy_settings", return_value=proxy_env),
+                    ):
+                        # 1. Ordinary shell inside kernel Clash-only netns:
+                        #    - Proxy request via HTTP_PROXY -> private lo -> AF_UNIX -> host Clash mock -> SUCCEEDS!
+                        #    - Raw external TCP 1.1.1.1:443 -> kernel ENETUNREACH (101)!
+                        #    - Raw host localhost secret_port -> kernel ECONNREFUSED (111)!
+                        #    - import gx (AF_UNIX) -> SUCCEEDS!
+                        net_res = ws1.exec_command(f"""
+python3 - <<'PYEOF'
+import os, socket, urllib.request
+import gx
+
+# A. HTTP request via private Clash loopback bridge MUST succeed!
+proxy_url = os.environ["HTTP_PROXY"]
+assert proxy_url.startswith("http://127.0.0.1:") and not proxy_url.endswith(":{clash_port}"), proxy_url
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({{"http": proxy_url}}))
+body = opener.open("http://example.org/final.csv", timeout=10).read().decode()
+assert "hour,main_kwh,sub_a,sub_b" in body, body
+
+# B. Raw external TCP (bypassing HTTP_PROXY!) MUST fail with kernel ENETUNREACH (101)!
+ext = socket.socket()
+ext.settimeout(3.0)
+try:
+    ext.connect(("1.1.1.1", 443))
+    raise AssertionError("DIRECT EXTERNAL TCP BYPASSED CLASH!")
+except OSError as exc:
+    assert exc.errno == 101, f"expected ENETUNREACH(101), got {{exc.errno}}"
+
+# C. Host-netns localhost service (e.g. Workbench) MUST be unreachable (ECONNREFUSED) from private netns!
+sec = socket.socket()
+sec.settimeout(3.0)
+try:
+    sec.connect(("127.0.0.1", {secret_port}))
+    raise AssertionError("REACHED HOST LOCALHOST SERVICE FROM PRIVATE NETNS!")
+except OSError as exc:
+    assert exc.errno in (101, 111), f"expected ECONNREFUSED/ENETUNREACH, got {{exc.errno}}"
+
+# D. AF_UNIX GX bridge still works inside private netns!
+assert isinstance(gx.methods(limit=3), list)
+print("CLASH_NETNS_VERIFIED", os.readlink("/proc/self/ns/net"))
+PYEOF
+""")
+                        self.assertEqual(net_res["exit_code"], 0, net_res["stderr"])
+                        self.assertIn("clash_netns", net_res["isolation_mode"])
+                        self.assertIn("CLASH_NETNS_VERIFIED", net_res["stdout"])
+                        self.assertNotIn(os.readlink("/proc/self/ns/net"), net_res["stdout"])
+
+                        # E. Dead Clash proxy with check_proxy=True MUST fail closed!
+                        with patch.object(profiles, "clash_env", side_effect=ConnectionError("Clash unavailable")):
+                            with self.assertRaises(ConnectionError):
+                                ws1.exec_command("echo should_fail_closed")
+
+                        # 2. Truthful workstation provenance + custody + retraction propagation!
+                        fetched = workstation.fetch_url(
+                            conn, rid1, f"http://127.0.0.1:{clash_port}/final.csv",
+                            root_dir=ws1.root_dir, actor="lead-b2",
+                        )
+                        f_ref = fetched["artifact_ref"]
+                        exec_res = ws1.exec_command(
+                            f"python3 -c 'import pathlib; pathlib.Path(\"out/derived.txt\").write_text(\"from_fetch\\n\")'",
+                            input_refs=[f_ref],
+                        )
+                        self.assertEqual(exec_res["exit_code"], 0, exec_res["stderr"])
+                        e_ref = exec_res["sealed_outputs"][0]["artifact_ref"]
+                        imp_ref = workspace_objects.import_cross_run_ref(conn, rid2, rid1, f_ref, actor="lead-b2")
+
+                        head = v62_sources.head_seq(conn)
+                        eq1 = v62_sources.EvidenceQuery(conn, rid1, head, "v623", "LEAD")
+                        eq2 = v62_sources.EvidenceQuery(conn, rid2, head, "v623", "LEAD")
+                        a_fetch = eq1.source(f_ref)
+                        a_exec = eq1.source(e_ref)
+                        a_imp = eq2.source(imp_ref)
+                        self.assertEqual((a_fetch.status, a_fetch.reason_code), ("ELIGIBLE", "RECORDED_FETCH"))
+                        self.assertEqual((a_exec.status, a_exec.reason_code), ("UNKNOWN", "RECORDED_WORKSTATION_EXEC"))
+                        self.assertEqual((a_imp.status, a_imp.reason_code), ("ELIGIBLE", "RECORDED_FETCH"))
+
+                        end_fetch = v62_sources.source_endorsement(conn, rid1, head, f_ref)
+                        end_exec = v62_sources.source_endorsement(conn, rid1, head, e_ref)
+                        self.assertEqual(end_fetch["at_close"], "NOT_RETRACTED")
+                        self.assertEqual(end_exec["at_close"], "RECORDED_WORKSTATION_EXEC")
+
+                        # Historical Batch 1 HOST_PUT artifact (missing evidence_origin) upcasts read-only cleanly!
+                        with store.transaction(conn):
+                            legacy_fetch = ArtifactService(conn).publish_bytes(
+                                namespace=f"{rid1}/legacy", rel_path="old.cif", kind="fetched_material",
+                                media_type="text/plain", data=b"data_old\n", run_id=rid1, actor="lead-b2",
+                                origin="HOST_PUT",
+                                provenance={"fetch": {"provenance_level": "recorded_fetch", "original_url": "https://rcsb.org/1CRN.cif", "proxy_used": True}},
+                            )
+                            legacy_exec = ArtifactService(conn).publish_bytes(
+                                namespace=f"{rid1}/legacy", rel_path="old.json", kind="workspace_output",
+                                media_type="application/json", data=b'{"ok":true}', run_id=rid1, actor="lead-b2",
+                                origin="HOST_PUT",
+                                provenance={"provenance_level": "recorded_exec", "command_sha256": "a" * 64, "exit_code": 0},
+                            )
+                        eq_leg = v62_sources.EvidenceQuery(conn, rid1, v62_sources.head_seq(conn), "v623", "LEAD")
+                        self.assertEqual(
+                            (eq_leg.source(legacy_fetch.artifact_ref).status, eq_leg.source(legacy_fetch.artifact_ref).reason_code),
+                            ("ELIGIBLE", "RECORDED_FETCH"),
+                        )
+                        self.assertEqual(
+                            (eq_leg.source(legacy_exec.artifact_ref).status, eq_leg.source(legacy_exec.artifact_ref).reason_code),
+                            ("UNKNOWN", "RECORDED_WORKSTATION_EXEC"),
+                        )
+
+                        # 3. Incremental projection watermark skips unchanged re-projections & invalidates on change/retraction!
+                        p_first = ws1.refresh_views()
+                        p_second = ws1.refresh_views()
+                        self.assertTrue(p_second.get("skipped_unchanged"))
+                        # Retracting f_ref MUST invalidate watermark AND propagate INELIGIBLE / SOURCE_RETRACTED to f_ref, e_ref, imp_ref!
+                        f_bytes = ArtifactService(conn).read_bytes(f_ref)
+                        with store.transaction(conn):
+                            sid = v62_sources.persist_index(
+                                conn, rid1, f_ref, fetched["sha256"],
+                                "final.csv", "text", len(f_bytes), {},
+                                v62_sources.document_index(f_bytes, "text"),
+                            )
+                            store.transition(conn, machine="source", subject_id=sid, to_state="RETRACTED", actor="audit")
+                        p_after_ret = ws1.refresh_views()
+                        self.assertFalse(p_after_ret.get("skipped_unchanged"))
+                        head_ret = v62_sources.head_seq(conn)
+                        eq1_ret = v62_sources.EvidenceQuery(conn, rid1, head_ret, "v623", "LEAD")
+                        eq2_ret = v62_sources.EvidenceQuery(conn, rid2, head_ret, "v623", "LEAD")
+                        self.assertEqual((eq1_ret.source(f_ref).status, eq1_ret.source(f_ref).reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"))
+                        self.assertEqual((eq1_ret.source(e_ref).status, eq1_ret.source(e_ref).reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"))
+                        self.assertEqual((eq2_ret.source(imp_ref).status, eq2_ret.source(imp_ref).reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"))
+                finally:
+                    ws1.close()
+                    clash_srv.shutdown()
+                    clash_srv.server_close()
+                    secret_srv.shutdown()
+                    secret_srv.server_close()
             finally:
                 conn.close()
 

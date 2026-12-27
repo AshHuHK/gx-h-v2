@@ -394,8 +394,15 @@ def page(report, *, regions=None, fold_handoffs=True):
     if note := result["final_decision"].get("render_note"):
         lines.extend([note, ""])
     for item in result["final_decision"].get("source_retraction_review", ()):
-        at_close = (tr("Status at close cannot be determined", "关单时状态不可判定") if item["at_close"] == "UNKNOWN"
-                    else tr("At close", "关单时") + " " + item["at_close"])
+        if item["at_close"] == "UNKNOWN":
+            at_close = tr("Status at close cannot be determined", "关单时状态不可判定")
+        elif item["at_close"] == "RECORDED_WORKSTATION_EXEC":
+            at_close = tr(
+                "Recorded workstation output (unverified script)",
+                "已记录工作站脚本产物（未经插件核验）",
+            )
+        else:
+            at_close = tr("At close", "关单时") + " " + item["at_close"]
         lines.extend([f"{item['source_ref']} · {at_close} · {tr('Current', '当前')} {item['current']}", ""])
     bounds = {}
 

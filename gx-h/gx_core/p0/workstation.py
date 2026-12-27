@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import select
 import shutil
 import signal
 import socket
@@ -303,6 +304,14 @@ def _enforce_projection_acl(root_dir: Path, gid: int) -> None:
             os.fchmod(ffd, 0o440)
         finally:
             os.close(ffd)
+    state_file = resolved_root / ".projection_state.json"
+    if state_file.is_file() and not state_file.is_symlink():
+        ffd = os.open(str(state_file), os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            os.fchown(ffd, 0, 0)
+            os.fchmod(ffd, 0o400)
+        finally:
+            os.close(ffd)
 
 
 def _enforce_workstation_permissions(
@@ -310,6 +319,7 @@ def _enforce_workstation_permissions(
     *,
     db_path: str | None,
     socket_path: Path | None,
+    extra_sockets: Sequence[Path] = (),
     unpriv_ids: tuple[int, int] | None,
 ) -> bool:
     """Apply OS-level isolation when running as root:
@@ -383,15 +393,169 @@ def _enforce_workstation_permissions(
     except OSError:
         return False
 
-    # 5. Bind Unix socket exclusively to seat_uid:seat_gid inside 0711 traverse-only dir.
-    if socket_path is not None and socket_path.exists():
+    # 5. Bind Unix sockets (RPC + Clash proxy bridge) exclusively to seat_uid:seat_gid inside 0711 dir.
+    all_socks = [s for s in (socket_path, *extra_sockets) if s is not None and s.exists()]
+    for sp in all_socks:
         try:
-            os.chmod(socket_path.parent, 0o711)
-            os.chown(socket_path, uid, gid)
-            os.chmod(socket_path, 0o600)
+            os.chmod(sp.parent, 0o711)
+            os.chown(sp, uid, gid)
+            os.chmod(sp, 0o600)
         except OSError:
             return False
     return True
+
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _relay_stream_sockets(sock_a: socket.socket, sock_b: socket.socket) -> None:
+    """Bidirectional byte relay with half-close propagation between a Unix socket and TCP proxy socket."""
+    try:
+        sock_a.setblocking(False)
+        sock_b.setblocking(False)
+        open_a = True
+        open_b = True
+        while open_a or open_b:
+            rlist = ([sock_a] if open_a else []) + ([sock_b] if open_b else [])
+            if not rlist:
+                break
+            try:
+                readable, _, _ = select.select(rlist, [], [], 30.0)
+            except (OSError, ValueError):
+                break
+            if not readable:
+                continue
+            for src in readable:
+                dst = sock_b if src is sock_a else sock_a
+                try:
+                    chunk = src.recv(65536)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    if src is sock_a:
+                        open_a = False
+                    else:
+                        open_b = False
+                    try:
+                        dst.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                else:
+                    dst.setblocking(True)
+                    try:
+                        dst.sendall(chunk)
+                    except OSError:
+                        return
+                    finally:
+                        try:
+                            dst.setblocking(False)
+                        except OSError:
+                            pass
+    finally:
+        for s in (sock_a, sock_b):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+def _parse_loopback_proxy_target(proxy_url: str, *, default_port: int) -> tuple[str, int]:
+    parts = urlsplit(proxy_url.strip())
+    host = parts.hostname or ""
+    if host not in _LOOPBACK_HOSTS:
+        raise ScopeDenied(
+            f"Refusing non-loopback Clash proxy bridge target {host!r}",
+            details={"reason": "proxy_required"},
+        )
+    port = int(parts.port or default_port)
+    return ("127.0.0.1" if host == "localhost" else host), port
+
+
+class _ThreadingUnixProxyServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class _ClashProxyBridge:
+    """Host-netns Unix-socket forwarder exposing ONLY verified Clash HTTP/SOCKS5 endpoints into a private netns."""
+
+    def __init__(
+        self,
+        sock_dir: Path,
+        base_name: str,
+        *,
+        http_target: tuple[str, int],
+        socks_target: tuple[str, int] | None = None,
+    ) -> None:
+        self.http_target = http_target
+        self.socks_target = socks_target
+        self.http_sock_path = sock_dir / f"{base_name}-http.sock"
+        self.socks_sock_path = (sock_dir / f"{base_name}-socks.sock") if socks_target is not None else None
+        self._servers: list[tuple[socketserver.UnixStreamServer, Path]] = []
+        self._start_listener(self.http_sock_path, http_target)
+        if self.socks_sock_path is not None and socks_target is not None:
+            self._start_listener(self.socks_sock_path, socks_target)
+
+    def _start_listener(self, sock_path: Path, target: tuple[str, int]) -> None:
+        if sock_path.exists():
+            sock_path.unlink()
+
+        class _ForwardHandler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:
+                try:
+                    upstream = socket.create_connection(target, timeout=15.0)
+                except OSError:
+                    try:
+                        self.request.close()
+                    except OSError:
+                        pass
+                    return
+                _relay_stream_sockets(self.request, upstream)
+
+        srv = _ThreadingUnixProxyServer(str(sock_path), _ForwardHandler)
+        os.chmod(sock_path, 0o600)
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        th.start()
+        self._servers.append((srv, sock_path))
+
+    @property
+    def socket_paths(self) -> list[Path]:
+        return [p for _, p in self._servers]
+
+    def close(self) -> None:
+        for srv, sp in self._servers:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+            try:
+                sp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._servers.clear()
+
+
+def _pick_netns_python(*, unprivileged: bool) -> str:
+    """Select a Python 3 interpreter reachable by the unprivileged seat UID for private netns bootstrap."""
+    candidates: list[str] = []
+    cur = str(Path(sys.executable).resolve())
+    if not unprivileged or _is_world_traversable(Path(cur).parent):
+        candidates.append(cur)
+    for p in ("/opt/conda/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"):
+        if p not in candidates and Path(p).is_file():
+            candidates.append(p)
+    found = shutil.which("python3")
+    if found and found not in candidates:
+        candidates.append(found)
+    for cand in candidates:
+        cp = Path(cand)
+        if cp.is_file() and (not unprivileged or _is_world_traversable(cp.parent)):
+            return str(cp)
+    raise ScopeDenied(
+        "No unprivileged-accessible python3 interpreter available for Clash netns isolation",
+        details={"reason": "workstation_isolation_unavailable"},
+    )
 
 
 def _sanitized_workstation_env(
@@ -586,10 +750,179 @@ def main():
 if __name__ == "__main__":
     main()
 '''
+    netns_entry_src = '''"""In-netns Clash loopback bridge entrypoint (root-owned read-only shim, Phase 24 Batch 2).
+
+Runs inside `unshare --user --net --map-root-user`:
+1. Brings up private loopback `lo` (external routes remain absent -> direct non-Clash sockets get ENETUNREACH).
+2. Exposes private 127.0.0.1 ephemeral HTTP/SOCKS5 forwarders tunneling ONLY to host-owned Clash Unix sockets.
+3. Launches `/bin/bash -lc <command>` with HTTP_PROXY/HTTPS_PROXY/ALL_PROXY pointing to the private bridge.
+"""
+from __future__ import annotations
+import fcntl
+import os
+import select
+import signal
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+
+
+def _bring_up_lo() -> None:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        ifreq = struct.pack("16sH14x", b"lo", 0)
+        flags = struct.unpack("16sH14x", fcntl.ioctl(s.fileno(), 0x8913, ifreq))[1]
+        fcntl.ioctl(s.fileno(), 0x8914, struct.pack("16sH14x", b"lo", flags | 0x1))
+    finally:
+        s.close()
+
+
+def _relay(a: socket.socket, b: socket.socket) -> None:
+    try:
+        a.setblocking(False)
+        b.setblocking(False)
+        open_a = True
+        open_b = True
+        while open_a or open_b:
+            rlist = ([a] if open_a else []) + ([b] if open_b else [])
+            if not rlist:
+                break
+            try:
+                readable, _, _ = select.select(rlist, [], [], 30.0)
+            except (OSError, ValueError):
+                break
+            if not readable:
+                continue
+            for src in readable:
+                dst = b if src is a else a
+                try:
+                    chunk = src.recv(65536)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    if src is a:
+                        open_a = False
+                    else:
+                        open_b = False
+                    try:
+                        dst.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                else:
+                    dst.setblocking(True)
+                    try:
+                        dst.sendall(chunk)
+                    except OSError:
+                        return
+                    finally:
+                        try:
+                            dst.setblocking(False)
+                        except OSError:
+                            pass
+    finally:
+        for s in (a, b):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+class _LocalTcpServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _start_forwarder(unix_sock: str) -> tuple[_LocalTcpServer, int]:
+    class _H(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                up.connect(unix_sock)
+            except OSError:
+                try:
+                    up.close()
+                    self.request.close()
+                except OSError:
+                    pass
+                return
+            _relay(self.request, up)
+
+    srv = _LocalTcpServer(("127.0.0.1", 0), _H)
+    port = int(srv.server_address[1])
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    return srv, port
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        sys.stderr.write("_gx_netns_entry: missing command argument\\n")
+        return 2
+    cmd = sys.argv[1]
+    http_sock = os.environ.get("GX_CLASH_HTTP_SOCK")
+    socks_sock = os.environ.get("GX_CLASH_SOCKS_SOCK")
+    if not http_sock:
+        sys.stderr.write("_gx_netns_entry: GX_CLASH_HTTP_SOCK required\\n")
+        return 2
+
+    _bring_up_lo()
+    servers: list[_LocalTcpServer] = []
+    http_srv, http_port = _start_forwarder(http_sock)
+    servers.append(http_srv)
+    socks_port = None
+    if socks_sock:
+        socks_srv, socks_port = _start_forwarder(socks_sock)
+        servers.append(socks_srv)
+
+    child_env = dict(os.environ)
+    child_env.pop("GX_CLASH_HTTP_SOCK", None)
+    child_env.pop("GX_CLASH_SOCKS_SOCK", None)
+    http_url = f"http://127.0.0.1:{http_port}"
+    child_env["HTTP_PROXY"] = http_url
+    child_env["HTTPS_PROXY"] = http_url
+    child_env["http_proxy"] = http_url
+    child_env["https_proxy"] = http_url
+    if socks_port is not None:
+        socks_url = f"socks5h://127.0.0.1:{socks_port}"
+        child_env["ALL_PROXY"] = socks_url
+        child_env["all_proxy"] = socks_url
+    else:
+        child_env.pop("ALL_PROXY", None)
+        child_env.pop("all_proxy", None)
+    child_env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+    child_env["no_proxy"] = "localhost,127.0.0.1,::1"
+    child_env["PIP_ROOT_USER_ACTION"] = "ignore"
+
+    proc = subprocess.Popen(["/bin/bash", "-lc", cmd], env=child_env)
+
+    def _fwd(signum, _frame):
+        try:
+            proc.send_signal(signum)
+        except OSError:
+            pass
+
+    signal.signal(signal.SIGTERM, _fwd)
+    signal.signal(signal.SIGINT, _fwd)
+    try:
+        return int(proc.wait())
+    finally:
+        for srv in servers:
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
     workspace_objects._write_readonly_file(pylib_dir / "gx.py", sdk_src.encode("utf-8"), boundary=root_dir)
+    workspace_objects._write_readonly_file(pylib_dir / "_gx_netns_entry.py", netns_entry_src.encode("utf-8"), boundary=root_dir)
     cli_path = bin_dir / "gx"
     workspace_objects._write_readonly_file(cli_path, cli_src.encode("utf-8"), boundary=root_dir)
-    os.chmod(cli_path, 0o555)
+    os.chmod(cli_path, 0o550)
 
 
 def _open_via_mandatory_proxy(
@@ -777,6 +1110,14 @@ def fetch_url(
         media_type=content_type,
         origin="HOST_PUT",
         provenance={"fetch": fetch_meta},
+        evidence_origin={
+            "kind": "PRIMARY_ACQUIRED",
+            "history_complete": True,
+            "acquisition_kind": "recorded_fetch",
+            "original_url": fetch_meta["original_url"],
+            "final_url": fetch_meta["final_url"],
+            "proxy_used": True,
+        },
     )
     workspace_objects.project_workspace_views(
         conn, run_id, root_dir, blind=blind, blind_refs=blind_refs,
@@ -839,6 +1180,7 @@ class WorkstationSession:
         self._server: socketserver.UnixStreamServer | None = None
         self._thread: threading.Thread | None = None
         self._socket_path: Path | None = None
+        self._clash_bridge: _ClashProxyBridge | None = None
 
         self.root_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         _install_client_shims(self.root_dir)
@@ -905,7 +1247,48 @@ class WorkstationSession:
         self._socket_path = sock_path
         return sock_path
 
+    def start_clash_bridge(self) -> _ClashProxyBridge:
+        """Start (or verify) the host-netns Unix-socket bridge forwarding ONLY to Clash proxy endpoints."""
+        if self.blind:
+            raise ScopeDenied(
+                "Blind seat cannot open Clash proxy egress bridge",
+                details={"reason": "blind_isolation_violation"},
+            )
+        proxy_env = profiles.clash_env(check=bool(self.check_proxy))
+        http_url = proxy_env.get("HTTPS_PROXY") or proxy_env.get("HTTP_PROXY")
+        if not http_url:
+            raise ConnectionError("Mandatory Clash HTTP/HTTPS proxy endpoint is not configured")
+        http_target = _parse_loopback_proxy_target(http_url, default_port=7890)
+        socks_url = proxy_env.get("ALL_PROXY")
+        socks_target = _parse_loopback_proxy_target(socks_url, default_port=7891) if socks_url else None
+        if (
+            self._clash_bridge is not None
+            and self._clash_bridge.http_target == http_target
+            and self._clash_bridge.socks_target == socks_target
+            and all(p.exists() for p in self._clash_bridge.socket_paths)
+        ):
+            return self._clash_bridge
+        if self._clash_bridge is not None:
+            self._clash_bridge.close()
+            self._clash_bridge = None
+        sock_dir = Path("/tmp") / f"gx-ws-{os.getuid()}"
+        sock_dir.mkdir(mode=0o711, parents=True, exist_ok=True)
+        os.chmod(sock_dir, 0o711)
+        base_name = hashlib.sha256(
+            f"clash:{self.run_id}:{self.scope}:{self.actor}:{self.root_dir}:{os.getpid()}".encode()
+        ).hexdigest()[:20]
+        self._clash_bridge = _ClashProxyBridge(
+            sock_dir, base_name, http_target=http_target, socks_target=socks_target,
+        )
+        return self._clash_bridge
+
     def close(self) -> None:
+        if self._clash_bridge is not None:
+            try:
+                self._clash_bridge.close()
+            except Exception:
+                pass
+            self._clash_bridge = None
         if self._server is not None:
             try:
                 self._server.shutdown()
@@ -1058,8 +1441,10 @@ class WorkstationSession:
             run_cwd = workspace_objects._ensure_within(cand, self.work_dir, label="work_dir")
             run_cwd.mkdir(parents=True, exist_ok=True)
 
-        # Ensure bridge socket is up so commands/scripts can call `gx fetch`, `gx run`, `import gx`.
+        # Ensure bridge socket (and Clash egress Unix bridge for ordinary seats) is up before spawning child!
         sock_path = self.start_bridge()
+        clash_bridge = None if self.blind else self.start_clash_bridge()
+        extra_socks = clash_bridge.socket_paths if clash_bridge is not None else ()
         unpriv_ids = _resolve_seat_ids(
             self.conn,
             run_id=self.run_id, scope=self.scope, actor=self.actor, blind=self.blind,
@@ -1068,6 +1453,7 @@ class WorkstationSession:
             self.root_dir,
             db_path=self._db_path,
             socket_path=sock_path,
+            extra_sockets=extra_socks,
             unpriv_ids=unpriv_ids,
         )
         env = _sanitized_workstation_env(
@@ -1078,6 +1464,10 @@ class WorkstationSession:
             check_proxy=False,
             unprivileged=use_unpriv,
         )
+        if clash_bridge is not None:
+            env["GX_CLASH_HTTP_SOCK"] = str(clash_bridge.http_sock_path)
+            if clash_bridge.socks_sock_path is not None:
+                env["GX_CLASH_SOCKS_SOCK"] = str(clash_bridge.socks_sock_path)
         out_dir = self.work_dir / "out"
         before_out = _snapshot_tree_mtimes(out_dir)
         with self._lock:
@@ -1091,29 +1481,32 @@ class WorkstationSession:
             "text": True,
             "start_new_session": True,
         }
-        argv = ["/bin/bash", "-lc", command]
+        unshare_bin = shutil.which("unshare")
         if use_unpriv and unpriv_ids is not None:
             popen_kwargs["user"] = unpriv_ids[0]
             popen_kwargs["group"] = unpriv_ids[1]
             popen_kwargs["extra_groups"] = []
+            if not unshare_bin:
+                raise ScopeDenied(
+                    "Workstation requires kernel network namespace isolation (`unshare` unavailable)",
+                    details={"reason": "blind_isolation_violation" if self.blind else "workstation_isolation_unavailable"},
+                )
             if self.blind:
-                unshare_bin = shutil.which("unshare")
-                if not unshare_bin:
-                    raise ScopeDenied(
-                        "Blind workstation requires kernel network namespace isolation (`unshare` unavailable)",
-                        details={"reason": "blind_isolation_violation"},
-                    )
                 argv = [unshare_bin, "--user", "--net", "/bin/bash", "-lc", command]
                 isolation_mode = "per_seat_uid_and_blind_netns"
             else:
-                isolation_mode = "per_seat_uid_and_pgroup"
+                netns_py = _pick_netns_python(unprivileged=True)
+                argv = [
+                    unshare_bin, "--user", "--net", "--map-root-user",
+                    netns_py, str(self.root_dir / "pylib" / "_gx_netns_entry.py"), command,
+                ]
+                isolation_mode = "per_seat_uid_and_clash_netns"
         elif os.geteuid() == 0 and os.environ.get("GX_WORKSTATION_ALLOW_ROOT_EXEC") != "1":
             raise ScopeDenied(
                 "Refusing to execute arbitrary workstation command as root when unprivileged UID isolation is unavailable",
                 details={"reason": "workstation_isolation_unavailable"},
             )
         elif self.blind:
-            unshare_bin = shutil.which("unshare")
             if not unshare_bin:
                 raise ScopeDenied(
                     "Blind workstation requires kernel network namespace isolation (`unshare` unavailable)",
@@ -1122,7 +1515,17 @@ class WorkstationSession:
             argv = [unshare_bin, "--user", "--net", "/bin/bash", "-lc", command]
             isolation_mode = "non_root_blind_netns"
         else:
-            isolation_mode = "non_root_pgroup"
+            if not unshare_bin:
+                raise ScopeDenied(
+                    "Workstation requires kernel Clash network namespace isolation (`unshare` unavailable)",
+                    details={"reason": "workstation_isolation_unavailable"},
+                )
+            netns_py = _pick_netns_python(unprivileged=False)
+            argv = [
+                unshare_bin, "--user", "--net", "--map-root-user",
+                netns_py, str(self.root_dir / "pylib" / "_gx_netns_entry.py"), command,
+            ]
+            isolation_mode = "non_root_clash_netns"
 
         t0 = time.monotonic()
         proc = subprocess.Popen(argv, **popen_kwargs)

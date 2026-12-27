@@ -509,14 +509,14 @@ class EvidenceQuery:
 
     def _read_node(self, ref):
         row = self.conn.execute("""SELECT a.run_id,a.job_id,a.origin,a.sha256,a.provenance_json,a.put_by,e.event_id,
-            json_extract(e.payload_json,'$.evidence_origin') FROM artifacts a JOIN events e
+            json_extract(e.payload_json,'$.evidence_origin'),a.kind FROM artifacts a JOIN events e
             ON e.subject_kind='artifact' AND e.subject_id=a.artifact_ref AND e.run_id=a.run_id
             AND e.kind='artifact.published' AND e.event_id<=? WHERE a.artifact_ref=? AND a.published=1
             AND a.sha256=json_extract(e.payload_json,'$.sha256') ORDER BY e.event_id LIMIT 1""",
             (self.as_of_seq, ref)).fetchone()
         if row is None:
             return None
-        scope, job, origin, blob_sha, provenance, publisher, seq, recorded = row
+        scope, job, origin, blob_sha, provenance, publisher, seq, recorded, art_kind = row
         snap_seq, snapshot = self._snapshot(scope)
         if recorded:
             fact = json.loads(recorded)
@@ -536,6 +536,45 @@ class EvidenceQuery:
                 fact = json.loads(attested[0]) if attested else self._settled_origin(scope, ref) or fact
             elif origin == "INGEST":
                 fact = self._observed_origin(scope, ref, blob_sha) or fact
+            elif origin == "HOST_PUT" and provenance:
+                try:
+                    wdetails = json.loads(provenance)
+                except Exception:
+                    wdetails = {}
+                if isinstance(wdetails, dict):
+                    fmeta = wdetails.get("fetch")
+                    if art_kind == "fetched_material" and isinstance(fmeta, dict) and fmeta.get("provenance_level") == "recorded_fetch" and fmeta.get("proxy_used") is True:
+                        fact = {
+                            "kind": "PRIMARY_ACQUIRED",
+                            "activity_id": ref,
+                            "history_complete": True,
+                            "acquisition_kind": "recorded_fetch",
+                            "original_url": fmeta.get("original_url"),
+                            "final_url": fmeta.get("final_url"),
+                            "proxy_used": True,
+                        }
+                    elif art_kind == "workspace_output" or wdetails.get("provenance_level") == "recorded_exec":
+                        eparents: list[str] = []
+                        if self.conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_edges'"
+                        ).fetchone() is not None:
+                            eparents = [
+                                str(r[0]) for r in self.conn.execute(
+                                    "SELECT DISTINCT src_ref FROM workspace_edges WHERE dst_run=? AND dst_ref=? ORDER BY ordinal ASC",
+                                    (scope, ref),
+                                ).fetchall()
+                                if r[0]
+                            ]
+                        fact = {
+                            "kind": "RECORDED_WORKSTATION_EXEC",
+                            "activity_id": ref,
+                            "parents": eparents,
+                            "provenance_level": str(wdetails.get("provenance_level") or "recorded_exec"),
+                            **({"command_sha256": wdetails["command_sha256"]} if wdetails.get("command_sha256") else {}),
+                            **({"exit_code": wdetails["exit_code"]} if "exit_code" in wdetails else {}),
+                            **({"isolation_mode": wdetails["isolation_mode"]} if wdetails.get("isolation_mode") else {}),
+                            "history_complete": False,
+                        }
         # Original receipt groups were already conclusive when every member was bound.
         fact = upcasters.unrecorded_slice_members(fact, publisher, partial(json.loads, provenance or "{}"),
                                                   partial(self._slice_members, scope, ref, blob_sha, seq))
@@ -630,6 +669,15 @@ class EvidenceQuery:
                     dependents.setdefault(parent, []).append(name)
                     parent_of.setdefault(parent, name)
                 work.extend(reversed(parents))
+            elif node.get("kind") == "RECORDED_WORKSTATION_EXEC":
+                # Follow workstation input edges so retracted parents STILL mark downstream script outputs
+                # INELIGIBLE / SOURCE_RETRACTED, while keeping unverified script outputs distinct from VERIFIED_ORIGIN!
+                parents = list(node.get("parents", ()))
+                for parent in parents:
+                    dependents.setdefault(parent, []).append(name)
+                    parent_of.setdefault(parent, name)
+                work.extend(reversed(parents))
+                _note_gap("RECORDED_WORKSTATION_EXEC", node_ref=name, detail="unverified_workstation_exec")
             elif node.get("kind") not in ("PRIMARY_ACQUIRED", "DERIVED_NEW_EVALUATION"):
                 _note_gap("ORIGIN_UNPROVEN", node_ref=name, detail=f"origin_kind:{node.get('kind')}")
             elif node.get("history_complete"):
@@ -656,6 +704,11 @@ class EvidenceQuery:
             if first_gap is not None:
                 basis["first_gap"] = first_gap
             return Assessment("UNKNOWN", gaps[0], basis)
+        if any(
+            n.get("kind") == "PRIMARY_ACQUIRED" and n.get("acquisition_kind") == "recorded_fetch"
+            for n in basis["lineage"]
+        ) and not any(n.get("kind") == "DERIVED_NEW_EVALUATION" for n in basis["lineage"]):
+            return Assessment("ELIGIBLE", "RECORDED_FETCH", basis)
         return Assessment("ELIGIBLE", "VERIFIED_ORIGIN", basis)
 
     def source(self, artifact_ref):
@@ -1027,6 +1080,8 @@ def source_endorsement(conn, run_id, cursor, ref, *, as_of_seq=None, at_close_qu
     def label(outcome):
         if outcome.reason_code == "SOURCE_RETRACTED":
             return "RETRACTED"
+        if outcome.reason_code == "RECORDED_WORKSTATION_EXEC":
+            return "RECORDED_WORKSTATION_EXEC"
         return "NOT_RETRACTED" if outcome.status == "ELIGIBLE" else "UNKNOWN"
 
     with evidence_read(conn):

@@ -10,7 +10,7 @@ import re
 import shutil
 import sqlite3
 import stat
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 import uuid
 
 from ..artifacts import ArtifactService, PublishedArtifact
@@ -421,6 +421,57 @@ def _prune_stale_projected_dirs(base_dir: Path, keep_refs: set[str]) -> None:
                 pass
 
 
+def _projection_watermark(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    blind: bool,
+    blind_refs: Sequence[str],
+) -> dict[str, Any]:
+    """Lightweight O(1) SQLite watermark to skip redundant full re-projections when state is unchanged."""
+    runs = [run_id] if blind else project_run_ids(conn, run_id)
+    ph = ",".join("?" for _ in runs)
+    art_row = conn.execute(
+        f"SELECT COALESCE(MAX(rowid), 0), COUNT(*) FROM artifacts WHERE run_id IN ({ph}) AND published=1",
+        tuple(runs),
+    ).fetchone()
+    max_retract_ev = 0
+    if _table_exists(conn, "events"):
+        ev_row = conn.execute(
+            """SELECT COALESCE(MAX(event_id), 0) FROM events
+               WHERE new_state='RETRACTED' AND kind IN ('source.transition','evidence.withdrawal.observed')"""
+        ).fetchone()
+        max_retract_ev = int(ev_row[0]) if ev_row else 0
+    retracted_src_sha = ""
+    if _table_exists(conn, "sources"):
+        s_rows = conn.execute(
+            """SELECT namespace, COALESCE(blob_artifact_ref, ''), COALESCE(blob_sha256, ''), source_id
+               FROM sources WHERE status='RETRACTED' OR retraction_status='RETRACTED'
+               ORDER BY namespace, source_id"""
+        ).fetchall()
+        retracted_src_sha = hashlib.sha256(
+            json.dumps([tuple(r) for r in s_rows], separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:16]
+    max_edge = 0
+    cnt_edge = 0
+    if _table_exists(conn, "workspace_edges"):
+        ed_row = conn.execute("SELECT COALESCE(MAX(rowid), 0), COUNT(*) FROM workspace_edges").fetchone()
+        max_edge = int(ed_row[0]) if ed_row else 0
+        cnt_edge = int(ed_row[1]) if ed_row else 0
+    return {
+        "run_id": run_id,
+        "blind": bool(blind),
+        "blind_refs": sorted(set(blind_refs)) if blind else [],
+        "runs": runs,
+        "max_art_rowid": int(art_row[0]) if art_row else 0,
+        "cnt_art": int(art_row[1]) if art_row else 0,
+        "max_retract_ev": max_retract_ev,
+        "retracted_src_sha": retracted_src_sha,
+        "max_edge_rowid": max_edge,
+        "cnt_edge": cnt_edge,
+    }
+
+
 def project_workspace_views(
     conn: sqlite3.Connection,
     run_id: str,
@@ -428,15 +479,59 @@ def project_workspace_views(
     *,
     blind: bool = False,
     blind_refs: Sequence[str] = (),
+    force: bool = False,
 ) -> dict[str, Any]:
     """Materialize read-only `objects/`, `runs/` (if non-blind), and `index.jsonl` under `root_dir`."""
     work_dir = root_dir / "work"
     objects_dir = root_dir / "objects"
     runs_dir = root_dir / "runs"
+    index_path = root_dir / "index.jsonl"
+    state_path = root_dir / ".projection_state.json"
     work_dir.mkdir(parents=True, exist_ok=True)
     for sub in ("src", "raw", "out", "flows"):
         (work_dir / sub).mkdir(parents=True, exist_ok=True)
     objects_dir.mkdir(parents=True, exist_ok=True)
+    if not blind:
+        runs_dir.mkdir(parents=True, exist_ok=True)
+
+    wm = _projection_watermark(conn, run_id, blind=blind, blind_refs=blind_refs)
+    if (
+        not force
+        and state_path.is_file()
+        and not state_path.is_symlink()
+        and index_path.is_file()
+        and not index_path.is_symlink()
+    ):
+        try:
+            saved = json.loads(state_path.read_bytes().decode("utf-8"))
+            other_counts = saved.get("other_dir_counts") if isinstance(saved, dict) else None
+            other_ok = True
+            if not blind and isinstance(other_counts, dict):
+                for other_rid, exp_cnt in other_counts.items():
+                    odir = runs_dir / other_rid / "objects"
+                    if not odir.is_dir() or len(list(odir.iterdir())) != int(exp_cnt):
+                        other_ok = False
+                        break
+            elif not blind:
+                other_ok = False
+            if (
+                isinstance(saved, dict)
+                and saved.get("watermark") == wm
+                and len(list(objects_dir.iterdir())) == int(saved.get("own_dir_count", -1))
+                and other_ok
+            ):
+                return {
+                    "root_dir": str(root_dir),
+                    "work_dir": str(work_dir),
+                    "objects_dir": str(objects_dir),
+                    "runs_dir": None if blind else str(runs_dir),
+                    "index_path": str(index_path),
+                    "projected_count": int(saved.get("projected_count", 0)),
+                    "blind": blind,
+                    "skipped_unchanged": True,
+                }
+        except Exception:
+            pass
 
     svc = ArtifactService(conn)
     index_entries: list[dict[str, Any]] = []
@@ -450,7 +545,6 @@ def project_workspace_views(
     else:
         cur_items = shared_run_objects(conn, run_id, include_retracted=False)
         run_batches = [(run_id, objects_dir, cur_items)]
-        runs_dir.mkdir(parents=True, exist_ok=True)
         for other_rid in project_run_ids(conn, run_id)[1:]:
             other_items = shared_run_objects(conn, other_rid, include_retracted=False)
             if other_items:
@@ -491,9 +585,19 @@ def project_workspace_views(
                 if ob not in keep_by_base and ob.is_dir():
                     _prune_stale_projected_dirs(ob, set())
 
-    index_path = root_dir / "index.jsonl"
     index_bytes = "".join(json.dumps(e, sort_keys=True) + "\n" for e in index_entries).encode("utf-8")
     _write_readonly_file(index_path, index_bytes, boundary=root_dir)
+    state_doc = {
+        "watermark": wm,
+        "projected_count": projected_count,
+        "own_dir_count": len(keep_by_base.get(objects_dir, set())),
+        "other_dir_counts": {
+            other_rid: len(keep_by_base.get(runs_dir / other_rid / "objects", set()))
+            for other_rid in (wm["runs"][1:] if not blind else ())
+            if (runs_dir / other_rid / "objects") in keep_by_base
+        },
+    }
+    _write_readonly_file(state_path, (json.dumps(state_doc, sort_keys=True) + "\n").encode("utf-8"), boundary=root_dir)
     return {
         "root_dir": str(root_dir),
         "work_dir": str(work_dir),
@@ -502,6 +606,7 @@ def project_workspace_views(
         "index_path": str(index_path),
         "projected_count": projected_count,
         "blind": blind,
+        "skipped_unchanged": False,
     }
 
 
@@ -551,6 +656,7 @@ def seal_file(
     object_type: str | None = None,
     origin: str = "HOST_PUT",
     provenance: dict[str, Any] | None = None,
+    evidence_origin: Mapping[str, Any] | None = None,
     edges: Sequence[dict[str, Any]] = (),
     instance_key: str | None = None,
 ) -> PublishedArtifact:
@@ -594,6 +700,32 @@ def seal_file(
     safe_rel = rel_name or _safe_filename(resolved.name)
     inst_seg = instance_key or uuid.uuid4().hex[:12]
     ns = f"{run_id}/workspace/{inst_seg}"
+    if evidence_origin is not None:
+        eff_ev_origin: dict[str, Any] = dict(evidence_origin)
+    elif isinstance(prov.get("fetch"), Mapping) and prov["fetch"].get("provenance_level") == "recorded_fetch":
+        fmeta = prov["fetch"]
+        eff_ev_origin = {
+            "kind": "PRIMARY_ACQUIRED",
+            "history_complete": True,
+            "acquisition_kind": "recorded_fetch",
+            "original_url": fmeta.get("original_url"),
+            "final_url": fmeta.get("final_url"),
+            "proxy_used": bool(fmeta.get("proxy_used")),
+        }
+    else:
+        parent_refs = sorted({
+            str(e["src_ref"]) for e in (edges or ())
+            if isinstance(e, Mapping) and isinstance(e.get("src_ref"), str) and e["src_ref"]
+        })
+        eff_ev_origin = {
+            "kind": "RECORDED_WORKSTATION_EXEC",
+            "parents": parent_refs,
+            "provenance_level": str(prov.get("provenance_level") or "recorded_exec"),
+            **({"command_sha256": prov["command_sha256"]} if prov.get("command_sha256") else {}),
+            **({"exit_code": prov["exit_code"]} if "exit_code" in prov else {}),
+            **({"isolation_mode": prov["isolation_mode"]} if prov.get("isolation_mode") else {}),
+            "history_complete": False,
+        }
     svc = ArtifactService(conn)
     if conn.in_transaction:
         art = svc.publish_bytes(
@@ -606,6 +738,7 @@ def seal_file(
             actor=actor,
             origin=origin,
             provenance=prov,
+            evidence_origin=eff_ev_origin,
         )
         record_edges(conn, dst_run=run_id, dst_ref=art.artifact_ref, edges=edges)
         return art
@@ -620,6 +753,7 @@ def seal_file(
             actor=actor,
             origin=origin,
             provenance=prov,
+            evidence_origin=eff_ev_origin,
         )
         record_edges(conn, dst_run=run_id, dst_ref=art.artifact_ref, edges=edges)
     return art
@@ -696,6 +830,11 @@ def import_cross_run_ref(
     safe_name = _safe_filename(src_row["rel_path"] or f"{src_ref}.bin")
     import_ns = f"{target_run_id}/imported/{src_run_id}/{src_ref}"
     edges = [{"relation": "cross_run_import", "src_run": src_run_id, "src_ref": src_ref, "src_sha": src_row["sha256"]}]
+    import_origin = {
+        "kind": "DERIVED_SAME_SOURCE",
+        "parents": [src_ref],
+        "activity_id": f"cross_run_import:{src_run_id}:{src_ref}",
+    }
     if conn.in_transaction:
         art = svc.publish_bytes(
             namespace=import_ns,
@@ -707,6 +846,7 @@ def import_cross_run_ref(
             actor=actor,
             origin="BACKEND",
             provenance=new_prov,
+            evidence_origin=import_origin,
         )
         record_edges(conn, dst_run=target_run_id, dst_ref=art.artifact_ref, edges=edges)
         return art.artifact_ref
@@ -721,6 +861,7 @@ def import_cross_run_ref(
             actor=actor,
             origin="BACKEND",
             provenance=new_prov,
+            evidence_origin=import_origin,
         )
         record_edges(conn, dst_run=target_run_id, dst_ref=art.artifact_ref, edges=edges)
     return art.artifact_ref

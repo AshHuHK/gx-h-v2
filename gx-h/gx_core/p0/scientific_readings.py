@@ -188,14 +188,16 @@ def document_scales(admission, output, vocabulary=None):
     before it recorded its scales is read as it was then, unless the caller names a unit vocabulary version.
     A document with no record of its publication has an unknown scale for each metric its job's method declared.
     """
+    raw_ports = admission.get("output_declarations") if isinstance(admission, dict) else ()
+    ports = [p for p in (raw_ports if isinstance(raw_ports, (list, tuple)) else ()) if isinstance(p, dict)]
     if not output:
-        declared = {metric for port in admission.get("output_declarations", ())
-                    for metric in port.get("metric_specs") or ()}
+        declared = {metric for port in ports
+                    for metric in (port.get("metric_specs") if isinstance(port.get("metric_specs"), dict) else ())}
         return lambda metric, pointer: Scale() if metric in declared else None
     recorded = output.get("metric_scales")
     if recorded is None:
-        port = next((p for p in admission.get("output_declarations", ())
-                     if p["name"] == output.get("declaration_name")), {})
+        port = next((p for p in ports
+                     if p.get("name") == output.get("declaration_name")), {})
         if vocabulary is None or not port.get("metric_specs"):
             units = upcasters.unrecorded_score_units(port)
             return lambda metric, pointer: Scale.stated(units[metric, pointer]) if (metric, pointer) in units else None

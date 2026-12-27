@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import gzip
+import hashlib
 from functools import lru_cache, partial
 import json
 import math
@@ -190,7 +191,7 @@ def _read_admission(conn, job_id):
         return {}
     try:
         row = conn.execute(
-            "SELECT admission_json FROM p0_execution_manifests WHERE job_id=?",
+            "SELECT admission_json, admission_sha256 FROM p0_execution_manifests WHERE job_id=?",
             (job_id,),
         ).fetchone()
     except sqlite3.Error:
@@ -201,15 +202,26 @@ def _read_admission(conn, job_id):
         parsed = json.loads(row[0])
     except (TypeError, ValueError):
         return {}
-    return parsed if isinstance(parsed, dict) else {}
+    if not isinstance(parsed, dict):
+        return {}
+    expected_sha = row[1]
+    if expected_sha and (
+        ids.sha256_of_obj(parsed) != expected_sha
+        and hashlib.sha256(row[0].encode("utf-8")).hexdigest() != expected_sha
+    ):
+        return {}
+    return parsed
 
 
 def _read_admission_inputs(conn, job_id):
     adm = _read_admission(conn, job_id)
+    raw_inputs = adm.get("inputs")
+    if not isinstance(raw_inputs, list):
+        return {}
     by_role: dict[str, dict[str, Any]] = {}
-    for inp in adm.get("inputs") or ():
-        if isinstance(inp, dict) and inp.get("role"):
-            by_role[str(inp["role"])] = inp
+    for inp in raw_inputs:
+        if isinstance(inp, dict) and isinstance(inp.get("role"), str) and inp["role"]:
+            by_role[inp["role"]] = inp
     return by_role
 
 

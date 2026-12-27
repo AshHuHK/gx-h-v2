@@ -62,15 +62,23 @@ def declarations(candidate, cohort, ref, index, allowed):
 
 def subject_inputs(conn, admission):
     """Enrich the admitted instances with their sealed types, independently of slot spelling."""
-    raw_pins = admission.get("inputs") if isinstance(admission, dict) else ()
-    pins = [p for p in (raw_pins or ()) if isinstance(p, dict)]
+    raw_pins = admission.get("inputs") if isinstance(admission, dict) else None
+    if not isinstance(raw_pins, list):
+        return {}
+    pins = [
+        p for p in raw_pins
+        if isinstance(p, dict)
+        and (p.get("role") is None or isinstance(p.get("role"), str))
+        and (p.get("artifact_ref") is None or isinstance(p.get("artifact_ref"), str))
+        and (p.get("sha256") is None or isinstance(p.get("sha256"), str))
+    ]
     if not pins:
         return {}
     rows = conn.execute("""SELECT a.artifact_ref,a.sha256,a.media_type,a.kind,a.origin FROM artifacts a
         JOIN json_each(?) p ON p.type='object' AND a.artifact_ref=json_extract(p.value,'$.artifact_ref')
         WHERE a.sha256=coalesce(json_extract(p.value,'$.sha256'),a.sha256)""", (json.dumps(pins),))
     types = {r["artifact_ref"]: dict(r) for r in rows}
-    return {p["role"]: {**p, **types.get(p.get("artifact_ref"), {})} for p in pins if p.get("role")}
+    return {p["role"]: {**p, **types.get(p.get("artifact_ref"), {})} for p in pins if isinstance(p.get("role"), str) and p["role"]}
 
 
 def parent_comparison_role(candidate, lineage, inputs, contract, coordinate_outputs=()):

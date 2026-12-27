@@ -963,7 +963,6 @@ class EvidenceQuery:
         ]
         if not eval_nodes:
             return None
-        priority = {"INELIGIBLE": 0, "UNKNOWN": 1, "ELIGIBLE": 2}
         outcomes = []
         for enode in eval_nodes:
             eref = enode["artifact_ref"]
@@ -977,7 +976,7 @@ class EvidenceQuery:
             else:
                 res = self._untyped_input_support(eref, examining | {ekey}, scope=escope)
             outcomes.append(res)
-        decisive = min(outcomes, key=lambda o: priority[o.status])
+        decisive = min(outcomes, key=self._outcome_rank)
         merged_inputs = list(source.provenance_basis.get("inputs", ()))
         ambiguous_eps = []
         endpoint_outcomes = []
@@ -1220,6 +1219,21 @@ class EvidenceQuery:
             return {metric_id: endpoint}
         return claims
 
+    @staticmethod
+    def _outcome_rank(outcome):
+        """Order-independent severity rank shared across claim/alias merges:
+        INELIGIBLE (0) < unresolved UNKNOWN (1) < resolved UPSTREAM_ENDPOINT_AMBIGUOUS (2) < ELIGIBLE (3)."""
+        if outcome.status == "INELIGIBLE":
+            return 0
+        if outcome.status == "UNKNOWN":
+            if (
+                outcome.reason_code == "UPSTREAM_ENDPOINT_AMBIGUOUS"
+                and outcome.provenance_basis.get("endpoint_outcomes")
+            ):
+                return 2
+            return 1
+        return 3
+
     def _metric_support(self, ref, metric_id, basis, examining=frozenset()):
         """Evaluate the operand clauses actually bound to this endpoint."""
         outcomes = {name: self._claim_assessment(ref, name, basis, examining, binding)
@@ -1228,12 +1242,27 @@ class EvidenceQuery:
             return None
         pins = {(pin["role"], pin["artifact_ref"], pin.get("endpoint")): pin for outcome in outcomes.values()
                 for pin in outcome.provenance_basis.get("inputs", ())}
-        # A known withdrawal remains decisive when a different required input is unknown.
-        priority = {"INELIGIBLE": 0, "UNKNOWN": 1, "ELIGIBLE": 2}
-        decisive = min(outcomes.values(), key=lambda o: priority[o.status])
-        return Assessment(decisive.status, decisive.reason_code, {
-            **decisive.provenance_basis, "inputs": list(pins.values()),
-            "claims": {name: {"status": o.status, "reason_code": o.reason_code} for name, o in outcomes.items()}})
+        merged_ep_outcomes = []
+        merged_missing = []
+        for outcome in outcomes.values():
+            for eo in outcome.provenance_basis.get("endpoint_outcomes") or ():
+                if eo not in merged_ep_outcomes:
+                    merged_ep_outcomes.append(eo)
+            for mr in outcome.provenance_basis.get("missing_roles") or ():
+                if mr not in merged_missing:
+                    merged_missing.append(mr)
+        # Strict order-independent priority: INELIGIBLE < unresolved UNKNOWN < resolved UPSTREAM_ENDPOINT_AMBIGUOUS < ELIGIBLE.
+        decisive = min(outcomes.values(), key=self._outcome_rank)
+        merged_basis = {
+            **decisive.provenance_basis,
+            "inputs": list(pins.values()),
+            "claims": {name: {"status": o.status, "reason_code": o.reason_code} for name, o in outcomes.items()},
+        }
+        if merged_ep_outcomes:
+            merged_basis["endpoint_outcomes"] = merged_ep_outcomes
+        if merged_missing:
+            merged_basis["missing_roles"] = merged_missing
+        return Assessment(decisive.status, decisive.reason_code, merged_basis)
 
     def index_scientific_rows(self, rows):
         self._measurement_rows = {}

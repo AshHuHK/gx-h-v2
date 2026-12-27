@@ -429,6 +429,7 @@ class EvidenceQuery:
         self._manifest_cache = {}
         self._declared_output_endpoints = {}
         self._endpoint_dependencies = {}
+        self._incompatible_claim_refs = set()
         self._checked_originals = {}
         self.prepare_slice_origins = False
 
@@ -877,6 +878,7 @@ class EvidenceQuery:
             compatible = "science_contract" not in admission or all(pinned.get(k) == v for k, v in claims.items())
             if not compatible:
                 claims = {}
+                self._incompatible_claim_refs.add(ref)
             elif contract or "science_contract" not in admission:
                 extra = historical_claim_declarations(
                     admission, contract, output["output_name"], claims.keys(), self._read_sealed_input)
@@ -894,6 +896,8 @@ class EvidenceQuery:
     def _manifest_source_role_binding(self, ref):
         """Fallback operand binding from sealed `output_declarations[].source_roles` when a plugin
         declares no `claim_dependencies` or `endpoint_dependencies` (e.g. `gx.method_contract/1` plugins)."""
+        if ref in self._incompatible_claim_refs:
+            return {"inputs": [], "missing_roles": ["incompatible_sealed_claims"], "implicit_roles": False}
         pm = self._producer_manifest(ref)
         if pm["status"] == "none":
             return None

@@ -1042,33 +1042,100 @@ def runtime_dependencies_verified_for_reuse(conn, job_id, *, record=None) -> boo
     return pkg_digest.runtime_dependencies_verified_for_reuse(admission, completion)
 
 
-def admission_structure_valid(admission):
-    """Verify minimum structural shape of a sealed admission manifest (inputs/output_declarations)."""
+def admission_structure_valid(admission, *, completion=None):
+    """Verify minimum structural shape of a sealed admission (and optional completion) manifest."""
     if not isinstance(admission, dict):
         return False
-    decls = admission.get("output_declarations")
-    if decls is not None:
+    adm_schema = admission.get("schema")
+    comp_schema = completion.get("schema") if isinstance(completion, dict) else None
+    is_adm_v1 = adm_schema == "gx.execution-manifest.admission/1"
+    is_adm_v2 = adm_schema == "gx.execution-manifest.admission/2"
+    is_comp_v1 = comp_schema == "gx.execution-manifest.completion/1"
+    is_comp_v2 = comp_schema == "gx.execution-manifest.completion/2"
+
+    # 1. `output_declarations`: explicit null/non-list is always invalid; key is required on v2 manifests.
+    if "output_declarations" in admission:
+        decls = admission["output_declarations"]
         if not isinstance(decls, list) or not all(isinstance(d, dict) for d in decls):
             return False
-    require_role = bool(decls or admission.get("science_contract"))
-    inputs = admission.get("inputs")
-    if inputs is not None:
+    else:
+        if is_adm_v2 or is_comp_v2:
+            return False
+        decls = None
+
+    # 2. `inputs`: explicit null/non-list is always invalid; key & full string pins required on versioned/declared manifests.
+    require_inputs = bool(is_adm_v1 or is_adm_v2 or is_comp_v1 or is_comp_v2 or decls or admission.get("science_contract"))
+    if "inputs" in admission:
+        inputs = admission["inputs"]
         if not isinstance(inputs, list):
             return False
+    else:
+        if require_inputs:
+            return False
+        inputs = None
+
+    admitted_pins = set()
+    if inputs is not None:
         for pin in inputs:
             if not isinstance(pin, dict):
                 return False
             role = pin.get("role")
-            if require_role:
+            aref = pin.get("artifact_ref")
+            sha = pin.get("sha256")
+            if require_inputs:
                 if not isinstance(role, str) or not role:
                     return False
-            elif role is not None and (not isinstance(role, str) or not role):
+                if not isinstance(aref, str) or not aref:
+                    return False
+                if not isinstance(sha, str) or not sha:
+                    return False
+            else:
+                if role is not None and (not isinstance(role, str) or not role):
+                    return False
+                if not isinstance(aref, str) or not aref:
+                    return False
+                if sha is not None and (not isinstance(sha, str) or not sha):
+                    return False
+            admitted_pins.add((role, aref, sha))
+
+    # 3. `completion.outputs`: explicit null/non-list is always invalid; key is required on versioned/declared manifests.
+    if completion is not None:
+        if not isinstance(completion, dict):
+            return False
+        if "outputs" in completion:
+            outs = completion["outputs"]
+            if not isinstance(outs, list) or not all(isinstance(o, dict) for o in outs):
                 return False
-            if (
-                not isinstance(pin.get("artifact_ref"), str) or not pin["artifact_ref"]
-                or (pin.get("sha256") is not None and not isinstance(pin.get("sha256"), str))
-            ):
+        else:
+            if is_adm_v1 or is_adm_v2 or is_comp_v1 or is_comp_v2 or ("output_declarations" in admission):
                 return False
+            outs = None
+        # 4. On versioned manifests, every operand pin recorded in completion outputs must exist in admitted inputs.
+        if outs is not None and (is_adm_v1 or is_adm_v2 or is_comp_v1 or is_comp_v2):
+            for out in outs:
+                if "source_inputs" in out:
+                    s_in = out["source_inputs"]
+                    if not isinstance(s_in, list):
+                        return False
+                    for p in s_in:
+                        if not isinstance(p, dict) or (p.get("role"), p.get("artifact_ref"), p.get("sha256")) not in admitted_pins:
+                            return False
+                for dep_key in ("claim_dependencies", "endpoint_dependencies"):
+                    if dep_key not in out:
+                        continue
+                    deps = out[dep_key]
+                    if not isinstance(deps, dict):
+                        return False
+                    for binding in deps.values():
+                        if not isinstance(binding, dict):
+                            return False
+                        b_in = binding.get("inputs")
+                        if b_in is not None:
+                            if not isinstance(b_in, list):
+                                return False
+                            for p in b_in:
+                                if not isinstance(p, dict) or (p.get("role"), p.get("artifact_ref"), p.get("sha256")) not in admitted_pins:
+                                    return False
     return True
 
 
@@ -1095,12 +1162,8 @@ def read_manifest(conn, job_id, *, missing_ok=False):
                 or completion.get("admission_sha256") != row["admission_sha256"]
                 or completion.get("job_id") != job_id))):
         _refuse("integrity_mismatch", "execution manifest digest mismatch", job_id=job_id)
-    if not admission_structure_valid(admission):
+    if not admission_structure_valid(admission, completion=completion):
         _refuse("integrity_mismatch", "malformed execution manifest structure", job_id=job_id)
-    if completion is not None:
-        outs = completion.get("outputs")
-        if outs is not None and (not isinstance(outs, list) or not all(isinstance(o, dict) for o in outs)):
-            _refuse("integrity_mismatch", "malformed execution manifest structure", job_id=job_id)
     return {"job_id": job_id, "admission": admission, "completion": completion,
             "admission_hash": row["admission_sha256"], "manifest_hash": row["completion_sha256"]}
 

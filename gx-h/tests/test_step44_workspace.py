@@ -2329,13 +2329,28 @@ PYEOF
                 view0, _ = report_view.cold_read_report(Path(base_paths["result"]))
                 report_view.verify_export(view0, Path(base_paths["result"]), Path(base_paths["report"]))
 
-                # 2. Missing manifest, 3. Corrupted completion_sha256, 4. Truncated completion_json (Codex R05 P1-01),
-                #    5. Truncated admission_json with evidence table enabled (Codex #1 & Codex2 R06 P1-01),
-                #    6. Syntactically valid admission_json with non-object `inputs: ["gxa_..."]` + criteria doc (Codex #1 R07 P1-01),
-                #    7. Rehashed malformed admission_json with BOTH admission_sha256 & completion_sha256 recomputed (Codex #1 R10 P1),
-                #    AND 8. Dropped `p0_execution_manifests` table (Codex R05 P1-02):
+                # 2-8. Missing manifest, corrupted completion_sha256, truncated completion/admission JSON,
+                #      non-object `inputs` item, dropped table, AND dual-rehashed structural mutations covering ALL
+                #      Architect/Codex/Codex2 R11 variants (scalar, null/missing inputs/output_declarations/completion.outputs,
+                #      null/missing pin sha256, and empty inputs on an output with bound operands):
                 from gx_core.domain import ids as _gx_ids7
-                for mode in ("missing", "corrupt", "truncated", "truncated_admission", "malformed_input_item", "rehashed_malformed_inputs", "dropped_table"):
+                rehash_mutations = {
+                    "rehashed_scalar_inputs": lambda a, co: a.update(inputs=1),
+                    "rehashed_null_inputs": lambda a, co: a.update(inputs=None),
+                    "rehashed_missing_inputs": lambda a, co: a.pop("inputs", None),
+                    "rehashed_null_decls": lambda a, co: a.update(output_declarations=None),
+                    "rehashed_missing_decls": lambda a, co: a.pop("output_declarations", None),
+                    "rehashed_null_outputs": lambda a, co: co.update(outputs=None),
+                    "rehashed_missing_outputs": lambda a, co: co.pop("outputs", None),
+                    "rehashed_null_pin_sha": lambda a, co: a["inputs"][0].update(sha256=None),
+                    "rehashed_missing_pin_sha": lambda a, co: a["inputs"][0].pop("sha256", None),
+                    "rehashed_empty_inputs": lambda a, co: a.update(inputs=[]),
+                }
+                modes = (
+                    "missing", "corrupt", "truncated", "truncated_admission",
+                    "malformed_input_item", *rehash_mutations.keys(), "dropped_table",
+                )
+                for mode in modes:
                     copy_db = directory / f"gx_{mode}.db"
                     c = store.open_store(copy_db)
                     try:
@@ -2360,11 +2375,11 @@ PYEOF
                             orig_adm = json.loads(c.execute("SELECT admission_json FROM p0_execution_manifests WHERE job_id=?", (job_a,)).fetchone()[0])
                             orig_adm["inputs"] = [first, *(orig_adm.get("inputs") or [])[1:]]
                             c.execute("UPDATE p0_execution_manifests SET admission_json=? WHERE job_id=?", (json.dumps(orig_adm), job_a))
-                        elif mode == "rehashed_malformed_inputs":
+                        elif mode in rehash_mutations:
                             row_m = c.execute("SELECT admission_json, completion_json FROM p0_execution_manifests WHERE job_id=?", (job_a,)).fetchone()
                             orig_adm = json.loads(row_m[0])
                             orig_comp = json.loads(row_m[1])
-                            orig_adm["inputs"] = 1
+                            rehash_mutations[mode](orig_adm, orig_comp)
                             new_adm_sha = _gx_ids7.sha256_of_obj(orig_adm)
                             orig_comp["admission_sha256"] = new_adm_sha
                             new_comp_sha = _gx_ids7.sha256_of_obj(orig_comp)
@@ -2628,11 +2643,12 @@ PYEOF
                 bv, _ = report_view.cold_read_report(Path(base_mc["result"]))
                 report_view.verify_export(bv, Path(base_mc["result"]), Path(base_mc["report"]))
 
-                # Codex #1 & Codex2 R08/R09/R10 P0+P1: stock molecular `macrocycle-closure-check@4` report export MUST NOT
-                # crash OR falsely endorse malformed `admission.inputs` (bare string, scalar `1`, list `role`, dict `artifact_ref`),
+                # Codex #1 & Codex2 R08/R09/R10/R11 P0+P1: stock molecular `macrocycle-closure-check@4` report export
+                # MUST NOT crash OR falsely endorse malformed `admission.inputs` (bare string, scalar `1`, list `role`,
+                # dict `artifact_ref`, null `sha256`, removed `structure` pin, null/missing `inputs`/`output_declarations`),
                 # EVEN when BOTH `admission_sha256` AND `completion_sha256` are recomputed to match!
                 base_mal_dir = Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent
-                for mal_mode in ("bare_string", "scalar_inputs", "list_role", "dict_ref"):
+                for mal_mode in ("bare_string", "scalar_inputs", "list_role", "dict_ref", "null_sha", "removed_structure", "null_inputs", "missing_inputs"):
                     for rehash_both in (False, True):
                         mal_db = base_mal_dir / f"gx_mc_mal_{mal_mode}_{int(rehash_both)}.db"
                         mconn = store.open_store(mal_db)
@@ -2651,8 +2667,16 @@ PYEOF
                                 orig_adm["inputs"] = 1
                             elif mal_mode == "list_role":
                                 orig_adm["inputs"] = [{**orig_inputs[0], "role": ["structure"]}, *orig_inputs[1:]]
-                            else:
+                            elif mal_mode == "dict_ref":
                                 orig_adm["inputs"] = [{**orig_inputs[0], "artifact_ref": {"ref": orig_struct}}, *orig_inputs[1:]]
+                            elif mal_mode == "null_sha":
+                                orig_adm["inputs"] = [{**orig_inputs[0], "sha256": None}, *orig_inputs[1:]]
+                            elif mal_mode == "removed_structure":
+                                orig_adm["inputs"] = [p for p in orig_inputs if p.get("role") != "structure"]
+                            elif mal_mode == "null_inputs":
+                                orig_adm["inputs"] = None
+                            else:
+                                orig_adm.pop("inputs", None)
                             if rehash_both:
                                 new_a_sha = _ids.sha256_of_obj(orig_adm)
                                 orig_comp["admission_sha256"] = new_a_sha

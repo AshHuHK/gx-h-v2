@@ -426,6 +426,7 @@ class EvidenceQuery:
         self._measurement_rows = None
         self._endpoint_rows = {}
         self._claim_bindings = {}
+        self._manifest_cache = {}
         self._declared_output_endpoints = {}
         self._endpoint_dependencies = {}
         self._checked_originals = {}
@@ -703,6 +704,26 @@ class EvidenceQuery:
         if not gaps and seen != rooted:
             unrooted = sorted(seen - rooted)[0]
             _note_gap("UNROOTED_CYCLE", node_ref=unrooted, detail="unrooted_cycle")
+        # Codex P1-02: For `script -> plugin -> script` chains, propagate withdrawal from any
+        # upstream DERIVED_NEW_EVALUATION producer's sealed operands through outer workstation outputs!
+        if "SOURCE_RETRACTED" not in gaps and "RECORDED_WORKSTATION_EXEC" in gaps:
+            for enode in basis["lineage"]:
+                if enode.get("kind") != "DERIVED_NEW_EVALUATION":
+                    continue
+                eref = enode["artifact_ref"]
+                ekey = ("ws_eval", eref)
+                if ekey in examining:
+                    continue
+                esup = self._untyped_input_support(eref, examining | {ekey}, scope=enode.get("scope_id"))
+                retracted_hit = (
+                    esup.status == "INELIGIBLE" and esup.reason_code == "SOURCE_RETRACTED"
+                ) or any(
+                    o.get("status") == "INELIGIBLE" and o.get("reason_code") == "SOURCE_RETRACTED"
+                    for o in esup.provenance_basis.get("endpoint_outcomes", ())
+                )
+                if retracted_hit:
+                    _note_gap("SOURCE_RETRACTED", node_ref=eref, detail="upstream_evaluation_operand_retracted")
+                    break
         if "SOURCE_RETRACTED" in gaps:
             if first_retracted is not None:
                 basis["first_gap"] = first_retracted
@@ -734,59 +755,10 @@ class EvidenceQuery:
         except (ValueError, OSError, GxError):
             return None
 
-    def _output_claims(self, ref):
-        from adapters.scientific.method_contracts import compatible_contract, historical_claim_declarations
-        from . import manifest
-        from .v62_outputs import bind_claim_dependencies, endpoint_dependencies
-
-        if ref in self._claim_bindings:
-            return self._claim_bindings[ref]
-        claims = {}
-        node = self._node(ref) or {}
-        eff_scope = node.get("scope_id") or self.scope_id
-        pub = self.conn.execute("SELECT job_id FROM artifacts WHERE artifact_ref=? AND run_id=? AND published=1",
-                                (ref, eff_scope)).fetchone()
-        job = pub and pub[0]
-        if job and self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='p0_execution_manifests'").fetchone():
-            receipt = manifest.read_manifest(self.conn, job, missing_ok=True)
-            completion = (receipt or {}).get("completion") or {}
-            output = next((item for item in completion.get("outputs", ()) if item.get("artifact_ref") == ref
-                           and item.get("sha256") == node.get("blob_sha")), None)
-            if output and completion["status"] == "SUCCEEDED":
-                admission = receipt["admission"]
-                port = next((d for d in admission.get("output_declarations", ()) if
-                             d["name"] == output.get("declaration_name", output["output_name"])), {})
-                self._declared_output_endpoints[ref] = set(port.get("metric_specs", {}))
-                contract = admission.get("science_contract")
-                if contract is None:
-                    # Explicit retrospective projection only from the pinned method and sealed bindings.
-                    cap = admission["capability"]
-                    contract = compatible_contract(f"{cap['id']}@{cap['version']}")
-                declarations = contract.get("claim_dependencies", {}).get(output["output_name"], {})
-                claims = bind_claim_dependencies(declarations, admission["inputs"])
-                # Older completions mixed inferred endpoint names into this dictionary.
-                # The domain's claim namespace comes from its own frozen declaration.
-                pinned = output.get("claim_dependencies", {})
-                compatible = "science_contract" not in admission or all(pinned.get(k) == v for k, v in claims.items())
-                if not compatible:
-                    claims = {}
-                elif contract or "science_contract" not in admission:
-                    extra = historical_claim_declarations(
-                        admission, contract, output["output_name"], claims.keys(), self._read_sealed_input)
-                    if extra:
-                        claims.update(bind_claim_dependencies(extra, admission["inputs"]))
-                # Older workers sealed the output declaration and its actual source
-                # roles before support was stored per endpoint. Replay those same pins.
-                if port and compatible:
-                    pins = output.get("endpoint_dependencies")
-                    self._endpoint_dependencies[ref] = (pins if pins is not None else
-                                                        endpoint_dependencies(port, admission["inputs"], claims))
-        self._claim_bindings[ref] = claims
-        return claims
-
-    def _manifest_source_role_binding(self, ref):
-        """Fallback operand binding from sealed `output_declarations[].source_roles` when a plugin
-        declares no `claim_dependencies` or `endpoint_dependencies` (e.g. `gx.method_contract/1` plugins)."""
+    def _producer_manifest(self, ref):
+        """Read and cache a job output's prospective execution manifest once, failing closed on missing/corrupt receipts."""
+        if ref in self._manifest_cache:
+            return self._manifest_cache[ref]
         from . import manifest
         node = self._node(ref) or {}
         eff_scope = node.get("scope_id") or self.scope_id
@@ -795,18 +767,32 @@ class EvidenceQuery:
             (ref, eff_scope),
         ).fetchone()
         job = (pub and pub[0]) or node.get("producer_job_id")
-        if not job or not self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='p0_execution_manifests'").fetchone():
-            return None
+        if not job or not self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='p0_execution_manifests'"
+        ).fetchone():
+            res = {"job_id": None, "status": "none", "receipt": None, "output": None, "port": None}
+            self._manifest_cache[ref] = res
+            return res
         try:
             receipt = manifest.read_manifest(self.conn, job, missing_ok=True)
         except GxError:
-            return {"inputs": [], "missing_roles": ["unsealed_producer_manifest"]}
+            res = {"job_id": job, "status": "unsealed", "receipt": None, "output": None, "port": None}
+            self._manifest_cache[ref] = res
+            return res
         if not receipt:
-            if self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone() and self.conn.execute(
-                "SELECT 1 FROM jobs WHERE job_id=?", (job,),
-            ).fetchone():
-                return {"inputs": [], "missing_roles": ["unsealed_producer_manifest"]}
-            return None
+            has_job = (
+                self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone() is not None
+                and self.conn.execute("SELECT 1 FROM jobs WHERE job_id=?", (job,)).fetchone() is not None
+            )
+            res = {
+                "job_id": job,
+                "status": "unsealed" if has_job else "none",
+                "receipt": None,
+                "output": None,
+                "port": None,
+            }
+            self._manifest_cache[ref] = res
+            return res
         completion = receipt.get("completion") or {}
         output = next(
             (item for item in completion.get("outputs", ())
@@ -814,7 +800,9 @@ class EvidenceQuery:
             None,
         )
         if not output or completion.get("status") != "SUCCEEDED":
-            return {"inputs": [], "missing_roles": ["unsealed_producer_manifest"]}
+            res = {"job_id": job, "status": "unsealed", "receipt": receipt, "output": None, "port": None}
+            self._manifest_cache[ref] = res
+            return res
         admission = receipt.get("admission") or {}
         decl_name = output.get("declaration_name", output.get("output_name"))
         out_name = output.get("output_name") or ""
@@ -824,6 +812,61 @@ class EvidenceQuery:
              or (out_name and d.get("name") and out_name.startswith(f"{d.get('name')}/"))),
             {},
         )
+        res = {"job_id": job, "status": "ok", "receipt": receipt, "output": output, "port": port}
+        self._manifest_cache[ref] = res
+        return res
+
+    def _output_claims(self, ref):
+        from adapters.scientific.method_contracts import compatible_contract, historical_claim_declarations
+        from .v62_outputs import bind_claim_dependencies, endpoint_dependencies
+
+        if ref in self._claim_bindings:
+            return self._claim_bindings[ref]
+        claims = {}
+        pm = self._producer_manifest(ref)
+        if pm["status"] == "ok":
+            receipt = pm["receipt"]
+            output = pm["output"]
+            admission = receipt["admission"]
+            port = pm["port"] or {}
+            self._declared_output_endpoints[ref] = set(port.get("metric_specs", {}))
+            contract = admission.get("science_contract")
+            if contract is None:
+                # Explicit retrospective projection only from the pinned method and sealed bindings.
+                cap = admission["capability"]
+                contract = compatible_contract(f"{cap['id']}@{cap['version']}")
+            declarations = contract.get("claim_dependencies", {}).get(output["output_name"], {})
+            claims = bind_claim_dependencies(declarations, admission["inputs"])
+            # Older completions mixed inferred endpoint names into this dictionary.
+            # The domain's claim namespace comes from its own frozen declaration.
+            pinned = output.get("claim_dependencies", {})
+            compatible = "science_contract" not in admission or all(pinned.get(k) == v for k, v in claims.items())
+            if not compatible:
+                claims = {}
+            elif contract or "science_contract" not in admission:
+                extra = historical_claim_declarations(
+                    admission, contract, output["output_name"], claims.keys(), self._read_sealed_input)
+                if extra:
+                    claims.update(bind_claim_dependencies(extra, admission["inputs"]))
+            # Older workers sealed the output declaration and its actual source
+            # roles before support was stored per endpoint. Replay those same pins.
+            if port and compatible:
+                pins = output.get("endpoint_dependencies")
+                self._endpoint_dependencies[ref] = (pins if pins is not None else
+                                                    endpoint_dependencies(port, admission["inputs"], claims))
+        self._claim_bindings[ref] = claims
+        return claims
+
+    def _manifest_source_role_binding(self, ref):
+        """Fallback operand binding from sealed `output_declarations[].source_roles` when a plugin
+        declares no `claim_dependencies` or `endpoint_dependencies` (e.g. `gx.method_contract/1` plugins)."""
+        pm = self._producer_manifest(ref)
+        if pm["status"] == "none":
+            return None
+        if pm["status"] != "ok":
+            return {"inputs": [], "missing_roles": ["unsealed_producer_manifest"]}
+        admission = pm["receipt"].get("admission") or {}
+        port = pm["port"] or {}
         # Match v62_outputs._binding: when `source_roles` is omitted (None), ALL admitted inputs are operands;
         # only an explicit empty list `[]` declares zero input operands!
         raw_roles = port.get("source_roles") if isinstance(port, dict) else None
@@ -902,15 +945,46 @@ class EvidenceQuery:
             outcomes.append(res)
         decisive = min(outcomes, key=lambda o: priority[o.status])
         merged_inputs = list(source.provenance_basis.get("inputs", ()))
+        ambiguous_eps = []
+        endpoint_outcomes = []
         for o in outcomes:
             merged_inputs.extend(o.provenance_basis.get("inputs", ()))
+            for ep in o.provenance_basis.get("ambiguous_endpoints", ()):
+                if ep not in ambiguous_eps:
+                    ambiguous_eps.append(ep)
+            endpoint_outcomes.extend(o.provenance_basis.get("endpoint_outcomes", ()))
         basis = {
             **source.provenance_basis,
             **({"inputs": merged_inputs} if merged_inputs else {}),
+            **({"ambiguous_endpoints": ambiguous_eps} if ambiguous_eps else {}),
+            **({"endpoint_outcomes": endpoint_outcomes} if endpoint_outcomes else {}),
             **({"first_gap": decisive.provenance_basis["first_gap"]} if decisive.provenance_basis.get("first_gap") else {}),
             "delegated_producers": [n["artifact_ref"] for n in eval_nodes],
         }
         return Assessment(decisive.status, decisive.reason_code, basis)
+
+    def _refine_metric_or_manifest_support(self, ref, metric_id, basis, examining):
+        """Evaluate endpoint support with fail-closed manifest fallback and implicit multi-input operand propagation."""
+        support = self._metric_support(ref, metric_id, basis, examining)
+        if support is not None:
+            # Codex P0-03: If endpoint_dependencies produced an empty binding for omitted `source_roles`
+            # on a multi-input output, still inspect all admitted operands for retraction or workstation exec!
+            if (
+                support.status == "UNKNOWN"
+                and support.reason_code == "CLAIM_DEPENDENCIES_UNPROVEN"
+                and not support.provenance_basis.get("inputs")
+            ):
+                role_binding = self._manifest_source_role_binding(ref)
+                if role_binding is not None:
+                    ekey = ("source_roles", ref)
+                    if ekey not in examining:
+                        rb = self._input_assessment(
+                            ref, "_source_roles", basis, examining | {ekey}, binding=role_binding,
+                        )
+                        if rb.status == "INELIGIBLE" or rb.reason_code == "RECORDED_WORKSTATION_EXEC":
+                            return rb
+            return support
+        return None
 
     def _endpoint_support(self, ref, endpoint, examining, *, consumed, scope=None):
         source = self._source(ref, scope=scope)
@@ -919,7 +993,7 @@ class EvidenceQuery:
             return source
         if identity in examining:
             return Assessment("UNKNOWN", "CLAIM_DEPENDENCY_CYCLE", source.provenance_basis)
-        support = self._metric_support(ref, endpoint, source.provenance_basis, examining | {identity})
+        support = self._refine_metric_or_manifest_support(ref, endpoint, source.provenance_basis, examining | {identity})
         if support:
             return support
         if consumed and ref in self._declared_output_endpoints and endpoint not in self._declared_output_endpoints[ref]:
@@ -927,6 +1001,15 @@ class EvidenceQuery:
         inherited = self._inherited_eval_support(ref, source, examining | {identity}, endpoint=endpoint, consumed=consumed)
         if inherited is not None:
             return inherited
+        # Codex P0-01: Missing/unsealed producer manifest or role-bound operands MUST NEVER fall back to ELIGIBLE!
+        role_binding = self._manifest_source_role_binding(ref)
+        if role_binding is not None:
+            ekey = ("source_roles", ref)
+            if ekey in examining:
+                return Assessment("UNKNOWN", "CLAIM_DEPENDENCY_CYCLE", source.provenance_basis)
+            return self._input_assessment(
+                ref, "_source_roles", source.provenance_basis, examining | {ekey}, binding=role_binding,
+            )
         return source
 
     def _untyped_input_support(self, upstream_ref, examining, *, scope=None):
@@ -985,7 +1068,16 @@ class EvidenceQuery:
             for outcome in per_endpoint.values()
             for pin in outcome.provenance_basis.get("inputs", ())
         }
-        basis = {**source.provenance_basis, "ambiguous_endpoints": endpoints, "inputs": list(merged_pins.values())}
+        endpoint_outcomes = [
+            {"endpoint": ep, "status": outcome.status, "reason_code": outcome.reason_code}
+            for ep, outcome in per_endpoint.items()
+        ]
+        basis = {
+            **source.provenance_basis,
+            "ambiguous_endpoints": endpoints,
+            "endpoint_outcomes": endpoint_outcomes,
+            "inputs": list(merged_pins.values()),
+        }
         if per_endpoint and all(outcome.status == "INELIGIBLE" for outcome in per_endpoint.values()):
             decisive = next(iter(per_endpoint.values()))
             return Assessment("INELIGIBLE", decisive.reason_code, basis)
@@ -1155,18 +1247,29 @@ class EvidenceQuery:
         if sup.status == "ELIGIBLE":
             return result
         if sup.reason_code == "UPSTREAM_ENDPOINT_AMBIGUOUS":
-            per_ep = [
-                self._endpoint_support(artifact_ref, ep, frozenset(), consumed=True)
-                for ep in sup.provenance_basis.get("ambiguous_endpoints", ())
-            ]
-            if per_ep and any(o.status == "INELIGIBLE" for o in per_ep):
-                bad = next(o for o in per_ep if o.status == "INELIGIBLE")
-                return Assessment("INELIGIBLE", bad.reason_code, {**result.provenance_basis, "inputs": sup.provenance_basis.get("inputs", ())})
-            if per_ep and all(o.status == "UNKNOWN" and o.reason_code == "RECORDED_WORKSTATION_EXEC" for o in per_ep):
-                return Assessment("UNKNOWN", "RECORDED_WORKSTATION_EXEC", {**result.provenance_basis, "inputs": sup.provenance_basis.get("inputs", ())})
+            ep_outcomes = list(sup.provenance_basis.get("endpoint_outcomes") or ())
+            if not ep_outcomes:
+                ep_outcomes = [
+                    {"endpoint": ep, "status": o.status, "reason_code": o.reason_code}
+                    for ep in sup.provenance_basis.get("ambiguous_endpoints", ())
+                    for o in (self._endpoint_support(artifact_ref, ep, frozenset(), consumed=True),)
+                ]
+            if not ep_outcomes:
+                return sup
+            merged_basis = {
+                **result.provenance_basis,
+                "inputs": sup.provenance_basis.get("inputs", ()),
+                "endpoint_outcomes": ep_outcomes,
+            }
+            if any(o["status"] == "INELIGIBLE" for o in ep_outcomes):
+                bad = next(o for o in ep_outcomes if o["status"] == "INELIGIBLE")
+                return Assessment("INELIGIBLE", bad["reason_code"], merged_basis)
+            if any(o["status"] == "UNKNOWN" and o["reason_code"] == "RECORDED_WORKSTATION_EXEC" for o in ep_outcomes):
+                return Assessment("UNKNOWN", "RECORDED_WORKSTATION_EXEC", merged_basis)
+            if any(o["status"] == "UNKNOWN" for o in ep_outcomes):
+                bad = next(o for o in ep_outcomes if o["status"] == "UNKNOWN")
+                return Assessment("UNKNOWN", bad["reason_code"], merged_basis)
             return result
-        if sup.status == "INELIGIBLE" or sup.reason_code == "RECORDED_WORKSTATION_EXEC":
-            return sup
         return sup
 
     def assess(self, artifact_ref, purpose, *, measurement=None, finding_refs=()):
@@ -1215,9 +1318,24 @@ class EvidenceQuery:
                         if failed := self._original_integrity(pin, basis["lineage"][0]):
                             return Assessment("UNKNOWN", failed["reason_code"], {**basis, "claims": {},
                                 "inputs": [{**pin, "integrity": failed, "reason_code": failed["reason_code"]}]})
-                    support = self._metric_support(artifact_ref, actual.get("metric_id"), basis)
+                    support = self._refine_metric_or_manifest_support(
+                        artifact_ref, actual.get("metric_id"), basis, frozenset(),
+                    )
                     if support is not None:
                         return support
+                    inherited = self._inherited_eval_support(
+                        artifact_ref, result, frozenset(), endpoint=actual.get("metric_id"), consumed=True,
+                    )
+                    if inherited is not None:
+                        return Assessment(
+                            inherited.status, inherited.reason_code,
+                            {**basis, **{k: v for k, v in inherited.provenance_basis.items() if k in ("inputs", "first_gap", "delegated_producers")}},
+                        )
+                    role_binding = self._manifest_source_role_binding(artifact_ref)
+                    if role_binding is not None:
+                        return self._input_assessment(
+                            artifact_ref, "_source_roles", basis, frozenset({("source_roles", artifact_ref)}), binding=role_binding,
+                        )
                 elif measurement.get("kind") != "source_record_count":
                     return Assessment("UNKNOWN", "MEASUREMENT_UNBOUND", basis)
             # The host can count a cited, admitted original directly. When the

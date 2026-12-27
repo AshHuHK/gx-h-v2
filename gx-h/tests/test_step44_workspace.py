@@ -1458,6 +1458,226 @@ PYEOF
                             )
                             eq1_unsealed = v62_sources.EvidenceQuery(conn, rid1, v62_sources.head_seq(conn), _v621p.pinned(conn, rid1), "LEAD")
                             self.assertEqual(eq1_unsealed.assess(unsealed_out.artifact_ref, "ENDORSE_QUALITATIVE").status, "UNKNOWN")
+
+                            # --- R04 Regression Suite for Architect R03 (P0, P1) & Codex R03 (P0-01..03, P1-01..02) ---
+                            indep_fetched = workstation.fetch_url(
+                                conn, rid1, f"http://127.0.0.1:{clash_port}/final.csv?indep=1",
+                                root_dir=ws1.root_dir, actor="lead-b2",
+                            )
+                            indep_ref = indep_fetched["artifact_ref"]
+                            indep_sha = indep_fetched["sha256"]
+
+                            # 1) Codex P1-02: script -> plugin -> outer script chain!
+                            outer_script = ws1.exec_command(
+                                "python3 -c 'import pathlib; pathlib.Path(\"out/outer.txt\").write_text(\"from_plugin\\n\")'",
+                                input_refs=[r1_series_ref],
+                            )
+                            self.assertEqual(outer_script["exit_code"], 0, outer_script["stderr"])
+                            outer_script_ref = outer_script["sealed_outputs"][0]["artifact_ref"]
+
+                            # 2) Architect P0 + Codex P0-02: Dual-endpoint output (left=script, right=indep_ref),
+                            #    both direct AND imported into rid2 (modern + historical BACKEND)!
+                            dual_job = "job_r04_dual_ep"
+                            # 3) Codex P0-03: Implicit source_roles=None, 2 inputs (indep_ref + script_raw_ref), 2 scalar endpoints!
+                            multi_impl_job = "job_r04_multi_impl"
+                            # 4) Codex P0-01: Downstream claim explicitly consuming endpoint `left` of a job with MISSING manifest!
+                            downstream_missing_job = "job_r04_ds_missing_manifest"
+                            # 5) Architect P1 + Codex P1-01: Job with CORRUPTED manifest completion digest (integrity_mismatch)!
+                            corrupt_job = "job_r04_corrupt_manifest"
+                            with store.transaction(conn):
+                                for jid in (dual_job, multi_impl_job, downstream_missing_job, corrupt_job):
+                                    conn.execute(
+                                        "INSERT INTO jobs(job_id, run_id, capability_id, capability_version, status, "
+                                        "idempotency_key, submit_intent_json, input_manifest_ref, created_at) "
+                                        "VALUES (?,?,?,?,?,?,?,?,?)",
+                                        (jid, rid1, "custom.r04", "1", "SUCCEEDED",
+                                         f"idem-{jid}", "{}", script_raw_ref, "2026-01-01T00:00:00Z"),
+                                    )
+                                dual_out = ArtifactService(conn).publish_bytes(
+                                    namespace=f"{rid1}/dual_out", rel_path="dual.json", kind="analysis_output",
+                                    media_type="application/json", data=b'{"left":1,"right":2}\n',
+                                    run_id=rid1, job_id=dual_job, actor="lead-b2", origin="JOB_OUTPUT",
+                                )
+                                multi_impl_out = ArtifactService(conn).publish_bytes(
+                                    namespace=f"{rid1}/multi_impl", rel_path="multi.json", kind="analysis_output",
+                                    media_type="application/json", data=b'{"m1":1,"m2":2}\n',
+                                    run_id=rid1, job_id=multi_impl_job, actor="lead-b2", origin="JOB_OUTPUT",
+                                )
+                                ds_miss_out = ArtifactService(conn).publish_bytes(
+                                    namespace=f"{rid1}/ds_miss", rel_path="ds.json", kind="analysis_output",
+                                    media_type="application/json", data=b'{"val":3}\n',
+                                    run_id=rid1, job_id=downstream_missing_job, actor="lead-b2", origin="JOB_OUTPUT",
+                                )
+                                corrupt_out = ArtifactService(conn).publish_bytes(
+                                    namespace=f"{rid1}/corrupt_out", rel_path="bad.json", kind="analysis_output",
+                                    media_type="application/json", data=b'{"v":9}\n',
+                                    run_id=rid1, job_id=corrupt_job, actor="lead-b2", origin="JOB_OUTPUT",
+                                )
+                                # Dual-endpoint manifest (`left` -> script_raw_ref, `right` -> indep_ref)
+                                dual_adm = {
+                                    "job_id": dual_job, "run_id": rid1,
+                                    "capability": {"id": "custom.r04", "version": "1"},
+                                    "science_contract": {
+                                        "claim_dependencies": {
+                                            "dual.json": {
+                                                "left": {"required_roles": ["left_in"], "metrics": ["left"]},
+                                                "right": {"required_roles": ["right_in"], "metrics": ["right"]},
+                                            }
+                                        }
+                                    },
+                                    "inputs": [
+                                        {"role": "left_in", "artifact_ref": script_raw_ref, "sha256": script_raw_sha},
+                                        {"role": "right_in", "artifact_ref": indep_ref, "sha256": indep_sha},
+                                    ],
+                                    "output_declarations": [{
+                                        "name": "dual.json",
+                                        "source_roles": ["left_in", "right_in"],
+                                        "metric_specs": {"left": {"unit": "1"}, "right": {"unit": "1"}},
+                                    }],
+                                }
+                                dual_adm_sha = _gx_ids.sha256_of_obj(dual_adm)
+                                dual_comp = {
+                                    "job_id": dual_job, "admission_sha256": dual_adm_sha, "status": "SUCCEEDED",
+                                    "outputs": [{
+                                        "output_name": "dual.json", "declaration_name": "dual.json",
+                                        "artifact_ref": dual_out.artifact_ref, "sha256": dual_out.sha256,
+                                        "claim_dependencies": {
+                                            "left": {"inputs": [{"role": "left_in", "artifact_ref": script_raw_ref, "sha256": script_raw_sha}], "metrics": ["left"], "missing_roles": []},
+                                            "right": {"inputs": [{"role": "right_in", "artifact_ref": indep_ref, "sha256": indep_sha}], "metrics": ["right"], "missing_roles": []},
+                                        },
+                                    }],
+                                }
+                                conn.execute(
+                                    "INSERT INTO p0_execution_manifests VALUES (?,?,?,?,?)",
+                                    (dual_job, json.dumps(dual_adm), dual_adm_sha, json.dumps(dual_comp), _gx_ids.sha256_of_obj(dual_comp)),
+                                )
+                                # Implicit multi-input multi-endpoint manifest (NO source_roles!)
+                                multi_adm = {
+                                    "job_id": multi_impl_job, "run_id": rid1,
+                                    "capability": {"id": "custom.r04", "version": "1"},
+                                    "science_contract": {},
+                                    "inputs": [
+                                        {"role": "a", "artifact_ref": indep_ref, "sha256": indep_sha},
+                                        {"role": "b", "artifact_ref": script_raw_ref, "sha256": script_raw_sha},
+                                    ],
+                                    "output_declarations": [{
+                                        "name": "multi.json",
+                                        "metric_specs": {"m1": {"unit": "1"}, "m2": {"unit": "1"}},
+                                    }],
+                                }
+                                multi_adm_sha = _gx_ids.sha256_of_obj(multi_adm)
+                                multi_comp = {
+                                    "job_id": multi_impl_job, "admission_sha256": multi_adm_sha, "status": "SUCCEEDED",
+                                    "outputs": [{
+                                        "output_name": "multi.json", "declaration_name": "multi.json",
+                                        "artifact_ref": multi_impl_out.artifact_ref, "sha256": multi_impl_out.sha256,
+                                    }],
+                                }
+                                conn.execute(
+                                    "INSERT INTO p0_execution_manifests VALUES (?,?,?,?,?)",
+                                    (multi_impl_job, json.dumps(multi_adm), multi_adm_sha, json.dumps(multi_comp), _gx_ids.sha256_of_obj(multi_comp)),
+                                )
+                                # Downstream claim consuming endpoint `ep1` of unsealed_out (whose manifest is MISSING!)
+                                ds_adm = {
+                                    "job_id": downstream_missing_job, "run_id": rid1,
+                                    "capability": {"id": "custom.r04", "version": "1"},
+                                    "science_contract": {
+                                        "claim_dependencies": {
+                                            "ds.json": {
+                                                "val": {"required_roles": ["up"], "input_endpoints": {"up": "ep1"}, "metrics": ["val"]},
+                                            }
+                                        }
+                                    },
+                                    "inputs": [{"role": "up", "artifact_ref": unsealed_out.artifact_ref, "sha256": unsealed_out.sha256}],
+                                    "output_declarations": [{"name": "ds.json", "source_roles": ["up"], "metric_specs": {"val": {"unit": "1"}}}],
+                                }
+                                ds_adm_sha = _gx_ids.sha256_of_obj(ds_adm)
+                                ds_comp = {
+                                    "job_id": downstream_missing_job, "admission_sha256": ds_adm_sha, "status": "SUCCEEDED",
+                                    "outputs": [{
+                                        "output_name": "ds.json", "declaration_name": "ds.json",
+                                        "artifact_ref": ds_miss_out.artifact_ref, "sha256": ds_miss_out.sha256,
+                                        "claim_dependencies": {
+                                            "val": {
+                                                "inputs": [{"role": "up", "artifact_ref": unsealed_out.artifact_ref, "sha256": unsealed_out.sha256, "endpoint": "ep1"}],
+                                                "metrics": ["val"], "missing_roles": [],
+                                            }
+                                        },
+                                    }],
+                                }
+                                conn.execute(
+                                    "INSERT INTO p0_execution_manifests VALUES (?,?,?,?,?)",
+                                    (downstream_missing_job, json.dumps(ds_adm), ds_adm_sha, json.dumps(ds_comp), _gx_ids.sha256_of_obj(ds_comp)),
+                                )
+                                # Corrupted manifest (mismatched completion_sha256 -> integrity_mismatch!)
+                                corr_adm = {
+                                    "job_id": corrupt_job, "run_id": rid1,
+                                    "capability": {"id": "custom.r04", "version": "1"},
+                                    "science_contract": {},
+                                    "inputs": [{"role": "in", "artifact_ref": indep_ref, "sha256": indep_sha}],
+                                    "output_declarations": [{"name": "bad.json"}],
+                                }
+                                corr_adm_sha = _gx_ids.sha256_of_obj(corr_adm)
+                                corr_comp = {
+                                    "job_id": corrupt_job, "admission_sha256": corr_adm_sha, "status": "SUCCEEDED",
+                                    "outputs": [{"output_name": "bad.json", "declaration_name": "bad.json",
+                                                 "artifact_ref": corrupt_out.artifact_ref, "sha256": corrupt_out.sha256}],
+                                }
+                                conn.execute(
+                                    "INSERT INTO p0_execution_manifests VALUES (?,?,?,?,?)",
+                                    (corrupt_job, json.dumps(corr_adm), corr_adm_sha, json.dumps(corr_comp), "0" * 64),
+                                )
+                                # Historical BACKEND import of dual_out into rid2
+                                dual_leg_imp = ArtifactService(conn).publish_bytes(
+                                    namespace=f"{rid2}/dual_leg_imp", rel_path="dual.json", kind="analysis_output",
+                                    media_type="application/json", data=b'{"left":1,"right":2}\n',
+                                    run_id=rid2, actor="lead-b2", origin="BACKEND",
+                                    provenance={"imported_from_run": rid1, "imported_from_ref": dual_out.artifact_ref},
+                                )
+                                workspace_objects.record_edges(
+                                    conn, dst_run=rid2, dst_ref=dual_leg_imp.artifact_ref,
+                                    edges=[{"relation": "cross_run_import", "src_run": rid1, "src_ref": dual_out.artifact_ref, "src_sha": dual_out.sha256}],
+                                )
+                            dual_imp_ref = workspace_objects.import_cross_run_ref(conn, rid2, rid1, dual_out.artifact_ref, actor="lead-b2")
+                            multi_imp_ref = workspace_objects.import_cross_run_ref(conn, rid2, rid1, multi_impl_out.artifact_ref, actor="lead-b2")
+
+                            head_r04 = v62_sources.head_seq(conn)
+                            eq1_r04 = v62_sources.EvidenceQuery(conn, rid1, head_r04, _v621p.pinned(conn, rid1), "LEAD")
+                            eq2_r04 = v62_sources.EvidenceQuery(conn, rid2, head_r04, _v621p.pinned(conn, rid2), "LEAD")
+                            # P0-01: missing upstream manifest -> downstream endpoint-consuming claim MUST be UNKNOWN, NOT ELIGIBLE!
+                            self.assertEqual(eq1_r04.endpoint_support(ds_miss_out.artifact_ref, "val").status, "UNKNOWN")
+                            self.assertEqual(v62_sources.source_endorsement(conn, rid1, head_r04, ds_miss_out.artifact_ref)["current"], "UNKNOWN")
+                            # P0-02 (before withdrawal): mixed script+verified endpoints -> UNKNOWN/RECORDED_WORKSTATION_EXEC on direct + both imports!
+                            for q, r_id, ref_x in (
+                                (eq1_r04, rid1, dual_out.artifact_ref),
+                                (eq2_r04, rid2, dual_imp_ref),
+                                (eq2_r04, rid2, dual_leg_imp.artifact_ref),
+                            ):
+                                self.assertEqual(
+                                    (q.assess(ref_x, "ENDORSE_QUALITATIVE").status, q.assess(ref_x, "ENDORSE_QUALITATIVE").reason_code),
+                                    ("UNKNOWN", "RECORDED_WORKSTATION_EXEC"),
+                                )
+                                self.assertEqual(v62_sources.source_endorsement(conn, r_id, head_r04, ref_x)["current"], "RECORDED_WORKSTATION_EXEC")
+                            self.assertEqual(eq1_r04.endpoint_support(dual_out.artifact_ref, "right").status, "ELIGIBLE")
+                            # P0-03 (before withdrawal): implicit multi-input multi-endpoint -> UNKNOWN/RECORDED_WORKSTATION_EXEC!
+                            self.assertEqual(
+                                (eq1_r04.assess(multi_impl_out.artifact_ref, "ENDORSE_QUALITATIVE").status,
+                                 eq1_r04.assess(multi_impl_out.artifact_ref, "ENDORSE_QUALITATIVE").reason_code),
+                                ("UNKNOWN", "RECORDED_WORKSTATION_EXEC"),
+                            )
+                            self.assertEqual(
+                                (eq2_r04.assess(multi_imp_ref, "ENDORSE_QUALITATIVE").status,
+                                 eq2_r04.assess(multi_imp_ref, "ENDORSE_QUALITATIVE").reason_code),
+                                ("UNKNOWN", "RECORDED_WORKSTATION_EXEC"),
+                            )
+                            # P1-01 / Architect P1: corrupted manifest digest MUST NOT raise SchemaInvalid -> returns UNKNOWN!
+                            self.assertEqual(eq1_r04.assess(corrupt_out.artifact_ref, "ENDORSE_QUALITATIVE").status, "UNKNOWN")
+                            self.assertEqual(v62_sources.source_endorsement(conn, rid1, head_r04, corrupt_out.artifact_ref)["current"], "UNKNOWN")
+                            # P1-02 (before withdrawal): outer script over plugin over script -> UNKNOWN/RECORDED_WORKSTATION_EXEC!
+                            self.assertEqual(
+                                (eq1_r04.source(outer_script_ref).status, eq1_r04.source(outer_script_ref).reason_code),
+                                ("UNKNOWN", "RECORDED_WORKSTATION_EXEC"),
+                            )
                         finally:
                             ws2.close()
 
@@ -1476,6 +1696,14 @@ PYEOF
                         p_tamper = ws1.refresh_views()
                         self.assertFalse(p_tamper.get("skipped_unchanged"))
                         self.assertEqual(proj_f.read_bytes(), orig_bytes)
+                        # Alter 1 byte of projected meta.json (same length!) -> MUST miss cache and restore!
+                        proj_meta = ws1.root_dir / "objects" / f_ref / "meta.json"
+                        orig_meta = proj_meta.read_bytes()
+                        os.chmod(proj_meta, 0o600)
+                        proj_meta.write_bytes(orig_meta[:-2] + b"X\n")
+                        p_meta_tamper = ws1.refresh_views()
+                        self.assertFalse(p_meta_tamper.get("skipped_unchanged"))
+                        self.assertEqual(proj_meta.read_bytes(), orig_meta)
                         # Delete projected payload -> next refresh MUST miss cache and restore the file!
                         os.chmod(proj_f.parent, 0o700)
                         proj_f.unlink()
@@ -1544,6 +1772,40 @@ PYEOF
                             v62_sources.source_endorsement(conn, rid2, head_ret, leg_impl_imp.artifact_ref)["current"],
                             "RETRACTED",
                         )
+                        # --- R04 Post-Withdrawal Checks ---
+                        eq1_pol_ret = v62_sources.EvidenceQuery(conn, rid1, head_ret, _v621p.pinned(conn, rid1), "LEAD")
+                        # Architect P0 + Codex P0-02: mixed-endpoint direct + modern import + legacy BACKEND import
+                        # MUST ALL flip whole-artifact endorsement to INELIGIBLE/SOURCE_RETRACTED & RETRACTED,
+                        # while independent `right` endpoint STILL stays ELIGIBLE!
+                        self.assertEqual(eq1_pol_ret.endpoint_support(dual_out.artifact_ref, "left").reason_code, "SOURCE_RETRACTED")
+                        self.assertEqual(eq1_pol_ret.endpoint_support(dual_out.artifact_ref, "right").status, "ELIGIBLE")
+                        self.assertEqual(eq2_pol_ret.endpoint_support(dual_imp_ref, "right").status, "ELIGIBLE")
+                        for q, r_id, ref_x in (
+                            (eq1_pol_ret, rid1, dual_out.artifact_ref),
+                            (eq2_pol_ret, rid2, dual_imp_ref),
+                            (eq2_pol_ret, rid2, dual_leg_imp.artifact_ref),
+                        ):
+                            self.assertEqual(
+                                (q.assess(ref_x, "ENDORSE_QUALITATIVE").status, q.assess(ref_x, "ENDORSE_QUALITATIVE").reason_code),
+                                ("INELIGIBLE", "SOURCE_RETRACTED"),
+                            )
+                            self.assertEqual(v62_sources.source_endorsement(conn, r_id, head_ret, ref_x)["current"], "RETRACTED")
+                        # Codex P0-03: implicit multi-input multi-endpoint -> INELIGIBLE/SOURCE_RETRACTED & RETRACTED!
+                        for q, r_id, ref_x in (
+                            (eq1_pol_ret, rid1, multi_impl_out.artifact_ref),
+                            (eq2_pol_ret, rid2, multi_imp_ref),
+                        ):
+                            self.assertEqual(
+                                (q.assess(ref_x, "ENDORSE_QUALITATIVE").status, q.assess(ref_x, "ENDORSE_QUALITATIVE").reason_code),
+                                ("INELIGIBLE", "SOURCE_RETRACTED"),
+                            )
+                            self.assertEqual(v62_sources.source_endorsement(conn, r_id, head_ret, ref_x)["current"], "RETRACTED")
+                        # Codex P1-02: script -> plugin -> outer_script MUST flip to INELIGIBLE/SOURCE_RETRACTED & RETRACTED!
+                        self.assertEqual(
+                            (eq1_pol_ret.source(outer_script_ref).status, eq1_pol_ret.source(outer_script_ref).reason_code),
+                            ("INELIGIBLE", "SOURCE_RETRACTED"),
+                        )
+                        self.assertEqual(v62_sources.source_endorsement(conn, rid1, head_ret, outer_script_ref)["current"], "RETRACTED")
                 finally:
                     ws1.close()
                     clash_srv.shutdown()

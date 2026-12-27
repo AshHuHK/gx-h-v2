@@ -572,9 +572,12 @@ def project_workspace_views(
             _write_readonly_file(data_path, raw, boundary=root_dir)
             meta = {k: v for k, v in item.items() if k != "rel_path"}
             meta["workspace_path"] = str(data_path)
-            _write_readonly_file(obj_dir / "meta.json", (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"), boundary=root_dir)
+            meta_bytes = (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            meta_path = obj_dir / "meta.json"
+            _write_readonly_file(meta_path, meta_bytes, boundary=root_dir)
             keep_refs.add(ref)
             expected_files[str(data_path.relative_to(root_dir))] = item["sha256"]
+            expected_files[str(meta_path.relative_to(root_dir))] = hashlib.sha256(meta_bytes).hexdigest()
             index_entries.append(meta)
             projected_count += 1
 

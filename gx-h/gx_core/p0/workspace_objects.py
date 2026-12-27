@@ -112,6 +112,12 @@ def project_run_ids(conn: sqlite3.Connection, run_id: str) -> list[str]:
     return [run_id, *others]
 
 
+def projected_payload_filename(name: str) -> str:
+    """Return a non-colliding payload filename inside `objects/<ref>/` (reserving `meta.json` for GX metadata)."""
+    safe = _safe_filename(name)
+    return f"payload_{safe}" if safe.lower() == "meta.json" else safe
+
+
 def _safe_filename(name: str, fallback: str = "data.bin") -> str:
     base = Path(str(name or "")).name
     cleaned = _SAFE_SEG_RE.sub("_", base).strip("._")
@@ -561,7 +567,7 @@ def project_workspace_views(
         keep_refs = keep_by_base.setdefault(base_dir, set())
         for item in items:
             ref = item["artifact_ref"]
-            name = item["name"]
+            name = projected_payload_filename(item["name"])
             obj_dir = base_dir / ref
             data_path = obj_dir / name
             try:

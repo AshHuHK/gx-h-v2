@@ -767,10 +767,24 @@ class EvidenceQuery:
             (ref, eff_scope),
         ).fetchone()
         job = (pub and pub[0]) or node.get("producer_job_id")
-        if not job or not self.conn.execute(
+        if not job:
+            res = {"job_id": None, "status": "none", "receipt": None, "output": None, "port": None}
+            self._manifest_cache[ref] = res
+            return res
+        if not self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE name='p0_execution_manifests'"
         ).fetchone():
-            res = {"job_id": None, "status": "none", "receipt": None, "output": None, "port": None}
+            has_job = (
+                self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone() is not None
+                and self.conn.execute("SELECT 1 FROM jobs WHERE job_id=?", (job,)).fetchone() is not None
+            )
+            res = {
+                "job_id": job,
+                "status": "unsealed" if has_job else "none",
+                "receipt": None,
+                "output": None,
+                "port": None,
+            }
             self._manifest_cache[ref] = res
             return res
         try:
@@ -1105,10 +1119,13 @@ class EvidenceQuery:
         if binding is None:
             binding = self._output_claims(ref).get(claim, {})
         inputs = []
+        nested_endpoint_outcomes = []
         for pin in binding.get("inputs", ()):
             pin_scope = (self._node(pin["artifact_ref"]) or {}).get("scope_id")
             source = (self._endpoint_support(pin["artifact_ref"], pin["endpoint"], examining, consumed=True, scope=pin_scope)
                       if "endpoint" in pin else self._untyped_input_support(pin["artifact_ref"], examining, scope=pin_scope))
+            if source.provenance_basis.get("endpoint_outcomes"):
+                nested_endpoint_outcomes.extend(source.provenance_basis["endpoint_outcomes"])
             origin = next(iter(source.provenance_basis["lineage"]), {})
             status, reason = (source.status, source.reason_code) if origin.get("blob_sha") == pin["sha256"] else (
                 "UNKNOWN", "DEPENDENCY_PIN_UNPROVEN")
@@ -1134,7 +1151,13 @@ class EvidenceQuery:
                            **({"first_gap": first_gap} if first_gap else {}),
                            **({"dependency_refs": sorted(ancestors)} if ancestors else {}),
                            **({"changed_seq": change} if change else {})})
-        basis = {**basis, "claim": claim, "inputs": inputs, "missing_roles": binding.get("missing_roles", [])}
+        basis = {
+            **basis,
+            "claim": claim,
+            "inputs": inputs,
+            "missing_roles": binding.get("missing_roles", []),
+            **({"endpoint_outcomes": nested_endpoint_outcomes} if nested_endpoint_outcomes else {}),
+        }
         for state in ("INELIGIBLE", "UNKNOWN"):
             if failed := next((p for p in inputs if p["status"] == state), None):
                 return Assessment(state, failed["reason_code"], basis)
@@ -1201,8 +1224,12 @@ class EvidenceQuery:
                                   original_measurement_ref=row.get("original_measurement_ref", parent_ref),
                                   role_assessment=row.get("role_assessment") or "REPEATED_PUBLICATION")
                     copied.pop("source_artifact_refs", None)
-                    if custody.status != "ELIGIBLE":
-                        copied.update(affects_promotion=False, adjudication_exclusion=[custody.reason_code])
+                    row_custody = (
+                        custody if custody.status != "ELIGIBLE"
+                        else self._measurement_row_support(child_ref, custody, row)
+                    )
+                    if row_custody.status != "ELIGIBLE":
+                        copied.update(affects_promotion=False, adjudication_exclusion=[row_custody.reason_code])
                     yield copied
 
     def endpoint_reading(self, ref, metric_ref, event_id, *, decision=None, proof=None):
@@ -1220,21 +1247,70 @@ class EvidenceQuery:
         if decision is not None and (any(receipt.get(k) != decision[k] for k in ("task_id", "lease_id"))
                 or any(receipt.get(k) != proof.get(k) for k in ("turn_id", "receipt"))):
             return None
+        pm = self._producer_manifest(ref)
         if ref not in self._endpoint_rows:
-            metrics = v623_endpoints.registered(self.conn, self.scope_id, ref)
+            if pm["status"] == "unsealed":
+                metrics = []
+            else:
+                try:
+                    metrics = v623_endpoints.registered(self.conn, self.scope_id, ref)
+                except GxError:
+                    metrics = []
             self._endpoint_rows[ref] = {m["metric_ref"]: (m, c) for m, c in
                                         zip(metrics, v623_endpoints.compact_rows(metrics), strict=True)}
         metric, compact = self._endpoint_rows[ref].get(metric_ref, ({}, None))
+        unverified_fallback = None
         for delivered in receipt.get("endpoints", ()):
             if delivered.get("source_ref") != ref:
                 continue
             external = delivered.get("external_endpoint") or {}
             if external.get("metric_ref") == metric_ref:
-                return metric if metric.get("condition_source_pointer") else external
+                found_ext = metric if metric.get("condition_source_pointer") else external
+                if pm["status"] == "unsealed":
+                    return {**found_ext, "_manifest_unverified": True}
+                return found_ext
             if metric and (delivered.get("metric_ref") == metric_ref or
                            v623_endpoints.row_matches(compact, delivered.get("row"))):
                 return metric
+            if pm["status"] == "unsealed":
+                row_d = delivered.get("row") if isinstance(delivered.get("row"), dict) else {}
+                rkey = str(row_d.get("key") or "")
+                mid = row_d.get("metric") or row_d.get("metric_id") or rkey or metric_ref
+                stub = {
+                    "metric_ref": metric_ref,
+                    "source_ref": ref,
+                    "metric_id": mid,
+                    "observable": row_d.get("observable") or mid,
+                    "_manifest_unverified": True,
+                }
+                if (
+                    delivered.get("metric_ref") == metric_ref
+                    or (rkey and (metric_ref == f"{ref}#{rkey}" or metric_ref.endswith(f"#{rkey}")))
+                ):
+                    return stub
+                if unverified_fallback is None:
+                    unverified_fallback = stub
+        if pm["status"] == "unsealed" and unverified_fallback is not None:
+            return unverified_fallback
         return None
+
+    def _measurement_row_support(self, artifact_ref, result, row=None):
+        """Assess producer operand custody for a measurement_key or inherited scientific row."""
+        lineage = result.provenance_basis.get("lineage", ())
+        if not any(n.get("kind") == "DERIVED_NEW_EVALUATION" for n in lineage):
+            return result
+        if isinstance(row, dict):
+            metric_name = row.get("metric_id") or row.get("dimension")
+            if isinstance(metric_name, str) and metric_name:
+                # Only use endpoint-specific check when this output actually binds that metric/endpoint!
+                eval_refs = [n["artifact_ref"] for n in lineage if n.get("kind") == "DERIVED_NEW_EVALUATION"]
+                bound_here = any(
+                    self._metric_bindings(er, metric_name) or metric_name in self._declared_output_endpoints.get(er, ())
+                    for er in eval_refs
+                )
+                if bound_here:
+                    return self._endpoint_support(artifact_ref, metric_name, frozenset(), consumed=True)
+        return self._whole_artifact_endorsement_support(artifact_ref, result)
 
     def _whole_artifact_endorsement_support(self, artifact_ref, result):
         """Unify whole-artifact ENDORSE_QUALITATIVE and source_endorsement with sealed producer operand custody."""
@@ -1246,6 +1322,15 @@ class EvidenceQuery:
         sup = self._untyped_input_support(artifact_ref, frozenset())
         if sup.status == "ELIGIBLE":
             return result
+        if sup.status != "INELIGIBLE" and sup.provenance_basis.get("endpoint_outcomes"):
+            ep_outcomes = list(sup.provenance_basis.get("endpoint_outcomes") or ())
+            if any(o["status"] == "INELIGIBLE" for o in ep_outcomes):
+                bad = next(o for o in ep_outcomes if o["status"] == "INELIGIBLE")
+                return Assessment(
+                    "INELIGIBLE",
+                    bad["reason_code"],
+                    {**result.provenance_basis, "inputs": sup.provenance_basis.get("inputs", ()), "endpoint_outcomes": ep_outcomes},
+                )
         if sup.reason_code == "UPSTREAM_ENDPOINT_AMBIGUOUS":
             ep_outcomes = list(sup.provenance_basis.get("endpoint_outcomes") or ())
             if not ep_outcomes:
@@ -1296,6 +1381,14 @@ class EvidenceQuery:
                     )
             if purpose == "REPORT_FORMAL_METRIC" and _specification_lineage(basis["lineage"]):
                 return Assessment("INELIGIBLE", "DOCUMENT_NOT_MEASUREMENT", basis)
+            if purpose == "REPORT_FORMAL_METRIC" and not measurement:
+                endorsed = self._whole_artifact_endorsement_support(artifact_ref, result)
+                if endorsed.status != "ELIGIBLE":
+                    return Assessment(
+                        endorsed.status,
+                        endorsed.reason_code,
+                        {**basis, **{k: v for k, v in endorsed.provenance_basis.items() if k in ("inputs", "first_gap", "delegated_producers")}},
+                    )
             if purpose == "REPORT_FORMAL_METRIC" and measurement:
                 if claim := measurement.get("output_claim"):
                     return self._claim_assessment(artifact_ref, claim, basis)
@@ -1304,6 +1397,13 @@ class EvidenceQuery:
                     if measured is None:
                         return Assessment("UNKNOWN", "MEASUREMENT_UNBOUND", basis)
                     basis.update(measurement_key=key, measurement_status=measured["status"], measurement=measured)
+                    row_sup = self._measurement_row_support(artifact_ref, result, measured)
+                    if row_sup.status != "ELIGIBLE":
+                        return Assessment(
+                            row_sup.status,
+                            row_sup.reason_code,
+                            {**basis, **{k: v for k, v in row_sup.provenance_basis.items() if k in ("inputs", "first_gap", "delegated_producers")}},
+                        )
                     if measured.get("role_assessment") in ("CONFLICT", "UNRESOLVED_IDENTITY"):
                         return Assessment("UNKNOWN", "MEASUREMENT_ROLE_UNRESOLVED", basis)
                     if measured["status"] == "UNASSESSED" or measured.get("adjudication_exclusion"):
@@ -1313,6 +1413,12 @@ class EvidenceQuery:
                     if actual is None:
                         return Assessment("UNKNOWN", "ENDPOINT_UNBOUND", basis)
                     basis["reading"] = actual
+                    if actual.get("_manifest_unverified"):
+                        return Assessment(
+                            "UNKNOWN",
+                            "CLAIM_DEPENDENCIES_UNPROVEN",
+                            {**basis, "claims": {}, "inputs": [], "missing_roles": ["unsealed_producer_manifest"]},
+                        )
                     if actual.get("measurement_spec_sha256") and actual.get("artifact_ref") == artifact_ref:
                         pin = {"artifact_ref": artifact_ref, "sha256": actual["sha256"]}
                         if failed := self._original_integrity(pin, basis["lineage"][0]):

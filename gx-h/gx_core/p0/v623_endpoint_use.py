@@ -3,7 +3,7 @@ import json
 import re
 
 from ..artifacts.service import ArtifactService
-from ..errors import SchemaInvalid, ScopeDenied
+from ..errors import GxError, SchemaInvalid, ScopeDenied
 from .scientific_readings import Criterion, Reading, Scale, assess
 from .v62_evidence import _path, _record_at
 
@@ -574,8 +574,11 @@ def _cited_input_endpoint(conn, run_id, detail, row, job_record, source_type, as
         activity = v62_outputs.classify(conn, run_id, pin["artifact_ref"], scope=scope, through_event=cursor)
         if _normalize_source_type(activity.get("nature")) != source_type:
             continue
-        readings = [r for r in v621_metrics.from_output(conn, run_id, pin["artifact_ref"])
-                    if r["schema"] == v621_metrics.SCHEMA]
+        try:
+            readings = [r for r in v621_metrics.from_output(conn, run_id, pin["artifact_ref"])
+                        if r["schema"] == v621_metrics.SCHEMA]
+        except GxError:
+            readings = []
         if not readings:
             readings = v623_chronology.bound_external_readings(conn, run_id, pin, locators, activity, cursor)
         for original in readings:
@@ -625,7 +628,10 @@ def _resolve_reading_provenance(conn, run_id, detail, src, *, as_of_seq, manifes
     job_record = None
     if job_id:
         if job_id not in manifest_cache:
-            manifest_cache[job_id] = p0_manifest.read_manifest(conn, job_id, missing_ok=True)
+            try:
+                manifest_cache[job_id] = p0_manifest.read_manifest(conn, job_id, missing_ok=True)
+            except GxError:
+                manifest_cache[job_id] = None
         job_record = manifest_cache[job_id]
 
     art_doc = None
@@ -959,7 +965,10 @@ def build_formal_readings_from_used_endpoints(conn, run_id, used_endpoints, *, e
         by_src_list.setdefault(src, []).append(reading)
         selected[mref] = {"source_ref": src, "event_id": item.get("event_id")}
     for src, metrics in by_src_list.items():
-        registered = v623_endpoints.registered(conn, run_id, src)
+        try:
+            registered = v623_endpoints.registered(conn, run_id, src)
+        except GxError:
+            registered = []
         src_metrics = registered if registered else metrics
         for m, row in zip(src_metrics, v623_endpoints.compact_rows(src_metrics, source_ref=src), strict=True):
             aliases[f"{src}#{row['key']}"] = m["metric_ref"]

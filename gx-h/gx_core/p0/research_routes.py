@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..artifacts import ArtifactService
+from ..errors import GxError
 from . import seat_routing, v6_native, v621_metrics, v62_outputs
 from .pool_threads import native_id
 from .pools import KIMI_POOL, pool_for_provider
@@ -269,7 +270,11 @@ def _comparison_pair(conn, rid, output, selected, later_decisions):
     """Find an adopted comparison of this Job's measured endpoint and the report's reading."""
     if not selected or not later_decisions:
         return None
-    for reading in v621_metrics.from_output(conn, rid, output):
+    try:
+        readings = v621_metrics.from_output(conn, rid, output)
+    except GxError:
+        return None
+    for reading in readings:
         if reading['schema'] != v621_metrics.SCHEMA:
             continue
         for source in selected:

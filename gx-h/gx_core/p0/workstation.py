@@ -1273,7 +1273,7 @@ def fetch_url(
         **fetch_meta,
         "artifact_ref": art.artifact_ref,
         "path": str(dest),
-        "object_path": str(root_dir / "objects" / art.artifact_ref / safe_name),
+        "object_path": str(root_dir / "objects" / art.artifact_ref / workspace_objects.projected_payload_filename(safe_name)),
         "sha256": art.sha256,
         "bytes": len(data),
     }

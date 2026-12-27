@@ -2,6 +2,7 @@
 import json
 
 from ..artifacts import ArtifactService
+from ..errors import GxError
 from . import manifest, v6_claims, v6_goal, v621_metrics, v623_endpoints, v623_exposure
 
 
@@ -96,13 +97,20 @@ def _jobs(conn, rid, through_event=None):
     assets = ArtifactService(conn)
     for row in conn.execute("""SELECT job_id,status,capability_id,capability_version FROM jobs
             WHERE run_id=? ORDER BY rowid""", (rid,)):
-        proof = manifest.read_manifest(conn, row["job_id"], missing_ok=True)
+        manifest_error = False
+        try:
+            proof = manifest.read_manifest(conn, row["job_id"], missing_ok=True)
+        except GxError:
+            proof = None
+            manifest_error = True
         adm = proof["admission"] if proof else {}
         completion = (proof or {}).get("completion") or {}
         job = {"job_id": row["job_id"], "status": row["status"], "method": adm.get("capability", {
                "id": row["capability_id"], "version": row["capability_version"]}),
                "parameters": adm.get("parameters"), "inputs": adm.get("inputs", []), "owner": adm.get("owner"),
                "manifest_sha256": (proof or {}).get("manifest_hash"), "outputs": []}
+        if manifest_error:
+            job["manifest_integrity_error"] = True
         if "recipe_evaluation" in adm:
             job["recipe_evaluation"] = adm["recipe_evaluation"]
         jobs.append(job)
@@ -113,7 +121,10 @@ def _jobs(conn, rid, through_event=None):
                 item["recipe_evaluation"] = adm["recipe_evaluation"]
             meta = assets.describe(ref)
             item["location"] = {"namespace": meta["namespace"], "rel_path": meta["rel_path"]}
-            metrics = v621_metrics.from_output(conn, rid, ref)
+            try:
+                metrics = v621_metrics.from_output(conn, rid, ref)
+            except GxError:
+                metrics = []
             metrics_by_source[ref] = metrics
             item["metrics"] = []
             specs = next((d.get("metric_specs", {}) for d in adm.get("output_declarations", [])
@@ -165,7 +176,10 @@ def _deliveries(conn, rid, metrics_by_source, through_event):
             if ref not in keys:
                 source_metrics = metrics_by_source.get(ref)
                 if source_metrics is None:
-                    source_metrics = v623_endpoints.registered(conn, rid, ref)
+                    try:
+                        source_metrics = v623_endpoints.registered(conn, rid, ref)
+                    except GxError:
+                        source_metrics = []
                 valid = [m for m in source_metrics if m.get("schema") == v621_metrics.SCHEMA]
                 keys[ref] = {row["key"]: (row, m["metric_ref"]) for row, m in
                              zip(v623_endpoints.compact_rows(valid), valid, strict=True)}

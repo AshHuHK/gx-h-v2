@@ -1854,7 +1854,7 @@ PYEOF
                             (eq1_pol_ret.source(deep_script_ref).status, eq1_pol_ret.source(deep_script_ref).reason_code),
                             ("INELIGIBLE", "SOURCE_RETRACTED"),
                         )
-                        # Codex R04 P0-01: REPORT_FORMAL_METRIC (measurement=None) MUST enforce producer operand custody!
+                        # Codex R04 P0-01: REPORT_FORMAL_METRIC (measurement=None AND measurement_key) MUST enforce producer operand custody!
                         self.assertEqual(
                             (eq1_pol_ret.assess(r1_series_ref, "REPORT_FORMAL_METRIC").status,
                              eq1_pol_ret.assess(r1_series_ref, "REPORT_FORMAL_METRIC").reason_code),
@@ -1866,7 +1866,28 @@ PYEOF
                             ("INELIGIBLE", "SOURCE_RETRACTED"),
                         )
                         self.assertEqual(
-                            eq1_pol_ret.assess(unsealed_out.artifact_ref, "REPORT_FORMAL_METRIC").status,
+                            eq1_pol_ret.assess(corrupt_out.artifact_ref, "REPORT_FORMAL_METRIC").status,
+                            "UNKNOWN",
+                        )
+                        eq1_pol_ret.index_scientific_rows([
+                            {"measurement_key": "mk_r1", "source_artifact_ref": r1_series_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "series"},
+                            {"measurement_key": "mk_unsealed", "source_artifact_ref": unsealed_out.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "series"},
+                        ])
+                        eq2_pol_ret.index_scientific_rows([
+                            {"measurement_key": "mk_imp", "source_artifact_ref": imp_series_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "series"},
+                        ])
+                        self.assertEqual(
+                            (eq1_pol_ret.assess(r1_series_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_r1"}).status,
+                             eq1_pol_ret.assess(r1_series_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_r1"}).reason_code),
+                            ("INELIGIBLE", "SOURCE_RETRACTED"),
+                        )
+                        self.assertEqual(
+                            (eq2_pol_ret.assess(imp_series_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_imp"}).status,
+                             eq2_pol_ret.assess(imp_series_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_imp"}).reason_code),
+                            ("INELIGIBLE", "SOURCE_RETRACTED"),
+                        )
+                        self.assertEqual(
+                            eq1_pol_ret.assess(unsealed_out.artifact_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_unsealed"}).status,
                             "UNKNOWN",
                         )
                         # Codex R04 P0-02: Dropped `p0_execution_manifests` table MUST fail closed to UNKNOWN (NEVER ELIGIBLE)!

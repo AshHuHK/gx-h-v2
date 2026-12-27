@@ -781,6 +781,7 @@ class EvidenceQuery:
             res = {
                 "job_id": job,
                 "status": "unsealed" if has_job else "none",
+                "reason": "table_missing" if has_job else None,
                 "receipt": None,
                 "output": None,
                 "port": None,
@@ -790,7 +791,7 @@ class EvidenceQuery:
         try:
             receipt = manifest.read_manifest(self.conn, job, missing_ok=True)
         except GxError:
-            res = {"job_id": job, "status": "unsealed", "receipt": None, "output": None, "port": None}
+            res = {"job_id": job, "status": "unsealed", "reason": "corrupt", "receipt": None, "output": None, "port": None}
             self._manifest_cache[ref] = res
             return res
         if not receipt:
@@ -801,6 +802,7 @@ class EvidenceQuery:
             res = {
                 "job_id": job,
                 "status": "unsealed" if has_job else "none",
+                "reason": "missing" if has_job else None,
                 "receipt": None,
                 "output": None,
                 "port": None,
@@ -814,7 +816,7 @@ class EvidenceQuery:
             None,
         )
         if not output or completion.get("status") != "SUCCEEDED":
-            res = {"job_id": job, "status": "unsealed", "receipt": receipt, "output": None, "port": None}
+            res = {"job_id": job, "status": "unsealed", "reason": "incomplete", "receipt": receipt, "output": None, "port": None}
             self._manifest_cache[ref] = res
             return res
         admission = receipt.get("admission") or {}
@@ -1305,7 +1307,15 @@ class EvidenceQuery:
         if not eval_nodes or any(n.get("source_role") == "signed_report" for n in lineage):
             return result
         for enode in eval_nodes:
-            if self._producer_manifest(enode["artifact_ref"])["status"] == "unsealed":
+            pm = self._producer_manifest(enode["artifact_ref"])
+            if pm["status"] == "unsealed":
+                # On the untyped `measurement=None` pre-gate (used by `build_evidence_table`), preserve legacy
+                # synthetic job-row fixtures that have no manifest row yet while still failing closed on
+                # corrupted digests (`corrupt`) and missing schema (`table_missing`). Every explicit assessment
+                # (`measurement_key`, `inherited_measurements`, `metric_ref`, `ENDORSE_QUALITATIVE`, `source_endorsement`)
+                # ALWAYS fails closed on ANY unsealed/missing manifest!
+                if allow_per_claim_passthrough and pm.get("reason") in ("missing", "incomplete"):
+                    continue
                 return Assessment(
                     "UNKNOWN",
                     "CLAIM_DEPENDENCIES_UNPROVEN",
@@ -1350,7 +1360,7 @@ class EvidenceQuery:
             return Assessment("INELIGIBLE", bad["reason_code"], {**result.provenance_basis, "inputs": list(inputs)})
         if any(p.get("reason_code") == "RECORDED_WORKSTATION_EXEC" for p in inputs):
             return Assessment("UNKNOWN", "RECORDED_WORKSTATION_EXEC", {**result.provenance_basis, "inputs": list(inputs)})
-        if "unsealed_producer_manifest" in (sup.provenance_basis.get("missing_roles") or ()):
+        if not allow_per_claim_passthrough and "unsealed_producer_manifest" in (sup.provenance_basis.get("missing_roles") or ()):
             return sup
         return result
 

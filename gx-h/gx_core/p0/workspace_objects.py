@@ -428,20 +428,18 @@ def _projection_watermark(
     blind: bool,
     blind_refs: Sequence[str],
 ) -> dict[str, Any]:
-    """Lightweight O(1) SQLite watermark to skip redundant full re-projections when state is unchanged."""
+    """SQLite watermark invalidating on ANY new event (publications, transforms, retractions),
+    source withdrawal change, artifact change, or workspace_edges change."""
     runs = [run_id] if blind else project_run_ids(conn, run_id)
     ph = ",".join("?" for _ in runs)
     art_row = conn.execute(
         f"SELECT COALESCE(MAX(rowid), 0), COUNT(*) FROM artifacts WHERE run_id IN ({ph}) AND published=1",
         tuple(runs),
     ).fetchone()
-    max_retract_ev = 0
+    max_event_id = 0
     if _table_exists(conn, "events"):
-        ev_row = conn.execute(
-            """SELECT COALESCE(MAX(event_id), 0) FROM events
-               WHERE new_state='RETRACTED' AND kind IN ('source.transition','evidence.withdrawal.observed')"""
-        ).fetchone()
-        max_retract_ev = int(ev_row[0]) if ev_row else 0
+        ev_row = conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events").fetchone()
+        max_event_id = int(ev_row[0]) if ev_row else 0
     retracted_src_sha = ""
     if _table_exists(conn, "sources"):
         s_rows = conn.execute(
@@ -465,7 +463,7 @@ def _projection_watermark(
         "runs": runs,
         "max_art_rowid": int(art_row[0]) if art_row else 0,
         "cnt_art": int(art_row[1]) if art_row else 0,
-        "max_retract_ev": max_retract_ev,
+        "max_event_id": max_event_id,
         "retracted_src_sha": retracted_src_sha,
         "max_edge_rowid": max_edge,
         "cnt_edge": cnt_edge,
@@ -504,32 +502,40 @@ def project_workspace_views(
     ):
         try:
             saved = json.loads(state_path.read_bytes().decode("utf-8"))
-            other_counts = saved.get("other_dir_counts") if isinstance(saved, dict) else None
-            other_ok = True
-            if not blind and isinstance(other_counts, dict):
-                for other_rid, exp_cnt in other_counts.items():
-                    odir = runs_dir / other_rid / "objects"
-                    if not odir.is_dir() or len(list(odir.iterdir())) != int(exp_cnt):
-                        other_ok = False
-                        break
-            elif not blind:
-                other_ok = False
             if (
                 isinstance(saved, dict)
+                and saved.get("complete") is True
                 and saved.get("watermark") == wm
                 and len(list(objects_dir.iterdir())) == int(saved.get("own_dir_count", -1))
-                and other_ok
             ):
-                return {
-                    "root_dir": str(root_dir),
-                    "work_dir": str(work_dir),
-                    "objects_dir": str(objects_dir),
-                    "runs_dir": None if blind else str(runs_dir),
-                    "index_path": str(index_path),
-                    "projected_count": int(saved.get("projected_count", 0)),
-                    "blind": blind,
-                    "skipped_unchanged": True,
-                }
+                idx_bytes = index_path.read_bytes()
+                exp_files = saved.get("expected_files")
+                other_counts = saved.get("other_dir_counts")
+                other_ok = True
+                if not blind and isinstance(other_counts, dict):
+                    for other_rid, exp_cnt in other_counts.items():
+                        odir = runs_dir / other_rid / "objects"
+                        if not odir.is_dir() or len(list(odir.iterdir())) != int(exp_cnt):
+                            other_ok = False
+                            break
+                elif not blind:
+                    other_ok = False
+                files_ok = (
+                    isinstance(exp_files, list)
+                    and hashlib.sha256(idx_bytes).hexdigest() == saved.get("index_sha256")
+                    and all((root_dir / rel_p).is_file() for rel_p in exp_files)
+                )
+                if other_ok and files_ok:
+                    return {
+                        "root_dir": str(root_dir),
+                        "work_dir": str(work_dir),
+                        "objects_dir": str(objects_dir),
+                        "runs_dir": None if blind else str(runs_dir),
+                        "index_path": str(index_path),
+                        "projected_count": int(saved.get("projected_count", 0)),
+                        "blind": blind,
+                        "skipped_unchanged": True,
+                    }
         except Exception:
             pass
 
@@ -551,6 +557,8 @@ def project_workspace_views(
                 run_batches.append((other_rid, runs_dir / other_rid / "objects", other_items))
 
     projected_count = 0
+    had_read_error = False
+    expected_files: list[str] = []
     keep_by_base: dict[Path, set[str]] = {objects_dir: set()}
     for src_rid, base_dir, items in run_batches:
         keep_refs = keep_by_base.setdefault(base_dir, set())
@@ -562,12 +570,14 @@ def project_workspace_views(
             try:
                 raw = svc.read_bytes(ref, expected_sha256=item["sha256"])
             except Exception:
+                had_read_error = True
                 continue
             _write_readonly_file(data_path, raw, boundary=root_dir)
             meta = {k: v for k, v in item.items() if k != "rel_path"}
             meta["workspace_path"] = str(data_path)
             _write_readonly_file(obj_dir / "meta.json", (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"), boundary=root_dir)
             keep_refs.add(ref)
+            expected_files.append(str(data_path.relative_to(root_dir)))
             index_entries.append(meta)
             projected_count += 1
 
@@ -587,17 +597,27 @@ def project_workspace_views(
 
     index_bytes = "".join(json.dumps(e, sort_keys=True) + "\n" for e in index_entries).encode("utf-8")
     _write_readonly_file(index_path, index_bytes, boundary=root_dir)
-    state_doc = {
-        "watermark": wm,
-        "projected_count": projected_count,
-        "own_dir_count": len(keep_by_base.get(objects_dir, set())),
-        "other_dir_counts": {
-            other_rid: len(keep_by_base.get(runs_dir / other_rid / "objects", set()))
-            for other_rid in (wm["runs"][1:] if not blind else ())
-            if (runs_dir / other_rid / "objects") in keep_by_base
-        },
-    }
-    _write_readonly_file(state_path, (json.dumps(state_doc, sort_keys=True) + "\n").encode("utf-8"), boundary=root_dir)
+    if had_read_error:
+        # Never commit a cache watermark for an incomplete projection so subsequent refresh recovers missing items!
+        try:
+            state_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    else:
+        state_doc = {
+            "complete": True,
+            "watermark": wm,
+            "projected_count": projected_count,
+            "own_dir_count": len(keep_by_base.get(objects_dir, set())),
+            "other_dir_counts": {
+                other_rid: len(keep_by_base.get(runs_dir / other_rid / "objects", set()))
+                for other_rid in (wm["runs"][1:] if not blind else ())
+                if (runs_dir / other_rid / "objects") in keep_by_base
+            },
+            "expected_files": expected_files,
+            "index_sha256": hashlib.sha256(index_bytes).hexdigest(),
+        }
+        _write_readonly_file(state_path, (json.dumps(state_doc, sort_keys=True) + "\n").encode("utf-8"), boundary=root_dir)
     return {
         "root_dir": str(root_dir),
         "work_dir": str(work_dir),
@@ -607,6 +627,7 @@ def project_workspace_views(
         "projected_count": projected_count,
         "blind": blind,
         "skipped_unchanged": False,
+        "complete": not had_read_error,
     }
 
 

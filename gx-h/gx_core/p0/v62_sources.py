@@ -534,47 +534,54 @@ class EvidenceQuery:
                       AND json_extract(payload_json,'$.published_seq')=? ORDER BY event_id LIMIT 1""",
                     (scope, ref, self.as_of_seq, blob_sha, seq)).fetchone()
                 fact = json.loads(attested[0]) if attested else self._settled_origin(scope, ref) or fact
+                if (not fact or fact.get("kind") == "UNKNOWN") and self.conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_edges'"
+                ).fetchone() is not None:
+                    imp_row = self.conn.execute(
+                        """SELECT src_run, src_ref FROM workspace_edges
+                           WHERE dst_run=? AND dst_ref=? AND relation='cross_run_import'
+                           ORDER BY ordinal ASC LIMIT 1""",
+                        (scope, ref),
+                    ).fetchone()
+                    if imp_row is not None and imp_row[1]:
+                        fact = {
+                            "kind": "DERIVED_SAME_SOURCE",
+                            "parents": [str(imp_row[1])],
+                            "activity_id": f"cross_run_import:{imp_row[0]}:{imp_row[1]}",
+                        }
             elif origin == "INGEST":
                 fact = self._observed_origin(scope, ref, blob_sha) or fact
             elif origin == "HOST_PUT" and provenance:
+                # Never promote unattested legacy HOST_PUT blobs to ELIGIBLE / RECORDED_FETCH!
+                # Only preserve non-eligible RECORDED_WORKSTATION_EXEC display for historical script outputs.
                 try:
                     wdetails = json.loads(provenance)
                 except Exception:
                     wdetails = {}
-                if isinstance(wdetails, dict):
-                    fmeta = wdetails.get("fetch")
-                    if art_kind == "fetched_material" and isinstance(fmeta, dict) and fmeta.get("provenance_level") == "recorded_fetch" and fmeta.get("proxy_used") is True:
-                        fact = {
-                            "kind": "PRIMARY_ACQUIRED",
-                            "activity_id": ref,
-                            "history_complete": True,
-                            "acquisition_kind": "recorded_fetch",
-                            "original_url": fmeta.get("original_url"),
-                            "final_url": fmeta.get("final_url"),
-                            "proxy_used": True,
-                        }
-                    elif art_kind == "workspace_output" or wdetails.get("provenance_level") == "recorded_exec":
-                        eparents: list[str] = []
-                        if self.conn.execute(
-                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_edges'"
-                        ).fetchone() is not None:
-                            eparents = [
-                                str(r[0]) for r in self.conn.execute(
-                                    "SELECT DISTINCT src_ref FROM workspace_edges WHERE dst_run=? AND dst_ref=? ORDER BY ordinal ASC",
-                                    (scope, ref),
-                                ).fetchall()
-                                if r[0]
-                            ]
-                        fact = {
-                            "kind": "RECORDED_WORKSTATION_EXEC",
-                            "activity_id": ref,
-                            "parents": eparents,
-                            "provenance_level": str(wdetails.get("provenance_level") or "recorded_exec"),
-                            **({"command_sha256": wdetails["command_sha256"]} if wdetails.get("command_sha256") else {}),
-                            **({"exit_code": wdetails["exit_code"]} if "exit_code" in wdetails else {}),
-                            **({"isolation_mode": wdetails["isolation_mode"]} if wdetails.get("isolation_mode") else {}),
-                            "history_complete": False,
-                        }
+                if isinstance(wdetails, dict) and (
+                    art_kind == "workspace_output" or wdetails.get("provenance_level") == "recorded_exec"
+                ):
+                    eparents: list[str] = []
+                    if self.conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_edges'"
+                    ).fetchone() is not None:
+                        eparents = [
+                            str(r[0]) for r in self.conn.execute(
+                                "SELECT DISTINCT src_ref FROM workspace_edges WHERE dst_run=? AND dst_ref=? ORDER BY ordinal ASC",
+                                (scope, ref),
+                            ).fetchall()
+                            if r[0]
+                        ]
+                    fact = {
+                        "kind": "RECORDED_WORKSTATION_EXEC",
+                        "activity_id": ref,
+                        "parents": eparents,
+                        "provenance_level": str(wdetails.get("provenance_level") or "recorded_exec"),
+                        **({"command_sha256": wdetails["command_sha256"]} if wdetails.get("command_sha256") else {}),
+                        **({"exit_code": wdetails["exit_code"]} if "exit_code" in wdetails else {}),
+                        **({"isolation_mode": wdetails["isolation_mode"]} if wdetails.get("isolation_mode") else {}),
+                        "history_complete": False,
+                    }
         # Original receipt groups were already conclusive when every member was bound.
         fact = upcasters.unrecorded_slice_members(fact, publisher, partial(json.loads, provenance or "{}"),
                                                   partial(self._slice_members, scope, ref, blob_sha, seq))
@@ -736,8 +743,9 @@ class EvidenceQuery:
             return self._claim_bindings[ref]
         claims = {}
         node = self._node(ref) or {}
+        eff_scope = node.get("scope_id") or self.scope_id
         pub = self.conn.execute("SELECT job_id FROM artifacts WHERE artifact_ref=? AND run_id=? AND published=1",
-                                (ref, self.scope_id)).fetchone()
+                                (ref, eff_scope)).fetchone()
         job = pub and pub[0]
         if job and self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='p0_execution_manifests'").fetchone():
             receipt = manifest.read_manifest(self.conn, job, missing_ok=True)
@@ -776,6 +784,48 @@ class EvidenceQuery:
         self._claim_bindings[ref] = claims
         return claims
 
+    def _manifest_source_role_binding(self, ref):
+        """Fallback operand binding from sealed `output_declarations[].source_roles` when a plugin
+        declares no `claim_dependencies` or `endpoint_dependencies` (e.g. `gx.method_contract/1` plugins)."""
+        from . import manifest
+        node = self._node(ref) or {}
+        eff_scope = node.get("scope_id") or self.scope_id
+        pub = self.conn.execute(
+            "SELECT job_id FROM artifacts WHERE artifact_ref=? AND run_id=? AND published=1",
+            (ref, eff_scope),
+        ).fetchone()
+        job = pub and pub[0]
+        if not job or not self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='p0_execution_manifests'").fetchone():
+            return None
+        receipt = manifest.read_manifest(self.conn, job, missing_ok=True)
+        completion = (receipt or {}).get("completion") or {}
+        output = next(
+            (item for item in completion.get("outputs", ())
+             if item.get("artifact_ref") == ref and item.get("sha256") == node.get("blob_sha")),
+            None,
+        )
+        if not output or completion.get("status") != "SUCCEEDED":
+            return None
+        admission = receipt.get("admission") or {}
+        port = next(
+            (d for d in admission.get("output_declarations", ())
+             if d.get("name") == output.get("declaration_name", output.get("output_name"))),
+            {},
+        )
+        source_roles = [str(r) for r in (port.get("source_roles") or ()) if isinstance(r, str) and r]
+        if not source_roles:
+            return None
+        role_set = set(source_roles)
+        pins = [
+            {"role": item["role"], "artifact_ref": item["artifact_ref"], "sha256": item["sha256"]}
+            for item in (admission.get("inputs") or ())
+            if isinstance(item, dict) and item.get("role") in role_set
+            and isinstance(item.get("artifact_ref"), str) and isinstance(item.get("sha256"), str)
+        ]
+        if not pins:
+            return None
+        return {"inputs": pins, "missing_roles": []}
+
     def _claim_assessment(self, ref, claim, basis, examining=frozenset(), binding=None):
         bindings = self._output_claims(ref)
         if binding is None:
@@ -806,8 +856,43 @@ class EvidenceQuery:
         with evidence_read(self.conn):
             return self._endpoint_support(ref, endpoint, frozenset(), consumed=False)
 
-    def _endpoint_support(self, ref, endpoint, examining, *, consumed):
-        source = self._source(ref)
+    def _inherited_eval_support(self, upstream_ref, source, examining, *, endpoint=None, consumed=True):
+        """For a DERIVED_SAME_SOURCE transfer/import of a producer DERIVED_NEW_EVALUATION output
+        (same Run or cross-Run), recursively assess that producer's sealed manifest operands."""
+        eval_nodes = [
+            n for n in source.provenance_basis.get("lineage", ())
+            if n.get("kind") == "DERIVED_NEW_EVALUATION" and n.get("artifact_ref") != upstream_ref
+        ]
+        if not eval_nodes:
+            return None
+        priority = {"INELIGIBLE": 0, "UNKNOWN": 1, "ELIGIBLE": 2}
+        outcomes = []
+        for enode in eval_nodes:
+            eref = enode["artifact_ref"]
+            escope = enode.get("scope_id")
+            ekey = ("eval_alias", eref, endpoint)
+            if ekey in examining:
+                outcomes.append(Assessment("UNKNOWN", "CLAIM_DEPENDENCY_CYCLE", source.provenance_basis))
+                continue
+            if endpoint is not None:
+                res = self._endpoint_support(eref, endpoint, examining | {ekey}, consumed=consumed, scope=escope)
+            else:
+                res = self._untyped_input_support(eref, examining | {ekey}, scope=escope)
+            outcomes.append(res)
+        decisive = min(outcomes, key=lambda o: priority[o.status])
+        merged_inputs = list(source.provenance_basis.get("inputs", ()))
+        for o in outcomes:
+            merged_inputs.extend(o.provenance_basis.get("inputs", ()))
+        basis = {
+            **source.provenance_basis,
+            **({"inputs": merged_inputs} if merged_inputs else {}),
+            **({"first_gap": decisive.provenance_basis["first_gap"]} if decisive.provenance_basis.get("first_gap") else {}),
+            "delegated_producers": [n["artifact_ref"] for n in eval_nodes],
+        }
+        return Assessment(decisive.status, decisive.reason_code, basis)
+
+    def _endpoint_support(self, ref, endpoint, examining, *, consumed, scope=None):
+        source = self._source(ref, scope=scope)
         identity = (ref, endpoint)
         if source.status != "ELIGIBLE":
             return source
@@ -818,19 +903,36 @@ class EvidenceQuery:
             return support
         if consumed and ref in self._declared_output_endpoints and endpoint not in self._declared_output_endpoints[ref]:
             return Assessment("UNKNOWN", "ENDPOINT_UNBOUND", source.provenance_basis)
+        inherited = self._inherited_eval_support(ref, source, examining | {identity}, endpoint=endpoint, consumed=consumed)
+        if inherited is not None:
+            return inherited
         return source
 
-    def _untyped_input_support(self, upstream_ref, examining):
+    def _untyped_input_support(self, upstream_ref, examining, *, scope=None):
         """An entire-file input has a known basis when its endpoints share frozen dependencies."""
         upstream_claims = self._output_claims(upstream_ref)
         if not upstream_claims and not self._endpoint_dependencies.get(upstream_ref):
-            return self._source(upstream_ref)
+            source = self._source(upstream_ref, scope=scope)
+            if source.status != "ELIGIBLE":
+                return source
+            inherited = self._inherited_eval_support(upstream_ref, source, examining, endpoint=None, consumed=True)
+            if inherited is not None:
+                return inherited
+            role_binding = self._manifest_source_role_binding(upstream_ref)
+            if role_binding is not None:
+                ekey = ("source_roles", upstream_ref)
+                if ekey in examining:
+                    return Assessment("UNKNOWN", "CLAIM_DEPENDENCY_CYCLE", source.provenance_basis)
+                return self._input_assessment(
+                    upstream_ref, "_source_roles", source.provenance_basis, examining | {ekey}, binding=role_binding,
+                )
+            return source
         declared = set(self._declared_output_endpoints.get(upstream_ref, ()))
         claimed = {m for b in upstream_claims.values() for m in b.get("metrics", ())}
         endpoints = sorted(declared | claimed)
         if len(endpoints) == 1:
-            return self._endpoint_support(upstream_ref, endpoints[0], examining, consumed=True)
-        source = self._source(upstream_ref)
+            return self._endpoint_support(upstream_ref, endpoints[0], examining, consumed=True, scope=scope)
+        source = self._source(upstream_ref, scope=scope)
         if source.status != "ELIGIBLE":
             return source
         if not endpoints and len(upstream_claims) == 1:
@@ -851,10 +953,10 @@ class EvidenceQuery:
             common.add(pins)
         else:
             if len(common) == 1:
-                result = self._endpoint_support(upstream_ref, endpoints[0], examining, consumed=True)
+                result = self._endpoint_support(upstream_ref, endpoints[0], examining, consumed=True, scope=scope)
                 return Assessment(result.status, result.reason_code, {**result.provenance_basis, "shared_endpoints": endpoints})
         per_endpoint = {
-            ep: self._endpoint_support(upstream_ref, ep, examining, consumed=True)
+            ep: self._endpoint_support(upstream_ref, ep, examining, consumed=True, scope=scope)
             for ep in endpoints
         }
         merged_pins = {
@@ -891,8 +993,9 @@ class EvidenceQuery:
             binding = self._output_claims(ref).get(claim, {})
         inputs = []
         for pin in binding.get("inputs", ()):
-            source = (self._endpoint_support(pin["artifact_ref"], pin["endpoint"], examining, consumed=True)
-                      if "endpoint" in pin else self._untyped_input_support(pin["artifact_ref"], examining))
+            pin_scope = (self._node(pin["artifact_ref"]) or {}).get("scope_id")
+            source = (self._endpoint_support(pin["artifact_ref"], pin["endpoint"], examining, consumed=True, scope=pin_scope)
+                      if "endpoint" in pin else self._untyped_input_support(pin["artifact_ref"], examining, scope=pin_scope))
             origin = next(iter(source.provenance_basis["lineage"]), {})
             status, reason = (source.status, source.reason_code) if origin.get("blob_sha") == pin["sha256"] else (
                 "UNKNOWN", "DEPENDENCY_PIN_UNPROVEN")

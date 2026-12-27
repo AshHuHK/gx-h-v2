@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import secrets
 import select
 import shutil
 import signal
@@ -15,6 +16,7 @@ import socketserver
 import sqlite3
 import ssl
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -393,13 +395,14 @@ def _enforce_workstation_permissions(
     except OSError:
         return False
 
-    # 5. Bind Unix sockets (RPC + Clash proxy bridge) exclusively to seat_uid:seat_gid inside 0711 dir.
+    # 5. Bind Unix sockets (RPC + Clash proxy bridge) as host-owned `0660 root:seat_gid` inside 0711 dir
+    #    so the executing seat can connect via seat_gid while NEVER owning/chmodding the socket itself!
     all_socks = [s for s in (socket_path, *extra_sockets) if s is not None and s.exists()]
     for sp in all_socks:
         try:
             os.chmod(sp.parent, 0o711)
-            os.chown(sp, uid, gid)
-            os.chmod(sp, 0o600)
+            os.chown(sp, 0, gid)
+            os.chmod(sp, 0o660)
         except OSError:
             return False
     return True
@@ -408,23 +411,50 @@ def _enforce_workstation_permissions(
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
-def _relay_stream_sockets(sock_a: socket.socket, sock_b: socket.socket) -> None:
-    """Bidirectional byte relay with half-close propagation between a Unix socket and TCP proxy socket."""
+def _peer_authorized(sock: socket.socket, expected_ids: tuple[int, int] | None) -> bool:
+    """Verify connecting Unix-socket peer credentials via kernel SO_PEERCRED."""
+    if not hasattr(socket, "SO_PEERCRED"):
+        return True
+    try:
+        raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        _pid, peer_uid, peer_gid = struct.unpack("3i", raw)
+    except OSError:
+        return False
+    if expected_ids is not None:
+        exp_uid, exp_gid = expected_ids
+        return (peer_uid == exp_uid and peer_gid == exp_gid) or peer_uid == 0
+    return peer_uid == os.geteuid()
+
+
+def _relay_stream_sockets(
+    sock_a: socket.socket,
+    sock_b: socket.socket,
+    *,
+    stop_event: threading.Event | None = None,
+    idle_timeout_s: float = 120.0,
+) -> None:
+    """Bounded bidirectional byte relay with half-close propagation and clean shutdown."""
     try:
         sock_a.setblocking(False)
         sock_b.setblocking(False)
         open_a = True
         open_b = True
+        last_activity = time.monotonic()
         while open_a or open_b:
+            if stop_event is not None and stop_event.is_set():
+                break
+            if time.monotonic() - last_activity > idle_timeout_s:
+                break
             rlist = ([sock_a] if open_a else []) + ([sock_b] if open_b else [])
             if not rlist:
                 break
             try:
-                readable, _, _ = select.select(rlist, [], [], 30.0)
+                readable, _, _ = select.select(rlist, [], [], 0.25)
             except (OSError, ValueError):
                 break
             if not readable:
                 continue
+            last_activity = time.monotonic()
             for src in readable:
                 dst = sock_b if src is sock_a else sock_a
                 try:
@@ -441,7 +471,7 @@ def _relay_stream_sockets(sock_a: socket.socket, sock_b: socket.socket) -> None:
                     except OSError:
                         pass
                 else:
-                    dst.setblocking(True)
+                    dst.settimeout(10.0)
                     try:
                         dst.sendall(chunk)
                     except OSError:
@@ -477,7 +507,12 @@ class _ThreadingUnixProxyServer(socketserver.ThreadingMixIn, socketserver.UnixSt
 
 
 class _ClashProxyBridge:
-    """Host-netns Unix-socket forwarder exposing ONLY verified Clash HTTP/SOCKS5 endpoints into a private netns."""
+    """Host-netns Unix-socket forwarder exposing ONLY loopback Clash HTTP/SOCKS5 endpoints into a private netns.
+
+    Enforces SO_PEERCRED seat authorization on every connection, connects on-demand to Clash (so pure
+    offline commands still work when Clash is temporarily offline, while outbound requests fail closed
+    without ever falling back to direct internet), and actively terminates tracked connections on close().
+    """
 
     def __init__(
         self,
@@ -486,31 +521,55 @@ class _ClashProxyBridge:
         *,
         http_target: tuple[str, int],
         socks_target: tuple[str, int] | None = None,
+        expected_ids: tuple[int, int] | None = None,
     ) -> None:
         self.http_target = http_target
         self.socks_target = socks_target
+        self.expected_ids = expected_ids
         self.http_sock_path = sock_dir / f"{base_name}-http.sock"
         self.socks_sock_path = (sock_dir / f"{base_name}-socks.sock") if socks_target is not None else None
         self._servers: list[tuple[socketserver.UnixStreamServer, Path]] = []
-        self._start_listener(self.http_sock_path, http_target)
-        if self.socks_sock_path is not None and socks_target is not None:
-            self._start_listener(self.socks_sock_path, socks_target)
+        self._active_lock = threading.Lock()
+        self._active_sockets: set[socket.socket] = set()
+        self._stop_event = threading.Event()
+        try:
+            self._start_listener(self.http_sock_path, http_target)
+            if self.socks_sock_path is not None and socks_target is not None:
+                self._start_listener(self.socks_sock_path, socks_target)
+        except Exception:
+            self.close()
+            raise
 
     def _start_listener(self, sock_path: Path, target: tuple[str, int]) -> None:
         if sock_path.exists():
             sock_path.unlink()
+        bridge = self
 
         class _ForwardHandler(socketserver.BaseRequestHandler):
             def handle(self) -> None:
+                if bridge._stop_event.is_set() or not _peer_authorized(self.request, bridge.expected_ids):
+                    try:
+                        self.request.close()
+                    except OSError:
+                        pass
+                    return
                 try:
-                    upstream = socket.create_connection(target, timeout=15.0)
+                    upstream = socket.create_connection(target, timeout=10.0)
                 except OSError:
                     try:
                         self.request.close()
                     except OSError:
                         pass
                     return
-                _relay_stream_sockets(self.request, upstream)
+                with bridge._active_lock:
+                    bridge._active_sockets.add(self.request)
+                    bridge._active_sockets.add(upstream)
+                try:
+                    _relay_stream_sockets(self.request, upstream, stop_event=bridge._stop_event)
+                finally:
+                    with bridge._active_lock:
+                        bridge._active_sockets.discard(self.request)
+                        bridge._active_sockets.discard(upstream)
 
         srv = _ThreadingUnixProxyServer(str(sock_path), _ForwardHandler)
         os.chmod(sock_path, 0o600)
@@ -523,6 +582,19 @@ class _ClashProxyBridge:
         return [p for _, p in self._servers]
 
     def close(self) -> None:
+        self._stop_event.set()
+        with self._active_lock:
+            live = list(self._active_sockets)
+            self._active_sockets.clear()
+        for s in live:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
         for srv, sp in self._servers:
             try:
                 srv.shutdown()
@@ -1052,7 +1124,67 @@ def fetch_url(
         url_name = Path(urlsplit(final_url).path).name or "downloaded.bin"
         dest = work_dir / "raw" / workspace_objects._safe_filename(url_name, fallback="downloaded.bin")
     workspace_objects._assert_no_symlink_components(dest, work_dir)
-    # Create & traverse work_dir -> dest.parent purely via dir_fd + O_NOFOLLOW (zero pathname TOCTOU).
+    # 1. Publish the EXACT downloaded HTTP response bytes directly into immutable ArtifactService
+    #    BEFORE writing the mutable workspace convenience copy (100% immune to concurrent write/reopen TOCTOU!).
+    data_sha = hashlib.sha256(data).hexdigest()
+    safe_name = workspace_objects._safe_filename(dest.name)
+    fetch_meta = {
+        "provenance_level": "recorded_fetch",
+        "original_url": redact_url(url.strip()),
+        "final_url": redact_url(final_url),
+        "redirect_chain": redirects,
+        "status_code": status_code,
+        "fetched_at_utc": fetched_at,
+        "bytes": len(data),
+        "sha256": data_sha,
+        "proxy_endpoint": redact_url(proxies[parsed.scheme]),
+        "proxy_used": True,
+    }
+    rel_src = str(dest.resolve().relative_to(work_dir.resolve()))
+    prov_doc = {"fetch": fetch_meta, "source_rel_path": rel_src}
+    ev_origin = {
+        "kind": "PRIMARY_ACQUIRED",
+        "history_complete": True,
+        "acquisition_kind": "recorded_fetch",
+        "original_url": fetch_meta["original_url"],
+        "final_url": fetch_meta["final_url"],
+        "proxy_used": True,
+        "response_sha256": data_sha,
+    }
+    ns = f"{run_id}/workspace/{uuid.uuid4().hex[:12]}"
+    mt = content_type or workspace_objects.mimetypes.guess_type(dest.name)[0] or "application/octet-stream"
+    svc = ArtifactService(conn)
+    if conn.in_transaction:
+        art = svc.publish_bytes(
+            namespace=ns,
+            rel_path=safe_name,
+            kind="fetched_material",
+            media_type=mt,
+            data=data,
+            run_id=run_id,
+            actor=actor,
+            origin="INGEST",
+            provenance=prov_doc,
+            evidence_origin=ev_origin,
+        )
+    else:
+        with store.transaction(conn, transaction_owner="Workspace", operation="fetch_url", run_id=run_id):
+            art = svc.publish_bytes(
+                namespace=ns,
+                rel_path=safe_name,
+                kind="fetched_material",
+                media_type=mt,
+                data=data,
+                run_id=run_id,
+                actor=actor,
+                origin="INGEST",
+                provenance=prov_doc,
+                evidence_origin=ev_origin,
+            )
+    if art.sha256 != data_sha:
+        raise RuntimeError(f"Published fetch artifact sha256 {art.sha256} != downloaded sha256 {data_sha}")
+
+    # 2. Write the workspace convenience copy to work/raw/ purely via dir_fd + O_NOFOLLOW.
     rel_parent = dest.parent.resolve().relative_to(work_dir.resolve())
     pfd = os.open(str(work_dir.resolve()), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -1088,48 +1220,16 @@ def fetch_url(
     finally:
         os.close(pfd)
 
-    fetch_meta = {
-        "provenance_level": "recorded_fetch",
-        "original_url": redact_url(url.strip()),
-        "final_url": redact_url(final_url),
-        "redirect_chain": redirects,
-        "status_code": status_code,
-        "fetched_at_utc": fetched_at,
-        "bytes": len(data),
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "proxy_endpoint": redact_url(proxies[parsed.scheme]),
-        "proxy_used": True,
-    }
-    art = workspace_objects.seal_file(
-        conn,
-        run_id,
-        dest,
-        actor=actor,
-        work_root=work_dir,
-        kind="fetched_material",
-        media_type=content_type,
-        origin="HOST_PUT",
-        provenance={"fetch": fetch_meta},
-        evidence_origin={
-            "kind": "PRIMARY_ACQUIRED",
-            "history_complete": True,
-            "acquisition_kind": "recorded_fetch",
-            "original_url": fetch_meta["original_url"],
-            "final_url": fetch_meta["final_url"],
-            "proxy_used": True,
-        },
-    )
     workspace_objects.project_workspace_views(
         conn, run_id, root_dir, blind=blind, blind_refs=blind_refs,
     )
-    safe_name = workspace_objects._safe_filename(dest.name)
     return {
+        **fetch_meta,
         "artifact_ref": art.artifact_ref,
         "path": str(dest),
         "object_path": str(root_dir / "objects" / art.artifact_ref / safe_name),
         "sha256": art.sha256,
         "bytes": len(data),
-        **fetch_meta,
     }
 
 
@@ -1181,6 +1281,8 @@ class WorkstationSession:
         self._thread: threading.Thread | None = None
         self._socket_path: Path | None = None
         self._clash_bridge: _ClashProxyBridge | None = None
+        self._acl_applied_gid: int | None = None
+        self._seat_ids_cache: tuple[int, int] | None = None
 
         self.root_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         _install_client_shims(self.root_dir)
@@ -1190,33 +1292,42 @@ class WorkstationSession:
     def work_dir(self) -> Path:
         return self.root_dir / "work"
 
-    def _apply_projection_acl(self, conn: sqlite3.Connection | None = None) -> None:
+    def _apply_projection_acl(self, conn: sqlite3.Connection | None = None, *, skip_if_applied: bool = False) -> None:
         c = conn or self.conn
         unpriv_ids = _resolve_seat_ids(
             c, run_id=self.run_id, scope=self.scope, actor=self.actor, blind=self.blind,
         )
+        self._seat_ids_cache = unpriv_ids
         if unpriv_ids is not None:
+            if skip_if_applied and self._acl_applied_gid == unpriv_ids[1]:
+                return
             _enforce_projection_acl(self.root_dir, unpriv_ids[1])
+            self._acl_applied_gid = unpriv_ids[1]
 
-    def refresh_views(self, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
+    def refresh_views(self, conn: sqlite3.Connection | None = None, *, force: bool = False) -> dict[str, Any]:
         c = conn or self.conn
         info = workspace_objects.project_workspace_views(
-            c, self.run_id, self.root_dir, blind=self.blind, blind_refs=self.blind_refs,
+            c, self.run_id, self.root_dir, blind=self.blind, blind_refs=self.blind_refs, force=force,
         )
-        self._apply_projection_acl(c)
+        self._apply_projection_acl(c, skip_if_applied=bool(info.get("skipped_unchanged")))
         return info
 
     def start_bridge(self) -> Path:
-        """Start the local per-seat Unix socket server bound to this session's identity."""
+        """Start the local per-seat Unix socket server bound to this session's identity with SO_PEERCRED."""
         if self._socket_path is not None:
             return self._socket_path
+        expected_ids = _resolve_seat_ids(
+            self.conn, run_id=self.run_id, scope=self.scope, actor=self.actor, blind=self.blind,
+        )
+        self._seat_ids_cache = expected_ids
         # Keep Unix socket path short (<100 chars on Linux).
         sock_dir = Path("/tmp") / f"gx-ws-{os.getuid()}"
-        sock_dir.mkdir(mode=0o711, parents=True, exist_ok=True)
-        os.chmod(sock_dir, 0o711)
+        sock_mode = 0o711 if expected_ids is not None else 0o700
+        sock_dir.mkdir(mode=sock_mode, parents=True, exist_ok=True)
+        os.chmod(sock_dir, sock_mode)
         sock_name = hashlib.sha256(
             f"{self.run_id}:{self.scope}:{self.actor}:{self.root_dir}:{os.getpid()}".encode()
-        ).hexdigest()[:24]
+        ).hexdigest()[:16] + "-" + secrets.token_hex(4)
         sock_path = sock_dir / f"{sock_name}.sock"
         if sock_path.exists():
             sock_path.unlink()
@@ -1225,6 +1336,8 @@ class WorkstationSession:
 
         class _Handler(socketserver.StreamRequestHandler):
             def handle(self):
+                if not _peer_authorized(self.connection, expected_ids):
+                    return
                 raw = self.rfile.readline(1024 * 1024)
                 if not raw:
                     return
@@ -1240,7 +1353,7 @@ class WorkstationSession:
 
         srv = socketserver.UnixStreamServer(str(sock_path), _Handler)
         os.chmod(sock_path, 0o600)
-        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         th.start()
         self._server = srv
         self._thread = th
@@ -1248,23 +1361,33 @@ class WorkstationSession:
         return sock_path
 
     def start_clash_bridge(self) -> _ClashProxyBridge:
-        """Start (or verify) the host-netns Unix-socket bridge forwarding ONLY to Clash proxy endpoints."""
+        """Start the host-netns Unix-socket bridge forwarding ONLY to loopback Clash endpoints.
+
+        Connects to Clash lazily on actual outbound requests so pure offline local scripts continue to
+        execute inside the isolated netns even if Clash is temporarily unavailable, while any outbound
+        network request fails closed without ever falling back to direct internet!
+        """
         if self.blind:
             raise ScopeDenied(
                 "Blind seat cannot open Clash proxy egress bridge",
                 details={"reason": "blind_isolation_violation"},
             )
-        proxy_env = profiles.clash_env(check=bool(self.check_proxy))
+        proxy_env = profiles.proxy_settings()
         http_url = proxy_env.get("HTTPS_PROXY") or proxy_env.get("HTTP_PROXY")
         if not http_url:
             raise ConnectionError("Mandatory Clash HTTP/HTTPS proxy endpoint is not configured")
         http_target = _parse_loopback_proxy_target(http_url, default_port=7890)
         socks_url = proxy_env.get("ALL_PROXY")
         socks_target = _parse_loopback_proxy_target(socks_url, default_port=7891) if socks_url else None
+        expected_ids = _resolve_seat_ids(
+            self.conn, run_id=self.run_id, scope=self.scope, actor=self.actor, blind=self.blind,
+        )
+        self._seat_ids_cache = expected_ids
         if (
             self._clash_bridge is not None
             and self._clash_bridge.http_target == http_target
             and self._clash_bridge.socks_target == socks_target
+            and self._clash_bridge.expected_ids == expected_ids
             and all(p.exists() for p in self._clash_bridge.socket_paths)
         ):
             return self._clash_bridge
@@ -1272,13 +1395,15 @@ class WorkstationSession:
             self._clash_bridge.close()
             self._clash_bridge = None
         sock_dir = Path("/tmp") / f"gx-ws-{os.getuid()}"
-        sock_dir.mkdir(mode=0o711, parents=True, exist_ok=True)
-        os.chmod(sock_dir, 0o711)
+        sock_mode = 0o711 if expected_ids is not None else 0o700
+        sock_dir.mkdir(mode=sock_mode, parents=True, exist_ok=True)
+        os.chmod(sock_dir, sock_mode)
         base_name = hashlib.sha256(
             f"clash:{self.run_id}:{self.scope}:{self.actor}:{self.root_dir}:{os.getpid()}".encode()
-        ).hexdigest()[:20]
+        ).hexdigest()[:14] + "-" + secrets.token_hex(4)
         self._clash_bridge = _ClashProxyBridge(
-            sock_dir, base_name, http_target=http_target, socks_target=socks_target,
+            sock_dir, base_name,
+            http_target=http_target, socks_target=socks_target, expected_ids=expected_ids,
         )
         return self._clash_bridge
 

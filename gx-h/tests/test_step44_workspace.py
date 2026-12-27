@@ -1214,17 +1214,47 @@ PYEOF
                         self.assertIn("CLASH_NETNS_VERIFIED", net_res["stdout"])
                         self.assertNotIn(os.readlink("/proc/self/ns/net"), net_res["stdout"])
 
-                        # E. Dead Clash proxy with check_proxy=True MUST fail closed!
-                        with patch.object(profiles, "clash_env", side_effect=ConnectionError("Clash unavailable")):
+                        # E. Pure offline local script STILL succeeds when Clash is offline (Architect P1),
+                        #    while actual outbound requests (HTTP via dead Clash OR gx_fetch) fail closed!
+                        dead_proxy = {
+                            "HTTP_PROXY": "http://127.0.0.1:1",
+                            "HTTPS_PROXY": "http://127.0.0.1:1",
+                            "http_proxy": "http://127.0.0.1:1",
+                            "https_proxy": "http://127.0.0.1:1",
+                        }
+                        with (
+                            patch.object(profiles, "proxy_settings", return_value=dead_proxy),
+                            patch.object(profiles, "clash_env", side_effect=ConnectionError("Clash unavailable")),
+                        ):
+                            off_res = ws1.exec_command("python3 -c 'print(\"OFFLINE_OK\", 2+2)'")
+                            self.assertEqual(off_res["exit_code"], 0, off_res["stderr"])
+                            self.assertIn("OFFLINE_OK 4", off_res["stdout"])
+                            out_fail = ws1.exec_command(
+                                "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://example.org/x\", timeout=3)'"
+                            )
+                            self.assertNotEqual(out_fail["exit_code"], 0)
                             with self.assertRaises(ConnectionError):
-                                ws1.exec_command("echo should_fail_closed")
+                                workstation.fetch_url(conn, rid1, "http://example.org/x", root_dir=ws1.root_dir)
 
-                        # 2. Truthful workstation provenance + custody + retraction propagation!
+                        # F. Host-owned 0660 root:seat_gid socket ACLs + SO_PEERCRED verification (Codex P1-04)!
+                        if os.geteuid() == 0:
+                            for sp in (ws1._socket_path, *ws1._clash_bridge.socket_paths):
+                                st_s = os.stat(sp)
+                                self.assertEqual(st_s.st_uid, 0)
+                                self.assertEqual(st_s.st_mode & 0o777, 0o660)
+
+                        # 2. Truthful workstation provenance + direct buffer fetch publish (P0-02) + custody + retraction!
                         fetched = workstation.fetch_url(
                             conn, rid1, f"http://127.0.0.1:{clash_port}/final.csv",
                             root_dir=ws1.root_dir, actor="lead-b2",
                         )
                         f_ref = fetched["artifact_ref"]
+                        # Verify published artifact bytes equal downloaded response even if work/raw/ is mutated!
+                        Path(fetched["path"]).write_text("MUTATED_AFTER_FETCH\n", encoding="utf-8")
+                        self.assertEqual(
+                            ArtifactService(conn).read_bytes(f_ref),
+                            _LocalRedirectHandler.payload,
+                        )
                         exec_res = ws1.exec_command(
                             f"python3 -c 'import pathlib; pathlib.Path(\"out/derived.txt\").write_text(\"from_fetch\\n\")'",
                             input_refs=[f_ref],
@@ -1248,13 +1278,13 @@ PYEOF
                         self.assertEqual(end_fetch["at_close"], "NOT_RETRACTED")
                         self.assertEqual(end_exec["at_close"], "RECORDED_WORKSTATION_EXEC")
 
-                        # Historical Batch 1 HOST_PUT artifact (missing evidence_origin) upcasts read-only cleanly!
+                        # P0-03: Unattested synthetic HOST_PUT with spoofed fetch metadata MUST NOT gain ELIGIBLE/RECORDED_FETCH!
                         with store.transaction(conn):
-                            legacy_fetch = ArtifactService(conn).publish_bytes(
-                                namespace=f"{rid1}/legacy", rel_path="old.cif", kind="fetched_material",
-                                media_type="text/plain", data=b"data_old\n", run_id=rid1, actor="lead-b2",
+                            spoofed_fetch = ArtifactService(conn).publish_bytes(
+                                namespace=f"{rid1}/spoof", rel_path="spoof.cif", kind="fetched_material",
+                                media_type="text/plain", data=b"spoofed_bytes\n", run_id=rid1, actor="lead-b2",
                                 origin="HOST_PUT",
-                                provenance={"fetch": {"provenance_level": "recorded_fetch", "original_url": "https://rcsb.org/1CRN.cif", "proxy_used": True}},
+                                provenance={"fetch": {"provenance_level": "recorded_fetch", "proxy_used": True}},
                             )
                             legacy_exec = ArtifactService(conn).publish_bytes(
                                 namespace=f"{rid1}/legacy", rel_path="old.json", kind="workspace_output",
@@ -1262,21 +1292,103 @@ PYEOF
                                 origin="HOST_PUT",
                                 provenance={"provenance_level": "recorded_exec", "command_sha256": "a" * 64, "exit_code": 0},
                             )
+                            # P1-01: Historical Batch 1 BACKEND cross-run import (no evidence_origin, only workspace_edges)
+                            # inherits parent custody & retraction cleanly!
+                            leg_imp = ArtifactService(conn).publish_bytes(
+                                namespace=f"{rid2}/legacy_imp", rel_path="final.csv", kind="fetched_material",
+                                media_type="text/csv", data=_LocalRedirectHandler.payload, run_id=rid2, actor="lead-b2",
+                                origin="BACKEND", provenance={"imported_from_run": rid1, "imported_from_ref": f_ref},
+                            )
+                            workspace_objects.record_edges(
+                                conn, dst_run=rid2, dst_ref=leg_imp.artifact_ref,
+                                edges=[{"relation": "cross_run_import", "src_run": rid1, "src_ref": f_ref, "src_sha": fetched["sha256"]}],
+                            )
                         eq_leg = v62_sources.EvidenceQuery(conn, rid1, v62_sources.head_seq(conn), "v623", "LEAD")
                         self.assertEqual(
-                            (eq_leg.source(legacy_fetch.artifact_ref).status, eq_leg.source(legacy_fetch.artifact_ref).reason_code),
-                            ("ELIGIBLE", "RECORDED_FETCH"),
+                            (eq_leg.source(spoofed_fetch.artifact_ref).status, eq_leg.source(spoofed_fetch.artifact_ref).reason_code),
+                            ("UNKNOWN", "ORIGIN_UNPROVEN"),
                         )
                         self.assertEqual(
                             (eq_leg.source(legacy_exec.artifact_ref).status, eq_leg.source(legacy_exec.artifact_ref).reason_code),
                             ("UNKNOWN", "RECORDED_WORKSTATION_EXEC"),
                         )
 
-                        # 3. Incremental projection watermark skips unchanged re-projections & invalidates on change/retraction!
+                        # P0-01: Cross-run import of a plugin output that consumed an unverified script input MUST preserve
+                        # the producer's operand custody (UNKNOWN before withdrawal, INELIGIBLE/SOURCE_RETRACTED after)!
+                        window = {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T02:00:00Z"}
+                        m_raw_doc = {
+                            "site_id": "site_p01", "unit": "kWh", "window": window,
+                            "expected_channels": ["hvac"], "reported_loss_kwh": 0.0,
+                            "intervals": [
+                                {"ts": "2026-01-01T00:00:00Z", "main_kwh": 10.0, "submeters": {"hvac": 10.0}},
+                                {"ts": "2026-01-01T01:00:00Z", "main_kwh": 10.0, "submeters": {"hvac": 10.0}},
+                            ],
+                        }
+                        # Produce raw telemetry via gx_exec (unverified script!) with input_refs=[f_ref]
+                        script_raw = ws1.exec_command(
+                            f"python3 - <<'PYEOF'\nimport pathlib\npathlib.Path('out/p01_raw.json').write_text({json.dumps(m_raw_doc)!r})\nPYEOF",
+                            input_refs=[f_ref],
+                        )
+                        self.assertEqual(script_raw["exit_code"], 0, script_raw["stderr"])
+                        script_raw_ref = script_raw["sealed_outputs"][0]["artifact_ref"]
+                        st_r1 = workspace_steps.submit_step(
+                            conn, rid1, capability="meter-telemetry-ingest@3",
+                            inputs={"raw_telemetry": script_raw_ref}, op_id="p01-r1-ingest",
+                            actor="lead-b2", root_dir=ws1.root_dir, wait=True, timeout_s=60.0,
+                        )
+                        self.assertIn(st_r1["status"], ("SUCCEEDED", "REUSED"))
+                        r1_series_ref = next(v["artifact_ref"] for v in st_r1["outputs"].values() if v["name"].endswith(".json"))
+                        # Cross-run import r1_series_ref into rid2, then run downstream meter-energy-balance@3 in rid2!
+                        ws2 = workstation.WorkstationSession(
+                            conn, rid2, workstation.workstation_dir_for_run(conn, rid2),
+                            actor="lead-b2", check_proxy=False,
+                        )
+                        try:
+                            imp_series_ref = workspace_objects.import_cross_run_ref(conn, rid2, rid1, r1_series_ref, actor="lead-b2")
+                            spec2 = ws2.work_dir / "raw" / "spec2.json"
+                            spec2.write_text(json.dumps({"site_id": "site_p01", "expected_channels": ["hvac"], "tolerance_kwh": 1.0}), encoding="utf-8")
+                            st_r2 = workspace_steps.submit_step(
+                                conn, rid2, capability="meter-energy-balance@3",
+                                inputs={"telemetry_series": imp_series_ref, "meter_spec": str(spec2)},
+                                op_id="p01-r2-balance", actor="lead-b2", root_dir=ws2.root_dir, wait=True, timeout_s=60.0,
+                            )
+                            self.assertIn(st_r2["status"], ("SUCCEEDED", "REUSED"))
+                            r2_bal_ref = next(v["artifact_ref"] for v in st_r2["outputs"].values() if v["name"].endswith(".json"))
+                            eq2_p01 = v62_sources.EvidenceQuery(conn, rid2, v62_sources.head_seq(conn), "v623", "LEAD")
+                            # Cross-run downstream plugin MUST NOT become ELIGIBLE / VERIFIED_ORIGIN when upstream consumed script output!
+                            p01_before = eq2_p01._untyped_input_support(imp_series_ref, frozenset())
+                            self.assertEqual((p01_before.status, p01_before.reason_code), ("UNKNOWN", "RECORDED_WORKSTATION_EXEC"))
+                            p01_bal_before = eq2_p01._untyped_input_support(r2_bal_ref, frozenset())
+                            self.assertEqual((p01_bal_before.status, p01_bal_before.reason_code), ("UNKNOWN", "RECORDED_WORKSTATION_EXEC"))
+                        finally:
+                            ws2.close()
+
+                        # 3. Incremental projection watermark:
+                        #    - Unchanged refresh skips cleanly (skipped_unchanged=True)
+                        #    - Transient artifact read failure NEVER persists watermark -> next refresh recovers automatically (P1-02)!
+                        #    - Damaged projection (missing payload file) invalidates cache automatically (P1-03)!
                         p_first = ws1.refresh_views()
                         p_second = ws1.refresh_views()
                         self.assertTrue(p_second.get("skipped_unchanged"))
-                        # Retracting f_ref MUST invalidate watermark AND propagate INELIGIBLE / SOURCE_RETRACTED to f_ref, e_ref, imp_ref!
+                        # Delete projected payload -> next refresh MUST miss cache and restore the file!
+                        proj_f = ws1.root_dir / "objects" / f_ref / "final.csv"
+                        os.chmod(proj_f.parent, 0o700)
+                        proj_f.unlink()
+                        p_heal = ws1.refresh_views()
+                        self.assertFalse(p_heal.get("skipped_unchanged"))
+                        self.assertTrue(proj_f.is_file())
+                        # Simulate transient ArtifactService.read_bytes failure -> must NOT cache incomplete projection!
+                        with patch.object(ArtifactService, "read_bytes", side_effect=OSError("transient disk error")):
+                            p_err = ws1.refresh_views(force=True)
+                        self.assertFalse(p_err.get("complete"))
+                        self.assertFalse((ws1.root_dir / ".projection_state.json").exists())
+                        p_recov = ws1.refresh_views()
+                        self.assertFalse(p_recov.get("skipped_unchanged"))
+                        self.assertTrue(p_recov.get("complete"))
+                        self.assertTrue(proj_f.is_file())
+
+                        # Retracting f_ref MUST invalidate watermark AND propagate INELIGIBLE / SOURCE_RETRACTED to
+                        # f_ref, e_ref, imp_ref, legacy Batch 1 import leg_imp, AND cross-run downstream plugin r2_bal_ref!
                         f_bytes = ArtifactService(conn).read_bytes(f_ref)
                         with store.transaction(conn):
                             sid = v62_sources.persist_index(
@@ -1293,6 +1405,11 @@ PYEOF
                         self.assertEqual((eq1_ret.source(f_ref).status, eq1_ret.source(f_ref).reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"))
                         self.assertEqual((eq1_ret.source(e_ref).status, eq1_ret.source(e_ref).reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"))
                         self.assertEqual((eq2_ret.source(imp_ref).status, eq2_ret.source(imp_ref).reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"))
+                        self.assertEqual((eq2_ret.source(leg_imp.artifact_ref).status, eq2_ret.source(leg_imp.artifact_ref).reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"))
+                        p01_after = eq2_ret._untyped_input_support(imp_series_ref, frozenset())
+                        self.assertEqual((p01_after.status, p01_after.reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"))
+                        p01_bal_after = eq2_ret._untyped_input_support(r2_bal_ref, frozenset())
+                        self.assertEqual((p01_bal_after.status, p01_bal_after.reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"))
                 finally:
                     ws1.close()
                     clash_srv.shutdown()

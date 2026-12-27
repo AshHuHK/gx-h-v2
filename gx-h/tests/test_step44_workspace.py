@@ -2376,6 +2376,15 @@ PYEOF
                     "rehashed_wrong_output_sha": lambda a, co: co["outputs"][0].update(sha256="f" * 64),
                     "rehashed_nonexistent_output_ref": lambda a, co: co["outputs"][0].update(artifact_ref="gxa_nonexistent_r13"),
                     "rehashed_drop_runner_sha": lambda a, co: co["outputs"][0].pop("runner_sha256", None),
+                    # R14 Codex #1 P1-02 & P1-03: missing cap.id/version/parameters, bad metric_scopes, cross-job output rebind!
+                    "rehashed_missing_cap_id": lambda a, co: a["capability"].pop("id", None),
+                    "rehashed_missing_cap_version": lambda a, co: a["capability"].pop("version", None),
+                    "rehashed_missing_adm_parameters": lambda a, co: a.pop("parameters", None),
+                    "rehashed_list_metric_scopes": lambda a, co: a["science_contract"].update(metric_scopes=[]),
+                    "rehashed_null_metric_scopes_entry": lambda a, co: a["science_contract"].update(metric_scopes={"mean.json": None}),
+                    "rehashed_rebind_to_job_b": lambda a, co: co["outputs"][0].update(
+                        artifact_ref=pub_b["artifact_ref"], sha256=pub_b["sha256"], runner_sha256=pub_b["sha256"]
+                    ),
                 }
                 modes = (
                     "missing", "corrupt", "truncated", "truncated_admission",
@@ -2467,6 +2476,11 @@ PYEOF
                             ]
                             self.assertEqual(len(withheld_a), 2, f"{mode}: {withheld_a}")
                             self.assertTrue(all(w["status"] == "UNASSESSED" for w in withheld_a))
+                        # R14 Codex #1 P1-02: rebinding Job A's output to Job B's artifact MUST flag integrity error & never attribute B!
+                        if mode == "rehashed_rebind_to_job_b":
+                            job_a_ev = next(j for j in doc["jobs"] if j["job_id"] == job_a)
+                            self.assertTrue(job_a_ev.get("manifest_integrity_error"), job_a_ev)
+                            self.assertEqual(job_a_ev.get("outputs"), [], job_a_ev)
                         v_mode, _ = report_view.cold_read_report(Path(paths["result"]))
                         report_view.verify_export(v_mode, Path(paths["result"]), Path(paths["report"]))
                     finally:
@@ -3272,6 +3286,13 @@ PYEOF
             ]
             co["outputs"][0].pop("endpoint_dependencies", None)
 
+        def _strip_schemas(fn):
+            def _wrapped(a, co):
+                fn(a, co)
+                a.pop("schema", None)
+                co.pop("schema", None)
+            return _wrapped
+
         for variant, with_two_claims, muts in (
             (
                 "p0_01_drop_adm_claim",
@@ -3282,6 +3303,8 @@ PYEOF
                     "delete_science_contract": lambda a, co: a.pop("science_contract", None),
                     "dual_delete_calibration": _dual_delete_calibration,
                     "dual_rebind_calibration_to_sibling": _dual_rebind_calibration_to_sibling,
+                    "dual_delete_calibration_no_schema": _strip_schemas(_dual_delete_calibration),
+                    "dual_rebind_calibration_no_schema": _strip_schemas(_dual_rebind_calibration_to_sibling),
                 },
             ),
             (
@@ -3296,6 +3319,8 @@ PYEOF
                     "unhashable_ep_role": lambda a, co: co["outputs"][0]["endpoint_dependencies"]["left"]["inputs"][0].update(role=["readings"]),
                     "dual_remove_ref_all": _dual_remove_ref_all,
                     "dual_remove_ref_omit_ep": _dual_remove_ref_omit_ep,
+                    "dual_remove_ref_all_no_schema": _strip_schemas(_dual_remove_ref_all),
+                    "dual_remove_ref_omit_ep_no_schema": _strip_schemas(_dual_remove_ref_omit_ep),
                     "null_adm_claim_deps_map": lambda a, co: a.update(science_contract={"claim_dependencies": None}),
                 },
             ),
@@ -3426,11 +3451,16 @@ PYEOF
                                 c.close()
 
     def test_11_r13_three_endpoint_compact_row_recovery_and_invented_id_rejection(self):
-        """Codex #1 R13 P1-02: real 3-endpoint page where `verified_metrics` holds 2 full IDs and
-        `endpoint_rows` holds 3 compact rows (`zz` delivered as row-only under PAGE_BYTES).
-        - Removing `runner_sha256` OR changing `left.places` + recomputing digests MUST still recover all 3
-          Job A readings as UNASSESSED while preserving all 3 independent Job B readings in verified export!
-        - An invented metric_ref NOT in persisted delivery receipts MUST return None and fail decision_readings."""
+        """Codex #1 R13/R14 P1-01/P1-02 + Architect R14 P1-01 + Codex2 R14 P1-01/P1-02:
+        Real 3-endpoint pages under PAGE_BYTES across three layouts:
+        - `standard`: 2 full IDs (`left`, `right`) + 1 row-only (`zz`)
+        - `two_row_only`: 1 full ID (`left`) + 2 row-only (`right`, `zz`)
+        - `left_row_only`: large `left` scope so full IDs are (`right`, `zz`) and `left` is row-only at index 0
+        Verifies:
+        1. Every `withheld_readings` entry maps `(metric_ref -> exact baseline metric_id)` 1-to-1 (never swapped,
+           never hex key!) and `REPORT.md` names the exact withheld metric (`left`/`right`/`zz`).
+        2. Cross-source alias (`pub_b#rkey_a`) and invented prefix (`metric_invented#rkey_a`) BOTH return None
+           from `endpoint_reading` AND raise `ValueError` in `decision_readings` even when unsealed!"""
         from contextlib import ExitStack, closing
         from types import SimpleNamespace
         from gx_core.domain import ids as _ids11
@@ -3441,112 +3471,156 @@ PYEOF
         from tests.test_enzyme_pipeline_v3 import lead, native_state
         from tests.test_v6_decisions import bind_native_fixture, branch, draft
 
-        with tempfile.TemporaryDirectory() as tmp:
-            directory = Path(tmp)
-            with ExitStack() as resources:
-                resources.enter_context(native_state(directory))
-                db = resources.enter_context(closing(store.open_store(directory / "gx.db")))
-                pkg = ep_branches.package_at(directory, "left", False)
-                spec_p = pkg / "series.json"
-                spec = json.loads(spec_p.read_bytes())
-                out_decl = spec["manifest"]["outputs"][0]
-                out_decl["metric_specs"]["zz"] = dict(reader="json/1", op="decimal/1", pointer="/zz", unit="1", places=0)
-                spec_p.write_text(json.dumps(spec), encoding="utf-8")
-                (pkg / "measure.py").write_text(
-                    "import json, sys\nfrom pathlib import Path\nbase, b, c, out = map(Path, sys.argv[1:])\n"
-                    "values = json.loads(base.read_bytes())\n"
-                    "values['left'] -= json.loads(b.read_bytes())['value']\n"
-                    "values['right'] -= json.loads(c.read_bytes())['value']\n"
-                    "values['zz'] = values['left'] + values['right']\n"
-                    "(out / 'mean.json').write_text(json.dumps(values))\n",
-                    encoding="utf-8",
-                )
-                resources.enter_context(patch.object(series, "FIXTURE", pkg))
-                (directory / "release").mkdir()
-                (directory / "release/contracts").symlink_to(Path(series.__file__).resolve().parents[1] / "contracts")
-                extra = []
-                for name, value in (("ref_a1", 2), ("ref_a2", 3), ("ref_b1", 5), ("ref_b2", 1)):
-                    orig = directory / f"{name}.json"
-                    orig.write_text(json.dumps({"value": value}), encoding="utf-8")
-                    extra.append({"role": name, "path": str(orig)})
-                run, first = series.start_series_goal(
-                    SimpleNamespace(enterContext=resources.enter_context), db, directory,
-                    readings={"left": 20, "right": 20}, extra_files=extra,
-                )
-                files = json.loads(db.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run,)).fetchone()[0])["files"]
-                refs = {f["role"]: f["artifact_ref"] for f in files}
-                node_a = dict(op="add_node", node="local:jobA", branch="local:b", capability=series.METHOD,
-                              inputs=[first, refs["ref_a1"], refs["ref_a2"]], parameters={}, depends_on=[], question="A")
-                node_b = dict(op="add_node", node="local:jobB", branch="local:b", capability=series.METHOD,
-                              inputs=[first, refs["ref_b1"], refs["ref_b2"]], parameters={}, depends_on=[], question="B")
-                decision = draft({**branch("b"), "budget_limits": {"cpu_seconds": 100, "job_submissions": 2}}, node_a, node_b)
-                aliases = v6_decisions.adopt(db, **bind_native_fixture(db, run, directory), decision=decision)["aliases"]
-                nid_a, nid_b = aliases["local:jobA"], aliases["local:jobB"]
-                settled = named_ports.NamedOutputs.settle(
-                    SimpleNamespace(run=run, assertTrue=self.assertTrue, assertEqual=self.assertEqual, fail=self.fail),
-                    [nid_a, nid_b], db,
-                )
-                job_a = settled[nid_a]["job_id"]
-                pub_a, = p0_manifest.read_manifest(db, job_a)["completion"]["outputs"]
-                pub_b, = p0_manifest.read_manifest(db, settled[nid_b]["job_id"])["completion"]["outputs"]
-                v6_goal.ensure_task(db, run)
-                call = lead(db, run, directory)
-                page_a = call("gx_read_artifact", {"ref": pub_a["artifact_ref"], "endpoint_offset": 0})
-                page_b = call("gx_read_artifact", {"ref": pub_b["artifact_ref"], "endpoint_offset": 0})
-                # Confirm zz is genuinely delivered row-only (3 compact rows, < 3 verified_metrics)
-                self.assertEqual(len(page_a["endpoint_rows"]), 3)
-                self.assertLess(len(page_a["verified_metrics"]), 3)
-                selected = [f"{pub_a['artifact_ref']}#{r['key']}" for r in page_a["endpoint_rows"]] + [
-                    f"{pub_b['artifact_ref']}#{r['key']}" for r in page_b["endpoint_rows"]
-                ]
-                call("gx_decide_revision", {"decision": {
-                    "rationale": "Cite all 3 endpoints on A and B.",
-                    "evidence_refs": [pub_a["artifact_ref"], pub_b["artifact_ref"]],
-                    "metric_refs": selected,
-                    "ops": [{"op": "close_run", "reason": "Retain all 6 readings.", "claim_refs": [], "unresolved": []}],
-                }})
-                v6_jobs.advance(db, run)
-                base_paths = research_report.export(db, run, directory / "exp_base", {})
-                base_doc = json.loads(Path(base_paths["result"]).read_bytes())
-                self.assertEqual(len(base_doc["formal_readings"]), 6)
+        for layout in ("standard", "two_row_only", "left_row_only"):
+            with tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                with ExitStack() as resources:
+                    resources.enter_context(native_state(directory))
+                    db = resources.enter_context(closing(store.open_store(directory / "gx.db")))
+                    pkg = ep_branches.package_at(directory, "left", False)
+                    spec_p = pkg / "series.json"
+                    spec = json.loads(spec_p.read_bytes())
+                    out_decl = spec["manifest"]["outputs"][0]
+                    out_decl["metric_specs"]["zz"] = dict(reader="json/1", op="decimal/1", pointer="/zz", unit="1", places=0)
+                    if layout == "two_row_only":
+                        for mk in ("left", "right", "zz"):
+                            out_decl["metric_specs"][mk]["scope"] = {"observation_ids": "/observations"}
+                    elif layout == "left_row_only":
+                        out_decl["metric_specs"]["left"]["scope"] = {"observation_ids": "/observations"}
+                    spec_p.write_text(json.dumps(spec), encoding="utf-8")
+                    (pkg / "measure.py").write_text(
+                        "import json, sys\nfrom pathlib import Path\nbase, b, c, out = map(Path, sys.argv[1:])\n"
+                        "values = json.loads(base.read_bytes())\n"
+                        "values['left'] -= json.loads(b.read_bytes())['value']\n"
+                        "values['right'] -= json.loads(c.read_bytes())['value']\n"
+                        "values['zz'] = values['left'] + values['right']\n"
+                        "values['observations'] = list(range(240))\n"
+                        "(out / 'mean.json').write_text(json.dumps(values))\n",
+                        encoding="utf-8",
+                    )
+                    resources.enter_context(patch.object(series, "FIXTURE", pkg))
+                    (directory / "release").mkdir()
+                    (directory / "release/contracts").symlink_to(Path(series.__file__).resolve().parents[1] / "contracts")
+                    extra = []
+                    for name, value in (("ref_a1", 2), ("ref_a2", 3), ("ref_b1", 5), ("ref_b2", 1)):
+                        orig = directory / f"{name}.json"
+                        orig.write_text(json.dumps({"value": value}), encoding="utf-8")
+                        extra.append({"role": name, "path": str(orig)})
+                    run, first = series.start_series_goal(
+                        SimpleNamespace(enterContext=resources.enter_context), db, directory,
+                        readings={"left": 20, "right": 20}, extra_files=extra,
+                    )
+                    files = json.loads(db.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run,)).fetchone()[0])["files"]
+                    refs = {f["role"]: f["artifact_ref"] for f in files}
+                    node_a = dict(op="add_node", node="local:jobA", branch="local:b", capability=series.METHOD,
+                                  inputs=[first, refs["ref_a1"], refs["ref_a2"]], parameters={}, depends_on=[], question="A")
+                    node_b = dict(op="add_node", node="local:jobB", branch="local:b", capability=series.METHOD,
+                                  inputs=[first, refs["ref_b1"], refs["ref_b2"]], parameters={}, depends_on=[], question="B")
+                    decision = draft({**branch("b"), "budget_limits": {"cpu_seconds": 100, "job_submissions": 2}}, node_a, node_b)
+                    aliases = v6_decisions.adopt(db, **bind_native_fixture(db, run, directory), decision=decision)["aliases"]
+                    nid_a, nid_b = aliases["local:jobA"], aliases["local:jobB"]
+                    settled = named_ports.NamedOutputs.settle(
+                        SimpleNamespace(run=run, assertTrue=self.assertTrue, assertEqual=self.assertEqual, fail=self.fail),
+                        [nid_a, nid_b], db,
+                    )
+                    job_a = settled[nid_a]["job_id"]
+                    pub_a, = p0_manifest.read_manifest(db, job_a)["completion"]["outputs"]
+                    pub_b, = p0_manifest.read_manifest(db, settled[nid_b]["job_id"])["completion"]["outputs"]
+                    v6_goal.ensure_task(db, run)
+                    call = lead(db, run, directory)
+                    page_a = call("gx_read_artifact", {"ref": pub_a["artifact_ref"], "endpoint_offset": 0})
+                    page_b = call("gx_read_artifact", {"ref": pub_b["artifact_ref"], "endpoint_offset": 0})
+                    self.assertEqual(len(page_a["endpoint_rows"]), 3, layout)
+                    self.assertLess(len(page_a["verified_metrics"]), 3, layout)
+                    if layout == "two_row_only":
+                        self.assertEqual(len(page_a["verified_metrics"]), 1, layout)
+                    selected = [f"{pub_a['artifact_ref']}#{r['key']}" for r in page_a["endpoint_rows"]] + [
+                        f"{pub_b['artifact_ref']}#{r['key']}" for r in page_b["endpoint_rows"]
+                    ]
+                    call("gx_decide_revision", {"decision": {
+                        "rationale": f"Cite all 3 endpoints on A and B ({layout}).",
+                        "evidence_refs": [pub_a["artifact_ref"], pub_b["artifact_ref"]],
+                        "metric_refs": selected,
+                        "ops": [{"op": "close_run", "reason": "Retain all 6 readings.", "claim_refs": [], "unresolved": []}],
+                    }})
+                    v6_jobs.advance(db, run)
+                    base_paths = research_report.export(db, run, directory / "exp_base", {})
+                    base_doc = json.loads(Path(base_paths["result"]).read_bytes())
+                    self.assertEqual(len(base_doc["formal_readings"]), 6, layout)
+                    base_a_ids = {
+                        r["metric_ref"]: r["metric_id"]
+                        for r in base_doc["formal_readings"]
+                        if r["source_ref"] == pub_a["artifact_ref"]
+                    }
+                    self.assertEqual(set(base_a_ids.values()), {"left", "right", "zz"}, layout)
 
-                for mode, fn in (
-                    ("drop_runner_sha", lambda a, co: co["outputs"][0].pop("runner_sha256", None)),
-                    ("change_left_places", lambda a, co: a["output_declarations"][0]["metric_specs"]["left"].update(places=2)),
-                ):
-                    c = store.open_store(directory / f"gx_{mode}.db")
-                    try:
-                        db.backup(c)
-                        row_m = c.execute("SELECT admission_json, completion_json FROM p0_execution_manifests WHERE job_id=?", (job_a,)).fetchone()
-                        adm, comp = json.loads(row_m[0]), json.loads(row_m[1])
-                        fn(adm, comp)
-                        a_sha = _ids11.sha256_of_obj(adm)
-                        comp["admission_sha256"] = a_sha
-                        c_sha = _ids11.sha256_of_obj(comp)
-                        c.execute(
-                            "UPDATE p0_execution_manifests SET admission_json=?, admission_sha256=?, completion_json=?, completion_sha256=? WHERE job_id=?",
-                            (json.dumps(adm), a_sha, json.dumps(comp), c_sha, job_a),
-                        )
-                        c.commit()
-                        paths = research_report.export(c, run, directory / f"exp_{mode}", {})
-                        doc = json.loads(Path(paths["result"]).read_bytes())
-                        active_b = {(r["source_ref"], r["metric_id"]): r["value"] for r in doc["formal_readings"]}
-                        self.assertEqual(
-                            active_b,
-                            {(pub_b["artifact_ref"], "left"): 15, (pub_b["artifact_ref"], "right"): 19, (pub_b["artifact_ref"], "zz"): 34},
-                            mode,
-                        )
-                        withheld_a = [w for w in doc["final_decision"].get("withheld_readings", ()) if w["source_ref"] == pub_a["artifact_ref"]]
-                        self.assertEqual(len(withheld_a), 3, (mode, withheld_a))
-                        self.assertTrue(all(w["status"] == "UNASSESSED" for w in withheld_a))
-                        v_mode, _ = report_view.cold_read_report(Path(paths["result"]))
-                        report_view.verify_export(v_mode, Path(paths["result"]), Path(paths["report"]))
-                        # Invented ID still strictly rejected even on a 3-endpoint row-only delivery!
-                        eq = v62_sources.EvidenceQuery(c, run, v62_sources.head_seq(c), v621_policy.pinned(c, run), "LEAD")
-                        a_entry = next(e for e in base_doc["final_decision"]["used_endpoints"] if e["source_ref"] == pub_a["artifact_ref"])
-                        self.assertIsNone(eq.endpoint_reading(pub_a["artifact_ref"], "metric_invented_3ep", a_entry["event_id"]))
-                    finally:
-                        c.close()
+                    for mode, fn in (
+                        ("missing_manifest", None),
+                        ("drop_runner_sha", lambda a, co: co["outputs"][0].pop("runner_sha256", None)),
+                        ("change_left_places", lambda a, co: a["output_declarations"][0]["metric_specs"]["left"].update(places=2)),
+                    ):
+                        c = store.open_store(directory / f"gx_{mode}.db")
+                        try:
+                            db.backup(c)
+                            if mode == "missing_manifest":
+                                c.execute("DELETE FROM p0_execution_manifests WHERE job_id=?", (job_a,))
+                            else:
+                                row_m = c.execute("SELECT admission_json, completion_json FROM p0_execution_manifests WHERE job_id=?", (job_a,)).fetchone()
+                                adm, comp = json.loads(row_m[0]), json.loads(row_m[1])
+                                fn(adm, comp)
+                                a_sha = _ids11.sha256_of_obj(adm)
+                                comp["admission_sha256"] = a_sha
+                                c_sha = _ids11.sha256_of_obj(comp)
+                                c.execute(
+                                    "UPDATE p0_execution_manifests SET admission_json=?, admission_sha256=?, completion_json=?, completion_sha256=? WHERE job_id=?",
+                                    (json.dumps(adm), a_sha, json.dumps(comp), c_sha, job_a),
+                                )
+                            c.commit()
+                            paths = research_report.export(c, run, directory / f"exp_{mode}", {})
+                            doc = json.loads(Path(paths["result"]).read_bytes())
+                            md_text = Path(paths["report"]).read_text(encoding="utf-8")
+                            active_b = {(r["source_ref"], r["metric_id"]): r["value"] for r in doc["formal_readings"]}
+                            self.assertEqual(
+                                active_b,
+                                {(pub_b["artifact_ref"], "left"): 15, (pub_b["artifact_ref"], "right"): 19, (pub_b["artifact_ref"], "zz"): 34},
+                                (layout, mode),
+                            )
+                            withheld_a = [w for w in doc["final_decision"].get("withheld_readings", ()) if w["source_ref"] == pub_a["artifact_ref"]]
+                            self.assertEqual(len(withheld_a), 3, (layout, mode, withheld_a))
+                            self.assertTrue(all(w["status"] == "UNASSESSED" for w in withheld_a))
+                            # Exact 1-to-1 `(metric_ref -> metric_id)` attribution (NEVER swapped, NEVER hex key!)
+                            got_a_ids = {w["metric_ref"]: w["metric_id"] for w in withheld_a}
+                            self.assertEqual(got_a_ids, base_a_ids, (layout, mode, got_a_ids, base_a_ids))
+                            for mk in ("left", "right", "zz"):
+                                self.assertIn(f"{mk} · UNASSESSED", md_text, (layout, mode, mk))
+                            v_mode, _ = report_view.cold_read_report(Path(paths["result"]))
+                            report_view.verify_export(v_mode, Path(paths["result"]), Path(paths["report"]))
+                            # Cross-source `#rkey_a`, invented-prefix `#rkey_a`, and invented full ID MUST all be rejected!
+                            eq = v62_sources.EvidenceQuery(c, run, v62_sources.head_seq(c), v621_policy.pinned(c, run), "LEAD")
+                            a_entry = next(e for e in base_doc["final_decision"]["used_endpoints"] if e["source_ref"] == pub_a["artifact_ref"])
+                            rkey_a = page_a["endpoint_rows"][-1]["key"]
+                            d_row = c.execute(
+                                "SELECT * FROM v6_decisions WHERE run_id=? AND decision_ref=?",
+                                (run, base_doc["final_decision"]["decision_ref"]),
+                            ).fetchone()
+                            for bogus_id in (
+                                "metric_invented_3ep",
+                                f"metric_invented#{rkey_a}",
+                                f"{pub_b['artifact_ref']}#{rkey_a}",
+                            ):
+                                self.assertIsNone(
+                                    eq.endpoint_reading(pub_a["artifact_ref"], bogus_id, a_entry["event_id"]),
+                                    (layout, mode, bogus_id),
+                                )
+                                fake_adopted = json.loads(d_row["receipt_json"])
+                                fake_adopted["endpoint_use"]["used_metric_refs"] = [bogus_id]
+                                fake_adopted["endpoint_use"]["receipts"][bogus_id] = dict(
+                                    fake_adopted["endpoint_use"]["receipts"][a_entry["metric_ref"]]
+                                )
+                                with self.assertRaises(ValueError, msg=(layout, mode, bogus_id)):
+                                    research_report.decision_readings(c, run, d_row, fake_adopted)
+                        finally:
+                            c.close()
 
 
 if __name__ == "__main__":

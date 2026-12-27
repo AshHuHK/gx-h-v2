@@ -127,6 +127,14 @@ def _jobs(conn, rid, through_event=None):
             except GxError:
                 job["manifest_integrity_error"] = True
                 continue
+            if (
+                meta.get("run_id") != rid
+                or meta.get("origin") != "JOB_OUTPUT"
+                or meta.get("job_id") != row["job_id"]
+                or meta.get("sha256") != output.get("sha256")
+            ):
+                job["manifest_integrity_error"] = True
+                continue
             item["location"] = {"namespace": meta["namespace"], "rel_path": meta["rel_path"]}
             try:
                 metrics = v621_metrics.from_output(conn, rid, ref)

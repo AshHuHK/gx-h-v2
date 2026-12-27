@@ -72,11 +72,16 @@ def metric_scope_sources(admission, output_name):
     contract = admission.get("science_contract")
     if contract == {}:
         return {}
-    scopes = (contract or {}).get("metric_scopes")
+    scopes = contract.get("metric_scopes") if isinstance(contract, dict) else None
     if scopes is None:
-        cap = admission["capability"]
+        cap = admission.get("capability")
+        if not isinstance(cap, dict) or not cap.get("id") or not cap.get("version"):
+            return {}
         scopes = compatible_contract(f"{cap['id']}@{cap['version']}").get("metric_scopes", {})
-    return scopes.get(output_name, {})
+    if not isinstance(scopes, dict):
+        return {}
+    found = scopes.get(output_name)
+    return found if isinstance(found, dict) else {}
 
 
 def closure_window(criteria, chemistry=None):

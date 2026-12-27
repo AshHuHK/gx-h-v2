@@ -844,9 +844,11 @@ class EvidenceQuery:
         comp_schema = completion.get("schema")
         is_v2 = adm_schema == "gx.execution-manifest.admission/2" or comp_schema == "gx.execution-manifest.completion/2"
         is_versioned = is_v2 or adm_schema == "gx.execution-manifest.admission/1" or comp_schema == "gx.execution-manifest.completion/1"
-        # Cross-check versioned completion output against the independent settlement witness in `jobs.outcome_json`
-        # when recorded, catching even coordinated dual-document manifest rewrites (including uncited ancestors).
-        if is_versioned and self.conn.execute(
+        # Cross-check completion output against the independent settlement witness in `jobs.outcome_json`
+        # whenever recorded (regardless of mutable manifest schema tags), catching coordinated dual-document
+        # manifest rewrites including schema-tag removal and uncited upstream ancestors.
+        settled_out = None
+        if self.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'"
         ).fetchone():
             jrow = self.conn.execute("SELECT outcome_json FROM jobs WHERE job_id=?", (job,)).fetchone()
@@ -873,7 +875,9 @@ class EvidenceQuery:
                         res = {"job_id": job, "status": "unsealed", "reason": "outcome_mismatch", "receipt": receipt, "output": None, "port": None}
                         self._manifest_cache[ref] = res
                         return res
-        if is_v2 or (is_versioned and "output_declarations" in admission):
+        effective_v2 = bool(is_v2 or (settled_out is not None and "declaration_name" in settled_out))
+        effective_versioned = bool(is_versioned or effective_v2)
+        if effective_v2 or (effective_versioned and "output_declarations" in admission):
             try:
                 binding = v62_outputs._binding(admission, output)
             except (GxError, KeyError, TypeError):
@@ -906,7 +910,7 @@ class EvidenceQuery:
         has_sc = "science_contract" in admission
         has_cd = "claim_dependencies" in output
         has_ed = "endpoint_dependencies" in output
-        if has_sc or has_ed or (is_v2 and has_cd):
+        if has_sc or has_ed or (effective_v2 and has_cd):
             if sc is not None and not isinstance(sc, dict):
                 res = {"job_id": job, "status": "unsealed", "reason": "incompatible_sealed_claims", "receipt": receipt, "output": None, "port": None}
                 self._manifest_cache[ref] = res
@@ -943,7 +947,7 @@ class EvidenceQuery:
                     claims_ok = False
                 else:
                     extra_keys = set(pinned_claims) - set(expected_claims)
-                    if extra_keys and (is_versioned or (isinstance(sc, dict) and "claim_dependencies" in sc)):
+                    if extra_keys and (effective_versioned or (isinstance(sc, dict) and "claim_dependencies" in sc)):
                         # Only legacy pre-endpoint_dependencies completions could mix inferred endpoint
                         # names into claim_dependencies, and every extra key must match expected_ep exactly.
                         if (
@@ -953,7 +957,7 @@ class EvidenceQuery:
                             or not all(pinned_claims[k] == expected_ep[k] for k in extra_keys)
                         ):
                             claims_ok = False
-            elif is_v2 and has_cd:
+            elif effective_v2 and has_cd:
                 if has_ed or not port or pinned_claims != expected_ep:
                     claims_ok = False
             ep_ok = True
@@ -1498,33 +1502,48 @@ class EvidenceQuery:
             if metric and (delivered.get("metric_ref") == metric_ref or
                            v623_endpoints.row_matches(compact, delivered.get("row"))):
                 return metric
-            if pm["status"] == "unsealed" or (
-                pm["status"] != "none" and not metric and delivered.get("metric_ref") == metric_ref
-            ):
-                row_d = delivered.get("row") if isinstance(delivered.get("row"), dict) else {}
-                rkey = str(row_d.get("key") or "")
-                if (
-                    delivered.get("metric_ref") == metric_ref
-                    or (rkey and (metric_ref == f"{ref}#{rkey}" or metric_ref.endswith(f"#{rkey}")))
-                ):
-                    mid = row_d.get("metric") or row_d.get("metric_id") or rkey or metric_ref
-                    return {
-                        "metric_ref": metric_ref,
-                        "source_ref": ref,
-                        "metric_id": mid,
-                        "observable": row_d.get("observable") or mid,
-                        "_manifest_unverified": True,
-                    }
-        # Compact row-only deliveries (pages where endpoint_rows exceeded verified_metrics under PAGE_BYTES):
-        # ONLY recover when (a) this event actually delivered row-only compact rows for `ref`, AND
-        # (b) the persisted `v6_decisions` record in SQLite independently attests that `metric_ref` was
-        # delivered from this exact `(ref, event_id, task_id, lease_id, turn_id, receipt)`!
-        # Never invent a fallback for undelivered or substituted metric IDs.
-        if pm["status"] != "none" and not metric:
-            full_ids = [d["metric_ref"] for d in same_src if isinstance(d.get("metric_ref"), str)]
+        # Unverified recovery for an unsealed or drifted producer manifest:
+        # Match ONLY by exact identity (explicit full ID, exact `ref#key` / row `cite`, or unique
+        # `v623_endpoints.compact_rows` digest-prefix key match attested by persisted `v6_decisions`).
+        # Never use positional guessing, arbitrary `#key` suffixes, or borrow another row's identity.
+        if pm["status"] != "none" and not metric and isinstance(metric_ref, str) and metric_ref:
+            full_ids = {d["metric_ref"] for d in same_src if isinstance(d.get("metric_ref"), str)}
             compact_rows = [d["row"] for d in same_src if isinstance(d.get("row"), dict)]
-            row_only = compact_rows[len(full_ids):]
-            if row_only and self.conn.execute(
+
+            def _unique_row_for(mref):
+                if mref.startswith("metric_"):
+                    digest = mref.removeprefix("metric_")
+                    matches = [
+                        r for r in compact_rows
+                        if isinstance(r.get("key"), str) and r["key"] and digest.startswith(r["key"])
+                    ]
+                    return matches[0] if len(matches) == 1 else None
+                matches = [
+                    r for r in compact_rows
+                    if isinstance(r.get("key"), str) and r["key"]
+                    and (mref == f"{ref}#{r['key']}" or (isinstance(r.get("cite"), str) and mref == r["cite"]))
+                ]
+                return matches[0] if len(matches) == 1 else None
+
+            def _stub(chosen_row):
+                mid = (
+                    chosen_row.get("id") or chosen_row.get("metric") or chosen_row.get("metric_id") or metric_ref
+                ) if isinstance(chosen_row, dict) else metric_ref
+                obs = (chosen_row.get("observable") if isinstance(chosen_row, dict) else None) or mid
+                return {
+                    "metric_ref": metric_ref,
+                    "source_ref": ref,
+                    "metric_id": mid,
+                    "observable": obs,
+                    "_manifest_unverified": True,
+                }
+
+            chosen = _unique_row_for(metric_ref)
+            if metric_ref in full_ids:
+                return _stub(chosen)
+            if pm["status"] == "unsealed" and not metric_ref.startswith("metric_") and chosen is not None:
+                return _stub(chosen)
+            if metric_ref.startswith("metric_") and chosen is not None and self.conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='v6_decisions'"
             ).fetchone():
                 dec_ref = decision["decision_ref"] if (decision is not None and "decision_ref" in decision.keys()) else None
@@ -1552,26 +1571,7 @@ class EvidenceQuery:
                         and p_rec.get("event_id") == event_id
                         and all(p_rec.get(k) == receipt.get(k) for k in ("task_id", "lease_id", "turn_id", "receipt"))
                     ):
-                        full_set = set(full_ids)
-                        unmatched_refs = [
-                            mref for mref, pr in rec_map.items()
-                            if mref not in full_set
-                            and isinstance(pr, dict)
-                            and pr.get("source_ref") == ref
-                            and pr.get("event_id") == event_id
-                            and all(pr.get(k) == receipt.get(k) for k in ("task_id", "lease_id", "turn_id", "receipt"))
-                        ]
-                        idx = unmatched_refs.index(metric_ref) if metric_ref in unmatched_refs else 0
-                        chosen = row_only[idx] if idx < len(row_only) else row_only[0]
-                        rkey = str(chosen.get("key") or "")
-                        mid = chosen.get("metric") or chosen.get("metric_id") or rkey or metric_ref
-                        return {
-                            "metric_ref": metric_ref,
-                            "source_ref": ref,
-                            "metric_id": mid,
-                            "observable": chosen.get("observable") or mid,
-                            "_manifest_unverified": True,
-                        }
+                        return _stub(chosen)
         return None
 
     def _tolerate_unbound_reason(self, reason_code, *, implicit_roles=False, allow_historical=False):

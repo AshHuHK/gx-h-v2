@@ -1078,14 +1078,24 @@ def admission_structure_valid(admission, *, completion=None):
     if is_adm_v2 or is_comp_v2:
         if not isinstance(admission.get("run_id"), str) or not admission["run_id"]:
             return False
-        if not isinstance(admission.get("capability"), dict):
+        cap = admission.get("capability")
+        if (
+            not isinstance(cap, dict)
+            or not isinstance(cap.get("id"), str) or not cap["id"]
+            or not isinstance(cap.get("version"), str) or not cap["version"]
+        ):
             return False
-        if "parameters" in admission and not isinstance(admission["parameters"], dict):
+        if is_adm_v2:
+            if not isinstance(admission.get("parameters"), dict):
+                return False
+        elif "parameters" in admission and not isinstance(admission["parameters"], dict):
             return False
     else:
         if "run_id" in admission and (not isinstance(admission["run_id"], str) or not admission["run_id"]):
             return False
         if "capability" in admission and not isinstance(admission["capability"], (dict, str)):
+            return False
+        if "parameters" in admission and not isinstance(admission["parameters"], dict):
             return False
     if "output_declarations" in admission:
         decls = admission["output_declarations"]
@@ -1122,6 +1132,10 @@ def admission_structure_valid(admission, *, completion=None):
                 if is_versioned:
                     return False
             elif not isinstance(sc["claim_dependencies"], dict):
+                return False
+        if "metric_scopes" in sc and sc["metric_scopes"] is not None:
+            ms = sc["metric_scopes"]
+            if not isinstance(ms, dict) or not all(isinstance(v, dict) for v in ms.values()):
                 return False
 
     # 2. `inputs`: explicit null/non-list is always invalid; key & full string pins required on versioned/declared manifests.

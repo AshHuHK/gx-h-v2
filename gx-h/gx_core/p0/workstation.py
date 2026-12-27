@@ -1551,7 +1551,7 @@ class WorkstationSession:
                 edges=edges,
             )
             self.refresh_views(conn=rpc_conn)
-            safe = workspace_objects._safe_filename(p.name)
+            safe = workspace_objects.projected_payload_filename(p.name)
             return {
                 "artifact_ref": art.artifact_ref,
                 "sha256": art.sha256,
@@ -1771,7 +1771,7 @@ class WorkstationSession:
                 },
                 edges=edges,
             )
-            safe = workspace_objects._safe_filename(out_path.name)
+            safe = workspace_objects.projected_payload_filename(out_path.name)
             sealed.append({
                 "path": str(out_path),
                 "artifact_ref": art.artifact_ref,

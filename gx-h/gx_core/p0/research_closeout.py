@@ -144,13 +144,16 @@ def _fetch_jobs(conn, rid, candidates_ref, identifiers):
     return conn.execute("""SELECT j.job_id,j.status FROM p0_execution_manifests m JOIN jobs j USING(job_id)
         WHERE j.run_id=? AND json_valid(m.admission_json)
           AND EXISTS (SELECT 1 FROM json_each(
-            CASE WHEN json_valid(m.admission_json) THEN m.admission_json ELSE '{}' END, '$.output_declarations') o
-            WHERE json_type(o.value,'$.acquired_material')='object')
+            CASE WHEN json_valid(m.admission_json) AND json_type(m.admission_json,'$.output_declarations')='array'
+                 THEN m.admission_json ELSE '{"output_declarations":[]}' END, '$.output_declarations') o
+            WHERE o.type='object' AND json_type(CASE WHEN o.type='object' THEN o.value ELSE '{}' END,'$.acquired_material')='object')
           AND EXISTS (SELECT 1 FROM json_each(
-            CASE WHEN json_valid(m.admission_json) THEN m.admission_json ELSE '{}' END, '$.inputs') i
-            WHERE json_extract(i.value,'$.artifact_ref')=?)
+            CASE WHEN json_valid(m.admission_json) AND json_type(m.admission_json,'$.inputs')='array'
+                 THEN m.admission_json ELSE '{"inputs":[]}' END, '$.inputs') i
+            WHERE i.type='object' AND json_extract(CASE WHEN i.type='object' THEN i.value ELSE '{}' END,'$.artifact_ref')=?)
           AND EXISTS (SELECT 1 FROM json_each(
-            CASE WHEN json_valid(m.admission_json) THEN m.admission_json ELSE '{}' END, '$.parameters') p
+            CASE WHEN json_valid(m.admission_json) AND json_type(m.admission_json,'$.parameters')='object'
+                 THEN m.admission_json ELSE '{"parameters":{}}' END, '$.parameters') p
             WHERE p.type='text' AND lower(p.value) IN (SELECT value FROM json_each(?)))""",
                         (rid, candidates_ref, json.dumps(identifiers)))
 

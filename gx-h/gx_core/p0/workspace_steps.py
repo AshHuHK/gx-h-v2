@@ -258,7 +258,7 @@ def _collect_node_outputs(
                 "sha256": r["sha256"],
             }
             if root_dir is not None:
-                safe = workspace_objects._safe_filename(rel or f"{r['artifact_ref']}.bin")
+                safe = workspace_objects.projected_payload_filename(rel or f"{r['artifact_ref']}.bin")
                 entry["path"] = str(root_dir / "objects" / r["artifact_ref"] / safe)
             outputs[out_name] = entry
     elif node["result_ref"]:
@@ -279,7 +279,7 @@ def _collect_node_outputs(
                 "sha256": r["sha256"],
             }
             if root_dir is not None:
-                safe = workspace_objects._safe_filename(rel or f"{r['artifact_ref']}.bin")
+                safe = workspace_objects.projected_payload_filename(rel or f"{r['artifact_ref']}.bin")
                 entry["path"] = str(root_dir / "objects" / r["artifact_ref"] / safe)
             outputs[name] = entry
     res_doc: dict[str, Any] = {

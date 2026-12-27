@@ -87,12 +87,20 @@ def _failed_jobs(conn, run_id):
         return []
     rows = conn.execute("""SELECT j.job_id FROM jobs j JOIN p0_execution_manifests m USING(job_id)
         WHERE j.run_id=? AND j.status IN ('FAILED','CANCELLED') AND json_valid(m.admission_json) AND (
-          json_type(m.admission_json,'$.parameters.cohort_stage')='text' OR EXISTS (
+          json_type(
+            CASE WHEN json_valid(m.admission_json) THEN m.admission_json ELSE '{}' END,
+            '$.parameters.cohort_stage'
+          )='text' OR EXISTS (
             SELECT 1 FROM json_each(
-              CASE WHEN json_valid(m.admission_json) THEN m.admission_json ELSE '{}' END,
+              CASE WHEN json_valid(m.admission_json) AND json_type(m.admission_json,'$.output_declarations')='array'
+                   THEN m.admission_json ELSE '{"output_declarations":[]}' END,
               '$.output_declarations'
             ) d
-            WHERE substr(json_extract(d.value,'$.kind'), instr(json_extract(d.value,'$.kind'), ':') + 1) IN (?,?,?)))
+            WHERE d.type='object'
+              AND substr(
+                json_extract(CASE WHEN d.type='object' THEN d.value ELSE '{}' END,'$.kind'),
+                instr(json_extract(CASE WHEN d.type='object' THEN d.value ELSE '{}' END,'$.kind'), ':') + 1
+              ) IN (?,?,?)))
             ORDER BY j.job_id""", (run_id, *BATCH_KINDS))
     failures = []
     for (job,) in rows:

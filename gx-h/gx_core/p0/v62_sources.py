@@ -1149,8 +1149,9 @@ class EvidenceQuery:
             pin_scope = (self._node(pin["artifact_ref"]) or {}).get("scope_id")
             source = (self._endpoint_support(pin["artifact_ref"], pin["endpoint"], examining, consumed=True, scope=pin_scope)
                       if "endpoint" in pin else self._untyped_input_support(pin["artifact_ref"], examining, scope=pin_scope))
-            if source.provenance_basis.get("endpoint_outcomes"):
-                nested_endpoint_outcomes.extend(source.provenance_basis["endpoint_outcomes"])
+            src_ep_outcomes = list(source.provenance_basis.get("endpoint_outcomes") or ())
+            if src_ep_outcomes:
+                nested_endpoint_outcomes.extend(src_ep_outcomes)
             origin = next(iter(source.provenance_basis["lineage"]), {})
             status, reason = (source.status, source.reason_code) if origin.get("blob_sha") == pin["sha256"] else (
                 "UNKNOWN", "DEPENDENCY_PIN_UNPROVEN")
@@ -1160,7 +1161,9 @@ class EvidenceQuery:
             # Every acquired original this operand was derived from is checked against its own published digest.
             integrity = next(filter(None, (
                 self._original_integrity({"artifact_ref": node["artifact_ref"], "sha256": node["blob_sha"]}, node)
-                for node in source.provenance_basis["lineage"])), None) if status == "ELIGIBLE" else None
+                for node in source.provenance_basis["lineage"])), None) if (
+                status == "ELIGIBLE" or (reason == "UPSTREAM_ENDPOINT_AMBIGUOUS" and src_ep_outcomes)
+            ) else None
             if integrity:
                 status, reason = "UNKNOWN", integrity["reason_code"]
             upstream = source.provenance_basis.get("inputs", ())
@@ -1172,6 +1175,7 @@ class EvidenceQuery:
                           *(p.get("changed_seq", 0) for p in upstream)])
             first_gap = source.provenance_basis.get("first_gap")
             inputs.append({**pin, "status": status, "reason_code": reason,
+                           **({"endpoint_outcomes": src_ep_outcomes} if src_ep_outcomes else {}),
                            **({"integrity": integrity} if integrity else {}),
                            **({"first_gap": first_gap} if first_gap else {}),
                            **({"dependency_refs": sorted(ancestors)} if ancestors else {}),
@@ -1413,38 +1417,48 @@ class EvidenceQuery:
                 bad = next(p for p in inputs if p.get("status") == "INELIGIBLE")
                 return Assessment("INELIGIBLE", bad["reason_code"], {**result.provenance_basis, "inputs": list(inputs)})
 
-        # Pass 2: ANY UNKNOWN that is NOT tolerated (explicitly bound ORIGIN_UNPROVEN is NEVER tolerated!).
+        # Pass 2: ANY UNKNOWN that is NOT tolerated (explicitly bound ORIGIN_UNPROVEN & integrity errors
+        # are NEVER masked by nested endpoint_outcomes from another sibling input!).
         allow_hist = bool(allow_per_claim_passthrough or allow_unexecuted_stub)
         for o in producer_outcomes:
             if o.status != "UNKNOWN":
                 continue
             imp = bool(o.provenance_basis.get("implicit_roles"))
             ep_outcomes = list(o.provenance_basis.get("endpoint_outcomes") or ())
-            if o.reason_code == "UPSTREAM_ENDPOINT_AMBIGUOUS" or ep_outcomes:
+            # 1) Check nested endpoint_outcomes (if present).
+            if ep_outcomes:
                 if allow_per_claim_passthrough:
-                    if ep_outcomes and all(eo["status"] == "UNKNOWN" and eo["reason_code"] == "RECORDED_WORKSTATION_EXEC" for eo in ep_outcomes):
+                    if all(eo["status"] == "UNKNOWN" and eo["reason_code"] == "RECORDED_WORKSTATION_EXEC" for eo in ep_outcomes):
                         return Assessment("UNKNOWN", "RECORDED_WORKSTATION_EXEC", {**result.provenance_basis, "endpoint_outcomes": ep_outcomes})
-                    continue
-                for eo in ep_outcomes:
-                    if eo["status"] == "UNKNOWN" and not self._tolerate_unbound_reason(
-                        eo["reason_code"], implicit_roles=False, allow_historical=allow_hist,
-                    ):
-                        return Assessment("UNKNOWN", eo["reason_code"], {**result.provenance_basis, "endpoint_outcomes": ep_outcomes})
-                if not ep_outcomes:
-                    return o
-                continue
+                else:
+                    for eo in ep_outcomes:
+                        if eo["status"] == "UNKNOWN" and not self._tolerate_unbound_reason(
+                            eo["reason_code"], implicit_roles=False, allow_historical=allow_hist,
+                        ):
+                            return Assessment("UNKNOWN", eo["reason_code"], {**result.provenance_basis, "endpoint_outcomes": ep_outcomes})
+            elif o.reason_code == "UPSTREAM_ENDPOINT_AMBIGUOUS" and not allow_per_claim_passthrough:
+                return o
+            # 2) ALWAYS inspect EVERY direct input on `o`! Only exempt an individual input whose sole
+            #    reason is `UPSTREAM_ENDPOINT_AMBIGUOUS` AND which has resolved `endpoint_outcomes` checked above.
             inputs = o.provenance_basis.get("inputs") or ()
             if inputs:
                 for p in inputs:
-                    if p.get("status") != "ELIGIBLE" and not self._tolerate_unbound_reason(
+                    if p.get("status") == "ELIGIBLE":
+                        continue
+                    if p.get("reason_code") == "UPSTREAM_ENDPOINT_AMBIGUOUS" and p.get("endpoint_outcomes"):
+                        continue
+                    if not self._tolerate_unbound_reason(
                         p.get("reason_code"), implicit_roles=imp, allow_historical=allow_hist,
                     ):
                         return Assessment(p["status"], p["reason_code"], {**result.provenance_basis, "inputs": list(inputs)})
-                continue
-            if allow_hist and "unsealed_producer_manifest" in (o.provenance_basis.get("missing_roles") or ()):
-                continue
-            if not self._tolerate_unbound_reason(o.reason_code, implicit_roles=imp, allow_historical=allow_hist):
-                return o
+            # 3) Check claim-level missing_roles / non-input UNKNOWN (e.g. CLAIM_DEPENDENCIES_UNPROVEN, CYCLE).
+            missing_roles = o.provenance_basis.get("missing_roles") or ()
+            if missing_roles:
+                if not (allow_hist and "unsealed_producer_manifest" in missing_roles):
+                    return o
+            elif not inputs and not ep_outcomes:
+                if not self._tolerate_unbound_reason(o.reason_code, implicit_roles=imp, allow_historical=allow_hist):
+                    return o
 
         return result
 

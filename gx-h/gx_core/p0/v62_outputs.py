@@ -60,7 +60,9 @@ def declared_claim_jobs(conn, run_id, job_ids=None):
         return []
     sql = """SELECT m.job_id FROM jobs j JOIN p0_execution_manifests m ON j.job_id=m.job_id WHERE j.run_id=?
              AND EXISTS (SELECT 1 FROM json_each(
-                 CASE WHEN json_valid(m.admission_json) THEN m.admission_json ELSE '{}' END,
+                 CASE WHEN json_valid(m.admission_json)
+                       AND json_type(m.admission_json,'$.science_contract.required_claims') IN ('object','array')
+                      THEN m.admission_json ELSE '{"science_contract":{"required_claims":{}}}' END,
                  '$.science_contract.required_claims'
              ) c WHERE c.type='object')"""
     args = [run_id]

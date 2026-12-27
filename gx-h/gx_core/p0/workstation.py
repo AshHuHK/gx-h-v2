@@ -411,19 +411,60 @@ def _enforce_workstation_permissions(
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
-def _peer_authorized(sock: socket.socket, expected_ids: tuple[int, int] | None) -> bool:
-    """Verify connecting Unix-socket peer credentials via kernel SO_PEERCRED."""
+def _pid_in_subtree(peer_pid: int, root_pid: int) -> bool:
+    """Verify via Linux `/proc/<pid>/stat` that `peer_pid` is `root_pid` or a descendant process."""
+    cur = int(peer_pid)
+    target = int(root_pid)
+    if target <= 0 or cur <= 0:
+        return False
+    for _ in range(64):
+        if cur == target:
+            return True
+        if cur <= 1:
+            return False
+        try:
+            stat_text = Path(f"/proc/{cur}/stat").read_text(encoding="utf-8")
+            after_comm = stat_text.rsplit(")", 1)[1].split()
+            ppid = int(after_comm[1])
+        except (OSError, IndexError, ValueError):
+            return False
+        if ppid == cur:
+            return False
+        cur = ppid
+    return False
+
+
+def _peer_authorized(
+    sock: socket.socket,
+    expected_ids: tuple[int, int] | None,
+    *,
+    allowed_root_pid: int | None = None,
+) -> bool:
+    """Verify connecting Unix-socket peer credentials (UID/GID + active child process subtree) via SO_PEERCRED.
+
+    Enforces seat isolation on BOTH root hosts (distinct per-seat UID/GID + child subtree) AND non-root
+    shared-UID hosts (only the session's active child process subtree or host PID itself may connect;
+    sibling ordinary/blind seats running in separate child subtrees are rejected by kernel peer_pid!).
+    """
     if not hasattr(socket, "SO_PEERCRED"):
         return True
     try:
         raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-        _pid, peer_uid, peer_gid = struct.unpack("3i", raw)
+        peer_pid, peer_uid, peer_gid = struct.unpack("3i", raw)
     except OSError:
         return False
     if expected_ids is not None:
         exp_uid, exp_gid = expected_ids
-        return (peer_uid == exp_uid and peer_gid == exp_gid) or peer_uid == 0
-    return peer_uid == os.geteuid()
+        uid_ok = (peer_uid == exp_uid and peer_gid == exp_gid) or peer_uid == 0
+    else:
+        uid_ok = peer_uid == os.geteuid()
+    if not uid_ok:
+        return False
+    if peer_pid == os.getpid():
+        return True
+    if allowed_root_pid is None:
+        return False
+    return _pid_in_subtree(peer_pid, allowed_root_pid)
 
 
 def _relay_stream_sockets(
@@ -522,10 +563,12 @@ class _ClashProxyBridge:
         http_target: tuple[str, int],
         socks_target: tuple[str, int] | None = None,
         expected_ids: tuple[int, int] | None = None,
+        allowed_root_pid_fn=None,
     ) -> None:
         self.http_target = http_target
         self.socks_target = socks_target
         self.expected_ids = expected_ids
+        self._allowed_root_pid_fn = allowed_root_pid_fn
         self.http_sock_path = sock_dir / f"{base_name}-http.sock"
         self.socks_sock_path = (sock_dir / f"{base_name}-socks.sock") if socks_target is not None else None
         self._servers: list[tuple[socketserver.UnixStreamServer, Path]] = []
@@ -547,7 +590,10 @@ class _ClashProxyBridge:
 
         class _ForwardHandler(socketserver.BaseRequestHandler):
             def handle(self) -> None:
-                if bridge._stop_event.is_set() or not _peer_authorized(self.request, bridge.expected_ids):
+                root_pid = bridge._allowed_root_pid_fn() if callable(bridge._allowed_root_pid_fn) else None
+                if bridge._stop_event.is_set() or not _peer_authorized(
+                    self.request, bridge.expected_ids, allowed_root_pid=root_pid,
+                ):
                     try:
                         self.request.close()
                     except OSError:
@@ -1283,6 +1329,7 @@ class WorkstationSession:
         self._clash_bridge: _ClashProxyBridge | None = None
         self._acl_applied_gid: int | None = None
         self._seat_ids_cache: tuple[int, int] | None = None
+        self._active_child_pid: int | None = None
 
         self.root_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         _install_client_shims(self.root_dir)
@@ -1336,7 +1383,7 @@ class WorkstationSession:
 
         class _Handler(socketserver.StreamRequestHandler):
             def handle(self):
-                if not _peer_authorized(self.connection, expected_ids):
+                if not _peer_authorized(self.connection, expected_ids, allowed_root_pid=session._active_child_pid):
                     return
                 raw = self.rfile.readline(1024 * 1024)
                 if not raw:
@@ -1404,6 +1451,7 @@ class WorkstationSession:
         self._clash_bridge = _ClashProxyBridge(
             sock_dir, base_name,
             http_target=http_target, socks_target=socks_target, expected_ids=expected_ids,
+            allowed_root_pid_fn=lambda: self._active_child_pid,
         )
         return self._clash_bridge
 
@@ -1654,6 +1702,7 @@ class WorkstationSession:
 
         t0 = time.monotonic()
         proc = subprocess.Popen(argv, **popen_kwargs)
+        self._active_child_pid = proc.pid
         timed_out = False
         try:
             raw_out, raw_err = proc.communicate(timeout=eff_timeout)
@@ -1671,6 +1720,7 @@ class WorkstationSession:
             stdout = (raw_out or "")[:_MAX_OUTPUT_CHARS]
             stderr = (raw_err or "")[:_MAX_OUTPUT_CHARS]
         finally:
+            self._active_child_pid = None
             # Always reap/kill any lingering background descendant processes in this process group!
             try:
                 os.killpg(proc.pid, signal.SIGKILL)

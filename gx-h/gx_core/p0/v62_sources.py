@@ -794,28 +794,49 @@ class EvidenceQuery:
             "SELECT job_id FROM artifacts WHERE artifact_ref=? AND run_id=? AND published=1",
             (ref, eff_scope),
         ).fetchone()
-        job = pub and pub[0]
+        job = (pub and pub[0]) or node.get("producer_job_id")
         if not job or not self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='p0_execution_manifests'").fetchone():
             return None
-        receipt = manifest.read_manifest(self.conn, job, missing_ok=True)
-        completion = (receipt or {}).get("completion") or {}
+        try:
+            receipt = manifest.read_manifest(self.conn, job, missing_ok=True)
+        except GxError:
+            return {"inputs": [], "missing_roles": ["unsealed_producer_manifest"]}
+        if not receipt:
+            if self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone() and self.conn.execute(
+                "SELECT 1 FROM jobs WHERE job_id=?", (job,),
+            ).fetchone():
+                return {"inputs": [], "missing_roles": ["unsealed_producer_manifest"]}
+            return None
+        completion = receipt.get("completion") or {}
         output = next(
             (item for item in completion.get("outputs", ())
              if item.get("artifact_ref") == ref and item.get("sha256") == node.get("blob_sha")),
             None,
         )
         if not output or completion.get("status") != "SUCCEEDED":
-            return None
+            return {"inputs": [], "missing_roles": ["unsealed_producer_manifest"]}
         admission = receipt.get("admission") or {}
+        decl_name = output.get("declaration_name", output.get("output_name"))
+        out_name = output.get("output_name") or ""
         port = next(
             (d for d in admission.get("output_declarations", ())
-             if d.get("name") == output.get("declaration_name", output.get("output_name"))),
+             if d.get("name") == decl_name
+             or (out_name and d.get("name") and out_name.startswith(f"{d.get('name')}/"))),
             {},
         )
-        source_roles = [str(r) for r in (port.get("source_roles") or ()) if isinstance(r, str) and r]
-        if not source_roles:
+        # Match v62_outputs._binding: when `source_roles` is omitted (None), ALL admitted inputs are operands;
+        # only an explicit empty list `[]` declares zero input operands!
+        raw_roles = port.get("source_roles") if isinstance(port, dict) else None
+        if raw_roles is None:
+            pins = [
+                {"role": item["role"], "artifact_ref": item["artifact_ref"], "sha256": item["sha256"]}
+                for item in (admission.get("inputs") or ())
+                if isinstance(item, dict) and isinstance(item.get("artifact_ref"), str) and isinstance(item.get("sha256"), str)
+            ]
+            return {"inputs": pins, "missing_roles": []} if pins else None
+        role_set = {str(r) for r in raw_roles if isinstance(r, str) and r}
+        if not role_set:
             return None
-        role_set = set(source_roles)
         pins = [
             {"role": item["role"], "artifact_ref": item["artifact_ref"], "sha256": item["sha256"]}
             for item in (admission.get("inputs") or ())
@@ -823,7 +844,7 @@ class EvidenceQuery:
             and isinstance(item.get("artifact_ref"), str) and isinstance(item.get("sha256"), str)
         ]
         if not pins:
-            return None
+            return {"inputs": [], "missing_roles": sorted(role_set)}
         return {"inputs": pins, "missing_roles": []}
 
     def _claim_assessment(self, ref, claim, basis, examining=frozenset(), binding=None):
@@ -1123,6 +1144,31 @@ class EvidenceQuery:
                 return metric
         return None
 
+    def _whole_artifact_endorsement_support(self, artifact_ref, result):
+        """Unify whole-artifact ENDORSE_QUALITATIVE and source_endorsement with sealed producer operand custody."""
+        lineage = result.provenance_basis.get("lineage", ())
+        if not any(n.get("kind") == "DERIVED_NEW_EVALUATION" for n in lineage):
+            return result
+        if any(n.get("source_role") == "signed_report" for n in lineage):
+            return result
+        sup = self._untyped_input_support(artifact_ref, frozenset())
+        if sup.status == "ELIGIBLE":
+            return result
+        if sup.reason_code == "UPSTREAM_ENDPOINT_AMBIGUOUS":
+            per_ep = [
+                self._endpoint_support(artifact_ref, ep, frozenset(), consumed=True)
+                for ep in sup.provenance_basis.get("ambiguous_endpoints", ())
+            ]
+            if per_ep and any(o.status == "INELIGIBLE" for o in per_ep):
+                bad = next(o for o in per_ep if o.status == "INELIGIBLE")
+                return Assessment("INELIGIBLE", bad.reason_code, {**result.provenance_basis, "inputs": sup.provenance_basis.get("inputs", ())})
+            if per_ep and all(o.status == "UNKNOWN" and o.reason_code == "RECORDED_WORKSTATION_EXEC" for o in per_ep):
+                return Assessment("UNKNOWN", "RECORDED_WORKSTATION_EXEC", {**result.provenance_basis, "inputs": sup.provenance_basis.get("inputs", ())})
+            return result
+        if sup.status == "INELIGIBLE" or sup.reason_code == "RECORDED_WORKSTATION_EXEC":
+            return sup
+        return sup
+
     def assess(self, artifact_ref, purpose, *, measurement=None, finding_refs=()):
         with evidence_read(self.conn):
             result = self._source(artifact_ref, finding_refs=finding_refs)
@@ -1137,6 +1183,14 @@ class EvidenceQuery:
                 return Assessment(result.status, result.reason_code, basis)
             if self.rule_version != v621_policy.pinned(self.conn, self.scope_id):
                 return Assessment("UNKNOWN", "RULE_VERSION_MISMATCH", basis)
+            if purpose == "ENDORSE_QUALITATIVE" and not finding_refs:
+                endorsed = self._whole_artifact_endorsement_support(artifact_ref, result)
+                if endorsed.status != "ELIGIBLE":
+                    return Assessment(
+                        endorsed.status,
+                        endorsed.reason_code,
+                        {**basis, **{k: v for k, v in endorsed.provenance_basis.items() if k in ("inputs", "first_gap", "delegated_producers")}},
+                    )
             if purpose == "REPORT_FORMAL_METRIC" and _specification_lineage(basis["lineage"]):
                 return Assessment("INELIGIBLE", "DOCUMENT_NOT_MEASUREMENT", basis)
             if purpose == "REPORT_FORMAL_METRIC" and measurement:
@@ -1175,7 +1229,8 @@ class EvidenceQuery:
                                                        self.recipient_seat, delivery_ref)
                 if not basis["receipts"]:
                     return Assessment("INELIGIBLE", "NO_RECIPIENT_RECEIPT", basis)
-            return Assessment("ELIGIBLE", "VERIFIED_ORIGIN", basis)
+            reason = "RECORDED_FETCH" if (purpose == "ENDORSE_QUALITATIVE" and result.reason_code == "RECORDED_FETCH") else "VERIFIED_ORIGIN"
+            return Assessment("ELIGIBLE", reason, basis)
 
 
 def source_endorsement(conn, run_id, cursor, ref, *, as_of_seq=None, at_close_query=None, current_query=None):
@@ -1186,6 +1241,12 @@ def source_endorsement(conn, run_id, cursor, ref, *, as_of_seq=None, at_close_qu
         if outcome.reason_code == "RECORDED_WORKSTATION_EXEC":
             return "RECORDED_WORKSTATION_EXEC"
         return "NOT_RETRACTED" if outcome.status == "ELIGIBLE" else "UNKNOWN"
+
+    def _eval(q):
+        base = q.source(ref)
+        if base.status != "ELIGIBLE":
+            return base
+        return q._whole_artifact_endorsement_support(ref, base)
 
     with evidence_read(conn):
         version = None
@@ -1200,8 +1261,8 @@ def source_endorsement(conn, run_id, cursor, ref, *, as_of_seq=None, at_close_qu
                 if version is None:
                     version = v621_policy.pinned(conn, run_id)
                 current_query = EvidenceQuery(conn, run_id, target_seq, version, "LEAD")
-        at_close = at_close_query.source(ref)
-        current = at_close if current_query is at_close_query else current_query.source(ref)
+        at_close = _eval(at_close_query)
+        current = at_close if current_query is at_close_query else _eval(current_query)
     return {"source_ref": ref, "at_close": label(at_close), "current": label(current),
             "eligible": at_close.status == "ELIGIBLE", "reason_code": at_close.reason_code}
 

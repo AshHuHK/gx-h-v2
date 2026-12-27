@@ -521,9 +521,14 @@ def project_workspace_views(
                 elif not blind:
                     other_ok = False
                 files_ok = (
-                    isinstance(exp_files, list)
+                    isinstance(exp_files, dict)
                     and hashlib.sha256(idx_bytes).hexdigest() == saved.get("index_sha256")
-                    and all((root_dir / rel_p).is_file() for rel_p in exp_files)
+                    and all(
+                        (root_dir / rel_p).is_file()
+                        and not (root_dir / rel_p).is_symlink()
+                        and hashlib.sha256((root_dir / rel_p).read_bytes()).hexdigest() == exp_sha
+                        for rel_p, exp_sha in exp_files.items()
+                    )
                 )
                 if other_ok and files_ok:
                     return {
@@ -558,7 +563,7 @@ def project_workspace_views(
 
     projected_count = 0
     had_read_error = False
-    expected_files: list[str] = []
+    expected_files: dict[str, str] = {}
     keep_by_base: dict[Path, set[str]] = {objects_dir: set()}
     for src_rid, base_dir, items in run_batches:
         keep_refs = keep_by_base.setdefault(base_dir, set())
@@ -577,7 +582,7 @@ def project_workspace_views(
             meta["workspace_path"] = str(data_path)
             _write_readonly_file(obj_dir / "meta.json", (json.dumps(meta, indent=2, sort_keys=True) + "\n").encode("utf-8"), boundary=root_dir)
             keep_refs.add(ref)
-            expected_files.append(str(data_path.relative_to(root_dir)))
+            expected_files[str(data_path.relative_to(root_dir))] = item["sha256"]
             index_entries.append(meta)
             projected_count += 1
 

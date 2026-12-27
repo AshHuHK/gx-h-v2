@@ -1236,12 +1236,30 @@ PYEOF
                             with self.assertRaises(ConnectionError):
                                 workstation.fetch_url(conn, rid1, "http://example.org/x", root_dir=ws1.root_dir)
 
-                        # F. Host-owned 0660 root:seat_gid socket ACLs + SO_PEERCRED verification (Codex P1-04)!
+                        # F. Host-owned 0660 root:seat_gid socket ACLs + SO_PEERCRED + process-subtree check (Codex P1-04)!
                         if os.geteuid() == 0:
                             for sp in (ws1._socket_path, *ws1._clash_bridge.socket_paths):
                                 st_s = os.stat(sp)
                                 self.assertEqual(st_s.st_uid, 0)
                                 self.assertEqual(st_s.st_mode & 0o777, 0o660)
+                        # Sibling subprocess (even under the EXACT same host UID!) MUST be rejected by SO_PEERCRED
+                        # subtree check when trying to hit ws1's RPC OR Clash bridge sockets!
+                        import subprocess as _subp
+                        for sock_target in (ws1._socket_path, ws1._clash_bridge.http_sock_path):
+                            sib = _subp.run(
+                                [
+                                    "python3", "-c",
+                                    f"import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); "
+                                    f"s.connect({str(sock_target)!r});\n"
+                                    f"try:\n"
+                                    f"    s.sendall(b'{{\"method\":\"methods\"}}\\n'); data=s.recv(4096)\n"
+                                    f"except (ConnectionResetError, BrokenPipeError):\n"
+                                    f"    data=b''\n"
+                                    f"assert data == b'', f'UNEXPECTED REPLY {{data!r}}'",
+                                ],
+                                capture_output=True, text=True,
+                            )
+                            self.assertEqual(sib.returncode, 0, f"{sock_target}: {sib.stderr}")
 
                         # 2. Truthful workstation provenance + direct buffer fetch publish (P0-02) + custody + retraction!
                         fetched = workstation.fetch_url(
@@ -1360,18 +1378,105 @@ PYEOF
                             self.assertEqual((p01_before.status, p01_before.reason_code), ("UNKNOWN", "RECORDED_WORKSTATION_EXEC"))
                             p01_bal_before = eq2_p01._untyped_input_support(r2_bal_ref, frozenset())
                             self.assertEqual((p01_bal_before.status, p01_bal_before.reason_code), ("UNKNOWN", "RECORDED_WORKSTATION_EXEC"))
+                            # Architect R02 P0: ENDORSE_QUALITATIVE AND source_endorsement MUST ALSO match producer operand custody!
+                            from gx_core.p0 import v621_policy as _v621p
+                            eq2_pol = v62_sources.EvidenceQuery(conn, rid2, v62_sources.head_seq(conn), _v621p.pinned(conn, rid2), "LEAD")
+                            self.assertEqual(
+                                (eq2_pol.assess(imp_series_ref, "ENDORSE_QUALITATIVE").status,
+                                 eq2_pol.assess(imp_series_ref, "ENDORSE_QUALITATIVE").reason_code),
+                                ("UNKNOWN", "RECORDED_WORKSTATION_EXEC"),
+                            )
+                            self.assertEqual(
+                                (eq2_pol.assess(r2_bal_ref, "ENDORSE_QUALITATIVE").status,
+                                 eq2_pol.assess(r2_bal_ref, "ENDORSE_QUALITATIVE").reason_code),
+                                ("UNKNOWN", "RECORDED_WORKSTATION_EXEC"),
+                            )
+                            self.assertEqual(
+                                v62_sources.source_endorsement(conn, rid2, v62_sources.head_seq(conn), r2_bal_ref)["at_close"],
+                                "RECORDED_WORKSTATION_EXEC",
+                            )
+                            # Codex R02 P0-01: implicit output_declarations[].source_roles=None binds ALL admitted inputs,
+                            # AND fails closed on a real job whose producer manifest is missing/unsealed!
+                            from gx_core.domain import ids as _gx_ids
+                            impl_job = "job_p01_implicit_roles"
+                            unsealed_job = "job_p01_missing_manifest"
+                            script_raw_sha = script_raw["sealed_outputs"][0]["sha256"]
+                            with store.transaction(conn):
+                                for jid in (impl_job, unsealed_job):
+                                    conn.execute(
+                                        "INSERT INTO jobs(job_id, run_id, capability_id, capability_version, status, "
+                                        "idempotency_key, submit_intent_json, input_manifest_ref, created_at) "
+                                        "VALUES (?,?,?,?,?,?,?,?,?)",
+                                        (jid, rid1, "custom.implicit", "1", "SUCCEEDED",
+                                         f"idem-{jid}", "{}", script_raw_ref, "2026-01-01T00:00:00Z"),
+                                    )
+                                impl_out = ArtifactService(conn).publish_bytes(
+                                    namespace=f"{rid1}/impl_out", rel_path="out.json", kind="analysis_output",
+                                    media_type="application/json", data=b'{"v":1}\n', run_id=rid1, job_id=impl_job,
+                                    actor="lead-b2", origin="JOB_OUTPUT",
+                                )
+                                unsealed_out = ArtifactService(conn).publish_bytes(
+                                    namespace=f"{rid1}/unsealed_out", rel_path="out.json", kind="analysis_output",
+                                    media_type="application/json", data=b'{"v":2}\n', run_id=rid1, job_id=unsealed_job,
+                                    actor="lead-b2", origin="JOB_OUTPUT",
+                                )
+                                # Sealed manifest WITHOUT source_roles on output_declarations -> MUST bind all admitted inputs!
+                                adm_doc = {
+                                    "job_id": impl_job, "run_id": rid1,
+                                    "capability": {"id": "custom.implicit", "version": "1"},
+                                    "science_contract": {},
+                                    "inputs": [{"role": "primary_in", "artifact_ref": script_raw_ref, "sha256": script_raw_sha}],
+                                    "output_declarations": [{"name": "out.json"}],
+                                }
+                                adm_sha = _gx_ids.sha256_of_obj(adm_doc)
+                                comp_doc = {
+                                    "job_id": impl_job, "admission_sha256": adm_sha, "status": "SUCCEEDED",
+                                    "outputs": [{"output_name": "out.json", "declaration_name": "out.json",
+                                                 "artifact_ref": impl_out.artifact_ref, "sha256": impl_out.sha256}],
+                                }
+                                comp_sha = _gx_ids.sha256_of_obj(comp_doc)
+                                conn.execute(
+                                    "INSERT INTO p0_execution_manifests(job_id, admission_json, admission_sha256, completion_json, completion_sha256) "
+                                    "VALUES (?,?,?,?,?)",
+                                    (impl_job, json.dumps(adm_doc), adm_sha, json.dumps(comp_doc), comp_sha),
+                                )
+                                # Historical Batch 1 BACKEND cross-run import of impl_out (no evidence_origin, only workspace_edges!)
+                                leg_impl_imp = ArtifactService(conn).publish_bytes(
+                                    namespace=f"{rid2}/leg_impl_imp", rel_path="out.json", kind="analysis_output",
+                                    media_type="application/json", data=b'{"v":1}\n', run_id=rid2, actor="lead-b2",
+                                    origin="BACKEND", provenance={"imported_from_run": rid1, "imported_from_ref": impl_out.artifact_ref},
+                                )
+                                workspace_objects.record_edges(
+                                    conn, dst_run=rid2, dst_ref=leg_impl_imp.artifact_ref,
+                                    edges=[{"relation": "cross_run_import", "src_run": rid1, "src_ref": impl_out.artifact_ref, "src_sha": impl_out.sha256}],
+                                )
+                            eq2_impl = v62_sources.EvidenceQuery(conn, rid2, v62_sources.head_seq(conn), _v621p.pinned(conn, rid2), "LEAD")
+                            self.assertEqual(
+                                (eq2_impl.assess(leg_impl_imp.artifact_ref, "ENDORSE_QUALITATIVE").status,
+                                 eq2_impl.assess(leg_impl_imp.artifact_ref, "ENDORSE_QUALITATIVE").reason_code),
+                                ("UNKNOWN", "RECORDED_WORKSTATION_EXEC"),
+                            )
+                            eq1_unsealed = v62_sources.EvidenceQuery(conn, rid1, v62_sources.head_seq(conn), _v621p.pinned(conn, rid1), "LEAD")
+                            self.assertEqual(eq1_unsealed.assess(unsealed_out.artifact_ref, "ENDORSE_QUALITATIVE").status, "UNKNOWN")
                         finally:
                             ws2.close()
 
                         # 3. Incremental projection watermark:
                         #    - Unchanged refresh skips cleanly (skipped_unchanged=True)
                         #    - Transient artifact read failure NEVER persists watermark -> next refresh recovers automatically (P1-02)!
-                        #    - Damaged projection (missing payload file) invalidates cache automatically (P1-03)!
+                        #    - Damaged projection (missing OR byte-altered payload!) invalidates cache automatically (P1-03)!
                         p_first = ws1.refresh_views()
                         p_second = ws1.refresh_views()
                         self.assertTrue(p_second.get("skipped_unchanged"))
-                        # Delete projected payload -> next refresh MUST miss cache and restore the file!
+                        # Alter 1 byte of projected payload (keeping exact file length!) -> MUST miss cache and restore!
                         proj_f = ws1.root_dir / "objects" / f_ref / "final.csv"
+                        orig_bytes = proj_f.read_bytes()
+                        os.chmod(proj_f, 0o600)
+                        proj_f.write_bytes(b"X" + orig_bytes[1:])
+                        p_tamper = ws1.refresh_views()
+                        self.assertFalse(p_tamper.get("skipped_unchanged"))
+                        self.assertEqual(proj_f.read_bytes(), orig_bytes)
+                        # Delete projected payload -> next refresh MUST miss cache and restore the file!
                         os.chmod(proj_f.parent, 0o700)
                         proj_f.unlink()
                         p_heal = ws1.refresh_views()
@@ -1410,6 +1515,35 @@ PYEOF
                         self.assertEqual((p01_after.status, p01_after.reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"))
                         p01_bal_after = eq2_ret._untyped_input_support(r2_bal_ref, frozenset())
                         self.assertEqual((p01_bal_after.status, p01_bal_after.reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"))
+                        # Architect R02 P0: after Run 1 withdrawal, BOTH ENDORSE_QUALITATIVE AND source_endorsement MUST flip to INELIGIBLE / RETRACTED!
+                        eq2_pol_ret = v62_sources.EvidenceQuery(conn, rid2, head_ret, _v621p.pinned(conn, rid2), "LEAD")
+                        self.assertEqual(
+                            (eq2_pol_ret.assess(imp_series_ref, "ENDORSE_QUALITATIVE").status,
+                             eq2_pol_ret.assess(imp_series_ref, "ENDORSE_QUALITATIVE").reason_code),
+                            ("INELIGIBLE", "SOURCE_RETRACTED"),
+                        )
+                        self.assertEqual(
+                            (eq2_pol_ret.assess(r2_bal_ref, "ENDORSE_QUALITATIVE").status,
+                             eq2_pol_ret.assess(r2_bal_ref, "ENDORSE_QUALITATIVE").reason_code),
+                            ("INELIGIBLE", "SOURCE_RETRACTED"),
+                        )
+                        self.assertEqual(
+                            v62_sources.source_endorsement(conn, rid2, head_ret, imp_series_ref)["current"],
+                            "RETRACTED",
+                        )
+                        self.assertEqual(
+                            v62_sources.source_endorsement(conn, rid2, head_ret, r2_bal_ref)["current"],
+                            "RETRACTED",
+                        )
+                        self.assertEqual(
+                            (eq2_pol_ret.assess(leg_impl_imp.artifact_ref, "ENDORSE_QUALITATIVE").status,
+                             eq2_pol_ret.assess(leg_impl_imp.artifact_ref, "ENDORSE_QUALITATIVE").reason_code),
+                            ("INELIGIBLE", "SOURCE_RETRACTED"),
+                        )
+                        self.assertEqual(
+                            v62_sources.source_endorsement(conn, rid2, head_ret, leg_impl_imp.artifact_ref)["current"],
+                            "RETRACTED",
+                        )
                 finally:
                     ws1.close()
                     clash_srv.shutdown()

@@ -397,13 +397,24 @@ def page(report, *, regions=None, fold_handoffs=True):
         if item["at_close"] == "UNKNOWN":
             at_close = tr("Status at close cannot be determined", "关单时状态不可判定")
         elif item["at_close"] == "RECORDED_WORKSTATION_EXEC":
-            at_close = tr(
-                "Recorded workstation output (unverified script)",
-                "已记录工作站脚本产物（未经插件核验）",
-            )
+            if item.get("producer_origin") == "job_output":
+                at_close = tr(
+                    "Plugin Job output (upstream workstation input unverified)",
+                    "插件作业产物（上游含未核验工作站脚本）",
+                )
+            else:
+                at_close = tr(
+                    "Recorded workstation output (unverified script)",
+                    "已记录工作站脚本产物（未经插件核验）",
+                )
         else:
             at_close = tr("At close", "关单时") + " " + item["at_close"]
-        lines.extend([f"{item['source_ref']} · {at_close} · {tr('Current', '当前')} {item['current']}", ""])
+        current_val = (
+            tr("Plugin Job output (upstream workstation input unverified)", "插件作业产物（上游含未核验工作站脚本）")
+            if item["current"] == "RECORDED_WORKSTATION_EXEC" and item.get("producer_origin") == "job_output"
+            else item["current"]
+        )
+        lines.extend([f"{item['source_ref']} · {at_close} · {tr('Current', '当前')} {current_val}", ""])
     bounds = {}
 
     @contextmanager

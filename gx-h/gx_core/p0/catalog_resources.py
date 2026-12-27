@@ -298,7 +298,7 @@ def query(conn, run_id, brief, kind, args, methods, choices):
         )
     search = args.get("query", "").casefold()
     matches = []
-    for row in sorted(rows, key=lambda card:card["reference"]):
+    for row in sorted(rows, key=lambda card: (card.get("status") == "reference_only", card["reference"])):
         if args.get("category") and args["category"] != row["category"]:
             continue
         if search and search not in ids.canonical_json(row).casefold():

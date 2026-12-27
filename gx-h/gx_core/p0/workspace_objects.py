@@ -33,6 +33,7 @@ _CONTROL_KINDS = frozenset({
     "completion_manifest",
     "module_brief",
     "proof_only_receipt",
+    "sci_verification_receipt",
     "blind_sealed_envelope",
 })
 _SAFE_SEG_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -96,6 +97,23 @@ def is_blind_seat(
     return False
 
 
+def workspace_tools_for_seat(
+    conn: sqlite3.Connection | None,
+    run_id: str | None,
+    *,
+    scope: str | None = None,
+    packet: dict[str, Any] | None = None,
+    seat: dict[str, Any] | None = None,
+    blind: bool | None = None,
+) -> tuple[str, ...]:
+    """Return canonical Phase 24 workspace tools for a seat under `workspace_api=1`."""
+    if workspace_api_version(conn, run_id) < 1:
+        return ()
+    if is_blind_seat(scope=scope, packet=packet, seat=seat, blind=blind):
+        return ("gx_exec", "gx_run_step")
+    return ("gx_exec", "gx_run_step", "gx_fetch")
+
+
 def project_run_ids(conn: sqlite3.Connection, run_id: str) -> list[str]:
     """Return `[run_id]` plus same-project authorized runs (ordered newest first)."""
     row = conn.execute("SELECT project_ref FROM runs WHERE run_id=?", (run_id,)).fetchone()
@@ -112,7 +130,7 @@ def project_run_ids(conn: sqlite3.Connection, run_id: str) -> list[str]:
     return [run_id, *others]
 
 
-_PROJECTION_LAYOUT_VERSION = 2
+_PROJECTION_LAYOUT_VERSION = 3
 
 
 def projected_payload_filename(name: str) -> str:
@@ -129,13 +147,103 @@ def _safe_filename(name: str, fallback: str = "data.bin") -> str:
     return cleaned[:120]
 
 
-def _is_scientific_artifact_row(row: sqlite3.Row) -> bool:
+def _private_branch_of(row: sqlite3.Row) -> str | None:
+    raw = row["provenance_json"] if "provenance_json" in row.keys() else None
+    if not raw:
+        return None
+    try:
+        prov = json.loads(raw)
+    except Exception:
+        return None
+    if isinstance(prov, dict):
+        pb = prov.get("pi_private_branch")
+        if isinstance(pb, str) and pb.strip():
+            return pb.strip()
+    return None
+
+
+def _is_scientific_artifact_row(row: sqlite3.Row, *, allowed_private_branch: str | None = None) -> bool:
     kind = str(row["kind"] or "")
     if not kind or kind in _CONTROL_KINDS:
         return False
     if kind.startswith(("p0_", "v6_", "internal_", "blind_")):
         return False
-    return bool(row["published"])
+    if not bool(row["published"]):
+        return False
+    pb = _private_branch_of(row)
+    if pb and pb != allowed_private_branch:
+        return False
+    return True
+
+
+def _is_proof_only_receipt_ref(conn: sqlite3.Connection, run_id: str, ref: str) -> bool:
+    if not _table_exists(conn, "p0_sci_verification_receipts"):
+        return False
+    return (
+        conn.execute(
+            "SELECT 1 FROM p0_sci_verification_receipts WHERE run_id=? AND receipt_artifact_ref=? LIMIT 1",
+            (run_id, ref),
+        ).fetchone()
+        is not None
+    )
+
+
+def is_shareable_scientific_artifact(
+    conn: sqlite3.Connection,
+    target_run_id: str,
+    ref: str,
+    *,
+    src_run_id: str | None = None,
+    allowed_private_branch: str | None = None,
+    include_retracted: bool = False,
+) -> sqlite3.Row | None:
+    """Single centralized visibility predicate for shared project scientific objects (disk + gx_read_artifact + cross-run)."""
+    if not isinstance(ref, str) or not ref:
+        return None
+    allowed_runs = project_run_ids(conn, target_run_id)
+    if src_run_id is not None:
+        if src_run_id not in allowed_runs:
+            return None
+        row = conn.execute(
+            """SELECT artifact_ref, run_id, kind, media_type, bytes, sha256, origin, job_id,
+                      rel_path, provenance_json, published, created_at,
+                      json_extract(provenance_json,'$.pi_private_branch') AS private_branch
+               FROM artifacts
+               WHERE run_id=? AND artifact_ref=? AND published=1
+               LIMIT 1""",
+            (src_run_id, ref),
+        ).fetchone()
+    else:
+        marks = ",".join("?" for _ in allowed_runs)
+        row = conn.execute(
+            f"""SELECT artifact_ref, run_id, kind, media_type, bytes, sha256, origin, job_id,
+                       rel_path, provenance_json, published, created_at,
+                       json_extract(provenance_json,'$.pi_private_branch') AS private_branch
+                FROM artifacts
+                WHERE artifact_ref=? AND run_id IN ({marks}) AND published=1
+                ORDER BY CASE WHEN run_id=? THEN 0 ELSE 1 END, rowid DESC
+                LIMIT 1""",
+            (ref, *allowed_runs, target_run_id),
+        ).fetchone()
+    if row is None:
+        return None
+    owner_run = str(row["run_id"])
+    branch_ok = allowed_private_branch if owner_run == target_run_id else None
+    if not _is_scientific_artifact_row(row, allowed_private_branch=branch_ok):
+        return None
+    if _is_proof_only_receipt_ref(conn, owner_run, ref):
+        return None
+    from ..artifacts import service as art_svc
+    type_records = art_svc.authorized_object_type_records(
+        conn, owner_run, [ref], include_derived=True, include_untyped=True,
+    )
+    if ref not in type_records:
+        return None
+    if not include_retracted and _table_exists(conn, "sources"):
+        from . import v62_sources
+        if v62_sources.instance_retracted(conn, owner_run, ref, scope="run"):
+            return None
+    return row
 
 
 def record_edges(
@@ -219,7 +327,20 @@ def shared_run_objects(
             (run_id,),
         ).fetchall()
 
-    sci_rows = [r for r in rows if _is_scientific_artifact_row(r)]
+    receipt_refs: set[str] = set()
+    if _table_exists(conn, "p0_sci_verification_receipts"):
+        receipt_refs = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT receipt_artifact_ref FROM p0_sci_verification_receipts WHERE run_id=?",
+                (run_id,),
+            ).fetchall()
+            if r[0]
+        }
+    sci_rows = [
+        r for r in rows
+        if _is_scientific_artifact_row(r) and str(r["artifact_ref"]) not in receipt_refs
+    ]
     if not sci_rows:
         return []
     refs = [r["artifact_ref"] for r in sci_rows]
@@ -816,17 +937,19 @@ def import_cross_run_ref(
             f"Source run {src_run_id!r} is outside the current project scope",
             details={"reason": "artifact_not_authorized"},
         )
-    if v62_sources.instance_retracted(conn, src_run_id, src_ref, scope="run"):
-        raise ScopeDenied(
-            f"Source artifact {src_ref} from run {src_run_id} is retracted",
-            details={"reason": "source_retracted", "artifact_ref": src_ref},
-        )
-    src_row = conn.execute(
-        """SELECT artifact_ref, kind, media_type, sha256, rel_path, provenance_json, published
-           FROM artifacts WHERE run_id=? AND artifact_ref=? AND published=1""",
-        (src_run_id, src_ref),
-    ).fetchone()
-    if src_row is None or not _is_scientific_artifact_row(src_row):
+    src_row = is_shareable_scientific_artifact(
+        conn,
+        target_run_id,
+        src_ref,
+        src_run_id=src_run_id,
+        include_retracted=False,
+    )
+    if src_row is None:
+        if v62_sources.instance_retracted(conn, src_run_id, src_ref, scope="run"):
+            raise ScopeDenied(
+                f"Source artifact {src_ref} from run {src_run_id} is retracted",
+                details={"reason": "source_retracted", "artifact_ref": src_ref},
+            )
         raise ScopeDenied(
             f"Artifact {src_ref} is not a published scientific object in run {src_run_id}",
             details={"reason": "artifact_not_authorized"},

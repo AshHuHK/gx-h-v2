@@ -677,21 +677,47 @@ def authorize_read(conn, row, packet, tool, turn, ref=None):
     if packet["scope"] != task["scope"]:
         raise ScopeDenied("The frozen module packet belongs to another decision", details={"reason": "module_scope_mismatch"})
     grant = json.loads(instance["grant_json"])
-    from . import research_handoff
+    from . import research_handoff, workspace_objects
     grant_tool = "gx_task_context" if tool == research_handoff.HINT and packet.get("researcher_handoff") else tool
     required = SKILL_READERS | {PROPOSE_SKILL} if tool == PROPOSE_SKILL else {grant_tool}
-    if not required.issubset(packet["allowed_tools"]) or not required.issubset(grant["tools"]):
+    effective_grant_tools = set(grant["tools"])
+    effective_packet_tools = set(packet["allowed_tools"])
+    wapi = workspace_objects.workspace_api_version(conn, row["run_id"])
+    if wapi >= 1:
+        mod_pkt = {
+            **packet,
+            "module_id": instance["module_id"],
+            "module": {
+                **(packet.get("module") if isinstance(packet.get("module"), dict) else {}),
+                **({"open_key": instance["open_key"]} if "open_key" in instance.keys() and instance["open_key"] else {}),
+                **({"communication": grant["communication"]} if "communication" in grant else {}),
+            },
+        }
+        ws_tools = workspace_objects.workspace_tools_for_seat(conn, row["run_id"], scope=instance["scope"], packet=mod_pkt)
+        effective_grant_tools.update(ws_tools)
+        effective_packet_tools.update(ws_tools)
+    else:
+        mod_pkt = packet
+    if not required.issubset(effective_packet_tools) or not required.issubset(effective_grant_tools):
         raise ScopeDenied("Tool is outside the module grant", details={"reason": "tool_not_granted"})
     if ref is not None:
         if ref not in v62_modules.visible_refs(conn, instance):
-            raise ScopeDenied(
-                "Reference is outside this module's assigned inputs and results",
-                details={
-                    "field": "ref",
-                    "reason": "artifact_not_authorized",
-                    "recovery_hint": "Read only artifact refs present in this module's visible inputs or results.",
-                },
+            shared_ok = (
+                wapi >= 1
+                and not workspace_objects.is_blind_seat(scope=instance["scope"], packet=mod_pkt)
+                and workspace_objects.is_shareable_scientific_artifact(
+                    conn, row["run_id"], ref, allowed_private_branch=instance["branch_id"],
+                ) is not None
             )
+            if not shared_ok:
+                raise ScopeDenied(
+                    "Reference is outside this module's assigned inputs and results",
+                    details={
+                        "field": "ref",
+                        "reason": "artifact_not_authorized",
+                        "recovery_hint": "Read only artifact refs present in this module's visible inputs or results.",
+                    },
+                )
         from . import recipe_holdout
         recipe_holdout.check_adopted_module(conn, row["run_id"], instance["open_key"], instance["module_instance_id"], [ref])
     return instance

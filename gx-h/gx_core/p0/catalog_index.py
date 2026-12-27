@@ -2045,6 +2045,7 @@ def _project_entry_action(
     cap = row["reference"]
     can_decide = _has_tool("gx_decide_revision")
     can_select = _has_tool("gx_select_capability")
+    can_run_step = _has_tool("gx_run_step")
     installed = row.get("installation_status", "installed") == "installed"
 
     def _method_action(callable_now: bool, action: str, **extra):
@@ -2055,6 +2056,15 @@ def _project_entry_action(
             return _method_action(False, "unavailable", reason="banned")
         if cap in scope_info["disabled"]:
             return _method_action(False, "unavailable", reason="explicitly_disabled")
+
+    if can_run_step and installed and status in ("available", "selectable"):
+        return _method_action(
+            True,
+            "execute",
+            entry_tool="gx_run_step",
+            exact_target={"capability": cap},
+            **({"alternate_entry_tool": "gx_decide_revision"} if can_decide else {}),
+        )
 
     if (
         status == "available"
@@ -2781,6 +2791,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         effective_score = item["match_score"] + priority_bonus
         priority = (
             not item["exact"],
+            row.get("status") == "reference_only",
             len(item["missing"]),
             item["domain_fit"] == "unsupported",
             item["weak_only"],

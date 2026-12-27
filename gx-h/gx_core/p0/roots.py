@@ -3177,6 +3177,8 @@ class Roots:
                 "choices",
                 "missing_fields",
                 "allowed_keys",
+                "status_code",
+                "url",
             )
             out.update(code=exc.code, **{key: exc.details[key] for key in safe_keys if key in exc.details})
             if exc.details.get("reason") in ("verifying_native_child", "originating_task_ended") and "retryable" in exc.details:
@@ -3537,6 +3539,19 @@ class Roots:
                 self._allow_refs(parent["root_key"], [answer["evaluation_ref"]])
         return answer
 
+    def _child_workspace_tool(self, tid, turn, call_id, args, _meter, parent, pool_id, _denied, *, tool_name):
+        return v6_native.execute_workspace_tool(
+            self,
+            parent,
+            tool_name,
+            args,
+            thread=tid,
+            turn=turn,
+            call_id=call_id,
+            is_child=True,
+            child_verify=lambda: self._verify_native_child_parent(tid, turn, tool_name, pool_id=pool_id),
+        )
+
     _SUBAGENT_TOOL_POLICIES = {
         "gx_query_catalog": ("read_only", frozenset({"pi_method_scope", "working_plan", "pi_quantities"}), False, _child_query_catalog, "subagent_readonly_catalog"),
         "gx_python_transform": ("append_under_parent", frozenset({"draft_ref"}), False, _child_python_transform, "subagent_argument_not_allowed"),
@@ -3544,6 +3559,9 @@ class Roots:
         "gx_task_context": ("read_only", frozenset({"draft_ref"}), True, _child_task_context, "subagent_argument_not_allowed"),
         "gx_read_source": ("read_only", frozenset(), True, _child_read_source, "subagent_argument_not_allowed"),
         "gx_flag_counterevidence": ("append_under_parent", frozenset(), True, _child_flag_counterevidence, "subagent_argument_not_allowed"),
+        "gx_exec": ("append_under_parent", frozenset(), False, _child_workspace_tool, "subagent_argument_not_allowed"),
+        "gx_fetch": ("append_under_parent", frozenset(), False, _child_workspace_tool, "subagent_argument_not_allowed"),
+        "gx_run_step": ("append_under_parent", frozenset(), False, _child_workspace_tool, "subagent_argument_not_allowed"),
     }
 
     @classmethod
@@ -3583,6 +3601,8 @@ class Roots:
         if not policy["in_tx"]:
             if handler is Roots._child_query_catalog:
                 return handler(self, tid, turn, call_id, args, meter, parent, pool_id, policy["denied_args"], observation=observation)
+            if handler is Roots._child_workspace_tool:
+                return handler(self, tid, turn, call_id, args, meter, parent, pool_id, policy["denied_args"], tool_name=tool)
             return handler(self, tid, turn, call_id, args, meter, parent, pool_id, policy["denied_args"])
         with store.transaction(self.conn, transaction_owner="NativeRoot", operation="child_tool_callback", run_id=self.run_id):
             meter, parent = self._verify_native_child_parent(tid, turn, tool, pool_id=pool_id)
@@ -3951,6 +3971,26 @@ class Roots:
                         **({"readable_output_refs": readable_outputs} if readable_outputs else {}),
                     },
                 )
+            from . import workspace_objects
+            if workspace_objects.workspace_api_version(self.conn, self.run_id) >= 1:
+                pkt = v6_native.brief(binding) if v6_native.assigned(binding) else {}
+                scope = str(pkt.get("scope") or "run")
+                if not workspace_objects.is_blind_seat(scope=scope, packet=pkt, seat=binding):
+                    branch_row = self.conn.execute(
+                        """SELECT COALESCE(m.branch_id, CASE WHEN d.scope LIKE 'branch:%' THEN substr(d.scope, 8) END) AS bid
+                           FROM v6_decision_tasks d
+                           LEFT JOIN v62_modules m USING(run_id, scope)
+                           WHERE d.run_id=? AND d.task_id=? LIMIT 1""",
+                        (self.run_id, binding.get("task_id")),
+                    ).fetchone()
+                    shared = workspace_objects.is_shareable_scientific_artifact(
+                        self.conn,
+                        self.run_id,
+                        ref,
+                        allowed_private_branch=branch_row["bid"] if branch_row else None,
+                    )
+                    if shared is not None:
+                        return shared
             raise ScopeDenied(
                 "this artifact is not authorized for this task",
                 details={

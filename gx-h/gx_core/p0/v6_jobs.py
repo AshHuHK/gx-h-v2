@@ -2179,6 +2179,55 @@ def _module_grant(conn, node, spec):
             allowed = True
         else:
             allowed = spec["capability"] in grant["capabilities"]
+            if not allowed:
+                from . import workspace_objects
+                mod_pkt = {
+                    "module_id": module["module_id"],
+                    "module": {
+                        "communication": grant.get("communication"),
+                        "open_key": module["open_key"] if "open_key" in module.keys() else None,
+                    },
+                }
+                if (
+                    workspace_objects.workspace_api_version(conn, node["run_id"]) >= 1
+                    and not workspace_objects.is_blind_seat(scope=module["scope"], packet=mod_pkt)
+                ):
+                    has_ws_step = (
+                        conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_steps'"
+                        ).fetchone()
+                        is not None
+                        and conn.execute(
+                            "SELECT 1 FROM workspace_steps WHERE run_id=? AND node_id=? LIMIT 1",
+                            (node["run_id"], node["node_id"]),
+                        ).fetchone()
+                        is not None
+                    )
+                    if has_ws_step:
+                        goal_row = conn.execute(
+                            "SELECT capabilities_json FROM v6_goals WHERE run_id=?",
+                            (node["run_id"],),
+                        ).fetchone()
+                        run_caps = json.loads(goal_row["capabilities_json"] or "{}") if goal_row else {}
+                        if spec["capability"] in run_caps:
+                            from . import intent, pi_method_scope
+                            disabled = set(pi_method_scope.pi_disabled_capabilities(conn, node["run_id"]))
+                            run_row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (node["run_id"],)).fetchone()
+                            inputs_doc = json.loads(run_row["inputs_json"]) if (run_row and run_row["inputs_json"]) else {}
+                            p0_spec = (inputs_doc.get("inputs") or {}).get("p0_spec") if isinstance(inputs_doc, dict) else {}
+                            if isinstance(p0_spec, dict):
+                                for k in ("disabled_capabilities", "paused_capabilities"):
+                                    vals = p0_spec.get(k)
+                                    if isinstance(vals, list):
+                                        disabled.update(str(v) for v in vals if isinstance(v, str))
+                            bans = intent.active_items(conn, node["run_id"], intent.BAN_TYPES)
+                            cap_name, _, cap_ver = spec["capability"].partition("@")
+                            if (
+                                spec["capability"] not in disabled
+                                and cap_name not in disabled
+                                and not intent.forbidden_capability(cap_name, cap_ver, bans)
+                            ):
+                                allowed = True
         if module["branch_id"] != node["branch_id"] or not allowed:
             from ..errors import ScopeDenied
             raise ScopeDenied("This module Job lost its capability grant")

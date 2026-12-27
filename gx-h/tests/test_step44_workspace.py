@@ -1003,22 +1003,43 @@ PYEOF
                             root_dir=ws2.root_dir,
                         )
                     self.assertEqual((xscope_err.exception.details or {}).get("reason"), "scope_branch_mismatch")
-                    # Ungranted capability on canonical module branch MUST be rejected/blocked by v6_jobs._module_grant!
+                    # Non-blind workspace_api=1 module CAN run any active installed site capability via gx_run_step!
                     r2_spec = ws2.work_dir / "raw" / "m2_spec.json"
                     r2_spec.write_text(json.dumps({"site_id": "site_mod_canon", "expected_channels": ["hvac"], "tolerance_kwh": 1.0}), encoding="utf-8")
                     series_canon = next(v for v in st_mod_canon["outputs"].values() if v["name"].endswith(".json"))
+                    st_open_mod = workspace_steps.submit_step(
+                        conn, rid2, capability="meter-energy-balance@3",
+                        inputs={"telemetry_series": series_canon["artifact_ref"], "meter_spec": str(r2_spec)},
+                        op_id="mod-ungranted-op",
+                        actor="mod-canon-worker", scope="module:mod_canon_99",
+                        root_dir=ws2.root_dir, wait=True, timeout_s=30.0,
+                    )
+                    self.assertEqual(st_open_mod["status"], "SUCCEEDED")
+                    self.assertIsNotNone(st_open_mod["job_id"])
+                    # Meanwhile, a blind/isolated module without that grant is STILL blocked by v6_jobs._module_grant!
+                    blind_grant = {**mod_grant, "communication": "isolated"}
+                    conn.execute(
+                        "UPDATE v62_modules SET grant_json=? WHERE module_instance_id=?",
+                        (json.dumps(blind_grant), "mod_canon_99"),
+                    )
+                    conn.commit()
                     try:
-                        st_ungranted = workspace_steps.submit_step(
+                        st_blind_ungranted = workspace_steps.submit_step(
                             conn, rid2, capability="meter-energy-balance@3",
                             inputs={"telemetry_series": series_canon["artifact_ref"], "meter_spec": str(r2_spec)},
-                            op_id="mod-ungranted-op",
+                            op_id="mod-blind-ungranted-op",
                             actor="mod-canon-worker", scope="module:mod_canon_99",
                             root_dir=ws2.root_dir, wait=True, timeout_s=30.0,
                         )
-                        self.assertIn(st_ungranted["status"], ("FAILED", "BLOCKED", "PENDING"))
-                        self.assertIsNone(st_ungranted["job_id"])
+                        self.assertIn(st_blind_ungranted["status"], ("FAILED", "BLOCKED", "PENDING"))
+                        self.assertIsNone(st_blind_ungranted["job_id"])
                     except ScopeDenied:
                         pass
+                    conn.execute(
+                        "UPDATE v62_modules SET grant_json=? WHERE module_instance_id=?",
+                        (json.dumps(mod_grant), "mod_canon_99"),
+                    )
+                    conn.commit()
 
                     # (c) Concurrent identical-file submission race (P2-01): second caller racing with same raw file
                     #     succeeds idempotently AND adopts committed winner's canonical resolution artifact_ref!
@@ -3852,6 +3873,485 @@ PYEOF
             self.assertEqual((q_solo_f.status, q_solo_f.reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"))
             end_solo = v62_sources.source_endorsement(s_solo.conn, s_solo.run_id, close_seq, solo_rep)
             self.assertEqual(end_solo["current"], "RETRACTED")
+
+    def test_13_batch21_live_bio_root_cause_fixes(self):
+        """Regression suite for GXStep47 Batch 2.1 live-biology fixes:
+        (1) gx_fetch HTTP 404/429/500, timeout, and unavailable Clash proxy map to recoverable
+            UpstreamError / ProxyUnavailable via Roots._callback without crashing sibling roots;
+        (2) Unified non-blind workspace authority across modules, direct native children, and
+            shared scientific artifact reads (excluding sci_verification_receipt & pi_private_branch);
+        (3) Successor inherits frozen workspace_api=1 (explicit and feature_flags);
+        (4) OAuth brain mode defaults omitted budget_profile to oauth_research without breaking replay;
+        (5) Report attribution distinguishes plugin job outputs from direct workstation scripts;
+        (6) Catalog entry_action projects gx_run_step directly and ranks runnable methods ahead of reference_only.
+        """
+        from gx_core.errors import ProxyUnavailable, UpstreamError
+        from gx_core.p0 import catalog_index, research, research_page, successor
+
+        # --- (1) gx_fetch network errors -> UpstreamError / ProxyUnavailable (recoverable!) ---
+        class _ErrHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+            def do_GET(self):
+                from urllib.parse import urlsplit
+                path = urlsplit(self.path).path if self.path.startswith(("http://", "https://")) else self.path
+                if path == "/404":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if path == "/429":
+                    self.send_response(429)
+                    self.end_headers()
+                    return
+                if path == "/500":
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                if path == "/slow":
+                    import time as _t
+                    _t.sleep(0.35)
+                    self.send_response(200)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+        with tempfile.TemporaryDirectory() as td:
+            conn = self._open_db(Path(td))
+            try:
+                rid = self._start_workspace_run(conn, run_key="b21-fetch-1")
+                ws_root = Path(td) / "ws_fetch"
+                ws_root.mkdir()
+                with socketserver.TCPServer(("127.0.0.1", 0), _ErrHandler) as srv:
+                    port = srv.server_address[1]
+                    t = threading.Thread(target=srv.serve_forever, daemon=True)
+                    t.start()
+                    try:
+                        proxy_url = f"http://127.0.0.1:{port}"
+                        fake_proxy = {"HTTP_PROXY": proxy_url, "HTTPS_PROXY": proxy_url}
+                        with patch.object(profiles, "clash_env", return_value=fake_proxy):
+                            for code in (404, 429, 500):
+                                with self.assertRaises(UpstreamError) as cm:
+                                    workstation.fetch_url(
+                                        conn, rid, f"http://example.invalid/{code}?token=secret123",
+                                        root_dir=ws_root, wrap_network_errors=True,
+                                    )
+                                self.assertEqual(cm.exception.code, "UPSTREAM_ERROR")
+                                self.assertEqual(cm.exception.details.get("status_code"), code)
+                                self.assertNotIn("secret123", cm.exception.details.get("url", ""))
+                            # Timeout -> UpstreamError(fetch_timeout)
+                            with self.assertRaises(UpstreamError) as tcm:
+                                workstation.fetch_url(
+                                    conn, rid, "http://example.invalid/slow",
+                                    root_dir=ws_root, timeout_s=0.05, wrap_network_errors=True,
+                                )
+                            self.assertEqual(tcm.exception.details.get("reason"), "fetch_timeout")
+                        # Proxy unavailable -> ProxyUnavailable
+                        with patch.object(profiles, "clash_env", side_effect=ConnectionError("Clash down")):
+                            with self.assertRaises(ProxyUnavailable) as pcm:
+                                workstation.fetch_url(
+                                    conn, rid, "http://example.invalid/ok",
+                                    root_dir=ws_root, wrap_network_errors=True,
+                                )
+                            self.assertEqual(pcm.exception.code, "PROXY_UNAVAILABLE")
+                        # Confirm zero fake fetched_material artifacts were published on failed fetches!
+                        cnt = conn.execute("SELECT count(*) FROM artifacts WHERE run_id=? AND kind='fetched_material'", (rid,)).fetchone()[0]
+                        self.assertEqual(cnt, 0)
+                    finally:
+                        srv.shutdown()
+
+                # --- (2) Unified shared scientific visibility excludes sci_verification_receipt & pi_private_branch ---
+                svc = ArtifactService(conn)
+                pub_art = svc.publish_bytes(
+                    namespace=f"{rid}/data", rel_path="shared.csv", kind="csv_table",
+                    media_type="text/csv", data=b"x,y\n1,2\n", run_id=rid, actor="lead", origin="BACKEND",
+                )
+                rcpt_art = svc.publish_bytes(
+                    namespace=f"{rid}/ver", rel_path="receipt.json", kind="sci_verification_receipt",
+                    media_type="application/json", data=b'{"schema":"gx.sci_verification_receipt/1"}',
+                    run_id=rid, actor="verifier", origin="BACKEND",
+                )
+                priv_art = svc.publish_bytes(
+                    namespace=f"{rid}/priv", rel_path="secret.csv", kind="csv_table",
+                    media_type="text/csv", data=b"k,v\n1,9\n", run_id=rid, actor="lead", origin="BACKEND",
+                    provenance={"pi_private_branch": "branch_secret"},
+                )
+                objs = {o["artifact_ref"] for o in workspace_objects.shared_run_objects(conn, rid)}
+                self.assertIn(pub_art.artifact_ref, objs)
+                self.assertNotIn(rcpt_art.artifact_ref, objs)
+                self.assertNotIn(priv_art.artifact_ref, objs)
+
+                rid2 = self._start_workspace_run(conn, run_key="b21-fetch-2")
+                self.assertIsNotNone(workspace_objects.is_shareable_scientific_artifact(conn, rid2, pub_art.artifact_ref))
+                self.assertIsNone(workspace_objects.is_shareable_scientific_artifact(conn, rid2, rcpt_art.artifact_ref))
+                self.assertIsNone(workspace_objects.is_shareable_scientific_artifact(conn, rid2, priv_art.artifact_ref))
+                with self.assertRaises(ScopeDenied):
+                    workspace_objects.import_cross_run_ref(conn, rid2, src_run_id=rid, src_ref=priv_art.artifact_ref, actor="lead")
+                with self.assertRaises(ScopeDenied):
+                    workspace_objects.import_cross_run_ref(conn, rid2, src_run_id=rid, src_ref=rcpt_art.artifact_ref, actor="lead")
+                # Blind seat tools exclude gx_fetch; ordinary seat includes gx_fetch
+                self.assertEqual(
+                    workspace_objects.workspace_tools_for_seat(conn, rid, scope="module:m1", packet={"module_id": "investigation", "module": {"communication": "shared"}}),
+                    ("gx_exec", "gx_run_step", "gx_fetch"),
+                )
+                self.assertEqual(
+                    workspace_objects.workspace_tools_for_seat(conn, rid, scope="module:m2", packet={"module_id": "investigation", "module": {"communication": "isolated"}}),
+                    ("gx_exec", "gx_run_step"),
+                )
+                self.assertEqual(
+                    workspace_objects.workspace_tools_for_seat(conn, rid, scope="module:m3", packet={"module_id": "investigation", "module": {"open_key": "recipe-holdout-1"}}),
+                    ("gx_exec", "gx_run_step"),
+                )
+
+                # --- (3) Successor inherits frozen workspace_api=1 (direct & feature_flags) ---
+                rid_ff = self._start_workspace_run(conn, run_key="b21-ff-wapi", workspace_api=0)
+                # Simulate feature_flags.workspace_api=1 frozen in inputs
+                inp_row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (rid_ff,)).fetchone()
+                inp_doc = json.loads(inp_row["inputs_json"])
+                inp_doc["inputs"]["workspace_api"] = 1
+                conn.execute("UPDATE runs SET inputs_json=? WHERE run_id=?", (json.dumps(inp_doc), rid_ff))
+                conn.commit()
+                from gx_core.p0 import research_report
+                fake_close_dec = {"decision_ref": "gxa_close", "reason": "done", "rationale": "ok", "used_endpoints": [], "rendered": {"reason": "done"}}
+                for parent_rid in (rid, rid_ff):
+                    parent_row = conn.execute("SELECT * FROM runs WHERE run_id=?", (parent_rid,)).fetchone()
+                    with patch.object(research_report, "closing_decision", return_value=fake_close_dec):
+                        succ_spec = successor._spec(conn, Path(td) / "state", parent_row, {"goal_version": 1, "closed_event": 1, "decision_ref": "gxa_close"}, "m-succ", "Follow up", {})
+                    self.assertEqual(succ_spec.get("workspace_api"), 1)
+
+                # --- (4) OAuth brain mode defaults budget_profile to oauth_research without breaking old replay ---
+                with tempfile.TemporaryDirectory() as td_o1, tempfile.TemporaryDirectory() as td_o2:
+                    conn_o1 = self._open_db(Path(td_o1))
+                    conn_o2 = self._open_db(Path(td_o2))
+                    try:
+                        with profiles.selection_scope(brain_mode="oauth"):
+                            rid_oauth = self._start_workspace_run(conn_o1, run_key="b21-oauth-def", project="proj-oauth-def")
+                            row_o = conn_o1.execute("SELECT inputs_json, budget_json FROM runs WHERE run_id=?", (rid_oauth,)).fetchone()
+                            self.assertEqual(json.loads(row_o["inputs_json"])["inputs"]["p0_spec"].get("budget_profile"), "oauth_research")
+                            self.assertGreater(json.loads(row_o["budget_json"])["tokens"], 1_000_000_000)
+                            # Explicit p0 still honored
+                            spec_exp = {
+                                "project": "proj-oauth-exp", "mode": "goal", "objective": "Explicit p0",
+                                "budget_profile": "p0", "workspace": {"objective_scope": "run"},
+                            }
+                            snap_exp = v6_goal.start(conn_o2, spec_exp, run_key="b21-oauth-exp", current=None)
+                            row_exp = conn_o2.execute("SELECT inputs_json FROM runs WHERE run_id=?", (snap_exp["run_id"],)).fetchone()
+                            self.assertEqual(json.loads(row_exp["inputs_json"])["inputs"]["p0_spec"].get("budget_profile"), "p0")
+                    finally:
+                        conn_o1.close()
+                        conn_o2.close()
+                # Replay backward compatibility when saved spec lacked budget_profile
+                self.assertTrue(research._same_goal({"objective": "Q", "project": "p"}, {"objective": "Q", "project": "p", "budget_profile": "oauth_research"}))
+                self.assertFalse(research._same_goal({"objective": "Q", "project": "p"}, {"objective": "Q", "project": "p", "budget_profile": "tiny"}))
+
+                # --- (5) Report attribution distinguishes plugin job output vs direct workstation script ---
+                from gx_core.p0 import report_view
+                fake_doc = {
+                    "run_id": rid,
+                    "goal": "G",
+                    "goal_status": "CLOSED",
+                    "closure": {"committed_event": 9, "closed_event": 10, "decision_ref": "gxa_dec1"},
+                    "final_decision": {
+                        "decision_ref": "gxa_dec1",
+                        "reason": "Done",
+                        "rationale": "Done",
+                        "source_retraction_review": [
+                            {"source_ref": "gxa_job1", "at_close": "RECORDED_WORKSTATION_EXEC", "current": "RECORDED_WORKSTATION_EXEC", "producer_origin": "job_output"},
+                            {"source_ref": "gxa_ws1", "at_close": "RECORDED_WORKSTATION_EXEC", "current": "RECORDED_WORKSTATION_EXEC"},
+                        ],
+                    },
+                    "execution_summary": {"status": "no_jobs", "jobs_executed": 0, "jobs_succeeded": 0, "jobs_failed": 0},
+                    "jobs": [],
+                    "materials": [],
+                    "deliveries": [],
+                    "hypotheses": [],
+                    "routes": {},
+                    "post_read_actions": [],
+                    "comparison_plans": [],
+                    "exploratory_claims": [],
+                    "predictions": [],
+                    "substantive_counterevidence": [],
+                    "rejected_decisions": [],
+                    "evidence_support": {"support_class": "no_jobs"},
+                    "formal_readings": [],
+                    "report_view": {
+                        "schema_version": "gx.report_view/1",
+                        "scope_id": rid,
+                        "as_of_seq": 10,
+                        "rule_version": "gx.evidence/6.2.4",
+                        "recipient_seat": "LEAD",
+                        "interpretation": {"author": "Lead", "decision_ref": "gxa_dec1", "conclusion": "Done", "rationale": "Done", "limitations": []},
+                        "references": [],
+                        "claims": [],
+                        "metrics": [],
+                        "measurements": [],
+                        "formal_summary": "",
+                        "inventory_summary": "",
+                        "material_counts": {},
+                    },
+                }
+                rendered = research_page.page(report_view.ReportView.from_document(fake_doc))
+                self.assertIn("gxa_job1 · Plugin Job output (upstream workstation input unverified)", rendered)
+                self.assertIn("gxa_ws1 · Recorded workstation output (unverified script)", rendered)
+
+                # --- (6) Catalog entry_action projects gx_run_step directly ---
+                sample_method = {
+                    "reference": "deposited-backbone-qc@1",
+                    "kind": "method",
+                    "status": "selectable",
+                    "plugin_category": "method_model",
+                    "installation_status": "installed",
+                }
+                act_ws = catalog_index._project_entry_action(
+                    sample_method, "module:m1",
+                    available_tools=frozenset({"gx_run_step", "gx_decide_revision", "gx_select_capability"}),
+                    modern=True,
+                )
+                self.assertTrue(act_ws["callable"])
+                self.assertEqual(act_ws["entry_tool"], "gx_run_step")
+                self.assertEqual(act_ws["action"], "execute")
+                self.assertEqual(act_ws["alternate_entry_tool"], "gx_decide_revision")
+                # Without gx_run_step (workspace_api=0), legacy select_then_execute behavior is unchanged!
+                act_leg = catalog_index._project_entry_action(
+                    sample_method, "module:m1",
+                    available_tools=frozenset({"gx_decide_revision", "gx_select_capability"}),
+                    modern=True,
+                )
+                self.assertEqual(act_leg["entry_tool"], "gx_decide_revision")
+                self.assertEqual(act_leg["action"], "select_then_execute")
+            finally:
+                conn.close()
+
+    def test_14_batch21_roots_callback_fetch_error_and_native_child_workspace(self):
+        """End-to-end Roots._callback tests for Batch 2.1:
+        (a) gx_fetch HTTP 404 returns success=False with UPSTREAM_ERROR + status_code=404 (never crashes callback);
+        (b) Direct native_child executes gx_exec via Roots._callback under parent FK, replays idempotently,
+            and two children reusing the same call_id do not collide;
+        (c) Non-blind root & child read shared cross-run scientific artifact via gx_read_artifact while
+            proof-only sci_verification_receipt and pi_private_branch remain denied;
+        (d) Opened module brief in workspace_api=1 carries workspace_api=1 and gx_exec/gx_fetch/gx_run_step.
+        """
+        from gx_core.p0 import roots as p0_roots, v62_modules
+
+        class _404Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+            def do_GET(self):
+                self.send_response(404)
+                self.end_headers()
+
+        class _Frame:
+            def __init__(self, msg):
+                self.message = msg
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            conn = self._open_db(tmp)
+            try:
+                rid1 = self._start_workspace_run(conn, run_key="b21-e2e-r1", project="proj-b21-e2e")
+                svc = ArtifactService(conn)
+                r1_pub = svc.publish_bytes(
+                    namespace=f"{rid1}/data", rel_path="prior_result.json", kind="json_report",
+                    media_type="application/json", data=b'{"metric":42,"source":"run1"}',
+                    run_id=rid1, actor="lead", origin="BACKEND",
+                )
+                r1_priv = svc.publish_bytes(
+                    namespace=f"{rid1}/priv", rel_path="priv.json", kind="json_report",
+                    media_type="application/json", data=b'{"secret":1}',
+                    run_id=rid1, actor="lead", origin="BACKEND",
+                    provenance={"pi_private_branch": "secret_branch"},
+                )
+                r1_rcpt = svc.publish_bytes(
+                    namespace=f"{rid1}/ver", rel_path="sci-receipt.json", kind="sci_verification_receipt",
+                    media_type="application/json", data=b'{"schema":"gx.sci_verification_receipt/1"}',
+                    run_id=rid1, actor="verifier", origin="BACKEND",
+                )
+
+                rid2 = self._start_workspace_run(conn, run_key="b21-e2e-r2", project="proj-b21-e2e")
+                rt = p0_roots.Roots(conn, run_id=rid2, cwd=tmp / "state")
+                task = conn.execute("SELECT task_id FROM tasks WHERE run_id=? LIMIT 1", (rid2,)).fetchone()
+                row = rt._claim(task["task_id"])
+                parent_tid = "thr-parent-b21"
+                parent_turn = "turn-parent-1"
+                conn.execute(
+                    "UPDATE p0_roots SET thread_id=?, state='bound' WHERE root_key=?",
+                    (parent_tid, row["root_key"]),
+                )
+                conn.execute(
+                    "UPDATE leases SET principal=? WHERE lease_id=?",
+                    (parent_tid, row["lease_id"]),
+                )
+                conn.commit()
+                rt.active_turns[parent_tid] = parent_turn
+
+                # (a) gx_fetch HTTP 404 through Roots._callback -> success=False, UPSTREAM_ERROR, status_code=404!
+                with socketserver.TCPServer(("127.0.0.1", 0), _404Handler) as srv:
+                    port = srv.server_address[1]
+                    t = threading.Thread(target=srv.serve_forever, daemon=True)
+                    t.start()
+                    try:
+                        proxy_url = f"http://127.0.0.1:{port}"
+                        with patch.object(profiles, "clash_env", return_value={"HTTP_PROXY": proxy_url, "HTTPS_PROXY": proxy_url}):
+                            resp = rt._callback(_Frame({
+                                "id": 1,
+                                "method": "item/tool/call",
+                                "params": {
+                                    "threadId": parent_tid,
+                                    "turnId": parent_turn,
+                                    "callId": "call-fetch-404",
+                                    "tool": "gx_fetch",
+                                    "arguments": {"url": "http://example.invalid/missing.cif?api_key=leakme"},
+                                },
+                            }))
+                        self.assertFalse(resp["success"])
+                        body = json.loads(resp["contentItems"][0]["text"])
+                        self.assertEqual(body["code"], "UPSTREAM_ERROR", body)
+                        self.assertEqual(body["status_code"], 404)
+                        self.assertNotIn("leakme", body.get("url", ""))
+                    finally:
+                        srv.shutdown()
+
+                # (b) Register two direct native children & execute gx_exec via Roots._callback!
+                parent_bound = rt._binding(parent_tid)
+                for cid, cturn in (("thr-child-A", "cturn-A1"), ("thr-child-B", "cturn-B1")):
+                    conn.execute(
+                        """INSERT INTO p0_native_child_meters(child_id, run_id, root_id, parent_id, owner_turn, metadata_verified, awaiting_turn, awaiting_call_id)
+                           VALUES(?,?,?,?,?,1,0,NULL)""",
+                        (cid, rid2, parent_tid, parent_tid, parent_turn),
+                    )
+                    conn.execute(
+                        """INSERT INTO p0_native_child_usage(child_id, turn_id, owner_turn, terminal)
+                           VALUES(?,?,?,0)""",
+                        (cid, cturn, parent_turn),
+                    )
+                    rt._child_turns[cid] = cturn
+                conn.commit()
+
+                fake_orig = {"task_id": parent_bound["task_id"], "attempt": parent_bound["attempt"], "pool_id": rt._pool_for_row(parent_bound)}
+                with patch.object(rt.delivery, "turn_ownership", return_value=fake_orig), \
+                     patch.object(rt, "_parent_allows_native_child", return_value=True):
+                    # Two distinct children reuse the EXACT SAME callId="shared-call-1" with different commands -> no collision!
+                    r_a = rt._callback(_Frame({
+                        "id": 2,
+                        "method": "item/tool/call",
+                        "params": {
+                            "threadId": "thr-child-A",
+                            "turnId": "cturn-A1",
+                            "callId": "shared-call-1",
+                            "tool": "gx_exec",
+                            "arguments": {"command": "echo CHILD_A_OK"},
+                        },
+                    }))
+                    self.assertTrue(r_a["success"], r_a)
+                    out_a = json.loads(r_a["contentItems"][0]["text"])
+                    self.assertIn("CHILD_A_OK", out_a["stdout"])
+                    r_b = rt._callback(_Frame({
+                        "id": 3,
+                        "method": "item/tool/call",
+                        "params": {
+                            "threadId": "thr-child-B",
+                            "turnId": "cturn-B1",
+                            "callId": "shared-call-1",
+                            "tool": "gx_exec",
+                            "arguments": {"command": "echo CHILD_B_OK"},
+                        },
+                    }))
+                    self.assertTrue(r_b["success"], r_b)
+                    out_b = json.loads(r_b["contentItems"][0]["text"])
+                    self.assertIn("CHILD_B_OK", out_b["stdout"])
+                    # Replay child A with identical args -> idempotent cached return!
+                    r_a2 = rt._callback(_Frame({
+                        "id": 4,
+                        "method": "item/tool/call",
+                        "params": {
+                            "threadId": "thr-child-A",
+                            "turnId": "cturn-A1",
+                            "callId": "shared-call-1",
+                            "tool": "gx_exec",
+                            "arguments": {"command": "echo CHILD_A_OK"},
+                        },
+                    }))
+                    self.assertTrue(r_a2["success"], r_a2)
+                    self.assertEqual(json.loads(r_a2["contentItems"][0]["text"])["stdout"], out_a["stdout"])
+
+                    # (c) Cross-run shared scientific artifact read via gx_read_artifact succeeds for child & parent;
+                    #     private_branch and sci_verification_receipt remain SCOPE_DENIED!
+                    read_ok = rt._callback(_Frame({
+                        "id": 5,
+                        "method": "item/tool/call",
+                        "params": {
+                            "threadId": "thr-child-A",
+                            "turnId": "cturn-A1",
+                            "callId": "read-cross-pub",
+                            "tool": "gx_read_artifact",
+                            "arguments": {"ref": r1_pub.artifact_ref},
+                        },
+                    }))
+                    self.assertTrue(read_ok["success"], read_ok)
+                    self.assertEqual(json.loads(read_ok["contentItems"][0]["text"])["metric"], 42)
+                    for denied_ref, cid_name in ((r1_priv.artifact_ref, "read-cross-priv"), (r1_rcpt.artifact_ref, "read-cross-rcpt")):
+                        read_no = rt._callback(_Frame({
+                            "id": 6,
+                            "method": "item/tool/call",
+                            "params": {
+                                "threadId": "thr-child-A",
+                                "turnId": "cturn-A1",
+                                "callId": cid_name,
+                                "tool": "gx_read_artifact",
+                                "arguments": {"ref": denied_ref},
+                            },
+                        }))
+                        self.assertFalse(read_no["success"], (denied_ref, read_no))
+
+                # (d) Module brief under workspace_api=1 includes workspace_api=1 & workstation tools in allowed_tools!
+                b_art = svc.publish_bytes(
+                    namespace=f"{rid2}/dec", rel_path="dec_b21.json", kind="v6_decision",
+                    media_type="application/json", data=b"{}", run_id=rid2, actor="lead", origin="BACKEND",
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO v6_branches(branch_id, run_id, decision_ref, spec_json, status) VALUES(?,?,?,?,?)",
+                    ("b_mod_b21", rid2, b_art.artifact_ref, "{}", "OPEN"),
+                )
+                goal_row = conn.execute("SELECT goal_version FROM v6_goals WHERE run_id=?", (rid2,)).fetchone()
+                parent_b = conn.execute("SELECT budget_ref FROM runs WHERE run_id=?", (rid2,)).fetchone()
+                parent_c = conn.execute("SELECT context_ref FROM v6_decision_tasks WHERE task_id=?", (parent_bound["task_id"],)).fetchone()
+                mod_grant = {"tools": ["gx_task_context", "gx_read_artifact", "gx_submit_module_report"], "capabilities": [], "input_refs": []}
+                mod_snap = {"goal": "G", "instructions": "Work", "capabilities": [], "materials": [], "target_claims": [], "method_pins": {}, "asset_pins": {}}
+                conn.execute(
+                    """INSERT INTO v62_modules(
+                           module_instance_id, run_id, scope, branch_id, module_id, module_version,
+                           goal_version, round, focus, expected_delivery, status,
+                           parent_task_id, parent_context_ref, open_key, request_sha256,
+                           receipt_json, grant_json, budget_ref, budget_json, snapshot_json, wake_json
+                       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ("mod_b21_1", rid2, "module:mod_b21_1", "b_mod_b21", "investigation", "1",
+                     int(goal_row["goal_version"]), 1, "focus", "report", "OPEN",
+                     parent_bound["task_id"], parent_c["context_ref"], "ok-b21", "0" * 64,
+                     "{}", json.dumps(mod_grant), parent_b["budget_ref"], "{}", json.dumps(mod_snap), "{}"),
+                )
+                conn.commit()
+                mod_row = conn.execute("SELECT * FROM v62_modules WHERE module_instance_id='mod_b21_1'").fetchone()
+                mb = v62_modules._brief(conn, mod_row, [], [])
+                self.assertEqual(mb.get("workspace_api"), 1)
+                for wt in ("gx_exec", "gx_run_step", "gx_fetch"):
+                    self.assertIn(wt, mb["allowed_tools"])
+                # Verify module instructions generated by v6_native include Workspace API v1!
+                m_instr = v6_native.decision_instructions(
+                    mb,
+                    granted_tools=frozenset(mb["allowed_tools"]),
+                    tools=(),
+                    use_v2=True,
+                    pool_id="oauth",
+                    seat_category="module_worker",
+                )
+                self.assertIn("[Workspace API v1 — Full Autonomous Workstation]", m_instr)
+                self.assertIn("cwd ALREADY inside work/", m_instr)
+            finally:
+                conn.close()
 
 
 if __name__ == "__main__":

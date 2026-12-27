@@ -170,10 +170,12 @@ def cli_spec(args):
         spec["capabilities"] = args.capability
     if getattr(args, "command", None) == "research" and not spec.get("historical_replay"):
         from .capability_views import DISCOVERY_POLICY
-        from . import pi_method_scope
+        from . import pi_method_scope, profiles
         spec["discovery_policy"] = DISCOVERY_POLICY
         spec["harness_policy"] = harness_policy.VERSION
         spec.setdefault("method_scope_policy", pi_method_scope.POLICY_WORKING_PLAN)
+        if "budget_profile" not in spec and profiles.active_brain_mode() == "oauth":
+            spec["budget_profile"] = "oauth_research"
     return spec
 
 
@@ -194,6 +196,14 @@ def start(conn, spec, *, run_key, current):
         wapi = spec["workspace_api"]
         if type(wapi) is not int or wapi not in (0, 1):
             raise SchemaInvalid("workspace_api must be integer 0 or 1")
+    if (
+        "budget_profile" not in spec
+        and not spec.get("historical_replay")
+        and not spec.get("predecessor")
+    ):
+        from . import profiles
+        if profiles.active_brain_mode() == "oauth":
+            spec = {**spec, "budget_profile": "oauth_research"}
     if "closing_terms" in spec:
         from . import research_closeout
         if not harness_policy.enabled(spec):

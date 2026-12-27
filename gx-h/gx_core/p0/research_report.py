@@ -583,6 +583,25 @@ def _build_view(conn, rid, directory, invocation, close, query, *, signoff_curso
                for ref in sorted(originals)]
     review = [item for item in reviews if item["at_close"] != "NOT_RETRACTED" or item["current"] != "NOT_RETRACTED"]
     if review:
+        job_output_refs = {
+            out.get("artifact_ref")
+            for job in result.get("jobs") or ()
+            if isinstance(job, dict)
+            for out in job.get("outputs") or ()
+            if isinstance(out, dict) and isinstance(out.get("artifact_ref"), str)
+        }
+        for item in review:
+            if item["at_close"] == "RECORDED_WORKSTATION_EXEC" or item["current"] == "RECORDED_WORKSTATION_EXEC":
+                sref = item["source_ref"]
+                if sref in job_output_refs:
+                    item["producer_origin"] = "job_output"
+                else:
+                    arow = conn.execute(
+                        "SELECT origin FROM artifacts WHERE run_id=? AND artifact_ref=? LIMIT 1",
+                        (rid, sref),
+                    ).fetchone()
+                    if arow is not None and arow["origin"] == "job_output":
+                        item["producer_origin"] = "job_output"
         final["source_retraction_review"] = review
 
     from . import v623_endpoint_use

@@ -183,8 +183,12 @@ def _spec(conn, directory, parent, close, mid, text, options):
         "research_effort", "research_modules", "module_policy", "branch_delegation", "initial_job_limit",
         "capabilities", "plugins", "max_parallel_roots", "harness_policy",
         "method_scope_policy", "budget_pool_policy", "report_export_policy", "pi_method_groups", "report_language",
-        "discovery_ranking_mode", "discovery_layout_mode",
+        "discovery_ranking_mode", "discovery_layout_mode", "workspace_api",
     }}
+    from . import workspace_objects
+    parent_wapi = workspace_objects.workspace_api_version(conn, rid)
+    if parent_wapi >= 1:
+        spec["workspace_api"] = parent_wapi
     # New studies inherit the live workspace budget; the parent bootstrap may predate a funded extension.
     from . import capability_views
     if context["inputs"].get("discovery_policy") == capability_views.DISCOVERY_POLICY:

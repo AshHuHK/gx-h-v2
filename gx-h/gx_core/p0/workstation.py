@@ -27,9 +27,59 @@ import uuid
 
 from ..artifacts import ArtifactService
 from ..domain import clock, ids
-from ..errors import SchemaInvalid, ScopeDenied
+from ..errors import ProxyUnavailable, SchemaInvalid, ScopeDenied, UpstreamError
 from ..persistence import store
 from . import profiles, workspace_objects, workspace_steps
+
+
+class HTTPFetchError(ConnectionError):
+    """Structured HTTP status error raised by `_open_via_mandatory_proxy` (preserving ConnectionError compatibility)."""
+
+    def __init__(self, status_code: int, url: str) -> None:
+        self.status_code = int(status_code)
+        self.url = url
+        super().__init__(f"HTTP error {self.status_code} fetching {self.url}")
+
+
+def _translate_network_fetch_error(exc: Exception, url: str, *, proxy_stage: bool = False) -> ProxyUnavailable | UpstreamError:
+    """Translate network/proxy transport errors into recoverable GX protocol errors (never local I/O errors)."""
+    safe_url = redact_url(str(url or ""))
+    if isinstance(exc, HTTPFetchError):
+        return UpstreamError(
+            f"HTTP {exc.status_code} fetching {exc.url}",
+            details={
+                "reason": "http_error",
+                "status_code": exc.status_code,
+                "url": exc.url,
+                "recovery_hint": "Verify the URL or try an alternative public mirror/endpoint; do not retry identical 4xx URLs.",
+            },
+        )
+    if proxy_stage:
+        return ProxyUnavailable(
+            f"Mandatory Clash proxy unavailable while fetching {safe_url}: {type(exc).__name__}",
+            details={
+                "reason": "proxy_unavailable",
+                "url": safe_url,
+                "recovery_hint": "Stop outbound fetch attempts until the Clash proxy is reachable.",
+            },
+        )
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return UpstreamError(
+            f"Timeout fetching {safe_url}",
+            details={
+                "reason": "fetch_timeout",
+                "url": safe_url,
+                "recovery_hint": "The remote server timed out via Clash; retry once or use an alternative source/endpoint.",
+            },
+        )
+    return UpstreamError(
+        f"Network error ({type(exc).__name__}) fetching {safe_url}",
+        details={
+            "reason": "network_error",
+            "url": safe_url,
+            "recovery_hint": "Remote network transfer failed; verify endpoint reachability or choose another source.",
+        },
+    )
 
 EXEC_TOOL = "gx_exec"
 FETCH_TOOL = "gx_fetch"
@@ -1098,7 +1148,7 @@ def _open_via_mandatory_proxy(
                 continue
 
             if status_code >= 400:
-                raise ConnectionError(f"HTTP error {status_code} fetching {redact_url(current)}")
+                raise HTTPFetchError(status_code, redact_url(current))
 
             raw_ct = resp.getheader("Content-Type")
             content_type = raw_ct.split(";", 1)[0].strip().lower() if raw_ct else None
@@ -1130,6 +1180,7 @@ def fetch_url(
     blind_refs: Sequence[str] = (),
     timeout_s: float = 60.0,
     max_bytes: int = 256 * 1024 * 1024,
+    wrap_network_errors: bool = False,
 ) -> dict[str, Any]:
     """Stream-download `url` strictly through Clash proxy (fail-closed, NO_PROXY-immune) and auto-seal."""
     if blind:
@@ -1144,19 +1195,29 @@ def fetch_url(
         raise SchemaInvalid("fetch supports only http:// or https:// URLs")
 
     # Mandatory fail-closed Clash proxy check (NEVER bypass proxy, NEVER direct fallback).
-    proxy_env = profiles.clash_env(check=True)
-    proxies: dict[str, str] = {}
-    if proxy_env.get("HTTP_PROXY"):
-        proxies["http"] = proxy_env["HTTP_PROXY"]
-    if proxy_env.get("HTTPS_PROXY"):
-        proxies["https"] = proxy_env["HTTPS_PROXY"]
-    if parsed.scheme not in proxies:
-        raise ConnectionError(f"Clash proxy endpoint for scheme {parsed.scheme!r} is required for fetch")
+    try:
+        proxy_env = profiles.clash_env(check=True)
+        proxies: dict[str, str] = {}
+        if proxy_env.get("HTTP_PROXY"):
+            proxies["http"] = proxy_env["HTTP_PROXY"]
+        if proxy_env.get("HTTPS_PROXY"):
+            proxies["https"] = proxy_env["HTTPS_PROXY"]
+        if parsed.scheme not in proxies:
+            raise ConnectionError(f"Clash proxy endpoint for scheme {parsed.scheme!r} is required for fetch")
+    except (OSError, ConnectionError) as exc:
+        if wrap_network_errors:
+            raise _translate_network_fetch_error(exc, url, proxy_stage=True) from exc
+        raise
 
     fetched_at = clock.now_iso()
-    status_code, final_url, content_type, data, redirects = _open_via_mandatory_proxy(
-        url.strip(), proxies=proxies, timeout_s=float(timeout_s), max_bytes=max_bytes,
-    )
+    try:
+        status_code, final_url, content_type, data, redirects = _open_via_mandatory_proxy(
+            url.strip(), proxies=proxies, timeout_s=float(timeout_s), max_bytes=max_bytes,
+        )
+    except (OSError, http.client.HTTPException) as exc:
+        if wrap_network_errors:
+            raise _translate_network_fetch_error(exc, url, proxy_stage=False) from exc
+        raise
     work_dir = root_dir / "work"
     work_dir.mkdir(parents=True, exist_ok=True)
     if work_dir.is_symlink():

@@ -571,6 +571,15 @@ def main(argv=None):
         return 130
     except Exception as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        cause = exc.__cause__
+        if cause is not None:
+            from . import workstation
+            cause_detail = (
+                f"{cause.code}: {cause.details.get('reason')}"
+                if hasattr(cause, "code") and isinstance(getattr(cause, "details", None), dict) and cause.details.get("reason")
+                else workstation.redact_url(str(cause))
+            )
+            print(f"Caused by {type(cause).__name__}: {cause_detail}", file=sys.stderr)
         return 1
 
 

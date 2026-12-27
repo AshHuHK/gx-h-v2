@@ -530,20 +530,21 @@ def decision_instructions(packet, *, granted_tools, tools, use_v2, pool_id, seat
         if is_blind:
             instructions += (
                 " [Workspace API v1 — Blind Isolated Seat]: You have a dedicated offline isolated workstation "
-                "(gx_exec / gx_run_step) with read-only access strictly to your blind package under objects/. "
-                "Write multi-file code freely in work/; outputs in work/out/ auto-seal."
+                "(gx_exec / gx_run_step) with read-only access strictly to your blind package under ../objects/. "
+                "gx_exec starts with cwd already inside work/ (write multi-file code freely here; outputs in out/ auto-seal)."
             )
         else:
             instructions += (
                 " [Workspace API v1 — Full Autonomous Workstation]: You have full research workstation freedom "
                 "via gx_exec (arbitrary shell, Python/Bash/R, multi-file projects, plotting, custom workflows, "
                 "`gx fetch` / `gx run` / `import gx`), gx_fetch (Clash-proxied download with auto-provenance), "
-                "and gx_run_step (submit any of the 215 site GX CPU/GPU plugins without ending this turn). "
-                "Call gx_fetch, gx_exec, and gx_run_step directly on this thread (no need to spawn a child agent). "
-                "Shared workspace layout: work/ (persistent writable), objects/<ref>/ (read-only sealed outputs "
-                "of this Run), runs/<run_id>/objects/<ref>/ (read-only same-project prior Run objects), index.jsonl. "
-                "All published artifacts (typed and untyped) are cross-plugin reusable; files written to work/out/ "
-                "auto-seal, and files passed to GX plugins are snapshotted read-only for full reproducibility. "
+                "and gx_run_step (submit any of the installed site GX CPU/GPU plugins without ending this turn). "
+                "Call gx_fetch, gx_exec, and gx_run_step directly on this thread or from direct subagents. "
+                "Shared workspace layout: gx_exec starts with cwd ALREADY inside work/ (persistent writable; files written "
+                "to out/ auto-seal), ../objects/<ref>/ (read-only sealed outputs of this Run), "
+                "../runs/<run_id>/objects/<ref>/ (read-only same-project prior Run objects), ../index.jsonl. "
+                "All published scientific artifacts (typed and untyped) are cross-plugin reusable; files passed to GX plugins "
+                "are snapshotted read-only for full reproducibility. "
                 "No manual registration or bureaucracy — focus purely on scientific rigor, reproducible code/workflows, "
                 "honest provenance, and verifiable conclusions."
             )
@@ -752,11 +753,18 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
             conn is not None and run_id is not None and _workspace_api_enabled(conn, run_id)
         ):
             from . import workspace_objects, workstation
-            blind = workspace_objects.is_blind_seat(scope=brief.get("scope"), packet=brief)
-            ws_extra.append(workstation.exec_tool_spec())
-            ws_extra.append(workstation.run_step_tool_spec())
-            if not blind:
-                ws_extra.append(workstation.fetch_tool_spec())
+            ws_names = (
+                workspace_objects.workspace_tools_for_seat(conn, run_id, scope=brief.get("scope"), packet=brief)
+                if conn is not None and run_id is not None
+                else (("gx_exec", "gx_run_step") if workspace_objects.is_blind_seat(scope=brief.get("scope"), packet=brief) else ("gx_exec", "gx_run_step", "gx_fetch"))
+            )
+            spec_by_name = {
+                workstation.EXEC_TOOL: workstation.exec_tool_spec,
+                workstation.RUN_STEP_TOOL: workstation.run_step_tool_spec,
+                workstation.FETCH_TOOL: workstation.fetch_tool_spec,
+            }
+            for name in ws_names:
+                ws_extra.append(spec_by_name[name]())
         return catalog + ([contracts.native_goal_tool_spec(research_closeout.LINK)] if harness_policy.enabled(brief) else []) + ws_extra
     catalog = [spec for spec in read_tools if spec["name"] in ("gx_read_artifact", "gx_task_context")]
     if harness_policy.enabled(brief or {}) and brief.get("scope","run") == "run":
@@ -2704,6 +2712,178 @@ def saved_result(receipt, turn, request_sha):
 
 
 @registry.native_goal_tool(research_closeout.LINK)
+def execute_workspace_tool(
+    roots,
+    parent_row,
+    tool,
+    args,
+    *,
+    thread,
+    turn,
+    call_id,
+    raw_args=None,
+    raw_p=None,
+    is_child=False,
+    child_verify=None,
+):
+    """Shared Phase 24 workstation tool executor for Roots and direct native subagents.
+
+    Runs shell execution, Clash-proxied fetch, and plugin submission strictly OUTSIDE any SQLite
+    write transaction, then commits receipts and grants newly produced refs in a short transaction.
+    For native children (`is_child=True`), receipts are stored under the registered parent thread
+    using a child-scoped key (`child:<tid>:<turn>:<call_id>`) to honor `p0_root_calls` FK while
+    preserving the real child thread as `actor` and deterministic `op_id`.
+    """
+    from . import workspace_objects, workspace_steps, workstation
+
+    if roots.conn.in_transaction:
+        raise RuntimeError("Execute workstation tools outside the GX SQLite writer")
+
+    effective_args = args if isinstance(args, dict) else {}
+    req_sha = ids.sha256_of_obj([tool, effective_args if raw_args is None else raw_args])
+    receipt_thread = parent_row["thread_id"] if is_child else thread
+    receipt_call_id = f"child:{thread}:{turn}:{call_id}" if is_child else call_id
+    receipt_turn = (
+        roots.active_turns.get(parent_row["thread_id"]) or turn
+        if is_child
+        else turn
+    )
+
+    if is_child:
+        existing = roots.conn.execute(
+            "SELECT * FROM p0_root_calls WHERE thread_id=? AND call_id=?",
+            (receipt_thread, receipt_call_id),
+        ).fetchone()
+        if existing is not None:
+            return saved_result(existing, receipt_turn, req_sha)
+
+    pkt = brief(parent_row)
+    scope = str(pkt.get("scope") or "run")
+    blind = workspace_objects.is_blind_seat(scope=scope, packet=pkt, seat=parent_row)
+    blind_refs = tuple(task_refs(roots.conn, parent_row)) if blind else ()
+    ws = roots.workstation_session(scope=scope, blind=blind, blind_refs=blind_refs, actor=thread)
+
+    if tool == workstation.EXEC_TOOL:
+        answer = ws.exec_command(
+            effective_args.get("command", ""),
+            cwd=effective_args.get("cwd"),
+            timeout_s=effective_args.get("timeout_s", 300),
+            seal_outputs=effective_args.get("seal_outputs") or (),
+            input_refs=effective_args.get("input_refs") or (),
+        )
+    elif tool == workstation.FETCH_TOOL:
+        answer = workstation.fetch_url(
+            roots.conn,
+            roots.run_id,
+            effective_args.get("url", ""),
+            root_dir=ws.root_dir,
+            actor=thread,
+            output=effective_args.get("output"),
+            blind=blind,
+            blind_refs=blind_refs,
+            wrap_network_errors=True,
+        )
+        ws._apply_projection_acl()
+    else:
+        raw_op_id = effective_args.get("op_id")
+        det_op_id = (
+            raw_op_id.strip()
+            if isinstance(raw_op_id, str) and raw_op_id.strip()
+            else "wsop_" + ids.sha256_of_obj([thread, turn, call_id])[:16]
+        )
+        answer = workspace_steps.submit_step(
+            roots.conn,
+            roots.run_id,
+            capability=effective_args.get("capability", ""),
+            inputs=effective_args.get("inputs"),
+            parameters=effective_args.get("parameters"),
+            op_id=det_op_id,
+            question=effective_args.get("question"),
+            actor=thread,
+            scope=scope,
+            root_dir=ws.root_dir,
+            blind=blind,
+            blind_refs=blind_refs,
+            wait=bool(effective_args.get("wait", False)),
+            timeout_s=float(effective_args.get("timeout_s", 3600.0)),
+        )
+        ws._apply_projection_acl()
+
+    new_refs = []
+    if isinstance(answer, dict):
+        if isinstance(answer.get("artifact_ref"), str):
+            new_refs.append(answer["artifact_ref"])
+        for nr in answer.get("rpc_artifact_refs") or ():
+            if isinstance(nr, str):
+                new_refs.append(nr)
+        for item in answer.get("sealed_outputs") or ():
+            if isinstance(item, dict) and isinstance(item.get("artifact_ref"), str):
+                new_refs.append(item["artifact_ref"])
+        for item in (answer.get("outputs") or {}).values() if isinstance(answer.get("outputs"), dict) else ():
+            if isinstance(item, dict) and isinstance(item.get("artifact_ref"), str):
+                new_refs.append(item["artifact_ref"])
+    uniq_new_refs = list(dict.fromkeys(new_refs))
+
+    redacted_args = dict(effective_args)
+    if tool == workstation.EXEC_TOOL:
+        redacted_args = {
+            "command_sha256": hashlib.sha256(str(effective_args.get("command", "")).encode("utf-8")).hexdigest(),
+            **({"cwd": effective_args["cwd"]} if isinstance(effective_args.get("cwd"), str) else {}),
+        }
+    elif tool == workstation.FETCH_TOOL:
+        redacted_args = {
+            "url": workstation.redact_url(str(effective_args.get("url", ""))),
+            **({"output": effective_args["output"]} if isinstance(effective_args.get("output"), str) else {}),
+        }
+    if is_child:
+        redacted_args = {**redacted_args, "_child_thread_id": thread, "_child_turn_id": turn, "_child_call_id": call_id}
+
+    redacted_p = dict(raw_p) if raw_p is not None else {
+        "threadId": receipt_thread,
+        "turnId": receipt_turn,
+        "callId": receipt_call_id,
+        "tool": tool,
+    }
+    redacted_p["threadId"] = receipt_thread
+    redacted_p["turnId"] = receipt_turn
+    redacted_p["callId"] = receipt_call_id
+    redacted_p["arguments"] = redacted_args
+
+    with store.transaction(roots.conn, transaction_owner="NativeRoot", operation="workspace_tool_receipt", run_id=roots.run_id):
+        if child_verify is not None:
+            _, parent_row = child_verify()
+            receipt_thread = parent_row["thread_id"]
+            redacted_p["threadId"] = receipt_thread
+        existing = roots.conn.execute(
+            "SELECT * FROM p0_root_calls WHERE thread_id=? AND call_id=?",
+            (receipt_thread, receipt_call_id),
+        ).fetchone()
+        if existing:
+            return saved_result(existing, receipt_turn, req_sha) if is_child else _replay_saved(roots, tool, existing, turn, req_sha)
+        if uniq_new_refs:
+            roots._allow_refs(parent_row["root_key"], uniq_new_refs)
+            trow = roots.conn.execute(
+                "SELECT visible_refs_json FROM v6_decision_tasks WHERE task_id=? AND run_id=?",
+                (parent_row["task_id"], roots.run_id),
+            ).fetchone()
+            if trow is not None:
+                cur_vis = json.loads(trow["visible_refs_json"] or "[]")
+                seen_vis = set(cur_vis)
+                added = [r for r in uniq_new_refs if r not in seen_vis]
+                if added:
+                    cur_vis.extend(added)
+                    roots.conn.execute(
+                        "UPDATE v6_decision_tasks SET visible_refs_json=? WHERE task_id=? AND run_id=?",
+                        (ids.canonical_json(cur_vis), parent_row["task_id"], roots.run_id),
+                    )
+        record_call(roots.conn, redacted_p)
+        roots.conn.execute(
+            "INSERT INTO p0_root_calls VALUES(?,?,?,?,?)",
+            (receipt_thread, receipt_call_id, receipt_turn, req_sha, ids.canonical_json(answer)),
+        )
+    return answer
+
+
 @registry.native_goal_tool(v6_recipes.WATCH)
 @registry.native_goal_tool(v6_recipes.SAVE)
 @registry.native_goal_tool(v6_recipes.INSTANTIATE)
@@ -3025,110 +3205,17 @@ def _call(roots, p, original=None):
         from . import python_transform
         prepared = python_transform.prepare(roots.conn, **identity, args=args)
     elif tool in ("gx_exec", "gx_fetch", "gx_run_step"):
-        from . import workspace_objects, workspace_steps, workstation
-        pkt = brief(row)
-        scope = str(pkt.get("scope") or "run")
-        blind = workspace_objects.is_blind_seat(scope=scope, packet=pkt)
-        blind_refs = tuple(task_refs(roots.conn, row)) if blind else ()
-        ws = roots.workstation_session(scope=scope, blind=blind, blind_refs=blind_refs, actor=thread)
-        if tool == workstation.EXEC_TOOL:
-            answer = ws.exec_command(
-                args.get("command", ""),
-                cwd=args.get("cwd"),
-                timeout_s=args.get("timeout_s", 300),
-                seal_outputs=args.get("seal_outputs") or (),
-                input_refs=args.get("input_refs") or (),
-            )
-        elif tool == workstation.FETCH_TOOL:
-            answer = workstation.fetch_url(
-                roots.conn,
-                roots.run_id,
-                args.get("url", ""),
-                root_dir=ws.root_dir,
-                actor=thread,
-                output=args.get("output"),
-                blind=blind,
-                blind_refs=blind_refs,
-            )
-            ws._apply_projection_acl()
-        else:
-            raw_op_id = args.get("op_id")
-            det_op_id = (
-                raw_op_id.strip()
-                if isinstance(raw_op_id, str) and raw_op_id.strip()
-                else "wsop_" + ids.sha256_of_obj([thread, turn, call_id])[:16]
-            )
-            answer = workspace_steps.submit_step(
-                roots.conn,
-                roots.run_id,
-                capability=args.get("capability", ""),
-                inputs=args.get("inputs"),
-                parameters=args.get("parameters"),
-                op_id=det_op_id,
-                question=args.get("question"),
-                actor=thread,
-                scope=scope,
-                root_dir=ws.root_dir,
-                blind=blind,
-                blind_refs=blind_refs,
-                wait=bool(args.get("wait", False)),
-                timeout_s=float(args.get("timeout_s", 3600.0)),
-            )
-            ws._apply_projection_acl()
-        # Grant newly created/sealed artifact refs to this Root AND its task visible_refs_json
-        # immediately so same-turn gx_stage_claim / gx_decide / gx_read_artifact work seamlessly!
-        new_refs = []
-        if isinstance(answer, dict):
-            if isinstance(answer.get("artifact_ref"), str):
-                new_refs.append(answer["artifact_ref"])
-            for nr in answer.get("rpc_artifact_refs") or ():
-                if isinstance(nr, str):
-                    new_refs.append(nr)
-            for item in answer.get("sealed_outputs") or ():
-                if isinstance(item, dict) and isinstance(item.get("artifact_ref"), str):
-                    new_refs.append(item["artifact_ref"])
-            for item in (answer.get("outputs") or {}).values() if isinstance(answer.get("outputs"), dict) else ():
-                if isinstance(item, dict) and isinstance(item.get("artifact_ref"), str):
-                    new_refs.append(item["artifact_ref"])
-        uniq_new_refs = list(dict.fromkeys(new_refs))
-        redacted_p = dict(p)
-        if tool == workstation.EXEC_TOOL:
-            redacted_p["arguments"] = {
-                "command_sha256": hashlib.sha256(str(args.get("command", "")).encode("utf-8")).hexdigest(),
-                **({"cwd": args["cwd"]} if isinstance(args.get("cwd"), str) else {}),
-            }
-        elif tool == workstation.FETCH_TOOL:
-            redacted_p["arguments"] = {
-                "url": workstation.redact_url(str(args.get("url", ""))),
-                **({"output": args["output"]} if isinstance(args.get("output"), str) else {}),
-            }
-        with store.transaction(roots.conn, transaction_owner="NativeRoot", operation="workspace_tool_receipt", run_id=roots.run_id):
-            existing = roots.conn.execute("SELECT * FROM p0_root_calls WHERE thread_id=? AND call_id=?",
-                                          (thread, call_id)).fetchone()
-            if existing:
-                return _replay_saved(roots, tool, existing, turn, request_sha)
-            if uniq_new_refs:
-                roots._allow_refs(row["root_key"], uniq_new_refs)
-                trow = roots.conn.execute(
-                    "SELECT visible_refs_json FROM v6_decision_tasks WHERE task_id=? AND run_id=?",
-                    (row["task_id"], roots.run_id),
-                ).fetchone()
-                if trow is not None:
-                    cur_vis = json.loads(trow["visible_refs_json"] or "[]")
-                    seen_vis = set(cur_vis)
-                    added = [r for r in uniq_new_refs if r not in seen_vis]
-                    if added:
-                        cur_vis.extend(added)
-                        roots.conn.execute(
-                            "UPDATE v6_decision_tasks SET visible_refs_json=? WHERE task_id=? AND run_id=?",
-                            (ids.canonical_json(cur_vis), row["task_id"], roots.run_id),
-                        )
-            record_call(roots.conn, redacted_p)
-            roots.conn.execute(
-                "INSERT INTO p0_root_calls VALUES(?,?,?,?,?)",
-                (thread, call_id, turn, request_sha, ids.canonical_json(answer)),
-            )
-        return answer
+        return execute_workspace_tool(
+            roots,
+            row,
+            tool,
+            args,
+            thread=thread,
+            turn=turn,
+            call_id=call_id,
+            raw_args=raw_args,
+            raw_p=p,
+        )
     elif tool == STAGE:
         task = roots.conn.execute("SELECT context_ref FROM v6_decision_tasks WHERE task_id=?", (row["task_id"],)).fetchone()
         answer = v6_claims.stage(roots.conn, **identity, context_ref=task[0], payload=args,

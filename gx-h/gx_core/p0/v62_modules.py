@@ -340,6 +340,8 @@ def _brief(conn, row, nodes, proofs, *, observation_review=None):
         "goal_version",
     )
     module = {k: row[k] for k in fields}
+    if "open_key" in row.keys() and row["open_key"]:
+        module["open_key"] = row["open_key"]
     for field in ("researcher", "route_intent", "communication", "deliverable_stage"):
         if field in grant:
             module[field] = grant[field]
@@ -453,8 +455,22 @@ def _brief(conn, row, nodes, proofs, *, observation_review=None):
     brief_materials = attach_authorized_object_types(
         conn, row["run_id"], [{k: v for k, v in item.items() if k != "publication"} for item in raw_materials],
     )
+    from . import workspace_objects
+    wapi = workspace_objects.workspace_api_version(conn, row["run_id"])
+    effective_allowed_tools = list(grant["tools"])
+    if wapi >= 1:
+        ws_tools = workspace_objects.workspace_tools_for_seat(
+            conn,
+            row["run_id"],
+            scope=row["scope"],
+            packet={"module_id": row["module_id"], "module": module},
+        )
+        for wt in ws_tools:
+            if wt not in effective_allowed_tools:
+                effective_allowed_tools.append(wt)
     brief_dict = {
         **({"harness_policy": marker} if modern else {}),
+        **({"workspace_api": wapi} if wapi >= 1 else {}),
         **({"read_view_version": read_view_ver} if read_view_ver else {}),
         "snapshot_head_seq": module_head,
         **({"subscribed_topics": subscriptions} if subscriptions else {}),
@@ -481,7 +497,7 @@ def _brief(conn, row, nodes, proofs, *, observation_review=None):
         "intent": live_intent,
         "module_instructions": snapshot["instructions"],
         "expected_delivery": row["expected_delivery"],
-        "allowed_tools": grant["tools"],
+        "allowed_tools": effective_allowed_tools,
         "allowed_method_ids": methods,
         "materials": brief_materials,
         **({"catalog_access": grant["catalog_access"]} if "catalog_access" in grant else {}),
@@ -1795,6 +1811,19 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         raise ScopeDenied("The delegated module requests a tool outside its declaration")
     if "gx_submit_module_report" not in tools:
         raise SchemaInvalid("A delegated research worker requires its report submission route")
+    from . import workspace_objects
+    if workspace_objects.workspace_api_version(conn, run_id) >= 1:
+        ws_mod_pkt = {
+            "module_id": payload.get("module_id"),
+            "module": {
+                "communication": payload.get("communication") or ("isolated" if is_l2 and parent_grant.get("communication") == "isolated" else "shared"),
+                "open_key": payload.get("operation_key"),
+            },
+        }
+        ws_seat = {"seat_category": payload.get("seat_category")} if payload.get("seat_category") else None
+        for wt in workspace_objects.workspace_tools_for_seat(conn, run_id, packet=ws_mod_pkt, seat=ws_seat):
+            if wt not in tools:
+                tools.append(wt)
     frozen = json.loads(task["snapshot_json"])
     if set(caps) - set(decl["capabilities"]):
         raise ScopeDenied(

@@ -1115,8 +1115,10 @@ def admission_structure_valid(admission, *, completion=None):
                 if not isinstance(d["metric_specs"], dict):
                     return False
                 if (is_adm_v2 or is_comp_v2) and d["metric_specs"]:
-                    from . import v621_metrics
-                    if v621_metrics.definition_errors(d["metric_specs"]):
+                    if not all(
+                        isinstance(spec, dict) and isinstance(spec.get("reader"), str) and bool(spec["reader"])
+                        for spec in d["metric_specs"].values()
+                    ):
                         return False
     else:
         if is_adm_v2 or is_comp_v2:
@@ -1135,7 +1137,10 @@ def admission_structure_valid(admission, *, completion=None):
                 return False
         if "metric_scopes" in sc and sc["metric_scopes"] is not None:
             ms = sc["metric_scopes"]
-            if not isinstance(ms, dict) or not all(isinstance(v, dict) for v in ms.values()):
+            if not isinstance(ms, dict) or not all(
+                isinstance(v, dict) and all(isinstance(p, str) and p.startswith("/") for p in v.values())
+                for v in ms.values()
+            ):
                 return False
 
     # 2. `inputs`: explicit null/non-list is always invalid; key & full string pins required on versioned/declared manifests.

@@ -2382,6 +2382,7 @@ PYEOF
                     "rehashed_missing_adm_parameters": lambda a, co: a.pop("parameters", None),
                     "rehashed_list_metric_scopes": lambda a, co: a["science_contract"].update(metric_scopes=[]),
                     "rehashed_null_metric_scopes_entry": lambda a, co: a["science_contract"].update(metric_scopes={"mean.json": None}),
+                    "rehashed_nested_metric_scopes": lambda a, co: a["science_contract"].update(metric_scopes={"mean.json": {"left": ["/left"]}}),
                     "rehashed_rebind_to_job_b": lambda a, co: co["outputs"][0].update(
                         artifact_ref=pub_b["artifact_ref"], sha256=pub_b["sha256"], runner_sha256=pub_b["sha256"]
                     ),
@@ -3621,6 +3622,236 @@ PYEOF
                                     research_report.decision_readings(c, run, d_row, fake_adopted)
                         finally:
                             c.close()
+
+    def test_12_r16_signed_report_per_reading_and_per_finding_retraction_isolation(self):
+        """R16 Over-Defense Rollback & Exact Dependency Attribution:
+        1. Two-material (`2RE9`, `2O0O`), 6-reading (`coverage` x 3 masks each) real signed module report:
+           - Normal retraction of Material A (`2RE9`): Material B's 3 independent readings MUST stay ELIGIBLE
+             and remain in `formal_readings`; Material A's 3 readings MUST move to `withheld_readings` with
+             `status='UNASSESSED', reason_code='SOURCE_RETRACTED'`; `cold_read_report` & `verify_export` PASS.
+           - Multi-finding qualitative endorsement: finding citing A -> `INELIGIBLE / SOURCE_RETRACTED`;
+             finding citing B -> `ELIGIBLE`.
+           - One missing producer manifest (before retraction): 5 valid readings survive in `formal_readings`,
+             only the 1 damaged reading moves to `withheld_readings` (`UNASSESSED / CLAIM_DEPENDENCIES_UNPROVEN`).
+           - Direct raw parent A attached alongside job outputs: Material B's 3 readings STILL survive!
+        2. Sole-source signed module report (`EndpointClose.measured`):
+           - Normal retraction of its sole input material MUST retract both `ENDORSE_QUALITATIVE` and
+             `source_endorsement(..., report_ref)['current'] == 'RETRACTED'` (never `ELIGIBLE` / `NOT_RETRACTED`)."""
+        import time
+        from acceptance.v621.test_verified_metrics import METHOD as _M12, SOURCE_METADATA as _SM12
+        from acceptance.v622 import test_reports as report_fixture
+        from acceptance.v622.test_close import CloseStudy, close_decision
+        from acceptance.v623.test_close_metrics import EndpointClose
+        from acceptance.v62a.interleavings_fixture import draft as _draft12
+        from gx_core.p0 import report_view, research_report, v6_jobs, v6_native, v62_sources, v621_policy
+
+        # --- Part 1: Two-material, 6-reading signed report (Retract A, Preserve B3; Missing 1 manifest, Preserve 5) ---
+        ep_helper = EndpointClose()
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = {
+            "research_effort": "deep", "research_modules": ["data_inventory@2"],
+            "plugins": ["org.gx.protein@0.3.0"], "capabilities": [_M12],
+            "initial_job_limit": 6, "module_policy": {"report_bytes": 512, "brief_bytes": 4096},
+        }
+        s = self.enterContext(CloseStudy(directory / "run", spec_updates=config))
+        mat_a, mat_b = s.materials[:2]
+        for ref, accession in zip((mat_a, mat_b), ("2RE9", "2O0O"), strict=True):
+            acquisition = json.loads(_SM12.with_name(accession + ".json").read_bytes())
+            v6_goal.record_observation(s.conn, s.run_id, ref, source="archive-" + accession, acquisition=acquisition)
+        grant = s.open_args(
+            "multi", inputs=[mat_a, mat_b], caps=[_M12],
+            limits={"job_submissions": 6, "cpu_seconds": 220, "api_calls": 8, "worker_tasks": 8, "tokens": 8000},
+        )
+        module = s.call(s.lead, "gx_open_module", {**grant, "module_version": "2"}, "commission")
+        actor = s.bind(module["task_id"])
+        s.call(s.lead, v6_native.DECIDE, {"decision": _draft12()}, "wait")
+        ops = [
+            s.node(actor, f"input-{i}-{mask}", input_ref=ref, capability=_M12, parameters={"mask": mask})
+            for i, ref in enumerate((mat_a, mat_b)) for mask in ("common_ca", "common_backbone", "ordered_backbone")
+        ]
+        s.call(actor, v6_native.DECIDE, {"decision": _draft12(*ops, watches=[{"event": "job_settled", "subject_ref": op["node"]} for op in ops])}, "measure")
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            v6_jobs.advance(s.conn, s.run_id)
+            nodes = s.rows("SELECT node_id,job_id,result_ref,status FROM v6_nodes ORDER BY node_id")
+            if all(n["status"] in v6_jobs.NODE_TERMINAL for n in nodes):
+                break
+            time.sleep(0.03)
+        self.assertEqual([n["status"] for n in nodes], ["SUCCEEDED"] * 6, nodes)
+        s.advance()
+        actor = s.next_actor(module["scope"])
+        assets = ArtifactService(s.conn)
+        out_by_mat = {mat_a: [], mat_b: []}
+        for n in nodes:
+            adm = json.loads(s.conn.execute("SELECT admission_json FROM p0_execution_manifests WHERE job_id=?", (n["job_id"],)).fetchone()[0])
+            in_refs = {p["artifact_ref"] for p in adm.get("inputs", ())}
+            if mat_a in in_refs:
+                out_by_mat[mat_a].append(n["result_ref"])
+            elif mat_b in in_refs:
+                out_by_mat[mat_b].append(n["result_ref"])
+        self.assertEqual((len(out_by_mat[mat_a]), len(out_by_mat[mat_b])), (3, 3))
+        out_a_set = set(out_by_mat[mat_a])
+        out_b_set = set(out_by_mat[mat_b])
+
+        all_outs = out_by_mat[mat_a] + out_by_mat[mat_b]
+        for i, ref in enumerate(all_outs):
+            ep_helper.read_page(s, actor, ref, 0, f"worker-page-{i}")
+        submitted_2f = s.report(
+            actor,
+            out_by_mat[mat_a][0],
+            key="two-findings-six-readings",
+            findings=[
+                {"text": "Material A backbone coverage summary.", "source_refs": [out_by_mat[mat_a][0]]},
+                {"text": "Material B backbone coverage summary.", "source_refs": [out_by_mat[mat_b][0]]},
+            ],
+            artifact_refs=all_outs,
+            metric_refs=[{"artifact_ref": r, "metric_id": "coverage"} for r in all_outs],
+        )
+        lead_actor, _, _ = report_fixture.ReportEvidence.delivered_report(self, s, submitted_2f)
+        rep2_ref = submitted_2f["report_ref"]
+        rep2_doc = assets.read_json(rep2_ref)
+        self.assertEqual(len(rep2_doc["verified_metrics"]), 6)
+
+        # Lead receives all 6 endpoints via the signed report and closes the run citing all 6
+        p0 = ep_helper.read_page(s, lead_actor, rep2_ref, 0, "lead-rep2-p0")
+        p1 = ep_helper.read_page(s, lead_actor, rep2_ref, p0["next_endpoint_offset"], "lead-rep2-p1")
+        cited_keys = [f"{rep2_ref}#{r['key']}" for r in (*p0["endpoint_rows"], *p1["endpoint_rows"])]
+        self.assertEqual(len(cited_keys), 6)
+        dec = close_decision([rep2_ref])
+        dec["metric_refs"] = cited_keys
+        dec.update(rationale="Retain all six coverage readings across two materials.")
+        s.call(lead_actor, v6_native.DECIDE, {"decision": dec}, "close-six")
+        s.advance()
+        def _export_copy(conn_obj, tag: str) -> dict:
+            exp_dir = directory / f"exp_{tag}"
+            exp_dir.mkdir(parents=True, exist_ok=True)
+            if not (exp_dir / "artifacts").exists():
+                (exp_dir / "artifacts").symlink_to(s.state / "artifacts")
+            return research_report.export(conn_obj, s.run_id, exp_dir, {})
+
+        base_paths = _export_copy(s.conn, "base_6")
+        base_res = json.loads(Path(base_paths["result"]).read_bytes())
+        self.assertEqual(len(base_res["formal_readings"]), 6)
+        bv, _ = report_view.cold_read_report(Path(base_paths["result"]))
+        report_view.verify_export(bv, Path(base_paths["result"]), Path(base_paths["report"]))
+
+        # Sub-case 1A: Missing manifest on ONE of Material A's 3 jobs -> 5 valid readings survive, 1 withheld!
+        c_miss = store.open_store(s.state / "gx_miss_1.db")
+        try:
+            s.conn.backup(c_miss)
+            job_a0 = next(n["job_id"] for n in nodes if n["result_ref"] == out_by_mat[mat_a][0])
+            c_miss.execute("DELETE FROM p0_execution_manifests WHERE job_id=?", (job_a0,))
+            c_miss.commit()
+            miss_paths = _export_copy(c_miss, "miss_1")
+            miss_res = json.loads(Path(miss_paths["result"]).read_bytes())
+            self.assertEqual(len(miss_res["formal_readings"]), 5)
+            miss_wh = miss_res["final_decision"].get("withheld_readings", [])
+            self.assertEqual(len(miss_wh), 1)
+            self.assertEqual((miss_wh[0]["status"], miss_wh[0]["reason_code"]), ("UNASSESSED", "CLAIM_DEPENDENCIES_UNPROVEN"))
+            mv, _ = report_view.cold_read_report(Path(miss_paths["result"]))
+            report_view.verify_export(mv, Path(miss_paths["result"]), Path(miss_paths["report"]))
+        finally:
+            c_miss.close()
+
+        # Sub-case 1B: Normal retraction of Material A (`2RE9`) -> A's 3 readings withheld, B's 3 readings preserved!
+        raw_a = assets.read_bytes(mat_a)
+        sid_a = v62_sources.persist_index(
+            s.conn, s.run_id, mat_a, assets.describe(mat_a)["sha256"], "mat_a.cif",
+            "text", len(raw_a), {}, v62_sources.document_index(raw_a, "text"),
+        )
+        with store.transaction(s.conn):
+            store.transition(s.conn, machine="source", subject_id=sid_a, to_state="RETRACTED", actor="auditor")
+
+        ret_paths = _export_copy(s.conn, "ret_a")
+        ret_res = json.loads(Path(ret_paths["result"]).read_bytes())
+        ret_formal = ret_res["formal_readings"]
+        ret_wh = ret_res["final_decision"].get("withheld_readings", [])
+        self.assertEqual(len(ret_formal), 3, ret_formal)
+        self.assertEqual(len(ret_wh), 3, ret_wh)
+        by_mref = {m["metric_ref"]: m["artifact_ref"] for m in rep2_doc["verified_metrics"]}
+        self.assertEqual({by_mref[r["metric_ref"]] for r in ret_formal}, out_b_set)
+        self.assertEqual({by_mref[w["metric_ref"]] for w in ret_wh}, out_a_set)
+        self.assertTrue(all((w["status"], w["reason_code"]) == ("UNASSESSED", "SOURCE_RETRACTED") for w in ret_wh))
+        rv, _ = report_view.cold_read_report(Path(ret_paths["result"]))
+        report_view.verify_export(rv, Path(ret_paths["result"]), Path(ret_paths["report"]))
+
+        # Qualitative per-finding isolation: whole report & Finding A -> INELIGIBLE/SOURCE_RETRACTED; Finding B -> ELIGIBLE!
+        eq_ret = v62_sources.EvidenceQuery.current(s.conn, s.run_id, "LEAD")
+        q_whole = eq_ret.assess(rep2_ref, "ENDORSE_QUALITATIVE")
+        self.assertEqual((q_whole.status, q_whole.reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"))
+        q_fa = eq_ret.assess(rep2_ref, "ENDORSE_QUALITATIVE", finding_refs=[out_by_mat[mat_a][0]])
+        self.assertEqual((q_fa.status, q_fa.reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"))
+        q_fb = eq_ret.assess(rep2_ref, "ENDORSE_QUALITATIVE", finding_refs=[out_by_mat[mat_b][0]])
+        self.assertEqual(q_fb.status, "ELIGIBLE", q_fb)
+        # Per-row custody with explicit original_measurement_ref keeps B ELIGIBLE & retracts A!
+        self.assertEqual(
+            eq_ret.assess_scientific_row_custody(rep2_ref, {"original_measurement_ref": out_by_mat[mat_b][0], "metric_id": "coverage"}).status,
+            "ELIGIBLE",
+        )
+        self.assertEqual(
+            eq_ret.assess_scientific_row_custody(rep2_ref, {"original_measurement_ref": out_by_mat[mat_a][0], "metric_id": "coverage"}).status,
+            "INELIGIBLE",
+        )
+
+        # Sub-case 1C: Even if raw retracted Material A is directly listed in report_ref's parents, B's 3 readings survive!
+        c_dir = store.open_store(s.state / "gx_direct_raw_a.db")
+        try:
+            s.conn.backup(c_dir)
+            ev_row = c_dir.execute(
+                "SELECT event_id, payload_json FROM events WHERE run_id=? AND subject_id=? AND kind='artifact.published' LIMIT 1",
+                (s.run_id, rep2_ref),
+            ).fetchone()
+            ev_pay = json.loads(ev_row["payload_json"])
+            if mat_a not in ev_pay["evidence_origin"]["parents"]:
+                ev_pay["evidence_origin"]["parents"].append(mat_a)
+            c_dir.execute("UPDATE events SET payload_json=? WHERE event_id=?", (json.dumps(ev_pay), ev_row["event_id"]))
+            c_dir.commit()
+            dir_paths = _export_copy(c_dir, "direct_raw_a")
+            dir_res = json.loads(Path(dir_paths["result"]).read_bytes())
+            self.assertEqual(len(dir_res["formal_readings"]), 3)
+            self.assertEqual({by_mref[r["metric_ref"]] for r in dir_res["formal_readings"]}, out_b_set)
+            self.assertEqual(len(dir_res["final_decision"].get("withheld_readings", [])), 3)
+            dv, _ = report_view.cold_read_report(Path(dir_paths["result"]))
+            report_view.verify_export(dv, Path(dir_paths["result"]), Path(dir_paths["report"]))
+        finally:
+            c_dir.close()
+
+        # --- Part 2: Sole-source signed report (`EndpointClose.measured`) -> normal retraction retracts conclusion! ---
+        with tempfile.TemporaryDirectory() as solo_td:
+            solo_dir = Path(solo_td)
+            with patch("acceptance.v622.test_reports.Scenario", CloseStudy):
+                s_solo, assets_solo, _, _, out_solo, worker_solo = report_fixture.ReportEvidence.measured_output(
+                    self, solo_dir, module_policy={"report_bytes": 512, "brief_bytes": 4096},
+                )
+            solo_mat = s_solo.materials[0]
+            solo_sub = s_solo.report(
+                worker_solo,
+                out_solo,
+                key="solo-conclusion",
+                findings=[{"text": "Deposited backbone coverage measured.", "source_refs": [out_solo]}],
+                metric_refs=[{"artifact_ref": out_solo, "metric_id": "coverage"}],
+            )
+            lead_solo, _, _ = report_fixture.ReportEvidence.delivered_report(self, s_solo, solo_sub)
+            solo_rep = solo_sub["report_ref"]
+            # Before retraction: report conclusion is ELIGIBLE / NOT_RETRACTED
+            eq_pre = v62_sources.EvidenceQuery.current(s_solo.conn, s_solo.run_id, "LEAD")
+            self.assertEqual(eq_pre.assess(solo_rep, "ENDORSE_QUALITATIVE").status, "ELIGIBLE")
+            close_seq = v62_sources.head_seq(s_solo.conn)
+            # Retract sole input material -> report conclusion MUST flip to INELIGIBLE / SOURCE_RETRACTED!
+            raw_solo = assets_solo.read_bytes(solo_mat)
+            sid_solo = v62_sources.persist_index(
+                s_solo.conn, s_solo.run_id, solo_mat, assets_solo.describe(solo_mat)["sha256"], "solo.cif",
+                "text", len(raw_solo), {}, v62_sources.document_index(raw_solo, "text"),
+            )
+            with store.transaction(s_solo.conn):
+                store.transition(s_solo.conn, machine="source", subject_id=sid_solo, to_state="RETRACTED", actor="auditor")
+            eq_post = v62_sources.EvidenceQuery.current(s_solo.conn, s_solo.run_id, "LEAD")
+            q_solo = eq_post.assess(solo_rep, "ENDORSE_QUALITATIVE")
+            self.assertEqual((q_solo.status, q_solo.reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"))
+            q_solo_f = eq_post.assess(solo_rep, "ENDORSE_QUALITATIVE", finding_refs=[out_solo])
+            self.assertEqual((q_solo_f.status, q_solo_f.reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"))
+            end_solo = v62_sources.source_endorsement(s_solo.conn, s_solo.run_id, close_seq, solo_rep)
+            self.assertEqual(end_solo["current"], "RETRACTED")
 
 
 if __name__ == "__main__":

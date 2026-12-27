@@ -1114,7 +1114,8 @@ class EvidenceQuery:
             endpoint_outcomes.extend(o.provenance_basis.get("endpoint_outcomes", ()))
         basis = {
             **source.provenance_basis,
-            **({"inputs": merged_inputs} if merged_inputs else {}),
+            "claims": decisive.provenance_basis.get("claims", {}),
+            "inputs": merged_inputs,
             **({"ambiguous_endpoints": ambiguous_eps} if ambiguous_eps else {}),
             **({"endpoint_outcomes": endpoint_outcomes} if endpoint_outcomes else {}),
             **({"first_gap": decisive.provenance_basis["first_gap"]} if decisive.provenance_basis.get("first_gap") else {}),
@@ -1606,7 +1607,7 @@ class EvidenceQuery:
         """
         lineage = result.provenance_basis.get("lineage", ())
         eval_nodes = [n for n in lineage if n.get("kind") == "DERIVED_NEW_EVALUATION"]
-        if not eval_nodes or any(n.get("source_role") == "signed_report" for n in lineage):
+        if not eval_nodes:
             return result
         for enode in eval_nodes:
             pm = self._producer_manifest(enode["artifact_ref"])
@@ -1718,6 +1719,21 @@ class EvidenceQuery:
         if not any(n.get("kind") == "DERIVED_NEW_EVALUATION" for n in lineage):
             return result
         if isinstance(row, dict):
+            # When a row identifies its exact producer (e.g., original_measurement_ref inside a signed report or transfer),
+            # evaluate ONLY that producer instead of aggregating across unrelated sibling jobs.
+            orig_ref = row.get("original_measurement_ref") or row.get("source_artifact_ref")
+            if isinstance(orig_ref, str) and orig_ref and orig_ref != artifact_ref:
+                orig_node = next(
+                    (n for n in lineage if n.get("artifact_ref") == orig_ref and n.get("kind") == "DERIVED_NEW_EVALUATION"),
+                    None,
+                )
+                if orig_node is not None:
+                    orig_src = self._source(orig_ref, scope=orig_node.get("scope_id"))
+                    if orig_src.status != "ELIGIBLE":
+                        return orig_src
+                    return self._measurement_row_support(
+                        orig_ref, orig_src, row, allow_unexecuted_stub=allow_unexecuted_stub,
+                    )
             metric_name = row.get("metric_id") or row.get("dimension")
             if isinstance(metric_name, str) and metric_name:
                 # Only use endpoint-specific check when this output actually binds that metric/endpoint!
@@ -1747,8 +1763,32 @@ class EvidenceQuery:
         lineage = result.provenance_basis.get("lineage", ())
         if not any(n.get("kind") == "DERIVED_NEW_EVALUATION" for n in lineage):
             return result
-        if any(n.get("source_role") == "signed_report" for n in lineage):
-            return result
+        if lineage and lineage[0].get("source_role") == "signed_report":
+            # Evaluate ONLY the producer nodes present in this already-narrowed finding/report lineage
+            # (never re-expanding the full report and never exempting retracted sole-source conclusions).
+            eval_nodes = [n for n in lineage if n.get("kind") == "DERIVED_NEW_EVALUATION"]
+            if not eval_nodes:
+                return result
+            outcomes = []
+            for enode in eval_nodes:
+                eref = enode["artifact_ref"]
+                escope = enode.get("scope_id")
+                esrc = self._source(eref, scope=escope)
+                outcomes.append(esrc if esrc.status != "ELIGIBLE" else self._whole_artifact_endorsement_support(eref, esrc))
+            decisive = min(outcomes, key=self._outcome_rank)
+            if decisive.status == "ELIGIBLE":
+                return result
+            merged_inputs = [p for o in outcomes for p in o.provenance_basis.get("inputs", ())]
+            return Assessment(
+                decisive.status,
+                decisive.reason_code,
+                {
+                    **result.provenance_basis,
+                    **({"inputs": merged_inputs} if merged_inputs else {}),
+                    **({"first_gap": decisive.provenance_basis["first_gap"]} if decisive.provenance_basis.get("first_gap") else {}),
+                    "delegated_producers": [n["artifact_ref"] for n in eval_nodes],
+                },
+            )
         sup = self._untyped_input_support(artifact_ref, frozenset())
         if sup.status == "ELIGIBLE":
             return result
@@ -1807,7 +1847,20 @@ class EvidenceQuery:
                         Assessment(result.status, result.reason_code, basis))
             if purpose not in ("ENDORSE_QUALITATIVE", "REPORT_FORMAL_METRIC"):
                 raise ValueError(f"Unknown evidence purpose {purpose!r}")
-            if result.status != "ELIGIBLE":
+            # For a specific delivered reading inside a signed report, follow ONLY that reading's
+            # verified producer artifact instead of letting an unrelated retracted material in the
+            # same report invalidate independent readings (preserves report own retraction/scope/delivery).
+            report_node = basis["lineage"][0] if basis["lineage"] else None
+            signed_metric = (
+                purpose == "REPORT_FORMAL_METRIC"
+                and isinstance(measurement, dict)
+                and bool(measurement.get("metric_ref"))
+                and isinstance(report_node, dict)
+                and report_node.get("source_role") == "signed_report"
+                and report_node.get("scope_id") == self.scope_id
+                and not report_node.get("source_state")
+            )
+            if result.status != "ELIGIBLE" and not signed_metric:
                 return Assessment(result.status, result.reason_code, basis)
             if self.rule_version != v621_policy.pinned(self.conn, self.scope_id):
                 return Assessment("UNKNOWN", "RULE_VERSION_MISMATCH", basis)
@@ -1859,29 +1912,85 @@ class EvidenceQuery:
                             "CLAIM_DEPENDENCIES_UNPROVEN",
                             {**basis, "claims": {}, "inputs": [], "missing_roles": ["unsealed_producer_manifest"]},
                         )
-                    if actual.get("measurement_spec_sha256") and actual.get("artifact_ref") == artifact_ref:
-                        pin = {"artifact_ref": artifact_ref, "sha256": actual["sha256"]}
-                        if failed := self._original_integrity(pin, basis["lineage"][0]):
-                            return Assessment("UNKNOWN", failed["reason_code"], {**basis, "claims": {},
-                                "inputs": [{**pin, "integrity": failed, "reason_code": failed["reason_code"]}]})
-                    support = self._refine_metric_or_manifest_support(
-                        artifact_ref, actual.get("metric_id"), basis, frozenset(),
-                    )
-                    if support is not None:
-                        return support
-                    inherited = self._inherited_eval_support(
-                        artifact_ref, result, frozenset(), endpoint=actual.get("metric_id"), consumed=True,
-                    )
-                    if inherited is not None:
-                        return Assessment(
-                            inherited.status, inherited.reason_code,
-                            {**basis, **{k: v for k, v in inherited.provenance_basis.items() if k in ("inputs", "first_gap", "delegated_producers")}},
+                    prod_ref = actual.get("artifact_ref")
+                    if signed_metric and isinstance(prod_ref, str) and prod_ref and prod_ref != artifact_ref:
+                        lineage_by_ref = {n["artifact_ref"]: n for n in basis["lineage"]}
+                        prod_node = lineage_by_ref.get(prod_ref)
+                        if prod_node is None or (actual.get("sha256") and prod_node.get("blob_sha") != actual["sha256"]):
+                            return Assessment(
+                                "UNKNOWN",
+                                "CLAIM_DEPENDENCIES_UNPROVEN",
+                                {**basis, "claims": {}, "inputs": [], "missing_roles": ["unbound_report_producer"]},
+                            )
+                        prod_src = self._source(prod_ref, scope=prod_node.get("scope_id"))
+                        if prod_src.status != "ELIGIBLE":
+                            return Assessment(
+                                prod_src.status,
+                                prod_src.reason_code,
+                                {
+                                    **basis,
+                                    "claims": {},
+                                    "inputs": [{
+                                        "role": "source",
+                                        "artifact_ref": prod_ref,
+                                        "sha256": prod_node.get("blob_sha"),
+                                        "status": prod_src.status,
+                                        "reason_code": prod_src.reason_code,
+                                    }],
+                                    **({"first_gap": prod_src.provenance_basis["first_gap"]} if prod_src.provenance_basis.get("first_gap") else {}),
+                                    "delegated_producers": [prod_ref],
+                                },
+                            )
+                        if actual.get("measurement_spec_sha256"):
+                            pin = {"artifact_ref": prod_ref, "sha256": actual["sha256"]}
+                            if failed := self._original_integrity(pin, prod_node):
+                                return Assessment("UNKNOWN", failed["reason_code"], {**basis, "claims": {},
+                                    "inputs": [{**pin, "integrity": failed, "reason_code": failed["reason_code"]}]})
+                        prod_sup = self._endpoint_support(
+                            prod_ref, actual.get("metric_id"), frozenset(), consumed=True, scope=prod_node.get("scope_id"),
                         )
-                    role_binding = self._manifest_source_role_binding(artifact_ref)
-                    if role_binding is not None:
-                        return self._input_assessment(
-                            artifact_ref, "_source_roles", basis, frozenset({("source_roles", artifact_ref)}), binding=role_binding,
+                        if prod_sup.status != "ELIGIBLE":
+                            return Assessment(
+                                prod_sup.status,
+                                prod_sup.reason_code,
+                                {
+                                    **basis,
+                                    "claims": prod_sup.provenance_basis.get("claims", {}),
+                                    "inputs": prod_sup.provenance_basis.get("inputs", []),
+                                    **({"first_gap": prod_sup.provenance_basis["first_gap"]} if prod_sup.provenance_basis.get("first_gap") else {}),
+                                    "delegated_producers": [prod_ref],
+                                },
+                            )
+                        if "claims" in prod_sup.provenance_basis:
+                            basis["claims"] = prod_sup.provenance_basis["claims"]
+                        if "inputs" in prod_sup.provenance_basis:
+                            basis["inputs"] = prod_sup.provenance_basis["inputs"]
+                    else:
+                        if result.status != "ELIGIBLE":
+                            return Assessment(result.status, result.reason_code, basis)
+                        if actual.get("measurement_spec_sha256") and actual.get("artifact_ref") == artifact_ref:
+                            pin = {"artifact_ref": artifact_ref, "sha256": actual["sha256"]}
+                            if failed := self._original_integrity(pin, basis["lineage"][0]):
+                                return Assessment("UNKNOWN", failed["reason_code"], {**basis, "claims": {},
+                                    "inputs": [{**pin, "integrity": failed, "reason_code": failed["reason_code"]}]})
+                        support = self._refine_metric_or_manifest_support(
+                            artifact_ref, actual.get("metric_id"), basis, frozenset(),
                         )
+                        if support is not None:
+                            return support
+                        inherited = self._inherited_eval_support(
+                            artifact_ref, result, frozenset(), endpoint=actual.get("metric_id"), consumed=True,
+                        )
+                        if inherited is not None:
+                            return Assessment(
+                                inherited.status, inherited.reason_code,
+                                {**basis, **{k: v for k, v in inherited.provenance_basis.items() if k in ("claims", "inputs", "first_gap", "delegated_producers")}},
+                            )
+                        role_binding = self._manifest_source_role_binding(artifact_ref)
+                        if role_binding is not None:
+                            return self._input_assessment(
+                                artifact_ref, "_source_roles", basis, frozenset({("source_roles", artifact_ref)}), binding=role_binding,
+                            )
                 elif measurement.get("kind") != "source_record_count":
                     return Assessment("UNKNOWN", "MEASUREMENT_UNBOUND", basis)
             # The host can count a cited, admitted original directly. When the

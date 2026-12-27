@@ -1294,6 +1294,66 @@ class EvidenceQuery:
             return unverified_fallback
         return None
 
+    def _formal_file_custody_gate(self, artifact_ref, result, *, allow_per_claim_passthrough=False):
+        """File-level custody gate for untyped REPORT_FORMAL_METRIC / measurement_key / inherited_measurements.
+
+        Blocks on unsealed/missing/corrupt producer manifests, retracted operands, or workstation-script operands
+        while preserving multi-claim outputs evaluated per-claim via `output_claim` and non-data specification inputs.
+        """
+        lineage = result.provenance_basis.get("lineage", ())
+        eval_nodes = [n for n in lineage if n.get("kind") == "DERIVED_NEW_EVALUATION"]
+        if not eval_nodes or any(n.get("source_role") == "signed_report" for n in lineage):
+            return result
+        for enode in eval_nodes:
+            if self._producer_manifest(enode["artifact_ref"])["status"] == "unsealed":
+                return Assessment(
+                    "UNKNOWN",
+                    "CLAIM_DEPENDENCIES_UNPROVEN",
+                    {**result.provenance_basis, "missing_roles": ["unsealed_producer_manifest"]},
+                )
+        # Outputs declaring explicit `science_contract.claim_dependencies` are gated per-claim via
+        # `measurement={"output_claim": ...}` (e.g. enzyme_report_projection); do not drop the whole
+        # review at the untyped `measurement=None` pre-gate when per-claim projection still renders
+        # unconditional metadata and per-claim withdrawal reasons.
+        for enode in eval_nodes:
+            claims = self._output_claims(enode["artifact_ref"])
+            if claims:
+                if allow_per_claim_passthrough:
+                    return result
+                claim_outcomes = [
+                    self._claim_assessment(enode["artifact_ref"], cname, result.provenance_basis, frozenset(), binding)
+                    for cname, binding in claims.items()
+                ]
+                if all(o.status == "INELIGIBLE" for o in claim_outcomes):
+                    return claim_outcomes[0]
+                if all(o.status == "UNKNOWN" and o.reason_code == "RECORDED_WORKSTATION_EXEC" for o in claim_outcomes):
+                    return claim_outcomes[0]
+                return result
+        sup = self._untyped_input_support(artifact_ref, frozenset())
+        if sup.status == "ELIGIBLE":
+            return result
+        if sup.status == "INELIGIBLE":
+            return sup
+        if sup.reason_code == "RECORDED_WORKSTATION_EXEC":
+            return sup
+        if sup.reason_code == "UPSTREAM_ENDPOINT_AMBIGUOUS":
+            ep_outcomes = list(sup.provenance_basis.get("endpoint_outcomes") or ())
+            if ep_outcomes and all(o["status"] == "INELIGIBLE" for o in ep_outcomes):
+                bad = ep_outcomes[0]
+                return Assessment("INELIGIBLE", bad["reason_code"], {**result.provenance_basis, "endpoint_outcomes": ep_outcomes})
+            if ep_outcomes and all(o["status"] == "UNKNOWN" and o["reason_code"] == "RECORDED_WORKSTATION_EXEC" for o in ep_outcomes):
+                return Assessment("UNKNOWN", "RECORDED_WORKSTATION_EXEC", {**result.provenance_basis, "endpoint_outcomes": ep_outcomes})
+            return result
+        inputs = sup.provenance_basis.get("inputs") or ()
+        if any(p.get("status") == "INELIGIBLE" for p in inputs):
+            bad = next(p for p in inputs if p.get("status") == "INELIGIBLE")
+            return Assessment("INELIGIBLE", bad["reason_code"], {**result.provenance_basis, "inputs": list(inputs)})
+        if any(p.get("reason_code") == "RECORDED_WORKSTATION_EXEC" for p in inputs):
+            return Assessment("UNKNOWN", "RECORDED_WORKSTATION_EXEC", {**result.provenance_basis, "inputs": list(inputs)})
+        if "unsealed_producer_manifest" in (sup.provenance_basis.get("missing_roles") or ()):
+            return sup
+        return result
+
     def _measurement_row_support(self, artifact_ref, result, row=None):
         """Assess producer operand custody for a measurement_key or inherited scientific row."""
         lineage = result.provenance_basis.get("lineage", ())
@@ -1310,7 +1370,7 @@ class EvidenceQuery:
                 )
                 if bound_here:
                     return self._endpoint_support(artifact_ref, metric_name, frozenset(), consumed=True)
-        return self._whole_artifact_endorsement_support(artifact_ref, result)
+        return self._formal_file_custody_gate(artifact_ref, result)
 
     def _whole_artifact_endorsement_support(self, artifact_ref, result):
         """Unify whole-artifact ENDORSE_QUALITATIVE and source_endorsement with sealed producer operand custody."""
@@ -1382,7 +1442,7 @@ class EvidenceQuery:
             if purpose == "REPORT_FORMAL_METRIC" and _specification_lineage(basis["lineage"]):
                 return Assessment("INELIGIBLE", "DOCUMENT_NOT_MEASUREMENT", basis)
             if purpose == "REPORT_FORMAL_METRIC" and not measurement:
-                endorsed = self._whole_artifact_endorsement_support(artifact_ref, result)
+                endorsed = self._formal_file_custody_gate(artifact_ref, result, allow_per_claim_passthrough=True)
                 if endorsed.status != "ELIGIBLE":
                     return Assessment(
                         endorsed.status,

@@ -1868,7 +1868,8 @@ def build_evidence_table(
         # Before results arrive, a job's immutable admission can establish which rule the Run selected.
         pins = conn.execute("""SELECT j.capability_id, json_extract(pin.value,'$.artifact_ref') AS ref,
             json_extract(pin.value,'$.sha256') AS sha FROM jobs j JOIN p0_execution_manifests m USING(job_id),
-            json_each(m.admission_json,'$.inputs') pin WHERE j.run_id=? AND json_extract(pin.value,'$.role')='evaluation_criteria'
+            json_each(CASE WHEN json_valid(m.admission_json) THEN m.admission_json ELSE '{}' END,'$.inputs') pin
+            WHERE j.run_id=? AND json_extract(pin.value,'$.role')='evaluation_criteria'
             AND (? IS NULL OR EXISTS(SELECT 1 FROM events e WHERE e.run_id=j.run_id AND e.subject_kind='job'
                 AND e.subject_id=j.job_id AND e.kind IN ('job.created','job.transition') AND e.event_id<=?))
             ORDER BY j.rowid DESC""", (run_id, through_event, through_event))

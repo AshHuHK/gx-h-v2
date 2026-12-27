@@ -1491,6 +1491,8 @@ PYEOF
                             dual_job = "job_r04_dual_ep"
                             via_job = "job_r05_via_dual_whole"
                             mid_mixed_job = "job_r06_mid_mixed_ctrl"
+                            mixed_ce_job = "job_r07_mixed_claim_and_epdep"
+                            good_eval_job = "job_r07_good_eval_order"
                             # 3) Codex P0-03: Implicit source_roles=None, 2 inputs (indep_ref + script_raw_ref), 2 scalar endpoints!
                             multi_impl_job = "job_r04_multi_impl"
                             # 4) Codex P0-01: Downstream claim explicitly consuming endpoint `left` of a job with MISSING manifest!
@@ -1498,7 +1500,7 @@ PYEOF
                             # 5) Architect P1 + Codex P1-01: Job with CORRUPTED manifest completion digest (integrity_mismatch)!
                             corrupt_job = "job_r04_corrupt_manifest"
                             with store.transaction(conn):
-                                for jid in (dual_job, via_job, mid_mixed_job, multi_impl_job, downstream_missing_job, corrupt_job):
+                                for jid in (dual_job, via_job, mid_mixed_job, mixed_ce_job, good_eval_job, multi_impl_job, downstream_missing_job, corrupt_job):
                                     conn.execute(
                                         "INSERT INTO jobs(job_id, run_id, capability_id, capability_version, status, "
                                         "idempotency_key, submit_intent_json, input_manifest_ref, created_at) "
@@ -1520,6 +1522,16 @@ PYEOF
                                     namespace=f"{rid1}/mid_mixed", rel_path="mid.json", kind="analysis_output",
                                     media_type="application/json", data=b'{"derived_ep":1,"ctrl_ep":9}\n',
                                     run_id=rid1, job_id=mid_mixed_job, actor="lead-b2", origin="JOB_OUTPUT",
+                                )
+                                mixed_ce_out = ArtifactService(conn).publish_bytes(
+                                    namespace=f"{rid1}/mixed_ce", rel_path="mixed_ce.json", kind="analysis_output",
+                                    media_type="application/json", data=b'{"left":1,"right":2,"total":3}\n',
+                                    run_id=rid1, job_id=mixed_ce_job, actor="lead-b2", origin="JOB_OUTPUT",
+                                )
+                                good_eval_out = ArtifactService(conn).publish_bytes(
+                                    namespace=f"{rid1}/good_eval", rel_path="good.json", kind="analysis_output",
+                                    media_type="application/json", data=b'{"v":7}\n',
+                                    run_id=rid1, job_id=good_eval_job, actor="lead-b2", origin="JOB_OUTPUT",
                                 )
                                 multi_impl_out = ArtifactService(conn).publish_bytes(
                                     namespace=f"{rid1}/multi_impl", rel_path="multi.json", kind="analysis_output",
@@ -1630,6 +1642,87 @@ PYEOF
                                     "INSERT INTO p0_execution_manifests VALUES (?,?,?,?,?)",
                                     (mid_mixed_job, json.dumps(mid_adm), mid_adm_sha, json.dumps(mid_comp), _gx_ids.sha256_of_obj(mid_comp)),
                                 )
+                                # Codex #1 R06 P0-02 == Codex2 R06 P0-01: explicit claim for `right` + default endpoint_dependency for `left`!
+                                mce_adm = {
+                                    "job_id": mixed_ce_job, "run_id": rid1,
+                                    "capability": {"id": "custom.r04", "version": "1"},
+                                    "science_contract": {
+                                        "claim_dependencies": {
+                                            "mixed_ce.json": {
+                                                "right": {"required_roles": ["right_in"], "metrics": ["right"]},
+                                            }
+                                        }
+                                    },
+                                    "inputs": [
+                                        {"role": "left_in", "artifact_ref": script_raw_ref, "sha256": script_raw_sha},
+                                        {"role": "right_in", "artifact_ref": indep_ref, "sha256": indep_sha},
+                                    ],
+                                    "output_declarations": [{
+                                        "name": "mixed_ce.json",
+                                        "source_roles": ["left_in", "right_in"],
+                                        "metric_specs": {"left": {"unit": "1"}, "right": {"unit": "1"}},
+                                    }],
+                                }
+                                mce_adm_sha = _gx_ids.sha256_of_obj(mce_adm)
+                                mce_comp = {
+                                    "job_id": mixed_ce_job, "admission_sha256": mce_adm_sha, "status": "SUCCEEDED",
+                                    "outputs": [{
+                                        "output_name": "mixed_ce.json", "declaration_name": "mixed_ce.json",
+                                        "artifact_ref": mixed_ce_out.artifact_ref, "sha256": mixed_ce_out.sha256,
+                                        "claim_dependencies": {
+                                            "right": {"inputs": [{"role": "right_in", "artifact_ref": indep_ref, "sha256": indep_sha}], "metrics": ["right"], "missing_roles": []},
+                                        },
+                                    }],
+                                }
+                                conn.execute(
+                                    "INSERT INTO p0_execution_manifests VALUES (?,?,?,?,?)",
+                                    (mixed_ce_job, json.dumps(mce_adm), mce_adm_sha, json.dumps(mce_comp), _gx_ids.sha256_of_obj(mce_comp)),
+                                )
+                                # Codex #1 R06 P0-01: second eligible producer with explicit claim for `[B, A]` vs `[A, B]` parent-order test!
+                                ge_adm = {
+                                    "job_id": good_eval_job, "run_id": rid1,
+                                    "capability": {"id": "custom.r04", "version": "1"},
+                                    "science_contract": {
+                                        "claim_dependencies": {
+                                            "good.json": {"v": {"required_roles": ["good_in"], "metrics": ["v"]}},
+                                        }
+                                    },
+                                    "inputs": [{"role": "good_in", "artifact_ref": indep_ref, "sha256": indep_sha}],
+                                    "output_declarations": [{"name": "good.json", "source_roles": ["good_in"], "metric_specs": {"v": {"unit": "1"}}}],
+                                }
+                                ge_adm_sha = _gx_ids.sha256_of_obj(ge_adm)
+                                ge_comp = {
+                                    "job_id": good_eval_job, "admission_sha256": ge_adm_sha, "status": "SUCCEEDED",
+                                    "outputs": [{
+                                        "output_name": "good.json", "declaration_name": "good.json",
+                                        "artifact_ref": good_eval_out.artifact_ref, "sha256": good_eval_out.sha256,
+                                        "claim_dependencies": {
+                                            "v": {"inputs": [{"role": "good_in", "artifact_ref": indep_ref, "sha256": indep_sha}], "metrics": ["v"], "missing_roles": []},
+                                        },
+                                    }],
+                                }
+                                conn.execute(
+                                    "INSERT INTO p0_execution_manifests VALUES (?,?,?,?,?)",
+                                    (good_eval_job, json.dumps(ge_adm), ge_adm_sha, json.dumps(ge_comp), _gx_ids.sha256_of_obj(ge_comp)),
+                                )
+                                # Multi-parent DERIVED_SAME_SOURCE copies in BOTH orders `[dual_out, good_eval_out]` and `[good_eval_out, dual_out]`!
+                                copy_ab = ArtifactService(conn).publish_bytes(
+                                    namespace=f"{rid1}/copy_ab", rel_path="ab.json", kind="analysis_output",
+                                    media_type="application/json", data=b'{"v":7}\n', run_id=rid1, actor="lead-b2", origin="BACKEND",
+                                    evidence_origin={"kind": "DERIVED_SAME_SOURCE", "parents": [dual_out.artifact_ref, good_eval_out.artifact_ref], "activity_id": "copy_ab"},
+                                )
+                                copy_ba = ArtifactService(conn).publish_bytes(
+                                    namespace=f"{rid1}/copy_ba", rel_path="ba.json", kind="analysis_output",
+                                    media_type="application/json", data=b'{"v":7}\n', run_id=rid1, actor="lead-b2", origin="BACKEND",
+                                    evidence_origin={"kind": "DERIVED_SAME_SOURCE", "parents": [good_eval_out.artifact_ref, dual_out.artifact_ref], "activity_id": "copy_ba"},
+                                )
+                                # Architect R06 P0-01: newly submitted HOST_PUT raw_telemetry (`ORIGIN_UNPROVEN`) into real meter plugins!
+                                m_raw_hp = {**m_raw_doc, "site_id": "site_hp_r07"}
+                                hostput_raw = ArtifactService(conn).publish_bytes(
+                                    namespace=f"{rid1}/hostput_raw", rel_path="raw_hostput.json", kind="raw_telemetry",
+                                    media_type="application/json", data=json.dumps(m_raw_hp).encode("utf-8"),
+                                    run_id=rid1, actor="lead-b2", origin="HOST_PUT",
+                                )
                                 # Implicit multi-input multi-endpoint manifest (NO source_roles!)
                                 multi_adm = {
                                     "job_id": multi_impl_job, "run_id": rid1,
@@ -1717,6 +1810,41 @@ PYEOF
                                     conn, dst_run=rid2, dst_ref=dual_leg_imp.artifact_ref,
                                     edges=[{"relation": "cross_run_import", "src_run": rid1, "src_ref": dual_out.artifact_ref, "src_sha": dual_out.sha256}],
                                 )
+                            st_hp_r1 = workspace_steps.submit_step(
+                                conn, rid1, capability="meter-telemetry-ingest@3",
+                                inputs={"raw_telemetry": hostput_raw.artifact_ref}, op_id="r07-hp-r1",
+                                actor="lead-b2", root_dir=ws1.root_dir, wait=True, timeout_s=60.0,
+                            )
+                            self.assertIn(st_hp_r1["status"], ("SUCCEEDED", "REUSED"))
+                            hp_r1_series = next(v["artifact_ref"] for v in st_hp_r1["outputs"].values() if v["name"].endswith(".json"))
+                            hp_imp_series = workspace_objects.import_cross_run_ref(conn, rid2, rid1, hp_r1_series, actor="lead-b2")
+                            spec2_hp = ws2.work_dir / "raw" / "spec2_hp.json"
+                            spec2_hp.write_text(json.dumps({"site_id": "site_hp_r07", "expected_channels": ["hvac"], "tolerance_kwh": 1.0}), encoding="utf-8")
+                            st_hp_r2 = workspace_steps.submit_step(
+                                conn, rid2, capability="meter-energy-balance@3",
+                                inputs={"telemetry_series": hp_imp_series, "meter_spec": str(spec2_hp)},
+                                op_id="r07-hp-r2", actor="lead-b2", root_dir=ws2.root_dir, wait=True, timeout_s=60.0,
+                            )
+                            self.assertIn(st_hp_r2["status"], ("SUCCEEDED", "REUSED"), st_hp_r2)
+                            hp_r2_bal = next(v["artifact_ref"] for v in st_hp_r2["outputs"].values() if v["name"].endswith(".json"))
+                            hp_head = v62_sources.head_seq(conn)
+                            eq1_hp = v62_sources.EvidenceQuery(conn, rid1, hp_head, _v621p.pinned(conn, rid1), "LEAD")
+                            eq2_hp = v62_sources.EvidenceQuery(conn, rid2, hp_head, _v621p.pinned(conn, rid2), "LEAD")
+                            eq1_hp.index_scientific_rows([{"measurement_key": "mk_hp_s", "source_artifact_ref": hp_r1_series, "status": "OBSERVED_NO_THRESHOLD", "dimension": "series"}])
+                            eq2_hp.index_scientific_rows([{"measurement_key": "mk_hp_b", "source_artifact_ref": hp_r2_bal, "status": "OBSERVED_NO_THRESHOLD", "dimension": "balance"}])
+                            # Architect R06 P0-01: Explicitly bound HOST_PUT data (`ORIGIN_UNPROVEN`) MUST stay UNKNOWN (NEVER ELIGIBLE)!
+                            self.assertEqual(
+                                (eq1_hp.assess(hp_r1_series, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_hp_s"}).status,
+                                 eq1_hp.assess(hp_r1_series, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_hp_s"}).reason_code),
+                                ("UNKNOWN", "ORIGIN_UNPROVEN"),
+                            )
+                            self.assertEqual(
+                                (eq2_hp.assess(hp_r2_bal, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_hp_b"}).status,
+                                 eq2_hp.assess(hp_r2_bal, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_hp_b"}).reason_code),
+                                ("UNKNOWN", "ORIGIN_UNPROVEN"),
+                            )
+                            self.assertEqual(eq2_hp.assess(hp_r2_bal, "REPORT_FORMAL_METRIC").status, "UNKNOWN")
+                            self.assertEqual(eq2_hp.assess_scientific_row_custody(hp_r2_bal, {"dimension": "balance"}).status, "UNKNOWN")
                             dual_imp_ref = workspace_objects.import_cross_run_ref(conn, rid2, rid1, dual_out.artifact_ref, actor="lead-b2")
                             multi_imp_ref = workspace_objects.import_cross_run_ref(conn, rid2, rid1, multi_impl_out.artifact_ref, actor="lead-b2")
                             deep_script = ws1.exec_command(
@@ -1975,6 +2103,37 @@ PYEOF
                             eq2_pol_ret.assess(dual_imp_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_dual_imp_right"}).status,
                             "ELIGIBLE",
                         )
+                        # Codex #1 R06 P0-02 == Codex2 R06 P0-01: mixed explicit `claims=['right']` + default `endpoint_dependencies=['left']`!
+                        eq1_pol_ret.index_scientific_rows([
+                            {"measurement_key": "mk_mce_total", "source_artifact_ref": mixed_ce_out.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "total"},
+                            {"measurement_key": "mk_mce_right", "source_artifact_ref": mixed_ce_out.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "right"},
+                            {"measurement_key": "mk_copy_ab", "source_artifact_ref": copy_ab.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "closure_dist"},
+                            {"measurement_key": "mk_copy_ba", "source_artifact_ref": copy_ba.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "closure_dist"},
+                        ])
+                        self.assertEqual(
+                            (eq1_pol_ret.assess(mixed_ce_out.artifact_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_mce_total"}).status,
+                             eq1_pol_ret.assess(mixed_ce_out.artifact_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_mce_total"}).reason_code),
+                            ("INELIGIBLE", "SOURCE_RETRACTED"),
+                        )
+                        self.assertEqual(
+                            eq1_pol_ret.assess_scientific_row_custody(mixed_ce_out.artifact_ref, {"dimension": "total"}).reason_code,
+                            "SOURCE_RETRACTED",
+                        )
+                        self.assertEqual(
+                            eq1_pol_ret.assess(mixed_ce_out.artifact_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_mce_right"}).status,
+                            "ELIGIBLE",
+                        )
+                        # Codex #1 R06 P0-01: Multi-parent order `[A, B]` AND `[B, A]` MUST BOTH return INELIGIBLE/SOURCE_RETRACTED!
+                        for mk_ord, ref_ord in (("mk_copy_ab", copy_ab.artifact_ref), ("mk_copy_ba", copy_ba.artifact_ref)):
+                            self.assertEqual(
+                                (eq1_pol_ret.assess(ref_ord, "REPORT_FORMAL_METRIC", measurement={"measurement_key": mk_ord}).status,
+                                 eq1_pol_ret.assess(ref_ord, "REPORT_FORMAL_METRIC", measurement={"measurement_key": mk_ord}).reason_code),
+                                ("INELIGIBLE", "SOURCE_RETRACTED"),
+                            )
+                            self.assertEqual(
+                                eq1_pol_ret.assess_scientific_row_custody(ref_ord, {"dimension": "closure_dist"}).reason_code,
+                                "SOURCE_RETRACTED",
+                            )
                         # Codex R04 P0-01: REPORT_FORMAL_METRIC (measurement=None AND measurement_key) MUST enforce producer operand custody!
                         self.assertEqual(
                             (eq1_pol_ret.assess(r1_series_ref, "REPORT_FORMAL_METRIC").status,
@@ -2067,6 +2226,10 @@ PYEOF
                     SimpleNamespace(enterContext=resources.enter_context), db, directory,
                     readings={"left": 20, "right": 20}, extra_files=extra,
                 )
+                # Enable FLAG_EVIDENCE_TABLE_AND_ASYNC_AUDIT (Codex #1 P1-01 == Codex2 P1-01!)
+                from gx_core.p0 import upgrade_flags as _uf
+                from tests.test_wave3_integrated_upgrade import _attach_run_flags
+                _attach_run_flags(db, run, {_uf.FLAG_EVIDENCE_TABLE_AND_ASYNC_AUDIT: True})
                 files = json.loads(db.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run,)).fetchone()[0])["files"]
                 refs = {f["role"]: f["artifact_ref"] for f in files}
                 node_a = dict(
@@ -2115,8 +2278,9 @@ PYEOF
                 report_view.verify_export(view0, Path(base_paths["result"]), Path(base_paths["report"]))
 
                 # 2. Missing manifest, 3. Corrupted completion_sha256, 4. Truncated completion_json (Codex R05 P1-01),
-                #    AND 5. Dropped `p0_execution_manifests` table (Codex R05 P1-02):
-                for mode in ("missing", "corrupt", "truncated", "dropped_table"):
+                #    5. Truncated admission_json with evidence table enabled (Codex #1 & Codex2 R06 P1-01),
+                #    AND 6. Dropped `p0_execution_manifests` table (Codex R05 P1-02):
+                for mode in ("missing", "corrupt", "truncated", "truncated_admission", "dropped_table"):
                     copy_db = directory / f"gx_{mode}.db"
                     c = store.open_store(copy_db)
                     try:
@@ -2127,6 +2291,8 @@ PYEOF
                             c.execute("UPDATE p0_execution_manifests SET completion_sha256=? WHERE job_id=?", ("0" * 64, job_a))
                         elif mode == "truncated":
                             c.execute("UPDATE p0_execution_manifests SET completion_json=? WHERE job_id=?", ('{"broken', job_a))
+                        elif mode == "truncated_admission":
+                            c.execute("UPDATE p0_execution_manifests SET admission_json=? WHERE job_id=?", ('{"broken', job_a))
                         else:
                             c.execute("DROP TABLE p0_execution_manifests")
                         c.commit()
@@ -2159,6 +2325,123 @@ PYEOF
                         report_view.verify_export(v_mode, Path(paths["result"]), Path(paths["report"]))
                     finally:
                         c.close()
+
+    def test_08_r07_explicitly_bound_host_put_data_stays_unknown_in_evidence_table_and_measurement_key(self):
+        """Architect R06 P0-01: newly submitted HOST_PUT structure (`ORIGIN_UNPROVEN`) explicitly bound by
+        `macrocycle-closure-check@4` MUST yield `UNKNOWN / ORIGIN_UNPROVEN` on `closure_distance_angstrom`
+        in `build_evidence_table`, `assess_scientific_row_custody`, and `REPORT_FORMAL_METRIC(measurement_key)`,
+        while keeping independent `controls_passed` ELIGIBLE and original run input ELIGIBLE."""
+        import hashlib
+        from acceptance.v62a.interleavings_fixture import branch, draft
+        from gx_core.capabilities import manifest as method_manifest
+        from gx_core.p0 import evidence_audit_closeout, manifest as p0_manifest, upgrade_flags, v621_policy
+        from tests.frozen_method_fixture import frozen_options
+        from tests.test_declared_consumer_preflight import FIXTURES
+        from tests.test_wave2_brain_autonomy import _open_wave25_study
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            structure = FIXTURES / "6ben/6BEN.cif"
+            sha = hashlib.sha256(structure.read_bytes()).hexdigest()
+            spec = {
+                "schema": "gx.target_spec/1",
+                "target_id": "chain-control",
+                "entities": [{"role": "target", "chain": "A", "label_asym_id": "A"}],
+                "structure": {"format": "mmcif", "artifact_ref": structure.name, "sha256": sha},
+                "design_constraints": {"chemistry": "head_to_tail_amide"},
+            }
+            target = work / "target-spec.json"
+            target.write_text(json.dumps(spec), encoding="utf-8")
+            study = _open_wave25_study(
+                self,
+                extra_spec={
+                    "research_effort": "quick",
+                    "capability_options": frozen_options("macrocycle-closure-check@4"),
+                    "feature_flags": {upgrade_flags.FLAG_EVIDENCE_TABLE_AND_ASYNC_AUDIT: True},
+                },
+                input_files=[{"role": "structure", "path": str(structure)}, {"role": "target_spec", "path": str(target)}],
+            )
+            conn, rid = study.conn, study.run_id
+            orig_struct, target_ref = study.materials
+            resolve = method_manifest.resolve_path
+
+            def resolve_fixture(template, **kw):
+                if template == "{harness}/var/science-data/cyclic-closure-controls":
+                    return FIXTURES / "cyclic_closure_controls"
+                return resolve(template, **kw)
+
+            node = dict(
+                op="add_node", branch="local:check", node="local:measure",
+                capability="macrocycle-closure-check@4", inputs=study.materials,
+                parameters={}, depends_on=[], question="Original deposited structure.",
+            )
+            prop = draft(
+                dict(branch("check"), budget_limits={"job_submissions": 4, "cpu_seconds": 600}),
+                node,
+                watches=[{"event": "job_settled", "subject_ref": "local:measure"}],
+            )
+            with patch.object(method_manifest, "resolve_path", side_effect=resolve_fixture):
+                edit = study.call(study.lead, v6_native.DECIDE, {"decision": prop}, "measure")
+                j1 = study.settle(edit["aliases"]["local:measure"])
+            self.assertEqual(j1["status"], "SUCCEEDED")
+            out_orig = p0_manifest.read_manifest(conn, j1["job_id"])["completion"]["outputs"][0]["artifact_ref"]
+
+            hp_struct = ArtifactService(conn).publish_bytes(
+                namespace=f"{rid}/hp", rel_path="6BEN_hp.cif", kind="structure_model",
+                media_type="chemical/x-mmcif", data=structure.read_bytes(),
+                run_id=rid, actor="lead", origin="HOST_PUT",
+            ).artifact_ref
+            ws = workstation.WorkstationSession(
+                conn, rid, workstation.workstation_dir_for_run(conn, rid), actor="lead", check_proxy=False,
+            )
+            try:
+                with patch.object(method_manifest, "resolve_path", side_effect=resolve_fixture):
+                    st_hp = workspace_steps.submit_step(
+                        conn, rid, capability="macrocycle-closure-check@4",
+                        inputs={"structure": hp_struct, "target_spec": target_ref},
+                        op_id="mc-hp-r07", actor="lead", root_dir=ws.root_dir, wait=True, timeout_s=60.0,
+                    )
+                self.assertEqual(st_hp["status"], "SUCCEEDED", st_hp)
+                out_hp = next(
+                    v["artifact_ref"] for v in st_hp["outputs"].values()
+                    if v["name"].endswith(".json") and "receipt" not in v["name"]
+                )
+                self.assertNotEqual(out_orig, out_hp)
+                tbl = evidence_audit_closeout.build_evidence_table(conn, rid)
+                eq = v62_sources.EvidenceQuery(conn, rid, v62_sources.head_seq(conn), v621_policy.pinned(conn, rid), "LEAD")
+                eq.index_scientific_rows(tbl["rows"])
+
+                orig_row = next(r for r in tbl["rows"] if r["source_artifact_ref"] == out_orig and r.get("metric_id") == "closure_distance_angstrom")
+                hp_row = next(r for r in tbl["rows"] if r["source_artifact_ref"] == out_hp and r.get("metric_id") == "closure_distance_angstrom")
+                self.assertEqual(eq.source(orig_struct).status, "ELIGIBLE")
+                self.assertEqual(eq.endpoint_support(out_orig, "closed_candidates").status, "ELIGIBLE")
+                self.assertEqual(eq.endpoint_support(out_orig, "controls_passed").status, "ELIGIBLE")
+                self.assertFalse(orig_row.get("adjudication_exclusion"))
+                self.assertEqual(eq.assess_scientific_row_custody(out_orig, orig_row).status, "ELIGIBLE")
+                self.assertEqual(
+                    eq.assess(out_orig, "REPORT_FORMAL_METRIC", measurement={"measurement_key": orig_row["measurement_key"]}).status,
+                    "ELIGIBLE",
+                )
+
+                self.assertEqual((eq.source(hp_struct).status, eq.source(hp_struct).reason_code), ("UNKNOWN", "ORIGIN_UNPROVEN"))
+                self.assertEqual(
+                    (eq.endpoint_support(out_hp, "closed_candidates").status, eq.endpoint_support(out_hp, "closed_candidates").reason_code),
+                    ("UNKNOWN", "ORIGIN_UNPROVEN"),
+                )
+                self.assertEqual(eq.endpoint_support(out_hp, "controls_passed").status, "ELIGIBLE")
+                self.assertIn("ORIGIN_UNPROVEN", hp_row.get("adjudication_exclusion") or [])
+                self.assertEqual(
+                    (eq.assess_scientific_row_custody(out_hp, hp_row).status, eq.assess_scientific_row_custody(out_hp, hp_row).reason_code),
+                    ("UNKNOWN", "ORIGIN_UNPROVEN"),
+                )
+                self.assertEqual(
+                    (eq.assess(out_hp, "REPORT_FORMAL_METRIC", measurement={"measurement_key": hp_row["measurement_key"]}).status,
+                     eq.assess(out_hp, "REPORT_FORMAL_METRIC", measurement={"measurement_key": hp_row["measurement_key"]}).reason_code),
+                    ("UNKNOWN", "ORIGIN_UNPROVEN"),
+                )
+            finally:
+                ws.close()
+                conn.close()
 
 
 if __name__ == "__main__":

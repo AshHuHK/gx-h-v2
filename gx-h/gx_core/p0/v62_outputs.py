@@ -59,8 +59,10 @@ def declared_claim_jobs(conn, run_id, job_ids=None):
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='p0_execution_manifests'").fetchone():
         return []
     sql = """SELECT m.job_id FROM jobs j JOIN p0_execution_manifests m ON j.job_id=m.job_id WHERE j.run_id=?
-             AND EXISTS (SELECT 1 FROM json_each(m.admission_json,'$.science_contract.required_claims') c
-                         WHERE c.type='object')"""
+             AND EXISTS (SELECT 1 FROM json_each(
+                 CASE WHEN json_valid(m.admission_json) THEN m.admission_json ELSE '{}' END,
+                 '$.science_contract.required_claims'
+             ) c WHERE c.type='object')"""
     args = [run_id]
     if job_ids is not None:
         sql += " AND j.job_id IN (SELECT value FROM json_each(?))"

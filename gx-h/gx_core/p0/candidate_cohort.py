@@ -83,15 +83,23 @@ def _scoped_metrics(admission):
 
 
 def _failed_jobs(conn, run_id):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_execution_manifests'").fetchone():
+        return []
     rows = conn.execute("""SELECT j.job_id FROM jobs j JOIN p0_execution_manifests m USING(job_id)
-        WHERE j.run_id=? AND j.status IN ('FAILED','CANCELLED') AND (
+        WHERE j.run_id=? AND j.status IN ('FAILED','CANCELLED') AND json_valid(m.admission_json) AND (
           json_type(m.admission_json,'$.parameters.cohort_stage')='text' OR EXISTS (
-            SELECT 1 FROM json_each(m.admission_json,'$.output_declarations') d
+            SELECT 1 FROM json_each(
+              CASE WHEN json_valid(m.admission_json) THEN m.admission_json ELSE '{}' END,
+              '$.output_declarations'
+            ) d
             WHERE substr(json_extract(d.value,'$.kind'), instr(json_extract(d.value,'$.kind'), ':') + 1) IN (?,?,?)))
             ORDER BY j.job_id""", (run_id, *BATCH_KINDS))
     failures = []
     for (job,) in rows:
-        receipt = manifest.read_manifest(conn, job)
+        try:
+            receipt = manifest.read_manifest(conn, job)
+        except Exception:
+            continue
         admission, completed = receipt["admission"], receipt["completion"]
         typed_batch = any(d["kind"].split(":")[-1] in BATCH_KINDS for d in admission.get("output_declarations", ()))
         if completed and (typed_batch or _scoped_metrics(admission)):
@@ -132,11 +140,20 @@ def _input_records(assets, pin):
 
 
 def _completed_metrics(conn, run_id):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_execution_manifests'").fetchone():
+        return
     jobs = conn.execute("""SELECT j.job_id FROM jobs j JOIN p0_execution_manifests m USING(job_id)
-        WHERE j.run_id=? AND j.status='SUCCEEDED' AND json_type(m.admission_json,'$.parameters.cohort_stage')='text'
+        WHERE j.run_id=? AND j.status='SUCCEEDED' AND json_valid(m.admission_json)
+          AND json_type(
+            CASE WHEN json_valid(m.admission_json) THEN m.admission_json ELSE '{}' END,
+            '$.parameters.cohort_stage'
+          )='text'
         ORDER BY j.job_id""", (run_id,))
     for (job,) in jobs:
-        receipt = manifest.read_manifest(conn, job)
+        try:
+            receipt = manifest.read_manifest(conn, job)
+        except Exception:
+            continue
         admission = receipt["admission"]
         ports = _scoped_metrics(admission)
         if not ports:

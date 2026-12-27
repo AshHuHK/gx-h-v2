@@ -139,12 +139,18 @@ def nominate(conn, task, actor, payload):
 
 
 def _fetch_jobs(conn, rid, candidates_ref, identifiers):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_execution_manifests'").fetchone():
+        return ()
     return conn.execute("""SELECT j.job_id,j.status FROM p0_execution_manifests m JOIN jobs j USING(job_id)
-        WHERE j.run_id=? AND EXISTS (SELECT 1 FROM json_each(m.admission_json,'$.output_declarations') o
+        WHERE j.run_id=? AND json_valid(m.admission_json)
+          AND EXISTS (SELECT 1 FROM json_each(
+            CASE WHEN json_valid(m.admission_json) THEN m.admission_json ELSE '{}' END, '$.output_declarations') o
             WHERE json_type(o.value,'$.acquired_material')='object')
-          AND EXISTS (SELECT 1 FROM json_each(m.admission_json,'$.inputs') i
+          AND EXISTS (SELECT 1 FROM json_each(
+            CASE WHEN json_valid(m.admission_json) THEN m.admission_json ELSE '{}' END, '$.inputs') i
             WHERE json_extract(i.value,'$.artifact_ref')=?)
-          AND EXISTS (SELECT 1 FROM json_each(m.admission_json,'$.parameters') p
+          AND EXISTS (SELECT 1 FROM json_each(
+            CASE WHEN json_valid(m.admission_json) THEN m.admission_json ELSE '{}' END, '$.parameters') p
             WHERE p.type='text' AND lower(p.value) IN (SELECT value FROM json_each(?)))""",
                         (rid, candidates_ref, json.dumps(identifiers)))
 

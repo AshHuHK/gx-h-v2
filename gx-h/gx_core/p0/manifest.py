@@ -2,6 +2,7 @@
 import json
 import platform
 import re
+import sqlite3
 from pathlib import Path
 
 from ..artifacts import ArtifactService
@@ -1033,14 +1034,24 @@ def runtime_dependencies_verified_for_reuse(conn, job_id, *, record=None) -> boo
 
 
 def read_manifest(conn, job_id, *, missing_ok=False):
-    row = conn.execute("SELECT * FROM p0_execution_manifests WHERE job_id=?", (job_id,)).fetchone()
+    try:
+        row = conn.execute("SELECT * FROM p0_execution_manifests WHERE job_id=?", (job_id,)).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            row = None
+        else:
+            raise
     if row is None:
         if missing_ok:
             return None
         _refuse("missing_manifest", "no prospective execution manifest for this Job", job_id=job_id)
-    admission = store.loads(row, "admission_json")
-    completion = store.loads(row, "completion_json")
-    if (ids.sha256_of_obj(admission) != row["admission_sha256"] or admission.get("job_id") != job_id
+    try:
+        admission = store.loads(row, "admission_json")
+        completion = store.loads(row, "completion_json")
+    except (ValueError, TypeError):
+        _refuse("integrity_mismatch", "malformed execution manifest JSON", job_id=job_id)
+    if (not isinstance(admission, dict) or (completion is not None and not isinstance(completion, dict))
+            or ids.sha256_of_obj(admission) != row["admission_sha256"] or admission.get("job_id") != job_id
             or (completion is not None and (ids.sha256_of_obj(completion) != row["completion_sha256"]
                 or completion.get("admission_sha256") != row["admission_sha256"]
                 or completion.get("job_id") != job_id))):

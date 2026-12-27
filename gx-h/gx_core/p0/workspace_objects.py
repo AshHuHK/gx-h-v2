@@ -112,6 +112,9 @@ def project_run_ids(conn: sqlite3.Connection, run_id: str) -> list[str]:
     return [run_id, *others]
 
 
+_PROJECTION_LAYOUT_VERSION = 2
+
+
 def projected_payload_filename(name: str) -> str:
     """Return a non-colliding payload filename inside `objects/<ref>/` (reserving `meta.json` for GX metadata)."""
     safe = _safe_filename(name)
@@ -503,6 +506,7 @@ def project_workspace_views(
             if (
                 isinstance(saved, dict)
                 and saved.get("complete") is True
+                and saved.get("layout_version") == _PROJECTION_LAYOUT_VERSION
                 and saved.get("watermark") == wm
                 and len(list(objects_dir.iterdir())) == int(saved.get("own_dir_count", -1))
             ):
@@ -612,6 +616,7 @@ def project_workspace_views(
     else:
         state_doc = {
             "complete": True,
+            "layout_version": _PROJECTION_LAYOUT_VERSION,
             "watermark": wm,
             "projected_count": projected_count,
             "own_dir_count": len(keep_by_base.get(objects_dir, set())),

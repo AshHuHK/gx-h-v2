@@ -1490,6 +1490,7 @@ PYEOF
                             #    both direct AND imported into rid2 (modern + historical BACKEND)!
                             dual_job = "job_r04_dual_ep"
                             via_job = "job_r05_via_dual_whole"
+                            mid_mixed_job = "job_r06_mid_mixed_ctrl"
                             # 3) Codex P0-03: Implicit source_roles=None, 2 inputs (indep_ref + script_raw_ref), 2 scalar endpoints!
                             multi_impl_job = "job_r04_multi_impl"
                             # 4) Codex P0-01: Downstream claim explicitly consuming endpoint `left` of a job with MISSING manifest!
@@ -1497,7 +1498,7 @@ PYEOF
                             # 5) Architect P1 + Codex P1-01: Job with CORRUPTED manifest completion digest (integrity_mismatch)!
                             corrupt_job = "job_r04_corrupt_manifest"
                             with store.transaction(conn):
-                                for jid in (dual_job, via_job, multi_impl_job, downstream_missing_job, corrupt_job):
+                                for jid in (dual_job, via_job, mid_mixed_job, multi_impl_job, downstream_missing_job, corrupt_job):
                                     conn.execute(
                                         "INSERT INTO jobs(job_id, run_id, capability_id, capability_version, status, "
                                         "idempotency_key, submit_intent_json, input_manifest_ref, created_at) "
@@ -1514,6 +1515,11 @@ PYEOF
                                     namespace=f"{rid1}/via_out", rel_path="via.json", kind="analysis_output",
                                     media_type="application/json", data=b'{"sum":3}\n',
                                     run_id=rid1, job_id=via_job, actor="lead-b2", origin="JOB_OUTPUT",
+                                )
+                                mid_mixed_out = ArtifactService(conn).publish_bytes(
+                                    namespace=f"{rid1}/mid_mixed", rel_path="mid.json", kind="analysis_output",
+                                    media_type="application/json", data=b'{"derived_ep":1,"ctrl_ep":9}\n',
+                                    run_id=rid1, job_id=mid_mixed_job, actor="lead-b2", origin="JOB_OUTPUT",
                                 )
                                 multi_impl_out = ArtifactService(conn).publish_bytes(
                                     namespace=f"{rid1}/multi_impl", rel_path="multi.json", kind="analysis_output",
@@ -1585,6 +1591,44 @@ PYEOF
                                 conn.execute(
                                     "INSERT INTO p0_execution_manifests VALUES (?,?,?,?,?)",
                                     (via_job, json.dumps(via_adm), via_adm_sha, json.dumps(via_comp), _gx_ids.sha256_of_obj(via_comp)),
+                                )
+                                # Codex R05 P1-03: intermediate mixed-endpoint plugin (derived_ep=dual_out whole-file, ctrl_ep=indep_ref)
+                                mid_adm = {
+                                    "job_id": mid_mixed_job, "run_id": rid1,
+                                    "capability": {"id": "custom.r04", "version": "1"},
+                                    "science_contract": {
+                                        "claim_dependencies": {
+                                            "mid.json": {
+                                                "derived_ep": {"required_roles": ["up_mixed"], "metrics": ["derived_ep"]},
+                                                "ctrl_ep": {"required_roles": ["ctrl_in"], "metrics": ["ctrl_ep"]},
+                                            }
+                                        }
+                                    },
+                                    "inputs": [
+                                        {"role": "up_mixed", "artifact_ref": dual_out.artifact_ref, "sha256": dual_out.sha256},
+                                        {"role": "ctrl_in", "artifact_ref": indep_ref, "sha256": indep_sha},
+                                    ],
+                                    "output_declarations": [{
+                                        "name": "mid.json",
+                                        "source_roles": ["up_mixed", "ctrl_in"],
+                                        "metric_specs": {"derived_ep": {"unit": "1"}, "ctrl_ep": {"unit": "1"}},
+                                    }],
+                                }
+                                mid_adm_sha = _gx_ids.sha256_of_obj(mid_adm)
+                                mid_comp = {
+                                    "job_id": mid_mixed_job, "admission_sha256": mid_adm_sha, "status": "SUCCEEDED",
+                                    "outputs": [{
+                                        "output_name": "mid.json", "declaration_name": "mid.json",
+                                        "artifact_ref": mid_mixed_out.artifact_ref, "sha256": mid_mixed_out.sha256,
+                                        "claim_dependencies": {
+                                            "derived_ep": {"inputs": [{"role": "up_mixed", "artifact_ref": dual_out.artifact_ref, "sha256": dual_out.sha256}], "metrics": ["derived_ep"], "missing_roles": []},
+                                            "ctrl_ep": {"inputs": [{"role": "ctrl_in", "artifact_ref": indep_ref, "sha256": indep_sha}], "metrics": ["ctrl_ep"], "missing_roles": []},
+                                        },
+                                    }],
+                                }
+                                conn.execute(
+                                    "INSERT INTO p0_execution_manifests VALUES (?,?,?,?,?)",
+                                    (mid_mixed_job, json.dumps(mid_adm), mid_adm_sha, json.dumps(mid_comp), _gx_ids.sha256_of_obj(mid_comp)),
                                 )
                                 # Implicit multi-input multi-endpoint manifest (NO source_roles!)
                                 multi_adm = {
@@ -1681,6 +1725,40 @@ PYEOF
                             )
                             self.assertEqual(deep_script["exit_code"], 0, deep_script["stderr"])
                             deep_script_ref = deep_script["sealed_outputs"][0]["artifact_ref"]
+                            deep_nested_script = ws1.exec_command(
+                                "python3 -c 'import pathlib; pathlib.Path(\"out/deep_nested.txt\").write_text(\"via_mid_mixed\\n\")'",
+                                input_refs=[mid_mixed_out.artifact_ref],
+                            )
+                            self.assertEqual(deep_nested_script["exit_code"], 0, deep_nested_script["stderr"])
+                            deep_nested_ref = deep_nested_script["sealed_outputs"][0]["artifact_ref"]
+
+                            # Architect R05 P0-01: deleting OR corrupting Run A's manifest (`meter-telemetry-ingest@3`)
+                            # MUST NEVER upgrade Run B's downstream `meter-energy-balance@3` unbound `measurement_key`
+                            # or untyped formal assessment from UNKNOWN to ELIGIBLE!
+                            r1_job_id = st_r1["job_id"]
+                            for a_mode in ("missing", "corrupt"):
+                                a_db = tmp / f"arch_r05_{a_mode}.db"
+                                ac = store.open_store(a_db)
+                                try:
+                                    conn.backup(ac)
+                                    if a_mode == "missing":
+                                        ac.execute("DELETE FROM p0_execution_manifests WHERE job_id=?", (r1_job_id,))
+                                    else:
+                                        ac.execute("UPDATE p0_execution_manifests SET completion_sha256=? WHERE job_id=?", ("0" * 64, r1_job_id))
+                                    ac.commit()
+                                    a_head = v62_sources.head_seq(ac)
+                                    aeq2 = v62_sources.EvidenceQuery(ac, rid2, a_head, _v621p.pinned(ac, rid2), "LEAD")
+                                    aeq2.index_scientific_rows([
+                                        {"measurement_key": "mk_balance", "source_artifact_ref": r2_bal_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "balance"},
+                                    ])
+                                    self.assertEqual(aeq2.assess(r2_bal_ref, "ENDORSE_QUALITATIVE").status, "UNKNOWN", a_mode)
+                                    self.assertEqual(aeq2.assess(r2_bal_ref, "REPORT_FORMAL_METRIC").status, "UNKNOWN", a_mode)
+                                    self.assertEqual(
+                                        aeq2.assess(r2_bal_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_balance"}).status,
+                                        "UNKNOWN", a_mode,
+                                    )
+                                finally:
+                                    ac.close()
 
                             head_r04 = v62_sources.head_seq(conn)
                             eq1_r04 = v62_sources.EvidenceQuery(conn, rid1, head_r04, _v621p.pinned(conn, rid1), "LEAD")
@@ -1745,6 +1823,16 @@ PYEOF
                         p_meta_tamper = ws1.refresh_views()
                         self.assertFalse(p_meta_tamper.get("skipped_unchanged"))
                         self.assertEqual(proj_meta.read_bytes(), orig_meta)
+                        # Codex R05 P1-04: Pre-R05 `.projection_state.json` lacking `layout_version` MUST miss cache
+                        # on resume and repair any R04 colliding `meta.json` payload!
+                        st_path = ws1.root_dir / ".projection_state.json"
+                        st_doc = json.loads(st_path.read_bytes().decode("utf-8"))
+                        st_doc.pop("layout_version", None)
+                        os.chmod(st_path, 0o600)
+                        st_path.write_text(json.dumps(st_doc), encoding="utf-8")
+                        p_upgrade = ws1.refresh_views()
+                        self.assertFalse(p_upgrade.get("skipped_unchanged"))
+                        self.assertEqual(meta_obj_path.read_bytes(), _LocalRedirectHandler.payload)
                         # Delete projected payload -> next refresh MUST miss cache and restore the file!
                         os.chmod(proj_f.parent, 0o700)
                         proj_f.unlink()
@@ -1841,9 +1929,9 @@ PYEOF
                                 ("INELIGIBLE", "SOURCE_RETRACTED"),
                             )
                             self.assertEqual(v62_sources.source_endorsement(conn, r_id, head_ret, ref_x)["current"], "RETRACTED")
-                        # Codex P1-02: script -> plugin -> outer_script AND deeper mixed -> via_plugin -> deep_script
-                        # MUST ALL flip to INELIGIBLE/SOURCE_RETRACTED & RETRACTED!
-                        for ref_deep in (outer_script_ref, via_out.artifact_ref, deep_script_ref):
+                        # Codex P1-02 & R05 P1-03: script -> plugin -> outer_script, deeper mixed -> via_plugin -> deep_script,
+                        # AND nested mixed-endpoint with independent control -> deep_nested_script MUST ALL flip to SOURCE_RETRACTED!
+                        for ref_deep in (outer_script_ref, via_out.artifact_ref, deep_script_ref, mid_mixed_out.artifact_ref, deep_nested_ref):
                             self.assertEqual(
                                 (eq1_pol_ret.assess(ref_deep, "ENDORSE_QUALITATIVE").status,
                                  eq1_pol_ret.assess(ref_deep, "ENDORSE_QUALITATIVE").reason_code),
@@ -1853,6 +1941,39 @@ PYEOF
                         self.assertEqual(
                             (eq1_pol_ret.source(deep_script_ref).status, eq1_pol_ret.source(deep_script_ref).reason_code),
                             ("INELIGIBLE", "SOURCE_RETRACTED"),
+                        )
+                        self.assertEqual(
+                            (eq1_pol_ret.source(deep_nested_ref).status, eq1_pol_ret.source(deep_nested_ref).reason_code),
+                            ("INELIGIBLE", "SOURCE_RETRACTED"),
+                        )
+                        # Codex R05 P0-01: Multi-claim output (`dual_out`: `left`=retracted, `right`=independent ELIGIBLE):
+                        # unbound `measurement_key` (`closure_dist`) MUST return INELIGIBLE/SOURCE_RETRACTED on BOTH parent & import,
+                        # while bound `right` stays ELIGIBLE!
+                        eq1_pol_ret.index_scientific_rows([
+                            {"measurement_key": "mk_dual_unbound", "source_artifact_ref": dual_out.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "closure_dist"},
+                            {"measurement_key": "mk_dual_right", "source_artifact_ref": dual_out.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "right"},
+                        ])
+                        eq2_pol_ret.index_scientific_rows([
+                            {"measurement_key": "mk_dual_imp_unbound", "source_artifact_ref": dual_imp_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "closure_dist"},
+                            {"measurement_key": "mk_dual_imp_right", "source_artifact_ref": dual_imp_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "right"},
+                        ])
+                        self.assertEqual(
+                            (eq1_pol_ret.assess(dual_out.artifact_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_dual_unbound"}).status,
+                             eq1_pol_ret.assess(dual_out.artifact_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_dual_unbound"}).reason_code),
+                            ("INELIGIBLE", "SOURCE_RETRACTED"),
+                        )
+                        self.assertEqual(
+                            (eq2_pol_ret.assess(dual_imp_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_dual_imp_unbound"}).status,
+                             eq2_pol_ret.assess(dual_imp_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_dual_imp_unbound"}).reason_code),
+                            ("INELIGIBLE", "SOURCE_RETRACTED"),
+                        )
+                        self.assertEqual(
+                            eq1_pol_ret.assess(dual_out.artifact_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_dual_right"}).status,
+                            "ELIGIBLE",
+                        )
+                        self.assertEqual(
+                            eq2_pol_ret.assess(dual_imp_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_dual_imp_right"}).status,
+                            "ELIGIBLE",
                         )
                         # Codex R04 P0-01: REPORT_FORMAL_METRIC (measurement=None AND measurement_key) MUST enforce producer operand custody!
                         self.assertEqual(
@@ -1993,38 +2114,47 @@ PYEOF
                 view0, _ = report_view.cold_read_report(Path(base_paths["result"]))
                 report_view.verify_export(view0, Path(base_paths["result"]), Path(base_paths["report"]))
 
-                # 2. Missing manifest for Job A AND 3. Corrupted completion_sha256 for Job A:
-                for mode in ("missing", "corrupt"):
+                # 2. Missing manifest, 3. Corrupted completion_sha256, 4. Truncated completion_json (Codex R05 P1-01),
+                #    AND 5. Dropped `p0_execution_manifests` table (Codex R05 P1-02):
+                for mode in ("missing", "corrupt", "truncated", "dropped_table"):
                     copy_db = directory / f"gx_{mode}.db"
                     c = store.open_store(copy_db)
                     try:
                         db.backup(c)
                         if mode == "missing":
                             c.execute("DELETE FROM p0_execution_manifests WHERE job_id=?", (job_a,))
-                        else:
+                        elif mode == "corrupt":
                             c.execute("UPDATE p0_execution_manifests SET completion_sha256=? WHERE job_id=?", ("0" * 64, job_a))
+                        elif mode == "truncated":
+                            c.execute("UPDATE p0_execution_manifests SET completion_json=? WHERE job_id=?", ('{"broken', job_a))
+                        else:
+                            c.execute("DROP TABLE p0_execution_manifests")
                         c.commit()
-                        # Direct formal metric assessment on Job A -> UNKNOWN (never SchemaInvalid / ELIGIBLE)
+                        # Direct formal metric assessment on Job A -> UNKNOWN (never SchemaInvalid / JSONDecodeError / OperationalError / ELIGIBLE)
                         eq = v62_sources.EvidenceQuery(c, run, v62_sources.head_seq(c), v621_policy.pinned(c, run), "LEAD")
                         for entry in base_doc["final_decision"]["used_endpoints"]:
                             if entry["source_ref"] == pub_a["artifact_ref"]:
                                 res_a = eq.assess(entry["source_ref"], "REPORT_FORMAL_METRIC", measurement=entry)
                                 self.assertEqual(res_a.status, "UNKNOWN", f"{mode}: {res_a}")
-                        # Full report rebuild MUST succeed, keeping Job B's 2 readings and withholding Job A's 2!
+                        # Full report rebuild MUST succeed without crashing!
                         paths = research_report.export(c, run, directory / f"exp_{mode}", {})
                         doc = json.loads(Path(paths["result"]).read_bytes())
                         active_b = {(r["source_ref"], r["metric_id"]): r["value"] for r in doc["formal_readings"]}
-                        self.assertEqual(
-                            active_b,
-                            {(pub_b["artifact_ref"], "left"): 15, (pub_b["artifact_ref"], "right"): 19},
-                            f"{mode}: {active_b}",
-                        )
-                        withheld_a = [
-                            w for w in doc["final_decision"].get("withheld_readings", ())
-                            if w["source_ref"] == pub_a["artifact_ref"]
-                        ]
-                        self.assertEqual(len(withheld_a), 2, f"{mode}: {withheld_a}")
-                        self.assertTrue(all(w["status"] == "UNASSESSED" for w in withheld_a))
+                        if mode == "dropped_table":
+                            self.assertEqual(active_b, {}, f"{mode}: {active_b}")
+                            self.assertEqual(len(doc["final_decision"].get("withheld_readings", ())), 4)
+                        else:
+                            self.assertEqual(
+                                active_b,
+                                {(pub_b["artifact_ref"], "left"): 15, (pub_b["artifact_ref"], "right"): 19},
+                                f"{mode}: {active_b}",
+                            )
+                            withheld_a = [
+                                w for w in doc["final_decision"].get("withheld_readings", ())
+                                if w["source_ref"] == pub_a["artifact_ref"]
+                            ]
+                            self.assertEqual(len(withheld_a), 2, f"{mode}: {withheld_a}")
+                            self.assertTrue(all(w["status"] == "UNASSESSED" for w in withheld_a))
                         v_mode, _ = report_view.cold_read_report(Path(paths["result"]))
                         report_view.verify_export(v_mode, Path(paths["result"]), Path(paths["report"]))
                     finally:

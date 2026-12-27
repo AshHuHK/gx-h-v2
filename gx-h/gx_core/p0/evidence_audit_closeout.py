@@ -1604,14 +1604,21 @@ def build_evidence_table(
 
 
     if explicit_observations is None:
-        eligibility_by_ref = {}
+        eligibility_by_key = {}
         for item in (*evaluation_records, *obs_list):
             ref = item.get("source_artifact_ref")
             if not ref:
                 continue
-            if ref not in eligibility_by_ref:
-                eligibility_by_ref[ref] = evidence_query.assess(ref, "REPORT_FORMAL_METRIC")
-            verdict = eligibility_by_ref[ref]
+            dim = item.get("metric_id") or item.get("dimension") or ""
+            ckey = (ref, dim)
+            if ckey not in eligibility_by_key:
+                verdict = evidence_query.assess(ref, "REPORT_FORMAL_METRIC")
+                if verdict.status == "ELIGIBLE":
+                    verdict = evidence_query.assess_scientific_row_custody(
+                        ref, item, allow_unexecuted_stub=True,
+                    )
+                eligibility_by_key[ckey] = verdict
+            verdict = eligibility_by_key[ckey]
             if verdict.status != "ELIGIBLE":
                 _exclude_unattributed([*item.get("adjudication_exclusion", []), verdict.reason_code], [item])
 
@@ -2795,6 +2802,10 @@ def append_evidence_table_markdown(lines, evidence_table: Mapping[str, Any], *, 
 def _settled_manifests(conn, run_id, through_event):
     """(job, manifest) for each job of the run settled through the cursor. The manifest is None where the recorded
     digests of its admission or completion do not hold."""
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_execution_manifests'"
+    ).fetchone():
+        return
     jobs = [row[0] for row in conn.execute(
         "SELECT m.job_id FROM p0_execution_manifests m JOIN jobs j ON j.job_id=m.job_id"
         " WHERE j.run_id=? ORDER BY m.job_id", (run_id,))]

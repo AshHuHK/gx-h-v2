@@ -249,13 +249,28 @@ def _interval(a, b):
 
 def _jobs(conn, rid, branch):
     result = []
-    for r in conn.execute('''SELECT n.node_id,n.job_id,n.status,n.spec_json,n.decision_ref,n.result_ref,
-                j.status AS job_status,m.completion_json FROM v6_nodes n LEFT JOIN jobs j USING(run_id,job_id)
-                LEFT JOIN p0_execution_manifests m ON m.job_id=n.job_id WHERE n.run_id=? AND n.branch_id=? ORDER BY n.rowid''',(rid,branch)):
+    has_manifests = (
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_execution_manifests'").fetchone()
+        is not None
+    )
+    sql = (
+        '''SELECT n.node_id,n.job_id,n.status,n.spec_json,n.decision_ref,n.result_ref,
+                  j.status AS job_status,m.completion_json FROM v6_nodes n LEFT JOIN jobs j USING(run_id,job_id)
+                  LEFT JOIN p0_execution_manifests m ON m.job_id=n.job_id WHERE n.run_id=? AND n.branch_id=? ORDER BY n.rowid'''
+        if has_manifests
+        else '''SELECT n.node_id,n.job_id,n.status,n.spec_json,n.decision_ref,n.result_ref,
+                       j.status AS job_status,NULL AS completion_json FROM v6_nodes n LEFT JOIN jobs j USING(run_id,job_id)
+                       WHERE n.run_id=? AND n.branch_id=? ORDER BY n.rowid'''
+    )
+    for r in conn.execute(sql, (rid, branch)):
         spec = json.loads(r['spec_json'])
+        try:
+            comp_doc = json.loads(r['completion_json'] or '{}') or {}
+        except (ValueError, TypeError):
+            comp_doc = {}
         node = dict(node_id=r['node_id'],job_id=r['job_id'],status=r['status'],job_status=r['job_status'],
                     decision_ref=r['decision_ref'],capability=spec.get('capability'),parameters=spec.get('parameters'),
-                    result_ref=r['result_ref'],outputs=(json.loads(r['completion_json'] or '{}') or {}).get('outputs', []),start=None,end=None)
+                    result_ref=r['result_ref'],outputs=comp_doc.get('outputs', []) if isinstance(comp_doc, dict) else [],start=None,end=None)
         if node['job_id'] and node['status'] != 'REUSED':
             for event in conn.execute("SELECT new_state,prev_state,ts FROM events WHERE run_id=? AND kind='job.transition' AND subject_id=? ORDER BY event_id", (rid,r['job_id'])):
                 if event['new_state'] == 'RUNNING':

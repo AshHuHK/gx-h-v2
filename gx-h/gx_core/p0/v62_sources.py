@@ -755,6 +755,22 @@ class EvidenceQuery:
         except (ValueError, OSError, GxError):
             return None
 
+    def _job_was_executed(self, job_id):
+        """True when `job_id` has an actual execution lifecycle record (distinguishing real jobs whose
+        manifest was deleted from legacy synthetic test stubs that only ran `INSERT INTO jobs`)."""
+        if (
+            self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='v6_nodes'").fetchone() is not None
+            and self.conn.execute("SELECT 1 FROM v6_nodes WHERE job_id=? LIMIT 1", (job_id,)).fetchone() is not None
+        ):
+            return True
+        if self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='events'").fetchone() is not None:
+            if self.conn.execute(
+                "SELECT 1 FROM events WHERE subject_id=? AND kind IN ('job.transition','job.created','v6.node.settled') LIMIT 1",
+                (job_id,),
+            ).fetchone() is not None:
+                return True
+        return False
+
     def _producer_manifest(self, ref):
         """Read and cache a job output's prospective execution manifest once, failing closed on missing/corrupt receipts."""
         if ref in self._manifest_cache:
@@ -790,7 +806,7 @@ class EvidenceQuery:
             return res
         try:
             receipt = manifest.read_manifest(self.conn, job, missing_ok=True)
-        except GxError:
+        except (GxError, ValueError, TypeError):
             res = {"job_id": job, "status": "unsealed", "reason": "corrupt", "receipt": None, "output": None, "port": None}
             self._manifest_cache[ref] = res
             return res
@@ -799,10 +815,11 @@ class EvidenceQuery:
                 self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone() is not None
                 and self.conn.execute("SELECT 1 FROM jobs WHERE job_id=?", (job,)).fetchone() is not None
             )
+            miss_reason = ("missing_executed" if self._job_was_executed(job) else "missing_unexecuted") if has_job else None
             res = {
                 "job_id": job,
                 "status": "unsealed" if has_job else "none",
-                "reason": "missing" if has_job else None,
+                "reason": miss_reason,
                 "receipt": None,
                 "output": None,
                 "port": None,
@@ -816,7 +833,8 @@ class EvidenceQuery:
             None,
         )
         if not output or completion.get("status") != "SUCCEEDED":
-            res = {"job_id": job, "status": "unsealed", "reason": "incomplete", "receipt": receipt, "output": None, "port": None}
+            inc_reason = "incomplete_executed" if self._job_was_executed(job) else "incomplete"
+            res = {"job_id": job, "status": "unsealed", "reason": inc_reason, "receipt": receipt, "output": None, "port": None}
             self._manifest_cache[ref] = res
             return res
         admission = receipt.get("admission") or {}
@@ -1084,10 +1102,14 @@ class EvidenceQuery:
             for outcome in per_endpoint.values()
             for pin in outcome.provenance_basis.get("inputs", ())
         }
-        endpoint_outcomes = [
-            {"endpoint": ep, "status": outcome.status, "reason_code": outcome.reason_code}
-            for ep, outcome in per_endpoint.items()
-        ]
+        endpoint_outcomes = []
+        for ep, outcome in per_endpoint.items():
+            entry = {"endpoint": ep, "status": outcome.status, "reason_code": outcome.reason_code}
+            if entry not in endpoint_outcomes:
+                endpoint_outcomes.append(entry)
+            for nested in outcome.provenance_basis.get("endpoint_outcomes", ()):
+                if nested not in endpoint_outcomes:
+                    endpoint_outcomes.append(nested)
         basis = {
             **source.provenance_basis,
             "ambiguous_endpoints": endpoints,
@@ -1296,11 +1318,42 @@ class EvidenceQuery:
             return unverified_fallback
         return None
 
-    def _formal_file_custody_gate(self, artifact_ref, result, *, allow_per_claim_passthrough=False):
-        """File-level custody gate for untyped REPORT_FORMAL_METRIC / measurement_key / inherited_measurements.
+    def _is_non_data_spec_input(self, pin):
+        """True only for non-data specification/criteria inputs published via HOST_PUT (`ORIGIN_UNPROVEN`)."""
+        if pin.get("reason_code") != "ORIGIN_UNPROVEN":
+            return False
+        role = str(pin.get("role") or "").lower()
+        if role in ("evaluation_criteria", "target_spec", "criteria", "target_specification", "method_spec"):
+            return True
+        ref = pin.get("artifact_ref")
+        if ref:
+            row = self.conn.execute(
+                "SELECT origin, kind FROM artifacts WHERE artifact_ref=? LIMIT 1", (ref,),
+            ).fetchone()
+            if row and row[0] == "HOST_PUT" and str(row[1] or "") in (
+                "gx_evaluation_criteria", "evaluation_criteria", "target_spec", "method_specification",
+                "knowledge_specification", "criteria",
+            ):
+                return True
+        return False
 
-        Blocks on unsealed/missing/corrupt producer manifests, retracted operands, or workstation-script operands
-        while preserving multi-claim outputs evaluated per-claim via `output_claim` and non-data specification inputs.
+    def _formal_file_custody_gate(
+        self,
+        artifact_ref,
+        result,
+        *,
+        allow_per_claim_passthrough=False,
+        allow_unexecuted_stub=False,
+    ):
+        """Unified custody gate for untyped REPORT_FORMAL_METRIC / measurement_key / inherited_measurements.
+
+        Reuses the bound producer-operand evaluation directly:
+        - Fails closed on ANY missing/corrupt/table-missing manifest of executed jobs (never upgrades UNKNOWN -> ELIGIBLE!).
+        - For explicit measurement rows (`allow_per_claim_passthrough=False`), ANY retracted or unknown bound claim /
+          data operand blocks formal eligibility (while tolerating non-data HOST_PUT criteria/spec inputs).
+        - For the untyped `measurement=None` pre-gate (`allow_per_claim_passthrough=True`, used by per-claim
+          projectors like `enzyme_report_projection`), lets explicit multi-claim outputs proceed to their per-claim
+          `output_claim` checks while still blocking unsealed/corrupt manifests and retracted/unknown data operands.
         """
         lineage = result.provenance_basis.get("lineage", ())
         eval_nodes = [n for n in lineage if n.get("kind") == "DERIVED_NEW_EVALUATION"]
@@ -1309,22 +1362,15 @@ class EvidenceQuery:
         for enode in eval_nodes:
             pm = self._producer_manifest(enode["artifact_ref"])
             if pm["status"] == "unsealed":
-                # On the untyped `measurement=None` pre-gate (used by `build_evidence_table`), preserve legacy
-                # synthetic job-row fixtures that have no manifest row yet while still failing closed on
-                # corrupted digests (`corrupt`) and missing schema (`table_missing`). Every explicit assessment
-                # (`measurement_key`, `inherited_measurements`, `metric_ref`, `ENDORSE_QUALITATIVE`, `source_endorsement`)
-                # ALWAYS fails closed on ANY unsealed/missing manifest!
-                if allow_per_claim_passthrough and pm.get("reason") in ("missing", "incomplete"):
+                if (allow_per_claim_passthrough or allow_unexecuted_stub) and pm.get("reason") in (
+                    "missing_unexecuted", "incomplete",
+                ):
                     continue
                 return Assessment(
                     "UNKNOWN",
                     "CLAIM_DEPENDENCIES_UNPROVEN",
                     {**result.provenance_basis, "missing_roles": ["unsealed_producer_manifest"]},
                 )
-        # Outputs declaring explicit `science_contract.claim_dependencies` are gated per-claim via
-        # `measurement={"output_claim": ...}` (e.g. enzyme_report_projection); do not drop the whole
-        # review at the untyped `measurement=None` pre-gate when per-claim projection still renders
-        # unconditional metadata and per-claim withdrawal reasons.
         for enode in eval_nodes:
             claims = self._output_claims(enode["artifact_ref"])
             if claims:
@@ -1334,38 +1380,54 @@ class EvidenceQuery:
                     self._claim_assessment(enode["artifact_ref"], cname, result.provenance_basis, frozenset(), binding)
                     for cname, binding in claims.items()
                 ]
-                if all(o.status == "INELIGIBLE" for o in claim_outcomes):
-                    return claim_outcomes[0]
-                if all(o.status == "UNKNOWN" and o.reason_code == "RECORDED_WORKSTATION_EXEC" for o in claim_outcomes):
-                    return claim_outcomes[0]
+                if any(o.status == "INELIGIBLE" for o in claim_outcomes):
+                    return next(o for o in claim_outcomes if o.status == "INELIGIBLE")
+                for o in claim_outcomes:
+                    if o.status == "UNKNOWN":
+                        o_inputs = o.provenance_basis.get("inputs") or ()
+                        if o_inputs and all(
+                            p.get("status") == "ELIGIBLE" or self._is_non_data_spec_input(p) for p in o_inputs
+                        ):
+                            continue
+                        return o
                 return result
         sup = self._untyped_input_support(artifact_ref, frozenset())
         if sup.status == "ELIGIBLE":
             return result
         if sup.status == "INELIGIBLE":
             return sup
-        if sup.reason_code == "RECORDED_WORKSTATION_EXEC":
-            return sup
-        if sup.reason_code == "UPSTREAM_ENDPOINT_AMBIGUOUS":
+        if sup.reason_code == "UPSTREAM_ENDPOINT_AMBIGUOUS" or sup.provenance_basis.get("endpoint_outcomes"):
             ep_outcomes = list(sup.provenance_basis.get("endpoint_outcomes") or ())
-            if ep_outcomes and all(o["status"] == "INELIGIBLE" for o in ep_outcomes):
-                bad = ep_outcomes[0]
+            if allow_per_claim_passthrough:
+                if ep_outcomes and all(o["status"] == "INELIGIBLE" for o in ep_outcomes):
+                    bad = ep_outcomes[0]
+                    return Assessment("INELIGIBLE", bad["reason_code"], {**result.provenance_basis, "endpoint_outcomes": ep_outcomes})
+                if ep_outcomes and all(o["status"] == "UNKNOWN" and o["reason_code"] == "RECORDED_WORKSTATION_EXEC" for o in ep_outcomes):
+                    return Assessment("UNKNOWN", "RECORDED_WORKSTATION_EXEC", {**result.provenance_basis, "endpoint_outcomes": ep_outcomes})
+                return result
+            if any(o["status"] == "INELIGIBLE" for o in ep_outcomes):
+                bad = next(o for o in ep_outcomes if o["status"] == "INELIGIBLE")
                 return Assessment("INELIGIBLE", bad["reason_code"], {**result.provenance_basis, "endpoint_outcomes": ep_outcomes})
-            if ep_outcomes and all(o["status"] == "UNKNOWN" and o["reason_code"] == "RECORDED_WORKSTATION_EXEC" for o in ep_outcomes):
-                return Assessment("UNKNOWN", "RECORDED_WORKSTATION_EXEC", {**result.provenance_basis, "endpoint_outcomes": ep_outcomes})
-            return result
+            if any(o["status"] == "UNKNOWN" for o in ep_outcomes):
+                bad = next(o for o in ep_outcomes if o["status"] == "UNKNOWN")
+                return Assessment("UNKNOWN", bad["reason_code"], {**result.provenance_basis, "endpoint_outcomes": ep_outcomes})
         inputs = sup.provenance_basis.get("inputs") or ()
         if any(p.get("status") == "INELIGIBLE" for p in inputs):
             bad = next(p for p in inputs if p.get("status") == "INELIGIBLE")
             return Assessment("INELIGIBLE", bad["reason_code"], {**result.provenance_basis, "inputs": list(inputs)})
-        if any(p.get("reason_code") == "RECORDED_WORKSTATION_EXEC" for p in inputs):
-            return Assessment("UNKNOWN", "RECORDED_WORKSTATION_EXEC", {**result.provenance_basis, "inputs": list(inputs)})
-        if not allow_per_claim_passthrough and "unsealed_producer_manifest" in (sup.provenance_basis.get("missing_roles") or ()):
-            return sup
-        return result
+        for p in inputs:
+            if p.get("status") != "ELIGIBLE" and not self._is_non_data_spec_input(p):
+                return Assessment(p["status"], p["reason_code"], {**result.provenance_basis, "inputs": list(inputs)})
+        if inputs and all(p.get("status") == "ELIGIBLE" or self._is_non_data_spec_input(p) for p in inputs):
+            return result
+        if (allow_per_claim_passthrough or allow_unexecuted_stub) and "unsealed_producer_manifest" in (
+            sup.provenance_basis.get("missing_roles") or ()
+        ):
+            return result
+        return sup
 
-    def _measurement_row_support(self, artifact_ref, result, row=None):
-        """Assess producer operand custody for a measurement_key or inherited scientific row."""
+    def _measurement_row_support(self, artifact_ref, result, row=None, *, allow_unexecuted_stub=False):
+        """Assess producer operand custody for a measurement_key, evidence-table row, or inherited scientific row."""
         lineage = result.provenance_basis.get("lineage", ())
         if not any(n.get("kind") == "DERIVED_NEW_EVALUATION" for n in lineage):
             return result
@@ -1380,7 +1442,19 @@ class EvidenceQuery:
                 )
                 if bound_here:
                     return self._endpoint_support(artifact_ref, metric_name, frozenset(), consumed=True)
-        return self._formal_file_custody_gate(artifact_ref, result)
+        return self._formal_file_custody_gate(
+            artifact_ref, result, allow_per_claim_passthrough=False, allow_unexecuted_stub=allow_unexecuted_stub,
+        )
+
+    def assess_scientific_row_custody(self, artifact_ref, row, *, allow_unexecuted_stub=False):
+        """Public row-level custody check sharing exact producer-operand logic with measurement_key."""
+        with evidence_read(self.conn):
+            result = self._source(artifact_ref)
+            if result.status != "ELIGIBLE":
+                return result
+            return self._measurement_row_support(
+                artifact_ref, result, row, allow_unexecuted_stub=allow_unexecuted_stub,
+            )
 
     def _whole_artifact_endorsement_support(self, artifact_ref, result):
         """Unify whole-artifact ENDORSE_QUALITATIVE and source_endorsement with sealed producer operand custody."""

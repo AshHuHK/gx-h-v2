@@ -116,18 +116,20 @@ def redact_url(url: str) -> str:
     return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
 
 
-_EMBEDDED_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>)\]]+")
-
-
 def redact_urls_in_text(text: str) -> str:
     """Redact credentials and sensitive query parameters in every URL embedded inside arbitrary error prose."""
+    from ..hostobs.native_app_server import _OUTPUT_URL
+
     def _sub(match: re.Match[str]) -> str:
         raw = match.group(0)
+        if "://" not in raw:
+            return "<redacted-url>"
         try:
             return redact_url(raw)
         except ValueError:
             return "<redacted-url>"
-    return _EMBEDDED_URL_RE.sub(_sub, str(text))
+
+    return _OUTPUT_URL.sub(_sub, str(text))
 
 
 def _mapped_uid_ranges() -> list[tuple[int, int]]:

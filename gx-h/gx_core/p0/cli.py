@@ -575,12 +575,12 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
-        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        from . import workstation
+        print(f"{type(exc).__name__}: {workstation.redact_urls_in_text(str(exc))}", file=sys.stderr)
         cause = exc.__cause__
         if cause is not None:
-            from . import workstation
             cause_detail = (
-                f"{cause.code}: {cause.details.get('reason')}"
+                f"{cause.code}: {workstation.redact_urls_in_text(str(cause.details.get('reason')))}"
                 if hasattr(cause, "code") and isinstance(getattr(cause, "details", None), dict) and cause.details.get("reason")
                 else workstation.redact_urls_in_text(str(cause))
             )

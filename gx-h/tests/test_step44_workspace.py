@@ -4931,39 +4931,74 @@ PYEOF
                 ).fetchone()
                 self.assertIsNotNone(f_row)
                 self.assertIn("bio_policy", f_row["reason"])
-                # Real roots._observe embedded-URL credential redaction (no codexErrorInfo -> message fallback)
-                claimed2 = rt_err._claim(t_err)
-                tid_err2 = "thr-err-211-url"
-                turn_err2 = "turn-err-211-url"
+                # Real roots._observe embedded-URL credential redaction across domain, IPv4, IPv6, and `)` credentials
                 with store.transaction(conn):
-                    conn.execute("UPDATE p0_roots SET thread_id=?, state='bound' WHERE root_key=?", (tid_err2, claimed2["root_key"]))
-                    conn.execute("UPDATE leases SET principal=? WHERE lease_id=?", (tid_err2, claimed2["lease_id"]))
-                    conn.execute(
-                        "INSERT INTO p0_root_deliveries(run_id, event_id, thread_id, client_id, text_sha256, human, interrupt, state, method, turn_id) "
-                        "VALUES(?,?,?,?,?,0,0,'acknowledged','turn/start',?)",
-                        (rid1, f"start:{claimed2['root_key']}", tid_err2, "cli-err", "0" * 64, turn_err2),
-                    )
-                rt_err._observe(_NS(message={
-                    "method": "turn/completed",
-                    "params": {
-                        "threadId": tid_err2,
-                        "turn": {
-                            "id": turn_err2,
-                            "status": "failed",
-                            "error": {"message": "upstream failed on https://alice:secretpass@api.example/x?token=tok999 ok"},
+                    conn.execute("UPDATE tasks SET max_attempts=10 WHERE task_id=?", (t_err,))
+                for idx_u, (raw_err_msg, forbidden_parts, expected_host) in enumerate((
+                    (
+                        "upstream failed on https://alice:secretpass@api.example/x?token=tok999 ok",
+                        ("alice", "secretpass", "tok999"),
+                        "https://api.example/x?token=",
+                    ),
+                    (
+                        "ipv4 failed on https://bob:pw444@127.0.0.1/x?token=v4tok ok",
+                        ("bob", "pw444", "v4tok"),
+                        "https://127.0.0.1/x?token=",
+                    ),
+                    (
+                        "ipv6 failed on https://[::1]/x?token=v6marker ok",
+                        ("v6marker",),
+                        "https://[::1]/x?token=",
+                    ),
+                    (
+                        "paren failed on https://user:abc)xyz@example.test/x?token=pmarker ok",
+                        ("abc)xyz", "pmarker"),
+                        "https://example.test/x?token=",
+                    ),
+                )):
+                    claimed_u = rt_err._claim(t_err)
+                    tid_u = f"thr-err-211-url-{idx_u}"
+                    turn_u = f"turn-err-211-url-{idx_u}"
+                    with store.transaction(conn):
+                        conn.execute("UPDATE p0_roots SET thread_id=?, state='bound' WHERE root_key=?", (tid_u, claimed_u["root_key"]))
+                        conn.execute("UPDATE leases SET principal=? WHERE lease_id=?", (tid_u, claimed_u["lease_id"]))
+                        conn.execute(
+                            "INSERT INTO p0_root_deliveries(run_id, event_id, thread_id, client_id, text_sha256, human, interrupt, state, method, turn_id) "
+                            "VALUES(?,?,?,?,?,0,0,'acknowledged','turn/start',?)",
+                            (rid1, f"start:{claimed_u['root_key']}", tid_u, "cli-err", "0" * 64, turn_u),
+                        )
+                    rt_err._observe(_NS(message={
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": tid_u,
+                            "turn": {"id": turn_u, "status": "failed", "error": {"message": raw_err_msg}},
                         },
-                    },
-                }))
-                f_row2 = conn.execute(
-                    "SELECT reason FROM science_settlements WHERE run_id=? AND task_id=? ORDER BY rowid DESC LIMIT 1",
-                    (rid1, t_err),
-                ).fetchone()
-                self.assertIsNotNone(f_row2)
-                self.assertIn("https://api.example/x?token=", f_row2["reason"])
-                self.assertIn("redacted", f_row2["reason"])
-                self.assertNotIn("alice", f_row2["reason"])
-                self.assertNotIn("secretpass", f_row2["reason"])
-                self.assertNotIn("tok999", f_row2["reason"])
+                    }))
+                    f_row_u = conn.execute(
+                        "SELECT reason FROM science_settlements WHERE run_id=? AND task_id=? ORDER BY rowid DESC LIMIT 1",
+                        (rid1, t_err),
+                    ).fetchone()
+                    self.assertIsNotNone(f_row_u)
+                    self.assertIn(expected_host, f_row_u["reason"])
+                    self.assertIn("redacted", f_row_u["reason"])
+                    for secret_s in forbidden_parts:
+                        self.assertNotIn(secret_s, f_row_u["reason"])
+
+                # CLI exception & structured cause redaction (no raw credentials/tokens on stderr)
+                import io as _io
+                err_buf = _io.StringIO()
+                inner_cause = RuntimeError("cause https://[::1]/y?token=ctok123")
+                inner_cause.code = "UPSTREAM_ERROR"
+                inner_cause.details = {"reason": "bad https://u:pw)x@ex.test/z?token=dtok456"}
+                outer_exc = RuntimeError("outer https://u2:pw2@api.test/w?token=otok789")
+                outer_exc.__cause__ = inner_cause
+                with patch.object(p0_cli, "execute", side_effect=outer_exc), patch("sys.stderr", err_buf):
+                    self.assertEqual(p0_cli.main(["status", "--state", str(tmp)]), 1)
+                err_txt = err_buf.getvalue()
+                for leak in ("ctok123", "dtok456", "otok789", "pw)x", "pw2"):
+                    self.assertNotIn(leak, err_txt)
+                self.assertIn("https://ex.test/z?token=", err_txt)
+                self.assertIn("https://api.test/w?token=", err_txt)
 
                 # CLI exit code mapping: blocked -> 76, time_limit -> 75, normal -> 0
                 with patch.object(p0_cli, "execute", return_value={"driver": "blocked", "reason": "bio_policy"}), \

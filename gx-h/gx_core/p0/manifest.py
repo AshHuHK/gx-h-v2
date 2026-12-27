@@ -1042,6 +1042,36 @@ def runtime_dependencies_verified_for_reuse(conn, job_id, *, record=None) -> boo
     return pkg_digest.runtime_dependencies_verified_for_reuse(admission, completion)
 
 
+def admission_structure_valid(admission):
+    """Verify minimum structural shape of a sealed admission manifest (inputs/output_declarations)."""
+    if not isinstance(admission, dict):
+        return False
+    decls = admission.get("output_declarations")
+    if decls is not None:
+        if not isinstance(decls, list) or not all(isinstance(d, dict) for d in decls):
+            return False
+    require_role = bool(decls or admission.get("science_contract"))
+    inputs = admission.get("inputs")
+    if inputs is not None:
+        if not isinstance(inputs, list):
+            return False
+        for pin in inputs:
+            if not isinstance(pin, dict):
+                return False
+            role = pin.get("role")
+            if require_role:
+                if not isinstance(role, str) or not role:
+                    return False
+            elif role is not None and (not isinstance(role, str) or not role):
+                return False
+            if (
+                not isinstance(pin.get("artifact_ref"), str) or not pin["artifact_ref"]
+                or (pin.get("sha256") is not None and not isinstance(pin.get("sha256"), str))
+            ):
+                return False
+    return True
+
+
 def read_manifest(conn, job_id, *, missing_ok=False):
     try:
         row = conn.execute("SELECT * FROM p0_execution_manifests WHERE job_id=?", (job_id,)).fetchone()
@@ -1065,6 +1095,12 @@ def read_manifest(conn, job_id, *, missing_ok=False):
                 or completion.get("admission_sha256") != row["admission_sha256"]
                 or completion.get("job_id") != job_id))):
         _refuse("integrity_mismatch", "execution manifest digest mismatch", job_id=job_id)
+    if not admission_structure_valid(admission):
+        _refuse("integrity_mismatch", "malformed execution manifest structure", job_id=job_id)
+    if completion is not None:
+        outs = completion.get("outputs")
+        if outs is not None and (not isinstance(outs, list) or not all(isinstance(o, dict) for o in outs)):
+            _refuse("integrity_mismatch", "malformed execution manifest structure", job_id=job_id)
     return {"job_id": job_id, "admission": admission, "completion": completion,
             "admission_hash": row["admission_sha256"], "manifest_hash": row["completion_sha256"]}
 

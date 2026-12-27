@@ -1068,7 +1068,8 @@ class EvidenceQuery:
         claimed = {m for b in upstream_claims.values() for m in b.get("metrics", ())}
         ep_dep_keys = set(self._endpoint_dependencies.get(upstream_ref, ()))
         endpoints = sorted(declared | claimed | ep_dep_keys)
-        if len(endpoints) == 1:
+        unmapped_claims = sorted(name for name, b in upstream_claims.items() if not b.get("metrics"))
+        if len(endpoints) == 1 and not unmapped_claims:
             return self._endpoint_support(upstream_ref, endpoints[0], examining, consumed=True, scope=scope)
         source = self._source(upstream_ref, scope=scope)
         if source.status != "ELIGIBLE":
@@ -1079,8 +1080,7 @@ class EvidenceQuery:
             if identity in examining:
                 return Assessment("UNKNOWN", "CLAIM_DEPENDENCY_CYCLE", source.provenance_basis)
             return self._claim_assessment(upstream_ref, sole_claim, source.provenance_basis, examining | {identity})
-        # Compare operand identities and any exceptions to the conjunction, before
-        # checking the cursor. Two different bases may both be active (or withdrawn).
+        # Compare operand identities across EVERY scalar endpoint AND EVERY unmapped explicit claim (`metrics=[]`)!
         common = set()
         for endpoint in endpoints:
             bindings = self._metric_bindings(upstream_ref, endpoint)
@@ -1090,13 +1090,41 @@ class EvidenceQuery:
                 break
             common.add(pins)
         else:
-            if len(common) == 1:
-                result = self._endpoint_support(upstream_ref, endpoints[0], examining, consumed=True, scope=scope)
-                return Assessment(result.status, result.reason_code, {**result.provenance_basis, "shared_endpoints": endpoints})
+            for cname in unmapped_claims:
+                clause = upstream_claims[cname]
+                pins = frozenset((p["artifact_ref"], p["sha256"], p.get("endpoint"), p.get("purpose"))
+                                 for p in clause.get("inputs", ()))
+                if not pins or clause.get("missing_roles") or clause.get("empty_population"):
+                    break
+                common.add(pins)
+            else:
+                if len(common) == 1:
+                    if endpoints:
+                        result = self._endpoint_support(upstream_ref, endpoints[0], examining, consumed=True, scope=scope)
+                    else:
+                        sole = unmapped_claims[0]
+                        ident = (upstream_ref, sole)
+                        result = (
+                            Assessment("UNKNOWN", "CLAIM_DEPENDENCY_CYCLE", source.provenance_basis)
+                            if ident in examining
+                            else self._claim_assessment(upstream_ref, sole, source.provenance_basis, examining | {ident})
+                        )
+                    return Assessment(
+                        result.status,
+                        result.reason_code,
+                        {**result.provenance_basis, "shared_endpoints": endpoints + unmapped_claims},
+                    )
         per_endpoint = {
             ep: self._endpoint_support(upstream_ref, ep, examining, consumed=True, scope=scope)
             for ep in endpoints
         }
+        for cname in unmapped_claims:
+            ident = (upstream_ref, cname)
+            per_endpoint[f"claim:{cname}"] = (
+                Assessment("UNKNOWN", "CLAIM_DEPENDENCY_CYCLE", source.provenance_basis)
+                if ident in examining
+                else self._claim_assessment(upstream_ref, cname, source.provenance_basis, examining | {ident})
+            )
         merged_pins = {
             (pin["role"], pin["artifact_ref"], pin.get("endpoint")): pin
             for outcome in per_endpoint.values()

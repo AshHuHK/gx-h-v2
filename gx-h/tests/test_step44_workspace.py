@@ -2332,8 +2332,10 @@ PYEOF
                 # 2. Missing manifest, 3. Corrupted completion_sha256, 4. Truncated completion_json (Codex R05 P1-01),
                 #    5. Truncated admission_json with evidence table enabled (Codex #1 & Codex2 R06 P1-01),
                 #    6. Syntactically valid admission_json with non-object `inputs: ["gxa_..."]` + criteria doc (Codex #1 R07 P1-01),
-                #    AND 7. Dropped `p0_execution_manifests` table (Codex R05 P1-02):
-                for mode in ("missing", "corrupt", "truncated", "truncated_admission", "malformed_input_item", "dropped_table"):
+                #    7. Rehashed malformed admission_json with BOTH admission_sha256 & completion_sha256 recomputed (Codex #1 R10 P1),
+                #    AND 8. Dropped `p0_execution_manifests` table (Codex R05 P1-02):
+                from gx_core.domain import ids as _gx_ids7
+                for mode in ("missing", "corrupt", "truncated", "truncated_admission", "malformed_input_item", "rehashed_malformed_inputs", "dropped_table"):
                     copy_db = directory / f"gx_{mode}.db"
                     c = store.open_store(copy_db)
                     try:
@@ -2358,6 +2360,18 @@ PYEOF
                             orig_adm = json.loads(c.execute("SELECT admission_json FROM p0_execution_manifests WHERE job_id=?", (job_a,)).fetchone()[0])
                             orig_adm["inputs"] = [first, *(orig_adm.get("inputs") or [])[1:]]
                             c.execute("UPDATE p0_execution_manifests SET admission_json=? WHERE job_id=?", (json.dumps(orig_adm), job_a))
+                        elif mode == "rehashed_malformed_inputs":
+                            row_m = c.execute("SELECT admission_json, completion_json FROM p0_execution_manifests WHERE job_id=?", (job_a,)).fetchone()
+                            orig_adm = json.loads(row_m[0])
+                            orig_comp = json.loads(row_m[1])
+                            orig_adm["inputs"] = 1
+                            new_adm_sha = _gx_ids7.sha256_of_obj(orig_adm)
+                            orig_comp["admission_sha256"] = new_adm_sha
+                            new_comp_sha = _gx_ids7.sha256_of_obj(orig_comp)
+                            c.execute(
+                                "UPDATE p0_execution_manifests SET admission_json=?, admission_sha256=?, completion_json=?, completion_sha256=? WHERE job_id=?",
+                                (json.dumps(orig_adm), new_adm_sha, json.dumps(orig_comp), new_comp_sha, job_a),
+                            )
                         else:
                             c.execute("DROP TABLE p0_execution_manifests")
                         c.commit()
@@ -2614,38 +2628,61 @@ PYEOF
                 bv, _ = report_view.cold_read_report(Path(base_mc["result"]))
                 report_view.verify_export(bv, Path(base_mc["result"]), Path(base_mc["report"]))
 
-                # Codex #1 & Codex2 R08/R09 P1-01: stock molecular `macrocycle-closure-check@4` report export MUST NOT
-                # crash when `admission.inputs` is tampered to bare string, scalar int `1`, list `role`, or dict `artifact_ref`!
+                # Codex #1 & Codex2 R08/R09/R10 P0+P1: stock molecular `macrocycle-closure-check@4` report export MUST NOT
+                # crash OR falsely endorse malformed `admission.inputs` (bare string, scalar `1`, list `role`, dict `artifact_ref`),
+                # EVEN when BOTH `admission_sha256` AND `completion_sha256` are recomputed to match!
                 base_mal_dir = Path(conn.execute("PRAGMA database_list").fetchone()[2]).parent
                 for mal_mode in ("bare_string", "scalar_inputs", "list_role", "dict_ref"):
-                    mal_db = base_mal_dir / f"gx_mc_mal_{mal_mode}.db"
-                    mconn = store.open_store(mal_db)
-                    try:
-                        conn.backup(mconn)
-                        orig_adm = json.loads(
-                            mconn.execute("SELECT admission_json FROM p0_execution_manifests WHERE job_id=?", (j1["job_id"],)).fetchone()[0]
-                        )
-                        orig_inputs = list(orig_adm.get("inputs") or [])
-                        if mal_mode == "bare_string":
-                            orig_adm["inputs"] = [orig_struct, *orig_inputs[1:]]
-                        elif mal_mode == "scalar_inputs":
-                            orig_adm["inputs"] = 1
-                        elif mal_mode == "list_role":
-                            orig_adm["inputs"] = [{**orig_inputs[0], "role": ["structure"]}, *orig_inputs[1:]]
-                        else:
-                            orig_adm["inputs"] = [{**orig_inputs[0], "artifact_ref": {"ref": orig_struct}}, *orig_inputs[1:]]
-                        mconn.execute(
-                            "UPDATE p0_execution_manifests SET admission_json=? WHERE job_id=?",
-                            (json.dumps(orig_adm), j1["job_id"]),
-                        )
-                        mconn.commit()
-                        m_tbl = evidence_audit_closeout.build_evidence_table(mconn, rid)
-                        self.assertIsInstance(m_tbl.get("rows"), list, mal_mode)
-                        m_paths = research_report.export(mconn, rid, work / f"exp_mc_{mal_mode}", {})
-                        m_view, _ = report_view.cold_read_report(Path(m_paths["result"]))
-                        report_view.verify_export(m_view, Path(m_paths["result"]), Path(m_paths["report"]))
-                    finally:
-                        mconn.close()
+                    for rehash_both in (False, True):
+                        mal_db = base_mal_dir / f"gx_mc_mal_{mal_mode}_{int(rehash_both)}.db"
+                        mconn = store.open_store(mal_db)
+                        try:
+                            conn.backup(mconn)
+                            mrow = mconn.execute(
+                                "SELECT admission_json, completion_json FROM p0_execution_manifests WHERE job_id=?",
+                                (j1["job_id"],),
+                            ).fetchone()
+                            orig_adm = json.loads(mrow[0])
+                            orig_comp = json.loads(mrow[1])
+                            orig_inputs = list(orig_adm.get("inputs") or [])
+                            if mal_mode == "bare_string":
+                                orig_adm["inputs"] = [orig_struct, *orig_inputs[1:]]
+                            elif mal_mode == "scalar_inputs":
+                                orig_adm["inputs"] = 1
+                            elif mal_mode == "list_role":
+                                orig_adm["inputs"] = [{**orig_inputs[0], "role": ["structure"]}, *orig_inputs[1:]]
+                            else:
+                                orig_adm["inputs"] = [{**orig_inputs[0], "artifact_ref": {"ref": orig_struct}}, *orig_inputs[1:]]
+                            if rehash_both:
+                                new_a_sha = _ids.sha256_of_obj(orig_adm)
+                                orig_comp["admission_sha256"] = new_a_sha
+                                new_c_sha = _ids.sha256_of_obj(orig_comp)
+                                mconn.execute(
+                                    "UPDATE p0_execution_manifests SET admission_json=?, admission_sha256=?, completion_json=?, completion_sha256=? WHERE job_id=?",
+                                    (json.dumps(orig_adm), new_a_sha, json.dumps(orig_comp), new_c_sha, j1["job_id"]),
+                                )
+                            else:
+                                mconn.execute(
+                                    "UPDATE p0_execution_manifests SET admission_json=? WHERE job_id=?",
+                                    (json.dumps(orig_adm), j1["job_id"]),
+                                )
+                            mconn.commit()
+                            m_tbl = evidence_audit_closeout.build_evidence_table(mconn, rid)
+                            self.assertIsInstance(m_tbl.get("rows"), list, (mal_mode, rehash_both))
+                            meq = v62_sources.EvidenceQuery(mconn, rid, v62_sources.head_seq(mconn), v621_policy.pinned(mconn, rid), "LEAD")
+                            meq.index_scientific_rows(m_tbl["rows"])
+                            m_row = next(r for r in m_tbl["rows"] if r["source_artifact_ref"] == out_orig and r.get("metric_id") == "closure_distance_angstrom")
+                            self.assertEqual(meq.assess_scientific_row_custody(out_orig, m_row).status, "UNKNOWN", (mal_mode, rehash_both))
+                            self.assertEqual(
+                                meq.assess(out_orig, "REPORT_FORMAL_METRIC", measurement={"measurement_key": m_row["measurement_key"]}).status,
+                                "UNKNOWN", (mal_mode, rehash_both),
+                            )
+                            self.assertEqual(meq.assess(out_orig, "ENDORSE_QUALITATIVE").status, "UNKNOWN", (mal_mode, rehash_both))
+                            m_paths = research_report.export(mconn, rid, work / f"exp_mc_{mal_mode}_{int(rehash_both)}", {})
+                            m_view, _ = report_view.cold_read_report(Path(m_paths["result"]))
+                            report_view.verify_export(m_view, Path(m_paths["result"]), Path(m_paths["report"]))
+                        finally:
+                            mconn.close()
             finally:
                 ws.close()
                 conn.close()
@@ -2941,6 +2978,116 @@ PYEOF
                     r_end = eq_ret.assess(ref_x, "ENDORSE_QUALITATIVE")
                     self.assertEqual((r_mk.status, r_mk.reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"), mk_x)
                     self.assertEqual((r_end.status, r_end.reason_code), ("INELIGIBLE", "SOURCE_RETRACTED"), mk_x)
+
+                # Codex2 R10 P0-01: upstream output mixing scalar endpoints (`left`/`right` -> `[r_ref]` ELIGIBLE)
+                # with an unmapped explicit claim (`calibration`, `metrics=[]` -> `[r_ref, l_ref]` RETRACTED):
+                # whole-file read & ENDORSE_QUALITATIVE MUST include `calibration`, blocking downstream `s2_u.left`
+                # and propagating `INELIGIBLE / SOURCE_RETRACTED` while preserving `s1_u.left`/`s1_u.right`!
+                with store.transaction(conn):
+                    j1_u, j2_u = "job_r11_s1_unmapped", "job_r11_s2_unmapped"
+                    for jid in (j1_u, j2_u):
+                        conn.execute(
+                            "INSERT INTO jobs(job_id, run_id, capability_id, capability_version, status, "
+                            "idempotency_key, submit_intent_json, input_manifest_ref, created_at) "
+                            "VALUES (?,?,?,?,?,?,?,?,?)",
+                            (jid, rid, "custom.unmapped", "1", "SUCCEEDED", f"idem-{jid}", "{}", r_ref, "2026-01-01T00:00:00Z"),
+                        )
+                    s1_u = svc.publish_bytes(
+                        namespace=f"{rid}/s1_u", rel_path="s1_u.json", kind="analysis_output",
+                        media_type="application/json", data=b'{"left": 4, "right": 4, "adjusted": -2}\n',
+                        run_id=rid, job_id=j1_u, actor="lead", origin="JOB_OUTPUT",
+                    )
+                    s2_u = svc.publish_bytes(
+                        namespace=f"{rid}/s2_u", rel_path="s2_u.json", kind="analysis_output",
+                        media_type="application/json", data=b'{"left": -2, "right": 4, "adjusted": -2}\n',
+                        run_id=rid, job_id=j2_u, actor="lead", origin="JOB_OUTPUT",
+                    )
+                    pin_r_ok = {"role": "readings", "artifact_ref": r_ref, "sha256": r_sha}
+                    pin_l_ret = {"role": "reference", "artifact_ref": l_ref, "sha256": l_sha}
+                    adm_u1 = {
+                        "job_id": j1_u, "run_id": rid, "capability": {"id": "custom.unmapped", "version": "1"},
+                        "science_contract": {
+                            "claim_dependencies": {
+                                "s1_u.json": {
+                                    "base": {"required_roles": ["readings"], "metrics": ["left", "right"]},
+                                    "calibration": {"required_roles": ["readings", "reference"], "metrics": []},
+                                }
+                            }
+                        },
+                        "inputs": [pin_r_ok, pin_l_ret],
+                        "output_declarations": [{"name": "s1_u.json", "source_roles": ["readings", "reference"], "metric_specs": {"left": {"unit": "1"}, "right": {"unit": "1"}}}],
+                    }
+                    adm_u1_sha = _ids.sha256_of_obj(adm_u1)
+                    comp_u1 = {
+                        "job_id": j1_u, "admission_sha256": adm_u1_sha, "status": "SUCCEEDED",
+                        "outputs": [{
+                            "output_name": "s1_u.json", "declaration_name": "s1_u.json",
+                            "artifact_ref": s1_u.artifact_ref, "sha256": s1_u.sha256,
+                            "claim_dependencies": {
+                                "base": {"inputs": [pin_r_ok], "metrics": ["left", "right"], "missing_roles": []},
+                                "calibration": {"inputs": [pin_r_ok, pin_l_ret], "metrics": [], "missing_roles": []},
+                            },
+                        }],
+                    }
+                    conn.execute("INSERT INTO p0_execution_manifests VALUES (?,?,?,?,?)",
+                                 (j1_u, json.dumps(adm_u1), adm_u1_sha, json.dumps(comp_u1), _ids.sha256_of_obj(comp_u1)))
+                    pin_s1_u = {"role": "readings", "artifact_ref": s1_u.artifact_ref, "sha256": s1_u.sha256}
+                    adm_u2 = {
+                        "job_id": j2_u, "run_id": rid, "capability": {"id": "custom.unmapped", "version": "1"},
+                        "science_contract": {
+                            "claim_dependencies": {
+                                "s2_u.json": {
+                                    "base": {"required_roles": ["readings"], "metrics": ["left", "right"]},
+                                }
+                            }
+                        },
+                        "inputs": [pin_s1_u],
+                        "output_declarations": [{"name": "s2_u.json", "source_roles": ["readings"], "metric_specs": {"left": {"unit": "1"}, "right": {"unit": "1"}}}],
+                    }
+                    adm_u2_sha = _ids.sha256_of_obj(adm_u2)
+                    comp_u2 = {
+                        "job_id": j2_u, "admission_sha256": adm_u2_sha, "status": "SUCCEEDED",
+                        "outputs": [{
+                            "output_name": "s2_u.json", "declaration_name": "s2_u.json",
+                            "artifact_ref": s2_u.artifact_ref, "sha256": s2_u.sha256,
+                            "claim_dependencies": {
+                                "base": {"inputs": [pin_s1_u], "metrics": ["left", "right"], "missing_roles": []},
+                            },
+                        }],
+                    }
+                    conn.execute("INSERT INTO p0_execution_manifests VALUES (?,?,?,?,?)",
+                                 (j2_u, json.dumps(adm_u2), adm_u2_sha, json.dumps(comp_u2), _ids.sha256_of_obj(comp_u2)))
+                eq_u = v62_sources.EvidenceQuery(conn, rid, v62_sources.head_seq(conn), v621_policy.pinned(conn, rid), "LEAD")
+                eq_u.index_scientific_rows([
+                    {"measurement_key": "mk_u1_l", "source_artifact_ref": s1_u.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "left"},
+                    {"measurement_key": "mk_u1_adj", "source_artifact_ref": s1_u.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "adjusted"},
+                    {"measurement_key": "mk_u2_l", "source_artifact_ref": s2_u.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "left"},
+                    {"measurement_key": "mk_u2_adj", "source_artifact_ref": s2_u.artifact_ref, "status": "OBSERVED_NO_THRESHOLD", "dimension": "adjusted"},
+                ])
+                # S1 independent scalar `left` stays ELIGIBLE; S1 `adjusted` & whole-file ENDORSE flip to SOURCE_RETRACTED!
+                self.assertEqual(eq_u.assess(s1_u.artifact_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_u1_l"}).status, "ELIGIBLE")
+                self.assertEqual(
+                    (eq_u.assess(s1_u.artifact_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_u1_adj"}).status,
+                     eq_u.assess(s1_u.artifact_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_u1_adj"}).reason_code),
+                    ("INELIGIBLE", "SOURCE_RETRACTED"),
+                )
+                self.assertEqual(
+                    (eq_u.assess(s1_u.artifact_ref, "ENDORSE_QUALITATIVE").status,
+                     eq_u.assess(s1_u.artifact_ref, "ENDORSE_QUALITATIVE").reason_code),
+                    ("INELIGIBLE", "SOURCE_RETRACTED"),
+                )
+                # S2 whole-file read of S1 MUST NOT be ELIGIBLE on `left`, and MUST be SOURCE_RETRACTED on `adjusted` & ENDORSE!
+                self.assertNotEqual(eq_u.assess(s2_u.artifact_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_u2_l"}).status, "ELIGIBLE")
+                self.assertEqual(
+                    (eq_u.assess(s2_u.artifact_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_u2_adj"}).status,
+                     eq_u.assess(s2_u.artifact_ref, "REPORT_FORMAL_METRIC", measurement={"measurement_key": "mk_u2_adj"}).reason_code),
+                    ("INELIGIBLE", "SOURCE_RETRACTED"),
+                )
+                self.assertEqual(
+                    (eq_u.assess(s2_u.artifact_ref, "ENDORSE_QUALITATIVE").status,
+                     eq_u.assess(s2_u.artifact_ref, "ENDORSE_QUALITATIVE").reason_code),
+                    ("INELIGIBLE", "SOURCE_RETRACTED"),
+                )
             finally:
                 conn.close()
 

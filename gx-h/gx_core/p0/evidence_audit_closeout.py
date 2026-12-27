@@ -202,7 +202,7 @@ def _read_admission(conn, job_id):
         parsed = json.loads(row[0])
     except (TypeError, ValueError):
         return {}
-    if not isinstance(parsed, dict):
+    if not manifest.admission_structure_valid(parsed):
         return {}
     expected_sha = row[1]
     if expected_sha and (

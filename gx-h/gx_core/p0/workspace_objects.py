@@ -440,16 +440,8 @@ def _projection_watermark(
     if _table_exists(conn, "events"):
         ev_row = conn.execute("SELECT COALESCE(MAX(event_id), 0) FROM events").fetchone()
         max_event_id = int(ev_row[0]) if ev_row else 0
-    retracted_src_sha = ""
-    if _table_exists(conn, "sources"):
-        s_rows = conn.execute(
-            """SELECT namespace, COALESCE(blob_artifact_ref, ''), COALESCE(blob_sha256, ''), source_id
-               FROM sources WHERE status='RETRACTED' OR retraction_status='RETRACTED'
-               ORDER BY namespace, source_id"""
-        ).fetchall()
-        retracted_src_sha = hashlib.sha256(
-            json.dumps([tuple(r) for r in s_rows], separators=(",", ":")).encode("utf-8")
-        ).hexdigest()[:16]
+    from . import v62_sources
+    retracted_src_sha = v62_sources.withdrawn_sources_digest(conn)
     max_edge = 0
     cnt_edge = 0
     if _table_exists(conn, "workspace_edges"):

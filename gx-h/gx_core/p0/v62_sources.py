@@ -1271,6 +1271,20 @@ def _withdrawn(status, retraction_status):
     return "RETRACTED" in (status, retraction_status)
 
 
+def withdrawn_sources_digest(conn) -> str:
+    """Compact deterministic digest of currently withdrawn sources for workspace view-cache invalidation."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'").fetchone() is None:
+        return ""
+    rows = conn.execute(
+        """SELECT namespace, COALESCE(blob_artifact_ref, ''), COALESCE(blob_sha256, ''), source_id, status, retraction_status
+           FROM sources ORDER BY namespace, source_id"""
+    ).fetchall()
+    withdrawn = [(r[0], r[1], r[2], r[3]) for r in rows if _withdrawn(r[4], r[5])]
+    return hashlib.sha256(
+        json.dumps(withdrawn, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+
+
 def withdrawal_still_recorded(conn, scope, ref, sha, seq):
     """Verify one withdrawal without reopening the evidence graph inside the settlement writer."""
     if seq is None:

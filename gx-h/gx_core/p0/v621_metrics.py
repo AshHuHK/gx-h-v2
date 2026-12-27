@@ -307,7 +307,7 @@ def from_output(conn, rid, ref, *, evidence_summary=None, assess_scope=False, sc
         return []
     job_id = meta["job_id"]
     sealed = manifest.read_manifest(conn, job_id, missing_ok=True)
-    if not sealed or not sealed["completion"] or sealed["completion"]["status"] != "SUCCEEDED":
+    if not sealed or not sealed["completion"] or sealed["completion"].get("status") != "SUCCEEDED":
         return []
     adm = sealed["admission"]
     output = next((o for o in sealed["completion"]["outputs"] if o.get("artifact_ref") == ref), None)
@@ -321,7 +321,7 @@ def from_output(conn, rid, ref, *, evidence_summary=None, assess_scope=False, sc
     if not specs and (evidence_summary is None or not decl or "declaration_name" not in output
                       or meta["bytes"] > 32_768 or not name.endswith(".json")):
         return []
-    if adm["run_id"] != rid or meta["sha256"] != output["sha256"]:
+    if adm.get("run_id") != rid or meta["sha256"] != output.get("sha256"):
         raise SchemaInvalid("Metric publication differs from original named output")
     binding = v62_outputs._binding(adm, output)
     if (output.get("runner_sha256", output["sha256"]) != output["sha256"] or
@@ -343,6 +343,10 @@ def from_output(conn, rid, ref, *, evidence_summary=None, assess_scope=False, sc
                            (rid, job_id)).fetchone()
         if row:
             unassessed = json.loads(row[0]).get("unassessed_measurements", {}).get(output["sha256"], {})
+    if not isinstance(adm.get("capability"), dict) or not isinstance(adm.get("parameters"), dict):
+        raise SchemaInvalid("Metric publication lacks valid capability or parameters")
+    if definition_errors(specs):
+        raise SchemaInvalid("Metric publication has invalid metric_specs")
     proof = dict(artifact_ref=ref, sha256=meta["sha256"], job_id=job_id, output_name=name,
                  method=adm["capability"], admission_sha256=sealed["admission_hash"],
                  manifest_sha256=sealed["manifest_hash"], provenance_cursor=adm.get("provenance_cursor"),
@@ -367,7 +371,7 @@ def from_output(conn, rid, ref, *, evidence_summary=None, assess_scope=False, sc
             fields = bound_reading(spec, readers[reader], adm["parameters"], proof["inputs"])
             item.update(schema=SCHEMA, **fields)
         except (GxError, ValueError, ArithmeticError, KeyError, IndexError, TypeError, UnicodeError, csv.Error) as exc:
-            item.update(schema=MISSING, reason=str(exc), reader=spec["reader"])
+            item.update(schema=MISSING, reason=str(exc), reader=spec.get("reader") if isinstance(spec, dict) else None)
             if assess_scope and isinstance(exc, _ParameterConflict):
                 exposure = exc.fields
         # The signed endpoint, pinned output and original selector define the durable receipt ID.

@@ -115,11 +115,18 @@ def _jobs(conn, rid, through_event=None):
             job["recipe_evaluation"] = adm["recipe_evaluation"]
         jobs.append(job)
         for output in completion.get("outputs", []):
-            ref = output["artifact_ref"]
+            ref = output.get("artifact_ref")
+            if not isinstance(ref, str) or not ref:
+                job["manifest_integrity_error"] = True
+                continue
             item = _fields(output, "output_name artifact_ref sha256 bytes nature source_inputs")
             if "recipe_evaluation" in adm:
                 item["recipe_evaluation"] = adm["recipe_evaluation"]
-            meta = assets.describe(ref)
+            try:
+                meta = assets.describe(ref)
+            except GxError:
+                job["manifest_integrity_error"] = True
+                continue
             item["location"] = {"namespace": meta["namespace"], "rel_path": meta["rel_path"]}
             try:
                 metrics = v621_metrics.from_output(conn, rid, ref)
@@ -128,18 +135,25 @@ def _jobs(conn, rid, through_event=None):
             metrics_by_source[ref] = metrics
             item["metrics"] = []
             specs = next((d.get("metric_specs", {}) for d in adm.get("output_declarations", [])
-                          if d["name"] == output.get("declaration_name", output["output_name"])), {})
+                          if isinstance(d, dict) and d.get("name") == output.get("declaration_name", output.get("output_name"))), {})
+            if not isinstance(specs, dict):
+                specs = {}
             for metric in metrics:
                 measured = _fields(metric, "schema metric_id metric_ref value raw_value display unit scope "
                                    "numerator denominator reason")
                 if metric["schema"] == v621_metrics.MISSING:
-                    measured.update(value=None, unit=specs.get(metric["metric_id"], {}).get("unit"))
+                    spec_entry = specs.get(metric["metric_id"])
+                    measured.update(value=None, unit=spec_entry.get("unit") if isinstance(spec_entry, dict) else None)
                 item["metrics"].append(measured)
             # Bounded JSON summaries retain the plugin's own aggregate counts and nulls.
             # Named detail tables keep their exact locator and digest regardless of size.
             if (v6_goal._is_json_artifact(meta)
                     and meta["bytes"] <= v621_metrics.METRIC_READER_BYTES):
-                document = json.loads(assets.read_bytes(ref, expected_sha256=output["sha256"]))
+                try:
+                    document = json.loads(assets.read_bytes(ref, expected_sha256=output.get("sha256")))
+                except (GxError, UnicodeError, ValueError):
+                    job["manifest_integrity_error"] = True
+                    document = None
                 if isinstance(document, dict):
                     from . import evidence_statistics
                     if stats := evidence_statistics.project(document, ref):

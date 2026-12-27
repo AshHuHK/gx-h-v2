@@ -1075,6 +1075,18 @@ def admission_structure_valid(admission, *, completion=None):
     is_versioned = bool(is_adm_v1 or is_adm_v2 or is_comp_v1 or is_comp_v2)
 
     # 1. `output_declarations`: explicit null/non-list is always invalid; key is required on v2 manifests.
+    if is_adm_v2 or is_comp_v2:
+        if not isinstance(admission.get("run_id"), str) or not admission["run_id"]:
+            return False
+        if not isinstance(admission.get("capability"), dict):
+            return False
+        if "parameters" in admission and not isinstance(admission["parameters"], dict):
+            return False
+    else:
+        if "run_id" in admission and (not isinstance(admission["run_id"], str) or not admission["run_id"]):
+            return False
+        if "capability" in admission and not isinstance(admission["capability"], (dict, str)):
+            return False
     if "output_declarations" in admission:
         decls = admission["output_declarations"]
         if not isinstance(decls, list):
@@ -1089,8 +1101,13 @@ def admission_structure_valid(admission, *, completion=None):
             if "source_roles" in d and d["source_roles"] is not None:
                 if not isinstance(d["source_roles"], list) or not all(isinstance(r, str) for r in d["source_roles"]):
                     return False
-            if "metric_specs" in d and d["metric_specs"] is not None and not isinstance(d["metric_specs"], dict):
-                return False
+            if "metric_specs" in d and d["metric_specs"] is not None:
+                if not isinstance(d["metric_specs"], dict):
+                    return False
+                if (is_adm_v2 or is_comp_v2) and d["metric_specs"]:
+                    from . import v621_metrics
+                    if v621_metrics.definition_errors(d["metric_specs"]):
+                        return False
     else:
         if is_adm_v2 or is_comp_v2:
             return False
@@ -1100,8 +1117,12 @@ def admission_structure_valid(admission, *, completion=None):
         sc = admission["science_contract"]
         if not isinstance(sc, dict):
             return False
-        if "claim_dependencies" in sc and sc["claim_dependencies"] is not None and not isinstance(sc["claim_dependencies"], dict):
-            return False
+        if "claim_dependencies" in sc:
+            if sc["claim_dependencies"] is None:
+                if is_versioned:
+                    return False
+            elif not isinstance(sc["claim_dependencies"], dict):
+                return False
 
     # 2. `inputs`: explicit null/non-list is always invalid; key & full string pins required on versioned/declared manifests.
     require_inputs = bool(is_versioned or decls or admission.get("science_contract"))
@@ -1125,6 +1146,8 @@ def admission_structure_valid(admission, *, completion=None):
     # 3. `completion.outputs`: explicit null/non-list is always invalid; key is required on versioned/declared manifests.
     if completion is not None:
         if not isinstance(completion, dict):
+            return False
+        if is_versioned and (not isinstance(completion.get("status"), str) or not completion["status"]):
             return False
         if "outputs" in completion:
             outs = completion["outputs"]

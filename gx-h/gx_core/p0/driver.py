@@ -1009,6 +1009,70 @@ class Driver:
                                         "reason":"budget_exhausted: "+cause.message,
                                         "idempotency_key":str(uuid.uuid4())})
                     return snapshot(self.conn, self.rid)
+            if (
+                not progressed
+                and not tasks
+                and not admission_retries
+                and not retry_delay
+                and not self._waits
+                and not pending_messages
+                and not replies
+                and (
+                    self._native is None
+                    or (
+                        not self._native.active_turns
+                        and not getattr(self._native, "_child_turns", {})
+                        and not self._native.has_pending_children()
+                    )
+                )
+            ):
+                ev_before = self._event_id()
+                blocked_rows = self.conn.execute(
+                    "SELECT task_id FROM tasks WHERE run_id=? AND status='BLOCKED' ORDER BY rowid DESC",
+                    (self.rid,),
+                ).fetchall()
+                if blocked_rows:
+                    has_active_job = self.conn.execute(
+                        "SELECT 1 FROM jobs WHERE run_id=? AND status IN "
+                        "('CREATED','SUBMITTING','SUBMITTED','QUEUED','RUNNING','CANCEL_REQUESTED','OUTCOME_UNKNOWN') LIMIT 1",
+                        (self.rid,),
+                    ).fetchone()
+                    has_pending_msg = self.conn.execute(
+                        "SELECT 1 FROM p0_operator_messages WHERE run_id=? AND result_json IS NULL AND rejected IS NULL LIMIT 1",
+                        (self.rid,),
+                    ).fetchone()
+                    has_unconsumed_outbox = self.conn.execute(
+                        "SELECT 1 FROM outbox WHERE run_id=? AND consumed_at IS NULL LIMIT 1",
+                        (self.rid,),
+                    ).fetchone()
+                    has_held_meter = self.conn.execute(
+                        "SELECT 1 FROM p0_meter_native_turns WHERE run_id=? AND budget_status='HELD' LIMIT 1",
+                        (self.rid,),
+                    ).fetchone()
+                    if (
+                        not has_active_job
+                        and not has_pending_msg
+                        and not has_unconsumed_outbox
+                        and not has_held_meter
+                        and self._event_id() == ev_before
+                    ):
+                        blocked_details = []
+                        for brow in blocked_rows:
+                            tid = brow["task_id"]
+                            tev = self.conn.execute(
+                                "SELECT reason FROM events WHERE run_id=? AND subject_id=? AND kind='task.transition' "
+                                "ORDER BY event_id DESC LIMIT 1",
+                                (self.rid, tid),
+                            ).fetchone()
+                            blocked_details.append({
+                                "task_id": tid,
+                                "reason": tev["reason"] if (tev and tev["reason"]) else "blocked",
+                            })
+                        result = snapshot(self.conn, self.rid)
+                        result["driver"] = "blocked"
+                        result["blocked_tasks"] = blocked_details
+                        result["reason"] = blocked_details[0]["reason"]
+                        return result
             yield progressed
         result = snapshot(self.conn, self.rid)
         result["driver"] = "time_limit"

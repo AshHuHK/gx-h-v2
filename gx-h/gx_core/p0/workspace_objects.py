@@ -692,6 +692,7 @@ def project_workspace_views(
                         "runs_dir": None if blind else str(runs_dir),
                         "index_path": str(index_path),
                         "projected_count": int(saved.get("projected_count", 0)),
+                        "prior_run_counts": {} if blind else dict(other_counts or {}),
                         "blind": blind,
                         "skipped_unchanged": True,
                     }
@@ -759,6 +760,15 @@ def project_workspace_views(
 
     index_bytes = "".join(json.dumps(e, sort_keys=True) + "\n" for e in index_entries).encode("utf-8")
     _write_readonly_file(index_path, index_bytes, boundary=root_dir)
+    other_dir_counts = (
+        {
+            other_rid: len(keep_by_base.get(runs_dir / other_rid / "objects", set()))
+            for other_rid in (wm["runs"][1:] if not blind else ())
+            if (runs_dir / other_rid / "objects") in keep_by_base
+        }
+        if not blind
+        else {}
+    )
     if had_read_error:
         # Never commit a cache watermark for an incomplete projection so subsequent refresh recovers missing items!
         try:
@@ -772,11 +782,7 @@ def project_workspace_views(
             "watermark": wm,
             "projected_count": projected_count,
             "own_dir_count": len(keep_by_base.get(objects_dir, set())),
-            "other_dir_counts": {
-                other_rid: len(keep_by_base.get(runs_dir / other_rid / "objects", set()))
-                for other_rid in (wm["runs"][1:] if not blind else ())
-                if (runs_dir / other_rid / "objects") in keep_by_base
-            },
+            "other_dir_counts": other_dir_counts,
             "expected_files": expected_files,
             "index_sha256": hashlib.sha256(index_bytes).hexdigest(),
         }
@@ -788,9 +794,51 @@ def project_workspace_views(
         "runs_dir": None if blind else str(runs_dir),
         "index_path": str(index_path),
         "projected_count": projected_count,
+        "prior_run_counts": other_dir_counts,
         "blind": blind,
         "skipped_unchanged": False,
         "complete": not had_read_error,
+    }
+
+
+def workstation_brief_summary(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    ws_dir: Path,
+    blind: bool = False,
+    own_objects: Sequence[Mapping[str, Any]] | None = None,
+    sample_limit: int = 8,
+) -> dict[str, Any] | None:
+    """Single shared workstation summary for Lead & non-blind module briefs (exposes cross-run `prior_runs` via unified `index.jsonl`)."""
+    if blind:
+        return None
+    own_list = list(own_objects) if own_objects is not None else shared_run_objects(conn, run_id, include_retracted=False)
+    index_str = str(ws_dir / "index.jsonl")
+    runs_dir = ws_dir / "runs"
+    prior_runs: list[dict[str, Any]] = []
+    for other_rid in project_run_ids(conn, run_id)[1:]:
+        other_objs = shared_run_objects(conn, other_rid, include_retracted=False)
+        if not other_objs:
+            continue
+        prior_runs.append({
+            "run_id": other_rid,
+            "object_count": len(other_objs),
+            "objects_dir": str(runs_dir / other_rid / "objects"),
+            "index_path": index_str,
+            "sample_objects": [
+                {"artifact_ref": o["artifact_ref"], "name": o["name"], "kind": o["kind"]}
+                for o in other_objs[:sample_limit]
+            ],
+        })
+    return {
+        "root_dir": str(ws_dir),
+        "work_dir": str(ws_dir / "work"),
+        "objects_dir": str(ws_dir / "objects"),
+        "runs_dir": str(runs_dir),
+        "index_path": index_str,
+        "shared_object_count": len(own_list),
+        **({"prior_runs": prior_runs} if prior_runs else {}),
     }
 
 

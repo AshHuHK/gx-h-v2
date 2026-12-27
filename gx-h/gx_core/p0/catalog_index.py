@@ -2504,7 +2504,29 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 "parameters": p_defaults,
                 "question": "<scientific question>",
             }
-            if entry_action.get("action") == "select_capability_first":
+            if entry_action.get("entry_tool") == "gx_run_step":
+                multi_roles = {
+                    s["role"]
+                    for s in slot_specs
+                    if isinstance(s, dict)
+                    and isinstance(s.get("role"), str)
+                    and (s.get("multiple") is True or (isinstance(s.get("max_items"), int) and s["max_items"] > 1))
+                }
+                ws_inputs = {
+                    role: ([ref] if role in multi_roles else ref)
+                    for role, ref in refs.items()
+                }
+                dispatch_example = {
+                    "tool": "gx_run_step",
+                    "arguments": {
+                        "capability": row["reference"],
+                        "inputs": ws_inputs,
+                        "parameters": p_defaults,
+                        "question": "<scientific question>",
+                        "wait": True,
+                    },
+                }
+            elif entry_action.get("action") == "select_capability_first":
                 step1_args = dict(entry_action.get("exact_target") or {"action": "enable", "method": row["reference"]})
                 dispatch_example = {
                     "tool": "gx_select_capability",
@@ -2533,8 +2555,12 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             if (ps := _ps_src.get("parameter_specs")) is not None:
                 extra_meta["parameter_specs"] = ps
                 extra_meta["required_parameters"] = ptpl_meta["required_parameters"]
-                has_add_node = isinstance(dispatch_example, dict) and (dispatch_example.get("op") == "add_node" or "after_selection" in dispatch_example)
-                if ptpl_meta["required_parameters"] and has_add_node:
+                has_exec_example = isinstance(dispatch_example, dict) and (
+                    dispatch_example.get("op") == "add_node"
+                    or "after_selection" in dispatch_example
+                    or dispatch_example.get("tool") == "gx_run_step"
+                )
+                if ptpl_meta["required_parameters"] and has_exec_example:
                     extra_meta["dispatch_example_is_template"] = True
         version_facts = _family_version_facts(row, scope_rows_by_family, routing_families)
         dispatch_preview = _detail_dispatch_preview(

@@ -1425,13 +1425,11 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                     brief.setdefault("evidence_refs", []).append(aref)
                     seen_ev.add(aref)
             ws_dir = workstation.workstation_dir_for_run(conn, rid, blind=False)
-            brief["workstation"] = {
-                "root_dir": str(ws_dir),
-                "work_dir": str(ws_dir / "work"),
-                "objects_dir": str(ws_dir / "objects"),
-                "index_path": str(ws_dir / "index.jsonl"),
-                "shared_object_count": len(ws_objs),
-            }
+            ws_summary = workspace_objects.workstation_brief_summary(
+                conn, rid, ws_dir=ws_dir, blind=False, own_objects=ws_objs,
+            )
+            if ws_summary is not None:
+                brief["workstation"] = ws_summary
     if harness_policy.enabled(data["inputs"]) and head:
         from . import v6_routes
         routes = v6_routes.projection(conn, rid, head, version=goal["goal_version"], through=cursor)

@@ -4528,6 +4528,268 @@ PYEOF
             finally:
                 conn.close()
 
+    def test_15_batch211_m3_brief_blocked_exit_and_catalog_run_step_example(self):
+        """Regression suite for GXStep48 Batch 2.1.1 closeout fixes (C + E + A):
+        (C) brief['workstation'] exposes runs_dir + prior_runs (Lead & non-blind modules, excluded for blind),
+            matching project_workspace_views fresh & cache-hit prior_run_counts;
+        (E) Driver.drive returns driver='blocked' cleanly on mixed ACCEPTED+BLOCKED states with zero runnable
+            work (without mutating Run status or falsely exiting while a job is RUNNING), roots surfaces
+            codexErrorInfo/codex_error_info in attempt-failure reasons, and cli.main returns 76 for blocked;
+        (A) catalog_index dispatch_example and capability_summary (including native_child project_for_tools)
+            render schema-valid gx_run_step calls when gx_run_step is bound, preserving add_node for legacy seats.
+        """
+        from gx_core.p0 import (
+            capability_summary,
+            catalog_index,
+            cli as p0_cli,
+            driver as p0_driver,
+            roots as p0_roots,
+            seat_routing,
+            v62_modules,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            conn = self._open_db(tmp)
+            try:
+                # --- (C) M3 cross-run prior_runs visibility in Lead & non-blind module briefs ---
+                rid1 = self._start_workspace_run(conn, run_key="b211-m3-r1", project="proj-b211")
+                base_r1_cnt = len(workspace_objects.shared_run_objects(conn, rid1, include_retracted=False))
+                svc = ArtifactService(conn)
+                a_cif1 = svc.publish_bytes(
+                    namespace=f"{rid1}/raw", rel_path="1N8Z.cif", kind="fetched_material",
+                    media_type="text/plain", data=b"data_1N8Z\n", run_id=rid1, actor="lead", origin="BACKEND",
+                )
+                a_cif2 = svc.publish_bytes(
+                    namespace=f"{rid1}/raw", rel_path="1S78.cif", kind="fetched_material",
+                    media_type="text/plain", data=b"data_1S78\n", run_id=rid1, actor="lead", origin="BACKEND",
+                )
+                # Control/private items must NEVER be counted in prior_runs!
+                svc.publish_bytes(
+                    namespace=f"{rid1}/ver", rel_path="rcpt.json", kind="sci_verification_receipt",
+                    media_type="application/json", data=b"{}", run_id=rid1, actor="ver", origin="BACKEND",
+                )
+                svc.publish_bytes(
+                    namespace=f"{rid1}/priv", rel_path="priv.csv", kind="csv_table",
+                    media_type="text/csv", data=b"a,b\n1,2\n", run_id=rid1, actor="lead", origin="BACKEND",
+                    provenance={"pi_private_branch": "secret_b"},
+                )
+                exp_r1_cnt = base_r1_cnt + 2
+
+                rid2 = self._start_workspace_run(conn, run_key="b211-m3-r2", project="proj-b211")
+                # Check project_workspace_views fresh & cache-hit prior_run_counts parity
+                ws2_dir = tmp / "ws_r2_proj"
+                proj1 = workspace_objects.project_workspace_views(conn, rid2, ws2_dir, blind=False)
+                proj2 = workspace_objects.project_workspace_views(conn, rid2, ws2_dir, blind=False)
+                self.assertFalse(proj1["skipped_unchanged"])
+                self.assertTrue(proj2["skipped_unchanged"])
+                self.assertEqual(proj1["prior_run_counts"].get(rid1), exp_r1_cnt)
+                self.assertEqual(proj2["prior_run_counts"], proj1["prior_run_counts"])
+
+                # Lead brief in rid2 exposes runs_dir + prior_runs with rid1 count & sample_objects!
+                ctx_row = conn.execute(
+                    "SELECT c.snapshot_json FROM research_contexts c JOIN v6_decision_tasks d USING(context_ref) WHERE d.run_id=? LIMIT 1",
+                    (rid2,),
+                ).fetchone()
+                lead_brief = json.loads(ctx_row["snapshot_json"])
+                ws_info = lead_brief["workstation"]
+                self.assertTrue(ws_info["runs_dir"].endswith("/runs"))
+                self.assertIn("prior_runs", ws_info)
+                pr1 = next(p for p in ws_info["prior_runs"] if p["run_id"] == rid1)
+                self.assertEqual(pr1["object_count"], exp_r1_cnt)
+                self.assertEqual(pr1["index_path"], ws_info["index_path"])
+                sample_names = {s["name"] for s in pr1["sample_objects"]}
+                self.assertTrue({"1N8Z.cif", "1S78.cif"}.issubset(sample_names))
+                self.assertNotIn("rcpt.json", sample_names)
+                self.assertNotIn("priv.csv", sample_names)
+
+                # Non-blind module brief gets prior_runs; blind module brief gets NO workstation dict!
+                b_art = svc.publish_bytes(
+                    namespace=f"{rid2}/dec", rel_path="dec.json", kind="v6_decision",
+                    media_type="application/json", data=b"{}", run_id=rid2, actor="lead", origin="BACKEND",
+                )
+                task2 = conn.execute("SELECT task_id, context_ref FROM v6_decision_tasks WHERE run_id=? LIMIT 1", (rid2,)).fetchone()
+                goal2 = conn.execute("SELECT goal_version FROM v6_goals WHERE run_id=?", (rid2,)).fetchone()
+                bud2 = conn.execute("SELECT budget_ref FROM runs WHERE run_id=?", (rid2,)).fetchone()
+                mod_snap = {"goal": "G", "instructions": "W", "capabilities": [], "materials": [], "target_claims": [], "method_pins": {}, "asset_pins": {}}
+                for mid, bid, comm in (("mod_vis_211", "b_vis_211", "shared"), ("mod_blind_211", "b_blind_211", "isolated")):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO v6_branches(branch_id, run_id, decision_ref, spec_json, status) VALUES(?,?,?,?,?)",
+                        (bid, rid2, b_art.artifact_ref, "{}", "OPEN"),
+                    )
+                    mgrant = {"tools": ["gx_task_context", "gx_read_artifact", "gx_submit_module_report"], "capabilities": [], "input_refs": [], "communication": comm}
+                    conn.execute(
+                        """INSERT INTO v62_modules(
+                               module_instance_id, run_id, scope, branch_id, module_id, module_version,
+                               goal_version, round, focus, expected_delivery, status,
+                               parent_task_id, parent_context_ref, open_key, request_sha256,
+                               receipt_json, grant_json, budget_ref, budget_json, snapshot_json, wake_json
+                           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (mid, rid2, f"module:{mid}", bid, "investigation", "1", int(goal2["goal_version"]),
+                         1, "f", "r", "OPEN", task2["task_id"], task2["context_ref"], f"ok-{mid}", "0" * 64,
+                         "{}", json.dumps(mgrant), bud2["budget_ref"], "{}", json.dumps(mod_snap), "{}"),
+                    )
+                conn.commit()
+                mb_vis = v62_modules._brief(conn, conn.execute("SELECT * FROM v62_modules WHERE module_instance_id='mod_vis_211'").fetchone(), [], [])
+                self.assertIn("workstation", mb_vis)
+                self.assertEqual(mb_vis["workstation"]["prior_runs"][0]["run_id"], rid1)
+                self.assertEqual(mb_vis["workstation"]["prior_runs"][0]["object_count"], exp_r1_cnt)
+                mb_blind = v62_modules._brief(conn, conn.execute("SELECT * FROM v62_modules WHERE module_instance_id='mod_blind_211'").fetchone(), [], [])
+                self.assertNotIn("workstation", mb_blind)
+
+                # --- (A) catalog_index dispatch_example & capability_summary gx_run_step parity ---
+                from gx_core.p0 import capability_views, harness_policy as _hp
+                target_cap = "antibody-prep-developability@1"
+                rid_cat = v6_goal.start(
+                    conn,
+                    {
+                        "project": "proj-b211",
+                        "mode": "goal",
+                        "objective": "Catalog dispatch example check",
+                        "workspace_api": 1,
+                        "harness_policy": _hp.VERSION,
+                        "discovery_policy": capability_views.DISCOVERY_POLICY,
+                        "workspace": {"objective_scope": "run"},
+                    },
+                    run_key="b211-cat-check",
+                    current=None,
+                )["run_id"]
+                cat_brief = json.loads(
+                    conn.execute(
+                        "SELECT c.snapshot_json FROM research_contexts c JOIN v6_decision_tasks d USING(context_ref) WHERE d.run_id=? LIMIT 1",
+                        (rid_cat,),
+                    ).fetchone()[0]
+                )
+                cat_inputs = json.loads(conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (rid_cat,)).fetchone()[0])["inputs"]
+                det_ws = catalog_index.query(
+                    conn, rid_cat, cat_brief,
+                    {"kind": "method", "reference": target_cap}, cat_inputs,
+                    available_tools=frozenset({"gx_run_step", "gx_query_catalog", "gx_decide_revision"}),
+                )
+                self.assertEqual(det_ws["entry_action"]["entry_tool"], "gx_run_step")
+                ex_ws = det_ws["dispatch_example"]
+                self.assertEqual(ex_ws["tool"], "gx_run_step")
+                rs_schema = workstation.run_step_tool_spec()["inputSchema"]
+                rs_args = ex_ws["arguments"]
+                self.assertEqual(rs_args["capability"], target_cap)
+                self.assertIsInstance(rs_args["inputs"], dict)
+                self.assertIsInstance(rs_args["parameters"], dict)
+                self.assertIsInstance(rs_args["wait"], bool)
+                self.assertTrue(set(rs_args.keys()).issubset(set(rs_schema["properties"].keys())))
+                self.assertTrue(set(rs_schema["required"]).issubset(set(rs_args.keys())))
+                # Without gx_run_step (legacy seat): add_node preserved identically!
+                det_leg = catalog_index.query(
+                    conn, rid_cat, cat_brief,
+                    {"kind": "method", "reference": target_cap}, cat_inputs,
+                    available_tools=frozenset({"gx_query_catalog", "gx_decide_revision"}),
+                )
+                self.assertEqual(det_leg["dispatch_example"]["op"], "add_node")
+                # capability_summary.project_for_tools for direct native_child with gx_run_step (NO gx_decide_revision!)
+                sample_sum = {
+                    "scope": "run",
+                    "discovery": {"cards": [{"kind": "method", "ref": target_cap, "entry": "add_node", "action": "execute"}]},
+                    "entries": {"compute": "add_node (direct bind; unprobed auto-probe)", "details_and_playbooks": "gx_query_catalog"},
+                }
+                child_ws_sum = capability_summary.project_summary_for_tools(sample_sum, frozenset({"gx_run_step", "gx_query_catalog"}))
+                self.assertTrue(child_ws_sum["entries"]["compute"].startswith("gx_run_step"))
+                self.assertEqual(child_ws_sum["discovery"]["cards"][0]["entry"], "gx_run_step")
+                child_leg_sum = capability_summary.project_summary_for_tools(sample_sum, frozenset({"gx_query_catalog"}))
+                self.assertTrue(child_leg_sum["entries"]["compute"].startswith("read_only"))
+                self.assertEqual(child_leg_sum["discovery"]["cards"][0]["entry"], "read_only")
+
+                # --- (E) Driver.drive all-BLOCKED clean exit (mixed ACCEPTED + BLOCKED) + codexErrorInfo + CLI exit 76 ---
+                # Simulate PETase-style mixed state: 1 ACCEPTED + 1 BLOCKED task, 0 active jobs
+                t_existing = conn.execute("SELECT task_id FROM tasks WHERE run_id=? LIMIT 1", (rid2,)).fetchone()["task_id"]
+                with store.transaction(conn):
+                    conn.execute("UPDATE tasks SET status='BLOCKED', lease_id=NULL WHERE task_id=?", (t_existing,))
+                    store.append_event(
+                        conn, kind="task.transition", run_id=rid2, actor="backend",
+                        subject_kind="task", subject_id=t_existing,
+                        reason="out of attempts (3 of 3): Official Codex turn failed (bio_policy)",
+                        evidence_level="EXECUTION_OBSERVED", payload={},
+                    )
+                    conn.execute(
+                        "INSERT INTO tasks(task_id, run_id, kind, role, status, attempt, max_attempts, created_at, updated_at) "
+                        "VALUES('gxt_b211_acc', ?, 'v6_decision', 'lead', 'ACCEPTED', 1, 3, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+                        (rid2,),
+                    )
+                import time as _time
+                with patch.dict(os.environ, {"GX_CODEX_OFFLINE": "1"}):
+                    t0 = _time.monotonic()
+                    drv = p0_driver.Driver(conn, tmp / "state", rid2)
+                    try:
+                        res_blk = drv.drive(5.0)
+                    finally:
+                        drv.close()
+                self.assertLess(_time.monotonic() - t0, 2.5)
+                self.assertEqual(res_blk["driver"], "blocked")
+                self.assertIn("bio_policy", res_blk["reason"])
+                self.assertEqual(len(res_blk["blocked_tasks"]), 1)
+                self.assertEqual(res_blk["blocked_tasks"][0]["task_id"], t_existing)
+                # Run status MUST stay ACTIVE (recoverable, not force-paused or closed!)
+                self.assertEqual(conn.execute("SELECT status FROM runs WHERE run_id=?", (rid2,)).fetchone()["status"], "ACTIVE")
+
+                # Negative guard: if a non-terminal job is still RUNNING, Driver MUST NOT falsely return blocked!
+                with store.transaction(conn):
+                    conn.execute(
+                        "INSERT INTO jobs(job_id, run_id, capability_id, capability_version, status, idempotency_key, submit_intent_json, input_manifest_ref, created_at) "
+                        "VALUES('gxj_b211_running', ?, 'meter-telemetry-ingest', '3', 'RUNNING', 'idem-b211', '{}', ?, '2026-12-27T00:00:00Z')",
+                        (rid2, b_art.artifact_ref),
+                    )
+                with patch.dict(os.environ, {"GX_CODEX_OFFLINE": "1"}):
+                    drv2 = p0_driver.Driver(conn, tmp / "state", rid2)
+                    try:
+                        res_run = drv2.drive(0.25)
+                    finally:
+                        drv2.close()
+                self.assertEqual(res_run["driver"], "time_limit")
+
+                # roots.py turn error extraction: codexErrorInfo / codex_error_info / redacted message
+                rt_err = p0_roots.Roots(conn, run_id=rid1, cwd=tmp / "state_err")
+                t_err = conn.execute("SELECT task_id FROM tasks WHERE run_id=? LIMIT 1", (rid1,)).fetchone()["task_id"]
+                claimed = rt_err._claim(t_err)
+                tid_err = "thr-err-211"
+                turn_err = "turn-err-211"
+                with store.transaction(conn):
+                    conn.execute("UPDATE p0_roots SET thread_id=?, state='bound' WHERE root_key=?", (tid_err, claimed["root_key"]))
+                    conn.execute("UPDATE leases SET principal=? WHERE lease_id=?", (tid_err, claimed["lease_id"]))
+                    conn.execute(
+                        "INSERT INTO p0_root_deliveries(run_id, event_id, thread_id, client_id, text_sha256, human, interrupt, state, method, turn_id) "
+                        "VALUES(?,?,?,?,?,0,0,'acknowledged','turn/start',?)",
+                        (rid1, f"start:{claimed['root_key']}", tid_err, "cli-err", "0" * 64, turn_err),
+                    )
+                from types import SimpleNamespace as _NS
+                rt_err._observe(_NS(message={
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": tid_err,
+                        "turn": {
+                            "id": turn_err,
+                            "status": "failed",
+                            "error": {"codex_error_info": "bio_policy", "message": "flagged"},
+                        },
+                    },
+                }))
+                f_row = conn.execute(
+                    "SELECT reason FROM science_settlements WHERE run_id=? AND task_id=? ORDER BY rowid DESC LIMIT 1",
+                    (rid1, t_err),
+                ).fetchone()
+                self.assertIsNotNone(f_row)
+                self.assertIn("bio_policy", f_row["reason"])
+
+                # CLI exit code mapping: blocked -> 76, time_limit -> 75, normal -> 0
+                with patch.object(p0_cli, "execute", return_value={"driver": "blocked", "reason": "bio_policy"}), \
+                     patch.object(p0_cli, "show"), patch.object(p0_cli, "record_displayed_previews"):
+                    self.assertEqual(p0_cli.main(["status", "--state", str(tmp)]), 76)
+                with patch.object(p0_cli, "execute", return_value={"driver": "time_limit"}), \
+                     patch.object(p0_cli, "show"), patch.object(p0_cli, "record_displayed_previews"):
+                    self.assertEqual(p0_cli.main(["status", "--state", str(tmp)]), 75)
+                with patch.object(p0_cli, "execute", return_value={"status": "STOPPED"}), \
+                     patch.object(p0_cli, "show"), patch.object(p0_cli, "record_displayed_previews"):
+                    self.assertEqual(p0_cli.main(["status", "--state", str(tmp)]), 0)
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

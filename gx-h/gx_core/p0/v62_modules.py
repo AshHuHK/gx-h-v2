@@ -455,22 +455,32 @@ def _brief(conn, row, nodes, proofs, *, observation_review=None):
     brief_materials = attach_authorized_object_types(
         conn, row["run_id"], [{k: v for k, v in item.items() if k != "publication"} for item in raw_materials],
     )
-    from . import workspace_objects
+    from . import workspace_objects, workstation
     wapi = workspace_objects.workspace_api_version(conn, row["run_id"])
     effective_allowed_tools = list(grant["tools"])
+    mod_ws_summary = None
     if wapi >= 1:
+        ws_pkt = {"module_id": row["module_id"], "module": module}
         ws_tools = workspace_objects.workspace_tools_for_seat(
             conn,
             row["run_id"],
             scope=row["scope"],
-            packet={"module_id": row["module_id"], "module": module},
+            packet=ws_pkt,
         )
         for wt in ws_tools:
             if wt not in effective_allowed_tools:
                 effective_allowed_tools.append(wt)
+        if not workspace_objects.is_blind_seat(
+            conn=conn, run_id=row["run_id"], scope=row["scope"], packet=ws_pkt,
+        ):
+            ws_dir = workstation.workstation_dir_for_run(conn, row["run_id"], blind=False)
+            mod_ws_summary = workspace_objects.workstation_brief_summary(
+                conn, row["run_id"], ws_dir=ws_dir, blind=False,
+            )
     brief_dict = {
         **({"harness_policy": marker} if modern else {}),
         **({"workspace_api": wapi} if wapi >= 1 else {}),
+        **({"workstation": mod_ws_summary} if mod_ws_summary is not None else {}),
         **({"read_view_version": read_view_ver} if read_view_ver else {}),
         "snapshot_head_seq": module_head,
         **({"subscribed_topics": subscriptions} if subscriptions else {}),

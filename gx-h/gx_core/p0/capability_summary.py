@@ -1266,6 +1266,7 @@ def project_summary_for_tools(
     """
     out = deepcopy(summary)
     tools = frozenset(available_tools) if available_tools is not None else None
+    can_run_step = tools is not None and "gx_run_step" in tools
     can_decide = tools is not None and "gx_decide_revision" in tools
     can_select = tools is not None and "gx_select_capability" in tools
     can_query = tools is not None and "gx_query_catalog" in tools
@@ -1282,7 +1283,14 @@ def project_summary_for_tools(
             continue
         entry = item.get("entry")
         if kind == "method":
-            if entry == "add_node" and not can_decide:
+            if can_run_step and entry in ("add_node", "gx_run_step"):
+                item["entry"] = "gx_run_step"
+                item.pop("rev", None)
+            elif entry == "gx_run_step" and not can_run_step:
+                item["entry"] = "add_node" if can_decide else ("gx_select_capability" if can_select else "read_only")
+                if item["entry"] == "read_only":
+                    item["action"] = "read_only"
+            elif entry == "add_node" and not can_decide:
                 item["entry"] = "gx_select_capability" if can_select else "read_only"
                 item.pop("rev", None)
                 if not can_select:
@@ -1310,7 +1318,12 @@ def project_summary_for_tools(
             out["entries"] = {}
         else:
             new_entries = dict(entries)
-            if not can_decide and not can_select:
+            if can_run_step:
+                new_entries["compute"] = (
+                    "gx_run_step (direct non-terminating plugin execution; inputs={role: path_or_ref}; unprobed auto-probe)"
+                    + (" or add_node" if can_decide else "")
+                )
+            elif not can_decide and not can_select:
                 new_entries["compute"] = "read_only (no compute execution tool bound)"
             elif not can_decide and can_select:
                 new_entries["compute"] = "gx_select_capability (selection only)"
@@ -1676,7 +1689,7 @@ def _build_compact_card(
             else:
                 card["reason"] = "needs_exact_provider"
         elif ea.get("callable") is True and ea.get("action") in ("execute", "select_then_execute"):
-            card["entry"] = "add_node"
+            card["entry"] = "gx_run_step" if ea.get("entry_tool") == "gx_run_step" else "add_node"
         elif ea.get("callable") is True and ea.get("action") == "select_capability_first":
             card["entry"] = "gx_select_capability"
             target = ea.get("exact_target")
@@ -2390,9 +2403,15 @@ def build_summary(
         if bound_tools is None:
             entries: dict[str, str] = {}
         else:
+            can_run_step = "gx_run_step" in bound_tools
             can_decide = "gx_decide_revision" in bound_tools
             can_select = "gx_select_capability" in bound_tools
-            if can_decide:
+            if can_run_step and ("execute" in method_action_names or "select_then_execute" in method_action_names or authorized_rows):
+                compute_entry = (
+                    "gx_run_step (direct non-terminating plugin execution; inputs={role: path_or_ref}; unprobed auto-probe)"
+                    + (" or add_node" if can_decide else "")
+                )
+            elif can_decide:
                 if "execute" in method_action_names or "select_then_execute" in method_action_names:
                     if "select_capability_first" in method_action_names:
                         compute_entry = "add_node (enabled/auto-select); gx_select_capability first for explicit-select"

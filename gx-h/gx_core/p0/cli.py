@@ -566,7 +566,12 @@ def main(argv=None):
             result = execute(args)
             show(result)
             record_displayed_previews(args, result)
-            return 75 if result.get("driver") == "time_limit" else 0
+            driver_state = result.get("driver") if isinstance(result, dict) else None
+            if driver_state == "time_limit":
+                return 75
+            if driver_state == "blocked":
+                return 76
+            return 0
     except KeyboardInterrupt:
         return 130
     except Exception as exc:

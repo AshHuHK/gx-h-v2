@@ -782,8 +782,24 @@ class Roots:
             from ..research.records import record_attempt_failure
             clean = turn.get("status") == "completed"
             failure = "agent_execution_failure" if clean else "infrastructure_failure"
-            reason = ("Worker completed a turn without submitting a product or waiting for a job" if clean
-                      else "Official Codex turn " + str(turn.get("status")))
+            if clean:
+                reason = "Worker completed a turn without submitting a product or waiting for a job"
+            else:
+                reason = "Official Codex turn " + str(turn.get("status"))
+                err = turn.get("error") if isinstance(turn, dict) else None
+                if isinstance(err, dict):
+                    raw_info = err.get("codexErrorInfo") if "codexErrorInfo" in err else err.get("codex_error_info")
+                    err_code = None
+                    if isinstance(raw_info, str) and raw_info.strip():
+                        err_code = raw_info.strip()
+                    elif isinstance(raw_info, dict) and raw_info:
+                        err_code = str(next(iter(raw_info)))
+                    raw_msg = err.get("message")
+                    if err_code:
+                        reason += f" ({err_code})"
+                    elif isinstance(raw_msg, str) and raw_msg.strip():
+                        from . import workstation
+                        reason += ": " + workstation.redact_url(raw_msg.strip())[:160]
             record_attempt_failure(self.conn, run_id=self.run_id, task_id=row["task_id"], attempt=row["attempt"],
                                    kind=failure, reason=reason, operation_id=turn["id"])
             self.conn.execute("UPDATE p0_roots SET goal_desired='paused' WHERE thread_id=?", (thread_id,))

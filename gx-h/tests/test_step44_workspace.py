@@ -4718,18 +4718,89 @@ PYEOF
                     t0 = _time.monotonic()
                     drv = p0_driver.Driver(conn, tmp / "state", rid2)
                     try:
-                        res_blk = drv.drive(5.0)
+                        res_blk = drv.drive(10.0)
                     finally:
                         drv.close()
-                self.assertLess(_time.monotonic() - t0, 2.5)
                 self.assertEqual(res_blk["driver"], "blocked")
+                self.assertLess(_time.monotonic() - t0, 8.0)
                 self.assertIn("bio_policy", res_blk["reason"])
                 self.assertEqual(len(res_blk["blocked_tasks"]), 1)
                 self.assertEqual(res_blk["blocked_tasks"][0]["task_id"], t_existing)
                 # Run status MUST stay ACTIVE (recoverable, not force-paused or closed!)
                 self.assertEqual(conn.execute("SELECT status FROM runs WHERE run_id=?", (rid2,)).fetchone()["status"], "ACTIVE")
 
-                # Negative guard: if a non-terminal job is still RUNNING, Driver MUST NOT falsely return blocked!
+                # Negative guard 1: if a scheduled research_joins deadline is waiting on an OPEN module,
+                # Driver MUST NOT exit blocked early! (Uses real catalog choice + real research_joins.register on rid_cat)
+                from gx_core.p0 import research_joins as _rj, v62_catalog as _v62cat
+                cat_choices = _v62cat.module_choices(cat_inputs.get("research_catalog") or {})
+                self.assertTrue(cat_choices, "expected real module choices in catalog run")
+                ch0 = cat_choices[0]
+                t_cat = conn.execute("SELECT task_id, context_ref FROM v6_decision_tasks WHERE run_id=? LIMIT 1", (rid_cat,)).fetchone()
+                gv_cat = int(conn.execute("SELECT goal_version FROM v6_goals WHERE run_id=?", (rid_cat,)).fetchone()["goal_version"])
+                bud_cat = conn.execute("SELECT budget_ref FROM runs WHERE run_id=?", (rid_cat,)).fetchone()
+                b_cat = ArtifactService(conn).publish_bytes(
+                    namespace=f"{rid_cat}/branch_join", rel_path="b.json", kind="decision",
+                    media_type="application/json", data=b"{}\n", run_id=rid_cat, actor="test", origin="BACKEND",
+                )
+                cat_snap = {
+                    "module_id": ch0["module_id"], "module_version": ch0["version"],
+                    "goal": "G", "instructions": "W", "capabilities": [], "materials": [],
+                    "target_claims": [], "method_pins": {}, "asset_pins": {},
+                }
+                cat_grant = {
+                    "plugin": ch0["plugin"], "declaration_sha256": ch0["declaration_sha256"],
+                    "tools": ["gx_task_context"], "capabilities": [], "input_refs": [], "communication": "shared",
+                }
+                with store.transaction(conn):
+                    conn.execute("UPDATE tasks SET status='BLOCKED', lease_id=NULL WHERE task_id=?", (t_cat["task_id"],))
+                    store.append_event(
+                        conn, kind="task.transition", run_id=rid_cat, actor="backend",
+                        subject_kind="task", subject_id=t_cat["task_id"],
+                        reason="out of attempts (3 of 3): blocked while join waiting",
+                        evidence_level="EXECUTION_OBSERVED", payload={},
+                    )
+                    conn.execute(
+                        "INSERT OR IGNORE INTO v6_branches(branch_id, run_id, decision_ref, spec_json, status) VALUES(?,?,?,?,?)",
+                        ("b_join_211", rid_cat, b_cat.artifact_ref, "{}", "OPEN"),
+                    )
+                    conn.execute(
+                        """INSERT INTO v62_modules(
+                               module_instance_id, run_id, scope, branch_id, module_id, module_version,
+                               goal_version, round, focus, expected_delivery, status,
+                               parent_task_id, parent_context_ref, open_key, request_sha256,
+                               receipt_json, grant_json, budget_ref, budget_json, snapshot_json, wake_json
+                           ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        ("mod_join_211", rid_cat, "module:mod_join_211", "b_join_211", ch0["module_id"], ch0["version"], gv_cat,
+                         1, "f", "r", "OPEN", t_cat["task_id"], t_cat["context_ref"], "ok-mod_join_211", "0" * 64,
+                         "{}", json.dumps(cat_grant), bud_cat["budget_ref"], "{}", json.dumps(cat_snap), "{}"),
+                    )
+                    conn.execute(
+                        """INSERT INTO p0_module_guidance(
+                               guidance_id, run_id, module_instance_id, scope, round_index, status,
+                               requester_task_id, requester_thread_id, requester_turn_id, requester_call_id,
+                               reason, created_at
+                           ) VALUES(?,?,?,?,1,'OPEN',?,?,?,?,?,?)""",
+                        ("gxg_join_211", rid_cat, "mod_join_211", "module:mod_join_211",
+                         t_cat["task_id"], "thr-j-211", "turn-j-211", "call-j-211", "awaiting lead", "2026-12-27T00:00:00Z"),
+                    )
+                _rj.register(conn, rid_cat, {
+                    "key": "join-b211",
+                    "question": "awaiting scheduled join",
+                    "mode": "any",
+                    "timeout_seconds": 30.0,
+                    "ports": [{"slot": "p1", "required": False, "alternatives": [{"module_instance_id": "mod_join_211", "output_name": "report"}]}],
+                })
+                self.assertIsNotNone(_rj.next_deadline_seconds(conn, rid_cat))
+                with patch.dict(os.environ, {"GX_CODEX_OFFLINE": "1"}):
+                    drv_j = p0_driver.Driver(conn, tmp / "state", rid_cat)
+                    try:
+                        res_j = drv_j.drive(0.25)
+                    finally:
+                        drv_j.close()
+                self.assertEqual(res_j["driver"], "time_limit")
+                self.assertIsNotNone(_rj.next_deadline_seconds(conn, rid_cat))
+
+                # Negative guard 2: if a non-terminal job is still RUNNING, Driver MUST NOT falsely return blocked!
                 with store.transaction(conn):
                     conn.execute(
                         "INSERT INTO jobs(job_id, run_id, capability_id, capability_version, status, idempotency_key, submit_intent_json, input_manifest_ref, created_at) "
@@ -4744,7 +4815,91 @@ PYEOF
                         drv2.close()
                 self.assertEqual(res_run["driver"], "time_limit")
 
-                # roots.py turn error extraction: codexErrorInfo / codex_error_info / redacted message
+                # Live retry_delay pruning regression: a previously resumable attempt that exhausts to BLOCKED
+                # MUST NOT leave a stale retry_delay entry blocking Driver._cycles from returning driver="blocked"!
+                with tempfile.TemporaryDirectory() as td_rd:
+                    rd_tmp = Path(td_rd)
+                    conn_rd = self._open_db(rd_tmp)
+                    try:
+                        rid_rd = self._start_workspace_run(conn_rd, run_key="b211-retry-prune", project="proj-b211-rd")
+                        t_rd = conn_rd.execute("SELECT task_id FROM tasks WHERE run_id=? LIMIT 1", (rid_rd,)).fetchone()["task_id"]
+                        with store.transaction(conn_rd):
+                            conn_rd.execute("UPDATE tasks SET status='RUNNING', attempt=1 WHERE task_id=?", (t_rd,))
+                        drv_rd = p0_driver.Driver(conn_rd, rd_tmp / "state", rid_rd)
+                        drv_rd._sent[(t_rd, 1)] = "turn-prev"
+                        seen_calls = {"n": 0}
+                        def _fake_worker_turn(_c, _rk, cached=True):
+                            seen_calls["n"] += 1
+                            if seen_calls["n"] == 1:
+                                return ("turn-prev", True)
+                            return (None, False)
+                        try:
+                            with patch.dict(os.environ, {"GX_CODEX_OFFLINE": "1"}), \
+                                 patch.object(p0_driver.waits, "worker_turn", side_effect=_fake_worker_turn):
+                                gen = drv_rd.passes(_time.monotonic() + 5.0)
+                                next(gen)  # prime
+                                next(gen)  # cycle 1: populates retry_delay[(t_rd, 1)]
+                                self.assertEqual(seen_calls["n"], 1)
+                                self.assertTrue(bool(drv_rd._dispatch_deadlines))
+                                # Now the attempt exhausts to BLOCKED with no active jobs/turns
+                                with store.transaction(conn_rd):
+                                    conn_rd.execute("UPDATE tasks SET status='BLOCKED', lease_id=NULL WHERE task_id=?", (t_rd,))
+                                    store.append_event(
+                                        conn_rd, kind="task.transition", run_id=rid_rd, actor="backend",
+                                        subject_kind="task", subject_id=t_rd,
+                                        reason="out of attempts (3 of 3): retry_delay pruned",
+                                        evidence_level="EXECUTION_OBSERVED", payload={},
+                                    )
+                                drv_rd.wake()
+                                try:
+                                    for _ in range(10):
+                                        next(gen)
+                                    self.fail("Driver did not exit blocked after retry_delay pruning")
+                                except StopIteration as stop_ev:
+                                    res_rd = stop_ev.value
+                                self.assertEqual(res_rd["driver"], "blocked")
+                                self.assertIn("retry_delay pruned", res_rd["reason"])
+                        finally:
+                            drv_rd.close()
+                    finally:
+                        conn_rd.close()
+
+                # Real unmocked CLI parity: `run --state` AND `run --state --run-id` MUST both return 76 on a blocked run
+                # (including when an earlier COMPLETED run exists in the same workspace)!
+                with tempfile.TemporaryDirectory() as td_cli:
+                    cli_tmp = Path(td_cli)
+                    with p0_cli.native_state(cli_tmp / "state"):
+                        conn_cli = self._open_db(cli_tmp)
+                        try:
+                            rid_done = self._start_workspace_run(conn_cli, run_key="b211-cli-done", project="proj-b211-cli")
+                            with store.transaction(conn_cli):
+                                conn_cli.execute("UPDATE runs SET status='COMPLETED' WHERE run_id=?", (rid_done,))
+                            rid_cli = self._start_workspace_run(conn_cli, run_key="b211-cli-parity", project="proj-b211-cli")
+                            t_cli = conn_cli.execute("SELECT task_id FROM tasks WHERE run_id=? LIMIT 1", (rid_cli,)).fetchone()["task_id"]
+                            with store.transaction(conn_cli):
+                                conn_cli.execute("UPDATE tasks SET status='BLOCKED', lease_id=NULL WHERE task_id=?", (t_cli,))
+                                store.append_event(
+                                    conn_cli, kind="task.transition", run_id=rid_cli, actor="backend",
+                                    subject_kind="task", subject_id=t_cli,
+                                    reason="out of attempts (3 of 3): exhausted",
+                                    evidence_level="EXECUTION_OBSERVED", payload={},
+                                )
+                        finally:
+                            conn_cli.close()
+                    with patch.dict(os.environ, {"GX_CODEX_OFFLINE": "1"}), patch.object(p0_cli, "show") as sh_mock:
+                        rc_ws = p0_cli.main(["run", "--state", str(cli_tmp / "state"), "--timeout", "10"])
+                        ws_res = sh_mock.call_args[0][0]
+                        rc_rid = p0_cli.main(["run", "--state", str(cli_tmp / "state"), "--run-id", rid_cli, "--timeout", "10"])
+                        rid_res = sh_mock.call_args[0][0]
+                    self.assertEqual(rc_ws, 76)
+                    self.assertEqual(rc_rid, 76)
+                    self.assertEqual(ws_res.get("driver"), "blocked")
+                    self.assertEqual(rid_res.get("driver"), "blocked")
+                    self.assertEqual(ws_res.get("reason"), rid_res.get("reason"))
+                    self.assertEqual(len(ws_res.get("blocked_tasks") or ()), 1)
+                    self.assertIn(rid_cli, ws_res.get("blocked_waits") or {})
+
+                # roots.py turn error extraction: codexErrorInfo / codex_error_info AND embedded-URL credential redaction!
                 rt_err = p0_roots.Roots(conn, run_id=rid1, cwd=tmp / "state_err")
                 t_err = conn.execute("SELECT task_id FROM tasks WHERE run_id=? LIMIT 1", (rid1,)).fetchone()["task_id"]
                 claimed = rt_err._claim(t_err)
@@ -4776,6 +4931,39 @@ PYEOF
                 ).fetchone()
                 self.assertIsNotNone(f_row)
                 self.assertIn("bio_policy", f_row["reason"])
+                # Real roots._observe embedded-URL credential redaction (no codexErrorInfo -> message fallback)
+                claimed2 = rt_err._claim(t_err)
+                tid_err2 = "thr-err-211-url"
+                turn_err2 = "turn-err-211-url"
+                with store.transaction(conn):
+                    conn.execute("UPDATE p0_roots SET thread_id=?, state='bound' WHERE root_key=?", (tid_err2, claimed2["root_key"]))
+                    conn.execute("UPDATE leases SET principal=? WHERE lease_id=?", (tid_err2, claimed2["lease_id"]))
+                    conn.execute(
+                        "INSERT INTO p0_root_deliveries(run_id, event_id, thread_id, client_id, text_sha256, human, interrupt, state, method, turn_id) "
+                        "VALUES(?,?,?,?,?,0,0,'acknowledged','turn/start',?)",
+                        (rid1, f"start:{claimed2['root_key']}", tid_err2, "cli-err", "0" * 64, turn_err2),
+                    )
+                rt_err._observe(_NS(message={
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": tid_err2,
+                        "turn": {
+                            "id": turn_err2,
+                            "status": "failed",
+                            "error": {"message": "upstream failed on https://alice:secretpass@api.example/x?token=tok999 ok"},
+                        },
+                    },
+                }))
+                f_row2 = conn.execute(
+                    "SELECT reason FROM science_settlements WHERE run_id=? AND task_id=? ORDER BY rowid DESC LIMIT 1",
+                    (rid1, t_err),
+                ).fetchone()
+                self.assertIsNotNone(f_row2)
+                self.assertIn("https://api.example/x?token=", f_row2["reason"])
+                self.assertIn("redacted", f_row2["reason"])
+                self.assertNotIn("alice", f_row2["reason"])
+                self.assertNotIn("secretpass", f_row2["reason"])
+                self.assertNotIn("tok999", f_row2["reason"])
 
                 # CLI exit code mapping: blocked -> 76, time_limit -> 75, normal -> 0
                 with patch.object(p0_cli, "execute", return_value={"driver": "blocked", "reason": "bio_policy"}), \

@@ -917,10 +917,12 @@ class Driver:
                                       "AND t.status IN ('READY','CLAIMED','RUNNING') ORDER BY t.rowid",
                                       (self.rid,)).fetchall()
             opened = {}
-            if admission_retries:
+            if admission_retries or retry_delay:
                 active_attempts = {(t["task_id"], t["attempt"] + (t["status"] == "READY")) for t in tasks}
                 for ended in admission_retries.keys() - active_attempts:
                     del admission_retries[ended]
+                for ended in retry_delay.keys() - active_attempts:
+                    del retry_delay[ended]
             for t in tasks:
                 if research_window.phase(self.research_window) != "OPEN":
                     break
@@ -1049,11 +1051,17 @@ class Driver:
                         "SELECT 1 FROM p0_meter_native_turns WHERE run_id=? AND budget_status='HELD' LIMIT 1",
                         (self.rid,),
                     ).fetchone()
+                    from . import research_joins
+                    has_scheduled_wakeup = (
+                        research_joins.next_deadline_seconds(self.conn, self.rid) is not None
+                        or metering.next_deadline_seconds(self.conn, self.rid) is not None
+                    )
                     if (
                         not has_active_job
                         and not has_pending_msg
                         and not has_unconsumed_outbox
                         and not has_held_meter
+                        and not has_scheduled_wakeup
                         and self._event_id() == ev_before
                     ):
                         blocked_details = []

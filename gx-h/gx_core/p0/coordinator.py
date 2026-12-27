@@ -187,6 +187,8 @@ def _drive_workspace(conn, directory, timeout, listener, *, stop=None):
                     if finished[rid] == (run["status"], _inbox_version(conn, rid)):
                         continue
                     del finished[rid]
+                    blocked_waits.pop(rid, None)
+                    plugin_waits.pop(rid, None)
                 if time.monotonic() < retry_at.get(rid, 0):
                     continue
                 if rid not in drivers:
@@ -217,7 +219,10 @@ def _drive_workspace(conn, directory, timeout, listener, *, stop=None):
                             plugin_waits[rid] = end.value["reason"]
                             blocked_waits.pop(rid, None)
                         elif end.value.get("driver") == "blocked":
-                            blocked_waits[rid] = end.value.get("reason") or "blocked"
+                            blocked_waits[rid] = {
+                                "reason": end.value.get("reason") or "blocked",
+                                "blocked_tasks": list(end.value.get("blocked_tasks") or ()),
+                            }
                             plugin_waits.pop(rid, None)
                         else:
                             plugin_waits.pop(rid, None)
@@ -238,11 +243,25 @@ def _drive_workspace(conn, directory, timeout, listener, *, stop=None):
                                     for r in list_runs(conn)) and not _pending_start(conn)):
                 from .workspace import release_finished
                 release_finished(conn)
-                return {
-                    **overview(conn),
-                    **({"plugin_waits": plugin_waits} if plugin_waits else {}),
-                    **({"blocked_waits": blocked_waits} if blocked_waits else {}),
-                }
+                final_runs = list_runs(conn)
+                result = overview(conn)
+                if plugin_waits:
+                    result["plugin_waits"] = plugin_waits
+                if blocked_waits:
+                    result["blocked_waits"] = {k: v["reason"] for k, v in blocked_waits.items()}
+                    active_unblocked = [
+                        r["run_id"]
+                        for r in final_runs
+                        if r["status"] not in ("PAUSED", *machines.terminal_states("run"))
+                        and r["run_id"] not in blocked_waits
+                    ]
+                    if not active_unblocked and not plugin_waits:
+                        result["driver"] = "blocked"
+                        if len(blocked_waits) == 1:
+                            info = next(iter(blocked_waits.values()))
+                            result["reason"] = info["reason"]
+                            result["blocked_tasks"] = info["blocked_tasks"]
+                return result
             now = time.monotonic()
             due = [deadline, *retry_at.values()]
             due.extend(retry_at.get(rid, now) for rid in drivers)
@@ -256,7 +275,7 @@ def _drive_workspace(conn, directory, timeout, listener, *, stop=None):
         if plugin_waits:
             result["plugin_waits"] = plugin_waits
         if blocked_waits:
-            result["blocked_waits"] = blocked_waits
+            result["blocked_waits"] = {k: v["reason"] for k, v in blocked_waits.items()}
         result["driver"] = "time_limit"
         return result
     finally:

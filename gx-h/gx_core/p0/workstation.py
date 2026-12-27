@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import secrets
 import select
 import shutil
@@ -113,6 +114,20 @@ def redact_url(url: str) -> str:
     else:
         query = ""
     return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
+
+
+_EMBEDDED_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>)\]]+")
+
+
+def redact_urls_in_text(text: str) -> str:
+    """Redact credentials and sensitive query parameters in every URL embedded inside arbitrary error prose."""
+    def _sub(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        try:
+            return redact_url(raw)
+        except ValueError:
+            return "<redacted-url>"
+    return _EMBEDDED_URL_RE.sub(_sub, str(text))
 
 
 def _mapped_uid_ranges() -> list[tuple[int, int]]:

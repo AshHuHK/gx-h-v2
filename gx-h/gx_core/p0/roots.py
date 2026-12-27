@@ -799,7 +799,7 @@ class Roots:
                         reason += f" ({err_code})"
                     elif isinstance(raw_msg, str) and raw_msg.strip():
                         from . import workstation
-                        reason += ": " + workstation.redact_url(raw_msg.strip())[:160]
+                        reason += ": " + workstation.redact_urls_in_text(raw_msg.strip())[:160]
             record_attempt_failure(self.conn, run_id=self.run_id, task_id=row["task_id"], attempt=row["attempt"],
                                    kind=failure, reason=reason, operation_id=turn["id"])
             self.conn.execute("UPDATE p0_roots SET goal_desired='paused' WHERE thread_id=?", (thread_id,))

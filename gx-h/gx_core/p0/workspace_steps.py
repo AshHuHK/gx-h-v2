@@ -391,6 +391,10 @@ def _inspect_input_readonly(
     if ":" in raw and not raw.startswith("/") and not raw.startswith("gxa_"):
         left, right = raw.split(":", 1)
         if right.startswith("gxa_") and left:
+            if left == run_id:
+                if blind and right not in set(blind_refs):
+                    raise ScopeDenied("Artifact outside blind seat refs", details={"reason": "blind_isolation_violation"})
+                return {"kind": "local_ref", "artifact_ref": right}
             if blind:
                 raise ScopeDenied("Blind seat cannot reference cross-run objects", details={"reason": "blind_isolation_violation"})
             return {"kind": "cross_run", "src_run": left, "src_ref": right}
@@ -420,6 +424,10 @@ def _inspect_input_readonly(
         return {"kind": "local_ref", "artifact_ref": ref}
 
     if len(parts) >= 4 and parts[0] == "runs" and parts[2] == "objects" and parts[3].startswith("gxa_"):
+        if parts[1] == run_id:
+            if blind and parts[3] not in set(blind_refs):
+                raise ScopeDenied("Artifact outside blind seat refs", details={"reason": "blind_isolation_violation"})
+            return {"kind": "local_ref", "artifact_ref": parts[3]}
         if blind:
             raise ScopeDenied("Blind seat cannot reference cross-run objects", details={"reason": "blind_isolation_violation"})
         return {"kind": "cross_run", "src_run": parts[1], "src_ref": parts[3]}

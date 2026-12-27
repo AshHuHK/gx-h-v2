@@ -3992,22 +3992,62 @@ PYEOF
                     workspace_objects.import_cross_run_ref(conn, rid2, src_run_id=rid, src_ref=priv_art.artifact_ref, actor="lead")
                 with self.assertRaises(ScopeDenied):
                     workspace_objects.import_cross_run_ref(conn, rid2, src_run_id=rid, src_ref=rcpt_art.artifact_ref, actor="lead")
-                # Same-run resolve_ref_or_path enforces the exact same visibility boundary as shared views!
-                resolved_pub, _ = workspace_objects.resolve_ref_or_path(conn, rid, pub_art.artifact_ref, actor="lead")
-                self.assertEqual(resolved_pub, pub_art.artifact_ref)
-                with self.assertRaises(ScopeDenied):
-                    workspace_objects.resolve_ref_or_path(conn, rid, rcpt_art.artifact_ref, actor="lead")
-                with self.assertRaises(ScopeDenied):
-                    workspace_objects.resolve_ref_or_path(conn, rid, priv_art.artifact_ref, actor="lead")
-                # Own private branch can resolve its own private artifact; foreign branch cannot
-                resolved_own_priv, _ = workspace_objects.resolve_ref_or_path(
-                    conn, rid, priv_art.artifact_ref, actor="lead", allowed_private_branch="branch_secret",
-                )
-                self.assertEqual(resolved_own_priv, priv_art.artifact_ref)
-                with self.assertRaises(ScopeDenied):
-                    workspace_objects.resolve_ref_or_path(
-                        conn, rid, priv_art.artifact_ref, actor="lead", allowed_private_branch="other_branch",
+                # Same-run resolve_ref_or_path enforces the exact same visibility boundary across ALL 3 spellings
+                # (bare ref, <run_id>:<ref>, and runs/<run_id>/objects/<ref>/file), including blind & authorized_refs!
+                (ws_root / "runs" / rid / "objects" / pub_art.artifact_ref).mkdir(parents=True, exist_ok=True)
+                (ws_root / "runs" / rid / "objects" / pub_art.artifact_ref / "shared.csv").write_text("x,y\n1,2\n", encoding="utf-8")
+                (ws_root / "runs" / rid / "objects" / rcpt_art.artifact_ref).mkdir(parents=True, exist_ok=True)
+                (ws_root / "runs" / rid / "objects" / rcpt_art.artifact_ref / "receipt.json").write_text("{}", encoding="utf-8")
+                (ws_root / "runs" / rid / "objects" / priv_art.artifact_ref).mkdir(parents=True, exist_ok=True)
+                (ws_root / "runs" / rid / "objects" / priv_art.artifact_ref / "secret.csv").write_text("k,v\n1,9\n", encoding="utf-8")
+                for spelling in (
+                    pub_art.artifact_ref,
+                    f"{rid}:{pub_art.artifact_ref}",
+                    f"runs/{rid}/objects/{pub_art.artifact_ref}/shared.csv",
+                ):
+                    resolved_pub, _ = workspace_objects.resolve_ref_or_path(
+                        conn, rid, spelling, actor="lead", root_dir=ws_root,
                     )
+                    self.assertEqual(resolved_pub, pub_art.artifact_ref)
+                for bad_art, fname in ((rcpt_art, "receipt.json"), (priv_art, "secret.csv")):
+                    for spelling in (
+                        bad_art.artifact_ref,
+                        f"{rid}:{bad_art.artifact_ref}",
+                        f"runs/{rid}/objects/{bad_art.artifact_ref}/{fname}",
+                    ):
+                        with self.assertRaises(ScopeDenied):
+                            workspace_objects.resolve_ref_or_path(
+                                conn, rid, spelling, actor="lead", root_dir=ws_root,
+                            )
+                        # Foreign private artifact & receipt MUST stay denied even in authorized_refs or blind_refs!
+                        with self.assertRaises(ScopeDenied):
+                            workspace_objects.resolve_ref_or_path(
+                                conn, rid, spelling, actor="lead", root_dir=ws_root,
+                                authorized_refs=(bad_art.artifact_ref,),
+                            )
+                        with self.assertRaises(ScopeDenied):
+                            workspace_objects.resolve_ref_or_path(
+                                conn, rid, spelling, actor="lead", root_dir=ws_root,
+                                blind=True, blind_refs=(bad_art.artifact_ref,),
+                            )
+                with self.assertRaises(ScopeDenied):
+                    workspace_objects.import_cross_run_ref(conn, rid, src_run_id=rid, src_ref=priv_art.artifact_ref, actor="lead")
+                with self.assertRaises(ScopeDenied):
+                    workspace_objects.import_cross_run_ref(conn, rid, src_run_id=rid, src_ref=rcpt_art.artifact_ref, actor="lead")
+                # Own private branch can resolve its own private artifact across all 3 spellings; foreign branch cannot
+                for spelling in (
+                    priv_art.artifact_ref,
+                    f"{rid}:{priv_art.artifact_ref}",
+                    f"runs/{rid}/objects/{priv_art.artifact_ref}/secret.csv",
+                ):
+                    resolved_own_priv, _ = workspace_objects.resolve_ref_or_path(
+                        conn, rid, spelling, actor="lead", root_dir=ws_root, allowed_private_branch="branch_secret",
+                    )
+                    self.assertEqual(resolved_own_priv, priv_art.artifact_ref)
+                    with self.assertRaises(ScopeDenied):
+                        workspace_objects.resolve_ref_or_path(
+                            conn, rid, spelling, actor="lead", root_dir=ws_root, allowed_private_branch="other_branch",
+                        )
                 # Blind seat tools exclude gx_fetch; ordinary seat includes gx_fetch
                 self.assertEqual(
                     workspace_objects.workspace_tools_for_seat(conn, rid, scope="module:m1", packet={"module_id": "investigation", "module": {"communication": "shared"}}),

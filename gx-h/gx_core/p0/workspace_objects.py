@@ -960,8 +960,6 @@ def import_cross_run_ref(
             "Blind seat cannot import artifacts from another Run",
             details={"reason": "blind_isolation_violation"},
         )
-    if src_run_id == target_run_id:
-        return src_ref
     allowed_runs = set(project_run_ids(conn, target_run_id))
     if src_run_id not in allowed_runs:
         raise ScopeDenied(
@@ -985,6 +983,8 @@ def import_cross_run_ref(
             f"Artifact {src_ref} is not a published scientific object in run {src_run_id}",
             details={"reason": "artifact_not_authorized"},
         )
+    if src_run_id == target_run_id:
+        return src_ref
     if _table_exists(conn, "workspace_edges"):
         existing = conn.execute(
             """SELECT dst_ref FROM workspace_edges
@@ -1072,10 +1072,22 @@ def resolve_ref_or_path(
         raise SchemaInvalid("Input reference or workspace path must be a nonempty string")
     raw = ref_or_path.strip()
 
-    # 1. Explicit cross-run notation "<src_run_id>:<src_ref>"
+    # 1. Explicit cross-run notation "<src_run_id>:<src_ref>" (same-run routes through unified local auth)
     if ":" in raw and not raw.startswith("/") and not raw.startswith("gxa_"):
         left, right = raw.split(":", 1)
         if right.startswith("gxa_") and left:
+            if left == run_id:
+                return resolve_ref_or_path(
+                    conn,
+                    run_id,
+                    right,
+                    actor=actor,
+                    root_dir=root_dir,
+                    blind=blind,
+                    blind_refs=blind_refs,
+                    allowed_private_branch=allowed_private_branch,
+                    authorized_refs=authorized_refs,
+                )
             local_ref = import_cross_run_ref(conn, run_id, left, right, actor=actor, blind=blind)
             return local_ref, {"resolution": "cross_run_ref", "src_run": left, "src_ref": right}
 
@@ -1097,10 +1109,17 @@ def resolve_ref_or_path(
                 details={"reason": "proof_only_receipt", "artifact_ref": raw},
             )
         if blind:
-            row = conn.execute(
-                "SELECT artifact_ref, sha256, kind FROM artifacts WHERE run_id=? AND artifact_ref=? AND published=1",
+            cand_row = conn.execute(
+                "SELECT artifact_ref, sha256, kind, provenance_json FROM artifacts WHERE run_id=? AND artifact_ref=? AND published=1",
                 (run_id, raw),
             ).fetchone()
+            if cand_row is not None and str(cand_row["kind"] or "") == "sci_verification_receipt":
+                raise ScopeDenied(
+                    f"Artifact {raw} is a proof-only verification receipt",
+                    details={"reason": "proof_only_receipt", "artifact_ref": raw},
+                )
+            pb = _private_branch_of(cand_row) if cand_row is not None else None
+            row = cand_row if (cand_row is not None and (not pb or pb == allowed_private_branch)) else None
         else:
             row = is_shareable_scientific_artifact(
                 conn,
@@ -1112,10 +1131,16 @@ def resolve_ref_or_path(
             )
             if row is None and authorized_refs and raw in set(authorized_refs):
                 cand_row = conn.execute(
-                    "SELECT artifact_ref, sha256, kind FROM artifacts WHERE run_id=? AND artifact_ref=? AND published=1",
+                    "SELECT artifact_ref, sha256, kind, provenance_json FROM artifacts WHERE run_id=? AND artifact_ref=? AND published=1",
                     (run_id, raw),
                 ).fetchone()
-                if cand_row is not None and str(cand_row["kind"] or "") != "sci_verification_receipt":
+                if cand_row is not None and str(cand_row["kind"] or "") == "sci_verification_receipt":
+                    raise ScopeDenied(
+                        f"Artifact {raw} is a proof-only verification receipt",
+                        details={"reason": "proof_only_receipt", "artifact_ref": raw},
+                    )
+                pb = _private_branch_of(cand_row) if cand_row is not None else None
+                if cand_row is not None and (not pb or pb == allowed_private_branch):
                     row = cand_row
         if row is None:
             raise ScopeDenied(
@@ -1156,9 +1181,21 @@ def resolve_ref_or_path(
             authorized_refs=authorized_refs,
         )
 
-    # 4. Projected cross-run object: runs/<src_run_id>/objects/<src_ref>/<name>
+    # 4. Projected cross-run object: runs/<src_run_id>/objects/<src_ref>/<name> (same-run routes through unified local auth)
     if len(parts) >= 4 and parts[0] == "runs" and parts[2] == "objects" and parts[3].startswith("gxa_"):
         src_rid, src_ref = parts[1], parts[3]
+        if src_rid == run_id:
+            return resolve_ref_or_path(
+                conn,
+                run_id,
+                src_ref,
+                actor=actor,
+                root_dir=root_dir,
+                blind=blind,
+                blind_refs=blind_refs,
+                allowed_private_branch=allowed_private_branch,
+                authorized_refs=authorized_refs,
+            )
         local_ref = import_cross_run_ref(conn, run_id, src_rid, src_ref, actor=actor, blind=blind)
         return local_ref, {"resolution": "cross_run_path", "src_run": src_rid, "src_ref": src_ref}
 

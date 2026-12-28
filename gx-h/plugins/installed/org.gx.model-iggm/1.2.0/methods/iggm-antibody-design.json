@@ -91,7 +91,9 @@
             "plm_backbone",
             "target_id",
             "binder_chains",
+            "requested_samples",
             "generated",
+            "missing_predictions_count",
             "top_candidate_id",
             "best_iptm",
             "best_plddt_binder",
@@ -287,7 +289,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.model-iggm/1.2.0/job-scripts/iggm_antibody_design.py",
-      "sha256": "9407589d91222bc7022a30049ffb2375ae2c4d3feac645c617a62d740ee2b1f1"
+      "sha256": "b0b842d1a77665f36d241fddd1cc967038a39a80e82a88b62877815e1cc89a38"
     },
     "version": "3",
     "weights": [

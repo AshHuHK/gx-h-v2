@@ -674,11 +674,11 @@
     },
     {
       "path": "org.gx.model-iggm/1.2.0",
-      "sha256": "4cd83089692e1824cd7fc8bc347f61094ba602d10f5fcb32c723d75976637345"
+      "sha256": "ce270fbbe7ee15615139aa5517cbaff783ab1fd1bf28315dfa390f315e458568"
     },
     {
       "path": "org.gx.model-opendde2/1.2.0",
-      "sha256": "0bf39f1ad7acc9f26d404cdeef112e75c6555394d4481a0c664438c6268f6e0f"
+      "sha256": "01228f6524d4e1681b80b58f9d51926ecce9758eede5903d23bba3882af396a3"
     }
   ],
   "archived_methods": {
@@ -1837,7 +1837,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "522af56de65fe847aac1ba58b055b9e43e830a7e4ae1ddaa2efb1c52e302bbd7",
-    "sha256": "b0d3fca97ac67dcbdb1c830f808068986ae00e7209edb145ca393d96e52a8c33"
+    "invalidation_key": "d24f2d80a65343db2879d2e81983cef2117aeb056a8ff7c3c594b26edbd7a72d",
+    "sha256": "e2d64e2614f2ec018174bb041f20372bddad01e832a8e0ecab8d1b13d19afaca"
   }
 }

@@ -213,21 +213,36 @@ def resolve_cohort_member_chain_mapping(
     for label, doc, cm in layers:
         if "binder_chains" in cm:
             vals = _norm_chain_list(cm.get("binder_chains"))
-            if vals:
+            if not vals:
+                if binder_chains:
+                    contradictions.append(f"empty_{label}_binder_chains_override")
+            elif binder_chains and not set(binder_chains).issubset(set(vals)):
+                contradictions.append(
+                    f"narrowed_{label}_binder_chains_override:outer={','.join(binder_chains)},inner={','.join(vals)}"
+                )
+            else:
                 binder_chains = vals
-            elif binder_chains:
-                contradictions.append(f"empty_{label}_binder_chains_override")
         elif cm.get("binder_chain") or doc.get("binder_chain"):
             vals = _norm_chain_list(cm.get("binder_chain") or doc.get("binder_chain"))
             if vals:
-                binder_chains = vals
+                if binder_chains and not set(binder_chains).issubset(set(vals)):
+                    contradictions.append(
+                        f"narrowed_{label}_binder_chain_override:outer={','.join(binder_chains)},inner={','.join(vals)}"
+                    )
+                else:
+                    binder_chains = vals
 
         if "receptor_chains" in cm:
             vals = _norm_chain_list(cm.get("receptor_chains"))
-            if vals:
+            if not vals:
+                if receptor_chains:
+                    contradictions.append(f"empty_{label}_receptor_chains_override")
+            elif receptor_chains and not set(receptor_chains).issubset(set(vals)):
+                contradictions.append(
+                    f"narrowed_{label}_receptor_chains_override:outer={','.join(receptor_chains)},inner={','.join(vals)}"
+                )
+            else:
                 receptor_chains = vals
-            elif receptor_chains:
-                contradictions.append(f"empty_{label}_receptor_chains_override")
 
         for seq_src in (doc.get("chain_sequences"), cm.get("chain_sequences")):
             if isinstance(seq_src, Mapping):

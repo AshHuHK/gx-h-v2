@@ -90,7 +90,10 @@
             "target_id",
             "binder_chains",
             "epitope_positions_used",
+            "requested_samples",
             "generated",
+            "missing_predictions_count",
+            "clash_assessed",
             "clash_free",
             "top_candidate_id",
             "best_iptm",
@@ -289,7 +292,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.model-opendde2/1.2.0/job-scripts/opendde2_run.py",
-      "sha256": "a3e08d597097f953dd63ca8eedece18ec47fe9aabb66f96662a5b5e5e8811d61"
+      "sha256": "24810b7eecfe3a6d6ed848bf9fd51d026cd221af92216d62ae6a87d8b893f6e7"
     },
     "version": "3",
     "weights": [

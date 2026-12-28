@@ -1394,12 +1394,25 @@ def deliver(conn, brief, limit, *, staged=None):
             item for item in dedup_rows
             if item.get("event_id") != first_late and item.get("event") == "v6.node.settled"
         ]
+        mandatory_items = [*mandatory_first, *mandatory_other]
         start = _size(packet)
-        for item in (*mandatory_first, *mandatory_other):
-            change = _clean_change(item)
-            if not append("changes", change, owner=trigger):
-                compact = {k: change[k] for k in ("event_id", "event", "subject_ref") if k in change}
-                append("changes", compact, owner=trigger)
+        # Pass 1: Reserve compact 3-field locators for ALL mandatory changes FIRST (first_late_event
+        # + all non-settlement events) so large mandatory bursts fit completely within `room`.
+        packed_mandatory: list[tuple[dict, dict]] = []
+        for item in mandatory_items:
+            full_change = _clean_change(item)
+            compact = {k: full_change[k] for k in ("event_id", "event", "subject_ref") if k in full_change}
+            if append("changes", compact, owner=trigger):
+                packed_mandatory.append((compact, full_change))
+        # Pass 2: Enrich packed mandatory entries with their extra fields while `room` permits.
+        for compact, full_change in packed_mandatory:
+            for k, v in full_change.items():
+                if k in compact:
+                    continue
+                compact[k] = v
+                if _size(packet) > room:
+                    del compact[k]
+        # Pass 3: Pack optional non-deduped settlements in reverse chronological order within room // 3.
         for item in reversed(optional_rows):
             change = _clean_change(item)
             if _size(packet) - start + _size(change) > room // 3:

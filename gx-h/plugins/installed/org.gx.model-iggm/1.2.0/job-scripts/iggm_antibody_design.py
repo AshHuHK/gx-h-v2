@@ -231,9 +231,21 @@ def main() -> None:
             )
             if not ag_pdb_chain:
                 ag_pdb_chain = next((c for c in struct_seqs if c not in ("H", "L")), next(iter(struct_seqs), ""))
-        if not fasta_map.get("A") and ag_pdb_chain and ag_pdb_chain in struct_seqs:
-            fasta_map["A"] = struct_seqs[ag_pdb_chain]
-        expected_ag_seq = fasta_map.get("A", "")
+        spec_ag_seq = ""
+        for ent in (spec_doc.get("entities") or ()) if isinstance(spec_doc, dict) else ():
+            if isinstance(ent, dict) and str(ent.get("role") or "").lower() in ("target", "receptor", "antigen"):
+                if (not ag_pdb_chain or str(ent.get("chain") or "") == ag_pdb_chain) and ent.get("sequence"):
+                    spec_ag_seq = str(ent["sequence"]).strip().upper()
+                    break
+        resolved_ag_seq = spec_ag_seq or (struct_seqs.get(ag_pdb_chain, "") if ag_pdb_chain else "")
+        if fasta_map.get("A") and resolved_ag_seq and fasta_map["A"].strip().upper() != resolved_ag_seq:
+            raise SystemExit(
+                f"Conflicting antigen sequence: antibody_fasta >A (len={len(fasta_map['A'])}) disagrees with "
+                f"resolved structural/TargetSpec antigen chain {ag_pdb_chain!r} (len={len(resolved_ag_seq)})"
+            )
+        if not fasta_map.get("A") and resolved_ag_seq:
+            fasta_map["A"] = resolved_ag_seq
+        expected_ag_seq = resolved_ag_seq or fasta_map.get("A", "")
         target_chain_map = {ag_pdb_chain: "A"} if ag_pdb_chain else {}
 
         if args.mode in ("design", "inverse_design", "fr_design", "affinity_maturation"):
@@ -396,10 +408,7 @@ def main() -> None:
     )
     (out_dir / "candidate-cohort.json").write_text(json.dumps(cohort, indent=2) + "\n", encoding="utf-8")
 
-    def _best_opt(key: str) -> float | None:
-        vals = [c[key] for c in records if c.get(key) is not None]
-        return max(vals) if vals else None
-
+    top_rec = records[0]
     summary = {
         "schema": "gx.iggm_design_summary/1",
         "capability": CAPABILITY,
@@ -411,12 +420,12 @@ def main() -> None:
         "requested_samples": int(args.num_samples),
         "generated": len(records),
         "missing_predictions_count": max(0, int(args.num_samples) - len(records)),
-        "top_candidate_id": records[0]["candidate_id"],
-        "best_iptm": _best_opt("iptm"),
-        "best_plddt_binder": _best_opt("plddt_binder"),
-        "best_plddt_design": _best_opt("plddt_design"),
-        "best_ptm": _best_opt("ptm"),
-        "best_ranking_confidence": _best_opt("ranking_confidence"),
+        "top_candidate_id": top_rec["candidate_id"],
+        "best_iptm": top_rec["iptm"],
+        "best_plddt_binder": top_rec["plddt_binder"],
+        "best_plddt_design": top_rec["plddt_design"],
+        "best_ptm": top_rec["ptm"],
+        "best_ranking_confidence": top_rec["ranking_confidence"],
         "candidates": records,
         "architecture_family": "iggm_v1.5",
         "requires_orthogonal_refolding": args.mode != "seq2str",

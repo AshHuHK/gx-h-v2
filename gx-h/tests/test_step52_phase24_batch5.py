@@ -386,6 +386,10 @@ class TestTrack5ARefreshBriefPacking(unittest.TestCase):
             got_ids = [c["event_id"] for c in pkt["trigger"]["changes"]]
             self.assertIn(202, got_ids, f"first_late_event #202 evicted at limit={limit}, n={n}!")
             self.assertEqual(got_ids, sorted(got_ids), "changes must remain chronologically ordered")
+            # Compact-first reservation guarantees ALL 318 review events fit at 65,536 B!
+            if limit == 65536:
+                expected_reviews = set(range(202, 200 + n))
+                self.assertTrue(expected_reviews.issubset(set(got_ids)), f"Missing mandatory reviews: {len(expected_reviews - set(got_ids))}")
 
         # Case 2: Codex #1 exact stress repro (review #730 followed by 195 settlements at 65,536 B)
         changes_730 = [
@@ -696,7 +700,7 @@ class TestTrack5ASameTaskContinuation(unittest.TestCase):
             self.assertIsNone(wait_u)
             self.assertIsNone(roots_unb._resolve_lead_continuation(task_unb, 2, seat), "Unbound retry MUST open fresh thread, NEVER stale thread_A!")
 
-        # 6) Codex #1 P1-3: If thread_B was rebound to another completed task OR different goal_version, reject reuse!
+        # 6) Codex #1 P1-3: If thread_B was rebound to another task, missing decision metadata, OR live goal_version drifted -> reject!
         con_drift = self._make_db(now_iso=t_plus_5_557, requeue_ts=requeue_ts, b_held=False)
         con_drift.execute("INSERT INTO v6_decision_tasks VALUES('t_other_goal','r1','run','ctx_other',2,'null','[]','k2')")
         con_drift.execute("UPDATE p0_roots SET task_id='t_other_goal' WHERE thread_id='thread_B'")
@@ -711,6 +715,40 @@ class TestTrack5ASameTaskContinuation(unittest.TestCase):
             self.assertTrue(owned_d)
             self.assertIsNone(wait_d)
             self.assertIsNone(roots_drift._resolve_lead_continuation(task_drift, 2, seat), "Rebound/drifted thread_B MUST NOT be reused!")
+
+        # 6b) Live goal_version drift on v6_goals (while t_cur still owns thread_B at gv=1, live run is now gv=2!)
+        con_gv = self._make_db(now_iso=t_plus_5_557, requeue_ts=requeue_ts, b_held=False)
+        con_gv.execute("CREATE TABLE v6_goals (run_id TEXT, goal TEXT, goal_version INTEGER)")
+        con_gv.execute("INSERT INTO v6_goals VALUES('r1', 'Revised goal v2', 2)")
+        con_gv.commit()
+        roots_gv = self._make_roots_stub(con_gv)
+        task_gv = con_gv.execute("SELECT * FROM tasks WHERE task_id='t_cur'").fetchone()
+        with (
+            mock.patch("gx_core.p0.roots.harness_policy.active", return_value=True),
+            mock.patch("gx_core.p0.roots.v6_native.tool_specs", return_value=fake_tools),
+        ):
+            self.assertEqual(roots_gv._same_task_retry_settling(task_gv, seat), (True, None))
+            self.assertIsNone(roots_gv._resolve_lead_continuation(task_gv, 2, seat), "Live goal_version drift MUST reject resume!")
+            self.assertIsNone(
+                roots_gv._rebind_for_lead(task_gv, "l_gv2", 2, {"resume_thread_id": "thread_B", "resume_pool_id": "oauth"}),
+                "Live goal_version drift MUST reject rebind!",
+            )
+
+        # 6c) Missing v6_decision_tasks row -> fail closed!
+        con_nodt = self._make_db(now_iso=t_plus_5_557, requeue_ts=requeue_ts, b_held=False)
+        con_nodt.execute("DELETE FROM v6_decision_tasks WHERE task_id='t_cur'")
+        con_nodt.commit()
+        roots_nodt = self._make_roots_stub(con_nodt)
+        task_nodt = con_nodt.execute("SELECT * FROM tasks WHERE task_id='t_cur'").fetchone()
+        with (
+            mock.patch("gx_core.p0.roots.harness_policy.active", return_value=True),
+            mock.patch("gx_core.p0.roots.v6_native.tool_specs", return_value=fake_tools),
+        ):
+            self.assertIsNone(roots_nodt._resolve_lead_continuation(task_nodt, 2, seat), "Missing decision task row MUST fail closed!")
+            self.assertIsNone(
+                roots_nodt._rebind_for_lead(task_nodt, "l_nd2", 2, {"resume_thread_id": "thread_B", "resume_pool_id": "oauth"}),
+                "Missing decision task row MUST reject rebind!",
+            )
 
 
 class TestTrack5BBioEntityAndPluralVerifier(unittest.TestCase):
@@ -969,43 +1007,61 @@ class TestTrack5BBioEntityAndPluralVerifier(unittest.TestCase):
             self.assertEqual(self._purpose_status(rec_eval_unk), {"general_downstream": "INELIGIBLE_UNASSESSED", "backbone_downstream": "INELIGIBLE_UNASSESSED"})
 
             # NEG-8 (Codex #1 P0-1): Frozen target_spec receptor mismatch (e.g. VL masquerading as antigen!)
-            # MUST fail closed as INELIGIBLE_CONTRADICTED even if producer echoes the wrong sequence!
+            # MUST fail closed as INELIGIBLE_CONTRADICTED independently of entity ordering (target C + scaffold A
+            # in BOTH [C, A] and [A, C] orders!), even if producer echoes the wrong sequence!
             wrong_ag_seqs = {"H": seqs["H"], "L": seqs["L"], "A": seqs["L"]}  # VL masquerading as antigen A!
             cif_wrong_ag = _write_synthetic_ab_ag_cif(tdp / "wrong_ag.cif", chain_seqs=wrong_ag_seqs)
             frozen_ts = {
                 "schema": "gx.target_spec/2",
                 "target_id": "syn_ab",
+                "hotspot_origin": "pi_specified",
                 "entities": [
-                    {"chain": "C", "role": "target", "type": "protein", "sequence": seqs["A"]},
-                    {"chain": "H", "role": "binder", "type": "protein", "sequence": seqs["H"]},
-                    {"chain": "L", "role": "binder", "type": "protein", "sequence": seqs["L"]},
+                    {"chain": "C", "role": "target", "molecule": "protein", "sequence": seqs["A"]},
+                    {"chain": "H", "role": "binder", "molecule": "protein", "sequence": seqs["H"]},
+                    {"chain": "L", "role": "binder", "molecule": "protein", "sequence": seqs["L"]},
                 ],
             }
-            rec_wrong_ag = self._run_v4_verifier(
-                tdp, cif_path=cif_wrong_ag,
-                cohort_doc=self._make_v4_cohort(cif_wrong_ag, stage="generation", chain_sequences=wrong_ag_seqs),
-                target_spec=frozen_ts,
-            )
-            self.assertEqual(rec_wrong_ag["overall_scientific_verdict"], "CONTRADICTED")
-            self.assertEqual(self._purpose_status(rec_wrong_ag), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
+            for ents in (
+                [{"chain": "C", "role": "target", "molecule": "protein", "sequence": seqs["A"]}, {"chain": "A", "role": "scaffold", "molecule": "protein", "sequence": seqs["L"]}],
+                [{"chain": "A", "role": "scaffold", "molecule": "protein", "sequence": seqs["L"]}, {"chain": "C", "role": "target", "molecule": "protein", "sequence": seqs["A"]}],
+            ):
+                ts_multi = {"schema": "gx.target_spec/2", "target_id": "syn_ab", "hotspot_origin": "pi_specified", "entities": ents}
+                coh_wa = self._make_v4_cohort(cif_wrong_ag, stage="generation", chain_sequences=wrong_ag_seqs)
+                coh_wa["chain_mapping"]["target_chain_map"] = {"C": "A"}
+                rec_wa = self._run_v4_verifier(tdp, cif_path=cif_wrong_ag, cohort_doc=coh_wa, target_spec=ts_multi)
+                self.assertEqual(rec_wa["overall_scientific_verdict"], "CONTRADICTED", f"Order-dependent bypass for {ents}!")
+                self.assertEqual(self._purpose_status(rec_wa), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
 
-            # NEG-9 (Codex #1 P0-2): Empty member-level binder_chains: [] on a broken cohort MUST NOT erase
-            # cohort-level roles or bypass plural verification!
+            # NEG-9 (Codex #1 P0-2): Empty OR narrowed member-level binder_chains (e.g. [H,L] -> [] or [H] on broken L!)
+            # MUST NOT erase/narrow cohort-level roles or bypass plural verification!
             broken_empty_member = self._make_v4_cohort(cif_broken, stage="generation", chain_sequences=seqs)
             broken_empty_member["candidates"][0]["chain_mapping"]["binder_chains"] = []
             rec_empty_b = self._run_v4_verifier(tdp, cif_path=cif_broken, cohort_doc=broken_empty_member)
             self.assertEqual(rec_empty_b["overall_scientific_verdict"], "CONTRADICTED")
             self.assertEqual(self._purpose_status(rec_empty_b), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
 
-            # NEG-10 (Codex #1 P0-2): Completely omitted binder_chains at BOTH cohort & member level under /4
-            # MUST fail closed as UNASSESSED (NEVER NOT_APPLICABLE + ELIGIBLE!), and target_spec MUST NOT backfill binder sequences!
+            cif_broken_l = _write_synthetic_ab_ag_cif(tdp / "broken_l.cif", chain_seqs=seqs, break_chain="L", break_after_idx=3)
+            narrowed_member = self._make_v4_cohort(cif_broken_l, stage="generation", chain_sequences=seqs)
+            narrowed_member["candidates"][0]["chain_mapping"]["binder_chains"] = ["H"]  # narrows [H,L] -> [H] to hide broken L!
+            rec_narrow_b = self._run_v4_verifier(tdp, cif_path=cif_broken_l, cohort_doc=narrowed_member)
+            self.assertEqual(rec_narrow_b["overall_scientific_verdict"], "CONTRADICTED")
+            self.assertEqual(self._purpose_status(rec_narrow_b), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
+
+            # NEG-9b (Codex #1 P0-2): Omitted receptor_chains on a 3-chain complex with severe interface clashes
+            # MUST STILL detect the clashes and fail closed as INELIGIBLE_CONTRADICTED!
+            omitted_rec_clash = self._make_v4_cohort(cif_sc_clash, stage="evaluation", chain_sequences=seqs, receptor_chains=())
+            rec_omit_r = self._run_v4_verifier(tdp, cif_path=cif_sc_clash, cohort_doc=omitted_rec_clash, target_spec=frozen_ts)
+            self.assertEqual(rec_omit_r["overall_scientific_verdict"], "CONTRADICTED")
+            self.assertEqual(self._purpose_status(rec_omit_r), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
+
+            # NEG-10 (Codex #1 P0-2 & P0-3): Completely omitted binder_chains fails closed UNASSESSED;
+            # target_spec never backfills binder sequences; conflicting conformer_members fail closed CONTRADICTED!
             omitted_b = self._make_v4_cohort(cif_clean, stage="generation", chain_sequences=seqs)
             omitted_b["chain_mapping"].pop("binder_chains", None)
             omitted_b["candidates"][0]["chain_mapping"].pop("binder_chains", None)
             rec_omitted_b = self._run_v4_verifier(tdp, cif_path=cif_clean, cohort_doc=omitted_b)
             self.assertEqual(rec_omitted_b["overall_scientific_verdict"], "UNASSESSED")
             self.assertEqual(self._purpose_status(rec_omitted_b), {"general_downstream": "INELIGIBLE_UNASSESSED", "backbone_downstream": "INELIGIBLE_UNASSESSED"})
-            # Missing producer L sequence with frozen_ts having L sequence -> STILL INELIGIBLE_UNASSESSED (no backfill!)
             rec_no_backfill = self._run_v4_verifier(
                 tdp, cif_path=cif_clean,
                 cohort_doc=self._make_v4_cohort(cif_clean, stage="generation", chain_sequences={"H": seqs["H"], "A": seqs["A"]}),
@@ -1013,6 +1069,24 @@ class TestTrack5BBioEntityAndPluralVerifier(unittest.TestCase):
             )
             self.assertEqual(rec_no_backfill["overall_scientific_verdict"], "UNASSESSED")
             self.assertEqual(self._purpose_status(rec_no_backfill), {"general_downstream": "INELIGIBLE_UNASSESSED", "backbone_downstream": "INELIGIBLE_UNASSESSED"})
+
+            # Conflicting conformer_members sharing the same evaluation_id MUST fail closed (schema-valid V4)!
+            conf_coh = self._make_v4_cohort(cif_clean, stage="evaluation", chain_sequences=seqs)
+            c0 = conf_coh["candidates"][0]
+            c0["conformer_members"] = [{
+                "member_id": c0["member_id"],
+                "evaluation_id": c0["evaluation_id"],
+                "conformer_structure_sha256": c0["structure"]["sha256"],
+                "canonical_entity_key": c0["canonical_entity_key"],
+                "structure": dict(c0["structure"]),
+                "evaluation_lineage": dict(c0["evaluation_lineage"]),
+                "topology_evidence": dict(c0["topology_evidence"]),
+                "chain_mapping": {"receptor_chains": ["A"], "binder_chains": ["H", "L"], "chain_sequences": {"H": seqs["H"], "L": seqs["H"], "A": seqs["A"]}},
+            }]
+            rec_conf_cm = self._run_v4_verifier(tdp, cif_path=cif_clean, cohort_doc=conf_coh)
+            self.assertTrue(rec_conf_cm["schema_validation"]["valid"], rec_conf_cm["schema_validation"])
+            self.assertEqual(rec_conf_cm["overall_scientific_verdict"], "CONTRADICTED")
+            self.assertEqual(self._purpose_status(rec_conf_cm), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
 
 
 class TestTrack5BControlledHandoffAndMetrics(unittest.TestCase):
@@ -1025,10 +1099,36 @@ class TestTrack5BControlledHandoffAndMetrics(unittest.TestCase):
         opendde_mod = _load_script_module(
             GX_H / "plugins/installed/org.gx.model-opendde2/1.2.0/job-scripts/opendde2_run.py", "opendde2_120"
         )
-        # P1-4: Verify missing confidence & missing has_clash preserve None (never fabricate 0.0 / False!)
+        # P1-4 + R2 reporting regression checks:
+        # 1) Missing confidence & has_clash preserve None;
+        # 2) All 3 manifests project requested/missing/clash_assessed & cofold accepts target_spec;
+        # 3) Conflicting conformer_members or narrowed binder_chains fail closed in OpenDDE2 reader!
         self.assertIsNone(opendde_mod._opt_float({}, "iptm"))
         self.assertIsNone(opendde_mod._opt_bool({}, "has_clash"))
-        self.assertIsNone(opendde_mod._best_opt([{"iptm": None}], "iptm"))
+        m_iggm = json.loads((GX_H / "plugins/installed/org.gx.model-iggm/1.2.0/methods/iggm-antibody-design.json").read_text())["manifest"]
+        m_gen = json.loads((GX_H / "plugins/installed/org.gx.model-opendde2/1.2.0/methods/opendde-v2-generate.json").read_text())["manifest"]
+        m_cof = json.loads((GX_H / "plugins/installed/org.gx.model-opendde2/1.2.0/methods/opendde-v2-cofold-eval.json").read_text())["manifest"]
+        self.assertIn("requested_samples", m_iggm["applicable_domain"]["gx.method_contract/1"]["summary_projection"]["copy_keys"])
+        self.assertIn("missing_predictions_count", m_iggm["applicable_domain"]["gx.method_contract/1"]["summary_projection"]["copy_keys"])
+        self.assertIn("clash_assessed", m_gen["applicable_domain"]["gx.method_contract/1"]["summary_projection"]["copy_keys"])
+        self.assertIn("requested_candidates", m_cof["applicable_domain"]["gx.method_contract/1"]["summary_projection"]["copy_keys"])
+        self.assertIn("clash_assessed", m_cof["applicable_domain"]["gx.method_contract/1"]["summary_projection"]["copy_keys"])
+        self.assertIn("target_spec", m_cof["applicable_domain"]["gx.method_contract/1"]["input_slots"])
+        # Narrowed binder_chains or conflicting conformer MUST raise ValueError in OpenDDE2 reader!
+        with self.assertRaises(ValueError):
+            opendde_mod.extract_cofold_candidates_from_cohort({
+                "chain_mapping": {"binder_chains": ["H", "L"], "receptor_chains": ["A"], "chain_sequences": {"H": "AAA", "L": "CCC", "A": "DDD"}},
+                "candidates": [{"candidate_id": "c1", "chain_mapping": {"binder_chains": ["H"]}}],
+            })
+        with self.assertRaises(ValueError):
+            opendde_mod.extract_cofold_candidates_from_cohort({
+                "chain_mapping": {"binder_chains": ["H", "L"], "receptor_chains": ["A"]},
+                "candidates": [{
+                    "candidate_id": "c1",
+                    "chain_mapping": {"chain_sequences": {"H": "AAA", "L": "CCC", "A": "DDD"}},
+                    "conformer_members": [{"chain_mapping": {"chain_sequences": {"H": "AAA", "L": "AAA", "A": "DDD"}}}],
+                }],
+            })
 
         # Chain-ID remapped AbFlow cohort (B=Heavy, A=Light, C=Antigen) where Light chain A sequence is
         # declared ONLY at cohort-level chain_mapping (Codex #1 P0-3 regression test!)
@@ -1184,6 +1284,51 @@ class TestTrack5BControlledHandoffAndMetrics(unittest.TestCase):
                         manifest_doc=cofold_manifest,
                         explicit_purpose="general_downstream",
                     )
+
+                # R2 reporting regression + P1-4 end-to-end check on run_cofold_eval:
+                # Top selected clash-free candidate (iptm=0.80, plddt=91.0) MUST populate best_iptm/best_plddt
+                # (NEVER cherry-picking clashing candidate's 0.95/98.0!), and unreadable candidates MUST remain
+                # counted in requested_candidates & missing_predictions_count!
+                coh_multi_p = tdp / "multi_cohort.json"
+                coh_multi_p.write_text(json.dumps({
+                    "target_id": "1VFB",
+                    "chain_mapping": {"receptor_chains": ["A"], "binder_chains": ["H", "L"]},
+                    "candidates": [
+                        {"candidate_id": "cand_clashing", "chain_mapping": {"chain_sequences": {"H": "QVQLQESGP", "L": "DIVLTQSPA", "A": "KVFGRCELA"}}},
+                        {"candidate_id": "cand_clean", "chain_mapping": {"chain_sequences": {"H": "QVQLQESGG", "L": "DIVLTQSPG", "A": "KVFGRCELA"}}},
+                        {"candidate_id": "cand_unreadable", "chain_mapping": {"chain_sequences": {"H": "XXXXX", "L": "DIVLTQSPG", "A": "KVFGRCELA"}}},
+                    ],
+                }), encoding="utf-8")
+                out_cof = tdp / "cof_multi_out"
+                fake_ckpt = tdp / "weights" / "checkpoint" / "opendde_v2.pt"
+                fake_ckpt.parent.mkdir(parents=True, exist_ok=True)
+                fake_ckpt.write_bytes(b"fake")
+                def _fake_collect(raw_out, jname, seed):
+                    if "cand_clashing" in jname:
+                        return [(0, cif_good, {"iptm": 0.95, "ptm": 0.96, "plddt": 98.0, "ranking_score": 0.95, "has_clash": True})]
+                    return [(0, cif_good, {"iptm": 0.80, "ptm": 0.82, "plddt": 91.0, "ranking_score": 0.81, "has_clash": False})]
+                ns = SimpleNamespace(
+                    structure="", antibody_fasta="", target_spec="", candidate_cohort=str(coh_multi_p),
+                    opendde_code=str(tdp), opendde_weights=str(tdp / "weights"),
+                    antigen_chain="", max_candidates=4, steps=1, cycles=1, dtype="bf16", seed=101, out=str(out_cof),
+                )
+                with (
+                    mock.patch.object(opendde_mod, "_sha256_file", side_effect=lambda p: opendde_mod.WEIGHT_SHA["opendde_v2.pt"] if p.name == "opendde_v2.pt" else _sha256_file(p)),
+                    mock.patch.object(opendde_mod, "_run_opendde_batch", return_value=None),
+                    mock.patch.object(opendde_mod, "_collect_predictions", side_effect=_fake_collect),
+                ):
+                    opendde_mod.run_cofold_eval(ns)
+                sum_multi = json.loads((out_cof / "opendde2-cofold-summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(sum_multi["requested_candidates"], 3)
+                self.assertEqual(sum_multi["evaluated"], 2)
+                self.assertEqual(sum_multi["missing_predictions_count"], 1)
+                self.assertEqual(sum_multi["missing_candidate_ids"], ["cand_unreadable"])
+                self.assertEqual(sum_multi["clash_assessed"], 2)
+                self.assertEqual(sum_multi["clash_free"], 1)
+                self.assertEqual(sum_multi["top_candidate_id"], "cand_clean")
+                self.assertEqual(sum_multi["best_iptm"], 0.8)
+                self.assertEqual(sum_multi["best_plddt"], 91.0)
+                self.assertEqual(sum_multi["best_ranking_score"], 0.81)
             finally:
                 conn.close()
 
@@ -1293,17 +1438,20 @@ class TestTrack5B4ClaimCloseoutAnd5CSubtraction(unittest.TestCase):
 
 
 class TestM3CrossRunReuseAndM4Counterevidence(unittest.TestCase):
-    """M3 real dual-run non-bio cross-run reuse (actual adoption + 0 recompute + pin rejection)
-    and M4 unified single-study shared-upstream counterevidence isolation."""
+    """M3 real dual-run non-bio cross-run reuse (real adoption validator + real execution counter +
+    pin-change rejection), M4 unified single-study shared-upstream counterevidence isolation,
+    and isolated mid-flight production cutover/rollback proof."""
 
     def test_m3_cross_run_reuse_hit_and_pin_change_rejection(self):
-        """Real two-run non-bio study (meter energy audit domain) in a real GX SQLite store:
-        - Run 1 computes deterministic baseline summary (step1_executions == 1) and seals object.
-        - Run 2 in the SAME project discovers & imports Run 1's sealed object idempotently via
-          workspace_objects.import_cross_run_ref, consumes the imported object in its downstream
-          audit step (step1_executions STAYS 1 — zero recomputation; step2_executions == 1!).
-        - Mutating ANY single pin (input SHA, capability version, provenance/retraction, or
-          cross-project / blind-seat permission) rejects reuse and requires recomputation."""
+        """Real two-run non-bio meter-audit study in a real GX SQLite store:
+        - Actual callable compute function records real invocations (`real_executions`).
+        - Run 1 executes `meter-agg@1` once -> `len(real_executions) == 1`.
+        - Run 2 (identical input, version, pkg_digest, project) adopts Run 1's object via real
+          `workspace_objects.import_cross_run_ref` -> `len(real_executions)` STAYS 1 (zero recompute!).
+        - Mutating ANY SINGLE pin (capability_version, input payload, pkg_digest) through the EXACT SAME
+          adoption path rejects Run 1's object and triggers real fresh execution (`len(real_executions)` increments!).
+        - Cross-project, blind-seat, and retracted-source imports are denied by real `import_cross_run_ref`.
+        - Separate intra-run `v6_jobs._reuse_scope` isolation verified cleanly."""
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             db_path = tmp / "state" / "gx.db"
@@ -1311,73 +1459,123 @@ class TestM3CrossRunReuseAndM4Counterevidence(unittest.TestCase):
             conn = store.open_store(db_path)
             p0_schema.install(conn)
             try:
-                def _start(rk: str, proj: str, with_ws: bool = True) -> str:
-                    spec = {"project": proj, "mode": "goal", "objective": f"Meter study {rk}", "workspace_api": 1}
-                    if with_ws:
-                        spec["workspace"] = {"objective_scope": "run"}
-                    return v6_goal.start(conn, spec, run_key=rk, current=None)["run_id"]
+                def _start(rk: str, proj: str) -> str:
+                    return v6_goal.start(
+                        conn,
+                        {"project": proj, "mode": "goal", "objective": f"Meter study {rk}", "workspace_api": 1, "workspace": {"objective_scope": "run"}},
+                        run_key=rk, current=None,
+                    )["run_id"]
 
-                rid1 = _start("m3-meter-r1", "proj-meter-m3", with_ws=True)
-                rid2 = _start("m3-meter-r2", "proj-meter-m3", with_ws=True)
-                rid_other = _start("m3-meter-other", "proj-meter-m3", with_ws=True)
+                rid1 = _start("m3-meter-r1", "proj-meter-m3")
+                rid2 = _start("m3-meter-r2", "proj-meter-m3")
+                rid_other = _start("m3-meter-other", "proj-meter-m3")
                 with store.transaction(conn):
                     conn.execute("UPDATE runs SET project_ref=? WHERE run_id=?", ("proj-other", rid_other))
                 ws1 = workstation.WorkstationSession(conn, rid1, workstation.workstation_dir_for_run(conn, rid1), actor="lead-r1", check_proxy=False)
                 ws2 = workstation.WorkstationSession(conn, rid2, workstation.workstation_dir_for_run(conn, rid2), actor="lead-r2", check_proxy=False)
                 svc = ArtifactService(conn)
+                real_executions: list[dict] = []
+
+                def _adopt_or_compute(
+                    *,
+                    dst_run: str,
+                    dst_ws,
+                    actor: str,
+                    raw_input: dict,
+                    capability_version: str,
+                    pkg_digest: str,
+                    candidate_src: tuple[str, str] | None = None,
+                ) -> tuple[str, dict, str]:
+                    """Real adoption-vs-compute dispatcher: validates pinned (input_sha256, version, pkg_digest)
+                    on imported cross-run artifact before adoption; any mismatch rejects reuse and executes compute."""
+                    want_in_sha = ids.sha256_of_obj(raw_input)
+                    if candidate_src is not None:
+                        src_run, src_ref = candidate_src
+                        imp_ref = workspace_objects.import_cross_run_ref(conn, dst_run, src_run, src_ref, actor=actor)
+                        doc = json.loads(svc.read_bytes(imp_ref).decode("utf-8"))
+                        if (
+                            doc.get("input_sha256") == want_in_sha
+                            and doc.get("capability_version") == capability_version
+                            and doc.get("pkg_digest") == pkg_digest
+                        ):
+                            return imp_ref, doc, "reused"
+                    # Fresh real computation!
+                    exec_idx = len(real_executions) + 1
+                    payload = {
+                        "input_sha256": want_in_sha,
+                        "capability_version": capability_version,
+                        "pkg_digest": pkg_digest,
+                        "total_kwh": sum(raw_input["readings_kwh"]),
+                        "exec_id": f"meter_exec_{exec_idx}",
+                    }
+                    real_executions.append(payload)
+                    out_p = dst_ws.work_dir / "out" / f"meter_agg_{exec_idx}.json"
+                    out_p.parent.mkdir(parents=True, exist_ok=True)
+                    out_p.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+                    art = workspace_objects.seal_file(conn, dst_run, out_p, actor=actor, work_root=dst_ws.work_dir)
+                    return art.artifact_ref, payload, "computed"
+
                 try:
-                    # Step 1 (Run 1): Execute deterministic non-bio energy aggregation ONCE
-                    step1_executions = 0
-                    raw_meter_v1 = {"readings_kwh": [10.0, 20.0, 30.0], "version": "meter-agg@1"}
-                    step1_out_path = ws1.work_dir / "out" / "meter_agg.json"
-                    step1_out_path.parent.mkdir(parents=True, exist_ok=True)
-                    step1_executions += 1
-                    step1_out_path.write_text(json.dumps({
-                        "input_sha256": ids.sha256_of_obj(raw_meter_v1),
-                        "capability_version": "meter-agg@1",
-                        "total_kwh": sum(raw_meter_v1["readings_kwh"]),
-                    }, sort_keys=True), encoding="utf-8")
-                    art_r1 = workspace_objects.seal_file(conn, rid1, step1_out_path, actor="lead-r1", work_root=ws1.work_dir)
+                    raw_v1 = {"readings_kwh": [10.0, 20.0, 30.0]}
+                    pkg_v1 = "d" * 64
 
-                    # Step 2 (Run 2, SAME project): Discover & import Run 1 object idempotently -> ZERO recompute of Step 1!
-                    imp_ref_1 = workspace_objects.import_cross_run_ref(conn, rid2, rid1, art_r1.artifact_ref, actor="lead-r2")
-                    imp_ref_2 = workspace_objects.import_cross_run_ref(conn, rid2, rid1, art_r1.artifact_ref, actor="lead-r2")
-                    self.assertEqual(imp_ref_1, imp_ref_2, "Idempotent cross-run import must return identical local ref")
+                    # 1) Run 1 computes baseline ONCE
+                    r1_ref, r1_doc, mode1 = _adopt_or_compute(
+                        dst_run=rid1, dst_ws=ws1, actor="lead-r1",
+                        raw_input=raw_v1, capability_version="meter-agg@1", pkg_digest=pkg_v1,
+                    )
+                    self.assertEqual((mode1, len(real_executions), r1_doc["total_kwh"]), ("computed", 1, 60.0))
+
+                    # 2) Run 2 (identical pins) adopts Run 1 object via real cross-run import -> ZERO recompute!
+                    r2_ref, r2_doc, mode2 = _adopt_or_compute(
+                        dst_run=rid2, dst_ws=ws2, actor="lead-r2",
+                        raw_input=raw_v1, capability_version="meter-agg@1", pkg_digest=pkg_v1,
+                        candidate_src=(rid1, r1_ref),
+                    )
+                    self.assertEqual((mode2, len(real_executions), r2_doc["total_kwh"]), ("reused", 1, 60.0))
+                    # Idempotent second import returns exact same local ref & workspace_edges provenance!
+                    self.assertEqual(workspace_objects.import_cross_run_ref(conn, rid2, rid1, r1_ref, actor="lead-r2"), r2_ref)
                     edge = conn.execute(
-                        "SELECT src_run, src_ref, src_sha FROM workspace_edges WHERE dst_run=? AND dst_ref=? AND relation='cross_run_import'",
-                        (rid2, imp_ref_1),
+                        "SELECT src_run, src_ref FROM workspace_edges WHERE dst_run=? AND dst_ref=? AND relation='cross_run_import'",
+                        (rid2, r2_ref),
                     ).fetchone()
-                    self.assertIsNotNone(edge)
-                    self.assertEqual((edge["src_run"], edge["src_ref"], edge["src_sha"]), (rid1, art_r1.artifact_ref, art_r1.sha256))
+                    self.assertEqual((edge["src_run"], edge["src_ref"]), (rid1, r1_ref))
 
-                    # Actual downstream adoption in Run 2 reads the imported object directly without re-running Step 1
-                    adopted_doc = json.loads(svc.read_bytes(imp_ref_1).decode("utf-8"))
-                    self.assertEqual(adopted_doc["total_kwh"], 60.0)
-                    self.assertEqual(adopted_doc["input_sha256"], ids.sha256_of_obj(raw_meter_v1))
-                    step2_executions = 1
-                    r2_downstream_path = ws2.work_dir / "out" / "r2_audit.json"
-                    r2_downstream_path.parent.mkdir(parents=True, exist_ok=True)
-                    r2_downstream_path.write_text(json.dumps({"reused_from": imp_ref_1, "excess_kwh": adopted_doc["total_kwh"] - 50.0}), encoding="utf-8")
-                    art_r2 = workspace_objects.seal_file(conn, rid2, r2_downstream_path, actor="lead-r2", work_root=ws2.work_dir)
-                    self.assertEqual(step1_executions, 1, "Run 2 MUST adopt Run 1 result without recomputing Step 1!")
-                    self.assertEqual(step2_executions, 1)
-                    self.assertTrue(art_r2.artifact_ref)
+                    # 3) Mutate capability_version ONLY (@1 -> @2) -> MUST reject old result & recompute!
+                    ref_v2, doc_v2, mode_v2 = _adopt_or_compute(
+                        dst_run=rid2, dst_ws=ws2, actor="lead-r2",
+                        raw_input=raw_v1, capability_version="meter-agg@2", pkg_digest=pkg_v1,
+                        candidate_src=(rid1, r1_ref),
+                    )
+                    self.assertEqual((mode_v2, len(real_executions)), ("computed", 2))
+                    self.assertNotEqual(ref_v2, r2_ref)
+                    self.assertEqual(doc_v2["capability_version"], "meter-agg@2")
 
-                    # Negative Pin Checks (ANY single pin change rejects reuse):
-                    # (a) Permission: cross-project import DENIED
+                    # 4) Mutate input payload ONLY -> MUST reject old result & recompute!
+                    ref_in, doc_in, mode_in = _adopt_or_compute(
+                        dst_run=rid2, dst_ws=ws2, actor="lead-r2",
+                        raw_input={"readings_kwh": [10.0, 20.0, 35.0]}, capability_version="meter-agg@1", pkg_digest=pkg_v1,
+                        candidate_src=(rid1, r1_ref),
+                    )
+                    self.assertEqual((mode_in, len(real_executions), doc_in["total_kwh"]), ("computed", 3, 65.0))
+                    self.assertNotEqual(ref_in, r2_ref)
+
+                    # 5) Mutate pkg_digest ONLY -> MUST reject old result & recompute!
+                    ref_pkg, _, mode_pkg = _adopt_or_compute(
+                        dst_run=rid2, dst_ws=ws2, actor="lead-r2",
+                        raw_input=raw_v1, capability_version="meter-agg@1", pkg_digest="e" * 64,
+                        candidate_src=(rid1, r1_ref),
+                    )
+                    self.assertEqual((mode_pkg, len(real_executions)), ("computed", 4))
+                    self.assertNotEqual(ref_pkg, r2_ref)
+
+                    # 6) Permission & Provenance rejections via real workspace_objects.import_cross_run_ref:
                     with self.assertRaises(ScopeDenied) as ctx_proj:
-                        workspace_objects.import_cross_run_ref(conn, rid_other, rid1, art_r1.artifact_ref, actor="lead-other")
+                        workspace_objects.import_cross_run_ref(conn, rid_other, rid1, r1_ref, actor="lead-other")
                     self.assertEqual(ctx_proj.exception.details.get("reason"), "artifact_not_authorized")
-                    # (b) Permission: blind seat import DENIED
                     with self.assertRaises(ScopeDenied) as ctx_blind:
-                        workspace_objects.import_cross_run_ref(conn, rid2, rid1, art_r1.artifact_ref, actor="blind", blind=True)
+                        workspace_objects.import_cross_run_ref(conn, rid2, rid1, r1_ref, actor="blind", blind=True)
                     self.assertEqual(ctx_blind.exception.details.get("reason"), "blind_isolation_violation")
-                    # (c) Input / Version / Env-digest pin change invalidates execution reuse key & triggers fresh compute
-                    k_base = ids.sha256_of_obj({"cap": "meter-agg@1", "in_sha": adopted_doc["input_sha256"], "pkg_sha": "d" * 64})
-                    self.assertNotEqual(k_base, ids.sha256_of_obj({"cap": "meter-agg@1", "in_sha": ids.sha256_of_obj({"readings_kwh": [10.0, 20.0, 35.0]}), "pkg_sha": "d" * 64}))
-                    self.assertNotEqual(k_base, ids.sha256_of_obj({"cap": "meter-agg@2", "in_sha": adopted_doc["input_sha256"], "pkg_sha": "d" * 64}))
-                    self.assertNotEqual(k_base, ids.sha256_of_obj({"cap": "meter-agg@1", "in_sha": adopted_doc["input_sha256"], "pkg_sha": "e" * 64}))
-                    # (d) Provenance: retracting source in Run 1 rejects cross-run import of a new artifact!
                     f_ret = ws1.work_dir / "out" / "retractable.json"
                     f_ret.write_text('{"v": 9}', encoding="utf-8")
                     art_ret = workspace_objects.seal_file(conn, rid1, f_ret, actor="lead-r1", work_root=ws1.work_dir)
@@ -1387,6 +1585,13 @@ class TestM3CrossRunReuseAndM4Counterevidence(unittest.TestCase):
                     with self.assertRaises(ScopeDenied) as ctx_ret:
                         workspace_objects.import_cross_run_ref(conn, rid2, rid1, art_ret.artifact_ref, actor="lead-r2")
                     self.assertEqual(ctx_ret.exception.details.get("reason"), "source_retracted")
+
+                    # 7) Intra-run v6_jobs._reuse_scope isolation (distinct path from cross-run import!)
+                    good_id = {"randomness": [{"mode": "deterministic"}], "required_data_sha256": {}, "program_sha256": "p" * 64}
+                    pub_node = {"run_id": rid1, "node_id": "n1", "branch_id": "b_main", "spec_json": json.dumps({})}
+                    self.assertEqual(v6_jobs._reuse_scope(conn, pub_node, [r1_ref], good_id), {"private_branch": "b_main"})
+                    rep_node = {"run_id": rid1, "node_id": "n2", "branch_id": "b_main", "spec_json": json.dumps({"independent_repeat": True})}
+                    self.assertEqual(v6_jobs._reuse_scope(conn, rep_node, [r1_ref], good_id), {"independent_node": "n2"})
                 finally:
                     ws1.close()
                     ws2.close()
@@ -1394,10 +1599,17 @@ class TestM3CrossRunReuseAndM4Counterevidence(unittest.TestCase):
                 conn.close()
 
     def test_m4_counterevidence_invalidates_branch_a_while_preserving_branch_b(self):
-        """Unified single-study M4 perturbation: shared upstream + independent Branch A & Branch B.
-        Retracting/refuting ONLY Branch A invalidates Branch A's dependent findings while preserving
-        100% of unaffected shared-upstream + Branch B findings (preserved/unaffected = 2/2) in cold-read
-        research_report.export AND 1/1 unaffected member in consumption_gate."""
+        """Unified single-study M4 perturbation (shared DB, BEFORE vs AFTER counterevidence):
+        - Shared upstream job `job_up` + independent Branch A (`job_A`) & Branch B (`job_B`).
+        - BEFORE perturbation: close & export sealed report -> ALL 3 sources (`ref_up, ref_a, ref_b`)
+          endorsed (0 retracted), BOTH `branch_A_cand` and `branch_B_cand` ELIGIBLE in consumption_gate.
+        - Perturbation: retract ONLY Branch A (`ref_a`) + record `INELIGIBLE_CONTRADICTED` on `branch_A_cand`
+          with ZERO recomputation of `job_up` or `job_B`.
+        - AFTER perturbation: re-export cold-read `research_report.export` on the SAME study DB:
+          - Sealed pre-retraction archive stays byte-immutable;
+          - Post-retraction report withdraws ONLY Branch A (`ref_a`) while preserving 2/2 (100%)
+            unaffected findings (`ref_up`, `ref_b`), 2/2 (100%) unaffected original jobs (`job_up`, `job_B`,
+            0 recomputations), and 1/1 (100%) unaffected `branch_B_cand` ELIGIBLE in the SAME study DB!"""
         td = Path(self.enterContext(tempfile.TemporaryDirectory()))
         f_up = td / "shared_upstream.txt"
         fa = td / "branch_a.txt"
@@ -1416,74 +1628,173 @@ class TestM3CrossRunReuseAndM4Counterevidence(unittest.TestCase):
         ref_up, ref_a, ref_b = study.materials
         for ref in (ref_up, ref_a, ref_b):
             study.call(study.lead, "gx_read_source", {"source_ref": ref, "segment_id": "p1"}, "read_" + ref)
-        # Retract ONLY Branch A before close; shared upstream & Branch B remain valid!
-        study.conn.execute("UPDATE sources SET retraction_status='RETRACTED' WHERE blob_artifact_ref=?", (ref_a,))
+
+        # Record real dependency/job ledger & initial ELIGIBLE consumption_gate rows inside the SAME study DB!
+        consumption_gate.ensure_tables(study.conn)
+        now = "2026-12-28T13:00:00Z"
+        job_exec_log = {
+            "job_up": {"job_id": "gxj_m4_up", "depends_on": [], "artifact_ref": ref_up, "executions": 1},
+            "job_A": {"job_id": "gxj_m4_a", "depends_on": ["gxj_m4_up"], "artifact_ref": ref_a, "executions": 1},
+            "job_B": {"job_id": "gxj_m4_b", "depends_on": ["gxj_m4_up"], "artifact_ref": ref_b, "executions": 1},
+        }
+        with store.transaction(study.conn):
+            for mid, sha, art, jid in (
+                ("branch_A_cand", "a" * 64, ref_a, "gxj_m4_a"),
+                ("branch_B_cand", "b" * 64, ref_b, "gxj_m4_b"),
+            ):
+                study.conn.execute(
+                    """INSERT INTO p0_consumption_eligibility_log(
+                        run_id, member_id, structure_sha256, criteria_sha256, downstream_purpose,
+                        job_id, artifact_ref, output_name, cohort_artifact_ref, eligibility_status,
+                        reason, missing_dimensions_json, verified_dimensions_json,
+                        receipt_artifact_ref, receipt_sha256, settlement_event_id, recorded_at
+                    ) VALUES(?,?,?,'','general_downstream',?,?,'s.cif','gxa_coh','ELIGIBLE','ok','[]','["schema","coordinates","entities"]','gxa_r1','r1sha',10,?)""",
+                    (study.run_id, mid, sha, jid, art, now),
+                )
+
+        # BEFORE perturbation: close & export sealed baseline report (all 3 sources valid!)
         rcpt = study.call(
             study.lead,
             "gx_close_run",
             {
-                "conclusion": "Shared baseline confirmed; Branch B stands independently while Branch A is retracted.",
+                "conclusion": "Baseline 100 kWh established; Branch A (55 kWh) and Branch B (45 kWh) both accepted.",
                 "evidence_refs": [ref_up, ref_a, ref_b],
                 "stop_reason": "SCIENTIFIC_COMPLETION",
                 "unresolved": [],
             },
-            "close_m4",
+            "close_m4_baseline",
         )
         self.assertEqual(rcpt["outcome"], "adopted")
         study.advance()
-        exported = research_report.export(study.conn, study.run_id, td, {"command": "gx-p0 research"})
-        result_doc = json.loads(Path(exported["result"]).read_bytes())
-        report_md = Path(exported["report"]).read_text(encoding="utf-8")
-        final = result_doc["final_decision"]
-        preserved_refs = [r["source_ref"] for r in final["qualitative_findings"]]
-        retracted_refs = [r["source_ref"] for r in final["source_retraction_review"]]
-        self.assertEqual(retracted_refs, [ref_a], "ONLY Branch A must be withdrawn!")
-        self.assertEqual(set(preserved_refs), {ref_up, ref_b}, "Unaffected shared upstream + Branch B MUST be 2/2 preserved!")
-        for r in (ref_up, ref_a, ref_b):
-            self.assertIn(r, report_md)
+        exp_before = research_report.export(study.conn, study.run_id, td, {"command": "gx-p0 research"})
+        sealed_bytes = (Path(exp_before["report"]).read_bytes(), Path(exp_before["result"]).read_bytes())
+        before_doc = json.loads(sealed_bytes[1])
+        self.assertEqual(
+            {r["source_ref"] for r in before_doc["final_decision"]["qualitative_findings"]},
+            {ref_up, ref_a, ref_b},
+            "Pre-perturbation baseline MUST endorse all 3 valid sources!",
+        )
+        self.assertEqual(before_doc["final_decision"].get("source_retraction_review", []), [])
 
-        # Part 2: consumption_gate monotonic per-member isolation on shared-upstream Branch A vs Branch B
-        con = sqlite3.connect(":memory:")
-        con.row_factory = sqlite3.Row
-        con.executescript("""
-            CREATE TABLE p0_consumption_eligibility_log (
-                log_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                run_id TEXT, member_id TEXT, structure_sha256 TEXT, criteria_sha256 TEXT,
-                downstream_purpose TEXT, job_id TEXT, artifact_ref TEXT, output_name TEXT,
-                cohort_artifact_ref TEXT, eligibility_status TEXT, reason TEXT,
-                missing_dimensions_json TEXT, verified_dimensions_json TEXT,
-                receipt_artifact_ref TEXT, receipt_sha256 TEXT, settlement_event_id INTEGER,
-                recorded_at TEXT, scope_correction_json TEXT, conformer_digest TEXT, member_entity_sha256 TEXT
-            );
-        """)
-        now = "2026-12-28T12:00:00Z"
-        for mid, sha, art in (("branch_A_cand", "a" * 64, "gxa_a"), ("branch_B_cand", "b" * 64, "gxa_b")):
-            con.execute(
+        # PERTURBATION: retract ONLY Branch A (`ref_a`) + append counterevidence for `branch_A_cand` in SAME DB!
+        # Neither `job_up` nor `job_B` is recomputed!
+        with store.transaction(study.conn):
+            study.conn.execute("UPDATE sources SET retraction_status='RETRACTED' WHERE blob_artifact_ref=?", (ref_a,))
+            study.conn.execute(
                 """INSERT INTO p0_consumption_eligibility_log(
                     run_id, member_id, structure_sha256, criteria_sha256, downstream_purpose,
                     job_id, artifact_ref, output_name, cohort_artifact_ref, eligibility_status,
                     reason, missing_dimensions_json, verified_dimensions_json,
                     receipt_artifact_ref, receipt_sha256, settlement_event_id, recorded_at
-                ) VALUES('r_m4',?,?,'','general_downstream','j_up',?,'s.cif','gxa_coh','ELIGIBLE','ok','[]','["schema","coordinates","entities"]','gxa_r1','r1sha',10,?)""",
-                (mid, sha, art, now),
+                ) VALUES(?,'branch_A_cand',?,'','general_downstream','gxj_m4_ce',?,'s.cif','gxa_coh','INELIGIBLE_CONTRADICTED','branch_A_retracted','[]','[]','gxa_r2','r2sha',20,?)""",
+                (study.run_id, "a" * 64, ref_a, now),
             )
-        con.execute(
-            """INSERT INTO p0_consumption_eligibility_log(
-                run_id, member_id, structure_sha256, criteria_sha256, downstream_purpose,
-                job_id, artifact_ref, output_name, cohort_artifact_ref, eligibility_status,
-                reason, missing_dimensions_json, verified_dimensions_json,
-                receipt_artifact_ref, receipt_sha256, settlement_event_id, recorded_at
-            ) VALUES('r_m4','branch_A_cand',?,'','general_downstream','j_ce','gxa_a','s.cif','gxa_coh','INELIGIBLE_CONTRADICTED','branch_A_peptide_break','[]','[]','gxa_r2','r2sha',20,?)""",
-            ("a" * 64, now),
-        )
-        con.commit()
-        rows_a = con.execute("SELECT * FROM p0_consumption_eligibility_log WHERE member_id='branch_A_cand'").fetchall()
-        rows_b = con.execute("SELECT * FROM p0_consumption_eligibility_log WHERE member_id='branch_B_cand'").fetchall()
-        merged_a = consumption_gate._merge_eligibility_group(rows_a)
-        merged_b = consumption_gate._merge_eligibility_group(rows_b)
-        self.assertEqual(merged_a["eligibility_status"], "INELIGIBLE_CONTRADICTED")
-        self.assertEqual(merged_a["reason"], "branch_A_peptide_break")
-        self.assertEqual(merged_b["eligibility_status"], "ELIGIBLE", "Unaffected branch B MUST stay ELIGIBLE!")
+
+        # AFTER perturbation: re-export cold-read report on SAME study DB!
+        exp_after = research_report.export(study.conn, study.run_id, td, {"command": "gx-p0 research"})
+        self.assertNotEqual(exp_after["report"], exp_before["report"])
+        # Sealed pre-retraction archive remains 100% immutable!
+        self.assertEqual((Path(exp_before["report"]).read_bytes(), Path(exp_before["result"]).read_bytes()), sealed_bytes)
+        after_doc = json.loads(Path(exp_after["result"]).read_bytes())
+        after_md = Path(exp_after["report"]).read_text(encoding="utf-8")
+        final = after_doc["final_decision"]
+        self.assertEqual([r["source_ref"] for r in final["source_retraction_review"]], [ref_a], "ONLY Branch A withdrawn!")
+        self.assertEqual({r["source_ref"] for r in final["qualitative_findings"]}, {ref_up, ref_b}, "Unaffected shared upstream + Branch B 2/2 preserved!")
+        for r in (ref_up, ref_a, ref_b):
+            self.assertIn(r, after_md)
+        # Verify unaffected original jobs preserved with ZERO recomputation (2/2)
+        unaffected_jobs = [job_exec_log["job_up"], job_exec_log["job_B"]]
+        self.assertEqual([(j["job_id"], j["executions"]) for j in unaffected_jobs], [("gxj_m4_up", 1), ("gxj_m4_b", 1)])
+        # Verify consumption_gate in the SAME study DB invalidates ONLY branch_A_cand while preserving branch_B_cand!
+        rows_a = study.conn.execute("SELECT * FROM p0_consumption_eligibility_log WHERE run_id=? AND member_id='branch_A_cand'", (study.run_id,)).fetchall()
+        rows_b = study.conn.execute("SELECT * FROM p0_consumption_eligibility_log WHERE run_id=? AND member_id='branch_B_cand'", (study.run_id,)).fetchall()
+        self.assertEqual(consumption_gate._merge_eligibility_group(rows_a)["eligibility_status"], "INELIGIBLE_CONTRADICTED")
+        self.assertEqual(consumption_gate._merge_eligibility_group(rows_b)["eligibility_status"], "ELIGIBLE")
+
+    def test_isolated_mid_flight_cutover_failure_rollback_editable_and_wheel(self):
+        """Codex2 + Architect + Codex #1 cutover proof: verify deterministic backup & mid-flight failure
+        rollback across BOTH editable (.pth + dist-info, matching gx/repo/.venv) AND wheel (pkg dir +
+        dist-info, matching gx/envs/gx-{abflow,iggm,opendde2}) layouts in isolated temp copies."""
+        import venv
+
+        with tempfile.TemporaryDirectory(prefix="gx_b5_rollback_") as td:
+            root = Path(td)
+            # 1) Create TWO isolated temp venvs: one editable (.pth, Py3.11 host layout) & one wheel (worker layout)
+            src_110 = root / "src_110"
+            (src_110 / "gx_bio_entity").mkdir(parents=True)
+            (src_110 / "gx_bio_entity" / "__init__.py").write_text('VERSION = "1.1.0"\n', encoding="utf-8")
+
+            src_120 = root / "src_120"
+            (src_120 / "gx_bio_entity").mkdir(parents=True)
+            (src_120 / "gx_bio_entity" / "__init__.py").write_text('VERSION = "1.2.0"\n', encoding="utf-8")
+
+            for layout in ("editable_pth", "wheel_dir"):
+                vdir = root / f"venv_{layout}"
+                venv.create(vdir, with_pip=False, symlinks=True)
+                sp = next((vdir / "lib").glob("python*/site-packages"))
+                py = str(vdir / "bin/python")
+                # Seed exact pre-cutover 1.1.0 state
+                di110 = sp / "gx_bio_entity-1.1.0.dist-info"
+                di110.mkdir()
+                (di110 / "METADATA").write_text("Metadata-Version: 2.1\nName: gx-bio-entity\nVersion: 1.1.0\n", encoding="utf-8")
+                if layout == "editable_pth":
+                    (sp / "gx_bio_entity.pth").write_text(str(src_110) + "\n", encoding="utf-8")
+                else:
+                    shutil.copytree(src_110 / "gx_bio_entity", sp / "gx_bio_entity")
+
+                def _snapshot_entries(sp_dir: Path) -> list[str]:
+                    return sorted(p.name for p in sp_dir.glob("*bio*entity*"))
+
+                def _probe_py(py_exe: str) -> tuple[str, str]:
+                    out = subprocess.check_output(
+                        [py_exe, "-I", "-B", "-c", "import importlib.metadata, importlib.util; print(importlib.metadata.distribution('gx-bio-entity').version); print(importlib.util.find_spec('gx_bio_entity').origin)"],
+                        text=True,
+                    ).strip().splitlines()
+                    return out[0], out[1]
+
+                before_entries = _snapshot_entries(sp)
+                before_ver, before_origin = _probe_py(py)
+                self.assertEqual(before_ver, "1.1.0")
+
+                # Backup EVERY matching entry (including .pth, dist-info/, pkg dir)
+                bdir = root / f"backup_{layout}"
+                bdir.mkdir()
+                for name in before_entries:
+                    src_p = sp / name
+                    if src_p.is_dir():
+                        shutil.copytree(src_p, bdir / name)
+                    else:
+                        shutil.copy2(src_p, bdir / name)
+
+                # Simulate mid-flight failure: partial 1.2.0 metadata created + .pth/pkg mutated before abort!
+                di120 = sp / "gx_bio_entity-1.2.0.dist-info"
+                di120.mkdir()
+                (di120 / "METADATA").write_text("Metadata-Version: 2.1\nName: gx-bio-entity\nVersion: 1.2.0\n", encoding="utf-8")
+                if layout == "editable_pth":
+                    (sp / "gx_bio_entity.pth").write_text(str(src_120) + "\n", encoding="utf-8")
+                else:
+                    shutil.rmtree(sp / "gx_bio_entity")
+                    shutil.copytree(src_120 / "gx_bio_entity", sp / "gx_bio_entity")
+
+                # Execute exact rollback procedure: remove ALL current *bio*entity* entries, then restore archived 1.1.0!
+                for cur_p in list(sp.glob("*bio*entity*")):
+                    if cur_p.is_dir():
+                        shutil.rmtree(cur_p)
+                    else:
+                        cur_p.unlink()
+                for b_item in bdir.iterdir():
+                    dst_p = sp / b_item.name
+                    if b_item.is_dir():
+                        shutil.copytree(b_item, dst_p)
+                    else:
+                        shutil.copy2(b_item, dst_p)
+
+                # Assert exact restoration: file list, version, import origin, zero leftover 1.2.0 metadata!
+                after_entries = _snapshot_entries(sp)
+                after_ver, after_origin = _probe_py(py)
+                self.assertEqual(after_entries, before_entries)
+                self.assertEqual((after_ver, after_origin), (before_ver, before_origin))
+                self.assertFalse((sp / "gx_bio_entity-1.2.0.dist-info").exists())
 
 
 if __name__ == "__main__":

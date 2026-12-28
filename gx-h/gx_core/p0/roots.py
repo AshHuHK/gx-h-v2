@@ -1528,8 +1528,31 @@ class Roots:
             "resume_pool_id": resumable["pool_id"] or expected_pool,
         }
 
+    def _live_run_goal_version(self):
+        """Return the highest live goal_version for this run from v6_goals / run-scope v6_decision_tasks."""
+        versions = []
+        if self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='v6_goals'"
+        ).fetchone():
+            row = self.conn.execute(
+                "SELECT MAX(goal_version) FROM v6_goals WHERE run_id=?",
+                (self.run_id,),
+            ).fetchone()
+            if row is not None and row[0] is not None:
+                versions.append(int(row[0]))
+        if self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='v6_decision_tasks'"
+        ).fetchone():
+            row = self.conn.execute(
+                "SELECT MAX(goal_version) FROM v6_decision_tasks WHERE run_id=? AND scope='run'",
+                (self.run_id,),
+            ).fetchone()
+            if row is not None and row[0] is not None:
+                versions.append(int(row[0]))
+        return max(versions) if versions else None
+
     def _same_task_owned_binding(self, task, brief_obj, tid):
-        """Revalidate that `tid` is still actively owned by `task` with matching scope and goal_version."""
+        """Revalidate that `tid` is still actively owned by `task` with matching scope and live goal_version."""
         orig = self._binding(tid)
         if orig is None or orig["state"] == "archived_main" or orig.get("wait_job_id"):
             return None
@@ -1545,14 +1568,18 @@ class Roots:
         ).fetchone()
         if latest_on_tid is not None and latest_on_tid["task_id"] and latest_on_tid["task_id"] != task["task_id"]:
             return None
-        # Verify current decision-task scope and goal_version match this brief.
+        # Fail closed when decision-task metadata is missing, mismatched, or behind live goal_version!
         dt = self.conn.execute(
             "SELECT scope, goal_version FROM v6_decision_tasks WHERE task_id=?",
             (orig["task_id"],),
         ).fetchone()
-        if dt is not None:
-            if dt["scope"] != brief_obj.get("scope") or dt["goal_version"] != brief_obj.get("goal_version"):
-                return None
+        if dt is None:
+            return None
+        if dt["scope"] != brief_obj.get("scope") or dt["goal_version"] != brief_obj.get("goal_version"):
+            return None
+        live_gv = self._live_run_goal_version()
+        if live_gv is not None and live_gv != brief_obj.get("goal_version"):
+            return None
         return orig
 
     def _would_starve_last_slot(self, task_id):
@@ -1871,10 +1898,15 @@ class Roots:
                 "SELECT scope, goal_version FROM v6_decision_tasks WHERE task_id=?",
                 (orig["task_id"],),
             ).fetchone()
-            if orig_dt is not None and (
-                orig_dt["scope"] != frozen.get("scope") or orig_dt["goal_version"] != frozen.get("goal_version")
-            ):
+            if orig_dt is None:
                 return None
+            if orig_dt["scope"] != frozen.get("scope") or orig_dt["goal_version"] != frozen.get("goal_version"):
+                return None
+        elif int(attempt or 1) > 1:
+            return None
+        live_gv = self._live_run_goal_version()
+        if live_gv is not None and live_gv != frozen.get("goal_version"):
+            return None
         if int(attempt or 1) > 1 and orig.get("task_id") != task["task_id"]:
             return None
         new_tool_names = [tool["name"] for tool in v6_native.tool_specs(WORKER_TOOLS, frozen, conn=self.conn, run_id=self.run_id)]
@@ -2019,10 +2051,15 @@ class Roots:
                 "SELECT scope, goal_version FROM v6_decision_tasks WHERE task_id=?",
                 (orig["task_id"],),
             ).fetchone()
-            if orig_dt is not None and (
-                orig_dt["scope"] != frozen.get("scope") or orig_dt["goal_version"] != frozen.get("goal_version")
-            ):
+            if orig_dt is None:
                 return None
+            if orig_dt["scope"] != frozen.get("scope") or orig_dt["goal_version"] != frozen.get("goal_version"):
+                return None
+        elif int(attempt or 1) > 1:
+            return None
+        live_gv = self._live_run_goal_version()
+        if live_gv is not None and live_gv != frozen.get("goal_version"):
+            return None
         if int(attempt or 1) > 1 and orig.get("task_id") != task["task_id"]:
             return None
         if v62_native.module_scope(frozen):

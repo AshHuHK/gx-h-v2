@@ -229,17 +229,23 @@ def _expected_from_target_spec(
         ent for ent in raw_entities
         if isinstance(ent, Mapping) and str(ent.get("role") or "").strip().lower() != "binder"
     ]
+    target_role_entities = [
+        ent for ent in non_binder_entities
+        if str(ent.get("role") or "").strip().lower() in ("target", "receptor", "antigen")
+    ]
     rec_list = [str(c).strip() for c in receptor_chains if str(c).strip()]
     tmap = {str(k).strip(): str(v).strip() for k, v in (target_chain_map or {}).items() if str(k).strip() and str(v).strip()}
     out: list[ExpectedEntityDecl] = []
     for idx, ent in enumerate(non_binder_entities):
-        raw_type = str(ent.get("type") or ent.get("entity_kind") or ent.get("polymer_type") or "").strip().lower()
+        raw_role = str(ent.get("role") or "").strip().lower()
+        is_target_role = raw_role in ("target", "receptor", "antigen")
+        raw_type = str(ent.get("molecule") or ent.get("type") or ent.get("entity_kind") or ent.get("polymer_type") or "").strip().lower()
         raw_cid = str(ent.get("chain") or ent.get("chain_id") or ent.get("id") or "").strip()
         mapped_cid = tmap.get(raw_cid, raw_cid)
         if rec_list and mapped_cid not in rec_list:
             if len(non_binder_entities) == len(rec_list):
                 mapped_cid = rec_list[idx]
-            elif len(rec_list) == 1:
+            elif len(rec_list) == 1 and (len(non_binder_entities) == 1 or (is_target_role and len(target_role_entities) == 1)):
                 mapped_cid = rec_list[0]
         chain_ids = (mapped_cid,) if mapped_cid else ()
         if raw_type in ("ligand", "ion", "small_molecule", "cofactor", "ccd"):
@@ -380,7 +386,17 @@ def _adapt_candidate_cohort(
                     ts_by_chain: dict[str, ExpectedEntityDecl] = {}
                     for d in ts_expected:
                         for dc in d.chain_ids:
-                            ts_by_chain[dc] = d
+                            prev = ts_by_chain.get(dc)
+                            if prev is not None and (
+                                prev.entity_kind != d.entity_kind
+                                or prev.sequence != d.sequence
+                                or prev.ccd_codes != d.ccd_codes
+                            ):
+                                decl_contradictions.append(f"ambiguous_target_spec_chain_mapping:{dc}")
+                            else:
+                                ts_by_chain[dc] = d
+                    if ts_expected and not rec_chains:
+                        missing_seq_decls.append("receptor:missing_receptor_chains")
 
                     # Binder chains: affirmative producer-declared sequences ONLY (NEVER backfilled from target_spec!).
                     for bcid in binder_chains:
@@ -495,6 +511,24 @@ def _adapt_candidate_cohort(
                     "declared_chain_sequences": tuple(sorted(decl_chain_seqs.items())),
                     "declaration_contradictions": tuple(decl_contradictions),
                 }
+            elif plural_mode:
+                # Re-validate subsequent member/conformer records sharing the same evaluation_id:
+                # conflicting chain_mapping declarations MUST fail closed rather than silently diverging!
+                alt_cm = gbe.resolve_cohort_member_chain_mapping(cohort, cand, mrec)
+                gm = grouped_meta[group_key]
+                alt_contradictions = list(gm.get("declaration_contradictions", ()))
+                alt_contradictions.extend(alt_cm["contradictions"])
+                if (
+                    tuple(alt_cm["binder_chains"]) != gm["declared_binder_chains"]
+                    or tuple(alt_cm["receptor_chains"]) != gm["declared_receptor_chains"]
+                ):
+                    alt_contradictions.append(f"conflicting_member_roles:{group_key}")
+                primary_seqs = dict(gm.get("declared_chain_sequences", ()))
+                for ck, cv in alt_cm["chain_sequences"].items():
+                    if ck in primary_seqs and primary_seqs[ck] != cv:
+                        alt_contradictions.append(f"conflicting_member_chain_sequence:{ck}")
+                if alt_contradictions:
+                    gm["declaration_contradictions"] = tuple(dict.fromkeys(alt_contradictions))
 
             if rep_name in seen_rep_names[group_key]:
                 continue
@@ -1200,10 +1234,22 @@ def _evaluate_representation(
                     contact_cutoff_angstrom=topo_cfg["contact_cutoff_angstrom"],
                 )
 
+            declared_all_chains = set(group.declared_binder_chains) | set(group.declared_receptor_chains)
+            undeclared_partner_chains = sorted({
+                inst.auth_asym_id
+                for inst in bundle.polymers()
+                if inst.auth_asym_id and inst.auth_asym_id not in declared_all_chains
+            })
+            if undeclared_partner_chains:
+                unassessed_reasons.append(
+                    f"undeclared_complex_polymer_chains:{','.join(undeclared_partner_chains)}"
+                )
+            eff_receptor_chains = tuple(dict.fromkeys([*group.declared_receptor_chains, *undeclared_partner_chains]))
+
             steric_clash_rep = gbe.compute_steric_clashes(
                 rep.path,
                 binder_chains=group.declared_binder_chains,
-                receptor_chains=group.declared_receptor_chains,
+                receptor_chains=eff_receptor_chains,
                 clash_cutoff_angstrom=topo_cfg["clash_cutoff_angstrom"],
                 model_name=bundle.selected_model_name,
                 connections=bundle.connections,

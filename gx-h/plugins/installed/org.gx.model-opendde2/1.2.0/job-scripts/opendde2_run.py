@@ -100,10 +100,33 @@ def extract_cofold_candidates_from_cohort(
     for idx, c in enumerate(cohort_doc["candidates"][:max_candidates]):
         if not isinstance(c, Mapping):
             continue
-        # Use ONE shared chain-mapping merger from gx_bio_entity (identical to /4 verifier!)
-        # so cohort-inherited chain_sequences (e.g. Light chain L) are NEVER silently discarded.
-        first_member = (c.get("conformer_members") or [None])[0] if isinstance(c.get("conformer_members"), list) and c.get("conformer_members") else None
-        resolved_cm = gbe.resolve_cohort_member_chain_mapping(cohort_doc, c, first_member)
+        # Resolve against PRIMARY candidate record first (exact parity with verify_cli._iter_member_records!),
+        # and fail closed if inner role narrowing or conflicting conformer_members declarations exist!
+        resolved_cm = gbe.resolve_cohort_member_chain_mapping(cohort_doc, c, None)
+        if resolved_cm["contradictions"]:
+            raise ValueError(
+                f"Candidate {c.get('candidate_id')!r} has contradictory chain_mapping: {resolved_cm['contradictions']}"
+            )
+        for cm_member in (c.get("conformer_members") or ()) if isinstance(c.get("conformer_members"), list) else ():
+            if not isinstance(cm_member, Mapping):
+                continue
+            alt_cm = gbe.resolve_cohort_member_chain_mapping(cohort_doc, c, cm_member)
+            if alt_cm["contradictions"]:
+                raise ValueError(
+                    f"Candidate {c.get('candidate_id')!r} conformer has contradictory chain_mapping: {alt_cm['contradictions']}"
+                )
+            if (
+                alt_cm["binder_chains"] != resolved_cm["binder_chains"]
+                or alt_cm["receptor_chains"] != resolved_cm["receptor_chains"]
+            ):
+                raise ValueError(
+                    f"Candidate {c.get('candidate_id')!r} conformer roles conflict with primary candidate roles"
+                )
+            for ck, cv in alt_cm["chain_sequences"].items():
+                if ck in resolved_cm["chain_sequences"] and resolved_cm["chain_sequences"][ck] != cv:
+                    raise ValueError(
+                        f"Candidate {c.get('candidate_id')!r} conformer sequence conflicts on chain {ck!r}"
+                    )
         cseqs = dict(resolved_cm["chain_sequences"])
         binder_ids = list(resolved_cm["binder_chains"])
         rec_ids = list(resolved_cm["receptor_chains"])
@@ -143,8 +166,10 @@ def extract_cofold_candidates_from_cohort(
         if not ag_s:
             if cseqs:
                 binder_set = set(binder_ids) | {"H", "L"}
-                ag_s = next((v.replace("X", "") for k, v in cseqs.items() if k not in binder_set and v), "")
-            ag_s = ag_s or default_ag
+                ab_seqs = {s for s in (h_s, l_s) if s}
+                ag_s = next((v.replace("X", "") for k, v in cseqs.items() if k not in binder_set and v and v.replace("X", "") not in ab_seqs), "")
+            if not ag_s and default_ag and default_ag.replace("X", "") not in {s for s in (h_s, l_s) if s}:
+                ag_s = default_ag
 
         if not (h_s and ag_s):
             continue
@@ -496,6 +521,7 @@ def run_generate(args: argparse.Namespace) -> None:
     )
     (out_dir / "candidate-cohort.json").write_text(json.dumps(cohort, indent=2) + "\n", encoding="utf-8")
 
+    top_gen = records[0]
     summary = {
         "schema": "gx.opendde2_generate_summary/1",
         "capability": CAPABILITY_GENERATE,
@@ -511,10 +537,10 @@ def run_generate(args: argparse.Namespace) -> None:
         "missing_predictions_count": missing_gen,
         "clash_assessed": clash_assessed,
         "clash_free": clash_free,
-        "top_candidate_id": records[0]["candidate_id"],
-        "best_iptm": _best_opt(records, "iptm"),
-        "best_plddt": _best_opt(records, "plddt"),
-        "best_ranking_score": _best_opt(records, "ranking_score"),
+        "top_candidate_id": top_gen["candidate_id"],
+        "best_iptm": top_gen["iptm"],
+        "best_plddt": top_gen["plddt"],
+        "best_ranking_score": top_gen["ranking_score"],
         "candidates": records,
         "requires_inverse_folding": True,
         "requires_orthogonal_refolding": True,
@@ -537,22 +563,66 @@ def run_cofold_eval(args: argparse.Namespace) -> None:
     if got_sha != WEIGHT_SHA[ckpt_name]:
         raise SystemExit(f"OpenDDE-v2 {ckpt_name} SHA-256 mismatch: {got_sha}")
 
-    struct_seqs = gbe.extract_structure_chain_sequences(Path(args.structure).resolve()) if (args.structure and Path(args.structure).is_file()) else {}
+    struct_resolved = Path(args.structure).resolve() if (args.structure and Path(args.structure).is_file()) else None
+    spec_doc = json.loads(Path(args.target_spec).read_text(encoding="utf-8")) if (args.target_spec and Path(args.target_spec).is_file()) else {}
     fasta_seqs = _parse_fasta(Path(args.antibody_fasta).resolve()) if (args.antibody_fasta and Path(args.antibody_fasta).is_file()) else {}
     cohort_doc = json.loads(Path(args.candidate_cohort).read_text(encoding="utf-8")) if (args.candidate_cohort and Path(args.candidate_cohort).is_file()) else {}
 
-    target_id = str(cohort_doc.get("target_id") or (Path(args.structure).stem if args.structure else "antibody_target"))
-    default_ag = fasta_seqs.get("A", "")
+    ent_targets: list[str] = []
+    ent_binders: set[str] = set()
+    if struct_resolved is not None and spec_doc:
+        try:
+            resolved_spec = gbe.resolve_target_spec_v2(struct_resolved, spec_doc, restrict_to_primary_target_chain=True)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        struct_seqs = resolved_spec["chain_sequences"]
+        ent_targets = resolved_spec["target_chains"]
+        ent_binders = set(resolved_spec.get("binder_chains") or ())
+    else:
+        struct_seqs = gbe.extract_structure_chain_sequences(struct_resolved) if struct_resolved is not None else {}
+        if isinstance(spec_doc, dict):
+            ent_targets = [
+                str(e.get("chain")) for e in (spec_doc.get("entities") or ())
+                if isinstance(e, dict) and str(e.get("role") or "").lower() in ("target", "receptor", "antigen") and e.get("chain")
+            ]
+            ent_binders = {
+                str(e.get("chain")) for e in (spec_doc.get("entities") or ())
+                if isinstance(e, dict) and str(e.get("role") or "").lower() == "binder" and e.get("chain")
+            }
+
+    target_id = str(cohort_doc.get("target_id") or spec_doc.get("target_id") or (struct_resolved.stem if struct_resolved else "antibody_target"))
+    spec_ag_seq = ""
+    if isinstance(spec_doc, dict):
+        for ent in spec_doc.get("entities") or ():
+            if isinstance(ent, dict) and str(ent.get("role") or "").lower() in ("target", "receptor", "antigen") and ent.get("sequence"):
+                spec_ag_seq = str(ent["sequence"]).strip().upper()
+                break
+    default_ag = spec_ag_seq or fasta_seqs.get("A", "")
     if not default_ag:
-        ag_ch = args.antigen_chain.strip() or next((c for c in struct_seqs if c not in ("H", "L")), next(iter(struct_seqs), ""))
+        ag_ch = args.antigen_chain.strip() or (ent_targets[0] if ent_targets else "")
+        if not ag_ch:
+            ab_seqs = {s for s in (fasta_seqs.get("H"), fasta_seqs.get("L")) if s}
+            ag_ch = next((c for c in struct_seqs if c not in ("H", "L") and c not in ent_binders and struct_seqs[c] not in ab_seqs), "")
+        if not ag_ch:
+            ag_ch = next((c for c in struct_seqs if c not in ("H", "L")), next(iter(struct_seqs), ""))
         default_ag = struct_seqs.get(ag_ch, "")
 
     eval_items: list[dict[str, Any]] = []
+    skipped_unreadable_ids: list[str] = []
+    requested_candidates = 0
     if cohort_doc and isinstance(cohort_doc.get("candidates"), list):
+        raw_cands = cohort_doc["candidates"][: args.max_candidates]
+        requested_candidates = len(raw_cands)
         eval_items = extract_cofold_candidates_from_cohort(
             cohort_doc, default_ag=default_ag, max_candidates=args.max_candidates
         )
+        extracted_ids = {it["candidate_id"] for it in eval_items}
+        for idx, rc in enumerate(raw_cands):
+            cid = str(rc.get("candidate_id") if isinstance(rc, Mapping) else f"cand_{idx+1}")
+            if cid not in extracted_ids:
+                skipped_unreadable_ids.append(cid)
     elif fasta_seqs.get("H") and default_ag:
+        requested_candidates = 1
         eval_items.append({
             "candidate_id": f"{target_id}_fasta",
             "ag_seq": default_ag,
@@ -565,6 +635,7 @@ def run_cofold_eval(args: argparse.Namespace) -> None:
             "same_engine_self_eval": False,
         })
     elif struct_seqs.get("H") and default_ag:
+        requested_candidates = 1
         eval_items.append({
             "candidate_id": f"{target_id}_struct",
             "ag_seq": default_ag,
@@ -645,6 +716,8 @@ def run_cofold_eval(args: argparse.Namespace) -> None:
     self_eval_cnt = sum(1 for c in evaluated if c["same_engine_self_eval"])
     parent_lineage = eval_items[0].get("parent_lineage_chain") or []
 
+    all_missing_ids = [*skipped_unreadable_ids, *missing_candidates]
+    top_ev = evaluated[0]
     cohort = build_opendde_cohort_v4(
         capability=CAPABILITY_COFOLD,
         cohort_id=f"opendde2_cofold_{target_id}",
@@ -657,9 +730,9 @@ def run_cofold_eval(args: argparse.Namespace) -> None:
         ckpt_sha=got_sha,
         seed=args.seed,
         denominators={
-            "requested_candidates": len(eval_items),
+            "requested_candidates": requested_candidates,
             "evaluated": len(evaluated),
-            "missing_predictions": len(missing_candidates),
+            "missing_predictions": len(all_missing_ids),
             "clash_assessed": clash_assessed,
             "clash_free": clash_free,
             "same_engine_self_eval": self_eval_cnt,
@@ -678,17 +751,17 @@ def run_cofold_eval(args: argparse.Namespace) -> None:
         "checkpoint": ckpt_name,
         "checkpoint_sha256": got_sha,
         "target_id": target_id,
-        "requested_candidates": len(eval_items),
+        "requested_candidates": requested_candidates,
         "evaluated": len(evaluated),
-        "missing_predictions_count": len(missing_candidates),
-        "missing_candidate_ids": missing_candidates,
+        "missing_predictions_count": len(all_missing_ids),
+        "missing_candidate_ids": all_missing_ids,
         "clash_assessed": clash_assessed,
         "clash_free": clash_free,
         "same_engine_self_eval_count": self_eval_cnt,
-        "top_candidate_id": evaluated[0]["candidate_id"],
-        "best_iptm": _best_opt(evaluated, "iptm"),
-        "best_plddt": _best_opt(evaluated, "plddt"),
-        "best_ranking_score": _best_opt(evaluated, "ranking_score"),
+        "top_candidate_id": top_ev["candidate_id"],
+        "best_iptm": top_ev["iptm"],
+        "best_plddt": top_ev["plddt"],
+        "best_ranking_score": top_ev["ranking_score"],
         "candidates": evaluated,
         "elapsed_seconds": round(time.time() - t0, 2),
     }

@@ -80,6 +80,9 @@ class ExpectedEntityDecl:
     sequence: str | None = None
     ccd_codes: tuple[str, ...] = ()
     smiles: str | None = None
+    source_chain_id: str | None = None
+    sequence_scheme: str | None = None
+    mapping_explicit: bool = False
 
 
 @dataclass(frozen=True)
@@ -214,6 +217,7 @@ def _expected_from_target_spec(
     *,
     receptor_chains: Sequence[str],
     target_chain_map: Mapping[str, Any] | None,
+    selected_target_chain: str | None = None,
 ) -> list[ExpectedEntityDecl]:
     if not isinstance(target_spec, Mapping):
         return []
@@ -229,6 +233,21 @@ def _expected_from_target_spec(
         ent for ent in raw_entities
         if isinstance(ent, Mapping) and str(ent.get("role") or "").strip().lower() != "binder"
     ]
+    sel_tc = str(selected_target_chain or "").strip()
+    if sel_tc:
+        # When frozen job admission explicitly authorizes a single target chain (e.g. antigen_chain='C'
+        # on a multi-target TargetSpec), scope target-role entities strictly to that authorized chain.
+        matched_sel = [
+            ent for ent in non_binder_entities
+            if str(ent.get("role") or "").strip().lower() in ("target", "receptor", "antigen")
+            and str(ent.get("chain") or ent.get("chain_id") or ent.get("id") or "").strip() == sel_tc
+        ]
+        if matched_sel:
+            non_binder_entities = [
+                ent for ent in non_binder_entities
+                if str(ent.get("role") or "").strip().lower() not in ("target", "receptor", "antigen")
+                or str(ent.get("chain") or ent.get("chain_id") or ent.get("id") or "").strip() == sel_tc
+            ]
     target_role_entities = [
         ent for ent in non_binder_entities
         if str(ent.get("role") or "").strip().lower() in ("target", "receptor", "antigen")
@@ -241,7 +260,9 @@ def _expected_from_target_spec(
         is_target_role = raw_role in ("target", "receptor", "antigen")
         raw_type = str(ent.get("molecule") or ent.get("type") or ent.get("entity_kind") or ent.get("polymer_type") or "").strip().lower()
         raw_cid = str(ent.get("chain") or ent.get("chain_id") or ent.get("id") or "").strip()
+        raw_scheme = str(ent.get("sequence_scheme") or "").strip().lower() or None
         mapped_cid = tmap.get(raw_cid, raw_cid)
+        is_explicit = bool(mapped_cid and mapped_cid in rec_list)
         if rec_list and mapped_cid not in rec_list:
             # Never pair multiple receptors by array position; only infer mapping when a single receptor
             # corresponds unambiguously to a unique entity or unique target-role entity.
@@ -256,6 +277,9 @@ def _expected_from_target_spec(
                 entity_kind="ligand",
                 ccd_codes=ccds,
                 smiles=smiles,
+                source_chain_id=raw_cid or None,
+                sequence_scheme=raw_scheme,
+                mapping_explicit=is_explicit,
             ))
         else:
             pt = _POLYMER_ALIASES.get(raw_type)
@@ -266,6 +290,9 @@ def _expected_from_target_spec(
                     entity_kind="polymer",
                     polymer_type=pt,
                     sequence=seq,
+                    source_chain_id=raw_cid or None,
+                    sequence_scheme=raw_scheme,
+                    mapping_explicit=is_explicit,
                 ))
     return out
 
@@ -280,6 +307,7 @@ def _adapt_candidate_cohort(
     evaluation_criteria: Mapping[str, Any] | None,
     contract_schemas: Mapping[str, Any] | None,
     reference_structure_path: str | Path | None = None,
+    selected_target_chain: str | None = None,
     plural_mode: bool = False,
 ) -> AdapterOutput:
     from .verify_cli import _iter_member_records, _validate_official_cohort_v4
@@ -321,14 +349,58 @@ def _adapt_candidate_cohort(
 
     # Group strictly by producer-declared identity (evaluation_id, falling back to member_id).
     # NEVER key by comp_id and NEVER collapse distinct evaluation_ids by file bytes.
-    ref_struct_seqs: dict[str, str] = {}
+    ref_poly_info: dict[str, dict[str, Any]] = {}
     if plural_mode and reference_structure_path:
         rp = Path(reference_structure_path)
         if rp.is_file():
             try:
-                ref_struct_seqs = gbe.extract_structure_chain_sequences(rp)
+                ref_poly_info = gbe.extract_structure_polymer_sequences(rp)
             except Exception:
-                ref_struct_seqs = {}
+                ref_poly_info = {}
+
+    def _ref_seq_variants(cid: str) -> tuple[str, str]:
+        info = ref_poly_info.get(cid) or {}
+        return (str(info.get("deposited") or "").strip().upper(), str(info.get("observed") or "").strip().upper())
+
+    def _rseq_matches_ref_target(
+        rseq: str,
+        *,
+        dep_seq: str,
+        obs_seq: str,
+        seq_scheme: str | None,
+        ref_cid: str | None = None,
+    ) -> bool:
+        if not rseq:
+            return False
+        if dep_seq and rseq == dep_seq:
+            return True
+        if obs_seq and rseq == obs_seq:
+            return True
+        if obs_seq and len(rseq) > len(obs_seq):
+            info = ref_poly_info.get(ref_cid or "") or {}
+            has_dep = bool(info.get("has_deposited"))
+            lbls = info.get("label_seqs")
+            auths = info.get("author_nums")
+            # Detect explicit coordinate numbering gap on stripped PDBs lacking SEQRES/_entity_poly_seq
+            has_coord_gap = False
+            if not has_dep:
+                if isinstance(lbls, list) and len(lbls) == len(obs_seq) and all(v is not None for v in lbls):
+                    li = [int(v) for v in lbls]
+                    if all(li[i] < li[i + 1] for i in range(len(li) - 1)) and (li[-1] - li[0] + 1) > len(obs_seq):
+                        has_coord_gap = True
+                if not has_coord_gap and isinstance(auths, list) and len(auths) == len(obs_seq) and all(ic == "" for _, ic in auths):
+                    ai = [int(n) for n, _ in auths]
+                    if all(ai[i] < ai[i + 1] for i in range(len(ai) - 1)) and (ai[-1] - ai[0] + 1) > len(obs_seq):
+                        has_coord_gap = True
+            if seq_scheme in ("construct_full_length", "mature") or has_coord_gap:
+                from .target_spec import _align_observed_to_declared
+                return _align_observed_to_declared(
+                    obs_seq,
+                    rseq,
+                    obs_label_seqs=lbls if isinstance(lbls, list) else None,
+                    obs_author_nums=auths if isinstance(auths, list) else None,
+                ) is not None
+        return False
 
     def _collect_current_step_role_signals(
         coh_doc: Mapping[str, Any] | Any,
@@ -421,6 +493,7 @@ def _adapt_candidate_cohort(
                         target_spec,
                         receptor_chains=rec_chains,
                         target_chain_map=eff_tmap,
+                        selected_target_chain=selected_target_chain,
                     )
                     ts_by_chain: dict[str, ExpectedEntityDecl] = {}
                     for d in ts_expected:
@@ -437,69 +510,67 @@ def _adapt_candidate_cohort(
                     if ts_expected and not rec_chains:
                         missing_seq_decls.append("receptor:missing_receptor_chains")
 
-                    # Reconcile frozen TargetSpec binder entities against producer receptor_chains using
-                    # TargetSpec sequences + reference structure evidence (when supplied) before honoring any
-                    # producer map: a producer map C->L MUST NOT exempt a chain whose sequence matches a
-                    # frozen binder rather than target C, while genuine target renaming (e.g. 1VFB C->A)
-                    # stays eligible even when optional C.sequence is omitted from TargetSpec!
+                    # Single unified frozen TargetSpec + reference-structure reconciliation (covers BOTH
+                    # explicit AND inferred mappings, distinguishes missing crystallographic density via
+                    # deposited polymer full_sequence, and prevents broken frozen binders masquerading as targets!).
                     if isinstance(target_spec, Mapping):
-                        tmap_eff = {
-                            str(k).strip(): str(v).strip()
-                            for k, v in (eff_tmap or {}).items()
-                            if str(k).strip() and str(v).strip()
-                        }
-                        explicit_target_src_by_out: dict[str, set[str]] = {}
-                        frozen_target_seqs_by_src: dict[str, str] = {}
                         frozen_binder_cids: set[str] = set()
                         frozen_binder_seqs: set[str] = set()
+                        all_known_target_refs: list[tuple[str, str, str | None, str]] = []
                         for ent in (target_spec.get("entities") or ()):
                             if not isinstance(ent, Mapping):
                                 continue
                             erole = str(ent.get("role") or "").strip().lower()
                             ecid = str(ent.get("chain") or ent.get("chain_id") or ent.get("id") or "").strip()
                             eseq = str(ent.get("sequence") or "").strip().upper()
+                            escheme = str(ent.get("sequence_scheme") or "").strip().lower() or None
+                            dep_s, obs_s = _ref_seq_variants(ecid)
                             if erole == "binder":
                                 if ecid:
                                     frozen_binder_cids.add(ecid)
-                                eff_bseq = eseq or ref_struct_seqs.get(ecid, "")
-                                if eff_bseq:
-                                    frozen_binder_seqs.add(eff_bseq)
+                                for bseq_cand in (eseq, dep_s, obs_s):
+                                    if bseq_cand:
+                                        frozen_binder_seqs.add(bseq_cand)
                             elif ecid:
-                                eff_tseq = eseq or ref_struct_seqs.get(ecid, "")
-                                if eff_tseq:
-                                    frozen_target_seqs_by_src[ecid] = eff_tseq
-                                mapped_ecid = tmap_eff.get(ecid, ecid)
-                                if mapped_ecid in rec_chains:
-                                    explicit_target_src_by_out.setdefault(mapped_ecid, set()).add(ecid)
-                        all_known_target_seqs = set(frozen_target_seqs_by_src.values())
+                                if eseq or dep_s or obs_s:
+                                    all_known_target_refs.append((eseq or dep_s, eseq or obs_s, escheme, ecid))
                         for rcid in rec_chains:
                             if rcid in binder_chains:
                                 continue
                             rseq = decl_chain_seqs.get(rcid) or ""
                             ts_decl_rc = ts_by_chain.get(rcid)
-                            mapped_srcs = explicit_target_src_by_out.get(rcid, set())
-                            # Sequence confirmation against TargetSpec OR reference structure target chains:
+                            src_cid = ts_decl_rc.source_chain_id if ts_decl_rc is not None else None
                             ts_seq_rc = (ts_decl_rc.sequence or "").strip().upper() if ts_decl_rc is not None else ""
-                            mapped_src_seqs = {frozen_target_seqs_by_src[s] for s in mapped_srcs if s in frozen_target_seqs_by_src}
-                            seq_confirmed_target = bool(
-                                rseq and (
-                                    (ts_seq_rc and rseq == ts_seq_rc)
-                                    or (mapped_src_seqs and rseq in mapped_src_seqs)
-                                    or (not mapped_srcs and rseq in all_known_target_seqs)
+                            scheme_rc = ts_decl_rc.sequence_scheme if ts_decl_rc is not None else None
+                            dep_ref, obs_ref = _ref_seq_variants(src_cid) if src_cid else ("", "")
+
+                            # Check sequence identity against the SINGLE resolved target source (explicit OR inferred!)
+                            has_ref_evidence = bool(ts_seq_rc or dep_ref or obs_ref)
+                            if ts_seq_rc:
+                                seq_confirmed_target = bool(rseq and rseq == ts_seq_rc)
+                            elif dep_ref or obs_ref:
+                                seq_confirmed_target = _rseq_matches_ref_target(
+                                    rseq, dep_seq=dep_ref, obs_seq=obs_ref, seq_scheme=scheme_rc, ref_cid=src_cid
                                 )
-                            )
-                            # If producer explicitly mapped src->rcid and reference/spec target seq is known
-                            # AND rseq contradicts it, fail closed even if TargetSpec omitted sequence!
-                            if mapped_src_seqs and rseq and rseq not in mapped_src_seqs:
+                            else:
+                                seq_confirmed_target = bool(
+                                    rseq and any(
+                                        _rseq_matches_ref_target(rseq, dep_seq=d_s, obs_seq=o_s, seq_scheme=sc, ref_cid=ec)
+                                        for d_s, o_s, sc, ec in all_known_target_refs
+                                    )
+                                )
+
+                            if has_ref_evidence and rseq and not seq_confirmed_target:
+                                exp_len = len(ts_seq_rc or dep_ref or obs_ref)
                                 decl_contradictions.append(
-                                    f"target_spec_receptor_mismatch:{rcid}:declared={len(rseq)},expected={len(next(iter(mapped_src_seqs)))}"
+                                    f"target_spec_receptor_mismatch:{rcid}:declared={len(rseq)},expected={exp_len}"
                                 )
-                            # A chain matching a frozen binder sequence (without matching a known target seq)
-                            # is NEVER exempted by a producer-supplied target_chain_map!
                             if rseq and rseq in frozen_binder_seqs and not seq_confirmed_target:
                                 decl_contradictions.append(f"target_spec_binder_reclassified_as_receptor:{rcid}")
                                 continue
-                            if seq_confirmed_target or (rcid in explicit_target_src_by_out and not (rseq and rseq in frozen_binder_seqs)):
+                            if seq_confirmed_target:
+                                continue
+                            if ts_decl_rc is not None and ts_decl_rc.mapping_explicit and not (rseq and rseq in frozen_binder_seqs):
                                 continue
                             if rcid in frozen_binder_cids:
                                 decl_contradictions.append(f"target_spec_binder_reclassified_as_receptor:{rcid}")
@@ -625,7 +696,7 @@ def _adapt_candidate_cohort(
                     "role_families": set(role_families),
                     "missing_declared_sequences": tuple(missing_seq_decls),
                     "declared_chain_sequences": tuple(sorted(decl_chain_seqs.items())),
-                    "declaration_contradictions": tuple(decl_contradictions),
+                    "declaration_contradictions": tuple(dict.fromkeys(decl_contradictions)),
                 }
             elif plural_mode:
                 # Re-validate subsequent member/conformer records sharing the same evaluation_id using the
@@ -661,6 +732,19 @@ def _adapt_candidate_cohort(
                 staged_sha256=str(staged_sha or ""),
                 declared_format=str(st_meta.get("format") or _format_from_name(rep_name) or "") or None,
             ))
+
+    # Derive final effective eval_role ONCE per ObservationGroup from the complete union of
+    # role_families across primary + all conformer records (so a sole consistent generation signal
+    # on a conformer reaches eligibility, while any conflict forces strict candidate_eval!).
+    for gk in grouped_order:
+        gm = grouped_meta[gk]
+        rfs = set(gm.get("role_families") or set())
+        if len(rfs) > 1:
+            gm["eval_role"] = "candidate_eval"
+        elif rfs == {"generation"}:
+            gm["eval_role"] = "generation"
+        elif "evaluation" in rfs:
+            gm["eval_role"] = "candidate_eval"
 
     groups = tuple(
         ObservationGroup(
@@ -963,6 +1047,19 @@ def _adapt_structure_inference(
             is_summary_alias=bool(item["is_summary_alias"]),
             alias_prefix=item["alias_prefix"],
         ))
+
+    # Derive final effective eval_role ONCE per ObservationGroup from the complete union of
+    # role_families across primary + all conformer records (so a sole consistent generation signal
+    # on a conformer reaches eligibility, while any conflict forces strict candidate_eval!).
+    for gk in grouped_order:
+        gm = grouped_meta[gk]
+        rfs = set(gm.get("role_families") or set())
+        if len(rfs) > 1:
+            gm["eval_role"] = "candidate_eval"
+        elif rfs == {"generation"}:
+            gm["eval_role"] = "generation"
+        elif "evaluation" in rfs:
+            gm["eval_role"] = "candidate_eval"
 
     groups = tuple(
         ObservationGroup(
@@ -1941,6 +2038,7 @@ def verify_staged_job_v4(
     criteria_sha256: str = "",
     reference_structure_path: str | Path | None = None,
     request_doc: Any = None,
+    selected_target_chain: str | None = None,
     contract_schemas: Mapping[str, Any] | None = None,
     pkg_digest_helper: Mapping[str, Any] | None = None,
     verifier_id: str | None = None,
@@ -1968,6 +2066,7 @@ def verify_staged_job_v4(
             evaluation_criteria=evaluation_criteria,
             contract_schemas=contract_schemas,
             reference_structure_path=reference_structure_path,
+            selected_target_chain=selected_target_chain,
             plural_mode=True,
         )
     else:

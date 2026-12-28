@@ -240,6 +240,16 @@ def _evaluate(
                 observed_version=str(obs_ver_str) if obs_ver_str is not None else None,
             )
 
+        admitted_params = (
+            admission.get("parameters") or admission.get("params") or {}
+            if isinstance(admission, Mapping)
+            else {}
+        )
+        selected_target_chain = (
+            str(admitted_params.get("antigen_chain") or "").strip() or None
+            if isinstance(admitted_params, Mapping)
+            else None
+        )
         payload = {
             "verifier_mode": "v4",
             "verifier_id": VERIFIER_ID,
@@ -256,6 +266,7 @@ def _evaluate(
             "criteria_sha256": criteria_sha256,
             "reference_structure_path": ref_struct_path,
             "request_doc": request_doc,
+            "selected_target_chain": selected_target_chain,
             "contract_schemas": contract_schemas,
             "pkg_digest_helper": pkg_digest_helper,
         }

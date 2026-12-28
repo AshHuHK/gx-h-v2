@@ -666,7 +666,7 @@
     },
     {
       "path": "org.gx.bio-verifier/3.1.0",
-      "sha256": "5224c6a8b5518e60d7d338b21db7719ec7e884a43073ee5147e0c06860f9a9a5"
+      "sha256": "06e94985749cc53c294ee67cbb9721b5990bed069c475f90649aea0668d6d184"
     },
     {
       "path": "org.gx.model-abflow/1.1.0",
@@ -678,7 +678,7 @@
     },
     {
       "path": "org.gx.model-opendde2/1.2.0",
-      "sha256": "d57f44d05de33c9eebab639f1bac18e89654100e6e7a2c66169bf103fe39fc61"
+      "sha256": "0dbc3680804733210169952a8109f02e067435d423f799ea7533edc2b4540ecc"
     }
   ],
   "archived_methods": {
@@ -1837,7 +1837,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "ff81d682d36ca299ce64c3ee978285df9f6c73acce6abcaab27eec294a7eaa20",
-    "sha256": "b2250c4ab99dcdb2c77945cb4a8472ad4c74d954350c2a69cff4af50b162d6b2"
+    "invalidation_key": "8758a13bbff1b32bcd9b34c2430e5683d2148588b5b65569178216bb43de26b7",
+    "sha256": "14f3e19a30eb158bc758e57e50f636d029455ea53630946a9efcba276811e657"
   }
 }

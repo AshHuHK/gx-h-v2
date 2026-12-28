@@ -63,6 +63,7 @@ from .handoff import (
 from .target_spec import (
     AA3_TO_1,
     extract_structure_chain_sequences,
+    extract_structure_polymer_sequences,
     resolve_target_spec_v2,
 )
 from .cohort import (
@@ -146,6 +147,7 @@ __all__ = [
     "compute_steric_clashes",
     "AA3_TO_1",
     "extract_structure_chain_sequences",
+    "extract_structure_polymer_sequences",
     "resolve_target_spec_v2",
     "index_af3_search",
     "lookup_msa_template",

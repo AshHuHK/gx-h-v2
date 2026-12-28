@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import gx_bio_entity as gbe
 
@@ -114,6 +114,7 @@ def extract_cofold_candidates_from_cohort(
     default_ag: str = "",
     frozen_target_ag: str = "",
     frozen_target_ag_by_chain: Mapping[str, str] | None = None,
+    declared_target_chains: Sequence[str] = (),
     preferred_receptor_chain: str = "",
     max_candidates: int = 4,
 ) -> list[dict[str, Any]]:
@@ -207,6 +208,10 @@ def extract_cofold_candidates_from_cohort(
             for k, v in (frozen_target_ag_by_chain or {}).items()
             if str(k).strip() and str(v).strip()
         }
+        decl_targets = [str(c).strip() for c in declared_target_chains if str(c).strip()]
+        if not decl_targets and ft_by_chain:
+            decl_targets = list(ft_by_chain.keys())
+        has_declared_targets = bool(decl_targets)
         chosen_rcid = ""
         chosen_src_tc = ""
         if rec_ids:
@@ -235,26 +240,26 @@ def extract_cofold_candidates_from_cohort(
             elif len(rec_ids) == 1:
                 chosen_rcid = rec_ids[0]
                 chosen_src_tc = target_map_rev.get(chosen_rcid, chosen_rcid)
-                if len(ft_by_chain) > 1 and chosen_src_tc not in ft_by_chain:
-                    # Multiple frozen targets and single receptor with no explicit mapping -> ambiguous unless sequence matches uniquely
+                if len(decl_targets) > 1 and chosen_src_tc not in decl_targets:
+                    # Multiple declared targets and single receptor with no explicit mapping -> ambiguous unless sequence matches uniquely
                     rseq_only = cseqs.get(chosen_rcid, "").strip().upper()
                     matches = [tc for tc, ts in ft_by_chain.items() if rseq_only and ts == rseq_only]
                     if len(matches) == 1:
                         chosen_src_tc = matches[0]
                     else:
                         raise ValueError(
-                            f"Candidate {c.get('candidate_id')!r} single receptor {chosen_rcid!r} is ambiguous across multiple TargetSpec targets {sorted(ft_by_chain)}"
+                            f"Candidate {c.get('candidate_id')!r} single receptor {chosen_rcid!r} is ambiguous across multiple TargetSpec targets {decl_targets}"
                         )
             else:
                 # Multiple receptors without explicit antigen_chain:
-                # If TargetSpec declares 2+ targets, NEVER depend on which sequence the producer happened to repeat!
-                if len(ft_by_chain) > 1:
+                # Decide from DECLARED targets first (NEVER from which optional sequence field happened to be populated!)
+                if len(decl_targets) > 1:
                     raise ValueError(
                         f"Candidate {c.get('candidate_id')!r} declares multiple receptor_chains={rec_ids} "
-                        f"against multiple TargetSpec targets {sorted(ft_by_chain)} without --antigen-chain"
+                        f"against multiple TargetSpec targets {decl_targets} without --antigen-chain"
                     )
-                if len(ft_by_chain) == 1:
-                    only_tc = next(iter(ft_by_chain))
+                if len(decl_targets) == 1:
+                    only_tc = decl_targets[0]
                     mapped_only = fwd_tmap.get(only_tc, only_tc)
                     if mapped_only in rec_ids:
                         chosen_rcid = mapped_only
@@ -288,8 +293,8 @@ def extract_cofold_candidates_from_cohort(
                 eff_frozen_ag = ft_by_chain[pref_rc]
             elif chosen_src_tc and chosen_src_tc in ft_by_chain:
                 eff_frozen_ag = ft_by_chain[chosen_src_tc]
-            elif len(ft_by_chain) == 1:
-                eff_frozen_ag = next(iter(ft_by_chain.values()))
+            elif len(decl_targets) == 1 and decl_targets[0] in ft_by_chain:
+                eff_frozen_ag = ft_by_chain[decl_targets[0]]
 
         if ag_s and eff_frozen_ag and ag_s != eff_frozen_ag:
             raise ValueError(
@@ -306,11 +311,12 @@ def extract_cofold_candidates_from_cohort(
             l_s = str(c.get("light_sequence") or "").strip().upper()
         if not ag_s:
             ab_seqs = {s for s in (h_s, l_s) if s}
-            # When TargetSpec declares targets, NEVER fall back to an unrelated FASTA default!
-            resolved_default = (eff_frozen_ag if ft_by_chain else (eff_frozen_ag or default_ag)).strip().upper()
+            # When TargetSpec declares targets (even with optional sequences omitted!), NEVER fall back
+            # to an unrelated FASTA default!
+            resolved_default = (eff_frozen_ag if has_declared_targets else (eff_frozen_ag or default_ag)).strip().upper()
             if resolved_default and resolved_default not in ab_seqs:
                 ag_s = resolved_default
-            elif not rec_ids and not ft_by_chain and cseqs:
+            elif not rec_ids and not has_declared_targets and cseqs:
                 binder_set = set(binder_ids) | {"H", "L"}
                 unassigned = [
                     v.strip().upper()
@@ -375,28 +381,50 @@ def build_opendde_cohort_v4(
     for rec in records:
         cid_k = str(rec["candidate_id"])
         cand_id_counts[cid_k] = cand_id_counts.get(cid_k, 0) + 1
+
+    # Allocate member_id / evaluation_id STRICTLY independent of score rank order:
+    # Pass 1 reserves explicit upstream_member_ids in ascending source_index order;
+    # Pass 2 allocates fallbacks in ascending source_index order so ranking NEVER reassigns IDs!
+    indexed_recs = list(enumerate(records))
+    source_ordered = sorted(indexed_recs, key=lambda pair: (int(pair[1].get("source_index", pair[0])), pair[0]))
     used_member_ids: set[str] = set()
     used_eval_ids: set[str] = set()
-    for ridx, rec in enumerate(records):
+    allocated_ids: dict[int, tuple[str, str]] = {}
+    for ridx, rec in source_ordered:
+        up_mid = str(rec.get("upstream_member_id") or "").strip()
+        if up_mid:
+            occ_idx = int(rec.get("source_index", ridx))
+            allocated_ids[ridx] = _allocate_unique_member_and_eval_ids(
+                up_mid,
+                occ_idx=occ_idx,
+                used_member_ids=used_member_ids,
+                used_eval_ids=used_eval_ids,
+            )
+    for ridx, rec in source_ordered:
+        if ridx in allocated_ids:
+            continue
         cand_id = str(rec["candidate_id"])
         occ_idx = int(rec.get("source_index", ridx))
-        up_mid = str(rec.get("upstream_member_id") or "").strip()
-        if cand_id_counts.get(cand_id, 0) > 1:
-            raw_base = up_mid if up_mid else f"{cand_id}__occ{occ_idx}"
-        else:
-            raw_base = up_mid if up_mid else cand_id
-        member_id, evaluation_id = _allocate_unique_member_and_eval_ids(
+        raw_base = f"{cand_id}__occ{occ_idx}" if cand_id_counts.get(cand_id, 0) > 1 else cand_id
+        allocated_ids[ridx] = _allocate_unique_member_and_eval_ids(
             raw_base,
             occ_idx=occ_idx,
             used_member_ids=used_member_ids,
             used_eval_ids=used_eval_ids,
         )
+
+    for ridx, rec in enumerate(records):
+        cand_id = str(rec["candidate_id"])
+        member_id, evaluation_id = allocated_ids[ridx]
         rec_binders = list(rec["binder_chains"])
+        smap_rec = dict(rec["source_chain_map"]) if rec.get("source_chain_map") else {}
+        tmap_rec = {smap_rec["A"]: "A"} if smap_rec.get("A") else {}
         cm = {
             "receptor_chains": ["A"],
             "binder_chains": rec_binders,
             "chain_sequences": dict(rec["chain_sequences"]),
-            **({"source_chain_map": dict(rec["source_chain_map"])} if rec.get("source_chain_map") else {}),
+            **({"source_chain_map": smap_rec} if smap_rec else {}),
+            **({"target_chain_map": tmap_rec} if tmap_rec else {}),
             **({"binder_chain": rec_binders[0]} if len(rec_binders) == 1 else {}),
         }
         scores = []
@@ -615,7 +643,7 @@ def run_generate(args: argparse.Namespace) -> None:
             f"Conflicting antigen sequence in opendde-v2-generate: antibody_fasta >A (len={len(fasta_ag)}) "
             f"disagrees with resolved TargetSpec/structural chain {ag_ch!r} (len={len(resolved_ag_seq)})"
         )
-    ag_seq = resolved_ag_seq or fasta_ag
+    ag_seq = resolved_ag_seq or (fasta_ag if (not ag_chains_spec or ag_ch == "A") else "")
     h_seq = fasta_seqs.get("H") or struct_seqs.get("H", "")
     l_seq = fasta_seqs.get("L") or struct_seqs.get("L", "")
     if not ag_seq or not h_seq:
@@ -670,6 +698,7 @@ def run_generate(args: argparse.Namespace) -> None:
             shutil.copyfile(cif_src, cif_dst)
             out_seqs = gbe.extract_structure_chain_sequences(cif_dst)
             records.append({
+                "source_index": sidx,
                 "candidate_id": cand_id,
                 "seed": args.seed,
                 "sample_index": sidx,
@@ -677,6 +706,7 @@ def run_generate(args: argparse.Namespace) -> None:
                 "light_sequence": out_seqs.get("L", l_seq) if l_seq else "",
                 "masked_positions_count": h_seq.count("X") + l_seq.count("X"),
                 "binder_chains": list(binder_chains),
+                "source_chain_map": ({"A": ag_ch} if ag_ch else {}),
                 "chain_sequences": {
                     "A": ag_seq,
                     "H": out_seqs.get("H", h_seq),
@@ -808,26 +838,34 @@ def run_cofold_eval(args: argparse.Namespace) -> None:
     target_id = str(cohort_doc.get("target_id") or spec_doc.get("target_id") or (struct_resolved.stem if struct_resolved else "antibody_target"))
     frozen_target_ag = ""
     if req_ag_ch:
-        if target_seqs_by_chain:
-            if req_ag_ch not in target_seqs_by_chain:
-                raise SystemExit(
-                    f"Requested --antigen-chain={req_ag_ch!r} not found among resolved TargetSpec target chains {sorted(target_seqs_by_chain)}"
-                )
+        if ent_targets and req_ag_ch not in ent_targets:
+            raise SystemExit(
+                f"Requested --antigen-chain={req_ag_ch!r} is not among declared TargetSpec target chains {ent_targets}"
+            )
+        if req_ag_ch in target_seqs_by_chain:
             frozen_target_ag = target_seqs_by_chain[req_ag_ch]
         elif req_ag_ch in struct_seqs:
             frozen_target_ag = struct_seqs[req_ag_ch]
-    elif len(target_seqs_by_chain) == 1:
+    elif len(ent_targets) == 1:
+        frozen_target_ag = target_seqs_by_chain.get(ent_targets[0], "")
+    elif not ent_targets and len(target_seqs_by_chain) == 1:
         frozen_target_ag = next(iter(target_seqs_by_chain.values()))
 
-    default_ag = frozen_target_ag if target_seqs_by_chain else (frozen_target_ag or fasta_seqs.get("A", "").strip().upper())
-    if not default_ag and not target_seqs_by_chain:
-        ag_ch = req_ag_ch or (ent_targets[0] if len(ent_targets) == 1 else "")
+    # When TargetSpec declares target entities (even if optional sequences are omitted), NEVER fall back
+    # to an unrelated FASTA >A sequence!
+    has_spec_targets = bool(ent_targets or target_seqs_by_chain)
+    default_ag = frozen_target_ag if has_spec_targets else (frozen_target_ag or fasta_seqs.get("A", "").strip().upper())
+    chosen_ag_src_chain = req_ag_ch or (ent_targets[0] if len(ent_targets) == 1 else "")
+    if not default_ag and not has_spec_targets:
+        ag_ch = req_ag_ch
         if not ag_ch:
             ab_seqs = {s for s in (fasta_seqs.get("H"), fasta_seqs.get("L")) if s}
             ag_ch = next((c for c in struct_seqs if c not in ("H", "L") and c not in ent_binders and struct_seqs[c] not in ab_seqs), "")
         if not ag_ch:
             ag_ch = next((c for c in struct_seqs if c not in ("H", "L")), next(iter(struct_seqs), ""))
         default_ag = struct_seqs.get(ag_ch, "")
+        if ag_ch:
+            chosen_ag_src_chain = ag_ch
 
     eval_items: list[dict[str, Any]] = []
     skipped_unreadable_ids: list[str] = []
@@ -841,6 +879,7 @@ def run_cofold_eval(args: argparse.Namespace) -> None:
                 default_ag=default_ag,
                 frozen_target_ag=frozen_target_ag,
                 frozen_target_ag_by_chain=target_seqs_by_chain or None,
+                declared_target_chains=ent_targets,
                 preferred_receptor_chain=req_ag_ch,
                 max_candidates=args.max_candidates,
             )
@@ -865,7 +904,7 @@ def run_cofold_eval(args: argparse.Namespace) -> None:
                 "ag_seq": ag_fa,
                 "h_seq": h_fa,
                 "l_seq": l_fa,
-                "source_chain_map": {},
+                "source_chain_map": ({"A": chosen_ag_src_chain} if chosen_ag_src_chain else {}),
                 "upstream_capability": "",
                 "upstream_architecture": "external_fasta",
                 "parent_lineage_chain": [],
@@ -885,7 +924,7 @@ def run_cofold_eval(args: argparse.Namespace) -> None:
                 "ag_seq": ag_st,
                 "h_seq": h_st,
                 "l_seq": l_st,
-                "source_chain_map": {},
+                "source_chain_map": ({"A": chosen_ag_src_chain} if chosen_ag_src_chain else {}),
                 "upstream_capability": "",
                 "upstream_architecture": "input_structure",
                 "parent_lineage_chain": [],

@@ -26,7 +26,7 @@ AA3_TO_1: dict[str, str] = {
 
 
 def extract_structure_chain_sequences(structure_path: str | Path) -> dict[str, str]:
-    """Return `{auth_chain_id: one_letter_protein_sequence}` from model 0 via Gemmi."""
+    """Return `{auth_chain_id: one_letter_protein_sequence}` from model 0 observed coordinates via Gemmi."""
     st = gemmi.read_structure(str(structure_path))
     out: dict[str, str] = {}
     if len(st) == 0:
@@ -35,6 +35,57 @@ def extract_structure_chain_sequences(structure_path: str | Path) -> dict[str, s
         seq = "".join(AA3_TO_1[r.name] for r in ch if r.het_flag == "A" and r.name in AA3_TO_1)
         if seq:
             out[ch.name] = seq
+    return out
+
+
+def extract_structure_polymer_sequences(structure_path: str | Path) -> dict[str, dict[str, Any]]:
+    """Return `{auth_chain_id: {'observed': obs_seq, 'deposited': dep_seq, 'label_seqs': [...], 'author_nums': [...]}}` via Gemmi.
+
+    `observed` is the coordinate-bearing residue string from model 0.
+    `deposited` uses the mmCIF `_entity_poly_seq` / PDB `SEQRES` (`entity.full_sequence`) when present so
+    crystallographic missing-density gaps (e.g. 128 observed vs 129 deposited) are NEVER mistaken
+    for construct sequence mismatches; falls back to `observed` when full_sequence is absent.
+    `label_seqs` and `author_nums` preserve exact coordinate residue numbering for stripped structures.
+    """
+    st = gemmi.read_structure(str(structure_path))
+    out: dict[str, dict[str, Any]] = {}
+    if len(st) == 0:
+        return out
+    for ch in st[0]:
+        letters: list[str] = []
+        lbls: list[int | None] = []
+        auths: list[tuple[int, str]] = []
+        for r in ch:
+            if r.het_flag == "A" and r.name in AA3_TO_1:
+                letters.append(AA3_TO_1[r.name])
+                lbls.append(int(r.label_seq) if r.label_seq is not None else None)
+                auths.append((int(r.seqid.num), (r.seqid.icode or "").strip()))
+        obs_seq = "".join(letters)
+        if not obs_seq:
+            continue
+        dep_seq = obs_seq
+        has_deposited = False
+        try:
+            poly = ch.get_polymer()
+            ent = st.get_entity_of(poly) if len(poly) > 0 else None
+            if ent is not None and ent.full_sequence:
+                full_aa = [
+                    AA3_TO_1.get(str(mon).split(",")[0].strip().upper(), "X")
+                    for mon in ent.full_sequence
+                    if str(mon).strip()
+                ]
+                if full_aa and len(full_aa) >= len(obs_seq):
+                    dep_seq = "".join(full_aa)
+                    has_deposited = True
+        except Exception:
+            dep_seq = obs_seq
+        out[ch.name] = {
+            "observed": obs_seq,
+            "deposited": dep_seq,
+            "has_deposited": has_deposited,
+            "label_seqs": lbls,
+            "author_nums": auths,
+        }
     return out
 
 
@@ -123,24 +174,50 @@ def _align_observed_to_declared(
     """Align observed structural sequence (`obs_seq`, 1-based) into declared construct/mature sequence (`decl_seq`).
 
     Guarantees:
+      - Deposited coordinate labels (`obs_label_seqs`, then gapped monotonic `obs_author_nums`) are
+        consulted FIRST before any text-only contiguous search so a missing-coordinate gap inside
+        repeated residues (e.g. Ala9-gap10-Ala11 or W62-gap63) NEVER shifts a hotspot onto a missing site!
+      - When coordinate numbering explicitly records an internal gap and fails constant-offset matching
+        against `decl_seq` (e.g. a mutated residue next to a gap), returns `None` instead of guessing!
       - Every observed residue INCLUDING coordinate-bearing `'X'` (UNK) strictly occupies 1 position
         in `decl_seq` (never zero positions!).
-      - Exact contiguous match is checked first (handling exact identity & N/C-terminal extensions).
-      - For missing internal crystallographic coordinates, uses deposited `label_seq` (then monotonic
-        author residue numbers without insertion codes) via unique constant-offset alignment so
-        adjacent identical residues (e.g. W62 next to missing W63) NEVER silently shift onto missing sites!
-      - If coordinate numbering cannot resolve gaps, embeds strictly via forward-vs-backward ordered
-        subsequence alignment (each `'X'` consuming 1 slot) and returns ONLY provably unique positions
-        (`fwd[i] == bwd[i]`), leaving ambiguous sites unassigned (`ValueError` on hotspot shift).
       - Returns `None` when `obs_seq` is sequence-incompatible with `decl_seq`.
     """
     if not obs_seq or not decl_seq or len(decl_seq) < len(obs_seq):
         return None
-    if obs_seq == decl_seq:
-        return {i + 1: i + 1 for i in range(len(obs_seq))}
-
-    # 1) Exact contiguous substring match (every character including 'X' consumes 1 position)
     n_obs = len(obs_seq)
+
+    # 1) Reliable deposited label_seq numbering FIRST (handles missing internal density + N/C extensions!)
+    has_lbls = bool(obs_label_seqs and len(obs_label_seqs) == n_obs and all(v is not None for v in obs_label_seqs))
+    if has_lbls:
+        lbl_ints = [int(v) for v in obs_label_seqs]  # type: ignore[arg-type]
+        lbl_strictly_inc = all(lbl_ints[i] < lbl_ints[i + 1] for i in range(n_obs - 1))
+        if lbl_strictly_inc:
+            lbl_has_internal_gap = (lbl_ints[-1] - lbl_ints[0] + 1) != n_obs
+            lbl_map = _const_offset_alignment(obs_seq, decl_seq, lbl_ints)
+            if lbl_map is not None:
+                return lbl_map
+            # If deposited labels explicitly record missing internal coordinates and disagree with decl_seq,
+            # NEVER fall through to contiguous or numbering-free guessing!
+            if lbl_has_internal_gap:
+                return None
+
+    # 2) Monotonic insertion-code-free author residue numbers when they carry explicit internal gaps
+    has_auths = bool(obs_author_nums and len(obs_author_nums) == n_obs and all(ic == "" for _, ic in obs_author_nums))
+    if has_auths:
+        auth_ints = [int(num) for num, _ in obs_author_nums]  # type: ignore[misc]
+        auth_strictly_inc = all(auth_ints[i] < auth_ints[i + 1] for i in range(n_obs - 1))
+        if auth_strictly_inc:
+            auth_has_internal_gap = (auth_ints[-1] - auth_ints[0] + 1) != n_obs
+            auth_map = _const_offset_alignment(obs_seq, decl_seq, auth_ints)
+            if auth_map is not None:
+                return auth_map
+            if auth_has_internal_gap:
+                return None
+
+    # 3) Exact identity or contiguous substring match (every character including 'X' consumes 1 position)
+    if obs_seq == decl_seq:
+        return {i + 1: i + 1 for i in range(n_obs)}
     hits: list[int] = []
     for start in range(0, len(decl_seq) - n_obs + 1):
         if all(o == "X" or o == decl_seq[start + i] for i, o in enumerate(obs_seq)):
@@ -151,18 +228,8 @@ def _align_observed_to_declared(
         s0 = hits[0]
         return {i + 1: s0 + i + 1 for i in range(n_obs)}
 
-    # 2) Missing internal coordinates resolved via deposited label_seq or monotonic author residue numbers
-    if obs_label_seqs and len(obs_label_seqs) == n_obs and all(v is not None for v in obs_label_seqs):
-        lbl_map = _const_offset_alignment(obs_seq, decl_seq, [int(v) for v in obs_label_seqs])
-        if lbl_map is not None:
-            return lbl_map
-    if obs_author_nums and len(obs_author_nums) == n_obs and all(ic == "" for _, ic in obs_author_nums):
-        auth_map = _const_offset_alignment(obs_seq, decl_seq, [int(num) for num, _ in obs_author_nums])
-        if auth_map is not None:
-            return auth_map
-
-    # 3) Numbering-free fallback: strict forward vs backward ordered subsequence embedding
-    #    (every observed residue INCLUDING 'X' strictly consumes 1 position in decl_seq!)
+    # 4) Numbering-free fallback (ONLY when coordinate labels did not indicate an inconsistent gap):
+    #    strict forward vs backward ordered subsequence embedding (every 'X' strictly consumes 1 slot!)
     n_decl = len(decl_seq)
     fwd: list[int] = []
     j = 0

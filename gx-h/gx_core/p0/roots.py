@@ -3213,7 +3213,27 @@ class Roots:
                 # An unexpected approval, credential or user input request never grants authority.
                 raise ScopeDenied("P0 handles only official dynamic tool calls")
             try:
-                out = self._call(p, pool_id=pool_id, observation=observation)
+                try:
+                    out = self._call(p, pool_id=pool_id, observation=observation)
+                except ScopeDenied as vnc_exc:
+                    # Coalesce transient native-child verification inline (outside any SQLite write txn
+                    # and only when no client callbacks are paused) so models do not absorb retry storms.
+                    any_paused = any(
+                        getattr(c, "callbacks_paused", False) and not getattr(c, "is_closed", False)
+                        for c in (*self.clients.values(), self.client) if c is not None
+                    )
+                    if (
+                        vnc_exc.details.get("reason") == "verifying_native_child"
+                        and vnc_exc.details.get("retryable") is True
+                        and not self.conn.in_transaction
+                        and not any_paused
+                        and bool(self._pending_child_reads)
+                        and (self.client is not None or bool(self.clients))
+                    ):
+                        self._verify_child_reads(allow_repause=False)
+                        out = self._call(p, pool_id=pool_id, observation=observation)
+                    else:
+                        raise
             except SchemaInvalid as exc:
                 observation["details"] = exc.details
                 if p.get("tool") == "gx_submit_product" and not self.terminal_products:

@@ -1127,6 +1127,7 @@ def formal_reading_summary(formal_readings, *, zh):
         "endorsed_objects": endorsed_labels,
         "unendorsed_narrative_objects": [],
         "overclaim_detected": False,
+        "free_text_audit_scope": "not_evaluated",
         "formal_summary": base,
     }
 

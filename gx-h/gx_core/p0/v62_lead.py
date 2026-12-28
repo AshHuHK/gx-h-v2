@@ -686,7 +686,12 @@ def _order_module_catalog_for_cap(items, context_pkt: dict | None) -> list:
     if len(rows) != len(items):
         return list(items)
     ranked = _cs.rank_discovery_candidates(rows, signals, vis_mats, ranking_mode="a2", routing_families={})
-    return [by_idx[entry["row"]["_orig_idx"]] for entry in ranked]
+    ordered = [by_idx[entry["row"]["_orig_idx"]] for entry in ranked]
+    # Named research big modules rank ahead of `ad_hoc` because `ad_hoc_delegation: true`
+    # already advertises ad-hoc delegation separately on the brief.
+    named = [m for m in ordered if m.get("module_id") != "ad_hoc"]
+    ad_hocs = [m for m in ordered if m.get("module_id") == "ad_hoc"]
+    return [*named, *ad_hocs]
 
 
 def _cap_module_catalog(items, *, cs_bytes: int, cap_limit: int, accept_fn=None, context_pkt: dict | None = None) -> list:
@@ -722,8 +727,20 @@ def _fit_fast_discovery_area(out_pkt: dict) -> None:
         out_pkt["module_catalog_available"] = True
 
     base_mod_overhead = _size([]) if has_mod_list else 0
-    if has_nonempty_cs and _size(raw_cs) + base_mod_overhead > cap_limit:
-        raw_cs = _cs.fit_summary_to_budget(raw_cs, max(0, cap_limit - base_mod_overhead))
+    cs_is_unified = has_nonempty_cs and isinstance(raw_cs.get("discovery"), dict)
+    cs_has_cards = _cs.summary_has_cards(raw_cs) if has_nonempty_cs else False
+    # Reserve a fair slice inside the unified 1,536 B ceiling so relevant research big modules
+    # are not starved to 0 cards by legacy capability_summary sections.
+    mod_reserve = base_mod_overhead
+    if has_mods and has_nonempty_cs and cs_has_cards and not cs_is_unified:
+        ordered_mods = _order_module_catalog_for_cap(out_pkt["module_catalog"], out_pkt)
+        one_mod_sz = _size(ordered_mods[:1]) if ordered_mods else base_mod_overhead
+        two_mod_sz = _size(ordered_mods[:2]) if len(ordered_mods) >= 2 else one_mod_sz
+        target_mod = two_mod_sz if (cap_limit - two_mod_sz) >= 1024 else one_mod_sz
+        if target_mod <= cap_limit - 960:
+            mod_reserve = max(base_mod_overhead, target_mod)
+    if has_nonempty_cs and _size(raw_cs) + mod_reserve > cap_limit:
+        raw_cs = _cs.fit_summary_to_budget(raw_cs, max(0, cap_limit - mod_reserve))
         out_pkt["capability_summary"] = raw_cs
 
     cs_is_unified = has_nonempty_cs and isinstance(raw_cs.get("discovery"), dict)
@@ -842,6 +859,28 @@ def deliver(conn, brief, limit, *, staged=None):
     if _size(brief) <= room:
         # Always return an isolated copy so downstream packet formatting never mutates the full snapshot.
         out_pkt = deepcopy(brief)
+        # Eliminate duplicate goal text in catalog_discovery (matches gx_task_context slimming)
+        goal_txt = out_pkt.get("goal")
+        if isinstance(out_pkt.get("catalog_discovery"), dict) and isinstance(goal_txt, str):
+            out_pkt["catalog_discovery"] = {
+                k: v for k, v in out_pkt["catalog_discovery"].items()
+                if not ((k == "question" and v == goal_txt) or (k == "required_outputs" and v == [goal_txt]))
+            }
+        # Compact archived_charter_references on the fast path to match paginated delivery slimness
+        if isinstance(out_pkt.get("archived_charter_references"), list):
+            out_pkt["archived_charter_references"] = [
+                {
+                    "archive_id": c.get("archive_id"),
+                    "charter_id": c.get("charter_id"),
+                    "source_run_id": c.get("source_run_id"),
+                    "preset_id": c.get("preset_id"),
+                    "promotion_status": c.get("promotion_status"),
+                    "advisory_only": True,
+                    "governs_current_run": False,
+                }
+                for c in out_pkt["archived_charter_references"][:3]
+                if isinstance(c, dict)
+            ]
         _fit_fast_discovery_area(out_pkt)
         if conn is not None:
             annotated = annotate_settlement_receipts_for_delivery(conn, brief["run_id"], out_pkt)

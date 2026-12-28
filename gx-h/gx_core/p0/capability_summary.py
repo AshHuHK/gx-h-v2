@@ -894,20 +894,39 @@ def _row_match_score(
     words: tuple[str, ...],
     query_text: str = "",
 ) -> tuple[int, int]:
-    """Legacy matcher (kept solely for 2x2 OldRank comparison)."""
+    """Positive-whitelist relevance matcher (ignores limitations/caveats and stopwords)."""
     if not words:
         return 0, 0
-    fields = catalog_index._fields(row)
-    matches = catalog_index._match(fields, words, whole_token_ascii=True)
-    if not matches:
-        return 0, 0
-    score = catalog_index._match_score(row, fields, words, query_text, matches)
-    return score, len(matches)
+    score, hit_count, _ = catalog_index._positive_match_score(row, words, query_text)
+    return score, hit_count
 
 
 def _declared_weight(row: dict[str, Any]) -> int:
     raw_w = row.get("selection_weight")
     return int(raw_w) if raw_w is not None else 50
+
+
+def _collection_scope_multiplier(row: dict[str, Any], query_text: str) -> float:
+    """Purely metadata-driven scope factor: dampen cards whose declared collections are all
+    specialized to non-generic subject tokens absent from the research question."""
+    cols = [c for c in (row.get("collections") or ()) if isinstance(c, str) and c.strip()]
+    if not cols or not query_text:
+        return 1.0
+    q_fold = catalog_index._fold(query_text)
+    generic = catalog_index._GENERIC_TERMS | {"fold", "orthogonal", "cpu", "gpu", "public", "biophysics", "bio", "science"}
+    col_subjects: list[set[str]] = []
+    for c in cols:
+        toks = {
+            t for t in re.split(r"[^a-z0-9\u4e00-\u9fff]+", catalog_index._fold(c))
+            if len(t) >= 3 and t not in generic
+        }
+        if not toks:
+            # At least one general-purpose collection (e.g. protein_design, fold_orthogonal) -> never dampen!
+            return 1.0
+        col_subjects.append(toks)
+    if any(any(catalog_index._whole_token_in(t, q_fold) for t in toks) for toks in col_subjects):
+        return 1.0
+    return 0.45
 
 
 def _score_row(
@@ -917,16 +936,21 @@ def _score_row(
     query_text: str = "",
     routing_families: dict[str, Any] | None = None,
     match_stats: tuple[int, int] | None = None,
-) -> tuple[int, int, int, int, int, tuple]:
-    """Legacy ranking key (selection_weight=0 fixed via `is not None`)."""
+    material_cost: tuple[int, int] | None = None,
+) -> tuple[Any, ...]:
+    """Ranking key incorporating positive-whitelist match, collection-scope alignment, material fit, and declared weight."""
     ref = str(row.get("reference") or "")
     score, hit_count = _row_match_score(row, words, query_text) if match_stats is None else match_stats
+    if score > 0 and query_text:
+        score = int(score * _collection_scope_multiplier(row, query_text))
     weight = _declared_weight(row)
     quarantined = 1 if catalog_index._is_quarantined_reference(ref, routing_families) else 0
+    mcost = material_cost if material_cost is not None else (0, 0)
     return (
         quarantined,
         -score,
         -hit_count,
+        mcost,
         0 if row.get("status") == "available" else 1,
         -weight,
         catalog_index._version_order(ref),
@@ -1220,7 +1244,12 @@ def rank_discovery_candidates(
     for r in reps:
         mfit = evaluate_material_fit(r, visible_materials)
         key = _score_row(
-            r, words, query_text=query_text, routing_families=routing_families, match_stats=stats[id(r)],
+            r,
+            words,
+            query_text=query_text,
+            routing_families=routing_families,
+            match_stats=stats[id(r)],
+            material_cost=mfit["cost"],
         )
         scored_legacy.append({
             "row": r,
@@ -1851,7 +1880,18 @@ def pack_discovery_summary(
 
     if layout_mode == "a3":
         all_scored = list(ranked_unified or ())
-        # Score first, then truncate by score (never force 5-way equal split).
+        # Prevent any single kind (e.g. zero-input research modules on opening turn) from
+        # crowding out scored computational methods in the top visible slots.
+        top_mod = [it for it in all_scored if it["row"].get("kind") == "module"]
+        top_non_mod = [it for it in all_scored if it["row"].get("kind") != "module"]
+        if len(top_mod) > 2 and top_non_mod and all(it["row"].get("kind") == "module" for it in all_scored[:4]):
+            balanced: list[dict[str, Any]] = []
+            seen_ids: set[int] = set()
+            for it in (*top_mod[:2], *top_non_mod[:4], *all_scored):
+                if id(it) not in seen_ids:
+                    seen_ids.add(id(it))
+                    balanced.append(it)
+            all_scored = balanced
         # Cap initial working slice generously to 16 so fit_summary_to_budget records exact omitted_count.
         pre_omitted = max(0, len(all_scored) - 16)
         cards = [_build_compact_card(it, **card_kw) for it in all_scored[:16]]
@@ -1873,7 +1913,19 @@ def pack_discovery_summary(
     methods_all = list(ranked_methods or ())
     disambig_all = list(ranked_disambiguation or ())
     skills_all = list(ranked_skills or ())
-    recipes_all = list(ranked_recipes or ())
+    # Collapse redundant single-step prior-workflow-candidate recipes sharing the same step capability
+    # so they do not consume 3 slots inside the shared 1,536 B discovery budget.
+    recipes_all: list[dict[str, Any]] = []
+    seen_single_step_caps: set[str] = set()
+    for it in (ranked_recipes or ()):
+        rrow = it.get("row") if isinstance(it, dict) else None
+        caps = tuple(rrow.get("step_capabilities") or ()) if isinstance(rrow, dict) else ()
+        is_cand = isinstance(rrow, dict) and str(rrow.get("reference") or "").startswith("prior-workflow-candidate-")
+        if is_cand and len(caps) == 1:
+            if caps[0] in seen_single_step_caps:
+                continue
+            seen_single_step_caps.add(caps[0])
+        recipes_all.append(it)
     summary = {
         "scope": scope,
         "counts": status_counts,

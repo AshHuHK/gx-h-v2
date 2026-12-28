@@ -1308,6 +1308,7 @@ def _require_close_context(conn, run_id, task, root, turn_id, decision):
             SELECT 1 FROM v62_module_wakes w JOIN events e USING(event_id), json_each(e.payload_json,'$.module_instance_ids') member
             WHERE w.run_id=m.run_id AND w.round=m.round AND w.event_id<=? AND member.value=m.module_instance_id
         ) ORDER BY m.rowid""", (run_id, version, version, task["event_cursor"])).fetchall()
+    unseen_module_ids = []
     for urow in unseen_rows:
         if module_hierarchy.exempt_from_run_closeout(conn, run_id, urow, report_ref=urow["report_ref"]):
             continue
@@ -1330,22 +1331,10 @@ def _require_close_context(conn, run_id, task, root, turn_id, decision):
                     not child_has_ce or prec.get("has_counterevidence")
                 ):
                     continue
-        raise StaleRevision("A completed module report needs a fresh Lead decision before closure",
-                            details={"reason": "unseen_module_report", "module_instance_id": urow["module_instance_id"],
-                                     "brief_cursor": task["event_cursor"]})
+        unseen_module_ids.append(urow["module_instance_id"])
     from . import v62_reports
     items = v62_reports.substantive_counterevidence(conn, run_id, scope="run", goal_version=task["goal_version"])
     pending = v62_reports.undelivered_corrections(conn, run_id, "run", task["goal_version"], items)
-    if pending:
-        item = pending[0]
-        raise StaleRevision(
-            "A substantive correction needs to reach the deciding Lead before closure",
-            details={"reason": "unseen_counterevidence", "version": item["version"],
-                     "fingerprint": item["fingerprint"], "source_refs": item["source_refs"],
-                     "brief_cursor": task["event_cursor"],
-                     **{k: item[k] for k in ("flag_ref", "report_ref") if k in item}},
-        )
-
     open_mods = [
         r["module_instance_id"] for r in conn.execute(
             "SELECT * FROM v62_modules WHERE run_id=? AND status='OPEN' "
@@ -1353,10 +1342,49 @@ def _require_close_context(conn, run_id, task, root, turn_id, decision):
         ).fetchall()
         if not module_hierarchy.exempt_from_run_closeout(conn, run_id, r)
     ]
+    # Collect ALL currently pending closeout blockers in one pass so Lead never plays whack-a-mole
+    # across 3 serial gx_close_run refusals while preserving the exact primary exception semantics.
+    all_blockers: list[dict[str, Any]] = []
+    if unseen_module_ids:
+        all_blockers.append({"reason": "unseen_module_report", "module_instance_ids": unseen_module_ids})
+    if pending:
+        all_blockers.append({
+            "reason": "unseen_counterevidence",
+            "count": len(pending),
+            "items": [
+                {k: it[k] for k in ("version", "fingerprint", "source_refs", "flag_ref", "report_ref") if k in it}
+                for it in pending[:5]
+            ],
+        })
     if open_mods:
+        all_blockers.append({"reason": "open_modules_pending", "open_module_ids": open_mods})
+
+    if unseen_module_ids:
+        details = {"reason": "unseen_module_report", "module_instance_id": unseen_module_ids[0],
+                   "brief_cursor": task["event_cursor"]}
+        if len(all_blockers) > 1:
+            details["all_blockers"] = all_blockers
+        raise StaleRevision("A completed module report needs a fresh Lead decision before closure",
+                            details=details)
+    if pending:
+        item = pending[0]
+        details = {"reason": "unseen_counterevidence", "version": item["version"],
+                   "fingerprint": item["fingerprint"], "source_refs": item["source_refs"],
+                   "brief_cursor": task["event_cursor"],
+                   **{k: item[k] for k in ("flag_ref", "report_ref") if k in item}}
+        if len(all_blockers) > 1:
+            details["all_blockers"] = all_blockers
+        raise StaleRevision(
+            "A substantive correction needs to reach the deciding Lead before closure",
+            details=details,
+        )
+    if open_mods:
+        details = {"reason": "open_modules_pending", "open_module_ids": open_mods}
+        if len(all_blockers) > 1:
+            details["all_blockers"] = all_blockers
         raise ScopeDenied(
             "Collect pending module reports or explicitly cancel their delegations before closure",
-            details={"reason": "open_modules_pending", "open_module_ids": open_mods},
+            details=details,
         )
     from . import v621_policy, v62_rounds, v6_native
     if v621_policy.current(conn, run_id):
@@ -1640,8 +1668,8 @@ def _classify_failed_job(conn, run_id, node_row):
     }
 
 
-def _build_closeout_evidence_record(conn, run_id, task, decision, close_context, *, wp_close):
-    """Build a structured closeout record separating what executed from what evidence supports."""
+def _build_closeout_evidence_record(conn, run_id, task, decision, close_context, *, wp_close, adopted_claims=()):
+    """Build a structured closeout record separating execution, scientific verification, and claim maturity."""
     node_rows = conn.execute(
         "SELECT node_id, status, job_id, result_ref, json_extract(spec_json,'$.capability') AS cap "
         "FROM v6_nodes WHERE run_id=? ORDER BY rowid",
@@ -1705,6 +1733,22 @@ def _build_closeout_evidence_record(conn, run_id, task, decision, close_context,
             (run_id,),
         ).fetchone()[0]
     )
+    if adopted_claims and claims_count < len(adopted_claims):
+        claims_count = len(adopted_claims)
+    sci_ver_counts: dict[str, int] = {}
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_sci_verification_receipts'"
+    ).fetchone():
+        for vrow in conn.execute(
+            "SELECT overall_scientific_verdict AS verdict, count(*) AS c FROM p0_sci_verification_receipts WHERE run_id=? GROUP BY overall_scientific_verdict",
+            (run_id,),
+        ).fetchall():
+            sci_ver_counts[str(vrow["verdict"] or "UNKNOWN")] = int(vrow["c"])
+    claim_status_counts: dict[str, int] = {}
+    for cl in adopted_claims or ():
+        if isinstance(cl, dict):
+            st = str(cl.get("status") or cl.get("maturity") or "unknown")
+            claim_status_counts[st] = claim_status_counts.get(st, 0) + 1
     has_qualitative_or_lit = bool(
         cited_refs
         or read_sources_count > 0
@@ -1782,6 +1826,8 @@ def _build_closeout_evidence_record(conn, run_id, task, decision, close_context,
         "reviewed_sources_count": reviewed_sources_count,
         "module_reports_count": module_reports_count,
         "claims_count": claims_count,
+        "scientific_verification_counts": sci_ver_counts,
+        "claim_status_counts": claim_status_counts,
     }
     return {
         "terminal_evidence_class": term_class,
@@ -1794,6 +1840,8 @@ def _build_closeout_evidence_record(conn, run_id, task, decision, close_context,
         "unexecuted_scheduled_nodes": unexecuted_scheduled[:10],
         "execution_summary": execution_summary,
         "evidence_support": evidence_support,
+        "scientific_verification_summary": sci_ver_counts,
+        "claim_maturity_summary": claim_status_counts,
         "non_blocking_close": bool(wp_close),
     }
 
@@ -2039,15 +2087,13 @@ def _commit_prepared(conn, plan, v6_claims):
             conn, run_id, _selected_op_input_refs(plan.resolved_ops), recipient=plan.thread_id
         )
         closeout_evidence_record = None
+        wp_close = False
         if close_context is not None:
             from . import pi_method_scope, research_closeout
             wp_close = pi_method_scope.is_working_plan_policy(conn, run_id)
             if harness_policy.active(conn, run_id) and (fact := research_closeout.maybe_prompt(
                     conn, task, decision, already_observed=plan.observed_close_prompt, quantity_progress=plan.quantity_progress)):
                 return fact
-            closeout_evidence_record = _build_closeout_evidence_record(
-                conn, run_id, task, decision, close_context, wp_close=wp_close
-            )
         decision_ref, = delivery.register_manifest(ArtifactService(conn), plan.manifest, actor=plan.thread_id,
                                                    evidence_origin=document_origin(decision["evidence_refs"]))
         atomic_selected = None
@@ -2107,6 +2153,10 @@ def _commit_prepared(conn, plan, v6_claims):
         claims = v6_claims.adopt(conn, run_id, task_id, lease_id, request["context_ref"],
                                  decision_ref, request["decision"],
                                  precomputed_by_claim=claim_lineage.get("by_claim"))
+        if close_context is not None:
+            closeout_evidence_record = _build_closeout_evidence_record(
+                conn, run_id, task, decision, close_context, wp_close=wp_close, adopted_claims=claims
+            )
         # Record independent claim-inherited historical evidence & counterevidence for audit traceability
         # (never stuffed into decision['evidence_refs'] before v623_endpoint_use.verify).
         inherited_ev = list(dict.fromkeys([

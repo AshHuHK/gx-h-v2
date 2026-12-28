@@ -46,10 +46,18 @@ class Phase15Batch2AntibodyPluginsTests(unittest.TestCase):
         self.assertIn("antibody_design", sa["default_collections"])
         ab_col = wp["research_method_collections"]["antibody_design"]
         flat_caps = {cap for caps in ab_col.values() for cap in caps}
+        expected_heads = {
+            "antibody-prep-developability": "antibody-prep-developability@2",
+            "abflow-cdr-redesign": "abflow-cdr-redesign@1",
+            "iggm-antibody-design": "iggm-antibody-design@2",
+            "opendde-v2-generate": "opendde-v2-generate@2",
+            "opendde-v2-cofold-eval": "opendde-v2-cofold-eval@2",
+        }
         for cap in EXPECTED_CAPS:
             self.assertIn(cap, flat_caps)
             fam = cap.split("@", 1)[0]
-            self.assertEqual(vr["families"][fam]["candidate_newer_version"], cap)
+            self.assertIn(expected_heads[fam], flat_caps)
+            self.assertEqual(vr["families"][fam]["candidate_newer_version"], expected_heads[fam])
             self.assertEqual(vr["families"][fam]["default_when_flag_off"], cap)
 
     def test_03_resource_profiles_match_cpu_shareable_vs_exclusive_gpu_scheduling(self):
@@ -112,7 +120,7 @@ class Phase15Batch2AntibodyPluginsTests(unittest.TestCase):
         pdb = Path("/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx/science-root/code/IgGM/examples/humanization/pdb.files.native/1vfb_B_A_C.pdb")
         if not ab_py.is_file() or not pdb.is_file():
             self.skipTest("Local gx-abflow env or 1vfb PDB not present")
-        script = GX_H_ROOT / "plugins/installed/org.gx.antibody-prep/1.0.0/job-scripts/antibody_prep_developability.py"
+        script = GX_H_ROOT / "plugins/installed/org.gx.antibody-prep/1.1.0/job-scripts/antibody_prep_developability.py"
         with tempfile.TemporaryDirectory() as td:
             res = subprocess.run(
                 [str(ab_py), "-I", "-B", str(script), f"--structure={pdb}", "--scheme", "imgt", "--target-cdr", "H3", "--out", td],
@@ -127,7 +135,18 @@ class Phase15Batch2AntibodyPluginsTests(unittest.TestCase):
             self.assertEqual(rep["detected_chains"]["antigen_chains"], ["A"])
             self.assertGreater(rep["epitope"]["residue_count"], 5)
             self.assertGreater(rep["primary_antibody"]["cdr_h3_length"], 4)
-            self.assertEqual(tspec["chain_roles"]["binder_chains"], ["H", "L"])
+            # target-spec.json MUST strictly satisfy Draft 2020-12 gx.target_spec/2 (science_io.schema.json)
+            from gx_core.p0 import sci_verification
+            v_errors = list(sci_verification._draft202012_validator().iter_errors(tspec))
+            self.assertEqual(v_errors, [], f"target-spec.json schema errors: {[e.message for e in v_errors]}")
+            binder_chains = [e["chain"] for e in tspec["entities"] if e["role"] == "binder"]
+            target_chains = [e["chain"] for e in tspec["entities"] if e["role"] == "target"]
+            self.assertEqual(binder_chains, ["H", "L"])
+            self.assertEqual(target_chains, ["A"])
+            self.assertEqual(tspec["hotspot_origin"], "auto_surface_heuristic")
+            self.assertTrue(all(isinstance(h, dict) and "chain" in h and "number" in h for h in tspec.get("hotspot_residues", [])))
+            self.assertIn("all_liabilities_zero", rep["counts"])
+            self.assertTrue(rep["counts"]["liability_free_excludes_oxidation"])
             self.assertIn(">H\n", fa)
             self.assertIn("XXX", fa)
 
@@ -153,6 +172,10 @@ class Phase15Batch2AntibodyPluginsTests(unittest.TestCase):
             )
             self.assertEqual(res2.returncode, 0, res2.stderr)
             rep2 = json.loads((out2 / "antibody-prep-report.json").read_text(encoding="utf-8"))
+            tspec2 = json.loads((out2 / "target-spec.json").read_text(encoding="utf-8"))
+            v_errors2 = list(sci_verification._draft202012_validator().iter_errors(tspec2))
+            self.assertEqual(v_errors2, [], f"sequence-only target-spec.json schema errors: {[e.message for e in v_errors2]}")
+            self.assertNotIn("structure", tspec2)
             self.assertEqual(rep2["counts"]["candidates"], 1)
             self.assertEqual(rep2["candidates"][0]["candidate_id"], "test_cand_1")
 

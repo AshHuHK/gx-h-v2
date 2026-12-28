@@ -17,6 +17,7 @@ from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any, Mapping
 
@@ -643,10 +644,37 @@ _AA3_TO_1 = {
 
 
 def extract_chain_sequences_from_mmcif(text: str) -> dict[str, str]:
-    """Deterministic lightweight stdlib parser extracting per-chain 1-letter sequences from mmCIF."""
-    chains: dict[str, list[tuple[str, str]]] = {}
-    seen: set[tuple[str, str, str]] = set()
-    lines = text.splitlines()
+    """Extract per-chain 1-letter polymer sequences from mmCIF via Gemmi (preserving insertion codes)."""
+    raw = str(text or "")
+    if not raw.strip():
+        return {}
+    try:
+        import gemmi
+
+        cif_text = raw if re.search(r"(?m)^\s*data_\S+", raw) else f"data_gx\n{raw}"
+        doc = gemmi.cif.read_string(cif_text)
+        if len(doc) > 0:
+            st = gemmi.make_structure_from_block(doc[0])
+            if len(st) > 0:
+                chains: dict[str, list[str]] = {}
+                seen: set[tuple[str, int, str, str]] = set()
+                for ch in st[0]:
+                    for res in ch:
+                        comp = (res.name or "").upper()
+                        if comp not in _AA3_TO_1:
+                            continue
+                        key = (ch.name, int(res.seqid.num), str(res.seqid.icode or "").strip(), comp)
+                        if key not in seen:
+                            seen.add(key)
+                            chains.setdefault(ch.name, []).append(_AA3_TO_1[comp])
+                if chains:
+                    return {ch: "".join(aas) for ch, aas in chains.items()}
+    except Exception:
+        pass
+    # Fallback minimal loop reader (also tracks pdbx_PDB_ins_code so insertion codes are never dropped)
+    chains_fb: dict[str, list[str]] = {}
+    seen_fb: set[tuple[str, str, str, str]] = set()
+    lines = raw.splitlines()
     i, n = 0, len(lines)
     while i < n:
         if lines[i].strip() == "loop_":
@@ -660,6 +688,7 @@ def extract_chain_sequences_from_mmcif(text: str) -> dict[str, str]:
                 idx = {name: k for k, name in enumerate(names)}
                 c_ch = idx.get("auth_asym_id", idx.get("label_asym_id"))
                 c_seq = idx.get("auth_seq_id", idx.get("label_seq_id"))
+                c_ins = idx.get("pdbx_PDB_ins_code")
                 c_comp = idx.get("auth_comp_id", idx.get("label_comp_id"))
                 c_grp = idx.get("group_PDB")
                 while i < n:
@@ -672,15 +701,18 @@ def extract_chain_sequences_from_mmcif(text: str) -> dict[str, str]:
                         if grp in ("ATOM", "HETATM"):
                             ch = parts[c_ch]
                             seq_id = parts[c_seq]
+                            ins = parts[c_ins] if c_ins is not None else ""
+                            if ins in (".", "?"):
+                                ins = ""
                             comp = parts[c_comp].upper()
-                            key = (ch, seq_id, comp)
-                            if key not in seen and comp in _AA3_TO_1:
-                                seen.add(key)
-                                chains.setdefault(ch, []).append((seq_id, _AA3_TO_1[comp]))
+                            key_fb = (ch, seq_id, ins, comp)
+                            if key_fb not in seen_fb and comp in _AA3_TO_1:
+                                seen_fb.add(key_fb)
+                                chains_fb.setdefault(ch, []).append(_AA3_TO_1[comp])
                     i += 1
                 continue
         i += 1
-    return {ch: "".join(aa for _, aa in res_list) for ch, res_list in chains.items()}
+    return {ch: "".join(aas) for ch, aas in chains_fb.items()}
 
 
 def check_receptor_chain_integrity(

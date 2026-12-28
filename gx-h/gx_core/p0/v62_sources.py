@@ -2114,11 +2114,21 @@ def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False
             AND a.origin='JOB_OUTPUT' AND a.published=1 AND a.job_id=json_extract(e.payload_json,'$.job_id')
             AND a.sha256=json_extract(e.payload_json,'$.sha256') AND (? IS NULL OR e.event_id<=?)
             ORDER BY e.event_id LIMIT 1""", (run_id, ref, cursor, cursor)).fetchone()
-        if not material:
-            raise ScopeDenied(
-                'Source must be an original, registered material of this Goal',
-                details={'field': 'source_ref', 'reason': 'source_not_registered'},
-            )
+    if not material and (can_read_artifact is None or can_read_artifact(ref)):
+        # Allow authorized same-run gx_fetch recorded downloads (origin='INGEST', kind='fetched_material')
+        # to be indexed and read with gx_read_source without duplicate re-downloading, preserving honest
+        # source_kind='recorded_fetch' and URL/SHA-256 provenance.
+        material = conn.execute("""SELECT a.*, 'fetched_material' AS role,
+            coalesce(json_extract(a.provenance_json, '$.source_rel_path'), a.rel_path) AS input_path
+            FROM artifacts a
+            WHERE a.run_id=? AND a.artifact_ref=? AND a.origin='INGEST'
+              AND a.kind='fetched_material' AND a.published=1
+            LIMIT 1""", (run_id, ref)).fetchone()
+    if not material:
+        raise ScopeDenied(
+            'Source must be an original, registered material of this Goal',
+            details={'field': 'source_ref', 'reason': 'source_not_registered'},
+        )
     path = Path(material['input_path'])
     desc = read_descriptor(path.name, origin=material['origin'])
     fmt = FORMATS.get(path.suffix.lower())
@@ -2148,9 +2158,18 @@ def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False
         raw = ArtifactService(conn).read_bytes(ref, expected_sha256=digest)
     if not row:
         provenance = {'role': material['role']}
-        message_id = store.loads(material, 'provenance_json', {}).get('source_message_id')
+        prov_meta = store.loads(material, 'provenance_json', {})
+        message_id = prov_meta.get('source_message_id')
         if message_id:
             provenance.update(source_message_id=message_id, source_kind='pi_material')
+        elif material['origin'] == 'INGEST' and material['kind'] == 'fetched_material':
+            fetch_info = prov_meta.get('fetch') if isinstance(prov_meta.get('fetch'), dict) else {}
+            provenance.update(
+                source_kind='recorded_fetch',
+                original_url=fetch_info.get('original_url'),
+                final_url=fetch_info.get('final_url'),
+                fetched_at_utc=fetch_info.get('fetched_at_utc'),
+            )
         sid = persist_index(conn, run_id, ref, digest, path.name, fmt, len(raw), provenance, document_index(raw, fmt))
         row = conn.execute('SELECT * FROM sources WHERE source_id=?', (sid,)).fetchone()
     if ((row['namespace'], row['blob_artifact_ref'], row['blob_sha256'], row['version']) != (run_id, ref, digest, digest)
@@ -2769,14 +2788,30 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
             if sref != payload['source_ref']:
                 payload = {**payload, 'source_ref':sref}
         if sref not in visible:
-            raise ScopeDenied(
-                'The original source is outside the frozen inputs of this assignment',
-                details={
-                    'field': 'source_ref' if tool != REVIEW else 'evidence_ref',
-                    'reason': 'source_not_visible',
-                    'recovery_hint': 'Cite only a registered source_ref present in this task scope.',
-                },
-            )
+            # Allow Run Lead to read authorized same-run gx_fetch downloads (origin='INGEST',
+            # kind='fetched_material') acquired during this active turn without waiting for a
+            # task refresh or re-downloading identical bytes via a literature Job.
+            is_live_fetch = False
+            if tool == READ and scope == 'run' and not module:
+                f_row = conn.execute(
+                    "SELECT 1 FROM artifacts WHERE run_id=? AND artifact_ref=? "
+                    "AND origin='INGEST' AND kind='fetched_material' AND published=1 LIMIT 1",
+                    (run_id, sref),
+                ).fetchone()
+                if f_row is not None:
+                    from . import workspace_objects
+                    blind_set = workspace_objects._blind_refs(conn, run_id) if hasattr(workspace_objects, "_blind_refs") else set()
+                    if sref not in blind_set:
+                        is_live_fetch = True
+            if not is_live_fetch:
+                raise ScopeDenied(
+                    'The original source is outside the frozen inputs of this assignment',
+                    details={
+                        'field': 'source_ref' if tool != REVIEW else 'evidence_ref',
+                        'reason': 'source_not_visible',
+                        'recovery_hint': 'Cite only a registered source_ref present in this task scope.',
+                    },
+                )
         if module:
             from . import recipe_holdout
             recipe_holdout.check_adopted_module(conn, run_id, module["open_key"], module["module_instance_id"], [sref])

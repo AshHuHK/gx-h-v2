@@ -434,7 +434,21 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
                     and req_grade in ('model_executed', 'model_evaluation_checked', 'delivery_completed')):
                 check_note = {'requested_grade': req_grade, 'status': 'UNVERIFIED_DRAFT_ANNOTATION', 'reason': str(exc)}
             else:
-                explain(exc, 'claim_grade', 'evidence_check')
+                src_facts = [
+                    {
+                        "artifact_ref": s["artifact_ref"],
+                        "source_class": s.get("source_class"),
+                        **({"origin": s.get("origin")} if s.get("origin") else {}),
+                    }
+                    for s in sources
+                ]
+                explain(
+                    exc,
+                    'claim_grade',
+                    'evidence_check',
+                    source_facts=src_facts,
+                    admissible_levels=['open', 'insufficient'],
+                )
                 if (v621_policy.enabled(conn, run_id) and harness_policy.named_method_inputs(brief)
                         and isinstance(exc, SchemaInvalid)):
                     src_refs = [s['artifact_ref'] for s in sources]
@@ -613,11 +627,25 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
             usable = any(s['source_class'] in ('computed_result', 'supplied_measurement', 'retrospective_evaluation')
                          for s in sources)
         if not usable:
+            src_facts = [
+                {
+                    "artifact_ref": s["artifact_ref"],
+                    "source_class": s.get("source_class"),
+                    **({"origin": s.get("origin")} if s.get("origin") else {}),
+                }
+                for s in sources
+            ]
             error = SchemaInvalid('this level requires applicable evidence or a classified measurement; execution, '
                                 'fixtures and unspecified inputs cannot establish the proposed direction',
                                 details={'proposed_level': payload['level'], 'admissible_levels': ['open', 'insufficient'],
                                          'scope': payload['scope'], 'evidence_refs': payload['evidence_refs']})
-            raise explain(error, 'claim_ground', 'level')
+            raise explain(
+                error,
+                'claim_ground',
+                'level',
+                source_facts=src_facts,
+                admissible_levels=['open', 'insufficient'],
+            )
     draft = dict(schema=SCHEMA, **binding, decision_scope=task['scope'], event_cursor=task['event_cursor'],
                  claim=payload, sources=sources)
     if check_receipt is not None:

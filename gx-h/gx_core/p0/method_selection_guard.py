@@ -10,6 +10,7 @@ Governing principle:
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from ..artifacts import ArtifactService
@@ -185,19 +186,31 @@ def assess_node_selection(
         )
     )
 
-    node_wants_scaffold_around_motif = any(t in q_fold for t in _SCAFFOLD_AROUND_MOTIF_TERMS)
+    # Strip explicitly negated prose clauses so phrases like "Exclude all macrocycles" or
+    # "without cyclic peptides" never get misclassified as requesting cyclic design.
+    q_positive = re.sub(
+        r"(?:\b(?:exclude|excluding|without|no|not|non[-\s]?|avoid|avoiding|omit|omitting)\b|排除|不含|不要|非|避免)"
+        r"[^.;,\n!?。；，！？]{0,48}",
+        " ",
+        q_fold,
+    )
+    node_wants_scaffold_around_motif = any(t in q_positive for t in _SCAFFOLD_AROUND_MOTIF_TERMS)
     node_wants_linear_control = (
         any(t in q_fold for t in _LINEAR_CONTROL_TERMS)
         or ts_chemistry == "linear"
         or ts_cyclization == "linear"
     )
-    text_wants_cyclic = (not node_wants_linear_control) and any(t in q_fold for t in _CYCLIC_TERMS)
+    text_wants_cyclic = (not node_wants_linear_control) and any(t in q_positive for t in _CYCLIC_TERMS)
     ts_wants_cyclic = (not node_wants_linear_control) and (
         any(k in ts_chemistry for k in ("cyclic", "macrocycle", "head_to_tail", "disulfide", "lactam"))
         or any(k in ts_cyclization for k in ("head_to_tail", "disulfide", "lactam", "cyclic", "macrocycle", "thioether"))
     )
     node_wants_cyclic_binder = (text_wants_cyclic or ts_wants_cyclic) and (
-        any(t in q_fold for t in _BINDER_TERMS) or has_fixed_target or has_forbidden_sites or ts_wants_cyclic
+        any(t in q_positive for t in _BINDER_TERMS) or has_fixed_target or has_forbidden_sites or ts_wants_cyclic
+    )
+    structured_cyclic_conflict = bool(
+        ts_wants_cyclic
+        or (has_fixed_target and has_forbidden_sites and not node_wants_scaffold_around_motif and not node_wants_linear_control)
     )
 
     entity_type = produces.get("entity_type")
@@ -212,7 +225,7 @@ def assess_node_selection(
                 "produces": produces,
                 "acts_on": acts_on,
             }
-        if node_wants_cyclic_binder or (has_fixed_target and has_forbidden_sites and not node_wants_scaffold_around_motif and not node_wants_linear_control):
+        if node_wants_cyclic_binder or structured_cyclic_conflict:
             alts = _suggest_alternatives(
                 installed_cards,
                 desired_entity_type="cyclic_peptide_binder",
@@ -221,6 +234,7 @@ def assess_node_selection(
             )
             return {
                 "verdict": "conflict",
+                "conflict_basis": "structured_contract" if structured_cyclic_conflict else "prose_advisory",
                 "capability": capability,
                 "reason": (
                     f"{capability} produces a de novo protein scaffold around an embedded positive conditioning motif "
@@ -255,6 +269,7 @@ def assess_node_selection(
         )
         return {
             "verdict": "conflict",
+            "conflict_basis": "structured_contract" if ts_wants_cyclic else "prose_advisory",
             "capability": capability,
             "reason": (
                 f"{capability} explicitly produces {entity_type} and does not generate cyclic peptide binders."
@@ -331,12 +346,15 @@ def enforce_decision_nodes(
             authorized_caps=authorized_caps,
         )
         assessments.append(verdict)
-        if verdict["verdict"] == "conflict":
+        # Hard-block ONLY when backed by an explicit structured TargetSpec contract;
+        # prose-only keyword heuristics remain non-blocking advisory assessments.
+        if verdict["verdict"] == "conflict" and verdict.get("conflict_basis") == "structured_contract":
             raise SchemaInvalid(
                 f"Node {op.get('node') or idx} method conflict: {verdict['reason']}",
                 details={
                     "reason": "method_product_conflict",
                     "selection_verdict": "conflict",
+                    "conflict_basis": "structured_contract",
                     "node": op.get("node"),
                     "capability": cap,
                     "produces": verdict.get("produces"),

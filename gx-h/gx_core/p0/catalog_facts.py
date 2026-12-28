@@ -21,34 +21,14 @@ def dependencies(method):
 def _ready(conn, deps, environments_seen):
     if deps is None:
         return None
-    env_id = deps["env_id"]
-    if env_id not in environments_seen:
-        view = environments.readiness_view(conn, env_id)
-        env = None
-        if view["registered"]:
-            env = environments.view(conn, env_id)
-        elif env_id == "control-plane-python":
-            # Activation registers this process's interpreter when the environment is new.
-            env = manifest.EnvView(env_id=env_id, python=sys.executable, prefix=sys.prefix, binaries={})
-        ready = view["ready"] if view["fresh"] else (True if env and not view["registered"] else None)
-        environments_seen[env_id] = env, ready
-    env, ready = environments_seen[env_id]
-    try:
-        for template in deps["data"]:
-            path = manifest.resolve_path(template, env=env)
-            if not os.access(path, os.R_OK | (os.X_OK if path.is_dir() else 0)):
-                return False
-        for template in deps["weights"]:
-            path = manifest.resolve_path(template, env=env)
-            if not path.is_file() or not os.access(path, os.R_OK):
-                return False
-    except (GxError, OSError):
-        return None
-    if env:
-        program = env.python if deps["program"] == "env.python" else env.binaries.get(deps["program"][8:])
-        if not program or not Path(program).is_file() or not os.access(program, os.X_OK):
-            return False
-    return ready
+    from . import catalog_taxonomy
+    return catalog_taxonomy.environment_readiness(
+        conn,
+        deps,
+        environments_seen,
+        installed=True,
+        reference_only=False,
+    ).get("dependency_ready")
 
 
 def executions(conn, run, brief, candidates):

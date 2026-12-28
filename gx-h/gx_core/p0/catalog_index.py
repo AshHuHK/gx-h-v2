@@ -777,10 +777,28 @@ _STOP = frozenset("a an and are as at by for from how in is of on or the to with
 _GENERIC_TERMS = frozenset(_fold(t) for t in (
     "设计", "方法", "工具", "模型", "分析", "预测", "结构", "蛋白", "研究", "数据", "文件",
     "验证", "评估", "准备", "过滤", "搜索", "生成", "筛选", "打分", "质控", "对照",
-    "design", "method", "model", "analysis", "structure", "protein", "data", "search",
-    "tool", "filter", "eval", "check", "prep", "score", "run", "prediction", "validation",
-    "generation", "screening", "qc", "source", "sources", "record", "records",
-    "spec", "specs", "mcp",
+    "design", "method", "methods", "model", "models", "analysis", "structure", "structures",
+    "structural", "protein", "data", "search", "tool", "tools", "filter", "eval", "evaluate",
+    "evaluation", "check", "prep", "prepare", "score", "scoring", "run", "runs", "prediction",
+    "predictions", "predict", "validation", "generation", "generate", "screening", "screen",
+    "qc", "source", "sources", "record", "records", "spec", "specs", "mcp",
+    # Standard non-informative English stopwords & generic research/retrieval verbs that
+    # should never earn exact-identifier (+100) or tag-boost (+40) relevance scores.
+    "a", "an", "and", "or", "the", "of", "in", "on", "to", "for", "with", "by", "at", "from", "as",
+    "is", "are", "was", "were", "be", "been", "not", "no", "that", "this", "these", "those", "it",
+    "its", "their", "our", "your", "we", "you", "they", "which", "who", "what", "when", "where",
+    "how", "why", "while", "against", "across", "between", "into", "over", "under", "via", "using",
+    "use", "used", "can", "may", "must", "should", "will", "would", "all", "any", "each", "both",
+    "more", "most", "other", "such", "only", "also", "than", "then", "but", "if", "s", "vs",
+    "whether", "complete", "direct", "secondary", "best", "top", "full", "new", "old", "high",
+    "low", "open", "public", "local", "existing", "explicit", "general", "standard", "primary",
+    "specific", "exact", "single", "multi", "research", "scientific", "science", "study",
+    "question", "context", "objective", "objectives", "evidence", "support",
+    "query", "read", "compare", "comparison", "review",
+    "report", "audit", "assess", "quantify", "measure", "measured",
+    "quantitative", "qualitative", "basis", "criteria", "stopping", "follow-up", "autonomous",
+    "candidate", "candidates", "target", "targets", "input", "inputs", "output", "outputs",
+    "result", "results", "system", "module", "modules",
 ))
 # Non-ASCII alias compounds decomposable into a known concept plus generic suffix
 # (e.g. "环肽设计" = "环肽" + "设计") so phrases like "环肽靶点的设计" keep compound recall
@@ -1002,7 +1020,7 @@ _TAG_ALIAS_FIELDS = frozenset({
 
 def _identifier_tokens(row):
     tokens = set()
-    for key in ("reference", "canonical_method_id", "provider"):
+    for key in ("reference", "canonical_method_id"):
         raw = row.get(key)
         if isinstance(raw, str) and raw:
             folded = _fold(raw)
@@ -2285,6 +2303,30 @@ def _annotate_row_views_and_workflow(
         scope_info=scope_info,
     )
     row["entry_action"] = action
+    if kind == "method":
+        callable_now = bool(action.get("callable"))
+        granted_now = bool(row.get("execution_granted", row.get("status") == "available"))
+        entry_tool = action.get("entry_tool")
+        act_name = action.get("action")
+        if granted_now and callable_now:
+            bstate = "bound"
+        elif callable_now and entry_tool == "gx_run_step":
+            bstate = "auto_bind_on_run"
+        elif act_name in ("select_then_execute", "select_capability_first", "select_exact_provider"):
+            bstate = "select_required"
+        else:
+            bstate = "unavailable"
+        row["callable_now"] = callable_now
+        row["binding_state"] = bstate
+        if callable_now and entry_tool == "gx_run_step":
+            hint = "Run directly via gx_run_step"
+            if not granted_now:
+                hint += " (auto-binds on first run)"
+            row["action_hint"] = hint
+        elif callable_now and entry_tool:
+            row["action_hint"] = f"Callable via {entry_tool}"
+        elif action.get("reason"):
+            row["action_hint"] = f"Not directly runnable: {action['reason']}"
     if kind == "recipe":
         allowed = bool(action.get("callable")) and action.get("action") == "preview_then_adopt"
         row.update(executable_workflow=allowed, execution_granted=allowed, linked_knowledge=False)
@@ -2675,6 +2717,63 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                             break
                     if prods:
                         produced_by_methods[srole] = prods
+            # 1b) Structural output-stem/kind producer discovery for typed roles lacking explicit input_object_types
+            #     (e.g., `panel` -> `panel.json` / `file:enzyme_variant_panel`; `msa_a3m` -> `*.a3m`).
+            _GENERIC_ROLES = frozenset({"input", "inputs", "source", "sources", "request", "query", "file", "data", "scope", "archive"})
+            declared_in_ots = in_ots if isinstance(in_ots, dict) else {}
+            for srole in _input_roles(row):
+                if srole in produced_by_methods or srole in declared_in_ots or not isinstance(srole, str):
+                    continue
+                r_norm = srole.strip().lower().replace("-", "_")
+                if len(r_norm) < 3 or r_norm in _GENERIC_ROLES:
+                    continue
+                prods_s: list[dict[str, str]] = []
+                seen_s: set[tuple[str, str]] = set()
+                for other_row in rows:
+                    if other_row.get("kind") != "method" or other_row.get("reference") == row["reference"]:
+                        continue
+                    for o in (other_row.get("outputs") or ()):
+                        if not isinstance(o, dict) or not o.get("name"):
+                            continue
+                        oname = str(o["name"])
+                        okind = str(o.get("kind") or "")
+                        if okind.startswith("dir:"):
+                            continue
+                        base_name = oname.rsplit("/", 1)[-1]
+                        if "." in base_name:
+                            raw_stem, raw_ext = base_name.rsplit(".", 1)
+                        else:
+                            raw_stem, raw_ext = base_name, ""
+                        ostem = raw_stem.lower().replace("-", "_")
+                        oext = raw_ext.lower()
+                        k_suf = okind.split(":", 1)[-1].lower().replace("-", "_")
+                        matched_role = (
+                            ostem == r_norm
+                            or k_suf == r_norm
+                            or k_suf.endswith("_" + r_norm)
+                            or (
+                                oext in ("a3m", "cif", "pdb", "fasta", "sdf", "mol2")
+                                and r_norm.endswith("_" + oext)
+                                and r_norm.split("_", 1)[0] in ostem
+                            )
+                        )
+                        if not matched_role:
+                            continue
+                        pkey = (str(other_row["reference"]), oname)
+                        if pkey in seen_s:
+                            continue
+                        seen_s.add(pkey)
+                        prods_s.append({
+                            "reference": str(other_row["reference"]),
+                            "output": oname,
+                            "output_kind": okind or "file",
+                        })
+                        if len(prods_s) >= 5:
+                            break
+                    if len(prods_s) >= 5:
+                        break
+                if prods_s:
+                    produced_by_methods[srole] = prods_s
             # 2) Project declared per-slot `accepts` from method_card.applicable_domain (zero invented accepts)
             mc_doc = (spec.get("method_card") if isinstance(spec, dict) else None) or (row.get("method") if isinstance(row.get("method"), dict) else None)
             app_dom = (
@@ -2806,6 +2905,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             "input_slot_specs", "input_object_types", "grouped_item_object_type", "grouped_inputs",
             "resource_form", "implementation_mode", "step_purposes",
             "executable_workflow", "linked_knowledge", "runnable_entry", "entry_action",
+            "callable_now", "binding_state", "action_hint",
             "can_python_transform", "readonly", "authorized_capabilities", "selectable_capabilities", "effective_method_count",
             "selection_weight", "selection_tier", "default_route", "eval_card", "workflow_card",
         ):
@@ -3011,6 +3111,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             "cost_class", "module_id", "version", "canonical_method_id",
             "domain", "use", "proposal_ref", "views", "research_roles",
             "executable_workflow", "linked_knowledge", "runnable_entry", "entry_action",
+            "callable_now", "binding_state", "action_hint",
             "selection_weight", "selection_tier", "default_route",
         ) if key in row}
         if row["kind"] == "recipe" and "entry" in row:

@@ -1350,6 +1350,8 @@ def fetch_url(
     workspace_objects.project_workspace_views(
         conn, run_id, root_dir, blind=blind, blind_refs=blind_refs,
     )
+    from . import v62_sources
+    rdesc = v62_sources.read_descriptor(safe_name, origin="INGEST")
     return {
         **fetch_meta,
         "artifact_ref": art.artifact_ref,
@@ -1357,6 +1359,8 @@ def fetch_url(
         "object_path": str(root_dir / "objects" / art.artifact_ref / workspace_objects.projected_payload_filename(safe_name)),
         "sha256": art.sha256,
         "bytes": len(data),
+        "read_with": rdesc["read_with"],
+        "source_registration_status": "recorded_fetch_readable",
     }
 
 

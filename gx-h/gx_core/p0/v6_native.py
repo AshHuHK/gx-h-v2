@@ -3451,7 +3451,11 @@ def _call(roots, p, original=None):
                         # Always attach the full condition-matched verified hints (dedicated + general)
                         # instead of keeping a generic-only or partial list.
                         result["rsi_hints"] = list(pre_rsi_hints)
-                    if isinstance(result, dict) and packet.get("scope") == "run":
+                    if (
+                        isinstance(result, dict)
+                        and packet.get("scope") == "run"
+                        and not packet.get("archived_charter_references")
+                    ):
                         try:
                             from . import design_charter
                             arch_path = design_charter.default_site_archive_path(roots.conn)
@@ -3462,7 +3466,19 @@ def _call(roots, p, original=None):
                                     limit=3,
                                 )
                                 if arch_refs and "archived_charter_references" not in result:
-                                    result["archived_charter_references"] = arch_refs
+                                    result["archived_charter_references"] = [
+                                        {
+                                            "archive_id": c.get("archive_id"),
+                                            "charter_id": c.get("charter_id"),
+                                            "source_run_id": c.get("source_run_id"),
+                                            "preset_id": c.get("preset_id"),
+                                            "promotion_status": c.get("promotion_status"),
+                                            "advisory_only": True,
+                                            "governs_current_run": False,
+                                        }
+                                        for c in arch_refs
+                                        if isinstance(c, dict)
+                                    ]
                         except Exception:
                             pass
                     if packet.get("pi_method_scope") and packet.get("scope") == "run":

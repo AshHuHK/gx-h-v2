@@ -651,6 +651,18 @@
     {
       "path": "org.gx.scholarly-sources/1.2.0",
       "sha256": "9b33f2df664423e3bcf885d3fe5d484d60f95f1ef618542ab1eb2c70ff9a7079"
+    },
+    {
+      "path": "org.gx.antibody-prep/1.1.0",
+      "sha256": "ec686c3adb8fd2e5d5ee467d62c64bbb9a1a709c024da7f9d7d68ec71afdb0b1"
+    },
+    {
+      "path": "org.gx.model-iggm/1.1.0",
+      "sha256": "c055d5d62975690a552e95035afee031bc1f522ab98e6b682bad2299cd00f549"
+    },
+    {
+      "path": "org.gx.model-opendde2/1.1.0",
+      "sha256": "75456a03668e43330471fa8d482e86766d3e1edbf6742892dfce29b0759a569f"
     }
   ],
   "archived_methods": {
@@ -1236,6 +1248,9 @@
       ],
       "org.gx.antibody-prep@1.0.0": [
         "antibody-prep-developability@1"
+      ],
+      "org.gx.antibody-prep@1.1.0": [
+        "antibody-prep-developability@2"
       ]
     },
     "archived_structure": {
@@ -1499,6 +1514,10 @@
       ],
       "org.gx.model-opendde2@1.0.0": [
         "opendde-v2-cofold-eval@1"
+      ],
+      "org.gx.model-opendde2@1.1.0": [
+        "opendde-v2-generate@2",
+        "opendde-v2-cofold-eval@2"
       ]
     },
     "enzyme_stability": {
@@ -1741,6 +1760,16 @@
       ],
       "org.gx.biophys-filter@1.5.0": [
         "rosetta-interface-filter@6"
+      ],
+      "org.gx.antibody-prep@1.1.0": [
+        "antibody-prep-developability@2"
+      ],
+      "org.gx.model-iggm@1.1.0": [
+        "iggm-antibody-design@2"
+      ],
+      "org.gx.model-opendde2@1.1.0": [
+        "opendde-v2-generate@2",
+        "opendde-v2-cofold-eval@2"
       ]
     }
   },
@@ -1778,7 +1807,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "5e3af530e9ea51b3dc31f5a3cb0430bccdebac2890817b987cf027e9cad3f2a4",
-    "sha256": "bce8249217325b7a9c7df102dc37f42b5362b8a4f80f918ab93f1d449882c531"
+    "invalidation_key": "d095ed9a0331c4fd1ae140e75cc496c2666c352d5a6c9eff4a3a4a5db835cfe0",
+    "sha256": "538f8675d13158e9a04356f6cdf4777d449c243e35058a289fbea8362d48dc17"
   }
 }

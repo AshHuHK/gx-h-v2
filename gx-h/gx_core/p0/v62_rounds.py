@@ -614,25 +614,45 @@ def late_evidence(conn, rid, cursor, *, closing_actor=None, visible_refs=None):
                        WHERE s.run_id=? AND s.node_id=? LIMIT 1""",
                     (rid, row["subject_id"]),
                 ).fetchone()
-                if ws_row is not None and ws_row["put_by"] == closing_actor:
+                if ws_row is not None:
                     pl = store.loads(row, "payload_json")
                     st = pl.get("status")
                     rref = pl.get("result_ref")
-                    if st in ("SUCCEEDED", "REUSED") and rref is not None and vis_set is not None and rref in vis_set:
-                        continue
-                    # For non-success terminal settlements (FAILED/BLOCKED/CANCELLED/SKIPPED_UPSTREAM_EMPTY),
-                    # exempt ONLY when a persisted p0_root_calls receipt on this closing thread explicitly
-                    # delivered this exact node_id + terminal status; never suppress unseen failures!
-                    if st in ("FAILED", "BLOCKED", "CANCELLED", "SKIPPED_UPSTREAM_EMPTY"):
-                        acked = conn.execute(
-                            """SELECT 1 FROM p0_root_calls
-                               WHERE thread_id=?
-                                 AND json_extract(result_json, '$.node_id')=?
-                                 AND json_extract(result_json, '$.status')=?
+                    is_own = ws_row["put_by"] == closing_actor
+                    if is_own:
+                        if st in ("SUCCEEDED", "REUSED") and rref is not None and vis_set is not None and rref in vis_set:
+                            continue
+                        # For non-success terminal settlements (FAILED/BLOCKED/CANCELLED/SKIPPED_UPSTREAM_EMPTY),
+                        # exempt ONLY when a persisted p0_root_calls receipt on this closing thread explicitly
+                        # delivered this exact node_id + terminal status; never suppress unseen failures!
+                        if st in ("FAILED", "BLOCKED", "CANCELLED", "SKIPPED_UPSTREAM_EMPTY"):
+                            acked = conn.execute(
+                                """SELECT 1 FROM p0_root_calls
+                                   WHERE thread_id=?
+                                     AND json_extract(result_json, '$.node_id')=?
+                                     AND json_extract(result_json, '$.status')=?
+                                   LIMIT 1""",
+                                (closing_actor, row["subject_id"], st),
+                            ).fetchone()
+                            if acked is not None:
+                                continue
+                    elif st in ("SUCCEEDED", "REUSED") and rref is not None:
+                        # A child's successful workspace step whose output has ALREADY been explicitly
+                        # delivered or read by this closing Lead does not force a redundant full brief refresh.
+                        delivered_to_lead = conn.execute(
+                            """SELECT 1 FROM p0_root_artifact_reads r
+                               JOIN p0_roots pr ON pr.root_key=r.root_key
+                               WHERE pr.run_id=? AND pr.thread_id=? AND r.artifact_ref=?
                                LIMIT 1""",
-                            (closing_actor, row["subject_id"], st),
+                            (rid, closing_actor, rref),
+                        ).fetchone() or conn.execute(
+                            """SELECT 1 FROM events
+                               WHERE run_id=? AND kind='gx.evidence.delivered' AND actor=?
+                                 AND json_extract(payload_json, '$.artifact_ref')=?
+                               LIMIT 1""",
+                            (rid, closing_actor, rref),
                         ).fetchone()
-                        if acked is not None:
+                        if delivered_to_lead is not None:
                             continue
             if kind == "v62.module.wake":
                 w_payload = store.loads(row, "payload_json")

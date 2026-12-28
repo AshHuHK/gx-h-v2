@@ -1049,8 +1049,17 @@ def _probe_fields(conn, run_id, snapshot, ops, allowed, local, *, scope_info=Non
                                                module_binding={"descriptor": binding} if binding else None)
                 simple = not (provider and provider.bind) and "{inputs.json}" not in method["entry"]["argv_template"]
                 automatic = []
+                from ..capabilities import contract as capability_contract
+                slot_types = capability_contract.manifest_input_object_types(method)
                 for role in roles:
                     matches = [item["artifact_ref"] for item in visible if item.get("role") == role]
+                    if not matches:
+                        expected_otype = slot_types.get(role)
+                        if expected_otype:
+                            matches = [
+                                item["artifact_ref"] for item in visible
+                                if item.get("object_type") == expected_otype
+                            ]
                     if len(matches) == 1:
                         automatic.extend(matches)
                 if simple and roles and len(automatic) == len(roles) and len(set(automatic)) == len(roles):

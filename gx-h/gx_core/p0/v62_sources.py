@@ -3222,8 +3222,18 @@ def report_quotation(conn, run_id, scope, finding, reads):
                     continue
                 doc = _document(conn, ref, owned)
                 if (doc['anchor_status'] != 'VERBATIM' or doc['source_ref'] != original
-                        or doc['extract_receipt_id'] != pair['receipt_id'] or doc['text_sha256'] != seg['text_sha256']):
+                        or doc['source_version'] != src['version'] or doc['source_sha256'] != src['blob_sha256']
+                        or doc['segment_id'] != seg['segment_id'] or doc['text_sha256'] != seg['text_sha256']):
                     continue
+                delegated = doc['extract_receipt_id'] != pair['receipt_id']
+                if delegated:
+                    extractor = doc.get('extractor')
+                    if not (isinstance(extractor, dict) and extractor.get('actor_kind') == 'native_subagent'
+                            and extractor.get('scope') == scope and extractor.get('parent_thread_id')):
+                        continue
+                    ext_seg = _receipt(conn, src, doc['segment_id'], doc['extract_receipt_id'], extractor, required=False)
+                    if ext_seg is None or ext_seg['text_sha256'] != seg['text_sha256']:
+                        continue
                 start, end, quote = doc['char_start'], doc['char_end'], doc['quote']
                 if seg['text'][start:end] != quote or not quote or _sha(quote) != doc['quote_sha256']:
                     continue
@@ -3237,7 +3247,11 @@ def report_quotation(conn, run_id, scope, finding, reads):
                         r'(?:note|source|paper|study|record|article|report)\s+(?:reports?|states?|quotes?)\s+["“]?$',
                         text[:idx], flags=re.I) and re.match(r'["”]?(?:[.,;:!?]|$)',text[idx+len(quote):])):
                     continue
-                return dict(**base, evidence_ref=ref, evidence_sha256=owned['sha256'], quote_sha256=doc['quote_sha256'],
+                extra = (
+                    {'extract_receipt_id': doc['extract_receipt_id'], 'extractor_principal': doc['extractor']['thread_id']}
+                    if delegated else {}
+                )
+                return dict(**base, **extra, evidence_ref=ref, evidence_sha256=owned['sha256'], quote_sha256=doc['quote_sha256'],
                             source_span=[start,end], finding_span=[idx,idx+len(quote)])
     return None
 

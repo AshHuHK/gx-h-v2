@@ -366,23 +366,35 @@ class TestBatch6NativeChildExtractEvidence(unittest.TestCase):
                 }, "wait-handoff")
                 self.assertIn("decision_ref", dec_same_turn)
 
-                # Positive P2-1 control: simulate child reuse on a later parent turn (mutating m.owner_turn to a later turn
-                # while p0_native_child_usage keeps original (child_tid, child_turn, orig_lead_turn)).
+                # Positive P2-1 control: true same-parent-thread continuation (updating m.owner_turn to a follow-up turn
+                # on the SAME parent thread while p0_native_child_usage retains original (child_tid, child_turn, orig_lead_turn)).
                 orig_lead_thread, orig_lead_turn = s.lead.thread, s.lead.turn
+                followup_turn = f"{orig_lead_turn}-followup"
                 v6_goal.record_observation(s.conn, s.run_id, s.materials[0], source="new-reading")
                 next_lead = s.next_actor("run")
-                with store.transaction(s.conn, transaction_owner="Test", operation="child_reuse_usage", run_id=s.run_id):
+                with store.transaction(s.conn, transaction_owner="Test", operation="child_reuse_same_thread", run_id=s.run_id):
+                    # Record a real follow-up acknowledged turn on the SAME original Lead thread!
+                    s.conn.execute(
+                        "INSERT INTO p0_root_deliveries(run_id,event_id,thread_id,client_id,text_sha256,human,interrupt,state,method,turn_id) "
+                        "VALUES(?,?,?,?,?,0,0,'acknowledged','turn/start',?)",
+                        (s.run_id, f"resume:{orig_lead_turn}", orig_lead_thread, f"cli:{followup_turn}", "f" * 64, followup_turn),
+                    )
+                    store.append_event(
+                        s.conn, run_id=s.run_id, kind="gx.native_input.assigned", actor=orig_lead_thread,
+                        subject_kind="native_input", subject_id=f"resume:{orig_lead_turn}",
+                        payload={"task_id": next_lead.task_id, "thread_id": orig_lead_thread, "scope": "run"},
+                    )
                     s.conn.execute(
                         "INSERT INTO p0_native_child_usage(child_id,turn_id,owner_turn,prior_tokens,terminal) VALUES(?,?,?,0,1)",
                         (child_tid, child_turn, orig_lead_turn),
                     )
                     s.conn.execute(
                         "UPDATE p0_native_child_meters SET owner_turn=? WHERE child_id=?",
-                        (next_lead.turn, child_tid),
+                        (followup_turn, child_tid),
                     )
                     s.conn.execute(
                         "INSERT INTO p0_native_child_usage(child_id,turn_id,owner_turn,prior_tokens,terminal) VALUES(?,?,?,10,0)",
-                        (child_tid, "child-turn-2", next_lead.turn),
+                        (child_tid, "child-turn-2", followup_turn),
                     )
 
                 rev_open = s.call(next_lead, "gx_open_module", {
@@ -424,6 +436,7 @@ class TestBatch6NativeChildExtractEvidence(unittest.TestCase):
                 }, "indep-review")
                 self.assertTrue(judged["accepted"])
                 self.assertEqual(judged["status"], "REVIEWED")
+
 
     def test_6b1_module_consumes_child_extraction_report_and_independent_review(self):
         """P1-1 regression: authorized module child extraction -> visible_refs -> parent read -> report -> independent review."""
@@ -529,6 +542,189 @@ class TestBatch6NativeChildExtractEvidence(unittest.TestCase):
                 }, "rev-mod-judge")
                 self.assertTrue(judged["accepted"])
                 self.assertEqual(judged["status"], "REVIEWED")
+
+    def test_6b1_paired_direct_vs_delegated_verbatim_quotation_and_raw_span_delivery(self):
+        """R3 P1-1 paired regression: direct vs child-delegated exact quotation preserves sealed
+        source_quotations, verified finding status, and confirmed Lead RAW_SPAN delivery (both standalone
+        and explicitly attributed inline), while rejecting missing parent read, wrong segment, and altered text.
+        Also covers child gx_python_transform requiring independent parent read before citing raw input."""
+        quote = "12.54 percent change"
+        p1_text = f"The assay measured {quote} relative to control."
+        p2_text = "Second paragraph discusses unrelated buffer temperature stability."
+        expected_span = [p1_text.index(quote), p1_text.index(quote) + len(quote)]
+
+        def _run_pair(mode: str, *, finding_text: str, parent_read_seg: str | None = "p1"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root_dir = Path(tmp)
+                obs_file = root_dir / "obs.json"
+                obs_file.write_text(json.dumps({"label": "obs", "readings": [1, 2, 3]}))
+                note = root_dir / "source.txt"
+                note.write_text(p1_text + "\n\n" + p2_text)
+                settings = {
+                    "research_effort": "deep",
+                    "plugins": [],
+                    "capabilities": [],
+                    "input_files": [
+                        {"path": str(obs_file), "role": "material"},
+                        {"path": str(note), "role": "literature"},
+                    ],
+                    "research_modules": ["ad_hoc@1", "offline_literature_mechanism@1"],
+                }
+                with ResearchStudy(root_dir / f"pair_{mode}", spec_updates=settings) as s:
+                    source = s.materials[1]
+                    seg_p1 = {"source_ref": source, "segment_id": "p1"}
+                    opened = s.call(s.lead, "gx_open_module", {
+                        "module_id": "ad_hoc", "module_version": "1",
+                        "question": "Extract exact quantitative quotation from p1",
+                        "expected_output": "Grounded finding with verbatim quotation",
+                        "input_refs": [source],
+                        "capabilities": [],
+                        "tools": [
+                            "gx_task_context", "gx_read_artifact", "gx_read_source",
+                            "gx_extract_evidence", "gx_submit_module_report",
+                        ],
+                        "communication": "shared",
+                        "operation_key": f"open-pair-{mode}",
+                    }, f"open-pair-{mode}")
+                    mod_actor = s.bind(opened["task_id"])
+
+                    if mode == "direct":
+                        mread = s.call(mod_actor, "gx_read_source", seg_p1, "dir-read-p1")
+                        self._confirm_source_read(s, mod_actor.thread, mod_actor.thread, mod_actor.turn, "dir-read-p1", seg_p1, mread)
+                        ext = s.call(mod_actor, "gx_extract_evidence", {
+                            **seg_p1, "receipt_id": mread["receipt_id"], "claim": quote, "quote": quote,
+                            "direction": "supports", "applicability": "Primary assay.", "confidence_basis": "Verbatim span.",
+                        }, "dir-ext")
+                        extractor_principal = mod_actor.thread
+                    else:
+                        ch_tid, ch_turn = f"ch-pair-{mode}", "cht-1"
+                        self._seed_child(s, mod_actor, ch_tid, ch_turn)
+                        cread = s.roots._call({
+                            "threadId": ch_tid, "turnId": ch_turn, "callId": "ch-r1",
+                            "tool": "gx_read_source", "arguments": seg_p1,
+                        })
+                        self._confirm_source_read(s, mod_actor.thread, ch_tid, ch_turn, "ch-r1", seg_p1, cread)
+                        ext = s.roots._call({
+                            "threadId": ch_tid, "turnId": ch_turn, "callId": "ch-e1",
+                            "tool": "gx_extract_evidence",
+                            "arguments": {
+                                **seg_p1, "receipt_id": cread["receipt_id"], "claim": quote, "quote": quote,
+                                "direction": "supports", "applicability": "Primary assay.", "confidence_basis": "Verbatim span.",
+                            },
+                        })
+                        extractor_principal = ch_tid
+                        self.assertTrue(ext["accepted"])
+                        ext_body = s.call(mod_actor, "gx_read_artifact", {"ref": ext["evidence_ref"]}, "mod-read-ext")
+                        self._confirm_read(s, mod_actor.thread, mod_actor.thread, mod_actor.turn, "mod-read-ext", "gx_read_artifact", {"ref": ext["evidence_ref"]}, ext_body)
+                        if parent_read_seg is not None:
+                            seg_parent = {"source_ref": source, "segment_id": parent_read_seg}
+                            pread = s.call(mod_actor, "gx_read_source", seg_parent, f"par-read-{parent_read_seg}")
+                            self._confirm_source_read(s, mod_actor.thread, mod_actor.thread, mod_actor.turn, f"par-read-{parent_read_seg}", seg_parent, pread)
+
+                    s.call(s.lead, "gx_decide_revision", {
+                        "decision": {"rationale": "Wait for module report.", "evidence_refs": [source], "ops": []}
+                    }, "lead-wait")
+                    if parent_read_seg is None:
+                        with self.assertRaises(ScopeDenied):
+                            s.report(mod_actor, source, key="rep-no-parent-read", findings=[
+                                {"text": finding_text, "source_refs": [source, ext["evidence_ref"]]},
+                            ])
+                        return None
+                    rep = s.report(mod_actor, source, key="rep-ok", findings=[
+                        {"text": finding_text, "source_refs": [source, ext["evidence_ref"]]},
+                    ])
+                    bundle = ArtifactService(s.conn).read_json(rep["report_ref"])
+                    lead2 = s.next_actor("run")
+                    rep_read = s.call(lead2, "gx_read_artifact", {"ref": rep["report_ref"]}, "lead-read-rep")
+                    self._confirm_read(s, lead2.thread, lead2.thread, lead2.turn, "lead-read-rep", "gx_read_artifact", {"ref": rep["report_ref"]}, rep_read)
+                    raw_spans = [
+                        json.loads(r[0])
+                        for r in s.conn.execute(
+                            "SELECT payload_json FROM events WHERE run_id=? AND kind='gx.evidence.delivered' "
+                            "AND subject_id=? AND actor=? AND json_extract(payload_json,'$.delivery_kind')='RAW_SPAN'",
+                            (s.run_id, source, lead2.thread),
+                        ).fetchall()
+                    ]
+                    return bundle, raw_spans, ext["evidence_ref"], extractor_principal
+
+        # 1) Paired positive controls: standalone AND attributed inline quotations match across direct & child!
+        for label, ftext in (
+            ("standalone", quote),
+            ("inline", f'The source note reports "{quote}".'),
+        ):
+            with self.subTest(case=label):
+                dir_bundle, dir_spans, _, _ = _run_pair("direct", finding_text=ftext)
+                ch_bundle, ch_spans, ch_ext_ref, ch_principal = _run_pair("child", finding_text=ftext)
+                self.assertEqual(len(dir_bundle.get("source_quotations") or ()), 1)
+                self.assertEqual(len(ch_bundle.get("source_quotations") or ()), 1)
+                cq = ch_bundle["source_quotations"][0]
+                self.assertEqual(cq["source_span"], expected_span)
+                self.assertEqual(cq["evidence_ref"], ch_ext_ref)
+                self.assertEqual(cq["extractor_principal"], ch_principal)
+                self.assertNotEqual(cq["receipt_id"], cq["extract_receipt_id"])
+                self.assertNotEqual(dir_bundle["findings"][0].get("evidence_status"), "UNVERIFIED")
+                self.assertNotEqual(ch_bundle["findings"][0].get("evidence_status"), "UNVERIFIED")
+                self.assertTrue(any(sp.get("range_spec", {}).get("characters") == expected_span for sp in dir_spans))
+                self.assertTrue(any(sp.get("range_spec", {}).get("characters") == expected_span for sp in ch_spans))
+
+        # 2) Negative controls: missing parent read -> ScopeDenied; wrong segment -> 0 quotations / UNVERIFIED / 0 RAW_SPAN;
+        #    altered numeric wording -> 0 quotations / UNVERIFIED / 0 RAW_SPAN!
+        self.assertIsNone(_run_pair("child", finding_text=quote, parent_read_seg=None))
+        wrong_bundle, wrong_spans, _, _ = _run_pair("child", finding_text=quote, parent_read_seg="p2")
+        self.assertEqual(wrong_bundle.get("source_quotations"), None)
+        self.assertEqual(wrong_bundle["findings"][0].get("evidence_status"), "UNVERIFIED")
+        self.assertEqual(wrong_spans, [])
+        alt_bundle, alt_spans, _, _ = _run_pair("child", finding_text='The source note reports "12.55 percent change".')
+        self.assertEqual(alt_bundle.get("source_quotations"), None)
+        self.assertEqual(alt_bundle["findings"][0].get("evidence_status"), "UNVERIFIED")
+        self.assertEqual(alt_spans, [])
+
+        # 3) Explicit child gx_python_transform evidence boundary (v62_reports.py:105):
+        #    child transform output is citeable by parent module, while unread raw input requires independent parent read.
+        with tempfile.TemporaryDirectory() as tmp:
+            root_dir = Path(tmp)
+            raw_json = root_dir / "raw.json"
+            raw_json.write_text(json.dumps({"readings": [10, 20, 30]}))
+            settings = {
+                "research_effort": "deep", "plugins": [], "capabilities": [],
+                "input_files": [{"path": str(raw_json), "role": "material"}],
+                "research_modules": ["ad_hoc@1"],
+            }
+            with ResearchStudy(root_dir / "child_xform_boundary", spec_updates=settings) as s:
+                raw_ref = s.materials[0]
+                opened = s.call(s.lead, "gx_open_module", {
+                    "module_id": "ad_hoc", "module_version": "1",
+                    "question": "Run child python transform", "expected_output": "Derived summary",
+                    "input_refs": [raw_ref], "capabilities": [],
+                    "tools": ["gx_task_context", "gx_read_artifact", "gx_python_transform", "gx_submit_module_report"],
+                    "communication": "shared", "operation_key": "open-xform-mod",
+                }, "open-xform-mod")
+                mod_actor = s.bind(opened["task_id"])
+                ch_tid, ch_turn = "ch-xform-1", "cht-xf-1"
+                self._seed_child(s, mod_actor, ch_tid, ch_turn)
+                xf = s.roots._call({
+                    "threadId": ch_tid, "turnId": ch_turn, "callId": "ch-xf-1",
+                    "tool": "gx_python_transform",
+                    "arguments": {
+                        "inputs": [raw_ref],
+                        "code": "import json\nfrom pathlib import Path\nPath(OUTPUT_PATH).write_text(json.dumps({'ok': True}))\n",
+                        "output_filename": "derived.json",
+                    },
+                })
+                # Parent module did NOT read raw_ref -> citing raw_ref directly MUST be rejected!
+                with self.assertRaises(ScopeDenied):
+                    s.report(mod_actor, raw_ref, key="xf-no-parent-read", findings=[
+                        {"text": "Observed derived summary from raw input.", "source_refs": [raw_ref, xf["artifact_ref"]]},
+                    ])
+                # After independent parent read of raw_ref, citing [raw_ref, xf["artifact_ref"]] succeeds!
+                s.call(mod_actor, "gx_read_artifact", {"ref": raw_ref}, "mod-read-raw")
+                s.call(s.lead, "gx_decide_revision", {
+                    "decision": {"rationale": "Wait for transform report.", "evidence_refs": [raw_ref], "ops": []}
+                }, "lead-wait-xf")
+                rep_xf = s.report(mod_actor, raw_ref, key="xf-with-parent-read", findings=[
+                    {"text": "Observed derived summary from raw input.", "source_refs": [raw_ref, xf["artifact_ref"]]},
+                ])
+                self.assertIn("report_ref", rep_xf)
 
 
 class TestBatch6UnregisteredCriteria(ClaimStudy):

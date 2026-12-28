@@ -670,15 +670,15 @@
     },
     {
       "path": "org.gx.model-abflow/1.1.0",
-      "sha256": "8ca8f385d676de378a47d888820f47f42af5627c99f02f2aaf7ed7b02f8eb64e"
+      "sha256": "1aa7680f10643b885174653b319949617c85cf1af2bf271378a5235c0d6b5160"
     },
     {
       "path": "org.gx.model-iggm/1.2.0",
-      "sha256": "db0f76f0229ed2a5afece1edf9e7c97d51a41ec719a193ce5e03d486973aa668"
+      "sha256": "e6bf52d9295007e7cf2e10f0f8e9022e67c495538657def74f50cbee20b4be17"
     },
     {
       "path": "org.gx.model-opendde2/1.2.0",
-      "sha256": "0dbc3680804733210169952a8109f02e067435d423f799ea7533edc2b4540ecc"
+      "sha256": "1d5ed2882398599e8aa9706191038ec3e47831edf9db9b06dcec29558ebfe5a5"
     }
   ],
   "archived_methods": {
@@ -1837,7 +1837,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "8758a13bbff1b32bcd9b34c2430e5683d2148588b5b65569178216bb43de26b7",
-    "sha256": "14f3e19a30eb158bc758e57e50f636d029455ea53630946a9efcba276811e657"
+    "invalidation_key": "b842ccf2c01f507a42b88357ba3ed247199983cde5ae6dfa9b7e688a3f84175f",
+    "sha256": "1141d4c6cc18a244533a75757e23a319cc8ec0b7201a39dc91a51e57dc517124"
   }
 }

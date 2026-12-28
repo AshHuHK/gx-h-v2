@@ -233,6 +233,11 @@ def _expected_from_target_spec(
         ent for ent in raw_entities
         if isinstance(ent, Mapping) and str(ent.get("role") or "").strip().lower() != "binder"
     ]
+    all_spec_entity_cids = {
+        str(ent.get("chain") or ent.get("chain_id") or ent.get("id") or "").strip()
+        for ent in raw_entities
+        if isinstance(ent, Mapping) and str(ent.get("chain") or ent.get("chain_id") or ent.get("id") or "").strip()
+    }
     sel_tc = str(selected_target_chain or "").strip()
     if sel_tc:
         # When frozen job admission explicitly authorizes a single target chain (e.g. antigen_chain='C'
@@ -254,6 +259,9 @@ def _expected_from_target_spec(
     ]
     rec_list = [str(c).strip() for c in receptor_chains if str(c).strip()]
     tmap = {str(k).strip(): str(v).strip() for k, v in (target_chain_map or {}).items() if str(k).strip() and str(v).strip()}
+    rev_tmap: dict[str, set[str]] = {}
+    for src_k, dst_v in tmap.items():
+        rev_tmap.setdefault(dst_v, set()).add(src_k)
     out: list[ExpectedEntityDecl] = []
     for ent in non_binder_entities:
         raw_role = str(ent.get("role") or "").strip().lower()
@@ -261,13 +269,22 @@ def _expected_from_target_spec(
         raw_type = str(ent.get("molecule") or ent.get("type") or ent.get("entity_kind") or ent.get("polymer_type") or "").strip().lower()
         raw_cid = str(ent.get("chain") or ent.get("chain_id") or ent.get("id") or "").strip()
         raw_scheme = str(ent.get("sequence_scheme") or "").strip().lower() or None
-        mapped_cid = tmap.get(raw_cid, raw_cid)
-        is_explicit = bool(mapped_cid and mapped_cid in rec_list)
-        if rec_list and mapped_cid not in rec_list:
-            # Never pair multiple receptors by array position; only infer mapping when a single receptor
-            # corresponds unambiguously to a unique entity or unique target-role entity.
+        other_spec_cids = all_spec_entity_cids - ({raw_cid} if raw_cid else set())
+        if raw_cid in tmap:
+            mapped_cid = tmap[raw_cid]
+            is_explicit = bool(mapped_cid and mapped_cid in rec_list)
+        else:
+            conflict_by = rev_tmap.get(raw_cid, set()) & other_spec_cids
+            mapped_cid = raw_cid
+            is_explicit = bool(raw_cid and raw_cid in rec_list and not conflict_by)
+        if rec_list and not is_explicit:
+            # Never pair multiple receptors by array position, and NEVER infer raw_cid onto an output
+            # chain already explicitly claimed by a DIFFERENT TargetSpec entity in target_chain_map!
             if len(rec_list) == 1 and (len(non_binder_entities) == 1 or (is_target_role and len(target_role_entities) == 1)):
-                mapped_cid = rec_list[0]
+                only_out = rec_list[0]
+                conflict_only = rev_tmap.get(only_out, set()) & other_spec_cids
+                if not conflict_only:
+                    mapped_cid = only_out
         chain_ids = (mapped_cid,) if mapped_cid else ()
         if raw_type in ("ligand", "ion", "small_molecule", "cofactor", "ccd"):
             ccds = _clean_ccd_list(ent.get("ccd_codes") or ent.get("ccd") or ent.get("comp_id"))
@@ -372,28 +389,70 @@ def _adapt_candidate_cohort(
     ) -> bool:
         if not rseq:
             return False
+        info = ref_poly_info.get(ref_cid or "") or {}
+        has_dep = bool(info.get("has_deposited"))
         if dep_seq and rseq == dep_seq:
             return True
         if obs_seq and rseq == obs_seq:
             return True
+        from .target_spec import _align_observed_to_declared
+
+        def _contiguous_dep_match(dep_sub: str, cand_super: str) -> bool:
+            """Check exact contiguous containment where ONLY deposited 'X' acts as wildcard."""
+            if not dep_sub or len(dep_sub) > len(cand_super):
+                return False
+            n = len(dep_sub)
+            return any(
+                all(d == "X" or d == c for d, c in zip(dep_sub, cand_super[i:i + n]))
+                for i in range(len(cand_super) - n + 1)
+            )
+
+        def _contiguous_cand_in_dep(cand_sub: str, dep_super: str) -> bool:
+            """Check exact contiguous containment of candidate mature sequence inside longer deposited construct."""
+            if not cand_sub or len(cand_sub) > len(dep_super):
+                return False
+            n = len(cand_sub)
+            return any(
+                all(d == "X" or d == c for c, d in zip(cand_sub, dep_super[i:i + n]))
+                for i in range(len(dep_super) - n + 1)
+            )
+
+        if has_dep and dep_seq:
+            # Deposited polymer sequence (mmCIF _entity_poly_seq / PDB SEQRES) is AUTHORITATIVE,
+            # including positions lacking crystal coordinates (e.g. C63). NEVER drop back to obs_seq
+            # alone and ignore a known deposited discrepancy!
+            if seq_scheme in ("construct_full_length", "mature"):
+                if len(rseq) > len(dep_seq):
+                    return _contiguous_dep_match(dep_seq, rseq)
+                if len(obs_seq) < len(rseq) < len(dep_seq):
+                    lbls = info.get("label_seqs")
+                    auths = info.get("author_nums")
+                    return (
+                        _contiguous_cand_in_dep(rseq, dep_seq)
+                        and _align_observed_to_declared(
+                            obs_seq,
+                            rseq,
+                            obs_label_seqs=lbls if isinstance(lbls, list) else None,
+                            obs_author_nums=auths if isinstance(auths, list) else None,
+                        ) is not None
+                    )
+            return False
+
         if obs_seq and len(rseq) > len(obs_seq):
-            info = ref_poly_info.get(ref_cid or "") or {}
-            has_dep = bool(info.get("has_deposited"))
+            # Stripped structure lacking _entity_poly_seq / SEQRES: allow gap-filling ONLY under
+            # construct_full_length/mature or explicit coordinate numbering gap, checked via numbering!
             lbls = info.get("label_seqs")
             auths = info.get("author_nums")
-            # Detect explicit coordinate numbering gap on stripped PDBs lacking SEQRES/_entity_poly_seq
             has_coord_gap = False
-            if not has_dep:
-                if isinstance(lbls, list) and len(lbls) == len(obs_seq) and all(v is not None for v in lbls):
-                    li = [int(v) for v in lbls]
-                    if all(li[i] < li[i + 1] for i in range(len(li) - 1)) and (li[-1] - li[0] + 1) > len(obs_seq):
-                        has_coord_gap = True
-                if not has_coord_gap and isinstance(auths, list) and len(auths) == len(obs_seq) and all(ic == "" for _, ic in auths):
-                    ai = [int(n) for n, _ in auths]
-                    if all(ai[i] < ai[i + 1] for i in range(len(ai) - 1)) and (ai[-1] - ai[0] + 1) > len(obs_seq):
-                        has_coord_gap = True
+            if isinstance(lbls, list) and len(lbls) == len(obs_seq) and all(v is not None for v in lbls):
+                li = [int(v) for v in lbls]
+                if all(li[i] < li[i + 1] for i in range(len(li) - 1)) and (li[-1] - li[0] + 1) > len(obs_seq):
+                    has_coord_gap = True
+            if not has_coord_gap and isinstance(auths, list) and len(auths) == len(obs_seq) and all(ic == "" for _, ic in auths):
+                ai = [int(n) for n, _ in auths]
+                if all(ai[i] < ai[i + 1] for i in range(len(ai) - 1)) and (ai[-1] - ai[0] + 1) > len(obs_seq):
+                    has_coord_gap = True
             if seq_scheme in ("construct_full_length", "mature") or has_coord_gap:
-                from .target_spec import _align_observed_to_declared
                 return _align_observed_to_declared(
                     obs_seq,
                     rseq,
@@ -509,6 +568,24 @@ def _adapt_candidate_cohort(
                                 ts_by_chain[dc] = d
                     if ts_expected and not rec_chains:
                         missing_seq_decls.append("receptor:missing_receptor_chains")
+
+                    # When frozen admission explicitly selects a single target chain (e.g. antigen_chain='S'),
+                    # an output receptor explicitly mapped from a DIFFERENT source chain (e.g. C->A or C->S)
+                    # directly contradicts frozen admission even when optional sequences and reference are absent!
+                    sel_tc_clean = str(selected_target_chain or "").strip()
+                    if sel_tc_clean and eff_tmap:
+                        rev_eff: dict[str, set[str]] = {}
+                        for src_k, dst_v in eff_tmap.items():
+                            sk = str(src_k).strip()
+                            dv = str(dst_v).strip()
+                            if sk and dv:
+                                rev_eff.setdefault(dv, set()).add(sk)
+                        for rcid in rec_chains:
+                            claimed_srcs = rev_eff.get(rcid, set())
+                            if claimed_srcs and sel_tc_clean not in claimed_srcs:
+                                decl_contradictions.append(
+                                    f"target_spec_selected_chain_mismatch:{rcid}:mapped_from={','.join(sorted(claimed_srcs))},selected={sel_tc_clean}"
+                                )
 
                     # Single unified frozen TargetSpec + reference-structure reconciliation (covers BOTH
                     # explicit AND inferred mappings, distinguishes missing crystallographic density via
@@ -1047,19 +1124,6 @@ def _adapt_structure_inference(
             is_summary_alias=bool(item["is_summary_alias"]),
             alias_prefix=item["alias_prefix"],
         ))
-
-    # Derive final effective eval_role ONCE per ObservationGroup from the complete union of
-    # role_families across primary + all conformer records (so a sole consistent generation signal
-    # on a conformer reaches eligibility, while any conflict forces strict candidate_eval!).
-    for gk in grouped_order:
-        gm = grouped_meta[gk]
-        rfs = set(gm.get("role_families") or set())
-        if len(rfs) > 1:
-            gm["eval_role"] = "candidate_eval"
-        elif rfs == {"generation"}:
-            gm["eval_role"] = "generation"
-        elif "evaluation" in rfs:
-            gm["eval_role"] = "candidate_eval"
 
     groups = tuple(
         ObservationGroup(

@@ -110,7 +110,7 @@
           }
         },
         "verifier": {
-          "digest": "5224c6a8b5518e60d7d338b21db7719ec7e884a43073ee5147e0c06860f9a9a5",
+          "digest": "06e94985749cc53c294ee67cbb9721b5990bed069c475f90649aea0668d6d184",
           "id": "org.gx.bio.structure_verifier/4"
         }
       }

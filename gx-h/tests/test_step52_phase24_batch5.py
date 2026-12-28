@@ -1447,6 +1447,178 @@ class TestTrack5BBioEntityAndPluralVerifier(unittest.TestCase):
             self.assertEqual(rec_plug_unauth["overall_scientific_verdict"], "CONTRADICTED", rec_plug_unauth)
             self.assertEqual(self._purpose_status(rec_plug_unauth), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
 
+            # Codex #1 R7 Blocker #4 (P0-1a): Two-target SEQUENCELESS TargetSpec (C and S) with NO reference
+            # structure: output explicitly mapped from C (target_chain_map={"C": "A"} / source_chain_map={"A": "C"}
+            # OR target_chain_map={"C": "S"}) MUST pass under frozen selection C and FAIL CLOSED CONTRADICTED
+            # under frozen selection S!
+            ts_two_noseq = {
+                "schema": "gx.target_spec/2", "target_id": "syn_two_noseq", "hotspot_origin": "pi_specified",
+                "entities": [
+                    {"chain": "C", "role": "target", "molecule": "protein"},
+                    {"chain": "S", "role": "target", "molecule": "protein"},
+                    {"chain": "B", "role": "binder", "molecule": "protein"},
+                    {"chain": "A", "role": "binder", "molecule": "protein"},
+                ],
+            }
+            coh_c_to_a = self._make_v4_cohort(cif_clean, stage="evaluation", chain_sequences=seqs)
+            coh_c_to_a["chain_mapping"]["target_chain_map"] = {"C": "A"}
+            coh_c_to_a["chain_mapping"]["source_chain_map"] = {"A": "C"}
+            cp_c_to_a = tdp / "coh_c_to_a.json"
+            cp_c_to_a.write_text(json.dumps(coh_c_to_a), encoding="utf-8")
+            staged_c_to_a = {
+                "candidate-cohort.json": (cp_c_to_a, _sha256_file(cp_c_to_a)),
+                "structures/c1.cif": (cif_clean, _sha256_file(cif_clean)),
+            }
+            rec_sel_c_noseq = verify_cli.verify_staged_job(
+                job_id="j_sel_c_noseq", run_id="r", capability="opendde-v2-cofold-eval@3",
+                staged_files=staged_c_to_a, target_spec=ts_two_noseq,
+                contract_schemas=CONTRACT_SCHEMAS, verifier_mode="v4", selected_target_chain="C",
+            )
+            self.assertEqual(rec_sel_c_noseq["overall_scientific_verdict"], "VERIFIED", rec_sel_c_noseq)
+            self.assertEqual(self._purpose_status(rec_sel_c_noseq), {"general_downstream": "ELIGIBLE", "backbone_downstream": "ELIGIBLE"})
+            rec_sel_s_noseq = verify_cli.verify_staged_job(
+                job_id="j_sel_s_noseq", run_id="r", capability="opendde-v2-cofold-eval@3",
+                staged_files=staged_c_to_a, target_spec=ts_two_noseq,
+                contract_schemas=CONTRACT_SCHEMAS, verifier_mode="v4", selected_target_chain="S",
+            )
+            self.assertEqual(rec_sel_s_noseq["overall_scientific_verdict"], "CONTRADICTED", rec_sel_s_noseq)
+            self.assertEqual(self._purpose_status(rec_sel_s_noseq), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
+            # Even if producer names output chain S while source_chain_map says S came from C!
+            cif_s_out = _write_synthetic_ab_ag_cif(tdp / "s_out.cif", chain_seqs={"H": seqs["H"], "L": seqs["L"], "S": seqs["A"]})
+            coh_c_to_s = self._make_v4_cohort(cif_s_out, stage="evaluation", chain_sequences={"H": seqs["H"], "L": seqs["L"], "S": seqs["A"]}, receptor_chains=("S",))
+            coh_c_to_s["chain_mapping"]["target_chain_map"] = {"C": "S"}
+            coh_c_to_s["chain_mapping"]["source_chain_map"] = {"S": "C"}
+            cp_c_to_s = tdp / "coh_c_to_s.json"
+            cp_c_to_s.write_text(json.dumps(coh_c_to_s), encoding="utf-8")
+            rec_c_to_s_bad = verify_cli.verify_staged_job(
+                job_id="j_c_to_s_bad", run_id="r", capability="opendde-v2-cofold-eval@3",
+                staged_files={"candidate-cohort.json": (cp_c_to_s, _sha256_file(cp_c_to_s)), "structures/c1.cif": (cif_s_out, _sha256_file(cif_s_out))},
+                target_spec=ts_two_noseq, contract_schemas=CONTRACT_SCHEMAS, verifier_mode="v4", selected_target_chain="S",
+            )
+            self.assertEqual(rec_c_to_s_bad["overall_scientific_verdict"], "CONTRADICTED", rec_c_to_s_bad)
+            self.assertEqual(self._purpose_status(rec_c_to_s_bad), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
+
+            # Codex #1 R7 Blocker #5 (P0-2b): Gapped reference whose deposited entity.full_sequence has a KNOWN
+            # mismatch at the missing coordinate position (pos 5: deposited ALA vs output ASP) MUST fail closed
+            # CONTRADICTED under construct_full_length, mature, AND source_chain_map-only!
+            cif_ref_gapped_mut = tdp / "ref_bac_gapped_mut.cif"
+            st_rgm = gemmi.read_structure(str(cif_ref_bac))
+            ent_cm = st_rgm.get_entity_of(st_rgm[0]["C"].get_polymer())
+            full_mut = [r.name for r in st_rgm[0]["C"]]
+            full_mut[4] = "ALA"  # Known deposited mismatch at missing coordinate pos 5 (ALA vs ASP)!
+            ent_cm.full_sequence = full_mut
+            del st_rgm[0]["C"][4]
+            st_rgm.make_mmcif_document().write_file(str(cif_ref_gapped_mut))
+            for sch_mut in ("construct_full_length", "mature"):
+                ts_sch_mut = {
+                    "schema": "gx.target_spec/2", "target_id": f"syn_gap_mut_{sch_mut}", "hotspot_origin": "pi_specified",
+                    "entities": [
+                        {"chain": "C", "role": "target", "molecule": "protein", "sequence_scheme": sch_mut},
+                        {"chain": "B", "role": "binder", "molecule": "protein"},
+                        {"chain": "A", "role": "binder", "molecule": "protein"},
+                    ],
+                }
+                rec_gap_mut = verify_cli.verify_staged_job(
+                    job_id=f"j_gap_mut_{sch_mut}", run_id="r", capability="opendde-v2-cofold-eval@3",
+                    staged_files={"candidate-cohort.json": (cp_gen_a, _sha256_file(cp_gen_a)), "structures/c1.cif": (cif_clean, _sha256_file(cif_clean))},
+                    target_spec=ts_sch_mut, reference_structure_path=cif_ref_gapped_mut,
+                    contract_schemas=CONTRACT_SCHEMAS, verifier_mode="v4",
+                )
+                self.assertEqual(rec_gap_mut["overall_scientific_verdict"], "CONTRADICTED", f"scheme={sch_mut}: {rec_gap_mut}")
+                self.assertEqual(self._purpose_status(rec_gap_mut), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
+            # Also source_chain_map-only cohort under construct_full_length
+            coh_src_only = self._make_v4_cohort(cif_clean, stage="evaluation", chain_sequences=seqs)
+            coh_src_only["chain_mapping"]["source_chain_map"] = {"A": "C"}
+            cp_src_only = tdp / "coh_src_only.json"
+            cp_src_only.write_text(json.dumps(coh_src_only), encoding="utf-8")
+            rec_gap_mut_src = verify_cli.verify_staged_job(
+                job_id="j_gap_mut_src", run_id="r", capability="opendde-v2-cofold-eval@3",
+                staged_files={"candidate-cohort.json": (cp_src_only, _sha256_file(cp_src_only)), "structures/c1.cif": (cif_clean, _sha256_file(cif_clean))},
+                target_spec={
+                    "schema": "gx.target_spec/2", "target_id": "syn_gap_mut_src", "hotspot_origin": "pi_specified",
+                    "entities": [{"chain": "C", "role": "target", "molecule": "protein", "sequence_scheme": "construct_full_length"}],
+                },
+                reference_structure_path=cif_ref_gapped_mut, contract_schemas=CONTRACT_SCHEMAS, verifier_mode="v4",
+            )
+            self.assertEqual(rec_gap_mut_src["overall_scientific_verdict"], "CONTRADICTED", rec_gap_mut_src)
+            self.assertEqual(self._purpose_status(rec_gap_mut_src), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
+
+            # Codex #1 R7 Blockers #1 & #2: Normal GX settlement verifier resolution (resolve_for_job) AND
+            # source.sha256 pins (program_pins + ladder.probe_files) MUST succeed on ALL 4 candidate methods!
+            from contextlib import closing
+            from gx_core.capabilities import ladder as cap_ladder
+            from gx_core.jobs import verification as job_verif
+            from gx_core.plugins import goal as goal_plugins, loader as plugin_loader
+            with closing(store.open_store(tdp / "r7_pins.db")) as pin_conn:
+                for env_id in ("gx-abflow", "gx-iggm", "gx-opendde2"):
+                    environments.register(
+                        pin_conn,
+                        {
+                            "env_id": env_id,
+                            "kind": "SYSTEM_BINARY",
+                            "python_executable": sys.executable,
+                            "binaries": {},
+                            "prefix": str(Path(sys.executable).resolve().parents[1]),
+                        },
+                        actor="test",
+                    )
+                cur_cat = goal_plugins.Catalog.current()
+                for pkg_rel, cap_ver in (
+                    ("org.gx.model-abflow/1.1.0", "abflow-cdr-redesign@2"),
+                    ("org.gx.model-iggm/1.2.0", "iggm-antibody-design@3"),
+                    ("org.gx.model-opendde2/1.2.0", "opendde-v2-generate@3"),
+                    ("org.gx.model-opendde2/1.2.0", "opendde-v2-cofold-eval@3"),
+                ):
+                    pkg_id, pkg_ver = pkg_rel.split("/")
+                    pkg_rec = cur_cat.verified((pkg_id, pkg_ver))
+                    reg = plugin_loader.bootstrap(selected=[pkg_rec.pin])
+                    lp = reg.get(pkg_id, pkg_ver, pkg_rec.pin.digest)
+                    m_rel = next(p for p in pkg_rec.files if p.startswith("methods/") and cap_ver.split("@")[0] in p)
+                    mb = json.loads(lp.read_file(m_rel))
+                    m_doc = dict(mb["manifest"])
+                    env_rec = environments.get(pin_conn, m_doc["env_id"])
+                    pins = v6_jobs.program_pins(m_doc, env_rec)
+                    self.assertIsNotNone(pins, f"program_pins returned None for {cap_ver}")
+                    self.assertEqual(pins.get("source_sha256"), m_doc["source"]["sha256"], cap_ver)
+                    es_rel = mb.get("entry_script")
+                    es_file = (pkg_rec.directory / es_rel) if isinstance(es_rel, str) else None
+                    bundle_view = {
+                        "entry_script": (
+                            {"path": str(es_file.relative_to(GX_H)), "sha256": _sha256_file(es_file)}
+                            if es_file is not None and es_file.is_file()
+                            else None
+                        ),
+                        "parser": None,
+                    }
+                    _, probe_detail = cap_ladder.probe_files(
+                        pin_conn,
+                        {"env_id": m_doc["env_id"], "manifest": m_doc, "bundle": bundle_view},
+                    )
+                    src_errs = [m for m in (probe_detail.get("missing") or []) if "source.path" in str(m) or "entry_script" in str(m)]
+                    self.assertEqual(src_errs, [], f"source/script mismatch for {cap_ver}: {src_errs}")
+                    deps = [
+                        {"id": p.pin.id, "version": p.pin.version, "sha256": p.pin.digest}
+                        for p in reg.plugins.values()
+                        if p.pin != pkg_rec.pin
+                    ]
+                    ep = {
+                        "provider": {"id": pkg_rec.pin.id, "version": pkg_rec.pin.version, "sha256": pkg_rec.pin.digest},
+                        "dependencies": deps,
+                    }
+                    v_obj, early_rec = job_verif.resolve_for_job(
+                        pin_conn,
+                        run_id="run_r7_pins",
+                        job_id=f"j_res_{cap_ver}",
+                        capability=cap_ver,
+                        manifest_doc=m_doc,
+                        staged_files={},
+                        admission={"execution_provider": ep},
+                    )
+                    self.assertIsNone(early_rec, f"resolve_for_job failed for {cap_ver}: {early_rec}")
+                    self.assertIsNotNone(v_obj, f"resolve_for_job returned None verifier for {cap_ver}")
+                    self.assertEqual(v_obj.verifier_id, "org.gx.bio.structure_verifier/4")
+                    self.assertEqual(v_obj.verifier_scope, "independent_package")
+
             # Codex #1 R6 P0-1b: Missing coordinates 1..2 & 4 on repeated Ala (3, 4, 5 = AAA; observed labels 3, 5, 6, ...)
             # MUST map label 3 strictly to 3 (NEVER contiguous match starting at 4!), AND mutating W3->A next to
             # missing W4 MUST raise ValueError (NEVER fall through to shift observed W3 onto missing 4)!

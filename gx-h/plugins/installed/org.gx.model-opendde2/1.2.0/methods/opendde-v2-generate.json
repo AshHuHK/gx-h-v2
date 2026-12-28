@@ -109,7 +109,7 @@
           }
         },
         "verifier": {
-          "digest": "5224c6a8b5518e60d7d338b21db7719ec7e884a43073ee5147e0c06860f9a9a5",
+          "digest": "06e94985749cc53c294ee67cbb9721b5990bed069c475f90649aea0668d6d184",
           "id": "org.gx.bio.structure_verifier/4"
         }
       }
@@ -292,7 +292,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.model-opendde2/1.2.0/job-scripts/opendde2_run.py",
-      "sha256": "5dcad492ad5252f7fca13c52e9985a52f7f9b4a011aa6290f10d68cc960d043f"
+      "sha256": "abfc06b94a36584b2569f414401d32f7d92aa2c103d9355fa785f7631bbea238"
     },
     "version": "3",
     "weights": [

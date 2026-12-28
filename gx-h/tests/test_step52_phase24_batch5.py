@@ -1498,6 +1498,91 @@ class TestTrack5BBioEntityAndPluralVerifier(unittest.TestCase):
             self.assertEqual(rec_c_to_s_bad["overall_scientific_verdict"], "CONTRADICTED", rec_c_to_s_bad)
             self.assertEqual(self._purpose_status(rec_c_to_s_bad), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
 
+            # Codex #1 R8 P0-1a: Under frozen selection S, BOTH:
+            # (a) dual-claim target_chain_map={"C": out, "S": out} with reverse source_chain_map={out: "C"}, AND
+            # (b) moving explicit C->out & out->C onto conformer_members[0] (even when sharing same structure path)
+            # MUST fail closed CONTRADICTED for BOTH output chain A AND output chain S (while unambiguous C stays VERIFIED)!
+            ts_two_noseq_hl = {
+                "schema": "gx.target_spec/2", "target_id": "syn_two_noseq_hl", "hotspot_origin": "pi_specified",
+                "entities": [
+                    {"chain": "C", "role": "target", "molecule": "protein"},
+                    {"chain": "S", "role": "target", "molecule": "protein"},
+                    {"chain": "H", "role": "binder", "molecule": "protein"},
+                    {"chain": "L", "role": "binder", "molecule": "protein"},
+                ],
+            }
+            for out_cid, out_cif, out_seqs in (
+                ("A", cif_clean, seqs),
+                ("S", cif_s_out, {"H": seqs["H"], "L": seqs["L"], "S": seqs["A"]}),
+            ):
+                # (a) Dual-claim C->out + S->out with reverse out->C
+                coh_dual = self._make_v4_cohort(out_cif, stage="evaluation", chain_sequences=out_seqs, receptor_chains=(out_cid,))
+                coh_dual["candidates"][0]["chain_mapping"]["target_chain_map"] = {"C": out_cid, "S": out_cid}
+                coh_dual["candidates"][0]["chain_mapping"]["source_chain_map"] = {out_cid: "C"}
+                cp_dual = tdp / f"coh_dual_{out_cid}.json"
+                cp_dual.write_text(json.dumps(coh_dual), encoding="utf-8")
+                rec_dual = verify_cli.verify_staged_job(
+                    job_id=f"j_dual_{out_cid}", run_id="r", capability="opendde-v2-cofold-eval@3",
+                    staged_files={"candidate-cohort.json": (cp_dual, _sha256_file(cp_dual)), "structures/c1.cif": (out_cif, _sha256_file(out_cif))},
+                    target_spec=ts_two_noseq_hl, contract_schemas=CONTRACT_SCHEMAS, verifier_mode="v4", selected_target_chain="S",
+                )
+                self.assertEqual(rec_dual["overall_scientific_verdict"], "CONTRADICTED", f"dual {out_cid}: {rec_dual}")
+                self.assertEqual(self._purpose_status(rec_dual), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
+
+                # (b) Explicit C->out & out->C placed ONLY on conformer_members[0]
+                coh_cm_c = self._make_v4_cohort(out_cif, stage="evaluation", chain_sequences=out_seqs, receptor_chains=(out_cid,))
+                c0_mc = coh_cm_c["candidates"][0]
+                c0_mc["conformer_members"] = [{
+                    "member_id": c0_mc["member_id"],
+                    "evaluation_id": c0_mc["evaluation_id"],
+                    "conformer_structure_sha256": c0_mc["structure"]["sha256"],
+                    "canonical_entity_key": c0_mc["canonical_entity_key"],
+                    "structure": dict(c0_mc["structure"]),
+                    "chain_mapping": {
+                        "binder_chains": ["H", "L"],
+                        "receptor_chains": [out_cid],
+                        "chain_sequences": dict(out_seqs),
+                        "target_chain_map": {"C": out_cid},
+                        "source_chain_map": {out_cid: "C"},
+                    },
+                    "evaluation_lineage": dict(c0_mc["evaluation_lineage"]),
+                    "topology_evidence": dict(c0_mc["topology_evidence"]),
+                    "lineage_chain": list(c0_mc["lineage_chain"]),
+                }]
+                cp_cm_c = tdp / f"coh_cm_c_{out_cid}.json"
+                cp_cm_c.write_text(json.dumps(coh_cm_c), encoding="utf-8")
+                staged_cm_c = {"candidate-cohort.json": (cp_cm_c, _sha256_file(cp_cm_c)), "structures/c1.cif": (out_cif, _sha256_file(out_cif))}
+                # Under frozen S -> MUST fail closed CONTRADICTED!
+                rec_cm_s = verify_cli.verify_staged_job(
+                    job_id=f"j_cm_s_{out_cid}", run_id="r", capability="opendde-v2-cofold-eval@3",
+                    staged_files=staged_cm_c, target_spec=ts_two_noseq_hl,
+                    contract_schemas=CONTRACT_SCHEMAS, verifier_mode="v4", selected_target_chain="S",
+                )
+                self.assertEqual(rec_cm_s["overall_scientific_verdict"], "CONTRADICTED", f"cm_s {out_cid}: {rec_cm_s}")
+                self.assertEqual(self._purpose_status(rec_cm_s), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
+                # Under frozen C -> unambiguous C positive MUST pass VERIFIED / ELIGIBLE!
+                rec_cm_c = verify_cli.verify_staged_job(
+                    job_id=f"j_cm_c_{out_cid}", run_id="r", capability="opendde-v2-cofold-eval@3",
+                    staged_files=staged_cm_c, target_spec=ts_two_noseq_hl,
+                    contract_schemas=CONTRACT_SCHEMAS, verifier_mode="v4", selected_target_chain="C",
+                )
+                self.assertEqual(rec_cm_c["overall_scientific_verdict"], "VERIFIED", f"cm_c {out_cid}: {rec_cm_c}")
+                self.assertEqual(self._purpose_status(rec_cm_c), {"general_downstream": "ELIGIBLE", "backbone_downstream": "ELIGIBLE"})
+
+                # (c) Cross-layer source_chain_map overwrite (cohort says out->C, candidate overrides out->S) -> CONTRADICTED!
+                coh_ovr = self._make_v4_cohort(out_cif, stage="evaluation", chain_sequences=out_seqs, receptor_chains=(out_cid,))
+                coh_ovr["chain_mapping"]["source_chain_map"] = {out_cid: "C"}
+                coh_ovr["candidates"][0]["chain_mapping"]["source_chain_map"] = {out_cid: "S"}
+                cp_ovr = tdp / f"coh_ovr_{out_cid}.json"
+                cp_ovr.write_text(json.dumps(coh_ovr), encoding="utf-8")
+                rec_ovr = verify_cli.verify_staged_job(
+                    job_id=f"j_ovr_{out_cid}", run_id="r", capability="opendde-v2-cofold-eval@3",
+                    staged_files={"candidate-cohort.json": (cp_ovr, _sha256_file(cp_ovr)), "structures/c1.cif": (out_cif, _sha256_file(out_cif))},
+                    target_spec=ts_two_noseq_hl, contract_schemas=CONTRACT_SCHEMAS, verifier_mode="v4", selected_target_chain="S",
+                )
+                self.assertEqual(rec_ovr["overall_scientific_verdict"], "CONTRADICTED", f"ovr {out_cid}: {rec_ovr}")
+                self.assertEqual(self._purpose_status(rec_ovr), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
+
             # Codex #1 R7 Blocker #5 (P0-2b): Gapped reference whose deposited entity.full_sequence has a KNOWN
             # mismatch at the missing coordinate position (pos 5: deposited ALA vs output ASP) MUST fail closed
             # CONTRADICTED under construct_full_length, mature, AND source_chain_map-only!

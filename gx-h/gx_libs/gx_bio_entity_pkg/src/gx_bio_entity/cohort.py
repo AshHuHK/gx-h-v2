@@ -292,6 +292,10 @@ def resolve_cohort_member_chain_mapping(
                 tk_s = str(tk).strip()
                 tv_s = str(tv or "").strip()
                 if tk_s and tv_s:
+                    if tk_s in target_chain_map and target_chain_map[tk_s] != tv_s:
+                        contradictions.append(
+                            f"conflicting_{label}_target_chain_map_override:{tk_s}:{target_chain_map[tk_s]}->{tv_s}"
+                        )
                     target_chain_map[tk_s] = tv_s
 
         smap = cm.get("source_chain_map")
@@ -300,6 +304,10 @@ def resolve_cohort_member_chain_mapping(
                 sk_s = str(sk).strip()
                 sv_s = str(sv or "").strip()
                 if sk_s and sv_s:
+                    if sk_s in source_chain_map and source_chain_map[sk_s] != sv_s:
+                        contradictions.append(
+                            f"conflicting_{label}_source_chain_map_override:{sk_s}:{source_chain_map[sk_s]}->{sv_s}"
+                        )
                     source_chain_map[sk_s] = sv_s
 
     # Unified forward map (reference/TargetSpec chain -> output receptor chain):

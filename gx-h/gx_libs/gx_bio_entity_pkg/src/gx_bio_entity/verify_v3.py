@@ -489,6 +489,30 @@ def _adapt_candidate_cohort(
                 sigs.append(node_lc[-1].get("stage_role"))
         return {rf for rf in (gbe.normalize_eval_role_family(v) for v in sigs) if rf}
 
+    def _collect_receptor_sources(
+        cm_resolved: Mapping[str, Any],
+        rec_cids: Sequence[str],
+    ) -> dict[str, set[str]]:
+        """Collect ALL explicit source chains claimed for each output receptor chain across forward & reverse maps."""
+        rec_set = {str(c).strip() for c in rec_cids if str(c).strip()}
+        out_srcs: dict[str, set[str]] = {c: set() for c in rec_set}
+        for map_key in ("target_chain_map", "effective_target_chain_map"):
+            mp = cm_resolved.get(map_key)
+            if isinstance(mp, Mapping):
+                for src_k, dst_v in mp.items():
+                    sk = str(src_k).strip()
+                    dv = str(dst_v).strip()
+                    if sk and dv in rec_set:
+                        out_srcs.setdefault(dv, set()).add(sk)
+        smap = cm_resolved.get("source_chain_map")
+        if isinstance(smap, Mapping):
+            for out_k, src_v in smap.items():
+                ok = str(out_k).strip()
+                sv = str(src_v).strip()
+                if ok in rec_set and sv:
+                    out_srcs.setdefault(ok, set()).add(sv)
+        return out_srcs
+
     grouped_order: list[str] = []
     grouped_reps: dict[str, list[RepresentationItem]] = {}
     grouped_meta: dict[str, dict[str, Any]] = {}
@@ -540,12 +564,14 @@ def _adapt_candidate_cohort(
                 missing_seq_decls: list[str] = []
                 decl_contradictions: list[str] = []
                 decl_chain_seqs: dict[str, str] = {}
+                rec_sources_init: dict[str, set[str]] = {}
                 if plural_mode:
                     resolved_cm = gbe.resolve_cohort_member_chain_mapping(cohort, cand, mrec)
                     binder_chains = tuple(resolved_cm["binder_chains"])
                     rec_chains = tuple(resolved_cm["receptor_chains"])
                     decl_chain_seqs = dict(resolved_cm["chain_sequences"])
                     decl_contradictions.extend(resolved_cm["contradictions"])
+                    rec_sources_init = _collect_receptor_sources(resolved_cm, rec_chains)
 
                     eff_tmap = resolved_cm.get("effective_target_chain_map") or resolved_cm["target_chain_map"] or None
                     ts_expected = _expected_from_target_spec(
@@ -568,24 +594,6 @@ def _adapt_candidate_cohort(
                                 ts_by_chain[dc] = d
                     if ts_expected and not rec_chains:
                         missing_seq_decls.append("receptor:missing_receptor_chains")
-
-                    # When frozen admission explicitly selects a single target chain (e.g. antigen_chain='S'),
-                    # an output receptor explicitly mapped from a DIFFERENT source chain (e.g. C->A or C->S)
-                    # directly contradicts frozen admission even when optional sequences and reference are absent!
-                    sel_tc_clean = str(selected_target_chain or "").strip()
-                    if sel_tc_clean and eff_tmap:
-                        rev_eff: dict[str, set[str]] = {}
-                        for src_k, dst_v in eff_tmap.items():
-                            sk = str(src_k).strip()
-                            dv = str(dst_v).strip()
-                            if sk and dv:
-                                rev_eff.setdefault(dv, set()).add(sk)
-                        for rcid in rec_chains:
-                            claimed_srcs = rev_eff.get(rcid, set())
-                            if claimed_srcs and sel_tc_clean not in claimed_srcs:
-                                decl_contradictions.append(
-                                    f"target_spec_selected_chain_mismatch:{rcid}:mapped_from={','.join(sorted(claimed_srcs))},selected={sel_tc_clean}"
-                                )
 
                     # Single unified frozen TargetSpec + reference-structure reconciliation (covers BOTH
                     # explicit AND inferred mappings, distinguishes missing crystallographic density via
@@ -771,13 +779,15 @@ def _adapt_candidate_cohort(
                     "stage": stage,
                     "eval_role": eff_eval_role,
                     "role_families": set(role_families),
+                    "receptor_sources": rec_sources_init,
                     "missing_declared_sequences": tuple(missing_seq_decls),
                     "declared_chain_sequences": tuple(sorted(decl_chain_seqs.items())),
                     "declaration_contradictions": tuple(dict.fromkeys(decl_contradictions)),
                 }
             elif plural_mode:
                 # Re-validate subsequent member/conformer records sharing the same evaluation_id using the
-                # EXACT SAME role collector & chain merger so sparse lineage conflicts can NEVER slip through!
+                # EXACT SAME role collector & chain merger so sparse lineage or receptor-provenance conflicts
+                # on conformers can NEVER slip through!
                 alt_cm = gbe.resolve_cohort_member_chain_mapping(cohort, cand, mrec)
                 gm = grouped_meta[group_key]
                 alt_contradictions = list(gm.get("declaration_contradictions", ()))
@@ -791,6 +801,10 @@ def _adapt_candidate_cohort(
                 for ck, cv in alt_cm["chain_sequences"].items():
                     if ck in primary_seqs and primary_seqs[ck] != cv:
                         alt_contradictions.append(f"conflicting_member_chain_sequence:{ck}")
+                alt_rec_srcs = _collect_receptor_sources(alt_cm, gm["declared_receptor_chains"])
+                gm_rec_srcs = gm.setdefault("receptor_sources", {})
+                for rcid, srcs in alt_rec_srcs.items():
+                    gm_rec_srcs.setdefault(rcid, set()).update(srcs)
                 combined_rfs = set(gm.get("role_families") or set()) | _collect_current_step_role_signals(cohort, cand, mrec)
                 gm["role_families"] = combined_rfs
                 if len(combined_rfs) > 1:
@@ -810,9 +824,12 @@ def _adapt_candidate_cohort(
                 declared_format=str(st_meta.get("format") or _format_from_name(rep_name) or "") or None,
             ))
 
-    # Derive final effective eval_role ONCE per ObservationGroup from the complete union of
-    # role_families across primary + all conformer records (so a sole consistent generation signal
-    # on a conformer reaches eligibility, while any conflict forces strict candidate_eval!).
+    # Derive final effective eval_role AND reconcile explicit receptor provenance ONCE per
+    # ObservationGroup from the complete union across primary + all conformer records:
+    #   - A single output receptor chain CANNOT claim multiple distinct source chains (e.g. {C, S} -> A).
+    #   - Under frozen selected_target_chain (e.g. 'S'), ANY explicit claim of a non-selected source
+    #     (whether on primary or conformer, alone or alongside 'S') contradicts frozen admission!
+    sel_tc_clean = str(selected_target_chain or "").strip()
     for gk in grouped_order:
         gm = grouped_meta[gk]
         rfs = set(gm.get("role_families") or set())
@@ -822,6 +839,20 @@ def _adapt_candidate_cohort(
             gm["eval_role"] = "generation"
         elif "evaluation" in rfs:
             gm["eval_role"] = "candidate_eval"
+        if plural_mode:
+            rec_srcs = gm.get("receptor_sources") or {}
+            extra_contras = list(gm.get("declaration_contradictions", ()))
+            for rcid, srcs in sorted(rec_srcs.items()):
+                if len(srcs) > 1:
+                    extra_contras.append(
+                        f"conflicting_receptor_source_mapping:{rcid}:sources={','.join(sorted(srcs))}"
+                    )
+                if sel_tc_clean and srcs and srcs != {sel_tc_clean}:
+                    extra_contras.append(
+                        f"target_spec_selected_chain_mismatch:{rcid}:mapped_from={','.join(sorted(srcs))},selected={sel_tc_clean}"
+                    )
+            if extra_contras:
+                gm["declaration_contradictions"] = tuple(dict.fromkeys(extra_contras))
 
     groups = tuple(
         ObservationGroup(

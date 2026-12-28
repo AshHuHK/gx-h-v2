@@ -638,7 +638,7 @@ def _lead_core_tool_flags(brief, *, conn=None, run_id=None):
         "delegate": bool(brief.get("branch_delegation", True) and has_open_branch(brief, modern)),
         "select": bool(view.get("option_count") or view.get("available_options") or view.get("options_after_pi_interpretation")),
         "watch": bool(live_v621 and modern),
-        "save_recipe": bool(live_v621 and has_recipe_source(brief, modern)),
+        "save_recipe": bool(live_v621 and (has_recipe_source(brief, modern) or brief.get("workspace_api") == 1)),
         "recipes": bool(live_v621 and _has_visible_recipes_for_brief(conn, run_id, brief, modern)),
     }
 
@@ -3199,12 +3199,19 @@ def _call(roots, p, original=None):
         if tool == v6_recipes.SAVE:
             prepared = v6_recipes.prepare(roots.conn, roots.run_id, args)
         else:
+            from . import python_transform as _pt_inst, workspace_objects as _ws_inst
             snap_seq = json.loads(recipe_task["snapshot_json"] or "{}").get("snapshot_head_seq")
+            inst_vis_refs = (
+                _pt_inst.task_input_refs(roots.conn, recipe_task)
+                | {o["artifact_ref"] for o in _ws_inst.shared_run_objects(roots.conn, roots.run_id, include_retracted=False)}
+                if _workspace_api_enabled(roots.conn, roots.run_id)
+                else set(json.loads(recipe_task["visible_refs_json"]))
+            )
             answer = v6_recipes.instantiate(
                 roots.conn,
                 roots.run_id,
                 args,
-                visible_refs=set(json.loads(recipe_task["visible_refs_json"])),
+                visible_refs=inst_vis_refs,
                 as_of_seq=int(snap_seq) if type(snap_seq) is int else None,
             )
     elif tool == research_closeout.LINK:

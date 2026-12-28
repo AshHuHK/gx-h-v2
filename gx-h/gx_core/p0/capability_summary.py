@@ -191,6 +191,8 @@ def _compact_legacy_optional_stage1(out: dict[str, Any], max_bytes: int) -> bool
         lambda: _fold_candidate_hint("mat"),
         lambda: _shrink_prose(20),
         lambda: _fold_candidate_hint("slots"),
+        lambda: _fold_candidate_hint("summary"),
+        lambda: _fold_candidate_hint("variants"),
         lambda: _shrink_prose(None),
         lambda: _fold_candidate_hint("candidate_only"),
     ):
@@ -1726,6 +1728,8 @@ def _build_compact_card(
             **({"kind": "recipe"} if unified else {}),
             "ref": ref,
             "title": str(r.get("title") or ref)[:64],
+            **({"steps": int(r["step_count"])} if isinstance(r.get("step_count"), int) and r["step_count"] > 0 else {}),
+            **({"variants": int(r["variant_count"])} if isinstance(r.get("variant_count"), int) and r["variant_count"] > 1 else {}),
         }
         if ea.get("callable") is True and ea.get("action") in ("preview_then_adopt", "preview_only"):
             card["entry"] = v6_recipes.INSTANTIATE
@@ -1792,7 +1796,15 @@ def _compact_candidate_recipes_in_budget(
             out.append(card)
             continue
         mfit = it.get("material_fit") if isinstance(it, dict) else None
+        steps_caps = r.get("steps_summary") if isinstance(r.get("steps_summary"), list) else None
+        short_label = (
+            " -> ".join(str(s) for s in steps_caps[:2])[:40]
+            if steps_caps
+            else (str(r.get("title") or "")[:36] or None)
+        )
         for key, val in (
+            ("summary", short_label),
+            ("variants", int(r["variant_count"]) if isinstance(r.get("variant_count"), int) and r["variant_count"] > 1 else None),
             ("mat", mfit.get("state") if isinstance(mfit, dict) else None),
             ("slots", len(r["inputs"]) if isinstance(r.get("inputs"), dict) else None),
         ):
@@ -2166,9 +2178,10 @@ def build_summary(
         # Compatible workspace Recipes: recipe_limit=None by default (never pre-truncate 9th/11th by rowid/time!)
         sql_before_recipes = sql_counter[0]
         t_rec_start = time.perf_counter()
+        recipe_defs: dict[tuple[str, str], dict[str, Any]] = {}
         raw_recipe_rows = catalog_resources.rows_for_kind(
             conn, run_id, brief, "recipe", active, (), current_reading=True, include_references=False,
-            scope_info=scope_info, recipe_limit=recipe_limit,
+            scope_info=scope_info, recipe_limit=recipe_limit, recipe_definitions_out=recipe_defs,
         )
         t_rec_ms = (time.perf_counter() - t_rec_start) * 1000.0
         sql_recipes = sql_counter[0] - sql_before_recipes
@@ -2203,6 +2216,15 @@ def build_summary(
         compatible_recipes = [
             r for r in recipe_rows if r.get("status") in ("available", "shareable_suggest_lead")
         ]
+        if recipe_defs and any(r.get("candidate_only") for r in compatible_recipes):
+            from . import recipe_views as _rv_sum
+            vis_keys_sum = _rv_sum.visible_recipe_keys(compatible_recipes, recipe_defs)
+            compatible_recipes = _rv_sum.group_auto_candidate_recipe_rows(
+                compatible_recipes,
+                recipe_defs,
+                base_rows=method_rows,
+                visible_keys=vis_keys_sum,
+            )
 
         # Collect bounded event transitions for changed_items (DB read happens in Phase A, before pure Phase B)
         final_states: dict[str, str] = {}

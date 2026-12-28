@@ -1264,6 +1264,63 @@ def _seat_visible_node_ids(
     return visible
 
 
+def _same_run_reusable_outputs_readonly(
+    conn,
+    run_id: str,
+    brief: dict[str, Any] | None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Strictly read-only same-run completed node output lookup for advisory workflow previews.
+
+    NEVER calls `v6_jobs._compile()`, NEVER writes to SQLite, and NEVER promises cross-run cache hits.
+    """
+    from . import workspace_objects
+
+    if conn is None or not run_id:
+        return {}
+    vis_refs = set((brief or {}).get("visible_refs") or (brief or {}).get("evidence_refs") or ())
+    scope = str((brief or {}).get("scope") or "run")
+    has_mods = workspace_objects._table_exists(conn, "v62_modules")
+    mod_branches = (
+        {
+            r[0]
+            for r in conn.execute(
+                "SELECT branch_id FROM v62_modules WHERE run_id=? AND branch_id IS NOT NULL",
+                (run_id,),
+            )
+        }
+        if (has_mods and scope == "run")
+        else set()
+    )
+    by_cap: dict[str, list[dict[str, Any]]] = {}
+    for row in conn.execute(
+        """SELECT n.node_id, n.branch_id, n.job_id, n.result_ref, n.spec_json
+           FROM v6_nodes n
+           WHERE n.run_id=? AND n.status IN ('SUCCEEDED','REUSED') AND n.result_ref IS NOT NULL
+           ORDER BY n.rowid DESC""",
+        (run_id,),
+    ):
+        if scope == "run" and row["branch_id"] in mod_branches:
+            continue
+        if scope != "run" and vis_refs and row["result_ref"] not in vis_refs:
+            continue
+        try:
+            sp = json.loads(row["spec_json"] or "{}")
+            cap = str(sp.get("capability") or "")
+        except Exception:
+            cap = ""
+        if not cap:
+            continue
+        bucket = by_cap.setdefault(cap, [])
+        if len(bucket) < 4:
+            bucket.append({
+                "node_id": row["node_id"],
+                "job_id": row["job_id"],
+                "result_ref": row["result_ref"],
+                "advisory_only": True,
+            })
+    return by_cap
+
+
 def _project_hybrid_workflow_view(
     conn,
     run_id: str,
@@ -1456,6 +1513,13 @@ def _project_hybrid_workflow_view(
             "tool": "gx_python_transform",
             **({"draft_refs": [d["draft_id"] for d in matching_drafts[:4]]} if matching_drafts else {}),
             **({"target_slots": [u["slot"] for u in unsatisfied_slots]} if unsatisfied_slots else {}),
+        })
+    if "gx_run_step" in tools_set:
+        next_actions.append({
+            "action": "run_steps_via_gx_run_step",
+            "tool": "gx_run_step",
+            "reference": ref_str,
+            "hint": "Inspect workflow_steps_plan to execute all steps, a prefix/slice, or substitute capabilities/inputs via gx_run_step.",
         })
     if public_handoffs and "gx_open_module" in tools_set:
         next_actions.append({"action": "delegate_public_module", "tool": "gx_open_module", "modules": [h["module"] for h in public_handoffs]})
@@ -2289,7 +2353,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
     else:
         resource_kinds = ("skill", "research", "database")
     recipe_defs = {}
-    need_recipe_defs = bool(args.get("reference"))
+    need_recipe_defs = True
     for resource_kind in resource_kinds:
         records = catalog_resources.rows_for_kind(
             conn, run_id, brief, resource_kind,
@@ -2435,7 +2499,23 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 conn, run_id, scope, brief, row, recipe_defs[rkey], slice_graph, materials, available_tools,
                 slice_payload=sliced,
             ) if current else None
-            return {**revision, **sliced, **({"hybrid_workflow_view": hybrid} if hybrid is not None else {})}
+            ws_plan = None
+            if available_tools is not None and "gx_run_step" in available_tools:
+                ws_plan = recipe_views.project_workspace_steps_plan(
+                    recipe_defs[rkey],
+                    row["digest"],
+                    reference=row["reference"],
+                    base_rows=base_rows,
+                    visible_keys=vis_keys,
+                    slice_payload=sliced,
+                    same_run_outputs=_same_run_reusable_outputs_readonly(conn, run_id, brief),
+                )
+            return {
+                **revision,
+                **sliced,
+                **({"hybrid_workflow_view": hybrid} if hybrid is not None else {}),
+                **({"workflow_steps_plan": ws_plan} if ws_plan is not None else {}),
+            }
         if row["kind"] == "module":
             spec = v62_catalog.resolve(conn, run_id, row["module_id"], row["version"], allow_static=True)
             if scope != "run":
@@ -2468,6 +2548,52 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 status=row.get("status"),
             )
         dispatch_example = None
+        autofilled_inputs: dict[str, str] = {}
+        produced_by_methods: dict[str, list[dict[str, str]]] = {}
+        slot_accepts: dict[str, str] = {}
+        if row["kind"] == "method":
+            from ..capabilities import contract as _cap_contract_meta
+            # 1) Exact major-version typed producers for each declared input_object_types slot (never guess across major versions!)
+            in_ots = row.get("input_object_types") or {}
+            if isinstance(in_ots, dict):
+                for srole, slot_ot in in_ots.items():
+                    if not (isinstance(srole, str) and isinstance(slot_ot, str) and _cap_contract_meta.OBJECT_TYPE_RE.fullmatch(slot_ot)):
+                        continue
+                    prods: list[dict[str, str]] = []
+                    seen_prod: set[tuple[str, str]] = set()
+                    for other_row in rows:
+                        if other_row.get("kind") != "method" or other_row.get("reference") == row["reference"]:
+                            continue
+                        ok_p, _, matched_outs, other_ots = _matching_object_type_slots(other_row, produces_ot=slot_ot)
+                        if not ok_p:
+                            continue
+                        for oname in matched_outs:
+                            pkey = (str(other_row["reference"]), oname)
+                            if pkey in seen_prod:
+                                continue
+                            seen_prod.add(pkey)
+                            prods.append({
+                                "reference": str(other_row["reference"]),
+                                "output": oname,
+                                "object_type": str(other_ots.get(oname) or slot_ot),
+                            })
+                            if len(prods) >= 5:
+                                break
+                        if len(prods) >= 5:
+                            break
+                    if prods:
+                        produced_by_methods[srole] = prods
+            # 2) Project declared per-slot `accepts` from method_card.applicable_domain (zero invented accepts)
+            mc_doc = (spec.get("method_card") if isinstance(spec, dict) else None) or (row.get("method") if isinstance(row.get("method"), dict) else None)
+            app_dom = (
+                (mc_doc.get("applicable_domain") if isinstance(mc_doc, dict) else None)
+                or (spec.get("applicable_domain") if isinstance(spec, dict) else None)
+            )
+            if isinstance(app_dom, dict):
+                for srole in _input_roles(row):
+                    sdom = app_dom.get(srole)
+                    if isinstance(sdom, dict) and isinstance(sdom.get("accepts"), str) and sdom["accepts"].strip():
+                        slot_accepts[srole] = sdom["accepts"].strip()
         entry_action = row.get("entry_action") if isinstance(row.get("entry_action"), dict) else {}
         if (
             current
@@ -2505,6 +2631,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 "question": "<scientific question>",
             }
             if entry_action.get("entry_tool") == "gx_run_step":
+                from . import workspace_objects
                 multi_roles = {
                     s["role"]
                     for s in slot_specs
@@ -2512,10 +2639,42 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                     and isinstance(s.get("role"), str)
                     and (s.get("multiple") is True or (isinstance(s.get("max_items"), int) and s["max_items"] > 1))
                 }
-                ws_inputs = {
-                    role: ([ref] if role in multi_roles else ref)
-                    for role, ref in refs.items()
+                # Conservative editable autofill: ONLY when a fixed typed slot matches EXACTLY ONE visible,
+                # unretracted run-local object by declared compatible object_type (never guess when ambiguous!).
+                slot_spec_by_role = {
+                    s["role"]: s for s in slot_specs if isinstance(s, dict) and isinstance(s.get("role"), str)
                 }
+                in_ots_map = row.get("input_object_types") or {}
+                run_objs = None
+                if isinstance(in_ots_map, dict) and in_ots_map and workspace_objects.workspace_api_version(conn, run_id) >= 1:
+                    vis_allow = None
+                    if scope != "run":
+                        vis_allow = list(brief.get("visible_refs") or brief.get("evidence_refs") or ())
+                    run_objs = workspace_objects.shared_run_objects(
+                        conn, run_id, include_retracted=False, allowed_refs=vis_allow,
+                    )
+                ws_inputs = {}
+                for role, ref_val in refs.items():
+                    filled = ref_val
+                    slot_ot = in_ots_map.get(role) if isinstance(in_ots_map, dict) else None
+                    sspec = slot_spec_by_role.get(role) or {}
+                    if (
+                        run_objs is not None
+                        and isinstance(slot_ot, str)
+                        and slot_ot
+                        and not sspec.get("default_from")
+                        and not sspec.get("authorized_lookup")
+                    ):
+                        ot_matches = [
+                            o["artifact_ref"]
+                            for o in run_objs
+                            if isinstance(o.get("object_type"), str)
+                            and _cap_contract.object_types_compatible(slot_ot, o["object_type"])
+                        ]
+                        if len(ot_matches) == 1:
+                            filled = ot_matches[0]
+                            autofilled_inputs[role] = filled
+                    ws_inputs[role] = [filled] if role in multi_roles else filled
                 dispatch_example = {
                     "tool": "gx_run_step",
                     "arguments": {
@@ -2614,6 +2773,24 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             if current and row["kind"] == "recipe" and recipe_graph is not None and (row["reference"], row["digest"]) in recipe_defs
             else None
         )
+        ws_plan_detail = None
+        if (
+            row["kind"] == "recipe"
+            and recipe_graph is not None
+            and (row["reference"], row["digest"]) in recipe_defs
+            and available_tools is not None
+            and "gx_run_step" in available_tools
+        ):
+            from . import recipe_views as _rv_plan
+            vis_keys_p = _rv_plan.visible_recipe_keys(base_rows, recipe_defs)
+            ws_plan_detail = _rv_plan.project_workspace_steps_plan(
+                recipe_defs[(row["reference"], row["digest"])],
+                row["digest"],
+                reference=row["reference"],
+                base_rows=base_rows,
+                visible_keys=vis_keys_p,
+                same_run_outputs=_same_run_reusable_outputs_readonly(conn, run_id, brief),
+            )
         return {**revision, **facts_view, **extra_meta, **version_facts,
                 "kind": row["kind"], "reference": row["reference"], "spec": spec, "status": row["status"],
                 "execution_granted": row.get("execution_granted", row["status"] == "available"), "provider": row.get("provider"),
@@ -2621,9 +2798,13 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                     "environment_readiness": env_readiness, "input_coverage": cov}
                    if row["kind"] == "method" else {"input_coverage": cov} if row["kind"] == "recipe" else {}),
                 **({"dispatch_example": dispatch_example} if dispatch_example is not None else {}),
+                **({"autofilled_inputs": autofilled_inputs} if autofilled_inputs else {}),
+                **({"produced_by_methods": produced_by_methods} if produced_by_methods else {}),
+                **({"slot_accepts": slot_accepts} if slot_accepts else {}),
                 **({"dispatch_preview": dispatch_preview} if dispatch_preview is not None else {}),
                 **({"recipe_graph": recipe_graph} if recipe_graph is not None else {}),
                 **({"hybrid_workflow_view": hybrid_view} if hybrid_view is not None else {}),
+                **({"workflow_steps_plan": ws_plan_detail} if ws_plan_detail is not None else {}),
                 **({"rsi_hints": rsi_hints} if rsi_hints else {}),
                 **({"domain_pack_signatures": pack_sigs} if pack_sigs else {}),
                 **({"matching_input_slots": ref_matched_in} if consumes_ot is not None else {}),
@@ -2800,9 +2981,48 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
         row_of=lambda c: c["row"],
         match_score_of=lambda c: c["match_score"] if words else c["context_score"],
     )
+    # Collapse parameter-only auto-extracted prior workflow candidates in presentation ONLY
+    # (never touches manually saved recipes; exact reference lookup above remains ungrouped).
+    if recipe_defs and any(c["row"].get("kind") == "recipe" and c["row"].get("candidate_only") for c in candidates):
+        from . import recipe_views as _rv_grp
+        vis_keys_g = _rv_grp.visible_recipe_keys(base_rows, recipe_defs)
+        non_cand_items = [c for c in candidates if not (c["row"].get("kind") == "recipe" and c["row"].get("candidate_only"))]
+        cand_items = [c for c in candidates if c["row"].get("kind") == "recipe" and c["row"].get("candidate_only")]
+        grouped_rows = _rv_grp.group_auto_candidate_recipe_rows(
+            [c["row"] for c in cand_items],
+            recipe_defs,
+            base_rows=base_rows,
+            visible_keys=vis_keys_g,
+        )
+        by_rd = {(c["row"]["reference"], c["row"].get("digest")): c for c in cand_items}
+        merged_cand_items = []
+        for gr in grouped_rows:
+            orig = by_rd.get((gr["reference"], gr.get("digest")))
+            if orig is None:
+                continue
+            item_copy = dict(orig)
+            item_copy["row"] = gr
+            sum_copy = dict(orig["summary"])
+            for k in ("step_count", "steps_summary", "variant_count", "variant_references"):
+                if k in gr:
+                    sum_copy[k] = gr[k]
+            item_copy["summary"] = sum_copy
+            merged_cand_items.append(item_copy)
+        candidates = non_cand_items + merged_cand_items
     matched_before_view = select_family_representatives(
         matched_before_view, routing_families=routing_families
     )
+    if recipe_defs and any(r.get("kind") == "recipe" and r.get("candidate_only") for r in matched_before_view):
+        from . import recipe_views as _rv_mbv
+        vis_keys_mbv = _rv_mbv.visible_recipe_keys(base_rows, recipe_defs)
+        non_cand_mbv = [r for r in matched_before_view if not (r.get("kind") == "recipe" and r.get("candidate_only"))]
+        cand_mbv = [r for r in matched_before_view if r.get("kind") == "recipe" and r.get("candidate_only")]
+        matched_before_view = non_cand_mbv + _rv_mbv.group_auto_candidate_recipe_rows(
+            cand_mbv,
+            recipe_defs,
+            base_rows=base_rows,
+            visible_keys=vis_keys_mbv,
+        )
     best_by_provider = {}
     for item in candidates:
         row = item["row"]
@@ -2823,6 +3043,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             item["weak_only"],
             not item["alias_match"],
             quarantined and not item["exact"],
+            bool(row.get("kind") == "recipe" and row.get("candidate_only") and int(row.get("step_count") or len(row.get("methods") or ())) < 2),
         )
         provider = _version_order(row.get("provider"))
         rank = (

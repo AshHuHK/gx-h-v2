@@ -801,6 +801,80 @@ def project_workspace_views(
     }
 
 
+_INTERNAL_SAMPLE_KINDS = frozenset({
+    "research_decision",
+    "research_brief",
+    "module_report_bundle",
+    "counterevidence_flag",
+    "input_manifest",
+    "v62_public_method_spec",
+    "workspace_step",
+    "run_input",
+})
+
+
+def _select_representative_sample(objects: Sequence[Mapping[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Select a diverse, content-deduplicated sample favoring primary scientific data/outputs over internal JSONs.
+
+    Preserves distinct contents that share a filename (deduplicates only exact `(name, sha256)` pairs),
+    diversifies round-robin across `(origin, kind)` buckets, and uses zero domain-specific heuristics.
+    """
+    if limit <= 0 or not objects:
+        return []
+    deduped: list[Mapping[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for obj in objects:
+        pair = (str(obj.get("name") or ""), str(obj.get("sha256") or obj.get("artifact_ref") or ""))
+        if pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
+        deduped.append(obj)
+
+    def _tier(obj: Mapping[str, Any]) -> int:
+        kind = str(obj.get("kind") or "")
+        origin = str(obj.get("origin") or "").upper()
+        if kind in _INTERNAL_SAMPLE_KINDS:
+            return 1 if kind in ("research_decision", "module_report_bundle", "counterevidence_flag") else 2
+        if origin in ("INGEST", "ACQUISITION", "JOB_OUTPUT", "HOST_PUT") or kind in ("fetched_material", "workspace_output", "derived_transform"):
+            return 0
+        return 1
+
+    chosen: list[Mapping[str, Any]] = []
+    for tier in (0, 1, 2):
+        if len(chosen) >= limit:
+            break
+        buckets: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+        for obj in deduped:
+            if _tier(obj) != tier:
+                continue
+            bkey = (str(obj.get("origin") or "").upper(), str(obj.get("kind") or ""))
+            buckets.setdefault(bkey, []).append(obj)
+        keys = list(buckets.keys())
+        idx = 0
+        while keys and len(chosen) < limit:
+            next_keys: list[tuple[str, str]] = []
+            for k in keys:
+                if len(chosen) >= limit:
+                    break
+                if idx < len(buckets[k]):
+                    chosen.append(buckets[k][idx])
+                    if idx + 1 < len(buckets[k]):
+                        next_keys.append(k)
+            keys = next_keys
+            idx += 1
+
+    return [
+        {
+            "artifact_ref": o["artifact_ref"],
+            "name": o["name"],
+            "kind": o["kind"],
+            **({"origin": o["origin"]} if o.get("origin") else {}),
+            **({"object_type": o["object_type"]} if o.get("object_type") else {}),
+        }
+        for o in chosen[:limit]
+    ]
+
+
 def workstation_brief_summary(
     conn: sqlite3.Connection,
     run_id: str,
@@ -826,10 +900,7 @@ def workstation_brief_summary(
             "object_count": len(other_objs),
             "objects_dir": str(runs_dir / other_rid / "objects"),
             "index_path": index_str,
-            "sample_objects": [
-                {"artifact_ref": o["artifact_ref"], "name": o["name"], "kind": o["kind"]}
-                for o in other_objs[:sample_limit]
-            ],
+            "sample_objects": _select_representative_sample(other_objs, sample_limit),
         })
     return {
         "root_dir": str(ws_dir),

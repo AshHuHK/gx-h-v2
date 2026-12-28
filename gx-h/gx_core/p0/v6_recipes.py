@@ -1450,18 +1450,33 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
                 ordered_items.append(item)
             op["inputs"] = ordered_items
             op.pop("input_ports", None)
+    from . import workspace_objects as _ws_obj_rec
+    if _ws_obj_rec.workspace_api_version(conn, run_id) >= 1:
+        from . import recipe_views as _rv_inst
+        answer["workflow_steps_plan"] = _rv_inst.project_workspace_steps_plan(
+            definition,
+            row["digest"],
+            reference=row["reference"],
+            input_bindings=bindings,
+        )
     return answer
 
 
 def authorize(conn, identity, tool, args):
-    from . import python_transform, v6_decisions
+    from . import python_transform, v6_decisions, workspace_objects
     _, task, _, _ = v6_decisions.authority(conn, **{k: v for k, v in identity.items() if k != "call_id"})
     if task["scope"] != "run":
         raise ScopeDenied("Only the Goal Lead can publish or instantiate a workspace recipe")
     if tool == WATCH:
         return task
+    ws_enabled = workspace_objects.workspace_api_version(conn, identity["run_id"]) >= 1
+    ws_visible = (
+        {o["artifact_ref"] for o in workspace_objects.shared_run_objects(conn, identity["run_id"], include_retracted=False)}
+        if ws_enabled
+        else set()
+    )
     if tool == SAVE:
-        visible = set(json.loads(task["visible_refs_json"]))
+        visible = (python_transform.task_input_refs(conn, task) | ws_visible) if ws_enabled else set(json.loads(task["visible_refs_json"]))
         if "macro" in args:
             from . import harness_policy, v6_macro_recipes
             if not harness_policy.active(conn, identity["run_id"]):
@@ -1470,11 +1485,31 @@ def authorize(conn, identity, tool, args):
         nodes = json.loads(task["snapshot_json"]).get("nodes", [])
         released = {node["node_id"] for node in nodes
                     if node.get("result_ref") and node.get("status") in ("SUCCEEDED", "REUSED")}
+        if ws_enabled and workspace_objects._table_exists(conn, "workspace_steps"):
+            mod_branches = (
+                {
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT branch_id FROM v62_modules WHERE run_id=? AND branch_id IS NOT NULL",
+                        (identity["run_id"],),
+                    )
+                }
+                if workspace_objects._table_exists(conn, "v62_modules")
+                else set()
+            )
+            for nr in conn.execute(
+                """SELECT n.node_id, n.branch_id FROM v6_nodes n
+                   JOIN workspace_steps w ON w.run_id=n.run_id AND w.node_id=n.node_id
+                   WHERE n.run_id=? AND n.status IN ('SUCCEEDED','REUSED') AND n.result_ref IS NOT NULL""",
+                (identity["run_id"],),
+            ):
+                if nr["branch_id"] not in mod_branches:
+                    released.add(nr["node_id"])
         if any(row["node_id"] not in released for row in args["nodes"]):
             raise ScopeDenied("Recipe steps must be completed and visible in this Lead brief")
         refs = [row["artifact_ref"] for row in args["inputs"]]
     else:
-        visible = python_transform.task_input_refs(conn, task)
+        visible = python_transform.task_input_refs(conn, task) | ws_visible
         refs = list(args["inputs"].values())
     if any(not isinstance(ref, str) or ref not in visible for ref in refs):
         raise ScopeDenied("Recipe inputs must be visible in this Lead brief")

@@ -298,7 +298,37 @@ def _resolve_required_governed_roles(conn, run_id, cap, *, local=None, bundle=No
     return None
 
 
-def _verify_cohort_lineage(conn, run_id, branch_id, entry, *, explicitly_adopted=False, _seen=frozenset()):
+def _is_workspace_step_owner(conn, run_id, owner) -> bool:
+    """Return True iff `owner` is a graph_node persisted in `workspace_steps` on a `workspace_api >= 1` Run."""
+    if not isinstance(owner, dict) or owner.get("kind") != "graph_node":
+        return False
+    node_id = owner.get("node_id")
+    if not isinstance(node_id, str) or not node_id:
+        return False
+    from . import workspace_objects
+    if workspace_objects.workspace_api_version(conn, run_id) < 1:
+        return False
+    if not workspace_objects._table_exists(conn, "workspace_steps"):
+        return False
+    return (
+        conn.execute(
+            "SELECT 1 FROM workspace_steps WHERE run_id=? AND node_id=? LIMIT 1",
+            (run_id, node_id),
+        ).fetchone()
+        is not None
+    )
+
+
+def _verify_cohort_lineage(
+    conn,
+    run_id,
+    branch_id,
+    entry,
+    *,
+    explicitly_adopted=False,
+    workspace_step=False,
+    _seen=frozenset(),
+):
     """Verify upstream lineage for candidate_cohort / parent_cohort inputs within this Run."""
     from . import seat_routing
 
@@ -338,6 +368,7 @@ def _verify_cohort_lineage(conn, run_id, branch_id, entry, *, explicitly_adopted
                 branch_id,
                 {"artifact_ref": parent_ref, "sha256": parent_sha, "role": entry.get("role")},
                 explicitly_adopted=explicitly_adopted,
+                workspace_step=workspace_step,
                 _seen=_seen | {art_ref},
             )
             return {
@@ -435,6 +466,46 @@ def _verify_cohort_lineage(conn, run_id, branch_id, entry, *, explicitly_adopted
             "origin": origin or None,
             "lineage_status": "verified_adopted_cohort",
         }
+    if workspace_step:
+        from . import workspace_objects
+        if workspace_objects._table_exists(conn, "workspace_edges"):
+            imp_row = conn.execute(
+                "SELECT src_run, src_ref FROM workspace_edges "
+                "WHERE dst_run=? AND dst_ref=? AND relation='cross_run_import' LIMIT 1",
+                (run_id, art_ref),
+            ).fetchone()
+            if imp_row is not None:
+                return {
+                    "role": "candidate_cohort",
+                    "input_role": entry.get("role"),
+                    "artifact_ref": art_ref,
+                    "sha256": supplied_sha,
+                    "origin": origin or None,
+                    "kind": art_row["kind"],
+                    "src_run": imp_row["src_run"],
+                    "src_ref": imp_row["src_ref"],
+                    "lineage_status": "cross_run_imported_cohort",
+                }
+        if origin == "HOST_PUT":
+            return {
+                "role": "candidate_cohort",
+                "input_role": entry.get("role"),
+                "artifact_ref": art_ref,
+                "sha256": supplied_sha,
+                "origin": origin,
+                "kind": art_row["kind"],
+                "lineage_status": "workspace_authored_cohort",
+            }
+        if origin == "BACKEND" and (art_row["kind"] or "") == "derived_transform":
+            return {
+                "role": "candidate_cohort",
+                "input_role": entry.get("role"),
+                "artifact_ref": art_ref,
+                "sha256": supplied_sha,
+                "origin": origin,
+                "kind": art_row["kind"],
+                "lineage_status": "derived_transform_cohort",
+            }
     _refuse(
         "invalid_upstream_cohort_lineage",
         f"Cohort input {art_ref} lacks verified upstream job or run-input lineage (origin={origin or None!r})",
@@ -477,6 +548,8 @@ def _verify_branch_adopted_versions(
     checked_lineage_inputs = []
     governing_refs = []
     verified_roles_seen = set()
+    supplied_roles_seen = set()
+    is_ws_step = _is_workspace_step_owner(conn, run_id, owner)
 
     cohort_entries = []
     spec_entries = []
@@ -539,7 +612,9 @@ def _verify_branch_adopted_versions(
                 "status": "verified",
             })
         else:
-            lineage_rec = _verify_cohort_lineage(conn, run_id, branch_id, entry, explicitly_adopted=False)
+            lineage_rec = _verify_cohort_lineage(
+                conn, run_id, branch_id, entry, explicitly_adopted=False, workspace_step=is_ws_step,
+            )
             checked_lineage_inputs.append(lineage_rec)
 
     # 2. Per-role verification for governing spec roles (target_spec, evaluation_criteria).
@@ -577,6 +652,35 @@ def _verify_branch_adopted_versions(
             continue
 
         if expected is None:
+            if (
+                is_ws_step
+                and gov_role == "evaluation_criteria"
+                and supplied_target_spec is not None
+                and (entry["artifact_ref"], entry["sha256"]) == (supplied_target_spec["artifact_ref"], supplied_target_spec["sha256"])
+                and seat_routing.has_embedded_evaluation_criteria(conn, run_id, entry["artifact_ref"], assets=assets)
+            ):
+                supplied_roles_seen.add("evaluation_criteria")
+                checked_roles.append({
+                    "role": "evaluation_criteria",
+                    "input_role": entry.get("role"),
+                    "artifact_ref": entry["artifact_ref"],
+                    "sha256": entry["sha256"],
+                    "supplied_via": "embedded_in_target_spec",
+                    "required": is_required,
+                    "status": "workspace_supplied_unadopted",
+                })
+                continue
+            if is_ws_step:
+                supplied_roles_seen.add(gov_role)
+                checked_roles.append({
+                    "role": gov_role,
+                    "input_role": entry.get("role"),
+                    "artifact_ref": entry["artifact_ref"],
+                    "sha256": entry["sha256"],
+                    "required": is_required,
+                    "status": "workspace_supplied_unadopted",
+                })
+                continue
             role_entry = {
                 "role": gov_role,
                 "input_role": entry.get("role"),
@@ -633,28 +737,50 @@ def _verify_branch_adopted_versions(
 
     # 3. Fail-closed if any declared required role was missing altogether from frozen_inputs or adoptions.
     for req_role in (required_roles or ()):
-        if req_role not in verified_roles_seen:
-            if req_role not in adopted:
-                _refuse(
-                    "missing_required_governing_adoption",
-                    f"Job {capability or 'unknown'} requires formally adopted governing version for role {req_role} on branch {branch_id}",
-                    role=req_role,
-                    branch_id=branch_id,
-                    capability=capability,
-                    required_governed_roles=list(required_roles),
-                    checked_roles=checked_roles,
+        if req_role in verified_roles_seen:
+            continue
+        if is_ws_step and req_role not in adopted:
+            if req_role in supplied_roles_seen:
+                continue
+            if (
+                req_role == "evaluation_criteria"
+                and supplied_target_spec is not None
+                and seat_routing.has_embedded_evaluation_criteria(
+                    conn, run_id, supplied_target_spec["artifact_ref"], assets=assets,
                 )
+            ):
+                supplied_roles_seen.add("evaluation_criteria")
+                checked_roles.append({
+                    "role": "evaluation_criteria",
+                    "input_role": supplied_target_spec.get("role"),
+                    "artifact_ref": supplied_target_spec["artifact_ref"],
+                    "sha256": supplied_target_spec["sha256"],
+                    "supplied_via": "embedded_in_target_spec",
+                    "required": True,
+                    "status": "workspace_supplied_unadopted",
+                })
+                continue
+        if req_role not in adopted:
             _refuse(
-                "missing_required_governing_input",
-                f"Job {capability or 'unknown'} is missing required governed input for role {req_role} on branch {branch_id}",
+                "missing_required_governing_adoption",
+                f"Job {capability or 'unknown'} requires formally adopted governing version for role {req_role} on branch {branch_id}",
                 role=req_role,
                 branch_id=branch_id,
                 capability=capability,
                 required_governed_roles=list(required_roles),
-                expected_artifact_ref=adopted[req_role]["artifact_ref"],
-                expected_sha256=adopted[req_role]["artifact_sha256"],
                 checked_roles=checked_roles,
             )
+        _refuse(
+            "missing_required_governing_input",
+            f"Job {capability or 'unknown'} is missing required governed input for role {req_role} on branch {branch_id}",
+            role=req_role,
+            branch_id=branch_id,
+            capability=capability,
+            required_governed_roles=list(required_roles),
+            expected_artifact_ref=adopted[req_role]["artifact_ref"],
+            expected_sha256=adopted[req_role]["artifact_sha256"],
+            checked_roles=checked_roles,
+        )
 
     # 4. Never allow mixed partial adoption (some governing roles verified, others missing) to pass as verified.
     role_statuses = {c["status"] for c in checked_roles}
@@ -677,6 +803,10 @@ def _verify_branch_adopted_versions(
         and all(r in verified_roles_seen for r in (required_roles or ()))
     ):
         overall_status = "verified"
+    elif "verified" in role_statuses and "workspace_supplied_unadopted" in role_statuses:
+        overall_status = "mixed_adopted_and_workspace_supplied"
+    elif "workspace_supplied_unadopted" in role_statuses:
+        overall_status = "workspace_supplied_unadopted"
     elif required_roles is not None and len(required_roles) == 0 and not checked_roles:
         overall_status = "not_applicable"
     else:

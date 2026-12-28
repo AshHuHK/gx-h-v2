@@ -21,8 +21,10 @@ TERMINAL_NODE_STATES = frozenset({"SUCCEEDED", "REUSED", "FAILED", "CANCELLED", 
 
 
 def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capability: str) -> str:
-    """Resolve `raw_capability` (exact `cap@ver` or unversioned `cap`) and pin it into Run capabilities if site-available."""
-    from . import capability_views, pi_method_scope
+    """Resolve `raw_capability` (exact `cap@ver` or unversioned `cap`) via GX's canonical version routing
+    (`atomic_select.resolve_capability_ref` / `version_routing`) and pin it into Run capabilities if site-available."""
+    from . import atomic_select, capability_views, catalog_index, intent, pi_method_scope, version_routing
+    from ..plugins import static_catalog_index
 
     if not isinstance(raw_capability, str) or not raw_capability.strip():
         raise SchemaInvalid(
@@ -46,53 +48,125 @@ def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capabi
     if goal_row is None:
         raise ScopeDenied(f"Run {run_id} has no initialized v6_goals record")
     granted = json.loads(goal_row["capabilities_json"] or "{}")
+    ws_enabled = workspace_objects.workspace_api_version(conn, run_id) >= 1
 
-    if cap_req in disabled_set or cap_req.split("@", 1)[0] in disabled_set:
+    # Gather Run-level explicitly withdrawn capabilities (latest capability_views.EVENT per capability).
+    withdrawn_set: set[str] = set()
+    latest_ev_by_cap: dict[str, dict[str, Any]] = {}
+    for ev_row in conn.execute(
+        "SELECT subject_id, payload_json FROM events WHERE run_id=? AND kind=? ORDER BY event_id ASC",
+        (run_id, capability_views.EVENT),
+    ):
+        try:
+            latest_ev_by_cap[str(ev_row["subject_id"])] = json.loads(ev_row["payload_json"] or "{}")
+        except Exception:
+            continue
+    for sub_cap, ev_doc in latest_ev_by_cap.items():
+        if ev_doc.get("disabled") == sub_cap:
+            withdrawn_set.add(sub_cap)
+
+    bans = intent.active_items(conn, run_id, intent.BAN_TYPES)
+
+    def _is_banned(cap_s: str) -> bool:
+        name, _, ver = cap_s.partition("@")
+        return bool(intent.forbidden_capability(name, ver or None, bans))
+
+    def _is_pi_disabled(cap_s: str) -> bool:
+        return cap_s in disabled_set or cap_s.split("@", 1)[0] in disabled_set
+
+    if _is_pi_disabled(cap_req):
         raise ScopeDenied(
             f"Capability {cap_req!r} is explicitly disabled for this Run",
             details={"reason": "pi_capability_restricted", "capability": cap_req},
         )
-    if cap_req in granted:
-        return cap_req
-
-    # Match unversioned name against already-granted capabilities.
-    if "@" not in cap_req:
-        matches = [k for k in granted if k.split("@", 1)[0] == cap_req]
-        if len(matches) == 1:
-            return matches[0]
-        if len(matches) > 1:
-            matches.sort(key=lambda s: int(s.split("@", 1)[1]) if s.split("@", 1)[1].isdigit() else 0)
-            return matches[-1]
-
-    # Open-by-default for workspace_api=1 runs: auto-discover & pin any installed active site method!
-    if workspace_objects.workspace_api_version(conn, run_id) < 1:
+    if cap_req in withdrawn_set:
         raise ScopeDenied(
-            f"Capability {cap_req!r} is not granted to this Run",
-            details={"reason": "capability_not_in_catalog", "capability": cap_req},
+            f"Capability {cap_req!r} was explicitly disabled in this Run; refusing automatic re-enable",
+            details={"reason": "capability_explicitly_disabled", "capability": cap_req},
+        )
+    if _is_banned(cap_req):
+        raise ScopeDenied(
+            f"Capability {cap_req!r} is forbidden by active human intent",
+            details={"reason": "capability_banned", "capability": cap_req},
         )
 
-    from ..plugins import static_catalog_index
+    # Fast path for exact pinned capability already granted in this Run.
+    if "@" in cap_req and cap_req in granted:
+        return cap_req
 
-    idx = static_catalog_index.build_index()
+    idx = static_catalog_index.build_index() if ws_enabled else {"active_methods": []}
     active = idx.get("active_methods") or []
-    cand_rows = [
-        r for r in active
-        if r.get("capability_version") == cap_req
-        or ("@" not in cap_req and str(r.get("capability_version") or "").split("@", 1)[0] == cap_req)
-    ]
-    if not cand_rows:
+    active_by_cv: dict[str, list[dict[str, Any]]] = {}
+    for row in active:
+        cv = str(row.get("capability_version") or "")
+        if cv:
+            active_by_cv.setdefault(cv, []).append(row)
+
+    # Build workspace-eligible scope_info so atomic_select.resolve_capability_ref / version_routing
+    # is the SINGLE source of truth for bare family routing, quarantine refusal, and fallbacks.
+    all_known_cvs = set(granted) | (set(active_by_cv) if ws_enabled else set())
+    expanded_disabled = set(disabled_set) | set(withdrawn_set)
+    for cv in all_known_cvs:
+        if _is_pi_disabled(cv):
+            expanded_disabled.add(cv)
+
+    enabled_caps = {cv for cv in granted if cv not in expanded_disabled and not _is_banned(cv)}
+    selectable_caps = (
+        {cv: rows[0] for cv, rows in active_by_cv.items() if cv not in enabled_caps and cv not in expanded_disabled and not _is_banned(cv)}
+        if ws_enabled
+        else {}
+    )
+    scope_info: dict[str, Any] = {
+        "enabled": enabled_caps,
+        "selectable": selectable_caps,
+        "disabled": expanded_disabled,
+        "is_banned": _is_banned,
+    }
+    receipt_out: dict[str, Any] = {}
+    chosen, choices, refusal = atomic_select.resolve_capability_ref(
+        cap_req, scope_info, conn=conn, run_id=run_id, receipt_out=receipt_out,
+    )
+    if chosen is None:
+        if refusal == "banned":
+            raise ScopeDenied(
+                f"Capability {cap_req!r} is forbidden by active human intent",
+                details={"reason": "capability_banned", "capability": cap_req},
+            )
+        if refusal == "explicitly_disabled":
+            is_pi = _is_pi_disabled(cap_req) or any(
+                _is_pi_disabled(cv) for cv in all_known_cvs if cv.split("@", 1)[0] == cap_req.split("@", 1)[0]
+            )
+            raise ScopeDenied(
+                f"Capability {cap_req!r} is explicitly disabled for this Run",
+                details={"reason": "pi_capability_restricted" if is_pi else "capability_explicitly_disabled", "capability": cap_req},
+            )
+        if refusal == "no_verified_default_version":
+            raise SchemaInvalid(
+                f"Capability {cap_req!r} has no verified non-quarantined default version; specify an explicit cap@version if intended",
+                details={
+                    "reason": "no_verified_default_version",
+                    "capability": cap_req,
+                    **({"routing_receipt": receipt_out} if receipt_out else {}),
+                },
+            )
+        if refusal == "selection_required":
+            raise SchemaInvalid(
+                f"Capability {cap_req!r} matches multiple versions ({', '.join(choices)}); specify an explicit cap@version",
+                details={"reason": "capability_selection_required", "capability": cap_req, "choices": choices},
+            )
+        if not ws_enabled:
+            raise ScopeDenied(
+                f"Capability {cap_req!r} is not granted to this Run",
+                details={"reason": "capability_not_in_catalog", "capability": cap_req},
+            )
         raise SchemaInvalid(
             f"Unknown site capability {cap_req!r}",
             details={"reason": "capability_not_in_catalog", "capability": cap_req},
         )
-    if "@" not in cap_req and len(cand_rows) > 1:
-        cand_rows.sort(
-            key=lambda r: int(str(r.get("capability_version") or "0@0").split("@", 1)[1])
-            if str(r.get("capability_version") or "0@0").split("@", 1)[1].isdigit()
-            else 0
-        )
-    chosen = str(cand_rows[-1]["capability_version"])
-    if chosen in disabled_set or chosen.split("@", 1)[0] in disabled_set:
+
+    if chosen in granted:
+        return chosen
+    if _is_pi_disabled(chosen):
         raise ScopeDenied(
             f"Capability {chosen!r} is explicitly disabled for this Run",
             details={"reason": "pi_capability_restricted", "capability": chosen},
@@ -121,7 +195,22 @@ def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capabi
     # concurrent withdrawal atomically via `authority`, and verified plugin provenance!).
     from ..errors import StaleRevision
 
-    chosen_row = cand_rows[-1]
+    cand_rows = active_by_cv.get(chosen) or []
+    if len(cand_rows) > 1:
+        vr_fams = version_routing.routing_config().get("families") or {}
+        reps = catalog_index.select_family_representatives(
+            cand_rows,
+            routing_families=vr_fams,
+            row_of=lambda r: {**r, "reference": r.get("capability_version"), "kind": "method"},
+        )
+        chosen_row = reps[0] if reps else cand_rows[0]
+    elif cand_rows:
+        chosen_row = cand_rows[0]
+    else:
+        raise SchemaInvalid(
+            f"Unknown site capability {chosen!r}",
+            details={"reason": "capability_not_in_catalog", "capability": chosen},
+        )
     chosen_provider = chosen_row.get("provider")
     chosen_prov_sha = chosen_row.get("provider_sha256")
     for _attempt in range(4):
@@ -336,39 +425,102 @@ def _collect_node_outputs(
     return res_doc
 
 
-def list_site_methods(query: str | None = None, *, limit: int = 50) -> list[dict[str, Any]]:
-    """Compact site method browser for workstation CLI/SDK (`gx methods`)."""
-    from ..plugins import static_catalog_index
+def list_site_methods(
+    query: str | None = None,
+    *,
+    limit: int = 50,
+    offset: int = 0,
+    all_versions: bool = False,
+    conn: sqlite3.Connection | None = None,
+    run_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Canonical site method browser for workstation CLI/SDK (`gx methods`).
 
+    Collapses to canonical family representatives via `catalog_index.select_family_representatives`
+    + `version_routing` BEFORE pagination (unless `all_versions=True` or an exact `@version` query
+    is requested), preserving distinct multi-provider cards and honest readiness metadata.
+    """
+    from ..plugins import static_catalog_index
+    from . import catalog_index, catalog_taxonomy, version_routing
+
+    _ = run_id
     idx = static_catalog_index.build_index()
     active = idx.get("active_methods") or []
     q = (query or "").strip().lower()
-    out: list[dict[str, Any]] = []
+    matched: list[dict[str, Any]] = []
+    fam_counts: dict[str, int] = {}
     for row in active:
         cv = str(row.get("capability_version") or "")
         cat = str(row.get("plugin_category") or "")
         tags = " ".join(str(t) for t in (row.get("capability_tags") or ()))
-        if q and q not in f"{cv} {cat} {tags}".lower():
+        method_doc = row.get("method") if isinstance(row.get("method"), Mapping) else {}
+        objective = str(method_doc.get("objective") or "")
+        if q and q not in f"{cv} {cat} {tags} {objective}".lower():
             continue
-        slots = [
-            {k: s[k] for k in ("role", "required", "optional") if k in s}
-            for s in (row.get("input_slot_specs") or ())
-            if isinstance(s, dict)
-        ]
+        matched.append(row)
+        fam = cv.split("@", 1)[0]
+        fam_counts[fam] = fam_counts.get(fam, 0) + 1
+
+    if not all_versions and "@" not in q:
+        vr_families = version_routing.routing_config().get("families") or {}
+        selected = catalog_index.select_family_representatives(
+            matched,
+            routing_families=vr_families,
+            row_of=lambda r: {**r, "reference": r.get("capability_version"), "kind": "method", "status": "available"},
+        )
+    else:
+        selected = matched
+
+    start = max(0, int(offset or 0))
+    lim = max(0, int(limit))
+    page = selected[start : start + lim] if lim else []
+    env_cache: dict[str, Any] = {}
+    out: list[dict[str, Any]] = []
+    for row in page:
+        cv = str(row.get("capability_version") or "")
+        fam = cv.split("@", 1)[0]
+        method_doc = row.get("method") if isinstance(row.get("method"), Mapping) else {}
+        objective = str(method_doc.get("objective") or "").strip() or None
+        app_dom = method_doc.get("applicable_domain") if isinstance(method_doc.get("applicable_domain"), Mapping) else {}
+        slots: list[dict[str, Any]] = []
+        for s in (row.get("input_slot_specs") or ()):
+            if not isinstance(s, dict):
+                continue
+            item = {k: s[k] for k in ("role", "required", "optional", "object_type") if k in s and s[k] is not None}
+            role_name = item.get("role")
+            if isinstance(role_name, str) and isinstance(app_dom.get(role_name), Mapping):
+                acc = app_dom[role_name].get("accepts")
+                if isinstance(acc, str) and acc.strip():
+                    item["accepts"] = acc.strip()
+            slots.append(item)
         outs = [
-            {k: o[k] for k in ("name", "kind", "object_type") if k in o}
+            {k: o[k] for k in ("name", "kind", "object_type") if k in o and o[k] is not None}
             for o in (row.get("outputs") or ())
             if isinstance(o, dict)
         ]
+        if conn is not None:
+            env_ready = catalog_taxonomy.environment_readiness(
+                conn,
+                row.get("_dependencies"),
+                env_cache,
+                installed=True,
+                reference_only=False,
+                status="available",
+            )
+            readiness = catalog_index._compact_env_readiness(env_ready)
+        else:
+            readiness = {"state": "unknown"}
         out.append({
             "capability_version": cv,
-            "plugin_category": cat,
+            **({"provider": row["provider"]} if row.get("provider") else {}),
+            "plugin_category": str(row.get("plugin_category") or ""),
             "cost_class": row.get("cost_class"),
+            **({"objective": objective} if objective else {}),
+            "family_versions_count": fam_counts.get(fam, 1),
+            "environment_readiness": readiness,
             "inputs": slots,
             "outputs": outs,
         })
-        if len(out) >= limit:
-            break
     return out
 
 

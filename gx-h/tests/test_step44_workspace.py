@@ -5013,6 +5013,557 @@ PYEOF
             finally:
                 conn.close()
 
+    def test_16_phase24_batch3_usability_routing_and_workflows(self):
+        """Regression suite for GXStep49 Phase 24 Batch 3 (3A + 3B + 3C-1 + 3D):
+        - 3A: manifest.py unlocks workspace_steps HOST_PUT / derived_transform / cross_run_import cohorts
+              and workspace-supplied unadopted governed roles (incl. Boltz2 embedded criteria & mixed adopted),
+              while keeping forged JOB_OUTPUT, non-ws nodes, legacy runs, and branch adoption mismatches fail-closed.
+        - 3B: workspace_steps._ensure_capability_granted uses atomic_select.resolve_capability_ref / version_routing
+              (honoring defaults, fallbacks, quarantine refusal on bare names, explicit pins); list_site_methods
+              collapses families before pagination with objective & readiness; catalog_index exposes exact
+              major-version produced_by_methods, slot_accepts, and conservative unique-match autofill.
+        - 3C-1: prior_runs sample_objects deduplicates (name, sha256) and prioritizes scientific data/outputs.
+        - 3D: auto-candidate grouping in catalog_index & capability_summary; strictly read-only workflow_steps_plan;
+              end-to-end 2-step gx_run_step -> same-turn gx_save_recipe -> successor gx_instantiate_recipe + rebind.
+        """
+        from gx_core.p0 import (
+            capability_summary,
+            capability_views,
+            catalog_index,
+            harness_policy as _hp,
+            manifest as p0_manifest,
+            recipe_views,
+            seat_routing,
+            v6_native,
+            v6_recipes,
+        )
+        from gx_core.errors import SchemaInvalid as _SI, ScopeDenied as _SD
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            conn = self._open_db(tmp)
+            try:
+                rid1 = self._start_workspace_run(conn, run_key="b3-run1", project="proj-b3")
+                rid2 = self._start_workspace_run(conn, run_key="b3-run2", project="proj-b3")
+                rid_leg = self._start_workspace_run(conn, run_key="b3-legacy", project="proj-b3", workspace_api=0)
+                svc = ArtifactService(conn)
+
+                # --- (3A) Manifest workspace_steps cohort & governed-role decoupling (strict integrity preserved) ---
+                coh_payload = json.dumps({"schema": "gx.candidate_cohort/4", "candidates": [{"id": "c1", "sequence": "EVQLVESGGGLVQPGGSLRLSC"}]}).encode("utf-8")
+                coh_host = svc.publish_bytes(
+                    namespace=f"{rid1}/ws_coh", rel_path="panel_host.json", kind="workspace_output",
+                    media_type="application/json", data=coh_payload, run_id=rid1, actor="lead", origin="HOST_PUT",
+                    provenance={"object_type": "bio.candidate_cohort/4"},
+                )
+                coh_xform = svc.publish_bytes(
+                    namespace=f"{rid1}/xform", rel_path="HER2-Fv-panel.json", kind="derived_transform",
+                    media_type="application/json", data=coh_payload, run_id=rid1, actor="lead", origin="BACKEND",
+                    provenance={"object_type": "bio.candidate_cohort/4"},
+                )
+                coh_forged_job = svc.publish_bytes(
+                    namespace=f"{rid1}/forged", rel_path="forged.json", kind="candidate_cohort",
+                    media_type="application/json", data=coh_payload, run_id=rid1, job_id="gxj_nonexistent",
+                    actor="lead", origin="JOB_OUTPUT", provenance={"object_type": "bio.candidate_cohort/4"},
+                )
+                coh_r1_src = svc.publish_bytes(
+                    namespace=f"{rid1}/src_coh", rel_path="r1_panel.json", kind="workspace_output",
+                    media_type="application/json", data=coh_payload, run_id=rid1, actor="lead", origin="HOST_PUT",
+                    provenance={"object_type": "bio.candidate_cohort/4"},
+                )
+                coh_r2_imp = workspace_objects.import_cross_run_ref(
+                    conn, rid2, rid1, coh_r1_src.artifact_ref, actor="lead",
+                )
+                ts_plain = svc.publish_bytes(
+                    namespace=f"{rid1}/ts", rel_path="target_spec_plain.json", kind="workspace_output",
+                    media_type="application/json",
+                    data=json.dumps({"schema": "gx.target_spec/1", "receptor_chains": ["A"], "binder_chains": ["B"]}).encode("utf-8"),
+                    run_id=rid1, actor="lead", origin="HOST_PUT", provenance={"object_type": "bio.target_spec/1"},
+                )
+                ts_embed = svc.publish_bytes(
+                    namespace=f"{rid1}/ts_e", rel_path="target_spec_embed.json", kind="workspace_output",
+                    media_type="application/json",
+                    data=json.dumps({
+                        "schema": "gx.target_spec/2",
+                        "receptor_chains": ["A"],
+                        "evaluation_criteria": {"schema": "gx.evaluation_criteria/1", "metrics": ["iptm"]},
+                    }).encode("utf-8"),
+                    run_id=rid1, actor="lead", origin="HOST_PUT", provenance={"object_type": "bio.target_spec/2"},
+                )
+                ec_art = svc.publish_bytes(
+                    namespace=f"{rid1}/ec", rel_path="eval_criteria.json", kind="workspace_output",
+                    media_type="application/json",
+                    data=json.dumps({"schema": "gx.evaluation_criteria/1", "metrics": ["iptm"]}).encode("utf-8"),
+                    run_id=rid1, actor="lead", origin="HOST_PUT", provenance={"object_type": "bio.evaluation_criteria/1"},
+                )
+                ws_step_art = svc.publish_bytes(
+                    namespace=f"{rid1}/ws_step", rel_path="step.json", kind="workspace_step",
+                    media_type="application/json", data=b"{}\n", run_id=rid1, actor="lead", origin="BACKEND",
+                )
+                ws_step_art2 = svc.publish_bytes(
+                    namespace=f"{rid2}/ws_step", rel_path="step.json", kind="workspace_step",
+                    media_type="application/json", data=b"{}\n", run_id=rid2, actor="lead", origin="BACKEND",
+                )
+                with store.transaction(conn):
+                    conn.execute(
+                        "INSERT INTO workspace_steps(run_id, op_id, request_sha, activity_ref, node_id, generation, created_at) "
+                        "VALUES(?, 'op-b3-1', ?, ?, 'wsn_b3_1', 1, '2026-12-28T00:00:00Z')",
+                        (rid1, "1" * 64, ws_step_art.artifact_ref),
+                    )
+                    conn.execute(
+                        "INSERT INTO workspace_steps(run_id, op_id, request_sha, activity_ref, node_id, generation, created_at) "
+                        "VALUES(?, 'op-b3-2', ?, ?, 'wsn_b3_2', 1, '2026-12-28T00:00:00Z')",
+                        (rid2, "2" * 64, ws_step_art2.artifact_ref),
+                    )
+
+                ws_owner = {"kind": "graph_node", "node_id": "wsn_b3_1", "branch_id": f"ws_{rid1}"}
+                non_ws_owner = {"kind": "graph_node", "node_id": "gxn_formal_1", "branch_id": f"ws_{rid1}"}
+                # 1) HOST_PUT & derived_transform & cross_run_import cohorts succeed on workspace_steps with honest provenance!
+                rec_host = p0_manifest._verify_branch_adopted_versions(
+                    conn, rid1, ws_owner, {},
+                    [{"role": "sequences_input", "artifact_ref": coh_host.artifact_ref, "sha256": coh_host.sha256, "bytes": coh_host.bytes}],
+                    capability="antibody-prep-developability@1", required_governed_roles=[],
+                )
+                self.assertEqual(rec_host["checked_lineage_inputs"][0]["lineage_status"], "workspace_authored_cohort")
+                rec_xform = p0_manifest._verify_branch_adopted_versions(
+                    conn, rid1, ws_owner, {},
+                    [{"role": "sequences_input", "artifact_ref": coh_xform.artifact_ref, "sha256": coh_xform.sha256, "bytes": coh_xform.bytes}],
+                    capability="antibody-prep-developability@1", required_governed_roles=[],
+                )
+                self.assertEqual(rec_xform["checked_lineage_inputs"][0]["lineage_status"], "derived_transform_cohort")
+                rec_imp = p0_manifest._verify_branch_adopted_versions(
+                    conn, rid2, {"kind": "graph_node", "node_id": "wsn_b3_2", "branch_id": f"ws_{rid2}"}, {},
+                    [{"role": "sequences_input", "artifact_ref": coh_r2_imp, "sha256": coh_r1_src.sha256, "bytes": coh_r1_src.bytes}],
+                    capability="antibody-prep-developability@1", required_governed_roles=[],
+                )
+                self.assertEqual(rec_imp["checked_lineage_inputs"][0]["lineage_status"], "cross_run_imported_cohort")
+                self.assertEqual(rec_imp["checked_lineage_inputs"][0]["src_run"], rid1)
+                # 1b) Filtered cohort view over a workspace_authored_cohort recursively preserves workspace_step=True!
+                coh_view = svc.publish_bytes(
+                    namespace=f"{rid1}/filtered_views", rel_path="view_host.json", kind="gx_candidate_cohort",
+                    media_type="application/json", data=coh_payload, run_id=rid1, actor="lead", origin="BACKEND",
+                    provenance={"parent_cohort_artifact_ref": coh_host.artifact_ref, "parent_cohort_sha256": coh_host.sha256},
+                )
+                rec_view = p0_manifest._verify_branch_adopted_versions(
+                    conn, rid1, ws_owner, {},
+                    [{"role": "sequences_input", "artifact_ref": coh_view.artifact_ref, "sha256": coh_view.sha256, "bytes": coh_view.bytes}],
+                    capability="antibody-prep-developability@1", required_governed_roles=[],
+                )
+                self.assertEqual(rec_view["checked_lineage_inputs"][0]["lineage_status"], "verified_filtered_cohort_view")
+                self.assertEqual(rec_view["checked_lineage_inputs"][0]["parent_lineage"]["lineage_status"], "workspace_authored_cohort")
+                # 2) Forged JOB_OUTPUT cohort STILL refused even on workspace_steps!
+                with self.assertRaises(_SI):
+                    p0_manifest._verify_branch_adopted_versions(
+                        conn, rid1, ws_owner, {},
+                        [{"role": "sequences_input", "artifact_ref": coh_forged_job.artifact_ref, "sha256": coh_forged_job.sha256, "bytes": coh_forged_job.bytes}],
+                        capability="antibody-prep-developability@1", required_governed_roles=[],
+                    )
+                # 3) Non-workspace-step node STILL refuses unadopted HOST_PUT / derived_transform cohort!
+                with self.assertRaises(_SI):
+                    p0_manifest._verify_branch_adopted_versions(
+                        conn, rid1, non_ws_owner, {},
+                        [{"role": "sequences_input", "artifact_ref": coh_xform.artifact_ref, "sha256": coh_xform.sha256, "bytes": coh_xform.bytes}],
+                        capability="antibody-prep-developability@1", required_governed_roles=[],
+                    )
+                # 4) Required governed roles on workspace_steps: supplied unadopted succeeds (status != verified),
+                #    Boltz2 embedded criteria works, missing criteria STILL fails, and formal adoption mismatch STILL fails!
+                rec_gov = p0_manifest._verify_branch_adopted_versions(
+                    conn, rid1, ws_owner, {},
+                    [
+                        {"role": "target_spec", "artifact_ref": ts_plain.artifact_ref, "sha256": ts_plain.sha256, "bytes": ts_plain.bytes},
+                        {"role": "evaluation_criteria", "artifact_ref": ec_art.artifact_ref, "sha256": ec_art.sha256, "bytes": ec_art.bytes},
+                    ],
+                    capability="macrocycle-boltz2-cofold-eval@9", required_governed_roles=["target_spec", "evaluation_criteria"],
+                )
+                self.assertEqual(rec_gov["status"], "workspace_supplied_unadopted")
+                self.assertNotEqual(rec_gov["status"], "verified")
+                rec_emb = p0_manifest._verify_branch_adopted_versions(
+                    conn, rid1, ws_owner, {},
+                    [{"role": "target_spec", "artifact_ref": ts_embed.artifact_ref, "sha256": ts_embed.sha256, "bytes": ts_embed.bytes}],
+                    capability="macrocycle-boltz2-cofold-eval@9", required_governed_roles=["target_spec", "evaluation_criteria"],
+                )
+                self.assertEqual(rec_emb["status"], "workspace_supplied_unadopted")
+                self.assertTrue(any(c.get("supplied_via") == "embedded_in_target_spec" for c in rec_emb["checked_roles"]))
+                with self.assertRaises(_SI):
+                    p0_manifest._verify_branch_adopted_versions(
+                        conn, rid1, ws_owner, {},
+                        [{"role": "target_spec", "artifact_ref": ts_plain.artifact_ref, "sha256": ts_plain.sha256, "bytes": ts_plain.bytes}],
+                        capability="macrocycle-boltz2-cofold-eval@9", required_governed_roles=["target_spec", "evaluation_criteria"],
+                    )
+                # Formal branch adoption on target_spec + workspace-supplied unadopted evaluation_criteria -> mixed (NOT verified),
+                # while supplying wrong target_spec -> STILL refused!
+                dec_art = svc.publish_bytes(
+                    namespace=f"{rid1}/dec", rel_path="dec.json", kind="research_decision",
+                    media_type="application/json", data=b"{}\n", run_id=rid1, actor="lead", origin="BACKEND",
+                )
+                with store.transaction(conn):
+                    seat_routing.record_branch_adopted_versions(
+                        conn, rid1, branch_id=f"ws_{rid1}",
+                        decision_ref=dec_art.artifact_ref, event_id=1,
+                        artifact_refs=[ts_plain.artifact_ref],
+                    )
+                rec_mix = p0_manifest._verify_branch_adopted_versions(
+                    conn, rid1, ws_owner, {},
+                    [
+                        {"role": "target_spec", "artifact_ref": ts_plain.artifact_ref, "sha256": ts_plain.sha256, "bytes": ts_plain.bytes},
+                        {"role": "evaluation_criteria", "artifact_ref": ec_art.artifact_ref, "sha256": ec_art.sha256, "bytes": ec_art.bytes},
+                    ],
+                    capability="macrocycle-boltz2-cofold-eval@9", required_governed_roles=["target_spec", "evaluation_criteria"],
+                )
+                self.assertEqual(rec_mix["status"], "mixed_adopted_and_workspace_supplied")
+                with self.assertRaises(_SI):
+                    p0_manifest._verify_branch_adopted_versions(
+                        conn, rid1, ws_owner, {},
+                        [
+                            {"role": "target_spec", "artifact_ref": ts_embed.artifact_ref, "sha256": ts_embed.sha256, "bytes": ts_embed.bytes},
+                            {"role": "evaluation_criteria", "artifact_ref": ec_art.artifact_ref, "sha256": ec_art.sha256, "bytes": ec_art.bytes},
+                        ],
+                        capability="macrocycle-boltz2-cofold-eval@9", required_governed_roles=["target_spec", "evaluation_criteria"],
+                    )
+
+                # --- (3B) Unified routing in workspace_steps + collapsed list_site_methods + catalog_index producers/autofill ---
+                # 1) Bare family routing respects version_routing (meter-telemetry-ingest -> @2, NOT naive integer max @3!)
+                resolved_meter = workspace_steps._ensure_capability_granted(conn, rid1, "meter-telemetry-ingest")
+                self.assertEqual(resolved_meter, "meter-telemetry-ingest@2")
+                # 2) Bare quarantined-only family refuses automatic selection, while explicit @1 remains selectable!
+                q_only_index = {"active_methods": [{"capability_version": "mpnn-sequence-design@1", "provider": "p", "provider_sha256": "0" * 64}]}
+                with patch("gx_core.plugins.static_catalog_index.build_index", return_value=q_only_index):
+                    with self.assertRaises(_SI) as q_ctx:
+                        workspace_steps._ensure_capability_granted(conn, rid2, "mpnn-sequence-design")
+                    self.assertEqual((q_ctx.exception.details or {}).get("reason"), "no_verified_default_version")
+                # Explicit @1 passes routing check (not quarantined-blocked when explicitly pinned)
+                with patch("gx_core.plugins.static_catalog_index.build_index", return_value=q_only_index), \
+                     patch.object(capability_views, "current", return_value={"active": {"mpnn-sequence-design@1"}, "revision": 1}):
+                    self.assertEqual(workspace_steps._ensure_capability_granted(conn, rid2, "mpnn-sequence-design@1"), "mpnn-sequence-design@1")
+                # Legacy workspace_api=0 still refuses ungranted site capability
+                with self.assertRaises(_SD):
+                    workspace_steps._ensure_capability_granted(conn, rid_leg, "antibody-prep-developability@1")
+
+                # 3) list_site_methods collapses families BEFORE pagination, preserves all_versions=True & exact @ queries
+                collapsed = workspace_steps.list_site_methods(limit=500, conn=conn, run_id=rid1)
+                expanded = workspace_steps.list_site_methods(limit=500, all_versions=True, conn=conn, run_id=rid1)
+                self.assertLess(len(collapsed), len(expanded))
+                self.assertGreater(len(collapsed), 80)
+                page2 = workspace_steps.list_site_methods(limit=5, offset=5, conn=conn, run_id=rid1)
+                self.assertEqual([m["capability_version"] for m in page2], [m["capability_version"] for m in collapsed[5:10]])
+                ab_list = workspace_steps.list_site_methods(query="antibody-prep-developability", conn=conn, run_id=rid1)
+                self.assertEqual(len(ab_list), 1)
+                self.assertTrue(bool(ab_list[0].get("objective")))
+                self.assertIn("environment_readiness", ab_list[0])
+                ab_slots = {s["role"]: s for s in ab_list[0]["inputs"]}
+                self.assertEqual(ab_slots["structure"]["object_type"], "bio.structure/1")
+                # 3b) Workstation RPC & SDK propagation for methods(offset=..., all_versions=...)
+                ws_rpc = workstation.WorkstationSession(
+                    conn, rid1, tmp / "ws_rpc_b3", actor="lead", blind=False,
+                )
+                try:
+                    rpc_collapsed = ws_rpc._dispatch_rpc("methods", {"limit": 5, "offset": 5, "all_versions": False})
+                    rpc_expanded = ws_rpc._dispatch_rpc("methods", {"limit": 500, "offset": 0, "all_versions": True})
+                    self.assertEqual([m["capability_version"] for m in rpc_collapsed], [m["capability_version"] for m in collapsed[5:10]])
+                    self.assertEqual(len(rpc_expanded), len(expanded))
+                    self.assertIn("environment_readiness", rpc_collapsed[0])
+                finally:
+                    ws_rpc.close()
+
+                # 4) catalog_index method detail: exact major-version produced_by_methods + conservative autofill
+                rid_cat = v6_goal.start(
+                    conn,
+                    {
+                        "project": "proj-b3",
+                        "mode": "goal",
+                        "objective": "Catalog producer & autofill check",
+                        "workspace_api": 1,
+                        "harness_policy": _hp.VERSION,
+                        "discovery_policy": capability_views.DISCOVERY_POLICY,
+                        "workspace": {"objective_scope": "run"},
+                    },
+                    run_key="b3-cat-check",
+                    current=None,
+                )["run_id"]
+                cat_brief = json.loads(
+                    conn.execute(
+                        "SELECT c.snapshot_json FROM research_contexts c JOIN v6_decision_tasks d USING(context_ref) WHERE d.run_id=? LIMIT 1",
+                        (rid_cat,),
+                    ).fetchone()[0]
+                )
+                cat_inputs = json.loads(conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (rid_cat,)).fetchone()[0])["inputs"]
+                # Rosetta@6 wants bio.target_spec/1 -> must NOT falsely list antibody-prep-developability@1 (emits /2)!
+                det_ros = catalog_index.query(
+                    conn, rid_cat, cat_brief,
+                    {"kind": "method", "reference": "rosetta-interface-filter@6"}, cat_inputs,
+                    available_tools=frozenset({"gx_run_step", "gx_query_catalog"}),
+                )
+                ros_ts_prods = [p["reference"] for p in (det_ros.get("produced_by_methods") or {}).get("target_spec", [])]
+                self.assertNotIn("antibody-prep-developability@1", ros_ts_prods)
+                # Conservative autofill on antibody-prep-developability@1: 1 unique bio.structure/1 -> autofilled; 2 -> NOT autofilled!
+                st_a = svc.publish_bytes(
+                    namespace=f"{rid_cat}/s1", rel_path="a.cif", kind="workspace_output",
+                    media_type="chemical/x-cif", data=b"data_a\n", run_id=rid_cat, actor="lead", origin="HOST_PUT",
+                    provenance={"object_type": "bio.structure/1"},
+                )
+                det_ab1 = catalog_index.query(
+                    conn, rid_cat, cat_brief,
+                    {"kind": "method", "reference": "antibody-prep-developability@1"}, cat_inputs,
+                    available_tools=frozenset({"gx_run_step", "gx_query_catalog"}),
+                )
+                self.assertEqual(det_ab1["dispatch_example"]["arguments"]["inputs"]["structure"], st_a.artifact_ref)
+                self.assertEqual(det_ab1["autofilled_inputs"]["structure"], st_a.artifact_ref)
+                self.assertTrue(bool((det_ab1.get("spec") or {}).get("method", {}).get("objective")))
+                self.assertIn("FASTA", str((det_ab1.get("spec") or {}).get("method", {}).get("mechanism") or ""))
+                svc.publish_bytes(
+                    namespace=f"{rid_cat}/s2", rel_path="b.cif", kind="workspace_output",
+                    media_type="chemical/x-cif", data=b"data_b\n", run_id=rid_cat, actor="lead", origin="HOST_PUT",
+                    provenance={"object_type": "bio.structure/1"},
+                )
+                det_ab2 = catalog_index.query(
+                    conn, rid_cat, cat_brief,
+                    {"kind": "method", "reference": "antibody-prep-developability@1"}, cat_inputs,
+                    available_tools=frozenset({"gx_run_step", "gx_query_catalog"}),
+                )
+                self.assertTrue(det_ab2["dispatch_example"]["arguments"]["inputs"]["structure"].startswith("<"))
+                self.assertNotIn("structure", det_ab2.get("autofilled_inputs") or {})
+
+                # --- (3C-1) prior_runs diversified representative sampling ---
+                # Publish duplicate fetched structure + newer internal decisions in rid1; rid2 brief MUST surface
+                # the fetched structure & workspace data ahead of internal research_decision JSONs (deduping identical sha)!
+                f1 = svc.publish_bytes(
+                    namespace=f"{rid1}/fetch1", rel_path="6OGE.cif", kind="fetched_material",
+                    media_type="chemical/x-cif", data=b"data_6oge\n", run_id=rid1, actor="lead", origin="INGEST",
+                )
+                svc.publish_bytes(
+                    namespace=f"{rid1}/fetch2", rel_path="6OGE.cif", kind="fetched_material",
+                    media_type="chemical/x-cif", data=b"data_6oge\n", run_id=rid1, actor="lead", origin="INGEST",
+                )
+                for idx_d in range(10):
+                    svc.publish_bytes(
+                        namespace=f"{rid1}/dec_{idx_d}", rel_path=f"entry-{idx_d}.json", kind="research_decision",
+                        media_type="application/json", data=f'{{"d":{idx_d}}}\n'.encode("utf-8"),
+                        run_id=rid1, actor="lead", origin="BACKEND",
+                    )
+                ws_sum = workspace_objects.workstation_brief_summary(
+                    conn, rid2, ws_dir=tmp / "ws_b3_sum", blind=False, sample_limit=6,
+                )
+                r1_entry = next(p for p in ws_sum["prior_runs"] if p["run_id"] == rid1)
+                sample_names = [o["name"] for o in r1_entry["sample_objects"]]
+                self.assertIn("6OGE.cif", sample_names)
+                self.assertEqual(sample_names.count("6OGE.cif"), 1)
+                self.assertTrue(all(o["kind"] != "research_decision" for o in r1_entry["sample_objects"]))
+                self.assertTrue(any(o.get("origin") == "INGEST" for o in r1_entry["sample_objects"]))
+
+                # --- (3D) End-to-end 2-step gx_run_step -> same-turn gx_save_recipe -> successor instantiate + rebind + grouping ---
+                rid_w1 = v6_goal.start(
+                    conn,
+                    {
+                        "project": "proj-b3",
+                        "mode": "goal",
+                        "objective": "Two-step workspace workflow save and reuse",
+                        "workspace_api": 1,
+                        "harness_policy": _hp.VERSION,
+                        "discovery_policy": capability_views.DISCOVERY_POLICY,
+                        "workspace": {"objective_scope": "run"},
+                    },
+                    run_key="b3-wf-r1",
+                    current=None,
+                )["run_id"]
+                t_w1_row = conn.execute(
+                    "SELECT t.task_id, c.snapshot_json FROM v6_decision_tasks t JOIN research_contexts c USING(context_ref) WHERE t.run_id=? LIMIT 1",
+                    (rid_w1,),
+                ).fetchone()
+                brief_w1 = json.loads(t_w1_row["snapshot_json"])
+                # workspace_api=1 Run Lead immediately has gx_save_recipe available for same-turn saving!
+                self.assertIn(v6_recipes.SAVE, v6_native.lead_tool_names(brief_w1, conn=conn, run_id=rid_w1))
+                # Execute real 2-step pipeline (meter-telemetry-ingest@3 -> meter-energy-balance@3) via workspace_steps!
+                ws_root_w1 = tmp / "ws_wf_r1"
+                (ws_root_w1 / "work").mkdir(parents=True, exist_ok=True)
+                w1_win = {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T02:00:00Z"}
+                raw_json = ws_root_w1 / "work" / "raw.json"
+                raw_json.write_text(json.dumps({
+                    "site_id": "site_b3", "unit": "kWh", "window": w1_win,
+                    "expected_channels": ["hvac", "lab"], "reported_loss_kwh": 0.0,
+                    "intervals": [
+                        {"ts": "2026-01-01T00:00:00Z", "main_kwh": 100.0, "submeters": {"hvac": 60.0, "lab": 38.0}},
+                        {"ts": "2026-01-01T01:00:00Z", "main_kwh": 100.0, "submeters": {"hvac": 60.0, "lab": 38.0}},
+                    ],
+                }), encoding="utf-8")
+                spec_json = ws_root_w1 / "work" / "spec.json"
+                spec_json.write_text(json.dumps({
+                    "site_id": "site_b3", "unit": "kWh", "window": w1_win,
+                    "expected_channels": ["hvac", "lab"], "tolerance_kwh": 5.0,
+                }), encoding="utf-8")
+                step1 = workspace_steps.submit_step(
+                    conn, rid_w1, capability="meter-telemetry-ingest@3",
+                    inputs={"raw_telemetry": str(raw_json)}, parameters={}, op_id="wf-step-1",
+                    root_dir=ws_root_w1, wait=True, timeout_s=60.0,
+                )
+                self.assertIn(step1["status"], ("SUCCEEDED", "REUSED"), step1)
+                s1_raw_ref = step1["resolutions"][0]["artifact_ref"]
+                s1_out_ref = next(iter(step1["outputs"].values()))["artifact_ref"]
+                step2 = workspace_steps.submit_step(
+                    conn, rid_w1, capability="meter-energy-balance@3",
+                    inputs={"telemetry_series": s1_out_ref, "meter_spec": str(spec_json)}, parameters={}, op_id="wf-step-2",
+                    root_dir=ws_root_w1, wait=True, timeout_s=60.0,
+                )
+                self.assertIn(step2["status"], ("SUCCEEDED", "REUSED"), step2)
+                s2_spec_ref = next(r["artifact_ref"] for r in step2["resolutions"] if r.get("role") == "meter_spec")
+                # Same-turn real gx_save_recipe (authorize + prepare + publish) using Turn 0 snapshot (before any refresh)!
+                from gx_core.p0 import roots as _p0_roots
+                _rt_w1 = _p0_roots.Roots(conn, run_id=rid_w1, cwd=tmp / "ws_wf_r1_rt")
+                claimed_w1 = _rt_w1._claim(t_w1_row["task_id"])
+                with store.transaction(conn):
+                    conn.execute("UPDATE p0_roots SET thread_id='thr-b3-w1', state='bound' WHERE root_key=?", (claimed_w1["root_key"],))
+                    conn.execute("UPDATE leases SET principal='thr-b3-w1' WHERE lease_id=?", (claimed_w1["lease_id"],))
+                    conn.execute(
+                        "INSERT INTO p0_root_deliveries(run_id, event_id, thread_id, client_id, text_sha256, human, interrupt, state, method, turn_id) "
+                        "VALUES(?,?,?,?,?,0,0,'acknowledged','turn/start','trn-b3-w1')",
+                        (rid_w1, f"start:{claimed_w1['root_key']}", "thr-b3-w1", "cli-w1", "0" * 64),
+                    )
+                _rt_w1._allow_refs(claimed_w1["root_key"], [s1_raw_ref, s1_out_ref, s2_spec_ref])
+                save_args = {
+                    "title": "Meter Ingest and Energy Balance",
+                    "nodes": [
+                        {"slot": "ingest", "node_id": step1["node_id"]},
+                        {"slot": "balance", "node_id": step2["node_id"]},
+                    ],
+                    "inputs": [
+                        {"name": "raw_telemetry", "artifact_ref": s1_raw_ref},
+                        {"name": "meter_spec", "artifact_ref": s2_spec_ref},
+                    ],
+                }
+                ident_w1 = {"run_id": rid_w1, "task_id": t_w1_row["task_id"], "lease_id": claimed_w1["lease_id"], "thread_id": "thr-b3-w1", "turn_id": "trn-b3-w1", "call_id": "cll-b3-w1"}
+                v6_recipes.authorize(conn, ident_w1, v6_recipes.SAVE, save_args)
+                defn_wf, srcs_wf = v6_recipes.prepare(conn, rid_w1, save_args)
+                saved_wf = v6_recipes.publish(conn, rid_w1, defn_wf, srcs_wf)
+                self.assertEqual(len(defn_wf["steps"]), 2)
+
+                with store.transaction(conn):
+                    conn.execute("UPDATE v6_goals SET status='CLOSED' WHERE run_id=?", (rid_w1,))
+                    conn.execute("UPDATE runs SET status='STOPPED' WHERE run_id=?", (rid_w1,))
+
+                # Successor Run 2: inspect saved 2-step recipe via catalog_index (strictly read-only!) AND instantiate it!
+                rid_w2 = v6_goal.start(
+                    conn,
+                    {
+                        "project": "proj-b3",
+                        "mode": "goal",
+                        "objective": "Reuse saved two-step meter workflow on new telemetry",
+                        "workspace_api": 1,
+                        "harness_policy": _hp.VERSION,
+                        "discovery_policy": capability_views.DISCOVERY_POLICY,
+                        "workspace": {"objective_scope": "run"},
+                    },
+                    run_key="b3-wf-r2",
+                    current=None,
+                )["run_id"]
+                t_w2_row = conn.execute(
+                    "SELECT t.task_id, c.snapshot_json FROM v6_decision_tasks t JOIN research_contexts c USING(context_ref) WHERE t.run_id=? LIMIT 1",
+                    (rid_w2,),
+                ).fetchone()
+                brief_w2 = json.loads(t_w2_row["snapshot_json"])
+                inp_w2 = json.loads(conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (rid_w2,)).fetchone()[0])["inputs"]
+                ev_before = conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=?", (rid_w2,)).fetchone()[0]
+                nodes_before = conn.execute("SELECT COUNT(*) FROM v6_nodes WHERE run_id=?", (rid_w2,)).fetchone()[0]
+                det_rec = catalog_index.query(
+                    conn, rid_w2, brief_w2,
+                    {"kind": "recipe", "reference": saved_wf["reference"]}, inp_w2,
+                    can_instantiate_recipe=True,
+                    available_tools=frozenset({"gx_run_step", "gx_query_catalog", "gx_instantiate_recipe", "gx_decide_revision"}),
+                )
+                # Strictly read-only preview: zero events or nodes written!
+                self.assertEqual(conn.execute("SELECT MAX(event_id) FROM events WHERE run_id=?", (rid_w2,)).fetchone()[0], ev_before)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM v6_nodes WHERE run_id=?", (rid_w2,)).fetchone()[0], nodes_before)
+                ws_plan = det_rec.get("workflow_steps_plan")
+                self.assertIsNotNone(ws_plan)
+                self.assertTrue(ws_plan["read_only_preview"])
+                self.assertEqual(len(ws_plan["steps"]), 2)
+                self.assertTrue(all(s["can_run_via_gx_run_step"] for s in ws_plan["steps"]))
+                self.assertEqual(ws_plan["steps"][0]["gx_run_step"]["tool"], "gx_run_step")
+
+                # Instantiate saved 2-step recipe in Run 2 with cross-run imported inputs -> emits BOTH ops AND workflow_steps_plan!
+                imp_w2_raw = workspace_objects.import_cross_run_ref(
+                    conn, rid_w2, rid_w1, s1_raw_ref, actor="lead",
+                )
+                imp_w2_spec = workspace_objects.import_cross_run_ref(
+                    conn, rid_w2, rid_w1, s2_spec_ref, actor="lead",
+                )
+                workspace_steps._ensure_capability_granted(conn, rid_w2, "meter-telemetry-ingest@3")
+                workspace_steps._ensure_capability_granted(conn, rid_w2, "meter-energy-balance@3")
+                inst_ans = v6_recipes.instantiate(
+                    conn, rid_w2,
+                    {
+                        "recipe": saved_wf["reference"],
+                        "digest": saved_wf["digest"],
+                        "branch": "local:wf-rebind",
+                        "prefix": "r2",
+                        "inputs": {"raw_telemetry": imp_w2_raw, "meter_spec": imp_w2_spec},
+                    },
+                    visible_refs={imp_w2_raw, imp_w2_spec},
+                )
+                self.assertIn("workflow_steps_plan", inst_ans)
+                self.assertEqual(inst_ans["workflow_steps_plan"]["steps"][0]["gx_run_step"]["arguments"]["inputs"]["raw_telemetry"], imp_w2_raw)
+                # Execute Step 1 + Step 2 in Run 2 from the plan, then modify ONLY Step 2 (new spec tolerance) -> Step 1 unchanged (M4)!
+                ws_root_w2 = tmp / "ws_wf_r2"
+                (ws_root_w2 / "work").mkdir(parents=True, exist_ok=True)
+                r2_s1 = workspace_steps.submit_step(
+                    conn, rid_w2, capability="meter-telemetry-ingest@3",
+                    inputs={"raw_telemetry": imp_w2_raw}, parameters={}, op_id="r2-ingest",
+                    root_dir=ws_root_w2, wait=True, timeout_s=60.0,
+                )
+                self.assertIn(r2_s1["status"], ("SUCCEEDED", "REUSED"), r2_s1)
+                r2_s1_out = next(iter(r2_s1["outputs"].values()))["artifact_ref"]
+                spec_w2_tight = ws_root_w2 / "work" / "spec_tight.json"
+                spec_w2_tight.write_text(json.dumps({
+                    "site_id": "site_b3", "unit": "kWh", "window": w1_win,
+                    "expected_channels": ["hvac", "lab"], "tolerance_kwh": 1.0,
+                }), encoding="utf-8")
+                r2_s2 = workspace_steps.submit_step(
+                    conn, rid_w2, capability="meter-energy-balance@3",
+                    inputs={"telemetry_series": r2_s1_out, "meter_spec": str(spec_w2_tight)}, parameters={}, op_id="r2-balance-tight",
+                    root_dir=ws_root_w2, wait=True, timeout_s=60.0,
+                )
+                self.assertIn(r2_s2["status"], ("SUCCEEDED", "REUSED"), r2_s2)
+                # Confirm Step 1 node was never re-run (only 1 ingest job in rid_w2!) and advisory preview sees same-run Step 1 output!
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM jobs WHERE run_id=? AND capability_id='meter-telemetry-ingest'", (rid_w2,)).fetchone()[0],
+                    1,
+                )
+                det_rec_after = catalog_index.query(
+                    conn, rid_w2, brief_w2,
+                    {"kind": "recipe", "reference": saved_wf["reference"]}, inp_w2,
+                    can_instantiate_recipe=True,
+                    available_tools=frozenset({"gx_run_step", "gx_query_catalog", "gx_instantiate_recipe", "gx_decide_revision"}),
+                )
+                self.assertTrue(bool(det_rec_after["workflow_steps_plan"]["steps"][0].get("same_run_existing_outputs")))
+
+                # Test recipe_views.group_auto_candidate_recipe_rows directly on 3 identical-interface parameter variants:
+                base_def = {
+                    "schema": "gx.research-recipe/4",
+                    "inputs": {"structure": {"kind": "fetched_material", "media_type": "chemical/x-cif"}},
+                    "steps": [{"slot": "s1", "capability": "antibody-prep-developability@1", "method_digest": "a" * 64,
+                               "inputs": [{"input": "structure"}], "outputs": [{"name": "out.json", "nature": "analysis"}],
+                               "depends_on": [], "parameters": {"heavy_chain": "B"}}],
+                    "provider_pins": {},
+                }
+                fake_defs = {}
+                fake_rows = []
+                for idx_v, hc in enumerate(("B", "D", "F")):
+                    d_v = {**base_def, "reference": f"prior-cand-ab-{idx_v}@v-{idx_v}",
+                           "steps": [{**base_def["steps"][0], "parameters": {"heavy_chain": hc}}]}
+                    dig_v = f"{idx_v}" * 64
+                    fake_defs[(d_v["reference"], dig_v)] = d_v
+                    fake_rows.append({
+                        "reference": d_v["reference"], "digest": dig_v, "kind": "recipe",
+                        "title": "Prior workflow candidate: antibody-prep-developability@1",
+                        "candidate_only": True, "methods": {"s1": "antibody-prep-developability@1"},
+                        "inputs": base_def["inputs"],
+                    })
+                grouped = recipe_views.group_auto_candidate_recipe_rows(fake_rows, fake_defs)
+                self.assertEqual(len(grouped), 1)
+                self.assertEqual(grouped[0]["variant_count"], 3)
+                self.assertEqual(grouped[0]["step_count"], 1)
+                self.assertEqual(grouped[0]["steps_summary"], ["antibody-prep-developability@1"])
+                self.assertEqual(len(grouped[0]["variant_references"]), 2)
+            finally:
+                conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

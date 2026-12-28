@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from graphlib import CycleError, TopologicalSorter
 import re
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 from ..capabilities import contract as capability_contract
 from ..domain import ids
@@ -368,4 +368,195 @@ def slice_recipe(
         "selected_steps": sel_steps, "selected_external_inputs": sel_ext, "promoted_external_inputs": promo_in,
         "missing_upstream_steps": sorted(missing_up), "unresolved_obligations": obligations,
         "method_parameter_contracts": contracts_list, "add_node_templates": templates,
+    }
+
+
+def group_auto_candidate_recipe_rows(
+    rows: Sequence[Mapping[str, Any]],
+    recipe_defs: Mapping[tuple[str, str], Mapping[str, Any]],
+    *,
+    base_rows: Iterable[Mapping[str, Any]] = (),
+    visible_keys: set[tuple[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Collapse parameter-only auto-extracted `candidate_only` prior workflow variants in presentation.
+
+    - Leaves manually saved recipes (`not candidate_only`) completely untouched.
+    - Groups `candidate_only` rows by `recipe_views._public_interface_key(project_recipe_graph(...))`,
+      preserving distinct capability/edge/input/governance interfaces as separate entries.
+    - Attaches `step_count`, `steps_summary`, `variant_count`, and bounded `variant_references`
+      so exact `reference`+`digest` lookup remains directly addressable.
+    - Pure presentation helper: zero SQL, zero file reads, zero state mutation.
+    """
+    out: list[dict[str, Any]] = []
+    groups: dict[str, list[dict[str, Any]]] = {}
+    group_order: list[str] = []
+
+    def _steps_list(row: Mapping[str, Any], defn: Mapping[str, Any] | None) -> list[str]:
+        if isinstance(defn, Mapping) and isinstance(defn.get("steps"), list):
+            return [str(s["capability"]) for s in defn["steps"] if isinstance(s, Mapping) and s.get("capability")]
+        if isinstance(row.get("methods"), Mapping):
+            return [str(v) for v in row["methods"].values() if isinstance(v, str) and v]
+        return []
+
+    for raw in rows:
+        row = dict(raw)
+        ref = str(row.get("reference") or "")
+        dig = str(row.get("digest") or "")
+        defn = recipe_defs.get((ref, dig))
+        steps_caps = _steps_list(row, defn)
+        if steps_caps:
+            row.setdefault("step_count", len(steps_caps))
+            row.setdefault("steps_summary", steps_caps)
+        if not row.get("candidate_only") or defn is None:
+            out.append(row)
+            continue
+        graph = project_recipe_graph(defn, dig, reference=ref, base_rows=base_rows, visible_keys=visible_keys)
+        ikey = _public_interface_key(graph)
+        if ikey not in groups:
+            groups[ikey] = []
+            group_order.append(ikey)
+        groups[ikey].append(row)
+
+    grouped_cands: list[dict[str, Any]] = []
+    for ikey in group_order:
+        members = groups[ikey]
+        rep = dict(members[0])
+        if len(members) > 1:
+            rep["variant_count"] = len(members)
+            rep["variant_references"] = [str(m.get("reference") or "") for m in members[1:6] if m.get("reference")]
+        grouped_cands.append(rep)
+
+    # Multi-step auto-candidates precede single-step auto-candidates on equal presentation order.
+    grouped_cands.sort(key=lambda r: (0 if int(r.get("step_count") or 0) >= 2 else 1))
+    return out + grouped_cands
+
+
+def project_workspace_steps_plan(
+    definition: Mapping[str, Any],
+    digest: str,
+    *,
+    reference: str | None = None,
+    base_rows: Iterable[Mapping[str, Any]] = (),
+    visible_keys: set[tuple[str, str]] | None = None,
+    slice_payload: Mapping[str, Any] | None = None,
+    same_run_outputs: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    input_bindings: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build a strictly read-only, editable `gx_run_step`-compatible step plan from a recipe definition or slice.
+
+    NEVER writes to SQLite, NEVER invokes `v6_jobs._compile()`, and NEVER auto-authorizes methods.
+    Steps with governance obligations that cannot be expressed losslessly by `gx_run_step`
+    (`evidence_gate`, `calibration`, `evaluation_holdout`, `macro`, or unaligned method contract)
+    are explicitly marked `can_run_via_gx_run_step=False` with `non_run_step_reasons`.
+    """
+    by_slot = {
+        str(s["slot"]): s
+        for s in (definition.get("steps") or ())
+        if isinstance(s, Mapping) and s.get("slot")
+    }
+    if isinstance(slice_payload, Mapping) and isinstance(slice_payload.get("selected_steps"), list):
+        selected_slots = [str(st["slot"]) for st in slice_payload["selected_steps"] if isinstance(st, Mapping) and st.get("slot") in by_slot]
+    else:
+        try:
+            selected_slots = list(
+                TopologicalSorter({s: sorted(u for u in _step_ups(by_slot[s]) if u in by_slot) for s in sorted(by_slot)}).static_order()
+            )
+        except CycleError:
+            selected_slots = sorted(by_slot)
+
+    selected_set = set(selected_slots)
+    gov = sanitize_governance(definition, visible_keys=visible_keys)
+    cal_step = (gov.get("calibration") or {}).get("step")
+    ev_step = (gov.get("evaluation") or {}).get("step")
+    has_macro = isinstance(gov.get("macro"), Mapping)
+    matched_cards: dict[tuple[str, str], Mapping[str, Any]] = {}
+    contracts_list = _align_method_contracts(
+        {"steps": [by_slot[s] for s in selected_slots], "provider_pins": definition.get("provider_pins") or {}},
+        base_rows,
+        matched_cards=matched_cards,
+    )
+    mc_map = {(c["capability"], c["method_digest"]): c for c in contracts_list}
+    bindings = dict(input_bindings or {})
+    reusable_map = same_run_outputs or {}
+
+    plan_steps: list[dict[str, Any]] = []
+    for slot in selected_slots:
+        st = by_slot[slot]
+        cap = str(st["capability"])
+        mdig = str(st["method_digest"])
+        mc = mc_map.get((cap, mdig), {"status": "unavailable_or_invisible"})
+        roles = list(st["input_role_order"]) if isinstance(st.get("input_role_order"), list) else None
+        origins = list(st["input_edge_origins"]) if isinstance(st.get("input_edge_origins"), list) else None
+
+        non_run_reasons: list[str] = []
+        if isinstance(st.get("evidence_gate"), Mapping):
+            non_run_reasons.append("evidence_gate")
+        if slot == cal_step:
+            non_run_reasons.append("calibration")
+        if slot == ev_step:
+            non_run_reasons.append("evaluation_holdout")
+        if has_macro:
+            non_run_reasons.append("macro_topology")
+        if base_rows and mc.get("status") not in ("declared", "no_declared_parameters"):
+            non_run_reasons.append(f"contract:{mc.get('status')}")
+
+        ws_inputs: dict[str, Any] = {}
+        input_list_fallback: list[str] = []
+        positional_only = False
+        for i, port in enumerate(st.get("inputs") or ()):
+            origin = origins[i] if (origins and i < len(origins)) else "explicit"
+            if "authorized_lookup" in port or origin in ("authorized_lookup", "sibling_job_output") or str(origin).startswith("default_from:"):
+                continue
+            role = roles[i] if (roles and i < len(roles)) else None
+            if "input" in port:
+                sname = str(port["input"])
+                val = bindings.get(sname, f"<input:{sname}>")
+            elif "step" in port:
+                up, out_n = str(port["step"]), str(port["output"])
+                val = f"<step:{up}.{out_n}>" if up in selected_set else f"<upstream:{up}.{out_n}>"
+            else:
+                continue
+            if role:
+                if role in ws_inputs:
+                    prev = ws_inputs[role]
+                    ws_inputs[role] = [*prev, val] if isinstance(prev, list) else [prev, val]
+                else:
+                    ws_inputs[role] = val
+            else:
+                positional_only = True
+                input_list_fallback.append(val)
+
+        if positional_only and not ws_inputs:
+            non_run_reasons.append("unnamed_positional_inputs")
+        can_run_ws = not non_run_reasons
+        params = dict(st.get("parameters") or {}) if isinstance(st.get("parameters"), Mapping) else {}
+        step_entry: dict[str, Any] = {
+            "slot": slot,
+            "capability": cap,
+            "depends_on": sorted(d for d in (st.get("depends_on") or ()) if d in selected_set),
+            "outputs": [dict(o) for o in (st.get("outputs") or ()) if isinstance(o, Mapping)],
+            "can_run_via_gx_run_step": can_run_ws,
+            **({"non_run_step_reasons": non_run_reasons} if non_run_reasons else {}),
+            "gx_run_step": {
+                "tool": "gx_run_step",
+                "arguments": {
+                    "capability": cap,
+                    "inputs": ws_inputs if not (positional_only and not ws_inputs) else input_list_fallback,
+                    "parameters": params,
+                    "question": f"<scientific question for {slot}>",
+                    "wait": True,
+                },
+            },
+        }
+        if cap in reusable_map and reusable_map[cap]:
+            step_entry["same_run_existing_outputs"] = [dict(x) for x in list(reusable_map[cap])[:4]]
+        plan_steps.append(step_entry)
+
+    return {
+        "reference": str(reference or definition.get("reference") or "recipe"),
+        "digest": digest,
+        "read_only_preview": True,
+        "editable": True,
+        "all_steps_runnable_via_gx_run_step": bool(plan_steps) and all(s["can_run_via_gx_run_step"] for s in plan_steps),
+        "steps": plan_steps,
     }

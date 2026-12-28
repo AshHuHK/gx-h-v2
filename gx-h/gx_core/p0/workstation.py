@@ -848,8 +848,8 @@ def objects(object_type: str | None = None, include_other_runs: bool = True) -> 
     return _rpc("objects", {"object_type": object_type, "include_other_runs": include_other_runs})
 
 
-def methods(query: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
-    return _rpc("methods", {"query": query, "limit": limit})
+def methods(query: str | None = None, limit: int = 50, *, offset: int = 0, all_versions: bool = False) -> list[dict[str, Any]]:
+    return _rpc("methods", {"query": query, "limit": limit, "offset": offset, "all_versions": bool(all_versions)})
 
 
 def seal(path: str, *, kind: str = "workspace_output", object_type: str | None = None, inputs: Sequence[str] = ()) -> dict[str, Any]:
@@ -900,6 +900,8 @@ def main():
     m = sub.add_parser("methods")
     m.add_argument("--query", default=None)
     m.add_argument("--limit", type=int, default=50)
+    m.add_argument("--offset", type=int, default=0)
+    m.add_argument("--all-versions", action="store_true")
     s = sub.add_parser("seal")
     s.add_argument("path")
     s.add_argument("--kind", default="workspace_output")
@@ -919,7 +921,7 @@ def main():
     elif a.cmd == "objects":
         res = gx.objects(object_type=a.object_type)
     elif a.cmd == "methods":
-        res = gx.methods(query=a.query, limit=a.limit)
+        res = gx.methods(query=a.query, limit=a.limit, offset=a.offset, all_versions=a.all_versions)
     elif a.cmd == "seal":
         res = gx.seal(a.path, kind=a.kind, object_type=a.object_type)
     elif a.cmd == "run":
@@ -1605,7 +1607,12 @@ class WorkstationSession:
             return items
         if method == "methods":
             return workspace_steps.list_site_methods(
-                query=params.get("query"), limit=int(params.get("limit", 50)),
+                query=params.get("query"),
+                limit=int(params.get("limit", 50)),
+                offset=int(params.get("offset", 0)),
+                all_versions=bool(params.get("all_versions", False)),
+                conn=rpc_conn,
+                run_id=self.run_id,
             )
         if method == "seal":
             p = Path(params["path"])

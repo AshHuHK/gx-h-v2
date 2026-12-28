@@ -3754,7 +3754,8 @@ class Roots:
 
     def _child_extract_evidence(self, tid, turn, call_id, args, meter, parent, _pool_id, _denied):
         from . import v62_sources
-        parent_turn = self.active_turns.get(parent["thread_id"]) or meter["owner_turn"]
+        usage = self._child_usage(tid, turn)
+        parent_turn = (usage["owner_turn"] if usage else meter["owner_turn"]) or self.active_turns.get(parent["thread_id"])
         answer = v62_sources.extract_for_subagent(
             self.conn, args, run_id=self.run_id, parent_root=parent, parent_turn_id=parent_turn,
             child_thread_id=tid, child_turn_id=turn, child_call_id=call_id)

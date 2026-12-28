@@ -371,7 +371,7 @@ def _research_decision_tool(spec, brief):
         node["equivalent_to"] = {"type": "string"}
         node["inputs"] = {
             "type": "array",
-            "description": "Declared roles with artifact or upstream node ref (plus output if multi-file).",
+            "description": "Use declared method roles with artifact or upstream node ref (plus output if multi-file).",
             "items": {"type": "object", "additionalProperties": False, "required": ["role", "ref"],
                       "properties": {k: {"type": "string"} for k in ("role", "ref", "output")}},
         }
@@ -379,6 +379,8 @@ def _research_decision_tool(spec, brief):
             projected["description"] = (
                 "Submit rationale and ops. Cite delivered measurements by exact row keys in metric_refs; "
                 "name linked new nodes with local:<slug> (or bare slugs). "
+                'Example: {"decision":{"rationale":"...","ops":[{"op":"add_node","node":"local:step_1",'
+                '"capability":"<cap@v>","inputs":[{"role":"<role>","ref":"<ref>"}],"question":"..."}]}} '
                 "Declare TargetSpec/EvaluationCriteria changes in decision.adopt_governing_versions."
             )
         projected["description"] += " Set add_node.equivalent_to to an existing node ID for matched-condition repeats."

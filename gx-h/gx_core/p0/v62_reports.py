@@ -102,7 +102,8 @@ def _module_evidence(conn, module):
             continue
         scoped = ({"scoped_pointer": op["json_pointer"], "fragment_sha256": op.get("fragment_sha256")}
                   if op.get("read_view") == "gx.artifact.json_projection/1" else {})
-        for ref in refs:
+        cited_refs = set(op.get("artifact_refs", ())) if op.get("actor_kind") == "native_subagent" else refs
+        for ref in cited_refs:
             op_key = op.get("operation_key") or op.get("transform_id") or op.get("call_id") or ""
             res_sha = op.get("result_sha256") or op.get("artifact_sha256", {}).get(ref) or op.get("source_sha256") or ""
             proofs.setdefault(ref, []).append({"tool": op.get("tool", ""), "operation_key": op_key,

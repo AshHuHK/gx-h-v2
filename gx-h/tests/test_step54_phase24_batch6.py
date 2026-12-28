@@ -82,9 +82,19 @@ class TestBatch6ToolSurfaceAndGuidance(unittest.TestCase):
         by_name = {t["name"]: t for t in specs}
         self.assertIn("adopt_governing_versions", by_name["gx_decide_revision"]["description"])
         self.assertIn("local:<slug>", by_name["gx_decide_revision"]["description"])
+        self.assertIn('"inputs":[{"role":', by_name["gx_decide_revision"]["description"])
         self.assertIn("Omit eligible sub_budget compute keys to pool", by_name["gx_open_module"]["inputSchema"]["properties"]["budget_estimates"]["description"])
         self.assertIn("Explicit 0 caps usage at zero", by_name["gx_open_module"]["inputSchema"]["properties"]["budget_estimates"]["description"])
         self.assertIn("unregistered criteria", by_name["gx_stage_claim"]["description"])
+        # P3: python_transform dynamically documents available code sources.
+        from gx_core.p0 import python_transform
+        self.assertNotIn("XOR", python_transform.tool_spec()["description"])
+        self.assertIn("Use code XOR reuse_code_from.", python_transform.tool_spec(allow_reuse=True)["description"])
+        self.assertIn("Use code XOR draft_ref.", python_transform.tool_spec(allow_draft_ref=True)["description"])
+        self.assertIn(
+            "Use code XOR reuse_code_from XOR draft_ref.",
+            python_transform.tool_spec(allow_reuse=True, allow_draft_ref=True)["description"],
+        )
 
     def test_6c_method_selection_guard_structured_only_no_prose_blocks(self):
         cards = catalog_index.installed_methods()
@@ -182,7 +192,7 @@ class TestBatch6NativeChildExtractEvidence(unittest.TestCase):
             )
         s.roots._child_turns[child_tid] = child_turn
 
-    def _confirm_source_read(self, s: ResearchStudy, parent_thread: str, actor_thread: str, turn_id: str, call_id: str, args: dict, body: dict):
+    def _confirm_read(self, s: ResearchStudy, parent_thread: str, actor_thread: str, turn_id: str, call_id: str, tool: str, args: dict, body: dict):
         parent_row = dict(s.conn.execute("SELECT * FROM p0_roots WHERE thread_id=?", (parent_thread,)).fetchone())
         with store.transaction(s.conn, transaction_owner="Test", operation="confirm_read", run_id=s.run_id):
             v623_exposure.read_completed(
@@ -191,7 +201,7 @@ class TestBatch6NativeChildExtractEvidence(unittest.TestCase):
                 turn_id,
                 {
                     "type": "dynamicToolCall",
-                    "tool": "gx_read_source",
+                    "tool": tool,
                     "status": "completed",
                     "success": True,
                     "id": call_id,
@@ -201,6 +211,9 @@ class TestBatch6NativeChildExtractEvidence(unittest.TestCase):
                 pool_id=parent_row.get("pool_id") or "oauth",
                 thread_id=actor_thread,
             )
+
+    def _confirm_source_read(self, s: ResearchStudy, parent_thread: str, actor_thread: str, turn_id: str, call_id: str, args: dict, body: dict):
+        self._confirm_read(s, parent_thread, actor_thread, turn_id, call_id, "gx_read_source", args, body)
 
     def test_6b1_native_child_extract_evidence_positive_negative_and_independent_review(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -291,9 +304,17 @@ class TestBatch6NativeChildExtractEvidence(unittest.TestCase):
                 self.assertEqual(ev_row["extracted_principal"], child_tid)
                 self.assertEqual(ev_row["receipt_id"], child_read["receipt_id"])
 
-                # Parent can read child's extraction artifact directly, but CANNOT review it in the same task/context.
+                # Parent CANNOT cite unread child extraction in same-turn gx_decide_revision (must confirm delivery first).
+                with self.assertRaises(ScopeDenied):
+                    s.call(s.lead, "gx_decide_revision", {
+                        "decision": {"rationale": "Cite unread child extraction.", "evidence_refs": [found["evidence_ref"]], "ops": []}
+                    }, "lead-cite-unread-denied")
+
+                # Parent reads child's extraction artifact directly (confirming delivery), still CANNOT self-review it,
+                # AND CAN cite it in gx_decide_revision in the SAME turn (P1-2: zero extra turn required)!
                 read_back = s.call(s.lead, "gx_read_artifact", {"ref": found["evidence_ref"]}, "lead-read-child-ext")
                 self.assertEqual(read_back["evidence_id"], found["evidence_id"])
+                self._confirm_read(s, s.lead.thread, s.lead.thread, s.lead.turn, "lead-read-child-ext", "gx_read_artifact", {"ref": found["evidence_ref"]}, read_back)
                 with self.assertRaises(ScopeDenied) as err_self_rev:
                     s.call(s.lead, "gx_review_evidence", {
                         "evidence_ref": found["evidence_ref"],
@@ -339,11 +360,31 @@ class TestBatch6NativeChildExtractEvidence(unittest.TestCase):
                         "tool": "gx_extract_evidence", "arguments": ext_args,
                     })
 
-                # Positive independent review control: after a frozen handoff, an independent reviewer module
-                # reads the original itself and independently reviews the child's extraction!
-                s.call(s.lead, "gx_decide_revision", {"decision": {"rationale": "Wait for frozen handoff.", "evidence_refs": [source], "ops": []}}, "wait-handoff")
+                # Positive P1-2 control: Run Lead cites confirmed-delivered child extraction in the SAME turn!
+                dec_same_turn = s.call(s.lead, "gx_decide_revision", {
+                    "decision": {"rationale": "Wait while citing confirmed child extraction in same turn.", "evidence_refs": [found["evidence_ref"]], "ops": []}
+                }, "wait-handoff")
+                self.assertIn("decision_ref", dec_same_turn)
+
+                # Positive P2-1 control: simulate child reuse on a later parent turn (mutating m.owner_turn to a later turn
+                # while p0_native_child_usage keeps original (child_tid, child_turn, orig_lead_turn)).
+                orig_lead_thread, orig_lead_turn = s.lead.thread, s.lead.turn
                 v6_goal.record_observation(s.conn, s.run_id, s.materials[0], source="new-reading")
                 next_lead = s.next_actor("run")
+                with store.transaction(s.conn, transaction_owner="Test", operation="child_reuse_usage", run_id=s.run_id):
+                    s.conn.execute(
+                        "INSERT INTO p0_native_child_usage(child_id,turn_id,owner_turn,prior_tokens,terminal) VALUES(?,?,?,0,1)",
+                        (child_tid, child_turn, orig_lead_turn),
+                    )
+                    s.conn.execute(
+                        "UPDATE p0_native_child_meters SET owner_turn=? WHERE child_id=?",
+                        (next_lead.turn, child_tid),
+                    )
+                    s.conn.execute(
+                        "INSERT INTO p0_native_child_usage(child_id,turn_id,owner_turn,prior_tokens,terminal) VALUES(?,?,?,10,0)",
+                        (child_tid, "child-turn-2", next_lead.turn),
+                    )
+
                 rev_open = s.call(next_lead, "gx_open_module", {
                     **s.open_args("indep-rev", inputs=[source, found["evidence_ref"]], caps=[]),
                     "module_id": "offline_literature_mechanism", "focus": "independent review",
@@ -351,6 +392,29 @@ class TestBatch6NativeChildExtractEvidence(unittest.TestCase):
                 reviewer = s.bind(rev_open["task_id"])
                 rev_read = s.call(reviewer, "gx_read_source", segment, "rev-read")
                 self._confirm_source_read(s, reviewer.thread, reviewer.thread, reviewer.turn, "rev-read", segment, rev_read)
+
+                # Negative P2-1 control: if original parent turn delivery is unacknowledged, later m.owner_turn MUST NOT spoof proof!
+                with store.transaction(s.conn, transaction_owner="Test", operation="unack_orig", run_id=s.run_id):
+                    s.conn.execute(
+                        "UPDATE p0_root_deliveries SET state='sending' WHERE run_id=? AND thread_id=? AND turn_id=?",
+                        (s.run_id, orig_lead_thread, orig_lead_turn),
+                    )
+                with self.assertRaises(ScopeDenied) as err_unack:
+                    s.call(reviewer, "gx_review_evidence", {
+                        "evidence_ref": found["evidence_ref"],
+                        "receipt_id": rev_read["receipt_id"],
+                        "quote_sha256_seen": found["quote_sha256"],
+                        "verdict": "SUPPORTED",
+                        "note": "Should fail when original parent turn is unacknowledged.",
+                    }, "indep-review-unack")
+                self.assertEqual(err_unack.exception.details.get("reason"), "independent_review_required")
+                with store.transaction(s.conn, transaction_owner="Test", operation="reack_orig", run_id=s.run_id):
+                    s.conn.execute(
+                        "UPDATE p0_root_deliveries SET state='acknowledged' WHERE run_id=? AND thread_id=? AND turn_id=?",
+                        (s.run_id, orig_lead_thread, orig_lead_turn),
+                    )
+
+                # Restoring original parent turn acknowledgment succeeds even though m.owner_turn still points to next_lead.turn!
                 judged = s.call(reviewer, "gx_review_evidence", {
                     "evidence_ref": found["evidence_ref"],
                     "receipt_id": rev_read["receipt_id"],
@@ -358,6 +422,111 @@ class TestBatch6NativeChildExtractEvidence(unittest.TestCase):
                     "verdict": "SUPPORTED",
                     "note": "Independently verified verbatim quote against original segment.",
                 }, "indep-review")
+                self.assertTrue(judged["accepted"])
+                self.assertEqual(judged["status"], "REVIEWED")
+
+    def test_6b1_module_consumes_child_extraction_report_and_independent_review(self):
+        """P1-1 regression: authorized module child extraction -> visible_refs -> parent read -> report -> independent review."""
+        from gx_core.p0 import v62_modules
+        with tempfile.TemporaryDirectory() as tmp:
+            root_dir = Path(tmp)
+            obs_file = root_dir / "obs.json"
+            obs_file.write_text(json.dumps({"label": "obs"}))
+            note = root_dir / "source.txt"
+            note.write_text("The north gauge rose during the second visit.")
+            settings = {
+                "research_effort": "deep",
+                "plugins": [],
+                "capabilities": [],
+                "input_files": [
+                    {"path": str(obs_file), "role": "material"},
+                    {"path": str(note), "role": "literature"},
+                ],
+                "research_modules": ["ad_hoc@1", "offline_literature_mechanism@1"],
+            }
+            with ResearchStudy(root_dir / "mod_child_extract", spec_updates=settings) as s:
+                source = s.materials[1]
+                segment = {"source_ref": source, "segment_id": "p1"}
+                opened = s.call(s.lead, "gx_open_module", {
+                    "module_id": "ad_hoc", "module_version": "1",
+                    "question": "Extract gauge note via native subagent",
+                    "expected_output": "Grounded report citing child extraction",
+                    "input_refs": [source],
+                    "capabilities": [],
+                    "tools": [
+                        "gx_task_context", "gx_read_artifact", "gx_read_source",
+                        "gx_extract_evidence", "gx_submit_module_report",
+                    ],
+                    "communication": "shared",
+                    "operation_key": "open-shared-lit-adhoc",
+                }, "open-lit")
+                mod_actor = s.bind(opened["task_id"])
+                mod_row = v62_modules.require_active(s.conn, s.run_id, mod_actor.scope)
+
+                # Spawn native child under module, child reads source & extracts verbatim evidence.
+                mch_tid, mch_turn = "mod-child-b6-1", "mch-turn-1"
+                self._seed_child(s, mod_actor, mch_tid, mch_turn)
+                ch_read = s.roots._call({
+                    "threadId": mch_tid, "turnId": mch_turn, "callId": "mch-r1",
+                    "tool": "gx_read_source", "arguments": segment,
+                })
+                self._confirm_source_read(s, mod_actor.thread, mch_tid, mch_turn, "mch-r1", segment, ch_read)
+                ch_ext = s.roots._call({
+                    "threadId": mch_tid, "turnId": mch_turn, "callId": "mch-e1",
+                    "tool": "gx_extract_evidence",
+                    "arguments": {
+                        **segment,
+                        "receipt_id": ch_read["receipt_id"],
+                        "claim": ch_read["text"],
+                        "quote": ch_read["text"],
+                        "direction": "supports",
+                        "applicability": "Second visit to the north gauge.",
+                        "confidence_basis": "Verbatim registered source text.",
+                    },
+                })
+                self.assertTrue(ch_ext["accepted"])
+                ext_ref = ch_ext["evidence_ref"]
+
+                # 1) Module visibility includes child extraction immediately.
+                self.assertIn(ext_ref, v62_modules.visible_refs(s.conn, mod_row))
+
+                # 2) Parent module reads child's extraction artifact directly -> accepted.
+                ext_doc = s.call(mod_actor, "gx_read_artifact", {"ref": ext_ref}, "mod-read-child-ext")
+                self.assertEqual(ext_doc["extractor"]["thread_id"], mch_tid)
+                self.assertEqual(ext_doc["extractor"]["parent_turn_id"], mod_actor.turn)
+
+                # 3) Parent module cannot cite raw original source without reading it itself,
+                #    but after reading source itself can submit report citing [source, ext_ref].
+                with self.assertRaises(ScopeDenied):
+                    s.report(mod_actor, source, key="mod-rep-no-src-read", findings=[
+                        {"text": "Child extracted the north gauge observation.", "source_refs": [source, ext_ref]},
+                    ])
+                mod_read = s.call(mod_actor, "gx_read_source", segment, "mod-own-src-read")
+                self._confirm_source_read(s, mod_actor.thread, mod_actor.thread, mod_actor.turn, "mod-own-src-read", segment, mod_read)
+                s.call(s.lead, "gx_decide_revision", {
+                    "decision": {"rationale": "Wait for literature module report.", "evidence_refs": [source], "ops": []}
+                }, "lead-wait-mod")
+                rep = s.report(mod_actor, source, key="mod-rep-ok", findings=[
+                    {"text": "Verified north gauge observation from child extraction.", "source_refs": [source, ext_ref]},
+                ])
+                self.assertIn("report_ref", rep)
+
+                # 4) After report release to Lead, an independent reviewer module reads source and reviews child extraction -> REVIEWED!
+                lead2 = s.next_actor("run")
+                rev_open = s.call(lead2, "gx_open_module", {
+                    **s.open_args("indep-rev-mod", inputs=[source, ext_ref], caps=[], round=2),
+                    "module_id": "offline_literature_mechanism", "focus": "independent review of module child extraction",
+                }, "open-indep-rev-mod")
+                reviewer = s.bind(rev_open["task_id"])
+                rev_read = s.call(reviewer, "gx_read_source", segment, "rev-mod-read")
+                self._confirm_source_read(s, reviewer.thread, reviewer.thread, reviewer.turn, "rev-mod-read", segment, rev_read)
+                judged = s.call(reviewer, "gx_review_evidence", {
+                    "evidence_ref": ext_ref,
+                    "receipt_id": rev_read["receipt_id"],
+                    "quote_sha256_seen": ch_ext["quote_sha256"],
+                    "verdict": "SUPPORTED",
+                    "note": "Independently verified child extraction released via module report.",
+                }, "rev-mod-judge")
                 self.assertTrue(judged["accepted"])
                 self.assertEqual(judged["status"], "REVIEWED")
 

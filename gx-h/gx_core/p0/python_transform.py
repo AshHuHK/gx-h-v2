@@ -225,16 +225,20 @@ def tool_spec(*, allow_reuse=False, allow_draft_ref=False) -> dict[str, Any]:
             },
         },
     }
+    code_sources = ["code"]
     if allow_reuse:
-        spec["description"] += " Use code XOR reuse_code_from."
+        code_sources.append("reuse_code_from")
         spec["inputSchema"]["required"].remove("code")
         spec["inputSchema"]["properties"]["reuse_code_from"] = {
             "type": "string", "minLength": 1,
             "description": _REUSE_DESC_WITH_READ,
         }
     if allow_draft_ref:
+        code_sources.append("draft_ref")
         spec["inputSchema"]["required"] = [r for r in spec["inputSchema"]["required"] if r != "code"]
         spec["inputSchema"]["properties"]["draft_ref"] = {"type": "string", "minLength": 1}
+    if len(code_sources) > 1:
+        spec["description"] += " Use " + " XOR ".join(code_sources) + "."
     return spec
 
 

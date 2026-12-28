@@ -2684,6 +2684,7 @@ def decision_citations(conn, task, lease, thread, turn, candidates):
     if not candidates:
         return set()
     turns = receipt_turns(conn, task["run_id"], thread, turn)
+    turns_json = ids.canonical_json(sorted(turns))
     rows = conn.execute("""SELECT a.artifact_ref FROM p0_root_calls c
         JOIN p0_v6_native_calls n USING(thread_id,call_id,turn_id)
         JOIN p0_roots r ON r.thread_id=c.thread_id
@@ -2697,10 +2698,41 @@ def decision_citations(conn, task, lease, thread, turn, candidates):
           OR (json_extract(n.request_json,'$.tool')=? AND a.kind=?
               AND a.artifact_ref=json_extract(c.result_json,'$.review_ref')))
         AND a.artifact_ref IN (SELECT value FROM json_each(?))""",
-        (thread, ids.canonical_json(sorted(turns)), task["run_id"], task["task_id"], lease, task["scope"],
+        (thread, turns_json, task["run_id"], task["task_id"], lease, task["scope"],
          EXTRACT, EXTRACTION, REVIEW, REVIEW_RECORD, ids.canonical_json(sorted(candidates))))
-    from . import v62_catalog
     owned = {row[0] for row in rows}
+    remaining = candidates - owned
+    if remaining:
+        from . import derived_handoff, evidence_delivery
+        child_rows = conn.execute("""SELECT DISTINCT a.artifact_ref, a.sha256 FROM events e
+            JOIN artifacts a ON a.run_id=e.run_id AND a.artifact_ref=e.subject_id
+            JOIN p0_roots r ON r.run_id=e.run_id AND r.thread_id=? AND r.task_id=? AND r.lease_id=?
+            WHERE e.run_id=? AND e.kind='v6.child.source_extracted' AND e.subject_kind='artifact'
+              AND a.task_id=r.task_id AND a.kind=? AND a.published=1
+              AND json_extract(e.payload_json,'$.accepted')=1
+              AND json_extract(e.payload_json,'$.scope')=?
+              AND json_extract(e.payload_json,'$.parent_thread_id')=?
+              AND json_extract(e.payload_json,'$.parent_turn_id') IN (SELECT value FROM json_each(?))
+              AND json_extract(e.payload_json,'$.task_id')=?
+              AND json_extract(e.payload_json,'$.lease_id')=?
+              AND a.artifact_ref IN (SELECT value FROM json_each(?))""",
+            (thread, task["task_id"], lease, task["run_id"], EXTRACTION, task["scope"], thread,
+             turns_json, task["task_id"], lease, ids.canonical_json(sorted(remaining)))).fetchall()
+        for crow in child_rows:
+            receipts = [
+                store.loads(r, "payload_json")
+                for r in conn.execute("""SELECT payload_json FROM events
+                    WHERE run_id=? AND kind=? AND subject_kind=?
+                      AND subject_id=? AND actor=?
+                      AND json_extract(payload_json,'$.observed_stage')='TOOL_OUTPUT_CONFIRMED'
+                      AND json_extract(payload_json,'$.sha256')=?
+                      AND json_extract(payload_json,'$.turn_id') IN (SELECT value FROM json_each(?))""",
+                    (task["run_id"], evidence_delivery.EVENT, evidence_delivery.SUBJECT,
+                     crow["artifact_ref"], thread, crow["sha256"], turns_json)).fetchall()
+            ]
+            if receipts and derived_handoff.missing_full_body_offset(conn, crow["artifact_ref"], receipts)[0]:
+                owned.add(crow["artifact_ref"])
+    from . import v62_catalog
     return owned | v62_catalog._returned_catalog_citations(conn, task, lease, thread, turns, candidates - owned)
 
 
@@ -2774,16 +2806,23 @@ def _independent(conn, author, reviewer):
                 WHERE r.run_id=? AND r.task_id=? AND r.lease_id=? AND r.thread_id=? AND r.thread_id=l.principal
                 AND d.turn_id=? AND d.method='turn/start' AND d.state='acknowledged'""",
                 tuple(who[k] for k in ('run_id','task_id','lease_id','thread_id','turn_id'))).fetchone()
-            if not row and is_author and who.get('actor_kind') == 'native_subagent' and who.get('parent_thread_id'):
+            if (not row and is_author and who.get('actor_kind') == 'native_subagent'
+                    and who.get('parent_thread_id') and who.get('parent_turn_id')):
                 row = conn.execute("""SELECT 1 FROM p0_native_child_meters m
                     JOIN p0_roots r ON r.run_id=m.run_id AND r.thread_id=m.root_id
                     JOIN tasks t ON t.run_id=m.run_id AND t.task_id=?
                     JOIN leases l ON l.task_id=t.task_id AND l.lease_id=? AND l.principal=m.root_id
                     JOIN p0_root_deliveries d ON d.run_id=m.run_id AND d.thread_id=m.root_id
+                    JOIN events e ON e.run_id=d.run_id AND e.subject_kind='native_input'
+                      AND e.subject_id=d.event_id AND e.kind='gx.native_input.assigned' AND e.actor=d.thread_id
+                    LEFT JOIN p0_native_child_usage u ON u.child_id=m.child_id AND u.turn_id=?
                     WHERE m.run_id=? AND m.child_id=? AND m.root_id=? AND m.parent_id=m.root_id
                     AND m.metadata_verified=1
-                    AND d.turn_id=m.owner_turn AND d.method='turn/start' AND d.state='acknowledged'""",
-                    (who['task_id'], who['lease_id'], who['run_id'], who['thread_id'], who['parent_thread_id'])).fetchone()
+                    AND COALESCE(u.owner_turn, m.owner_turn)=?
+                    AND d.turn_id=? AND d.method IN ('turn/start','turn/steer') AND d.state='acknowledged'
+                    AND json_extract(e.payload_json,'$.task_id')=t.task_id""",
+                    (who['task_id'], who['lease_id'], who['turn_id'], who['run_id'], who['thread_id'],
+                     who['parent_thread_id'], who['parent_turn_id'], who['parent_turn_id'])).fetchone()
             if not row:
                 raise ScopeDenied(
                     'Independent review requires the two original native worker bindings',
@@ -2835,6 +2874,31 @@ def _review(conn, src, extract, args, identity):
     return {'review_ref':ref, 'artifact_ref':ref, 'evidence_ref':args['evidence_ref'], 'review_id':review_id,
             'accepted':True, 'status':status, 'verdict':verdict, 'direction':doc['direction'],
             'record_nature':doc['record_nature'], 'scope':identity['scope']}
+
+
+def _record_module_source_op(conn, run_id, module, identity, operation, tool, payload, answer, sref, src, *, extract=None):
+    delivered_segs = source_read_segments(answer) if tool == READ else []
+    sources = [sref] if tool != READ or delivered_segs else []
+    if extract:
+        sources.append(payload['evidence_ref'])
+    artifacts = [answer['artifact_ref']] if 'artifact_ref' in answer else []
+    assets = ArtifactService(conn)
+    pins = {ref: assets.describe(ref)['sha256'] for ref in sources + artifacts}
+    receipt = {**identity, 'module_instance_id': module['module_instance_id'], 'operation_key': operation,
+               'tool': tool, 'arguments_sha256': ids.sha256_of_obj(payload), 'artifact_refs': artifacts,
+               'source_refs': sources, 'source_sha256': src['blob_sha256'], 'artifact_sha256': pins,
+               'result_sha256': ids.sha256_of_obj(answer)}
+    if delivered_segs:
+        receipt.update(
+            receipt_id=delivered_segs[0]['receipt_id'], segment_id=delivered_segs[0]['segment_id'],
+            **({'segment_receipts': [{'segment_id': s['segment_id'], 'receipt_id': s['receipt_id']} for s in delivered_segs]}
+               if isinstance(answer.get('segments_read'), list) else {}),
+        )
+    store.append_event(
+        conn, run_id=run_id, kind='v62.module.tool_completed', actor=identity['thread_id'],
+        subject_kind='module', subject_id=module['module_instance_id'], payload=receipt,
+        evidence_level='EXECUTION_OBSERVED',
+    )
 
 
 def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn_id, call_id, can_read_artifact=None):
@@ -2945,23 +3009,7 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
         else:
             answer = _review(conn, src, extract, payload, identity)
         if module:
-            delivered_segs = source_read_segments(answer) if tool == READ else []
-            sources = [sref] if tool != READ or delivered_segs else []
-            if extract:
-                sources.append(payload['evidence_ref'])
-            artifacts = [answer['artifact_ref']] if 'artifact_ref' in answer else []
-            assets = ArtifactService(conn)
-            pins = {ref: assets.describe(ref)['sha256'] for ref in sources + artifacts}
-            receipt = {**identity, 'module_instance_id':module['module_instance_id'], 'operation_key':operation,
-                       'tool':tool, 'arguments_sha256':ids.sha256_of_obj(payload), 'artifact_refs':artifacts,
-                       'source_refs':sources, 'source_sha256':src['blob_sha256'], 'artifact_sha256':pins,
-                       'result_sha256':ids.sha256_of_obj(answer)}
-            if delivered_segs:
-                receipt.update(receipt_id=delivered_segs[0]['receipt_id'], segment_id=delivered_segs[0]['segment_id'],
-                               **({'segment_receipts': [{'segment_id': s['segment_id'], 'receipt_id': s['receipt_id']} for s in delivered_segs]} if isinstance(answer.get('segments_read'), list) else {}))
-            store.append_event(conn, run_id=run_id, kind='v62.module.tool_completed', actor=thread_id,
-                subject_kind='module', subject_id=module['module_instance_id'], payload=receipt,
-                evidence_level='EXECUTION_OBSERVED')
+            _record_module_source_op(conn, run_id, module, identity, operation, tool, payload, answer, sref, src, extract=extract)
         store.complete_idempotent(conn, key, answer)
         return answer
 
@@ -3022,7 +3070,7 @@ def _subagent_source_context(conn, tool, payload, *, run_id, parent_root):
         and module is None
         and not workspace_objects.is_blind_seat(conn=conn, run_id=run_id, scope=scope, packet=packet)
     )
-    return task, scope, sref, permitted_targets, allow_fetched
+    return task, scope, sref, permitted_targets, allow_fetched, module
 
 
 def read_for_subagent(
@@ -3038,7 +3086,7 @@ def read_for_subagent(
     can_read_artifact=None,
 ):
     """Strictly read-only gx_read_source for a verified direct same-pool native subagent."""
-    task, scope, sref, _, allow_fetched = _subagent_source_context(conn, READ, payload, run_id=run_id, parent_root=parent_root)
+    task, scope, sref, _, allow_fetched, _ = _subagent_source_context(conn, READ, payload, run_id=run_id, parent_root=parent_root)
     identity = {
         'run_id': run_id, 'task_id': parent_root['task_id'], 'lease_id': parent_root['lease_id'],
         'thread_id': child_thread_id, 'turn_id': child_turn_id, 'call_id': child_call_id,
@@ -3075,7 +3123,7 @@ def extract_for_subagent(
 ):
     """Append-under-parent gx_extract_evidence for a verified direct same-pool native subagent."""
     from ..errors import OutcomeUnknown
-    task, scope, sref, permitted_targets, allow_fetched = _subagent_source_context(
+    task, scope, sref, permitted_targets, allow_fetched, module = _subagent_source_context(
         conn, EXTRACT, payload, run_id=run_id, parent_root=parent_root
     )
     if sref != payload['source_ref']:
@@ -3085,6 +3133,7 @@ def extract_for_subagent(
         'thread_id': child_thread_id, 'turn_id': child_turn_id, 'call_id': child_call_id,
         'scope': scope, 'context_ref': task['context_ref'],
         'actor_kind': 'native_subagent', 'parent_thread_id': parent_root['thread_id'],
+        'parent_turn_id': parent_turn_id,
     }
     operation = ids.sha256_of_obj([run_id, scope, parent_root['task_id'], parent_root['lease_id'], child_thread_id, EXTRACT, payload])
     key = 'v62.source:' + operation
@@ -3095,11 +3144,14 @@ def extract_for_subagent(
         raise OutcomeUnknown('The original scoped evidence operation is awaiting reconciliation')
     src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify=False, allow_retracted=False, allow_fetched=allow_fetched)
     answer = _extract(conn, src, payload, identity, task['event_cursor'], permitted_targets)
+    if module is not None:
+        _record_module_source_op(conn, run_id, module, identity, operation, EXTRACT, payload, answer, sref, src)
     store.append_event(
         conn, run_id=run_id, kind='v6.child.source_extracted', actor=child_thread_id,
         subject_kind='artifact', subject_id=answer['artifact_ref'],
         payload={
             'actor_kind': 'native_subagent', 'thread_id': child_thread_id, 'parent_thread_id': parent_root['thread_id'],
+            'parent_turn_id': parent_turn_id, 'task_id': parent_root['task_id'], 'lease_id': parent_root['lease_id'],
             'turn_id': child_turn_id, 'call_id': child_call_id, 'scope': scope,
             'source_ref': sref, 'segment_id': payload['segment_id'], 'evidence_id': answer['evidence_id'],
             'accepted': answer['accepted'], 'anchor_status': answer['anchor_status'],

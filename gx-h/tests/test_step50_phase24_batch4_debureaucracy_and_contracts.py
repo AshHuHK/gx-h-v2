@@ -594,6 +594,95 @@ class TestPhase24Batch4ContractsAndDeBureaucracy(unittest.TestCase):
                 v62_rounds.late_evidence(study.conn, study.run_id, cur, closing_actor=study.lead.thread, visible_refs=[])
             )
 
+            # 6) Paginated / empty / partial byte reads on a large child result (26 KB JSON):
+            #    empty read at EOF, trailing-byte read, and page-1-only MUST ALL STILL BLOCK;
+            #    only once all pages cover [0, total_bytes) does late_evidence return None!
+            big_bytes = json.dumps({"note": "x" * 26000, "ok": False}).encode("utf-8")
+            with store.transaction(study.conn):
+                big_art = svc.publish_bytes(
+                    namespace=f"{study.run_id}/ws",
+                    rel_path="big_result.json",
+                    kind="job_result",
+                    media_type="application/json",
+                    data=big_bytes,
+                    run_id=study.run_id,
+                    actor=child_thread,
+                    origin="JOB_OUTPUT",
+                    provenance={},
+                )
+                row_vals2 = {
+                    **row_vals,
+                    "op_id": "op_child_big",
+                    "node_id": "node_child_big",
+                }
+                study.conn.execute(
+                    f"INSERT INTO workspace_steps({','.join(cols)}) VALUES({marks})",
+                    tuple(row_vals2[c] for c in cols),
+                )
+                cur2 = study.conn.execute("SELECT coalesce(max(event_id), 0) FROM events WHERE run_id=?", (study.run_id,)).fetchone()[0]
+                ev2 = store.append_event(
+                    study.conn,
+                    run_id=study.run_id,
+                    kind="v6.node.settled",
+                    actor="gx:job",
+                    subject_kind="node",
+                    subject_id="node_child_big",
+                    payload={"status": "SUCCEEDED", "result_ref": big_art.artifact_ref},
+                )
+                study.roots._allow_refs(lead_root_row["root_key"], [big_art.artifact_ref])
+
+            # 6a) Empty 0-byte read at EOF -> MUST BLOCK!
+            with store.transaction(study.conn):
+                evidence_delivery.record_artifact_read(
+                    study.conn, lead_root_row, big_art.artifact_ref, big_art.sha256,
+                    study.lead.thread, "turn_lead_2", "call_eof_0",
+                    {"content": "", "metadata": {"offset": len(big_bytes), "returned_bytes": 0}},
+                    view="bytes", key="k_eof_0",
+                )
+            self.assertEqual(
+                v62_rounds.late_evidence(study.conn, study.run_id, cur2, closing_actor=study.lead.thread, visible_refs=[]),
+                ev2,
+            )
+
+            # 6b) Trailing 1-byte read -> MUST BLOCK!
+            with store.transaction(study.conn):
+                evidence_delivery.record_artifact_read(
+                    study.conn, lead_root_row, big_art.artifact_ref, big_art.sha256,
+                    study.lead.thread, "turn_lead_2", "call_tail_1",
+                    {"content": big_bytes[-1:].decode("utf-8"), "metadata": {"offset": len(big_bytes) - 1, "returned_bytes": 1}},
+                    view="bytes", key="k_tail_1",
+                )
+            self.assertEqual(
+                v62_rounds.late_evidence(study.conn, study.run_id, cur2, closing_actor=study.lead.thread, visible_refs=[]),
+                ev2,
+            )
+
+            # 6c) Page 1 only (first 14,400 bytes, truncated before 'ok': false) -> MUST BLOCK!
+            p1_len = 14400
+            with store.transaction(study.conn):
+                evidence_delivery.record_artifact_read(
+                    study.conn, lead_root_row, big_art.artifact_ref, big_art.sha256,
+                    study.lead.thread, "turn_lead_2", "call_page_1",
+                    {"content": big_bytes[:p1_len].decode("utf-8"), "metadata": {"offset": 0, "returned_bytes": p1_len}},
+                    view="bytes", key="k_page_1",
+                )
+            self.assertEqual(
+                v62_rounds.late_evidence(study.conn, study.run_id, cur2, closing_actor=study.lead.thread, visible_refs=[]),
+                ev2,
+            )
+
+            # 6d) Page 2 completing [0, len(big_bytes)) -> now full body is confirmed -> exempted!
+            with store.transaction(study.conn):
+                evidence_delivery.record_artifact_read(
+                    study.conn, lead_root_row, big_art.artifact_ref, big_art.sha256,
+                    study.lead.thread, "turn_lead_2", "call_page_2",
+                    {"content": big_bytes[p1_len:].decode("utf-8"), "metadata": {"offset": p1_len, "returned_bytes": len(big_bytes) - p1_len}},
+                    view="bytes", key="k_page_2",
+                )
+            self.assertIsNone(
+                v62_rounds.late_evidence(study.conn, study.run_id, cur2, closing_actor=study.lead.thread, visible_refs=[])
+            )
+
     def test_08_closeout_consolidates_all_blockers_and_separates_sci_verdict_from_execution(self):
         with tempfile.TemporaryDirectory() as td, CloseStudy(Path(td)) as study:
             svc = ArtifactService(study.conn)

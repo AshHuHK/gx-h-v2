@@ -637,24 +637,34 @@ def late_evidence(conn, rid, cursor, *, closing_actor=None, visible_refs=None):
                             if acked is not None:
                                 continue
                     elif st in ("SUCCEEDED", "REUSED") and rref is not None:
-                        # Exempt a child's successful workspace step ONLY when a confirmed full-body
-                        # delivery receipt (never SUMMARY browse, never p0_root_artifact_reads allowlist)
-                        # proves this exact closing Lead actually received the result bytes.
-                        from . import evidence_delivery
-                        delivered_to_lead = conn.execute(
-                            """SELECT 1 FROM events
-                               WHERE run_id=? AND kind=?
-                                 AND subject_kind=? AND subject_id=?
-                                 AND actor=?
-                                 AND json_extract(payload_json, '$.recipient_id')=?
-                                 AND json_extract(payload_json, '$.artifact_ref')=?
-                                 AND json_extract(payload_json, '$.observed_stage')='TOOL_OUTPUT_CONFIRMED'
-                                 AND json_extract(payload_json, '$.delivery_kind') IN ('DOCUMENT', 'RAW_SPAN')
-                               LIMIT 1""",
-                            (rid, evidence_delivery.EVENT, evidence_delivery.SUBJECT, rref, closing_actor, closing_actor, rref),
+                        # Exempt a child's successful workspace step ONLY when confirmed full-body
+                        # coverage (via GX's canonical evidence_delivery + derived_handoff checker)
+                        # proves this exact closing Lead actually received the complete result bytes
+                        # (rejecting allowlists, child reads, SUMMARY/index views, empty reads, and partial pages).
+                        from . import derived_handoff, evidence_delivery, v62_sources
+                        art_row = conn.execute(
+                            "SELECT sha256 FROM artifacts WHERE run_id=? AND artifact_ref=?",
+                            (rid, rref),
                         ).fetchone()
-                        if delivered_to_lead is not None:
-                            continue
+                        if art_row is not None:
+                            receipts = evidence_delivery.receipt_metadata(
+                                conn,
+                                rid,
+                                v62_sources.head_seq(conn),
+                                closing_actor,
+                                rref,
+                                kinds=("DOCUMENT", "RAW_SPAN"),
+                                pool_id=evidence_delivery.receipt_pool(conn, rid, closing_actor),
+                            )
+                            matched = [
+                                f for f in receipts
+                                if f.get("reader_id") == f.get("recipient_id") == closing_actor
+                                and f.get("sha256") == art_row["sha256"]
+                                and f.get("observed_stage") == "TOOL_OUTPUT_CONFIRMED"
+                            ]
+                            covered, _, _ = derived_handoff.missing_full_body_offset(conn, rref, matched)
+                            if matched and covered:
+                                continue
             if kind == "v62.module.wake":
                 w_payload = store.loads(row, "payload_json")
                 w_mids = list(w_payload.get("module_instance_ids") or ())

@@ -658,11 +658,11 @@
     },
     {
       "path": "org.gx.model-iggm/1.1.0",
-      "sha256": "c055d5d62975690a552e95035afee031bc1f522ab98e6b682bad2299cd00f549"
+      "sha256": "326263393163fdcc1d8ea8448ec5ecca60dd8242fae85476f63bd757b681af06"
     },
     {
       "path": "org.gx.model-opendde2/1.1.0",
-      "sha256": "75456a03668e43330471fa8d482e86766d3e1edbf6742892dfce29b0759a569f"
+      "sha256": "538662352b087ff51973ca84f9014ef06f69d2acaeca76289fc9acd3351b58e8"
     }
   ],
   "archived_methods": {
@@ -1807,7 +1807,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "d095ed9a0331c4fd1ae140e75cc496c2666c352d5a6c9eff4a3a4a5db835cfe0",
-    "sha256": "538f8675d13158e9a04356f6cdf4777d449c243e35058a289fbea8362d48dc17"
+    "invalidation_key": "d46a084f49ac39c1bd9395c2ef650a0493fbf5ea10a9b83118cd1b3990ed8d64",
+    "sha256": "f83935abb42c4345a9ecefc41239438356003d1af8318862b58d827533de39c8"
   }
 }

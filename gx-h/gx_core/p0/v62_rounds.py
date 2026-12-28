@@ -637,20 +637,19 @@ def late_evidence(conn, rid, cursor, *, closing_actor=None, visible_refs=None):
                             if acked is not None:
                                 continue
                     elif st in ("SUCCEEDED", "REUSED") and rref is not None:
-                        # A child's successful workspace step whose output has ALREADY been explicitly
-                        # delivered or read by this closing Lead does not force a redundant full brief refresh.
+                        # Exempt a child's successful workspace step ONLY when a confirmed delivery
+                        # receipt proves this exact closing Lead actually received the result bytes
+                        # (never infer delivery from read-permission allowlists like p0_root_artifact_reads).
                         delivered_to_lead = conn.execute(
-                            """SELECT 1 FROM p0_root_artifact_reads r
-                               JOIN p0_roots pr ON pr.root_key=r.root_key
-                               WHERE pr.run_id=? AND pr.thread_id=? AND r.artifact_ref=?
-                               LIMIT 1""",
-                            (rid, closing_actor, rref),
-                        ).fetchone() or conn.execute(
                             """SELECT 1 FROM events
-                               WHERE run_id=? AND kind='gx.evidence.delivered' AND actor=?
+                               WHERE run_id=? AND kind='gx.evidence.delivered'
+                                 AND subject_kind='artifact' AND subject_id=?
+                                 AND actor=?
+                                 AND json_extract(payload_json, '$.recipient_id')=?
                                  AND json_extract(payload_json, '$.artifact_ref')=?
+                                 AND json_extract(payload_json, '$.observed_stage')='TOOL_OUTPUT_CONFIRMED'
                                LIMIT 1""",
-                            (rid, closing_actor, rref),
+                            (rid, rref, closing_actor, closing_actor, rref),
                         ).fetchone()
                         if delivered_to_lead is not None:
                             continue

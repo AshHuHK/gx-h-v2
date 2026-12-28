@@ -250,20 +250,129 @@ def _segments(raw, fmt):
 
 def persist_index(conn, run_id, ref, digest, name, fmt, length, provenance, index):
     sid = 'gxs_' + ids.sha256_of_obj([run_id, ref, digest, PARSER])[:32]
-    if conn.execute("SELECT 1 FROM sources WHERE source_id=?", (sid,)).fetchone():
+    existing = conn.execute("SELECT status FROM sources WHERE source_id=?", (sid,)).fetchone()
+    if existing and existing['status'] == 'PARSED':
         return sid
     coverage, segments, details = index
     if details:
         provenance = {**provenance, 'parsing': details}
-    conn.execute("""INSERT INTO sources(source_id,namespace,status,kind,title,version,blob_artifact_ref,
+    conn.execute("""INSERT OR IGNORE INTO sources(source_id,namespace,status,kind,title,version,blob_artifact_ref,
         blob_sha256,bytes,media_type,parser,parser_version,text_coverage,segments_count,origin,provenance_json,
         created_at) VALUES(?,?,'PARSED',?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (sid, run_id, fmt, name, digest, ref, digest, length, MEDIA[fmt], PARSER, '2', coverage,
          len(segments), 'JOB_OUTPUT' if provenance.get('job_id') else 'INGEST',
          ids.canonical_json(provenance), clock.now_iso()))
-    conn.executemany('INSERT INTO source_segments(source_id,segment_id,ordinal,kind,label,text,text_sha256,char_count) '
+    conn.executemany('INSERT OR IGNORE INTO source_segments(source_id,segment_id,ordinal,kind,label,text,text_sha256,char_count) '
                      'VALUES(?,?,?,?,?,?,?,?)', ((sid, *segment) for segment in segments))
+    conn.execute("UPDATE sources SET status='PARSED', segments_count=? WHERE source_id=? AND status!='PARSED'",
+                 (len(segments), sid))
     return sid
+
+
+def persist_index_chunked(conn, run_id, ref, digest, name, fmt, length, provenance, index, *, chunk_size=5000):
+    """Persist a pre-parsed source index outside any long SQLite write transaction.
+
+    Releases the SQLite write lock between bounded segment batches so indexing large fetched
+    documents never starves concurrent writers with `database is locked`.
+    """
+    if conn.in_transaction:
+        return persist_index(conn, run_id, ref, digest, name, fmt, length, provenance, index)
+    sid = 'gxs_' + ids.sha256_of_obj([run_id, ref, digest, PARSER])[:32]
+    existing = conn.execute("SELECT status FROM sources WHERE source_id=?", (sid,)).fetchone()
+    if existing and existing['status'] == 'PARSED':
+        return sid
+    coverage, segments, details = index
+    if details:
+        provenance = {**provenance, 'parsing': details}
+    origin = 'JOB_OUTPUT' if provenance.get('job_id') else 'INGEST'
+    prov_json = ids.canonical_json(provenance)
+    now = clock.now_iso()
+    if len(segments) <= chunk_size:
+        with store.transaction(conn, transaction_owner="SourceIndex", operation="persist_source", run_id=run_id):
+            return persist_index(conn, run_id, ref, digest, name, fmt, length, provenance, index)
+    with store.transaction(conn, transaction_owner="SourceIndex", operation="begin_source", run_id=run_id):
+        conn.execute("""INSERT OR IGNORE INTO sources(source_id,namespace,status,kind,title,version,blob_artifact_ref,
+            blob_sha256,bytes,media_type,parser,parser_version,text_coverage,segments_count,origin,provenance_json,
+            created_at) VALUES(?,?,'REGISTERED',?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (sid, run_id, fmt, name, digest, ref, digest, length, MEDIA[fmt], PARSER, '2', coverage,
+             len(segments), origin, prov_json, now))
+    for off in range(0, len(segments), chunk_size):
+        batch = segments[off:off + chunk_size]
+        with store.transaction(conn, transaction_owner="SourceIndex", operation="persist_segments", run_id=run_id):
+            conn.executemany(
+                'INSERT OR IGNORE INTO source_segments(source_id,segment_id,ordinal,kind,label,text,text_sha256,char_count) '
+                'VALUES(?,?,?,?,?,?,?,?)',
+                ((sid, *segment) for segment in batch),
+            )
+    with store.transaction(conn, transaction_owner="SourceIndex", operation="finalize_source", run_id=run_id):
+        conn.execute("UPDATE sources SET status='PARSED', segments_count=? WHERE source_id=?", (len(segments), sid))
+    return sid
+
+
+def prepare_source_index(conn, run_id, ref, *, scope='run', module=None, packet=None):
+    """Parse and persist an unindexed source OUTSIDE any SQLite write transaction.
+
+    Covers authorized same-run `fetched_material` (and registered run inputs) before entering
+    a callback receipt transaction so large HTML/XML/PDF parsing and segment inserts never
+    monopolize SQLite's writer lock.
+    """
+    if conn.in_transaction or not isinstance(ref, str) or not ref:
+        return None
+    material = conn.execute(
+        """SELECT a.*, coalesce(json_extract(a.provenance_json,'$.role'),'input') AS role,
+           coalesce(json_extract(a.provenance_json,'$.source_rel_path'), a.rel_path) AS input_path
+           FROM artifacts a JOIN events e ON e.run_id=a.run_id AND e.kind='v6.goal.started'
+           WHERE a.run_id=? AND a.artifact_ref=? AND a.published=1 AND a.origin='INGEST'
+           AND (
+               EXISTS (SELECT 1 FROM json_each(e.payload_json,'$.inputs') WHERE value=a.artifact_ref)
+               OR json_extract(a.provenance_json,'$.source_message_id') IS NOT NULL
+           ) LIMIT 1""",
+        (run_id, ref),
+    ).fetchone()
+    if material is None and scope == 'run' and not module:
+        from . import workspace_objects
+        if not workspace_objects.is_blind_seat(conn=conn, run_id=run_id, scope=scope, packet=packet):
+            material = conn.execute(
+                """SELECT a.*, 'fetched_material' AS role,
+                   coalesce(json_extract(a.provenance_json, '$.source_rel_path'), a.rel_path) AS input_path
+                   FROM artifacts a
+                   WHERE a.run_id=? AND a.artifact_ref=? AND a.origin='INGEST'
+                     AND a.kind='fetched_material' AND a.published=1
+                   LIMIT 1""",
+                (run_id, ref),
+            ).fetchone()
+    if material is None:
+        return None
+    path = Path(material['input_path'])
+    desc = read_descriptor(path.name, origin=material['origin'])
+    fmt = FORMATS.get(path.suffix.lower())
+    if desc['read_with'] != 'gx_read_source' or not fmt:
+        return None
+    digest = material['sha256']
+    sid = 'gxs_' + ids.sha256_of_obj([run_id, ref, digest, PARSER])[:32]
+    old_sid = 'gxs_' + ids.sha256_of_obj([run_id, ref, digest, LEGACY_PARSER])[:32]
+    existing = conn.execute(
+        "SELECT source_id, status FROM sources WHERE source_id IN (?,?) AND status='PARSED' LIMIT 1",
+        (sid, old_sid),
+    ).fetchone()
+    if existing is not None:
+        return existing['source_id']
+    raw = ArtifactService(conn).read_bytes(ref, expected_sha256=digest)
+    provenance = {'role': material['role']}
+    prov_meta = store.loads(material, 'provenance_json', {})
+    message_id = prov_meta.get('source_message_id')
+    if message_id:
+        provenance.update(source_message_id=message_id, source_kind='pi_material')
+    elif material['origin'] == 'INGEST' and material['kind'] == 'fetched_material':
+        fetch_info = prov_meta.get('fetch') if isinstance(prov_meta.get('fetch'), dict) else {}
+        provenance.update(
+            source_kind='recorded_fetch',
+            original_url=fetch_info.get('original_url'),
+            final_url=fetch_info.get('final_url'),
+            fetched_at_utc=fetch_info.get('fetched_at_utc'),
+        )
+    idx = document_index(raw, fmt)
+    return persist_index_chunked(conn, run_id, ref, digest, path.name, fmt, len(raw), provenance, idx)
 
 
 def publication_citation(conn, run_id, supplied, visible, *, for_read=False):
@@ -2085,7 +2194,7 @@ def _parsed_source(src, *, allow_retracted=False):
 
 
 def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False, can_read_artifact=None,
-            allow_retracted=False):
+            allow_retracted=False, allow_fetched=True):
     # Only original inputs admitted by the Goal owner participate. A supplied output,
     # report or arbitrary path cannot masquerade as a registered publication.
     material = conn.execute("""SELECT a.*,json_extract(f.value,'$.role') AS role,
@@ -2114,10 +2223,10 @@ def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False
             AND a.origin='JOB_OUTPUT' AND a.published=1 AND a.job_id=json_extract(e.payload_json,'$.job_id')
             AND a.sha256=json_extract(e.payload_json,'$.sha256') AND (? IS NULL OR e.event_id<=?)
             ORDER BY e.event_id LIMIT 1""", (run_id, ref, cursor, cursor)).fetchone()
-    if not material and (can_read_artifact is None or can_read_artifact(ref)):
+    if not material and allow_fetched:
         # Allow authorized same-run gx_fetch recorded downloads (origin='INGEST', kind='fetched_material')
-        # to be indexed and read with gx_read_source without duplicate re-downloading, preserving honest
-        # source_kind='recorded_fetch' and URL/SHA-256 provenance.
+        # — including binary PDFs parsed natively by v62_sources — without requiring UTF-8 inline previewability.
+        # Caller enforces scope/module/blind-seat isolation before passing allow_fetched=True.
         material = conn.execute("""SELECT a.*, 'fetched_material' AS role,
             coalesce(json_extract(a.provenance_json, '$.source_rel_path'), a.rel_path) AS input_path
             FROM artifacts a
@@ -2142,7 +2251,7 @@ def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False
     digest = material['sha256']
     sid = 'gxs_' + ids.sha256_of_obj([run_id, ref, digest, PARSER])[:32]
     old_sid = 'gxs_' + ids.sha256_of_obj([run_id, ref, digest, LEGACY_PARSER])[:32]
-    row = conn.execute('SELECT * FROM sources WHERE source_id IN (?,?) ORDER BY created_at LIMIT 1',
+    row = conn.execute("SELECT * FROM sources WHERE source_id IN (?,?) AND status='PARSED' ORDER BY created_at LIMIT 1",
                        (sid, old_sid)).fetchone()
     if material['origin'] == 'JOB_OUTPUT' and (not row or row['origin'] != 'JOB_OUTPUT'):
         raise ScopeDenied(
@@ -2170,7 +2279,7 @@ def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False
                 final_url=fetch_info.get('final_url'),
                 fetched_at_utc=fetch_info.get('fetched_at_utc'),
             )
-        sid = persist_index(conn, run_id, ref, digest, path.name, fmt, len(raw), provenance, document_index(raw, fmt))
+        sid = persist_index_chunked(conn, run_id, ref, digest, path.name, fmt, len(raw), provenance, document_index(raw, fmt))
         row = conn.execute('SELECT * FROM sources WHERE source_id=?', (sid,)).fetchone()
     if ((row['namespace'], row['blob_artifact_ref'], row['blob_sha256'], row['version']) != (run_id, ref, digest, digest)
             or not _parsed_source(row, allow_retracted=allow_retracted)):
@@ -2787,22 +2896,22 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
             sref = publication_citation(conn, run_id, payload['source_ref'], visible, for_read=tool == READ)
             if sref != payload['source_ref']:
                 payload = {**payload, 'source_ref':sref}
+        from . import workspace_objects
+        seat_blind = workspace_objects.is_blind_seat(conn=conn, run_id=run_id, scope=scope, packet=packet)
+        allow_fetched_here = bool(tool == READ and scope == 'run' and not module and not seat_blind)
         if sref not in visible:
-            # Allow Run Lead to read authorized same-run gx_fetch downloads (origin='INGEST',
+            # Allow non-blind Run Lead to read authorized same-run gx_fetch downloads (origin='INGEST',
             # kind='fetched_material') acquired during this active turn without waiting for a
             # task refresh or re-downloading identical bytes via a literature Job.
             is_live_fetch = False
-            if tool == READ and scope == 'run' and not module:
+            if allow_fetched_here:
                 f_row = conn.execute(
                     "SELECT 1 FROM artifacts WHERE run_id=? AND artifact_ref=? "
                     "AND origin='INGEST' AND kind='fetched_material' AND published=1 LIMIT 1",
                     (run_id, sref),
                 ).fetchone()
                 if f_row is not None:
-                    from . import workspace_objects
-                    blind_set = workspace_objects._blind_refs(conn, run_id) if hasattr(workspace_objects, "_blind_refs") else set()
-                    if sref not in blind_set:
-                        is_live_fetch = True
+                    is_live_fetch = True
             if not is_live_fetch:
                 raise ScopeDenied(
                     'The original source is outside the frozen inputs of this assignment',
@@ -2826,7 +2935,8 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
         if not idem.fresh:
             raise OutcomeUnknown('The original scoped evidence operation is awaiting reconciliation')
         src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify=tool == READ and ('segment_id' in payload or 'segment_ids' in payload),
-                      can_read_artifact=can_read_artifact if tool == READ else None, allow_retracted=tool == READ)
+                      can_read_artifact=can_read_artifact if tool == READ else None, allow_retracted=tool == READ,
+                      allow_fetched=allow_fetched_here)
         if tool == READ:
             answer = _read(conn, src, payload, identity)
         elif tool == EXTRACT:
@@ -2914,8 +3024,14 @@ def read_for_subagent(
         'scope': scope,
         'context_ref': task['context_ref'],
     }
+    from . import workspace_objects
+    child_allow_fetched = bool(
+        scope == 'run'
+        and module is None
+        and not workspace_objects.is_blind_seat(conn=conn, run_id=run_id, scope=scope, packet=packet)
+    )
     src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify='segment_id' in payload or 'segment_ids' in payload,
-                  can_read_artifact=can_read_artifact, allow_retracted=True)
+                  can_read_artifact=can_read_artifact, allow_retracted=True, allow_fetched=child_allow_fetched)
     answer = _read(conn, src, payload, identity)
     store.append_event(
         conn,

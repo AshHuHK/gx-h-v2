@@ -3213,27 +3213,7 @@ class Roots:
                 # An unexpected approval, credential or user input request never grants authority.
                 raise ScopeDenied("P0 handles only official dynamic tool calls")
             try:
-                try:
-                    out = self._call(p, pool_id=pool_id, observation=observation)
-                except ScopeDenied as vnc_exc:
-                    # Coalesce transient native-child verification inline (outside any SQLite write txn
-                    # and only when no client callbacks are paused) so models do not absorb retry storms.
-                    any_paused = any(
-                        getattr(c, "callbacks_paused", False) and not getattr(c, "is_closed", False)
-                        for c in (*self.clients.values(), self.client) if c is not None
-                    )
-                    if (
-                        vnc_exc.details.get("reason") == "verifying_native_child"
-                        and vnc_exc.details.get("retryable") is True
-                        and not self.conn.in_transaction
-                        and not any_paused
-                        and bool(self._pending_child_reads)
-                        and (self.client is not None or bool(self.clients))
-                    ):
-                        self._verify_child_reads(allow_repause=False)
-                        out = self._call(p, pool_id=pool_id, observation=observation)
-                    else:
-                        raise
+                out = self._call(p, pool_id=pool_id, observation=observation)
             except SchemaInvalid as exc:
                 observation["details"] = exc.details
                 if p.get("tool") == "gx_submit_product" and not self.terminal_products:
@@ -3640,6 +3620,17 @@ class Roots:
             if handler is Roots._child_workspace_tool:
                 return handler(self, tid, turn, call_id, args, meter, parent, pool_id, policy["denied_args"], tool_name=tool)
             return handler(self, tid, turn, call_id, args, meter, parent, pool_id, policy["denied_args"])
+        if tool == "gx_read_source" and isinstance(args.get("source_ref"), str):
+            from . import v62_sources
+            parent_pkt = v6_native.brief(parent) if self.mode.decision_root(parent) else {}
+            v62_sources.prepare_source_index(
+                self.conn,
+                self.run_id,
+                args["source_ref"],
+                scope=str(parent_pkt.get("scope") or "run"),
+                module=v62_native.module_scope(parent_pkt) if parent_pkt else None,
+                packet=parent_pkt,
+            )
         with store.transaction(self.conn, transaction_owner="NativeRoot", operation="child_tool_callback", run_id=self.run_id):
             meter, parent = self._verify_native_child_parent(tid, turn, tool, pool_id=pool_id)
             if observation is not None:

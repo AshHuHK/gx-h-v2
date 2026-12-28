@@ -10,7 +10,6 @@ Governing principle:
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
 from ..artifacts import ArtifactService
@@ -186,46 +185,28 @@ def assess_node_selection(
         )
     )
 
-    # Strip explicitly negated prose clauses so phrases like "Exclude all macrocycles" or
-    # "without cyclic peptides" never get misclassified as requesting cyclic design.
-    q_positive = re.sub(
-        r"(?:\b(?:exclude|excluding|without|no|not|non[-\s]?|avoid|avoiding|omit|omitting)\b|排除|不含|不要|非|避免)"
-        r"[^.;,\n!?。；，！？]{0,48}",
-        " ",
-        q_fold,
-    )
-    node_wants_scaffold_around_motif = any(t in q_positive for t in _SCAFFOLD_AROUND_MOTIF_TERMS)
-    node_wants_linear_control = (
-        any(t in q_fold for t in _LINEAR_CONTROL_TERMS)
-        or ts_chemistry == "linear"
-        or ts_cyclization == "linear"
-    )
-    text_wants_cyclic = (not node_wants_linear_control) and any(t in q_positive for t in _CYCLIC_TERMS)
-    ts_wants_cyclic = (not node_wants_linear_control) and (
-        any(k in ts_chemistry for k in ("cyclic", "macrocycle", "head_to_tail", "disulfide", "lactam"))
+    # Structured contract predicates depend EXCLUSIVELY on explicit mutually-exclusive TargetSpec
+    # contract fields — never on free-text question prose or undeclared inferences from fixed target
+    # or forbidden_residues alone.
+    ts_is_linear = ts_chemistry == "linear" or ts_cyclization == "linear"
+    ts_wants_cyclic = (not ts_is_linear) and (
+        any(k in ts_chemistry for k in ("cyclic", "macrocycle", "head_to_tail", "disulfide", "lactam", "thioether"))
         or any(k in ts_cyclization for k in ("head_to_tail", "disulfide", "lactam", "cyclic", "macrocycle", "thioether"))
     )
-    node_wants_cyclic_binder = (text_wants_cyclic or ts_wants_cyclic) and (
-        any(t in q_positive for t in _BINDER_TERMS) or has_fixed_target or has_forbidden_sites or ts_wants_cyclic
-    )
-    structured_cyclic_conflict = bool(
-        ts_wants_cyclic
-        or (has_fixed_target and has_forbidden_sites and not node_wants_scaffold_around_motif and not node_wants_linear_control)
+
+    # Prose-only advisory predicates (NEVER manufacture or cancel a structured_contract hard-block).
+    prose_wants_scaffold = any(t in q_fold for t in _SCAFFOLD_AROUND_MOTIF_TERMS)
+    prose_wants_linear = ts_is_linear or any(t in q_fold for t in _LINEAR_CONTROL_TERMS)
+    prose_wants_cyclic = (not prose_wants_linear) and (not prose_wants_scaffold) and any(t in q_fold for t in _CYCLIC_TERMS)
+    prose_wants_cyclic_binder = prose_wants_cyclic and (
+        any(t in q_fold for t in _BINDER_TERMS) or has_fixed_target or has_forbidden_sites
     )
 
     entity_type = produces.get("entity_type")
 
-    # Explicit conflict check 1: motif-scaffolding protein generator vs cyclic peptide binder on fixed receptor
+    # Explicit conflict check 1: motif-scaffolding protein generator vs cyclic peptide binder contract
     if entity_type == "protein_scaffold_around_motif":
-        if node_wants_scaffold_around_motif:
-            return {
-                "verdict": "match",
-                "capability": capability,
-                "reason": "Node explicitly requests protein scaffold generation around a conditioning motif.",
-                "produces": produces,
-                "acts_on": acts_on,
-            }
-        if node_wants_cyclic_binder or structured_cyclic_conflict:
+        if ts_wants_cyclic:
             alts = _suggest_alternatives(
                 installed_cards,
                 desired_entity_type="cyclic_peptide_binder",
@@ -234,17 +215,41 @@ def assess_node_selection(
             )
             return {
                 "verdict": "conflict",
-                "conflict_basis": "structured_contract" if structured_cyclic_conflict else "prose_advisory",
+                "conflict_basis": "structured_contract",
                 "capability": capability,
                 "reason": (
                     f"{capability} produces a de novo protein scaffold around an embedded positive conditioning motif "
-                    f"(produces={entity_type}; does NOT keep a fixed receptor intact or treat forbidden catalytic residues "
-                    f"as steric-exclusion sites for a cyclic peptide binder)."
+                    f"(produces={entity_type}) and conflicts with the explicit cyclic TargetSpec contract."
                 ),
                 "produces": produces,
                 "acts_on": acts_on,
                 "node_intent": {
-                    "cyclic_peptide_binder_requested": bool(node_wants_cyclic_binder),
+                    "cyclic_peptide_binder_requested": True,
+                    "fixed_receptor_present": bool(has_fixed_target),
+                    "forbidden_sites_present": bool(has_forbidden_sites),
+                    "motif_scaffold_requested": False,
+                },
+                "suggested_alternatives": alts,
+            }
+        if prose_wants_cyclic_binder:
+            alts = _suggest_alternatives(
+                installed_cards,
+                desired_entity_type="cyclic_peptide_binder",
+                exclude_cap=capability,
+                authorized_caps=authorized_caps,
+            )
+            return {
+                "verdict": "conflict",
+                "conflict_basis": "prose_advisory",
+                "capability": capability,
+                "reason": (
+                    f"{capability} produces a de novo protein scaffold around an embedded positive conditioning motif "
+                    f"(produces={entity_type}); prose mentions cyclic peptide binder design (advisory only)."
+                ),
+                "produces": produces,
+                "acts_on": acts_on,
+                "node_intent": {
+                    "cyclic_peptide_binder_requested": True,
                     "fixed_receptor_present": bool(has_fixed_target),
                     "forbidden_sites_present": bool(has_forbidden_sites),
                     "motif_scaffold_requested": False,
@@ -260,24 +265,43 @@ def assess_node_selection(
         }
 
     # Explicit conflict check 2: linear-only de novo binder generator declaring strict_cyclic_conflict
-    if produces.get("strict_cyclic_conflict") is True and not node_wants_linear_control and (ts_wants_cyclic or (text_wants_cyclic and not node_wants_scaffold_around_motif)):
-        alts = _suggest_alternatives(
-            installed_cards,
-            desired_entity_type="cyclic_peptide_binder",
-            exclude_cap=capability,
-            authorized_caps=authorized_caps,
-        )
-        return {
-            "verdict": "conflict",
-            "conflict_basis": "structured_contract" if ts_wants_cyclic else "prose_advisory",
-            "capability": capability,
-            "reason": (
-                f"{capability} explicitly produces {entity_type} and does not generate cyclic peptide binders."
-            ),
-            "produces": produces,
-            "acts_on": acts_on,
-            "suggested_alternatives": alts,
-        }
+    if produces.get("strict_cyclic_conflict") is True:
+        if ts_wants_cyclic:
+            alts = _suggest_alternatives(
+                installed_cards,
+                desired_entity_type="cyclic_peptide_binder",
+                exclude_cap=capability,
+                authorized_caps=authorized_caps,
+            )
+            return {
+                "verdict": "conflict",
+                "conflict_basis": "structured_contract",
+                "capability": capability,
+                "reason": (
+                    f"{capability} explicitly produces {entity_type} and conflicts with the explicit cyclic TargetSpec contract."
+                ),
+                "produces": produces,
+                "acts_on": acts_on,
+                "suggested_alternatives": alts,
+            }
+        if prose_wants_cyclic:
+            alts = _suggest_alternatives(
+                installed_cards,
+                desired_entity_type="cyclic_peptide_binder",
+                exclude_cap=capability,
+                authorized_caps=authorized_caps,
+            )
+            return {
+                "verdict": "conflict",
+                "conflict_basis": "prose_advisory",
+                "capability": capability,
+                "reason": (
+                    f"{capability} explicitly produces {entity_type}; prose mentions cyclic design (advisory only)."
+                ),
+                "produces": produces,
+                "acts_on": acts_on,
+                "suggested_alternatives": alts,
+            }
 
     return {
         "verdict": "match",

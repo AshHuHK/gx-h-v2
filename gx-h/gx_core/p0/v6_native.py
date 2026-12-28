@@ -3317,6 +3317,18 @@ def _call(roots, p, original=None):
             elif tool == v62_native.OPEN or not v62_native.module_scope(brief(row)):
                 adoptions = recipe_instances.pending_adoptions(roots.conn,roots.run_id,version,tool,args)
 
+        if tool in v62_native.SOURCE_TOOLS and isinstance(args.get("source_ref"), str):
+            from . import v62_sources
+            src_pkt = brief(row)
+            v62_sources.prepare_source_index(
+                roots.conn,
+                roots.run_id,
+                args["source_ref"],
+                scope=str(src_pkt.get("scope") or "run"),
+                module=v62_native.module_scope(src_pkt),
+                packet=src_pkt,
+            )
+
         with store.transaction(roots.conn, transaction_owner="ScientificLead", operation="native_receipt", run_id=roots.run_id):
             # A second connection may have landed the same official call during preparation.
             existing = roots.conn.execute("SELECT * FROM p0_root_calls WHERE thread_id=? AND call_id=?",

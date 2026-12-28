@@ -345,30 +345,129 @@ def main() -> None:
     elif isinstance(spec_doc.get("epitope_1based_indices"), list):
         epitope_list = sorted(set(int(v) for v in spec_doc["epitope_1based_indices"] if isinstance(v, int) and v >= 1))
     elif isinstance(spec_doc.get("hotspot_residues"), list):
-        # Standard gx.target_spec/2 residue_ref list: map author residue numbers on target chain to 1-based sequence indices
+        # Standard gx.target_spec/2 residue_ref list: honor scheme, insertion_code, numbering_offsets,
+        # and expected_residue strictly (never silently substituting missing codes or mismatched schemes).
         st_map = gemmi.read_structure(str(src_struct))
         target_chains_from_ent = [
             str(e.get("chain")) for e in (spec_doc.get("entities") or ())
             if isinstance(e, dict) and str(e.get("role", "")).lower() in ("target", "receptor") and e.get("chain")
         ]
         primary_ag = target_chains_from_ent[0] if target_chains_from_ent else None
-        idx_map: dict[tuple[str, int, str], int] = {}
+        author_map: dict[tuple[str, int, str], tuple[int, str, str]] = {}
+        label_map: dict[tuple[str, int, str], tuple[int, str, str]] = {}
         for ch in st_map[0]:
             pos = 0
             for res in ch:
                 if res.het_flag == "A" and res.name in AA3_TO_1:
                     pos += 1
-                    idx_map[(ch.name, int(res.seqid.num), (res.seqid.icode or "").strip())] = pos
+                    aa3 = res.name
+                    aa1 = AA3_TO_1[aa3]
+                    author_map[(ch.name, int(res.seqid.num), (res.seqid.icode or "").strip())] = (pos, aa3, aa1)
+                    if res.label_seq is not None:
+                        label_map[(ch.name, int(res.label_seq), "")] = (pos, aa3, aa1)
+
+        offsets_raw = spec_doc.get("numbering_offsets") or []
+
+        def _apply_crosswalk(chain: str, from_scheme: str, num: int, to_scheme: str) -> int | None:
+            for entry in offsets_raw:
+                if not isinstance(entry, dict) or str(entry.get("chain") or "") != chain:
+                    continue
+                fs = str(entry.get("from_scheme") or "")
+                ts = str(entry.get("to_scheme") or "")
+                if fs == from_scheme and ts == to_scheme:
+                    vo = entry.get("valid_over")
+                    if isinstance(vo, list) and vo:
+                        if not any(isinstance(r, dict) and int(r["start"]) <= num <= int(r["end"]) for r in vo):
+                            continue
+                    if isinstance(entry.get("explicit_map"), list):
+                        for pair in entry["explicit_map"]:
+                            if isinstance(pair, dict) and int(pair["from"]) == num:
+                                return int(pair["to"])
+                    elif entry.get("offset") is not None:
+                        return num + int(entry["offset"])
+                elif fs == to_scheme and ts == from_scheme:
+                    if isinstance(entry.get("explicit_map"), list):
+                        for pair in entry["explicit_map"]:
+                            if isinstance(pair, dict) and int(pair["to"]) == num:
+                                return int(pair["from"])
+                    elif entry.get("offset") is not None:
+                        cand = num - int(entry["offset"])
+                        vo = entry.get("valid_over")
+                        if isinstance(vo, list) and vo:
+                            if not any(isinstance(r, dict) and int(r["start"]) <= cand <= int(r["end"]) for r in vo):
+                                continue
+                        return cand
+            return None
+
         mapped: list[int] = []
         for hr in spec_doc["hotspot_residues"]:
-            if isinstance(hr, dict) and hr.get("chain") and hr.get("number") is not None:
-                ch_name = str(hr["chain"])
-                if primary_ag and ch_name != primary_ag:
-                    continue
-                ic = str(hr.get("insertion_code") or "").strip()
-                hit = idx_map.get((ch_name, int(hr["number"]), ic)) or idx_map.get((ch_name, int(hr["number"]), ""))
-                if hit is not None:
-                    mapped.append(hit)
+            if not isinstance(hr, dict) or not hr.get("chain") or hr.get("number") is None:
+                raise SystemExit(f"Invalid hotspot_residues entry in TargetSpec: {hr!r}")
+            ch_name = str(hr["chain"])
+            if primary_ag and ch_name != primary_ag:
+                continue
+            num = int(hr["number"])
+            ic = str(hr.get("insertion_code") or "").strip()
+            raw_scheme = hr.get("scheme")
+            if not raw_scheme:
+                if any(
+                    res.het_flag == "A" and res.name in AA3_TO_1 and res.label_seq is not None and int(res.seqid.num) != int(res.label_seq)
+                    for ch in st_map[0] if ch.name == ch_name for res in ch
+                ):
+                    raise SystemExit(
+                        f"Hotspot residue {ch_name}:{num}{ic} omits 'scheme' although author and label numbering disagree on chain {ch_name}"
+                    )
+                scheme = "author"
+            else:
+                scheme = str(raw_scheme).strip().lower()
+            hit = None
+            if scheme == "author":
+                hit = author_map.get((ch_name, num, ic))
+            elif scheme == "label":
+                if ic:
+                    raise SystemExit(f"Label-scheme hotspot cannot carry insertion_code={ic!r} ({ch_name}:{num}{ic})")
+                x_auth = _apply_crosswalk(ch_name, "label", num, "author")
+                hit_x = author_map.get((ch_name, x_auth, "")) if x_auth is not None else None
+                hit_l = label_map.get((ch_name, num, "")) if label_map else None
+                if hit_x is not None and hit_l is not None and hit_x[0] != hit_l[0]:
+                    raise SystemExit(
+                        f"Conflicting label numbering for {ch_name}:{num}: crosswalk gives pos {hit_x[0]} vs coordinate label_seq pos {hit_l[0]}"
+                    )
+                if hit_x is not None:
+                    hit = hit_x
+                elif hit_l is not None:
+                    hit = hit_l
+                else:
+                    raise SystemExit(
+                        f"Cannot resolve scheme='label' hotspot {ch_name}:{num} without coordinate label_seq or numbering_offsets"
+                    )
+            elif scheme in ("uniprot", "imgt"):
+                x_auth = _apply_crosswalk(ch_name, scheme, num, "author")
+                if x_auth is not None:
+                    hit = author_map.get((ch_name, x_auth, ic))
+                else:
+                    x_lbl = _apply_crosswalk(ch_name, scheme, num, "label")
+                    if x_lbl is not None and not ic:
+                        hit = label_map.get((ch_name, x_lbl, ""))
+                    else:
+                        raise SystemExit(
+                            f"Cannot resolve scheme={scheme!r} hotspot {ch_name}:{num}{ic} without a matching numbering_offsets crosswalk"
+                        )
+            else:
+                raise SystemExit(f"Unsupported hotspot numbering scheme {scheme!r}")
+            if hit is None:
+                raise SystemExit(
+                    f"Hotspot residue {ch_name}:{num}{ic} (scheme={scheme}) not found in structure {src_struct.name}"
+                )
+            pos, aa3, aa1 = hit
+            exp = hr.get("expected_residue")
+            if isinstance(exp, str) and exp.strip():
+                exp_u = exp.strip().upper()
+                if exp_u not in (aa1, aa3):
+                    raise SystemExit(
+                        f"Hotspot expected_residue mismatch at {ch_name}:{num}{ic} (scheme={scheme}): expected {exp_u}, observed {aa3} ({aa1})"
+                    )
+            mapped.append(pos)
         epitope_list = sorted(set(mapped))
 
     with tempfile.TemporaryDirectory(prefix="gx_iggm_") as td:

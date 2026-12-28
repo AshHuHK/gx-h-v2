@@ -68,47 +68,55 @@ class TestPhase24Batch4ContractsAndDeBureaucracy(unittest.TestCase):
         )
         self.assertEqual(version_routing.extract_chain_sequences_from_mmcif(cif), {"A": "AAG"})
 
-    def test_02_method_selection_guard_ignores_negated_prose_and_blocks_only_structured_contract(self):
+    def test_02_method_selection_guard_never_flips_hard_block_on_prose_wording(self):
         cards = catalog_index.installed_methods()
         by_cap = {c["capability_version"]: c for c in cards}
 
-        # Negated macrocycle clause must return match (no keyword false positive)
-        res_neg = method_selection_guard.assess_node_selection(
-            capability="apnovo-motif-scaffold@4",
-            card_meta=by_cap["apnovo-motif-scaffold@4"],
-            question="Sample globular protein binders. Exclude all macrocycles.",
-            installed_cards=cards,
-        )
-        self.assertEqual(res_neg["verdict"], "match", res_neg)
-
-        # Prose-only conflict must be non-blocking advisory in enforce_decision_nodes
-        res_prose = method_selection_guard.assess_node_selection(
-            capability="apnovo-motif-scaffold@4",
-            card_meta=by_cap["apnovo-motif-scaffold@4"],
-            question="Design a de novo cyclic peptide binder",
-            installed_cards=cards,
-        )
-        self.assertEqual(res_prose["verdict"], "conflict")
-        self.assertEqual(res_prose["conflict_basis"], "prose_advisory")
-
-        decision_prose = {
-            "ops": [{"op": "add_node", "node": "n1", "branch": "b1", "capability": "apnovo-motif-scaffold@4",
-                     "question": "Design a de novo cyclic peptide binder", "inputs": []}]
+        # With identical non-cyclic structured inputs (even fixed target + forbidden_residues),
+        # varying question prose MUST NEVER trigger a structured_contract hard-block!
+        non_cyclic_ts = {
+            "entities": [{"chain": "A", "role": "target"}],
+            "forbidden_residues": [{"chain": "A", "number": 42, "scheme": "author"}],
         }
-        assessments = method_selection_guard.enforce_decision_nodes(None, "run_x", decision_prose)
-        self.assertEqual(len(assessments), 1)
-        self.assertEqual(assessments[0]["conflict_basis"], "prose_advisory")
+        for q in (
+            "Minimize clashes during motif scaffolding",
+            "Avoid clashes during motif scaffolding",
+            "Sample globular protein binders. Exclude all macrocycles.",
+            "Design a de novo cyclic peptide binder",
+        ):
+            res = method_selection_guard.assess_node_selection(
+                capability="apnovo-motif-scaffold@4",
+                card_meta=by_cap["apnovo-motif-scaffold@4"],
+                question=q,
+                target_spec_doc=non_cyclic_ts,
+                installed_cards=cards,
+            )
+            self.assertNotEqual(res.get("conflict_basis"), "structured_contract", (q, res))
+            decision = {
+                "ops": [{"op": "add_node", "node": "n1", "branch": "b1", "capability": "apnovo-motif-scaffold@4",
+                         "question": q, "inputs": []}]
+            }
+            # enforce_decision_nodes must NEVER hard-block on prose alone
+            assessments = method_selection_guard.enforce_decision_nodes(None, "run_x", decision)
+            self.assertEqual(len(assessments), 1)
 
-        # Structured TargetSpec cyclic contract STILL reports structured_contract conflict
-        res_struct = method_selection_guard.assess_node_selection(
-            capability="apnovo-motif-scaffold@4",
-            card_meta=by_cap["apnovo-motif-scaffold@4"],
-            question="Design a binder",
-            target_spec_doc={"design_constraints": {"chemistry": "head_to_tail_amide"}},
-            installed_cards=cards,
-        )
-        self.assertEqual(res_struct["verdict"], "conflict")
-        self.assertEqual(res_struct["conflict_basis"], "structured_contract")
+        # Conversely, an explicit cyclic TargetSpec contract MUST consistently produce structured_contract
+        # regardless of whether question prose mentions motif scaffolding or binder design!
+        cyclic_ts = {"design_constraints": {"chemistry": "head_to_tail_amide"}}
+        for q in (
+            "Design a binder",
+            "Generate a protein scaffold around a conditioning motif",
+            "Avoid clashes during motif scaffolding",
+        ):
+            res_struct = method_selection_guard.assess_node_selection(
+                capability="apnovo-motif-scaffold@4",
+                card_meta=by_cap["apnovo-motif-scaffold@4"],
+                question=q,
+                target_spec_doc=cyclic_ts,
+                installed_cards=cards,
+            )
+            self.assertEqual(res_struct["verdict"], "conflict", (q, res_struct))
+            self.assertEqual(res_struct["conflict_basis"], "structured_contract", (q, res_struct))
 
     def test_03_formal_reading_summary_declares_free_text_audit_scope_not_evaluated(self):
         res = v623_endpoint_use.formal_reading_summary([], zh=False)
@@ -289,16 +297,69 @@ class TestPhase24Batch4ContractsAndDeBureaucracy(unittest.TestCase):
                     provenance={},
                 )
 
-            # Same-run authorized fetched_material XML can be indexed/read directly via gx_read_source
-            src_row = v62_sources._source(study.conn, study.run_id, art.artifact_ref, can_read_artifact=lambda _: True)
+            # Pre-indexing outside any SQLite write transaction succeeds cleanly (including chunked persistence)
+            self.assertFalse(study.conn.in_transaction)
+            sid_pre = v62_sources.prepare_source_index(study.conn, study.run_id, art.artifact_ref, scope="run")
+            self.assertIsNotNone(sid_pre)
+            self.assertFalse(study.conn.in_transaction)
+
+            # Same-run authorized fetched_material XML can be read via gx_read_source even when
+            # can_read_artifact returns False (as with binary PDFs where gx_read_artifact has no inline text).
+            src_row = v62_sources._source(
+                study.conn, study.run_id, art.artifact_ref,
+                can_read_artifact=lambda _: False, allow_fetched=True,
+            )
             self.assertEqual(src_row["blob_artifact_ref"], art.artifact_ref)
             self.assertEqual(src_row["status"], "PARSED")
             prov = json.loads(src_row["provenance_json"])
             self.assertEqual(prov.get("source_kind"), "recorded_fetch")
 
+            # Authorized fetched PDF also resolves even when can_read_artifact returns False
+            minimal_pdf = (
+                b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+                b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
+                b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>endobj\n"
+                b"4 0 obj<</Length 44>>stream\nBT /F1 12 Tf 10 100 Td (D1.3 hotspot) Tj ET\nendstream\nendobj\n"
+                b"5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>endobj\n"
+                b"xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000056 00000 n \n"
+                b"0000000111 00000 n \n0000000237 00000 n \n0000000331 00000 n \n"
+                b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n400\n%%EOF\n"
+            )
+            with store.transaction(study.conn):
+                pdf_art = svc.publish_bytes(
+                    namespace=f"{study.run_id}/workspace/test",
+                    rel_path="England1997.pdf",
+                    kind="fetched_material",
+                    media_type="application/pdf",
+                    data=minimal_pdf,
+                    run_id=study.run_id,
+                    actor=study.lead.thread,
+                    origin="INGEST",
+                    provenance={"source_rel_path": "work/raw/England1997.pdf", "fetch": {"final_url": "https://example.org/England1997.pdf"}},
+                )
+            pdf_sid = v62_sources.prepare_source_index(study.conn, study.run_id, pdf_art.artifact_ref, scope="run")
+            self.assertIsNotNone(pdf_sid)
+            pdf_row = v62_sources._source(
+                study.conn, study.run_id, pdf_art.artifact_ref,
+                can_read_artifact=lambda _: False, allow_fetched=True,
+            )
+            self.assertEqual(pdf_row["status"], "PARSED")
+            self.assertEqual(pdf_row["kind"], "pdf")
+
+            # Blind seat MUST NOT pre-index or read fetched_material via allow_fetched=False
+            self.assertIsNone(
+                v62_sources.prepare_source_index(
+                    study.conn, study.run_id, art.artifact_ref,
+                    scope="run", packet={"module_id": "evidence_audit"},
+                )
+            )
+            with self.assertRaises(ScopeDenied) as ctx_blind:
+                v62_sources._source(study.conn, study.run_id, art.artifact_ref, allow_fetched=False)
+            self.assertEqual(ctx_blind.exception.details.get("reason"), "source_not_registered")
+
             # Ordinary HOST_PUT workspace file MUST STILL be refused by gx_read_source (fail-closed!)
             with self.assertRaises(ScopeDenied) as ctx:
-                v62_sources._source(study.conn, study.run_id, host_put.artifact_ref, can_read_artifact=lambda _: True)
+                v62_sources._source(study.conn, study.run_id, host_put.artifact_ref, can_read_artifact=lambda _: True, allow_fetched=True)
             self.assertEqual(ctx.exception.details.get("reason"), "source_not_registered")
 
     def test_07_late_evidence_exempts_delivered_child_workspace_step_but_keeps_unread_blocking(self):
@@ -362,12 +423,42 @@ class TestPhase24Batch4ContractsAndDeBureaucracy(unittest.TestCase):
                     subject_id="node_child_1",
                     payload={"status": "SUCCEEDED", "result_ref": res_art.artifact_ref},
                 )
-            # Before Lead reads child's result -> MUST block as late_evidence!
+            # 1) Initial: before permission or delivery -> MUST block as late_evidence!
             self.assertEqual(
                 v62_rounds.late_evidence(study.conn, study.run_id, cur, closing_actor=study.lead.thread, visible_refs=[]),
                 ev,
             )
-            # After Lead has an explicit delivery/read receipt for child's result -> exempted cleanly!
+            # 2) Grant read permission via _allow_refs ONLY (no actual delivery to Lead) -> MUST STILL BLOCK!
+            lead_root_key, = study.conn.execute(
+                "SELECT root_key FROM p0_roots WHERE run_id=? AND thread_id=?",
+                (study.run_id, study.lead.thread),
+            ).fetchone()
+            with store.transaction(study.conn):
+                study.roots._allow_refs(lead_root_key, [res_art.artifact_ref])
+            self.assertEqual(
+                v62_rounds.late_evidence(study.conn, study.run_id, cur, closing_actor=study.lead.thread, visible_refs=[]),
+                ev,
+            )
+            # 3) Child's own gx.evidence.delivered (recipient != Lead) -> MUST STILL BLOCK!
+            with store.transaction(study.conn):
+                store.append_event(
+                    study.conn,
+                    run_id=study.run_id,
+                    kind="gx.evidence.delivered",
+                    actor=child_thread,
+                    subject_kind="artifact",
+                    subject_id=res_art.artifact_ref,
+                    payload={
+                        "artifact_ref": res_art.artifact_ref,
+                        "recipient_id": child_thread,
+                        "observed_stage": "TOOL_OUTPUT_CONFIRMED",
+                    },
+                )
+            self.assertEqual(
+                v62_rounds.late_evidence(study.conn, study.run_id, cur, closing_actor=study.lead.thread, visible_refs=[]),
+                ev,
+            )
+            # 4) After Lead has an explicit confirmed delivery receipt -> exempted cleanly!
             with store.transaction(study.conn):
                 store.append_event(
                     study.conn,
@@ -376,7 +467,11 @@ class TestPhase24Batch4ContractsAndDeBureaucracy(unittest.TestCase):
                     actor=study.lead.thread,
                     subject_kind="artifact",
                     subject_id=res_art.artifact_ref,
-                    payload={"artifact_ref": res_art.artifact_ref},
+                    payload={
+                        "artifact_ref": res_art.artifact_ref,
+                        "recipient_id": study.lead.thread,
+                        "observed_stage": "TOOL_OUTPUT_CONFIRMED",
+                    },
                 )
             self.assertIsNone(
                 v62_rounds.late_evidence(study.conn, study.run_id, cur, closing_actor=study.lead.thread, visible_refs=[])
@@ -514,7 +609,7 @@ class TestPhase24Batch4ContractsAndDeBureaucracy(unittest.TestCase):
         self.assertEqual(reply.get("admissible_levels"), ["open", "insufficient"])
         self.assertEqual(reply.get("source_facts"), [{"artifact_ref": "gxa_1", "source_class": "input"}])
 
-    def test_10_roots_callback_coalesces_transient_verifying_native_child_inline(self):
+    def test_10_roots_callback_never_triggers_reentrant_verify_child_reads(self):
         from types import SimpleNamespace
         from gx_core.p0 import roots
 
@@ -522,7 +617,7 @@ class TestPhase24Batch4ContractsAndDeBureaucracy(unittest.TestCase):
             in_transaction = False
 
         class _FakeRoots:
-            run_id = "r_test_coalesce"
+            run_id = "r_test_no_reentrant"
             conn = _FakeConn()
             clients = {}
             client = object()
@@ -531,54 +626,125 @@ class TestPhase24Batch4ContractsAndDeBureaucracy(unittest.TestCase):
             delivery = SimpleNamespace(attribution=SimpleNamespace(outcome=lambda *a, **k: None))
             _pending_child_reads = {"child_1": True}
             verify_calls = 0
-            call_count = 0
 
             def _from_pool(self, pool_id, params):
                 return params
 
             def _verify_child_reads(self, *, allow_repause=False):
                 self.verify_calls += 1
-                assert allow_repause is False
-                self._pending_child_reads.clear()
+                raise AssertionError("Nested _verify_child_reads inside App Server callback is forbidden!")
 
             def _call(self, p, *, pool_id=None, observation=None):
-                self.call_count += 1
-                if self.call_count == 1:
-                    raise ScopeDenied(
-                        "GX is verifying the native child and its active turn. Retry tool.",
-                        details={"reason": "verifying_native_child", "retryable": True},
-                    )
-                return {"ok": True, "coalesced": True}
+                raise ScopeDenied(
+                    "GX is verifying the native child and its active turn. Retry tool.",
+                    details={"reason": "verifying_native_child", "retryable": True},
+                )
 
             def _project_refusal(self, tool, exc, status, observation):
-                return "DENIED", {"error": str(exc), "reason": exc.details.get("reason")}
+                return "DENIED", {"error": str(exc), "reason": exc.details.get("reason"), "retryable": True}
 
         fake = _FakeRoots()
         received = SimpleNamespace(message={"method": "item/tool/call", "params": {"tool": "gx_query_catalog", "threadId": "t1", "turnId": "u1"}})
         resp = roots.Roots._callback(fake, received)
-        self.assertEqual(fake.verify_calls, 1)
-        self.assertEqual(fake.call_count, 2)
-        self.assertTrue(resp["success"])
-        self.assertIn('"coalesced":true', resp["contentItems"][0]["text"])
+        self.assertEqual(fake.verify_calls, 0)
+        self.assertFalse(resp["success"])
+        self.assertIn("verifying_native_child", resp["contentItems"][0]["text"])
 
-        # Non-verifying_native_child (e.g. originating_task_ended) MUST NOT be coalesced!
-        class _FakeEndedRoots(_FakeRoots):
-            _pending_child_reads = {"child_1": True}
-            verify_calls = 0
-            call_count = 0
+    def test_11_target_spec_v2_hotspot_numbering_and_expected_residue_contract(self):
+        """1.1.0 opendde2/iggm consumers honor scheme, numbering_offsets, insertion_code, and expected_residue."""
+        import subprocess
 
-            def _call(self, p, *, pool_id=None, observation=None):
-                self.call_count += 1
-                raise ScopeDenied(
-                    "Parent task already ended",
-                    details={"reason": "originating_task_ended", "retryable": False},
-                )
+        ab_py = Path("/inspire/ssd/project/sais-lifescience/public/linzq_hzh/gx/envs/gx-abflow/bin/python")
+        if not ab_py.is_file():
+            self.skipTest("Local gx-abflow env with gemmi not present")
+        odde_script = GX_H_ROOT / "plugins/installed/org.gx.model-opendde2/1.1.0/job-scripts/opendde2_run.py"
+        probe_code = f"""
+import importlib.util, tempfile, gemmi
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("odde", {str(odde_script)!r})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
 
-        fake_ended = _FakeEndedRoots()
-        resp_ended = roots.Roots._callback(fake_ended, received)
-        self.assertEqual(fake_ended.verify_calls, 0)
-        self.assertEqual(fake_ended.call_count, 1)
-        self.assertFalse(resp_ended["success"])
+st = gemmi.Structure()
+st.name = "numtest"
+m = gemmi.Model("1")
+ch = gemmi.Chain("A")
+for anum, ic, lseq, rname, x in (
+    (10, " ", 1, "ALA", 0.0),
+    (11, " ", 2, "TYR", 3.8),
+    (11, "A", 3, "GLY", 7.6),
+):
+    r = gemmi.Residue()
+    r.name = rname
+    r.seqid = gemmi.SeqId(anum, ic)
+    r.label_seq = lseq
+    r.het_flag = "A"
+    r.subchain = "A"
+    a = gemmi.Atom()
+    a.name = "CA"
+    a.element = gemmi.Element("C")
+    a.pos = gemmi.Position(x, 0.0, 0.0)
+    r.add_atom(a)
+    ch.add_residue(r)
+m.add_chain(ch)
+st.add_model(m)
+st.setup_entities()
+st.assign_label_seq_id()
+with tempfile.TemporaryDirectory() as td:
+    p = Path(td) / "t.cif"
+    st.make_mmcif_document().write_file(str(p))
+    # 1) Label position 2 with explicit numbering_offset (author = label + 9) maps to polymer index 2 (TYR), NOT 1!
+    ts_ok = {{
+        "entities": [{{"chain": "A", "role": "target"}}],
+        "numbering_offsets": [{{"chain": "A", "from_scheme": "label", "to_scheme": "author", "offset": 9}}],
+        "hotspot_residues": [{{"chain": "A", "number": 2, "scheme": "label", "expected_residue": "TYR"}}],
+    }}
+    assert mod._parse_epitope_indices("", ts_ok, p) == [2], mod._parse_epitope_indices("", ts_ok, p)
+
+    # 1b) Explicit insertion_code 11A maps to polymer index 3 (GLY), whereas 11 without insertion_code maps to 2 (TYR)
+    ts_ic_ok = {{
+        "entities": [{{"chain": "A", "role": "target"}}],
+        "hotspot_residues": [{{"chain": "A", "number": 11, "insertion_code": "A", "scheme": "author", "expected_residue": "GLY"}}],
+    }}
+    assert mod._parse_epitope_indices("", ts_ic_ok, p) == [3], mod._parse_epitope_indices("", ts_ic_ok, p)
+
+    # 2) Missing insertion_code MUST refuse loudly (never silently substitute 10 for 10A)
+    ts_bad_ic = {{
+        "entities": [{{"chain": "A", "role": "target"}}],
+        "hotspot_residues": [{{"chain": "A", "number": 10, "insertion_code": "A", "scheme": "author"}}],
+    }}
+    try:
+        mod._parse_epitope_indices("", ts_bad_ic, p)
+        raise AssertionError("Expected SystemExit on missing insertion_code")
+    except SystemExit:
+        pass
+
+    # 3) Mismatched expected_residue MUST refuse loudly
+    ts_bad_aa = {{
+        "entities": [{{"chain": "A", "role": "target"}}],
+        "hotspot_residues": [{{"chain": "A", "number": 11, "scheme": "author", "expected_residue": "TRP"}}],
+    }}
+    try:
+        mod._parse_epitope_indices("", ts_bad_aa, p)
+        raise AssertionError("Expected SystemExit on expected_residue mismatch")
+    except SystemExit:
+        pass
+
+    # 4) Omitted scheme when author != label MUST refuse loudly
+    ts_no_scheme = {{
+        "entities": [{{"chain": "A", "role": "target"}}],
+        "hotspot_residues": [{{"chain": "A", "number": 10}}],
+    }}
+    try:
+        mod._parse_epitope_indices("", ts_no_scheme, p)
+        raise AssertionError("Expected SystemExit when scheme omitted while author != label")
+    except SystemExit:
+        pass
+print("HOTSPOT_CONTRACT_OK")
+"""
+        res = subprocess.run([str(ab_py), "-I", "-B", "-c", probe_code], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("HOTSPOT_CONTRACT_OK", res.stdout)
 
 
 if __name__ == "__main__":

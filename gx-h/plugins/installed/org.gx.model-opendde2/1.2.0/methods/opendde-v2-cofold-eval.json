@@ -279,7 +279,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.model-opendde2/1.2.0/job-scripts/opendde2_run.py",
-      "sha256": "ac848e2448fa2a61ba5e1cff7977b638579d7ad11f64deb3cae40894cf28f26b"
+      "sha256": "6441d4a7a3f4650ca34e561a601977bf60c63e4240a3f2372836962f0d97af3b"
     },
     "version": "3",
     "weights": [

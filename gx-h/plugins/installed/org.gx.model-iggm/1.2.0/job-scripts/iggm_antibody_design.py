@@ -197,7 +197,7 @@ def main() -> None:
         raise SystemExit(str(exc)) from exc
     target_id = resolved_spec["target_id"]
     struct_seqs = resolved_spec["chain_sequences"]
-    epitope_list = resolved_spec["epitope_1based_indices"]
+    epitope_list = resolved_spec.get("epitope_1based_indices_in_declared_sequence") or resolved_spec["epitope_1based_indices"]
 
     with tempfile.TemporaryDirectory(prefix="gx_iggm_") as td:
         work = Path(td)
@@ -217,9 +217,10 @@ def main() -> None:
         if "H" not in fasta_map:
             raise SystemExit("iggm-antibody-design requires a heavy chain (>H in antibody_fasta or chain H in structure)")
 
-        # Resolve antigen chain ID, sequence, and epitope numbering TOGETHER (never pick VL as antigen!).
+        # Resolve antigen chain ID, sequence, and epitope numbering TOGETHER via shared resolve_target_spec_v2!
         ent_targets = resolved_spec["target_chains"]
         ent_binders = set(resolved_spec.get("binder_chains") or ())
+        resolved_target_seqs = resolved_spec.get("resolved_target_sequences") or {}
         rec_chains_spec = ent_targets or ((spec_doc.get("chain_roles") or {}).get("receptor_chains") if isinstance(spec_doc, dict) else None)
         if isinstance(rec_chains_spec, list) and rec_chains_spec and str(rec_chains_spec[0]) in struct_seqs:
             ag_pdb_chain = str(rec_chains_spec[0])
@@ -231,13 +232,10 @@ def main() -> None:
             )
             if not ag_pdb_chain:
                 ag_pdb_chain = next((c for c in struct_seqs if c not in ("H", "L")), next(iter(struct_seqs), ""))
-        spec_ag_seq = ""
-        for ent in (spec_doc.get("entities") or ()) if isinstance(spec_doc, dict) else ():
-            if isinstance(ent, dict) and str(ent.get("role") or "").lower() in ("target", "receptor", "antigen"):
-                if (not ag_pdb_chain or str(ent.get("chain") or "") == ag_pdb_chain) and ent.get("sequence"):
-                    spec_ag_seq = str(ent["sequence"]).strip().upper()
-                    break
-        resolved_ag_seq = spec_ag_seq or (struct_seqs.get(ag_pdb_chain, "") if ag_pdb_chain else "")
+        resolved_ag_seq = (
+            resolved_target_seqs.get(ag_pdb_chain, "")
+            or (struct_seqs.get(ag_pdb_chain, "") if ag_pdb_chain else "")
+        )
         if fasta_map.get("A") and resolved_ag_seq and fasta_map["A"].strip().upper() != resolved_ag_seq:
             raise SystemExit(
                 f"Conflicting antigen sequence: antibody_fasta >A (len={len(fasta_map['A'])}) disagrees with "

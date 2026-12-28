@@ -44,17 +44,34 @@ VALID_EVAL_ROLES = frozenset({
 })
 _STAGE_TO_EVAL_ROLE = {
     "generation": "generation",
+    "generator": "generation",
     "sequence_design": "sequence_design",
     "evaluation": "candidate_eval",
+    "evaluator": "candidate_eval",
     "refolding": "candidate_eval",
     "stage1": "candidate_eval",
     "stage2": "candidate_eval",
+    "stage1_filter": "candidate_eval",
+    "stage2_cofold": "candidate_eval",
     "candidate_eval": "candidate_eval",
     "parent_baseline": "parent_baseline",
     "reference_creation": "reference_creation",
     "positive_control": "positive_control",
     "bridge": "bridge",
 }
+
+
+def normalize_eval_role_family(raw_val: Any) -> str:
+    """Single-source canonical role-family normalizer shared by writers and verifiers."""
+    s = str(raw_val or "").strip().lower()
+    if not s:
+        return ""
+    mapped = _STAGE_TO_EVAL_ROLE.get(s)
+    if mapped == "generation":
+        return "generation"
+    if mapped == "candidate_eval":
+        return "evaluation"
+    return mapped or s
 _SCHEMA_CHEMISTRY_MAP = {
     "linear": "linear",
     "none": "linear",
@@ -220,7 +237,7 @@ def resolve_cohort_member_chain_mapping(
                 contradictions.append(
                     f"narrowed_{label}_binder_chains_override:outer={','.join(binder_chains)},inner={','.join(vals)}"
                 )
-            elif binder_chains and [c for c in vals if c in set(binder_chains)] != binder_chains:
+            elif binder_chains and vals[:len(binder_chains)] != binder_chains:
                 contradictions.append(
                     f"reordered_{label}_binder_chains_override:outer={','.join(binder_chains)},inner={','.join(vals)}"
                 )
@@ -233,7 +250,7 @@ def resolve_cohort_member_chain_mapping(
                     contradictions.append(
                         f"narrowed_{label}_binder_chain_override:outer={','.join(binder_chains)},inner={','.join(vals)}"
                     )
-                elif binder_chains and [c for c in vals if c in set(binder_chains)] != binder_chains:
+                elif binder_chains and vals[:len(binder_chains)] != binder_chains:
                     contradictions.append(
                         f"reordered_{label}_binder_chain_override:outer={','.join(binder_chains)},inner={','.join(vals)}"
                     )
@@ -249,7 +266,7 @@ def resolve_cohort_member_chain_mapping(
                 contradictions.append(
                     f"narrowed_{label}_receptor_chains_override:outer={','.join(receptor_chains)},inner={','.join(vals)}"
                 )
-            elif receptor_chains and [c for c in vals if c in set(receptor_chains)] != receptor_chains:
+            elif receptor_chains and vals[:len(receptor_chains)] != receptor_chains:
                 contradictions.append(
                     f"reordered_{label}_receptor_chains_override:outer={','.join(receptor_chains)},inner={','.join(vals)}"
                 )

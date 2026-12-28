@@ -125,6 +125,9 @@ def _iter_member_records(cand: Mapping[str, Any]) -> list[dict[str, Any]]:
             "chain_mapping": dict(cand.get("chain_mapping") or {}),
             "chemical_identity": dict(cand.get("chemical_identity") or {}),
             "verdict": cand.get("verdict") or cand.get("verdicts"),
+            "eval_role": cand.get("eval_role"),
+            "evaluation_lineage": dict(cand.get("evaluation_lineage") or {}) if isinstance(cand.get("evaluation_lineage"), Mapping) else {},
+            "lineage_chain": list(cand.get("lineage_chain") or ()) if isinstance(cand.get("lineage_chain"), list) else [],
             "is_primary": True,
         })
     for m in cand.get("conformer_members") or ():
@@ -136,6 +139,9 @@ def _iter_member_records(cand: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "chain_mapping": dict(m.get("chain_mapping") or cand.get("chain_mapping") or {}),
                 "chemical_identity": dict(m.get("chemical_identity") or cand.get("chemical_identity") or {}),
                 "verdict": m.get("verdict") or m.get("verdicts"),
+                "eval_role": m.get("eval_role"),
+                "evaluation_lineage": dict(m.get("evaluation_lineage") or {}) if isinstance(m.get("evaluation_lineage"), Mapping) else {},
+                "lineage_chain": list(m.get("lineage_chain") or ()) if isinstance(m.get("lineage_chain"), list) else [],
                 "is_primary": False,
             })
     return out

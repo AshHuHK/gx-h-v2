@@ -398,26 +398,46 @@ def _adapt_candidate_cohort(
                     if ts_expected and not rec_chains:
                         missing_seq_decls.append("receptor:missing_receptor_chains")
 
-                    # Reconcile frozen TargetSpec binder entities against producer receptor_chains when
-                    # unambiguous (i.e. not remapped to a target entity in ts_by_chain): moving a frozen
-                    # binder chain into receptor_chains MUST NOT bypass binder geometry verification!
+                    # Reconcile frozen TargetSpec binder entities against producer receptor_chains:
+                    # distinguish EXPLICIT target mappings (direct chain match, explicit target_chain_map, or
+                    # sequence-confirmed target identity) from sequenceless INFERRED single-receptor mappings
+                    # so a broken frozen binder chain can NEVER masquerade as a missing target!
                     if isinstance(target_spec, Mapping):
+                        tmap_eff = {
+                            str(k).strip(): str(v).strip()
+                            for k, v in (resolved_cm["target_chain_map"] or {}).items()
+                            if str(k).strip() and str(v).strip()
+                        }
+                        explicit_target_output_chains: set[str] = set()
                         frozen_binder_cids: set[str] = set()
                         frozen_binder_seqs: set[str] = set()
                         for ent in (target_spec.get("entities") or ()):
-                            if isinstance(ent, Mapping) and str(ent.get("role") or "").strip().lower() == "binder":
-                                fbc = str(ent.get("chain") or ent.get("chain_id") or ent.get("id") or "").strip()
-                                if fbc:
-                                    frozen_binder_cids.add(fbc)
-                                fbs = str(ent.get("sequence") or "").strip().upper()
-                                if fbs:
-                                    frozen_binder_seqs.add(fbs)
+                            if not isinstance(ent, Mapping):
+                                continue
+                            erole = str(ent.get("role") or "").strip().lower()
+                            ecid = str(ent.get("chain") or ent.get("chain_id") or ent.get("id") or "").strip()
+                            eseq = str(ent.get("sequence") or "").strip().upper()
+                            if erole == "binder":
+                                if ecid:
+                                    frozen_binder_cids.add(ecid)
+                                if eseq:
+                                    frozen_binder_seqs.add(eseq)
+                            elif ecid:
+                                mapped_ecid = tmap_eff.get(ecid, ecid)
+                                if mapped_ecid in rec_chains:
+                                    explicit_target_output_chains.add(mapped_ecid)
                         for rcid in rec_chains:
                             if rcid in binder_chains:
                                 continue
-                            if rcid in ts_by_chain:
-                                continue
                             rseq = decl_chain_seqs.get(rcid) or ""
+                            ts_decl_rc = ts_by_chain.get(rcid)
+                            seq_confirmed_target = bool(
+                                ts_decl_rc is not None
+                                and ts_decl_rc.sequence
+                                and rseq == ts_decl_rc.sequence.strip().upper()
+                            )
+                            if rcid in explicit_target_output_chains or seq_confirmed_target:
+                                continue
                             if rcid in frozen_binder_cids or (rseq and rseq in frozen_binder_seqs):
                                 decl_contradictions.append(f"target_spec_binder_reclassified_as_receptor:{rcid}")
 
@@ -517,31 +537,35 @@ def _adapt_candidate_cohort(
                     if isinstance(verdict_meta, Mapping)
                     else None
                 )
-                def _norm_role_family(raw_val: Any) -> str:
-                    s = str(raw_val or "").strip().lower()
-                    if not s:
-                        return ""
-                    if s in ("generation", "generator"):
-                        return "generation"
-                    if s in ("evaluation", "evaluator", "candidate_eval", "refolding", "stage1", "stage2", "stage1_filter", "stage2_cofold"):
-                        return "evaluation"
-                    return s
+                def _collect_current_step_role_signals(
+                    coh_doc: Mapping[str, Any] | Any,
+                    c_doc: Mapping[str, Any],
+                    m_doc: Mapping[str, Any],
+                ) -> set[str]:
+                    sigs: list[Any] = []
+                    if isinstance(coh_doc, Mapping):
+                        sigs.append(coh_doc.get("stage"))
+                        sigs.append(coh_doc.get("eval_role"))
+                        sigs.append(((coh_doc.get("produced_by") or {}).get("model_identity") or {}).get("stage_role"))
+                        coh_lin = coh_doc.get("lineage_chain")
+                        if isinstance(coh_lin, list) and coh_lin and isinstance(coh_lin[-1], Mapping):
+                            sigs.append(coh_lin[-1].get("stage_role"))
+                    for node in (c_doc, m_doc):
+                        if not isinstance(node, Mapping):
+                            continue
+                        sigs.append(node.get("eval_role"))
+                        ev_lin = node.get("evaluation_lineage")
+                        if isinstance(ev_lin, Mapping):
+                            sigs.append(ev_lin.get("stage"))
+                            ev_lc = ev_lin.get("lineage_chain")
+                            if isinstance(ev_lc, list) and ev_lc and isinstance(ev_lc[-1], Mapping):
+                                sigs.append(ev_lc[-1].get("stage_role"))
+                        node_lc = node.get("lineage_chain")
+                        if isinstance(node_lc, list) and node_lc and isinstance(node_lc[-1], Mapping):
+                            sigs.append(node_lc[-1].get("stage_role"))
+                    return {rf for rf in (gbe.normalize_eval_role_family(v) for v in sigs) if rf}
 
-                raw_role_signals: list[Any] = [
-                    cohort.get("stage") if isinstance(cohort, Mapping) else "",
-                    cohort.get("eval_role") if isinstance(cohort, Mapping) else "",
-                    ((cohort.get("produced_by") or {}).get("model_identity") or {}).get("stage_role") if isinstance(cohort, Mapping) else "",
-                    cand.get("eval_role"),
-                    (cand.get("evaluation_lineage") or {}).get("stage") if isinstance(cand.get("evaluation_lineage"), Mapping) else "",
-                ]
-                cand_lin = cand.get("lineage_chain") if isinstance(cand.get("lineage_chain"), list) else (
-                    (cand.get("evaluation_lineage") or {}).get("lineage_chain")
-                    if isinstance(cand.get("evaluation_lineage"), Mapping) and isinstance((cand.get("evaluation_lineage") or {}).get("lineage_chain"), list)
-                    else []
-                )
-                if cand_lin and isinstance(cand_lin[-1], Mapping):
-                    raw_role_signals.append(cand_lin[-1].get("stage_role"))
-                role_families = {rf for rf in (_norm_role_family(v) for v in raw_role_signals) if rf}
+                role_families = _collect_current_step_role_signals(cohort, cand, mrec)
                 if plural_mode and len(role_families) > 1:
                     decl_contradictions.append(f"conflicting_eval_role:{','.join(sorted(role_families))}")
                     eff_eval_role = "candidate_eval"
@@ -581,6 +605,21 @@ def _adapt_candidate_cohort(
                 for ck, cv in alt_cm["chain_sequences"].items():
                     if ck in primary_seqs and primary_seqs[ck] != cv:
                         alt_contradictions.append(f"conflicting_member_chain_sequence:{ck}")
+                alt_role_sigs: list[Any] = [
+                    mrec.get("eval_role"),
+                    (mrec.get("evaluation_lineage") or {}).get("stage") if isinstance(mrec.get("evaluation_lineage"), Mapping) else "",
+                ]
+                m_ev_lc = (mrec.get("evaluation_lineage") or {}).get("lineage_chain") if isinstance(mrec.get("evaluation_lineage"), Mapping) else None
+                if isinstance(m_ev_lc, list) and m_ev_lc and isinstance(m_ev_lc[-1], Mapping):
+                    alt_role_sigs.append(m_ev_lc[-1].get("stage_role"))
+                m_lc = mrec.get("lineage_chain")
+                if isinstance(m_lc, list) and m_lc and isinstance(m_lc[-1], Mapping):
+                    alt_role_sigs.append(m_lc[-1].get("stage_role"))
+                alt_rfs = {rf for rf in (gbe.normalize_eval_role_family(v) for v in alt_role_sigs) if rf}
+                prim_rf = gbe.normalize_eval_role_family(gm.get("eval_role"))
+                if alt_rfs and ((len(alt_rfs) > 1) or (prim_rf and alt_rfs != {prim_rf})):
+                    alt_contradictions.append(f"conflicting_member_eval_role:{','.join(sorted(alt_rfs | ({prim_rf} if prim_rf else set())))}")
+                    gm["eval_role"] = "candidate_eval"
                 if alt_contradictions:
                     gm["declaration_contradictions"] = tuple(dict.fromkeys(alt_contradictions))
 

@@ -68,6 +68,7 @@ from .target_spec import (
 from .cohort import (
     build_cohort_v4,
     compute_multichain_entity_key,
+    normalize_eval_role_family,
     publish_top_candidate_bundle,
     resolve_cohort_member_chain_mapping,
 )
@@ -155,6 +156,7 @@ __all__ = [
     "serialize_handoff",
     "build_cohort_v4",
     "compute_multichain_entity_key",
+    "normalize_eval_role_family",
     "resolve_cohort_member_chain_mapping",
     "publish_top_candidate_bundle",
     "assess_complex",

@@ -289,7 +289,7 @@
     },
     "source": {
       "path": "{harness}/plugins/installed/org.gx.model-iggm/1.2.0/job-scripts/iggm_antibody_design.py",
-      "sha256": "b0b842d1a77665f36d241fddd1cc967038a39a80e82a88b62877815e1cc89a38"
+      "sha256": "19a09a737ea81deb59460801fffe51702d01e18bbb6ba894ac440c1181b3bbae"
     },
     "version": "3",
     "weights": [

@@ -10,6 +10,7 @@ Single source of truth shared across antibody & protein design/evaluation plugin
 """
 from __future__ import annotations
 
+import difflib
 import re
 from pathlib import Path
 from typing import Any, Mapping
@@ -79,12 +80,51 @@ def _apply_crosswalk(
     return None
 
 
+def _align_observed_to_declared(obs_seq: str, decl_seq: str) -> dict[int, int] | None:
+    """Align observed structural sequence (`obs_seq`, 1-based) into declared construct/mature sequence (`decl_seq`).
+
+    Returns:
+      - `{obs_pos_1based: decl_pos_1based}` when every observed non-X residue aligns monotonically
+        with 100% identity inside `decl_seq` (contiguous match preferred; missing crystallographic
+        loops supported via exact monotonic matching blocks).
+      - `{}` when multiple ambiguous contiguous matches exist (caller fails closed on ambiguous shift).
+      - `None` when `obs_seq` is sequence-incompatible with `decl_seq` (e.g., wrong residues / shorter construct).
+    """
+    if not obs_seq or not decl_seq or len(decl_seq) < len(obs_seq):
+        return None
+    if obs_seq == decl_seq:
+        return {i + 1: i + 1 for i in range(len(obs_seq))}
+
+    # 1) Exact contiguous substring match (allows 'X' wildcard in observed structure)
+    n_obs = len(obs_seq)
+    hits: list[int] = []
+    for start in range(0, len(decl_seq) - n_obs + 1):
+        if all(o == "X" or o == decl_seq[start + i] for i, o in enumerate(obs_seq)):
+            hits.append(start)
+            if len(hits) > 1:
+                return {}
+    if len(hits) == 1:
+        s0 = hits[0]
+        return {i + 1: s0 + i + 1 for i in range(n_obs)}
+
+    # 2) Missing crystallographic density (ordered monotonic matching blocks covering all resolved obs residues)
+    sm = difflib.SequenceMatcher(None, obs_seq, decl_seq, autojunk=False)
+    pos_map: dict[int, int] = {}
+    for a, b, size in sm.get_matching_blocks():
+        for k in range(size):
+            pos_map[a + k + 1] = b + k + 1
+    if all((i + 1) in pos_map or ch == "X" for i, ch in enumerate(obs_seq)):
+        return pos_map
+    return None
+
+
 def resolve_target_spec_v2(
     structure_path: str | Path,
     spec_doc: Mapping[str, Any] | None,
     *,
     epitope_residues_override: str = "",
     restrict_to_primary_target_chain: bool = False,
+    primary_target_chain: str | None = None,
 ) -> dict[str, Any]:
     """Resolve `gx.target_spec/2` hotspot residues and entity chain roles against `structure_path`.
 
@@ -93,12 +133,15 @@ def resolve_target_spec_v2(
         "target_id": str,
         "target_chains": list[str],
         "binder_chains": list[str],
+        "target_entity_sequences": dict[str, str],
+        "resolved_target_sequences": dict[str, str],
         "chain_sequences": dict[str, str],
         "epitope_1based_indices": list[int],
+        "epitope_1based_indices_in_declared_sequence": list[int],
         "epitope_by_chain": dict[str, list[int]],
         "resolved_hotspots": list[dict[str, Any]],
       }
-    Raises `ValueError` on any residue-numbering contract violation.
+    Raises `ValueError` on any residue-numbering or sequence-reconciliation contract violation.
     """
     src_struct = Path(structure_path).resolve()
     spec = spec_doc if isinstance(spec_doc, Mapping) else {}
@@ -131,6 +174,7 @@ def resolve_target_spec_v2(
     target_chains: list[str] = []
     binder_chains: list[str] = []
     target_entity_sequences: dict[str, str] = {}
+    obs_to_decl_pos: dict[str, dict[int, int]] = {}
     for ent in spec.get("entities") or ():
         if not isinstance(ent, Mapping):
             continue
@@ -138,11 +182,19 @@ def resolve_target_spec_v2(
         if not ch_id:
             continue
         role = str(ent.get("role") or "").strip().lower()
-        if role in ("target", "receptor", "antigen") and ch_id not in target_chains:
+        raw_mol = str(ent.get("molecule") or ent.get("type") or "").strip().lower()
+        is_target = role in ("target", "receptor", "antigen")
+        if is_target and ch_id not in target_chains:
             target_chains.append(ch_id)
         elif role in ("binder", "antibody", "heavy", "light", "design") and ch_id not in binder_chains:
             binder_chains.append(ch_id)
-        raw_mol = str(ent.get("molecule") or ent.get("type") or "").strip().lower()
+
+        # Unconditionally fail closed when a declared polymer target chain does not exist in the structure!
+        if is_target and raw_mol != "ligand" and ch_id not in chain_seqs:
+            raise ValueError(
+                f"TargetSpec target entity chain {ch_id!r} is missing from structure {src_struct.name}"
+            )
+
         decl_seq = str(ent.get("sequence") or "").strip().upper()
         if decl_seq and raw_mol != "ligand":
             obs_seq = chain_seqs.get(ch_id)
@@ -154,20 +206,34 @@ def resolve_target_spec_v2(
                             f"TargetSpec entity chain {ch_id!r} sequence (len={len(decl_seq)}, "
                             f"scheme={seq_scheme}) disagrees with structural chain {ch_id!r} (len={len(obs_seq)})"
                         )
+                    obs_to_decl_pos[ch_id] = {i + 1: i + 1 for i in range(len(obs_seq))}
                 elif seq_scheme in ("construct_full_length", "mature"):
-                    if len(decl_seq) < len(obs_seq):
+                    pos_map = _align_observed_to_declared(obs_seq, decl_seq)
+                    if pos_map is None:
                         raise ValueError(
                             f"TargetSpec entity chain {ch_id!r} {seq_scheme} sequence (len={len(decl_seq)}) "
-                            f"cannot be shorter than observed structural chain {ch_id!r} (len={len(obs_seq)})"
+                            f"is sequence-incompatible with observed structural chain {ch_id!r} (len={len(obs_seq)})"
                         )
-            elif role in ("target", "receptor", "antigen"):
-                raise ValueError(
-                    f"TargetSpec target entity chain {ch_id!r} is missing from structure {src_struct.name}"
-                )
-            if role in ("target", "receptor", "antigen"):
+                    obs_to_decl_pos[ch_id] = pos_map
+            if is_target:
                 target_entity_sequences[ch_id] = decl_seq
 
-    primary_target = target_chains[0] if target_chains else None
+    resolved_target_sequences: dict[str, str] = {
+        tc: (target_entity_sequences.get(tc) or chain_seqs.get(tc, ""))
+        for tc in target_chains
+    }
+
+    req_primary = str(primary_target_chain or "").strip()
+    if req_primary:
+        if req_primary not in chain_seqs:
+            raise ValueError(f"Requested primary_target_chain {req_primary!r} is missing from structure {src_struct.name}")
+        if target_chains and req_primary not in target_chains:
+            raise ValueError(
+                f"Requested primary_target_chain {req_primary!r} is not among TargetSpec target_chains={target_chains}"
+            )
+        primary_target: str | None = req_primary
+    else:
+        primary_target = target_chains[0] if target_chains else None
     epitope_by_chain: dict[str, list[int]] = {}
     resolved_hotspots: list[dict[str, Any]] = []
     epitope_list: list[int] = []
@@ -263,13 +329,35 @@ def resolve_target_spec_v2(
         epitope_list = sorted(set(mapped))
         epitope_by_chain = {k: sorted(set(v)) for k, v in epitope_by_chain.items()}
 
+    # Map observed structural epitope positions into declared sequence coordinates when a construct/mature
+    # sequence extends or wraps the deposited coordinates (e.g. N-terminal tag shifting positions by +k).
+    epitope_in_declared: list[int] = []
+    if primary_target and primary_target in target_entity_sequences and epitope_list:
+        pmap = obs_to_decl_pos.get(primary_target)
+        if not pmap:
+            raise ValueError(
+                f"Cannot uniquely map hotspot positions on chain {primary_target!r} into declared sequence coordinates"
+            )
+        shifted: list[int] = []
+        for idx1 in epitope_list:
+            if idx1 not in pmap:
+                raise ValueError(
+                    f"Hotspot structural position {primary_target}:{idx1} has no unique declared-sequence coordinate"
+                )
+            shifted.append(pmap[idx1])
+        epitope_in_declared = sorted(set(shifted))
+    else:
+        epitope_in_declared = list(epitope_list)
+
     return {
         "target_id": target_id,
         "target_chains": target_chains,
         "binder_chains": binder_chains,
         "target_entity_sequences": target_entity_sequences,
+        "resolved_target_sequences": resolved_target_sequences,
         "chain_sequences": chain_seqs,
         "epitope_1based_indices": epitope_list,
+        "epitope_1based_indices_in_declared_sequence": epitope_in_declared,
         "epitope_by_chain": epitope_by_chain,
         "resolved_hotspots": resolved_hotspots,
     }

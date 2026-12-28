@@ -637,19 +637,21 @@ def late_evidence(conn, rid, cursor, *, closing_actor=None, visible_refs=None):
                             if acked is not None:
                                 continue
                     elif st in ("SUCCEEDED", "REUSED") and rref is not None:
-                        # Exempt a child's successful workspace step ONLY when a confirmed delivery
-                        # receipt proves this exact closing Lead actually received the result bytes
-                        # (never infer delivery from read-permission allowlists like p0_root_artifact_reads).
+                        # Exempt a child's successful workspace step ONLY when a confirmed full-body
+                        # delivery receipt (never SUMMARY browse, never p0_root_artifact_reads allowlist)
+                        # proves this exact closing Lead actually received the result bytes.
+                        from . import evidence_delivery
                         delivered_to_lead = conn.execute(
                             """SELECT 1 FROM events
-                               WHERE run_id=? AND kind='gx.evidence.delivered'
-                                 AND subject_kind='artifact' AND subject_id=?
+                               WHERE run_id=? AND kind=?
+                                 AND subject_kind=? AND subject_id=?
                                  AND actor=?
                                  AND json_extract(payload_json, '$.recipient_id')=?
                                  AND json_extract(payload_json, '$.artifact_ref')=?
                                  AND json_extract(payload_json, '$.observed_stage')='TOOL_OUTPUT_CONFIRMED'
+                                 AND json_extract(payload_json, '$.delivery_kind') IN ('DOCUMENT', 'RAW_SPAN')
                                LIMIT 1""",
-                            (rid, rref, closing_actor, closing_actor, rref),
+                            (rid, evidence_delivery.EVENT, evidence_delivery.SUBJECT, rref, closing_actor, closing_actor, rref),
                         ).fetchone()
                         if delivered_to_lead is not None:
                             continue

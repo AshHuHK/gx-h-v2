@@ -107,7 +107,7 @@ def _parse_epitope_indices(raw: str, spec_doc: dict[str, Any], struct_path: Path
                     if res.label_seq is not None:
                         label_map[(ch.name, int(res.label_seq), "")] = (pos, aa3, aa1)
 
-        offsets_raw = spec_doc.get("numbering_offsets") or []
+        offsets_raw = spec_doc.get("numbering") or spec_doc.get("numbering_offsets") or []
 
         def _apply_crosswalk(chain: str, from_scheme: str, num: int, to_scheme: str) -> int | None:
             for entry in offsets_raw:
@@ -115,8 +115,8 @@ def _parse_epitope_indices(raw: str, spec_doc: dict[str, Any], struct_path: Path
                     continue
                 fs = str(entry.get("from_scheme") or "")
                 ts = str(entry.get("to_scheme") or "")
+                vo = entry.get("valid_over")
                 if fs == from_scheme and ts == to_scheme:
-                    vo = entry.get("valid_over")
                     if isinstance(vo, list) and vo:
                         if not any(isinstance(r, dict) and int(r["start"]) <= num <= int(r["end"]) for r in vo):
                             continue
@@ -130,10 +130,13 @@ def _parse_epitope_indices(raw: str, spec_doc: dict[str, Any], struct_path: Path
                     if isinstance(entry.get("explicit_map"), list):
                         for pair in entry["explicit_map"]:
                             if isinstance(pair, dict) and int(pair["to"]) == num:
-                                return int(pair["from"])
+                                cand = int(pair["from"])
+                                if isinstance(vo, list) and vo:
+                                    if not any(isinstance(r, dict) and int(r["start"]) <= cand <= int(r["end"]) for r in vo):
+                                        continue
+                                return cand
                     elif entry.get("offset") is not None:
                         cand = num - int(entry["offset"])
-                        vo = entry.get("valid_over")
                         if isinstance(vo, list) and vo:
                             if not any(isinstance(r, dict) and int(r["start"]) <= cand <= int(r["end"]) for r in vo):
                                 continue

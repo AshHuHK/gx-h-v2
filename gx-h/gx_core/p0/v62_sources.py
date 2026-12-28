@@ -251,7 +251,7 @@ def _segments(raw, fmt):
 def persist_index(conn, run_id, ref, digest, name, fmt, length, provenance, index):
     sid = 'gxs_' + ids.sha256_of_obj([run_id, ref, digest, PARSER])[:32]
     existing = conn.execute("SELECT status FROM sources WHERE source_id=?", (sid,)).fetchone()
-    if existing and existing['status'] == 'PARSED':
+    if existing and existing['status'] != 'REGISTERED':
         return sid
     coverage, segments, details = index
     if details:
@@ -264,7 +264,7 @@ def persist_index(conn, run_id, ref, digest, name, fmt, length, provenance, inde
          ids.canonical_json(provenance), clock.now_iso()))
     conn.executemany('INSERT OR IGNORE INTO source_segments(source_id,segment_id,ordinal,kind,label,text,text_sha256,char_count) '
                      'VALUES(?,?,?,?,?,?,?,?)', ((sid, *segment) for segment in segments))
-    conn.execute("UPDATE sources SET status='PARSED', segments_count=? WHERE source_id=? AND status!='PARSED'",
+    conn.execute("UPDATE sources SET status='PARSED', segments_count=? WHERE source_id=? AND status='REGISTERED'",
                  (len(segments), sid))
     return sid
 
@@ -273,13 +273,14 @@ def persist_index_chunked(conn, run_id, ref, digest, name, fmt, length, provenan
     """Persist a pre-parsed source index outside any long SQLite write transaction.
 
     Releases the SQLite write lock between bounded segment batches so indexing large fetched
-    documents never starves concurrent writers with `database is locked`.
+    or registered documents never starves concurrent writers with `database is locked`, and
+    never overwrites terminal statuses (e.g. RETRACTED / SUPERSEDED).
     """
     if conn.in_transaction:
         return persist_index(conn, run_id, ref, digest, name, fmt, length, provenance, index)
     sid = 'gxs_' + ids.sha256_of_obj([run_id, ref, digest, PARSER])[:32]
     existing = conn.execute("SELECT status FROM sources WHERE source_id=?", (sid,)).fetchone()
-    if existing and existing['status'] == 'PARSED':
+    if existing and existing['status'] != 'REGISTERED':
         return sid
     coverage, segments, details = index
     if details:
@@ -291,6 +292,9 @@ def persist_index_chunked(conn, run_id, ref, digest, name, fmt, length, provenan
         with store.transaction(conn, transaction_owner="SourceIndex", operation="persist_source", run_id=run_id):
             return persist_index(conn, run_id, ref, digest, name, fmt, length, provenance, index)
     with store.transaction(conn, transaction_owner="SourceIndex", operation="begin_source", run_id=run_id):
+        cur = conn.execute("SELECT status FROM sources WHERE source_id=?", (sid,)).fetchone()
+        if cur and cur['status'] != 'REGISTERED':
+            return sid
         conn.execute("""INSERT OR IGNORE INTO sources(source_id,namespace,status,kind,title,version,blob_artifact_ref,
             blob_sha256,bytes,media_type,parser,parser_version,text_coverage,segments_count,origin,provenance_json,
             created_at) VALUES(?,?,'REGISTERED',?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -305,42 +309,58 @@ def persist_index_chunked(conn, run_id, ref, digest, name, fmt, length, provenan
                 ((sid, *segment) for segment in batch),
             )
     with store.transaction(conn, transaction_owner="SourceIndex", operation="finalize_source", run_id=run_id):
-        conn.execute("UPDATE sources SET status='PARSED', segments_count=? WHERE source_id=?", (len(segments), sid))
+        conn.execute("UPDATE sources SET status='PARSED', segments_count=? WHERE source_id=? AND status='REGISTERED'",
+                     (len(segments), sid))
     return sid
+
+
+def _lookup_source_material(conn, run_id, ref, *, cursor=None, allow_fetched=False, include_job_outputs=True):
+    """Resolve an authorized registered original or same-run recorded_fetch material row."""
+    material = conn.execute("""SELECT a.*,json_extract(f.value,'$.role') AS role,
+        json_extract(f.value,'$.path') AS input_path FROM runs r JOIN json_each(r.inputs_json,'$.files') f
+        JOIN artifacts a ON a.run_id=r.run_id AND a.artifact_ref=json_extract(f.value,'$.artifact_ref')
+        AND a.sha256=json_extract(f.value,'$.sha256') WHERE r.run_id=? AND a.artifact_ref=? AND a.published=1""",
+        (run_id, ref)).fetchone()
+    if not material:
+        material = conn.execute('''SELECT a.*, json_extract(e.payload_json,'$.role') AS role,
+            json_extract(e.payload_json,'$.name') AS input_path FROM artifacts a JOIN events e USING(run_id)
+            WHERE a.run_id=? AND a.artifact_ref=? AND (e.kind IN ('pi.attachment.registered','pi.specification.published') OR
+                (e.kind IN ('v621.material.assigned','v621.module.material_granted','pi.branch.material_granted')
+                 AND json_extract(e.payload_json,'$.source_kind')='pi_specification'))
+            AND (? IS NULL OR e.event_id<=?) AND a.artifact_ref=json_extract(e.payload_json,'$.artifact_ref')
+            AND a.sha256=json_extract(e.payload_json,'$.sha256') AND a.published=1 LIMIT 1''',
+            (run_id, ref, cursor, cursor)).fetchone()
+    if not material and include_job_outputs:
+        material = conn.execute("""SELECT a.*,json_extract(e.payload_json,'$.role') AS role,
+            json_extract(e.payload_json,'$.name') AS input_path FROM events e
+            JOIN artifacts a ON a.run_id=e.run_id AND a.artifact_ref=e.subject_id
+            WHERE e.run_id=? AND e.subject_id=? AND e.kind='v621.material.assigned' AND e.actor='gx:job'
+            AND a.origin='JOB_OUTPUT' AND a.published=1 AND a.job_id=json_extract(e.payload_json,'$.job_id')
+            AND a.sha256=json_extract(e.payload_json,'$.sha256') AND (? IS NULL OR e.event_id<=?)
+            ORDER BY e.event_id LIMIT 1""", (run_id, ref, cursor, cursor)).fetchone()
+    if not material and allow_fetched:
+        material = conn.execute("""SELECT a.*, 'fetched_material' AS role,
+            coalesce(json_extract(a.provenance_json, '$.source_rel_path'), a.rel_path) AS input_path
+            FROM artifacts a
+            WHERE a.run_id=? AND a.artifact_ref=? AND a.origin='INGEST'
+              AND a.kind='fetched_material' AND a.published=1
+            LIMIT 1""", (run_id, ref)).fetchone()
+    return material
 
 
 def prepare_source_index(conn, run_id, ref, *, scope='run', module=None, packet=None):
     """Parse and persist an unindexed source OUTSIDE any SQLite write transaction.
 
-    Covers authorized same-run `fetched_material` (and registered run inputs) before entering
-    a callback receipt transaction so large HTML/XML/PDF parsing and segment inserts never
-    monopolize SQLite's writer lock.
+    Reuses `_lookup_source_material` for both registered run/PI inputs and authorized
+    same-run `fetched_material` before entering a callback receipt transaction, never
+    modifying terminal source states (PARSED/RETRACTED/SUPERSEDED).
     """
     if conn.in_transaction or not isinstance(ref, str) or not ref:
         return None
-    material = conn.execute(
-        """SELECT a.*, coalesce(json_extract(a.provenance_json,'$.role'),'input') AS role,
-           coalesce(json_extract(a.provenance_json,'$.source_rel_path'), a.rel_path) AS input_path
-           FROM artifacts a JOIN events e ON e.run_id=a.run_id AND e.kind='v6.goal.started'
-           WHERE a.run_id=? AND a.artifact_ref=? AND a.published=1 AND a.origin='INGEST'
-           AND (
-               EXISTS (SELECT 1 FROM json_each(e.payload_json,'$.inputs') WHERE value=a.artifact_ref)
-               OR json_extract(a.provenance_json,'$.source_message_id') IS NOT NULL
-           ) LIMIT 1""",
-        (run_id, ref),
-    ).fetchone()
-    if material is None and scope == 'run' and not module:
-        from . import workspace_objects
-        if not workspace_objects.is_blind_seat(conn=conn, run_id=run_id, scope=scope, packet=packet):
-            material = conn.execute(
-                """SELECT a.*, 'fetched_material' AS role,
-                   coalesce(json_extract(a.provenance_json, '$.source_rel_path'), a.rel_path) AS input_path
-                   FROM artifacts a
-                   WHERE a.run_id=? AND a.artifact_ref=? AND a.origin='INGEST'
-                     AND a.kind='fetched_material' AND a.published=1
-                   LIMIT 1""",
-                (run_id, ref),
-            ).fetchone()
+    from . import workspace_objects
+    seat_blind = workspace_objects.is_blind_seat(conn=conn, run_id=run_id, scope=scope, packet=packet)
+    allow_fetched = bool(scope == 'run' and not module and not seat_blind)
+    material = _lookup_source_material(conn, run_id, ref, allow_fetched=allow_fetched, include_job_outputs=False)
     if material is None:
         return None
     path = Path(material['input_path'])
@@ -352,10 +372,10 @@ def prepare_source_index(conn, run_id, ref, *, scope='run', module=None, packet=
     sid = 'gxs_' + ids.sha256_of_obj([run_id, ref, digest, PARSER])[:32]
     old_sid = 'gxs_' + ids.sha256_of_obj([run_id, ref, digest, LEGACY_PARSER])[:32]
     existing = conn.execute(
-        "SELECT source_id, status FROM sources WHERE source_id IN (?,?) AND status='PARSED' LIMIT 1",
+        "SELECT source_id, status FROM sources WHERE source_id IN (?,?) ORDER BY created_at LIMIT 1",
         (sid, old_sid),
     ).fetchone()
-    if existing is not None:
+    if existing is not None and existing['status'] != 'REGISTERED':
         return existing['source_id']
     raw = ArtifactService(conn).read_bytes(ref, expected_sha256=digest)
     provenance = {'role': material['role']}
@@ -2195,44 +2215,9 @@ def _parsed_source(src, *, allow_retracted=False):
 
 def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False, can_read_artifact=None,
             allow_retracted=False, allow_fetched=True):
-    # Only original inputs admitted by the Goal owner participate. A supplied output,
-    # report or arbitrary path cannot masquerade as a registered publication.
-    material = conn.execute("""SELECT a.*,json_extract(f.value,'$.role') AS role,
-        json_extract(f.value,'$.path') AS input_path FROM runs r JOIN json_each(r.inputs_json,'$.files') f
-        JOIN artifacts a ON a.run_id=r.run_id AND a.artifact_ref=json_extract(f.value,'$.artifact_ref')
-        AND a.sha256=json_extract(f.value,'$.sha256') WHERE r.run_id=? AND a.artifact_ref=? AND a.published=1""",
-        (run_id, ref)).fetchone()
-    if not material:
-        # The caller already checked the exact frozen scope. A registered PI text
-        # attachment supplies the original bytes and filename to the same parser.
-        material = conn.execute('''SELECT a.*, json_extract(e.payload_json,'$.role') AS role,
-            json_extract(e.payload_json,'$.name') AS input_path FROM artifacts a JOIN events e USING(run_id)
-            WHERE a.run_id=? AND a.artifact_ref=? AND (e.kind IN ('pi.attachment.registered','pi.specification.published') OR
-                (e.kind IN ('v621.material.assigned','v621.module.material_granted','pi.branch.material_granted')
-                 AND json_extract(e.payload_json,'$.source_kind')='pi_specification'))
-            AND (? IS NULL OR e.event_id<=?) AND a.artifact_ref=json_extract(e.payload_json,'$.artifact_ref')
-            AND a.sha256=json_extract(e.payload_json,'$.sha256') AND a.published=1 LIMIT 1''',
-            (run_id, ref, cursor, cursor)).fetchone()
-    if not material:
-        # Admission and scope are separate: the pinned Job assignment must have existed
-        # when this reader's task was frozen, even if the raw output was already published.
-        material = conn.execute("""SELECT a.*,json_extract(e.payload_json,'$.role') AS role,
-            json_extract(e.payload_json,'$.name') AS input_path FROM events e
-            JOIN artifacts a ON a.run_id=e.run_id AND a.artifact_ref=e.subject_id
-            WHERE e.run_id=? AND e.subject_id=? AND e.kind='v621.material.assigned' AND e.actor='gx:job'
-            AND a.origin='JOB_OUTPUT' AND a.published=1 AND a.job_id=json_extract(e.payload_json,'$.job_id')
-            AND a.sha256=json_extract(e.payload_json,'$.sha256') AND (? IS NULL OR e.event_id<=?)
-            ORDER BY e.event_id LIMIT 1""", (run_id, ref, cursor, cursor)).fetchone()
-    if not material and allow_fetched:
-        # Allow authorized same-run gx_fetch recorded downloads (origin='INGEST', kind='fetched_material')
-        # — including binary PDFs parsed natively by v62_sources — without requiring UTF-8 inline previewability.
-        # Caller enforces scope/module/blind-seat isolation before passing allow_fetched=True.
-        material = conn.execute("""SELECT a.*, 'fetched_material' AS role,
-            coalesce(json_extract(a.provenance_json, '$.source_rel_path'), a.rel_path) AS input_path
-            FROM artifacts a
-            WHERE a.run_id=? AND a.artifact_ref=? AND a.origin='INGEST'
-              AND a.kind='fetched_material' AND a.published=1
-            LIMIT 1""", (run_id, ref)).fetchone()
+    # Only original inputs admitted by the Goal owner (or authorized same-run recorded_fetch
+    # downloads when allow_fetched=True) participate.
+    material = _lookup_source_material(conn, run_id, ref, cursor=cursor, allow_fetched=allow_fetched, include_job_outputs=True)
     if not material:
         raise ScopeDenied(
             'Source must be an original, registered material of this Goal',
@@ -2251,21 +2236,22 @@ def _source(conn, run_id, ref, *, verify=False, cursor=None, require_index=False
     digest = material['sha256']
     sid = 'gxs_' + ids.sha256_of_obj([run_id, ref, digest, PARSER])[:32]
     old_sid = 'gxs_' + ids.sha256_of_obj([run_id, ref, digest, LEGACY_PARSER])[:32]
-    row = conn.execute("SELECT * FROM sources WHERE source_id IN (?,?) AND status='PARSED' ORDER BY created_at LIMIT 1",
+    row = conn.execute('SELECT * FROM sources WHERE source_id IN (?,?) ORDER BY created_at LIMIT 1',
                        (sid, old_sid)).fetchone()
     if material['origin'] == 'JOB_OUTPUT' and (not row or row['origin'] != 'JOB_OUTPUT'):
         raise ScopeDenied(
             'This acquired output has no verified document registration',
             details={'field': 'source_ref', 'reason': 'source_not_registered'},
         )
-    if require_index and not row:
+    needs_index = row is None or row['status'] == 'REGISTERED'
+    if require_index and needs_index:
         raise SchemaInvalid(
             "Use gx_read_source to locate the exact original paragraph or table cell",
             details={'field': 'source_ref', 'reason': 'source_index_required', 'suggested_tool': 'gx_read_source'},
         )
-    if not row or verify:
+    if needs_index or verify:
         raw = ArtifactService(conn).read_bytes(ref, expected_sha256=digest)
-    if not row:
+    if needs_index:
         provenance = {'role': material['role']}
         prov_meta = store.loads(material, 'provenance_json', {})
         message_id = prov_meta.get('source_message_id')
@@ -2898,13 +2884,15 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
                 payload = {**payload, 'source_ref':sref}
         from . import workspace_objects
         seat_blind = workspace_objects.is_blind_seat(conn=conn, run_id=run_id, scope=scope, packet=packet)
-        allow_fetched_here = bool(tool == READ and scope == 'run' and not module and not seat_blind)
+        # Separate live-turn READ visibility exemption (READ only) from already-visible recorded_fetch
+        # original resolution (allowed for READ, EXTRACT, and REVIEW on non-blind Run Lead seats).
+        allow_fetched_seat = bool(scope == 'run' and not module and not seat_blind)
         if sref not in visible:
             # Allow non-blind Run Lead to read authorized same-run gx_fetch downloads (origin='INGEST',
             # kind='fetched_material') acquired during this active turn without waiting for a
             # task refresh or re-downloading identical bytes via a literature Job.
             is_live_fetch = False
-            if allow_fetched_here:
+            if tool == READ and allow_fetched_seat:
                 f_row = conn.execute(
                     "SELECT 1 FROM artifacts WHERE run_id=? AND artifact_ref=? "
                     "AND origin='INGEST' AND kind='fetched_material' AND published=1 LIMIT 1",
@@ -2936,7 +2924,7 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
             raise OutcomeUnknown('The original scoped evidence operation is awaiting reconciliation')
         src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify=tool == READ and ('segment_id' in payload or 'segment_ids' in payload),
                       can_read_artifact=can_read_artifact if tool == READ else None, allow_retracted=tool == READ,
-                      allow_fetched=allow_fetched_here)
+                      allow_fetched=allow_fetched_seat)
         if tool == READ:
             answer = _read(conn, src, payload, identity)
         elif tool == EXTRACT:

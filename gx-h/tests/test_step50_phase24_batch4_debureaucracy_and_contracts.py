@@ -258,7 +258,7 @@ class TestPhase24Batch4ContractsAndDeBureaucracy(unittest.TestCase):
                 )
 
     def test_06_gx_fetch_ingest_material_readable_via_gx_read_source_without_duplicate_download(self):
-        with tempfile.TemporaryDirectory() as td, CloseStudy(Path(td)) as study:
+        with tempfile.TemporaryDirectory() as td, CloseStudy(Path(td), spec_updates={"research_effort": "deep"}) as study:
             svc = ArtifactService(study.conn)
             xml_bytes = (
                 b"<?xml version='1.0' encoding='UTF-8'?>"
@@ -362,6 +362,126 @@ class TestPhase24Batch4ContractsAndDeBureaucracy(unittest.TestCase):
                 v62_sources._source(study.conn, study.run_id, host_put.artifact_ref, can_read_artifact=lambda _: True, allow_fetched=True)
             self.assertEqual(ctx.exception.details.get("reason"), "source_not_registered")
 
+            # Terminal source states (RETRACTED / SUPERSEDED) MUST NEVER be resurrected to PARSED!
+            for term_state in ("RETRACTED", "SUPERSEDED"):
+                with store.transaction(study.conn):
+                    study.conn.execute("UPDATE sources SET status=? WHERE source_id=?", (term_state, sid_pre))
+                v62_sources.prepare_source_index(study.conn, study.run_id, art.artifact_ref, scope="run")
+                got_st = study.conn.execute("SELECT status FROM sources WHERE source_id=?", (sid_pre,)).fetchone()[0]
+                self.assertEqual(got_st, term_state, f"prepare_source_index resurrected {term_state} -> {got_st}")
+                if term_state == "RETRACTED":
+                    # Reading a retracted source with allow_retracted=True keeps status='RETRACTED'
+                    r_ret = v62_sources._source(
+                        study.conn, study.run_id, art.artifact_ref,
+                        allow_retracted=True, allow_fetched=True,
+                    )
+                    self.assertEqual(r_ret["status"], "RETRACTED")
+            with store.transaction(study.conn):
+                study.conn.execute("UPDATE sources SET status='PARSED' WHERE source_id=?", (sid_pre,))
+
+            # Registered run inputs (runs.inputs_json -> $.files) ALSO pre-index outside SQLite write txns
+            with store.transaction(study.conn):
+                in_art = svc.publish_bytes(
+                    namespace=f"{study.run_id}/inputs",
+                    rel_path="registered_paper.xml",
+                    kind="input_file",
+                    media_type="application/xml",
+                    data=xml_bytes,
+                    run_id=study.run_id,
+                    actor="pi",
+                    origin="INGEST",
+                    provenance={"role": "literature"},
+                )
+                run_inp = json.loads(study.conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (study.run_id,)).fetchone()[0])
+                run_inp.setdefault("files", []).append({
+                    "artifact_ref": in_art.artifact_ref,
+                    "sha256": in_art.sha256,
+                    "role": "literature",
+                    "path": "registered_paper.xml",
+                })
+                study.conn.execute("UPDATE runs SET inputs_json=? WHERE run_id=?", (json.dumps(run_inp), study.run_id))
+            reg_sid = v62_sources.prepare_source_index(study.conn, study.run_id, in_art.artifact_ref, scope="run")
+            self.assertIsNotNone(reg_sid)
+            self.assertEqual(
+                study.conn.execute("SELECT status FROM sources WHERE source_id=?", (reg_sid,)).fetchone()[0],
+                "PARSED",
+            )
+
+            # Already-visible recorded_fetch supports READ, EXTRACT, and REVIEW end-to-end on non-blind Run Lead seat!
+            dt_row = study.conn.execute(
+                "SELECT task_id, visible_refs_json FROM v6_decision_tasks WHERE run_id=? ORDER BY rowid DESC LIMIT 1",
+                (study.run_id,),
+            ).fetchone()
+            vis_list = json.loads(dt_row["visible_refs_json"] or "[]")
+            if art.artifact_ref not in vis_list:
+                vis_list.append(art.artifact_ref)
+                with store.transaction(study.conn):
+                    study.conn.execute(
+                        "UPDATE v6_decision_tasks SET visible_refs_json=? WHERE task_id=?",
+                        (json.dumps(vis_list), dt_row["task_id"]),
+                    )
+            seg_row = study.conn.execute(
+                "SELECT segment_id, text FROM source_segments WHERE source_id=? ORDER BY ordinal LIMIT 1", (sid_pre,)
+            ).fetchone()
+            read_ans = study.call(
+                study.lead,
+                v62_sources.READ,
+                {"source_ref": art.artifact_ref, "segment_id": seg_row["segment_id"]},
+                "call_read_fetch_1",
+            )
+            from gx_core.p0 import evidence_delivery
+            with store.transaction(study.conn):
+                evidence_delivery.confirm_read(
+                    study.conn,
+                    study.run_id,
+                    "k_read_fetch_1",
+                    {
+                        "tool": "gx_read_source",
+                        "thread_id": study.lead.thread,
+                        "parent_thread_id": study.lead.thread,
+                        "turn_id": study.lead.turn,
+                        "call_id": "call_read_fetch_1",
+                        "task_id": dt_row["task_id"],
+                        "pool_id": "oauth",
+                        "artifact_ref": art.artifact_ref,
+                    },
+                    read_ans,
+                    {"source_ref": art.artifact_ref, "segment_id": seg_row["segment_id"]},
+                )
+            ext_ans = study.call(
+                study.lead,
+                v62_sources.EXTRACT,
+                {
+                    "source_ref": art.artifact_ref,
+                    "segment_id": seg_row["segment_id"],
+                    "receipt_id": read_ans["receipt_id"],
+                    "quote": seg_row["text"][:40],
+                    "claim": "Extracted quote from recorded_fetch original.",
+                    "direction": "supports",
+                    "applicability": "Pertuzumab study",
+                    "confidence_basis": "Verbatim text from fetched JATS XML paragraph.",
+                },
+                "call_extract_fetch_1",
+            )
+            self.assertIn("evidence_ref", ext_ans)
+            # REVIEW also resolves the same recorded_fetch original through _source() (never source_not_registered),
+            # reaching independent-review enforcement cleanly.
+            with self.assertRaises(ScopeDenied) as ctx_rev:
+                study.call(
+                    study.lead,
+                    v62_sources.REVIEW,
+                    {
+                        "evidence_ref": ext_ans["evidence_ref"],
+                        "receipt_id": read_ans["receipt_id"],
+                        "quote_sha256_seen": ext_ans["quote_sha256"],
+                        "verdict": "SUPPORTED",
+                        "note": "Verified verbatim quote in recorded_fetch original.",
+                    },
+                    "call_review_fetch_1",
+                )
+            self.assertNotEqual(ctx_rev.exception.details.get("reason"), "source_not_registered")
+            self.assertIn("Independent review", str(ctx_rev.exception))
+
     def test_07_late_evidence_exempts_delivered_child_workspace_step_but_keeps_unread_blocking(self):
         with tempfile.TemporaryDirectory() as td, CloseStudy(Path(td)) as study:
             svc = ArtifactService(study.conn)
@@ -429,49 +549,46 @@ class TestPhase24Batch4ContractsAndDeBureaucracy(unittest.TestCase):
                 ev,
             )
             # 2) Grant read permission via _allow_refs ONLY (no actual delivery to Lead) -> MUST STILL BLOCK!
-            lead_root_key, = study.conn.execute(
-                "SELECT root_key FROM p0_roots WHERE run_id=? AND thread_id=?",
+            lead_root_row = dict(study.conn.execute(
+                "SELECT * FROM p0_roots WHERE run_id=? AND thread_id=?",
                 (study.run_id, study.lead.thread),
-            ).fetchone()
+            ).fetchone())
             with store.transaction(study.conn):
-                study.roots._allow_refs(lead_root_key, [res_art.artifact_ref])
+                study.roots._allow_refs(lead_root_row["root_key"], [res_art.artifact_ref])
             self.assertEqual(
                 v62_rounds.late_evidence(study.conn, study.run_id, cur, closing_actor=study.lead.thread, visible_refs=[]),
                 ev,
             )
-            # 3) Child's own gx.evidence.delivered (recipient != Lead) -> MUST STILL BLOCK!
+            from gx_core.p0 import evidence_delivery
+            # 3) Child's own REAL confirmed delivery receipt (recipient != Lead) -> MUST STILL BLOCK!
             with store.transaction(study.conn):
-                store.append_event(
-                    study.conn,
-                    run_id=study.run_id,
-                    kind="gx.evidence.delivered",
-                    actor=child_thread,
-                    subject_kind="artifact",
-                    subject_id=res_art.artifact_ref,
-                    payload={
-                        "artifact_ref": res_art.artifact_ref,
-                        "recipient_id": child_thread,
-                        "observed_stage": "TOOL_OUTPUT_CONFIRMED",
-                    },
+                evidence_delivery.record_artifact_read(
+                    study.conn, lead_root_row, res_art.artifact_ref, res_art.sha256,
+                    child_thread, "turn_child", "call_child_1", {"ok": True},
+                    view="json", key="k_child_read",
                 )
             self.assertEqual(
                 v62_rounds.late_evidence(study.conn, study.run_id, cur, closing_actor=study.lead.thread, visible_refs=[]),
                 ev,
             )
-            # 4) After Lead has an explicit confirmed delivery receipt -> exempted cleanly!
+            # 4) Lead's REAL confirmed SUMMARY browse (view='json_index', NOT full body) -> MUST STILL BLOCK!
             with store.transaction(study.conn):
-                store.append_event(
-                    study.conn,
-                    run_id=study.run_id,
-                    kind="gx.evidence.delivered",
-                    actor=study.lead.thread,
-                    subject_kind="artifact",
-                    subject_id=res_art.artifact_ref,
-                    payload={
-                        "artifact_ref": res_art.artifact_ref,
-                        "recipient_id": study.lead.thread,
-                        "observed_stage": "TOOL_OUTPUT_CONFIRMED",
-                    },
+                evidence_delivery.record_artifact_read(
+                    study.conn, lead_root_row, res_art.artifact_ref, res_art.sha256,
+                    study.lead.thread, "turn_lead_1", "call_lead_idx",
+                    {"schema": "gx.artifact.json_index/1", "keys": ["ok"]},
+                    view="json_index", key="k_lead_idx",
+                )
+            self.assertEqual(
+                v62_rounds.late_evidence(study.conn, study.run_id, cur, closing_actor=study.lead.thread, visible_refs=[]),
+                ev,
+            )
+            # 5) Lead's REAL confirmed full-body DOCUMENT delivery receipt -> exempted cleanly!
+            with store.transaction(study.conn):
+                evidence_delivery.record_artifact_read(
+                    study.conn, lead_root_row, res_art.artifact_ref, res_art.sha256,
+                    study.lead.thread, "turn_lead_1", "call_lead_full", {"ok": True},
+                    view="json", key="k_lead_full",
                 )
             self.assertIsNone(
                 v62_rounds.late_evidence(study.conn, study.run_id, cur, closing_actor=study.lead.thread, visible_refs=[])
@@ -693,13 +810,50 @@ st.assign_label_seq_id()
 with tempfile.TemporaryDirectory() as td:
     p = Path(td) / "t.cif"
     st.make_mmcif_document().write_file(str(p))
-    # 1) Label position 2 with explicit numbering_offset (author = label + 9) maps to polymer index 2 (TYR), NOT 1!
+    # 1) Canonical TargetSpecV2 `numbering` (forward & reverse offset, PDB label without label_seq, uniprot/imgt)
     ts_ok = {{
         "entities": [{{"chain": "A", "role": "target"}}],
-        "numbering_offsets": [{{"chain": "A", "from_scheme": "label", "to_scheme": "author", "offset": 9}}],
+        "numbering": [{{"chain": "A", "from_scheme": "label", "to_scheme": "author", "offset": 9}}],
         "hotspot_residues": [{{"chain": "A", "number": 2, "scheme": "label", "expected_residue": "TYR"}}],
     }}
     assert mod._parse_epitope_indices("", ts_ok, p) == [2], mod._parse_epitope_indices("", ts_ok, p)
+
+    # 1a) PDB input (no label_seq) with canonical `numbering` (author -> uniprot reverse explicit_map + valid_over)
+    pdb_p = Path(td) / "t.pdb"
+    st.write_pdb(str(pdb_p))
+    ts_pdb_lbl = {{
+        "entities": [{{"chain": "A", "role": "target"}}],
+        "numbering": [{{"chain": "A", "from_scheme": "author", "to_scheme": "label", "offset": -9}}],
+        "hotspot_residues": [{{"chain": "A", "number": 2, "scheme": "label", "expected_residue": "TYR"}}],
+    }}
+    assert mod._parse_epitope_indices("", ts_pdb_lbl, pdb_p) == [2]
+
+    ts_rev_map_ok = {{
+        "entities": [{{"chain": "A", "role": "target"}}],
+        "numbering": [{{
+            "chain": "A", "from_scheme": "author", "to_scheme": "imgt",
+            "explicit_map": [{{"from": 10, "to": 100}}, {{"from": 11, "to": 101}}],
+            "valid_over": [{{"start": 10, "end": 10}}],
+        }}],
+        "hotspot_residues": [{{"chain": "A", "number": 100, "scheme": "imgt", "expected_residue": "ALA"}}],
+    }}
+    assert mod._parse_epitope_indices("", ts_rev_map_ok, pdb_p) == [1]
+
+    # Reverse explicit_map outside valid_over (11 is outside [10, 10]) MUST refuse loudly!
+    ts_rev_map_oob = {{
+        "entities": [{{"chain": "A", "role": "target"}}],
+        "numbering": [{{
+            "chain": "A", "from_scheme": "author", "to_scheme": "imgt",
+            "explicit_map": [{{"from": 10, "to": 100}}, {{"from": 11, "to": 101}}],
+            "valid_over": [{{"start": 10, "end": 10}}],
+        }}],
+        "hotspot_residues": [{{"chain": "A", "number": 101, "scheme": "imgt"}}],
+    }}
+    try:
+        mod._parse_epitope_indices("", ts_rev_map_oob, pdb_p)
+        raise AssertionError("Expected SystemExit for reverse explicit_map outside valid_over")
+    except SystemExit:
+        pass
 
     # 1b) Explicit insertion_code 11A maps to polymer index 3 (GLY), whereas 11 without insertion_code maps to 2 (TYR)
     ts_ic_ok = {{

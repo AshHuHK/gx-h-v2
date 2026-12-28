@@ -354,7 +354,7 @@ def _verify_cohort_lineage(
         (f"{run_id}/filtered_views", "gx_candidate_cohort"): "verified_filtered_cohort_view",
         (f"{run_id}/science/worker-inputs", "consensus_input_view"): "verified_reader_representation",
     }.get((art_row["namespace"], art_row["kind"]))
-    if origin == "BACKEND" and view_status and art_ref not in _seen:
+    if origin == "BACKEND" and view_status and (run_id, art_ref) not in _seen:
         try:
             prov = json.loads(art_row["provenance_json"] or "{}")
         except ValueError:
@@ -369,7 +369,7 @@ def _verify_cohort_lineage(
                 {"artifact_ref": parent_ref, "sha256": parent_sha, "role": entry.get("role")},
                 explicitly_adopted=explicitly_adopted,
                 workspace_step=workspace_step,
-                _seen=_seen | {art_ref},
+                _seen=_seen | {(run_id, art_ref)},
             )
             return {
                 "role": "candidate_cohort",
@@ -470,11 +470,41 @@ def _verify_cohort_lineage(
         from . import workspace_objects
         if workspace_objects._table_exists(conn, "workspace_edges"):
             imp_row = conn.execute(
-                "SELECT src_run, src_ref FROM workspace_edges "
+                "SELECT src_run, src_ref, src_sha FROM workspace_edges "
                 "WHERE dst_run=? AND dst_ref=? AND relation='cross_run_import' LIMIT 1",
                 (run_id, art_ref),
             ).fetchone()
             if imp_row is not None:
+                src_run = imp_row["src_run"]
+                src_ref = imp_row["src_ref"]
+                src_sha = imp_row["src_sha"] or supplied_sha
+                if (
+                    not isinstance(src_run, str)
+                    or not src_run
+                    or not isinstance(src_ref, str)
+                    or not src_ref
+                    or (src_run, src_ref) in _seen
+                    or src_sha != supplied_sha
+                ):
+                    _refuse(
+                        "invalid_upstream_cohort_lineage",
+                        f"Cross-run imported cohort {art_ref} has cyclic, missing, or digest-mismatched source edge",
+                        role="candidate_cohort",
+                        input_role=entry.get("role"),
+                        artifact_ref=art_ref,
+                        src_run=src_run,
+                        src_ref=src_ref,
+                        branch_id=branch_id,
+                    )
+                src_lineage = _verify_cohort_lineage(
+                    conn,
+                    src_run,
+                    None,
+                    {"artifact_ref": src_ref, "sha256": src_sha, "role": entry.get("role")},
+                    explicitly_adopted=False,
+                    workspace_step=True,
+                    _seen=_seen | {(run_id, art_ref)},
+                )
                 return {
                     "role": "candidate_cohort",
                     "input_role": entry.get("role"),
@@ -482,8 +512,9 @@ def _verify_cohort_lineage(
                     "sha256": supplied_sha,
                     "origin": origin or None,
                     "kind": art_row["kind"],
-                    "src_run": imp_row["src_run"],
-                    "src_ref": imp_row["src_ref"],
+                    "src_run": src_run,
+                    "src_ref": src_ref,
+                    "source_lineage": src_lineage,
                     "lineage_status": "cross_run_imported_cohort",
                 }
         if origin == "HOST_PUT":
@@ -652,25 +683,48 @@ def _verify_branch_adopted_versions(
             continue
 
         if expected is None:
-            if (
-                is_ws_step
-                and gov_role == "evaluation_criteria"
-                and supplied_target_spec is not None
-                and (entry["artifact_ref"], entry["sha256"]) == (supplied_target_spec["artifact_ref"], supplied_target_spec["sha256"])
-                and seat_routing.has_embedded_evaluation_criteria(conn, run_id, entry["artifact_ref"], assets=assets)
-            ):
-                supplied_roles_seen.add("evaluation_criteria")
-                checked_roles.append({
-                    "role": "evaluation_criteria",
-                    "input_role": entry.get("role"),
-                    "artifact_ref": entry["artifact_ref"],
-                    "sha256": entry["sha256"],
-                    "supplied_via": "embedded_in_target_spec",
-                    "required": is_required,
-                    "status": "workspace_supplied_unadopted",
-                })
-                continue
             if is_ws_step:
+                same_as_target = (
+                    gov_role == "evaluation_criteria"
+                    and supplied_target_spec is not None
+                    and (entry["artifact_ref"], entry["sha256"]) == (supplied_target_spec["artifact_ref"], supplied_target_spec["sha256"])
+                )
+                if same_as_target:
+                    if seat_routing.has_embedded_evaluation_criteria(conn, run_id, entry["artifact_ref"], assets=assets):
+                        supplied_roles_seen.add("evaluation_criteria")
+                        checked_roles.append({
+                            "role": "evaluation_criteria",
+                            "input_role": entry.get("role"),
+                            "artifact_ref": entry["artifact_ref"],
+                            "sha256": entry["sha256"],
+                            "supplied_via": "embedded_in_target_spec",
+                            "required": is_required,
+                            "status": "workspace_supplied_unadopted",
+                        })
+                        continue
+                    checked_roles.append({
+                        "role": "evaluation_criteria",
+                        "input_role": entry.get("role"),
+                        "artifact_ref": entry["artifact_ref"],
+                        "sha256": entry["sha256"],
+                        "required": is_required,
+                        "status": "missing_embedded_evaluation_criteria",
+                    })
+                    if is_required:
+                        _refuse(
+                            "missing_required_governing_input",
+                            f"Job {capability or 'unknown'} supplied target_spec {entry['artifact_ref']} as evaluation_criteria, "
+                            f"but it contains no embedded evaluation_criteria",
+                            role="evaluation_criteria",
+                            input_role=entry.get("role"),
+                            supplied_artifact_ref=entry["artifact_ref"],
+                            supplied_sha256=entry["sha256"],
+                            branch_id=branch_id,
+                            capability=capability,
+                            required_governed_roles=list(required_roles or ()),
+                            checked_roles=checked_roles,
+                        )
+                    continue
                 supplied_roles_seen.add(gov_role)
                 checked_roles.append({
                     "role": gov_role,

@@ -5498,7 +5498,25 @@ PYEOF
                     visible_refs={imp_w2_raw, imp_w2_spec},
                 )
                 self.assertIn("workflow_steps_plan", inst_ans)
+                self.assertTrue(inst_ans["workflow_steps_plan"]["all_steps_runnable_via_gx_run_step"])
                 self.assertEqual(inst_ans["workflow_steps_plan"]["steps"][0]["gx_run_step"]["arguments"]["inputs"]["raw_telemetry"], imp_w2_raw)
+                # Codex2 P1 E2E: independent_repeat=True marks workflow_steps_plan non-runnable & directs to ops!
+                inst_rep = v6_recipes.instantiate(
+                    conn, rid_w2,
+                    {
+                        "recipe": saved_wf["reference"],
+                        "digest": saved_wf["digest"],
+                        "branch": "local:wf-rebind-repeat",
+                        "prefix": "r2rep",
+                        "independent_repeat": True,
+                        "inputs": {"raw_telemetry": imp_w2_raw, "meter_spec": imp_w2_spec},
+                    },
+                    visible_refs={imp_w2_raw, imp_w2_spec},
+                )
+                self.assertTrue(all(op.get("independent_repeat") is True for op in inst_rep["ops"]))
+                self.assertFalse(inst_rep["workflow_steps_plan"]["all_steps_runnable_via_gx_run_step"])
+                self.assertEqual(inst_rep["workflow_steps_plan"].get("recommended_path"), "ops")
+                self.assertTrue(all("independent_repeat" in (s.get("non_run_step_reasons") or ()) for s in inst_rep["workflow_steps_plan"]["steps"]))
                 # Execute Step 1 + Step 2 in Run 2 from the plan, then modify ONLY Step 2 (new spec tolerance) -> Step 1 unchanged (M4)!
                 ws_root_w2 = tmp / "ws_wf_r2"
                 (ws_root_w2 / "work").mkdir(parents=True, exist_ok=True)
@@ -5561,6 +5579,283 @@ PYEOF
                 self.assertEqual(grouped[0]["step_count"], 1)
                 self.assertEqual(grouped[0]["steps_summary"], ["antibody-prep-developability@1"])
                 self.assertEqual(len(grouped[0]["variant_references"]), 2)
+            finally:
+                conn.close()
+
+    def test_17_phase24_batch3_r2_panel_audit_regressions(self):
+        """Regression coverage for all 8 P1 findings from the 4-brain Batch 3 R1 code audit:
+        - Codex#1 P1-1: cross-run import recursively verifies source-run lineage (blocks forged JOB_OUTPUT).
+        - Codex#1 P1-2: same plain target_spec supplied as evaluation_criteria without embedded criteria is rejected.
+        - Architect P1-2: multi-provider pin honors Goal bound_options regardless of row order and refuses ambiguous pins.
+        - Codex#1 P1-3: workspace routing preserves frozen pi_method_groups (af3-fold@3) and Run-aware list_site_methods.
+        - Architect P1-1 / Codex#1 P1-4: empty module vis_refs never leaks another module's private node/job/result_ref.
+        - Architect P1-3: pinned_deployment_missing card marks workflow_steps_plan non-runnable while staying editable.
+        - Codex#1 P1-5: public catalog detail/slice workflow_steps_plan never discloses private saved parameters.
+        - Codex2 P1 / Codex#1 P1-6: independent_repeat & already-bound staged steps are faithfully projected in plan.
+        """
+        from gx_core.p0 import (
+            capability_views,
+            catalog_index,
+            harness_policy as _hp,
+            manifest as p0_manifest,
+            recipe_views,
+            v6_recipes,
+        )
+        from gx_core.errors import SchemaInvalid as _SI
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            conn = self._open_db(tmp)
+            try:
+                rid1 = self._start_workspace_run(conn, run_key="b3r2-run1", project="proj-b3r2")
+                rid2 = self._start_workspace_run(conn, run_key="b3r2-run2", project="proj-b3r2")
+                svc = ArtifactService(conn)
+
+                # Register workspace_steps rows for rid1 and rid2
+                ws_a1 = svc.publish_bytes(
+                    namespace=f"{rid1}/ws_st", rel_path="s.json", kind="workspace_step",
+                    media_type="application/json", data=b"{}\n", run_id=rid1, actor="lead", origin="BACKEND",
+                )
+                ws_a2 = svc.publish_bytes(
+                    namespace=f"{rid2}/ws_st", rel_path="s.json", kind="workspace_step",
+                    media_type="application/json", data=b"{}\n", run_id=rid2, actor="lead", origin="BACKEND",
+                )
+                with store.transaction(conn):
+                    conn.execute(
+                        "INSERT INTO workspace_steps(run_id, op_id, request_sha, activity_ref, node_id, generation, created_at) "
+                        "VALUES(?, 'op-r2-1', ?, ?, 'wsn_r2_1', 1, '2026-12-28T00:00:00Z')",
+                        (rid1, "a" * 64, ws_a1.artifact_ref),
+                    )
+                    conn.execute(
+                        "INSERT INTO workspace_steps(run_id, op_id, request_sha, activity_ref, node_id, generation, created_at) "
+                        "VALUES(?, 'op-r2-2', ?, ?, 'wsn_r2_2', 1, '2026-12-28T00:00:00Z')",
+                        (rid2, "b" * 64, ws_a2.artifact_ref),
+                    )
+                ws_owner1 = {"kind": "graph_node", "node_id": "wsn_r2_1", "branch_id": f"ws_{rid1}"}
+                ws_owner2 = {"kind": "graph_node", "node_id": "wsn_r2_2", "branch_id": f"ws_{rid2}"}
+
+                # 1) Codex#1 P1-1: forged JOB_OUTPUT cohort imported cross-run into rid2 MUST still fail closed!
+                coh_bytes = json.dumps({"schema": "gx.candidate_cohort/4", "candidates": [{"id": "c1", "sequence": "EVQLVES"}]}).encode("utf-8")
+                forged_r1 = svc.publish_bytes(
+                    namespace=f"{rid1}/forged_coh", rel_path="forged.json", kind="candidate_cohort",
+                    media_type="application/json", data=coh_bytes, run_id=rid1, job_id="gxj_does_not_exist",
+                    actor="lead", origin="JOB_OUTPUT", provenance={"object_type": "bio.candidate_cohort/4"},
+                )
+                forged_imp_r2 = workspace_objects.import_cross_run_ref(conn, rid2, rid1, forged_r1.artifact_ref, actor="lead")
+                with self.assertRaises(_SI):
+                    p0_manifest._verify_branch_adopted_versions(
+                        conn, rid2, ws_owner2, {},
+                        [{"role": "sequences_input", "artifact_ref": forged_imp_r2, "sha256": forged_r1.sha256, "bytes": forged_r1.bytes}],
+                        capability="antibody-prep-developability@1", required_governed_roles=[],
+                    )
+                # Legitimate HOST_PUT cohort imported cross-run succeeds with chained source_lineage!
+                legit_r1 = svc.publish_bytes(
+                    namespace=f"{rid1}/legit_coh", rel_path="legit.json", kind="workspace_output",
+                    media_type="application/json", data=coh_bytes, run_id=rid1, actor="lead", origin="HOST_PUT",
+                    provenance={"object_type": "bio.candidate_cohort/4"},
+                )
+                legit_imp_r2 = workspace_objects.import_cross_run_ref(conn, rid2, rid1, legit_r1.artifact_ref, actor="lead")
+                imp_rec = p0_manifest._verify_branch_adopted_versions(
+                    conn, rid2, ws_owner2, {},
+                    [{"role": "sequences_input", "artifact_ref": legit_imp_r2, "sha256": legit_r1.sha256, "bytes": legit_r1.bytes}],
+                    capability="antibody-prep-developability@1", required_governed_roles=[],
+                )
+                self.assertEqual(imp_rec["checked_lineage_inputs"][0]["lineage_status"], "cross_run_imported_cohort")
+                self.assertEqual(imp_rec["checked_lineage_inputs"][0]["source_lineage"]["lineage_status"], "workspace_authored_cohort")
+
+                # 2) Codex#1 P1-2: plain target_spec (NO embedded evaluation_criteria) supplied under BOTH roles MUST fail!
+                plain_ts = svc.publish_bytes(
+                    namespace=f"{rid1}/plain_ts", rel_path="plain_ts.json", kind="workspace_output",
+                    media_type="application/json",
+                    data=json.dumps({"schema": "gx.target_spec/1", "receptor_chains": ["A"]}).encode("utf-8"),
+                    run_id=rid1, actor="lead", origin="HOST_PUT", provenance={"object_type": "bio.target_spec/1"},
+                )
+                with self.assertRaises(_SI):
+                    p0_manifest._verify_branch_adopted_versions(
+                        conn, rid1, ws_owner1, {},
+                        [
+                            {"role": "target_spec", "artifact_ref": plain_ts.artifact_ref, "sha256": plain_ts.sha256, "bytes": plain_ts.bytes},
+                            {"role": "evaluation_criteria", "artifact_ref": plain_ts.artifact_ref, "sha256": plain_ts.sha256, "bytes": plain_ts.bytes},
+                        ],
+                        capability="macrocycle-boltz2-cofold-eval@9",
+                        required_governed_roles=["target_spec", "evaluation_criteria"],
+                    )
+
+                # 3) Architect P1-2: multi-provider pin honors Goal bound_options regardless of row order & refuses ambiguous pins!
+                row_a = {"capability_version": "dual-prov-cap@1", "provider": "pkg-a@1.0.0", "provider_sha256": "a" * 64, "portable_sha256": "1" * 64}
+                row_b = {"capability_version": "dual-prov-cap@1", "provider": "pkg-b@1.0.0", "provider_sha256": "b" * 64, "portable_sha256": "2" * 64}
+                # (a) Without Goal provider pin -> refuses with needs_exact_provider
+                with patch("gx_core.plugins.static_catalog_index.build_index", return_value={"active_methods": [row_a, row_b]}):
+                    with self.assertRaises(_SI) as mp_ctx:
+                        workspace_steps._ensure_capability_granted(conn, rid1, "dual-prov-cap@1")
+                    self.assertEqual((mp_ctx.exception.details or {}).get("reason"), "needs_exact_provider")
+                # (b) With Goal bound_options pinning pkg-b@1.0.0 -> BOTH [row_a, row_b] and [row_b, row_a] pass pkg-b@1.0.0!
+                bound_b = {"dual-prov-cap@1": {"method": "dual-prov-cap@1", "provider": "pkg-b@1.0.0", "provider_digest": "b" * 64, "digest": "2" * 64}}
+                for order in ([row_a, row_b], [row_b, row_a]):
+                    captured = {}
+                    def _fake_change(_conn, _rid, **kw):
+                        captured.update(kw)
+                        return {"revision": 1}
+                    with patch("gx_core.plugins.static_catalog_index.build_index", return_value={"active_methods": order}), \
+                         patch.object(capability_views, "bound_options", return_value=bound_b), \
+                         patch.object(capability_views, "current", return_value={"active": {}, "revision": 0}), \
+                         patch.object(capability_views, "change", side_effect=_fake_change):
+                        self.assertEqual(workspace_steps._ensure_capability_granted(conn, rid1, "dual-prov-cap@1"), "dual-prov-cap@1")
+                    self.assertEqual(captured.get("provider"), "pkg-b@1.0.0")
+                    self.assertEqual(captured.get("expected_provider_digest"), "b" * 64)
+
+                # 4) Codex#1 P1-3: frozen pi_method_groups preserved & Run-aware list_site_methods matches bare dispatch!
+                rid_af = v6_goal.start(
+                    conn,
+                    {
+                        "project": "proj-b3r2",
+                        "mode": "goal",
+                        "objective": "AF3 frozen group routing & MPNN withdrawal check",
+                        "workspace_api": 1,
+                        "harness_policy": _hp.VERSION,
+                        "discovery_policy": capability_views.DISCOVERY_POLICY,
+                        "workspace": {"objective_scope": "run"},
+                        "capabilities": ["af3-fold@3"],
+                    },
+                    run_key="b3r2-af3-routing",
+                    current=None,
+                )["run_id"]
+                self.assertEqual(workspace_steps._ensure_capability_granted(conn, rid_af, "af3-fold"), "af3-fold@3")
+                af_listed = workspace_steps.list_site_methods(query="af3-fold", conn=conn, run_id=rid_af)
+                self.assertTrue(any(m["capability_version"] == "af3-fold@3" for m in af_listed))
+                # Withdraw mpnn-sequence-design@5 in rid_af -> browser recommends @4 (matching bare dispatch), explicit @5 shows disabled!
+                with store.transaction(conn):
+                    store.append_event(
+                        conn, run_id=rid_af, kind=capability_views.EVENT, actor="lead",
+                        subject_kind="capability", subject_id="mpnn-sequence-design@5",
+                        payload={"disabled": "mpnn-sequence-design@5", "revision": 99},
+                    )
+                mpnn_listed = workspace_steps.list_site_methods(query="mpnn-sequence-design", conn=conn, run_id=rid_af)
+                self.assertEqual([m["capability_version"] for m in mpnn_listed], ["mpnn-sequence-design@4"])
+                mpnn_exact = workspace_steps.list_site_methods(query="mpnn-sequence-design@5", conn=conn, run_id=rid_af)
+                self.assertEqual(len(mpnn_exact), 1)
+                self.assertEqual(mpnn_exact[0].get("run_status"), "disabled")
+
+                # 5) Architect P1-1 / Codex#1 P1-4: empty module vis_refs NEVER leaks foreign module node/job/result_ref!
+                mod_a_out = svc.publish_bytes(
+                    namespace=f"{rid1}/mod_a", rel_path="secret_a.json", kind="analysis_output",
+                    media_type="application/json", data=b'{"secret":1}\n', run_id=rid1, actor="mod_a", origin="JOB_OUTPUT",
+                )
+                mod_dec = svc.publish_bytes(
+                    namespace=f"{rid1}/mod_dec", rel_path="dec.json", kind="research_decision",
+                    media_type="application/json", data=b"{}\n", run_id=rid1, actor="lead", origin="BACKEND",
+                )
+                t_r1 = conn.execute(
+                    "SELECT task_id, context_ref FROM v6_decision_tasks WHERE run_id=? LIMIT 1", (rid1,),
+                ).fetchone()
+                b_r1 = conn.execute("SELECT budget_ref FROM budgets WHERE run_id=? LIMIT 1", (rid1,)).fetchone()
+                gv_r1 = conn.execute(
+                    "SELECT COALESCE(MAX(version), 0) FROM v6_graph_versions WHERE run_id=?", (rid1,),
+                ).fetchone()[0]
+                with store.transaction(conn):
+                    if gv_r1 == 0:
+                        gv_r1 = 1
+                        conn.execute(
+                            "INSERT INTO v6_graph_versions(run_id, version, sha256, parent_sha, graph_json, decision_ref) "
+                            "VALUES(?, 1, ?, NULL, '{}', ?)",
+                            (rid1, "0" * 64, mod_dec.artifact_ref),
+                        )
+                    for mid, br in (("mod_a", "br_mod_a"), ("mod_b", "br_mod_b")):
+                        conn.execute(
+                            "INSERT INTO v6_branches(branch_id, run_id, decision_ref, spec_json, status) "
+                            "VALUES(?, ?, ?, '{}', 'OPEN')",
+                            (br, rid1, mod_dec.artifact_ref),
+                        )
+                        conn.execute(
+                            "INSERT INTO v62_modules(module_instance_id, run_id, scope, branch_id, module_id, module_version, "
+                            "goal_version, round, focus, expected_delivery, status, parent_task_id, parent_context_ref, "
+                            "open_key, request_sha256, receipt_json, grant_json, budget_ref, budget_json, snapshot_json, wake_json) "
+                            "VALUES(?, ?, ?, ?, 'm', '1', 1, 1, 'f', 'd', 'OPEN', ?, ?, ?, ?, '{}', '{}', ?, '{}', '{}', '{}')",
+                            (mid, rid1, f"module:{mid}", br, t_r1["task_id"], t_r1["context_ref"], f"ok-{mid}", "1" * 64, b_r1["budget_ref"]),
+                        )
+                    conn.execute(
+                        "INSERT INTO v6_nodes(node_id, run_id, branch_id, version, decision_ref, spec_json, operation_key, status, job_id, result_ref) "
+                        "VALUES('gxn_secret_a', ?, 'br_mod_a', ?, ?, ?, 'op_secret_a', 'SUCCEEDED', NULL, ?)",
+                        (rid1, gv_r1, mod_dec.artifact_ref, json.dumps({"capability": "meter-telemetry-ingest@3"}), mod_a_out.artifact_ref),
+                    )
+                brief_mod_b = {"scope": "module:mod_b", "evidence_refs": [], "nodes": []}
+                leaked_empty = catalog_index._same_run_reusable_outputs_readonly(conn, rid1, brief_mod_b, materials=[])
+                self.assertEqual(leaked_empty, {})
+                brief_mod_b_extra = {"scope": "module:mod_b", "evidence_refs": [legit_r1.artifact_ref], "nodes": []}
+                leaked_extra = catalog_index._same_run_reusable_outputs_readonly(conn, rid1, brief_mod_b_extra, materials=[])
+                self.assertEqual(leaked_extra, {})
+                # Own-branch node IS visible to module A itself!
+                brief_mod_a = {"scope": "module:mod_a", "evidence_refs": [mod_a_out.artifact_ref], "nodes": []}
+                own_a = catalog_index._same_run_reusable_outputs_readonly(conn, rid1, brief_mod_a, materials=[])
+                self.assertIn("meter-telemetry-ingest@3", own_a)
+                self.assertEqual(own_a["meter-telemetry-ingest@3"][0]["node_id"], "gxn_secret_a")
+
+                # 6) Architect P1-3: pinned_deployment_missing marks plan step non-runnable while staying editable!
+                one_step_def = {
+                    "schema": "gx.research-recipe/4",
+                    "inputs": {"raw_telemetry": {"kind": "raw_telemetry"}},
+                    "steps": [{
+                        "slot": "ingest",
+                        "capability": "meter-telemetry-ingest@3",
+                        "method_digest": "d" * 64,
+                        "inputs": [{"input": "raw_telemetry"}],
+                        "input_role_order": ["raw_telemetry"],
+                        "outputs": [{"name": "series.json", "nature": "analysis"}],
+                        "depends_on": [],
+                        "parameters": {"secret_note": "PRIVATE_PARAM_PROBE_773"},
+                    }],
+                    "provider_pins": {"meter-telemetry-ingest@3": None},
+                }
+                missing_card = {
+                    "kind": "method",
+                    "reference": "meter-telemetry-ingest@3",
+                    "digest": "d" * 64,
+                    "provider": None,
+                    "status": "pinned_deployment_missing",
+                    "installation_status": "unavailable",
+                    "parameter_specs": {"threshold": {"type": "float", "default": 1.5}},
+                }
+                plan_missing = recipe_views.project_workspace_steps_plan(
+                    one_step_def, "e" * 64, reference="rec-miss@1", base_rows=[missing_card],
+                    include_saved_parameters=False,
+                )
+                self.assertTrue(plan_missing["editable"])
+                self.assertFalse(plan_missing["all_steps_runnable_via_gx_run_step"])
+                self.assertFalse(plan_missing["steps"][0]["can_run_via_gx_run_step"])
+                self.assertIn("pinned_deployment_missing", plan_missing["steps"][0]["non_run_step_reasons"])
+                # 7) Codex#1 P1-5: public preview NEVER discloses PRIVATE_PARAM_PROBE_773, uses declared default instead!
+                self.assertNotIn("PRIVATE_PARAM_PROBE_773", json.dumps(plan_missing))
+                self.assertEqual(plan_missing["steps"][0]["gx_run_step"]["arguments"]["parameters"], {"threshold": 1.5})
+
+                # 8) Codex2 P1 + Codex#1 P1-6: independent_repeat & already-bound staged steps projected faithfully!
+                avail_card = {**missing_card, "status": "available", "installation_status": "installed"}
+                plan_repeat = recipe_views.project_workspace_steps_plan(
+                    one_step_def, "e" * 64, reference="rec-rep@1", base_rows=[avail_card],
+                    input_bindings={"raw_telemetry": legit_r1.artifact_ref},
+                    include_saved_parameters=True,
+                    instantiated_ops_by_slot={
+                        "ingest": {
+                            "op": "add_node", "node": "local:r-ingest", "capability": "meter-telemetry-ingest@3",
+                            "independent_repeat": True, "parameters": {"threshold": 2.0},
+                        }
+                    },
+                )
+                self.assertFalse(plan_repeat["all_steps_runnable_via_gx_run_step"])
+                self.assertEqual(plan_repeat.get("recommended_path"), "ops")
+                self.assertFalse(plan_repeat["steps"][0]["can_run_via_gx_run_step"])
+                self.assertIn("independent_repeat", plan_repeat["steps"][0]["non_run_step_reasons"])
+                self.assertEqual(plan_repeat["steps"][0].get("recommended_path"), "ops")
+
+                plan_bound = recipe_views.project_workspace_steps_plan(
+                    one_step_def, "e" * 64, reference="rec-bound@1", base_rows=[avail_card],
+                    input_bindings={"raw_telemetry": legit_r1.artifact_ref},
+                    include_saved_parameters=True,
+                    instantiated_ops_by_slot={},
+                    bound_steps={"ingest": "gxn_already_done"},
+                )
+                self.assertEqual(plan_bound["steps"], [])
+                self.assertFalse(plan_bound["all_steps_runnable_via_gx_run_step"])
+                self.assertEqual(plan_bound["already_bound_steps"], {"ingest": "gxn_already_done"})
             finally:
                 conn.close()
 

@@ -441,13 +441,22 @@ def project_workspace_steps_plan(
     slice_payload: Mapping[str, Any] | None = None,
     same_run_outputs: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     input_bindings: Mapping[str, str] | None = None,
+    include_saved_parameters: bool = False,
+    workspace_open_catalog: bool = True,
+    instantiated_ops_by_slot: Mapping[str, Mapping[str, Any]] | None = None,
+    bound_steps: Mapping[str, Any] | None = None,
+    unavailable_capabilities: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Build a strictly read-only, editable `gx_run_step`-compatible step plan from a recipe definition or slice.
 
     NEVER writes to SQLite, NEVER invokes `v6_jobs._compile()`, and NEVER auto-authorizes methods.
-    Steps with governance obligations that cannot be expressed losslessly by `gx_run_step`
-    (`evidence_gate`, `calibration`, `evaluation_holdout`, `macro`, or unaligned method contract)
-    are explicitly marked `can_run_via_gx_run_step=False` with `non_run_step_reasons`.
+    - Public catalog previews MUST leave `include_saved_parameters=False`, deriving parameter templates
+      strictly from aligned declared parameter contracts (`extract_parameter_template`) so private saved
+      parameters are never disclosed.
+    - Respects matched catalog deployment/provider facts (`pinned_deployment_missing`, `needs_exact_provider`,
+      `reference_only`, `unavailable`) and instantiated op semantics (`independent_repeat`, `recipe_decision`,
+      `evidence_gate`, `bound_steps`) so non-representable steps report `can_run_via_gx_run_step=False`
+      with explicit `non_run_step_reasons`.
     """
     by_slot = {
         str(s["slot"]): s
@@ -464,6 +473,11 @@ def project_workspace_steps_plan(
         except CycleError:
             selected_slots = sorted(by_slot)
 
+    # When projecting an authorized instantiation, plan ONLY the pending emitted ops (never re-advertise
+    # steps already satisfied in `bound_steps` or skipped calibration steps!).
+    if instantiated_ops_by_slot is not None:
+        selected_slots = [s for s in selected_slots if s in instantiated_ops_by_slot]
+
     selected_set = set(selected_slots)
     gov = sanitize_governance(definition, visible_keys=visible_keys)
     cal_step = (gov.get("calibration") or {}).get("step")
@@ -478,18 +492,22 @@ def project_workspace_steps_plan(
     mc_map = {(c["capability"], c["method_digest"]): c for c in contracts_list}
     bindings = dict(input_bindings or {})
     reusable_map = same_run_outputs or {}
+    unavail_caps = set(unavailable_capabilities or ())
+    bound_map = dict(bound_steps) if isinstance(bound_steps, Mapping) and bound_steps else {}
 
     plan_steps: list[dict[str, Any]] = []
     for slot in selected_slots:
         st = by_slot[slot]
         cap = str(st["capability"])
         mdig = str(st["method_digest"])
-        mc = mc_map.get((cap, mdig), {"status": "unavailable_or_invisible"})
+        mc = mc_map.get((cap, mdig), {"status": "unavailable_or_invisible", "parameter_specs": None})
+        card = matched_cards.get((cap, mdig))
+        inst_op = instantiated_ops_by_slot.get(slot) if instantiated_ops_by_slot is not None else None
         roles = list(st["input_role_order"]) if isinstance(st.get("input_role_order"), list) else None
         origins = list(st["input_edge_origins"]) if isinstance(st.get("input_edge_origins"), list) else None
 
         non_run_reasons: list[str] = []
-        if isinstance(st.get("evidence_gate"), Mapping):
+        if isinstance(st.get("evidence_gate"), Mapping) or (isinstance(inst_op, Mapping) and inst_op.get("evidence_gate")):
             non_run_reasons.append("evidence_gate")
         if slot == cal_step:
             non_run_reasons.append("calibration")
@@ -497,8 +515,28 @@ def project_workspace_steps_plan(
             non_run_reasons.append("evaluation_holdout")
         if has_macro:
             non_run_reasons.append("macro_topology")
-        if base_rows and mc.get("status") not in ("declared", "no_declared_parameters"):
-            non_run_reasons.append(f"contract:{mc.get('status')}")
+        if isinstance(inst_op, Mapping) and inst_op.get("independent_repeat"):
+            non_run_reasons.append("independent_repeat")
+        elif isinstance(card, Mapping):
+            card_spec = card.get("_spec") if isinstance(card.get("_spec"), Mapping) else card
+            if capability_contract.manifest_disable_cross_node_reuse(card_spec):
+                non_run_reasons.append("independent_repeat")
+        if isinstance(inst_op, Mapping) and inst_op.get("recipe_decision"):
+            non_run_reasons.append("recipe_decision")
+        if cap in unavail_caps:
+            non_run_reasons.append("deployment_unavailable")
+        if base_rows:
+            if mc.get("status") not in ("declared", "no_declared_parameters"):
+                non_run_reasons.append(f"contract:{mc.get('status')}")
+            elif isinstance(card, Mapping):
+                c_status = card.get("status")
+                i_status = card.get("installation_status")
+                if c_status in ("pinned_deployment_missing", "needs_exact_provider", "reference_only", "unavailable"):
+                    non_run_reasons.append(str(c_status))
+                elif i_status == "unavailable":
+                    non_run_reasons.append("deployment_unavailable")
+                elif c_status == "catalog_only" and not (workspace_open_catalog and i_status == "installed"):
+                    non_run_reasons.append("catalog_only")
 
         ws_inputs: dict[str, Any] = {}
         input_list_fallback: list[str] = []
@@ -513,7 +551,10 @@ def project_workspace_steps_plan(
                 val = bindings.get(sname, f"<input:{sname}>")
             elif "step" in port:
                 up, out_n = str(port["step"]), str(port["output"])
-                val = f"<step:{up}.{out_n}>" if up in selected_set else f"<upstream:{up}.{out_n}>"
+                if up in bound_map:
+                    val = f"<bound_node:{bound_map[up]}.{out_n}>"
+                else:
+                    val = f"<step:{up}.{out_n}>" if up in selected_set else f"<upstream:{up}.{out_n}>"
             else:
                 continue
             if role:
@@ -528,8 +569,18 @@ def project_workspace_steps_plan(
 
         if positional_only and not ws_inputs:
             non_run_reasons.append("unnamed_positional_inputs")
+        non_run_reasons = list(dict.fromkeys(non_run_reasons))
         can_run_ws = not non_run_reasons
-        params = dict(st.get("parameters") or {}) if isinstance(st.get("parameters"), Mapping) else {}
+
+        missing_req_params: list[str] = []
+        if include_saved_parameters:
+            raw_p = inst_op.get("parameters") if isinstance(inst_op, Mapping) and isinstance(inst_op.get("parameters"), Mapping) else st.get("parameters")
+            params = dict(raw_p or {}) if isinstance(raw_p, Mapping) else {}
+        else:
+            ptpl = capability_contract.extract_parameter_template(mc)
+            params = dict(ptpl["defaults"])
+            missing_req_params = list(ptpl["required_parameters"])
+
         step_entry: dict[str, Any] = {
             "slot": slot,
             "capability": cap,
@@ -537,6 +588,8 @@ def project_workspace_steps_plan(
             "outputs": [dict(o) for o in (st.get("outputs") or ()) if isinstance(o, Mapping)],
             "can_run_via_gx_run_step": can_run_ws,
             **({"non_run_step_reasons": non_run_reasons} if non_run_reasons else {}),
+            **({"recommended_path": "ops"} if (not can_run_ws and instantiated_ops_by_slot is not None) else {}),
+            **({"missing_required_parameters": missing_req_params} if missing_req_params else {}),
             "gx_run_step": {
                 "tool": "gx_run_step",
                 "arguments": {
@@ -552,11 +605,17 @@ def project_workspace_steps_plan(
             step_entry["same_run_existing_outputs"] = [dict(x) for x in list(reusable_map[cap])[:4]]
         plan_steps.append(step_entry)
 
-    return {
+    all_runnable = bool(plan_steps) and all(s["can_run_via_gx_run_step"] for s in plan_steps)
+    plan_doc: dict[str, Any] = {
         "reference": str(reference or definition.get("reference") or "recipe"),
         "digest": digest,
         "read_only_preview": True,
         "editable": True,
-        "all_steps_runnable_via_gx_run_step": bool(plan_steps) and all(s["can_run_via_gx_run_step"] for s in plan_steps),
+        "all_steps_runnable_via_gx_run_step": all_runnable,
         "steps": plan_steps,
     }
+    if bound_map:
+        plan_doc["already_bound_steps"] = bound_map
+    if instantiated_ops_by_slot is not None and not all_runnable and plan_steps:
+        plan_doc["recommended_path"] = "ops"
+    return plan_doc

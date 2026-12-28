@@ -20,25 +20,26 @@ INSTANCE = "gx.v6.instance"
 TERMINAL_NODE_STATES = frozenset({"SUCCEEDED", "REUSED", "FAILED", "CANCELLED", "BLOCKED", "SKIPPED_UPSTREAM_EMPTY"})
 
 
-def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capability: str) -> str:
-    """Resolve `raw_capability` (exact `cap@ver` or unversioned `cap`) via GX's canonical version routing
-    (`atomic_select.resolve_capability_ref` / `version_routing`) and pin it into Run capabilities if site-available."""
-    from . import atomic_select, capability_views, catalog_index, intent, pi_method_scope, version_routing
-    from ..plugins import static_catalog_index
+def _workspace_routing_scope(
+    conn: sqlite3.Connection,
+    run_id: str,
+    active_by_cv: Mapping[str, list[dict[str, Any]]],
+    *,
+    ws_enabled: bool,
+) -> dict[str, Any]:
+    """Single source of truth for workspace Run-level capability routing & discovery eligibility.
 
-    if not isinstance(raw_capability, str) or not raw_capability.strip():
-        raise SchemaInvalid(
-            "capability must be a nonempty string",
-            details={"reason": "workspace_step_invalid", "field": "capability"},
-        )
-    cap_req = raw_capability.strip()
+    Reuses `atomic_select.explicitly_disabled_run`, `pi_method_scope.pi_disabled_capabilities`,
+    `intent`, and frozen `pi_method_groups` from `runs.inputs_json` so `gx methods` and
+    `gx_run_step` never drift.
+    """
+    from . import atomic_select, intent, pi_method_scope
 
-    # Check explicit PI disabled/paused capabilities via GX's canonical helper (NEVER bypass user disables).
     disabled_set = set(pi_method_scope.pi_disabled_capabilities(conn, run_id))
     run_row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
     inputs_doc = json.loads(run_row["inputs_json"]) if (run_row and run_row["inputs_json"]) else {}
-    run_inputs = inputs_doc.get("inputs") if isinstance(inputs_doc, dict) else {}
-    p0_spec = run_inputs.get("p0_spec") if isinstance(run_inputs, dict) and isinstance(run_inputs.get("p0_spec"), dict) else {}
+    run_inputs = inputs_doc.get("inputs") if isinstance(inputs_doc, dict) and isinstance(inputs_doc.get("inputs"), dict) else {}
+    p0_spec = run_inputs.get("p0_spec") if isinstance(run_inputs.get("p0_spec"), dict) else {}
     for k in ("disabled_capabilities", "paused_capabilities"):
         vals = p0_spec.get(k)
         if isinstance(vals, list):
@@ -48,31 +49,84 @@ def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capabi
     if goal_row is None:
         raise ScopeDenied(f"Run {run_id} has no initialized v6_goals record")
     granted = json.loads(goal_row["capabilities_json"] or "{}")
-    ws_enabled = workspace_objects.workspace_api_version(conn, run_id) >= 1
-
-    # Gather Run-level explicitly withdrawn capabilities (latest capability_views.EVENT per capability).
-    withdrawn_set: set[str] = set()
-    latest_ev_by_cap: dict[str, dict[str, Any]] = {}
-    for ev_row in conn.execute(
-        "SELECT subject_id, payload_json FROM events WHERE run_id=? AND kind=? ORDER BY event_id ASC",
-        (run_id, capability_views.EVENT),
-    ):
-        try:
-            latest_ev_by_cap[str(ev_row["subject_id"])] = json.loads(ev_row["payload_json"] or "{}")
-        except Exception:
-            continue
-    for sub_cap, ev_doc in latest_ev_by_cap.items():
-        if ev_doc.get("disabled") == sub_cap:
-            withdrawn_set.add(sub_cap)
-
+    withdrawn_set = atomic_select.explicitly_disabled_run(conn, run_id)
     bans = intent.active_items(conn, run_id, intent.BAN_TYPES)
 
     def _is_banned(cap_s: str) -> bool:
+        if "@" not in cap_s:
+            return any(cap_s in (r["value"].get("forbidden_capabilities") or ()) for r in bans.values())
         name, _, ver = cap_s.partition("@")
         return bool(intent.forbidden_capability(name, ver or None, bans))
 
     def _is_pi_disabled(cap_s: str) -> bool:
         return cap_s in disabled_set or cap_s.split("@", 1)[0] in disabled_set
+
+    all_known_cvs = set(granted) | (set(active_by_cv) if ws_enabled else set())
+    expanded_disabled = set(disabled_set) | set(withdrawn_set)
+    for cv in all_known_cvs:
+        if _is_pi_disabled(cv):
+            expanded_disabled.add(cv)
+
+    enabled_caps = {cv for cv in granted if cv not in expanded_disabled and not _is_banned(cv)}
+    selectable_caps = (
+        {
+            cv: rows[0]
+            for cv, rows in active_by_cv.items()
+            if cv not in enabled_caps and cv not in expanded_disabled and not _is_banned(cv)
+        }
+        if ws_enabled
+        else {}
+    )
+    scope_info: dict[str, Any] = {
+        "enabled": enabled_caps,
+        "selectable": selectable_caps,
+        "disabled": expanded_disabled,
+        "is_banned": _is_banned,
+        "pi_method_groups": run_inputs.get("pi_method_groups"),
+    }
+    return {
+        "scope_info": scope_info,
+        "granted": granted,
+        "run_inputs": run_inputs,
+        "disabled_set": disabled_set,
+        "withdrawn_set": withdrawn_set,
+        "expanded_disabled": expanded_disabled,
+        "all_known_cvs": all_known_cvs,
+        "is_banned": _is_banned,
+        "is_pi_disabled": _is_pi_disabled,
+    }
+
+
+def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capability: str) -> str:
+    """Resolve `raw_capability` (exact `cap@ver` or unversioned `cap`) via GX's canonical version routing
+    (`atomic_select.resolve_capability_ref` / `version_routing`) and pin it into Run capabilities if site-available."""
+    from . import atomic_select, capability_views
+    from ..plugins import static_catalog_index
+
+    if not isinstance(raw_capability, str) or not raw_capability.strip():
+        raise SchemaInvalid(
+            "capability must be a nonempty string",
+            details={"reason": "workspace_step_invalid", "field": "capability"},
+        )
+    cap_req = raw_capability.strip()
+    ws_enabled = workspace_objects.workspace_api_version(conn, run_id) >= 1
+
+    idx = static_catalog_index.build_index() if ws_enabled else {"active_methods": []}
+    active = idx.get("active_methods") or []
+    active_by_cv: dict[str, list[dict[str, Any]]] = {}
+    for row in active:
+        cv = str(row.get("capability_version") or "")
+        if cv:
+            active_by_cv.setdefault(cv, []).append(row)
+
+    ctx = _workspace_routing_scope(conn, run_id, active_by_cv, ws_enabled=ws_enabled)
+    scope_info = ctx["scope_info"]
+    granted = ctx["granted"]
+    run_inputs = ctx["run_inputs"]
+    withdrawn_set = ctx["withdrawn_set"]
+    all_known_cvs = ctx["all_known_cvs"]
+    _is_banned = ctx["is_banned"]
+    _is_pi_disabled = ctx["is_pi_disabled"]
 
     if _is_pi_disabled(cap_req):
         raise ScopeDenied(
@@ -94,34 +148,6 @@ def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capabi
     if "@" in cap_req and cap_req in granted:
         return cap_req
 
-    idx = static_catalog_index.build_index() if ws_enabled else {"active_methods": []}
-    active = idx.get("active_methods") or []
-    active_by_cv: dict[str, list[dict[str, Any]]] = {}
-    for row in active:
-        cv = str(row.get("capability_version") or "")
-        if cv:
-            active_by_cv.setdefault(cv, []).append(row)
-
-    # Build workspace-eligible scope_info so atomic_select.resolve_capability_ref / version_routing
-    # is the SINGLE source of truth for bare family routing, quarantine refusal, and fallbacks.
-    all_known_cvs = set(granted) | (set(active_by_cv) if ws_enabled else set())
-    expanded_disabled = set(disabled_set) | set(withdrawn_set)
-    for cv in all_known_cvs:
-        if _is_pi_disabled(cv):
-            expanded_disabled.add(cv)
-
-    enabled_caps = {cv for cv in granted if cv not in expanded_disabled and not _is_banned(cv)}
-    selectable_caps = (
-        {cv: rows[0] for cv, rows in active_by_cv.items() if cv not in enabled_caps and cv not in expanded_disabled and not _is_banned(cv)}
-        if ws_enabled
-        else {}
-    )
-    scope_info: dict[str, Any] = {
-        "enabled": enabled_caps,
-        "selectable": selectable_caps,
-        "disabled": expanded_disabled,
-        "is_banned": _is_banned,
-    }
     receipt_out: dict[str, Any] = {}
     chosen, choices, refusal = atomic_select.resolve_capability_ref(
         cap_req, scope_info, conn=conn, run_id=run_id, receipt_out=receipt_out,
@@ -171,48 +197,77 @@ def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capabi
             f"Capability {chosen!r} is explicitly disabled for this Run",
             details={"reason": "pi_capability_restricted", "capability": chosen},
         )
+    if chosen in withdrawn_set:
+        raise ScopeDenied(
+            f"Capability {chosen!r} was explicitly disabled in this Run; refusing automatic re-enable",
+            details={"reason": "capability_explicitly_disabled", "capability": chosen},
+        )
+    if _is_banned(chosen):
+        raise ScopeDenied(
+            f"Capability {chosen!r} is forbidden by active human intent",
+            details={"reason": "capability_banned", "capability": chosen},
+        )
 
     # Never reverse an explicit Run-level capability withdrawal recorded via research.capabilities.changed!
     # Re-verified atomically INSIDE capability_views.change's SQLite write transaction via `authority=`.
     def _reject_if_withdrawn() -> None:
-        prior_ev = conn.execute(
-            """SELECT payload_json FROM events
-               WHERE run_id=? AND kind=? AND subject_id=?
-               ORDER BY event_id DESC LIMIT 1""",
-            (run_id, capability_views.EVENT, chosen),
-        ).fetchone()
-        if prior_ev is not None:
-            ev_doc = json.loads(prior_ev["payload_json"] or "{}")
-            if ev_doc.get("disabled") == chosen:
-                raise ScopeDenied(
-                    f"Capability {chosen!r} was explicitly disabled in this Run; refusing automatic re-enable",
-                    details={"reason": "capability_explicitly_disabled", "capability": chosen},
-                )
+        if chosen in atomic_select.explicitly_disabled_run(conn, run_id):
+            raise ScopeDenied(
+                f"Capability {chosen!r} was explicitly disabled in this Run; refusing automatic re-enable",
+                details={"reason": "capability_explicitly_disabled", "capability": chosen},
+            )
 
     _reject_if_withdrawn()
 
-    # Register & pin via GX's append-only capability_views.change (honors PI disables, Intent bans,
-    # concurrent withdrawal atomically via `authority`, and verified plugin provenance!).
+    # Register & pin via GX's append-only capability_views.change.
+    # Provider resolution honors Goal's bound/saved options and historical bindings FIRST (never catalog row order),
+    # keeps 1-step auto-pin for single-provider methods, and refuses ambiguous multi-provider pins cleanly.
     from ..errors import StaleRevision
 
     cand_rows = active_by_cv.get(chosen) or []
-    if len(cand_rows) > 1:
-        vr_fams = version_routing.routing_config().get("families") or {}
-        reps = catalog_index.select_family_representatives(
-            cand_rows,
-            routing_families=vr_fams,
-            row_of=lambda r: {**r, "reference": r.get("capability_version"), "kind": "method"},
-        )
-        chosen_row = reps[0] if reps else cand_rows[0]
-    elif cand_rows:
-        chosen_row = cand_rows[0]
+    bound_opt = (
+        capability_views.bound_options(conn, run_id, run_inputs).get(chosen)
+        or capability_views.goal_options(run_inputs).get(chosen)
+        or {}
+    )
+    hist = capability_views.historical_method(conn, run_id, chosen)
+    hist_plugin = hist.get("plugin") if isinstance(hist, dict) and isinstance(hist.get("plugin"), dict) else None
+    hist_provider = (
+        f"{hist_plugin['id']}@{hist_plugin['version']}"
+        if hist_plugin and hist_plugin.get("id") and hist_plugin.get("version")
+        else None
+    )
+    preferred_provider = bound_opt.get("provider") or hist_provider
+    preferred_prov_sha = bound_opt.get("provider_digest") or (hist_plugin.get("sha256") if hist_plugin else None)
+    preferred_digest = bound_opt.get("digest") or (hist.get("portable_sha256") if isinstance(hist, dict) else None)
+
+    if preferred_provider:
+        matched_rows = [r for r in cand_rows if r.get("provider") == preferred_provider]
+        if preferred_prov_sha and len(matched_rows) > 1:
+            matched_rows = [r for r in matched_rows if r.get("provider_sha256") == preferred_prov_sha] or matched_rows
+        chosen_provider = preferred_provider
+        chosen_prov_sha = preferred_prov_sha or (matched_rows[0].get("provider_sha256") if matched_rows else None)
     else:
-        raise SchemaInvalid(
-            f"Unknown site capability {chosen!r}",
-            details={"reason": "capability_not_in_catalog", "capability": chosen},
-        )
-    chosen_provider = chosen_row.get("provider")
-    chosen_prov_sha = chosen_row.get("provider_sha256")
+        distinct_providers = sorted({str(r.get("provider") or "") for r in cand_rows if r.get("provider")})
+        if len(distinct_providers) > 1:
+            raise SchemaInvalid(
+                f"Capability {chosen!r} is provided by multiple installed packages ({', '.join(distinct_providers)}); "
+                f"select an exact provider via gx_select_capability first",
+                details={
+                    "reason": "needs_exact_provider",
+                    "capability": chosen,
+                    "providers": distinct_providers,
+                    "selection_tool": "gx_select_capability",
+                },
+            )
+        if not cand_rows and not hist:
+            raise SchemaInvalid(
+                f"Unknown site capability {chosen!r}",
+                details={"reason": "capability_not_in_catalog", "capability": chosen},
+            )
+        chosen_row = cand_rows[0] if cand_rows else {}
+        chosen_provider = chosen_row.get("provider")
+        chosen_prov_sha = chosen_row.get("provider_sha256")
     for _attempt in range(4):
         cur = capability_views.current(conn, run_id)
         if chosen in cur["active"]:
@@ -224,6 +279,7 @@ def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capabi
                 run_id,
                 enable=chosen,
                 provider=chosen_provider if isinstance(chosen_provider, str) and chosen_provider else None,
+                expected_digest=preferred_digest if isinstance(preferred_digest, str) and preferred_digest else None,
                 expected_provider_digest=chosen_prov_sha if isinstance(chosen_prov_sha, str) and chosen_prov_sha else None,
                 expected_revision=cur["revision"],
                 request_id=f"ws-pin:{chosen}:{cur['revision']}",
@@ -437,15 +493,29 @@ def list_site_methods(
     """Canonical site method browser for workstation CLI/SDK (`gx methods`).
 
     Collapses to canonical family representatives via `catalog_index.select_family_representatives`
-    + `version_routing` BEFORE pagination (unless `all_versions=True` or an exact `@version` query
-    is requested), preserving distinct multi-provider cards and honest readiness metadata.
+    + `version_routing` (and Run-aware `_workspace_routing_scope` + `atomic_select.resolve_capability_ref`
+    when `conn` and `run_id` are supplied) BEFORE pagination (unless `all_versions=True` or an exact
+    `@version` query is requested), preserving distinct multi-provider cards and honest readiness metadata.
     """
     from ..plugins import static_catalog_index
-    from . import catalog_index, catalog_taxonomy, version_routing
+    from . import atomic_select, catalog_index, catalog_taxonomy, version_routing
 
-    _ = run_id
     idx = static_catalog_index.build_index()
     active = idx.get("active_methods") or []
+    active_by_cv: dict[str, list[dict[str, Any]]] = {}
+    for row in active:
+        cv = str(row.get("capability_version") or "")
+        if cv:
+            active_by_cv.setdefault(cv, []).append(row)
+
+    run_ctx: dict[str, Any] | None = None
+    if conn is not None and run_id:
+        try:
+            ws_en = workspace_objects.workspace_api_version(conn, run_id) >= 1
+            run_ctx = _workspace_routing_scope(conn, run_id, active_by_cv, ws_enabled=ws_en)
+        except Exception:
+            run_ctx = None
+
     q = (query or "").strip().lower()
     matched: list[dict[str, Any]] = []
     fam_counts: dict[str, int] = {}
@@ -463,11 +533,44 @@ def list_site_methods(
 
     if not all_versions and "@" not in q:
         vr_families = version_routing.routing_config().get("families") or {}
-        selected = catalog_index.select_family_representatives(
-            matched,
-            routing_families=vr_families,
-            row_of=lambda r: {**r, "reference": r.get("capability_version"), "kind": "method", "status": "available"},
-        )
+        if run_ctx is not None:
+            scope_info = run_ctx["scope_info"]
+            expanded_disabled = run_ctx["expanded_disabled"]
+            is_banned = run_ctx["is_banned"]
+            granted = run_ctx["granted"]
+            eligible = [
+                r for r in matched
+                if str(r.get("capability_version") or "") not in expanded_disabled
+                and not is_banned(str(r.get("capability_version") or ""))
+            ]
+            fam_chosen: dict[str, str | None] = {}
+            for r in eligible:
+                fam = str(r.get("capability_version") or "").split("@", 1)[0]
+                if fam not in fam_chosen:
+                    ch, _, _ = atomic_select.resolve_capability_ref(
+                        fam, scope_info, conn=conn, run_id=run_id,
+                    )
+                    fam_chosen[fam] = ch
+
+            def _run_row_status(r: Mapping[str, Any]) -> str:
+                cv_s = str(r.get("capability_version") or "")
+                fam_s = cv_s.split("@", 1)[0]
+                ch_s = fam_chosen.get(fam_s)
+                if ch_s is not None:
+                    return "available" if cv_s == ch_s else "catalog_only"
+                return "available" if cv_s in granted else "selectable"
+
+            selected = catalog_index.select_family_representatives(
+                eligible,
+                routing_families=vr_families,
+                row_of=lambda r: {**r, "reference": r.get("capability_version"), "kind": "method", "status": _run_row_status(r)},
+            )
+        else:
+            selected = catalog_index.select_family_representatives(
+                matched,
+                routing_families=vr_families,
+                row_of=lambda r: {**r, "reference": r.get("capability_version"), "kind": "method", "status": "available"},
+            )
     else:
         selected = matched
 
@@ -510,12 +613,23 @@ def list_site_methods(
             readiness = catalog_index._compact_env_readiness(env_ready)
         else:
             readiness = {"state": "unknown"}
+        run_status: str | None = None
+        if run_ctx is not None:
+            if run_ctx["is_banned"](cv):
+                run_status = "banned"
+            elif cv in run_ctx["expanded_disabled"]:
+                run_status = "disabled"
+            elif cv in run_ctx["granted"]:
+                run_status = "available"
+            else:
+                run_status = "selectable"
         out.append({
             "capability_version": cv,
             **({"provider": row["provider"]} if row.get("provider") else {}),
             "plugin_category": str(row.get("plugin_category") or ""),
             "cost_class": row.get("cost_class"),
             **({"objective": objective} if objective else {}),
+            **({"run_status": run_status} if run_status else {}),
             "family_versions_count": fam_counts.get(fam, 1),
             "environment_readiness": readiness,
             "inputs": slots,

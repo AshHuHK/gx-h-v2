@@ -1453,11 +1453,21 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
     from . import workspace_objects as _ws_obj_rec
     if _ws_obj_rec.workspace_api_version(conn, run_id) >= 1:
         from . import recipe_views as _rv_inst
+        slot_by_alias = {node_alias: slot_name for slot_name, node_alias in alias.items()}
+        op_by_slot = {
+            slot_by_alias[op["node"]]: op
+            for op in (answer.get("ops") or ())
+            if isinstance(op, dict) and op.get("op") == "add_node" and op.get("node") in slot_by_alias
+        }
         answer["workflow_steps_plan"] = _rv_inst.project_workspace_steps_plan(
             definition,
             row["digest"],
             reference=row["reference"],
             input_bindings=bindings,
+            include_saved_parameters=True,
+            instantiated_ops_by_slot=op_by_slot,
+            bound_steps=answer.get("bound_steps"),
+            unavailable_capabilities=answer.get("missing_manifest_capabilities") or (),
         )
     return answer
 

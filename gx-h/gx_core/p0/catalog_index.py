@@ -1268,56 +1268,117 @@ def _same_run_reusable_outputs_readonly(
     conn,
     run_id: str,
     brief: dict[str, Any] | None,
+    *,
+    materials: list[dict[str, Any]] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Strictly read-only same-run completed node output lookup for advisory workflow previews.
+    """Strictly read-only, seat-scoped same-run completed output lookup for advisory workflow previews.
 
-    NEVER calls `v6_jobs._compile()`, NEVER writes to SQLite, and NEVER promises cross-run cache hits.
+    Reuses `_seat_visible_node_ids` for this seat's authorized/own nodes and `v6_jobs.reusable_public_job_outputs`
+    for cross-seat public reuse. NEVER leaks another module's private `node_id`/`job_id`/`result_ref`
+    (including when `vis_refs` is empty), NEVER calls `v6_jobs._compile()`, and NEVER writes to SQLite.
     """
-    from . import workspace_objects
+    from . import object_envelope, v6_jobs, workspace_objects
 
     if conn is None or not run_id:
         return {}
-    vis_refs = set((brief or {}).get("visible_refs") or (brief or {}).get("evidence_refs") or ())
     scope = str((brief or {}).get("scope") or "run")
-    has_mods = workspace_objects._table_exists(conn, "v62_modules")
-    mod_branches = (
-        {
-            r[0]
-            for r in conn.execute(
-                "SELECT branch_id FROM v62_modules WHERE run_id=? AND branch_id IS NOT NULL",
-                (run_id,),
-            )
-        }
-        if (has_mods and scope == "run")
-        else set()
+    vis_refs: set[str] = set()
+    if materials:
+        for m in materials:
+            if isinstance(m, dict) and isinstance(m.get("artifact_ref"), str) and m["artifact_ref"]:
+                vis_refs.add(m["artifact_ref"])
+    for key in ("visible_refs", "evidence_refs"):
+        for ref in ((brief or {}).get(key) or ()):
+            if isinstance(ref, str) and ref:
+                vis_refs.add(ref)
+
+    _, _, node_edges_by_node, _, _, _ = object_envelope._run_lineage_index(conn, run_id)
+    _, _, nodes_by_id = object_envelope.run_jobs_and_receipts_at(conn, run_id)
+    allowed_node_ids = set(
+        _seat_visible_node_ids(conn, run_id, scope, brief or {}, vis_refs, nodes_by_id, node_edges_by_node)
     )
-    by_cap: dict[str, list[dict[str, Any]]] = {}
-    for row in conn.execute(
-        """SELECT n.node_id, n.branch_id, n.job_id, n.result_ref, n.spec_json
-           FROM v6_nodes n
-           WHERE n.run_id=? AND n.status IN ('SUCCEEDED','REUSED') AND n.result_ref IS NOT NULL
-           ORDER BY n.rowid DESC""",
-        (run_id,),
+    # On workspace_api>=1 Run Lead, same-turn non-module workspace_steps completions are authorized
+    # for this Lead immediately even before the next context snapshot refresh.
+    if (
+        scope == "run"
+        and workspace_objects.workspace_api_version(conn, run_id) >= 1
+        and workspace_objects._table_exists(conn, "workspace_steps")
     ):
-        if scope == "run" and row["branch_id"] in mod_branches:
-            continue
-        if scope != "run" and vis_refs and row["result_ref"] not in vis_refs:
-            continue
-        try:
-            sp = json.loads(row["spec_json"] or "{}")
-            cap = str(sp.get("capability") or "")
-        except Exception:
-            cap = ""
-        if not cap:
-            continue
-        bucket = by_cap.setdefault(cap, [])
-        if len(bucket) < 4:
-            bucket.append({
-                "node_id": row["node_id"],
-                "job_id": row["job_id"],
-                "result_ref": row["result_ref"],
-                "advisory_only": True,
-            })
+        mod_branches = (
+            {
+                r[0]
+                for r in conn.execute(
+                    "SELECT branch_id FROM v62_modules WHERE run_id=? AND branch_id IS NOT NULL",
+                    (run_id,),
+                )
+            }
+            if workspace_objects._table_exists(conn, "v62_modules")
+            else set()
+        )
+        for wr in conn.execute(
+            """SELECT n.node_id, n.branch_id FROM v6_nodes n
+               JOIN workspace_steps w ON w.run_id=n.run_id AND w.node_id=n.node_id
+               WHERE n.run_id=? AND n.status IN ('SUCCEEDED','REUSED') AND n.result_ref IS NOT NULL""",
+            (run_id,),
+        ):
+            if wr["branch_id"] not in mod_branches:
+                allowed_node_ids.add(wr["node_id"])
+
+    by_cap: dict[str, list[dict[str, Any]]] = {}
+    seen_pairs: set[tuple[str, str | None]] = set()
+    if allowed_node_ids:
+        for row in conn.execute(
+            """SELECT n.node_id, n.job_id, n.result_ref, n.spec_json
+               FROM v6_nodes n
+               WHERE n.run_id=? AND n.status IN ('SUCCEEDED','REUSED') AND n.result_ref IS NOT NULL
+               ORDER BY n.rowid DESC""",
+            (run_id,),
+        ):
+            if row["node_id"] not in allowed_node_ids:
+                continue
+            try:
+                sp = json.loads(row["spec_json"] or "{}")
+                cap = str(sp.get("capability") or "")
+            except Exception:
+                cap = ""
+            if not cap:
+                continue
+            dedup_key = (cap, row["job_id"] or row["node_id"])
+            if dedup_key in seen_pairs:
+                continue
+            seen_pairs.add(dedup_key)
+            bucket = by_cap.setdefault(cap, [])
+            if len(bucket) < 4:
+                bucket.append({
+                    "node_id": row["node_id"],
+                    "job_id": row["job_id"],
+                    "result_ref": row["result_ref"],
+                    "advisory_only": True,
+                })
+
+    # Cross-seat reusable public job outputs strictly via GX's single-predicate helper.
+    if vis_refs:
+        for pub in v6_jobs.reusable_public_job_outputs(
+            conn, run_id, scope=scope, authorized_refs=vis_refs, limit=12,
+        ):
+            cap = str(pub.get("capability") or "")
+            if not cap:
+                continue
+            dedup_key = (cap, pub.get("job_id") or pub.get("node_id"))
+            if dedup_key in seen_pairs:
+                continue
+            seen_pairs.add(dedup_key)
+            bucket = by_cap.setdefault(cap, [])
+            if len(bucket) < 4:
+                entry = {
+                    "capability": cap,
+                    "advisory_only": True,
+                    "reusable_public_job": True,
+                }
+                for fld in ("node_id", "job_id", "result_ref"):
+                    if pub.get(fld):
+                        entry[fld] = pub[fld]
+                bucket.append(entry)
     return by_cap
 
 
@@ -2501,6 +2562,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             ) if current else None
             ws_plan = None
             if available_tools is not None and "gx_run_step" in available_tools:
+                from . import workspace_objects as _ws_obj_sl
                 ws_plan = recipe_views.project_workspace_steps_plan(
                     recipe_defs[rkey],
                     row["digest"],
@@ -2508,7 +2570,9 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                     base_rows=base_rows,
                     visible_keys=vis_keys,
                     slice_payload=sliced,
-                    same_run_outputs=_same_run_reusable_outputs_readonly(conn, run_id, brief),
+                    same_run_outputs=_same_run_reusable_outputs_readonly(conn, run_id, brief, materials=materials),
+                    include_saved_parameters=False,
+                    workspace_open_catalog=(scope == "run" and _ws_obj_sl.workspace_api_version(conn, run_id) >= 1),
                 )
             return {
                 **revision,
@@ -2781,7 +2845,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             and available_tools is not None
             and "gx_run_step" in available_tools
         ):
-            from . import recipe_views as _rv_plan
+            from . import recipe_views as _rv_plan, workspace_objects as _ws_obj_dt
             vis_keys_p = _rv_plan.visible_recipe_keys(base_rows, recipe_defs)
             ws_plan_detail = _rv_plan.project_workspace_steps_plan(
                 recipe_defs[(row["reference"], row["digest"])],
@@ -2789,7 +2853,9 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 reference=row["reference"],
                 base_rows=base_rows,
                 visible_keys=vis_keys_p,
-                same_run_outputs=_same_run_reusable_outputs_readonly(conn, run_id, brief),
+                same_run_outputs=_same_run_reusable_outputs_readonly(conn, run_id, brief, materials=materials),
+                include_saved_parameters=False,
+                workspace_open_catalog=(scope == "run" and _ws_obj_dt.workspace_api_version(conn, run_id) >= 1),
             )
         return {**revision, **facts_view, **extra_meta, **version_facts,
                 "kind": row["kind"], "reference": row["reference"], "spec": spec, "status": row["status"],

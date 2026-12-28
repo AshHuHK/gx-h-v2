@@ -461,14 +461,17 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
                         claim_feedback.require_sources(conn, run_id, src_refs, thread_id)
                         from . import v621_metrics
                         grade_text = {k: payload[k] for k in ('statement', 'scope', 'criteria', 'limitations', 'rationale')}
+                        prev_doc = None
                         prev_ref = payload.get('previous_claim_ref')
                         if prev_ref and prev_ref in visible:
-                            prev_doc = read_revision(conn, run_id, prev_ref)
-                            if isinstance(prev_doc, dict) and (task['scope'] == 'run' or prev_doc.get('decision_scope') == task['scope']):
+                            cand_prev = read_revision(conn, run_id, prev_ref)
+                            if isinstance(cand_prev, dict) and (task['scope'] == 'run' or cand_prev.get('decision_scope') == task['scope']):
+                                prev_doc = cand_prev
                                 if prev_doc.get('scope') == grade_text['scope']:
                                     del grade_text['scope']
                                 if prev_doc.get('criteria') == grade_text['criteria'] and not payload.get('prediction'):
                                     del grade_text['criteria']
+                        grade_registered = is_registered_claim(payload, prev_doc)
                         grade_trusted = {}
                         for fact in sources:
                             if payload['scope'] in fact.get('output_provenance', {}).get('applicability_scopes', ()):
@@ -483,6 +486,7 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
                             structure_notes=v621_policy.live_science(conn, run_id),
                             qualitative_statement=payload['level'] in ('open', 'insufficient') and not (
                                 payload.get('prediction') or payload.get('previous_claim_ref')),
+                            qualitative_criteria=not grade_registered,
                             batch_feedback=True,
                         )
                     except ScopeDenied:
@@ -567,6 +571,7 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
                 conn, run_id, [f['artifact_ref'] for f in sources], text_fields, allowed_context=trusted,
                 prediction=prediction, used=selected, structure_notes=v621_policy.live_science(conn, run_id),
                 qualitative_statement=payload['level'] in ('open', 'insufficient') and not (prediction or prior),
+                qualitative_criteria=not registered,
                 batch_feedback=harness_policy.named_method_inputs(brief))
         except SchemaInvalid as exc:
             # Only assess an independent ground here. A review, a changed proposition or an
@@ -586,8 +591,13 @@ def stage(conn, run_id, task_id, lease_id, context_ref, payload, *, allowed_refs
             raise
     verified = list(selected.values()) if current_policy else []
     qualitative_notes = (
-        {'status': 'UNVERIFIED', 'statement': payload['statement'],
-         'rationale': payload['rationale'], 'limitations': payload['limitations']}
+        {
+            'status': 'UNVERIFIED',
+            'statement': payload['statement'],
+            'rationale': payload['rationale'],
+            'limitations': payload['limitations'],
+            **({'criteria': payload['criteria']} if not registered else {}),
+        }
         if current_policy else None
     )
     statement_role = None

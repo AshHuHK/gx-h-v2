@@ -1923,12 +1923,7 @@ def exec_tool_spec() -> dict[str, Any]:
     return {
         "type": "function",
         "name": EXEC_TOOL,
-        "description": (
-            "Run any shell, Python, Bash, or custom workflow command inside this Run's isolated research "
-            "workstation (full multi-file coding, package installs, plotting, Clash-proxied downloads, and "
-            "`gx fetch` / `gx run` / `import gx` calls to all GX GPU/CPU plugins). Non-terminating: call as "
-            "many times as needed in the same turn. Files written to work/out/ are auto-sealed into objects/."
-        ),
+        "description": "Run shell/Python/workflow commands in the Run workstation (non-terminating; work/out/ auto-sealed into objects/).",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -1948,11 +1943,7 @@ def fetch_tool_spec() -> dict[str, Any]:
     return {
         "type": "function",
         "name": FETCH_TOOL,
-        "description": (
-            "Download any public URL (PDB/mmCIF, FASTA, literature PDF, dataset, script) through Clash proxy "
-            "into work/raw/ and automatically seal it as a provenance-tracked first-class artifact_ref usable "
-            "by all plugins and code."
-        ),
+        "description": "Download a public URL via Clash proxy into work/raw/ and seal as an artifact_ref.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -1969,11 +1960,7 @@ def run_step_tool_spec() -> dict[str, Any]:
     return {
         "type": "function",
         "name": RUN_STEP_TOOL,
-        "description": (
-            "Submit any site-installed GX CPU/GPU plugin method without ending the current turn. Accepts "
-            "artifact_refs, projected objects/ or runs/ paths, or work/ files (auto-snapshotted read-only). "
-            "Inherits GX GPU scheduling, budget accounting, idempotent op_id replay, and crash recovery."
-        ),
+        "description": "Submit a GX CPU/GPU plugin step without ending the turn (accepts artifact_refs, objects/, runs/, or work/ files).",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,

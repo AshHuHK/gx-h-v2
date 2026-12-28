@@ -97,6 +97,9 @@ EFFORT_PROFILES: Mapping[str, EffortProfile] = MappingProxyType({
             "Explore a representative batch of candidates, evaluate before filtering with task-appropriate metrics, "
             "and carry top-performing and representatively diverse candidates forward. "
             "When independent methods diverge in ways that affect selection, run targeted controls or ablations. "
+            "Consider competing explanations when they would change the decision. "
+            "Choose the next measurement that best distinguishes them. "
+            "Reuse valid results and refine the approach when new evidence warrants it. "
             "Apply explicit numeric sample-count targets only when a run explicitly requests scale. "
             + _EFFORT_COMMON_GUIDANCE
         ),
@@ -121,6 +124,9 @@ EFFORT_PROFILES: Mapping[str, EffortProfile] = MappingProxyType({
             "For stochastic steps that affect conclusions, use multiple distinct seeds and broader sampling where informative. "
             "Evaluate before filtering and carry high-scoring candidates, representatives from distinct routes, and "
             "candidates where models clearly disagree forward rather than narrowing to top-1 only. "
+            "Consider competing explanations when they would change the decision. "
+            "Choose the next measurement that best distinguishes them. "
+            "Reuse valid results and refine the approach when new evidence warrants it. "
             "Combine task-appropriate metrics, consensus across independent methods, cross-seed stability, and "
             "necessary ablations to determine under which conditions conclusions hold; apply explicit numeric floors "
             "only when a run requests specific scale. "

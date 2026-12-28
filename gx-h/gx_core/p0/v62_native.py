@@ -562,24 +562,23 @@ def open_tool(brief):
             "description": spec["description"] + minimal_hint,
             "inputSchema": {**spec["inputSchema"], "required": ["input_refs"], "properties": fields},
         }
+    from . import v6_native
+    fields = v6_native._strip_descriptions(fields)
     if brief.get("explicit_module_calls"):
         fields["sub_budget"] = {**fields["sub_budget"], "properties": {
             "api_calls": {"type": "integer", "minimum": 0, "description":
-                "Native turn cap; omit sub_budget in minimal calls to inherit parent headroom, or set 0 for no researcher turn."}},
-            "description": "Optional hard caps (omit sub_budget in minimal calls or omitted worker_tasks to auto-allocate from parent headroom; explicit 0 prohibits usage)."}
+                "Turn cap (omit to inherit parent headroom; explicit 0 disables turns)."}},
+            "description": "Optional hard caps (omit to auto-allocate from parent headroom; explicit 0 prohibits usage)."}
     if brief.get("ad_hoc_delegation"):
-        fields["module_id"] = {**fields["module_id"], "description":
-            "Installed module_id, or 'ad_hoc' (version 1) for custom."}
+        fields["module_id"] = {**fields["module_id"], "description": "Catalog module_id or 'ad_hoc' (v1)."}
     fields.update(
-        researcher={"type": "string", "minLength": 1, "description": "Responsible role/researcher."},
-        deliverable_stage={"type": "string", "minLength": 1, "description": "Stage owned by sub-Lead (e.g. design/compute/eval)."},
-        consultation_kind={"enum": ["consultation", "critical_dependency"], "description": "'consultation' (L0 or L1->L2): zero-GPU inline lookup that does not block closeout; else 'critical_dependency'."},
-        method_choices={"type": "array", "uniqueItems": True, "items": {"type":"string", "minLength":1},
-                        "description":"Optional selectable method ceiling (inherits if omitted)."},
-        communication={"enum":["shared", "isolated"], "description":"'isolated' blocks peer messages (blind)."},
-        route_intent={"type":"string", "minLength":1, "description":"Open route intent served."},
-        predecessor_module_instance_id={"type": "string", "minLength": 1,
-                                        "description": "Finalized predecessor ID to inherit report/pool affinity."},
+        researcher={"type": "string", "minLength": 1},
+        deliverable_stage={"type": "string", "minLength": 1},
+        consultation_kind={"enum": ["consultation", "critical_dependency"], "description": "'consultation' (zero-GPU lookup) or 'critical_dependency'."},
+        method_choices={"type": "array", "uniqueItems": True, "items": {"type": "string", "minLength": 1}},
+        communication={"enum": ["shared", "isolated"], "description": "'isolated' = blind."},
+        route_intent={"type": "string", "minLength": 1},
+        predecessor_module_instance_id={"type": "string", "minLength": 1},
         budget_estimates={"type": "object", "additionalProperties": {"type": "number", "minimum": 0},
                           "description": "Estimates only. Omit eligible sub_budget compute keys to pool. Explicit 0 caps usage at zero."})
     description = spec["description"] + minimal_hint + (
@@ -601,8 +600,10 @@ def lead_tools(brief):
         names.extend(name for name in SOURCE_TOOLS if name in brief.get("source_tools", ()))
     specs = [query_tool(brief)]
     if brief.get("harness_policy") == harness_policy.VERSION and "gx_read_source" in names:
-        from . import knowledge_skills
-        specs.append(knowledge_skills.tool_spec())
+        from . import knowledge_skills, v6_native
+        ks = deepcopy(knowledge_skills.tool_spec())
+        ks["inputSchema"] = v6_native._strip_descriptions(ks["inputSchema"])
+        specs.append(ks)
     for name in names:
         if name == OPEN:
             specs.append(open_tool(brief))

@@ -2754,7 +2754,10 @@ def _scope_grants(conn, run_id, scope, ref, cursor):
 
 def _independent(conn, author, reviewer):
     from ..governance import reviews
-    if any(author[k] == reviewer[k] for k in ('task_id', 'lease_id', 'thread_id', 'context_ref')):
+    if (
+        any(author[k] == reviewer[k] for k in ('task_id', 'lease_id', 'thread_id', 'context_ref'))
+        or (author.get('parent_thread_id') and author.get('parent_thread_id') == reviewer['thread_id'])
+    ):
         raise ScopeDenied(
             'Independent review needs a different task, lease, principal and frozen context',
             details={'field': 'evidence_ref', 'reason': 'independent_review_required'},
@@ -2765,12 +2768,22 @@ def _independent(conn, author, reviewer):
         # Goal Roots bind only official, non-forked threads to separate leases. Older
         # governance adapters do not project that P0 host receipt into worker_observations.
         # Require both exact original bindings and acknowledged native turn deliveries.
-        for who in (author, reviewer):
+        for is_author, who in ((True, author), (False, reviewer)):
             row = conn.execute("""SELECT 1 FROM p0_roots r JOIN leases l USING(lease_id,task_id)
                 JOIN p0_root_deliveries d ON d.run_id=r.run_id AND d.thread_id=r.thread_id
                 WHERE r.run_id=? AND r.task_id=? AND r.lease_id=? AND r.thread_id=? AND r.thread_id=l.principal
                 AND d.turn_id=? AND d.method='turn/start' AND d.state='acknowledged'""",
                 tuple(who[k] for k in ('run_id','task_id','lease_id','thread_id','turn_id'))).fetchone()
+            if not row and is_author and who.get('actor_kind') == 'native_subagent' and who.get('parent_thread_id'):
+                row = conn.execute("""SELECT 1 FROM p0_native_child_meters m
+                    JOIN p0_roots r ON r.run_id=m.run_id AND r.thread_id=m.root_id
+                    JOIN tasks t ON t.run_id=m.run_id AND t.task_id=?
+                    JOIN leases l ON l.task_id=t.task_id AND l.lease_id=? AND l.principal=m.root_id
+                    JOIN p0_root_deliveries d ON d.run_id=m.run_id AND d.thread_id=m.root_id
+                    WHERE m.run_id=? AND m.child_id=? AND m.root_id=? AND m.parent_id=m.root_id
+                    AND m.metadata_verified=1
+                    AND d.turn_id=m.owner_turn AND d.method='turn/start' AND d.state='acknowledged'""",
+                    (who['task_id'], who['lease_id'], who['run_id'], who['thread_id'], who['parent_thread_id'])).fetchone()
             if not row:
                 raise ScopeDenied(
                     'Independent review requires the two original native worker bindings',
@@ -2953,6 +2966,65 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
         return answer
 
 
+def _subagent_source_context(conn, tool, payload, *, run_id, parent_root):
+    """Resolve and enforce parent-seat source authority for a verified direct native subagent."""
+    _validate_source_args(conn, run_id, tool, payload)
+    if tool not in json.loads(parent_root['tool_names_json'] or '[]'):
+        raise ScopeDenied(f'The parent seat has no grant for {tool}', details={'reason': 'source_tool_not_granted'})
+    task = conn.execute(
+        """SELECT dt.*, t.kind, c.event_cursor, c.snapshot_json
+           FROM v6_decision_tasks dt JOIN tasks t USING(task_id)
+           JOIN research_contexts c USING(context_ref)
+           WHERE dt.task_id=? AND dt.run_id=?""",
+        (parent_root['task_id'], run_id),
+    ).fetchone()
+    if task is None:
+        raise ScopeDenied(f'The parent seat has no active decision context for {tool}')
+    scope = task['scope']
+    packet = store.loads(task, 'snapshot_json')
+    visible = set(json.loads(task['visible_refs_json']))
+    permitted_targets = visible
+    module = None
+    if scope.startswith('module:'):
+        module = conn.execute(
+            'SELECT module_instance_id,open_key,grant_json FROM v62_modules WHERE run_id=? AND scope=?',
+            (run_id, scope),
+        ).fetchone()
+        if module is None:
+            raise ScopeDenied('Parent module is no longer active')
+        grant = json.loads(module['grant_json'])
+        if tool not in grant['tools'] or tool not in packet['allowed_tools']:
+            raise ScopeDenied(f'{tool} is outside the parent module grant', details={'reason': 'source_tool_not_granted'})
+        visible &= {m['artifact_ref'] for m in packet['materials']}
+        if tool == READ:
+            visible.update(grant.get('guidance_attachment_refs', ()))
+        permitted_targets = set(grant.get('target_claim_refs', ()))
+    elif scope != 'run' or tool not in packet.get('source_tools', ()) or (
+        tool == EXTRACT and packet.get('research_effort') != 'deep' and not harness_policy.enabled(packet)
+    ):
+        raise ScopeDenied(f'The parent Lead has no delegated {tool} tool', details={'reason': 'source_tool_not_granted'})
+    sref = (
+        payload['source_ref']
+        if tool == READ
+        else publication_citation(conn, run_id, payload['source_ref'], visible, for_read=False)
+    )
+    if sref not in visible:
+        raise ScopeDenied(
+            'The requested source is outside the parent seat visibility',
+            details={'field': 'source_ref', 'reason': 'source_not_visible'},
+        )
+    if module is not None:
+        from . import recipe_holdout
+        recipe_holdout.check_adopted_module(conn, run_id, module['open_key'], module['module_instance_id'], [sref])
+    from . import workspace_objects
+    allow_fetched = bool(
+        scope == 'run'
+        and module is None
+        and not workspace_objects.is_blind_seat(conn=conn, run_id=run_id, scope=scope, packet=packet)
+    )
+    return task, scope, sref, permitted_targets, allow_fetched
+
+
 def read_for_subagent(
     conn,
     payload,
@@ -2966,81 +3038,75 @@ def read_for_subagent(
     can_read_artifact=None,
 ):
     """Strictly read-only gx_read_source for a verified direct same-pool native subagent."""
-    _validate_source_args(conn, run_id, READ, payload)
-    if READ not in json.loads(parent_root['tool_names_json'] or '[]'):
-        raise ScopeDenied('The parent seat has no grant for gx_read_source')
-    task = conn.execute(
-        """SELECT dt.*, t.kind, c.event_cursor, c.snapshot_json
-           FROM v6_decision_tasks dt JOIN tasks t USING(task_id)
-           JOIN research_contexts c USING(context_ref)
-           WHERE dt.task_id=? AND dt.run_id=?""",
-        (parent_root['task_id'], run_id),
-    ).fetchone()
-    if task is None:
-        raise ScopeDenied('The parent seat has no active decision context for gx_read_source')
-    scope = task['scope']
-    packet = store.loads(task, 'snapshot_json')
-    visible = set(json.loads(task['visible_refs_json']))
-    module = None
-    if scope.startswith('module:'):
-        module = conn.execute(
-            'SELECT module_instance_id,open_key,grant_json FROM v62_modules WHERE run_id=? AND scope=?',
-            (run_id, scope),
-        ).fetchone()
-        if module is None:
-            raise ScopeDenied('Parent module is no longer active')
-        grant = json.loads(module['grant_json'])
-        if READ not in grant['tools'] or READ not in packet['allowed_tools']:
-            raise ScopeDenied('gx_read_source is outside the parent module grant')
-        visible &= {m['artifact_ref'] for m in packet['materials']}
-        visible.update(grant.get('guidance_attachment_refs', ()))
-    elif scope != 'run' or READ not in packet.get('source_tools', ()):
-        raise ScopeDenied('The parent Lead has no delegated gx_read_source tool')
-    sref = payload['source_ref']
-    if sref not in visible:
-        raise ScopeDenied('The requested source is outside the parent seat visibility')
-    if module is not None:
-        from . import recipe_holdout
-        recipe_holdout.check_adopted_module(conn, run_id, module['open_key'], module['module_instance_id'], [sref])
+    task, scope, sref, _, allow_fetched = _subagent_source_context(conn, READ, payload, run_id=run_id, parent_root=parent_root)
     identity = {
-        'run_id': run_id,
-        'task_id': parent_root['task_id'],
-        'lease_id': parent_root['lease_id'],
-        'thread_id': child_thread_id,
-        'turn_id': child_turn_id,
-        'call_id': child_call_id,
-        'scope': scope,
-        'context_ref': task['context_ref'],
+        'run_id': run_id, 'task_id': parent_root['task_id'], 'lease_id': parent_root['lease_id'],
+        'thread_id': child_thread_id, 'turn_id': child_turn_id, 'call_id': child_call_id,
+        'scope': scope, 'context_ref': task['context_ref'],
     }
-    from . import workspace_objects
-    child_allow_fetched = bool(
-        scope == 'run'
-        and module is None
-        and not workspace_objects.is_blind_seat(conn=conn, run_id=run_id, scope=scope, packet=packet)
-    )
     src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify='segment_id' in payload or 'segment_ids' in payload,
-                  can_read_artifact=can_read_artifact, allow_retracted=True, allow_fetched=child_allow_fetched)
+                  can_read_artifact=can_read_artifact, allow_retracted=True, allow_fetched=allow_fetched)
     answer = _read(conn, src, payload, identity)
     store.append_event(
-        conn,
-        run_id=run_id,
-        kind='v6.child.source_read',
-        actor=child_thread_id,
-        subject_kind='artifact',
-        subject_id=sref,
+        conn, run_id=run_id, kind='v6.child.source_read', actor=child_thread_id,
+        subject_kind='artifact', subject_id=sref,
         payload={
-            'actor_kind': 'native_subagent',
-            'thread_id': child_thread_id,
-            'parent_thread_id': parent_root['thread_id'],
-            'turn_id': child_turn_id,
-            'call_id': child_call_id,
-            'scope': scope,
-            'segment_id': payload.get('segment_id'),
-            'query': payload.get('query'),
-            **({'delivered_segments': [s['segment_id'] for s in source_read_segments(answer)]} if ('max_segments' in payload or 'segment_ids' in payload) else {}),
+            'actor_kind': 'native_subagent', 'thread_id': child_thread_id, 'parent_thread_id': parent_root['thread_id'],
+            'turn_id': child_turn_id, 'call_id': child_call_id, 'scope': scope,
+            'segment_id': payload.get('segment_id'), 'query': payload.get('query'),
+            **({'delivered_segments': [s['segment_id'] for s in source_read_segments(answer)]}
+               if ('max_segments' in payload or 'segment_ids' in payload) else {}),
         },
         evidence_level='EXECUTION_OBSERVED',
     )
+    return answer
+
+
+def extract_for_subagent(
+    conn,
+    payload,
+    *,
+    run_id,
+    parent_root,
+    parent_turn_id,
+    child_thread_id,
+    child_turn_id,
+    child_call_id,
+):
+    """Append-under-parent gx_extract_evidence for a verified direct same-pool native subagent."""
+    from ..errors import OutcomeUnknown
+    task, scope, sref, permitted_targets, allow_fetched = _subagent_source_context(
+        conn, EXTRACT, payload, run_id=run_id, parent_root=parent_root
+    )
+    if sref != payload['source_ref']:
+        payload = {**payload, 'source_ref': sref}
+    identity = {
+        'run_id': run_id, 'task_id': parent_root['task_id'], 'lease_id': parent_root['lease_id'],
+        'thread_id': child_thread_id, 'turn_id': child_turn_id, 'call_id': child_call_id,
+        'scope': scope, 'context_ref': task['context_ref'],
+        'actor_kind': 'native_subagent', 'parent_thread_id': parent_root['thread_id'],
+    }
+    operation = ids.sha256_of_obj([run_id, scope, parent_root['task_id'], parent_root['lease_id'], child_thread_id, EXTRACT, payload])
+    key = 'v62.source:' + operation
+    idem = store.begin_idempotent(conn, key, 'v62.source', {'tool': EXTRACT, 'arguments': payload})
+    if idem.replay:
+        return idem.response
+    if not idem.fresh:
+        raise OutcomeUnknown('The original scoped evidence operation is awaiting reconciliation')
+    src = _source(conn, run_id, sref, cursor=task['event_cursor'], verify=False, allow_retracted=False, allow_fetched=allow_fetched)
+    answer = _extract(conn, src, payload, identity, task['event_cursor'], permitted_targets)
+    store.append_event(
+        conn, run_id=run_id, kind='v6.child.source_extracted', actor=child_thread_id,
+        subject_kind='artifact', subject_id=answer['artifact_ref'],
+        payload={
+            'actor_kind': 'native_subagent', 'thread_id': child_thread_id, 'parent_thread_id': parent_root['thread_id'],
+            'turn_id': child_turn_id, 'call_id': child_call_id, 'scope': scope,
+            'source_ref': sref, 'segment_id': payload['segment_id'], 'evidence_id': answer['evidence_id'],
+            'accepted': answer['accepted'], 'anchor_status': answer['anchor_status'],
+        },
+        evidence_level='EXECUTION_OBSERVED',
+    )
+    store.complete_idempotent(conn, key, answer)
     return answer
 
 

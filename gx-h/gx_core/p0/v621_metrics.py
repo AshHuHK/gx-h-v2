@@ -986,7 +986,7 @@ def source_record_counts(conn, run_id, refs, *, query=None, recipient="LEAD"):
 
 
 def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=None, prediction=None, used=None,
-                  qualitative_statement=False, structure_notes=False, batch_feedback=False):
+                  qualitative_statement=False, qualitative_criteria=False, structure_notes=False, batch_feedback=False):
     """Render already-authorized scientific prose from pinned metrics, retaining their full receipts."""
     metrics = _cited(conn, run_id, evidence_refs)
     policy = v621_policy.pinned(conn, run_id)
@@ -1006,8 +1006,10 @@ def render_fields(conn, run_id, evidence_refs, text_fields, *, allowed_context=N
             else:
                 if "{{criterion}}" in value:
                     raise SchemaInvalid("A criterion citation requires a prospective structured prediction")
-                background = key in ("scope", "rationale", "limitations") or (
-                    key in ("statement", "criteria") and qualitative_statement
+                background = (
+                    key in ("scope", "rationale", "limitations")
+                    or (key == "criteria" and (qualitative_statement or qualitative_criteria))
+                    or (key == "statement" and qualitative_statement)
                 )
                 if structure_notes and background:
                     # Background stays in the existing qualitative lane. Explicit metric assertions

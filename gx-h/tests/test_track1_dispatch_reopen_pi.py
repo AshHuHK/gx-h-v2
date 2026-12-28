@@ -32,9 +32,8 @@ class Track1DispatchReopenPITests(unittest.TestCase):
         )
         self.assertNotEqual(check_linear["verdict"], "conflict", check_linear)
 
-        # Conversely, a node whose OWN question asks for cyclic macrocycle design with
-        # a strictly incompatible motif-scaffolding tool must still report conflict.
-        check_conflict = method_selection_guard.assess_node_selection(
+        # Prose-only wording without an explicit cyclic TargetSpec contract must NOT trigger a conflict.
+        check_prose_only = method_selection_guard.assess_node_selection(
             capability="apnovo-motif-scaffold@1",
             card_meta=apnovo_card,
             question="从头设计大环环肽 (de novo cyclic peptide) 结合剂",
@@ -42,7 +41,21 @@ class Track1DispatchReopenPITests(unittest.TestCase):
             input_roles=["target_pdb"],
             installed_cards=cards,
         )
+        self.assertEqual(check_prose_only["verdict"], "match", check_prose_only)
+
+        # Conversely, an explicit cyclic TargetSpec contract with a strictly incompatible
+        # motif-scaffolding tool MUST report a structured_contract conflict.
+        check_conflict = method_selection_guard.assess_node_selection(
+            capability="apnovo-motif-scaffold@1",
+            card_meta=apnovo_card,
+            question="从头设计大环环肽 (de novo cyclic peptide) 结合剂",
+            branch_hypothesis="比较环肽与线性对照",
+            target_spec_doc={"design_constraints": {"chemistry": "head_to_tail_amide"}},
+            input_roles=["target_pdb"],
+            installed_cards=cards,
+        )
         self.assertEqual(check_conflict["verdict"], "conflict", check_conflict)
+        self.assertEqual(check_conflict["conflict_basis"], "structured_contract", check_conflict)
         self.assertIn("cyclic peptide", check_conflict["reason"])
 
     def test_02_port_preflight_and_formal_binding_parity(self):

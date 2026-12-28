@@ -3752,6 +3752,16 @@ class Roots:
             child_thread_id=tid, child_turn_id=turn, child_call_id=call_id,
             can_read_artifact=lambda ref: self._can_read_artifact_body(parent, ref))
 
+    def _child_extract_evidence(self, tid, turn, call_id, args, meter, parent, _pool_id, _denied):
+        from . import v62_sources
+        parent_turn = self.active_turns.get(parent["thread_id"]) or meter["owner_turn"]
+        answer = v62_sources.extract_for_subagent(
+            self.conn, args, run_id=self.run_id, parent_root=parent, parent_turn_id=parent_turn,
+            child_thread_id=tid, child_turn_id=turn, child_call_id=call_id)
+        if answer.get("artifact_ref"):
+            self._allow_refs(parent["root_key"], [answer["artifact_ref"]])
+        return answer
+
     def _child_flag_counterevidence(self, tid, turn, call_id, args, meter, parent, _pool_id, _denied):
         from . import v62_reports
         parent_turn = self.active_turns.get(parent["thread_id"]) or meter["owner_turn"]
@@ -3803,6 +3813,7 @@ class Roots:
         "gx_read_artifact": ("read_only", frozenset(), True, _child_read_artifact, "subagent_argument_not_allowed"),
         "gx_task_context": ("read_only", frozenset({"draft_ref"}), True, _child_task_context, "subagent_argument_not_allowed"),
         "gx_read_source": ("read_only", frozenset(), True, _child_read_source, "subagent_argument_not_allowed"),
+        "gx_extract_evidence": ("append_under_parent", frozenset(), True, _child_extract_evidence, "subagent_argument_not_allowed"),
         "gx_flag_counterevidence": ("append_under_parent", frozenset(), True, _child_flag_counterevidence, "subagent_argument_not_allowed"),
         "gx_exec": ("append_under_parent", frozenset(), False, _child_workspace_tool, "subagent_argument_not_allowed"),
         "gx_fetch": ("append_under_parent", frozenset(), False, _child_workspace_tool, "subagent_argument_not_allowed"),

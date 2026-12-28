@@ -1587,76 +1587,31 @@ FLAG_COUNTEREVIDENCE_TOOL = "gx_flag_counterevidence"
 
 
 def flag_counterevidence_tool_spec():
+    hyp_ref = {
+        "oneOf": [
+            {"type": "string", "minLength": 1},
+            {"type": "object", "required": ["hypothesis_id", "revision"], "additionalProperties": False,
+             "properties": {"hypothesis_id": {"type": "string", "minLength": 1}, "revision": {"type": "integer", "minimum": 1}}},
+        ],
+    }
     return {
         "type": "function",
         "name": FLAG_COUNTEREVIDENCE_TOOL,
         "description": (
-            "Lightweight counterevidence registration ONLY when inspecting originals or calibration tables "
-            "reveals substantive counterevidence (e.g., sample/label swap, coordinate mismatch, failed control) "
-            "that could alter scientific conclusions. Do NOT call this for routine consultations (plain-text "
-            "answer + citation ends ordinary lookups with zero forms). Delivers verbatim meaning and original "
-            "source citations directly to decision-making Lead(s) with zero approval gates."
+            "Register substantive counterevidence (e.g. label swap, failed control, mismatch) with original source_refs "
+            "directly to decision Leads. Omit for routine consultations."
         ),
         "inputSchema": {
             "type": "object",
             "required": ["summary", "source_refs"],
             "additionalProperties": False,
             "properties": {
-                "summary": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Verbatim summary of the substantive counterevidence that may change scientific conclusions.",
-                },
-                "source_refs": {
-                    "type": "array",
-                    "minItems": 1,
-                    "items": {"type": "string", "minLength": 1},
-                    "description": "Original artifact/source references substantiating this counterevidence.",
-                },
-                "affected_object": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Optional human-readable affected sample, candidate, site, or table description.",
-                },
-                "hypothesis_ref": {
-                    "oneOf": [
-                        {"type": "string", "minLength": 1},
-                        {
-                            "type": "object",
-                            "required": ["hypothesis_id", "revision"],
-                            "additionalProperties": False,
-                            "properties": {
-                                "hypothesis_id": {"type": "string", "minLength": 1},
-                                "revision": {"type": "integer", "minimum": 1},
-                            },
-                        },
-                    ],
-                    "description": "Optional registered hypothesis version '<hypothesis_id>@<revision>' affected by this counterevidence.",
-                },
-                "hypothesis_refs": {
-                    "type": "array",
-                    "minItems": 1,
-                    "items": {
-                        "oneOf": [
-                            {"type": "string", "minLength": 1},
-                            {
-                                "type": "object",
-                                "required": ["hypothesis_id", "revision"],
-                                "additionalProperties": False,
-                                "properties": {
-                                    "hypothesis_id": {"type": "string", "minLength": 1},
-                                    "revision": {"type": "integer", "minimum": 1},
-                                },
-                            },
-                        ]
-                    },
-                    "description": "Optional list of registered hypothesis versions affected by this counterevidence.",
-                },
-                "operation_key": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "Optional idempotency key.",
-                },
+                "summary": {"type": "string", "minLength": 1},
+                "source_refs": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+                "affected_object": {"type": "string", "minLength": 1},
+                "hypothesis_ref": hyp_ref,
+                "hypothesis_refs": {"type": "array", "minItems": 1, "items": hyp_ref},
+                "operation_key": {"type": "string", "minLength": 1},
             },
         },
     }

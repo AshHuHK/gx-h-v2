@@ -32,7 +32,6 @@ class ClaimBatchFeedback(ClaimStudy):
         with self.subTest("independent issues"):
             self.assertEqual(info.get("issues"), [
                 dict(field="statement", reason="claim_number"),
-                dict(field="criteria", reason="claim_number"),
                 dict(field="level", reason="claim_ground"),
             ])
         self.assert_inert(self.submit("still-unqualified", dict(self.base, level=original["level"]),
@@ -60,13 +59,12 @@ class ClaimBatchFeedback(ClaimStudy):
         self.assertNotIn("claim_ground", json.dumps([info, self.diagnostic]))
         with self.subTest("scope metric error"):
             self.assertIn(dict(field="scope", reason="claim_metric"), info.get("issues", []))
-        with self.subTest("numeric domain scope passes while statement and criteria still reject in order"):
+        with self.subTest("numeric domain scope and unregistered criteria pass while statement still rejects"):
             num_scope = self.submit("scope-numeric-ok", self.payload(scope="PrivateScope above 11.34."),
                                     rejected=("claim_number", "statement"))
             self.assert_inert(num_scope)
             self.assertEqual(num_scope.get("issues"), [
                 dict(field="statement", reason="claim_number"),
-                dict(field="criteria", reason="claim_number"),
                 dict(field="level", reason="claim_ground"),
             ])
 

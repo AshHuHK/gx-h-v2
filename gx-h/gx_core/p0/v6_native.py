@@ -165,6 +165,14 @@ def _offers_run_close(brief):
     return bool(brief and brief.get("scope") == "run" and brief.get("harness_policy") == harness_policy.VERSION)
 
 
+def _strip_descriptions(obj):
+    if isinstance(obj, dict):
+        return {k: _strip_descriptions(v) for k, v in obj.items() if k != "description"}
+    if isinstance(obj, list):
+        return [_strip_descriptions(x) for x in obj]
+    return obj
+
+
 @lru_cache(maxsize=1)
 def _close_tool():
     fields = decision_tool()["inputSchema"]["properties"]["decision"]["properties"]
@@ -172,17 +180,15 @@ def _close_tool():
                  if op["properties"]["op"]["const"] == "close_run")
     return {
         "type": "function", "name": CLOSE,
-        "description": ("Close the Run with your scientific conclusion. Cite supporting observations and reviews "
-                        "in evidence_refs, formal claims in claim_refs (their historical evidence is auto-inherited "
-                        "for audit lineage), copyable endpoint cite keys (source#key) or unique delivered "
-                        "source#metric_id in metric_refs, and remaining limits in unresolved. "
-                        "Use gx_decide_revision for actions on a registered comparison."),
-        "inputSchema": {
+        "description": ("Close the Run. Cite observations/reviews in evidence_refs, claims in claim_refs "
+                        "(lineage auto-inherited), delivered source#key or source#metric_id in metric_refs, "
+                        "and open limits in unresolved. Use gx_decide_revision for registered comparison actions."),
+        "inputSchema": _strip_descriptions({
             "type": "object", "required": ["conclusion", "evidence_refs"], "additionalProperties": False,
             "properties": {"conclusion": close["reason"], "evidence_refs": fields["evidence_refs"],
                            "claim_refs": close["claim_refs"], "unresolved": close["unresolved"],
                            "metric_refs": fields["metric_refs"], "stop_reason": fields["stop_reason"]},
-        },
+        }),
     }
 
 
@@ -257,6 +263,8 @@ def _save_recipe_tool(packet):
         fields = spec["inputSchema"]["properties"]
         for name in ("decision_points", "evaluation", "children"):
             fields.pop(name, None)
+        return spec
+    spec["inputSchema"] = _strip_descriptions(spec["inputSchema"])
     return spec
 
 
@@ -363,17 +371,17 @@ def _research_decision_tool(spec, brief):
         node["equivalent_to"] = {"type": "string"}
         node["inputs"] = {
             "type": "array",
-            "description": "Use declared method roles. Give an artifact or upstream node ref. "
-                           "Specify output by name when the node offers multiple files.",
+            "description": "Declared roles with artifact or upstream node ref (plus output if multi-file).",
             "items": {"type": "object", "additionalProperties": False, "required": ["role", "ref"],
                       "properties": {k: {"type": "string"} for k in ("role", "ref", "output")}},
         }
         if brief.get("scope") == "run":
-            projected["description"] = contracts.compact_decision_description(named_inputs=True) + v62_native.GOVERNING_HELP
-        projected["description"] += (
-            " Set add_node.equivalent_to to an existing node ID to require the same observation definition, "
-            "source and conditions. Omit for exploratory changes."
-        )
+            projected["description"] = (
+                "Submit rationale and ops. Cite delivered measurements by exact row keys in metric_refs; "
+                "name linked new nodes with local:<slug> (or bare slugs). "
+                "Declare TargetSpec/EvaluationCriteria changes in decision.adopt_governing_versions."
+            )
+        projected["description"] += " Set add_node.equivalent_to to an existing node ID for matched-condition repeats."
     if brief.get("scope") == "run":
         props = fields["decision"].get("properties")
         if isinstance(props, dict) and "request_diagnostic_help" not in props:
@@ -387,10 +395,7 @@ def _research_decision_tool(spec, brief):
                     "capability": {"type": "string"},
                     "input_refs": {"type": "array", "items": {"type": "string"}},
                 },
-                "description": (
-                    "Optional active help request: opens ONE bounded strictly read-only diagnostic "
-                    "sub-seat (zero job-dispatch authority) to inspect originals and receipts."
-                ),
+                "description": "Optional read-only diagnostic sub-seat request.",
             }
     if brief.get("scope") == "run" and harness_policy.named_method_inputs(brief):
         _compact_lead_draft(projected)
@@ -404,12 +409,7 @@ def _open_tool_with_seat(spec):
         props["seat_category"] = {
             "type": "string",
             "minLength": 1,
-            "description": (
-                "Optional seat category: omit to let GX route automatically by capability, or set "
-                "'compute_design' for compute/GPU design, generation, filtering, or simulation workflows; "
-                "'science_analysis' for literature, structural/domain analysis, input specification preparation, "
-                "or hypothesis analysis; 'evidence_audit' for independent numerical/QC verification."
-            ),
+            "description": "Optional seat category: omit for auto-routing, or 'compute_design', 'science_analysis', or 'evidence_audit'.",
         }
     if "sub_budget" in props and isinstance(props["sub_budget"], dict):
         base_desc = props["sub_budget"].get("description", "").strip()
@@ -797,13 +797,12 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
         if brief.get("scope") == "run" and harness_policy.named_method_inputs(brief):
             claim["description"] = (
                 "Cite originals and new analysis (derived work alone cannot establish formal support). "
-                "For formal measured values in statement/criteria use {{metric:METRIC_ID}} from cited originals "
-                "(disambiguate source when colliding); {{criterion}} applies only to structured prospective criteria; "
-                "put exploratory numbers in rationale/tables. "
-                "Directional levels (supported/opposed/mixed) require applicable scientific evidence (raw inputs or "
-                "execution alone stay open/insufficient). Optional evidence_check grades require every *_ref in "
-                "evidence_refs (model_executed & model_evaluation_checked require SCIENTIFIC_MODEL, not SCIENTIFIC_TOOL). "
-                "Revise via previous_claim_ref; adopt via decision.evidence_refs+claim_ref or close with claim_refs+evidence_refs."
+                "Use {{metric:METRIC_ID}} for measured values in statement ({{criterion}} only for structured "
+                "prospective criteria); unregistered criteria/rationale/limitations may state thresholds or "
+                "exploratory numbers. Directional levels require applicable evidence (raw inputs/execution stay "
+                "open/insufficient). Optional evidence_check requires every *_ref in evidence_refs (model_* requires "
+                "SCIENTIFIC_MODEL). Revise via previous_claim_ref; adopt via decision.evidence_refs+claim_ref or "
+                "close with claim_refs+evidence_refs."
             )
         claim["inputSchema"]["properties"]["evidence_check"] = v6_claims.evidence_check_spec(
             brief.get("harness_policy") == harness_policy.VERSION)
@@ -826,7 +825,10 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
     catalog.extend(lead_menu)
     if flags is not None:
         if flags["watch"]:
-            catalog.append(contracts.native_goal_tool_spec(v6_recipes.WATCH))
+            watch = deepcopy(contracts.native_goal_tool_spec(v6_recipes.WATCH))
+            if harness_policy.enabled(brief):
+                watch["inputSchema"] = _strip_descriptions(watch["inputSchema"])
+            catalog.append(watch)
         if flags["save_recipe"]:
             catalog.append(_save_recipe_tool(brief))
         if flags["recipes"]:
@@ -836,7 +838,9 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
 
     if harness_policy.enabled(brief):
         from . import project_drafts, python_transform, v62_reports
-        catalog.append(contracts.native_goal_tool_spec(research_closeout.LINK))
+        link = deepcopy(contracts.native_goal_tool_spec(research_closeout.LINK))
+        link["inputSchema"] = _strip_descriptions(link["inputSchema"])
+        catalog.append(link)
         if (brief or {}).get("scope", "run") == "run":
             catalog.append(python_transform.tool_spec(allow_reuse=harness_policy.named_method_inputs(brief), allow_draft_ref=bool(conn is not None and project_drafts.run_grants(conn, run_id)[1])))
             catalog.append(v62_reports.flag_counterevidence_tool_spec())

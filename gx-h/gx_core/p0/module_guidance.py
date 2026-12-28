@@ -100,41 +100,16 @@ def reply_tool_spec() -> dict[str, Any]:
     return {
         "type": "function",
         "name": REPLY_TOOL,
-        "description": (
-            "Reply to an OPEN module that paused with needs_guidance, sending guidance text and optional "
-            "visible attachment_refs so GX resumes that module on its existing conversation thread (or a "
-            "same-pool fallback thread if unrecoverable). Only replies to OPEN modules awaiting guidance; "
-            "for a finalized (COMPLETE/PARTIAL) module, open a successor via gx_open_module citing its report_ref."
-        ),
+        "description": "Reply to an OPEN module awaiting guidance (resumes its thread); pass optional visible attachment_refs.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "required": ["module_instance_id", "message"],
             "properties": {
-                "module_instance_id": {
-                    "type": "string",
-                    "minLength": 1,
-                    "description": "The module_instance_id of the OPEN module awaiting guidance.",
-                },
-                "message": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 8000,
-                    "description": "Guidance, updated direction, or answer for the waiting module.",
-                },
-                "attachment_refs": {
-                    "type": "array",
-                    "uniqueItems": True,
-                    "maxItems": 16,
-                    "items": {"type": "string", "minLength": 1},
-                    "description": "Optional visible artifact_refs to grant and deliver to the waiting module.",
-                },
-                "operation_key": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 128,
-                    "description": "Optional idempotency key for this reply.",
-                },
+                "module_instance_id": {"type": "string", "minLength": 1},
+                "message": {"type": "string", "minLength": 1, "maxLength": 8000},
+                "attachment_refs": {"type": "array", "uniqueItems": True, "maxItems": 16, "items": {"type": "string", "minLength": 1}},
+                "operation_key": {"type": "string", "minLength": 1, "maxLength": 128},
             },
         },
     }

@@ -204,84 +204,29 @@ def tool_spec(*, allow_reuse=False, allow_draft_ref=False) -> dict[str, Any]:
         "name": TOOL_NAME,
         "description": (
             f"Run offline Python on visible read-only copies (60s, 16 MiB). Write OUTPUT_PATH. {_WAIT_HINT} "
-            "Use INPUTS[i]['path'] or INPUT_PATH_BY_ROLE[role] (each input has index, artifact_ref, path, filename, "
-            "media_type, kind, sha256, optional object_type); also INPUT_MAP, INPUT_BY_NAME, INPUT_BY_ROLE, "
-            "INPUT_DIR, OUTPUT_DIR and mounted domain libraries. Returns derived_transform artifact_ref, sha256 "
-            "and provenance (not prediction evidence); registered formal metrics are recomputed."
+            "Read via INPUTS[i]['path'] / INPUT_PATH_BY_ROLE[role] / INPUT_MAP / INPUT_BY_NAME / INPUT_DIR / OUTPUT_DIR "
+            "and domain libs. Returns derived_transform artifact_ref (not prediction evidence)."
         ),
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "required": ["inputs", "code", "output_filename"],
             "properties": {
-                "inputs": {
-                    "type": "array",
-                    "uniqueItems": True,
-                    "maxItems": MAX_INPUT_COUNT,
-                    "items": {"type": "string", "minLength": 1},
-                    "description": "Ordered visible refs. Include the specification ref for a PI objective or adopted clause.",
-                },
-                "input_roles": {
-                    "type": "object",
-                    "description": (
-                        "Optional mapping of named input roles to 0-based index in inputs or exact artifact_ref in inputs. "
-                        "Two distinct roles may point to the same physical artifact_ref."
-                    ),
-                },
-                "code": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": MAX_CODE_CHARS,
-                    "description": "Python 3 source.",
-                },
-                "output_filename": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 128,
-                    "description": (
-                        "Output basename ending in "
-                        + ", ".join(sorted(ALLOWED_EXTENSIONS))
-                    ),
-                },
-                "output_object_type": {
-                    "type": "string",
-                    "minLength": 5,
-                    "maxLength": 128,
-                    "description": (
-                        "Optional semantic object_type '<namespace>.<name>/<major>' tag on the derived_transform output. "
-                        "Never elevates derived_transform into prediction Job evidence."
-                    ),
-                },
-                "description": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 512,
-                    "description": "Analysis summary.",
-                },
-                "media_type": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 128,
-                    "description": "Defaults from filename.",
-                },
-                "operation_key": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 128,
-                    "description": "Retry key for identical requests.",
-                },
-                "formal_metric_submission": {
-                    "type": "object",
-                    "description": (
-                        "Optional formal metric verification envelope naming a registered domain-pack "
-                        "operator, operator_version, input_ref, optional reference_ref, params, and entity/atom mapping."
-                    ),
-                },
+                "inputs": {"type": "array", "uniqueItems": True, "maxItems": MAX_INPUT_COUNT, "items": {"type": "string", "minLength": 1}},
+                "input_roles": {"type": "object"},
+                "code": {"type": "string", "minLength": 1, "maxLength": MAX_CODE_CHARS},
+                "output_filename": {"type": "string", "minLength": 1, "maxLength": 128,
+                                    "description": "Basename ending in " + ", ".join(sorted(ALLOWED_EXTENSIONS))},
+                "output_object_type": {"type": "string", "minLength": 5, "maxLength": 128},
+                "description": {"type": "string", "minLength": 1, "maxLength": 512},
+                "media_type": {"type": "string", "minLength": 1, "maxLength": 128},
+                "operation_key": {"type": "string", "minLength": 1, "maxLength": 128},
+                "formal_metric_submission": {"type": "object"},
             },
         },
     }
     if allow_reuse:
-        spec["description"] += " Use code XOR reuse_code_from (same task or accepted in scope). GX keeps the script."
+        spec["description"] += " Use code XOR reuse_code_from."
         spec["inputSchema"]["required"].remove("code")
         spec["inputSchema"]["properties"]["reuse_code_from"] = {
             "type": "string", "minLength": 1,
@@ -289,7 +234,7 @@ def tool_spec(*, allow_reuse=False, allow_draft_ref=False) -> dict[str, Any]:
         }
     if allow_draft_ref:
         spec["inputSchema"]["required"] = [r for r in spec["inputSchema"]["required"] if r != "code"]
-        spec["inputSchema"]["properties"]["draft_ref"] = {"type": "string", "minLength": 1, "description": "Granted draft_id from gx_task_context.project_drafts (code XOR reuse_code_from XOR draft_ref)."}
+        spec["inputSchema"]["properties"]["draft_ref"] = {"type": "string", "minLength": 1}
     return spec
 
 

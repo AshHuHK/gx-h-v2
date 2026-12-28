@@ -448,6 +448,7 @@ def project_workspace_steps_plan(
     unavailable_capabilities: Iterable[str] = (),
     disabled_capabilities: Iterable[str] = (),
     is_banned: Any = None,
+    allowed_capabilities: Iterable[str] | None = None,
     bound_providers: Mapping[str, str] | None = None,
     multi_provider_caps: Iterable[str] = (),
 ) -> dict[str, Any]:
@@ -505,6 +506,7 @@ def project_workspace_steps_plan(
     reusable_map = same_run_outputs or {}
     unavail_caps = set(unavailable_capabilities or ())
     disabled_caps = {str(c) for c in (disabled_capabilities or ()) if isinstance(c, str) and c}
+    allowed_caps = {str(c) for c in allowed_capabilities if isinstance(c, str) and c} if allowed_capabilities is not None else None
     bound_prov_map = {str(k): str(v) for k, v in (bound_providers or {}).items() if isinstance(k, str) and isinstance(v, str) and v}
     extra_multi_caps = {str(c) for c in (multi_provider_caps or ()) if isinstance(c, str) and c}
     bound_map = dict(bound_steps) if isinstance(bound_steps, Mapping) and bound_steps else {}
@@ -535,6 +537,8 @@ def project_workspace_steps_plan(
             non_run_reasons.append("capability_banned")
         if cap in disabled_caps or cap.split("@", 1)[0] in disabled_caps:
             non_run_reasons.append("explicitly_disabled")
+        if allowed_caps is not None and cap not in allowed_caps:
+            non_run_reasons.append("outside_run_scope")
         if isinstance(st.get("evidence_gate"), Mapping) or (isinstance(inst_op, Mapping) and inst_op.get("evidence_gate")):
             non_run_reasons.append("evidence_gate")
         if slot == cal_step:

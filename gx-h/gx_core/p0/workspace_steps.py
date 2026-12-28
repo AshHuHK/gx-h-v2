@@ -67,12 +67,16 @@ def _workspace_routing_scope(
         if _is_pi_disabled(cv):
             expanded_disabled.add(cv)
 
+    allowed_ceiling = pi_method_scope.ceiling(conn, run_id)
     enabled_caps = {cv for cv in granted if cv not in expanded_disabled and not _is_banned(cv)}
     selectable_caps = (
         {
             cv: rows[0]
             for cv, rows in active_by_cv.items()
-            if cv not in enabled_caps and cv not in expanded_disabled and not _is_banned(cv)
+            if cv not in enabled_caps
+            and cv not in expanded_disabled
+            and not _is_banned(cv)
+            and (allowed_ceiling is None or cv in allowed_ceiling)
         }
         if ws_enabled
         else {}
@@ -87,6 +91,7 @@ def _workspace_routing_scope(
     return {
         "scope_info": scope_info,
         "granted": granted,
+        "allowed_ceiling": allowed_ceiling,
         "run_inputs": run_inputs,
         "disabled_set": disabled_set,
         "withdrawn_set": withdrawn_set,
@@ -240,6 +245,13 @@ def _ensure_capability_granted(
                 f"Capability {cap_req!r} is not granted to this Run",
                 details={"reason": "capability_not_in_catalog", "capability": cap_req},
             )
+        allowed_ceiling = ctx.get("allowed_ceiling")
+        if allowed_ceiling is not None and (
+            cap_req in active_by_cv
+            or ("@" not in cap_req and any(cv.split("@", 1)[0] == cap_req for cv in active_by_cv))
+        ):
+            from . import pi_method_scope as _pms_req
+            _pms_req.require(conn, run_id, cap_req)
         raise SchemaInvalid(
             f"Unknown site capability {cap_req!r}",
             details={"reason": "capability_not_in_catalog", "capability": cap_req},
@@ -721,12 +733,15 @@ def list_site_methods(
             readiness = {"state": "unknown"}
         run_status: str | None = None
         if run_ctx is not None:
+            allowed_ceil = run_ctx.get("allowed_ceiling")
             if run_ctx["is_banned"](cv):
                 run_status = "banned"
             elif cv in run_ctx["expanded_disabled"]:
                 run_status = "disabled"
             elif cv in run_ctx["granted"]:
                 run_status = "available"
+            elif allowed_ceil is not None and cv not in allowed_ceil:
+                run_status = "outside_run_scope"
             else:
                 run_status = "selectable"
         out.append({
@@ -963,6 +978,46 @@ def _resolve_authorized_branch(
     return f"ws_{run_id}", None
 
 
+def _recorded_step_provider_readonly(
+    conn: sqlite3.Connection,
+    run_id: str,
+    saved_doc: Mapping[str, Any],
+) -> str | None:
+    """Resolve the effective provider bound to an earlier workspace step strictly read-only.
+
+    1) `saved_doc["provider"]` (recorded on every R4+ submission regardless of whether caller omitted `provider`).
+    2) Sealed admission manifest of the original node's job (`goal_capability.plugin` / `module_capability.plugin`).
+    3) Active/Goal-bound provider for `saved_doc["capability"]` in this Run.
+    """
+    saved_prov = saved_doc.get("provider")
+    if isinstance(saved_prov, str) and saved_prov.strip():
+        return saved_prov.strip()
+    nid = saved_doc.get("node_id")
+    if isinstance(nid, str) and nid:
+        nrow = conn.execute(
+            "SELECT job_id FROM v6_nodes WHERE run_id=? AND node_id=? LIMIT 1",
+            (run_id, nid),
+        ).fetchone()
+        if nrow is not None and nrow["job_id"] and workspace_objects._table_exists(conn, "p0_execution_manifests"):
+            mrow = conn.execute(
+                "SELECT admission_json FROM p0_execution_manifests WHERE job_id=? LIMIT 1",
+                (nrow["job_id"],),
+            ).fetchone()
+            if mrow is not None and mrow["admission_json"]:
+                try:
+                    adm = json.loads(mrow["admission_json"])
+                    for key in ("goal_capability", "module_capability"):
+                        plug = (adm.get(key) or {}).get("plugin") if isinstance(adm.get(key), dict) else None
+                        if isinstance(plug, dict) and plug.get("id") and plug.get("version"):
+                            return f"{plug['id']}@{plug['version']}"
+                except Exception:
+                    pass
+    saved_cap = saved_doc.get("capability")
+    if isinstance(saved_cap, str) and saved_cap:
+        return run_bound_providers(conn, run_id).get(saved_cap)
+    return None
+
+
 def _verify_replay_match(
     conn: sqlite3.Connection,
     run_id: str,
@@ -981,8 +1036,8 @@ def _verify_replay_match(
     root_dir: Path | None,
     op_id: str,
     saved_actor_fallback: str | None = None,
-) -> tuple[str, list[dict[str, Any]]]:
-    """Validate ownership, scope/branch authorization, and read-only input/param equivalence on replay."""
+) -> tuple[str, list[dict[str, Any]], str | None]:
+    """Validate ownership, scope/branch authorization, and read-only input/param/provider equivalence on replay."""
     owner_actor = saved_doc.get("actor") or saved_actor_fallback
     if blind and owner_actor != actor:
         raise ScopeDenied(
@@ -1014,16 +1069,20 @@ def _verify_replay_match(
             f"Conflicting workspace step replay for op_id={op_id!r}",
             details={"reason": "workspace_step_invalid", "op_id": op_id},
         )
-    if (
-        saved_doc.get("provider")
-        and isinstance(provider, str)
-        and provider.strip()
-        and provider.strip() != saved_doc["provider"]
-    ):
-        raise SchemaInvalid(
-            f"Conflicting workspace step provider replay for op_id={op_id!r}",
-            details={"reason": "workspace_step_invalid", "op_id": op_id},
-        )
+    actual_prov = _recorded_step_provider_readonly(conn, run_id, saved_doc)
+    if isinstance(provider, str) and provider.strip():
+        req_prov = provider.strip()
+        if not actual_prov or req_prov != actual_prov:
+            raise SchemaInvalid(
+                f"Conflicting workspace step provider replay for op_id={op_id!r}: "
+                f"originally bound to {actual_prov!r}, requested {req_prov!r}",
+                details={
+                    "reason": "workspace_step_provider_conflict",
+                    "op_id": op_id,
+                    "provider": req_prov,
+                    "bound_provider": actual_prov,
+                },
+            )
     saved_res = [r for r in (saved_doc.get("resolutions") or ()) if isinstance(r, Mapping)]
     _validate_replay_inputs(
         conn,
@@ -1035,7 +1094,7 @@ def _verify_replay_match(
         blind_refs=blind_refs,
         op_id=op_id,
     )
-    return str(saved_cap or capability), [dict(r) for r in saved_res]
+    return str(saved_cap or capability), [dict(r) for r in saved_res], actual_prov
 
 
 def submit_step(
@@ -1098,7 +1157,7 @@ def submit_step(
                 f"Workspace step receipt missing scope/branch provenance for op_id={eff_op_id!r}",
                 details={"reason": "workspace_step_corrupt", "op_id": eff_op_id},
             )
-        resolved_cap, resolutions = _verify_replay_match(
+        resolved_cap, resolutions, resolved_provider = _verify_replay_match(
             conn,
             run_id,
             saved_doc=saved_doc,
@@ -1118,6 +1177,9 @@ def submit_step(
         node_id = str(existing["node_id"])
     else:
         resolved_cap = _ensure_capability_granted(conn, run_id, capability, provider=provider)
+        resolved_provider = run_bound_providers(conn, run_id).get(resolved_cap) or (
+            provider.strip() if isinstance(provider, str) and provider.strip() else None
+        )
         allowed_priv_branch = workspace_objects.private_branch_for_scope(conn, run_id, scope)
         refs_list, role_order, input_edges, resolutions = _normalize_step_inputs(
             conn,
@@ -1133,7 +1195,7 @@ def submit_step(
         )
         req_sig = {
             "capability": resolved_cap,
-            **({"provider": provider.strip()} if isinstance(provider, str) and provider.strip() else {}),
+            **({"provider": resolved_provider} if resolved_provider else {}),
             "inputs": refs_list,
             "input_role_order": role_order,
             "parameters": params_dict,
@@ -1200,7 +1262,7 @@ def submit_step(
                         )
                     # Always enforce blind actor ownership + scope/branch match + content-equivalent replay
                     # AND adopt the committed winner's canonical `resolutions` provenance!
-                    resolved_cap, resolutions = _verify_replay_match(
+                    resolved_cap, resolutions, resolved_provider = _verify_replay_match(
                         conn,
                         run_id,
                         saved_doc=again_doc,
@@ -1239,7 +1301,7 @@ def submit_step(
                     "requested_branch_id": branch_id,
                     "node_id": node_id,
                     "capability": resolved_cap,
-                    **({"provider": provider.strip()} if isinstance(provider, str) and provider.strip() else {}),
+                    **({"provider": resolved_provider} if resolved_provider else {}),
                     "bound_refs": list(refs_list),
                     "input_role_order": role_order,
                     "input_edges": input_edges,
@@ -1361,6 +1423,7 @@ def submit_step(
     return {
         "op_id": eff_op_id,
         "capability": resolved_cap,
+        **({"provider": resolved_provider} if resolved_provider else {}),
         "resolutions": resolutions,
         **state,
     }

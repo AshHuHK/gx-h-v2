@@ -5395,6 +5395,40 @@ PYEOF
                     root_dir=ws_root_w1, wait=True, timeout_s=60.0,
                 )
                 self.assertIn(step1["status"], ("SUCCEEDED", "REUSED"), step1)
+                bound_meter_prov = step1.get("provider")
+                self.assertTrue(isinstance(bound_meter_prov, str) and bound_meter_prov.startswith("org.gx.meter-energy-audit@"), step1)
+                # R4 replay provider matrix (Architect R3 P1 / Codex2 R3 P1 / Codex#1 R3 P1-2):
+                # 1) Omitting provider replays identically; 2) Passing exact bound provider replays identically;
+                # 3) Passing conflicting provider on SAME op_id raises SchemaInvalid without creating any new node/job!
+                step1_rep_none = workspace_steps.submit_step(
+                    conn, rid_w1, capability="meter-telemetry-ingest@3",
+                    inputs={"raw_telemetry": str(raw_json)}, parameters={}, op_id="wf-step-1",
+                    root_dir=ws_root_w1, wait=True, timeout_s=60.0,
+                )
+                self.assertEqual(step1_rep_none["node_id"], step1["node_id"])
+                self.assertEqual(step1_rep_none.get("provider"), bound_meter_prov)
+                step1_rep_same = workspace_steps.submit_step(
+                    conn, rid_w1, capability="meter-telemetry-ingest@3", provider=bound_meter_prov,
+                    inputs={"raw_telemetry": str(raw_json)}, parameters={}, op_id="wf-step-1",
+                    root_dir=ws_root_w1, wait=True, timeout_s=60.0,
+                )
+                self.assertEqual(step1_rep_same["node_id"], step1["node_id"])
+                nodes_before_bad = conn.execute("SELECT COUNT(*) FROM v6_nodes WHERE run_id=?", (rid_w1,)).fetchone()[0]
+                jobs_before_bad = conn.execute("SELECT COUNT(*) FROM jobs WHERE run_id=?", (rid_w1,)).fetchone()[0]
+                with self.assertRaises(_SI) as rep_bad_ctx:
+                    workspace_steps.submit_step(
+                        conn, rid_w1, capability="meter-telemetry-ingest@3", provider="org.gx.meter-energy-audit@1.2.0",
+                        inputs={"raw_telemetry": str(raw_json)}, parameters={}, op_id="wf-step-1",
+                        root_dir=ws_root_w1, wait=True, timeout_s=60.0,
+                    )
+                self.assertEqual((rep_bad_ctx.exception.details or {}).get("reason"), "workspace_step_provider_conflict")
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM v6_nodes WHERE run_id=?", (rid_w1,)).fetchone()[0], nodes_before_bad)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM jobs WHERE run_id=?", (rid_w1,)).fetchone()[0], jobs_before_bad)
+                # Historical receipt fallback (without saved `provider` key) recovers provider from sealed manifest / binding!
+                legacy_prov = workspace_steps._recorded_step_provider_readonly(
+                    conn, rid_w1, {"node_id": step1["node_id"], "capability": "meter-telemetry-ingest@3"},
+                )
+                self.assertEqual(legacy_prov, bound_meter_prov)
                 s1_raw_ref = step1["resolutions"][0]["artifact_ref"]
                 s1_out_ref = next(iter(step1["outputs"].values()))["artifact_ref"]
                 step2 = workspace_steps.submit_step(
@@ -6002,6 +6036,38 @@ PYEOF
                 # Verify gx_run_step tool schema accepts optional `provider` cleanly:
                 self.assertIn("provider", workstation.run_step_tool_spec()["inputSchema"]["properties"])
                 self.assertNotIn("provider", workstation.run_step_tool_spec()["inputSchema"]["required"])
+
+                # 13) Codex#1 R3 P1-1: Methods outside a Run's frozen `pi_method_scope.ceiling` MUST report
+                #     `run_status='outside_run_scope'` (not 'selectable'), reject via ScopeDenied(pi_method_scope),
+                #     and mark recipe `workflow_steps_plan` non-runnable (`outside_run_scope`, still editable=True)!
+                from gx_core.p0 import pi_method_scope as _pms_r4
+                from gx_core.errors import ScopeDenied as _SD
+                af_ceil = _pms_r4.ceiling(conn, rid_af)
+                self.assertIsNotNone(af_ceil)
+                self.assertNotIn("tl1a-coordinate-quality@1", af_ceil)
+                tl_af_cards = workspace_steps.list_site_methods(
+                    query="tl1a-coordinate-quality", all_versions=True, conn=conn, run_id=rid_af,
+                )
+                self.assertGreaterEqual(len(tl_af_cards), 1)
+                self.assertTrue(all(c.get("run_status") == "outside_run_scope" for c in tl_af_cards), tl_af_cards)
+                with self.assertRaises(_SD) as ceil_ctx:
+                    workspace_steps._ensure_capability_granted(conn, rid_af, "tl1a-coordinate-quality@1")
+                self.assertEqual((ceil_ctx.exception.details or {}).get("reason"), "pi_method_scope")
+                tl_rec_def = {
+                    "schema": "gx.research-recipe/4",
+                    "inputs": {"structure": {"kind": "fetched_material"}},
+                    "steps": [{"slot": "qc", "capability": "tl1a-coordinate-quality@1", "method_digest": "1" * 64,
+                               "inputs": [{"input": "structure"}], "input_role_order": ["structure"],
+                               "outputs": [], "depends_on": [], "parameters": {}}],
+                    "provider_pins": {"tl1a-coordinate-quality@1": {"plugin": {"id": "org.gx.protein", "version": "0.2.0", "sha256": "f" * 64}}},
+                }
+                tl_plan = recipe_views.project_workspace_steps_plan(
+                    tl_rec_def, "3" * 64, reference="tl1a-qc@1",
+                    allowed_capabilities=set(af_ceil),
+                )
+                self.assertTrue(tl_plan["editable"])
+                self.assertFalse(tl_plan["all_steps_runnable_via_gx_run_step"])
+                self.assertIn("outside_run_scope", tl_plan["steps"][0]["non_run_step_reasons"])
             finally:
                 conn.close()
 

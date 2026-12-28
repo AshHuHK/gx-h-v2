@@ -1464,6 +1464,8 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
         }
         inst_scope = _as_inst.scope_for_run(conn, run_id, scope="run") or {}
         inst_disabled = set(inst_scope.get("disabled") or ()) | set(_pms_inst.pi_disabled_capabilities(conn, run_id))
+        inst_pi_ceil = _pms_inst.ceiling(conn, run_id)
+        inst_allowed = (set(inst_pi_ceil) | set(inst_scope.get("enabled") or ())) if inst_pi_ceil is not None else None
         inst_unavail = set(answer.get("missing_manifest_capabilities") or ()) | unresolved_step_caps
         from ..plugins import static_catalog_index as _sci_inst
         _provs_by_cv: dict[str, set[str]] = {}
@@ -1483,6 +1485,7 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
             unavailable_capabilities=inst_unavail,
             disabled_capabilities=inst_disabled,
             is_banned=inst_scope.get("is_banned"),
+            allowed_capabilities=inst_allowed,
             bound_providers=_ws_st_inst.run_bound_providers(conn, run_id),
             multi_provider_caps={cv for cv, ps in _provs_by_cv.items() if len(ps) > 1},
         )

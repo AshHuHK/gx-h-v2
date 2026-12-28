@@ -2585,6 +2585,8 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 for _dk in ("disabled_capabilities", "paused_capabilities"):
                     if isinstance(p0_spec_sl.get(_dk), list):
                         disabled_sl.update(str(v) for v in p0_spec_sl[_dk] if isinstance(v, str))
+                pi_ceil_sl = _pms_sl.ceiling(conn, run_id)
+                allowed_sl = (set(pi_ceil_sl) | set((scope_info or {}).get("enabled") or ())) if pi_ceil_sl is not None else None
                 ws_plan = recipe_views.project_workspace_steps_plan(
                     recipe_defs[rkey],
                     row["digest"],
@@ -2597,6 +2599,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                     workspace_open_catalog=(scope == "run" and _ws_obj_sl.workspace_api_version(conn, run_id) >= 1),
                     disabled_capabilities=disabled_sl,
                     is_banned=(scope_info or {}).get("is_banned"),
+                    allowed_capabilities=allowed_sl,
                     bound_providers=_ws_st_sl.run_bound_providers(conn, run_id, inputs),
                 )
             return {
@@ -2890,6 +2893,8 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             for _dk in ("disabled_capabilities", "paused_capabilities"):
                 if isinstance(p0_spec_dt.get(_dk), list):
                     disabled_dt.update(str(v) for v in p0_spec_dt[_dk] if isinstance(v, str))
+            pi_ceil_dt = _pms_dt.ceiling(conn, run_id)
+            allowed_dt = (set(pi_ceil_dt) | set((scope_info or {}).get("enabled") or ())) if pi_ceil_dt is not None else None
             ws_plan_detail = _rv_plan.project_workspace_steps_plan(
                 recipe_defs[(row["reference"], row["digest"])],
                 row["digest"],
@@ -2901,6 +2906,7 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 workspace_open_catalog=(scope == "run" and _ws_obj_dt.workspace_api_version(conn, run_id) >= 1),
                 disabled_capabilities=disabled_dt,
                 is_banned=(scope_info or {}).get("is_banned"),
+                allowed_capabilities=allowed_dt,
                 bound_providers=_ws_st_dt.run_bound_providers(conn, run_id, inputs),
             )
         return {**revision, **facts_view, **extra_meta, **version_facts,

@@ -1467,44 +1467,47 @@ class Roots:
         from . import module_hierarchy
         expected_pool = seat.get("pool_id") if isinstance(seat, dict) else None
         # Ownership BEFORE readiness for same-task retries (attempt > 1):
-        # Once this task has a prior actual attempt delivery B, NEVER fall back to an older
-        # task's thread A via exclude_task_id or stale continuation metadata!
+        # Cross-task lookup is strictly restricted to the INITIAL attempt (attempt == 1).
+        # Any retry (attempt > 1) MUST either resume its OWN currently-owned same-task thread B
+        # (matching task_id, scope='run', goal_version, pool, and no newer task assignment on B)
+        # or open a FRESH thread (None) — NEVER fall back to an older task's thread A!
         if int(attempt or 1) > 1:
             latest = module_hierarchy.latest_task_attempt_delivery(self.conn, self.run_id, task["task_id"])
-            if latest and latest.get("thread_id"):
-                tid = latest["thread_id"]
-                lc_prev = t_input.get("lead_continuation")
-                if (
-                    isinstance(lc_prev, dict)
-                    and lc_prev.get("fallback_used")
-                    and lc_prev.get("resume_thread_id") == tid
-                ):
+            if not latest or not latest.get("thread_id"):
+                return None
+            tid = latest["thread_id"]
+            lc_prev = t_input.get("lead_continuation")
+            if (
+                isinstance(lc_prev, dict)
+                and lc_prev.get("fallback_used")
+                and lc_prev.get("resume_thread_id") == tid
+            ):
+                return None
+            orig = self._same_task_owned_binding(task, brief_obj, tid)
+            if orig is None:
+                return None
+            orig_pool = self._pool_for_row(orig)
+            if expected_pool and orig_pool and orig_pool != expected_pool:
+                return None
+            if tid in self.active_turns or self._has_unresolved_delivery(tid):
+                return None
+            ok_term, _ = module_hierarchy._resumable_terminal_state(self.conn, tid)
+            if not ok_term:
+                return None
+            if orig.get("lease_id"):
+                live_lease = self.conn.execute(
+                    "SELECT 1 FROM leases l JOIN tasks t ON t.task_id=l.task_id "
+                    "WHERE l.lease_id=? AND l.released_at IS NULL AND t.status IN ('CLAIMED','RUNNING') AND t.task_id<>?",
+                    (orig["lease_id"], task["task_id"]),
+                ).fetchone()
+                if live_lease is not None:
                     return None
-                orig = self._binding(tid)
-                if orig is None or orig["state"] == "archived_main" or orig.get("wait_job_id"):
-                    return None
-                orig_pool = self._pool_for_row(orig)
-                if expected_pool and orig_pool and orig_pool != expected_pool:
-                    return None
-                if tid in self.active_turns or self._has_unresolved_delivery(tid):
-                    return None
-                ok_term, _ = module_hierarchy._resumable_terminal_state(self.conn, tid)
-                if not ok_term:
-                    return None
-                if orig.get("lease_id"):
-                    live_lease = self.conn.execute(
-                        "SELECT 1 FROM leases l JOIN tasks t ON t.task_id=l.task_id "
-                        "WHERE l.lease_id=? AND l.released_at IS NULL AND t.status IN ('CLAIMED','RUNNING') AND t.task_id<>?",
-                        (orig["lease_id"], task["task_id"]),
-                    ).fetchone()
-                    if live_lease is not None:
-                        return None
-                return {
-                    "scope": "run",
-                    "previous_task_id": task["task_id"],
-                    "resume_thread_id": tid,
-                    "resume_pool_id": orig_pool or expected_pool,
-                }
+            return {
+                "scope": "run",
+                "previous_task_id": task["task_id"],
+                "resume_thread_id": tid,
+                "resume_pool_id": orig_pool or expected_pool,
+            }
         lc = t_input.get("lead_continuation")
         if isinstance(lc, dict) and lc.get("resume_thread_id") and not lc.get("fallback_used"):
             return lc
@@ -1525,14 +1528,67 @@ class Roots:
             "resume_pool_id": resumable["pool_id"] or expected_pool,
         }
 
+    def _same_task_owned_binding(self, task, brief_obj, tid):
+        """Revalidate that `tid` is still actively owned by `task` with matching scope and goal_version."""
+        orig = self._binding(tid)
+        if orig is None or orig["state"] == "archived_main" or orig.get("wait_job_id"):
+            return None
+        if orig.get("task_id") != task["task_id"]:
+            return None
+        # Verify no newer native input assignment reassigned `tid` to a different task.
+        latest_on_tid = self.conn.execute(
+            """SELECT json_extract(payload_json, '$.task_id') AS task_id
+               FROM events
+               WHERE run_id=? AND kind='gx.native_input.assigned' AND actor=?
+               ORDER BY event_id DESC LIMIT 1""",
+            (self.run_id, tid),
+        ).fetchone()
+        if latest_on_tid is not None and latest_on_tid["task_id"] and latest_on_tid["task_id"] != task["task_id"]:
+            return None
+        # Verify current decision-task scope and goal_version match this brief.
+        dt = self.conn.execute(
+            "SELECT scope, goal_version FROM v6_decision_tasks WHERE task_id=?",
+            (orig["task_id"],),
+        ).fetchone()
+        if dt is not None:
+            if dt["scope"] != brief_obj.get("scope") or dt["goal_version"] != brief_obj.get("goal_version"):
+                return None
+        return orig
+
+    def _would_starve_last_slot(self, task_id):
+        """Shared last-slot anti-starvation guard: return True when yielding would block competing READY work."""
+        has_run_and_task = bool(
+            self.conn.execute("SELECT 1 FROM runs WHERE run_id=?", (self.run_id,)).fetchone()
+            and self.conn.execute("SELECT 1 FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        )
+        if not has_run_and_task:
+            return False
+        try:
+            from .team_admission import peek_claim_capacity
+            capacity, unavailable = peek_claim_capacity(self.conn, self.run_id, task_id)
+            snap = snapshot.load(self.conn, self.run_id, now=clock.now_iso())
+            admit = scheduler.admit_claim(snap, task_id, root_capacity=capacity, unavailable=unavailable)
+            if not admit.admitted:
+                return True
+            other_ready = any(
+                t.task_id != task_id
+                and t.status == "READY"
+                and t.task_id not in unavailable
+                and records.dependencies_satisfied(self.conn, t.task_id)[0]
+                for t in snap.tasks
+            )
+            return bool(admit.capacity.slots <= 1 and other_ready)
+        except Exception:
+            return True
+
     def _same_task_retry_settling(self, task, seat):
         """Return `(same_task_owned, thread_id)` for a READY same-task retry whose latest actual attempt B
         ended as an acknowledged interrupted turn with a single open HELD reservation.
 
-        - Ownership is determined FIRST: if `task` already has a prior attempt delivery B,
-          `same_task_owned=True` prevents falling through to cross-task wait or stale Thread A.
+        - Ownership is determined strictly by retry attempt count (`attempt >= 1` for run-scope Lead):
+          retries NEVER fall through to cross-task wait or stale Thread A, even if attempt 1 never bound a thread.
         - Fixed 15.0s deadline anchored strictly at the `CLAIMED/RUNNING -> READY` task.transition event
-          (never reservation created_at, never renewed on poll), with last-slot anti-starvation check.
+          (never reservation created_at, never renewed on poll), with shared last-slot anti-starvation check.
         """
         if not self.mode.decision_task(task) or not harness_policy.active(self.conn, self.run_id):
             return False, None
@@ -1544,15 +1600,15 @@ class Roots:
         brief_obj = t_input.get("brief")
         if not isinstance(brief_obj, dict) or brief_obj.get("scope") != "run":
             return False, None
+        # Any run-scope Lead retry (attempt >= 1) is same-task owned — NEVER fall through to cross-task wait!
         from . import module_hierarchy
         latest = module_hierarchy.latest_task_attempt_delivery(self.conn, self.run_id, task["task_id"])
         if not latest or not latest.get("thread_id"):
-            return False, None
+            return True, None
         tid = latest["thread_id"]
-        # Same-task ownership is now established — never fall through to cross-task settling!
         expected_pool = seat.get("pool_id") if isinstance(seat, dict) else None
-        orig = self._binding(tid)
-        if orig is None or orig["state"] == "archived_main" or orig.get("wait_job_id"):
+        orig = self._same_task_owned_binding(task, brief_obj, tid)
+        if orig is None:
             return True, None
         orig_pool = self._pool_for_row(orig)
         if expected_pool and orig_pool and orig_pool != expected_pool:
@@ -1618,30 +1674,8 @@ class Roots:
         age = clock.age_seconds(requeue_ev["ts"])
         if age < 0 or age >= 15.0:
             return True, None
-        # Last-slot anti-starvation guard (exact parity with _predecessor_thread_settling).
-        has_run_and_task = bool(
-            self.conn.execute("SELECT 1 FROM runs WHERE run_id=?", (self.run_id,)).fetchone()
-            and self.conn.execute("SELECT 1 FROM tasks WHERE task_id=?", (task["task_id"],)).fetchone()
-        )
-        if has_run_and_task:
-            try:
-                from .team_admission import peek_claim_capacity
-                capacity, unavailable = peek_claim_capacity(self.conn, self.run_id, task["task_id"])
-                snap = snapshot.load(self.conn, self.run_id, now=clock.now_iso())
-                admit = scheduler.admit_claim(snap, task["task_id"], root_capacity=capacity, unavailable=unavailable)
-                if not admit.admitted:
-                    return True, None
-                other_ready = any(
-                    t.task_id != task["task_id"]
-                    and t.status == "READY"
-                    and t.task_id not in unavailable
-                    and records.dependencies_satisfied(self.conn, t.task_id)[0]
-                    for t in snap.tasks
-                )
-                if admit.capacity.slots <= 1 and other_ready:
-                    return True, None
-            except Exception:
-                return True, None
+        if self._would_starve_last_slot(task["task_id"]):
+            return True, None
         return True, tid
 
     def _predecessor_thread_settling(self, task, seat):
@@ -1767,31 +1801,8 @@ class Roots:
         ok_term, prev_term = module_hierarchy._resumable_terminal_state(self.conn, tid)
         if ok_term and not active_same_turn and (prev_term is None or prev_term.get("goal_checked_at")):
             return None
-        # Last-slot anti-starvation guard against scheduling/dispatch.py READY pool headroom:
-        # forfeit optional yield immediately if only <=1 slot remains while competing READY tasks exist!
-        has_run_and_task = bool(
-            self.conn.execute("SELECT 1 FROM runs WHERE run_id=?", (self.run_id,)).fetchone()
-            and self.conn.execute("SELECT 1 FROM tasks WHERE task_id=?", (task["task_id"],)).fetchone()
-        )
-        if has_run_and_task:
-            try:
-                from .team_admission import peek_claim_capacity
-                capacity, unavailable = peek_claim_capacity(self.conn, self.run_id, task["task_id"])
-                snap = snapshot.load(self.conn, self.run_id, now=clock.now_iso())
-                admit = scheduler.admit_claim(snap, task["task_id"], root_capacity=capacity, unavailable=unavailable)
-                if not admit.admitted:
-                    return None
-                other_ready = any(
-                    t.task_id != task["task_id"]
-                    and t.status == "READY"
-                    and t.task_id not in unavailable
-                    and records.dependencies_satisfied(self.conn, t.task_id)[0]
-                    for t in snap.tasks
-                )
-                if admit.capacity.slots <= 1 and other_ready:
-                    return None
-            except Exception:
-                return None
+        if self._would_starve_last_slot(task["task_id"]):
+            return None
         return tid
 
     def _clear_settled_terminal_for_resume(self, orig_tid):
@@ -1855,6 +1866,17 @@ class Roots:
                 return None
         t_input = store.loads(task, "input_json", {})
         frozen = t_input["brief"]
+        if orig.get("task_id"):
+            orig_dt = self.conn.execute(
+                "SELECT scope, goal_version FROM v6_decision_tasks WHERE task_id=?",
+                (orig["task_id"],),
+            ).fetchone()
+            if orig_dt is not None and (
+                orig_dt["scope"] != frozen.get("scope") or orig_dt["goal_version"] != frozen.get("goal_version")
+            ):
+                return None
+        if int(attempt or 1) > 1 and orig.get("task_id") != task["task_id"]:
+            return None
         new_tool_names = [tool["name"] for tool in v6_native.tool_specs(WORKER_TOOLS, frozen, conn=self.conn, run_id=self.run_id)]
         orig_tool_names = json.loads(orig["tool_names_json"] or "[]")
         # Never swallow newly eligible recipe tools (`gx_save_recipe` / `gx_instantiate_recipe`)
@@ -1992,6 +2014,17 @@ class Roots:
                 return None
         t_input = store.loads(task, "input_json", {})
         frozen = t_input["brief"]
+        if orig.get("task_id"):
+            orig_dt = self.conn.execute(
+                "SELECT scope, goal_version FROM v6_decision_tasks WHERE task_id=?",
+                (orig["task_id"],),
+            ).fetchone()
+            if orig_dt is not None and (
+                orig_dt["scope"] != frozen.get("scope") or orig_dt["goal_version"] != frozen.get("goal_version")
+            ):
+                return None
+        if int(attempt or 1) > 1 and orig.get("task_id") != task["task_id"]:
+            return None
         if v62_native.module_scope(frozen):
             from . import v62_modules
             frozen = v62_modules.delivery_context(self.conn, self.run_id, frozen, attempt)

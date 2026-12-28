@@ -73,6 +73,8 @@ def build_iggm_cohort_v4(
     binder_chains: list[str],
     records: list[dict[str, Any]],
     seed: int,
+    requested_samples: int | None = None,
+    target_chain_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build strict Draft 2020-12 `gx.candidate_cohort/4` via `gx_bio_entity.build_cohort_v4`."""
     stage = "evaluation" if mode == "seq2str" else "generation"
@@ -80,12 +82,20 @@ def build_iggm_cohort_v4(
     v4_inputs: list[dict[str, Any]] = []
     for rec in records:
         cand_id = str(rec["candidate_id"])
-        cm = {
+        cm: dict[str, Any] = {
             "receptor_chains": ["A"],
             "binder_chains": list(binder_chains),
             "chain_sequences": dict(rec["chain_sequences"]),
+            **({"target_chain_map": dict(target_chain_map)} if target_chain_map else {}),
             **({"binder_chain": binder_chains[0]} if len(binder_chains) == 1 else {}),
         }
+        scores = []
+        raw_meas: dict[str, Any] = {}
+        for mkey in ("ranking_confidence", "iptm", "plddt_binder", "plddt_design", "ptm"):
+            val = rec.get(mkey)
+            if val is not None:
+                scores.append({"metric": mkey, "value": float(val), "unit": "1", "capability": CAPABILITY, "higher_is_better": True})
+                raw_meas[mkey] = float(val)
         v4_inputs.append({
             "candidate_id": cand_id,
             "chemistry": "linear",
@@ -101,23 +111,12 @@ def build_iggm_cohort_v4(
                     "sha256": rec["structure_sha256"],
                 }],
                 "chain_mapping": cm,
-                "scores": [
-                    {"metric": "ranking_confidence", "value": float(rec["ranking_confidence"]), "unit": "1", "capability": CAPABILITY, "higher_is_better": True},
-                    {"metric": "iptm", "value": float(rec["iptm"]), "unit": "1", "capability": CAPABILITY, "higher_is_better": True},
-                    {"metric": "plddt_binder", "value": float(rec["plddt_binder"]), "unit": "1", "capability": CAPABILITY, "higher_is_better": True},
-                    {"metric": "plddt_design", "value": float(rec["plddt_design"]), "unit": "1", "capability": CAPABILITY, "higher_is_better": True},
-                    {"metric": "ptm", "value": float(rec["ptm"]), "unit": "1", "capability": CAPABILITY, "higher_is_better": True},
-                ],
-                "raw_measurements": {
-                    "ranking_confidence": float(rec["ranking_confidence"]),
-                    "iptm": float(rec["iptm"]),
-                    "plddt_binder": float(rec["plddt_binder"]),
-                    "plddt_design": float(rec["plddt_design"]),
-                    "ptm": float(rec["ptm"]),
-                },
+                "scores": scores,
+                "raw_measurements": raw_meas,
             }],
         })
 
+    req_n = int(requested_samples) if requested_samples is not None else len(records)
     cohort = gbe.build_cohort_v4(
         job_id=cohort_id,
         capability=CAPABILITY,
@@ -130,8 +129,16 @@ def build_iggm_cohort_v4(
         chemistry="linear",
         randomness={"mode": "seeded", "seed": int(seed)},
         require_complete=True,
-        chain_mapping={"receptor_chains": ["A"], "binder_chains": list(binder_chains)},
-        denominators={"generated": len(records)},
+        chain_mapping={
+            "receptor_chains": ["A"],
+            "binder_chains": list(binder_chains),
+            **({"target_chain_map": dict(target_chain_map)} if target_chain_map else {}),
+        },
+        denominators={
+            "requested_samples": req_n,
+            "generated": len(records),
+            "missing_predictions": max(0, req_n - len(records)),
+        },
         limitations="IgGM ConfidenceHead scores are internal to the IgGM v1.5 trunk; use orthogonal refolding (opendde-v2-cofold-eval, protenix-v2-fold, or af3-fold) to verify generated antibodies.",
     )
     cohort["produced_by"]["mode"] = mode
@@ -207,15 +214,28 @@ def main() -> None:
                 fasta_map["H"] = struct_seqs["H"]
             if "L" in struct_seqs:
                 fasta_map["L"] = struct_seqs["L"]
-            ag_ch = next((c for c in struct_seqs if c not in ("H", "L")), None)
-            if ag_ch:
-                fasta_map["A"] = struct_seqs[ag_ch]
         if "H" not in fasta_map:
             raise SystemExit("iggm-antibody-design requires a heavy chain (>H in antibody_fasta or chain H in structure)")
-        if "A" not in fasta_map:
-            ag_ch = next((c for c in struct_seqs if c not in ("H", "L")), next(iter(struct_seqs), ""))
-            if ag_ch:
-                fasta_map["A"] = struct_seqs[ag_ch]
+
+        # Resolve antigen chain ID, sequence, and epitope numbering TOGETHER (never pick VL as antigen!).
+        ent_targets = resolved_spec["target_chains"]
+        ent_binders = set(resolved_spec.get("binder_chains") or ())
+        rec_chains_spec = ent_targets or ((spec_doc.get("chain_roles") or {}).get("receptor_chains") if isinstance(spec_doc, dict) else None)
+        if isinstance(rec_chains_spec, list) and rec_chains_spec and str(rec_chains_spec[0]) in struct_seqs:
+            ag_pdb_chain = str(rec_chains_spec[0])
+        else:
+            ab_seqs = {s for s in (fasta_map.get("H"), fasta_map.get("L")) if s}
+            ag_pdb_chain = next(
+                (c for c in struct_seqs if c not in ("H", "L") and c not in ent_binders and struct_seqs[c] not in ab_seqs),
+                "",
+            )
+            if not ag_pdb_chain:
+                ag_pdb_chain = next((c for c in struct_seqs if c not in ("H", "L")), next(iter(struct_seqs), ""))
+        if not fasta_map.get("A") and ag_pdb_chain and ag_pdb_chain in struct_seqs:
+            fasta_map["A"] = struct_seqs[ag_pdb_chain]
+        expected_ag_seq = fasta_map.get("A", "")
+        target_chain_map = {ag_pdb_chain: "A"} if ag_pdb_chain else {}
+
         if args.mode in ("design", "inverse_design", "fr_design", "affinity_maturation"):
             if "X" not in fasta_map["H"] and "X" not in fasta_map.get("L", ""):
                 fasta_map["H"] = _mask_cdrh3(fasta_map["H"])
@@ -232,14 +252,6 @@ def main() -> None:
 
         raw_out = work / "iggm_out"
         raw_out.mkdir()
-        ent_targets = resolved_spec["target_chains"]
-        rec_chains = ent_targets or ((spec_doc.get("chain_roles") or {}).get("receptor_chains") if isinstance(spec_doc, dict) else None)
-        if isinstance(rec_chains, list) and rec_chains and str(rec_chains[0]) in struct_seqs:
-            ag_pdb_chain = str(rec_chains[0])
-        elif "A" in struct_seqs:
-            ag_pdb_chain = "A"
-        else:
-            ag_pdb_chain = next((c for c in struct_seqs if c not in ("H", "L")), next(iter(struct_seqs), "A"))
 
         if args.mode != "affinity_maturation" and fasta_map.get("A"):
             seqs_list: list[dict[str, Any]] = [
@@ -313,6 +325,16 @@ def main() -> None:
         if not pdb_files:
             raise SystemExit("IgGM produced zero output PDB structures")
 
+        def _opt_float(d: dict[str, Any], key: str, ndigits: int = 4) -> float | None:
+            raw = d.get(key)
+            if raw is None or isinstance(raw, bool):
+                return None
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                return None
+            return round(val, ndigits) if (val == val and abs(val) != float("inf")) else None
+
         binder_chains = ["H", "L"] if fasta_map.get("L") else ["H"]
         records: list[dict[str, Any]] = []
         for idx, pdb_p in enumerate(pdb_files):
@@ -330,12 +352,8 @@ def main() -> None:
 
             h_seq = out_struct_seqs.get("H") or out_fa.get("H", "")
             l_seq = out_struct_seqs.get("L") or out_fa.get("L", "")
-            ag_seq = out_struct_seqs.get("A") or out_fa.get("A", fasta_map.get("A", ""))
-            iptm = float(conf.get("iptm", 0.0))
-            ptm = float(conf.get("ptm", 0.0))
-            plddt_b = float(conf.get("plddt_binder", 0.0))
-            plddt_d = float(conf.get("plddt_design", 0.0))
-            rank_c = float(conf.get("ranking_confidence", 0.0))
+            # Declare antigen sequence strictly from resolved frozen input antigen (NEVER self-echo a mismatched output chain!).
+            ag_seq = expected_ag_seq or out_struct_seqs.get("A") or out_fa.get("A", "")
             records.append({
                 "candidate_id": cand_id,
                 "mode": args.mode,
@@ -344,14 +362,25 @@ def main() -> None:
                 "chain_sequences": {"H": h_seq, **({"L": l_seq} if l_seq else {}), **({"A": ag_seq} if ag_seq else {})},
                 "structure_rel_path": cif_rel,
                 "structure_sha256": _sha256_file(cif_dst),
-                "iptm": round(iptm, 4),
-                "ptm": round(ptm, 4),
-                "plddt_binder": round(plddt_b, 4),
-                "plddt_design": round(plddt_d, 4),
-                "ranking_confidence": round(rank_c, 4),
+                "iptm": _opt_float(conf, "iptm"),
+                "ptm": _opt_float(conf, "ptm"),
+                "plddt_binder": _opt_float(conf, "plddt_binder"),
+                "plddt_design": _opt_float(conf, "plddt_design"),
+                "ranking_confidence": _opt_float(conf, "ranking_confidence"),
             })
 
-    records.sort(key=lambda c: (-c["ranking_confidence"], -c["iptm"], -c["plddt_binder"]))
+    def _rank_key(c: dict[str, Any]) -> tuple[int, float, float, float]:
+        rc = c.get("ranking_confidence")
+        ip = c.get("iptm")
+        pb = c.get("plddt_binder")
+        return (
+            0 if rc is not None else 1,
+            -(rc if rc is not None else -1.0),
+            -(ip if ip is not None else -1.0),
+            -(pb if pb is not None else -1.0),
+        )
+
+    records.sort(key=_rank_key)
     shutil.copyfile(out_dir / records[0]["structure_rel_path"], out_dir / "top-candidate.cif")
 
     cohort = build_iggm_cohort_v4(
@@ -362,8 +391,14 @@ def main() -> None:
         binder_chains=binder_chains,
         records=records,
         seed=args.seed,
+        requested_samples=int(args.num_samples),
+        target_chain_map=target_chain_map,
     )
     (out_dir / "candidate-cohort.json").write_text(json.dumps(cohort, indent=2) + "\n", encoding="utf-8")
+
+    def _best_opt(key: str) -> float | None:
+        vals = [c[key] for c in records if c.get(key) is not None]
+        return max(vals) if vals else None
 
     summary = {
         "schema": "gx.iggm_design_summary/1",
@@ -371,14 +406,17 @@ def main() -> None:
         "mode": args.mode,
         "plm_backbone": args.plm_backbone,
         "target_id": target_id,
+        "antigen_source_chain": ag_pdb_chain,
         "binder_chains": binder_chains,
+        "requested_samples": int(args.num_samples),
         "generated": len(records),
+        "missing_predictions_count": max(0, int(args.num_samples) - len(records)),
         "top_candidate_id": records[0]["candidate_id"],
-        "best_iptm": records[0]["iptm"],
-        "best_plddt_binder": records[0]["plddt_binder"],
-        "best_plddt_design": records[0]["plddt_design"],
-        "best_ptm": records[0]["ptm"],
-        "best_ranking_confidence": records[0]["ranking_confidence"],
+        "best_iptm": _best_opt("iptm"),
+        "best_plddt_binder": _best_opt("plddt_binder"),
+        "best_plddt_design": _best_opt("plddt_design"),
+        "best_ptm": _best_opt("ptm"),
+        "best_ranking_confidence": _best_opt("ranking_confidence"),
         "candidates": records,
         "architecture_family": "iggm_v1.5",
         "requires_orthogonal_refolding": args.mode != "seq2str",

@@ -168,6 +168,96 @@ def _norm_scores(raw_scores: Sequence[Mapping[str, Any]], capability: str) -> li
     return out
 
 
+def _norm_chain_list(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        toks = [t.strip() for t in raw.split(",") if t.strip()]
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        toks = [str(x).strip() for x in raw if str(x or "").strip()]
+    else:
+        toks = []
+    seen: set[str] = set()
+    out: list[str] = []
+    for t in toks:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def resolve_cohort_member_chain_mapping(
+    cohort_doc: Mapping[str, Any] | None,
+    candidate_doc: Mapping[str, Any] | None = None,
+    member_doc: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Single canonical cohort -> candidate -> member chain-mapping merger (shared by verifier and consumers).
+
+    - Deep-merges `chain_sequences` and `target_chain_map` key-by-key so cohort-level chain sequences
+      (e.g. inherited Light chain L) are NEVER discarded by member-level partial sequence maps.
+    - Preserves ordered `binder_chains` and `receptor_chains`; an explicit empty inner `binder_chains: []`
+      (or `receptor_chains: []`) when an outer layer declared non-empty roles is recorded as a
+      contradiction and NEVER erases outer roles.
+    """
+    layers: list[tuple[str, Mapping[str, Any], Mapping[str, Any]]] = []
+    for label, doc in (("cohort", cohort_doc), ("candidate", candidate_doc), ("member", member_doc)):
+        if not isinstance(doc, Mapping):
+            continue
+        cm = doc.get("chain_mapping")
+        layers.append((label, doc, cm if isinstance(cm, Mapping) else {}))
+
+    binder_chains: list[str] = []
+    receptor_chains: list[str] = []
+    chain_sequences: dict[str, str] = {}
+    target_chain_map: dict[str, str] = {}
+    contradictions: list[str] = []
+
+    for label, doc, cm in layers:
+        if "binder_chains" in cm:
+            vals = _norm_chain_list(cm.get("binder_chains"))
+            if vals:
+                binder_chains = vals
+            elif binder_chains:
+                contradictions.append(f"empty_{label}_binder_chains_override")
+        elif cm.get("binder_chain") or doc.get("binder_chain"):
+            vals = _norm_chain_list(cm.get("binder_chain") or doc.get("binder_chain"))
+            if vals:
+                binder_chains = vals
+
+        if "receptor_chains" in cm:
+            vals = _norm_chain_list(cm.get("receptor_chains"))
+            if vals:
+                receptor_chains = vals
+            elif receptor_chains:
+                contradictions.append(f"empty_{label}_receptor_chains_override")
+
+        for seq_src in (doc.get("chain_sequences"), cm.get("chain_sequences")):
+            if isinstance(seq_src, Mapping):
+                for ck, cv in seq_src.items():
+                    ck_s = str(ck).strip()
+                    if not ck_s:
+                        continue
+                    cv_s = str(cv or "").strip().upper()
+                    if cv_s:
+                        chain_sequences[ck_s] = cv_s
+                    elif ck_s in chain_sequences:
+                        contradictions.append(f"empty_{label}_chain_sequence_override:{ck_s}")
+
+        tmap = cm.get("target_chain_map")
+        if isinstance(tmap, Mapping):
+            for tk, tv in tmap.items():
+                tk_s = str(tk).strip()
+                tv_s = str(tv or "").strip()
+                if tk_s and tv_s:
+                    target_chain_map[tk_s] = tv_s
+
+    return {
+        "binder_chains": binder_chains,
+        "receptor_chains": receptor_chains,
+        "chain_sequences": chain_sequences,
+        "target_chain_map": target_chain_map,
+        "contradictions": contradictions,
+    }
+
+
 def _write_json_atomic(path: Path, doc: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")

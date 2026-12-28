@@ -65,7 +65,12 @@ from .target_spec import (
     extract_structure_chain_sequences,
     resolve_target_spec_v2,
 )
-from .cohort import build_cohort_v4, compute_multichain_entity_key, publish_top_candidate_bundle
+from .cohort import (
+    build_cohort_v4,
+    compute_multichain_entity_key,
+    publish_top_candidate_bundle,
+    resolve_cohort_member_chain_mapping,
+)
 from .facade import (
     assess_complex,
     extract_chemistry_and_thresholds,
@@ -150,6 +155,7 @@ __all__ = [
     "serialize_handoff",
     "build_cohort_v4",
     "compute_multichain_entity_key",
+    "resolve_cohort_member_chain_mapping",
     "publish_top_candidate_bundle",
     "assess_complex",
     "extract_chemistry_and_thresholds",

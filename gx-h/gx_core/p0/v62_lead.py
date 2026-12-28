@@ -1376,17 +1376,37 @@ def deliver(conn, brief, limit, *, staged=None):
             or item.get("event") != "v6.node.settled"
             or (item.get("event_id"), item.get("subject_ref")) not in retained_settlements
         ]
-        # Leave room for independent measurements and reports. The full brief holds every row.
+        # Pack mandatory changes FIRST (first_late_event, then all non-settlement events such as
+        # source reviews / counterevidence) up to full `room` so large bursts of routine settlements
+        # NEVER evict required review locators via the optional `room // 3` cap.
+        def _clean_change(item):
+            ch = {k: v for k, v in item.items() if k not in {"matched_watches", "branch_watches"}}
+            if ch.get("scope") == "run":
+                ch.pop("scope")
+            return ch
+
+        mandatory_first = [item for item in dedup_rows if item.get("event_id") == first_late]
+        mandatory_other = [
+            item for item in dedup_rows
+            if item.get("event_id") != first_late and item.get("event") != "v6.node.settled"
+        ]
+        optional_rows = [
+            item for item in dedup_rows
+            if item.get("event_id") != first_late and item.get("event") == "v6.node.settled"
+        ]
         start = _size(packet)
-        for item in reversed(dedup_rows):
-            change = {k: v for k, v in item.items() if k not in {"matched_watches", "branch_watches"}}
-            if change.get("scope") == "run":
-                change.pop("scope")
+        for item in (*mandatory_first, *mandatory_other):
+            change = _clean_change(item)
+            if not append("changes", change, owner=trigger):
+                compact = {k: change[k] for k in ("event_id", "event", "subject_ref") if k in change}
+                append("changes", compact, owner=trigger)
+        for item in reversed(optional_rows):
+            change = _clean_change(item)
             if _size(packet) - start + _size(change) > room // 3:
-                change = {k: change[k] for k in ("event_id", "event", "subject_ref")}
+                change = {k: change[k] for k in ("event_id", "event", "subject_ref") if k in change}
             if _size(packet) - start + _size(change) > room // 3 or not append("changes", change, owner=trigger):
                 break
-        trigger["changes"].reverse()
+        trigger["changes"].sort(key=lambda c: int(c.get("event_id") or 0))
 
     if brief.get("pi_dialogue"):
         dialogue_allowance = room // 6
@@ -1615,7 +1635,8 @@ def deliver(conn, brief, limit, *, staged=None):
             ref = original[key]
             summary = next((r for r in packet[group] if r.get(key) == ref), None)
             if group == "observations" and ref not in placed:
-                if append(group, original):
+                if not refresh and append(group, original):
+                    placed[ref] = original
                     shown_statistics_observations.add(id(original))
                     continue
                 summary = {name: original[name] for name in (
@@ -1623,6 +1644,7 @@ def deliver(conn, brief, limit, *, staged=None):
                 ) if name in original}
                 if not append(group, summary):
                     continue
+                placed[ref] = summary
                 observed = original.get("observation")
                 if isinstance(observed, dict):
                     warning = {k: observed[k] for k in ("warning", "warnings") if k in observed}
@@ -1635,10 +1657,14 @@ def deliver(conn, brief, limit, *, staged=None):
                 summary = {key: ref}
                 if not append(group, summary):
                     continue
+                if group == "observations":
+                    placed[ref] = summary
             from . import evidence_statistics
             evidence_statistics.fit(summary, original["evidence_summary"], lambda: _size(packet) <= room)
             if not summary.get("evidence_summary") and len(summary) == 1:
                 packet[group].remove(summary)
+                if group == "observations" and placed.get(ref) is summary:
+                    placed.pop(ref, None)
     if progress:
         projected = packet["research_progress"]
         for key in ("waiting_for", "open_gaps"):
@@ -1798,7 +1824,22 @@ def deliver(conn, brief, limit, *, staged=None):
         ep_soft_room = min(room, max(0, _REFRESH_ENDPOINT_SOFT_BUDGET_WITH_PREFIX - len(PREFIX.encode("utf-8"))))
         for group, original, key in refresh_deferred_obs_items:
             ref = original[key]
-            if ref in placed:
+            existing = placed.get(ref)
+            if existing is not None:
+                # Merge endpoint handle metadata INTO the single existing observation card
+                # (never duplicate observation cards or double-emit exposure receipts!).
+                for mkey, mval in (("endpoint_total", original["endpoint_total"]), ("pending_endpoints", True)):
+                    if mkey not in existing:
+                        existing[mkey] = mval
+                        if _size(packet) > room:
+                            del existing[mkey]
+                for name in ("status", "module_instance_id", "event_id", "node_id", "source_job_id", "applicability", "counterevidence"):
+                    if name in original and name not in existing:
+                        existing[name] = original[name]
+                        if _size(packet) > room:
+                            del existing[name]
+                if ref not in packet["evidence_refs"]:
+                    append("evidence_refs", ref)
                 continue
             summary = {key: ref, "endpoint_total": original["endpoint_total"], "pending_endpoints": True}
             if not append(group, summary):

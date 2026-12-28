@@ -114,6 +114,7 @@ class ObservationGroup:
     eval_role: str = ""
     missing_declared_sequences: tuple[str, ...] = ()
     declared_chain_sequences: tuple[tuple[str, str], ...] = ()
+    declaration_contradictions: tuple[str, ...] = ()
     independence_unproven: bool = False
     is_summary_alias_group: bool = False
     alias_prefix: str | None = None
@@ -224,19 +225,19 @@ def _expected_from_target_spec(
     )
     if not isinstance(raw_entities, Sequence) or isinstance(raw_entities, (str, bytes)):
         return []
+    non_binder_entities = [
+        ent for ent in raw_entities
+        if isinstance(ent, Mapping) and str(ent.get("role") or "").strip().lower() != "binder"
+    ]
     rec_list = [str(c).strip() for c in receptor_chains if str(c).strip()]
     tmap = {str(k).strip(): str(v).strip() for k, v in (target_chain_map or {}).items() if str(k).strip() and str(v).strip()}
     out: list[ExpectedEntityDecl] = []
-    for idx, ent in enumerate(raw_entities):
-        if not isinstance(ent, Mapping):
-            continue
-        if str(ent.get("role") or "").strip().lower() == "binder":
-            continue
+    for idx, ent in enumerate(non_binder_entities):
         raw_type = str(ent.get("type") or ent.get("entity_kind") or ent.get("polymer_type") or "").strip().lower()
-        raw_cid = str(ent.get("id") or ent.get("chain_id") or "").strip()
+        raw_cid = str(ent.get("chain") or ent.get("chain_id") or ent.get("id") or "").strip()
         mapped_cid = tmap.get(raw_cid, raw_cid)
         if rec_list and mapped_cid not in rec_list:
-            if len(raw_entities) == len(rec_list):
+            if len(non_binder_entities) == len(rec_list):
                 mapped_cid = rec_list[idx]
             elif len(rec_list) == 1:
                 mapped_cid = rec_list[0]
@@ -360,48 +361,28 @@ def _adapt_candidate_cohort(
                 grouped_reps[group_key] = []
                 seen_rep_names[group_key] = set()
 
-                cm = dict(top_cm)
-                cm.update(mrec.get("chain_mapping") or {})
-                # Declared roles ONLY — NEVER default binder_chain to "A"!
-                if plural_mode:
-                    raw_binder = cm.get("binder_chains") or cm.get("binder_chain") or cand.get("binder_chain")
-                else:
-                    raw_binder = cm.get("binder_chain") or cand.get("binder_chain")
-                binder_chains = _clean_chain_ids(raw_binder)
-                rec_chains = _clean_chain_ids(cm.get("receptor_chains"))
-
                 expected: list[ExpectedEntityDecl] = []
                 missing_seq_decls: list[str] = []
+                decl_contradictions: list[str] = []
                 decl_chain_seqs: dict[str, str] = {}
                 if plural_mode:
-                    raw_cs: dict[str, Any] = {}
-                    if isinstance(top_cm.get("chain_sequences"), Mapping):
-                        raw_cs.update(top_cm["chain_sequences"])
-                    if isinstance(cm.get("chain_sequences"), Mapping):
-                        raw_cs.update(cm["chain_sequences"])
-                    for ck, cv in raw_cs.items():
-                        ck_s = str(ck).strip()
-                        cv_s = str(cv or "").strip().upper()
-                        if ck_s and cv_s:
-                            decl_chain_seqs[ck_s] = cv_s
+                    resolved_cm = gbe.resolve_cohort_member_chain_mapping(cohort, cand, mrec)
+                    binder_chains = tuple(resolved_cm["binder_chains"])
+                    rec_chains = tuple(resolved_cm["receptor_chains"])
+                    decl_chain_seqs = dict(resolved_cm["chain_sequences"])
+                    decl_contradictions.extend(resolved_cm["contradictions"])
 
                     ts_expected = _expected_from_target_spec(
                         target_spec,
                         receptor_chains=rec_chains,
-                        target_chain_map=cm.get("target_chain_map") if isinstance(cm.get("target_chain_map"), Mapping) else None,
+                        target_chain_map=resolved_cm["target_chain_map"] or None,
                     )
                     ts_by_chain: dict[str, ExpectedEntityDecl] = {}
                     for d in ts_expected:
                         for dc in d.chain_ids:
                             ts_by_chain[dc] = d
-                    if isinstance(target_spec, Mapping):
-                        for ent in target_spec.get("entities") or ():
-                            if isinstance(ent, Mapping) and ent.get("chain") and ent.get("sequence"):
-                                ec = str(ent["chain"]).strip()
-                                es = str(ent["sequence"]).strip().upper()
-                                if ec and es and ec not in decl_chain_seqs:
-                                    decl_chain_seqs[ec] = es
 
+                    # Binder chains: affirmative producer-declared sequences ONLY (NEVER backfilled from target_spec!).
                     for bcid in binder_chains:
                         bseq = decl_chain_seqs.get(bcid) or (cand_seq if len(binder_chains) == 1 else "")
                         if bseq:
@@ -415,6 +396,7 @@ def _adapt_candidate_cohort(
                         else:
                             missing_seq_decls.append(f"binder:{bcid}")
 
+                    # Receptor chains: frozen target_spec sequence is authoritative and CANNOT be overridden by producer!
                     handled_ts_chains: set[str] = set()
                     for rcid in rec_chains:
                         ts_decl = ts_by_chain.get(rcid)
@@ -422,14 +404,27 @@ def _adapt_candidate_cohort(
                             expected.append(ts_decl)
                             handled_ts_chains.add(rcid)
                             continue
-                        rseq = decl_chain_seqs.get(rcid) or (ts_decl.sequence if ts_decl is not None and ts_decl.sequence else "")
-                        if rseq:
-                            decl_chain_seqs[rcid] = rseq
+                        prod_rseq = decl_chain_seqs.get(rcid) or ""
+                        ts_rseq = (ts_decl.sequence or "").strip().upper() if ts_decl is not None else ""
+                        if ts_rseq:
+                            if prod_rseq and prod_rseq != ts_rseq:
+                                decl_contradictions.append(
+                                    f"target_spec_receptor_mismatch:{rcid}:declared={len(prod_rseq)},expected={len(ts_rseq)}"
+                                )
+                            decl_chain_seqs[rcid] = ts_rseq
                             expected.append(ExpectedEntityDecl(
                                 chain_ids=(rcid,),
                                 entity_kind="polymer",
                                 polymer_type=(ts_decl.polymer_type if ts_decl is not None and ts_decl.polymer_type else "protein"),
-                                sequence=rseq,
+                                sequence=ts_rseq,
+                            ))
+                            handled_ts_chains.add(rcid)
+                        elif prod_rseq:
+                            expected.append(ExpectedEntityDecl(
+                                chain_ids=(rcid,),
+                                entity_kind="polymer",
+                                polymer_type=(ts_decl.polymer_type if ts_decl is not None and ts_decl.polymer_type else "protein"),
+                                sequence=prod_rseq,
                             ))
                             handled_ts_chains.add(rcid)
                         else:
@@ -448,6 +443,11 @@ def _adapt_candidate_cohort(
                             sequence=cand_seq,
                         ))
                 else:
+                    cm = dict(top_cm)
+                    cm.update(mrec.get("chain_mapping") or {})
+                    raw_binder = cm.get("binder_chain") or cand.get("binder_chain")
+                    binder_chains = _clean_chain_ids(raw_binder)
+                    rec_chains = _clean_chain_ids(cm.get("receptor_chains"))
                     if binder_chains and (cand_seq or reconcile_pt):
                         expected.append(ExpectedEntityDecl(
                             chain_ids=binder_chains,
@@ -493,6 +493,7 @@ def _adapt_candidate_cohort(
                     "eval_role": eff_eval_role,
                     "missing_declared_sequences": tuple(missing_seq_decls),
                     "declared_chain_sequences": tuple(sorted(decl_chain_seqs.items())),
+                    "declaration_contradictions": tuple(decl_contradictions),
                 }
 
             if rep_name in seen_rep_names[group_key]:
@@ -523,6 +524,7 @@ def _adapt_candidate_cohort(
             eval_role=grouped_meta[gk].get("eval_role", ""),
             missing_declared_sequences=grouped_meta[gk].get("missing_declared_sequences", ()),
             declared_chain_sequences=grouped_meta[gk].get("declared_chain_sequences", ()),
+            declaration_contradictions=grouped_meta[gk].get("declaration_contradictions", ()),
             independence_unproven=False,
         )
         for gk in grouped_order
@@ -997,6 +999,9 @@ def _evaluate_representation(
         if group.producer_member_verdict in ("FAIL", "CONTRADICTED", "REJECTED"):
             status = "INELIGIBLE_CONTRADICTED"
             reasons.append(f"member_verdict:{group.producer_member_verdict}")
+        if group.declaration_contradictions:
+            status = "INELIGIBLE_CONTRADICTED"
+            reasons.extend(group.declaration_contradictions)
 
         # 1) Role-agnostic expected-entity stoichiometry & identity reconciliation
         if plural_mode and group.missing_declared_sequences:
@@ -1053,6 +1058,9 @@ def _evaluate_representation(
 
         # 2) Declared-role checks — executed ONLY when roles were explicitly declared!
         roles_declared = bool(group.declared_binder_chains)
+        if plural_mode and not roles_declared:
+            # Plural verifier (/4) requires affirmative binder_chains coverage — NEVER pass as NOT_APPLICABLE + ELIGIBLE!
+            unassessed_reasons.append("missing_declared_binder_chains")
         if roles_declared and plural_mode:
             continuity_by_chain: dict[str, Any] = {}
             chirality_by_chain: dict[str, Any] = {}

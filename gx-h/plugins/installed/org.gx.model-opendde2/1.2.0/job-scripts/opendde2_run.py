@@ -100,19 +100,13 @@ def extract_cofold_candidates_from_cohort(
     for idx, c in enumerate(cohort_doc["candidates"][:max_candidates]):
         if not isinstance(c, Mapping):
             continue
-        cm = dict(top_cm)
-        if isinstance(c.get("chain_mapping"), Mapping):
-            cm.update(c["chain_mapping"])
-        cseqs = {}
-        if isinstance(cm.get("chain_sequences"), Mapping):
-            cseqs.update({str(k).strip(): str(v or "").strip().upper() for k, v in cm["chain_sequences"].items()})
-        elif isinstance(c.get("chain_sequences"), Mapping):
-            cseqs.update({str(k).strip(): str(v or "").strip().upper() for k, v in c["chain_sequences"].items()})
-
-        raw_binders = cm.get("binder_chains") or ([cm["binder_chain"]] if cm.get("binder_chain") else [])
-        binder_ids = [str(x).strip() for x in raw_binders if str(x).strip()] if isinstance(raw_binders, list) else [str(raw_binders).strip()]
-        raw_recs = cm.get("receptor_chains") or []
-        rec_ids = [str(x).strip() for x in raw_recs if str(x).strip()] if isinstance(raw_recs, list) else [str(raw_recs).strip()]
+        # Use ONE shared chain-mapping merger from gx_bio_entity (identical to /4 verifier!)
+        # so cohort-inherited chain_sequences (e.g. Light chain L) are NEVER silently discarded.
+        first_member = (c.get("conformer_members") or [None])[0] if isinstance(c.get("conformer_members"), list) and c.get("conformer_members") else None
+        resolved_cm = gbe.resolve_cohort_member_chain_mapping(cohort_doc, c, first_member)
+        cseqs = dict(resolved_cm["chain_sequences"])
+        binder_ids = list(resolved_cm["binder_chains"])
+        rec_ids = list(resolved_cm["receptor_chains"])
 
         h_s = ""
         l_s = ""
@@ -127,6 +121,11 @@ def extract_cofold_candidates_from_cohort(
                 l_cid = binder_ids[1]
                 l_s = cseqs.get(l_cid, "").replace("X", "")
                 source_chain_map["L"] = l_cid
+                if not l_s:
+                    raise ValueError(
+                        f"Candidate {c.get('candidate_id')!r} declares paired binder_chains={binder_ids} "
+                        f"but resolved sequence for light chain {l_cid!r} is missing"
+                    )
         if rec_ids and cseqs:
             for rcid in rec_ids:
                 if cseqs.get(rcid):
@@ -205,6 +204,19 @@ def build_opendde_cohort_v4(
             **({"source_chain_map": dict(rec["source_chain_map"])} if rec.get("source_chain_map") else {}),
             **({"binder_chain": rec_binders[0]} if len(rec_binders) == 1 else {}),
         }
+        scores = []
+        raw_meas: dict[str, Any] = {}
+        for mkey, hib in (
+            ("iptm", True),
+            ("plddt", True),
+            ("ptm", True),
+            ("ranking_score", True),
+            ("gpde", False),
+        ):
+            val = rec.get(mkey)
+            if val is not None:
+                scores.append({"metric": mkey, "value": float(val), "unit": "1", "capability": capability, "higher_is_better": hib})
+                raw_meas[mkey] = float(val)
         v4_inputs.append({
             "candidate_id": cand_id,
             "chemistry": "linear",
@@ -220,20 +232,8 @@ def build_opendde_cohort_v4(
                     "sha256": rec["structure_sha256"],
                 }],
                 "chain_mapping": cm,
-                "scores": [
-                    {"metric": "iptm", "value": float(rec["iptm"]), "unit": "1", "capability": capability, "higher_is_better": True},
-                    {"metric": "plddt", "value": float(rec["plddt"]), "unit": "1", "capability": capability, "higher_is_better": True},
-                    {"metric": "ptm", "value": float(rec["ptm"]), "unit": "1", "capability": capability, "higher_is_better": True},
-                    {"metric": "ranking_score", "value": float(rec["ranking_score"]), "unit": "1", "capability": capability, "higher_is_better": True},
-                    {"metric": "gpde", "value": float(rec["gpde"]), "unit": "1", "capability": capability, "higher_is_better": False},
-                ],
-                "raw_measurements": {
-                    "iptm": float(rec["iptm"]),
-                    "plddt": float(rec["plddt"]),
-                    "ptm": float(rec["ptm"]),
-                    "ranking_score": float(rec["ranking_score"]),
-                    "gpde": float(rec["gpde"]),
-                },
+                "scores": scores,
+                "raw_measurements": raw_meas,
             }],
         })
 
@@ -298,6 +298,31 @@ def _run_opendde_batch(
     res = subprocess.run(cmd, env=env, cwd=str(code_dir), check=False)
     if res.returncode != 0:
         raise SystemExit(f"OpenDDE-v2 inference failed with exit code {res.returncode}")
+
+
+def _opt_float(conf: Mapping[str, Any], key: str, ndigits: int = 4) -> float | None:
+    raw = conf.get(key)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return round(val, ndigits) if (val == val and abs(val) != float("inf")) else None
+
+
+def _opt_bool(conf: Mapping[str, Any], key: str) -> bool | None:
+    raw = conf.get(key)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and raw in (0, 1):
+        return bool(raw)
+    return None
+
+
+def _best_opt(records: list[dict[str, Any]], key: str) -> float | None:
+    vals = [c[key] for c in records if c.get(key) is not None]
+    return max(vals) if vals else None
 
 
 def _collect_predictions(out_raw: Path, job_name: str, seed: int) -> list[tuple[int, Path, dict[str, Any]]]:
@@ -419,12 +444,6 @@ def run_generate(args: argparse.Namespace) -> None:
             cif_dst = out_dir / cif_rel
             shutil.copyfile(cif_src, cif_dst)
             out_seqs = gbe.extract_structure_chain_sequences(cif_dst)
-            iptm = float(conf.get("iptm", 0.0))
-            ptm = float(conf.get("ptm", 0.0))
-            plddt = float(conf.get("plddt", 0.0))
-            gpde = float(conf.get("gpde", 0.0))
-            rank_score = float(conf.get("ranking_score", 0.0))
-            has_clash = bool(conf.get("has_clash", False))
             records.append({
                 "candidate_id": cand_id,
                 "seed": args.seed,
@@ -434,23 +453,25 @@ def run_generate(args: argparse.Namespace) -> None:
                 "masked_positions_count": h_seq.count("X") + l_seq.count("X"),
                 "binder_chains": list(binder_chains),
                 "chain_sequences": {
-                    "A": out_seqs.get("A", ag_seq),
+                    "A": ag_seq,
                     "H": out_seqs.get("H", h_seq),
                     **({"L": out_seqs.get("L", l_seq)} if l_seq else {}),
                 },
                 "structure_rel_path": cif_rel,
                 "structure_sha256": _sha256_file(cif_dst),
-                "iptm": round(iptm, 4),
-                "ptm": round(ptm, 4),
-                "plddt": round(plddt, 2),
-                "gpde": round(gpde, 4),
-                "ranking_score": round(rank_score, 4),
-                "has_clash": has_clash,
+                "iptm": _opt_float(conf, "iptm", 4),
+                "ptm": _opt_float(conf, "ptm", 4),
+                "plddt": _opt_float(conf, "plddt", 2),
+                "gpde": _opt_float(conf, "gpde", 4),
+                "ranking_score": _opt_float(conf, "ranking_score", 4),
+                "has_clash": _opt_bool(conf, "has_clash"),
             })
 
-    records.sort(key=lambda c: (c["has_clash"], -c["ranking_score"], -c["iptm"]))
+    records.sort(key=lambda c: (0 if c["has_clash"] is False else (1 if c["has_clash"] is None else 2), -(c["ranking_score"] if c["ranking_score"] is not None else -1.0), -(c["iptm"] if c["iptm"] is not None else -1.0)))
     shutil.copyfile(out_dir / records[0]["structure_rel_path"], out_dir / "top-candidate.cif")
-    clash_free = sum(1 for c in records if not c["has_clash"])
+    clash_free = sum(1 for c in records if c["has_clash"] is False)
+    clash_assessed = sum(1 for c in records if c["has_clash"] is not None)
+    missing_gen = max(0, int(args.num_samples) - len(records))
 
     cohort = build_opendde_cohort_v4(
         capability=CAPABILITY_GENERATE,
@@ -463,7 +484,13 @@ def run_generate(args: argparse.Namespace) -> None:
         ckpt_name=ckpt_name,
         ckpt_sha=got_sha,
         seed=args.seed,
-        denominators={"generated": len(records), "clash_free": clash_free},
+        denominators={
+            "requested_samples": int(args.num_samples),
+            "generated": len(records),
+            "missing_predictions": missing_gen,
+            "clash_assessed": clash_assessed,
+            "clash_free": clash_free,
+        },
         limitations="X-masked residues are emitted as UNK all-atom backbones requiring external inverse folding (e.g. mpnn-sequence-design) and orthogonal non-OpenDDE refolding (protenix-v2-fold, af3-fold, or iggm seq2str).",
         extra_produced_by={"requires_inverse_folding": True, "requires_orthogonal_refolding": True},
     )
@@ -479,12 +506,15 @@ def run_generate(args: argparse.Namespace) -> None:
         "target_id": target_id,
         "binder_chains": binder_chains,
         "epitope_positions_used": len(epitope_idx),
+        "requested_samples": int(args.num_samples),
         "generated": len(records),
+        "missing_predictions_count": missing_gen,
+        "clash_assessed": clash_assessed,
         "clash_free": clash_free,
         "top_candidate_id": records[0]["candidate_id"],
-        "best_iptm": records[0]["iptm"],
-        "best_plddt": records[0]["plddt"],
-        "best_ranking_score": records[0]["ranking_score"],
+        "best_iptm": _best_opt(records, "iptm"),
+        "best_plddt": _best_opt(records, "plddt"),
+        "best_ranking_score": _best_opt(records, "ranking_score"),
         "candidates": records,
         "requires_inverse_folding": True,
         "requires_orthogonal_refolding": True,
@@ -572,21 +602,17 @@ def run_cofold_eval(args: argparse.Namespace) -> None:
             code_dir, weights_root, ckpt_path, in_json, raw_out,
             num_samples=1, steps=args.steps, cycles=args.cycles, dtype=args.dtype,
         )
+        missing_candidates: list[str] = []
         for jname, item in job_to_item.items():
             preds = _collect_predictions(raw_out, jname, args.seed)
             if not preds:
+                missing_candidates.append(item["candidate_id"])
                 continue
             _, cif_src, conf = preds[0]
             cif_rel = f"structures/{jname}.cif"
             cif_dst = out_dir / cif_rel
             shutil.copyfile(cif_src, cif_dst)
             binder_chains = ["H", "L"] if item["l_seq"] else ["H"]
-            iptm = float(conf.get("iptm", 0.0))
-            ptm = float(conf.get("ptm", 0.0))
-            plddt = float(conf.get("plddt", 0.0))
-            gpde = float(conf.get("gpde", 0.0))
-            rank_score = float(conf.get("ranking_score", 0.0))
-            has_clash = bool(conf.get("has_clash", False))
             evaluated.append({
                 "candidate_id": item["candidate_id"],
                 "heavy_sequence": item["h_seq"],
@@ -600,21 +626,22 @@ def run_cofold_eval(args: argparse.Namespace) -> None:
                 "upstream_architecture": item["upstream_architecture"],
                 "same_engine_self_eval": item["same_engine_self_eval"],
                 "orthogonal_to_generator": not item["same_engine_self_eval"],
-                "iptm": round(iptm, 4),
-                "ptm": round(ptm, 4),
-                "plddt": round(plddt, 2),
-                "gpde": round(gpde, 4),
-                "ranking_score": round(rank_score, 4),
-                "has_clash": has_clash,
+                "iptm": _opt_float(conf, "iptm", 4),
+                "ptm": _opt_float(conf, "ptm", 4),
+                "plddt": _opt_float(conf, "plddt", 2),
+                "gpde": _opt_float(conf, "gpde", 4),
+                "ranking_score": _opt_float(conf, "ranking_score", 4),
+                "has_clash": _opt_bool(conf, "has_clash"),
             })
 
     if not evaluated:
         raise SystemExit("OpenDDE-v2 cofold produced zero evaluated structures")
 
-    evaluated.sort(key=lambda c: (c["has_clash"], -c["iptm"], -c["ranking_score"]))
+    evaluated.sort(key=lambda c: (0 if c["has_clash"] is False else (1 if c["has_clash"] is None else 2), -(c["iptm"] if c["iptm"] is not None else -1.0), -(c["ranking_score"] if c["ranking_score"] is not None else -1.0)))
     shutil.copyfile(out_dir / evaluated[0]["structure_rel_path"], out_dir / "top-candidate.cif")
     binder_chains = evaluated[0]["binder_chains"]
-    clash_free = sum(1 for c in evaluated if not c["has_clash"])
+    clash_free = sum(1 for c in evaluated if c["has_clash"] is False)
+    clash_assessed = sum(1 for c in evaluated if c["has_clash"] is not None)
     self_eval_cnt = sum(1 for c in evaluated if c["same_engine_self_eval"])
     parent_lineage = eval_items[0].get("parent_lineage_chain") or []
 
@@ -630,7 +657,10 @@ def run_cofold_eval(args: argparse.Namespace) -> None:
         ckpt_sha=got_sha,
         seed=args.seed,
         denominators={
+            "requested_candidates": len(eval_items),
             "evaluated": len(evaluated),
+            "missing_predictions": len(missing_candidates),
+            "clash_assessed": clash_assessed,
             "clash_free": clash_free,
             "same_engine_self_eval": self_eval_cnt,
         },
@@ -648,13 +678,17 @@ def run_cofold_eval(args: argparse.Namespace) -> None:
         "checkpoint": ckpt_name,
         "checkpoint_sha256": got_sha,
         "target_id": target_id,
+        "requested_candidates": len(eval_items),
         "evaluated": len(evaluated),
+        "missing_predictions_count": len(missing_candidates),
+        "missing_candidate_ids": missing_candidates,
+        "clash_assessed": clash_assessed,
         "clash_free": clash_free,
         "same_engine_self_eval_count": self_eval_cnt,
         "top_candidate_id": evaluated[0]["candidate_id"],
-        "best_iptm": evaluated[0]["iptm"],
-        "best_plddt": evaluated[0]["plddt"],
-        "best_ranking_score": evaluated[0]["ranking_score"],
+        "best_iptm": _best_opt(evaluated, "iptm"),
+        "best_plddt": _best_opt(evaluated, "plddt"),
+        "best_ranking_score": _best_opt(evaluated, "ranking_score"),
         "candidates": evaluated,
         "elapsed_seconds": round(time.time() - t0, 2),
     }

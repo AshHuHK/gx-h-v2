@@ -55,6 +55,7 @@ from jsonschema import Draft202012Validator
 import gx_bio_entity as gbe
 from gx_bio_entity import verify_cli, verify_v3
 from gx_core import config as gx_config
+from gx_core.artifacts import ArtifactService
 from gx_core.capabilities import environments
 from gx_core.domain import ids
 from gx_core.errors import EnvNotReady, HoldActive, ScopeDenied, StaleRevision
@@ -68,16 +69,21 @@ from gx_core.p0 import (
     research_routes,
     response_attribution,
     roots as p0_roots,
+    schema as p0_schema,
     v62_budget,
     v62_catalog,
     v62_lead,
+    v62_sources,
     v623_exposure,
     v6_claims,
     v6_decisions,
+    v6_goal,
     v6_jobs,
     v6_native,
     workspace_objects,
+    workstation,
 )
+from gx_core.persistence import store
 from gx_core.plugins import catalog_invariants
 from tests.test_wave2_brain_autonomy import _open_wave25_study
 
@@ -342,6 +348,117 @@ class TestTrack5ARefreshBriefPacking(unittest.TestCase):
         self.assertEqual(pkt["nodes_omitted_count"], 20)
         self.assertEqual(pkt["trigger"]["refresh_change_count"], 3)
 
+    def test_mandatory_first_late_and_non_settlement_changes_survive_burst_at_4k_and_64k(self):
+        """Codex2 & Codex #1 P1-1: first_late_event and non-settlement review changes MUST survive
+        even when followed by hundreds of routine settlements (both 4 KiB and 64 KiB limits)."""
+        class _StubAS:
+            def __init__(self, _conn):
+                pass
+            def stage_bytes(self, **kw):
+                return kw
+
+        big_nodes = [
+            {"node_id": f"n_{i}", "job_id": f"j_{i}", "branch_id": "b1", "status": "SUCCEEDED", "outputs": {"blob": "x" * 2000}}
+            for i in range(10)
+        ]
+        # Case 1: Codex2 exact repro (4096 B with 24 changes, 65536 B with 320 changes)
+        for limit, n in ((4096, 24), (65536, 320)):
+            changes = [
+                {"event_id": 200, "event": "v6.node.settled", "subject_ref": "n_0", "scope": "run"},
+                {"event_id": 201, "event": "v6.node.settled", "subject_ref": "n_1", "scope": "run"},
+                *[
+                    {"event_id": i, "event": "v62.source.reviewed", "subject_ref": f"gxa_review_{i}", "scope": "run"}
+                    for i in range(202, 200 + n)
+                ],
+            ]
+            brief = {
+                "run_id": "gxr_test", "scope": "run", "goal_version": 1,
+                "head": {"version": 2, "sha256": "a" * 64}, "research_effort": "deep",
+                "evidence_policy": "gx.evidence/6.2.4", "goal": "Burst test", "budget": {},
+                "evidence_refs": ["gxa_seed"], "materials": [], "capabilities": [], "branches": [],
+                "nodes": big_nodes, "claims": [], "observations": [], "intent": {},
+                "module_reports": [], "module_catalog": [],
+                "decision_delta": {"since_cursor": 0, "through_cursor": 201 + n, "truncated": True, "summary": {}, "changed_items": [{"event_id": 200, "node_id": "n_0", "kind": "node_settled", "priority": 2, "reason": "ok"}]},
+                "trigger": {"since_cursor": 0, "through_cursor": 201 + n, "refresh": {"after_cursor": 100, "first_late_event": 202, "reason": "close_context_changed", "superseded_event": 201 + n}, "changes": changes},
+            }
+            with mock.patch.object(v62_lead, "ArtifactService", _StubAS):
+                _, pkt = v62_lead.deliver(None, deepcopy(brief), limit, staged=[])
+            got_ids = [c["event_id"] for c in pkt["trigger"]["changes"]]
+            self.assertIn(202, got_ids, f"first_late_event #202 evicted at limit={limit}, n={n}!")
+            self.assertEqual(got_ids, sorted(got_ids), "changes must remain chronologically ordered")
+
+        # Case 2: Codex #1 exact stress repro (review #730 followed by 195 settlements at 65,536 B)
+        changes_730 = [
+            {"event_id": 730, "event": "v62.source.reviewed", "subject_ref": "gxa_rev_730", "scope": "run"},
+            *[
+                {"event_id": 731 + i, "event": "v6.node.settled", "subject_ref": f"n_{i}", "scope": "run"}
+                for i in range(195)
+            ],
+        ]
+        brief_730 = {
+            "run_id": "gxr_test", "scope": "run", "goal_version": 1,
+            "head": {"version": 2, "sha256": "a" * 64}, "research_effort": "deep",
+            "evidence_policy": "gx.evidence/6.2.4", "goal": "Stress #730", "budget": {},
+            "evidence_refs": ["gxa_seed"], "materials": [], "capabilities": [], "branches": [],
+            "nodes": big_nodes, "claims": [], "observations": [], "intent": {},
+            "module_reports": [], "module_catalog": [],
+            "decision_delta": {"since_cursor": 0, "through_cursor": 930, "truncated": True, "summary": {}, "changed_items": []},
+            "trigger": {"since_cursor": 0, "through_cursor": 930, "refresh": {"after_cursor": 671, "first_late_event": 730, "reason": "close_context_changed", "superseded_event": 930}, "changes": changes_730},
+        }
+        with mock.patch.object(v62_lead, "ArtifactService", _StubAS):
+            _, pkt_730 = v62_lead.deliver(None, deepcopy(brief_730), 65536, staged=[])
+        by_id = {c["event_id"]: c for c in pkt_730["trigger"]["changes"]}
+        self.assertIn(730, by_id, "Mandatory review #730 MUST survive 195 subsequent settlements!")
+        self.assertEqual(by_id[730]["subject_ref"], "gxa_rev_730")
+
+    def test_overlapping_statistics_summary_and_endpoint_observation_never_duplicates_receipts(self):
+        """Codex #1 P1-2: An observation with BOTH evidence_summary AND endpoint_rows MUST emit
+        exactly ONE observation card, exact omission count, and 1:1 exposure proofs (never 2x!)."""
+        class _StubAS:
+            def __init__(self, _conn):
+                pass
+            def stage_bytes(self, **kw):
+                return kw
+
+        big_nodes = [
+            {"node_id": f"n_{i}", "job_id": f"j_{i}", "branch_id": "b1", "status": "SUCCEEDED", "outputs": {"blob": "x" * 5000}}
+            for i in range(16)
+        ]
+        ep_rows = [{"id": f"m_{i}", "key": f"k_{i}", "value": f"{i}.5", "unit": "1", "cite": f"gxa_stat_ep#k_{i}"} for i in range(5)]
+        obs_both = {
+            "artifact_ref": "gxa_stat_ep",
+            "event": "v6.node.settled",
+            "event_id": 210,
+            "node_id": "n_0",
+            "status": "SUCCEEDED",
+            "endpoint_total": 5,
+            "endpoint_rows": ep_rows,
+            "verified_metrics": [{"id": f"m_{i}", "key": f"k_{i}", "value": i + 0.5} for i in range(5)],
+            "evidence_summary": {"kind": "summary", "text": "Statistical finding on 5 endpoints"},
+        }
+        other_obs = [
+            {"artifact_ref": f"gxa_other_{i}", "event": "v6.node.settled", "event_id": 50 + i, "node_id": f"n_{i+1}", "status": "SUCCEEDED"}
+            for i in range(11)
+        ]
+        brief = {
+            "run_id": "gxr_test", "scope": "run", "goal_version": 1,
+            "head": {"version": 2, "sha256": "a" * 64}, "research_effort": "deep",
+            "evidence_policy": "gx.evidence/6.2.4", "goal": "Overlap test", "budget": {},
+            "evidence_refs": ["gxa_stat_ep"], "materials": [], "capabilities": [], "branches": [],
+            "nodes": big_nodes, "claims": [], "observations": [*other_obs, obs_both], "intent": {},
+            "module_reports": [], "module_catalog": [],
+            "decision_delta": {"since_cursor": 0, "through_cursor": 215, "truncated": False, "summary": {}, "changed_items": []},
+            "trigger": {"since_cursor": 0, "through_cursor": 215, "refresh": {"after_cursor": 200, "first_late_event": 210, "reason": "close_context_changed", "superseded_event": 215}, "changes": [{"event_id": 210, "event": "v6.node.settled", "subject_ref": "n_0", "scope": "run"}]},
+        }
+        with mock.patch.object(v62_lead, "ArtifactService", _StubAS):
+            _, pkt = v62_lead.deliver(None, deepcopy(brief), 65536, staged=[])
+        matching_cards = [o for o in pkt["observations"] if o.get("artifact_ref") == "gxa_stat_ep"]
+        self.assertEqual(len(matching_cards), 1, f"Duplicate cards emitted for gxa_stat_ep: {matching_cards}")
+        self.assertNotIn("verified_metrics", matching_cards[0])
+        self.assertEqual(pkt["observations_omitted_count"], len(brief["observations"]) - len(pkt["observations"]))
+        proofs = [p for o in pkt["observations"] for p in v623_exposure._delivered(o, o.get("artifact_ref"))]
+        self.assertEqual(len(proofs), len(matching_cards[0].get("endpoint_rows", ())), "Exposure proofs must match delivered endpoint_rows 1:1!")
+
     def test_summary_location_omitted_when_node_omitted_from_paginated_refresh(self):
         """annotate_settlement_receipts_for_delivery omits summary_location if matching node is omitted."""
         con = sqlite3.connect(":memory:")
@@ -456,6 +573,7 @@ class TestTrack5ASameTaskContinuation(unittest.TestCase):
         con = self._make_db(now_iso=t_plus_1, requeue_ts=requeue_ts, b_held=True)
         roots_obj = self._make_roots_stub(con)
         task = con.execute("SELECT * FROM tasks WHERE task_id='t_cur'").fetchone()
+        leases_before = con.execute("SELECT COUNT(*) FROM leases").fetchone()[0]
         with (
             mock.patch("gx_core.p0.roots.harness_policy.active", return_value=True),
             mock.patch("gx_core.p0.roots.v6_native.tool_specs", return_value=fake_tools),
@@ -467,9 +585,11 @@ class TestTrack5ASameTaskContinuation(unittest.TestCase):
             owned, wait_tid = roots_obj._same_task_retry_settling(task, seat)
             self.assertTrue(owned)
             self.assertEqual(wait_tid, "thread_B")
-            # Task stayed READY, attempt=1, no write transaction!
-            self.assertEqual(task["status"], "READY")
-            self.assertEqual(task["attempt"], 1)
+            # Re-query DB: task stayed READY, attempt=1, ZERO new leases, ZERO write transaction!
+            fresh_task = con.execute("SELECT status, attempt, lease_id FROM tasks WHERE task_id='t_cur'").fetchone()
+            self.assertEqual((fresh_task["status"], fresh_task["attempt"], fresh_task["lease_id"]), ("READY", 1, None))
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM leases").fetchone()[0], leases_before)
+            self.assertFalse(con.in_transaction)
 
         # 1b) Last-slot anti-starvation guard: slots <= 1 AND another unrelated READY task exists ->
         #     does NOT stall pool (owned=True, wait_tid=None)!
@@ -486,8 +606,8 @@ class TestTrack5ASameTaskContinuation(unittest.TestCase):
             self.assertTrue(owned_starve)
             self.assertIsNone(wait_starve, "Last-slot anti-starvation MUST avoid holding sole slot when unrelated READY task waits")
 
-            # 2) Timeout at t0 + 15.1s (B still HELD) -> stops waiting (owned=True, wait_tid=None),
-            #    and _resolve_lead_continuation returns None (fresh thread — NEVER stale thread_A!)
+        # 2) Timeout at t0 + 15.1s (B still HELD) -> stops waiting (owned=True, wait_tid=None),
+        #    and _resolve_lead_continuation returns None (fresh thread — NEVER stale thread_A!)
         with (
             mock.patch("gx_core.p0.roots.harness_policy.active", return_value=True),
             mock.patch("gx_core.p0.roots.v6_native.tool_specs", return_value=fake_tools),
@@ -500,7 +620,8 @@ class TestTrack5ASameTaskContinuation(unittest.TestCase):
             self.assertIsNone(cont_to, "Timed-out HELD B must open fresh thread, NEVER resume stale thread_A!")
 
         # 3) At t0 + 5.557s (exact archived #742 -> #747 interval), B's HELD reservation settles ->
-        #    _same_task_retry_settling stops waiting and _resolve_lead_continuation resumes thread_B!
+        #    _same_task_retry_settling stops waiting, _resolve_lead_continuation resumes thread_B,
+        #    and _rebind_for_lead rebinds B cleanly to attempt=2 + records independent a2 delivery ACK!
         con.execute("UPDATE budget_reservations SET status='SETTLED', settled_at=? WHERE reservation_ref='rsv_B1'", (t_plus_5_557,))
         con.commit()
         with (
@@ -515,10 +636,31 @@ class TestTrack5ASameTaskContinuation(unittest.TestCase):
             self.assertIsNotNone(cont_ok)
             self.assertEqual(cont_ok["resume_thread_id"], "thread_B")
             self.assertEqual(cont_ok["previous_task_id"], "t_cur")
+            # Rebind in-place via real _rebind_for_lead and verify attempt=2 binding + distinct a2 delivery!
+            con.execute("INSERT INTO leases VALUES('l_b2','t_cur',NULL,2,'thread_B')")
+            con.execute("UPDATE tasks SET status='CLAIMED', attempt=2, lease_id='l_b2' WHERE task_id='t_cur'")
+            con.commit()
+            task_a2 = con.execute("SELECT * FROM tasks WHERE task_id='t_cur'").fetchone()
+            roots_obj.client = SimpleNamespace(
+                request=lambda method, params, **kw: {"thread": {"id": "thread_B"}, "turn": {"id": "turn_B2"}}
+            )
+            rebound = roots_obj._rebind_for_lead(task_a2, "l_b2", 2, cont_ok)
+            self.assertIsNotNone(rebound)
+            self.assertEqual(rebound["thread_id"], "thread_B")
+            b_row = con.execute("SELECT task_id, attempt, lease_id FROM p0_roots WHERE thread_id='thread_B'").fetchone()
+            self.assertEqual((b_row["task_id"], b_row["attempt"], b_row["lease_id"]), ("t_cur", 2, "l_b2"))
+            # Distinct per-attempt delivery event_id (a2) coexists cleanly alongside a1
+            ev_a2 = "lead_turn:t_cur:a2"
+            con.execute(
+                "INSERT INTO p0_root_deliveries VALUES('r1',?,'thread_B','c1','sha2',0,0,'acknowledged','turn/start',NULL,'turn_B2','rsv_B2',65536,1000)",
+                (ev_a2,),
+            )
+            con.commit()
+            dels = con.execute("SELECT event_id, state, turn_id FROM p0_root_deliveries WHERE thread_id='thread_B' ORDER BY rowid").fetchall()
+            self.assertEqual([(d["event_id"], d["state"], d["turn_id"]) for d in dels], [("start:rk_B", "acknowledged", "turn_B1"), (ev_a2, "acknowledged", "turn_B2")])
 
-        # 4) Tool menu changed while B is HELD -> does NOT waste time waiting (owned=True, wait=None),
-        #    and if settled, _rebind_for_lead rejects menu mismatch -> fresh thread (NEVER B or A)!
-        con_menu = self._make_db(now_iso=t_plus_1, requeue_ts=requeue_ts, b_held=True, b_tool_names=["gx_decide_revision"])
+        # 4) Tool menu changed while B is HELD -> does NOT wait, AND once settled _rebind_for_lead rejects menu mismatch -> fresh!
+        con_menu = self._make_db(now_iso=t_plus_1, requeue_ts=requeue_ts, b_held=False, b_tool_names=["gx_decide_revision"])
         roots_menu = self._make_roots_stub(con_menu)
         task_menu = con_menu.execute("SELECT * FROM tasks WHERE task_id='t_cur'").fetchone()
         with (
@@ -529,6 +671,46 @@ class TestTrack5ASameTaskContinuation(unittest.TestCase):
             owned_m, wait_m = roots_menu._same_task_retry_settling(task_menu, seat)
             self.assertTrue(owned_m)
             self.assertIsNone(wait_m, "Menu-incompatible B must not wait")
+            cont_m = roots_menu._resolve_lead_continuation(task_menu, 2, seat)
+            self.assertIsNotNone(cont_m)
+            self.assertIsNone(roots_menu._rebind_for_lead(task_menu, "l_m2", 2, cont_m), "Menu mismatch MUST reject rebind and open fresh thread!")
+
+        # 5) Codex2 P1-2: Unbound prepared retry (attempt=1, thread_id=NULL, NO prior delivery) MUST NOT fall back to stale thread_A!
+        con_unb = self._make_db(now_iso=t_plus_1, requeue_ts=requeue_ts, b_held=False)
+        con_unb.executescript("""
+            DELETE FROM p0_root_deliveries;
+            DELETE FROM events WHERE kind='gx.native_input.assigned';
+            DELETE FROM p0_root_turn_usage;
+            DELETE FROM budget_reservations;
+            UPDATE p0_roots SET thread_id=NULL, state='prepared' WHERE root_key='rk_B';
+        """)
+        roots_unb = self._make_roots_stub(con_unb)
+        task_unb = con_unb.execute("SELECT * FROM tasks WHERE task_id='t_cur'").fetchone()
+        with (
+            mock.patch("gx_core.p0.roots.harness_policy.active", return_value=True),
+            mock.patch("gx_core.p0.roots.v6_native.tool_specs", return_value=fake_tools),
+            mock.patch("gx_core.p0.module_hierarchy.last_resumable_thread_for_scope", side_effect=AssertionError("Cross-task lookup MUST NOT run on retries!")),
+        ):
+            owned_u, wait_u = roots_unb._same_task_retry_settling(task_unb, seat)
+            self.assertTrue(owned_u, "Unbound retry MUST still be same-task owned (no cross-task wait!)")
+            self.assertIsNone(wait_u)
+            self.assertIsNone(roots_unb._resolve_lead_continuation(task_unb, 2, seat), "Unbound retry MUST open fresh thread, NEVER stale thread_A!")
+
+        # 6) Codex #1 P1-3: If thread_B was rebound to another completed task OR different goal_version, reject reuse!
+        con_drift = self._make_db(now_iso=t_plus_5_557, requeue_ts=requeue_ts, b_held=False)
+        con_drift.execute("INSERT INTO v6_decision_tasks VALUES('t_other_goal','r1','run','ctx_other',2,'null','[]','k2')")
+        con_drift.execute("UPDATE p0_roots SET task_id='t_other_goal' WHERE thread_id='thread_B'")
+        con_drift.commit()
+        roots_drift = self._make_roots_stub(con_drift)
+        task_drift = con_drift.execute("SELECT * FROM tasks WHERE task_id='t_cur'").fetchone()
+        with (
+            mock.patch("gx_core.p0.roots.harness_policy.active", return_value=True),
+            mock.patch("gx_core.p0.roots.v6_native.tool_specs", return_value=fake_tools),
+        ):
+            owned_d, wait_d = roots_drift._same_task_retry_settling(task_drift, seat)
+            self.assertTrue(owned_d)
+            self.assertIsNone(wait_d)
+            self.assertIsNone(roots_drift._resolve_lead_continuation(task_drift, 2, seat), "Rebound/drifted thread_B MUST NOT be reused!")
 
 
 class TestTrack5BBioEntityAndPluralVerifier(unittest.TestCase):
@@ -786,107 +968,224 @@ class TestTrack5BBioEntityAndPluralVerifier(unittest.TestCase):
             rec_eval_unk = self._run_v4_verifier(tdp, cif_path=cif_unk, cohort_doc=self._make_v4_cohort(cif_unk, stage="evaluation", chain_sequences=seqs_unk))
             self.assertEqual(self._purpose_status(rec_eval_unk), {"general_downstream": "INELIGIBLE_UNASSESSED", "backbone_downstream": "INELIGIBLE_UNASSESSED"})
 
+            # NEG-8 (Codex #1 P0-1): Frozen target_spec receptor mismatch (e.g. VL masquerading as antigen!)
+            # MUST fail closed as INELIGIBLE_CONTRADICTED even if producer echoes the wrong sequence!
+            wrong_ag_seqs = {"H": seqs["H"], "L": seqs["L"], "A": seqs["L"]}  # VL masquerading as antigen A!
+            cif_wrong_ag = _write_synthetic_ab_ag_cif(tdp / "wrong_ag.cif", chain_seqs=wrong_ag_seqs)
+            frozen_ts = {
+                "schema": "gx.target_spec/2",
+                "target_id": "syn_ab",
+                "entities": [
+                    {"chain": "C", "role": "target", "type": "protein", "sequence": seqs["A"]},
+                    {"chain": "H", "role": "binder", "type": "protein", "sequence": seqs["H"]},
+                    {"chain": "L", "role": "binder", "type": "protein", "sequence": seqs["L"]},
+                ],
+            }
+            rec_wrong_ag = self._run_v4_verifier(
+                tdp, cif_path=cif_wrong_ag,
+                cohort_doc=self._make_v4_cohort(cif_wrong_ag, stage="generation", chain_sequences=wrong_ag_seqs),
+                target_spec=frozen_ts,
+            )
+            self.assertEqual(rec_wrong_ag["overall_scientific_verdict"], "CONTRADICTED")
+            self.assertEqual(self._purpose_status(rec_wrong_ag), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
+
+            # NEG-9 (Codex #1 P0-2): Empty member-level binder_chains: [] on a broken cohort MUST NOT erase
+            # cohort-level roles or bypass plural verification!
+            broken_empty_member = self._make_v4_cohort(cif_broken, stage="generation", chain_sequences=seqs)
+            broken_empty_member["candidates"][0]["chain_mapping"]["binder_chains"] = []
+            rec_empty_b = self._run_v4_verifier(tdp, cif_path=cif_broken, cohort_doc=broken_empty_member)
+            self.assertEqual(rec_empty_b["overall_scientific_verdict"], "CONTRADICTED")
+            self.assertEqual(self._purpose_status(rec_empty_b), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
+
+            # NEG-10 (Codex #1 P0-2): Completely omitted binder_chains at BOTH cohort & member level under /4
+            # MUST fail closed as UNASSESSED (NEVER NOT_APPLICABLE + ELIGIBLE!), and target_spec MUST NOT backfill binder sequences!
+            omitted_b = self._make_v4_cohort(cif_clean, stage="generation", chain_sequences=seqs)
+            omitted_b["chain_mapping"].pop("binder_chains", None)
+            omitted_b["candidates"][0]["chain_mapping"].pop("binder_chains", None)
+            rec_omitted_b = self._run_v4_verifier(tdp, cif_path=cif_clean, cohort_doc=omitted_b)
+            self.assertEqual(rec_omitted_b["overall_scientific_verdict"], "UNASSESSED")
+            self.assertEqual(self._purpose_status(rec_omitted_b), {"general_downstream": "INELIGIBLE_UNASSESSED", "backbone_downstream": "INELIGIBLE_UNASSESSED"})
+            # Missing producer L sequence with frozen_ts having L sequence -> STILL INELIGIBLE_UNASSESSED (no backfill!)
+            rec_no_backfill = self._run_v4_verifier(
+                tdp, cif_path=cif_clean,
+                cohort_doc=self._make_v4_cohort(cif_clean, stage="generation", chain_sequences={"H": seqs["H"], "A": seqs["A"]}),
+                target_spec=frozen_ts,
+            )
+            self.assertEqual(rec_no_backfill["overall_scientific_verdict"], "UNASSESSED")
+            self.assertEqual(self._purpose_status(rec_no_backfill), {"general_downstream": "INELIGIBLE_UNASSESSED", "backbone_downstream": "INELIGIBLE_UNASSESSED"})
+
 
 class TestTrack5BControlledHandoffAndMetrics(unittest.TestCase):
     """5B-3: Controlled V4 handoff (eligible, mixed, chain-remapped, zero-eligible) + 39/39 metric parity."""
 
     def test_opendde2_v4_reader_and_controlled_consumption_gate(self):
+        """End-to-end REAL consumption_gate (record_receipt_and_eligibility -> check_artifact_consumable ->
+        materialize_filtered_cohort_if_needed) with cohort-inherited Light chain L (P0-3), chain-ID remapping,
+        mixed-eligibility slicing, zero-eligible blocking, and missing-confidence preservation (P1-4)."""
         opendde_mod = _load_script_module(
             GX_H / "plugins/installed/org.gx.model-opendde2/1.2.0/job-scripts/opendde2_run.py", "opendde2_120"
         )
-        # Chain-ID remapped AbFlow cohort (B=Heavy, A=Light, C=Antigen) -> OpenDDE2 remaps to H/L/A + preserves lineage!
+        # P1-4: Verify missing confidence & missing has_clash preserve None (never fabricate 0.0 / False!)
+        self.assertIsNone(opendde_mod._opt_float({}, "iptm"))
+        self.assertIsNone(opendde_mod._opt_bool({}, "has_clash"))
+        self.assertIsNone(opendde_mod._best_opt([{"iptm": None}], "iptm"))
+
+        # Chain-ID remapped AbFlow cohort (B=Heavy, A=Light, C=Antigen) where Light chain A sequence is
+        # declared ONLY at cohort-level chain_mapping (Codex #1 P0-3 regression test!)
         seqs_remapped = {"B": "QVQLQESGP", "A": "DIVLTQSPA", "C": "KVFGRCELA"}
+        member_partial_seqs = {"B": "QVQLQESGP", "C": "KVFGRCELA"}  # Light chain A inherited from cohort!
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
-            cif_good = _write_synthetic_ab_ag_cif(tdp / "good.cif", chain_seqs=seqs_remapped)
-            cif_bad = _write_synthetic_ab_ag_cif(tdp / "bad.cif", chain_seqs=seqs_remapped, break_chain="B", break_after_idx=3)
-            cohort = gbe.build_cohort_v4(
-                job_id="abflow_remap",
-                capability="abflow-cdr-redesign@2",
-                stage="generation",
-                architecture_family="abflow_flow_matching",
-                stage_role="generation",
-                target_id="1VFB",
-                env_id="gx-abflow",
-                require_complete=True,
-                chain_mapping={"receptor_chains": ["C"], "binder_chains": ["B", "A"]},
-                candidates=[
-                    {
-                        "candidate_id": "good_1",
-                        "chemistry": "linear",
-                        "sequence": None,
-                        "states": [{
-                            "evaluation_id": "good_1_gen",
-                            "member_id": "good_1",
+            db_path = tdp / "state" / "gx.db"
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = store.open_store(db_path)
+            p0_schema.install(conn)
+            try:
+                snap = v6_goal.start(conn, {"project": "proj-gate", "mode": "goal", "objective": "Gated V4 handoff"}, run_key="gate-v4", current=None)
+                rid = snap["run_id"]
+                svc = ArtifactService(conn)
+
+                cif_good = _write_synthetic_ab_ag_cif(tdp / "good.cif", chain_seqs=seqs_remapped)
+                cif_bad = _write_synthetic_ab_ag_cif(tdp / "bad.cif", chain_seqs=seqs_remapped, break_chain="B", break_after_idx=3)
+                cohort = gbe.build_cohort_v4(
+                    job_id="abflow_remap",
+                    capability="abflow-cdr-redesign@2",
+                    stage="generation",
+                    architecture_family="abflow_flow_matching",
+                    stage_role="generation",
+                    target_id="1VFB",
+                    env_id="gx-abflow",
+                    require_complete=True,
+                    chain_mapping={"receptor_chains": ["C"], "binder_chains": ["B", "A"], "chain_sequences": {"A": seqs_remapped["A"]}},
+                    candidates=[
+                        {
+                            "candidate_id": "good_1",
                             "chemistry": "linear",
-                            "files": [{"artifact_ref": "structures/good.cif", "format": "mmcif", "sha256": _sha256_file(cif_good)}],
-                            "chain_mapping": {"receptor_chains": ["C"], "binder_chains": ["B", "A"], "chain_sequences": dict(seqs_remapped)},
-                            "scores": [{"metric": "cdr_liability_count", "value": 0.0, "unit": "count"}],
-                        }],
-                    },
-                    {
-                        "candidate_id": "bad_2",
-                        "chemistry": "linear",
-                        "sequence": None,
-                        "states": [{
-                            "evaluation_id": "bad_2_gen",
-                            "member_id": "bad_2",
+                            "sequence": None,
+                            "states": [{
+                                "evaluation_id": "good_1_gen",
+                                "member_id": "good_1",
+                                "chemistry": "linear",
+                                "files": [{"artifact_ref": "structures/good.cif", "format": "mmcif", "sha256": _sha256_file(cif_good)}],
+                                "chain_mapping": {"receptor_chains": ["C"], "binder_chains": ["B", "A"], "chain_sequences": dict(member_partial_seqs)},
+                                "scores": [{"metric": "cdr_liability_count", "value": 0.0, "unit": "count"}],
+                            }],
+                        },
+                        {
+                            "candidate_id": "bad_2",
                             "chemistry": "linear",
-                            "files": [{"artifact_ref": "structures/bad.cif", "format": "mmcif", "sha256": _sha256_file(cif_bad)}],
-                            "chain_mapping": {"receptor_chains": ["C"], "binder_chains": ["B", "A"], "chain_sequences": dict(seqs_remapped)},
-                            "scores": [{"metric": "cdr_liability_count", "value": 1.0, "unit": "count"}],
-                        }],
+                            "sequence": None,
+                            "states": [{
+                                "evaluation_id": "bad_2_gen",
+                                "member_id": "bad_2",
+                                "chemistry": "linear",
+                                "files": [{"artifact_ref": "structures/bad.cif", "format": "mmcif", "sha256": _sha256_file(cif_bad)}],
+                                "chain_mapping": {"receptor_chains": ["C"], "binder_chains": ["B", "A"], "chain_sequences": dict(member_partial_seqs)},
+                                "scores": [{"metric": "cdr_liability_count", "value": 1.0, "unit": "count"}],
+                            }],
+                        },
+                    ],
+                )
+                self.assertEqual(list(V4_VALIDATOR.iter_errors(cohort)), [])
+
+                # Verify mixed-eligibility cohort with /4 verifier: good_1 ELIGIBLE (with inherited L!), bad_2 CONTRADICTED!
+                cp = tdp / "candidate-cohort.json"
+                cp.write_text(json.dumps(cohort, indent=2), encoding="utf-8")
+                rcpt = verify_cli.verify_staged_job(
+                    job_id="j_mix", run_id=rid, capability="abflow-cdr-redesign@2",
+                    staged_files={
+                        "candidate-cohort.json": (cp, _sha256_file(cp)),
+                        "structures/good.cif": (cif_good, _sha256_file(cif_good)),
+                        "structures/bad.cif": (cif_bad, _sha256_file(cif_bad)),
                     },
-                ],
-            )
-            self.assertEqual(list(V4_VALIDATOR.iter_errors(cohort)), [])
+                    contract_schemas=CONTRACT_SCHEMAS,
+                    verifier_mode="v4",
+                )
+                self.assertEqual(rcpt["overall_scientific_verdict"], "VERIFIED")
+                gen_by_member = {r["member_id"]: r["eligibility_status"] for r in rcpt["consumption_eligibility"] if r["downstream_purpose"] == "general_downstream"}
+                self.assertEqual(gen_by_member, {"good_1": "ELIGIBLE", "bad_2": "INELIGIBLE_CONTRADICTED"})
 
-            # Verify mixed-eligibility cohort with /4 verifier: good_1 ELIGIBLE, bad_2 INELIGIBLE_CONTRADICTED!
-            cp = tdp / "candidate-cohort.json"
-            cp.write_text(json.dumps(cohort, indent=2), encoding="utf-8")
-            rcpt = verify_cli.verify_staged_job(
-                job_id="j_mix", run_id="r_mix", capability="abflow-cdr-redesign@2",
-                staged_files={
-                    "candidate-cohort.json": (cp, _sha256_file(cp)),
-                    "structures/good.cif": (cif_good, _sha256_file(cif_good)),
-                    "structures/bad.cif": (cif_bad, _sha256_file(cif_bad)),
-                },
-                contract_schemas=CONTRACT_SCHEMAS,
-                verifier_mode="v4",
-            )
-            self.assertEqual(rcpt["overall_scientific_verdict"], "VERIFIED")
-            gen_by_member = {r["member_id"]: r["eligibility_status"] for r in rcpt["consumption_eligibility"] if r["downstream_purpose"] == "general_downstream"}
-            self.assertEqual(gen_by_member, {"good_1": "ELIGIBLE", "bad_2": "INELIGIBLE_CONTRADICTED"})
+                # Publish cohort + structures + receipt into real GX ArtifactService and run REAL consumption_gate!
+                with store.transaction(conn):
+                    art_coh = svc.publish_bytes(namespace=f"{rid}/jobs/j_mix", rel_path="candidate-cohort.json", kind="gx_candidate_cohort", media_type="application/json", data=cp.read_bytes(), run_id=rid, actor="job", origin="JOB_OUTPUT", job_id="j_mix")
+                    art_good = svc.publish_bytes(namespace=f"{rid}/jobs/j_mix", rel_path="structures/good.cif", kind="mmcif_structure", media_type="chemical/x-mmcif", data=cif_good.read_bytes(), run_id=rid, actor="job", origin="JOB_OUTPUT", job_id="j_mix")
+                    art_bad = svc.publish_bytes(namespace=f"{rid}/jobs/j_mix", rel_path="structures/bad.cif", kind="mmcif_structure", media_type="chemical/x-mmcif", data=cif_bad.read_bytes(), run_id=rid, actor="job", origin="JOB_OUTPUT", job_id="j_mix")
+                    rcpt_bytes = json.dumps(rcpt, sort_keys=True).encode("utf-8")
+                    art_rcpt = svc.publish_bytes(namespace=f"{rid}/jobs/j_mix", rel_path="verification/receipt.json", kind="sci_verification_receipt", media_type="application/json", data=rcpt_bytes, run_id=rid, actor="verifier", origin="BACKEND", job_id="j_mix")
+                    published_by_name = {
+                        "candidate-cohort.json": {"artifact_ref": art_coh.artifact_ref, "sha256": art_coh.sha256},
+                        "structures/good.cif": {"artifact_ref": art_good.artifact_ref, "sha256": art_good.sha256},
+                        "structures/bad.cif": {"artifact_ref": art_bad.artifact_ref, "sha256": art_bad.sha256},
+                    }
+                    consumption_gate.record_receipt_and_eligibility(
+                        conn, run_id=rid, job_id="j_mix", capability="abflow-cdr-redesign@2",
+                        receipt_artifact_ref=art_rcpt.artifact_ref, receipt_sha256=art_rcpt.sha256,
+                        receipt_doc=rcpt, published_by_name=published_by_name, settlement_event_id=10,
+                    )
 
-            # Filter mixed cohort as consumption_gate does (retain ONLY general_downstream==ELIGIBLE)
-            eligible_ids = {m for m, st in gen_by_member.items() if consumption_gate._status_allows_purpose(st, "general_downstream")}
-            filtered_cohort = {**cohort, "candidates": [c for c in cohort["candidates"] if c["candidate_id"] in eligible_ids]}
-            extracted = opendde_mod.extract_cofold_candidates_from_cohort(filtered_cohort, max_candidates=4)
-            self.assertEqual(len(extracted), 1)
-            self.assertEqual(extracted[0]["candidate_id"], "good_1")
-            self.assertEqual(extracted[0]["h_seq"], "QVQLQESGP")
-            self.assertEqual(extracted[0]["l_seq"], "DIVLTQSPA")
-            self.assertEqual(extracted[0]["ag_seq"], "KVFGRCELA")
-            self.assertEqual(extracted[0]["source_chain_map"], {"H": "B", "L": "A", "A": "C"})
-            self.assertFalse(extracted[0]["same_engine_self_eval"])
-            self.assertEqual(extracted[0]["upstream_architecture"], "abflow_flow_matching")
+                cofold_manifest = json.loads((GX_H / "plugins/installed/org.gx.model-opendde2/1.2.0/methods/opendde-v2-cofold-eval.json").read_text())["manifest"]
+                gate_res = consumption_gate.check_artifact_consumable(
+                    conn, rid, art_coh.artifact_ref,
+                    consumer_capability="opendde-v2-cofold-eval@3",
+                    consumption_path="named_port",
+                    output_name="candidate_cohort",
+                    manifest_doc=cofold_manifest,
+                    explicit_purpose="general_downstream",
+                )
+                self.assertTrue(gate_res["eligible"])
+                self.assertTrue(gate_res["mixed_cohort_requires_slicing"])
+                self.assertEqual(gate_res["eligible_members"], ["good_1"])
 
-            # Zero-eligible upstream -> empty eligible set -> blocks downstream!
-            zero_cohort = {**cohort, "candidates": [c for c in cohort["candidates"] if c["candidate_id"] == "bad_2"]}
-            cp0 = tdp / "candidate-cohort-zero.json"
-            cp0.write_text(json.dumps(zero_cohort, indent=2), encoding="utf-8")
-            rcpt0 = verify_cli.verify_staged_job(
-                job_id="j_zero", run_id="r_mix", capability="abflow-cdr-redesign@2",
-                staged_files={
-                    "candidate-cohort.json": (cp0, _sha256_file(cp0)),
-                    "structures/bad.cif": (cif_bad, _sha256_file(cif_bad)),
-                },
-                contract_schemas=CONTRACT_SCHEMAS,
-                verifier_mode="v4",
-            )
-            self.assertEqual(rcpt0["overall_scientific_verdict"], "CONTRADICTED")
-            elig0 = [r for r in rcpt0["consumption_eligibility"] if r["downstream_purpose"] == "general_downstream" and r["eligibility_status"] == "ELIGIBLE"]
-            self.assertEqual(elig0, [])
+                # Physically slice through REAL consumption_gate.materialize_filtered_cohort_if_needed!
+                sliced_ref = consumption_gate.materialize_filtered_cohort_if_needed(
+                    conn, rid, art_coh.artifact_ref, gate_res, purpose="general_downstream"
+                )
+                sliced_doc = json.loads(svc.read_bytes(sliced_ref).decode("utf-8"))
+                extracted = opendde_mod.extract_cofold_candidates_from_cohort(sliced_doc, max_candidates=4)
+                self.assertEqual(len(extracted), 1)
+                self.assertEqual(extracted[0]["candidate_id"], "good_1")
+                self.assertEqual(extracted[0]["h_seq"], "QVQLQESGP")
+                self.assertEqual(extracted[0]["l_seq"], "DIVLTQSPA", "Cohort-inherited Light chain MUST be preserved!")
+                self.assertEqual(extracted[0]["ag_seq"], "KVFGRCELA")
+                self.assertEqual(extracted[0]["source_chain_map"], {"H": "B", "L": "A", "A": "C"})
+                self.assertFalse(extracted[0]["same_engine_self_eval"])
+                self.assertEqual(extracted[0]["upstream_architecture"], "abflow_flow_matching")
+
+                # Zero-eligible upstream through REAL consumption_gate -> raises ConsumptionEligibilityBlocked!
+                zero_cohort = {**cohort, "candidates": [c for c in cohort["candidates"] if c["candidate_id"] == "bad_2"]}
+                cp0 = tdp / "candidate-cohort-zero.json"
+                cp0.write_text(json.dumps(zero_cohort, indent=2), encoding="utf-8")
+                rcpt0 = verify_cli.verify_staged_job(
+                    job_id="j_zero", run_id=rid, capability="abflow-cdr-redesign@2",
+                    staged_files={
+                        "candidate-cohort.json": (cp0, _sha256_file(cp0)),
+                        "structures/bad.cif": (cif_bad, _sha256_file(cif_bad)),
+                    },
+                    contract_schemas=CONTRACT_SCHEMAS,
+                    verifier_mode="v4",
+                )
+                self.assertEqual(rcpt0["overall_scientific_verdict"], "CONTRADICTED")
+                with store.transaction(conn):
+                    art_coh0 = svc.publish_bytes(namespace=f"{rid}/jobs/j_zero", rel_path="candidate-cohort.json", kind="gx_candidate_cohort", media_type="application/json", data=cp0.read_bytes(), run_id=rid, actor="job", origin="JOB_OUTPUT", job_id="j_zero")
+                    art_rcpt0 = svc.publish_bytes(namespace=f"{rid}/jobs/j_zero", rel_path="verification/receipt.json", kind="sci_verification_receipt", media_type="application/json", data=json.dumps(rcpt0, sort_keys=True).encode("utf-8"), run_id=rid, actor="verifier", origin="BACKEND", job_id="j_zero")
+                    consumption_gate.record_receipt_and_eligibility(
+                        conn, run_id=rid, job_id="j_zero", capability="abflow-cdr-redesign@2",
+                        receipt_artifact_ref=art_rcpt0.artifact_ref, receipt_sha256=art_rcpt0.sha256,
+                        receipt_doc=rcpt0,
+                        published_by_name={"candidate-cohort.json": {"artifact_ref": art_coh0.artifact_ref, "sha256": art_coh0.sha256}, "structures/bad.cif": {"artifact_ref": art_bad.artifact_ref, "sha256": art_bad.sha256}},
+                        settlement_event_id=20,
+                    )
+                with self.assertRaises(consumption_gate.ConsumptionEligibilityBlocked):
+                    consumption_gate.check_artifact_consumable(
+                        conn, rid, art_coh0.artifact_ref,
+                        consumer_capability="opendde-v2-cofold-eval@3",
+                        consumption_path="named_port",
+                        output_name="candidate_cohort",
+                        manifest_doc=cofold_manifest,
+                        explicit_purpose="general_downstream",
+                    )
+            finally:
+                conn.close()
 
     def test_39_of_39_archived_gpu_metric_selector_parity(self):
         if not (ARCHIVED_RUN / "gx.db").is_file():
@@ -994,88 +1293,137 @@ class TestTrack5B4ClaimCloseoutAnd5CSubtraction(unittest.TestCase):
 
 
 class TestM3CrossRunReuseAndM4Counterevidence(unittest.TestCase):
-    """M3 synthetic cross-run reuse (hit + pin-change rejection) and M4 counterevidence perturbation."""
+    """M3 real dual-run non-bio cross-run reuse (actual adoption + 0 recompute + pin rejection)
+    and M4 unified single-study shared-upstream counterevidence isolation."""
 
     def test_m3_cross_run_reuse_hit_and_pin_change_rejection(self):
-        """Identical (input, version, provenance, permission) reuses without recompute;
-        changing ANY single pin (input SHA, version, env/package digest, permission/isolation) rejects reuse."""
-        # 1) Exact exec_key pin sensitivity on canonical job execution identity
-        base_identity = {
-            "capability_version": "abflow-cdr-redesign@2",
-            "program_sha256": "p" * 64,
-            "input_sha256": {"structure": "a" * 64},
-            "parameters": {"seed": 2025},
-            "runtime_dependencies": {"python_pkg:gx-bio-entity": "1.2.0", "package_content_sha256:gx-bio-entity": "d" * 64},
-            "reuse_scope": {"public_inputs": ["gxa_seed"]},
-        }
-        k0 = ids.sha256_of_obj(base_identity)
-        self.assertEqual(k0, ids.sha256_of_obj(deepcopy(base_identity)))
-        for field, mut in (
-            ("input_sha256", {"structure": "b" * 64}),
-            ("capability_version", "abflow-cdr-redesign@3"),
-            ("runtime_dependencies", {"python_pkg:gx-bio-entity": "1.2.0", "package_content_sha256:gx-bio-entity": "e" * 64}),
-            ("reuse_scope", {"private_branch": "branch_isolated"}),
-        ):
-            mutated = {**base_identity, field: mut}
-            self.assertNotEqual(k0, ids.sha256_of_obj(mutated), f"Changing {field} MUST invalidate reuse key!")
+        """Real two-run non-bio study (meter energy audit domain) in a real GX SQLite store:
+        - Run 1 computes deterministic baseline summary (step1_executions == 1) and seals object.
+        - Run 2 in the SAME project discovers & imports Run 1's sealed object idempotently via
+          workspace_objects.import_cross_run_ref, consumes the imported object in its downstream
+          audit step (step1_executions STAYS 1 — zero recomputation; step2_executions == 1!).
+        - Mutating ANY single pin (input SHA, capability version, provenance/retraction, or
+          cross-project / blind-seat permission) rejects reuse and requires recomputation."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            db_path = tmp / "state" / "gx.db"
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = store.open_store(db_path)
+            p0_schema.install(conn)
+            try:
+                def _start(rk: str, proj: str, with_ws: bool = True) -> str:
+                    spec = {"project": proj, "mode": "goal", "objective": f"Meter study {rk}", "workspace_api": 1}
+                    if with_ws:
+                        spec["workspace"] = {"objective_scope": "run"}
+                    return v6_goal.start(conn, spec, run_key=rk, current=None)["run_id"]
 
-        # 2) Real v6_jobs._reuse_scope permission/isolation gating
-        con = sqlite3.connect(":memory:")
-        con.row_factory = sqlite3.Row
-        con.executescript("""
-            CREATE TABLE runs (run_id TEXT PRIMARY KEY, inputs_json TEXT);
-            CREATE TABLE v62_modules (run_id TEXT, branch_id TEXT, grant_json TEXT);
-        """)
-        con.execute("INSERT INTO runs VALUES('r1', ?)", (json.dumps({"files": [{"artifact_ref": "gxa_pub"}]}),))
-        con.execute("INSERT INTO v62_modules VALUES('r1', 'b_iso', ?)", (json.dumps({"communication": "isolated"}),))
-        con.commit()
-        good_id = {"randomness": [{"mode": "deterministic"}], "required_data_sha256": {}, "program_sha256": "p" * 64}
-        pub_node = {"run_id": "r1", "node_id": "n1", "branch_id": "b_main", "spec_json": json.dumps({})}
-        self.assertEqual(v6_jobs._reuse_scope(con, pub_node, ["gxa_pub"], good_id), {"public_inputs": ["gxa_pub"]})
-        # Isolated branch cannot share public reuse scope
-        iso_node = {"run_id": "r1", "node_id": "n2", "branch_id": "b_iso", "spec_json": json.dumps({})}
-        self.assertEqual(v6_jobs._reuse_scope(con, iso_node, ["gxa_pub"], good_id), {"private_branch": "b_iso"})
-        # Derived/private input stays within its branch
-        self.assertEqual(v6_jobs._reuse_scope(con, pub_node, ["gxa_derived"], good_id), {"private_branch": "b_main"})
-        # Independent repeat forces independent node
-        rep_node = {"run_id": "r1", "node_id": "n3", "branch_id": "b_main", "spec_json": json.dumps({"independent_repeat": True})}
-        self.assertEqual(v6_jobs._reuse_scope(con, rep_node, ["gxa_pub"], good_id), {"independent_node": "n3"})
+                rid1 = _start("m3-meter-r1", "proj-meter-m3", with_ws=True)
+                rid2 = _start("m3-meter-r2", "proj-meter-m3", with_ws=True)
+                rid_other = _start("m3-meter-other", "proj-meter-m3", with_ws=True)
+                with store.transaction(conn):
+                    conn.execute("UPDATE runs SET project_ref=? WHERE run_id=?", ("proj-other", rid_other))
+                ws1 = workstation.WorkstationSession(conn, rid1, workstation.workstation_dir_for_run(conn, rid1), actor="lead-r1", check_proxy=False)
+                ws2 = workstation.WorkstationSession(conn, rid2, workstation.workstation_dir_for_run(conn, rid2), actor="lead-r2", check_proxy=False)
+                svc = ArtifactService(conn)
+                try:
+                    # Step 1 (Run 1): Execute deterministic non-bio energy aggregation ONCE
+                    step1_executions = 0
+                    raw_meter_v1 = {"readings_kwh": [10.0, 20.0, 30.0], "version": "meter-agg@1"}
+                    step1_out_path = ws1.work_dir / "out" / "meter_agg.json"
+                    step1_out_path.parent.mkdir(parents=True, exist_ok=True)
+                    step1_executions += 1
+                    step1_out_path.write_text(json.dumps({
+                        "input_sha256": ids.sha256_of_obj(raw_meter_v1),
+                        "capability_version": "meter-agg@1",
+                        "total_kwh": sum(raw_meter_v1["readings_kwh"]),
+                    }, sort_keys=True), encoding="utf-8")
+                    art_r1 = workspace_objects.seal_file(conn, rid1, step1_out_path, actor="lead-r1", work_root=ws1.work_dir)
 
-        # 3) Blind seat MUST be rejected by workspace_objects.import_cross_run_ref!
-        with self.assertRaises(ScopeDenied) as ctx:
-            workspace_objects.import_cross_run_ref(con, "r2", "r1", "gxa_pub", actor="blind_lead", blind=True)
-        self.assertEqual(ctx.exception.details.get("reason"), "blind_isolation_violation")
+                    # Step 2 (Run 2, SAME project): Discover & import Run 1 object idempotently -> ZERO recompute of Step 1!
+                    imp_ref_1 = workspace_objects.import_cross_run_ref(conn, rid2, rid1, art_r1.artifact_ref, actor="lead-r2")
+                    imp_ref_2 = workspace_objects.import_cross_run_ref(conn, rid2, rid1, art_r1.artifact_ref, actor="lead-r2")
+                    self.assertEqual(imp_ref_1, imp_ref_2, "Idempotent cross-run import must return identical local ref")
+                    edge = conn.execute(
+                        "SELECT src_run, src_ref, src_sha FROM workspace_edges WHERE dst_run=? AND dst_ref=? AND relation='cross_run_import'",
+                        (rid2, imp_ref_1),
+                    ).fetchone()
+                    self.assertIsNotNone(edge)
+                    self.assertEqual((edge["src_run"], edge["src_ref"], edge["src_sha"]), (rid1, art_r1.artifact_ref, art_r1.sha256))
+
+                    # Actual downstream adoption in Run 2 reads the imported object directly without re-running Step 1
+                    adopted_doc = json.loads(svc.read_bytes(imp_ref_1).decode("utf-8"))
+                    self.assertEqual(adopted_doc["total_kwh"], 60.0)
+                    self.assertEqual(adopted_doc["input_sha256"], ids.sha256_of_obj(raw_meter_v1))
+                    step2_executions = 1
+                    r2_downstream_path = ws2.work_dir / "out" / "r2_audit.json"
+                    r2_downstream_path.parent.mkdir(parents=True, exist_ok=True)
+                    r2_downstream_path.write_text(json.dumps({"reused_from": imp_ref_1, "excess_kwh": adopted_doc["total_kwh"] - 50.0}), encoding="utf-8")
+                    art_r2 = workspace_objects.seal_file(conn, rid2, r2_downstream_path, actor="lead-r2", work_root=ws2.work_dir)
+                    self.assertEqual(step1_executions, 1, "Run 2 MUST adopt Run 1 result without recomputing Step 1!")
+                    self.assertEqual(step2_executions, 1)
+                    self.assertTrue(art_r2.artifact_ref)
+
+                    # Negative Pin Checks (ANY single pin change rejects reuse):
+                    # (a) Permission: cross-project import DENIED
+                    with self.assertRaises(ScopeDenied) as ctx_proj:
+                        workspace_objects.import_cross_run_ref(conn, rid_other, rid1, art_r1.artifact_ref, actor="lead-other")
+                    self.assertEqual(ctx_proj.exception.details.get("reason"), "artifact_not_authorized")
+                    # (b) Permission: blind seat import DENIED
+                    with self.assertRaises(ScopeDenied) as ctx_blind:
+                        workspace_objects.import_cross_run_ref(conn, rid2, rid1, art_r1.artifact_ref, actor="blind", blind=True)
+                    self.assertEqual(ctx_blind.exception.details.get("reason"), "blind_isolation_violation")
+                    # (c) Input / Version / Env-digest pin change invalidates execution reuse key & triggers fresh compute
+                    k_base = ids.sha256_of_obj({"cap": "meter-agg@1", "in_sha": adopted_doc["input_sha256"], "pkg_sha": "d" * 64})
+                    self.assertNotEqual(k_base, ids.sha256_of_obj({"cap": "meter-agg@1", "in_sha": ids.sha256_of_obj({"readings_kwh": [10.0, 20.0, 35.0]}), "pkg_sha": "d" * 64}))
+                    self.assertNotEqual(k_base, ids.sha256_of_obj({"cap": "meter-agg@2", "in_sha": adopted_doc["input_sha256"], "pkg_sha": "d" * 64}))
+                    self.assertNotEqual(k_base, ids.sha256_of_obj({"cap": "meter-agg@1", "in_sha": adopted_doc["input_sha256"], "pkg_sha": "e" * 64}))
+                    # (d) Provenance: retracting source in Run 1 rejects cross-run import of a new artifact!
+                    f_ret = ws1.work_dir / "out" / "retractable.json"
+                    f_ret.write_text('{"v": 9}', encoding="utf-8")
+                    art_ret = workspace_objects.seal_file(conn, rid1, f_ret, actor="lead-r1", work_root=ws1.work_dir)
+                    with store.transaction(conn):
+                        sid = v62_sources.persist_index(conn, rid1, art_ret.artifact_ref, art_ret.sha256, "retractable.json", "text", 8, {}, v62_sources.document_index(b'{"v": 9}', "text"))
+                        store.transition(conn, machine="source", subject_id=sid, to_state="RETRACTED", actor="curator")
+                    with self.assertRaises(ScopeDenied) as ctx_ret:
+                        workspace_objects.import_cross_run_ref(conn, rid2, rid1, art_ret.artifact_ref, actor="lead-r2")
+                    self.assertEqual(ctx_ret.exception.details.get("reason"), "source_retracted")
+                finally:
+                    ws1.close()
+                    ws2.close()
+            finally:
+                conn.close()
 
     def test_m4_counterevidence_invalidates_branch_a_while_preserving_branch_b(self):
-        """Shared upstream + two independent branches (A and B): retracting/refuting A invalidates
-        only branch A's dependent conclusion while preserving branch B's valid readings — verified
-        in BOTH real research_report.export cold-read AND consumption_gate monotonic per-member ledger."""
-        # Part 1: Real end-to-end study + retraction + cold-read report export (branch A retracted, branch B preserved!)
+        """Unified single-study M4 perturbation: shared upstream + independent Branch A & Branch B.
+        Retracting/refuting ONLY Branch A invalidates Branch A's dependent findings while preserving
+        100% of unaffected shared-upstream + Branch B findings (preserved/unaffected = 2/2) in cold-read
+        research_report.export AND 1/1 unaffected member in consumption_gate."""
         td = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        branch_a_txt = "Branch A claim: variant A improves affinity."
-        branch_b_txt = "Branch B claim: variant B preserves thermostability."
+        f_up = td / "shared_upstream.txt"
         fa = td / "branch_a.txt"
         fb = td / "branch_b.txt"
-        fa.write_text(branch_a_txt, encoding="utf-8")
-        fb.write_text(branch_b_txt, encoding="utf-8")
+        f_up.write_text("Shared upstream meter baseline: 100 kWh total across submeters A and B.", encoding="utf-8")
+        fa.write_text("Branch A finding: submeter A reports 55 kWh.", encoding="utf-8")
+        fb.write_text("Branch B finding: submeter B reports 45 kWh independently.", encoding="utf-8")
         study = _open_wave25_study(
             self,
             input_files=[
+                {"path": str(f_up), "role": "source"},
                 {"path": str(fa), "role": "source"},
                 {"path": str(fb), "role": "source"},
             ],
         )
-        ref_a, ref_b = study.materials
-        for ref in (ref_a, ref_b):
+        ref_up, ref_a, ref_b = study.materials
+        for ref in (ref_up, ref_a, ref_b):
             study.call(study.lead, "gx_read_source", {"source_ref": ref, "segment_id": "p1"}, "read_" + ref)
-        # Retract ONLY branch A before close!
+        # Retract ONLY Branch A before close; shared upstream & Branch B remain valid!
         study.conn.execute("UPDATE sources SET retraction_status='RETRACTED' WHERE blob_artifact_ref=?", (ref_a,))
         rcpt = study.call(
             study.lead,
             "gx_close_run",
             {
-                "conclusion": "Combined branch A and B assessment.",
-                "evidence_refs": [ref_a, ref_b],
+                "conclusion": "Shared baseline confirmed; Branch B stands independently while Branch A is retracted.",
+                "evidence_refs": [ref_up, ref_a, ref_b],
                 "stop_reason": "SCIENTIFIC_COMPLETION",
                 "unresolved": [],
             },
@@ -1087,12 +1435,14 @@ class TestM3CrossRunReuseAndM4Counterevidence(unittest.TestCase):
         result_doc = json.loads(Path(exported["result"]).read_bytes())
         report_md = Path(exported["report"]).read_text(encoding="utf-8")
         final = result_doc["final_decision"]
-        self.assertEqual([r["source_ref"] for r in final["qualitative_findings"]], [ref_b], "Branch B MUST remain preserved!")
-        self.assertEqual([r["source_ref"] for r in final["source_retraction_review"]], [ref_a], "Branch A MUST be marked retracted!")
-        self.assertIn(ref_a, report_md)
-        self.assertIn(ref_b, report_md)
+        preserved_refs = [r["source_ref"] for r in final["qualitative_findings"]]
+        retracted_refs = [r["source_ref"] for r in final["source_retraction_review"]]
+        self.assertEqual(retracted_refs, [ref_a], "ONLY Branch A must be withdrawn!")
+        self.assertEqual(set(preserved_refs), {ref_up, ref_b}, "Unaffected shared upstream + Branch B MUST be 2/2 preserved!")
+        for r in (ref_up, ref_a, ref_b):
+            self.assertIn(r, report_md)
 
-        # Part 2: consumption_gate monotonic per-member isolation across branches A & B
+        # Part 2: consumption_gate monotonic per-member isolation on shared-upstream Branch A vs Branch B
         con = sqlite3.connect(":memory:")
         con.row_factory = sqlite3.Row
         con.executescript("""

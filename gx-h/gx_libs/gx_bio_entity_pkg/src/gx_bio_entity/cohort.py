@@ -11,6 +11,7 @@ Every emitted document conforms 100% to frozen `contracts/science_io.schema.json
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -18,6 +19,19 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .topology import canonical_cyclic_key
+
+
+def compute_multichain_entity_key(
+    binder_chains: Sequence[str],
+    chain_sequences: Mapping[str, str],
+    chemistry: str = "linear",
+) -> str:
+    """Deterministic composite canonical_entity_key over ALL ordered binder chains."""
+    ordered = [str(c).strip() for c in binder_chains if str(c).strip()]
+    parts = [f"{cid}={str(chain_sequences.get(cid) or '').strip().upper()}" for cid in ordered]
+    payload = f"{_norm_chemistry(chemistry)}|" + ";".join(parts)
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+    return f"multichain:{_norm_chemistry(chemistry)}:{digest}"
 
 VALID_EVAL_ROLES = frozenset({
     "candidate_eval",
@@ -174,8 +188,21 @@ def build_cohort_v4(
     chemistry: str = "linear",
     randomness: Mapping[str, Any] | None = None,
     parent_lineage_chain: Sequence[Mapping[str, Any]] = (),
+    require_complete: bool = False,
+    chain_mapping: Mapping[str, Any] | None = None,
+    denominators: Mapping[str, Any] | None = None,
+    limitations: str | Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Build a strictly valid frozen `gx.candidate_cohort/4` document (Draft 2020-12 compliant)."""
+    """Build a strictly valid frozen `gx.candidate_cohort/4` document (Draft 2020-12 compliant).
+
+    - When a multi-chain candidate omits scalar `sequence` (`sequence=None`), BOTH `sequence`
+      and `length` are omitted (Draft 2020-12 valid; zero chain concatenation or partial-chain
+      misrepresentation) while ordered `binder_chains`, `receptor_chains`, and `chain_sequences`
+      live in `chain_mapping` and `canonical_entity_key` is a deterministic composite over all
+      ordered binder chains.
+    - When `require_complete=True`, raises `ValueError` instead of silently skipping incomplete
+      candidates so emitted membership strictly matches input membership.
+    """
     eff_stage = str(stage or "generation").strip()
     eval_role = _STAGE_TO_EVAL_ROLE.get(eff_stage, "candidate_eval")
     eff_target_id = str(target_id or "unspecified").strip() or "unspecified"
@@ -190,30 +217,40 @@ def build_cohort_v4(
     doc_lineage = [dict(x) for x in parent_lineage_chain] + [base_step]
 
     cohort_candidates: list[dict[str, Any]] = []
-    for cand in candidates:
+    for idx, cand in enumerate(candidates):
         states = list(cand.get("states") or ())
         if not states:
+            if require_complete:
+                raise ValueError(f"Candidate[{idx}] ({cand.get('candidate_id')!r}) has no states")
             continue
         primary_state = states[0]
         primary_files = list(primary_state.get("files") or ())
         if not primary_files:
+            if require_complete:
+                raise ValueError(f"Candidate[{idx}] ({cand.get('candidate_id')!r}) primary state has no files")
             continue
         primary_file = primary_files[0]
         eval_id_0 = str(primary_state["evaluation_id"])
         member_id_0 = str(primary_state["member_id"])
         cand_chem_raw = str(cand.get("chemistry") or primary_state.get("chemistry") or chemistry or "linear")
         cand_chem = _norm_chemistry(cand_chem_raw)
-        seq = str(cand.get("sequence") or "").strip().upper()
+        raw_seq = cand.get("sequence")
+        seq = str(raw_seq).strip().upper() if isinstance(raw_seq, str) else None
+        primary_cm = dict(primary_state.get("chain_mapping") or {})
         comp_ids = (
             (primary_state.get("chemical_identity") or {}).get("comp_ids")
             if isinstance(primary_state.get("chemical_identity"), Mapping)
             else None
         )
-        canon_key = str(
-            cand.get("canonical_entity_key")
-            or canonical_cyclic_key(seq, cand_chem_raw, comp_ids=comp_ids or ())
-            or cand["candidate_id"]
-        )
+        if cand.get("canonical_entity_key"):
+            canon_key = str(cand["canonical_entity_key"])
+        elif seq is None and isinstance(primary_cm.get("binder_chains"), list) and isinstance(primary_cm.get("chain_sequences"), Mapping):
+            canon_key = compute_multichain_entity_key(primary_cm["binder_chains"], primary_cm["chain_sequences"], cand_chem_raw)
+        else:
+            canon_key = str(
+                canonical_cyclic_key(seq or "", cand_chem_raw, comp_ids=comp_ids or ())
+                or cand["candidate_id"]
+            )
 
         primary_path = str(primary_file.get("artifact_ref") or primary_file.get("path") or "")
         primary_sha = str(primary_file["sha256"])
@@ -306,8 +343,6 @@ def build_cohort_v4(
             "member_id": member_id_0,
             "evaluation_id": eval_id_0,
             "chemistry": cand_chem,
-            "sequence": seq,
-            "length": len(seq) if seq else None,
             "canonical_entity_key": canon_key,
             "eval_role": eval_role,
             "structure": {
@@ -315,13 +350,17 @@ def build_cohort_v4(
                 "format": primary_fmt,
                 "sha256": primary_sha,
             },
-            "chain_mapping": dict(primary_state.get("chain_mapping") or {}),
+            "chain_mapping": primary_cm,
             "chemical_identity": dict(primary_state.get("chemical_identity") or {}),
             "evaluation_lineage": primary_eval_lineage,
             "lineage_chain": list(doc_lineage),
             "topology_evidence": primary_topo,
             "scores": _norm_scores(primary_state.get("scores") or (), capability),
         }
+        if seq is not None:
+            entry["sequence"] = seq
+            if len(seq) > 0:
+                entry["length"] = len(seq)
         if isinstance(primary_state.get("raw_measurements"), Mapping):
             entry["raw_measurements"] = {
                 str(k): (float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None)
@@ -338,9 +377,17 @@ def build_cohort_v4(
             entry["chirality_verification"] = dict(primary_state["chirality_verification"])
         if isinstance(primary_state.get("verdicts"), Mapping):
             entry["verdicts"] = dict(primary_state["verdicts"])
-        if isinstance(primary_state.get("chain_mapping"), Mapping) and primary_state["chain_mapping"].get("binder_chain"):
-            entry["binder_chain"] = str(primary_state["chain_mapping"]["binder_chain"])
+        if isinstance(primary_state.get("chain_mapping"), Mapping):
+            if primary_state["chain_mapping"].get("binder_chain"):
+                entry["binder_chain"] = str(primary_state["chain_mapping"]["binder_chain"])
+            if isinstance(primary_state["chain_mapping"].get("designed_chains"), list):
+                entry["designed_chains"] = [str(c) for c in primary_state["chain_mapping"]["designed_chains"]]
         cohort_candidates.append(entry)
+
+    if require_complete and len(cohort_candidates) != len(candidates):
+        raise ValueError(
+            f"CandidateCohortV4 completeness mismatch: input={len(candidates)} emitted={len(cohort_candidates)}"
+        )
 
     produced_by: dict[str, Any] = {
         "capability": str(capability),
@@ -352,7 +399,7 @@ def build_cohort_v4(
         },
         "randomness": dict(randomness) if isinstance(randomness, Mapping) else {"mode": "unknown", "seed": None},
     }
-    return {
+    doc: dict[str, Any] = {
         "schema": "gx.candidate_cohort/4",
         "cohort_id": eff_cohort_id,
         "target_id": eff_target_id,
@@ -361,6 +408,13 @@ def build_cohort_v4(
         "lineage_chain": doc_lineage,
         "candidates": cohort_candidates,
     }
+    if isinstance(chain_mapping, Mapping) and chain_mapping:
+        doc["chain_mapping"] = dict(chain_mapping)
+    if isinstance(denominators, Mapping) and denominators:
+        doc["denominators"] = dict(denominators)
+    if limitations:
+        doc["limitations"] = limitations if isinstance(limitations, str) else "; ".join(str(x) for x in limitations)
+    return doc
 
 
 def publish_top_candidate_bundle(

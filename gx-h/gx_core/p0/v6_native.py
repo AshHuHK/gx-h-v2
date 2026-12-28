@@ -797,8 +797,14 @@ def tool_specs(read_tools, brief=None, *, conn=None, run_id=None):
         if brief.get("scope") == "run" and harness_policy.named_method_inputs(brief):
             claim["description"] = (
                 "Cite originals and new analysis (derived work alone cannot establish formal support). "
-                "Exploratory values in rationale/tables, rules in criteria. Revise via previous_claim_ref; "
-                "adopt via decision.evidence_refs+claim_ref or close with claim_refs+evidence_refs.")
+                "For formal measured values in statement/criteria use {{metric:METRIC_ID}} from cited originals "
+                "(disambiguate source when colliding); {{criterion}} applies only to structured prospective criteria; "
+                "put exploratory numbers in rationale/tables. "
+                "Directional levels (supported/opposed/mixed) require applicable scientific evidence (raw inputs or "
+                "execution alone stay open/insufficient). Optional evidence_check grades require every *_ref in "
+                "evidence_refs (model_executed & model_evaluation_checked require SCIENTIFIC_MODEL, not SCIENTIFIC_TOOL). "
+                "Revise via previous_claim_ref; adopt via decision.evidence_refs+claim_ref or close with claim_refs+evidence_refs."
+            )
         claim["inputSchema"]["properties"]["evidence_check"] = v6_claims.evidence_check_spec(
             brief.get("harness_policy") == harness_policy.VERSION)
     catalog.extend((_research_decision_tool(decision, brief), claim))
@@ -3736,6 +3742,11 @@ def _submission_event(roots, params, *, error=None, accepted=None):
 def remember_refusal(roots, params, request_sha, error, *, publish=False, conflicted_lead=None):
     """A refused candidate is auditable. It makes no graph, dispatch or budget change."""
     thread, turn, call_id = (params[k] for k in ("threadId", "turnId", "callId"))
+    if params.get("tool") == CLOSE and isinstance(getattr(error, "details", None), dict):
+        raw_field = error.details.get("field")
+        if isinstance(raw_field, str) and raw_field.startswith("ops[0].claim_refs"):
+            error.details["field"] = raw_field[len("ops[0]."):]
+            error.details.setdefault("public_field", "claim_refs")
     with store.transaction(roots.conn, transaction_owner="ScientificLead", operation="decision_refusal", run_id=roots.run_id):
         existing = roots.conn.execute("SELECT * FROM p0_root_calls WHERE thread_id=? AND call_id=?", (thread,call_id)).fetchone()
         if existing:

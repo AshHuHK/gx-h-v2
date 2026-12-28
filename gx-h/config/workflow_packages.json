@@ -663,6 +663,22 @@
     {
       "path": "org.gx.model-opendde2/1.1.0",
       "sha256": "62652636184765e466853a9a6b6f37392a082a8d7fe1d3bc81ea1aa229a66497"
+    },
+    {
+      "path": "org.gx.bio-verifier/3.1.0",
+      "sha256": "5224c6a8b5518e60d7d338b21db7719ec7e884a43073ee5147e0c06860f9a9a5"
+    },
+    {
+      "path": "org.gx.model-abflow/1.1.0",
+      "sha256": "8ca8f385d676de378a47d888820f47f42af5627c99f02f2aaf7ed7b02f8eb64e"
+    },
+    {
+      "path": "org.gx.model-iggm/1.2.0",
+      "sha256": "8a3a3b4866a4f988338dad4fbf94d4cde6ff22ae9bd6cbf917ecee32c2b37ca3"
+    },
+    {
+      "path": "org.gx.model-opendde2/1.2.0",
+      "sha256": "3e12de65e0697be0087c7388c8cc45d5bb4392c640c83774d4178af32470e00d"
     }
   ],
   "archived_methods": {
@@ -1518,6 +1534,10 @@
       "org.gx.model-opendde2@1.1.0": [
         "opendde-v2-generate@2",
         "opendde-v2-cofold-eval@2"
+      ],
+      "org.gx.model-opendde2@1.2.0": [
+        "opendde-v2-generate@3",
+        "opendde-v2-cofold-eval@3"
       ]
     },
     "enzyme_stability": {
@@ -1770,6 +1790,16 @@
       "org.gx.model-opendde2@1.1.0": [
         "opendde-v2-generate@2",
         "opendde-v2-cofold-eval@2"
+      ],
+      "org.gx.model-abflow@1.1.0": [
+        "abflow-cdr-redesign@2"
+      ],
+      "org.gx.model-iggm@1.2.0": [
+        "iggm-antibody-design@3"
+      ],
+      "org.gx.model-opendde2@1.2.0": [
+        "opendde-v2-generate@3",
+        "opendde-v2-cofold-eval@3"
       ]
     }
   },
@@ -1807,7 +1837,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "15bc5b4f4d0f608cd99f3f07e276335c7448dc19346b7ca477ca8e27fe6dee94",
-    "sha256": "73a40c90712bfa348b814043f139db9f47f774abc8439059ea66e35ce8f1376e"
+    "invalidation_key": "8bb8b4ada7a2af287432d882a1016730edb1b2fa04ac304e5bb818d63197a645",
+    "sha256": "39cf35ced5ba413cec2de358d8219a45e6a57ef84176b9fec3257a6fbb0f55cb"
   }
 }

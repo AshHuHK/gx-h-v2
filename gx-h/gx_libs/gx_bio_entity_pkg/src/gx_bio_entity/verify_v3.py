@@ -36,6 +36,9 @@ import gx_bio_entity as gbe
 
 VERIFIER_ID_V3 = "org.gx.bio.structure_verifier/3"
 OPERATOR_VERSION_V3 = "org.gx.bio-verifier/3.0.0"
+VERIFIER_ID_V4 = "org.gx.bio.structure_verifier/4"
+OPERATOR_VERSION_V4 = "org.gx.bio-verifier/3.1.0"
+MULTICHAIN_ENTITY_DIGEST_VERSION = "gx.multichain_entity_digest/1"
 
 _STRUCT_SUFFIXES = (".cif.gz", ".mmcif.gz", ".cif", ".mmcif", ".pdb.gz", ".pdb")
 _SEED_SAMPLE_RE = re.compile(
@@ -108,6 +111,9 @@ class ObservationGroup:
     declared_comp_ids: tuple[str, ...] | None = None
     producer_member_verdict: str | None = None
     stage: str = ""
+    eval_role: str = ""
+    missing_declared_sequences: tuple[str, ...] = ()
+    declared_chain_sequences: tuple[tuple[str, str], ...] = ()
     independence_unproven: bool = False
     is_summary_alias_group: bool = False
     alias_prefix: str | None = None
@@ -266,6 +272,7 @@ def _adapt_candidate_cohort(
     target_spec: Mapping[str, Any] | None,
     evaluation_criteria: Mapping[str, Any] | None,
     contract_schemas: Mapping[str, Any] | None,
+    plural_mode: bool = False,
 ) -> AdapterOutput:
     from .verify_cli import _iter_member_records, _validate_official_cohort_v4
 
@@ -356,33 +363,112 @@ def _adapt_candidate_cohort(
                 cm = dict(top_cm)
                 cm.update(mrec.get("chain_mapping") or {})
                 # Declared roles ONLY — NEVER default binder_chain to "A"!
-                raw_binder = cm.get("binder_chain") or cand.get("binder_chain")
+                if plural_mode:
+                    raw_binder = cm.get("binder_chains") or cm.get("binder_chain") or cand.get("binder_chain")
+                else:
+                    raw_binder = cm.get("binder_chain") or cand.get("binder_chain")
                 binder_chains = _clean_chain_ids(raw_binder)
                 rec_chains = _clean_chain_ids(cm.get("receptor_chains"))
 
                 expected: list[ExpectedEntityDecl] = []
-                if binder_chains and (cand_seq or reconcile_pt):
-                    expected.append(ExpectedEntityDecl(
-                        chain_ids=binder_chains,
-                        entity_kind="polymer",
-                        polymer_type=reconcile_pt,
-                        sequence=cand_seq,
-                    ))
-                elif not binder_chains and (cand_seq or reconcile_pt):
-                    # Undeclared-role monomer/apo polymer in cohort still gets sequence/type check
-                    expected.append(ExpectedEntityDecl(
-                        chain_ids=(),
-                        entity_kind="polymer",
-                        polymer_type=reconcile_pt,
-                        sequence=cand_seq,
-                    ))
-                expected.extend(
-                    _expected_from_target_spec(
+                missing_seq_decls: list[str] = []
+                decl_chain_seqs: dict[str, str] = {}
+                if plural_mode:
+                    raw_cs: dict[str, Any] = {}
+                    if isinstance(top_cm.get("chain_sequences"), Mapping):
+                        raw_cs.update(top_cm["chain_sequences"])
+                    if isinstance(cm.get("chain_sequences"), Mapping):
+                        raw_cs.update(cm["chain_sequences"])
+                    for ck, cv in raw_cs.items():
+                        ck_s = str(ck).strip()
+                        cv_s = str(cv or "").strip().upper()
+                        if ck_s and cv_s:
+                            decl_chain_seqs[ck_s] = cv_s
+
+                    ts_expected = _expected_from_target_spec(
                         target_spec,
                         receptor_chains=rec_chains,
                         target_chain_map=cm.get("target_chain_map") if isinstance(cm.get("target_chain_map"), Mapping) else None,
                     )
-                )
+                    ts_by_chain: dict[str, ExpectedEntityDecl] = {}
+                    for d in ts_expected:
+                        for dc in d.chain_ids:
+                            ts_by_chain[dc] = d
+                    if isinstance(target_spec, Mapping):
+                        for ent in target_spec.get("entities") or ():
+                            if isinstance(ent, Mapping) and ent.get("chain") and ent.get("sequence"):
+                                ec = str(ent["chain"]).strip()
+                                es = str(ent["sequence"]).strip().upper()
+                                if ec and es and ec not in decl_chain_seqs:
+                                    decl_chain_seqs[ec] = es
+
+                    for bcid in binder_chains:
+                        bseq = decl_chain_seqs.get(bcid) or (cand_seq if len(binder_chains) == 1 else "")
+                        if bseq:
+                            decl_chain_seqs[bcid] = bseq
+                            expected.append(ExpectedEntityDecl(
+                                chain_ids=(bcid,),
+                                entity_kind="polymer",
+                                polymer_type=reconcile_pt or "protein",
+                                sequence=bseq,
+                            ))
+                        else:
+                            missing_seq_decls.append(f"binder:{bcid}")
+
+                    handled_ts_chains: set[str] = set()
+                    for rcid in rec_chains:
+                        ts_decl = ts_by_chain.get(rcid)
+                        if ts_decl is not None and ts_decl.entity_kind == "ligand":
+                            expected.append(ts_decl)
+                            handled_ts_chains.add(rcid)
+                            continue
+                        rseq = decl_chain_seqs.get(rcid) or (ts_decl.sequence if ts_decl is not None and ts_decl.sequence else "")
+                        if rseq:
+                            decl_chain_seqs[rcid] = rseq
+                            expected.append(ExpectedEntityDecl(
+                                chain_ids=(rcid,),
+                                entity_kind="polymer",
+                                polymer_type=(ts_decl.polymer_type if ts_decl is not None and ts_decl.polymer_type else "protein"),
+                                sequence=rseq,
+                            ))
+                            handled_ts_chains.add(rcid)
+                        else:
+                            missing_seq_decls.append(f"receptor:{rcid}")
+                            handled_ts_chains.add(rcid)
+
+                    for d in ts_expected:
+                        if not d.chain_ids or not set(d.chain_ids).issubset(handled_ts_chains):
+                            expected.append(d)
+
+                    if not binder_chains and (cand_seq or reconcile_pt):
+                        expected.append(ExpectedEntityDecl(
+                            chain_ids=(),
+                            entity_kind="polymer",
+                            polymer_type=reconcile_pt,
+                            sequence=cand_seq,
+                        ))
+                else:
+                    if binder_chains and (cand_seq or reconcile_pt):
+                        expected.append(ExpectedEntityDecl(
+                            chain_ids=binder_chains,
+                            entity_kind="polymer",
+                            polymer_type=reconcile_pt,
+                            sequence=cand_seq,
+                        ))
+                    elif not binder_chains and (cand_seq or reconcile_pt):
+                        expected.append(ExpectedEntityDecl(
+                            chain_ids=(),
+                            entity_kind="polymer",
+                            polymer_type=reconcile_pt,
+                            sequence=cand_seq,
+                        ))
+                    expected.extend(
+                        _expected_from_target_spec(
+                            target_spec,
+                            receptor_chains=rec_chains,
+                            target_chain_map=cm.get("target_chain_map") if isinstance(cm.get("target_chain_map"), Mapping) else None,
+                        )
+                    )
 
                 chem_meta = mrec.get("chemical_identity") if isinstance(mrec.get("chemical_identity"), Mapping) else {}
                 comp_ids = tuple(str(x) for x in chem_meta["comp_ids"]) if isinstance(chem_meta.get("comp_ids"), list) else None
@@ -392,6 +478,7 @@ def _adapt_candidate_cohort(
                     if isinstance(verdict_meta, Mapping)
                     else None
                 )
+                eff_eval_role = str(cand.get("eval_role") or cohort.get("eval_role") or stage or "").strip().lower()
                 grouped_meta[group_key] = {
                     "member_id": mid or eval_id,
                     "evaluation_id": eval_id,
@@ -403,6 +490,9 @@ def _adapt_candidate_cohort(
                     "declared_comp_ids": comp_ids,
                     "producer_member_verdict": prod_verdict,
                     "stage": stage,
+                    "eval_role": eff_eval_role,
+                    "missing_declared_sequences": tuple(missing_seq_decls),
+                    "declared_chain_sequences": tuple(sorted(decl_chain_seqs.items())),
                 }
 
             if rep_name in seen_rep_names[group_key]:
@@ -430,6 +520,9 @@ def _adapt_candidate_cohort(
             declared_comp_ids=grouped_meta[gk]["declared_comp_ids"],
             producer_member_verdict=grouped_meta[gk]["producer_member_verdict"],
             stage=grouped_meta[gk]["stage"],
+            eval_role=grouped_meta[gk].get("eval_role", ""),
+            missing_declared_sequences=grouped_meta[gk].get("missing_declared_sequences", ()),
+            declared_chain_sequences=grouped_meta[gk].get("declared_chain_sequences", ()),
             independence_unproven=False,
         )
         for gk in grouped_order
@@ -835,8 +928,11 @@ def _evaluate_representation(
     *,
     topo_cfg: Mapping[str, Any],
     reference_structure_path: str | Path | None,
+    plural_mode: bool = False,
 ) -> dict[str, Any]:
     """Evaluate ONE staged coordinate representation strictly through EntityBundle."""
+    import hashlib
+
     reasons: list[str] = []
     unassessed_reasons: list[str] = []
     status = "ELIGIBLE"
@@ -847,6 +943,9 @@ def _evaluate_representation(
     iface_rep: dict[str, Any] | None = None
     rec_cons_rep: dict[str, Any] | None = None
     geom_rep: dict[str, Any] | None = None
+    steric_clash_rep: dict[str, Any] | None = None
+    per_chain_verification: dict[str, Any] | None = None
+    sidechain_clash_backbone_only = False
     entity_checks: list[dict[str, Any]] = []
     observed_ligand_comps: list[str] = []
     observed_polymer_seqs: dict[str, str] = {}
@@ -900,11 +999,34 @@ def _evaluate_representation(
             reasons.append(f"member_verdict:{group.producer_member_verdict}")
 
         # 1) Role-agnostic expected-entity stoichiometry & identity reconciliation
+        if plural_mode and group.missing_declared_sequences:
+            for tag in group.missing_declared_sequences:
+                unassessed_reasons.append(f"missing_declared_sequence:{tag}")
+                entity_checks.append({
+                    "declared_chain_ids": [tag.split(":", 1)[-1]],
+                    "entity_kind": "polymer",
+                    "observed_chain_id": None,
+                    "observed_comp_id": None,
+                    "status": "unverified",
+                    "detail": f"missing_declared_sequence:{tag}",
+                })
         used_keys: set[str] = set()
         for decl in group.expected_entities:
             inst = _match_expected_instance(bundle, decl, used_keys)
             if inst is not None:
                 used_keys.add(inst.instance_key)
+            if plural_mode and decl.entity_kind == "polymer" and not (decl.sequence or "").strip():
+                tag = ",".join(decl.chain_ids) or decl.entity_kind
+                unassessed_reasons.append(f"missing_declared_sequence:{tag}")
+                entity_checks.append({
+                    "declared_chain_ids": list(decl.chain_ids),
+                    "entity_kind": decl.entity_kind,
+                    "observed_chain_id": inst.auth_asym_id if inst is not None else None,
+                    "observed_comp_id": None,
+                    "status": "unverified",
+                    "detail": "missing_declared_sequence",
+                })
+                continue
             rec = gbe.reconcile_entity_identity(
                 inst,
                 declared_kind=decl.entity_kind,
@@ -931,7 +1053,174 @@ def _evaluate_representation(
 
         # 2) Declared-role checks — executed ONLY when roles were explicitly declared!
         roles_declared = bool(group.declared_binder_chains)
-        if roles_declared:
+        if roles_declared and plural_mode:
+            continuity_by_chain: dict[str, Any] = {}
+            chirality_by_chain: dict[str, Any] = {}
+            per_chain_digests: list[tuple[str, str]] = []
+            total_chiral_inv = 0
+            total_proxy_sub = 0
+            all_chiral_verdicts: list[str] = []
+
+            for bcid in group.declared_binder_chains:
+                binder_insts = [i for i in bundle.polymers() if i.auth_asym_id == bcid]
+                binder_inst = binder_insts[0] if binder_insts else None
+                if binder_inst is None:
+                    status = "INELIGIBLE_CONTRADICTED"
+                    reasons.append(f"missing_binder_chain:{bcid}")
+                    continuity_by_chain[bcid] = {"chain_id": bcid, "verdict": "FAIL", "reason": "missing_binder_chain"}
+                    chirality_by_chain[bcid] = {"verdict": "FAIL", "reason": "missing_binder_chain"}
+                    continue
+
+                if group.declared_chemistry != "linear":
+                    closure_rep = gbe.check_closure(
+                        bundle,
+                        binder_inst,
+                        chemistry=group.declared_chemistry,
+                        link_spec=topo_cfg["link_spec"],
+                        bond_range_angstrom=topo_cfg["bond_range_angstrom"],
+                        amide_angle_range_deg=topo_cfg["amide_angle_range_deg"],
+                        require_struct_conn=topo_cfg["require_struct_conn"],
+                        expected_construct_length=topo_cfg["expected_construct_length"],
+                    )
+                    if closure_rep["verdict"] == "FAIL":
+                        status = "INELIGIBLE_CONTRADICTED"
+                        reasons.append(f"closure_fail:{bcid}:{closure_rep.get('reason')}")
+                    elif closure_rep["verdict"] == "UNASSESSED":
+                        unassessed_reasons.append(f"closure_unassessed:{bcid}:{closure_rep.get('reason')}")
+
+                if binder_inst.polymer_type == "protein":
+                    cont_rep = gbe.check_backbone_continuity(binder_inst, max_peptide_bond_angstrom=2.0)
+                    continuity_by_chain[bcid] = cont_rep
+                    if cont_rep["verdict"] != "PASS":
+                        status = "INELIGIBLE_CONTRADICTED"
+                        reasons.append(
+                            f"backbone_continuity_fail:{bcid}:breaks={cont_rep['peptide_break_count']},"
+                            f"missing={cont_rep['missing_backbone_count']}"
+                        )
+
+                    ref_binder = _resolve_reference_instance(reference_structure_path, chain_id=bcid)
+                    c_rep = gbe.check_chirality(
+                        bundle,
+                        binder_inst,
+                        reference_instance=ref_binder,
+                        declared_comp_ids=list(group.declared_comp_ids) if (group.declared_comp_ids and len(group.declared_binder_chains) == 1) else None,
+                        min_abs_volume=topo_cfg["min_abs_volume"],
+                    )
+                    chirality_by_chain[bcid] = c_rep
+                    all_chiral_verdicts.append(str(c_rep.get("verdict") or "UNASSESSED"))
+                    total_chiral_inv += int(c_rep.get("inverted_centers") or 0)
+                    total_proxy_sub += int(c_rep.get("proxy_residue_substitution_count") or 0)
+                    if c_rep["verdict"] == "FAIL":
+                        status = "INELIGIBLE_CONTRADICTED"
+                        if c_rep.get("inverted_centers"):
+                            reasons.append(f"chiral_inversions:{bcid}:{c_rep['inverted_centers']}")
+                        if c_rep.get("proxy_residue_substitution_count"):
+                            reasons.append(f"d_aa_proxy_substitutions:{bcid}:{c_rep['proxy_residue_substitution_count']}")
+                    elif c_rep["verdict"] == "UNASSESSED":
+                        unassessed_res = c_rep.get("unassessed_residues") or ()
+                        only_unk_backbone = (
+                            group.eval_role == "generation"
+                            and int(c_rep.get("near_planar_centers") or 0) == 0
+                            and int(c_rep.get("missing_atom_centers") or 0) > 0
+                            and bool(unassessed_res)
+                            and all(
+                                str(u.get("comp_id") or "").upper() == "UNK"
+                                and str(u.get("reason") or "") == "missing_chiral_atoms"
+                                for u in unassessed_res
+                            )
+                        )
+                        if only_unk_backbone:
+                            sidechain_clash_backbone_only = True
+                            reasons.append(f"backbone_only_unk_residues:{bcid}:{c_rep['missing_atom_centers']}")
+                        else:
+                            unassessed_reasons.append(
+                                f"chirality_unassessed:{bcid}:missing={c_rep.get('missing_atom_centers')},"
+                                f"near_planar={c_rep.get('near_planar_centers')}"
+                            )
+
+                c_sha, c_ver = gbe.compute_member_entity_digest(
+                    binder_inst,
+                    chemistry=group.declared_chemistry,
+                    covalent_links=(
+                        [closure_rep["endpoints"]]
+                        if isinstance(closure_rep, Mapping) and isinstance(closure_rep.get("endpoints"), Mapping)
+                        else ()
+                    ),
+                )
+                per_chain_digests.append((bcid, c_sha))
+
+            if all_chiral_verdicts:
+                if "FAIL" in all_chiral_verdicts:
+                    agg_chiral_verdict = "FAIL"
+                elif "UNASSESSED" in all_chiral_verdicts:
+                    agg_chiral_verdict = "UNASSESSED"
+                else:
+                    agg_chiral_verdict = "PASS"
+                chirality_rep = {
+                    "verdict": agg_chiral_verdict,
+                    "inverted_centers": total_chiral_inv,
+                    "proxy_residue_substitution_count": total_proxy_sub,
+                    "by_chain": chirality_by_chain,
+                }
+
+            if len(per_chain_digests) == len(group.declared_binder_chains) and per_chain_digests:
+                if len(per_chain_digests) == 1:
+                    member_entity_sha = per_chain_digests[0][1]
+                    member_entity_ver = gbe.ENTITY_DIGEST_VERSION
+                else:
+                    composite_src = "|".join(f"{cid}:{dig}" for cid, dig in per_chain_digests)
+                    member_entity_sha = hashlib.sha256(composite_src.encode("utf-8")).hexdigest()
+                    member_entity_ver = MULTICHAIN_ENTITY_DIGEST_VERSION
+
+            if group.declared_receptor_chains:
+                sel = gbe.select_bound_entities(
+                    bundle,
+                    binder_chains=list(group.declared_binder_chains),
+                    target_chains=list(group.declared_receptor_chains),
+                )
+                if sel.unresolved_reasons:
+                    status = "INELIGIBLE_CONTRADICTED"
+                    reasons.extend(sel.unresolved_reasons)
+                rec_cons_rep = gbe.check_receptor_conservation(sel)
+                for ent in sel.receptors():
+                    if ent.identity_status == "contradicted":
+                        status = "INELIGIBLE_CONTRADICTED"
+                        reasons.append(f"receptor_{ent.output_chain_id}:{ent.identity_detail}")
+                iface_rep = gbe.compute_interface_metrics(
+                    sel,
+                    clash_cutoff_angstrom=topo_cfg["clash_cutoff_angstrom"],
+                    contact_cutoff_angstrom=topo_cfg["contact_cutoff_angstrom"],
+                )
+
+            steric_clash_rep = gbe.compute_steric_clashes(
+                rep.path,
+                binder_chains=group.declared_binder_chains,
+                receptor_chains=group.declared_receptor_chains,
+                clash_cutoff_angstrom=topo_cfg["clash_cutoff_angstrom"],
+                model_name=bundle.selected_model_name,
+                connections=bundle.connections,
+            )
+            if steric_clash_rep["total_backbone_clashes"] > 0:
+                status = "INELIGIBLE_CONTRADICTED"
+                reasons.append(f"severe_backbone_clash:{steric_clash_rep['total_backbone_clashes']}")
+            elif steric_clash_rep["total_sidechain_only_clashes"] > 0:
+                if group.eval_role == "generation":
+                    sidechain_clash_backbone_only = True
+                    reasons.append(f"severe_sidechain_clash:{steric_clash_rep['total_sidechain_only_clashes']}")
+                else:
+                    status = "INELIGIBLE_CONTRADICTED"
+                    reasons.append(f"severe_sidechain_clash:{steric_clash_rep['total_sidechain_only_clashes']}")
+
+            per_chain_verification = {
+                "binder_chains": list(group.declared_binder_chains),
+                "receptor_chains": list(group.declared_receptor_chains),
+                "binder_chains_verified": [c for c in group.declared_binder_chains if c in continuity_by_chain and continuity_by_chain[c].get("verdict") == "PASS"],
+                "continuity_by_chain": continuity_by_chain,
+                "chirality_by_chain": {k: v.get("verdict") for k, v in chirality_by_chain.items()},
+                "per_chain_entity_digests": {cid: dig for cid, dig in per_chain_digests},
+                "steric_clashes": steric_clash_rep,
+            }
+        elif roles_declared:
             binder_cid = group.declared_binder_chains[0]
             binder_insts = [i for i in bundle.polymers() if i.auth_asym_id == binder_cid]
             binder_inst = binder_insts[0] if binder_insts else None
@@ -1035,6 +1324,9 @@ def _evaluate_representation(
         **({"chirality": chirality_rep} if chirality_rep is not None else {}),
         **({"interface": iface_rep} if iface_rep is not None else {}),
         **({"receptor_conservation": rec_cons_rep} if rec_cons_rep is not None else {}),
+        **({"steric_clashes": steric_clash_rep} if steric_clash_rep is not None else {}),
+        **({"per_chain_verification": per_chain_verification} if per_chain_verification is not None else {}),
+        **({"sidechain_clash_backbone_only": True} if sidechain_clash_backbone_only else {}),
         "is_summary_alias": rep.is_summary_alias,
         "status": status,
         "reasons": list(reasons),
@@ -1049,6 +1341,7 @@ def verify_observation_groups(
     criteria_sha256: str,
     schema_errors: Sequence[str],
     reference_structure_path: str | Path | None = None,
+    plural_mode: bool = False,
 ) -> dict[str, Any]:
     """Single unified verification core operating strictly over normalized ObservationGroups."""
     recomputed_files: dict[str, dict[str, Any]] = {}
@@ -1092,6 +1385,7 @@ def verify_observation_groups(
                 group,
                 topo_cfg=topo_cfg,
                 reference_structure_path=reference_structure_path,
+                plural_mode=plural_mode,
             )
             recomputed_files[rep.output_name] = res
             rep_results.append((rep, res))
@@ -1210,21 +1504,37 @@ def verify_observation_groups(
                 and bool(final_reasons)
                 and all(r.startswith("closure_fail:") for r in final_reasons)
             )
-            if is_pre_closure_backbone:
+            is_generation_sidechain_backbone_only = (
+                plural_mode
+                and not schema_errors
+                and final_status == "ELIGIBLE"
+                and bool(res.get("sidechain_clash_backbone_only"))
+                and group.eval_role == "generation"
+            )
+            if is_generation_sidechain_backbone_only:
+                row_status = "BACKBONE_ONLY_ELIGIBLE"
+                row_reason_str = "eligible_for_backbone_downstream_only:" + "; ".join(final_reasons)
+                backbone_status = "ELIGIBLE"
+                any_eligible = True
+            elif is_pre_closure_backbone:
                 row_status = "BACKBONE_ONLY_ELIGIBLE"
                 row_reason_str = "eligible_for_backbone_downstream_pre_closure"
+                backbone_status = "ELIGIBLE"
                 any_eligible = True
             elif final_status == "INELIGIBLE_CONTRADICTED":
                 row_status = "INELIGIBLE_CONTRADICTED"
                 row_reason_str = "; ".join(final_reasons) if final_reasons else "contradicted_by_bio_verifier"
+                backbone_status = "INELIGIBLE_CONTRADICTED"
                 any_contradicted = True
             elif final_status == "ELIGIBLE":
                 row_status = "ELIGIBLE"
                 row_reason_str = "verified_by_bio_verifier"
+                backbone_status = "ELIGIBLE"
                 any_eligible = True
             else:
                 row_status = "INELIGIBLE_UNASSESSED"
                 row_reason_str = "; ".join(final_reasons) if final_reasons else "unassessed_by_bio_verifier"
+                backbone_status = "INELIGIBLE_UNASSESSED"
                 any_unassessed = True
 
             verified_dims = ["coordinates", "entities"] if row_status in ("ELIGIBLE", "BACKBONE_ONLY_ELIGIBLE") else []
@@ -1242,6 +1552,9 @@ def verify_observation_groups(
                 and chirality_rep.get("verdict") == "PASS"
             ):
                 verified_dims.append("stereochemistry")
+            if plural_mode and row_status in ("ELIGIBLE", "BACKBONE_ONLY_ELIGIBLE") and res.get("per_chain_verification"):
+                verified_dims.append("backbone_continuity")
+                verified_dims.append("plural_chain_identity")
             missing_dims = list(final_reasons) if row_status == "INELIGIBLE_UNASSESSED" else []
 
             row_doc: dict[str, Any] = {
@@ -1264,6 +1577,13 @@ def verify_observation_groups(
                 row_doc["member_entity_sha256"] = res["member_entity_sha256"]
                 row_doc["member_entity_digest_version"] = res["member_entity_digest_version"]
             eligibility_rows.append(row_doc)
+            if plural_mode:
+                bb_doc = dict(row_doc)
+                bb_doc["downstream_purpose"] = "backbone_downstream"
+                bb_doc["eligibility_status"] = backbone_status
+                bb_doc["status"] = backbone_status
+                bb_doc["missing_dimensions"] = list(final_reasons) if backbone_status == "INELIGIBLE_UNASSESSED" else []
+                eligibility_rows.append(bb_doc)
 
     # Detect distinct declared identities whose staged files share identical bytes
     identical_byte_collisions: list[dict[str, Any]] = []
@@ -1403,6 +1723,126 @@ def verify_staged_job_v3(
             "amide_angle_range_deg": list(topo_cfg["amide_angle_range_deg"]),
             "min_abs_volume": topo_cfg["min_abs_volume"],
             "clash_cutoff_angstrom": topo_cfg["clash_cutoff_angstrom"],
+            "require_struct_conn": topo_cfg["require_struct_conn"],
+            "expected_construct_length": topo_cfg["expected_construct_length"],
+        },
+        "target_spec_present": target_spec is not None,
+        "evaluation_criteria_present": evaluation_criteria is not None,
+        "criteria_sha256": criteria_sha256 or None,
+        "reference_structure_present": bool(reference_structure_path),
+        "request_present": adapted.request_present,
+    }
+    if adapted.cohort_output_name is not None:
+        layer1["cohort_output_name"] = adapted.cohort_output_name
+        layer1["cohort_sha256"] = adapted.cohort_sha256
+
+    return {
+        "schema": "gx.sci_verification_receipt/1",
+        "job_id": job_id,
+        "run_id": run_id,
+        "capability": capability,
+        "operator_version": eff_operator_version,
+        "verifier_library_sha256": lib_sha,
+        "verifier_digest_spec": digest_spec,
+        "overall_scientific_verdict": verdict,
+        "published_outputs": published,
+        "observations_summary": core["observations_summary"],
+        "layer1_frozen_intent": layer1,
+        "layer2_model_actual_read": adapted.layer2_model_actual_read,
+        "layer3_coordinate_recomputation": core["layer3"],
+        "schema_validation": adapted.schema_validation,
+        "consumption_eligibility": core["consumption_eligibility"],
+    }
+
+
+def verify_staged_job_v4(
+    *,
+    job_id: str,
+    run_id: str,
+    capability: str,
+    staged_files: Mapping[str, tuple[Path, str]],
+    target_spec: Mapping[str, Any] | None = None,
+    evaluation_criteria: Mapping[str, Any] | None = None,
+    criteria_sha256: str = "",
+    reference_structure_path: str | Path | None = None,
+    request_doc: Any = None,
+    contract_schemas: Mapping[str, Any] | None = None,
+    pkg_digest_helper: Mapping[str, Any] | None = None,
+    verifier_id: str | None = None,
+    operator_version: str | None = None,
+) -> dict[str, Any]:
+    """Fail-closed plural-chain v4 verification reusing the unified EntityBundle Stage A/B core."""
+    from .verify_cli import _compute_library_digest
+
+    eff_verifier_id = verifier_id or VERIFIER_ID_V4
+    eff_operator_version = operator_version or OPERATOR_VERSION_V4
+    lib_sha, digest_spec = _compute_library_digest(pkg_digest_helper)
+    published = [
+        {"output_name": name, "sha256": str(sha)}
+        for name, (_, sha) in sorted(staged_files.items())
+    ]
+
+    cohort_name, cohort_path, cohort_sha = _find_staged(staged_files, "candidate-cohort.json")
+    if cohort_path is not None and cohort_path.is_file() and cohort_name is not None:
+        adapted = _adapt_candidate_cohort(
+            cohort_name=cohort_name,
+            cohort_path=cohort_path,
+            cohort_sha=str(cohort_sha or ""),
+            staged_files=staged_files,
+            target_spec=target_spec,
+            evaluation_criteria=evaluation_criteria,
+            contract_schemas=contract_schemas,
+            plural_mode=True,
+        )
+    else:
+        adapted = _adapt_structure_inference(
+            staged_files=staged_files,
+            request_doc=request_doc,
+            target_spec=target_spec,
+            evaluation_criteria=evaluation_criteria,
+        )
+
+    topo_cfg = gbe.extract_chemistry_and_thresholds(target_spec, evaluation_criteria)
+    schema_errors = list(adapted.schema_validation.get("errors") or ())
+
+    core = verify_observation_groups(
+        adapted.groups,
+        topo_cfg=topo_cfg,
+        criteria_sha256=criteria_sha256,
+        schema_errors=schema_errors,
+        reference_structure_path=reference_structure_path,
+        plural_mode=True,
+    )
+
+    if schema_errors:
+        verdict = "UNASSESSED"
+    elif core["any_contradicted"]:
+        verdict = "VERIFIED" if core["any_eligible"] else "CONTRADICTED"
+    elif core["any_eligible"]:
+        verdict = "VERIFIED"
+    elif adapted.candidate_count == 0:
+        verdict = "NATIVE_EMPTY_COHORT"
+    elif core["any_unassessed"]:
+        verdict = "UNASSESSED"
+    else:
+        verdict = "UNASSESSED"
+
+    layer1: dict[str, Any] = {
+        "verifier": eff_verifier_id,
+        "verifier_mode": "v4",
+        "verifier_library": "gx-bio-entity",
+        "gx_bio_entity_version": gbe.VERSION,
+        "verifier_library_sha256": lib_sha,
+        "verifier_digest_spec": digest_spec,
+        "member_entity_digest_version": MULTICHAIN_ENTITY_DIGEST_VERSION,
+        "input_adapter": adapted.input_mode,
+        "chemistry": topo_cfg["chemistry"],
+        "thresholds_applied": {
+            "bond_range_angstrom": list(topo_cfg["bond_range_angstrom"]),
+            "amide_angle_range_deg": list(topo_cfg["amide_angle_range_deg"]),
+            "min_abs_volume": topo_cfg["min_abs_volume"],
+            "clash_cutoff_angstrom": topo_cfg["clash_cutoff_angstrom"],
+            "max_peptide_bond_angstrom": 2.0,
             "require_struct_conn": topo_cfg["require_struct_conn"],
             "expected_construct_length": topo_cfg["expected_construct_length"],
         },

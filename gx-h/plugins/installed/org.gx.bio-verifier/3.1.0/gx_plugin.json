@@ -1,0 +1,17 @@
+{
+  "id": "org.gx.bio-verifier",
+  "version": "3.1.0",
+  "api_version": "1.0",
+  "kind": "evaluator",
+  "entrypoint": "plugin:register",
+  "gx_compat": ">=3.0,<4.0",
+  "dependencies": [],
+  "extensions": [
+    {
+      "id": "org.gx.bio.structure_verifier/4",
+      "contract": "verifier",
+      "version": "4.0"
+    }
+  ],
+  "description": "Fail-closed plural-chain structural-biology OutputVerifier (gx-bio-entity>=1.2.0): independent per-chain identity reconciliation for all declared binder and polymer receptor chains, per-binder chirality & backbone continuity, composite multichain entity digest, and deterministic eval_role clash eligibility."
+}

@@ -318,3 +318,227 @@ def compute_all_atom_geometry(
         "contact_cutoff_angstrom": float(contact_cutoff_angstrom),
         "inter_entity_pairs": pairs,
     }
+
+
+_BACKBONE_ATOM_NAMES = frozenset({"N", "CA", "C", "O"})
+_WATER_COMPS_GEOM = frozenset({"HOH", "WAT", "DOD", "H2O", "OH2", "SOL", "TIP", "TIP3", "SPC"})
+
+
+def check_backbone_continuity(
+    instance: Any,
+    *,
+    max_peptide_bond_angstrom: float = 2.0,
+) -> dict[str, Any]:
+    """Audit intra-chain peptide-bond continuity (`C_i -> N_{i+1}`) and backbone completeness on a polymer instance."""
+    rds = getattr(instance, "residue_details", ()) or ()
+    chain_id = str(getattr(instance, "auth_asym_id", "") or "")
+    missing_backbone: list[dict[str, Any]] = []
+    peptide_breaks: list[dict[str, Any]] = []
+    max_cn: float | None = None
+
+    for idx, rd in enumerate(rds):
+        missing_atoms = [a for a in ("N", "CA", "C") if rd.primary_atom(a) is None]
+        if missing_atoms:
+            missing_backbone.append({
+                "chain": chain_id,
+                "index": idx,
+                "auth_seq_id": rd.auth_seq_id,
+                "ins_code": rd.ins_code,
+                "comp_id": rd.comp_id,
+                "missing_atoms": missing_atoms,
+            })
+
+    for idx in range(len(rds) - 1):
+        r1, r2 = rds[idx], rds[idx + 1]
+        c_pos = r1.primary_atom("C")
+        n_pos = r2.primary_atom("N")
+        if c_pos is None or n_pos is None:
+            peptide_breaks.append({
+                "chain": chain_id,
+                "prev_seq_id": f"{r1.auth_seq_id}{r1.ins_code}",
+                "next_seq_id": f"{r2.auth_seq_id}{r2.ins_code}",
+                "dist_A": None,
+                "reason": "missing_peptide_bond_atom",
+            })
+            continue
+        dx = c_pos[0] - n_pos[0]
+        dy = c_pos[1] - n_pos[1]
+        dz = c_pos[2] - n_pos[2]
+        dist = float(np.sqrt(dx * dx + dy * dy + dz * dz))
+        if max_cn is None or dist > max_cn:
+            max_cn = dist
+        if dist > float(max_peptide_bond_angstrom):
+            peptide_breaks.append({
+                "chain": chain_id,
+                "prev_seq_id": f"{r1.auth_seq_id}{r1.ins_code}",
+                "next_seq_id": f"{r2.auth_seq_id}{r2.ins_code}",
+                "dist_A": round(dist, 4),
+                "reason": "peptide_bond_break",
+            })
+
+    valid_frac = getattr(instance, "valid_backbone_fraction", None)
+    if valid_frac is None and len(rds) > 0:
+        valid_frac = (len(rds) - len(missing_backbone)) / len(rds)
+    frac_ok = valid_frac is None or float(valid_frac) >= 1.0 - 1e-9
+    passed = (not missing_backbone) and (not peptide_breaks) and frac_ok
+    return {
+        "chain_id": chain_id,
+        "verdict": "PASS" if passed else "FAIL",
+        "residue_count": len(rds),
+        "valid_backbone_fraction": round(float(valid_frac), 6) if valid_frac is not None else None,
+        "max_peptide_bond_angstrom": round(max_cn, 4) if max_cn is not None else None,
+        "max_allowed_peptide_bond_angstrom": float(max_peptide_bond_angstrom),
+        "missing_backbone_count": len(missing_backbone),
+        "missing_backbone_residues": missing_backbone[:20],
+        "peptide_break_count": len(peptide_breaks),
+        "peptide_breaks": peptide_breaks[:20],
+    }
+
+
+def compute_steric_clashes(
+    structure_path: str | Path,
+    *,
+    binder_chains: Sequence[str],
+    receptor_chains: Sequence[str] = (),
+    clash_cutoff_angstrom: float = 2.0,
+    model_name: str | None = None,
+    connections: Sequence[Any] = (),
+) -> dict[str, Any]:
+    """Classify severe non-bonded heavy-atom steric clashes (`< clash_cutoff_angstrom`) into
+    backbone-backbone (`N/CA/C/O` vs `N/CA/C/O`) vs sidechain-involved (at least one sidechain atom)
+    clashes across BOTH cross-interface (`binder` vs `receptor`) and intra-binder (`binder` vs `binder`,
+    excluding peptide-bonded neighbors `|i-j|<=1`, altlocs on the same residue, conserved CYS SG-SG
+    disulfides, and explicit covalent links).
+    """
+    import math
+    import gemmi
+
+    st = gemmi.read_structure(str(structure_path))
+    if len(st) == 0:
+        return {
+            "clash_cutoff_angstrom": float(clash_cutoff_angstrom),
+            "cross_interface_backbone_clashes": 0,
+            "cross_interface_sidechain_clashes": 0,
+            "intra_binder_backbone_clashes": 0,
+            "intra_binder_sidechain_clashes": 0,
+            "total_backbone_clashes": 0,
+            "total_sidechain_only_clashes": 0,
+            "total_severe_clashes": 0,
+        }
+    mdl = st[0]
+    if model_name:
+        for cand in st:
+            cand_id = str(getattr(cand, "name", getattr(cand, "num", "")))
+            if cand_id == str(model_name):
+                mdl = cand
+                break
+
+    b_set = {str(c).strip() for c in binder_chains if str(c).strip()}
+    r_set = {str(c).strip() for c in receptor_chains if str(c).strip()}
+    cov_pairs: set[tuple[tuple[str, int, str, str], tuple[str, int, str, str]]] = set()
+    for conn in connections or ():
+        a = (str(getattr(conn, "chain1", "")), int(getattr(conn, "seq1", 0)), str(getattr(conn, "ins1", "")), str(getattr(conn, "atom1", "")).strip().upper())
+        b = (str(getattr(conn, "chain2", "")), int(getattr(conn, "seq2", 0)), str(getattr(conn, "ins2", "")), str(getattr(conn, "atom2", "")).strip().upper())
+        cov_pairs.add((a, b))
+        cov_pairs.add((b, a))
+
+    def _collect_atoms(chain_ids: set[str]) -> tuple[np.ndarray, list[tuple[str, int, int, str, str, str, bool]]]:
+        coords: list[list[float]] = []
+        meta: list[tuple[str, int, int, str, str, str, bool]] = []
+        for ch in mdl:
+            if ch.name not in chain_ids:
+                continue
+            res_idx = 0
+            for res in ch:
+                cname = res.name.strip().upper()
+                if cname in _WATER_COMPS_GEOM:
+                    continue
+                res_idx += 1
+                ic = str(res.seqid.icode or "").strip("\x00 ")
+                by_name: dict[str, tuple[str, list[float]]] = {}
+                for atom in res:
+                    el = atom.element.name.upper() if atom.element else ""
+                    if el in ("H", "D", "T"):
+                        continue
+                    p = atom.pos
+                    if not (math.isfinite(p.x) and math.isfinite(p.y) and math.isfinite(p.z)):
+                        continue
+                    aname = atom.name.strip().upper()
+                    alt = str(atom.altloc or "").strip("\x00 ")
+                    if aname not in by_name or (alt in ("", "A", "1") and by_name[aname][0] not in ("", "A", "1")):
+                        by_name[aname] = (alt, [float(p.x), float(p.y), float(p.z)])
+                for aname, (_, xyz) in by_name.items():
+                    coords.append(xyz)
+                    meta.append((ch.name, res_idx, int(res.seqid.num), ic, cname, aname, aname in _BACKBONE_ATOM_NAMES))
+        arr = np.asarray(coords, dtype=np.float64) if coords else np.zeros((0, 3), dtype=np.float64)
+        return arr, meta
+
+    b_pts, b_meta = _collect_atoms(b_set)
+    r_pts, r_meta = _collect_atoms(r_set)
+    cut2 = float(clash_cutoff_angstrom) ** 2
+    chunk = 512
+
+    def _is_covalent_or_disulfide(ma, mb, d2: float) -> bool:
+        ka = (ma[0], ma[2], ma[3], ma[5])
+        kb = (mb[0], mb[2], mb[3], mb[5])
+        if (ka, kb) in cov_pairs:
+            return True
+        if ma[4] == "CYS" and mb[4] == "CYS" and ma[5] == "SG" and mb[5] == "SG" and d2 >= 1.6 * 1.6:
+            return True
+        return False
+
+    ci_bb = 0
+    ci_sc = 0
+    if b_pts.shape[0] > 0 and r_pts.shape[0] > 0:
+        for start in range(0, b_pts.shape[0], chunk):
+            sub = b_pts[start : start + chunk]
+            diff = sub[:, None, :] - r_pts[None, :, :]
+            d2 = np.einsum("ijk,ijk->ij", diff, diff)
+            ii, jj = np.where(d2 < cut2)
+            for li, lj in zip(ii.tolist(), jj.tolist()):
+                ma = b_meta[start + li]
+                mb = r_meta[lj]
+                if _is_covalent_or_disulfide(ma, mb, float(d2[li, lj])):
+                    continue
+                if ma[6] and mb[6]:
+                    ci_bb += 1
+                else:
+                    ci_sc += 1
+
+    ib_bb = 0
+    ib_sc = 0
+    n_b = b_pts.shape[0]
+    if n_b > 1:
+        for start in range(0, n_b, chunk):
+            end = min(n_b, start + chunk)
+            sub = b_pts[start:end]
+            diff = sub[:, None, :] - b_pts[None, :, :]
+            d2 = np.einsum("ijk,ijk->ij", diff, diff)
+            ii, jj = np.where(d2 < cut2)
+            for li, lj in zip(ii.tolist(), jj.tolist()):
+                gi = start + li
+                if lj <= gi:
+                    continue
+                ma = b_meta[gi]
+                mb = b_meta[lj]
+                if ma[0] == mb[0] and abs(ma[1] - mb[1]) <= 1:
+                    continue
+                if _is_covalent_or_disulfide(ma, mb, float(d2[li, lj])):
+                    continue
+                if ma[6] and mb[6]:
+                    ib_bb += 1
+                else:
+                    ib_sc += 1
+
+    tot_bb = ci_bb + ib_bb
+    tot_sc = ci_sc + ib_sc
+    return {
+        "clash_cutoff_angstrom": float(clash_cutoff_angstrom),
+        "cross_interface_backbone_clashes": ci_bb,
+        "cross_interface_sidechain_clashes": ci_sc,
+        "intra_binder_backbone_clashes": ib_bb,
+        "intra_binder_sidechain_clashes": ib_sc,
+        "total_backbone_clashes": tot_bb,
+        "total_sidechain_only_clashes": tot_sc,
+        "total_severe_clashes": tot_bb + tot_sc,
+    }

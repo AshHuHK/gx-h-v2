@@ -30,8 +30,13 @@ REQUIRED = tuple(tool_spec()["inputSchema"]["required"])
 
 
 EVIDENCE_CHECK = {
-    "description": ("Optional factual grade: body_method_checked cites original+receipt; model_executed cites "
-                    "named prediction; model_evaluation_checked adds comparison+reference. Direction graded separately."),
+    "description": (
+        "Optional factual grade (every *_ref must also be in evidence_refs). "
+        "body_method_checked: source_ref+receipt_id; "
+        "model_executed: source_ref only (requires a qualifying SCIENTIFIC_MODEL prediction, not SCIENTIFIC_TOOL); "
+        "model_evaluation_checked: source_ref+evaluation_ref+reference_ref (requires SCIENTIFIC_MODEL). "
+        "Direction is graded separately."
+    ),
     "type": "object",
     "additionalProperties": False,
     "required": ["grade", "source_ref"],
@@ -47,8 +52,8 @@ def evidence_check_spec(current=False):
         return EVIDENCE_CHECK
     fields = EVIDENCE_CHECK["properties"]
     return {**EVIDENCE_CHECK, "description": EVIDENCE_CHECK["description"] +
-            " delivery_completed cites report + required port outputs (else report_received); pass output_ref "
-            "for a specific output. Predictions/evals need their own Job grade.",
+            " delivery_completed: source_ref+module_instance_id (+optional output_ref) for module report outputs. "
+            "Predictions/evals need their own Job grade.",
             "properties": {**fields, "grade":{"enum":[*fields["grade"]["enum"], "delivery_completed"]},
                            "module_instance_id":fields["source_ref"], "output_ref":fields["source_ref"]}}
 

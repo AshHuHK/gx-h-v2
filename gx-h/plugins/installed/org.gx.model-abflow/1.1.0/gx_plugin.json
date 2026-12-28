@@ -1,0 +1,27 @@
+{
+  "api_version": "1.0",
+  "dependencies": [
+    {
+      "id": "org.gx.bio-verifier",
+      "version": "3.1.0"
+    }
+  ],
+  "description": "WangWenda87/AbFlow (MIT) paratope-centric & multi-CDR all-atom flow-matching antibody redesign backed by gx-bio-entity>=1.2.0 strict CandidateCohortV4 and verified by org.gx.bio-verifier@3.1.0.",
+  "entrypoint": "plugin:register",
+  "extensions": [
+    {
+      "contract": "capability",
+      "id": "abflow-cdr-redesign",
+      "version": "2"
+    }
+  ],
+  "gx_compat": ">=3.0,<4.0",
+  "id": "org.gx.model-abflow",
+  "kind": "tool_provider",
+  "labels": {
+    "gx_capability_collections": "antibody_design",
+    "gx_capability_tags": "antibody_design,abflow,flow_matching,cdr_redesign,paratope,multi_cdr,all_atom,vh_vl",
+    "gx_capability_tags_zh": "抗体设计,AbFlow,流匹配,CDR重设计,表位-互补位,多CDR设计,全原子抗体"
+  },
+  "version": "1.1.0"
+}

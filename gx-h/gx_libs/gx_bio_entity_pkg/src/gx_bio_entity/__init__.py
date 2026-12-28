@@ -15,7 +15,7 @@ Legacy `gx_libs/gx_struct_math` remains 100% byte-frozen for archived historical
 """
 from __future__ import annotations
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 OPERATOR_VERSION = "gx.bio_entity/1.0.0"
 UNIFIED_API_VERSION = "2.0.0"
 
@@ -43,10 +43,12 @@ from .topology import (
     duval_least_rotation,
 )
 from .geometry import (
+    check_backbone_continuity,
     check_receptor_conservation,
     compute_all_atom_geometry,
     compute_interface_metrics,
     compute_receptor_aligned_rmsd,
+    compute_steric_clashes,
     kabsch_align,
 )
 from .handoff import (
@@ -58,7 +60,12 @@ from .handoff import (
     serialize_handoff,
     serialize_protenix_request,
 )
-from .cohort import build_cohort_v4, publish_top_candidate_bundle
+from .target_spec import (
+    AA3_TO_1,
+    extract_structure_chain_sequences,
+    resolve_target_spec_v2,
+)
+from .cohort import build_cohort_v4, compute_multichain_entity_key, publish_top_candidate_bundle
 from .facade import (
     assess_complex,
     extract_chemistry_and_thresholds,
@@ -129,6 +136,11 @@ __all__ = [
     "compute_all_atom_geometry",
     "compute_interface_metrics",
     "check_receptor_conservation",
+    "check_backbone_continuity",
+    "compute_steric_clashes",
+    "AA3_TO_1",
+    "extract_structure_chain_sequences",
+    "resolve_target_spec_v2",
     "index_af3_search",
     "lookup_msa_template",
     "serialize_af3_request",
@@ -137,6 +149,7 @@ __all__ = [
     "serialize_af2_request",
     "serialize_handoff",
     "build_cohort_v4",
+    "compute_multichain_entity_key",
     "publish_top_candidate_bundle",
     "assess_complex",
     "extract_chemistry_and_thresholds",

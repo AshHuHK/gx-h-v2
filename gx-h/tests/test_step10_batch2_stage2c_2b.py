@@ -537,14 +537,14 @@ with _Bench2Study(work) as s:
         worker_obs = rt.get("worker_observation") or {{}}
         assert at_launch.get("dists", {{}}).get("gemmi") == "0.7.5", (alias, at_launch)
         assert at_launch.get("dists", {{}}).get("numpy") == "1.26.4", (alias, at_launch)
-        assert at_launch.get("dists", {{}}).get("gx-bio-entity") == "1.1.0", (alias, at_launch)
-        assert at_finish.get("dists", {{}}).get("gx-bio-entity") == "1.1.0", (alias, at_finish)
+        assert at_launch.get("dists", {{}}).get("gx-bio-entity") == "1.2.0", (alias, at_launch)
+        assert at_finish.get("dists", {{}}).get("gx-bio-entity") == "1.2.0", (alias, at_finish)
         assert at_launch.get("package_content_sha256", {{}}).get("gx-bio-entity") == {live_dist_sha!r}, (alias, at_launch)
         assert at_finish.get("package_content_sha256", {{}}).get("gx-bio-entity") == {live_dist_sha!r}, (alias, at_finish)
         assert at_launch["package_content_sha256"]["gx-bio-entity"] != {archived_dist_sha!r}
         assert not rt.get("mutated_during_execution"), (alias, rt)
         assert worker_obs.get("gemmi_version") == "0.7.5", (alias, worker_obs)
-        assert worker_obs.get("gx_bio_entity_version") == "1.1.0", (alias, worker_obs)
+        assert worker_obs.get("gx_bio_entity_version") == "1.2.0", (alias, worker_obs)
         assert Path(worker_obs["sys_prefix"]).resolve() == Path({expected_sys_prefix!r}).resolve(), (alias, worker_obs)
         assert Path(worker_obs["python_executable"]).absolute() == Path(at_launch["executable"]).absolute(), (alias, worker_obs, at_launch)
         assert Path(worker_obs["gx_bio_entity_file"]).resolve() == Path({expected_deposited_file!r}).resolve(), (alias, worker_obs)

@@ -30,6 +30,9 @@ import gx_bio_entity as gbe
 
 VERIFIER_ID_V1 = "org.gx.bio.structure_verifier/1"
 VERIFIER_ID_V2 = "org.gx.bio.structure_verifier/2"
+VERIFIER_ID_V3 = "org.gx.bio.structure_verifier/3"
+VERIFIER_ID_V4 = "org.gx.bio.structure_verifier/4"
+SUPPORTED_VERIFIER_MODES = frozenset({"v1", "v2", "v3", "v4"})
 _ALLOWED_V4_STAGES = frozenset({"generation", "sequence_design", "stage1", "stage2", "evaluation", "refolding"})
 
 
@@ -278,6 +281,28 @@ def verify_staged_job(
     operator_version: str | None = None,
 ) -> dict[str, Any]:
     mode = str(verifier_mode).strip().lower()
+    if mode not in SUPPORTED_VERIFIER_MODES:
+        raise ValueError(
+            f"Unsupported verifier_mode {verifier_mode!r}; supported modes: {sorted(SUPPORTED_VERIFIER_MODES)}"
+        )
+    if mode == "v4":
+        from .verify_v3 import verify_staged_job_v4
+
+        return verify_staged_job_v4(
+            job_id=job_id,
+            run_id=run_id,
+            capability=capability,
+            staged_files=staged_files,
+            target_spec=target_spec,
+            evaluation_criteria=evaluation_criteria,
+            criteria_sha256=criteria_sha256,
+            reference_structure_path=reference_structure_path,
+            request_doc=request_doc,
+            contract_schemas=contract_schemas,
+            pkg_digest_helper=pkg_digest_helper,
+            verifier_id=verifier_id,
+            operator_version=operator_version,
+        )
     if mode == "v3":
         from .verify_v3 import verify_staged_job_v3
 

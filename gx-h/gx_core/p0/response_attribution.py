@@ -89,6 +89,7 @@ _REASONS = frozenset({
     "sha256_mismatch", "canonical_object_conflict",
     "workspace_step_invalid", "workstation_error", "workstation_isolation_required",
     "object_type_incompatible", "platform_slot_binding_mismatch",
+    "unseen_counterevidence", "close_context_changed",
 })
 _DECLARED_TOP_FIELDS = frozenset({
     "decision", "mode", "reconsider_when", "module_id", "module_version", "question", "expected_output",
@@ -96,7 +97,7 @@ _DECLARED_TOP_FIELDS = frozenset({
     "source_ref", "segment_id", "segment_ids", "max_segments", "start", "query", "kind", "reference", "view", "json_pointer", "start_line", "end_line", "full",
     "category", "required_outputs", "slice_steps", "limit", "title", "nodes", "inputs",
     "recipe", "recipe_id", "version", "digest", "prefix", "units", "id_alignment", "missing_values",
-    "statement", "scope", "criteria", "limitations", "rationale", "level", "evidence_refs", "hypothesis_refs",
+    "statement", "scope", "criteria", "limitations", "rationale", "level", "evidence_refs", "claim_refs", "hypothesis_refs",
     "hypothesis_ref", "previous_claim_ref", "prediction", "evidence_check", "chain_pairs",
     "before_topic_event", "snapshot_head_seq", "research_topic", "refresh_topics", "request_diagnostic_help",
     "calibration_scope", "calibration_parameters", "independent_repeat", "method_choices", "sub_budget",

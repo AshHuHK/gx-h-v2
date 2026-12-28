@@ -16,11 +16,6 @@ def remaining(conn, budget_ref):
     return budgets._available(*(json.loads(value) for value in row))
 
 
-def owning_module(conn, run_id, branch_id):
-    return conn.execute("SELECT * FROM v62_modules WHERE run_id=? AND branch_id=?",
-                        (run_id, branch_id)).fetchone()
-
-
 def open_child(
     conn,
     run_id,

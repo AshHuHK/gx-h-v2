@@ -214,9 +214,13 @@ def _visible(conn, task, lease_id, thread_id, turn_id, decision):
         for op_index, op in enumerate(decision["ops"]):
             for index, ref in enumerate(op.get("claim_refs", [])):
                 if ref in denied:
-                    raise ScopeDenied("The decision cites evidence outside its frozen context and scoped tool receipts. "
-                                      "Use a visible claim revision or a claim staged by this task.",
-                                      details={"field": f"ops[{op_index}].claim_refs[{index}]"})
+                    raise ScopeDenied(
+                        "The decision cites evidence outside its frozen context and scoped tool receipts. "
+                        "Draft claims staged in a superseded task or prior lease are not inherited across tasks; "
+                        "reassess against new evidence and restage with gx_stage_claim if still supported, "
+                        "or cite a visible claim revision.",
+                        details={"field": f"ops[{op_index}].claim_refs[{index}]"},
+                    )
     for ref in claim_refs - staged:
         if not v6_claims.read_revision(conn, rid, ref):
             raise SchemaInvalid("A close_run claim reference must identify an adopted or staged claim")
@@ -1374,10 +1378,15 @@ def _require_close_context(conn, run_id, task, root, turn_id, decision):
                    **{k: item[k] for k in ("flag_ref", "report_ref") if k in item}}
         if len(all_blockers) > 1:
             details["all_blockers"] = all_blockers
-        raise StaleRevision(
+        err = StaleRevision(
             "A substantive correction needs to reach the deciding Lead before closure",
             details=details,
         )
+        err.suggested_recovery = (
+            "Read the named flag_ref or report_ref through gx_read_artifact, completing all pages. "
+            "Reconsider the conclusion after confirmed delivery, then submit a revised decision with a new call ID."
+        )
+        raise err
     if open_mods:
         details = {"reason": "open_modules_pending", "open_module_ids": open_mods}
         if len(all_blockers) > 1:

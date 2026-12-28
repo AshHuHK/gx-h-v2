@@ -111,12 +111,6 @@ def _extract_grant_options(raw: Any) -> tuple[Any, bool, str | None]:
     return cleaned, allow_inspect, sharing_mode
 
 
-def _extract_allow_source_inspection(raw: Any) -> tuple[Any, bool]:
-    """Strip optional grant-level allow_source_inspection bool before /1 manifest validation."""
-    cleaned, allow_inspect, _ = _extract_grant_options(raw)
-    return cleaned, allow_inspect
-
-
 def _fold_const_str(node: ast.AST) -> str | None:
     """Fold constant string expressions (literals, '+' concatenation, f-string literal pieces)."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):

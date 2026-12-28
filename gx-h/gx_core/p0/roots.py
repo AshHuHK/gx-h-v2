@@ -1166,21 +1166,28 @@ class Roots:
             ).fetchone()
             if task and task["status"] == "READY" and records.dependencies_satisfied(self.conn, task_id)[0]:
                 seat = seat_routing.seat_for_task(self.conn, self.run, task)
-                settling_tid = self._predecessor_thread_settling(task, seat)
+                same_task_owned, settling_tid = self._same_task_retry_settling(task, seat)
                 if settling_tid is not None:
                     raise HoldActive(
-                        "waiting for predecessor thread to settle before same-thread resume",
+                        "waiting for interrupted same-task thread to settle before same-thread resume",
                         details={"reason": "lead_resume_settling", "thread_id": settling_tid, "task_id": task_id},
                     )
-        decision = self._claim_once(task_id, wait_for_settle=False)
+                if not same_task_owned:
+                    settling_tid = self._predecessor_thread_settling(task, seat)
+                    if settling_tid is not None:
+                        raise HoldActive(
+                            "waiting for predecessor thread to settle before same-thread resume",
+                            details={"reason": "lead_resume_settling", "thread_id": settling_tid, "task_id": task_id},
+                        )
+        decision = self._claim_once(task_id)
         if not isinstance(decision, DispatchPreparation):
             return decision
         if self.conn.in_transaction:
             raise RuntimeError("finish the GX writer before preparing a scientific assignment")
         prepared = decision.prepare()
-        return self._claim_once(task_id, preparation=(decision.basis, prepared), wait_for_settle=False)
+        return self._claim_once(task_id, preparation=(decision.basis, prepared))
 
-    def _claim_once(self, task_id, *, preparation=None, wait_for_settle=False):
+    def _claim_once(self, task_id, *, preparation=None):
         with store.transaction(self.conn):
             recovered = False
             task = self.conn.execute("SELECT * FROM tasks WHERE task_id=? AND run_id=?",
@@ -1240,13 +1247,6 @@ class Roots:
             task = self.conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
             if task["status"] != "READY" or not records.dependencies_satisfied(self.conn, task_id)[0]:
                 return None
-            if wait_for_settle:
-                settling_tid = self._predecessor_thread_settling(task, seat)
-                if settling_tid is not None:
-                    raise HoldActive(
-                        "waiting for predecessor thread to settle before same-thread resume",
-                        details={"reason": "lead_resume_settling", "thread_id": settling_tid, "task_id": task_id},
-                    )
             attempt = task["attempt"]+1
             lease = store.issue_lease(self.conn, task_id=task_id, owner="gx:p0-dispatch", worker_role=task["role"],
                                       seconds=default_lease_seconds(), attempt=attempt)
@@ -1464,15 +1464,55 @@ class Roots:
         brief_obj = t_input.get("brief")
         if not isinstance(brief_obj, dict) or brief_obj.get("scope") != "run":
             return None
+        from . import module_hierarchy
+        expected_pool = seat.get("pool_id") if isinstance(seat, dict) else None
+        # Ownership BEFORE readiness for same-task retries (attempt > 1):
+        # Once this task has a prior actual attempt delivery B, NEVER fall back to an older
+        # task's thread A via exclude_task_id or stale continuation metadata!
+        if int(attempt or 1) > 1:
+            latest = module_hierarchy.latest_task_attempt_delivery(self.conn, self.run_id, task["task_id"])
+            if latest and latest.get("thread_id"):
+                tid = latest["thread_id"]
+                lc_prev = t_input.get("lead_continuation")
+                if (
+                    isinstance(lc_prev, dict)
+                    and lc_prev.get("fallback_used")
+                    and lc_prev.get("resume_thread_id") == tid
+                ):
+                    return None
+                orig = self._binding(tid)
+                if orig is None or orig["state"] == "archived_main" or orig.get("wait_job_id"):
+                    return None
+                orig_pool = self._pool_for_row(orig)
+                if expected_pool and orig_pool and orig_pool != expected_pool:
+                    return None
+                if tid in self.active_turns or self._has_unresolved_delivery(tid):
+                    return None
+                ok_term, _ = module_hierarchy._resumable_terminal_state(self.conn, tid)
+                if not ok_term:
+                    return None
+                if orig.get("lease_id"):
+                    live_lease = self.conn.execute(
+                        "SELECT 1 FROM leases l JOIN tasks t ON t.task_id=l.task_id "
+                        "WHERE l.lease_id=? AND l.released_at IS NULL AND t.status IN ('CLAIMED','RUNNING') AND t.task_id<>?",
+                        (orig["lease_id"], task["task_id"]),
+                    ).fetchone()
+                    if live_lease is not None:
+                        return None
+                return {
+                    "scope": "run",
+                    "previous_task_id": task["task_id"],
+                    "resume_thread_id": tid,
+                    "resume_pool_id": orig_pool or expected_pool,
+                }
         lc = t_input.get("lead_continuation")
         if isinstance(lc, dict) and lc.get("resume_thread_id") and not lc.get("fallback_used"):
             return lc
-        from . import module_hierarchy
         resumable = module_hierarchy.last_resumable_thread_for_scope(
             self.conn,
             self.run_id,
             "run",
-            expected_pool_id=seat.get("pool_id") if isinstance(seat, dict) else None,
+            expected_pool_id=expected_pool,
             goal_version=brief_obj.get("goal_version"),
             exclude_task_id=task["task_id"],
         )
@@ -1482,8 +1522,127 @@ class Roots:
             "scope": "run",
             "previous_task_id": resumable.get("previous_task_id"),
             "resume_thread_id": resumable["thread_id"],
-            "resume_pool_id": resumable["pool_id"] or (seat.get("pool_id") if isinstance(seat, dict) else None),
+            "resume_pool_id": resumable["pool_id"] or expected_pool,
         }
+
+    def _same_task_retry_settling(self, task, seat):
+        """Return `(same_task_owned, thread_id)` for a READY same-task retry whose latest actual attempt B
+        ended as an acknowledged interrupted turn with a single open HELD reservation.
+
+        - Ownership is determined FIRST: if `task` already has a prior attempt delivery B,
+          `same_task_owned=True` prevents falling through to cross-task wait or stale Thread A.
+        - Fixed 15.0s deadline anchored strictly at the `CLAIMED/RUNNING -> READY` task.transition event
+          (never reservation created_at, never renewed on poll), with last-slot anti-starvation check.
+        """
+        if not self.mode.decision_task(task) or not harness_policy.active(self.conn, self.run_id):
+            return False, None
+        if int(task["attempt"] or 0) < 1:
+            return False, None
+        t_input = store.loads(task, "input_json", {})
+        if not isinstance(t_input, dict):
+            return False, None
+        brief_obj = t_input.get("brief")
+        if not isinstance(brief_obj, dict) or brief_obj.get("scope") != "run":
+            return False, None
+        from . import module_hierarchy
+        latest = module_hierarchy.latest_task_attempt_delivery(self.conn, self.run_id, task["task_id"])
+        if not latest or not latest.get("thread_id"):
+            return False, None
+        tid = latest["thread_id"]
+        # Same-task ownership is now established — never fall through to cross-task settling!
+        expected_pool = seat.get("pool_id") if isinstance(seat, dict) else None
+        orig = self._binding(tid)
+        if orig is None or orig["state"] == "archived_main" or orig.get("wait_job_id"):
+            return True, None
+        orig_pool = self._pool_for_row(orig)
+        if expected_pool and orig_pool and orig_pool != expected_pool:
+            return True, None
+        if orig.get("lease_id"):
+            live_lease = self.conn.execute(
+                "SELECT 1 FROM leases l JOIN tasks t ON t.task_id=l.task_id "
+                "WHERE l.lease_id=? AND l.released_at IS NULL AND t.status IN ('CLAIMED','RUNNING') AND t.task_id<>?",
+                (orig["lease_id"], task["task_id"]),
+            ).fetchone()
+            if live_lease is not None:
+                return True, None
+        if self.conn.execute(
+            "SELECT 1 FROM p0_root_deliveries WHERE thread_id=? AND state='sending' LIMIT 1",
+            (tid,),
+        ).fetchone():
+            return True, None
+        # Tool menu compatibility check (exact parity with _rebind_for_lead).
+        orig_tool_names = json.loads(orig.get("tool_names_json") or "[]")
+        if orig_tool_names:
+            new_tool_names = [
+                tool["name"]
+                for tool in v6_native.tool_specs(WORKER_TOOLS, brief_obj, conn=self.conn, run_id=self.run_id)
+            ]
+            optional_dynamic = {"gx_delegate_branch"}
+            if (set(new_tool_names) - set(orig_tool_names) - optional_dynamic) or (set(orig_tool_names) - set(new_tool_names)):
+                return True, None
+        # Reject threads with broken/non-GX_ACCEPTED terminal rows or active turns.
+        if tid in self.active_turns:
+            return True, None
+        term = self.conn.execute("SELECT reason FROM p0_root_terminals WHERE thread_id=?", (tid,)).fetchone()
+        if term is not None and term["reason"] != "GX_ACCEPTED":
+            return True, None
+        # Require acknowledged interrupted turn matching this latest attempt delivery.
+        if latest.get("delivery_state") != "acknowledged" or not latest.get("turn_id"):
+            return True, None
+        usage_row = self.conn.execute(
+            "SELECT terminal_status FROM p0_root_turn_usage WHERE thread_id=? AND turn_id=?",
+            (tid, latest["turn_id"]),
+        ).fetchone()
+        if usage_row is None or usage_row["terminal_status"] != "interrupted":
+            return True, None
+        # Single HELD reservation awaiting settlement (if 0, already settled -> resume immediately!).
+        held_count = int(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM p0_root_deliveries d JOIN budget_reservations r USING(reservation_ref) "
+                "WHERE d.thread_id=? AND r.status='HELD'",
+                (tid,),
+            ).fetchone()[0]
+        )
+        if held_count != 1:
+            return True, None
+        # Fixed 15.0s cap strictly from the CLAIMED/RUNNING -> READY task.transition event timestamp.
+        requeue_ev = self.conn.execute(
+            """SELECT ts FROM events
+               WHERE run_id=? AND kind='task.transition' AND subject_id=?
+                 AND prev_state IN ('CLAIMED','RUNNING') AND new_state='READY'
+               ORDER BY event_id DESC LIMIT 1""",
+            (self.run_id, task["task_id"]),
+        ).fetchone()
+        if requeue_ev is None or not requeue_ev["ts"]:
+            return True, None
+        age = clock.age_seconds(requeue_ev["ts"])
+        if age < 0 or age >= 15.0:
+            return True, None
+        # Last-slot anti-starvation guard (exact parity with _predecessor_thread_settling).
+        has_run_and_task = bool(
+            self.conn.execute("SELECT 1 FROM runs WHERE run_id=?", (self.run_id,)).fetchone()
+            and self.conn.execute("SELECT 1 FROM tasks WHERE task_id=?", (task["task_id"],)).fetchone()
+        )
+        if has_run_and_task:
+            try:
+                from .team_admission import peek_claim_capacity
+                capacity, unavailable = peek_claim_capacity(self.conn, self.run_id, task["task_id"])
+                snap = snapshot.load(self.conn, self.run_id, now=clock.now_iso())
+                admit = scheduler.admit_claim(snap, task["task_id"], root_capacity=capacity, unavailable=unavailable)
+                if not admit.admitted:
+                    return True, None
+                other_ready = any(
+                    t.task_id != task["task_id"]
+                    and t.status == "READY"
+                    and t.task_id not in unavailable
+                    and records.dependencies_satisfied(self.conn, t.task_id)[0]
+                    for t in snap.tasks
+                )
+                if admit.capacity.slots <= 1 and other_ready:
+                    return True, None
+            except Exception:
+                return True, None
+        return True, tid
 
     def _predecessor_thread_settling(self, task, seat):
         """Return predecessor thread_id ONLY when an identical-menu clean GX_ACCEPTED predecessor is

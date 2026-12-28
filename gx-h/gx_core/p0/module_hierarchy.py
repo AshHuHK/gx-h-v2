@@ -287,6 +287,70 @@ def _resumable_terminal_state(conn: sqlite3.Connection, tid: str) -> tuple[bool,
     return True, dict(term)
 
 
+def latest_task_attempt_delivery(
+    conn: sqlite3.Connection,
+    run_id: str,
+    task_id: str,
+) -> dict[str, Any] | None:
+    """Return the latest actual attempt delivery binding for `task_id`, immune to in-place p0_roots rebinding.
+
+    Uses `p0_root_deliveries` joined with `events(gx.native_input.assigned)` (exact parity with
+    `root_delivery.turn_ownership`), falling back to `p0_roots` ordered by `attempt DESC, rowid DESC`
+    only when no assignment event exists (e.g. minimal unit-test fixtures).
+    """
+    has_deliveries = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p0_root_deliveries'"
+    ).fetchone()
+    has_events = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'"
+    ).fetchone()
+    if has_deliveries and has_events:
+        row = conn.execute(
+            """SELECT d.thread_id, d.turn_id, d.event_id, d.state AS delivery_state, d.reservation_ref,
+                      CAST(json_extract(e.payload_json, '$.attempt') AS INTEGER) AS attempt,
+                      json_extract(e.payload_json, '$.pool_id') AS pool_id,
+                      e.event_id AS assigned_event_id
+               FROM p0_root_deliveries d
+               JOIN events e
+                 ON e.run_id = d.run_id
+                AND e.subject_kind = 'native_input'
+                AND e.subject_id = d.event_id
+                AND e.kind = 'gx.native_input.assigned'
+                AND e.actor = d.thread_id
+               WHERE d.run_id = ?
+                 AND d.method = 'turn/start'
+                 AND json_extract(e.payload_json, '$.task_id') = ?
+               ORDER BY COALESCE(CAST(json_extract(e.payload_json, '$.attempt') AS INTEGER), 0) DESC,
+                        e.event_id DESC
+               LIMIT 1""",
+            (run_id, task_id),
+        ).fetchone()
+        if row is not None and row["thread_id"]:
+            return dict(row)
+    has_pool_col = any(
+        r["name"] == "pool_id" for r in conn.execute("PRAGMA table_info(p0_roots)").fetchall()
+    )
+    pool_sel = "pool_id" if has_pool_col else "NULL AS pool_id"
+    rrow = conn.execute(
+        f"SELECT thread_id, attempt, {pool_sel}, root_key FROM p0_roots "
+        "WHERE run_id=? AND task_id=? AND thread_id IS NOT NULL AND state<>'archived_main' "
+        "ORDER BY attempt DESC, rowid DESC LIMIT 1",
+        (run_id, task_id),
+    ).fetchone()
+    if rrow is not None and rrow["thread_id"]:
+        return {
+            "thread_id": rrow["thread_id"],
+            "turn_id": None,
+            "event_id": None,
+            "delivery_state": None,
+            "reservation_ref": None,
+            "attempt": rrow["attempt"],
+            "pool_id": rrow["pool_id"],
+            "assigned_event_id": None,
+        }
+    return None
+
+
 def last_resumable_thread_for_scope(
     conn: sqlite3.Connection,
     run_id: str,

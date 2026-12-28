@@ -262,7 +262,8 @@ def describe_refresh(conn, brief, events):
         read_with = "Read the newly routed PI input in pi_dialogue when reconsidering this decision."
     else:
         read_with = ("Read review_ref via gx_read_artifact and its source with gx_read_source. "
-                     "Use claim_revision_id for the resulting claim version.")
+                     "Use claim_revision_id for the resulting claim version. "
+                     "Draft claims staged in the superseded task are not inherited; reassess and restage via gx_stage_claim if still supported.")
     brief["trigger"]["refresh"] = {
         "reason": cause["reason"], "after_cursor": after, "superseded_event": marker["event_id"],
         "first_late_event": cause.get("event_id"),
@@ -847,6 +848,44 @@ def _brief_origin(conn, run_id, refs, *, through_cursor=None):
     return document_origin(parents)
 
 
+_REFRESH_ENDPOINT_SOFT_BUDGET_WITH_PREFIX = 19598
+
+
+def _compact_refresh_capability(cap):
+    """Keep invocation/schema fields on paginated refreshes; leave verbose purpose/outputs in full_brief_ref."""
+    if not isinstance(cap, dict):
+        return cap
+    return {k: v for k, v in cap.items() if k not in ("purpose", "outputs")}
+
+
+def _compact_refresh_node(node):
+    """Compact active/failed node card for paginated refreshes; full outputs stay in full_brief_ref."""
+    if not isinstance(node, dict):
+        return node
+    return {
+        k: node[k]
+        for k in ("node_id", "job_id", "branch_id", "status", "failure", "error", "verification")
+        if k in node
+    }
+
+
+def _compact_refresh_observation(obs):
+    """Compact non-endpoint post-cursor observation locator (never carries verified_metrics)."""
+    if not isinstance(obs, dict):
+        return obs
+    card = {
+        k: obs[k]
+        for k in ("artifact_ref", "event", "event_id", "node_id", "branch_id", "source_job_id", "status", "sha256", "subject_ref")
+        if k in obs
+    }
+    observed = obs.get("observation")
+    if isinstance(observed, dict):
+        warning = {k: observed[k] for k in ("warning", "warnings") if k in observed}
+        if warning:
+            card["observation"] = warning
+    return card
+
+
 def deliver(conn, brief, limit, *, staged=None):
     """Keep the authoritative scope intact when a large frozen packet needs pagination.
 
@@ -1322,9 +1361,24 @@ def deliver(conn, brief, limit, *, staged=None):
                     del preview[key]
     if refresh:
         trigger = packet["trigger"]
+        # Deduplicate settlement rows strictly against entries ACTUALLY RETAINED in packet["decision_delta"]
+        # (post-trim) while ALWAYS preserving first_late_event and all non-settlement events.
+        retained_dd = (packet.get("decision_delta") or {}).get("changed_items") or ()
+        retained_settlements = {
+            (ci.get("event_id"), ci.get("node_id"))
+            for ci in retained_dd
+            if isinstance(ci, dict) and ci.get("event_id") is not None and ci.get("node_id")
+        }
+        first_late = refresh.get("first_late_event")
+        dedup_rows = [
+            item for item in rows
+            if item.get("event_id") == first_late
+            or item.get("event") != "v6.node.settled"
+            or (item.get("event_id"), item.get("subject_ref")) not in retained_settlements
+        ]
         # Leave room for independent measurements and reports. The full brief holds every row.
         start = _size(packet)
-        for item in reversed(rows):
+        for item in reversed(dedup_rows):
             change = {k: v for k, v in item.items() if k not in {"matched_watches", "branch_watches"}}
             if change.get("scope") == "run":
                 change.pop("scope")
@@ -1351,10 +1405,19 @@ def deliver(conn, brief, limit, *, staged=None):
     recent_failures = {item.get("node_id") for item in brief.get("observations", ())
                        if item.get("event") == "v6.node.settled" and item.get("status") == "FAILED"}
     shown_failures = set()
-    for node in reversed(brief.get("nodes", ())):
-        if node.get("failure") and node["node_id"] in recent_failures:
-            if append("nodes", {k: node[k] for k in ("node_id", "job_id", "branch_id", "status", "failure")}):
-                shown_failures.add(node["node_id"])
+    if refresh:
+        from . import v6_jobs
+        for node in reversed(brief.get("nodes", ())):
+            st = node.get("status")
+            if st not in v6_jobs.NODE_TERMINAL or st == "FAILED" or (node.get("failure") and node.get("node_id") in recent_failures):
+                if append("nodes", _compact_refresh_node(node)):
+                    if node.get("node_id"):
+                        shown_failures.add(node["node_id"])
+    else:
+        for node in reversed(brief.get("nodes", ())):
+            if node.get("failure") and node["node_id"] in recent_failures:
+                if append("nodes", {k: node[k] for k in ("node_id", "job_id", "branch_id", "status", "failure")}):
+                    shown_failures.add(node["node_id"])
     previews = {entry["report_ref"]: entry for entry in brief.get("module_reports", [])}
     adverse = [{**previews.get(entry["report_ref"], {}), **entry,
                 **({"pending_endpoints": previews[entry["report_ref"]].get("pending_endpoints", True)}
@@ -1365,6 +1428,8 @@ def deliver(conn, brief, limit, *, staged=None):
     from . import v621_policy, v623_endpoints as endpoints
     active = brief.get("evidence_policy") in v621_policy.LIVE_SCIENCE
     placed = {}
+    refresh_deferred_obs_items = []
+    refresh_preferred = {}
     if active:
         if brief.get("comparisons"):
             for item in reversed(brief["comparisons"]):
@@ -1373,12 +1438,26 @@ def deliver(conn, brief, limit, *, staged=None):
         # Allocate compact verified values before report prose, catalogs or large proofs.
         # Every value is bound to its own parent reference, including colliding metric names.
         items = [("module_reports", item, "report_ref") for item in [*adverse, *ordinary]]
-        items.extend(("observations", item, "artifact_ref") for item in reversed(brief.get("observations", ())))
+        if not refresh:
+            items.extend(("observations", item, "artifact_ref") for item in reversed(brief.get("observations", ())))
         preferred = {row["report_ref"]: set(row.get("comparison_endpoint_keys", ())) for row in report_index}
         comparisons = brief.get("comparisons", ())
         for obs in brief.get("observations", ()):
             if comparisons and obs.get("verified_metrics"):
                 preferred[obs["artifact_ref"]] = endpoints.comparison_keys(conn, obs["verified_metrics"], comparisons)
+        if refresh:
+            refresh_preferred = preferred
+            refresh_deferred_obs_items = [
+                ("observations", item, "artifact_ref")
+                for item in reversed(brief.get("observations", ()))
+                if item.get("endpoint_total")
+            ]
+            refresh_deferred_obs_items.sort(
+                key=lambda item: not any(
+                    row["key"] in preferred.get(item[1][item[2]], ())
+                    for row in item[1].get("endpoint_rows", ())
+                )
+            )
         items.sort(key=lambda item: not any(row["key"] in preferred.get(item[1][item[2]], ())
                                             for row in item[1].get("endpoint_rows", ())))
         for group, original, key in items:
@@ -1391,8 +1470,8 @@ def deliver(conn, brief, limit, *, staged=None):
                 if _size(packet) > room:
                     packet.pop("endpoints_available_in_full_brief")
                 continue
-            rows = sorted(original.get("endpoint_rows", ()), key=lambda r: r["key"] not in preferred.get(ref, ()))
-            endpoints.fit(summary, rows, original["endpoint_total"], lambda: _size(packet) <= room)
+            rows_ep = sorted(original.get("endpoint_rows", ()), key=lambda r: r["key"] not in preferred.get(ref, ()))
+            endpoints.fit(summary, rows_ep, original["endpoint_total"], lambda: _size(packet) <= room)
             placed[ref] = summary
         for group, original, key in items:
             if (summary := placed.get(original.get(key))) is None:
@@ -1657,7 +1736,12 @@ def deliver(conn, brief, limit, *, staged=None):
     from . import capability_summary as _cs_cap
     cs_has_cards = _cs_cap.summary_has_cards(cs_in_pkt)
     cs_is_unified = bool(cs_in_pkt is not None and isinstance(cs_in_pkt.get("discovery"), dict))
-    for key in ("module_catalog", "materials", "capabilities", "branches", "nodes", "claims", "observations"):
+    backfill_keys = (
+        ("module_catalog", "materials", "capabilities", "branches", "claims")
+        if refresh
+        else ("module_catalog", "materials", "capabilities", "branches", "nodes", "claims", "observations")
+    )
+    for key in backfill_keys:
         if key == "module_catalog":
             # Enforce the unified 1,536 B discovery ceiling unconditionally — EVEN when
             # capability_summary is absent or empty (cs_bytes=0) — and never double-append
@@ -1687,10 +1771,16 @@ def deliver(conn, brief, limit, *, staged=None):
                 continue
             if key == "observations" and (item.get("artifact_ref") in placed or id(item) in shown_statistics_observations):
                 continue
-            if not append(key, item):
+            to_add = _compact_refresh_capability(item) if (refresh and key == "capabilities") else item
+            if not append(key, to_add):
                 break
-    for key in ("analysis_methods", "analysis_methods_omitted_count", "previous_decision", "catalog_view", "module_catalog_view",
-                "research_progress", "intent", "trigger"):
+    tail_keys = (
+        ("analysis_methods", "analysis_methods_omitted_count", "previous_decision", "catalog_view", "module_catalog_view", "intent")
+        if refresh
+        else ("analysis_methods", "analysis_methods_omitted_count", "previous_decision", "catalog_view", "module_catalog_view",
+              "research_progress", "intent", "trigger")
+    )
+    for key in tail_keys:
         if key not in brief:
             continue
         old = packet.get(key)
@@ -1700,6 +1790,80 @@ def deliver(conn, brief, limit, *, staged=None):
                 packet.pop(key)
             else:
                 packet[key] = old
+    if refresh:
+        # Paginated refresh: place compact observation handles (ZERO verified_metrics so deferred
+        # readings never fabricate receipts), record exact omission counts, then fit endpoint rows
+        # within the soft refresh budget (or full room for explicit comparison endpoints).
+        after_cursor = int(refresh.get("after_cursor") or 0)
+        ep_soft_room = min(room, max(0, _REFRESH_ENDPOINT_SOFT_BUDGET_WITH_PREFIX - len(PREFIX.encode("utf-8"))))
+        for group, original, key in refresh_deferred_obs_items:
+            ref = original[key]
+            if ref in placed:
+                continue
+            summary = {key: ref, "endpoint_total": original["endpoint_total"], "pending_endpoints": True}
+            if not append(group, summary):
+                packet["endpoints_available_in_full_brief"] = True
+                if _size(packet) > room:
+                    packet.pop("endpoints_available_in_full_brief")
+                continue
+            placed[ref] = summary
+            if ref not in packet["evidence_refs"]:
+                append("evidence_refs", ref)
+            for name in ("status", "module_instance_id", "event_id", "node_id", "source_job_id", "applicability", "counterevidence"):
+                if name in original and name not in summary:
+                    summary[name] = original[name]
+                    if _size(packet) > room:
+                        del summary[name]
+        # Include compact locators for post-cursor non-endpoint observations that reference an artifact
+        # (e.g. v62.source.reviewed) without copying multi-KB observation bodies or verified_metrics.
+        for obs in reversed(brief.get("observations", ())):
+            if int(obs.get("event_id") or 0) <= after_cursor:
+                continue
+            if obs.get("event") == "v6.decision.superseded":
+                continue
+            ref = obs.get("artifact_ref")
+            if not ref or ref in placed or id(obs) in shown_statistics_observations:
+                continue
+            compact_obs = _compact_refresh_observation(obs)
+            if append("observations", compact_obs):
+                placed[ref] = compact_obs
+                if ref not in packet["evidence_refs"]:
+                    append("evidence_refs", ref)
+        # Accurate omission counts distinguishing genuinely omitted items from compact handles.
+        omitted_nodes = max(0, len(brief.get("nodes", ())) - len(packet["nodes"]))
+        if omitted_nodes:
+            packet["nodes_omitted_count"] = omitted_nodes
+            if _size(packet) > room:
+                packet.pop("nodes_omitted_count", None)
+        omitted_obs = max(0, len(brief.get("observations", ())) - len(packet["observations"]))
+        if omitted_obs:
+            packet["observations_omitted_count"] = omitted_obs
+            if _size(packet) > room:
+                packet.pop("observations_omitted_count", None)
+        # Fit endpoint rows into placed observation handles:
+        # 1) Comparison-preferred endpoints may use up to full room;
+        # 2) Routine endpoints fill up to ep_soft_room, leaving remaining rows deferred via pending_endpoints.
+        for group, original, key in refresh_deferred_obs_items:
+            ref = original[key]
+            summary = placed.get(ref)
+            if summary is None:
+                continue
+            pref_keys = refresh_preferred.get(ref, ())
+            all_rows = sorted(original.get("endpoint_rows", ()), key=lambda r: r["key"] not in pref_keys)
+            if pref_keys:
+                pref_rows = [r for r in all_rows if r["key"] in pref_keys]
+                other_rows = [r for r in all_rows if r["key"] not in pref_keys]
+                endpoints.fit(summary, pref_rows, original["endpoint_total"], lambda: _size(packet) <= room)
+                if other_rows and _size(packet) <= ep_soft_room:
+                    already = list(summary.get("endpoint_rows", ()))
+                    endpoints.fit(summary, [*already, *other_rows], original["endpoint_total"], lambda: _size(packet) <= ep_soft_room)
+            else:
+                if _size(packet) <= ep_soft_room:
+                    endpoints.fit(summary, all_rows, original["endpoint_total"], lambda: _size(packet) <= ep_soft_room)
+        if any(o.get("pending_endpoints") for o in packet["observations"]):
+            packet["endpoints_available_in_full_brief"] = True
+            if _size(packet) > room:
+                packet.pop("endpoints_available_in_full_brief", None)
     # Optional headers and JSON escaping can exhaust even the reduced page.
     # Preserve the complete brief and its read handle when a card no longer fits.
     if "pending_guidance_requests" in packet and _size(packet) > room:

@@ -986,9 +986,15 @@ def _recorded_step_provider_readonly(
     """Resolve the effective provider bound to an earlier workspace step strictly read-only.
 
     1) `saved_doc["provider"]` (recorded on every R4+ submission regardless of whether caller omitted `provider`).
-    2) Sealed admission manifest of the original node's job (`goal_capability.plugin` / `module_capability.plugin`).
-    3) Active/Goal-bound provider for `saved_doc["capability"]` in this Run.
+    2) GX's canonical `goal._frozen_admission_binding(admission)` over the original node's sealed
+       `p0_execution_manifests` record (handles revision-0 `execution_provider.provider` as well as
+       `module_capability.plugin` and `goal_capability.plugin`).
+    3) Actual historical/active binding via `capability_views.historical_method` / `goal.catalog`
+       (never falls back to unexecuted prospective `goal_options` after withdrawal).
     """
+    from . import capability_views
+    from ..plugins import goal as goal_plugins
+
     saved_prov = saved_doc.get("provider")
     if isinstance(saved_prov, str) and saved_prov.strip():
         return saved_prov.strip()
@@ -1006,15 +1012,26 @@ def _recorded_step_provider_readonly(
             if mrow is not None and mrow["admission_json"]:
                 try:
                     adm = json.loads(mrow["admission_json"])
-                    for key in ("goal_capability", "module_capability"):
-                        plug = (adm.get(key) or {}).get("plugin") if isinstance(adm.get(key), dict) else None
-                        if isinstance(plug, dict) and plug.get("id") and plug.get("version"):
-                            return f"{plug['id']}@{plug['version']}"
+                    frozen = goal_plugins._frozen_admission_binding(adm)
+                    if frozen is not None:
+                        owner, _ = frozen
+                        return f"{owner.id}@{owner.version}"
                 except Exception:
                     pass
     saved_cap = saved_doc.get("capability")
     if isinstance(saved_cap, str) and saved_cap:
-        return run_bound_providers(conn, run_id).get(saved_cap)
+        hist = capability_views.historical_method(conn, run_id, saved_cap)
+        h_plug = hist.get("plugin") if isinstance(hist, Mapping) and isinstance(hist.get("plugin"), Mapping) else None
+        if h_plug and h_plug.get("id") and h_plug.get("version"):
+            return f"{h_plug['id']}@{h_plug['version']}"
+        try:
+            for row in goal_plugins.catalog(conn, run_id):
+                if row.get("capability_version") == saved_cap:
+                    pl = row.get("plugin")
+                    if isinstance(pl, Mapping) and pl.get("id") and pl.get("version"):
+                        return f"{pl['id']}@{pl['version']}"
+        except Exception:
+            pass
     return None
 
 

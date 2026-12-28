@@ -5429,6 +5429,49 @@ PYEOF
                     conn, rid_w1, {"node_id": step1["node_id"], "capability": "meter-telemetry-ingest@3"},
                 )
                 self.assertEqual(legacy_prov, bound_meter_prov)
+                # Codex#1 R4 P1: revision-0 admission manifest using `execution_provider.provider` (without `goal_capability`)
+                # MUST recover the executed provider even when the capability was later withdrawn & an alternate option existed!
+                from gx_core.plugins import goal as _goal_r5
+                self.assertEqual(
+                    _goal_r5._frozen_admission_binding({
+                        "execution_provider": {"provider": {"id": "org.gx.protein", "version": "0.2.0", "sha256": "a" * 64}},
+                    })[0].version,
+                    "0.2.0",
+                )
+                cur_w1_adm = conn.execute(
+                    "SELECT m.admission_json, n.job_id FROM v6_nodes n JOIN p0_execution_manifests m USING(job_id) "
+                    "WHERE n.run_id=? AND n.node_id=?",
+                    (rid_w1, step1["node_id"]),
+                ).fetchone()
+                self.assertIsNotNone(cur_w1_adm)
+                adm_rev0 = json.loads(cur_w1_adm["admission_json"])
+                adm_rev0.pop("goal_capability", None)
+                adm_rev0.pop("module_capability", None)
+                adm_rev0["execution_provider"] = {
+                    "provider": {"id": "org.gx.protein", "version": "0.2.0", "sha256": "a" * 64},
+                }
+                with patch.object(
+                    workspace_steps, "run_bound_providers",
+                    return_value={"meter-telemetry-ingest@3": "org.gx.protein@0.1.0-v6.1"},
+                ):
+                    with store.transaction(conn):
+                        conn.execute(
+                            "UPDATE p0_execution_manifests SET admission_json=? WHERE job_id=?",
+                            (json.dumps(adm_rev0), cur_w1_adm["job_id"]),
+                        )
+                    try:
+                        self.assertEqual(
+                            workspace_steps._recorded_step_provider_readonly(
+                                conn, rid_w1, {"node_id": step1["node_id"], "capability": "meter-telemetry-ingest@3"},
+                            ),
+                            "org.gx.protein@0.2.0",
+                        )
+                    finally:
+                        with store.transaction(conn):
+                            conn.execute(
+                                "UPDATE p0_execution_manifests SET admission_json=? WHERE job_id=?",
+                                (cur_w1_adm["admission_json"], cur_w1_adm["job_id"]),
+                            )
                 s1_raw_ref = step1["resolutions"][0]["artifact_ref"]
                 s1_out_ref = next(iter(step1["outputs"].values()))["artifact_ref"]
                 step2 = workspace_steps.submit_step(

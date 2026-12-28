@@ -461,12 +461,12 @@ class TestPhase24Batch4ContractsAndDeBureaucracy(unittest.TestCase):
                 wp_close=False,
                 adopted_claims=[
                     {"claim_id": "c1", "status": "supported"},
-                    {"claim_id": "c2", "status": "open"},
+                    {"claim_id": "c2", "maturity": {"rule": "gx.claim-maturity/1", "stage": "idea"}},
                 ],
             )
             self.assertEqual(rec["evidence_support"]["claims_count"], 2)
             self.assertEqual(rec["scientific_verification_summary"], {"VERIFIED": 1})
-            self.assertEqual(rec["claim_maturity_summary"], {"supported": 1, "open": 1})
+            self.assertEqual(rec["claim_maturity_summary"], {"supported": 1, "idea": 1})
 
     def test_09_object_type_fallback_and_claim_refusal_source_facts(self):
         from unittest.mock import patch

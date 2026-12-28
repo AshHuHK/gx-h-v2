@@ -1747,7 +1747,11 @@ def _build_closeout_evidence_record(conn, run_id, task, decision, close_context,
     claim_status_counts: dict[str, int] = {}
     for cl in adopted_claims or ():
         if isinstance(cl, dict):
-            st = str(cl.get("status") or cl.get("maturity") or "unknown")
+            mat = cl.get("maturity")
+            if isinstance(mat, dict) and mat.get("stage"):
+                st = str(mat["stage"])
+            else:
+                st = str(cl.get("status") or cl.get("level") or (mat if isinstance(mat, str) else None) or "unknown")
             claim_status_counts[st] = claim_status_counts.get(st, 0) + 1
     has_qualitative_or_lit = bool(
         cited_refs

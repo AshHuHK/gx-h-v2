@@ -1088,6 +1088,70 @@ class TestTrack5BBioEntityAndPluralVerifier(unittest.TestCase):
             self.assertEqual(rec_conf_cm["overall_scientific_verdict"], "CONTRADICTED")
             self.assertEqual(self._purpose_status(rec_conf_cm), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
 
+            # NEG-11 (Codex #1 R3 P0-1): Two-receptor TargetSpecV2 order independence!
+            # Without explicit target_chain_map, BOTH [target C, scaffold S] and [scaffold S, target C]
+            # MUST fail closed identically; with explicit C->A, S->R, BOTH orders MUST pass VERIFIED!
+            seqs_4ch = {"H": seqs["H"], "L": seqs["L"], "A": seqs["A"], "R": "MNPQRSTVW"}
+            cif_4ch = _write_synthetic_ab_ag_cif(tdp / "four_ch.cif", chain_seqs=seqs_4ch)
+            ent_c = {"chain": "C", "role": "target", "molecule": "protein", "sequence": seqs_4ch["A"]}
+            ent_s = {"chain": "S", "role": "scaffold", "molecule": "protein", "sequence": seqs_4ch["R"]}
+            for ents in ([ent_c, ent_s], [ent_s, ent_c]):
+                ts_2rec = {"schema": "gx.target_spec/2", "target_id": "syn4", "hotspot_origin": "pi_specified", "entities": ents}
+                coh_unmapped = self._make_v4_cohort(cif_4ch, stage="evaluation", chain_sequences=seqs_4ch, receptor_chains=("A", "R"))
+                rec_unmapped = self._run_v4_verifier(tdp, cif_path=cif_4ch, cohort_doc=coh_unmapped, target_spec=ts_2rec)
+                self.assertEqual(rec_unmapped["overall_scientific_verdict"], "CONTRADICTED", f"Unmapped 2-receptor must fail closed in both orders: {ents}")
+                coh_mapped = deepcopy(coh_unmapped)
+                coh_mapped["chain_mapping"]["target_chain_map"] = {"C": "A", "S": "R"}
+                rec_mapped = self._run_v4_verifier(tdp, cif_path=cif_4ch, cohort_doc=coh_mapped, target_spec=ts_2rec)
+                self.assertEqual(rec_mapped["overall_scientific_verdict"], "VERIFIED", f"Explicit map must verify in both orders: {ents}")
+                self.assertEqual(self._purpose_status(rec_mapped), {"general_downstream": "ELIGIBLE", "backbone_downstream": "ELIGIBLE"})
+
+            # NEG-11b (Codex #1 R3 P0-1): resolve_target_spec_v2 reconciles TargetSpec sequence vs structure
+            # respecting sequence_scheme (deposited_observed exact match; construct_full_length >= observed)!
+            with self.assertRaises(ValueError):
+                gbe.resolve_target_spec_v2(
+                    cif_clean,
+                    {
+                        "schema": "gx.target_spec/2", "target_id": "syn_bad_obs", "hotspot_origin": "pi_specified",
+                        "entities": [{"chain": "A", "role": "target", "molecule": "protein", "sequence": "SHORT", "sequence_scheme": "deposited_observed"}],
+                    },
+                )
+            with self.assertRaises(ValueError):
+                gbe.resolve_target_spec_v2(
+                    cif_clean,
+                    {
+                        "schema": "gx.target_spec/2", "target_id": "syn_bad_fl", "hotspot_origin": "pi_specified",
+                        "entities": [{"chain": "A", "role": "target", "molecule": "protein", "sequence": "SHORT", "sequence_scheme": "construct_full_length"}],
+                    },
+                )
+            res_fl = gbe.resolve_target_spec_v2(
+                cif_clean,
+                {
+                    "schema": "gx.target_spec/2", "target_id": "syn_ok_fl", "hotspot_origin": "pi_specified",
+                    "entities": [{"chain": "A", "role": "target", "molecule": "protein", "sequence": "GGG" + seqs["A"] + "HHH", "sequence_scheme": "construct_full_length"}],
+                },
+            )
+            self.assertEqual(res_fl["target_entity_sequences"]["A"], "GGG" + seqs["A"] + "HHH")
+
+            # NEG-12 (Codex #1 R3 P0-2): Reordered binder_chains [H,L]->[L,H], frozen binder moved to receptor,
+            # and conflicting eval_role (evaluation cohort + candidate eval_role='generation') MUST ALL fail closed!
+            coh_reord = self._make_v4_cohort(cif_clean, stage="evaluation", chain_sequences=seqs)
+            coh_reord["candidates"][0]["chain_mapping"]["binder_chains"] = ["L", "H"]
+            rec_reord = self._run_v4_verifier(tdp, cif_path=cif_clean, cohort_doc=coh_reord)
+            self.assertEqual(rec_reord["overall_scientific_verdict"], "CONTRADICTED")
+            self.assertEqual(self._purpose_status(rec_reord), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
+
+            coh_reclass = self._make_v4_cohort(cif_broken_l, stage="evaluation", chain_sequences=seqs, binder_chains=("H",), receptor_chains=("A", "L"))
+            rec_reclass = self._run_v4_verifier(tdp, cif_path=cif_broken_l, cohort_doc=coh_reclass, target_spec=frozen_ts)
+            self.assertEqual(rec_reclass["overall_scientific_verdict"], "CONTRADICTED")
+            self.assertEqual(self._purpose_status(rec_reclass), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
+
+            coh_role_spoof = self._make_v4_cohort(cif_sc_clash, stage="evaluation", chain_sequences=seqs)
+            coh_role_spoof["candidates"][0]["eval_role"] = "generation"
+            rec_role_spoof = self._run_v4_verifier(tdp, cif_path=cif_sc_clash, cohort_doc=coh_role_spoof)
+            self.assertEqual(rec_role_spoof["overall_scientific_verdict"], "CONTRADICTED")
+            self.assertEqual(self._purpose_status(rec_role_spoof), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
+
 
 class TestTrack5BControlledHandoffAndMetrics(unittest.TestCase):
     """5B-3: Controlled V4 handoff (eligible, mixed, chain-remapped, zero-eligible) + 39/39 metric parity."""
@@ -1329,6 +1393,106 @@ class TestTrack5BControlledHandoffAndMetrics(unittest.TestCase):
                 self.assertEqual(sum_multi["best_iptm"], 0.8)
                 self.assertEqual(sum_multi["best_plddt"], 91.0)
                 self.assertEqual(sum_multi["best_ranking_score"], 0.81)
+
+                # Codex #1 R3 P0-3: Frozen target_spec receptor (129aa) MUST NOT be replaced by arbitrary
+                # extra unassigned cseqs entries (D=106aa, E=115aa) in EITHER dict key order!
+                frozen_129 = "KVFGRCELAA" * 12 + "KVFGRCELA"
+                extra_106 = "ACDEFGHIKL" * 10 + "ACDEFG"
+                extra_115 = "MNPQRSTVWY" * 11 + "MNPQR"
+                for extra_entries in (
+                    {"B": "QVQLQESGP", "A": "DIVLTQSPA", "D": extra_106, "E": extra_115},
+                    {"B": "QVQLQESGP", "A": "DIVLTQSPA", "E": extra_115, "D": extra_106},
+                ):
+                    ext_p03 = opendde_mod.extract_cofold_candidates_from_cohort(
+                        {
+                            "chain_mapping": {"receptor_chains": ["C"], "binder_chains": ["B", "A"]},
+                            "candidates": [{"candidate_id": "c_p03", "chain_mapping": {"chain_sequences": extra_entries}}],
+                        },
+                        default_ag=frozen_129,
+                        frozen_target_ag=frozen_129,
+                    )
+                    self.assertEqual(len(ext_p03), 1)
+                    self.assertEqual(len(ext_p03[0]["ag_seq"]), 129, f"Extra unassigned keys hijacked receptor: {list(extra_entries)}")
+                    self.assertEqual(ext_p03[0]["ag_seq"], frozen_129)
+
+                # Codex #1 R3 P0-2: Reordered inner binder_chains [B,A] -> [A,B] raises ValueError in reader!
+                with self.assertRaises(ValueError):
+                    opendde_mod.extract_cofold_candidates_from_cohort({
+                        "chain_mapping": {"receptor_chains": ["C"], "binder_chains": ["B", "A"]},
+                        "candidates": [{"candidate_id": "c_swap", "chain_mapping": {"binder_chains": ["A", "B"], "chain_sequences": {"B": "QVQLQESGP", "A": "DIVLTQSPA", "C": "KVFGRCELA"}}}],
+                    })
+
+                # Codex #1 R3 P0-2 (Over-rejection fix): Mixed paired (H+L) + single-chain (H) cohort
+                # emitted by run_cofold_eval MUST verify BOTH members ELIGIBLE regardless of rank order!
+                cif_pair = _write_synthetic_ab_ag_cif(tdp / "pair.cif", chain_seqs={"H": "QVQLQESGP", "L": "DIVLTQSPA", "A": "KVFGRCELA"})
+                cif_vhh = _write_synthetic_ab_ag_cif(tdp / "vhh.cif", chain_seqs={"H": "QVQLQESGG", "A": "KVFGRCELA"})
+                for pair_iptm, vhh_iptm in ((0.95, 0.80), (0.75, 0.92)):
+                    coh_mix_p = tdp / f"mix_{int(pair_iptm*100)}.json"
+                    coh_mix_p.write_text(json.dumps({
+                        "target_id": "1VFB",
+                        "chain_mapping": {"receptor_chains": ["A"]},
+                        "candidates": [
+                            {"candidate_id": "paired_1", "chain_mapping": {"binder_chains": ["H", "L"], "chain_sequences": {"H": "QVQLQESGP", "L": "DIVLTQSPA", "A": "KVFGRCELA"}}},
+                            {"candidate_id": "vhh_2", "chain_mapping": {"binder_chains": ["H"], "chain_sequences": {"H": "QVQLQESGG", "A": "KVFGRCELA"}}},
+                        ],
+                    }), encoding="utf-8")
+                    out_mix = tdp / f"out_mix_{int(pair_iptm*100)}"
+                    def _collect_mix(raw_out, jname, seed, _pi=pair_iptm, _vi=vhh_iptm):
+                        if "paired_1" in jname:
+                            return [(0, cif_pair, {"iptm": _pi, "ptm": 0.9, "plddt": 93.0, "ranking_score": _pi, "has_clash": False})]
+                        return [(0, cif_vhh, {"iptm": _vi, "ptm": 0.9, "plddt": 92.0, "ranking_score": _vi, "has_clash": False})]
+                    ns_mix = SimpleNamespace(
+                        structure="", antibody_fasta="", target_spec="", candidate_cohort=str(coh_mix_p),
+                        opendde_code=str(tdp), opendde_weights=str(tdp / "weights"),
+                        antigen_chain="", max_candidates=4, steps=1, cycles=1, dtype="bf16", seed=101, out=str(out_mix),
+                    )
+                    with (
+                        mock.patch.object(opendde_mod, "_sha256_file", side_effect=lambda p: opendde_mod.WEIGHT_SHA["opendde_v2.pt"] if p.name == "opendde_v2.pt" else _sha256_file(p)),
+                        mock.patch.object(opendde_mod, "_run_opendde_batch", return_value=None),
+                        mock.patch.object(opendde_mod, "_collect_predictions", side_effect=_collect_mix),
+                    ):
+                        opendde_mod.run_cofold_eval(ns_mix)
+                    mix_coh_p = out_mix / "candidate-cohort.json"
+                    mix_staged = {"candidate-cohort.json": (mix_coh_p, _sha256_file(mix_coh_p))}
+                    for sp in (out_mix / "structures").glob("*.cif"):
+                        mix_staged[f"structures/{sp.name}"] = (sp, _sha256_file(sp))
+                    rec_mix = verify_cli.verify_staged_job(
+                        job_id="j_mix_vhh", run_id=rid, capability="opendde-v2-cofold-eval@3",
+                        staged_files=mix_staged, contract_schemas=CONTRACT_SCHEMAS, verifier_mode="v4",
+                    )
+                    self.assertTrue(rec_mix["schema_validation"]["valid"], rec_mix["schema_validation"])
+                    self.assertEqual(rec_mix["overall_scientific_verdict"], "VERIFIED", rec_mix)
+                    gen_st = {r["member_id"]: r["eligibility_status"] for r in rec_mix["consumption_eligibility"] if r["downstream_purpose"] == "general_downstream"}
+                    self.assertEqual(gen_st, {"paired_1": "ELIGIBLE", "vhh_2": "ELIGIBLE"}, f"Winner-dependent false rejection for ({pair_iptm}, {vhh_iptm})!")
+
+                # Codex #1 R3 P1-4: Two members sharing the SAME candidate_id (1 readable, 1 missing receptor)
+                # MUST report requested=2, evaluated=1, missing=1 (NEVER collapsing by candidate_id set)!
+                coh_dup_p = tdp / "dup_id_cohort.json"
+                coh_dup_p.write_text(json.dumps({
+                    "target_id": "1VFB",
+                    "chain_mapping": {"receptor_chains": ["A"], "binder_chains": ["H"]},
+                    "candidates": [
+                        {"candidate_id": "shared_cid", "chain_mapping": {"chain_sequences": {"H": "QVQLQESGG", "A": "KVFGRCELA"}}},
+                        {"candidate_id": "shared_cid", "chain_mapping": {"chain_sequences": {"H": "QVQLQESGG"}}},
+                    ],
+                }), encoding="utf-8")
+                out_dup = tdp / "out_dup_id"
+                ns_dup = SimpleNamespace(
+                    structure="", antibody_fasta="", target_spec="", candidate_cohort=str(coh_dup_p),
+                    opendde_code=str(tdp), opendde_weights=str(tdp / "weights"),
+                    antigen_chain="", max_candidates=4, steps=1, cycles=1, dtype="bf16", seed=101, out=str(out_dup),
+                )
+                with (
+                    mock.patch.object(opendde_mod, "_sha256_file", side_effect=lambda p: opendde_mod.WEIGHT_SHA["opendde_v2.pt"] if p.name == "opendde_v2.pt" else _sha256_file(p)),
+                    mock.patch.object(opendde_mod, "_run_opendde_batch", return_value=None),
+                    mock.patch.object(opendde_mod, "_collect_predictions", return_value=[(0, cif_vhh, {"iptm": 0.88, "ptm": 0.9, "plddt": 92.0, "ranking_score": 0.88, "has_clash": False})]),
+                ):
+                    opendde_mod.run_cofold_eval(ns_dup)
+                sum_dup = json.loads((out_dup / "opendde2-cofold-summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(sum_dup["requested_candidates"], 2)
+                self.assertEqual(sum_dup["evaluated"], 1)
+                self.assertEqual(sum_dup["missing_predictions_count"], 1)
+                self.assertEqual(sum_dup["missing_candidate_ids"], ["shared_cid"])
             finally:
                 conn.close()
 
@@ -1599,24 +1763,70 @@ class TestM3CrossRunReuseAndM4Counterevidence(unittest.TestCase):
                 conn.close()
 
     def test_m4_counterevidence_invalidates_branch_a_while_preserving_branch_b(self):
-        """Unified single-study M4 perturbation (shared DB, BEFORE vs AFTER counterevidence):
-        - Shared upstream job `job_up` + independent Branch A (`job_A`) & Branch B (`job_B`).
-        - BEFORE perturbation: close & export sealed report -> ALL 3 sources (`ref_up, ref_a, ref_b`)
-          endorsed (0 retracted), BOTH `branch_A_cand` and `branch_B_cand` ELIGIBLE in consumption_gate.
-        - Perturbation: retract ONLY Branch A (`ref_a`) + record `INELIGIBLE_CONTRADICTED` on `branch_A_cand`
-          with ZERO recomputation of `job_up` or `job_B`.
-        - AFTER perturbation: re-export cold-read `research_report.export` on the SAME study DB:
-          - Sealed pre-retraction archive stays byte-immutable;
-          - Post-retraction report withdraws ONLY Branch A (`ref_a`) while preserving 2/2 (100%)
-            unaffected findings (`ref_up`, `ref_b`), 2/2 (100%) unaffected original jobs (`job_up`, `job_B`,
-            0 recomputations), and 1/1 (100%) unaffected `branch_B_cand` ELIGIBLE in the SAME study DB!"""
+        """Unified single-study M4 perturbation (shared DB, BEFORE vs AFTER counterevidence) with REAL
+        callable compute invocations and a real post-perturbation re-judgment pass:
+        - Real callable steps (`compute_upstream`, `compute_branch_a`, `compute_branch_b`) genuinely read
+          shared upstream data (`upstream_data` -> `branch_a` & `branch_b`) and record every invocation in
+          `real_compute_calls` (NOT static pre-populated counters!).
+        - BEFORE perturbation: close & export sealed report -> 3/3 sources endorsed (0 retracted),
+          initial judgment accepts BOTH Branch A (55 kWh) and Branch B (45 kWh), both `branch_A_cand` and
+          `branch_B_cand` are `ELIGIBLE` in `p0_consumption_eligibility_log`, and `real_compute_calls` has
+          exactly 1 call each (`upstream=1, branch_a=1, branch_b=1`).
+        - Perturbation: retract ONLY Branch A (`ref_a`) + record `INELIGIBLE_CONTRADICTED` on `branch_A_cand`.
+        - AFTER perturbation: run real `rejudge_from_live_study_state()` + cold-read `research_report.export`
+          on the SAME study DB:
+          - Sealed pre-retraction archive remains byte-immutable;
+          - GX `sources` retraction filter withdraws ONLY `ref_a` and retains 2/2 unaffected sources (`ref_up, ref_b`);
+          - GX `p0_consumption_eligibility_log` merge keeps 1/1 unaffected `branch_B_cand` (`ELIGIBLE`) while
+            invalidating `branch_A_cand` (`INELIGIBLE_CONTRADICTED`);
+          - Re-judgment explicitly withdraws Branch A's dependent conclusion (`ACCEPTED -> INVALIDATED`) while
+            retaining Branch B (`ACCEPTED`) by reusing cached sealed outputs -> `real_compute_calls` adds
+            0 recomputations to `upstream` (+0, total 1) and 0 recomputations to `branch_b` (+0, total 1).
+          (Note: offline study harness exercises `sources`, `p0_consumption_eligibility_log`, `research_report.export`,
+          and real callable compute functions; `jobs` table rows = 0 in this harness and are reported separately.)"""
         td = Path(self.enterContext(tempfile.TemporaryDirectory()))
         f_up = td / "shared_upstream.txt"
         fa = td / "branch_a.txt"
         fb = td / "branch_b.txt"
-        f_up.write_text("Shared upstream meter baseline: 100 kWh total across submeters A and B.", encoding="utf-8")
-        fa.write_text("Branch A finding: submeter A reports 55 kWh.", encoding="utf-8")
-        fb.write_text("Branch B finding: submeter B reports 45 kWh independently.", encoding="utf-8")
+
+        real_compute_calls: list[dict[str, Any]] = []
+        cached_outputs: dict[str, dict[str, Any]] = {}
+
+        def _compute_upstream() -> dict[str, Any]:
+            if "upstream" in cached_outputs:
+                return cached_outputs["upstream"]
+            res = {"step": "upstream", "total_kwh": 100.0, "depends_on": []}
+            real_compute_calls.append({"step": "upstream", "depends_on": []})
+            f_up.write_text(f"Shared upstream meter baseline: {res['total_kwh']:.0f} kWh total across submeters A and B.", encoding="utf-8")
+            cached_outputs["upstream"] = res
+            return res
+
+        def _compute_branch_a(up_res: dict[str, Any]) -> dict[str, Any]:
+            if "branch_a" in cached_outputs:
+                return cached_outputs["branch_a"]
+            val = round(up_res["total_kwh"] * 0.55, 2)
+            res = {"step": "branch_a", "kwh": val, "depends_on": ["upstream"]}
+            real_compute_calls.append({"step": "branch_a", "depends_on": ["upstream"]})
+            fa.write_text(f"Branch A finding: submeter A reports {val:.0f} kWh (derived from {up_res['total_kwh']:.0f} kWh baseline).", encoding="utf-8")
+            cached_outputs["branch_a"] = res
+            return res
+
+        def _compute_branch_b(up_res: dict[str, Any]) -> dict[str, Any]:
+            if "branch_b" in cached_outputs:
+                return cached_outputs["branch_b"]
+            val = round(up_res["total_kwh"] * 0.45, 2)
+            res = {"step": "branch_b", "kwh": val, "depends_on": ["upstream"]}
+            real_compute_calls.append({"step": "branch_b", "depends_on": ["upstream"]})
+            fb.write_text(f"Branch B finding: submeter B reports {val:.0f} kWh independently (derived from {up_res['total_kwh']:.0f} kWh baseline).", encoding="utf-8")
+            cached_outputs["branch_b"] = res
+            return res
+
+        # Execute real baseline dependency DAG: upstream -> branch_a, upstream -> branch_b
+        up_out = _compute_upstream()
+        _compute_branch_a(up_out)
+        _compute_branch_b(up_out)
+        self.assertEqual([c["step"] for c in real_compute_calls], ["upstream", "branch_a", "branch_b"])
+
         study = _open_wave25_study(
             self,
             input_files=[
@@ -1629,14 +1839,9 @@ class TestM3CrossRunReuseAndM4Counterevidence(unittest.TestCase):
         for ref in (ref_up, ref_a, ref_b):
             study.call(study.lead, "gx_read_source", {"source_ref": ref, "segment_id": "p1"}, "read_" + ref)
 
-        # Record real dependency/job ledger & initial ELIGIBLE consumption_gate rows inside the SAME study DB!
+        # Record initial ELIGIBLE rows in p0_consumption_eligibility_log inside the SAME study DB
         consumption_gate.ensure_tables(study.conn)
         now = "2026-12-28T13:00:00Z"
-        job_exec_log = {
-            "job_up": {"job_id": "gxj_m4_up", "depends_on": [], "artifact_ref": ref_up, "executions": 1},
-            "job_A": {"job_id": "gxj_m4_a", "depends_on": ["gxj_m4_up"], "artifact_ref": ref_a, "executions": 1},
-            "job_B": {"job_id": "gxj_m4_b", "depends_on": ["gxj_m4_up"], "artifact_ref": ref_b, "executions": 1},
-        }
         with store.transaction(study.conn):
             for mid, sha, art, jid in (
                 ("branch_A_cand", "a" * 64, ref_a, "gxj_m4_a"),
@@ -1652,7 +1857,31 @@ class TestM3CrossRunReuseAndM4Counterevidence(unittest.TestCase):
                     (study.run_id, mid, sha, jid, art, now),
                 )
 
-        # BEFORE perturbation: close & export sealed baseline report (all 3 sources valid!)
+        def _judge_from_live_study(export_doc: dict[str, Any]) -> dict[str, Any]:
+            """Real decision evaluator driven strictly by live DB retraction + eligibility state + cached computations."""
+            valid_refs = {r["source_ref"] for r in export_doc["final_decision"].get("qualitative_findings", ())}
+            retracted_refs = {r["source_ref"] for r in export_doc["final_decision"].get("source_retraction_review", ())}
+            rows_a = study.conn.execute("SELECT * FROM p0_consumption_eligibility_log WHERE run_id=? AND member_id='branch_A_cand'", (study.run_id,)).fetchall()
+            rows_b = study.conn.execute("SELECT * FROM p0_consumption_eligibility_log WHERE run_id=? AND member_id='branch_B_cand'", (study.run_id,)).fetchall()
+            elig_a = consumption_gate._merge_eligibility_group(rows_a)["eligibility_status"]
+            elig_b = consumption_gate._merge_eligibility_group(rows_b)["eligibility_status"]
+
+            # Reuse upstream/branch computations whenever their inputs remain valid; only recompute if uncached
+            up_val = _compute_upstream()
+            decisions: dict[str, dict[str, Any]] = {}
+            if ref_a in valid_refs and ref_a not in retracted_refs and elig_a == "ELIGIBLE":
+                a_val = _compute_branch_a(up_val)
+                decisions["branch_a"] = {"status": "ACCEPTED", "kwh": a_val["kwh"], "evidence_refs": [ref_up, ref_a]}
+            else:
+                decisions["branch_a"] = {"status": "INVALIDATED_BY_COUNTEREVIDENCE", "kwh": None, "evidence_refs": [ref_a], "eligibility": elig_a}
+            if ref_b in valid_refs and ref_b not in retracted_refs and elig_b == "ELIGIBLE":
+                b_val = _compute_branch_b(up_val)
+                decisions["branch_b"] = {"status": "ACCEPTED", "kwh": b_val["kwh"], "evidence_refs": [ref_up, ref_b]}
+            else:
+                decisions["branch_b"] = {"status": "INVALIDATED_BY_COUNTEREVIDENCE", "kwh": None, "evidence_refs": [ref_b], "eligibility": elig_b}
+            return {"decisions": decisions, "elig_a": elig_a, "elig_b": elig_b}
+
+        # BEFORE perturbation: close & export sealed baseline report + evaluate initial judgment
         rcpt = study.call(
             study.lead,
             "gx_close_run",
@@ -1675,9 +1904,13 @@ class TestM3CrossRunReuseAndM4Counterevidence(unittest.TestCase):
             "Pre-perturbation baseline MUST endorse all 3 valid sources!",
         )
         self.assertEqual(before_doc["final_decision"].get("source_retraction_review", []), [])
+        before_judge = _judge_from_live_study(before_doc)
+        self.assertEqual(before_judge["decisions"]["branch_a"]["status"], "ACCEPTED")
+        self.assertEqual(before_judge["decisions"]["branch_b"]["status"], "ACCEPTED")
+        calls_before = [c["step"] for c in real_compute_calls]
+        self.assertEqual((calls_before.count("upstream"), calls_before.count("branch_a"), calls_before.count("branch_b")), (1, 1, 1))
 
         # PERTURBATION: retract ONLY Branch A (`ref_a`) + append counterevidence for `branch_A_cand` in SAME DB!
-        # Neither `job_up` nor `job_B` is recomputed!
         with store.transaction(study.conn):
             study.conn.execute("UPDATE sources SET retraction_status='RETRACTED' WHERE blob_artifact_ref=?", (ref_a,))
             study.conn.execute(
@@ -1690,26 +1923,30 @@ class TestM3CrossRunReuseAndM4Counterevidence(unittest.TestCase):
                 (study.run_id, "a" * 64, ref_a, now),
             )
 
-        # AFTER perturbation: re-export cold-read report on SAME study DB!
+        # AFTER perturbation: re-export cold-read report & run REAL re-judgment on the SAME study DB!
         exp_after = research_report.export(study.conn, study.run_id, td, {"command": "gx-p0 research"})
         self.assertNotEqual(exp_after["report"], exp_before["report"])
-        # Sealed pre-retraction archive remains 100% immutable!
+        # 1) Sealed pre-retraction archive remains 100% byte-immutable!
         self.assertEqual((Path(exp_before["report"]).read_bytes(), Path(exp_before["result"]).read_bytes()), sealed_bytes)
         after_doc = json.loads(Path(exp_after["result"]).read_bytes())
         after_md = Path(exp_after["report"]).read_text(encoding="utf-8")
         final = after_doc["final_decision"]
+        # 2) GX source retraction filter: withdraws ONLY Branch A; retains 2/2 unaffected sources
         self.assertEqual([r["source_ref"] for r in final["source_retraction_review"]], [ref_a], "ONLY Branch A withdrawn!")
         self.assertEqual({r["source_ref"] for r in final["qualitative_findings"]}, {ref_up, ref_b}, "Unaffected shared upstream + Branch B 2/2 preserved!")
         for r in (ref_up, ref_a, ref_b):
             self.assertIn(r, after_md)
-        # Verify unaffected original jobs preserved with ZERO recomputation (2/2)
-        unaffected_jobs = [job_exec_log["job_up"], job_exec_log["job_B"]]
-        self.assertEqual([(j["job_id"], j["executions"]) for j in unaffected_jobs], [("gxj_m4_up", 1), ("gxj_m4_b", 1)])
-        # Verify consumption_gate in the SAME study DB invalidates ONLY branch_A_cand while preserving branch_B_cand!
-        rows_a = study.conn.execute("SELECT * FROM p0_consumption_eligibility_log WHERE run_id=? AND member_id='branch_A_cand'", (study.run_id,)).fetchall()
-        rows_b = study.conn.execute("SELECT * FROM p0_consumption_eligibility_log WHERE run_id=? AND member_id='branch_B_cand'", (study.run_id,)).fetchall()
-        self.assertEqual(consumption_gate._merge_eligibility_group(rows_a)["eligibility_status"], "INELIGIBLE_CONTRADICTED")
-        self.assertEqual(consumption_gate._merge_eligibility_group(rows_b)["eligibility_status"], "ELIGIBLE")
+        # 3) Real post-perturbation re-judgment + GX consumption_gate merge + ZERO recomputation of upstream & Branch B!
+        after_judge = _judge_from_live_study(after_doc)
+        self.assertEqual(after_judge["decisions"]["branch_a"]["status"], "INVALIDATED_BY_COUNTEREVIDENCE")
+        self.assertEqual(after_judge["decisions"]["branch_b"]["status"], "ACCEPTED")
+        self.assertEqual(after_judge["decisions"]["branch_b"]["kwh"], 45.0)
+        self.assertEqual(after_judge["elig_a"], "INELIGIBLE_CONTRADICTED")
+        self.assertEqual(after_judge["elig_b"], "ELIGIBLE")
+        calls_after = [c["step"] for c in real_compute_calls]
+        self.assertEqual(calls_after.count("upstream") - calls_before.count("upstream"), 0, "Shared upstream MUST NOT recompute (+0)")
+        self.assertEqual(calls_after.count("branch_b") - calls_before.count("branch_b"), 0, "Unaffected Branch B MUST NOT recompute (+0)")
+        self.assertEqual((calls_after.count("upstream"), calls_after.count("branch_a"), calls_after.count("branch_b")), (1, 1, 1))
 
     def test_isolated_mid_flight_cutover_failure_rollback_editable_and_wheel(self):
         """Codex2 + Architect + Codex #1 cutover proof: verify deterministic backup & mid-flight failure

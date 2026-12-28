@@ -220,6 +220,10 @@ def resolve_cohort_member_chain_mapping(
                 contradictions.append(
                     f"narrowed_{label}_binder_chains_override:outer={','.join(binder_chains)},inner={','.join(vals)}"
                 )
+            elif binder_chains and [c for c in vals if c in set(binder_chains)] != binder_chains:
+                contradictions.append(
+                    f"reordered_{label}_binder_chains_override:outer={','.join(binder_chains)},inner={','.join(vals)}"
+                )
             else:
                 binder_chains = vals
         elif cm.get("binder_chain") or doc.get("binder_chain"):
@@ -228,6 +232,10 @@ def resolve_cohort_member_chain_mapping(
                 if binder_chains and not set(binder_chains).issubset(set(vals)):
                     contradictions.append(
                         f"narrowed_{label}_binder_chain_override:outer={','.join(binder_chains)},inner={','.join(vals)}"
+                    )
+                elif binder_chains and [c for c in vals if c in set(binder_chains)] != binder_chains:
+                    contradictions.append(
+                        f"reordered_{label}_binder_chain_override:outer={','.join(binder_chains)},inner={','.join(vals)}"
                     )
                 else:
                     binder_chains = vals
@@ -240,6 +248,10 @@ def resolve_cohort_member_chain_mapping(
             elif receptor_chains and not set(receptor_chains).issubset(set(vals)):
                 contradictions.append(
                     f"narrowed_{label}_receptor_chains_override:outer={','.join(receptor_chains)},inner={','.join(vals)}"
+                )
+            elif receptor_chains and [c for c in vals if c in set(receptor_chains)] != receptor_chains:
+                contradictions.append(
+                    f"reordered_{label}_receptor_chains_override:outer={','.join(receptor_chains)},inner={','.join(vals)}"
                 )
             else:
                 receptor_chains = vals

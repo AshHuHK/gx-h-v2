@@ -71,6 +71,7 @@ def extract_cofold_candidates_from_cohort(
     cohort_doc: Mapping[str, Any],
     *,
     default_ag: str = "",
+    frozen_target_ag: str = "",
     max_candidates: int = 4,
 ) -> list[dict[str, Any]]:
     """Extract co-fold evaluation candidates from a strict `gx.candidate_cohort/4` document.
@@ -156,6 +157,14 @@ def extract_cofold_candidates_from_cohort(
                     source_chain_map["A"] = rcid
                     break
 
+        # Reconcile against frozen target_spec antigen when both are present, and NEVER substitute
+        # arbitrary undeclared extra cseqs entries ahead of the verified frozen target receptor!
+        if ag_s and frozen_target_ag and ag_s != frozen_target_ag.replace("X", ""):
+            raise ValueError(
+                f"Candidate {c.get('candidate_id')!r} declared receptor sequence (len={len(ag_s)}) "
+                f"disagrees with frozen target_spec receptor (len={len(frozen_target_ag.replace('X', ''))})"
+            )
+
         # Legacy flat-field fallback (for older cohorts or single-chain cohorts)
         if not h_s:
             h_s = str(c.get("heavy_sequence") or "").replace("X", "").strip().upper()
@@ -164,12 +173,21 @@ def extract_cofold_candidates_from_cohort(
         if not l_s:
             l_s = str(c.get("light_sequence") or "").replace("X", "").strip().upper()
         if not ag_s:
-            if cseqs:
+            ab_seqs = {s for s in (h_s, l_s) if s}
+            resolved_default = (frozen_target_ag or default_ag).replace("X", "").strip().upper()
+            if resolved_default and resolved_default not in ab_seqs:
+                ag_s = resolved_default
+            elif not rec_ids and cseqs:
+                # Legacy fallback ONLY when no receptor_chains are declared and no frozen/default antigen exists;
+                # require a single unambiguous non-binder chain so selection never depends on dict key order!
                 binder_set = set(binder_ids) | {"H", "L"}
-                ab_seqs = {s for s in (h_s, l_s) if s}
-                ag_s = next((v.replace("X", "") for k, v in cseqs.items() if k not in binder_set and v and v.replace("X", "") not in ab_seqs), "")
-            if not ag_s and default_ag and default_ag.replace("X", "") not in {s for s in (h_s, l_s) if s}:
-                ag_s = default_ag
+                unassigned = [
+                    v.replace("X", "")
+                    for k, v in cseqs.items()
+                    if k not in binder_set and v and v.replace("X", "") not in ab_seqs
+                ]
+                if len(unassigned) == 1:
+                    ag_s = unassigned[0]
 
         if not (h_s and ag_s):
             continue
@@ -187,6 +205,7 @@ def extract_cofold_candidates_from_cohort(
             or upstream_cap.startswith("opendde-v2-")
         )
         items.append({
+            "source_index": idx,
             "candidate_id": str(c.get("candidate_id") or f"cand_{idx+1}"),
             "ag_seq": ag_s,
             "h_seq": h_s,
@@ -262,6 +281,13 @@ def build_opendde_cohort_v4(
             }],
         })
 
+    unique_binder_sets = {tuple(rec["binder_chains"]) for rec in records if rec.get("binder_chains")}
+    cohort_cm: dict[str, Any] = {"receptor_chains": ["A"]}
+    if len(unique_binder_sets) == 1:
+        cohort_cm["binder_chains"] = list(next(iter(unique_binder_sets)))
+    elif not unique_binder_sets and binder_chains:
+        cohort_cm["binder_chains"] = list(binder_chains)
+
     cohort = gbe.build_cohort_v4(
         job_id=cohort_id,
         capability=capability,
@@ -275,7 +301,7 @@ def build_opendde_cohort_v4(
         randomness={"mode": "seeded", "seed": int(seed)},
         parent_lineage_chain=parent_lineage_chain or (),
         require_complete=True,
-        chain_mapping={"receptor_chains": ["A"], "binder_chains": list(binder_chains)},
+        chain_mapping=cohort_cm,
         denominators=denominators,
         limitations=limitations,
     )
@@ -597,7 +623,10 @@ def run_cofold_eval(args: argparse.Namespace) -> None:
             if isinstance(ent, dict) and str(ent.get("role") or "").lower() in ("target", "receptor", "antigen") and ent.get("sequence"):
                 spec_ag_seq = str(ent["sequence"]).strip().upper()
                 break
-    default_ag = spec_ag_seq or fasta_seqs.get("A", "")
+    frozen_target_ag = spec_ag_seq
+    if not frozen_target_ag and ent_targets:
+        frozen_target_ag = struct_seqs.get(ent_targets[0], "")
+    default_ag = frozen_target_ag or fasta_seqs.get("A", "")
     if not default_ag:
         ag_ch = args.antigen_chain.strip() or (ent_targets[0] if ent_targets else "")
         if not ag_ch:
@@ -614,12 +643,12 @@ def run_cofold_eval(args: argparse.Namespace) -> None:
         raw_cands = cohort_doc["candidates"][: args.max_candidates]
         requested_candidates = len(raw_cands)
         eval_items = extract_cofold_candidates_from_cohort(
-            cohort_doc, default_ag=default_ag, max_candidates=args.max_candidates
+            cohort_doc, default_ag=default_ag, frozen_target_ag=frozen_target_ag, max_candidates=args.max_candidates
         )
-        extracted_ids = {it["candidate_id"] for it in eval_items}
+        extracted_indices = {it["source_index"] for it in eval_items}
         for idx, rc in enumerate(raw_cands):
-            cid = str(rc.get("candidate_id") if isinstance(rc, Mapping) else f"cand_{idx+1}")
-            if cid not in extracted_ids:
+            if idx not in extracted_indices:
+                cid = str(rc.get("candidate_id") if isinstance(rc, Mapping) else f"cand_{idx+1}")
                 skipped_unreadable_ids.append(cid)
     elif fasta_seqs.get("H") and default_ag:
         requested_candidates = 1

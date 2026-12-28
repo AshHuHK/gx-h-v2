@@ -130,6 +130,7 @@ def resolve_target_spec_v2(
 
     target_chains: list[str] = []
     binder_chains: list[str] = []
+    target_entity_sequences: dict[str, str] = {}
     for ent in spec.get("entities") or ():
         if not isinstance(ent, Mapping):
             continue
@@ -141,6 +142,30 @@ def resolve_target_spec_v2(
             target_chains.append(ch_id)
         elif role in ("binder", "antibody", "heavy", "light", "design") and ch_id not in binder_chains:
             binder_chains.append(ch_id)
+        raw_mol = str(ent.get("molecule") or ent.get("type") or "").strip().lower()
+        decl_seq = str(ent.get("sequence") or "").strip().upper()
+        if decl_seq and raw_mol != "ligand":
+            obs_seq = chain_seqs.get(ch_id)
+            if obs_seq:
+                seq_scheme = str(ent.get("sequence_scheme") or "deposited_observed").strip().lower()
+                if seq_scheme == "deposited_observed":
+                    if decl_seq != obs_seq:
+                        raise ValueError(
+                            f"TargetSpec entity chain {ch_id!r} sequence (len={len(decl_seq)}, "
+                            f"scheme={seq_scheme}) disagrees with structural chain {ch_id!r} (len={len(obs_seq)})"
+                        )
+                elif seq_scheme in ("construct_full_length", "mature"):
+                    if len(decl_seq) < len(obs_seq):
+                        raise ValueError(
+                            f"TargetSpec entity chain {ch_id!r} {seq_scheme} sequence (len={len(decl_seq)}) "
+                            f"cannot be shorter than observed structural chain {ch_id!r} (len={len(obs_seq)})"
+                        )
+            elif role in ("target", "receptor", "antigen"):
+                raise ValueError(
+                    f"TargetSpec target entity chain {ch_id!r} is missing from structure {src_struct.name}"
+                )
+            if role in ("target", "receptor", "antigen"):
+                target_entity_sequences[ch_id] = decl_seq
 
     primary_target = target_chains[0] if target_chains else None
     epitope_by_chain: dict[str, list[int]] = {}
@@ -242,6 +267,7 @@ def resolve_target_spec_v2(
         "target_id": target_id,
         "target_chains": target_chains,
         "binder_chains": binder_chains,
+        "target_entity_sequences": target_entity_sequences,
         "chain_sequences": chain_seqs,
         "epitope_1based_indices": epitope_list,
         "epitope_by_chain": epitope_by_chain,

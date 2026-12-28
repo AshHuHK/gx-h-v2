@@ -236,16 +236,16 @@ def _expected_from_target_spec(
     rec_list = [str(c).strip() for c in receptor_chains if str(c).strip()]
     tmap = {str(k).strip(): str(v).strip() for k, v in (target_chain_map or {}).items() if str(k).strip() and str(v).strip()}
     out: list[ExpectedEntityDecl] = []
-    for idx, ent in enumerate(non_binder_entities):
+    for ent in non_binder_entities:
         raw_role = str(ent.get("role") or "").strip().lower()
         is_target_role = raw_role in ("target", "receptor", "antigen")
         raw_type = str(ent.get("molecule") or ent.get("type") or ent.get("entity_kind") or ent.get("polymer_type") or "").strip().lower()
         raw_cid = str(ent.get("chain") or ent.get("chain_id") or ent.get("id") or "").strip()
         mapped_cid = tmap.get(raw_cid, raw_cid)
         if rec_list and mapped_cid not in rec_list:
-            if len(non_binder_entities) == len(rec_list):
-                mapped_cid = rec_list[idx]
-            elif len(rec_list) == 1 and (len(non_binder_entities) == 1 or (is_target_role and len(target_role_entities) == 1)):
+            # Never pair multiple receptors by array position; only infer mapping when a single receptor
+            # corresponds unambiguously to a unique entity or unique target-role entity.
+            if len(rec_list) == 1 and (len(non_binder_entities) == 1 or (is_target_role and len(target_role_entities) == 1)):
                 mapped_cid = rec_list[0]
         chain_ids = (mapped_cid,) if mapped_cid else ()
         if raw_type in ("ligand", "ion", "small_molecule", "cofactor", "ccd"):
@@ -398,6 +398,29 @@ def _adapt_candidate_cohort(
                     if ts_expected and not rec_chains:
                         missing_seq_decls.append("receptor:missing_receptor_chains")
 
+                    # Reconcile frozen TargetSpec binder entities against producer receptor_chains when
+                    # unambiguous (i.e. not remapped to a target entity in ts_by_chain): moving a frozen
+                    # binder chain into receptor_chains MUST NOT bypass binder geometry verification!
+                    if isinstance(target_spec, Mapping):
+                        frozen_binder_cids: set[str] = set()
+                        frozen_binder_seqs: set[str] = set()
+                        for ent in (target_spec.get("entities") or ()):
+                            if isinstance(ent, Mapping) and str(ent.get("role") or "").strip().lower() == "binder":
+                                fbc = str(ent.get("chain") or ent.get("chain_id") or ent.get("id") or "").strip()
+                                if fbc:
+                                    frozen_binder_cids.add(fbc)
+                                fbs = str(ent.get("sequence") or "").strip().upper()
+                                if fbs:
+                                    frozen_binder_seqs.add(fbs)
+                        for rcid in rec_chains:
+                            if rcid in binder_chains:
+                                continue
+                            if rcid in ts_by_chain:
+                                continue
+                            rseq = decl_chain_seqs.get(rcid) or ""
+                            if rcid in frozen_binder_cids or (rseq and rseq in frozen_binder_seqs):
+                                decl_contradictions.append(f"target_spec_binder_reclassified_as_receptor:{rcid}")
+
                     # Binder chains: affirmative producer-declared sequences ONLY (NEVER backfilled from target_spec!).
                     for bcid in binder_chains:
                         bseq = decl_chain_seqs.get(bcid) or (cand_seq if len(binder_chains) == 1 else "")
@@ -494,7 +517,38 @@ def _adapt_candidate_cohort(
                     if isinstance(verdict_meta, Mapping)
                     else None
                 )
-                eff_eval_role = str(cand.get("eval_role") or cohort.get("eval_role") or stage or "").strip().lower()
+                def _norm_role_family(raw_val: Any) -> str:
+                    s = str(raw_val or "").strip().lower()
+                    if not s:
+                        return ""
+                    if s in ("generation", "generator"):
+                        return "generation"
+                    if s in ("evaluation", "evaluator", "candidate_eval", "refolding", "stage1", "stage2", "stage1_filter", "stage2_cofold"):
+                        return "evaluation"
+                    return s
+
+                raw_role_signals: list[Any] = [
+                    cohort.get("stage") if isinstance(cohort, Mapping) else "",
+                    cohort.get("eval_role") if isinstance(cohort, Mapping) else "",
+                    ((cohort.get("produced_by") or {}).get("model_identity") or {}).get("stage_role") if isinstance(cohort, Mapping) else "",
+                    cand.get("eval_role"),
+                    (cand.get("evaluation_lineage") or {}).get("stage") if isinstance(cand.get("evaluation_lineage"), Mapping) else "",
+                ]
+                cand_lin = cand.get("lineage_chain") if isinstance(cand.get("lineage_chain"), list) else (
+                    (cand.get("evaluation_lineage") or {}).get("lineage_chain")
+                    if isinstance(cand.get("evaluation_lineage"), Mapping) and isinstance((cand.get("evaluation_lineage") or {}).get("lineage_chain"), list)
+                    else []
+                )
+                if cand_lin and isinstance(cand_lin[-1], Mapping):
+                    raw_role_signals.append(cand_lin[-1].get("stage_role"))
+                role_families = {rf for rf in (_norm_role_family(v) for v in raw_role_signals) if rf}
+                if plural_mode and len(role_families) > 1:
+                    decl_contradictions.append(f"conflicting_eval_role:{','.join(sorted(role_families))}")
+                    eff_eval_role = "candidate_eval"
+                elif role_families == {"generation"}:
+                    eff_eval_role = "generation"
+                else:
+                    eff_eval_role = str(cand.get("eval_role") or cohort.get("eval_role") or stage or "").strip().lower()
                 grouped_meta[group_key] = {
                     "member_id": mid or eval_id,
                     "evaluation_id": eval_id,

@@ -856,12 +856,12 @@ def seal(path: str, *, kind: str = "workspace_output", object_type: str | None =
     return _rpc("seal", {"path": str(path), "kind": kind, "object_type": object_type, "inputs": list(inputs)})
 
 
-def submit(capability: str, inputs: Mapping[str, Any] | Sequence[Any] | None = None, *, params: Mapping[str, Any] | None = None, op_id: str | None = None, question: str | None = None) -> dict[str, Any]:
-    return _rpc("submit_step", {"capability": capability, "inputs": inputs, "parameters": dict(params or {}), "op_id": op_id, "question": question, "wait": False})
+def submit(capability: str, inputs: Mapping[str, Any] | Sequence[Any] | None = None, *, provider: str | None = None, params: Mapping[str, Any] | None = None, op_id: str | None = None, question: str | None = None) -> dict[str, Any]:
+    return _rpc("submit_step", {"capability": capability, **({"provider": provider} if provider else {}), "inputs": inputs, "parameters": dict(params or {}), "op_id": op_id, "question": question, "wait": False})
 
 
-def run(capability: str, inputs: Mapping[str, Any] | Sequence[Any] | None = None, *, params: Mapping[str, Any] | None = None, op_id: str | None = None, question: str | None = None, wait: bool = True, timeout_s: float = 3600.0) -> dict[str, Any]:
-    return _rpc("submit_step", {"capability": capability, "inputs": inputs, "parameters": dict(params or {}), "op_id": op_id, "question": question, "wait": bool(wait), "timeout_s": timeout_s})
+def run(capability: str, inputs: Mapping[str, Any] | Sequence[Any] | None = None, *, provider: str | None = None, params: Mapping[str, Any] | None = None, op_id: str | None = None, question: str | None = None, wait: bool = True, timeout_s: float = 3600.0) -> dict[str, Any]:
+    return _rpc("submit_step", {"capability": capability, **({"provider": provider} if provider else {}), "inputs": inputs, "parameters": dict(params or {}), "op_id": op_id, "question": question, "wait": bool(wait), "timeout_s": timeout_s})
 
 
 def status(*, op_id: str | None = None, node_id: str | None = None) -> dict[str, Any]:
@@ -908,6 +908,7 @@ def main():
     s.add_argument("--object-type", default=None)
     r = sub.add_parser("run")
     r.add_argument("capability")
+    r.add_argument("--provider", default=None)
     r.add_argument("--input", action="append", default=[])
     r.add_argument("--param", action="append", default=[])
     r.add_argument("--op-id", default=None)
@@ -929,7 +930,7 @@ def main():
         for item in a.input:
             k, v = item.split("=", 1)
             inp[k] = v
-        res = gx.run(a.capability, inputs=inp, params=_parse_kv(a.param), op_id=a.op_id, wait=not a.async_mode)
+        res = gx.run(a.capability, inputs=inp, provider=a.provider, params=_parse_kv(a.param), op_id=a.op_id, wait=not a.async_mode)
     elif a.cmd == "status":
         res = gx.status(op_id=a.op_id, node_id=a.node_id)
     print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -1650,6 +1651,7 @@ class WorkstationSession:
                 rpc_conn,
                 self.run_id,
                 capability=params["capability"],
+                provider=params.get("provider"),
                 inputs=params.get("inputs"),
                 parameters=params.get("parameters"),
                 op_id=params.get("op_id"),
@@ -1974,6 +1976,7 @@ def run_step_tool_spec() -> dict[str, Any]:
             "required": ["capability"],
             "properties": {
                 "capability": {"type": "string", "minLength": 1},
+                "provider": {"type": "string", "minLength": 1},
                 "inputs": {"type": "object"},
                 "parameters": {"type": "object"},
                 "op_id": {"type": "string", "minLength": 1},

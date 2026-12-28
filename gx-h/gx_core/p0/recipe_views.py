@@ -446,6 +446,10 @@ def project_workspace_steps_plan(
     instantiated_ops_by_slot: Mapping[str, Mapping[str, Any]] | None = None,
     bound_steps: Mapping[str, Any] | None = None,
     unavailable_capabilities: Iterable[str] = (),
+    disabled_capabilities: Iterable[str] = (),
+    is_banned: Any = None,
+    bound_providers: Mapping[str, str] | None = None,
+    multi_provider_caps: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Build a strictly read-only, editable `gx_run_step`-compatible step plan from a recipe definition or slice.
 
@@ -453,10 +457,11 @@ def project_workspace_steps_plan(
     - Public catalog previews MUST leave `include_saved_parameters=False`, deriving parameter templates
       strictly from aligned declared parameter contracts (`extract_parameter_template`) so private saved
       parameters are never disclosed.
-    - Respects matched catalog deployment/provider facts (`pinned_deployment_missing`, `needs_exact_provider`,
-      `reference_only`, `unavailable`) and instantiated op semantics (`independent_repeat`, `recipe_decision`,
+    - Respects Run-level explicit disables/bans, matched catalog deployment/provider facts
+      (`pinned_deployment_missing`, `needs_exact_provider`, `provider_mismatch`, `reference_only`,
+      `unavailable`), and instantiated op semantics (`independent_repeat`, `recipe_decision`,
       `evidence_gate`, `bound_steps`) so non-representable steps report `can_run_via_gx_run_step=False`
-      with explicit `non_run_step_reasons`.
+      with explicit `non_run_step_reasons` while remaining editable.
     """
     by_slot = {
         str(s["slot"]): s
@@ -483,16 +488,25 @@ def project_workspace_steps_plan(
     cal_step = (gov.get("calibration") or {}).get("step")
     ev_step = (gov.get("evaluation") or {}).get("step")
     has_macro = isinstance(gov.get("macro"), Mapping)
+    base_rows_list = list(base_rows)
     matched_cards: dict[tuple[str, str], Mapping[str, Any]] = {}
     contracts_list = _align_method_contracts(
         {"steps": [by_slot[s] for s in selected_slots], "provider_pins": definition.get("provider_pins") or {}},
-        base_rows,
+        base_rows_list,
         matched_cards=matched_cards,
     )
     mc_map = {(c["capability"], c["method_digest"]): c for c in contracts_list}
+    provs_by_cap: dict[str, set[str]] = {}
+    for brow in base_rows_list:
+        if isinstance(brow, Mapping) and brow.get("kind") == "method" and brow.get("reference") and brow.get("provider"):
+            provs_by_cap.setdefault(str(brow["reference"]), set()).add(str(brow["provider"]))
+    pins_doc = definition.get("provider_pins") if isinstance(definition.get("provider_pins"), Mapping) else {}
     bindings = dict(input_bindings or {})
     reusable_map = same_run_outputs or {}
     unavail_caps = set(unavailable_capabilities or ())
+    disabled_caps = {str(c) for c in (disabled_capabilities or ()) if isinstance(c, str) and c}
+    bound_prov_map = {str(k): str(v) for k, v in (bound_providers or {}).items() if isinstance(k, str) and isinstance(v, str) and v}
+    extra_multi_caps = {str(c) for c in (multi_provider_caps or ()) if isinstance(c, str) and c}
     bound_map = dict(bound_steps) if isinstance(bound_steps, Mapping) and bound_steps else {}
 
     plan_steps: list[dict[str, Any]] = []
@@ -506,7 +520,21 @@ def project_workspace_steps_plan(
         roles = list(st["input_role_order"]) if isinstance(st.get("input_role_order"), list) else None
         origins = list(st["input_edge_origins"]) if isinstance(st.get("input_edge_origins"), list) else None
 
+        pin_entry = pins_doc.get(cap) if isinstance(pins_doc, Mapping) else None
+        pin_plug = pin_entry.get("plugin") if isinstance(pin_entry, Mapping) and isinstance(pin_entry.get("plugin"), Mapping) else None
+        pin_prov = (
+            f"{pin_plug['id']}@{pin_plug['version']}"
+            if pin_plug and pin_plug.get("id") and pin_plug.get("version")
+            else (str(mc.get("provider")) if isinstance(mc.get("provider"), str) and mc.get("provider") else None)
+        )
+        bound_prov = bound_prov_map.get(cap)
+        provider_mismatch_info: dict[str, str] | None = None
+
         non_run_reasons: list[str] = []
+        if callable(is_banned) and is_banned(cap):
+            non_run_reasons.append("capability_banned")
+        if cap in disabled_caps or cap.split("@", 1)[0] in disabled_caps:
+            non_run_reasons.append("explicitly_disabled")
         if isinstance(st.get("evidence_gate"), Mapping) or (isinstance(inst_op, Mapping) and inst_op.get("evidence_gate")):
             non_run_reasons.append("evidence_gate")
         if slot == cal_step:
@@ -525,16 +553,23 @@ def project_workspace_steps_plan(
             non_run_reasons.append("recipe_decision")
         if cap in unavail_caps:
             non_run_reasons.append("deployment_unavailable")
-        if base_rows:
+        if pin_prov and bound_prov and pin_prov != bound_prov:
+            non_run_reasons.append("provider_mismatch")
+            provider_mismatch_info = {"pinned": pin_prov, "bound": bound_prov}
+        multi_prov = (len(provs_by_cap.get(cap) or ()) > 1) or (cap in extra_multi_caps)
+        if base_rows_list:
             if mc.get("status") not in ("declared", "no_declared_parameters"):
                 non_run_reasons.append(f"contract:{mc.get('status')}")
             elif isinstance(card, Mapping):
                 c_status = card.get("status")
                 i_status = card.get("installation_status")
-                if c_status in ("pinned_deployment_missing", "needs_exact_provider", "reference_only", "unavailable"):
+                if c_status in ("pinned_deployment_missing", "reference_only", "unavailable"):
                     non_run_reasons.append(str(c_status))
                 elif i_status == "unavailable":
                     non_run_reasons.append("deployment_unavailable")
+                elif c_status == "needs_exact_provider":
+                    if not (workspace_open_catalog and i_status == "installed" and (pin_prov or bound_prov)):
+                        non_run_reasons.append("needs_exact_provider")
                 elif c_status == "catalog_only" and not (workspace_open_catalog and i_status == "installed"):
                     non_run_reasons.append("catalog_only")
 
@@ -581,6 +616,14 @@ def project_workspace_steps_plan(
             params = dict(ptpl["defaults"])
             missing_req_params = list(ptpl["required_parameters"])
 
+        step_args: dict[str, Any] = {
+            "capability": cap,
+            **({"provider": pin_prov} if pin_prov and (multi_prov or (isinstance(card, Mapping) and card.get("status") == "needs_exact_provider")) else {}),
+            "inputs": ws_inputs if not (positional_only and not ws_inputs) else input_list_fallback,
+            "parameters": params,
+            "question": f"<scientific question for {slot}>",
+            "wait": True,
+        }
         step_entry: dict[str, Any] = {
             "slot": slot,
             "capability": cap,
@@ -588,17 +631,12 @@ def project_workspace_steps_plan(
             "outputs": [dict(o) for o in (st.get("outputs") or ()) if isinstance(o, Mapping)],
             "can_run_via_gx_run_step": can_run_ws,
             **({"non_run_step_reasons": non_run_reasons} if non_run_reasons else {}),
+            **({"provider_mismatch": provider_mismatch_info} if provider_mismatch_info else {}),
             **({"recommended_path": "ops"} if (not can_run_ws and instantiated_ops_by_slot is not None) else {}),
             **({"missing_required_parameters": missing_req_params} if missing_req_params else {}),
             "gx_run_step": {
                 "tool": "gx_run_step",
-                "arguments": {
-                    "capability": cap,
-                    "inputs": ws_inputs if not (positional_only and not ws_inputs) else input_list_fallback,
-                    "parameters": params,
-                    "question": f"<scientific question for {slot}>",
-                    "wait": True,
-                },
+                "arguments": step_args,
             },
         }
         if cap in reusable_map and reusable_map[cap]:

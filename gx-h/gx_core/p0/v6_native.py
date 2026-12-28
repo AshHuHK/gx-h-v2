@@ -2807,6 +2807,7 @@ def execute_workspace_tool(
             roots.conn,
             roots.run_id,
             capability=effective_args.get("capability", ""),
+            provider=effective_args.get("provider"),
             inputs=effective_args.get("inputs"),
             parameters=effective_args.get("parameters"),
             op_id=det_op_id,

@@ -5551,6 +5551,44 @@ PYEOF
                 )
                 self.assertTrue(bool(det_rec_after["workflow_steps_plan"]["steps"][0].get("same_run_existing_outputs")))
 
+                # Codex2 R2 P1 + Codex#1 R2 P1-3: disabling step 1 (meter-telemetry-ingest@3) via capability_views.change
+                # marks ONLY ingest non-runnable (`explicitly_disabled`) in detail & slice(['ingest']), while slice(['balance'])
+                # stays editable & runnable (`all_steps_runnable_via_gx_run_step=True`), with 0 DB writes during preview!
+                cur_w2 = capability_views.current(conn, rid_w2)
+                capability_views.change(
+                    conn, rid_w2, disable="meter-telemetry-ingest@3",
+                    expected_revision=cur_w2["revision"], request_id="b3r3-disable-ingest", actor="lead",
+                )
+                chg_before = conn.total_changes
+                det_dis = catalog_index.query(
+                    conn, rid_w2, brief_w2,
+                    {"kind": "recipe", "reference": saved_wf["reference"]}, inp_w2,
+                    can_instantiate_recipe=True,
+                    available_tools=frozenset({"gx_run_step", "gx_query_catalog", "gx_instantiate_recipe", "gx_decide_revision"}),
+                )
+                sl_ing = catalog_index.query(
+                    conn, rid_w2, brief_w2,
+                    {"kind": "recipe", "reference": saved_wf["reference"], "slice_steps": ["ingest"]}, inp_w2,
+                    can_instantiate_recipe=True,
+                    available_tools=frozenset({"gx_run_step", "gx_query_catalog", "gx_instantiate_recipe", "gx_decide_revision"}),
+                )
+                sl_bal = catalog_index.query(
+                    conn, rid_w2, brief_w2,
+                    {"kind": "recipe", "reference": saved_wf["reference"], "slice_steps": ["balance"]}, inp_w2,
+                    can_instantiate_recipe=True,
+                    available_tools=frozenset({"gx_run_step", "gx_query_catalog", "gx_instantiate_recipe", "gx_decide_revision"}),
+                )
+                self.assertEqual(conn.total_changes, chg_before)
+                self.assertFalse(det_dis["workflow_steps_plan"]["all_steps_runnable_via_gx_run_step"])
+                det_by_slot = {s["slot"]: s for s in det_dis["workflow_steps_plan"]["steps"]}
+                self.assertFalse(det_by_slot["ingest"]["can_run_via_gx_run_step"])
+                self.assertIn("explicitly_disabled", det_by_slot["ingest"]["non_run_step_reasons"])
+                self.assertTrue(det_by_slot["balance"]["can_run_via_gx_run_step"])
+                self.assertFalse(sl_ing["workflow_steps_plan"]["all_steps_runnable_via_gx_run_step"])
+                self.assertIn("explicitly_disabled", sl_ing["workflow_steps_plan"]["steps"][0]["non_run_step_reasons"])
+                self.assertTrue(sl_bal["workflow_steps_plan"]["all_steps_runnable_via_gx_run_step"])
+                self.assertTrue(sl_bal["workflow_steps_plan"]["steps"][0]["can_run_via_gx_run_step"])
+
                 # Test recipe_views.group_auto_candidate_recipe_rows directly on 3 identical-interface parameter variants:
                 base_def = {
                     "schema": "gx.research-recipe/4",
@@ -5856,6 +5894,114 @@ PYEOF
                 self.assertEqual(plan_bound["steps"], [])
                 self.assertFalse(plan_bound["all_steps_runnable_via_gx_run_step"])
                 self.assertEqual(plan_bound["already_bound_steps"], {"ingest": "gxn_already_done"})
+
+                # 9) Codex#1 R2 P1-2: Real installed multi-provider methods superseded via goal.select_providers_from_index
+                #    (`tl1a-coordinate-quality@1`, `tl1a-geometry@1`, `tl1a-review@1`) MUST resolve uniquely to org.gx.protein@0.2.0!
+                for tl1a_cap in ("tl1a-coordinate-quality@1", "tl1a-geometry@1", "tl1a-review@1"):
+                    cap_tl = {}
+                    def _fake_tl_change(_conn, _rid, **kw):
+                        cap_tl.update(kw)
+                        return {"revision": 1}
+                    with patch.object(capability_views, "current", return_value={"active": {}, "revision": 0}), \
+                         patch.object(capability_views, "change", side_effect=_fake_tl_change):
+                        self.assertEqual(workspace_steps._ensure_capability_granted(conn, rid1, tl1a_cap), tl1a_cap)
+                    self.assertEqual(cap_tl.get("provider"), "org.gx.protein@0.2.0")
+
+                # 10) Architect R2 P1: Optional `provider` on gx_run_step / _ensure_capability_granted + recipe provider projection/mismatch!
+                from gx_core.errors import VersionImmutable as _VI
+                # (a) Explicit provider disambiguates truly ambiguous dual-provider cap directly in 1 call:
+                cap_exp = {}
+                def _fake_exp_change(_conn, _rid, **kw):
+                    cap_exp.update(kw)
+                    return {"revision": 1}
+                with patch("gx_core.plugins.static_catalog_index.build_index", return_value={"active_methods": [row_a, row_b]}), \
+                     patch.object(capability_views, "current", return_value={"active": {}, "revision": 0}), \
+                     patch.object(capability_views, "change", side_effect=_fake_exp_change):
+                    self.assertEqual(
+                        workspace_steps._ensure_capability_granted(conn, rid1, "dual-prov-cap@1", provider="pkg-a@1.0.0"),
+                        "dual-prov-cap@1",
+                    )
+                self.assertEqual(cap_exp.get("provider"), "pkg-a@1.0.0")
+                # (b) Explicit provider conflicting with Goal bound_options raises VersionImmutable!
+                with patch("gx_core.plugins.static_catalog_index.build_index", return_value={"active_methods": [row_a, row_b]}), \
+                     patch.object(capability_views, "bound_options", return_value=bound_b):
+                    with self.assertRaises(_VI):
+                        workspace_steps._ensure_capability_granted(conn, rid1, "dual-prov-cap@1", provider="pkg-a@1.0.0")
+                # (c) Recipe previews on dual-provider cards A & B carry exact provider when unbound, and flag mismatch when bound to B!
+                card_pa = {
+                    "kind": "method", "reference": "dual-prov-cap@1", "digest": "1" * 64,
+                    "provider": "pkg-a@1.0.0", "provider_sha256": "a" * 64, "_spec_provider_digest": "a" * 64,
+                    "status": "needs_exact_provider", "installation_status": "installed",
+                }
+                card_pb = {
+                    "kind": "method", "reference": "dual-prov-cap@1", "digest": "1" * 64,
+                    "provider": "pkg-b@1.0.0", "provider_sha256": "b" * 64, "_spec_provider_digest": "b" * 64,
+                    "status": "needs_exact_provider", "installation_status": "installed",
+                }
+                rec_def_a = {
+                    "schema": "gx.research-recipe/4",
+                    "inputs": {"x": {"kind": "raw_telemetry"}},
+                    "steps": [{"slot": "s1", "capability": "dual-prov-cap@1", "method_digest": "1" * 64,
+                               "inputs": [{"input": "x"}], "input_role_order": ["x"], "outputs": [], "depends_on": [], "parameters": {}}],
+                    "provider_pins": {"dual-prov-cap@1": {"plugin": {"id": "pkg-a", "version": "1.0.0", "sha256": "a" * 64}}},
+                }
+                rec_def_b = {
+                    **rec_def_a,
+                    "provider_pins": {"dual-prov-cap@1": {"plugin": {"id": "pkg-b", "version": "1.0.0", "sha256": "b" * 64}}},
+                }
+                plan_pa_unbound = recipe_views.project_workspace_steps_plan(
+                    rec_def_a, "1" * 64, reference="rec-a@1", base_rows=[card_pa, card_pb],
+                )
+                plan_pb_unbound = recipe_views.project_workspace_steps_plan(
+                    rec_def_b, "2" * 64, reference="rec-b@1", base_rows=[card_pa, card_pb],
+                )
+                self.assertTrue(plan_pa_unbound["all_steps_runnable_via_gx_run_step"])
+                self.assertEqual(plan_pa_unbound["steps"][0]["gx_run_step"]["arguments"].get("provider"), "pkg-a@1.0.0")
+                self.assertTrue(plan_pb_unbound["all_steps_runnable_via_gx_run_step"])
+                self.assertEqual(plan_pb_unbound["steps"][0]["gx_run_step"]["arguments"].get("provider"), "pkg-b@1.0.0")
+                plan_pa_vs_bound_b = recipe_views.project_workspace_steps_plan(
+                    rec_def_a, "1" * 64, reference="rec-a@1", base_rows=[card_pa, card_pb],
+                    bound_providers={"dual-prov-cap@1": "pkg-b@1.0.0"},
+                )
+                self.assertFalse(plan_pa_vs_bound_b["all_steps_runnable_via_gx_run_step"])
+                self.assertIn("provider_mismatch", plan_pa_vs_bound_b["steps"][0]["non_run_step_reasons"])
+                self.assertEqual(plan_pa_vs_bound_b["steps"][0]["provider_mismatch"], {"pinned": "pkg-a@1.0.0", "bound": "pkg-b@1.0.0"})
+                self.assertTrue(plan_pa_vs_bound_b["editable"])
+
+                # 11) Codex#1 R2 P1-1: Isolated module holding ONLY a secondary output of a foreign 2-output job MUST NOT
+                #     have the job's primary result_ref disclosed in `_same_run_reusable_outputs_readonly`!
+                sec_a_out = svc.publish_bytes(
+                    namespace=f"{rid1}/mod_a_sec", rel_path="secondary_a.json", kind="analysis_output",
+                    media_type="application/json", data=b'{"sec":2}\n', run_id=rid1, actor="mod_a", origin="JOB_OUTPUT",
+                )
+                with store.transaction(conn):
+                    conn.execute(
+                        "UPDATE v62_modules SET grant_json=? WHERE run_id=? AND scope='module:mod_b'",
+                        (json.dumps({"communication": "isolated"}), rid1),
+                    )
+                brief_mod_b_sec = {"scope": "module:mod_b", "evidence_refs": [sec_a_out.artifact_ref], "nodes": []}
+                leaked_sec = catalog_index._same_run_reusable_outputs_readonly(
+                    conn, rid1, brief_mod_b_sec, materials=[{"artifact_ref": sec_a_out.artifact_ref}],
+                )
+                self.assertEqual(leaked_sec, {})
+                self.assertNotIn(mod_a_out.artifact_ref, json.dumps(leaked_sec))
+
+                # 12) Codex#1 R2 P1-3: `v6_recipes.instantiate` when `_preview_method_resolution` fails (`resolved_ok=False`)
+                #     MUST mark that step non-runnable (`deployment_unavailable`) in `workflow_steps_plan`!
+                plan_unavail = recipe_views.project_workspace_steps_plan(
+                    one_step_def, "e" * 64, reference="rec-unavail@1",
+                    input_bindings={"raw_telemetry": legit_r1.artifact_ref},
+                    include_saved_parameters=True,
+                    instantiated_ops_by_slot={
+                        "ingest": {"op": "add_node", "node": "local:u-ingest", "capability": "meter-telemetry-ingest@3", "parameters": {}}
+                    },
+                    unavailable_capabilities={"meter-telemetry-ingest@3"},
+                )
+                self.assertFalse(plan_unavail["all_steps_runnable_via_gx_run_step"])
+                self.assertIn("deployment_unavailable", plan_unavail["steps"][0]["non_run_step_reasons"])
+                # Verify gx_run_step tool schema accepts optional `provider` cleanly:
+                self.assertIn("provider", workstation.run_step_tool_spec()["inputSchema"]["properties"])
+                self.assertNotIn("provider", workstation.run_step_tool_spec()["inputSchema"]["required"])
             finally:
                 conn.close()
 

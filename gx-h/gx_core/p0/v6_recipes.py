@@ -1203,6 +1203,7 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
             receipt = {"step": slot, "status": "run_on_target", "scope": arguments.get("calibration_scope")}
     ops = []
     step_manifests = {}
+    unresolved_step_caps: set[str] = set()
     producers_by_alias = {alias[s["slot"]]: s["capability"] for s in steps}
     validated_edges: set[tuple[str, str, str, str | None]] = set()
     all_consumer_edges: list[tuple[str, str, str, str | None]] = []
@@ -1239,6 +1240,8 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
         step_manifest, provider, resolved_ok = _preview_method_resolution(
             conn, run_id, cap, selectable_scope=selectable_scope
         )
+        if not resolved_ok or step_manifest is None:
+            unresolved_step_caps.add(cap)
         step_manifests[alias[step["slot"]]] = step_manifest
         step_roles = (
             list(step["input_role_order"])
@@ -1452,13 +1455,23 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
             op.pop("input_ports", None)
     from . import workspace_objects as _ws_obj_rec
     if _ws_obj_rec.workspace_api_version(conn, run_id) >= 1:
-        from . import recipe_views as _rv_inst
+        from . import atomic_select as _as_inst, pi_method_scope as _pms_inst, recipe_views as _rv_inst, workspace_steps as _ws_st_inst
         slot_by_alias = {node_alias: slot_name for slot_name, node_alias in alias.items()}
         op_by_slot = {
             slot_by_alias[op["node"]]: op
             for op in (answer.get("ops") or ())
             if isinstance(op, dict) and op.get("op") == "add_node" and op.get("node") in slot_by_alias
         }
+        inst_scope = _as_inst.scope_for_run(conn, run_id, scope="run") or {}
+        inst_disabled = set(inst_scope.get("disabled") or ()) | set(_pms_inst.pi_disabled_capabilities(conn, run_id))
+        inst_unavail = set(answer.get("missing_manifest_capabilities") or ()) | unresolved_step_caps
+        from ..plugins import static_catalog_index as _sci_inst
+        _provs_by_cv: dict[str, set[str]] = {}
+        for _ar in (_sci_inst.build_index().get("active_methods") or ()):
+            _acv = _ar.get("capability_version")
+            _ap = _ar.get("provider")
+            if isinstance(_acv, str) and isinstance(_ap, str) and _ap:
+                _provs_by_cv.setdefault(_acv, set()).add(_ap)
         answer["workflow_steps_plan"] = _rv_inst.project_workspace_steps_plan(
             definition,
             row["digest"],
@@ -1467,7 +1480,11 @@ def instantiate(conn, run_id, arguments, *, visible_refs=None, as_of_seq: int | 
             include_saved_parameters=True,
             instantiated_ops_by_slot=op_by_slot,
             bound_steps=answer.get("bound_steps"),
-            unavailable_capabilities=answer.get("missing_manifest_capabilities") or (),
+            unavailable_capabilities=inst_unavail,
+            disabled_capabilities=inst_disabled,
+            is_banned=inst_scope.get("is_banned"),
+            bound_providers=_ws_st_inst.run_bound_providers(conn, run_id),
+            multi_provider_caps={cv for cv, ps in _provs_by_cv.items() if len(ps) > 1},
         )
     return answer
 

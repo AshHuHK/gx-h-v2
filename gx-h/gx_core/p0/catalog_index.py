@@ -1273,11 +1273,17 @@ def _same_run_reusable_outputs_readonly(
 ) -> dict[str, list[dict[str, Any]]]:
     """Strictly read-only, seat-scoped same-run completed output lookup for advisory workflow previews.
 
-    Reuses `_seat_visible_node_ids` for this seat's authorized/own nodes and `v6_jobs.reusable_public_job_outputs`
-    for cross-seat public reuse. NEVER leaks another module's private `node_id`/`job_id`/`result_ref`
-    (including when `vis_refs` is empty), NEVER calls `v6_jobs._compile()`, and NEVER writes to SQLite.
+    - Own-seat nodes ONLY:
+      - `scope == "run"`: Lead's own non-module settled nodes (from `brief["nodes"]` and same-turn
+        non-module `workspace_steps` on `workspace_api >= 1`).
+      - `scope.startswith("module:")`: strictly settled nodes on THIS module's own `branch_id`.
+    - Cross-seat / foreign outputs: delegated EXCLUSIVELY to `v6_jobs.reusable_public_job_outputs`,
+      which enforces isolated-module blocking, public-inputs reuse, retraction/holdout gates, and
+      discloses `result_ref` ONLY when independently present in `authorized_refs` (never leaks a
+      primary `result_ref` when a seat only holds a secondary output!).
+    - NEVER calls `v6_jobs._compile()` and NEVER writes to SQLite.
     """
-    from . import object_envelope, v6_jobs, workspace_objects
+    from . import v6_jobs, workspace_objects
 
     if conn is None or not run_id:
         return {}
@@ -1292,18 +1298,9 @@ def _same_run_reusable_outputs_readonly(
             if isinstance(ref, str) and ref:
                 vis_refs.add(ref)
 
-    _, _, node_edges_by_node, _, _, _ = object_envelope._run_lineage_index(conn, run_id)
-    _, _, nodes_by_id = object_envelope.run_jobs_and_receipts_at(conn, run_id)
-    allowed_node_ids = set(
-        _seat_visible_node_ids(conn, run_id, scope, brief or {}, vis_refs, nodes_by_id, node_edges_by_node)
-    )
-    # On workspace_api>=1 Run Lead, same-turn non-module workspace_steps completions are authorized
-    # for this Lead immediately even before the next context snapshot refresh.
-    if (
-        scope == "run"
-        and workspace_objects.workspace_api_version(conn, run_id) >= 1
-        and workspace_objects._table_exists(conn, "workspace_steps")
-    ):
+    has_mods = workspace_objects._table_exists(conn, "v62_modules")
+    own_node_ids: set[str] = set()
+    if scope == "run":
         mod_branches = (
             {
                 r[0]
@@ -1312,21 +1309,41 @@ def _same_run_reusable_outputs_readonly(
                     (run_id,),
                 )
             }
-            if workspace_objects._table_exists(conn, "v62_modules")
+            if has_mods
             else set()
         )
-        for wr in conn.execute(
-            """SELECT n.node_id, n.branch_id FROM v6_nodes n
-               JOIN workspace_steps w ON w.run_id=n.run_id AND w.node_id=n.node_id
-               WHERE n.run_id=? AND n.status IN ('SUCCEEDED','REUSED') AND n.result_ref IS NOT NULL""",
-            (run_id,),
+        for bn in ((brief or {}).get("nodes") or ()):
+            if isinstance(bn, dict) and isinstance(bn.get("node_id"), str):
+                if bn.get("branch_id") not in mod_branches:
+                    own_node_ids.add(bn["node_id"])
+        if (
+            workspace_objects.workspace_api_version(conn, run_id) >= 1
+            and workspace_objects._table_exists(conn, "workspace_steps")
         ):
-            if wr["branch_id"] not in mod_branches:
-                allowed_node_ids.add(wr["node_id"])
+            for wr in conn.execute(
+                """SELECT n.node_id, n.branch_id FROM v6_nodes n
+                   JOIN workspace_steps w ON w.run_id=n.run_id AND w.node_id=n.node_id
+                   WHERE n.run_id=? AND n.status IN ('SUCCEEDED','REUSED') AND n.result_ref IS NOT NULL""",
+                (run_id,),
+            ):
+                if wr["branch_id"] not in mod_branches:
+                    own_node_ids.add(wr["node_id"])
+    elif scope.startswith("module:") and has_mods:
+        mrow = conn.execute(
+            "SELECT branch_id FROM v62_modules WHERE run_id=? AND scope=?",
+            (run_id, scope),
+        ).fetchone()
+        if mrow is not None and mrow["branch_id"]:
+            for nr in conn.execute(
+                """SELECT node_id FROM v6_nodes
+                   WHERE run_id=? AND branch_id=? AND status IN ('SUCCEEDED','REUSED') AND result_ref IS NOT NULL""",
+                (run_id, mrow["branch_id"]),
+            ):
+                own_node_ids.add(nr["node_id"])
 
     by_cap: dict[str, list[dict[str, Any]]] = {}
     seen_pairs: set[tuple[str, str | None]] = set()
-    if allowed_node_ids:
+    if own_node_ids:
         for row in conn.execute(
             """SELECT n.node_id, n.job_id, n.result_ref, n.spec_json
                FROM v6_nodes n
@@ -1334,7 +1351,7 @@ def _same_run_reusable_outputs_readonly(
                ORDER BY n.rowid DESC""",
             (run_id,),
         ):
-            if row["node_id"] not in allowed_node_ids:
+            if row["node_id"] not in own_node_ids:
                 continue
             try:
                 sp = json.loads(row["spec_json"] or "{}")
@@ -2562,7 +2579,12 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             ) if current else None
             ws_plan = None
             if available_tools is not None and "gx_run_step" in available_tools:
-                from . import workspace_objects as _ws_obj_sl
+                from . import pi_method_scope as _pms_sl, workspace_objects as _ws_obj_sl, workspace_steps as _ws_st_sl
+                p0_spec_sl = inputs.get("p0_spec") if isinstance(inputs.get("p0_spec"), dict) else {}
+                disabled_sl = set((scope_info or {}).get("disabled") or ()) | set(_pms_sl.pi_disabled_capabilities(conn, run_id))
+                for _dk in ("disabled_capabilities", "paused_capabilities"):
+                    if isinstance(p0_spec_sl.get(_dk), list):
+                        disabled_sl.update(str(v) for v in p0_spec_sl[_dk] if isinstance(v, str))
                 ws_plan = recipe_views.project_workspace_steps_plan(
                     recipe_defs[rkey],
                     row["digest"],
@@ -2573,6 +2595,9 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                     same_run_outputs=_same_run_reusable_outputs_readonly(conn, run_id, brief, materials=materials),
                     include_saved_parameters=False,
                     workspace_open_catalog=(scope == "run" and _ws_obj_sl.workspace_api_version(conn, run_id) >= 1),
+                    disabled_capabilities=disabled_sl,
+                    is_banned=(scope_info or {}).get("is_banned"),
+                    bound_providers=_ws_st_sl.run_bound_providers(conn, run_id, inputs),
                 )
             return {
                 **revision,
@@ -2694,7 +2719,13 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 "parameters": p_defaults,
                 "question": "<scientific question>",
             }
-            if entry_action.get("entry_tool") == "gx_run_step":
+            if entry_action.get("entry_tool") == "gx_run_step" or (
+                entry_action.get("action") == "select_exact_provider"
+                and available_tools is not None
+                and "gx_run_step" in available_tools
+                and row.get("installation_status", "installed") == "installed"
+                and row.get("provider")
+            ):
                 from . import workspace_objects
                 multi_roles = {
                     s["role"]
@@ -2739,15 +2770,22 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                             filled = ot_matches[0]
                             autofilled_inputs[role] = filled
                     ws_inputs[role] = [filled] if role in multi_roles else filled
+                card_provs = {
+                    r.get("provider")
+                    for r in base_rows
+                    if r.get("kind") == "method" and r.get("reference") == row["reference"] and r.get("provider")
+                }
+                ws_step_args: dict[str, Any] = {
+                    "capability": row["reference"],
+                    **({"provider": row["provider"]} if row.get("provider") and (len(card_provs) > 1 or row.get("status") == "needs_exact_provider") else {}),
+                    "inputs": ws_inputs,
+                    "parameters": p_defaults,
+                    "question": "<scientific question>",
+                    "wait": True,
+                }
                 dispatch_example = {
                     "tool": "gx_run_step",
-                    "arguments": {
-                        "capability": row["reference"],
-                        "inputs": ws_inputs,
-                        "parameters": p_defaults,
-                        "question": "<scientific question>",
-                        "wait": True,
-                    },
+                    "arguments": ws_step_args,
                 }
             elif entry_action.get("action") == "select_capability_first":
                 step1_args = dict(entry_action.get("exact_target") or {"action": "enable", "method": row["reference"]})
@@ -2845,8 +2883,13 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
             and available_tools is not None
             and "gx_run_step" in available_tools
         ):
-            from . import recipe_views as _rv_plan, workspace_objects as _ws_obj_dt
+            from . import pi_method_scope as _pms_dt, recipe_views as _rv_plan, workspace_objects as _ws_obj_dt, workspace_steps as _ws_st_dt
             vis_keys_p = _rv_plan.visible_recipe_keys(base_rows, recipe_defs)
+            p0_spec_dt = inputs.get("p0_spec") if isinstance(inputs.get("p0_spec"), dict) else {}
+            disabled_dt = set((scope_info or {}).get("disabled") or ()) | set(_pms_dt.pi_disabled_capabilities(conn, run_id))
+            for _dk in ("disabled_capabilities", "paused_capabilities"):
+                if isinstance(p0_spec_dt.get(_dk), list):
+                    disabled_dt.update(str(v) for v in p0_spec_dt[_dk] if isinstance(v, str))
             ws_plan_detail = _rv_plan.project_workspace_steps_plan(
                 recipe_defs[(row["reference"], row["digest"])],
                 row["digest"],
@@ -2856,6 +2899,9 @@ def query(conn, run_id, brief, args, inputs, *, can_instantiate_recipe=False, av
                 same_run_outputs=_same_run_reusable_outputs_readonly(conn, run_id, brief, materials=materials),
                 include_saved_parameters=False,
                 workspace_open_catalog=(scope == "run" and _ws_obj_dt.workspace_api_version(conn, run_id) >= 1),
+                disabled_capabilities=disabled_dt,
+                is_banned=(scope_info or {}).get("is_banned"),
+                bound_providers=_ws_st_dt.run_bound_providers(conn, run_id, inputs),
             )
         return {**revision, **facts_view, **extra_meta, **version_facts,
                 "kind": row["kind"], "reference": row["reference"], "spec": spec, "status": row["status"],

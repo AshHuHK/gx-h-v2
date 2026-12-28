@@ -97,17 +97,62 @@ def _workspace_routing_scope(
     }
 
 
-def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capability: str) -> str:
+def run_bound_providers(
+    conn: sqlite3.Connection,
+    run_id: str,
+    run_inputs: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
+    """Return `{capability_version: 'provider_id@version'}` for active or Goal-pinned providers in this Run."""
+    from . import capability_views
+    from ..plugins import goal as goal_plugins
+
+    out: dict[str, str] = {}
+    if run_inputs is None:
+        run_row = conn.execute("SELECT inputs_json FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        inputs_doc = json.loads(run_row["inputs_json"]) if (run_row and run_row["inputs_json"]) else {}
+        run_inputs = inputs_doc.get("inputs") if isinstance(inputs_doc, dict) and isinstance(inputs_doc.get("inputs"), dict) else {}
+    for opt_map in (capability_views.goal_options(run_inputs), capability_views.bound_options(conn, run_id, run_inputs)):
+        for cap, opt in (opt_map or {}).items():
+            if isinstance(opt, Mapping) and isinstance(opt.get("provider"), str) and opt["provider"]:
+                out[str(cap)] = opt["provider"]
+    try:
+        for row in goal_plugins.catalog(conn, run_id):
+            cv = row.get("capability_version")
+            pl = row.get("plugin")
+            if isinstance(cv, str) and isinstance(pl, Mapping) and pl.get("id") and pl.get("version"):
+                out[cv] = f"{pl['id']}@{pl['version']}"
+    except Exception:
+        pass
+    return out
+
+
+def _ensure_capability_granted(
+    conn: sqlite3.Connection,
+    run_id: str,
+    raw_capability: str,
+    *,
+    provider: str | None = None,
+) -> str:
     """Resolve `raw_capability` (exact `cap@ver` or unversioned `cap`) via GX's canonical version routing
-    (`atomic_select.resolve_capability_ref` / `version_routing`) and pin it into Run capabilities if site-available."""
+    (`atomic_select.resolve_capability_ref` / `version_routing`) and canonical provider selection
+    (`goal.select_providers_from_index`, Goal `bound_options`, or explicit `provider`), pinning into Run capabilities."""
     from . import atomic_select, capability_views
-    from ..plugins import static_catalog_index
+    from ..errors import VersionImmutable
+    from ..plugins import goal as goal_plugins, static_catalog_index
 
     if not isinstance(raw_capability, str) or not raw_capability.strip():
         raise SchemaInvalid(
             "capability must be a nonempty string",
             details={"reason": "workspace_step_invalid", "field": "capability"},
         )
+    req_provider: str | None = None
+    if provider is not None:
+        if not isinstance(provider, str) or not provider.strip():
+            raise SchemaInvalid(
+                "provider must be a nonempty string when specified",
+                details={"reason": "workspace_step_invalid", "field": "provider"},
+            )
+        req_provider = provider.strip()
     cap_req = raw_capability.strip()
     ws_enabled = workspace_objects.workspace_api_version(conn, run_id) >= 1
 
@@ -144,9 +189,19 @@ def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capabi
             details={"reason": "capability_banned", "capability": cap_req},
         )
 
+    def _verify_granted_provider(cap_s: str) -> str:
+        if req_provider is not None:
+            active_provs = run_bound_providers(conn, run_id, run_inputs)
+            act_prov = active_provs.get(cap_s)
+            if act_prov and act_prov != req_provider:
+                raise VersionImmutable(
+                    f"Capability {cap_s!r} is already bound to provider {act_prov!r} in this Run, not {req_provider!r}"
+                )
+        return cap_s
+
     # Fast path for exact pinned capability already granted in this Run.
     if "@" in cap_req and cap_req in granted:
-        return cap_req
+        return _verify_granted_provider(cap_req)
 
     receipt_out: dict[str, Any] = {}
     chosen, choices, refusal = atomic_select.resolve_capability_ref(
@@ -191,7 +246,7 @@ def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capabi
         )
 
     if chosen in granted:
-        return chosen
+        return _verify_granted_provider(chosen)
     if _is_pi_disabled(chosen):
         raise ScopeDenied(
             f"Capability {chosen!r} is explicitly disabled for this Run",
@@ -220,11 +275,15 @@ def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capabi
     _reject_if_withdrawn()
 
     # Register & pin via GX's append-only capability_views.change.
-    # Provider resolution honors Goal's bound/saved options and historical bindings FIRST (never catalog row order),
-    # keeps 1-step auto-pin for single-provider methods, and refuses ambiguous multi-provider pins cleanly.
+    # Provider resolution order:
+    # 1) Goal's bound/saved options and historical bindings (immutable once pinned in Goal).
+    # 2) Caller's explicit `provider` argument (disambiguates multi-provider methods directly in gx_run_step).
+    # 3) GX's canonical `goal.select_providers_from_index([chosen], [])` (applies legacy supersession & workflow filtering).
+    # 4) Single-provider fast path; refuse with actionable `needs_exact_provider` only on genuine ambiguity.
     from ..errors import StaleRevision
 
     cand_rows = active_by_cv.get(chosen) or []
+    distinct_providers = sorted({str(r.get("provider") or "") for r in cand_rows if r.get("provider")})
     bound_opt = (
         capability_views.bound_options(conn, run_id, run_inputs).get(chosen)
         or capability_views.goal_options(run_inputs).get(chosen)
@@ -237,41 +296,88 @@ def _ensure_capability_granted(conn: sqlite3.Connection, run_id: str, raw_capabi
         if hist_plugin and hist_plugin.get("id") and hist_plugin.get("version")
         else None
     )
-    preferred_provider = bound_opt.get("provider") or hist_provider
-    preferred_prov_sha = bound_opt.get("provider_digest") or (hist_plugin.get("sha256") if hist_plugin else None)
+    bound_provider = bound_opt.get("provider") or hist_provider
+    bound_prov_sha = bound_opt.get("provider_digest") or (hist_plugin.get("sha256") if hist_plugin else None)
     preferred_digest = bound_opt.get("digest") or (hist.get("portable_sha256") if isinstance(hist, dict) else None)
 
-    if preferred_provider:
-        matched_rows = [r for r in cand_rows if r.get("provider") == preferred_provider]
-        if preferred_prov_sha and len(matched_rows) > 1:
-            matched_rows = [r for r in matched_rows if r.get("provider_sha256") == preferred_prov_sha] or matched_rows
-        chosen_provider = preferred_provider
-        chosen_prov_sha = preferred_prov_sha or (matched_rows[0].get("provider_sha256") if matched_rows else None)
-    else:
-        distinct_providers = sorted({str(r.get("provider") or "") for r in cand_rows if r.get("provider")})
-        if len(distinct_providers) > 1:
+    if req_provider and bound_provider and req_provider != bound_provider:
+        raise VersionImmutable(
+            f"Capability {chosen!r} is already bound to provider {bound_provider!r} in this Goal, not {req_provider!r}"
+        )
+
+    explicit_provider = req_provider or bound_provider
+    chosen_provider: str | None = None
+    chosen_prov_sha: str | None = None
+
+    if explicit_provider:
+        matched_rows = [r for r in cand_rows if r.get("provider") == explicit_provider]
+        if req_provider and cand_rows and not matched_rows:
             raise SchemaInvalid(
-                f"Capability {chosen!r} is provided by multiple installed packages ({', '.join(distinct_providers)}); "
-                f"select an exact provider via gx_select_capability first",
+                f"Provider {req_provider!r} does not supply {chosen!r} in this installation",
                 details={
-                    "reason": "needs_exact_provider",
+                    "reason": "unknown_capability_provider",
                     "capability": chosen,
+                    "provider": req_provider,
                     "providers": distinct_providers,
-                    "selection_tool": "gx_select_capability",
                 },
             )
-        if not cand_rows and not hist:
-            raise SchemaInvalid(
-                f"Unknown site capability {chosen!r}",
-                details={"reason": "capability_not_in_catalog", "capability": chosen},
-            )
-        chosen_row = cand_rows[0] if cand_rows else {}
-        chosen_provider = chosen_row.get("provider")
-        chosen_prov_sha = chosen_row.get("provider_sha256")
+        if bound_prov_sha and len(matched_rows) > 1:
+            matched_rows = [r for r in matched_rows if r.get("provider_sha256") == bound_prov_sha] or matched_rows
+        chosen_provider = explicit_provider
+        chosen_prov_sha = bound_prov_sha or (matched_rows[0].get("provider_sha256") if matched_rows else None)
+        if not preferred_digest and matched_rows and matched_rows[0].get("portable_sha256"):
+            preferred_digest = matched_rows[0].get("portable_sha256")
+    else:
+        canonical_resolved = False
+        if len(distinct_providers) > 1:
+            try:
+                canon = goal_plugins.select_providers_from_index([chosen], [])
+            except SchemaInvalid as exc:
+                if "Multiple installed providers" in str(exc):
+                    raise SchemaInvalid(
+                        f"Capability {chosen!r} is provided by multiple installed packages ({', '.join(distinct_providers)}); "
+                        f"pass provider='<id>@<version>' directly in gx_run_step",
+                        details={
+                            "reason": "needs_exact_provider",
+                            "capability": chosen,
+                            "providers": distinct_providers,
+                            "hint": "Pass provider='<id>@<version>' directly in gx_run_step.",
+                        },
+                    ) from exc
+                canon = None
+            except Exception:
+                canon = None
+            if isinstance(canon, Mapping) and chosen in canon:
+                pin_obj, _ = canon[chosen]
+                canon_prov = f"{pin_obj.id}@{pin_obj.version}"
+                if not cand_rows or any(r.get("provider") == canon_prov for r in cand_rows):
+                    chosen_provider = canon_prov
+                    chosen_prov_sha = pin_obj.digest
+                    canonical_resolved = True
+        if not canonical_resolved:
+            if len(distinct_providers) > 1:
+                raise SchemaInvalid(
+                    f"Capability {chosen!r} is provided by multiple installed packages ({', '.join(distinct_providers)}); "
+                    f"pass provider='<id>@<version>' directly in gx_run_step",
+                    details={
+                        "reason": "needs_exact_provider",
+                        "capability": chosen,
+                        "providers": distinct_providers,
+                        "hint": "Pass provider='<id>@<version>' directly in gx_run_step.",
+                    },
+                )
+            if not cand_rows and not hist:
+                raise SchemaInvalid(
+                    f"Unknown site capability {chosen!r}",
+                    details={"reason": "capability_not_in_catalog", "capability": chosen},
+                )
+            chosen_row = cand_rows[0] if cand_rows else {}
+            chosen_provider = chosen_row.get("provider")
+            chosen_prov_sha = chosen_row.get("provider_sha256")
     for _attempt in range(4):
         cur = capability_views.current(conn, run_id)
         if chosen in cur["active"]:
-            return chosen
+            return _verify_granted_provider(chosen)
         _reject_if_withdrawn()
         try:
             capability_views.change(
@@ -863,6 +969,7 @@ def _verify_replay_match(
     *,
     saved_doc: Mapping[str, Any],
     capability: str,
+    provider: str | None = None,
     params_dict: Mapping[str, Any],
     branch_id: str | None,
     eff_branch: str,
@@ -907,6 +1014,16 @@ def _verify_replay_match(
             f"Conflicting workspace step replay for op_id={op_id!r}",
             details={"reason": "workspace_step_invalid", "op_id": op_id},
         )
+    if (
+        saved_doc.get("provider")
+        and isinstance(provider, str)
+        and provider.strip()
+        and provider.strip() != saved_doc["provider"]
+    ):
+        raise SchemaInvalid(
+            f"Conflicting workspace step provider replay for op_id={op_id!r}",
+            details={"reason": "workspace_step_invalid", "op_id": op_id},
+        )
     saved_res = [r for r in (saved_doc.get("resolutions") or ()) if isinstance(r, Mapping)]
     _validate_replay_inputs(
         conn,
@@ -926,6 +1043,7 @@ def submit_step(
     run_id: str,
     *,
     capability: str,
+    provider: str | None = None,
     inputs: Mapping[str, Any] | Sequence[Any] | None = None,
     parameters: Mapping[str, Any] | None = None,
     op_id: str | None = None,
@@ -985,6 +1103,7 @@ def submit_step(
             run_id,
             saved_doc=saved_doc,
             capability=capability,
+            provider=provider,
             params_dict=params_dict,
             branch_id=branch_id,
             eff_branch=eff_branch,
@@ -998,7 +1117,7 @@ def submit_step(
         )
         node_id = str(existing["node_id"])
     else:
-        resolved_cap = _ensure_capability_granted(conn, run_id, capability)
+        resolved_cap = _ensure_capability_granted(conn, run_id, capability, provider=provider)
         allowed_priv_branch = workspace_objects.private_branch_for_scope(conn, run_id, scope)
         refs_list, role_order, input_edges, resolutions = _normalize_step_inputs(
             conn,
@@ -1014,6 +1133,7 @@ def submit_step(
         )
         req_sig = {
             "capability": resolved_cap,
+            **({"provider": provider.strip()} if isinstance(provider, str) and provider.strip() else {}),
             "inputs": refs_list,
             "input_role_order": role_order,
             "parameters": params_dict,
@@ -1085,6 +1205,7 @@ def submit_step(
                         run_id,
                         saved_doc=again_doc,
                         capability=capability,
+                        provider=provider,
                         params_dict=params_dict,
                         branch_id=branch_id,
                         eff_branch=eff_branch,
@@ -1118,6 +1239,7 @@ def submit_step(
                     "requested_branch_id": branch_id,
                     "node_id": node_id,
                     "capability": resolved_cap,
+                    **({"provider": provider.strip()} if isinstance(provider, str) and provider.strip() else {}),
                     "bound_refs": list(refs_list),
                     "input_role_order": role_order,
                     "input_edges": input_edges,

@@ -2418,7 +2418,7 @@ def build_summary(
             **({"needs_exact_provider": len(disambiguation_rows)} if disambiguation_rows else {}),
             "knowledge_skills": len(skill_rows),
             "reference_only": ref_only_count,
-            "compatible_recipes": len(compatible_recipes),
+            "compatible_recipes": sum(int(r.get("variant_count") or 1) for r in compatible_recipes),
             **({"modules": len(module_rows)} if (eff_layout == "a3" and module_rows) else {}),
         }
 

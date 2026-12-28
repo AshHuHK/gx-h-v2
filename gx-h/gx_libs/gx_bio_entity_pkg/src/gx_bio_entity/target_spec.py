@@ -10,10 +10,9 @@ Single source of truth shared across antibody & protein design/evaluation plugin
 """
 from __future__ import annotations
 
-import difflib
 import re
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import gemmi
 
@@ -80,22 +79,67 @@ def _apply_crosswalk(
     return None
 
 
-def _align_observed_to_declared(obs_seq: str, decl_seq: str) -> dict[int, int] | None:
+def _const_offset_alignment(
+    obs_seq: str,
+    decl_seq: str,
+    nums: Sequence[int],
+) -> dict[int, int] | None:
+    """Find a UNIQUE constant integer offset `k` mapping `nums[i] + k -> decl_seq[nums[i] + k - 1]`.
+
+    Returns `{i+1: nums[i]+k}` if exactly one `k` matches all observed residues (with `'X'` wildcard
+    occupying 1 slot), `{}` if multiple offsets match (ambiguous), or `None` if no offset matches.
+    """
+    if len(nums) != len(obs_seq) or not nums:
+        return None
+    if any(nums[i] >= nums[i + 1] for i in range(len(nums) - 1)):
+        return None
+    n_decl = len(decl_seq)
+    k_lo = 1 - nums[0]
+    k_hi = n_decl - nums[-1]
+    if k_lo > k_hi:
+        return None
+    hits: list[int] = []
+    for k in range(k_lo, k_hi + 1):
+        if all(
+            obs_seq[i] == "X" or decl_seq[nums[i] + k - 1] == obs_seq[i]
+            for i in range(len(obs_seq))
+        ):
+            hits.append(k)
+            if len(hits) > 1:
+                return {}
+    if len(hits) == 1:
+        k0 = hits[0]
+        return {i + 1: nums[i] + k0 for i in range(len(obs_seq))}
+    return None
+
+
+def _align_observed_to_declared(
+    obs_seq: str,
+    decl_seq: str,
+    *,
+    obs_label_seqs: Sequence[int | None] | None = None,
+    obs_author_nums: Sequence[tuple[int, str]] | None = None,
+) -> dict[int, int] | None:
     """Align observed structural sequence (`obs_seq`, 1-based) into declared construct/mature sequence (`decl_seq`).
 
-    Returns:
-      - `{obs_pos_1based: decl_pos_1based}` when every observed non-X residue aligns monotonically
-        with 100% identity inside `decl_seq` (contiguous match preferred; missing crystallographic
-        loops supported via exact monotonic matching blocks).
-      - `{}` when multiple ambiguous contiguous matches exist (caller fails closed on ambiguous shift).
-      - `None` when `obs_seq` is sequence-incompatible with `decl_seq` (e.g., wrong residues / shorter construct).
+    Guarantees:
+      - Every observed residue INCLUDING coordinate-bearing `'X'` (UNK) strictly occupies 1 position
+        in `decl_seq` (never zero positions!).
+      - Exact contiguous match is checked first (handling exact identity & N/C-terminal extensions).
+      - For missing internal crystallographic coordinates, uses deposited `label_seq` (then monotonic
+        author residue numbers without insertion codes) via unique constant-offset alignment so
+        adjacent identical residues (e.g. W62 next to missing W63) NEVER silently shift onto missing sites!
+      - If coordinate numbering cannot resolve gaps, embeds strictly via forward-vs-backward ordered
+        subsequence alignment (each `'X'` consuming 1 slot) and returns ONLY provably unique positions
+        (`fwd[i] == bwd[i]`), leaving ambiguous sites unassigned (`ValueError` on hotspot shift).
+      - Returns `None` when `obs_seq` is sequence-incompatible with `decl_seq`.
     """
     if not obs_seq or not decl_seq or len(decl_seq) < len(obs_seq):
         return None
     if obs_seq == decl_seq:
         return {i + 1: i + 1 for i in range(len(obs_seq))}
 
-    # 1) Exact contiguous substring match (allows 'X' wildcard in observed structure)
+    # 1) Exact contiguous substring match (every character including 'X' consumes 1 position)
     n_obs = len(obs_seq)
     hits: list[int] = []
     for start in range(0, len(decl_seq) - n_obs + 1):
@@ -107,15 +151,42 @@ def _align_observed_to_declared(obs_seq: str, decl_seq: str) -> dict[int, int] |
         s0 = hits[0]
         return {i + 1: s0 + i + 1 for i in range(n_obs)}
 
-    # 2) Missing crystallographic density (ordered monotonic matching blocks covering all resolved obs residues)
-    sm = difflib.SequenceMatcher(None, obs_seq, decl_seq, autojunk=False)
-    pos_map: dict[int, int] = {}
-    for a, b, size in sm.get_matching_blocks():
-        for k in range(size):
-            pos_map[a + k + 1] = b + k + 1
-    if all((i + 1) in pos_map or ch == "X" for i, ch in enumerate(obs_seq)):
-        return pos_map
-    return None
+    # 2) Missing internal coordinates resolved via deposited label_seq or monotonic author residue numbers
+    if obs_label_seqs and len(obs_label_seqs) == n_obs and all(v is not None for v in obs_label_seqs):
+        lbl_map = _const_offset_alignment(obs_seq, decl_seq, [int(v) for v in obs_label_seqs])
+        if lbl_map is not None:
+            return lbl_map
+    if obs_author_nums and len(obs_author_nums) == n_obs and all(ic == "" for _, ic in obs_author_nums):
+        auth_map = _const_offset_alignment(obs_seq, decl_seq, [int(num) for num, _ in obs_author_nums])
+        if auth_map is not None:
+            return auth_map
+
+    # 3) Numbering-free fallback: strict forward vs backward ordered subsequence embedding
+    #    (every observed residue INCLUDING 'X' strictly consumes 1 position in decl_seq!)
+    n_decl = len(decl_seq)
+    fwd: list[int] = []
+    j = 0
+    for ch in obs_seq:
+        while j < n_decl and ch != "X" and decl_seq[j] != ch:
+            j += 1
+        if j >= n_decl:
+            return None
+        fwd.append(j + 1)
+        j += 1
+
+    bwd: list[int] = [0] * n_obs
+    j = n_decl - 1
+    for i in range(n_obs - 1, -1, -1):
+        ch = obs_seq[i]
+        while j >= 0 and ch != "X" and decl_seq[j] != ch:
+            j -= 1
+        if j < 0:
+            return None
+        bwd[i] = j + 1
+        j -= 1
+
+    # Return ONLY provably unique positions (ambiguous gapped residues remain unassigned!)
+    return {i + 1: fwd[i] for i in range(n_obs) if fwd[i] == bwd[i]}
 
 
 def resolve_target_spec_v2(
@@ -149,6 +220,8 @@ def resolve_target_spec_v2(
 
     st = gemmi.read_structure(str(src_struct))
     chain_seqs: dict[str, str] = {}
+    chain_label_seqs: dict[str, list[int | None]] = {}
+    chain_author_nums: dict[str, list[tuple[int, str]]] = {}
     author_map: dict[tuple[str, int, str], tuple[int, str, str]] = {}
     label_map: dict[tuple[str, int, str], tuple[int, str, str]] = {}
     author_label_disagree_chains: set[str] = set()
@@ -156,6 +229,8 @@ def resolve_target_spec_v2(
         for ch in st[0]:
             pos = 0
             letters: list[str] = []
+            lbls: list[int | None] = []
+            auths: list[tuple[int, str]] = []
             for res in ch:
                 if res.het_flag == "A" and res.name in AA3_TO_1:
                     pos += 1
@@ -163,13 +238,18 @@ def resolve_target_spec_v2(
                     aa1 = AA3_TO_1[aa3]
                     letters.append(aa1)
                     ic = (res.seqid.icode or "").strip()
-                    author_map[(ch.name, int(res.seqid.num), ic)] = (pos, aa3, aa1)
+                    anum = int(res.seqid.num)
+                    auths.append((anum, ic))
+                    lbls.append(int(res.label_seq) if res.label_seq is not None else None)
+                    author_map[(ch.name, anum, ic)] = (pos, aa3, aa1)
                     if res.label_seq is not None:
                         label_map[(ch.name, int(res.label_seq), "")] = (pos, aa3, aa1)
-                        if int(res.seqid.num) != int(res.label_seq):
+                        if anum != int(res.label_seq):
                             author_label_disagree_chains.add(ch.name)
             if letters:
                 chain_seqs[ch.name] = "".join(letters)
+                chain_label_seqs[ch.name] = lbls
+                chain_author_nums[ch.name] = auths
 
     target_chains: list[str] = []
     binder_chains: list[str] = []
@@ -208,7 +288,12 @@ def resolve_target_spec_v2(
                         )
                     obs_to_decl_pos[ch_id] = {i + 1: i + 1 for i in range(len(obs_seq))}
                 elif seq_scheme in ("construct_full_length", "mature"):
-                    pos_map = _align_observed_to_declared(obs_seq, decl_seq)
+                    pos_map = _align_observed_to_declared(
+                        obs_seq,
+                        decl_seq,
+                        obs_label_seqs=chain_label_seqs.get(ch_id),
+                        obs_author_nums=chain_author_nums.get(ch_id),
+                    )
                     if pos_map is None:
                         raise ValueError(
                             f"TargetSpec entity chain {ch_id!r} {seq_scheme} sequence (len={len(decl_seq)}) "

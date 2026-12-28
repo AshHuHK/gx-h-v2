@@ -225,6 +225,7 @@ def resolve_cohort_member_chain_mapping(
     receptor_chains: list[str] = []
     chain_sequences: dict[str, str] = {}
     target_chain_map: dict[str, str] = {}
+    source_chain_map: dict[str, str] = {}
     contradictions: list[str] = []
 
     for label, doc, cm in layers:
@@ -293,11 +294,30 @@ def resolve_cohort_member_chain_mapping(
                 if tk_s and tv_s:
                     target_chain_map[tk_s] = tv_s
 
+        smap = cm.get("source_chain_map")
+        if isinstance(smap, Mapping):
+            for sk, sv in smap.items():
+                sk_s = str(sk).strip()
+                sv_s = str(sv or "").strip()
+                if sk_s and sv_s:
+                    source_chain_map[sk_s] = sv_s
+
+    # Unified forward map (reference/TargetSpec chain -> output receptor chain):
+    # explicit target_chain_map takes precedence, augmented by receptor entries from source_chain_map
+    # (e.g. source_chain_map={"A": "C"} on receptor_chains=["A"] => {"C": "A"}).
+    effective_target_chain_map = dict(target_chain_map)
+    rec_set = set(receptor_chains)
+    for out_cid, src_cid in source_chain_map.items():
+        if out_cid in rec_set and src_cid not in effective_target_chain_map:
+            effective_target_chain_map[src_cid] = out_cid
+
     return {
         "binder_chains": binder_chains,
         "receptor_chains": receptor_chains,
         "chain_sequences": chain_sequences,
         "target_chain_map": target_chain_map,
+        "source_chain_map": source_chain_map,
+        "effective_target_chain_map": effective_target_chain_map,
         "contradictions": contradictions,
     }
 

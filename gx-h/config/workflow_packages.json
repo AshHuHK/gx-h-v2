@@ -678,7 +678,7 @@
     },
     {
       "path": "org.gx.model-opendde2/1.2.0",
-      "sha256": "4ce9888c9a5bb258ccd57d18141f1f0cf60fe30bffee443cf0eef70ce2bd35aa"
+      "sha256": "d57f44d05de33c9eebab639f1bac18e89654100e6e7a2c66169bf103fe39fc61"
     }
   ],
   "archived_methods": {
@@ -1837,7 +1837,7 @@
   "static_catalog_index": {
     "schema": "gx.static_catalog_index/1",
     "projection_version": 5,
-    "invalidation_key": "03d6f3c3f2560dbfd3507ff559cdc68ce5ba24ed6c04669c1b044cbec26883be",
-    "sha256": "320860acd8e3206aa5451b80a98218c5172bf432f7fe48de481fdb6a3568a468"
+    "invalidation_key": "ff81d682d36ca299ce64c3ee978285df9f6c73acce6abcaab27eec294a7eaa20",
+    "sha256": "b2250c4ab99dcdb2c77945cb4a8472ad4c74d954350c2a69cff4af50b162d6b2"
   }
 }

@@ -1219,6 +1219,111 @@ class TestTrack5BBioEntityAndPluralVerifier(unittest.TestCase):
             self.assertEqual(rec_lin_spoof["overall_scientific_verdict"], "CONTRADICTED")
             self.assertEqual(self._purpose_status(rec_lin_spoof), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
 
+            # Codex #1 R5 P0-1b: Missing internal coordinate on adjacent identical residues (W3 present, W4 missing)
+            # MUST NOT shift hotspot W3 onto missing position 4; AND KVFXRCELA vs KVFRCELAW (dropping X) MUST fail!
+            full_ww = "ACWWDEFGH"  # W at 3 and 4
+            cif_gap_ww = _write_synthetic_ab_ag_cif(tdp / "gap_ww.cif", chain_seqs={"C": "ACWDEFGH"})
+            # Rewrite chain C author/label seq numbers as 1,2,3,5,6,7,8,9 (missing residue 4 = second W!)
+            st_gap = gemmi.read_structure(str(cif_gap_ww))
+            nums_gapped = [1, 2, 3, 5, 6, 7, 8, 9]
+            for r_obj, new_n in zip(st_gap[0]["C"], nums_gapped):
+                r_obj.seqid.num = new_n
+                r_obj.label_seq = new_n
+            st_gap.make_mmcif_document().write_file(str(cif_gap_ww))
+            for sch in ("mature", "construct_full_length"):
+                res_gap = gbe.resolve_target_spec_v2(
+                    cif_gap_ww,
+                    {
+                        "schema": "gx.target_spec/2", "target_id": "gap_ww", "hotspot_origin": "pi_specified",
+                        "entities": [{"chain": "C", "role": "target", "molecule": "protein", "sequence": full_ww, "sequence_scheme": sch}],
+                        "hotspot_residues": [{"chain": "C", "number": 3, "scheme": "label", "expected_residue": "W"}],
+                    },
+                )
+                self.assertEqual(res_gap["epitope_1based_indices_in_declared_sequence"], [3], f"{sch} shifted W3 onto missing W4!")
+            # Incompatible UNK-drop (KVFXRCELA vs KVFRCELAW) MUST raise ValueError!
+            cif_unk_x = _write_synthetic_ab_ag_cif(tdp / "unk_x_ag.cif", chain_seqs={"C": "KVFGRCELA"}, unk_positions={"C": {4}})
+            with self.assertRaises(ValueError):
+                gbe.resolve_target_spec_v2(
+                    cif_unk_x,
+                    {
+                        "schema": "gx.target_spec/2", "target_id": "bad_x_drop", "hotspot_origin": "pi_specified",
+                        "entities": [{"chain": "C", "role": "target", "molecule": "protein", "sequence": "KVFRCELAW", "sequence_scheme": "mature"}],
+                    },
+                )
+
+            # Codex #1 R5 P0-2b: Explicit producer map target_chain_map={"C": "L"} MUST NOT exempt a broken frozen
+            # binder L whose sequence matches frozen L rather than reference C; AND genuine renamed A (matching ref C)
+            # MUST remain ELIGIBLE even when TargetSpec omits optional C.sequence!
+            ts_noseq_c_with_bseqs = {
+                "schema": "gx.target_spec/2", "target_id": "syn_noseq_b", "hotspot_origin": "pi_specified",
+                "entities": [
+                    {"chain": "C", "role": "target", "molecule": "protein"},
+                    {"chain": "H", "role": "binder", "molecule": "protein", "sequence": seqs["H"]},
+                    {"chain": "L", "role": "binder", "molecule": "protein", "sequence": seqs["L"]},
+                ],
+            }
+            cif_ref_hlc = _write_synthetic_ab_ag_cif(tdp / "ref_hlc.cif", chain_seqs={"H": seqs["H"], "L": seqs["L"], "C": seqs["A"]})
+            coh_map_l = self._make_v4_cohort(cif_hl_broken_l, stage="evaluation", chain_sequences={"H": seqs["H"], "L": seqs["L"]}, binder_chains=("H",), receptor_chains=("L",))
+            coh_map_l["chain_mapping"]["target_chain_map"] = {"C": "L"}
+            cp_map_l = tdp / "coh_map_l.json"
+            cp_map_l.write_text(json.dumps(coh_map_l), encoding="utf-8")
+            rec_map_l = verify_cli.verify_staged_job(
+                job_id="j_map_l", run_id="r", capability="opendde-v2-cofold-eval@3",
+                staged_files={"candidate-cohort.json": (cp_map_l, _sha256_file(cp_map_l)), "structures/c1.cif": (cif_hl_broken_l, _sha256_file(cif_hl_broken_l))},
+                target_spec=ts_noseq_c_with_bseqs, reference_structure_path=cif_ref_hlc,
+                contract_schemas=CONTRACT_SCHEMAS, verifier_mode="v4",
+            )
+            self.assertEqual(rec_map_l["overall_scientific_verdict"], "CONTRADICTED")
+            self.assertEqual(self._purpose_status(rec_map_l), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
+
+            # Genuine renamed receptor A (1VFB-style: A is binder in ref, C is target in ref, output renames C->A)
+            # with optional C.sequence omitted from TargetSpec MUST still verify ELIGIBLE via reference_structure!
+            cif_ref_bac = _write_synthetic_ab_ag_cif(tdp / "ref_bac.cif", chain_seqs={"B": seqs["H"], "A": seqs["L"], "C": seqs["A"]})
+            ts_1vfb_noseq = {
+                "schema": "gx.target_spec/2", "target_id": "syn_1vfb_noseq", "hotspot_origin": "pi_specified",
+                "entities": [
+                    {"chain": "C", "role": "target", "molecule": "protein"},
+                    {"chain": "B", "role": "binder", "molecule": "protein"},
+                    {"chain": "A", "role": "binder", "molecule": "protein"},
+                ],
+            }
+            coh_gen_a = self._make_v4_cohort(cif_clean, stage="evaluation", chain_sequences=seqs)
+            cp_gen_a = tdp / "coh_gen_a.json"
+            cp_gen_a.write_text(json.dumps(coh_gen_a), encoding="utf-8")
+            rec_gen_a = verify_cli.verify_staged_job(
+                job_id="j_gen_a", run_id="r", capability="opendde-v2-cofold-eval@3",
+                staged_files={"candidate-cohort.json": (cp_gen_a, _sha256_file(cp_gen_a)), "structures/c1.cif": (cif_clean, _sha256_file(cif_clean))},
+                target_spec=ts_1vfb_noseq, reference_structure_path=cif_ref_bac,
+                contract_schemas=CONTRACT_SCHEMAS, verifier_mode="v4",
+            )
+            self.assertEqual(rec_gen_a["overall_scientific_verdict"], "VERIFIED", rec_gen_a)
+            self.assertEqual(self._purpose_status(rec_gen_a), {"general_downstream": "ELIGIBLE", "backbone_downstream": "ELIGIBLE"})
+
+            # Codex #1 R5 P0-2c: Sparse primary (ONLY cohort.lineage_chain[-1].stage_role=='evaluation') vs
+            # conformer with generation lineage MUST fail closed as CONTRADICTED!
+            coh_sp_cm = self._make_v4_cohort(cif_clean, stage="evaluation", chain_sequences=seqs)
+            coh_sp_cm.pop("stage", None)
+            coh_sp_cm.pop("eval_role", None)
+            coh_sp_cm["produced_by"]["model_identity"].pop("stage_role", None)
+            c0_sp = coh_sp_cm["candidates"][0]
+            c0_sp.pop("eval_role", None)
+            c0_sp.pop("evaluation_lineage", None)
+            c0_sp.pop("lineage_chain", None)
+            c0_sp["conformer_members"] = [{
+                "member_id": c0_sp["member_id"],
+                "evaluation_id": c0_sp["evaluation_id"],
+                "conformer_structure_sha256": c0_sp["structure"]["sha256"],
+                "canonical_entity_key": c0_sp["canonical_entity_key"],
+                "structure": dict(c0_sp["structure"]),
+                "evaluation_lineage": {"evaluation_id": c0_sp["evaluation_id"], "stage": "generation", "lineage_chain": [{"step_index": 0, "capability": "opendde-v2-cofold-eval@3", "stage_role": "generation"}]},
+                "topology_evidence": dict(c0_sp["topology_evidence"]),
+                "lineage_chain": [{"step_index": 0, "capability": "opendde-v2-cofold-eval@3", "stage_role": "generation"}],
+            }]
+            rec_sp_cm = self._run_v4_verifier(tdp, cif_path=cif_clean, cohort_doc=coh_sp_cm)
+            self.assertTrue(rec_sp_cm["schema_validation"]["valid"], rec_sp_cm["schema_validation"])
+            self.assertEqual(rec_sp_cm["overall_scientific_verdict"], "CONTRADICTED")
+            self.assertEqual(self._purpose_status(rec_sp_cm), {"general_downstream": "INELIGIBLE_CONTRADICTED", "backbone_downstream": "INELIGIBLE_CONTRADICTED"})
+
 
 class TestTrack5BControlledHandoffAndMetrics(unittest.TestCase):
     """5B-3: Controlled V4 handoff (eligible, mixed, chain-remapped, zero-eligible) + 39/39 metric parity."""
@@ -1650,6 +1755,83 @@ class TestTrack5BControlledHandoffAndMetrics(unittest.TestCase):
                 self.assertEqual(rec_dup2["overall_scientific_verdict"], "VERIFIED", rec_dup2)
                 dup2_gen = {r["member_id"]: r["eligibility_status"] for r in rec_dup2["consumption_eligibility"] if r["downstream_purpose"] == "general_downstream"}
                 self.assertEqual(dup2_gen, {"m1": "ELIGIBLE", "m2": "ELIGIBLE"})
+
+                # Codex #1 R5 P0-1a: Swapped target_chain_map {C->A, S->C} with antigen_chain='C' MUST select
+                # source C (9aa, output A), NEVER output C (=source S, 12aa), in BOTH entity orders!
+                coh_swap_p = tdp / "coh_swap_map.json"
+                coh_swap_p.write_text(json.dumps({
+                    "target_id": "2T_SWAP",
+                    "chain_mapping": {"receptor_chains": ["A", "C"], "binder_chains": ["H"], "target_chain_map": {"C": "A", "S": "C"}},
+                    "candidates": [{"candidate_id": "c_sw", "chain_mapping": {"chain_sequences": {"H": "QVQLQESGG", "A": seq_c9, "C": seq_s12}}}],
+                }), encoding="utf-8")
+                for oidx in (0, 1):
+                    ts_2t_p = tdp / f"ts_2t_{oidx}.json"
+                    cap_sw: list[dict] = []
+                    ns_sw = SimpleNamespace(
+                        structure=str(cif_2t), antibody_fasta="", target_spec=str(ts_2t_p), candidate_cohort=str(coh_swap_p),
+                        opendde_code=str(tdp), opendde_weights=str(tdp / "weights"),
+                        antigen_chain="C", max_candidates=4, steps=1, cycles=1, dtype="bf16", seed=101, out=str(tdp / f"out_sw_{oidx}"),
+                    )
+                    with (
+                        mock.patch.object(opendde_mod, "_sha256_file", side_effect=lambda p: opendde_mod.WEIGHT_SHA["opendde_v2.pt"] if p.name == "opendde_v2.pt" else _sha256_file(p)),
+                        mock.patch.object(opendde_mod, "_run_opendde_batch", side_effect=lambda *a, **k: cap_sw.extend(json.loads(Path(a[3]).read_text()))),
+                        mock.patch.object(opendde_mod, "_collect_predictions", return_value=[(0, cif_vhh, {"iptm": 0.9, "ptm": 0.9, "plddt": 92.0, "ranking_score": 0.9, "has_clash": False})]),
+                    ):
+                        opendde_mod.run_cofold_eval(ns_sw)
+                    self.assertEqual(cap_sw[0]["sequences"][0]["proteinChain"]["sequence"], seq_c9, f"Swapped map order {oidx} selected S instead of C!")
+
+                # Codex #1 R5 P0-1a: Unedited H800-style source_chain_map={"A": "C"} on receptor_chains=["A"]
+                # with antigen_chain="C" MUST succeed without requiring a redundant target_chain_map!
+                ext_smap = opendde_mod.extract_cofold_candidates_from_cohort(
+                    {
+                        "chain_mapping": {"receptor_chains": ["A"], "binder_chains": ["H"]},
+                        "candidates": [{"candidate_id": "c_h800_reuse", "chain_mapping": {"source_chain_map": {"A": "C", "H": "B"}, "chain_sequences": {"H": "QVQLQESGG", "A": seq_c9}}}],
+                    },
+                    frozen_target_ag=seq_c9,
+                    frozen_target_ag_by_chain={"C": seq_c9},
+                    preferred_receptor_chain="C",
+                )
+                self.assertEqual(len(ext_smap), 1)
+                self.assertEqual(ext_smap[0]["ag_seq"], seq_c9)
+
+                # Codex #1 R5 P1-4: 124-char legal member_ids stay schema-valid (eval_id <= 128 chars), AND
+                # triple-collision fallback terminates immediately with 3 distinct bounded IDs!
+                long_m1 = "m1_" + "a" * 121
+                long_m2 = "m2_" + "b" * 121
+                self.assertEqual(len(long_m1), 124)
+                coh_long = opendde_mod.build_opendde_cohort_v4(
+                    capability="opendde-v2-cofold-eval@3", cohort_id="c_long", target_id="1VFB",
+                    stage="evaluation", stage_role="evaluation",
+                    records=[
+                        {"source_index": 0, "candidate_id": "c1", "upstream_member_id": long_m1, "heavy_sequence": "QVQLQESGG", "light_sequence": "", "binder_chains": ["H"], "chain_sequences": {"H": "QVQLQESGG", "A": seq_c9}, "structure_rel_path": "structures/a.cif", "structure_sha256": _sha256_file(cif_vhh), "iptm": 0.9},
+                        {"source_index": 1, "candidate_id": "c2", "upstream_member_id": long_m2, "heavy_sequence": "QVQLQESGA", "light_sequence": "", "binder_chains": ["H"], "chain_sequences": {"H": "QVQLQESGA", "A": seq_c9}, "structure_rel_path": "structures/b.cif", "structure_sha256": _sha256_file(cif_vhh_2), "iptm": 0.8},
+                    ],
+                    binder_chains=["H"], ckpt_name="opendde_v2.pt", ckpt_sha="0" * 64, seed=101,
+                    denominators={"requested_candidates": 2, "evaluated": 2}, limitations="test",
+                )
+                self.assertEqual(list(V4_VALIDATOR.iter_errors(coh_long)), [])
+                self.assertTrue(all(len(c["evaluation_id"]) <= 128 for c in coh_long["candidates"]))
+
+                # Triple collision (must terminate immediately, zero infinite loop!)
+                coh_coll = opendde_mod.build_opendde_cohort_v4(
+                    capability="opendde-v2-cofold-eval@3", cohort_id="c_coll", target_id="1VFB",
+                    stage="evaluation", stage_role="evaluation",
+                    records=[
+                        {"source_index": 0, "candidate_id": "dup", "upstream_member_id": "dup__occ2", "heavy_sequence": "QVQLQESGG", "light_sequence": "", "binder_chains": ["H"], "chain_sequences": {"H": "QVQLQESGG", "A": seq_c9}, "structure_rel_path": "structures/a.cif", "structure_sha256": _sha256_file(cif_vhh), "iptm": 0.9},
+                        {"source_index": 1, "candidate_id": "dup", "upstream_member_id": "dup__occ2__r2", "heavy_sequence": "QVQLQESGA", "light_sequence": "", "binder_chains": ["H"], "chain_sequences": {"H": "QVQLQESGA", "A": seq_c9}, "structure_rel_path": "structures/b.cif", "structure_sha256": _sha256_file(cif_vhh_2), "iptm": 0.85},
+                        {"source_index": 2, "candidate_id": "dup", "upstream_member_id": "", "heavy_sequence": "QVQLQESGC", "light_sequence": "", "binder_chains": ["H"], "chain_sequences": {"H": "QVQLQESGC", "A": seq_c9}, "structure_rel_path": "structures/c.cif", "structure_sha256": _sha256_file(cif_vhh), "iptm": 0.8},
+                    ],
+                    binder_chains=["H"], ckpt_name="opendde_v2.pt", ckpt_sha="0" * 64, seed=101,
+                    denominators={"requested_candidates": 3, "evaluated": 3}, limitations="test",
+                )
+                self.assertEqual(len({c["member_id"] for c in coh_coll["candidates"]}), 3)
+                self.assertEqual(len({c["evaluation_id"] for c in coh_coll["candidates"]}), 3)
+                self.assertEqual(list(V4_VALIDATOR.iter_errors(coh_coll)), [])
+
+                # Codex #1 R5 P0-3: Uniform availability helper rejects all-X antigen & X-masked binder while preserving KVFXRCELA!
+                self.assertTrue(opendde_mod._is_cofold_sequence_available("QVQLQESGG", "", "KVFXRCELA"))
+                self.assertFalse(opendde_mod._is_cofold_sequence_available("QVQLQESGG", "", "XXXXXXXXX"))
+                self.assertFalse(opendde_mod._is_cofold_sequence_available("QVQXXESGG", "", "KVFGRCELA"))
             finally:
                 conn.close()
 

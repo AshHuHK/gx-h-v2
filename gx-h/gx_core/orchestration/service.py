@@ -606,11 +606,11 @@ def run_start(ctx: Ctx, args: Mapping[str, Any], *, prepare_p0=None, workspace_k
     objective = args["objective"]
     text = _objective_text(objective)
     project_ref = args["project_ref"]
-    profile = seams.budget_profile(args["budget_profile"])
     mode = run_mode.for_start(args.get("inputs") or {}) if prepare_p0 is not None else run_mode.STATIC
     workflow_id, version, workflow, admission = mode.admit_workflow(conn, args.get("workflow"))
     host = _host_record(ctx, args.get("host"))
     from ..hostobs import host_policy
+    prior = None
     if prepare_p0 is not None:
         # A partial start may have committed its run before writing its first
         # checkpoint. Resume that deployment even when its profile file is gone.
@@ -626,9 +626,27 @@ def run_start(ctx: Ctx, args: Mapping[str, Any], *, prepare_p0=None, workspace_k
             policy, policy_sha, host = host_policy.p0_host()
     else:
         policy, policy_sha, host = host_policy.for_new_run(ctx, host)
+    if "budget_profile" in args:
+        budget_profile_name = args["budget_profile"]
+    elif prepare_p0 is not None:
+        if prior:
+            budget_profile_name = store.loads(prior, "inputs_json").get("inputs", {}).get("budget_profile", "p0")
+        else:
+            from ..p0 import profiles
+            p0_spec = (args.get("inputs") or {}).get("p0_spec") or {}
+            budget_profile_name = (
+                ("oauth_deep_large" if p0_spec.get("research_effort") == "deep" else "oauth_research")
+                if policy.get("p0_brain_mode") in profiles.BRAIN_MODES
+                else "p0"
+            )
+    else:
+        budget_profile_name = args["budget_profile"]
+    profile = seams.budget_profile(budget_profile_name)
     _require_capable_session(conn, host)
     files = _check_input_files(args.get("input_files") or [])
     inputs = dict(args.get("inputs") or {})
+    if "budget_profile" not in args and budget_profile_name != "p0":
+        inputs["budget_profile"] = budget_profile_name
     hooks = plugin_binding.hooks if plugin_binding else workflow.hooks if workflow else DEFAULT_HOOKS
     inputs = hooks.run_inputs(inputs)
     constraints = dict(args.get("constraints") or {})
@@ -646,7 +664,7 @@ def run_start(ctx: Ctx, args: Mapping[str, Any], *, prepare_p0=None, workspace_k
         )
 
     request = {"objective": objective, "project_ref": project_ref,
-               "budget_profile": args["budget_profile"], "workflow": [workflow_id, version],
+               "budget_profile": budget_profile_name, "workflow": [workflow_id, version],
                "inputs": inputs, "input_files": [[f["path"], f["sha256"]] for f in files],
                "host": args.get("host"), "constraints": constraints}
     if any("media_type" in f for f in files):
@@ -670,7 +688,7 @@ def run_start(ctx: Ctx, args: Mapping[str, Any], *, prepare_p0=None, workspace_k
     def create(tx: sqlite3.Connection) -> dict[str, Any]:
         p0 = inputs.get("p0") is True
         budget_ref = None if p0 else seams.create_root_budget(
-            tx, run_id=None, profile_name=args["budget_profile"], actor=ctx.actor)
+            tx, run_id=None, profile_name=budget_profile_name, actor=ctx.actor)
         run_id = records.create_run(
             tx, objective=text, project_ref=project_ref, actor=ctx.actor,
             budget_json=profile.get("limits") or {}, constraints=constraints, budget_ref=budget_ref,
@@ -681,7 +699,7 @@ def run_start(ctx: Ctx, args: Mapping[str, Any], *, prepare_p0=None, workspace_k
         if p0:
             from ..p0 import team_admission, workspace
             budget_ref = workspace.attach_run(
-                tx, run_id, project_ref=project_ref, run_key=workspace_key, profile_name=args["budget_profile"],
+                tx, run_id, project_ref=project_ref, run_key=workspace_key, profile_name=budget_profile_name,
                 spec=inputs.get("p0_spec", {}), actor=ctx.actor)
             tx.execute("UPDATE runs SET budget_ref=?, budget_json=(SELECT limits_json FROM budgets "
                        "WHERE budget_ref=?) WHERE run_id=?", (budget_ref, budget_ref, run_id))

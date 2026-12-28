@@ -4104,12 +4104,9 @@ PYEOF
 
                 # --- (4) Active brain modes (oauth/kimi/mode-a & model_profile) default budget_profile without mutating p0_spec ---
                 with tempfile.TemporaryDirectory() as td_o1, tempfile.TemporaryDirectory() as td_o2, \
-                        tempfile.TemporaryDirectory() as td_k1, tempfile.TemporaryDirectory() as td_k2, \
                         tempfile.TemporaryDirectory() as td_m1:
                     conn_o1 = self._open_db(Path(td_o1))
                     conn_o2 = self._open_db(Path(td_o2))
-                    conn_k1 = self._open_db(Path(td_k1))
-                    conn_k2 = self._open_db(Path(td_k2))
                     conn_m1 = self._open_db(Path(td_m1))
                     try:
                         with profiles.selection_scope(brain_mode="oauth"):
@@ -4132,34 +4129,70 @@ PYEOF
                             row_exp = conn_o2.execute("SELECT inputs_json FROM runs WHERE run_id=?", (snap_exp["run_id"],)).fetchone()
                             self.assertEqual(json.loads(row_exp["inputs_json"])["inputs"]["p0_spec"].get("budget_profile"), "p0")
                             self.assertEqual(json.loads(row_exp["inputs_json"])["inputs"].get("budget_profile"), "p0")
-                        # Kimi medium -> oauth_research; Kimi deep -> oauth_deep_large; mode-a & model_profile brain_mode honored
+                        # Kimi/mode-a explicit medium -> oauth_research; deep -> oauth_deep_large;
+                        # model_profile replay survives profile deletion (P1) and reads profile only once (P2).
                         kimi_env = {"KIMI_API_KEY": "sk-test-key-00000000000000000000"}
                         with patch.dict(os.environ, kimi_env):
-                            with profiles.selection_scope(brain_mode="kimi", state_dir=Path(td_k1)):
-                                rid_k_med = self._start_workspace_run(conn_k1, run_key="b21-kimi-med", project="proj-kimi-med")
-                                row_km = conn_k1.execute("SELECT * FROM runs WHERE run_id=?", (rid_k_med,)).fetchone()
-                                inp_km = json.loads(row_km["inputs_json"])["inputs"]
-                                self.assertEqual(inp_km.get("budget_profile"), "oauth_research")
-                                self.assertNotIn("budget_profile", inp_km["p0_spec"])
-                                self.assertGreater(json.loads(row_km["budget_json"])["tokens"], 1_000_000_000)
-                                spec_k_deep = {
-                                    "project": "proj-kimi-deep", "mode": "goal", "objective": "Deep kimi run",
-                                    "research_effort": "deep", "workspace_api": 1, "workspace": {"objective_scope": "run"},
-                                }
-                                snap_kd = v6_goal.start(conn_k2, spec_k_deep, run_key="b21-kimi-deep", current=None)
-                                row_kd = conn_k2.execute("SELECT * FROM runs WHERE run_id=?", (snap_kd["run_id"],)).fetchone()
-                                inp_kd = json.loads(row_kd["inputs_json"])["inputs"]
-                                self.assertEqual(inp_kd.get("budget_profile"), "oauth_deep_large")
-                                self.assertNotIn("budget_profile", inp_kd["p0_spec"])
-                                self.assertGreater(json.loads(row_kd["budget_json"])["tokens"], 1_000_000_000)
-                                self.assertGreaterEqual(json.loads(row_kd["budget_json"])["gpu_jobs"], 128)
-                            kimi_profile = Path(__file__).resolve().parents[1] / "config" / "profiles" / "kimi-full.json"
-                            with profiles.selection_scope(model_profile=str(kimi_profile), state_dir=Path(td_m1), inherit=False):
-                                rid_mp = self._start_workspace_run(conn_m1, run_key="b21-mp-kimi", project="proj-mp-kimi")
-                                row_mp = conn_m1.execute("SELECT * FROM runs WHERE run_id=?", (rid_mp,)).fetchone()
-                                self.assertEqual(json.loads(row_mp["inputs_json"])["inputs"].get("budget_profile"), "oauth_research")
+                            for mode_idx, bm in enumerate(("kimi", "mode-a")):
+                                with tempfile.TemporaryDirectory() as td_bm1, tempfile.TemporaryDirectory() as td_bm2:
+                                    c_bm1 = self._open_db(Path(td_bm1))
+                                    c_bm2 = self._open_db(Path(td_bm2))
+                                    try:
+                                        with profiles.selection_scope(brain_mode=bm, state_dir=Path(td_bm1)):
+                                            spec_med = {
+                                                "project": f"proj-{bm}-med", "mode": "goal", "objective": f"Medium {bm} run",
+                                                "research_effort": "medium", "workspace_api": 1, "workspace": {"objective_scope": "run"},
+                                            }
+                                            snap_m = v6_goal.start(c_bm1, spec_med, run_key=f"b21-{bm}-med", current=None)
+                                            row_m = c_bm1.execute("SELECT * FROM runs WHERE run_id=?", (snap_m["run_id"],)).fetchone()
+                                            inp_m = json.loads(row_m["inputs_json"])["inputs"]
+                                            self.assertEqual(inp_m.get("budget_profile"), "oauth_research")
+                                            self.assertNotIn("budget_profile", inp_m["p0_spec"])
+                                            self.assertGreater(json.loads(row_m["budget_json"])["tokens"], 1_000_000_000)
+
+                                            spec_deep = {
+                                                "project": f"proj-{bm}-deep", "mode": "goal", "objective": f"Deep {bm} run",
+                                                "research_effort": "deep", "workspace_api": 1, "workspace": {"objective_scope": "run"},
+                                            }
+                                            snap_d = v6_goal.start(c_bm2, spec_deep, run_key=f"b21-{bm}-deep", current=None)
+                                            row_d = c_bm2.execute("SELECT * FROM runs WHERE run_id=?", (snap_d["run_id"],)).fetchone()
+                                            inp_d = json.loads(row_d["inputs_json"])["inputs"]
+                                            self.assertEqual(inp_d.get("budget_profile"), "oauth_deep_large")
+                                            self.assertNotIn("budget_profile", inp_d["p0_spec"])
+                                            self.assertGreater(json.loads(row_d["budget_json"])["tokens"], 1_000_000_000)
+                                            self.assertGreaterEqual(json.loads(row_d["budget_json"])["gpu_jobs"], 128)
+                                    finally:
+                                        c_bm1.close()
+                                        c_bm2.close()
+                            # P1 + P2: single read_overrides() per admission & saved-run replay after deleting profile file
+                            kimi_src = Path(__file__).resolve().parents[1] / "config" / "profiles" / "kimi-full.json"
+                            tmp_prof = Path(td_m1) / "ephemeral_kimi_profile.json"
+                            tmp_prof.write_text(kimi_src.read_text(encoding="utf-8"), encoding="utf-8")
+                            orig_read = profiles.read_overrides
+                            read_calls = []
+
+                            def _counting_read():
+                                read_calls.append(1)
+                                return orig_read()
+
+                            with patch.object(profiles, "read_overrides", side_effect=_counting_read):
+                                with profiles.selection_scope(model_profile=str(tmp_prof), state_dir=Path(td_m1), inherit=False):
+                                    spec_mp = {
+                                        "project": "proj-mp-kimi", "mode": "goal", "objective": "Model profile replay test",
+                                        "research_effort": "deep", "workspace_api": 1, "workspace": {"objective_scope": "run"},
+                                    }
+                                    snap_mp = v6_goal.start(conn_m1, spec_mp, run_key="b21-mp-kimi", current=None)
+                                    self.assertEqual(len(read_calls), 1, "Admission must read model_profile exactly once (no host/budget TOCTOU)")
+                                    row_mp = conn_m1.execute("SELECT * FROM runs WHERE run_id=?", (snap_mp["run_id"],)).fetchone()
+                                    self.assertEqual(json.loads(row_mp["inputs_json"])["inputs"].get("budget_profile"), "oauth_deep_large")
+                                    self.assertEqual(json.loads(row_mp["agent_policy_json"]).get("p0_brain_mode"), "kimi")
+                                    # Delete profile file and replay start with saved current row -> must succeed without re-reading profile
+                                    tmp_prof.unlink()
+                                    snap_replay = v6_goal.start(conn_m1, spec_mp, run_key="b21-mp-kimi", current=row_mp)
+                                    self.assertEqual(snap_replay["run_id"], snap_mp["run_id"])
+                                    self.assertEqual(len(read_calls), 1, "Replaying saved start must not re-read deleted model_profile")
                     finally:
-                        for c in (conn_o1, conn_o2, conn_k1, conn_k2, conn_m1):
+                        for c in (conn_o1, conn_o2, conn_m1):
                             c.close()
                 # Replay: omitted matches omitted; explicit oauth_research against legacy spec lacking budget_profile MUST reject!
                 self.assertTrue(research._same_goal({"objective": "Q", "project": "p"}, {"objective": "Q", "project": "p"}))

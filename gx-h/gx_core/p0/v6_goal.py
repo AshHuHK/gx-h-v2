@@ -194,21 +194,6 @@ def start(conn, spec, *, run_key, current):
         wapi = spec["workspace_api"]
         if type(wapi) is not int or wapi not in (0, 1):
             raise SchemaInvalid("workspace_api must be integer 0 or 1")
-    if "budget_profile" in spec:
-        effective_budget_profile = spec["budget_profile"]
-    elif not spec.get("historical_replay") and not spec.get("predecessor"):
-        from . import profiles
-        brain_mode = profiles.active_brain_mode() or (
-            profiles.read_overrides().get("brain_mode") if profiles.active_model_profile() else None
-        )
-        if brain_mode in profiles.BRAIN_MODES:
-            effective_budget_profile = (
-                "oauth_deep_large" if spec.get("research_effort") == "deep" else "oauth_research"
-            )
-        else:
-            effective_budget_profile = "p0"
-    else:
-        effective_budget_profile = "p0"
     if "closing_terms" in spec:
         from . import research_closeout
         if not harness_policy.enabled(spec):
@@ -294,8 +279,10 @@ def start(conn, spec, *, run_key, current):
         v6_prospective.validate_opening(spec, public)
     draft_extra = {"project_drafts": draft_grants} if draft_grants is not None else {}
     inputs = {"p0": True, "mode": "goal", "p0_spec": {**spec, **draft_extra}, "capability_catalog": public, **draft_extra}
-    if effective_budget_profile != "p0" or "budget_profile" in spec:
-        inputs["budget_profile"] = effective_budget_profile
+    has_explicit_budget = "budget_profile" in spec or bool(spec.get("historical_replay")) or bool(spec.get("predecessor"))
+    explicit_budget_profile = spec["budget_profile"] if "budget_profile" in spec else "p0"
+    if "budget_profile" in spec:
+        inputs["budget_profile"] = explicit_budget_profile
     if harness_policy.enabled(spec):
         inputs["harness_policy"] = spec["harness_policy"]
         if not spec.get("historical_replay"):
@@ -423,16 +410,18 @@ def start(conn, spec, *, run_key, current):
                                    expected_sha256=material["sha256"])
         ensure_task(conn, rid)
 
+    start_args = {
+        "objective": spec["objective"],
+        "project_ref": spec["project"],
+        "inputs": inputs,
+        "input_files": files,
+        "idempotency_key": workspace.start_key(spec["project"], run_key),
+    }
+    if has_explicit_budget:
+        start_args["budget_profile"] = explicit_budget_profile
     outcome = service.run_start(
         ctx,
-        {
-            "objective": spec["objective"],
-            "project_ref": spec["project"],
-            "budget_profile": effective_budget_profile,
-            "inputs": inputs,
-            "input_files": files,
-            "idempotency_key": workspace.start_key(spec["project"], run_key),
-        },
+        start_args,
         prepare_p0=bootstrap,
         plugin_binding=Bound(DEFAULT_HOOKS, composition),
         workspace_key=run_key,

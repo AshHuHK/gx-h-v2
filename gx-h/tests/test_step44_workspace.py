@@ -4102,10 +4102,15 @@ PYEOF
                         succ_spec = successor._spec(conn, Path(td) / "state", parent_row, {"goal_version": 1, "closed_event": 1, "decision_ref": "gxa_close"}, "m-succ", "Follow up", {})
                     self.assertEqual(succ_spec.get("workspace_api"), 1)
 
-                # --- (4) OAuth brain mode defaults budget_profile to oauth_research without mutating p0_spec ---
-                with tempfile.TemporaryDirectory() as td_o1, tempfile.TemporaryDirectory() as td_o2:
+                # --- (4) Active brain modes (oauth/kimi/mode-a & model_profile) default budget_profile without mutating p0_spec ---
+                with tempfile.TemporaryDirectory() as td_o1, tempfile.TemporaryDirectory() as td_o2, \
+                        tempfile.TemporaryDirectory() as td_k1, tempfile.TemporaryDirectory() as td_k2, \
+                        tempfile.TemporaryDirectory() as td_m1:
                     conn_o1 = self._open_db(Path(td_o1))
                     conn_o2 = self._open_db(Path(td_o2))
+                    conn_k1 = self._open_db(Path(td_k1))
+                    conn_k2 = self._open_db(Path(td_k2))
+                    conn_m1 = self._open_db(Path(td_m1))
                     try:
                         with profiles.selection_scope(brain_mode="oauth"):
                             rid_oauth = self._start_workspace_run(conn_o1, run_key="b21-oauth-def", project="proj-oauth-def")
@@ -4127,9 +4132,35 @@ PYEOF
                             row_exp = conn_o2.execute("SELECT inputs_json FROM runs WHERE run_id=?", (snap_exp["run_id"],)).fetchone()
                             self.assertEqual(json.loads(row_exp["inputs_json"])["inputs"]["p0_spec"].get("budget_profile"), "p0")
                             self.assertEqual(json.loads(row_exp["inputs_json"])["inputs"].get("budget_profile"), "p0")
+                        # Kimi medium -> oauth_research; Kimi deep -> oauth_deep_large; mode-a & model_profile brain_mode honored
+                        kimi_env = {"KIMI_API_KEY": "sk-test-key-00000000000000000000"}
+                        with patch.dict(os.environ, kimi_env):
+                            with profiles.selection_scope(brain_mode="kimi", state_dir=Path(td_k1)):
+                                rid_k_med = self._start_workspace_run(conn_k1, run_key="b21-kimi-med", project="proj-kimi-med")
+                                row_km = conn_k1.execute("SELECT * FROM runs WHERE run_id=?", (rid_k_med,)).fetchone()
+                                inp_km = json.loads(row_km["inputs_json"])["inputs"]
+                                self.assertEqual(inp_km.get("budget_profile"), "oauth_research")
+                                self.assertNotIn("budget_profile", inp_km["p0_spec"])
+                                self.assertGreater(json.loads(row_km["budget_json"])["tokens"], 1_000_000_000)
+                                spec_k_deep = {
+                                    "project": "proj-kimi-deep", "mode": "goal", "objective": "Deep kimi run",
+                                    "research_effort": "deep", "workspace_api": 1, "workspace": {"objective_scope": "run"},
+                                }
+                                snap_kd = v6_goal.start(conn_k2, spec_k_deep, run_key="b21-kimi-deep", current=None)
+                                row_kd = conn_k2.execute("SELECT * FROM runs WHERE run_id=?", (snap_kd["run_id"],)).fetchone()
+                                inp_kd = json.loads(row_kd["inputs_json"])["inputs"]
+                                self.assertEqual(inp_kd.get("budget_profile"), "oauth_deep_large")
+                                self.assertNotIn("budget_profile", inp_kd["p0_spec"])
+                                self.assertGreater(json.loads(row_kd["budget_json"])["tokens"], 1_000_000_000)
+                                self.assertGreaterEqual(json.loads(row_kd["budget_json"])["gpu_jobs"], 128)
+                            kimi_profile = Path(__file__).resolve().parents[1] / "config" / "profiles" / "kimi-full.json"
+                            with profiles.selection_scope(model_profile=str(kimi_profile), state_dir=Path(td_m1), inherit=False):
+                                rid_mp = self._start_workspace_run(conn_m1, run_key="b21-mp-kimi", project="proj-mp-kimi")
+                                row_mp = conn_m1.execute("SELECT * FROM runs WHERE run_id=?", (rid_mp,)).fetchone()
+                                self.assertEqual(json.loads(row_mp["inputs_json"])["inputs"].get("budget_profile"), "oauth_research")
                     finally:
-                        conn_o1.close()
-                        conn_o2.close()
+                        for c in (conn_o1, conn_o2, conn_k1, conn_k2, conn_m1):
+                            c.close()
                 # Replay: omitted matches omitted; explicit oauth_research against legacy spec lacking budget_profile MUST reject!
                 self.assertTrue(research._same_goal({"objective": "Q", "project": "p"}, {"objective": "Q", "project": "p"}))
                 self.assertFalse(research._same_goal({"objective": "Q", "project": "p"}, {"objective": "Q", "project": "p", "budget_profile": "oauth_research"}))

@@ -198,7 +198,15 @@ def start(conn, spec, *, run_key, current):
         effective_budget_profile = spec["budget_profile"]
     elif not spec.get("historical_replay") and not spec.get("predecessor"):
         from . import profiles
-        effective_budget_profile = "oauth_research" if profiles.active_brain_mode() == "oauth" else "p0"
+        brain_mode = profiles.active_brain_mode() or (
+            profiles.read_overrides().get("brain_mode") if profiles.active_model_profile() else None
+        )
+        if brain_mode in profiles.BRAIN_MODES:
+            effective_budget_profile = (
+                "oauth_deep_large" if spec.get("research_effort") == "deep" else "oauth_research"
+            )
+        else:
+            effective_budget_profile = "p0"
     else:
         effective_budget_profile = "p0"
     if "closing_terms" in spec:

@@ -4,10 +4,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 
 from gx_core import config
-from gx_core.errors import ApprovalRequired, IllegalTransition, ResourceDenied, SchemaInvalid
+from gx_core.errors import ApprovalRequired, IllegalTransition, ResourceDenied, SchemaInvalid, StaleRevision
 from gx_core.plugins.catalog import Catalog
 from gx_core.v2.artifacts import ArtifactStore, NamedInputEdge
 from gx_core.v2.budgets import BudgetLedger
@@ -248,6 +250,136 @@ class TestStage0OpsPolicy(unittest.TestCase):
         with self.assertRaises(SchemaInvalid):
             resolve_policy("af3-fold@3", base_resources=pm_af3.manifest["resources"], ops_config={"schema": "gx.ops/1", "site": [{"match": None, "set": {"wall_seconds": 2700}}]}, limits=self.limits)
         gpu_alloc.close()
+        store.close()
+
+    def test_r4_mid_probe_gpu_ceilings_and_atomic_launch_claim(self) -> None:
+        """Covers R3 Codex #2 #3 (live GPU ceiling tightened mid-probe) & Codex #1 #4 (late takeover/cancel)."""
+        pm_af3 = load_package_method(self.catalog, ("org.gx.model-af3", "1.4.0"), "af3-fold@3")
+        fake_apps = lambda _t: {"ok": True, "apps": []}
+
+        # (1) Mid-probe tightening of max_concurrent_gpu_jobs (3->1) and min_free_mib (8192->10000).
+        lim1 = json.loads(json.dumps(self.limits))
+        lim1["gpu"]["max_concurrent_gpu_jobs"] = 3
+        lim1["gpu"]["min_free_mib"] = 8192
+        store = open_store(self.root / "r4_ceil.db")
+        arts = ArtifactStore(store, self.root / "r4_arts")
+        budgets = BudgetLedger(store)
+        budgets.init_budget("b-r4", {"job_submissions": 20, "cpu_seconds": 200000, "gpu_jobs": 20, "gpu_minutes": 2000})
+        run = store.create_run("proj-r4")
+        r_af3 = resolve_policy("af3-fold@3", base_resources=pm_af3.manifest["resources"], limits=lim1)
+
+        probe_step = {"n": 0}
+        def probe_tighten_slots(_t):
+            probe_step["n"] += 1
+            if probe_step["n"] == 1:
+                lim1["gpu"]["max_concurrent_gpu_jobs"] = 1
+            return {
+                "ok": True,
+                "devices": [{"index": 0, "uuid": "GPU-33333333-3333-3333-3333-333333333333", "name": "H800-sim",
+                             "memory_used_mib": 1000, "memory_free_mib": 79000, "memory_total_mib": 80000}],
+            }
+        gpu1 = GpuAllocator(self.root / "r4_gpu1.db", device_probe=probe_tighten_slots, compute_apps_probe=fake_apps)
+        eng1 = ComputeEngine(store, arts, budgets, self.root / "r4_jobs1", gpu_allocator=gpu1, limits_provider=lambda: lim1)
+        hold = gpu1.acquire("existing-a", 4096, max_slots=3, min_free_mib=8192)
+        marker1 = self.root / "ran_slots.txt"
+        jb = eng1.submit(BoundCall(
+            run_id=run["run_id"], op_id="tighten-slots", capability_version="af3-fold@3",
+            argv_template=["{env.python}", "-c", f"import pathlib; pathlib.Path({str(marker1)!r}).write_text('ran')"],
+            inputs=[], resolved=r_af3, science_key="sk-ts", budget_ref="b-r4",
+        ))
+        with self.assertRaises(ResourceDenied):
+            eng1.launch(jb["job_id"])
+        self.assertFalse(marker1.exists())
+        self.assertIsNone(gpu1.slot_for_job(jb["job_id"]))
+        jb_done = eng1.reconcile_job(jb["job_id"])
+        self.assertEqual(jb_done["status"], "FAILED")
+        self.assertEqual(budgets.reservation_for_job(jb["job_id"])["status"], "RELEASED")
+        self.assertEqual(budgets.state("b-r4")["spent"]["gpu_jobs"], 0)
+        p_h = gpu1.drain(hold["uuid"], hold["slot"], "existing-a", hold["token"], never_started=True)
+        gpu1.release(hold["uuid"], hold["slot"], "existing-a", hold["token"], drain_proof=p_h)
+        gpu1.close()
+
+        # (1b) Mid-probe tightening of min_free_mib (8192 -> 10000) with 25000 free & 16384 need (rem 8616 < 10000).
+        lim2 = json.loads(json.dumps(self.limits))
+        lim2["gpu"]["max_concurrent_gpu_jobs"] = 3
+        lim2["gpu"]["min_free_mib"] = 8192
+        def probe_tighten_free(_t):
+            lim2["gpu"]["min_free_mib"] = 10000
+            return {
+                "ok": True,
+                "devices": [{"index": 0, "uuid": "GPU-44444444-4444-4444-4444-444444444444", "name": "H800-sim",
+                             "memory_used_mib": 55000, "memory_free_mib": 25000, "memory_total_mib": 80000}],
+            }
+        gpu2 = GpuAllocator(self.root / "r4_gpu2.db", device_probe=probe_tighten_free, compute_apps_probe=fake_apps)
+        eng2 = ComputeEngine(store, arts, budgets, self.root / "r4_jobs2", gpu_allocator=gpu2, limits_provider=lambda: lim2)
+        marker2 = self.root / "ran_free.txt"
+        jf = eng2.submit(BoundCall(
+            run_id=run["run_id"], op_id="tighten-free", capability_version="af3-fold@3",
+            argv_template=["{env.python}", "-c", f"import pathlib; pathlib.Path({str(marker2)!r}).write_text('ran')"],
+            inputs=[], resolved=r_af3, science_key="sk-tf", budget_ref="b-r4",
+        ))
+        with self.assertRaises(ResourceDenied):
+            eng2.launch(jf["job_id"])
+        self.assertFalse(marker2.exists())
+        self.assertIsNone(gpu2.slot_for_job(jf["job_id"]))
+        self.assertEqual(eng2.reconcile_job(jf["job_id"])["status"], "FAILED")
+        self.assertEqual(budgets.reservation_for_job(jf["job_id"])["status"], "RELEASED")
+        self.assertEqual(budgets.state("b-r4")["spent"]["gpu_jobs"], 0)
+        gpu2.close()
+
+        # (2) Lease takeover + CANCELLED during second limits_provider() call -> 0 start, 0 charge, 0 slot leak!
+        run_c = store.create_run("proj-r4-cancel")
+        store_b = open_store(self.root / "r4_ceil.db")
+        entered_second = threading.Event()
+        release_second = threading.Event()
+        calls = {"n": 0}
+        def slow_second_limits():
+            calls["n"] += 1
+            if calls["n"] == 2:
+                entered_second.set()
+                release_second.wait(timeout=5.0)
+            return self.limits
+        fake_ok = lambda _t: {
+            "ok": True,
+            "devices": [{"index": 0, "uuid": "GPU-55555555-5555-5555-5555-555555555555", "name": "H800-sim",
+                         "memory_used_mib": 1000, "memory_free_mib": 79000, "memory_total_mib": 80000}],
+        }
+        gpu3 = GpuAllocator(self.root / "r4_gpu3.db", device_probe=fake_ok, compute_apps_probe=fake_apps)
+        eng_a = ComputeEngine(store, arts, budgets, self.root / "r4_jobs3", gpu_allocator=gpu3, limits_provider=slow_second_limits)
+        eng_b = ComputeEngine(store_b, ArtifactStore(store_b, self.root / "r4_arts"), BudgetLedger(store_b), self.root / "r4_jobs3", gpu_allocator=gpu3)
+        marker3 = self.root / "ran_late_cancel.txt"
+        jc = eng_a.submit(BoundCall(
+            run_id=run_c["run_id"], op_id="late-cancel", capability_version="af3-fold@3",
+            argv_template=["{env.python}", "-c", f"import pathlib; pathlib.Path({str(marker3)!r}).write_text('ran')"],
+            inputs=[], resolved=r_af3, science_key="sk-lc", budget_ref="b-r4",
+        ))
+        err_box: list[BaseException] = []
+        def run_a():
+            try:
+                eng_a.launch(jc["job_id"], owner="host-a", ttl_seconds=0.35)
+            except BaseException as exc:
+                err_box.append(exc)
+        t = threading.Thread(target=run_a, daemon=True)
+        t.start()
+        self.assertTrue(entered_second.wait(timeout=5.0))
+        time.sleep(0.42)
+        lease_b = store_b.claim_job_lease(jc["job_id"], "host-b", ttl_seconds=60.0)
+        self.assertEqual(lease_b["epoch"], 2)
+        store_b.set_run_status(run_c["run_id"], "CANCELLED")
+        self.assertFalse((eng_a.job_dir(jc["job_id"]) / "launch.claim").exists())
+        release_second.set()
+        t.join(timeout=5.0)
+        self.assertEqual(len(err_box), 1)
+        self.assertIsInstance(err_box[0], (StaleRevision, IllegalTransition))
+        self.assertFalse(marker3.exists(), "stale lease must NEVER launch tool after takeover+CANCELLED")
+        self.assertIsNone(gpu3.slot_for_job(jc["job_id"]))
+        jc_done = eng_b.wait(jc["job_id"], timeout_seconds=5.0, owner="host-b")
+        self.assertIn(jc_done["status"], ("FAILED", "CANCELLED"))
+        self.assertEqual(budgets.reservation_for_job(jc["job_id"])["status"], "RELEASED")
+        self.assertEqual(budgets.state("b-r4")["spent"]["gpu_jobs"], 0)
+        self.assertEqual(budgets.state("b-r4")["spent"]["job_submissions"], 0)
+        gpu3.close()
+        store_b.close()
         store.close()
 
 

@@ -256,10 +256,31 @@ class GpuAllocator:
                         "INSERT INTO gpu_slots(uuid, slot, job_id, token, mib, state, owner_json) VALUES (?, ?, ?, ?, ?, 'RESERVED', ?)",
                         (uuid, slot, job_id, token, need_mib, strict_json_dumps(owner)),
                     )
-                    return {"uuid": uuid, "slot": slot, "job_id": job_id, "token": token, "mib": need_mib, "state": "RESERVED", "device": dev, "owner": owner}
+                    return {
+                        "uuid": uuid, "slot": slot, "job_id": job_id, "token": token, "mib": need_mib,
+                        "state": "RESERVED", "device": dev, "owner": owner, "headroom_mib": eff_free - need_mib,
+                    }
                 if last_err is not None:
                     raise last_err
         raise ResourceDenied("GPU probe remained stale across retries", details={"rule": "gpu_probe_stale"})
+
+    def verify_slot_limits(
+        self, uuid: str, slot: int, job_id: str, token: str, *, max_slots: int, min_free_mib: int,
+        device: Mapping[str, Any], headroom_mib: int | None = None,
+    ) -> None:
+        """Re-check an already-acquired RESERVED slot against tightened live slot/free-VRAM ceilings."""
+        with self._tx():
+            holders = self.list_slots(uuid)
+            mine = next((h for h in holders if h["slot"] == slot and h["job_id"] == job_id and h["token"] == token), None)
+            if mine is None or mine["state"] != "RESERVED":
+                raise StaleRevision(f"GPU slot for {job_id} is no longer RESERVED")
+            if max_slots < 1 or len(holders) > max_slots:
+                raise ResourceDenied(f"GPU {uuid} exceeds live slot limit ({len(holders)}/{max_slots})", details={"rule": "gpu_slots_full"})
+            if sum(h["mib"] for h in holders) + min_free_mib > int(device["memory_total_mib"]):
+                raise ResourceDenied(f"GPU {uuid} declared VRAM exceeds total under live min_free_mib", details={"rule": "gpu_declared_vram_exceeded"})
+            rem_free = int(device["memory_free_mib"]) - sum(h["mib"] for h in holders if h["state"] == "RESERVED")
+            if rem_free < min_free_mib or (headroom_mib is not None and headroom_mib < min_free_mib):
+                raise ResourceDenied(f"GPU {uuid} remaining free VRAM below live min_free_mib ({min_free_mib})", details={"rule": "gpu_free_vram_insufficient"})
 
     def bind_owner(
         self, uuid: str, slot: int, job_id: str, token: str, owner_patch: Mapping[str, Any], *, state: str | None = None

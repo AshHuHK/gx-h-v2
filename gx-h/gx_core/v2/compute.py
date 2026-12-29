@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -236,16 +237,12 @@ def _runner_execute(job_dir: Path) -> int:
     return 0
 
 
-def _detach_launcher(job_dir: Path) -> int:
+def _claim_launch_file(job_dir: Path, payload: Mapping[str, Any]) -> None:
     claim = job_dir / "launch.claim"
-    payload = json.dumps({"mode": "LAUNCH", "pid": os.getpid()}, sort_keys=True).encode("utf-8") + b"\n"
+    raw = json.dumps(dict(payload), sort_keys=True).encode("utf-8") + b"\n"
+    fd = os.open(str(claim), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
-        fd = os.open(str(claim), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        print(json.dumps({"error": "already_claimed_or_fenced"}))
-        return 3
-    try:
-        os.write(fd, payload)
+        os.write(fd, raw)
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -254,6 +251,17 @@ def _detach_launcher(job_dir: Path) -> int:
         os.fsync(dfd)
     finally:
         os.close(dfd)
+
+
+def _detach_launcher(job_dir: Path, expected_token: str) -> int:
+    try:
+        doc = json.loads((job_dir / "launch.claim").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print(json.dumps({"error": "missing_launch_claim"}))
+        return 3
+    if not isinstance(doc, dict) or doc.get("mode") != "LAUNCH" or doc.get("claim_token") != expected_token:
+        print(json.dumps({"error": "already_claimed_or_fenced"}))
+        return 3
 
     with (job_dir / "runner_stderr.log").open("wb") as rerr:
         child = subprocess.Popen(
@@ -280,8 +288,8 @@ def _detach_launcher(job_dir: Path) -> int:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--detach":
-        raise SystemExit(_detach_launcher(Path(sys.argv[2])))
+    if len(sys.argv) == 4 and sys.argv[1] == "--detach":
+        raise SystemExit(_detach_launcher(Path(sys.argv[2]), sys.argv[3]))
     if len(sys.argv) == 3 and sys.argv[1] == "--runner":
         raise SystemExit(_runner_execute(Path(sys.argv[2])))
     raise SystemExit(1)
@@ -562,9 +570,10 @@ class ComputeEngine:
         return [_PLACEHOLDER_RE.sub(_sub, tok) for tok in admission["argv_template"]]
 
     def _release_aborted_gpu_slot(self, jdir: Path, job_id: str, gpu_slot: Mapping[str, Any] | None, reason: str) -> None:
+        fenced = try_fence_launch(jdir, reason)
         if gpu_slot is None or self.gpu_allocator is None:
             return
-        if try_fence_launch(jdir, reason) and self.gpu_allocator.slot_for_job(job_id) is not None:
+        if fenced and self.gpu_allocator.slot_for_job(job_id) is not None:
             proof = self.gpu_allocator.drain(
                 gpu_slot["uuid"], gpu_slot["slot"], job_id, gpu_slot["token"], never_started=True
             )
@@ -610,11 +619,11 @@ class ComputeEngine:
         ]
         argv = self._render_argv(admission, self.artifacts.stage(edges, jdir / "in", run_id=job["run_id"]), jdir / "out")
         res = job["resources"]
+        gopts = dict(gpu_opts or {})
         gpu_slot: dict[str, Any] | None = None
         if res.get("gpu") is not None:
             if self.gpu_allocator is None:
                 raise IllegalTransition("GPU job requires a configured GpuAllocator")
-            gopts = dict(gpu_opts or {})
             gpu_lim = live_lim.get("gpu") or {}
             live_max_slots = int(gpu_lim.get("max_concurrent_gpu_jobs", 3))
             live_min_free = int(gpu_lim.get("min_free_mib", res["guard_policy"]["gpu_min_free_mib"]))
@@ -648,26 +657,52 @@ class ComputeEngine:
             if "after_gpu_acquire" in hooks:
                 hooks["after_gpu_acquire"](job_id, gpu_slot)
 
-        # Final pre-spawn fence: verify lease, run status, live switches/ceilings, and job state right before detach!
+        # Final pre-spawn fence: write spec, re-check live policy & GPU slot ceilings, then atomically
+        # claim launch.claim INSIDE BEGIN IMMEDIATE (zero window after lease takeover or run cancel!).
+        claim_token = secrets.token_hex(16)
+        claimed = False
         try:
-            self.store.assert_job_lease(job_id, owner, lease["epoch"])
-            cur_pre = self.get_job(job_id)
-            if cur_pre["status"] != "SUBMITTING" or cur_pre["exec"].get("cancel_requested"):
-                raise IllegalTransition(f"job {job_id} aborted before detach ({cur_pre['status']})")
-            if self.store.get_run(job["run_id"])["status"] != "ACTIVE":
-                raise IllegalTransition(f"run {job['run_id']} not ACTIVE before detach")
-            self._check_live_policy(job["resources"])
+            _atomic_write_json(jdir / "spec.json", {
+                "job_id": job_id, "run_id": job["run_id"], "argv": argv, "cwd": admission.get("cwd") or str(jdir / "work"),
+                "launch_env": admission.get("launch_env") or {}, "timeout_seconds": int(res["wall_seconds"]),
+                "guard_policy": res["guard_policy"], "gpu_uuid": gpu_slot["uuid"] if gpu_slot else None,
+            })
+            live_lim2 = self._check_live_policy(job["resources"])
+            if gpu_slot is not None and self.gpu_allocator is not None:
+                gpu_lim2 = live_lim2.get("gpu") or {}
+                live_max2 = int(gpu_lim2.get("max_concurrent_gpu_jobs", 3))
+                live_min2 = int(gpu_lim2.get("min_free_mib", res["guard_policy"]["gpu_min_free_mib"]))
+                eff_max2 = min(int(gopts["max_slots"]), live_max2) if "max_slots" in gopts else live_max2
+                eff_min2 = max(int(gopts["min_free_mib"]), live_min2) if "min_free_mib" in gopts else max(int(res["guard_policy"]["gpu_min_free_mib"]), live_min2)
+                self.gpu_allocator.verify_slot_limits(
+                    gpu_slot["uuid"], gpu_slot["slot"], job_id, gpu_slot["token"],
+                    max_slots=eff_max2, min_free_mib=eff_min2, device=gpu_slot["device"],
+                    headroom_mib=gpu_slot.get("headroom_mib"),
+                )
+            with self.store.tx():
+                self.store.assert_job_lease(job_id, owner, lease["epoch"])
+                cur_pre = self.get_job(job_id)
+                if cur_pre["status"] != "SUBMITTING" or cur_pre["exec"].get("cancel_requested"):
+                    raise IllegalTransition(f"job {job_id} aborted before detach ({cur_pre['status']})")
+                if self.store.get_run(job["run_id"])["status"] != "ACTIVE":
+                    raise IllegalTransition(f"run {job['run_id']} not ACTIVE before detach")
+                ex_pre = {**cur_pre["exec"], "launch_claim_token": claim_token}
+                self.store.conn.execute("UPDATE jobs SET exec_json=? WHERE job_id=?", (strict_json_dumps(ex_pre), job_id))
+                try:
+                    _claim_launch_file(jdir, {
+                        "mode": "LAUNCH", "job_id": job_id, "owner": owner,
+                        "epoch": lease["epoch"], "claim_token": claim_token, "pid": os.getpid(),
+                    })
+                except FileExistsError as exc:
+                    raise IllegalTransition(f"job {job_id} launch already claimed or fenced") from exc
+                claimed = True
         except BaseException:
-            self._release_aborted_gpu_slot(jdir, job_id, gpu_slot, "aborted-before-detach")
+            if not claimed:
+                self._release_aborted_gpu_slot(jdir, job_id, gpu_slot, "aborted-before-detach")
             raise
 
-        _atomic_write_json(jdir / "spec.json", {
-            "job_id": job_id, "run_id": job["run_id"], "argv": argv, "cwd": admission.get("cwd") or str(jdir / "work"),
-            "launch_env": admission.get("launch_env") or {}, "timeout_seconds": int(res["wall_seconds"]),
-            "guard_policy": res["guard_policy"], "gpu_uuid": gpu_slot["uuid"] if gpu_slot else None,
-        })
         done = subprocess.run(
-            [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--detach", str(jdir)],
+            [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--detach", str(jdir), claim_token],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, cwd="/", env=dict(_MIN_ENV),
         )
         if "after_fork_drop_ack" in hooks:

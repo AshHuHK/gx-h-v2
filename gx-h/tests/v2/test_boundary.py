@@ -31,10 +31,11 @@ def _resolve_import(module_name: str, is_pkg_init: bool, node: ast.AST) -> list[
             drop = node.level - 1 if is_pkg_init else node.level
             base = ".".join(parts[:-drop] if drop > 0 else parts)
             if node.module:
-                return [f"{base}.{node.module}" if base else node.module]
+                target = f"{base}.{node.module}" if base else node.module
+                return [target] + [f"{target}.{a.name}" for a in node.names if a.name != "*"]
             return [f"{base}.{alias.name}" if base else alias.name for alias in node.names]
         if node.module:
-            return [node.module]
+            return [node.module] + [f"{node.module}.{a.name}" for a in node.names if a.name != "*"]
     return []
 
 
@@ -131,8 +132,8 @@ with tempfile.TemporaryDirectory() as td:
     seal = store.seal_idempotent(run["run_id"], "seal1", {"x": 1}, actor="host", kind="milestone.sealed", payload={"ok": True}, outbox_key="seal:1")
     proj_tables = sorted(r[0] for r in store.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall())
     node_tables = sorted(r[0] for r in gpu_alloc.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall())
-    p0_mods = sorted(k for k in sys.modules if k.startswith("gx_core.p0") or k.startswith("gx_core.jobs.verification"))
-    bio_mods = sorted(k for k in sys.modules if any(t in k.lower() for t in ("gemmi", "biopython", "rdkit", "anndata", "mdanalysis", "gx_bio")))
+    p0_mods = sorted(k for k in sys.modules if k.startswith(("gx_core.p0", "gx_core.jobs.verification", "gx_core.jobs.runner", "gx_core.jobs.capacity")))
+    bio_mods = sorted(k for k in sys.modules if k == "Bio" or k.startswith("Bio.") or any(t in k.lower() for t in ("gemmi", "biopython", "rdkit", "anndata", "mdanalysis", "gx_bio")))
     print(json.dumps({"status": done["status"], "sealed": seal["sealed"], "proj_tables": proj_tables, "node_tables": node_tables, "p0_mods": p0_mods, "bio_mods": bio_mods}))
     gpu_alloc.close()
     store.close()

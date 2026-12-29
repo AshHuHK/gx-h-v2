@@ -3,17 +3,23 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import hashlib
 import importlib
 from pathlib import Path
+import re
+import sqlite3
 import sys
 from typing import Any, Mapping
+from urllib.parse import quote
 
-from ..errors import ContentHashMismatch, EvaluatorInvalid
+from ..errors import ArtifactHashMismatch, ArtifactNotFound, ContentHashMismatch, EvaluatorInvalid, ScopeDenied
 from ..plugins.catalog import Catalog, Key
 from ..plugins.imports import VerifiedImports, compile_package, namespace_for
 from .artifacts import ArtifactStore
+from .store import strict_json_loads
 
 VALID_VERDICTS = frozenset({"VERIFIED", "CONTRADICTED", "UNASSESSED"})
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -47,23 +53,48 @@ class _EvaluatorRegContext:
 
 
 class ReadOnlyVerifierContext:
-    """Read-only artifact view passed to plugin verifiers (zero raw DB handle or writes)."""
+    """Engine-enforced read-only artifact view (SQLite mode=ro URI; holds ZERO writable store)."""
 
-    __slots__ = ("_artifacts", "_run_id", "_writable")
+    __slots__ = ("_db_uri", "_blobs_dir", "_run_id", "_writable")
 
     def __init__(self, artifacts: ArtifactStore, run_id: str) -> None:
-        self._artifacts = artifacts
-        self._run_id = run_id
+        self._db_uri = f"file:{quote(str(artifacts.store.path.resolve()), safe='/')}?mode=ro"
+        self._blobs_dir = artifacts.blobs_dir.resolve()
+        self._run_id = str(run_id)
         self._writable = False
 
+    def _query_row(self, ref: str) -> dict[str, Any]:
+        conn = sqlite3.connect(self._db_uri, uri=True, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute("SELECT * FROM artifacts WHERE ref=?", (ref,)).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            raise ArtifactNotFound(f"unknown artifact ref: {ref}", details={"ref": ref})
+        if row["run_id"] != self._run_id:
+            raise ScopeDenied(f"artifact {ref} belongs to run {row['run_id']}, not {self._run_id}")
+        return {
+            "ref": row["ref"], "run_id": row["run_id"], "sha256": row["sha256"],
+            "bytes": int(row["bytes"]), "media_type": row["media_type"],
+            "object_type": row["object_type"], "schema_ref": row["schema_ref"], "origin_ref": row["origin_ref"],
+        }
+
     def describe(self, ref: str) -> dict[str, Any]:
-        return self._artifacts.describe(ref, run_id=self._run_id).to_dict()
+        return self._query_row(ref)
 
     def read_bytes(self, ref: str) -> bytes:
-        return self._artifacts.read_bytes(ref, run_id=self._run_id)
+        meta = self._query_row(ref)
+        path = self._blobs_dir / meta["sha256"][:2] / meta["sha256"]
+        if not path.is_file():
+            raise ArtifactNotFound(f"missing blob for artifact {ref}")
+        data = path.read_bytes()
+        if len(data) != meta["bytes"] or hashlib.sha256(data).hexdigest() != meta["sha256"]:
+            raise ArtifactHashMismatch(f"artifact {ref} failed integrity check")
+        return data
 
     def read_json(self, ref: str) -> Any:
-        return self._artifacts.read_json(ref, run_id=self._run_id)
+        return strict_json_loads(self.read_bytes(ref))
 
 
 @dataclass(frozen=True)
@@ -139,6 +170,26 @@ def _fallback_receipt(
     return receipt
 
 
+def _receipt_matches_binding(
+    result: Mapping[str, Any], *, run_id: str, job_id: str, capability: str,
+    staged_files: Mapping[str, tuple[Path, str]],
+) -> bool:
+    if result.get("job_id") != job_id or result.get("run_id") != run_id or result.get("capability") != capability:
+        return False
+    expected = {name: sha for name, (_, sha) in staged_files.items()}
+    pub = result.get("published_outputs")
+    if pub is None:
+        return not expected
+    if not isinstance(pub, list):
+        return False
+    reported: dict[str, str] = {}
+    for row in pub:
+        if not isinstance(row, Mapping) or not isinstance(row.get("output_name"), str) or not isinstance(row.get("sha256"), str):
+            return False
+        reported[row["output_name"]] = row["sha256"]
+    return reported == expected
+
+
 def assess(
     admission: Mapping[str, Any],
     staged_files: Mapping[str, tuple[Path, str]],
@@ -146,7 +197,7 @@ def assess(
     *,
     registry: VerifierRegistry | None = None,
 ) -> dict[str, Any]:
-    """Run declared independent verifier out-of-lock; missing/mismatched/error -> UNASSESSED."""
+    """Run declared independent verifier out-of-lock; missing pin/mismatch/error -> UNASSESSED."""
     run_id = str(admission.get("run_id") or "")
     job_id = str(admission.get("job_id") or "")
     capability = str(admission.get("capability_version") or admission.get("capability") or "")
@@ -156,11 +207,13 @@ def assess(
     if not isinstance(vspec, Mapping) or not isinstance(vspec.get("id"), str) or not vspec["id"].strip():
         return _fallback_receipt(run_id, job_id, capability, staged_files, reason="invalid_verifier_declaration")
     vid = str(vspec["id"])
-    digest = str(vspec["digest"]) if vspec.get("digest") else None
+    raw_digest = vspec.get("digest")
+    if not isinstance(raw_digest, str) or not _HEX64.fullmatch(raw_digest):
+        return _fallback_receipt(run_id, job_id, capability, staged_files, verifier_id=vid, reason="missing_verifier_digest_pin")
     if registry is None:
         return _fallback_receipt(run_id, job_id, capability, staged_files, verifier_id=vid, reason="verifier_registry_unavailable")
     try:
-        loaded = registry.load(vid, expected_digest=digest)
+        loaded = registry.load(vid, expected_digest=raw_digest)
     except Exception as exc:
         return _fallback_receipt(run_id, job_id, capability, staged_files, verifier_id=vid, reason="verifier_load_or_pin_failed", error=str(exc))
     try:
@@ -178,10 +231,15 @@ def assess(
             run_id, job_id, capability, staged_files, verifier_id=vid, package_sha=loaded.package_sha,
             reason="invalid_verifier_receipt",
         )
+    if not _receipt_matches_binding(result, run_id=run_id, job_id=job_id, capability=capability, staged_files=staged_files):
+        return _fallback_receipt(
+            run_id, job_id, capability, staged_files, verifier_id=vid, package_sha=loaded.package_sha,
+            reason="verifier_receipt_binding_mismatch",
+        )
     receipt = dict(result)
     receipt.setdefault("verifier_id", vid)
     receipt.setdefault("verifier_package_sha", loaded.package_sha)
     return receipt
 
 
-__all__ = ["LoadedVerifier", "ReadOnlyVerifierContext", "VALID_VERDICTS", "VerifierRegistry", "assess"]
+__all__ = ["LoadedVerifier", "ReadOnlyVerifierContext", "VALID_VERDICTS", "VerifierContribution", "VerifierRegistry", "assess"]

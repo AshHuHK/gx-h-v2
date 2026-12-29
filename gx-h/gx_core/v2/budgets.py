@@ -2,12 +2,29 @@
 from __future__ import annotations
 
 import math
+from numbers import Real
 from typing import Any, Mapping
 
-from ..budgets import lines as budget_lines
 from ..domain import ids
 from ..errors import BudgetExceeded, IdempotencyConflict, IllegalTransition, SchemaInvalid, StoreUnavailable
 from .store import Store, strict_json_dumps, strict_json_loads
+
+DIGITS = 9
+
+
+def clean_amount(value: float) -> float | int:
+    rounded = round(float(value), DIGITS)
+    return int(rounded) if float(rounded).is_integer() else rounded
+
+
+def budget_line(limit: float, spent: float = 0, reserved: float = 0) -> dict[str, Any]:
+    for name, val in (("limit", limit), ("spent", spent), ("reserved", reserved)):
+        if isinstance(val, bool) or not isinstance(val, Real) or not math.isfinite(float(val)):
+            raise TypeError(f"budget line {name} must be finite number, got {val!r}")
+    lim_, sp_, res_ = float(limit), float(spent), float(reserved)
+    avail = clean_amount(lim_ - sp_ - res_)
+    prohibited = lim_ <= 0
+    return {"available": avail, "exhausted": avail <= 0, "prohibited": prohibited, "broken": prohibited and sp_ > 0}
 
 
 def _validate_amounts(amounts: Mapping[str, Any], *, label: str) -> dict[str, float | int]:
@@ -17,7 +34,7 @@ def _validate_amounts(amounts: Mapping[str, Any], *, label: str) -> dict[str, fl
             raise SchemaInvalid(f"{label} key must be a non-empty string")
         if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) < 0:
             raise SchemaInvalid(f"{label}.{key} must be a non-negative finite number, got {val!r}")
-        cleaned[key] = budget_lines.clean(float(val))
+        cleaned[key] = clean_amount(float(val))
     return cleaned
 
 
@@ -53,10 +70,10 @@ class BudgetLedger:
                 reserved[k] = reserved.get(k, 0.0) + float(v)
         line_map, available, reserved_clean = {}, {}, {}
         for k in sorted(set(limits) | set(spent) | set(reserved)):
-            info = budget_lines.line(float(limits.get(k, 0)), float(spent.get(k, 0)), float(reserved.get(k, 0)))
+            info = budget_line(float(limits.get(k, 0)), float(spent.get(k, 0)), float(reserved.get(k, 0)))
             line_map[k] = info
             available[k] = info["available"]
-            reserved_clean[k] = budget_lines.clean(float(reserved.get(k, 0)))
+            reserved_clean[k] = clean_amount(float(reserved.get(k, 0)))
         return {"budget_ref": budget_ref, "limits": limits, "spent": spent, "reserved": reserved_clean, "available": available, "lines": line_map}
 
     def get_reservation(self, reservation_ref: str) -> dict[str, Any]:
@@ -137,7 +154,7 @@ class BudgetLedger:
                 require_object=True,
             )
             for k, v in clean_actual.items():
-                spent[k] = budget_lines.clean(float(spent.get(k, 0)) + float(v))
+                spent[k] = clean_amount(float(spent.get(k, 0)) + float(v))
             self.store.conn.execute("UPDATE budgets SET spent_json=? WHERE budget_ref=?", (strict_json_dumps(spent), res["budget_ref"]))
             self.store.conn.execute(
                 "UPDATE budget_reservations SET status='SETTLED', actual_json=? WHERE reservation_ref=?",
@@ -167,4 +184,4 @@ class BudgetLedger:
         return self.get_reservation(reservation_ref)
 
 
-__all__ = ["BudgetLedger"]
+__all__ = ["BudgetLedger", "DIGITS", "budget_line", "clean_amount"]

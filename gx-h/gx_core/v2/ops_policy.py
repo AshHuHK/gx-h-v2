@@ -9,10 +9,10 @@ import re
 from typing import Any, Mapping, Sequence
 
 from .. import config
-from ..budgets import lines as budget_lines
 from ..errors import ApprovalRequired, HoldActive, ResourceDenied, SchemaInvalid
 from ..jobs import resource_guard
 from ..plugins.catalog import Catalog, Package
+from .budgets import clean_amount
 from .store import canonical_sha256, strict_json_loads
 
 OPS_SCHEMA = "gx.ops/1"
@@ -204,6 +204,8 @@ def load_ops_config(source: Path | str | Mapping[str, Any]) -> dict[str, Any]:
             if nxt != len(parsed) or not isinstance(doc, dict):
                 raise SchemaInvalid("malformed ops YAML document")
     if "match" in doc and "set" in doc:
+        if "schema" in doc and doc["schema"] != OPS_SCHEMA:
+            raise SchemaInvalid(f"unsupported ops schema {doc.get('schema')!r}")
         return {"schema": OPS_SCHEMA, "site": [{"match": doc["match"], "set": doc["set"]}]}
     if doc.get("schema", OPS_SCHEMA) != OPS_SCHEMA:
         raise SchemaInvalid(f"unsupported ops schema {doc.get('schema')!r}")
@@ -241,7 +243,12 @@ def _effective_cpu_cap(cpu_limits: Mapping[str, Any]) -> tuple[int, str]:
     return max(1, int(math.floor((os.cpu_count() or 1) * float(cpu_limits.get("max_quota_fraction", 0.85))))), "cpu.effective_pool_limit"
 
 
+_ALLOWED_MATCH_KEYS = frozenset({"capabilities", "capability", "provider_pin", "resource_class"})
+
+
 def _rule_matches(match: Mapping[str, Any], *, capability_version: str, provider_pin: str | None, resource_class: str | None) -> bool:
+    if unknown := (set(match) - _ALLOWED_MATCH_KEYS):
+        raise SchemaInvalid(f"unknown ops match field(s): {sorted(unknown)}")
     cap_id = capability_version.split("@", 1)[0]
     if "capabilities" in match:
         caps = [match["capabilities"]] if isinstance(match["capabilities"], str) else list(match["capabilities"])
@@ -261,9 +268,13 @@ def _validate_ops_patch(patch: Mapping[str, Any], *, where: str) -> dict[str, An
         raise SchemaInvalid(f"ops policy {where} cannot override non-ops fields: {sorted(unknown)}")
     out: dict[str, Any] = {}
     for key, val in patch.items():
-        if key in ("wall_seconds", "memory_mib"):
+        if key == "wall_seconds":
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise SchemaInvalid(f"{where}.wall_seconds must be positive int, got {val!r}")
+            out[key] = val
+        elif key == "memory_mib":
             if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val <= 0):
-                raise SchemaInvalid(f"{where}.{key} must be positive int, got {val!r}")
+                raise SchemaInvalid(f"{where}.{key} must be positive int or null, got {val!r}")
             out[key] = val
         elif key == "retries":
             if isinstance(val, bool) or not isinstance(val, int) or val < 0:
@@ -363,10 +374,10 @@ def resolve_policy(
 
     eff_wall, eff_mem = int(eff["wall_seconds"]), eff["memory_mib"]
     eff_res = {"cpu_threads": cpu_threads, "wall_seconds": eff_wall, "memory_mib": eff_mem, "gpu": gpu}
-    budget_amounts: dict[str, float | int] = {"job_submissions": 1, "cpu_seconds": budget_lines.clean(cpu_threads * eff_wall)}
+    budget_amounts: dict[str, float | int] = {"job_submissions": 1, "cpu_seconds": clean_amount(cpu_threads * eff_wall)}
     if gpu is not None:
         budget_amounts["gpu_jobs"] = 1
-        budget_amounts["gpu_minutes"] = budget_lines.clean(eff_wall / 60.0)
+        budget_amounts["gpu_minutes"] = clean_amount(eff_wall / 60.0)
     guard_policy = resource_guard.policy_for(
         capability_version, eff_res, expected_gpu=expected_gpu, gpu_min_free_mib=int(gpu_limits.get("min_free_mib", 4096))
     )

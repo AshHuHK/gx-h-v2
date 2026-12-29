@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from gx_core import config
-from gx_core.errors import ResourceDenied, SchemaInvalid
+from gx_core.errors import ApprovalRequired, IllegalTransition, ResourceDenied, SchemaInvalid
 from gx_core.plugins.catalog import Catalog
 from gx_core.v2.artifacts import ArtifactStore, NamedInputEdge
 from gx_core.v2.budgets import BudgetLedger
@@ -156,7 +156,7 @@ class TestStage0OpsPolicy(unittest.TestCase):
                 ops_config={"match": {"capabilities": ["af3-fold@3"]}, "set": {"wall_seconds": 2701}},
                 limits=self.limits,
             )
-        # Non-ops fields (e.g. gpu) cannot be overridden in ops.yaml!
+        # Non-ops fields (e.g. gpu), unknown match keys, and null wall_seconds refused!
         with self.assertRaises(SchemaInvalid):
             resolve_policy(
                 "af3-fold@3",
@@ -164,6 +164,51 @@ class TestStage0OpsPolicy(unittest.TestCase):
                 ops_config={"match": {"capabilities": ["af3-fold@3"]}, "set": {"gpu": None}},
                 limits=self.limits,
             )
+        with self.assertRaises(SchemaInvalid):
+            resolve_policy(
+                "af3-fold@3",
+                base_resources=pm_af3.manifest["resources"],
+                ops_config={"match": {"capabilitie": ["af3-fold@3"]}, "set": {"wall_seconds": 2700}},
+                limits=self.limits,
+            )
+        with self.assertRaises(SchemaInvalid):
+            resolve_policy(
+                "af3-fold@3",
+                base_resources=pm_af3.manifest["resources"],
+                ops_config={"match": {"capabilities": ["af3-fold@3"]}, "set": {"wall_seconds": None}},
+                limits=self.limits,
+            )
+
+        # Live launch re-checks: disabling gpu_jobs, lowering wall ceiling, pausing/cancelling run,
+        # or expected_gpu UUID mismatch MUST block launch with ZERO start!
+        live_lim = json.loads(json.dumps(self.limits))
+        eng_live = ComputeEngine(store, arts, budgets, self.root / "jobs_live", gpu_allocator=gpu_alloc, limits_provider=lambda: live_lim)
+        r_af3_2700 = resolve_policy(
+            "af3-fold@3", base_resources=pm_af3.manifest["resources"], ops_config=ops_path, limits=live_lim,
+            expected_gpu={"uuid": "GPU-22222222-2222-2222-2222-222222222222", "name": "H800-B", "total_mib": 80000},
+        )
+        j_live = eng_live.submit(BoundCall(
+            run_id=run["run_id"], op_id="live_recheck", capability_version="af3-fold@3",
+            argv_template=["{env.python}", "-c", "pass"], inputs=[], resolved=r_af3_2700, science_key="sk-live", budget_ref="b-ops",
+        ))
+        # (a) GPU switch turned off after admit -> refused!
+        live_lim["switches"]["gpu_jobs"]["value"] = False
+        with self.assertRaises(ApprovalRequired):
+            eng_live.launch(j_live["job_id"])
+        live_lim["switches"]["gpu_jobs"]["value"] = True
+        # (b) max_wall_minutes lowered to 44 after admit -> refused!
+        live_lim["gpu"]["max_wall_minutes"] = 44
+        with self.assertRaises(ResourceDenied):
+            eng_live.launch(j_live["job_id"])
+        live_lim["gpu"]["max_wall_minutes"] = 45
+        # (c) Run paused/cancelled after admit -> refused!
+        store.set_run_status(run["run_id"], "PAUSED")
+        with self.assertRaises(IllegalTransition):
+            eng_live.launch(j_live["job_id"])
+        store.set_run_status(run["run_id"], "ACTIVE")
+        # (d) Frozen expected_gpu UUID B when probe only sees UUID 1111... -> refused!
+        with self.assertRaises(ResourceDenied):
+            eng_live.launch(j_live["job_id"])
         gpu_alloc.close()
         store.close()
 

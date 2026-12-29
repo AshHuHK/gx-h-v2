@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import secrets
@@ -24,9 +25,39 @@ _GPU_PRAGMAS = (
     "PRAGMA busy_timeout=15000;",
 )
 _GPU_DDL = (
-    "CREATE TABLE gpu_slots(uuid TEXT,slot INTEGER,job_id TEXT NOT NULL UNIQUE,token TEXT NOT NULL,"
-    "mib INTEGER NOT NULL,state TEXT NOT NULL,owner_json TEXT NOT NULL,PRIMARY KEY(uuid,slot)) STRICT;"
+    "CREATE TABLE gpu_slots(uuid TEXT,slot INTEGER,job_id TEXT NOT NULL UNIQUE,token TEXT NOT NULL,\n"
+    " mib INTEGER NOT NULL,state TEXT NOT NULL,owner_json TEXT NOT NULL,PRIMARY KEY(uuid,slot)) STRICT;\n"
 )
+
+
+def try_fence_launch(job_dir: Path, reason: str) -> bool:
+    """Atomically fence launch via single kernel O_CREAT|O_EXCL `launch.claim` file.
+
+    Returns True iff this call fenced (or found an existing FENCED record), proving launcher
+    never ran and can never run. Returns False iff launcher already claimed `launch.claim`.
+    """
+    job_dir.mkdir(parents=True, exist_ok=True)
+    claim = job_dir / "launch.claim"
+    payload = json.dumps({"mode": "FENCED", "reason": reason}, sort_keys=True).encode("utf-8") + b"\n"
+    try:
+        fd = os.open(str(claim), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        try:
+            doc = json.loads(claim.read_text(encoding="utf-8"))
+            return isinstance(doc, dict) and doc.get("mode") == "FENCED"
+        except (OSError, ValueError):
+            return False
+    try:
+        os.write(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    dfd = os.open(str(job_dir), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    return True
 
 
 def current_boot_id() -> str:
@@ -175,20 +206,10 @@ class GpuAllocator:
         raise ResourceDenied(f"GPU probe unavailable after {attempts} attempt(s): {last_reason}", details={"rule": "gpu_probe_unavailable", "reason": last_reason})
 
     def acquire(
-        self,
-        job_id: str,
-        need_mib: int,
-        *,
-        max_slots: int = 3,
-        min_free_mib: int = 8192,
-        exclusive: bool = False,
-        expected_uuid: str | None = None,
-        owner_meta: Mapping[str, Any] | None = None,
-        max_probe_age_s: float = 5.0,
-        probe_attempts: int = 3,
-        probe_timeout_s: float = 5.0,
-        probe_backoff_s: float = 0.05,
-        max_acquire_rounds: int = 3,
+        self, job_id: str, need_mib: int, *, max_slots: int = 3, min_free_mib: int = 8192,
+        exclusive: bool = False, expected_uuid: str | None = None, owner_meta: Mapping[str, Any] | None = None,
+        max_probe_age_s: float = 5.0, probe_attempts: int = 3, probe_timeout_s: float = 5.0,
+        probe_backoff_s: float = 0.05, max_acquire_rounds: int = 3,
     ) -> dict[str, Any]:
         """Lock-free GPU probe + atomic slot reservation before fork."""
         if isinstance(need_mib, bool) or not isinstance(need_mib, int) or need_mib <= 0 or max_slots < 1:
@@ -276,19 +297,18 @@ class GpuAllocator:
                 return False, f"device_context_still_active_pid_{app['pid']}"
         return True, "context_clear"
 
+    def _verified_pgid_leader(self, owner: Mapping[str, Any], pgid: int) -> tuple[int, str] | None:
+        """Only return (pid, start_ticks) when that exact PID IS the pgid leader (never cross-verify!)."""
+        for pid_k, ticks_k in (("tool_pid", "tool_started"), ("runner_pid", "runner_started")):
+            pid, ticks = owner.get(pid_k), owner.get(ticks_k)
+            if isinstance(pid, int) and pid == pgid and ticks:
+                return pid, str(ticks)
+        return None
+
     def drain(
-        self,
-        uuid: str,
-        slot: int,
-        job_id: str,
-        token: str,
-        *,
-        terminate: bool = True,
-        grace_s: float = 1.0,
-        cleanup_timeout_s: float = 2.0,
-        probe_timeout_s: float = 5.0,
-        never_started: bool = False,
-        owner_patch: Mapping[str, Any] | None = None,
+        self, uuid: str, slot: int, job_id: str, token: str, *, terminate: bool = True,
+        grace_s: float = 1.0, cleanup_timeout_s: float = 2.0, probe_timeout_s: float = 5.0,
+        never_started: bool = False, owner_patch: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Fence late launches, verify process group (incl. zombies) empty AND GPU context absent."""
         with self._tx():
@@ -300,9 +320,15 @@ class GpuAllocator:
                 raise StaleRevision(f"stale GPU slot token for {job_id}")
             owner = strict_json_loads(row["owner_json"], require_object=True)
             if owner_patch:
+                existing_pids = set(p for p in (owner.get("pids") or ()) if isinstance(p, int) and p > 0)
+                new_pids = set(p for p in (owner_patch.get("pids") or ()) if isinstance(p, int) and p > 0)
                 owner.update(dict(owner_patch))
+                if existing_pids or new_pids:
+                    owner["pids"] = sorted(existing_pids | new_pids)
             if never_started:
                 owner["never_started"] = True
+            # Invalidate any older drain proof immediately on entering a new drain attempt.
+            owner["last_drain_token"] = None
             self.conn.execute(
                 "UPDATE gpu_slots SET state='DRAINING', owner_json=? WHERE uuid=? AND slot=? AND job_id=? AND token=?",
                 (strict_json_dumps(owner), uuid, slot, job_id, token),
@@ -315,13 +341,12 @@ class GpuAllocator:
             proven_gone, gone_reason = True, "host_rebooted"
         else:
             pgid = owner.get("pgid")
-            leader_pid = owner.get("tool_pid") or owner.get("runner_pid")
-            leader_ticks = owner.get("tool_started") or owner.get("runner_started")
             if not isinstance(pgid, int) or pgid <= 0:
                 gone_reason = "missing_pgid_identity"
             else:
                 try:
-                    if terminate and isinstance(leader_pid, int) and leader_ticks and self._pid_start(leader_pid) == str(leader_ticks):
+                    leader = self._verified_pgid_leader(owner, pgid)
+                    if terminate and leader is not None and self._pid_start(leader[0]) == leader[1]:
                         try:
                             self._signal_pg(pgid, signal.SIGTERM)
                         except ProcessLookupError:
@@ -329,7 +354,7 @@ class GpuAllocator:
                         end_grace = self._monotonic() + grace_s
                         while self._monotonic() < end_grace and self._group_probe(pgid).get("members"):
                             self._sleep(0.05)
-                        if self._pid_start(leader_pid) == str(leader_ticks):
+                        if self._pid_start(leader[0]) == leader[1]:
                             try:
                                 self._signal_pg(pgid, signal.SIGKILL)
                             except ProcessLookupError:
@@ -350,8 +375,10 @@ class GpuAllocator:
 
         context_clear, ctx_reason = self._check_context_clear(uuid, job_id, owner, probe_timeout_s)
         ready = bool(proven_gone and context_clear)
+        proof_token = secrets.token_hex(12) if ready else None
         proof = {
-            "uuid": uuid, "slot": slot, "job_id": job_id, "proven_gone": proven_gone, "gone_reason": gone_reason,
+            "uuid": uuid, "slot": slot, "job_id": job_id, "proof_token": proof_token,
+            "proven_gone": proven_gone, "gone_reason": gone_reason,
             "context_clear": context_clear, "context_reason": ctx_reason, "ready_to_release": ready,
         }
         with self._tx():
@@ -362,6 +389,7 @@ class GpuAllocator:
             if row is not None:
                 cur_owner = strict_json_loads(row["owner_json"], require_object=True)
                 cur_owner["last_drain"] = proof
+                cur_owner["last_drain_token"] = proof_token
                 self.conn.execute(
                     "UPDATE gpu_slots SET state=?, owner_json=? WHERE uuid=? AND slot=? AND job_id=? AND token=?",
                     ("DRAINING" if ready else "HELD_UNKNOWN", strict_json_dumps(cur_owner), uuid, slot, job_id, token),
@@ -369,15 +397,33 @@ class GpuAllocator:
         return proof
 
     def release(self, uuid: str, slot: int, job_id: str, token: str, *, drain_proof: Mapping[str, Any]) -> bool:
-        """Token-gated release; strictly refuses unless BOTH process group and GPU context are proven clear."""
-        if drain_proof.get("proven_gone") is not True or drain_proof.get("context_clear") is not True:
-            raise OutcomeUnknown(f"refusing GPU release for {job_id}: unproven cleanup", details=dict(drain_proof))
+        """Token- & proof-nonce-gated release; rejects cross-job, obsolete, or unproven proofs."""
+        if (
+            drain_proof.get("proven_gone") is not True
+            or drain_proof.get("context_clear") is not True
+            or drain_proof.get("uuid") != uuid
+            or drain_proof.get("slot") != slot
+            or drain_proof.get("job_id") != job_id
+            or not isinstance(drain_proof.get("proof_token"), str)
+            or not drain_proof["proof_token"]
+        ):
+            raise OutcomeUnknown(f"refusing GPU release for {job_id}: unproven or mismatched drain_proof", details=dict(drain_proof))
         with self._tx():
-            cur = self.conn.execute(
+            row = self.conn.execute(
+                "SELECT state, owner_json FROM gpu_slots WHERE uuid=? AND slot=? AND job_id=? AND token=?",
+                (uuid, slot, job_id, token),
+            ).fetchone()
+            if row is None:
+                raise StaleRevision(f"stale token or missing GPU slot on release for {job_id}")
+            owner = strict_json_loads(row["owner_json"], require_object=True)
+            if row["state"] != "DRAINING" or owner.get("last_drain_token") != drain_proof["proof_token"]:
+                raise OutcomeUnknown(
+                    f"refusing GPU release for {job_id}: drain_proof superseded (state={row['state']})",
+                    details={"state": row["state"]},
+                )
+            self.conn.execute(
                 "DELETE FROM gpu_slots WHERE uuid=? AND slot=? AND job_id=? AND token=?", (uuid, slot, job_id, token)
             )
-            if cur.rowcount != 1:
-                raise StaleRevision(f"stale token or missing GPU slot on release for {job_id}")
         return True
 
     def reconcile(self, project_stores: Mapping[str, Store] | None = None) -> dict[str, Any]:
@@ -389,15 +435,18 @@ class GpuAllocator:
             st = stores.get(str(owner.get("project_db"))) if owner.get("project_db") is not None else None
             job_row = st.conn.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone() if st else None
             jdir = Path(owner["job_dir"]) if owner.get("job_dir") else None
-            has_any_exec = bool(jdir and any((jdir / f).exists() for f in ("launch.claim", "runner.json", "outcome.json")))
-            if entry["state"] == "RESERVED" and not has_any_exec and (job_row is None or job_row["status"] in ("CREATED", "SUBMITTING", "FAILED", "CANCELLED")):
-                if jdir is not None and jdir.is_dir():
-                    (jdir / "launch.fenced").write_text("fenced-by-gpu-reconcile\n", encoding="utf-8")
-                proof = self.drain(entry["uuid"], entry["slot"], job_id, entry["token"], never_started=True)
-                if proof["ready_to_release"]:
-                    self.release(entry["uuid"], entry["slot"], job_id, entry["token"], drain_proof=proof)
-                    released.append(job_id)
-                    continue
+            # Only treat RESERVED slot as never-started if atomic O_CREAT|O_EXCL fence succeeds!
+            if entry["state"] == "RESERVED" and (job_row is None or job_row["status"] in ("CREATED", "SUBMITTING", "FAILED", "CANCELLED")):
+                fenced = True if jdir is None else try_fence_launch(jdir, "fenced-by-gpu-reconcile")
+                if fenced:
+                    # Confirm slot is still RESERVED before declaring never_started.
+                    live = self.slot_for_job(job_id)
+                    if live is not None and live["state"] == "RESERVED":
+                        proof = self.drain(entry["uuid"], entry["slot"], job_id, entry["token"], never_started=True)
+                        if proof["ready_to_release"]:
+                            self.release(entry["uuid"], entry["slot"], job_id, entry["token"], drain_proof=proof)
+                            released.append(job_id)
+                            continue
             if job_row is not None and job_row["status"] == "RUNNING":
                 r_pid, r_ticks = owner.get("runner_pid"), owner.get("runner_started")
                 if isinstance(r_pid, int) and r_ticks and self._pid_start(r_pid) == str(r_ticks):
@@ -417,4 +466,4 @@ class GpuAllocator:
         return {"released": released, "held_unknown": held_unknown, "active": active, "missing_slots": missing_slots}
 
 
-__all__ = ["GpuAllocator", "current_boot_id", "default_compute_apps_probe", "default_device_probe"]
+__all__ = ["GpuAllocator", "current_boot_id", "default_compute_apps_probe", "default_device_probe", "try_fence_launch"]

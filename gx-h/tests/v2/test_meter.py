@@ -1,12 +1,15 @@
 """Stage 0 end-to-end non-biology meter plugin execution & independent verifier (6/6 + pin check)."""
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import unittest
 
+from gx_core.errors import IdempotencyConflict, SchemaInvalid
 from gx_core.plugins.catalog import Catalog
 from gx_core.v2.artifacts import ArtifactStore, NamedInputEdge
 from gx_core.v2.budgets import BudgetLedger
@@ -198,6 +201,116 @@ class TestStage0MeterEndToEnd(unittest.TestCase):
         )
         self.assertEqual(rec_bad_pin["overall_scientific_verdict"], "UNASSESSED")
         self.assertEqual(rec_bad_pin["reason"], "verifier_load_or_pin_failed")
+
+        # Bonus Control 8: missing digest pin -> UNASSESSED; receipt binding mismatch -> UNASSESSED; RO ctx blocks DB write.
+        _, _, rec_no_pin = self._run_pipeline(
+            "missing_pin",
+            _raw_telemetry(intervals_zero, reported_loss_kwh=0.0),
+            _meter_spec(0.1),
+            override_verifier={"id": "org.gx.meter_energy.conservation_verifier/2"},
+        )
+        self.assertEqual(rec_no_pin["overall_scientific_verdict"], "UNASSESSED")
+        self.assertEqual(rec_no_pin["reason"], "missing_verifier_digest_pin")
+        self.assertFalse(hasattr(ro_ctx, "_artifacts"))
+        ro_conn = sqlite3.connect(ro_ctx._db_uri, uri=True)
+        try:
+            with self.assertRaises(sqlite3.OperationalError):
+                ro_conn.execute("INSERT INTO schema_meta(key,value) VALUES ('x','y')")
+        finally:
+            ro_conn.close()
+        # Receipt binding mismatch (verifier returning receipt for another job_id/sha) -> UNASSESSED!
+        from gx_core.v2.verifier import LoadedVerifier, VerifierContribution
+        class _WrongReceiptReg:
+            def load(self, vid, *, expected_digest=None):
+                return LoadedVerifier(vid, "p", "1", expected_digest or "a" * 64, VerifierContribution(vid, "1", lambda **_kw: dict(rec_ok)))
+        rec_wrong = assess(adm, {"balance.json": (tampered_path, "0" * 64)}, ro_ctx, registry=_WrongReceiptReg())  # type: ignore[arg-type]
+        self.assertEqual(rec_wrong["overall_scientific_verdict"], "UNASSESSED")
+        self.assertEqual(rec_wrong["reason"], "verifier_receipt_binding_mismatch")
+
+        # Bonus Control 9: TOCTOU tamper during/after prepare_file cannot produce false VERIFIED.
+        orig_prep = self.arts.prepare_file
+
+        def tamper_hook(src_path: Path):
+            prep = orig_prep(src_path)
+            if src_path.name == "balance.json":
+                txt = src_path.read_text(encoding="utf-8")
+                src_path.write_text(txt.replace("-4.0", "-9.0"), encoding="utf-8")
+            return prep
+
+        self.arts.prepare_file = tamper_hook  # type: ignore[method-assign]
+        try:
+            _, bal_toctou, rec_toctou = self._run_pipeline(
+                "toctou_after_prep", _raw_telemetry(intervals_gap4, reported_loss_kwh=0.0), _meter_spec(5.0)
+            )
+            # Installed blob is untouched -4.0, verified directly from immutable blob (never mutated staging!).
+            self.assertEqual(bal_toctou["conservation_residual_kwh"], -4.0)
+            self.assertEqual(rec_toctou["overall_scientific_verdict"], "VERIFIED")
+        finally:
+            self.arts.prepare_file = orig_prep  # type: ignore[method-assign]
+
+        # Bonus Control 10: upstream multi-output misbinding refused at submit (ZERO dispatch) & ambiguous multi-seq refused!
+        rid = self.run["run_id"]
+        res_up = resolve_policy("emit-two@1", base_resources={"cpu_threads": 1, "wall_seconds": 10, "memory_mib": 128})
+        emit_code = (
+            "import json,pathlib,sys; d=pathlib.Path(sys.argv[1]); "
+            "d.joinpath('strict.json').write_text(json.dumps({'v':1})); "
+            "d.joinpath('loose.json').write_text(json.dumps({'v':5}))"
+        )
+        j_up = self.engine.submit(BoundCall(
+            run_id=rid, op_id="emit_two", capability_version="emit-two@1",
+            argv_template=["{env.python}", "-c", emit_code, "{out.dir}"],
+            inputs=[], resolved=res_up, science_key=compute_science_key("emit-two@1", code_closure="e2", inputs=[]),
+            budget_ref="b-meter", expected_outputs=["strict.json", "loose.json"],
+        ))
+        self.engine.launch(j_up["job_id"])
+        j_up_done = self.engine.wait(j_up["job_id"], timeout_seconds=15.0)
+        self.assertEqual(j_up_done["status"], "SUCCEEDED")
+        up_outs = self.arts.read_json(j_up_done["completion_ref"], run_id=rid)["outputs"]
+        # Misbinding loose_ref under output='strict.json' MUST raise SchemaInvalid with zero dispatch!
+        with self.assertRaises(SchemaInvalid):
+            self.engine.submit(BoundCall(
+                run_id=rid, op_id="misbound_op", capability_version="use@1",
+                argv_template=["{env.python}", "-c", "pass", "{in.spec}"],
+                inputs=[NamedInputEdge("spec", up_outs["loose.json"]["artifact_ref"], output="strict.json", seq=0, source_ref=j_up_done["job_id"])],
+                resolved=res_up, science_key="sk-bad", budget_ref="b-meter",
+            ))
+        # Ambiguous multi-seq role `{in.s}` MUST raise SchemaInvalid, while `{in.s.0}`/`{in.s.1}` succeeds!
+        with self.assertRaises(SchemaInvalid):
+            self.engine.submit(BoundCall(
+                run_id=rid, op_id="ambig_seq", capability_version="use@1",
+                argv_template=["{env.python}", "-c", "pass", "{in.s}", "{in.s}"],
+                inputs=[
+                    NamedInputEdge("s", up_outs["strict.json"]["artifact_ref"], output="strict.json", seq=0, source_ref=j_up_done["job_id"]),
+                    NamedInputEdge("s", up_outs["loose.json"]["artifact_ref"], output="loose.json", seq=1, source_ref=j_up_done["job_id"]),
+                ],
+                resolved=res_up, science_key="sk-amb", budget_ref="b-meter",
+            ))
+        # Re-submitting same op_id with altered verifier digest raises IdempotencyConflict, and retry altering science_key raises IdempotencyConflict!
+        j_ok = self.engine.submit(BoundCall(
+            run_id=rid, op_id="ver_idem", capability_version="use@1",
+            argv_template=["{env.python}", "-c", "import pathlib,sys; pathlib.Path(sys.argv[1],'x.txt').write_text('1')", "{out.dir}"],
+            inputs=[NamedInputEdge("s", up_outs["strict.json"]["artifact_ref"], output="strict.json", seq=0, source_ref=j_up_done["job_id"])],
+            resolved=res_up, science_key="sk-ok", budget_ref="b-meter",
+            verifier={"id": "org.gx.meter_energy.conservation_verifier/2", "digest": "a" * 64},
+        ))
+        with self.assertRaises(IdempotencyConflict):
+            self.engine.submit(BoundCall(
+                run_id=rid, op_id="ver_idem", capability_version="use@1",
+                argv_template=["{env.python}", "-c", "import pathlib,sys; pathlib.Path(sys.argv[1],'x.txt').write_text('1')", "{out.dir}"],
+                inputs=[NamedInputEdge("s", up_outs["strict.json"]["artifact_ref"], output="strict.json", seq=0, source_ref=j_up_done["job_id"])],
+                resolved=res_up, science_key="sk-ok", budget_ref="b-meter",
+                verifier={"id": "org.gx.meter_energy.conservation_verifier/2", "digest": "b" * 64},
+            ))
+        self.engine.launch(j_ok["job_id"])
+        self.engine.wait(j_ok["job_id"], timeout_seconds=15.0)
+        with self.assertRaises(IdempotencyConflict):
+            self.engine.submit(BoundCall(
+                run_id=rid, op_id="ver_idem", capability_version="use@1",
+                argv_template=["{env.python}", "-c", "import pathlib,sys; pathlib.Path(sys.argv[1],'x.txt').write_text('1')", "{out.dir}"],
+                inputs=[NamedInputEdge("s", up_outs["loose.json"]["artifact_ref"], output="loose.json", seq=0, source_ref=j_up_done["job_id"])],
+                resolved=res_up, science_key="sk-changed", budget_ref="b-meter",
+                verifier={"id": "org.gx.meter_energy.conservation_verifier/2", "digest": "a" * 64},
+            ), attempt_id=2)
 
         # Verify ZERO p0 and ZERO bio libraries loaded in sys.modules!
         self.assertEqual([k for k in sys.modules if k.startswith("gx_core.p0")], [])

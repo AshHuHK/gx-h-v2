@@ -53,11 +53,11 @@ class TestStage0GpuAllocator(unittest.TestCase):
                 alloc_a.acquire("job-A2", 4096, max_slots=2, min_free_mib=4096)
             self.assertEqual(ctx.exception.details.get("rule"), "gpu_slots_full")
 
-            # Stale token refusal on release/drain/bind_owner.
+            # Stale token refusal on bind_owner/release + unbound drain_proof refusal.
             with self.assertRaises(StaleRevision):
                 alloc_a.bind_owner(slot_a["uuid"], slot_a["slot"], "job-A1", "wrong-token", {"x": 1})
-            with self.assertRaises(StaleRevision):
-                alloc_a.release(slot_a["uuid"], slot_a["slot"], "job-A1", "wrong-token", drain_proof={"proven_gone": True, "context_clear": True})
+            with self.assertRaises(OutcomeUnknown):
+                alloc_a.release(slot_a["uuid"], slot_a["slot"], "job-A1", slot_a["token"], drain_proof={"proven_gone": True, "context_clear": True})
 
             # Real subprocess launched via ComputeEngine on Project A receives CUDA_VISIBLE_DEVICES=real UUID while Project B holds slot 1 untouched.
             arts_a = ArtifactStore(st_a, self.root / "artsA")
@@ -65,8 +65,10 @@ class TestStage0GpuAllocator(unittest.TestCase):
             eng_a = ComputeEngine(st_a, arts_a, bud_a, self.root / "jobsA", gpu_allocator=alloc_a)
             run_a = st_a.create_run("proj-A")
             bud_a.init_budget("bA", {"job_submissions": 5, "cpu_seconds": 500, "gpu_jobs": 5, "gpu_minutes": 60})
-            # Release slot_a cleanly (never started) so ComputeEngine acquires slot 0 while slot_b stays held on slot 1!
+            # Release slot_a cleanly (never started); wrong token with valid proof_a raises StaleRevision!
             proof_a = alloc_a.drain(slot_a["uuid"], slot_a["slot"], "job-A1", slot_a["token"], never_started=True)
+            with self.assertRaises(StaleRevision):
+                alloc_a.release(slot_a["uuid"], slot_a["slot"], "job-A1", "wrong-token", drain_proof=proof_a)
             alloc_a.release(slot_a["uuid"], slot_a["slot"], "job-A1", slot_a["token"], drain_proof=proof_a)
 
             lim = config.limits()
@@ -228,7 +230,8 @@ class TestStage0GpuAllocator(unittest.TestCase):
             rec_gpu = alloc.reconcile({str(st.path): st})
             self.assertIn(j_crash["job_id"], rec_gpu["released"])
             self.assertIsNone(alloc.slot_for_job(j_crash["job_id"]))
-            self.assertTrue((eng.job_dir(j_crash["job_id"]) / "launch.fenced").exists())
+            claim_doc = json.loads((eng.job_dir(j_crash["job_id"]) / "launch.claim").read_text(encoding="utf-8"))
+            self.assertEqual(claim_doc["mode"], "FENCED")
             st_done = eng.reconcile_job(j_crash["job_id"])
             self.assertEqual(st_done["status"], "FAILED")
             self.assertEqual(bud.reservation_for_job(j_crash["job_id"])["status"], "RELEASED")
@@ -318,6 +321,65 @@ class TestStage0GpuAllocator(unittest.TestCase):
             rec_lost2 = alloc.reconcile({str(st.path): st})
             self.assertIn("j-runner-dead", rec_lost2["released"])
             self.assertIsNone(alloc.slot_for_job("j-runner-dead"))
+
+            # 6. Cross-job proof & obsolete proof MUST be refused, and runner_pid NEVER authorizes signalling another pgid!
+            state["group_members"] = [{"pid": 8888, "start_ticks": "900"}]
+            state["live_ticks"] = {8888: "900", 5555: "123"}
+            state["signals_sent"].clear()
+            sa = alloc.acquire("j-cross-a", 4096)
+            sb = alloc.acquire("j-cross-b", 4096)
+            alloc.bind_owner(sb["uuid"], sb["slot"], "j-cross-b", sb["token"], {"pgid": 8888, "runner_pid": 5555, "runner_started": "123"}, state="RUNNING")
+            pa = alloc.drain(sa["uuid"], sa["slot"], "j-cross-a", sa["token"], never_started=True)
+            pb_bad = alloc.drain(sb["uuid"], sb["slot"], "j-cross-b", sb["token"], terminate=True, cleanup_timeout_s=0.0)
+            self.assertEqual(state["signals_sent"], [], "runner_pid must NEVER authorize signalling a different pgid")
+            self.assertFalse(pb_bad["ready_to_release"])
+            with self.assertRaises(OutcomeUnknown):
+                alloc.release(sb["uuid"], sb["slot"], "j-cross-b", sb["token"], drain_proof=pa)
+            self.assertIsNotNone(alloc.slot_for_job("j-cross-b"))
+            # Obsolete proof superseded by HELD_UNKNOWN MUST also be refused!
+            state["group_members"] = []
+            pb_ok_old = alloc.drain(sb["uuid"], sb["slot"], "j-cross-b", sb["token"], terminate=False, cleanup_timeout_s=0.0)
+            self.assertTrue(pb_ok_old["ready_to_release"])
+            state["apps"] = [{"uuid": dev["uuid"], "pid": 8888, "used_mib": 1024}]
+            pb_new_bad = alloc.drain(sb["uuid"], sb["slot"], "j-cross-b", sb["token"], terminate=False, cleanup_timeout_s=0.0)
+            self.assertFalse(pb_new_bad["ready_to_release"])
+            with self.assertRaises(OutcomeUnknown):
+                alloc.release(sb["uuid"], sb["slot"], "j-cross-b", sb["token"], drain_proof=pb_ok_old)
+            self.assertIsNotNone(alloc.slot_for_job("j-cross-b"))
+            state["apps"] = []
+            pb_final = alloc.drain(sb["uuid"], sb["slot"], "j-cross-b", sb["token"], terminate=False, cleanup_timeout_s=0.0)
+            alloc.release(sb["uuid"], sb["slot"], "j-cross-b", sb["token"], drain_proof=pb_final)
+            alloc.release(sa["uuid"], sa["slot"], "j-cross-a", sa["token"], drain_proof=pa)
+
+            # 7. Descendant (including detached start_new_session child) PID still holding GPU context keeps slot held!
+            desc_code = (
+                "import pathlib,subprocess,sys; "
+                "p=subprocess.Popen(['/bin/sleep','1.0'],start_new_session=True); "
+                "pathlib.Path(sys.argv[1],'pid.txt').write_text(str(p.pid))"
+            )
+            call_desc = BoundCall(
+                run_id=run["run_id"], op_id="desc-ctx", capability_version="gpu-crash@1",
+                argv_template=["{env.python}", "-c", desc_code, "{out.dir}"],
+                inputs=[], resolved=res, science_key=compute_science_key("gpu-crash@1", code_closure="c5", inputs=[]), budget_ref="bC",
+            )
+            j_desc = eng.submit(call_desc)
+            eng.launch(j_desc["job_id"])
+            jd = eng.job_dir(j_desc["job_id"])
+            deadline = time.monotonic() + 10.0
+            while not (jd / "outcome.json").exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            out_desc = json.loads((jd / "outcome.json").read_text(encoding="utf-8"))
+            child_pid = int((jd / "out" / "pid.txt").read_text(encoding="utf-8"))
+            self.assertIn(child_pid, out_desc["observed_pids"])
+            self.assertTrue(out_desc["cleanup"]["had_descendants"])
+            state["apps"] = [{"uuid": dev["uuid"], "pid": child_pid, "used_mib": 512}]
+            mid_desc = eng.reconcile_job(j_desc["job_id"])
+            self.assertEqual(mid_desc["status"], "OUTCOME_UNKNOWN")
+            self.assertIsNotNone(alloc.slot_for_job(j_desc["job_id"]))
+            state["apps"] = []
+            fin_desc = eng.reconcile_job(j_desc["job_id"])
+            self.assertEqual(fin_desc["status"], "FAILED")
+            self.assertIsNone(alloc.slot_for_job(j_desc["job_id"]))
             st.close()
         finally:
             alloc.close()

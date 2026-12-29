@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 
+from gx_core.errors import IllegalTransition
 from gx_core.v2.artifacts import ArtifactStore, NamedInputEdge
 from gx_core.v2.budgets import BudgetLedger
 from gx_core.v2.compute import BoundCall, ComputeEngine
@@ -271,6 +272,43 @@ class TestStage0CrashRecovery(unittest.TestCase):
                 self.assertEqual(s.conn.execute("SELECT count(*) FROM events WHERE kind='milestone.sealed'").fetchone()[0], 1)
                 self.assertEqual(s.conn.execute("SELECT count(*) FROM outbox").fetchone()[0], 1)
                 s.close()
+
+    def test_r2_concurrency_nested_tx_and_single_tx_cancel_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            log = root / "launches.log"
+            s, a, b, e = self._make_stack(root)
+            run = s.create_run("r2-guards")
+            b.init_budget("b-crash", {"job_submissions": 10, "cpu_seconds": 500})
+
+            # 1. Nested store.tx() MUST refuse reconcile_job/launch/cancel so staging is never deleted before commit.
+            j1 = self._submit_echo(e, s, a, run["run_id"], "nested", log)
+            with s.tx():
+                with self.assertRaises(IllegalTransition):
+                    e.launch(j1["job_id"])
+                with self.assertRaises(IllegalTransition):
+                    e.reconcile_job(j1["job_id"])
+                with self.assertRaises(IllegalTransition):
+                    e.cancel(j1["job_id"])
+
+            # 2. Single-TX cancel on CREATED fences launch.claim and blocks any later launch.
+            done_c = e.cancel(j1["job_id"], reason="user_stop")
+            self.assertEqual(done_c["status"], "CANCELLED")
+            self.assertEqual(b.reservation_for_job(j1["job_id"])["status"], "RELEASED")
+            self.assertEqual(e.launch(j1["job_id"])["status"], "CANCELLED")
+            self.assertFalse(log.exists())
+
+            # 3. Late _mark_unknown cannot overwrite already-SUCCEEDED job or break subsequent reconcile.
+            j2 = self._submit_echo(e, s, a, run["run_id"], "late_unk", log)
+            e.launch(j2["job_id"])
+            fin = e.wait(j2["job_id"], timeout_seconds=15.0)
+            self.assertEqual(fin["status"], "SUCCEEDED")
+            lease = s.claim_job_lease(j2["job_id"], "host")
+            after_unk = e._mark_unknown(j2["job_id"], "host", lease["epoch"], "late_probe")
+            self.assertEqual(after_unk["status"], "SUCCEEDED")
+            e.reconcile(run["run_id"])
+            self.assertEqual(e.get_job(j2["job_id"])["status"], "SUCCEEDED")
+            s.close()
 
 
 if __name__ == "__main__":

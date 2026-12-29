@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 from ..v2.artifacts import ArtifactStore
@@ -12,10 +13,11 @@ from ..v2.budgets import BudgetLedger
 from ..v2.compute import ComputeEngine
 from ..v2.gpu_allocator import GpuAllocator
 from ..v2.store import open_store
-from .agent_loop import OpenAICompatibleLLM, ResearchAgentLoop
+from .agent_loop import OpenAICompatibleLLM, ResearchAgentLoop, SYSTEM_PROMPT_LEAD
 from .catalog import V3VerifierRegistry
 from .evidence import fold, scan_all_events
-from .session import ResearchSession
+from .mcp_server import _find_codex_bin
+from .session import CLASH_HTTP_PROXY, CLASH_SOCKS_PROXY, ResearchSession
 
 DEFAULT_UNLIMITED_BUDGET: dict[str, int] = {
     "job_submissions": 1_000_000,
@@ -75,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="gx-v3", description="GX v3 Codex-Native Autonomous Scientific Research CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_run = sub.add_parser("run", help="Start or resume an autonomous research run")
+    p_run = sub.add_parser("run", help="Start or resume an autonomous research run via OpenAI-compatible Chat API")
     p_run.add_argument("--workspace", required=True, help="Workspace directory (holds project.db, work/, objects/, jobs/)")
     p_run.add_argument("--prompt", help="Direct prompt string (optional when resuming an active run)")
     p_run.add_argument("--prompt-file", help="Path to prompt file")
@@ -83,6 +85,16 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--base-url", help="OpenAI-compatible base URL (routed via Clash proxy)")
     p_run.add_argument("--run-id", help="Resume an existing run_id")
     p_run.add_argument("--max-turns", type=int, default=None, help="Optional turn cap (default: unlimited)")
+
+    p_crun = sub.add_parser("codex-run", help="Run GX v3 driven by native Codex OAuth / Kimi brain via 7-tool MCP server")
+    p_crun.add_argument("--workspace", required=True, help="Workspace directory")
+    p_crun.add_argument("--prompt", help="Direct prompt string")
+    p_crun.add_argument("--prompt-file", help="Path to prompt file")
+    p_crun.add_argument("--model", default="gpt-6.3-astra", help="Model name (e.g. gpt-6.3-astra or k3.1-pro)")
+    p_crun.add_argument("--effort", default="max", help="Reasoning effort (low|medium|high|max)")
+    p_crun.add_argument("--codex-home", help="CODEX_HOME path (e.g. gx/codex-homes/oauth or gx/codex-homes/kimi)")
+    p_crun.add_argument("--run-id", help="Resume an existing run_id")
+    p_crun.add_argument("--out-file", help="Optional path to save final assistant output")
 
     p_st = sub.add_parser("status", help="Inspect current run status, jobs, and Hypothesis Board")
     p_st.add_argument("--workspace", required=True)
@@ -97,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
     sess, rid = open_v3_workspace(
         Path(args.workspace),
         run_id=args.run_id,
-        create_new_if_completed=(args.cmd == "run" and args.run_id is None),
+        create_new_if_completed=(args.cmd in ("run", "codex-run") and args.run_id is None),
     )
     try:
         if args.cmd == "status":
@@ -110,6 +122,62 @@ def main(argv: list[str] | None = None) -> int:
             eid = ResearchAgentLoop(sess, llm=lambda *a, **kw: {}).send_pi_message(args.text)
             print(json.dumps({"delivered": True, "run_id": rid, "event_id": eid}))
             return 0
+        if args.cmd == "codex-run":
+            prompt_body = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else (args.prompt or "")
+            if not prompt_body.strip():
+                raise SystemExit("codex-run requires --prompt or --prompt-file")
+            codex_bin = _find_codex_bin()
+            if not codex_bin:
+                raise SystemExit("codex binary not found; set GX_CODEX_BIN or install codex")
+            ws = Path(args.workspace).resolve()
+            wdir = (ws / "work").resolve()
+            hroot = Path(__file__).resolve().parents[2]
+            py_path = f"{hroot.parent}:{hroot}"
+            mcp_args = [
+                "-B", "-m", "gx_core.v3.mcp_server",
+                "--workspace", str(ws),
+                "--run-id", rid,
+                "--seat-id", "lead",
+                "--model", args.model,
+                "--effort", args.effort,
+            ]
+            if args.codex_home:
+                mcp_args.extend(["--codex-home", str(Path(args.codex_home).resolve())])
+            # Release our workspace handles BEFORE launching Codex MCP server on the same SQLite DB
+            sess.close()
+            sess.store.close()
+            full_prompt = (
+                f"{SYSTEM_PROMPT_LEAD}\n\n"
+                f"Workspace: {wdir}\nRun ID: {rid}\n"
+                f"Use the `gx_v3` MCP server tools (`gx_find`, `gx_run`, `gx_exec`, `gx_fetch`, `gx_delegate`, `gx_send`, `gx_publish`) "
+                f"for all scientific tool execution, provenance, hypothesis tracking, blind reviews, and milestone publication.\n\n"
+                f"---\nResearch Task:\n{prompt_body}"
+            )
+            env = {
+                **os.environ,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "HTTP_PROXY": os.environ.get("HTTP_PROXY") or CLASH_HTTP_PROXY,
+                "HTTPS_PROXY": os.environ.get("HTTPS_PROXY") or CLASH_HTTP_PROXY,
+                "ALL_PROXY": os.environ.get("ALL_PROXY") or CLASH_SOCKS_PROXY,
+                "NO_PROXY": "localhost,127.0.0.1,::1",
+            }
+            if args.codex_home:
+                env["CODEX_HOME"] = str(Path(args.codex_home).resolve())
+            cmd = [
+                codex_bin, "exec", "--dangerously-bypass-approvals-and-sandbox", "--ephemeral",
+                "-m", args.model,
+                "-c", f'model_reasoning_effort="{args.effort}"',
+                "-c", f"mcp_servers.gx_v3.command={json.dumps(sys.executable)}",
+                "-c", f"mcp_servers.gx_v3.args={json.dumps(mcp_args)}",
+                "-c", f"mcp_servers.gx_v3.env.PYTHONPATH={json.dumps(py_path)}",
+                "-c", 'mcp_servers.gx_v3.env.PYTHONDONTWRITEBYTECODE="1"',
+                "-C", str(wdir),
+            ]
+            if args.out_file:
+                cmd.extend(["-o", str(Path(args.out_file).resolve())])
+            cmd.append("-")
+            proc = subprocess.run(cmd, input=full_prompt, env=env)
+            return int(proc.returncode)
         if args.cmd == "run":
             prompt = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else (args.prompt or "")
             has_history = any(ev["kind"] == "agent.message" for ev in scan_all_events(sess.store, rid))

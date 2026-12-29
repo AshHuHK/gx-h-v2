@@ -136,8 +136,9 @@ def _default_proxy_fetch(url: str) -> tuple[bytes, str]:
     if host in ("localhost", "127.0.0.1", "::1"):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     else:
-        proxy = os.environ.get("HTTP_PROXY") or os.environ.get("HTTPS_PROXY") or CLASH_HTTP_PROXY
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        http_p = os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or CLASH_HTTP_PROXY
+        https_p = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or http_p
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": http_p, "https": https_p}))
     req = urllib.request.Request(url, headers={"User-Agent": "GX-v3/1.0"})
     with opener.open(req, timeout=30.0) as resp:
         ctype = resp.headers.get("Content-Type", "application/octet-stream").split(";")[0].strip()
@@ -362,14 +363,16 @@ class ResearchSession:
             stdout, stderr = proc.communicate()
             rc = -9
 
-        # Auto-seal any new or modified files written into work/out/ (SHA-verified so same-size same-mtime overwrites seal!)
+        # Auto-seal any new or modified files written into work/out/ (skip empty 0-byte leftovers from failed commands!)
         sealed: list[dict[str, Any]] = []
         if not timed_out:
             for p in sorted(out_dir.rglob("*")):
                 if not p.is_file() or p.is_symlink():
                     continue
-                rel = p.relative_to(out_dir).as_posix()
                 st = p.stat()
+                if rc != 0 and st.st_size == 0:
+                    continue
+                rel = p.relative_to(out_dir).as_posix()
                 data = p.read_bytes()
                 sig = (st.st_mtime_ns, st.st_size, hashlib.sha256(data).hexdigest() if st.st_size <= 8 * 1024 * 1024 else f"sz:{st.st_size}")
                 if before.get(rel) != sig:
@@ -434,24 +437,25 @@ class ResearchSession:
                 if job.get("completion_ref"):
                     out["completion"] = self.artifacts.read_json(str(job["completion_ref"]), run_id=self.run_id)
                 return out
-            # 2. Artifact lookup + direct content preview!
+            # 2. Artifact lookup + direct content preview (avoid reading huge blobs into RAM; handle NaN safely!)
             art = self.artifacts.describe(ref, run_id=self.run_id)
-            raw = self.artifacts.read_bytes(ref, run_id=self.run_id)
+            bpath = self.artifacts.blob_path(ref, run_id=self.run_id)
             preview: Any = None
-            if len(raw) <= 32_768:
+            if art.bytes <= 32_768:
+                raw = self.artifacts.read_bytes(ref, run_id=self.run_id)
                 try:
-                    preview = json.loads(raw.decode("utf-8"))
+                    preview = strict_json_loads(raw)
                 except Exception:
                     try:
                         preview = raw.decode("utf-8")[:4000]
                     except UnicodeDecodeError:
                         preview = f"<binary {len(raw)} bytes>"
             else:
-                preview = f"<large artifact {len(raw)} bytes; blob={self.artifacts.blob_path(ref, run_id=self.run_id)}>"
+                preview = f"<large artifact {art.bytes} bytes; blob={bpath}>"
             return {
                 "kind": "artifact", "ref": art.ref, "sha256": art.sha256, "bytes": art.bytes,
                 "media_type": art.media_type, "object_type": art.object_type,
-                "blob_path": str(self.artifacts.blob_path(ref, run_id=self.run_id)),
+                "blob_path": str(bpath),
                 "preview": preview,
             }
 
@@ -721,7 +725,17 @@ class ResearchSession:
                     {"issue": issue, "id": hypothesis_id or f"hyp:{eid}", "relation": relation or "note", "text": text, "refs": ref_list, "prediction": dict(prediction) if prediction else None},
                 )
             if isinstance(observation, Mapping):
-                self.store.append(self.run_id, "observation.recorded", seat_id, {"issue": issue, **dict(observation)})
+                obs_payload = {"issue": issue, **dict(observation)}
+                # Automatically attach top-level gx_send(refs=...) into observation.source_edges so retracted refs never slip past R15!
+                if ref_list:
+                    edges = [dict(e) for e in (obs_payload.get("source_edges") or ()) if isinstance(e, Mapping)]
+                    seen_r = {str(e.get("ref") or "") for e in edges}
+                    for r in ref_list:
+                        if r and r not in seen_r:
+                            edges.append({"origin_run": self.run_id, "ref": str(r)})
+                            seen_r.add(str(r))
+                    obs_payload["source_edges"] = edges
+                self.store.append(self.run_id, "observation.recorded", seat_id, obs_payload)
             if to not in ("board", seat_id):
                 self.store.enqueue_outbox(f"msg:{self.run_id}:{to}:{eid}", eid)
         return {"event_id": eid, "to": to, "refs": ref_list, "submissions": submissions}

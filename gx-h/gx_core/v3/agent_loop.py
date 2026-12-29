@@ -64,8 +64,9 @@ class OpenAICompatibleLLM:
         if host in ("localhost", "127.0.0.1", "::1"):
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         else:
-            proxy = os.environ.get("HTTP_PROXY") or os.environ.get("HTTPS_PROXY") or CLASH_HTTP_PROXY
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+            http_p = os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or CLASH_HTTP_PROXY
+            https_p = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or http_p
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": http_p, "https": https_p}))
         openai_tools = [
             {
                 "type": "function",
@@ -205,14 +206,27 @@ class ResearchAgentLoop:
                 continue
             fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else {}
             tname = str(fn.get("name") or "")
-            recovered: dict[str, Any] = {"status": "recovered_after_interruption", "tool": tname}
-            # Try recovering completed job output from durable jobs table when gx_run was interrupted before reply!
+            raw_a = fn.get("arguments")
+            try:
+                parsed_a = json.loads(raw_a) if isinstance(raw_a, str) and raw_a.strip() else (dict(raw_a) if isinstance(raw_a, Mapping) else {})
+            except Exception:
+                parsed_a = {}
+            tc_op = str(parsed_a.get("op_id") or f"tc:{seat_id}:{tcid}")
+            recovered: dict[str, Any] = {"status": "not_executed_before_interruption", "tool": tname}
+            # Match durable job/idempotency STRICTLY by per-tool-call op_id (never cross-attribute job A to unexecuted call B!)
             if not blind and tname == "gx_run":
                 row = self.session.store.conn.execute(
-                    "SELECT job_id, status, completion_ref FROM jobs WHERE run_id=? ORDER BY rowid DESC LIMIT 1",
-                    (self.session.run_id,),
+                    "SELECT job_id, status, completion_ref FROM jobs WHERE run_id=? AND op_id=? LIMIT 1",
+                    (self.session.run_id, tc_op),
                 ).fetchone()
+                if row is None and len(messages[asst_idx].get("tool_calls") or ()) == 1:
+                    # Fallback for legacy runs created before deterministic tc op_id ONLY when turn had a single gx_run call
+                    row = self.session.store.conn.execute(
+                        "SELECT job_id, status, completion_ref FROM jobs WHERE run_id=? ORDER BY rowid DESC LIMIT 1",
+                        (self.session.run_id,),
+                    ).fetchone()
                 if row is not None:
+                    recovered["status"] = "recovered_after_interruption"
                     recovered["job_id"] = row["job_id"]
                     recovered["job_status"] = row["status"]
                     if row["completion_ref"]:
@@ -313,7 +327,7 @@ class ResearchAgentLoop:
         max_turns: int | None = None,
         wait_for_jobs: bool = True,
         poll_interval_seconds: float = 0.15,
-        idle_wait_seconds: float = 300.0,
+        idle_wait_seconds: float | None = None,
     ) -> dict[str, Any]:
         """Run autonomous scientific turns until completion (default `max_turns=None` = zero task limit!)."""
         seat = self.session._seat(seat_id)
@@ -370,10 +384,11 @@ class ResearchAgentLoop:
                 if _deliver_pending():
                     continue
                 # True async job / background-subagent wakeup: sleep with ZERO LLM calls until work finishes or PI writes!
+                # Default `idle_wait_seconds=None` = NEVER time out long-running GPU jobs (zero artificial caps!).
                 if not blind and seat_id == "lead" and wait_for_jobs and self._has_in_flight_work():
-                    deadline = time.monotonic() + float(idle_wait_seconds)
+                    deadline = (time.monotonic() + float(idle_wait_seconds)) if idle_wait_seconds is not None else None
                     woke = False
-                    while time.monotonic() < deadline:
+                    while deadline is None or time.monotonic() < deadline:
                         time.sleep(min(float(poll_interval_seconds), 0.5))
                         if _deliver_pending():
                             woke = True
@@ -388,11 +403,20 @@ class ResearchAgentLoop:
             sealed_final = False
             for tc in tcalls:
                 tname = str(tc["name"])
+                if sealed_final:
+                    # Stop executing trailing tool calls in the same batch after a final milestone is sealed!
+                    skip_res = {"skipped": True, "reason": "final_milestone_already_sealed"}
+                    tmsg = {"role": "tool", "tool_call_id": str(tc["id"]), "name": tname, "content": strict_json_dumps(skip_res)}
+                    self._append_msg(seat_id, tmsg)
+                    messages.append(tmsg)
+                    continue
                 if tc.get("parse_error"):
                     tresult: dict[str, Any] = {"error": f"ArgumentParseError: {tc['parse_error']}. Please retry with valid JSON object arguments."}
                     ok = False
                 else:
-                    targs = tc.get("arguments") if isinstance(tc.get("arguments"), Mapping) else {}
+                    targs = dict(tc["arguments"]) if isinstance(tc.get("arguments"), Mapping) else {}
+                    if tname == "gx_run" and not targs.get("op_id"):
+                        targs["op_id"] = f"tc:{seat_id}:{tc['id']}"
                     try:
                         tresult = self.session.dispatch(tname, targs, seat_id=seat_id, issue=self.issue)
                         ok = True

@@ -828,6 +828,94 @@ print("BIO_TRUTH_OK")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("BIO_TRUTH_OK", proc.stdout)
 
+    def test_09_pass3_closures_af3_model_seeds_batch_crash_repair_op_id_retraction_and_final_guard(self) -> None:
+        """Closes ALL remaining Pass 2 Seat 1 & Seat 2 items with zero added bureaucracy."""
+        import inspect
+        from gx_core.v3.catalog import V3VerifierRegistry
+
+        # 1. Default idle_wait_seconds is None (never times out long GPU jobs at 300s!)
+        sig = inspect.signature(ResearchAgentLoop.run)
+        self.assertIsNone(sig.parameters["idle_wait_seconds"].default)
+
+        with tempfile.TemporaryDirectory(prefix="gx_v3_t9_") as td:
+            root = Path(td)
+            store = open_store(root / "proj.db")
+            arts = ArtifactStore(store, root / "objects")
+            bud = BudgetLedger(store)
+            bud.init_budget("b1", {"job_submissions": 200, "cpu_seconds": 3600, "gpu_jobs": 50, "gpu_minutes": 1000})
+            eng = ComputeEngine(store, arts, bud, root / "jobs", verifier_registry=V3VerifierRegistry())
+            r1, r2 = store.create_run("r1"), store.create_run("r2")
+            s1 = ResearchSession(store, arts, bud, eng, run_id=r1["run_id"], work_dir=root / "w1", budget_ref="b1", load_installed_catalog=True)
+            s2 = ResearchSession(store, arts, bud, eng, run_id=r2["run_id"], work_dir=root / "w2", budget_ref="b1", load_installed_catalog=False)
+            try:
+                # 2. AF3 heldout_seeds ACTUALLY patches `modelSeeds` inside the staged request JSON!
+                af3 = s1.catalog.resolve_method("af3-fold@3")
+                req_art = arts.seal(r1["run_id"], json.dumps({"name": "demo", "modelSeeds": [1], "sequences": []}).encode("utf-8"), media_type="application/json")
+                bc_af3 = af3.to_bound_call(
+                    run_id=r1["run_id"], op_id="af3_seed_77",
+                    edges=[{"role": "request", "ref": req_art.ref}], params={}, ops=None,
+                    artifacts=arts, store=store, budget_ref="b1", effective_seeds=[77],
+                )
+                patched_req = arts.read_json(bc_af3.inputs[0].ref, run_id=r1["run_id"])
+                self.assertEqual(patched_req["modelSeeds"], [77])
+
+                # 3. Batch crash-recovery (tc_A + tc_B in one turn): tc_A recovers its job, tc_B is NOT misattributed!
+                (root / "w1" / "one.py").write_text("import json, sys\nfrom pathlib import Path\n(Path(sys.argv[sys.argv.index('--out')+1])/'a.json').write_text('{\"v\":1}')\n", encoding="utf-8")
+                s1.dispatch("gx_run", {"method": "./one.py", "op_id": "tc:lead:tc_A"})
+                with store.tx():
+                    store.append(r1["run_id"], "agent.message", "lead", {
+                        "seat_id": "lead",
+                        "message": {
+                            "role": "assistant", "content": "",
+                            "tool_calls": [
+                                {"id": "tc_A", "type": "function", "function": {"name": "gx_run", "arguments": "{\"method\":\"./one.py\"}"}},
+                                {"id": "tc_B", "type": "function", "function": {"name": "gx_run", "arguments": "{\"method\":\"./one.py\"}"}},
+                            ],
+                        },
+                    })
+                loop = ResearchAgentLoop(s1, llm=lambda *a, **kw: {"content": "ok", "tool_calls": []})
+                rebuilt, _ = loop._reconstruct_messages("lead", "go", blind=False)
+                t_a = json.loads([m["content"] for m in rebuilt if m.get("tool_call_id") == "tc_A"][-1])
+                t_b = json.loads([m["content"] for m in rebuilt if m.get("tool_call_id") == "tc_B"][-1])
+                self.assertEqual(t_a["status"], "recovered_after_interruption")
+                self.assertEqual(t_b["status"], "not_executed_before_interruption")
+                self.assertNotIn("job_id", t_b)
+
+                # 4. Fixed op_id after retraction MUST BLOCK; top-level gx_send.refs propagates R15; r2 obs does NOT pollute r1!
+                src_ref = arts.seal(r1["run_id"], b'{"x":1}').ref
+                s1.record_source("mat_1", src_ref)
+                s1.dispatch("gx_send", {"to": "board", "text": "Supporting H_fixed", "refs": [src_ref], "observation": {"observation_id": "obs_ref_top", "supports": ["H_fixed"]}}, issue="fix_op")
+                self.assertTrue(s1.gx_publish("H_fixed holds", verdict="SUPPORTED", claims=["H_fixed"], issue="fix_op", op_id="fixed_pub_1")["sealed"])
+                s1.retract_source("mat_1", ref=src_ref, reason="bad_batch")
+                self.assertFalse(s1.gx_publish("H_fixed holds", verdict="SUPPORTED", claims=["H_fixed"], issue="fix_op", op_id="fixed_pub_1")["sealed"])
+
+                # Cross-run isolation: observation in r2 with same issue must NOT support H in r1!
+                s2.record_observation({"observation_id": "obs_r2_only", "issue": "shared_iss", "supports": ["H_shared"]})
+                self.assertFalse(s1.gx_publish("Trying to claim r2 obs", verdict="SUPPORTED", claims=["H_shared"], issue="shared_iss", related_stores=[(store, r2["run_id"])])["sealed"])
+
+                # 5. folding_builder real symbol check in gx_find & gx_exec!
+                brs = s1.dispatch("gx_find", {"kind": "bridge"})
+                self.assertTrue(any(it["id"] == "bio.folding_builder.render_for_backend" for it in brs["items"]))
+                ex_fb = s1.dispatch("gx_exec", {"command": f"{sys.executable} -B -c \"import folding_builder; assert callable(folding_builder.render_for_backend); print('FB_OK')\""})
+                self.assertEqual(ex_fb["returncode"], 0, ex_fb["stderr"])
+                self.assertIn("FB_OK", ex_fb["stdout"])
+
+                # 6. Same-turn trailing tool call after gx_publish(final=True) is skipped AND second final=True is BLOCKED!
+                marker = root / "w1" / "should_not_exist.txt"
+                loop_fin = ResearchAgentLoop(s1, llm=lambda *a, **kw: {
+                    "content": "Finalizing.",
+                    "tool_calls": [
+                        {"id": "f1", "name": "gx_publish", "arguments": {"report": "Final wrap.", "verdict": "INCONCLUSIVE", "final": True}},
+                        {"id": "f2", "name": "gx_exec", "arguments": {"command": f"echo BAD > {marker}"}},
+                    ],
+                }, issue="fin_t9")
+                out_fin = loop_fin.run("Finish up.")
+                self.assertEqual(out_fin["run_status"], "COMPLETED")
+                self.assertFalse(marker.exists(), "Trailing tool call after gx_publish(final=True) must NOT run!")
+                self.assertFalse(s1.gx_publish("Second final!", verdict="INCONCLUSIVE", final=True, issue="fin_t9")["sealed"])
+            finally:
+                s1.close(); s2.close(); store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

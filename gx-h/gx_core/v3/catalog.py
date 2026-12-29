@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -101,12 +102,12 @@ _DIRECT_BIO_LIBRARIES: tuple[dict[str, Any], ...] = (
         "usage": "import views; tv = views.build_target_view(doc, raw_ref=ref); views.verify_target_render_readback(tv, rendered_request=req, readback_structure_path=cif)",
     },
     {
-        "id": "bio.folding_builder.render_af3_request",
+        "id": "bio.folding_builder.render_for_backend",
         "kind": "bridge",
         "object_type": "bio.folding_request/1",
         "module": "folding_builder",
-        "description": "Compile a frozen bio.target/1 view into AF3, Boltz, Protenix, or ColabFold folding requests preserving chains, ligands, covalent bonds, and D-AA modifications",
-        "usage": "import folding_builder; af3_req = folding_builder.render_af3_request(target_view, seed=42)",
+        "description": "Prepare and render a frozen bio.target/1 view + shared MSA/templates into AF3, Boltz-2, Protenix, or ColabFold folding requests and audit feature consumption",
+        "usage": "import folding_builder; inp = folding_builder.prepare_prediction_input(target_view, features_view, seeds=[42]); req = folding_builder.render_for_backend('af3', inp)",
     },
     {
         "id": "bio.entity.parse_structure",
@@ -494,6 +495,24 @@ class MethodSpec:
                 eff_params["num_seeds"] = len(seed_list)
             if "model_seeds" in known_params:
                 eff_params["model_seeds"] = ",".join(str(s) for s in seed_list) if isinstance(self.parameter_defaults.get("model_seeds"), str) else list(seed_list)
+            # AF3 reads modelSeeds exclusively from `--json_path={in.request}` (frozen af3_fold.py does not pass --seed
+            # to run_alphafold.py): derive a sealed request artifact with updated `modelSeeds` so heldout_seeds REALLY run!
+            for idx_e, be in enumerate(list(bound_edges)):
+                if be.role == "request":
+                    try:
+                        req_doc = artifacts.read_json(be.ref, run_id=run_id)
+                    except Exception:
+                        req_doc = None
+                    if isinstance(req_doc, dict) and ("modelSeeds" in req_doc or self.capability_version.startswith("af3-fold@")):
+                        if req_doc.get("modelSeeds") != seed_list:
+                            patched = dict(req_doc)
+                            patched["modelSeeds"] = list(seed_list)
+                            patched_bytes = json.dumps(patched, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8")
+                            p_art = artifacts.seal(run_id, patched_bytes, media_type="application/json", object_type="gx.af3_request/1", origin_ref=f"seed_patch:{be.ref}")
+                            with store.tx():
+                                store.append(run_id, "source.derived", "engine", {"origin_run": run_id, "ref": p_art.ref, "parent_edges": [{"origin_run": run_id, "role": "request", "ref": be.ref}]}, subject_id=p_art.ref)
+                            bound_edges[idx_e] = NamedInputEdge(role=be.role, ref=p_art.ref, output=be.output or "request.json", seq=be.seq, origin=be.origin, source_ref=be.source_ref)
+                            skey_inputs[idx_e] = {"role": be.role, "seq": be.seq, "output": be.output or "request.json", "sha256": p_art.sha256}
 
         # 3. Strip omitted optional `{in.ROLE?}` flags, normalize bound `{in.ROLE?}` -> `{in.ROLE}`,
         #    and expand site placeholders (`{data.N}`, `{weights.N}`, `{harness}`, `{env.prefix}`, `{env.bin.*}`).

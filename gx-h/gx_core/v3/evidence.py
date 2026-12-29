@@ -96,15 +96,15 @@ def convert_unit(value: float, from_unit: str | None, to_unit: str | None) -> tu
 
 def _compare(val: float, direction: str, threshold: float) -> bool:
     d = str(direction or "le").strip().lower()
-    if d == "le":
+    if d in ("le", "<="):
         return val <= threshold
-    if d == "lt":
+    if d in ("lt", "<"):
         return val < threshold
-    if d == "ge":
+    if d in ("ge", ">="):
         return val >= threshold
-    if d == "gt":
+    if d in ("gt", ">"):
         return val > threshold
-    if d == "eq":
+    if d in ("eq", "==", "="):
         return val == threshold
     if d == "abs_le":
         return abs(val) <= threshold
@@ -302,6 +302,9 @@ def fold(events: Iterable[Mapping[str, Any]], *, watermark_event_id: int | None 
                         s["status"] = "RETRACTED"
                         if s.get("ref"):
                             retracted_refs.add((orun, str(s["ref"])))
+        elif primary_run_id is not None and rid != primary_run_id:
+            # Related runs contribute provenance/retraction lineage ONLY; never merge their hypotheses/observations!
+            continue
         elif kind == "hypothesis.noted":
             iss = _iss(str(p.get("issue") or "default"))
             hid = str(p.get("id") or f"hyp:{eid}")
@@ -316,9 +319,9 @@ def fold(events: Iterable[Mapping[str, Any]], *, watermark_event_id: int | None 
             rec = dict(iss["observations"].get(oid) or {})
             rec.update({
                 "observation_id": oid, "run_id": rid, "event_id": eid, "issue": iss["issue"],
-                "hypothesis_ids": list(p.get("hypothesis_ids") or rec.get("hypothesis_ids") or ()),
-                "supports": list(p.get("supports") or rec.get("supports") or ()),
-                "refutes": list(p.get("refutes") or rec.get("refutes") or ()),
+                "hypothesis_ids": list(p["hypothesis_ids"] or ()) if "hypothesis_ids" in p else list(rec.get("hypothesis_ids") or ()),
+                "supports": list(p["supports"] or ()) if "supports" in p else list(rec.get("supports") or ()),
+                "refutes": list(p["refutes"] or ()) if "refutes" in p else list(rec.get("refutes") or ()),
                 "job_id": p.get("job_id", rec.get("job_id")),
                 "output_name": p.get("output_name", rec.get("output_name")),
                 "output_ref": p.get("output_ref", rec.get("output_ref")),
@@ -663,19 +666,32 @@ def publish_milestone(
                 "payload": {"origin_run": dr, "ref": oref, "parent_edges": parents},
             })
 
-    # Idempotency key includes ALL related runs' watermarks -> cross-run R15 retraction NEVER replays stale SEALED!
+    # Idempotency check: bind BOTH default & explicit op_id to current provenance heads so a retraction NEVER replays stale SEALED!
     req_body = {
         "issue": issue, "final": bool(final), "claim_verdict": claim_verdict, "report": report,
         "refs": list(refs), "claimed_hypothesis_ids": list(claimed_hypothesis_ids), "require_verified": bool(require_verified),
     }
     req_sha = canonical_sha256(req_body)
+    heads_sha = canonical_sha256(run_heads)
     eff_op = op_id or f"pub:{issue}:{canonical_sha256({'heads': run_heads, 'req': req_sha})[:20]}"
     row_idem = store.conn.execute("SELECT request_sha, response_json FROM idempotency WHERE run_id=? AND op_id=?", (run_id, eff_op)).fetchone()
     if row_idem is not None:
         if row_idem["request_sha"] != req_sha:
             raise IdempotencyConflict(f"op_id {eff_op!r} reused with different payload")
         if row_idem["response_json"]:
-            return strict_json_loads(row_idem["response_json"], require_object=True)
+            cached = strict_json_loads(row_idem["response_json"], require_object=True)
+            if cached.get("_heads_sha") == heads_sha:
+                return cached
+
+    # Prevent sealing a second final=True milestone on an already COMPLETED run!
+    if final and actor == "lead":
+        cur_run = store.get_run(run_id)
+        if cur_run["status"] != "ACTIVE":
+            return {
+                "sealed": False, "status": "BLOCKED", "issue": issue,
+                "claim_verdict": claim_verdict or "INCONCLUSIVE", "verification_tier": "NONE",
+                "blockers": [{"code": "run_already_completed", "run_id": run_id, "run_status": cur_run["status"]}],
+            }
 
     board = fold(all_evs, watermark_event_id=watermark_h, primary_run_id=run_id)
     retracted_sources = {tuple(s.split("::", 1)) for s in board["retracted_sources"]}
@@ -714,6 +730,27 @@ def publish_milestone(
             out_ref=obs.get("output_ref"),
             out_name=obs.get("output_name"),
         )
+        # Also inspect any artifact cited via `source_edges` if `output_ref` was omitted (prevents bypassing verified-job UNASSESSED/CONTRADICTED via source_edges!)
+        if not obs.get("output_ref") and not obs.get("job_id") and obs.get("source_edges"):
+            for ed in obs.get("source_edges") or ():
+                if not isinstance(ed, Mapping) or not ed.get("ref"):
+                    continue
+                erun = str(ed.get("origin_run") or obs["run_id"])
+                est, etier = _inspect_job_output(
+                    store_by_run.get(erun, store),
+                    art_by_run.get(erun, artifacts),
+                    erun,
+                    job_id=None,
+                    out_ref=str(ed["ref"]),
+                    out_name=None,
+                )
+                if est == "CONTRADICTED":
+                    sci_st, tier = "CONTRADICTED", "INDEPENDENTLY_VERIFIED"
+                    break
+                if est == "UNASSESSED":
+                    sci_st, tier = "UNASSESSED", "UNASSESSED"
+                elif est == "VERIFIED" and sci_st == "EXPLORATORY":
+                    sci_st, tier = "VERIFIED", etier
         if obs.get("verdict") == "CONTRADICTED" or sci_st == "CONTRADICTED":
             contradicted_obs.append({**obs, "scientific_status": "CONTRADICTED", "verification_tier": tier})
             for hid in set(obs.get("hypothesis_ids") or ()) | set(obs.get("supports") or ()) | set(obs.get("refutes") or ()):
@@ -862,40 +899,71 @@ def publish_milestone(
     rep_blob = artifacts.prepare_bytes(rendered.encode("utf-8"))
     et_blob = artifacts.prepare_bytes(strict_json_dumps(evidence_table).encode("utf-8"))
     with store.tx():
-        rep_art = artifacts.register_prepared(run_id, rep_blob, media_type="text/markdown", object_type="gx.milestone_report/1", origin_ref=f"publish:{issue}")
-        et_art = artifacts.register_prepared(run_id, et_blob, media_type="application/json", object_type="gx.v3.evidence_table/1", origin_ref=f"publish:{issue}")
-        eid = store.append(
-            run_id,
-            "milestone.sealed",
-            actor,
-            {
-                "issue": issue, "final": bool(final), "claim_verdict": eff_verdict,
-                "verification_tier": overall_tier, "report_ref": rep_art.ref,
-                "evidence_table_ref": et_art.ref, "refs": list(refs),
+        # Atomic pre-commit freshness guard: detect concurrent retractions written on another connection before sealing!
+        if final and actor == "lead" and store.get_run(run_id)["status"] != "ACTIVE":
+            return {
+                "sealed": False, "status": "BLOCKED", "issue": issue,
+                "claim_verdict": eff_verdict, "verification_tier": overall_tier,
+                "blockers": [{"code": "run_already_completed", "run_id": run_id}],
+            }
+        retracted_concurrently = False
+        for rr_k, old_head in run_heads.items():
+            if rr_k.startswith("ext:"):
+                continue
+            row_h = store.conn.execute(
+                "SELECT MAX(event_id) AS mx FROM events WHERE run_id=? AND kind='source.retracted'",
+                (rr_k,),
+            ).fetchone()
+            if row_h and row_h["mx"] is not None and int(row_h["mx"]) > int(old_head):
+                retracted_concurrently = True
+                break
+        if retracted_concurrently:
+            # Re-evaluate cleanly against the newly committed retraction!
+            pass
+        else:
+            rep_art = artifacts.register_prepared(run_id, rep_blob, media_type="text/markdown", object_type="gx.milestone_report/1", origin_ref=f"publish:{issue}")
+            et_art = artifacts.register_prepared(run_id, et_blob, media_type="application/json", object_type="gx.v3.evidence_table/1", origin_ref=f"publish:{issue}")
+            eid = store.append(
+                run_id,
+                "milestone.sealed",
+                actor,
+                {
+                    "issue": issue, "final": bool(final), "claim_verdict": eff_verdict,
+                    "verification_tier": overall_tier, "report_ref": rep_art.ref,
+                    "evidence_table_ref": et_art.ref, "refs": list(refs),
+                    "endorsed_hypotheses": endorsed,
+                },
+                subject_id=rep_art.ref,
+            )
+            if final and actor == "lead":
+                store.conn.execute("UPDATE runs SET status='COMPLETED' WHERE run_id=? AND status='ACTIVE'", (run_id,))
+            res = {
+                "sealed": True,
+                "status": "SEALED",
+                "event_id": eid,
+                "issue": issue,
+                "final": bool(final),
+                "claim_verdict": eff_verdict,
+                "verification_tier": overall_tier,
+                "report_ref": rep_art.ref,
+                "evidence_table_ref": et_art.ref,
                 "endorsed_hypotheses": endorsed,
-            },
-            subject_id=rep_art.ref,
-        )
-        if final and actor == "lead":
-            store.conn.execute("UPDATE runs SET status='COMPLETED' WHERE run_id=? AND status='ACTIVE'", (run_id,))
-        res = {
-            "sealed": True,
-            "status": "SEALED",
-            "event_id": eid,
-            "issue": issue,
-            "final": bool(final),
-            "claim_verdict": eff_verdict,
-            "verification_tier": overall_tier,
-            "report_ref": rep_art.ref,
-            "evidence_table_ref": et_art.ref,
-            "endorsed_hypotheses": endorsed,
-            "rendered_report": rendered,
-            "valid_observations": evidence_table["valid_observations"],
-            "retracted_observations": evidence_table["retracted_observations"],
-            "evidence_table": evidence_table,
-        }
-        store.conn.execute(
-            "INSERT OR REPLACE INTO idempotency (run_id, op_id, request_sha, response_json) VALUES (?, ?, ?, ?)",
-            (run_id, eff_op, req_sha, strict_json_dumps(res)),
-        )
-    return res
+                "rendered_report": rendered,
+                "valid_observations": evidence_table["valid_observations"],
+                "retracted_observations": evidence_table["retracted_observations"],
+                "evidence_table": evidence_table,
+                "_heads_sha": heads_sha,
+            }
+            store.conn.execute(
+                "INSERT OR REPLACE INTO idempotency (run_id, op_id, request_sha, response_json) VALUES (?, ?, ?, ?)",
+                (run_id, eff_op, req_sha, strict_json_dumps(res)),
+            )
+            return res
+    # Concurrent retraction detected inside write lock -> re-evaluate from scratch!
+    return publish_milestone(
+        store, artifacts, run_id,
+        issue=issue, report=report, refs=refs, actor=actor, final=final,
+        claim_verdict=claim_verdict, claimed_hypothesis_ids=claimed_hypothesis_ids,
+        require_verified=require_verified, op_id=op_id,
+        related_stores=related_stores, related_artifacts=related_artifacts,
+    )

@@ -53,6 +53,7 @@ from .geometry import (
 )
 from .handoff import (
     index_af3_search,
+    load_af3_search_json,
     lookup_msa_template,
     serialize_af2_request,
     serialize_af3_request,
@@ -150,6 +151,7 @@ __all__ = [
     "extract_structure_polymer_sequences",
     "resolve_target_spec_v2",
     "index_af3_search",
+    "load_af3_search_json",
     "lookup_msa_template",
     "serialize_af3_request",
     "serialize_protenix_request",

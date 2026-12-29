@@ -68,14 +68,45 @@ def _safe_name(name: str) -> str:
     return cleaned or "design"
 
 
+def _classify_msa_status(body: Mapping[str, Any], field: str, depth: int) -> str:
+    if field not in body or body.get(field) is None:
+        return "not_provided"
+    val = str(body.get(field) or "")
+    if not val.strip():
+        return "explicit_empty"
+    if depth > 1:
+        return "hits"
+    if depth == 1:
+        return "query_only"
+    return "unknown"
+
+
+def load_af3_search_json(source: Mapping[str, Any] | str | Path) -> dict[str, Any]:
+    """Decode an AF3 search `data.json` from Path/str or Mapping and index it strictly."""
+    if isinstance(source, Mapping):
+        return index_af3_search(source)
+    if isinstance(source, (str, Path)):
+        p = Path(source)
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(doc, Mapping):
+            raise TypeError(f"AF3 search data.json at {p} must decode to a JSON object, got {type(doc).__name__}")
+        return index_af3_search(doc)
+    raise TypeError(f"load_af3_search_json expects Mapping or Path/str, got {type(source).__name__}")
+
+
 def index_af3_search(data_json: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Index an AF3 search `data.json` by chain_id and sequence with template-content SHA-256 disambiguation."""
+    """Index an AF3 search `data.json` by chain_id and sequence with strict type & duplicate checks."""
     by_chain: dict[str, dict[str, Any]] = {}
     by_sequence: dict[str, list[dict[str, Any]]] = {}
-    if not isinstance(data_json, Mapping):
+    if data_json is None:
         return {"by_chain": by_chain, "by_sequence": by_sequence}
+    if not isinstance(data_json, Mapping):
+        raise TypeError(
+            f"index_af3_search requires a decoded Mapping (got {type(data_json).__name__}); "
+            "never pass a raw Path/str silently — decode JSON first or use load_af3_search_json()"
+        )
 
-    for item in data_json.get("sequences") or ():
+    for entry_idx, item in enumerate(data_json.get("sequences") or ()):
         if not isinstance(item, Mapping):
             continue
         for key in ("protein", "rna", "dna"):
@@ -87,19 +118,31 @@ def index_af3_search(data_json: Mapping[str, Any] | None) -> dict[str, Any]:
                 continue
             raw_ids = body.get("id")
             cids = [str(c).strip() for c in (raw_ids if isinstance(raw_ids, list) else [raw_ids]) if str(c or "").strip()]
+            if not cids:
+                raise ValueError(f"AF3 search sequences[{entry_idx}].{key} is missing chain id(s)")
             unpaired = str(body.get("unpairedMsa") or "")
             paired = str(body.get("pairedMsa") or "")
             templates = list(body.get("templates") or [])
-            query_seq = _a3m_query_sequence(unpaired) if unpaired else None
-            query_matches = (query_seq == seq) if query_seq else (not unpaired)
+            u_depth = _a3m_depth(unpaired)
+            p_depth = _a3m_depth(paired)
+            u_query_seq = _a3m_query_sequence(unpaired) if unpaired.strip() else None
+            p_query_seq = _a3m_query_sequence(paired) if paired.strip() else None
+            u_matches = (u_query_seq == seq) if unpaired.strip() else True
+            p_matches = (p_query_seq == seq) if paired.strip() else True
+            query_matches = bool(u_matches and p_matches)
+            query_seq = u_query_seq or p_query_seq
             rec = {
                 "polymer_type": key,
                 "sequence": seq,
+                "copies": len(cids),
+                "paired_group": list(cids),
                 "unpairedMsa": unpaired,
                 "pairedMsa": paired,
                 "templates": templates,
-                "unpaired_depth": _a3m_depth(unpaired),
-                "paired_depth": _a3m_depth(paired),
+                "unpaired_depth": u_depth,
+                "paired_depth": p_depth,
+                "unpaired_status": _classify_msa_status(body, "unpairedMsa", u_depth),
+                "paired_status": _classify_msa_status(body, "pairedMsa", p_depth),
                 "template_count": len(templates),
                 "unpaired_sha256": hashlib.sha256(unpaired.encode("utf-8")).hexdigest() if unpaired else None,
                 "paired_sha256": hashlib.sha256(paired.encode("utf-8")).hexdigest() if paired else None,
@@ -108,6 +151,8 @@ def index_af3_search(data_json: Mapping[str, Any] | None) -> dict[str, Any]:
                 "a3m_query_sequence": query_seq,
             }
             for cid in cids:
+                if cid in by_chain:
+                    raise ValueError(f"duplicate chain_id {cid!r} in AF3 search data.json")
                 entry = {**rec, "chain_id": cid}
                 by_chain[cid] = entry
                 by_sequence.setdefault(seq, []).append(entry)

@@ -1404,12 +1404,21 @@ def _require_close_context(conn, run_id, task, root, turn_id, decision):
         cursor = packet["trigger"]["through_cursor"]
         if (packet["run_id"], packet["goal_version"], cursor) != (run_id, version, task["event_cursor"]):
             raise ScopeDenied("The delivered research brief and current Goal decision context disagree")
+        vis_refs = json.loads(task["visible_refs_json"] or "[]")
+        from . import pools as _pools_close
+        root_dict = dict(root)
+        root_pool = root_dict.get("pool_id") or (
+            _pools_close.pool_for_provider(root_dict.get("provider")) if root_dict.get("provider") else None
+        )
         late = v62_rounds.late_evidence(
             conn,
             run_id,
             cursor,
             closing_actor=root["thread_id"],
-            visible_refs=json.loads(task["visible_refs_json"] or "[]"),
+            visible_refs=vis_refs,
+            closing_task_id=task["task_id"],
+            closing_turn_id=turn_id,
+            closing_pool_id=root_pool,
         )
         if late is not None:
             delivered_reviews = _own_close_reviews(conn, task, root, turn_id, decision)
@@ -1424,6 +1433,33 @@ def _require_close_context(conn, run_id, task, root, turn_id, decision):
                 error.suggested_recovery = ("Add the listed review references to decision.evidence_refs and submit "
                                             "the corrected decision with a new call ID from this Lead.")
                 raise error
+            if harness_policy.current(conn, run_id):
+                unseen_own_fails = v62_rounds.unseen_own_workspace_failure_only(
+                    conn,
+                    run_id,
+                    cursor,
+                    closing_actor=root["thread_id"],
+                    visible_refs=vis_refs,
+                    closing_task_id=task["task_id"],
+                    closing_turn_id=turn_id,
+                    closing_pool_id=root_pool,
+                )
+                if unseen_own_fails:
+                    error = SchemaInvalid(
+                        "Your own workspace step(s) settled with non-success status after the brief; "
+                        "inspect them via gx_task_context() before closing.",
+                        details={
+                            "reason": "unseen_own_workspace_failures",
+                            "unseen_own_failures": unseen_own_fails,
+                            "brief_cursor": cursor,
+                        },
+                    )
+                    error.retryable = True
+                    error.suggested_recovery = (
+                        "Call gx_task_context() to receive the grouped own_terminal_workspace_steps summary, "
+                        "reconsider whether any conclusion changes, and resubmit gx_close_run on this same task."
+                    )
+                    raise error
             if not delivered_reviews or missing:
                 details = {"reason": "close_context_changed", "event_id": late, "goal_version": version,
                            "brief_cursor": cursor, "context_ref": task["context_ref"]}

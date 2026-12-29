@@ -1929,6 +1929,59 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         missing = set(refs) - set(json.loads(task["visible_refs_json"]))
         immediate, unreviewed = derived_handoff.owned_handoff_refs(conn, ident, missing)
         unreviewed_handoff = frozenset(unreviewed)
+    ws_pub_head = None
+    ws_extra_refs: set[str] = set()
+    allow_live_reports = True
+    is_recipe_holdout_open = str(payload.get("operation_key") or "").startswith("recipe-")
+    if (
+        not is_l2
+        and not is_recipe_holdout_open
+        and task["scope"] == "run"
+        and workspace_objects.workspace_api_version(conn, run_id) >= 1
+        and not workspace_objects.is_blind_seat(conn=conn, run_id=run_id, scope=task["scope"], packet=frozen)
+    ):
+        from . import pools as _pools_ws, v62_sources as _v62s_ws
+        # Check effective recipient seat BEFORE resolving workspace-live publications using GX's
+        # centralized is_blind_seat check so an independent evidence_audit / isolated reviewer
+        # never silently inherits prior module reports.
+        eff_seat = payload.get("seat_category")
+        if not eff_seat:
+            run_row_ws = conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            if run_row_ws is not None:
+                eff_seat = _pools_ws.resolve_seat_spec(
+                    run_row_ws,
+                    scope="module:pending",
+                    module_id=payload["module_id"],
+                    capabilities=caps,
+                    tools=tools,
+                    focus=payload.get("focus"),
+                    expected_delivery=payload.get("expected_delivery"),
+                    deliverable_stage=payload.get("deliverable_stage"),
+                    route_intent=payload.get("route_intent"),
+                ).get("seat_category")
+        recipient_blind = workspace_objects.is_blind_seat(
+            seat={"seat_category": eff_seat} if eff_seat else None,
+            packet={
+                "module_id": payload["module_id"],
+                "module": {"communication": new_comm, "open_key": payload.get("operation_key") or ""},
+            },
+        )
+        allow_live_reports = not recipient_blind
+        frozen_vis = set(json.loads(task["visible_refs_json"])) | set(immediate or ())
+        requested_missing = [r for r in refs if r not in frozen_vis]
+        ws_pub_head = _v62s_ws.head_seq(conn)
+        for r in requested_missing:
+            share_row = workspace_objects.is_shareable_scientific_artifact(conn, run_id, r, src_run_id=run_id)
+            if share_row is None:
+                continue
+            if recipient_blind and share_row["kind"] == "module_report_bundle":
+                raise ScopeDenied(
+                    f"Cannot delegate prior module report {r} to blind/independent seat "
+                    f"({eff_seat or new_comm or 'isolated'}); omit prior reports or choose a non-blind seat.",
+                    details={"reason": "blind_isolation_violation", "field": "input_refs", "artifact_ref": r},
+                )
+            ws_extra_refs.add(r)
+    combined_extra = (set(immediate or ()) | set(extra_visible or ()) | ws_extra_refs) or None
     materials = v62b_handoff.select_materials(
         conn,
         task,
@@ -1936,10 +1989,12 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         refs,
         decl["input_roles"],
         published_only=decl.get("published_inputs_only", False),
-        extra_visible=immediate or extra_visible,
+        extra_visible=combined_extra,
         parent_module=parent_mod,
         parent_materials=parent_materials,
         predecessor_report_refs=predecessor_report_refs or None,
+        workspace_publication_head=ws_pub_head,
+        allow_live_reports=allow_live_reports,
     )
     if materials and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'").fetchone():
         from . import v62_sources as _v62s_mat
@@ -2019,7 +2074,9 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         transform_check = v62b_handoff.check_transforms(
             conn, task, frozen, materials, decl, set(json.loads(goal["materials_json"])),
             owner=None if is_l2 else ident, immediate=immediate, parent_module=parent_mod,
-            parent_materials=parent_materials, extra_visible=extra_visible)
+            parent_materials=parent_materials, extra_visible=combined_extra,
+            workspace_publication_head=ws_pub_head,
+            allow_live_reports=allow_live_reports)
     if "gx_review_evidence" in tools and frozen.get("catalog_discovery"):
         from . import research_handoff
         research_handoff.review_materials(conn, run_id, materials)

@@ -57,9 +57,10 @@ def policy_for(capability_version:str,resources:Mapping[str,Any],*,expected_gpu:
     return {'schema':SCHEMA,'capability_version':capability_version,'implementation_sha256':source_sha(),
             'cpu_threads':resources['cpu_threads'],'cpu_seconds':resources['wall_seconds']*resources['cpu_threads'],
             'max_group_rss_bytes':memory*1024*1024 if memory is not None else None,'max_members':4096,
-            'gpu_read_timeout_seconds':1.0,'gpu_min_free_mib':gpu_min_free_mib,
+            'gpu_read_timeout_seconds':1.0,'gpu_launch_read_timeout_seconds':5.0,'gpu_launch_read_attempts':2,
+            'gpu_min_free_mib':gpu_min_free_mib,
             'gpu_max_delta_mib':gpu['memory_mib'] if gpu else None,
-            'expected_gpu':dict(expected_gpu) if expected_gpu else None,'cleanup_timeout_seconds':3.0,
+            'expected_gpu':dict(expected_gpu) if expected_gpu else None,'cleanup_timeout_seconds':15.0,
             'instrument_selftest':instrument_selftest,
             'required_env':required_env,
             'semantics':'sampled own-process-group RSS and shared-device aggregate growth/free-floor abort; no hard RAM/VRAM quota'}
@@ -133,7 +134,8 @@ def wait_group_gone(pgid:int,policy:Mapping[str,Any])->dict:
         observed=group_sample(pgid,maximum=policy['max_members'])
         if not observed['members'] and not observed['zombies']:
             return {'proven_gone':True,'survivors':[],'reaped':reaped}
-        if time.monotonic()>=deadline:return {'proven_gone':False,'survivors':observed['members'],'reaped':reaped}
+        if time.monotonic()>=deadline:
+            return {'proven_gone':False,'survivors':observed['members'],'zombies':observed['zombies'],'reaped':reaped}
         time.sleep(.05)
 
 

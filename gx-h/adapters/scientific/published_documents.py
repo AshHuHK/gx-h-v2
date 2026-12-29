@@ -17,8 +17,13 @@ def jats_article(raw):
         article = ElementTree.fromstring(raw)
     except (ElementTree.ParseError, ValueError, LookupError) as exc:
         raise SchemaInvalid('The registered JATS document is not readable XML') from exc
-    if article.tag.rsplit('}', 1)[-1] != 'article':
-        raise SchemaInvalid('Offline XML must be a JATS article')
+    root_tag = article.tag.rsplit('}', 1)[-1]
+    if root_tag != 'article':
+        raise SchemaInvalid(
+            f'Offline XML must be a JATS article (got <{root_tag}>). '
+            'Read non-JATS XML records directly with gx_read_artifact.',
+            details={'reason': 'unsupported_source_format', 'xml_root': root_tag},
+        )
     return article
 
 

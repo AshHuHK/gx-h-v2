@@ -4083,6 +4083,27 @@ class Roots:
                                 answer = {**answer, "transform_runtime": prepared_transform_runtime}
                             if not topic_args:
                                 answer = v6_native.project_context_delta(self.conn, row, turn, answer, force_full=force_full)
+                                from . import v62_rounds
+                                dt_row = self.conn.execute(
+                                    """SELECT rc.event_cursor
+                                       FROM v6_decision_tasks dt
+                                       JOIN research_contexts rc
+                                         ON rc.context_ref = dt.context_ref AND rc.run_id = dt.run_id
+                                       WHERE dt.run_id=? AND dt.task_id=? LIMIT 1""",
+                                    (self.run_id, row["task_id"]),
+                                ).fetchone()
+                                if dt_row is not None:
+                                    own_fails = v62_rounds.own_terminal_workspace_failures(
+                                        self.conn,
+                                        self.run_id,
+                                        int(dt_row["event_cursor"] or 0),
+                                        closing_actor=tid,
+                                        closing_task_id=row["task_id"],
+                                        closing_turn_id=turn,
+                                        closing_pool_id=pool_id,
+                                    )
+                                    if own_fails and isinstance(answer, dict):
+                                        answer = {**answer, "own_terminal_workspace_steps": own_fails}
                 elif tool == "gx_task_context" and not args:
                     answer = hooks_for_run(self.conn, self.run_id).build_task_context(
                         self.conn, self.run_id, row["task_id"], row["attempt"])

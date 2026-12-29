@@ -1406,8 +1406,12 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
         brief["harness_policy"] = data["inputs"]["harness_policy"]
         if rv := data["inputs"].get("read_view_version"):
             brief["read_view_version"] = rv
-        from . import research_joins
+        from . import research_joins, v6_native as _v6n_brief
         research_joins.attach(conn, rid, cursor, brief)
+        if brief.get("scientific_settlements"):
+            annotated = _v6n_brief.annotate_settlement_receipts_for_delivery(conn, rid, brief)
+            if annotated is not brief:
+                brief["scientific_settlements"] = annotated["scientific_settlements"]
     if data["inputs"].get("workspace_api") == 1:
         brief["workspace_api"] = 1
         from . import workspace_objects, workstation
@@ -1766,7 +1770,9 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                     **({"branch_id": pnode["branch_id"]} if pnode.get("branch_id") else {}),
                     "capability": st.capability,
                     "overall_verdict": st.overall_verdict,
-                    **({"receipt_ref": st.receipt_artifact_ref} if st.receipt_artifact_ref else {}),
+                    **({"receipt_ref": st.receipt_artifact_ref,
+                        **v62_sources.read_descriptor(None, kind="sci_verification_receipt", proof_only=True)}
+                       if st.receipt_artifact_ref else {}),
                     **({"receipt_sha256": st.receipt_sha256} if st.receipt_sha256 else {}),
                     "evidence_refs": list(dict.fromkeys(ev_refs)),
                 })

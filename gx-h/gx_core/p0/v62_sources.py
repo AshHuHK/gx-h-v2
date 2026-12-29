@@ -348,6 +348,18 @@ def _lookup_source_material(conn, run_id, ref, *, cursor=None, allow_fetched=Fal
     return material
 
 
+def _allow_live_fetched_source(conn, run_id, *, scope='run', module=None, packet=None):
+    """Single shared eligibility check for reading same-run published gx_fetch sources."""
+    from . import workspace_objects
+    if workspace_objects.is_blind_seat(conn=conn, run_id=run_id, scope=scope, packet=packet):
+        return False
+    if scope == 'run' and not module:
+        return True
+    if module and workspace_objects.workspace_api_version(conn, run_id) >= 1:
+        return 'gx_fetch' in workspace_objects.workspace_tools_for_seat(conn, run_id, packet=packet)
+    return False
+
+
 def prepare_source_index(conn, run_id, ref, *, scope='run', module=None, packet=None):
     """Parse and persist an unindexed source OUTSIDE any SQLite write transaction.
 
@@ -357,9 +369,11 @@ def prepare_source_index(conn, run_id, ref, *, scope='run', module=None, packet=
     """
     if conn.in_transaction or not isinstance(ref, str) or not ref:
         return None
-    from . import workspace_objects
-    seat_blind = workspace_objects.is_blind_seat(conn=conn, run_id=run_id, scope=scope, packet=packet)
-    allow_fetched = bool(scope == 'run' and not module and not seat_blind)
+    allow_fetched = _allow_live_fetched_source(conn, run_id, scope=scope, module=module, packet=packet)
+    if module and allow_fetched:
+        from . import workspace_objects
+        if workspace_objects.is_shareable_scientific_artifact(conn, run_id, ref, src_run_id=run_id) is None:
+            allow_fetched = False
     material = _lookup_source_material(conn, run_id, ref, allow_fetched=allow_fetched, include_job_outputs=False)
     if material is None:
         return None
@@ -2960,30 +2974,43 @@ def call_tool(conn, tool, payload, *, run_id, task_id, lease_id, thread_id, turn
             if sref != payload['source_ref']:
                 payload = {**payload, 'source_ref':sref}
         from . import workspace_objects
-        seat_blind = workspace_objects.is_blind_seat(conn=conn, run_id=run_id, scope=scope, packet=packet)
         # Separate live-turn READ visibility exemption (READ only) from already-visible recorded_fetch
-        # original resolution (allowed for READ, EXTRACT, and REVIEW on non-blind Run Lead seats).
-        allow_fetched_seat = bool(scope == 'run' and not module and not seat_blind)
+        # original resolution (allowed for READ, EXTRACT, and REVIEW on non-blind Run Lead seats,
+        # and for READ of same-run published fetches on non-blind workspace_api=1 module seats).
+        allow_fetched_seat = _allow_live_fetched_source(conn, run_id, scope=scope, module=module, packet=packet)
         if sref not in visible:
-            # Allow non-blind Run Lead to read authorized same-run gx_fetch downloads (origin='INGEST',
+            # Allow non-blind authorized seats to read same-run gx_fetch downloads (origin='INGEST',
             # kind='fetched_material') acquired during this active turn without waiting for a
             # task refresh or re-downloading identical bytes via a literature Job.
             is_live_fetch = False
             if tool == READ and allow_fetched_seat:
-                f_row = conn.execute(
-                    "SELECT 1 FROM artifacts WHERE run_id=? AND artifact_ref=? "
-                    "AND origin='INGEST' AND kind='fetched_material' AND published=1 LIMIT 1",
-                    (run_id, sref),
-                ).fetchone()
-                if f_row is not None:
-                    is_live_fetch = True
+                share_ok = (
+                    True
+                    if not module
+                    else workspace_objects.is_shareable_scientific_artifact(
+                        conn, run_id, sref, src_run_id=run_id
+                    ) is not None
+                )
+                if share_ok:
+                    f_row = conn.execute(
+                        "SELECT 1 FROM artifacts WHERE run_id=? AND artifact_ref=? "
+                        "AND origin='INGEST' AND kind='fetched_material' AND published=1 LIMIT 1",
+                        (run_id, sref),
+                    ).fetchone()
+                    if f_row is not None:
+                        is_live_fetch = True
             if not is_live_fetch:
+                hint = (
+                    'Cite a registered artifact_ref (gxa_...) visible in this task scope, or acquire it first via an authorized lookup or fetch tool.'
+                    if isinstance(sref, str) and not sref.startswith('gxa_')
+                    else 'Cite only a registered source_ref present in this task scope.'
+                )
                 raise ScopeDenied(
                     'The original source is outside the frozen inputs of this assignment',
                     details={
                         'field': 'source_ref' if tool != REVIEW else 'evidence_ref',
                         'reason': 'source_not_visible',
-                        'recovery_hint': 'Cite only a registered source_ref present in this task scope.',
+                        'recovery_hint': hint,
                     },
                 )
         if module:

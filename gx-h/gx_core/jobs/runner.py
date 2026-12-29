@@ -216,7 +216,11 @@ def read_gpu(nvidia_smi: str | None, device: int, *, timeout_seconds: float = 30
             [nvidia_smi, f"--query-gpu={NVIDIA_QUERY}", "--format=csv,noheader,nounits"],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=timeout_seconds,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
+        reading["timeout"] = True
+        reading["problem"] = f"nvidia-smi did not run: {type(exc).__name__}: {exc}"
+        return reading
+    except OSError as exc:
         reading["problem"] = f"nvidia-smi did not run: {type(exc).__name__}: {exc}"
         return reading
     if done.returncode != 0:
@@ -255,9 +259,20 @@ def read_gpu_identity(nvidia_smi: str | None, device: int, *, timeout_seconds: f
             if len(cells) == 5 and int(cells[0]) == device:
                 return {"ok": True, "uuid": cells[1], "name": cells[2],
                         "total_mib": int(cells[3]), "driver_version": cells[4]}
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
+        return {"ok": False, "timeout": True, "problem": f"nvidia-smi did not run: {type(exc).__name__}: {exc}"}
+    except (OSError, ValueError) as exc:
         return {"ok": False, "problem": type(exc).__name__}
     return {"ok": False, "problem": "physical GPU identity missing or unreadable"}
+
+
+def _launch_gpu_read_policy(guard_policy: dict | None) -> tuple[float, int]:
+    """Bounded launch-only GPU observation budget, separate from the mid-run monitor timeout."""
+    if not guard_policy:
+        return 30.0, 1
+    timeout = float(guard_policy.get("gpu_launch_read_timeout_seconds") or guard_policy.get("gpu_read_timeout_seconds") or 5.0)
+    attempts = max(1, int(guard_policy.get("gpu_launch_read_attempts") or 1))
+    return timeout, attempts
 
 
 def _scope_permitted(declared, requested):
@@ -639,10 +654,15 @@ class Runner:
             holders = _read_gpu_holders_strict(gpu["lock_path"])
             if holders is None or len(holders) >= max_conc or any(h.get("exclusive") for h in holders):
                 return False, None, None
-            read_timeout = guard_policy["gpu_read_timeout_seconds"] if guard_policy else 30
-            reading = read_gpu(gpu.get("nvidia_smi"), int(gpu["device"]), timeout_seconds=read_timeout)
+            launch_timeout, launch_attempts = _launch_gpu_read_policy(guard_policy)
+            reading = read_gpu(gpu.get("nvidia_smi"), int(gpu["device"]), timeout_seconds=launch_timeout)
             if not reading.get("ok"):
+                if reading.get("timeout") and getattr(self, "_gpu_launch_timeouts", 0) + 1 < launch_attempts:
+                    # Release the metadata lock immediately; the waiting loop handles stop/queue/heartbeat/sleep.
+                    self._gpu_launch_timeouts = getattr(self, "_gpu_launch_timeouts", 0) + 1
+                    return False, None, None
                 return False, reading, (RESULT_PREFLIGHT_REFUSED, f"no usable GPU reading at launch: {reading.get('problem')}")
+            self._gpu_launch_timeouts = 0
             total_mib = int(reading["memory_total_mib"])
             free_mib = int(reading["memory_free_mib"])
             usable_mib = max(0, total_mib - min_free)
@@ -754,6 +774,7 @@ class Runner:
         queue_seconds = 0.0
         if gpu:
             self._gpu_lease_shared = False
+            self._gpu_launch_timeouts = 0
             self.status("waiting_gpu")
             waited_from = time.monotonic()
             lock_fd = os.open(gpu["lock_path"], os.O_RDWR | os.O_CREAT, 0o666)
@@ -796,10 +817,21 @@ class Runner:
             if reason:
                 return {"result": RESULT_REFUSED, "reason": reason,
                         "queue_seconds": round(queue_seconds, 3)}, lock_fd
-            reading = preflight_reading if preflight_reading is not None else read_gpu(
-                gpu.get("nvidia_smi"), int(gpu["device"]),
-                timeout_seconds=guard_policy["gpu_read_timeout_seconds"] if guard_policy else 30,
-            )
+            launch_timeout, launch_attempts = _launch_gpu_read_policy(guard_policy)
+            if preflight_reading is not None:
+                reading = preflight_reading
+            else:
+                reading = read_gpu(gpu.get("nvidia_smi"), int(gpu["device"]), timeout_seconds=launch_timeout)
+                for _ in range(1, launch_attempts):
+                    if reading.get("ok") or not reading.get("timeout"):
+                        break
+                    stop = self.stop_reason()
+                    if stop:
+                        return {"result": stop[0], "reason": stop[1], "started": False,
+                                "queue_seconds": round(queue_seconds, 3)}, lock_fd
+                    self.heartbeat()
+                    time.sleep(0.5)
+                    reading = read_gpu(gpu.get("nvidia_smi"), int(gpu["device"]), timeout_seconds=launch_timeout)
             try:
                 min_free = int((limits.get("gpu") or {})["min_free_mib"])
             except (KeyError, TypeError, ValueError):
@@ -818,13 +850,27 @@ class Runner:
                                   f"free at launch, below the {floor} MiB this job must see"}, lock_fd
             if guard_policy:
                 observed_identity = read_gpu_identity(gpu.get("nvidia_smi"), int(gpu["device"]),
-                    timeout_seconds=guard_policy["gpu_read_timeout_seconds"])
+                    timeout_seconds=launch_timeout)
+                for _ in range(1, launch_attempts):
+                    if observed_identity.get("ok") or not observed_identity.get("timeout"):
+                        break
+                    stop = self.stop_reason()
+                    if stop:
+                        return {"result": stop[0], "reason": stop[1], "started": False, "gpu": gpu_record}, lock_fd
+                    self.heartbeat()
+                    time.sleep(0.5)
+                    observed_identity = read_gpu_identity(gpu.get("nvidia_smi"), int(gpu["device"]),
+                        timeout_seconds=launch_timeout)
+                gpu_record["physical_identity"] = observed_identity
+                if not observed_identity.get("ok"):
+                    return {"result": RESULT_PREFLIGHT_REFUSED, "started": False, "gpu": gpu_record,
+                            "reason": f"no usable GPU identity reading at launch: {observed_identity.get('problem')}",
+                            "gpu_identity": observed_identity}, lock_fd
                 expected_identity = guard_policy["expected_gpu"]
-                if (not observed_identity.get("ok") or (expected_identity is not None and
-                        any(observed_identity.get(k) != v for k, v in expected_identity.items()))):
+                if (expected_identity is not None and
+                        any(observed_identity.get(k) != v for k, v in expected_identity.items())):
                     return {"result": RESULT_PREFLIGHT_REFUSED, "started": False, "gpu": gpu_record,
                             "reason": "selected physical GPU identity differs", "gpu_identity": observed_identity}, lock_fd
-                gpu_record["physical_identity"] = observed_identity
             gpu_record.update(baseline_used_mib=reading["memory_used_mib"],
                               peak_used_mib=reading["memory_used_mib"], peak_delta_mib=0,
                               samples=0, sample_problems=0)

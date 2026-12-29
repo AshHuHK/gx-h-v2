@@ -1447,6 +1447,10 @@ class JobService:
         job_id, status = row["job_id"], row["status"]
         wrote = executor.request_cancel(self._paths(job_id).job_dir, reason=reason, actor=self.actor)
         seen = dict(observation or {})
+        if status == OUTCOME_UNKNOWN and self._awaiting_cleanup_proof(row, seen):
+            return {"job_id": job_id, "status": OUTCOME_UNKNOWN,
+                    "note": ("the job has a readable started outcome awaiting child-group cleanup proof; "
+                             "its measured accounting and staging are retained until cleanup can be proved")}
         if status == OUTCOME_UNKNOWN and (seen.get("runner_alive") is False or wrote is None):
             current = self._cancel_unreadable(row, seen, reason=reason, idempotency_key=idempotency_key,
                                               request_delivered=wrote is not None)
@@ -1700,7 +1704,8 @@ class JobService:
             observation["reason"] = f"{observation['reason']}; {note}" if observation.get("reason") else note
             return observation
         if state == executor.UNKNOWN:
-            if status == OUTCOME_UNKNOWN and observation.get("runner_alive") is False:
+            if (status == OUTCOME_UNKNOWN and observation.get("runner_alive") is False
+                    and not self._awaiting_cleanup_proof(row, observation)):
                 asked = executor.read_json(job.job_dir / "cancel.request")
                 if asked is not None:
                     # A cancel was asked while a runner could still answer it, and that runner
@@ -1743,16 +1748,47 @@ class JobService:
             # It reports started=False then, and there is no child group to clean up.
             unstarted = (result in runner_mod.NOT_STARTED_RESULTS and started is not True) or (
                 result in (runner_mod.RESULT_CANCELLED, runner_mod.RESULT_TERMINATED) and started is False)
-            if (expected_guard and result == runner_mod.RESULT_RUNNER_ERROR and started is True
+            if (expected_guard and not unstarted and started is True
                     and guarded.get("schema") == resource_guard.SCHEMA
                     and (guarded.get("cleanup") or {}).get("proven_gone") is not True):
-                # A failed runner cannot update its original cleanup observation. The next
-                # caller can finish the same recovery as for a lost runner after it exits.
+                # Once the runner has exited, re-check whether its owned process group has finished
+                # disappearing instead of freezing an outdated cleanup sample forever.
                 status_doc = executor.read_json(job.job_dir / "status.json") or {}
                 if self._failed_runner_gone(row, outcome, status_doc):
-                    orphans, cleanup = self._recover_runner_group(status_doc, job.job_dir, expected_guard)
-                    outcome["orphans"] = {**orphans, "cleanup": cleanup}
-                    guarded = outcome["resource_guard"] = {**guarded, "cleanup": cleanup}
+                    prior_cleanup = dict(guarded.get("cleanup") or {})
+                    observe_only = result != runner_mod.RESULT_RUNNER_ERROR
+                    orphans, cleanup = self._recover_runner_group(
+                        status_doc, job.job_dir, expected_guard, observe_only=observe_only)
+                    if observe_only:
+                        if cleanup and cleanup.get("proven_gone") is True:
+                            merged = {**prior_cleanup, **cleanup, "original_cleanup": prior_cleanup,
+                                      "recovered_by": "service_reconcile_observe"}
+                            guarded = outcome["resource_guard"] = {**guarded, "cleanup": merged}
+                            if result == runner_mod.RESULT_EXITED and outcome.get("exit_code") == 0:
+                                staging = self._staging(row)
+                                if staging is None or not staging.is_dir():
+                                    outcome["result_before_cleanup_recheck"] = result
+                                    outcome["result"] = runner_mod.RESULT_RUNNER_ERROR
+                                    outcome["reason"] = ("staging directory missing after runner exited with "
+                                                         "unproven child-group cleanup")
+                                elif prior_cleanup.get("survivors") or not isinstance(outcome.get("files"), list):
+                                    outcome["result_before_cleanup_recheck"] = result
+                                    outcome["result"] = runner_mod.RESULT_RUNNER_ERROR
+                                    outcome["reason"] = ("live descendants survived runner exit; output integrity "
+                                                         "cannot be certified retroactively")
+                                else:
+                                    re_files, re_trunc = runner_mod.list_files(str(staging))
+                                    if (re_trunc or bool(outcome.get("files_truncated"))
+                                            or re_files != outcome["files"]):
+                                        outcome["result_before_cleanup_recheck"] = result
+                                        outcome["result"] = runner_mod.RESULT_RUNNER_ERROR
+                                        outcome["reason"] = ("staging outputs changed or truncated after runner "
+                                                             "exited with unproven child-group cleanup")
+                    else:
+                        outcome["orphans"] = {**orphans, "cleanup": cleanup}
+                        merged = ({**prior_cleanup, **cleanup, "original_cleanup": prior_cleanup}
+                                  if isinstance(cleanup, dict) else cleanup)
+                        guarded = outcome["resource_guard"] = {**guarded, "cleanup": merged}
             if expected_guard and not unstarted and (guarded.get("schema") != resource_guard.SCHEMA
                     or (guarded.get("cleanup") or {}).get("proven_gone") is not True):
                 observation.update(state=executor.UNKNOWN,
@@ -1824,17 +1860,33 @@ class JobService:
                 txn.execute(f"UPDATE jobs SET {sets} WHERE job_id=?", (*updates.values(), job_id))
         return observation
 
+    def _awaiting_cleanup_proof(self, row: sqlite3.Row, observation: Mapping[str, Any] | None) -> bool:
+        """True when a guarded started job has a readable finished outcome still awaiting cleanup proof."""
+        expected_guard = (store.loads(row, "submit_intent_json", {}) or {}).get("resource_guard")
+        if not expected_guard:
+            return False
+        outcome = (observation or {}).get("outcome")
+        if not isinstance(outcome, Mapping):
+            outcome = executor.read_json(self._paths(row["job_id"]).job_dir / "outcome.json")
+        if not isinstance(outcome, Mapping) or outcome.get("started") is not True:
+            return False
+        guarded = outcome.get("resource_guard") or {}
+        return (guarded.get("schema") == resource_guard.SCHEMA
+                and (guarded.get("cleanup") or {}).get("proven_gone") is not True)
+
     @staticmethod
     def _failed_runner_gone(row: sqlite3.Row, outcome: Mapping[str, Any], status: Mapping[str, Any]) -> bool:
         """Can the service take over cleanup of the child recorded by this runner?"""
         pid, started = outcome.get("runner_pid"), outcome.get("runner_started")
         tool = outcome["resource_guard"].get("tool_pid") or outcome.get("tool_pid")
+        tool_started = outcome.get("tool_started")
         if (type(pid) is not int or pid <= 0 or not str(started).isdigit()
                 or outcome.get("job_id") != row["job_id"] or status.get("job_id") != row["job_id"]
                 or (pid, started) != (status.get("runner_pid"), status.get("runner_started"))
                 or (row["runner_pid"] and (row["runner_pid"], row["runner_started"]) != (pid, started))
                 or type(tool) is not int or tool <= 0 or tool != status.get("tool_pid")
-                or tool != status.get("tool_pgid")):
+                or tool != status.get("tool_pgid")
+                or (tool_started is not None and str(tool_started) != str(status.get("tool_started")))):
             return False
         try:
             process = resource_guard.parse_stat(Path(f"/proc/{pid}/stat").read_text())
@@ -1845,10 +1897,13 @@ class JobService:
         return process["state"] == "Z" or process["start_ticks"] != str(started)
 
     @staticmethod
-    def _recover_runner_group(status: dict[str, Any], job_dir: Path, policy: Mapping[str, Any] | None
+    def _recover_runner_group(status: dict[str, Any], job_dir: Path, policy: Mapping[str, Any] | None,
+                              *, observe_only: bool = False
                               ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-        """End a dead runner's remaining children and check its group's disposition."""
+        """End a dead runner's remaining children (or observe-only for finished outcomes) and check its group."""
         if not policy:
+            if observe_only:
+                return {}, None
             return executor.end_orphans(status, job_dir=job_dir), None
         pid, started = status.get("tool_pid"), status.get("tool_started")
         if type(pid) is not int or pid <= 0 or not str(started).isdigit():
@@ -1861,8 +1916,15 @@ class JobService:
                 leader = None  # surviving children can retain the group after its leader disappears
             if leader is not None and (leader["start_ticks"] != str(started) or leader["pgid"] != pid):
                 return {}, {"proven_gone": False}
+            if observe_only:
+                observed = resource_guard.group_sample(pid, maximum=policy["max_members"])
+                gone = not observed["members"] and not observed["zombies"]
+                return {}, {"proven_gone": gone, "survivors": observed["members"],
+                            "zombies": observed["zombies"], "reaped": []}
             orphans = executor.end_orphans(status, job_dir=job_dir)
-            cleanup = resource_guard.wait_group_gone(pid, policy)
+            # Keep coordinator's serial reconcile pass bounded even when runner uses a longer drain window.
+            reconcile_policy = {**policy, "cleanup_timeout_seconds": min(float(policy.get("cleanup_timeout_seconds", 3.0)), 3.0)}
+            cleanup = resource_guard.wait_group_gone(pid, reconcile_policy)
         except (OSError, ValueError):
             return {}, {"proven_gone": False}
         return orphans, cleanup
@@ -2270,6 +2332,8 @@ class JobService:
                         failure["recovery_manifest_ref"] = receipt.artifact_ref
                 if outcome.get("readonly_guard") is not None:
                     record["readonly_guard"] = outcome["readonly_guard"]
+                if outcome.get("resource_guard") is not None:
+                    record["resource_guard"] = outcome["resource_guard"]
                 if outcome.get("network") is not None:
                     record["network"] = outcome["network"]     # the route the tool was given, as checked
                 never_started = self._side_effect(outcome) == "NONE"

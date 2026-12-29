@@ -56,9 +56,19 @@ def require_claims(conn, run_id, targets):
             raise StaleRevision("The delegated target claim version changed")
 
 
-def _publications(conn, run_id, cursor, visible, *, parent_module_instance_id=None):
+def _publications(
+    conn,
+    run_id,
+    cursor,
+    visible,
+    *,
+    parent_module_instance_id=None,
+    workspace_publication_head=None,
+    requested_refs=None,
+    allow_live_reports=True,
+):
     """A's immutable receipts enumerate the selected originals, including contrary findings."""
-    from . import module_hierarchy, v62_reports
+    from . import module_hierarchy, v62_reports, workspace_objects
 
     anchors = {}
     reports = {}
@@ -72,6 +82,20 @@ def _publications(conn, run_id, cursor, visible, *, parent_module_instance_id=No
             if ref in visible:
                 anchors.setdefault(ref, report_ref)
         anchors[report_ref] = report_ref
+    if workspace_publication_head is not None and allow_live_reports and requested_refs:
+        req_set = set(requested_refs)
+        for row in v62_reports._released_rows(conn, run_id, workspace_publication_head):
+            report_ref = row["report_ref"]
+            if report_ref not in req_set or report_ref not in visible or report_ref in reports:
+                continue
+            receipt = json.loads(row["receipt_json"])
+            reports[report_ref] = receipt
+            for ref in receipt["source_refs"]:
+                if ref in visible or workspace_objects.is_shareable_scientific_artifact(
+                    conn, run_id, ref, src_run_id=run_id
+                ) is not None:
+                    anchors.setdefault(ref, report_ref)
+            anchors[report_ref] = report_ref
     if parent_module_instance_id and module_hierarchy.has_tables(conn):
         for wake in module_hierarchy.child_wakes_for_parent(conn, run_id, parent_module_instance_id):
             report_ref = wake.get("report_ref")
@@ -92,7 +116,7 @@ def _publications(conn, run_id, cursor, visible, *, parent_module_instance_id=No
     return reports, anchors
 
 
-def _other_publication(conn, task, frozen, ref, *, parent_module=None):
+def _other_publication(conn, task, frozen, ref, *, parent_module=None, workspace_publication_head=None):
     """A frozen artifact can also be a Run/branch observation, completed Job, or parent-owned derived artifact."""
     from . import manifest
 
@@ -106,12 +130,33 @@ def _other_publication(conn, task, frozen, ref, *, parent_module=None):
         ).fetchall():
             if nrow["node_id"] not in existing_ids:
                 candidate_nodes.append(dict(nrow))
+    elif workspace_publication_head is not None:
+        from . import v62_lead
+        private_branches = v62_lead.branch_ids(conn, task["run_id"])
+        existing_ids = {n.get("node_id") for n in candidate_nodes if isinstance(n, dict)}
+        for nrow in conn.execute(
+            """SELECT n.node_id, n.status, n.job_id, n.result_ref, n.branch_id
+               FROM v6_nodes n
+               WHERE n.run_id=?
+                 AND n.status IN ('SUCCEEDED','REUSED')
+                 AND n.job_id IS NOT NULL
+                 AND EXISTS (
+                     SELECT 1 FROM events e
+                     WHERE e.run_id=n.run_id AND e.kind='v6.node.settled'
+                       AND e.subject_id=n.node_id AND e.event_id<=?
+                 )""",
+            (task["run_id"], int(workspace_publication_head)),
+        ).fetchall():
+            if nrow["branch_id"] and nrow["branch_id"] in private_branches:
+                continue
+            if nrow["node_id"] not in existing_ids:
+                candidate_nodes.append(dict(nrow))
 
     for node in candidate_nodes:
         if node["status"] not in ("SUCCEEDED", "REUSED") or not node.get("job_id"):
             continue
         matched = node.get("result_ref") == ref or any(r["artifact_ref"] == ref for r in node.get("outputs", ()))
-        if not matched and parent_module is not None:
+        if not matched and (parent_module is not None or workspace_publication_head is not None):
             record = manifest.read_manifest(conn, node["job_id"])
             end = record["completion"]
             if (
@@ -167,6 +212,32 @@ def _other_publication(conn, task, frozen, ref, *, parent_module=None):
         ).fetchone()
         if tool_ev is not None:
             return {"tool_event": tool_ev["event_id"], "module_instance_id": parent_module["module_instance_id"]}
+    if workspace_publication_head is not None:
+        # Final fallback ONLY for ordinary published same-run workspace_output (HOST_PUT) or
+        # fetched_material (INGEST) without a stronger job/report/transform record.
+        art = conn.execute(
+            "SELECT artifact_ref, kind, origin, sha256, published FROM artifacts WHERE run_id=? AND artifact_ref=?",
+            (task["run_id"], ref),
+        ).fetchone()
+        if (
+            art is not None
+            and art["published"] == 1
+            and ((art["kind"] == "workspace_output" and art["origin"] == "HOST_PUT")
+                 or (art["kind"] == "fetched_material" and art["origin"] == "INGEST"))
+        ):
+            pub_ev = conn.execute(
+                """SELECT event_id FROM events
+                   WHERE run_id=? AND kind='artifact.published' AND subject_id=? AND event_id<=?
+                   ORDER BY event_id DESC LIMIT 1""",
+                (task["run_id"], ref, int(workspace_publication_head)),
+            ).fetchone()
+            if pub_ev is not None:
+                return {
+                    "workspace_artifact_event": int(pub_ev["event_id"]),
+                    "kind": art["kind"],
+                    "origin": art["origin"],
+                    "sha256": art["sha256"],
+                }
     raise ScopeDenied("The selected input is outside the Lead's published scientific results")
 
 
@@ -196,6 +267,8 @@ def select_materials(
     parent_module=None,
     parent_materials=None,
     predecessor_report_refs=None,
+    workspace_publication_head=None,
+    allow_live_reports=True,
 ):
     """Expand a selected report only to its released sources allowed by the recipient's role grant."""
     originals = {m["artifact_ref"]: m for m in frozen["materials"]}
@@ -216,6 +289,7 @@ def select_materials(
     if (
         published_only
         or predecessor_report_refs
+        or workspace_publication_head is not None
         or explicit - originals.keys()
         or any(originals.get(ref, {}).get("role") in _GX_RESULT_ROLES for ref in explicit)
     ):
@@ -225,6 +299,9 @@ def select_materials(
             task["event_cursor"],
             visible,
             parent_module_instance_id=parent_module["module_instance_id"] if parent_module is not None else None,
+            workspace_publication_head=workspace_publication_head,
+            requested_refs=explicit if workspace_publication_head is not None else None,
+            allow_live_reports=allow_live_reports,
         )
     selected = dict.fromkeys(requested)
     from . import v62_sources
@@ -241,7 +318,7 @@ def select_materials(
                     details={"reason": "source_retracted", "artifact_ref": ref},
                 )
             for source in reports[ref]["source_refs"]:
-                if source in visible:
+                if source in visible or (workspace_publication_head is not None and source in anchors):
                     if v62_sources.instance_retracted(
                         conn, task["run_id"], source, scope="run",
                         _manifest_cache=_rep_mcache, _local_retracted_cache=_rep_lcache,
@@ -299,7 +376,11 @@ def select_materials(
             pin = (
                 {"report_ref": anchors[ref]}
                 if ref in anchors
-                else _other_publication(conn, task, frozen, ref, parent_module=parent_module)
+                else _other_publication(
+                    conn, task, frozen, ref,
+                    parent_module=parent_module,
+                    workspace_publication_head=workspace_publication_head,
+                )
             )
             meta = service.describe(ref)
             if meta["run_id"] != task["run_id"]:
@@ -341,9 +422,10 @@ class TransformCheck:
 
 
 def check_transforms(conn, task, frozen, materials, decl, original_refs, *, owner, immediate,
-                     parent_module, parent_materials, extra_visible):
+                     parent_module, parent_materials, extra_visible, workspace_publication_head=None,
+                     allow_live_reports=True):
     from . import derived_handoff
-    visible = frozenset(json.loads(task["visible_refs_json"]))
+    visible = frozenset(json.loads(task["visible_refs_json"])) | frozenset(extra_visible or ())
     run_id = task["run_id"]
     refs = [m["artifact_ref"] for m in materials]
     pins = derived_handoff.require_origins(conn, run_id, refs, owner=owner, visible=visible)
@@ -354,7 +436,9 @@ def check_transforms(conn, task, frozen, materials, decl, original_refs, *, owne
     try:
         selected = select_materials(conn, task, frozen, list(pins), decl["input_roles"],
             published_only=decl.get("published_inputs_only", False), parent_module=parent_module,
-            parent_materials=parent_materials, extra_visible=extra_visible)
+            parent_materials=parent_materials, extra_visible=extra_visible,
+            workspace_publication_head=workspace_publication_head,
+            allow_live_reports=allow_live_reports)
         leaves = tuple(m for m in selected if m["artifact_ref"] in pins)
         require_materials(conn, run_id, original_refs, leaves)
     except GxError as exc:
@@ -420,6 +504,18 @@ def require_materials(conn, run_id, original_refs, materials, *, transform_check
                                    "AND kind IN ('v62.source.extracted','v62.source.reviewed') "
                                    "AND json_extract(payload_json,'$.scope')=?",
                                    (run_id, pin["source_event"], ref, expected_scope)).fetchone()
+        elif "workspace_artifact_event" in pin:
+            from . import workspace_objects
+            current = (
+                workspace_objects.is_shareable_scientific_artifact(conn, run_id, ref, src_run_id=run_id) is not None
+                and conn.execute(
+                    """SELECT 1 FROM events e
+                       JOIN artifacts a ON a.run_id=e.run_id AND a.artifact_ref=e.subject_id
+                       WHERE e.run_id=? AND e.event_id=? AND e.kind='artifact.published' AND e.subject_id=?
+                         AND a.published=1 AND a.kind=? AND a.origin=? AND a.sha256=?""",
+                    (run_id, pin["workspace_artifact_event"], ref, pin["kind"], pin["origin"], pin["sha256"]),
+                ).fetchone()
+            )
         else:
             current = conn.execute("SELECT 1 FROM events WHERE run_id=? AND event_id=? AND kind='v6.observation.added' "
                                    "AND json_extract(payload_json,'$.artifact_ref')=?", (run_id, pin["observation_event"], ref)).fetchone()

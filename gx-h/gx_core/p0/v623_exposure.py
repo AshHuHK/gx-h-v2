@@ -209,6 +209,141 @@ def flag_completed(conn, root, turn, item, *, thread_id=None, pool_id=None):
     )
 
 
+EVENT_WS_STATUS_DELIVERED = "v62.workspace_step_status.delivered"
+_OWN_TERMINAL_FAIL_STATUSES = frozenset({"FAILED", "BLOCKED", "CANCELLED", "SKIPPED_UPSTREAM_EMPTY"})
+
+
+def workspace_status_completed(conn, root, turn, item, *, thread_id=None, pool_id=None):
+    """Record confirmed delivery of own terminal non-success workspace step statuses to Run Lead."""
+    from . import pools, workspace_objects
+    if not root or item.get("tool") not in ("gx_task_context", "gx_run_step"):
+        return
+    text = _completed_text(item)
+    if text is None:
+        return
+    root = dict(root)
+    thread = thread_id or root["thread_id"]
+    if thread != root["thread_id"]:
+        return  # Never attribute routed child tool calls to Run Lead.
+    bound_pool = root.get("pool_id") or pools.pool_for_provider(root.get("provider"))
+    pool = pool_id or bound_pool
+    if pool != bound_pool:
+        return
+    args = item.get("arguments")
+    call_id = item.get("id")
+    call = conn.execute(
+        """SELECT c.rowid AS call_rowid, c.result_json, n.request_json FROM p0_root_calls c
+           JOIN p0_v6_native_calls n USING(thread_id,turn_id,call_id)
+           WHERE c.thread_id=? AND c.turn_id=? AND c.call_id=?""",
+        (thread, turn, call_id),
+    ).fetchone()
+    if not call or call["result_json"] != text:
+        return
+    try:
+        request = json.loads(call["request_json"])
+        body = json.loads(call["result_json"])
+    except Exception:
+        return
+    if not isinstance(request, dict) or request.get("tool") != item["tool"] or request.get("arguments") != args:
+        return
+    if request.get("child_id"):
+        return
+    if not isinstance(body, dict):
+        return
+    run_id = root["run_id"]
+    task_id = root.get("task_id")
+    if not task_id or not workspace_objects._table_exists(conn, "workspace_steps"):
+        return
+    task = conn.execute(
+        """SELECT dt.scope, rc.event_cursor
+           FROM v6_decision_tasks dt
+           JOIN research_contexts rc
+             ON rc.context_ref = dt.context_ref AND rc.run_id = dt.run_id
+           WHERE dt.run_id=? AND dt.task_id=? LIMIT 1""",
+        (run_id, task_id),
+    ).fetchone()
+    if not task or task["scope"] != "run":
+        return
+
+    candidates: list[tuple[int, str, str]] = []
+    if item["tool"] == "gx_task_context":
+        # Never infer settlement receipt from objects search or topic-only views.
+        if body.get("context_view") in ("topic_page", "objects_page") or (isinstance(args, dict) and (set(args) - {"full"})):
+            return
+        raw_entries = body.get("own_terminal_workspace_steps")
+        if not isinstance(raw_entries, list) or not raw_entries:
+            return
+        for ent in raw_entries:
+            if (isinstance(ent, dict) and type(ent.get("event_id")) is int
+                    and isinstance(ent.get("node_id"), str) and ent["node_id"]
+                    and ent.get("status") in _OWN_TERMINAL_FAIL_STATUSES):
+                candidates.append((ent["event_id"], ent["node_id"], ent["status"]))
+    elif item["tool"] == "gx_run_step":
+        st = body.get("status")
+        nid = body.get("node_id")
+        if st in _OWN_TERMINAL_FAIL_STATUSES and isinstance(nid, str) and nid:
+            ev_row = conn.execute(
+                """SELECT event_id FROM events
+                   WHERE run_id=? AND kind='v6.node.settled' AND subject_id=?
+                     AND event_id>? AND json_extract(payload_json,'$.status')=?
+                   ORDER BY event_id DESC LIMIT 1""",
+                (run_id, nid, int(task["event_cursor"] or 0), st),
+            ).fetchone()
+            if ev_row is not None:
+                candidates.append((int(ev_row["event_id"]), nid, st))
+    if not candidates:
+        return
+
+    verified: list[dict] = []
+    seen_keys: set[tuple[int, str, str]] = set()
+    for ev_id, nid, st in candidates:
+        key = (ev_id, nid, st)
+        if key in seen_keys:
+            continue
+        ev_ok = conn.execute(
+            """SELECT e.event_id FROM events e
+               JOIN workspace_steps s ON s.run_id=e.run_id AND s.node_id=e.subject_id
+               JOIN artifacts a ON a.run_id=s.run_id AND a.artifact_ref=s.activity_ref
+               WHERE e.run_id=? AND e.event_id=? AND e.kind='v6.node.settled'
+                 AND e.subject_id=? AND json_extract(e.payload_json,'$.status')=?
+                 AND a.put_by=?
+               LIMIT 1""",
+            (run_id, ev_id, nid, st, thread),
+        ).fetchone()
+        if ev_ok is not None:
+            seen_keys.add(key)
+            verified.append({"event_id": ev_id, "node_id": nid, "status": st})
+    if not verified:
+        return
+
+    subject_id = ids.sha256_of_obj([pool, thread, turn, call_id, item["tool"]])
+    if conn.execute(
+        "SELECT 1 FROM events WHERE run_id=? AND kind=? AND subject_kind='workspace_status_delivery' AND subject_id=? LIMIT 1",
+        (run_id, EVENT_WS_STATUS_DELIVERED, subject_id),
+    ).fetchone():
+        return
+    store.append_event(
+        conn,
+        run_id=run_id,
+        kind=EVENT_WS_STATUS_DELIVERED,
+        actor=thread,
+        subject_kind="workspace_status_delivery",
+        subject_id=subject_id,
+        evidence_level="EXECUTION_OBSERVED",
+        payload={
+            "thread_id": thread,
+            "turn_id": turn,
+            "task_id": task_id,
+            "lease_id": root.get("lease_id"),
+            "pool_id": pool,
+            "tool": item["tool"],
+            "call_id": call_id,
+            "call_rowid": int(call["call_rowid"]),
+            "delivered": verified,
+        },
+    )
+
+
 def read_completed(conn, root, turn, item, *, thread_id=None, pool_id=None):
     """Confirm transport for both native read tools. Endpoint rules apply only to their own projection."""
     from . import evidence_delivery, pools

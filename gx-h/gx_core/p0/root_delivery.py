@@ -1184,6 +1184,7 @@ class RootDelivery:
     def _arrived(self, thread_id, turn_id, item):
         if item.get("type") == "dynamicToolCall" and item.get("tool") in (
             "gx_read_source", "gx_read_artifact", "gx_flag_counterevidence",
+            "gx_task_context", "gx_run_step",
         ):
             from . import v623_exposure
             root = self.roots._binding(thread_id)
@@ -1195,6 +1196,11 @@ class RootDelivery:
                 with store.transaction(self.conn):
                     if item.get("tool") == "gx_flag_counterevidence":
                         v623_exposure.flag_completed(
+                            self.conn, root, turn_id, item,
+                            thread_id=thread_id, pool_id=self._pool(thread_id),
+                        )
+                    elif item.get("tool") in ("gx_task_context", "gx_run_step"):
+                        v623_exposure.workspace_status_completed(
                             self.conn, root, turn_id, item,
                             thread_id=thread_id, pool_id=self._pool(thread_id),
                         )

@@ -596,12 +596,200 @@ def brief(conn, rid, cursor):
                                      **({"resolved_gaps": closed} if closed else {}))}
 
 
-def late_evidence(conn, rid, cursor, *, closing_actor=None, visible_refs=None):
-    """The normal Lead event view excludes historical Goals, private workers and accounting."""
+_OWN_TERMINAL_NON_SUCCESS = frozenset({"FAILED", "BLOCKED", "CANCELLED", "SKIPPED_UPSTREAM_EMPTY"})
+
+
+def _delivered_own_workspace_statuses(
+    conn,
+    rid,
+    cursor,
+    *,
+    closing_actor,
+    closing_task_id=None,
+    closing_turn_id=None,
+    closing_pool_id=None,
+):
+    """Return confirmed delivered `(event_id, node_id, status)` tuples for `closing_actor` on this assignment."""
+    from . import v623_exposure, v6_native
+    # Callers lacking deciding assignment identity remain strictly conservative.
+    if not closing_actor or not closing_task_id or not closing_turn_id:
+        return set()
+    valid_turns, min_call_rowid, min_event_id = v6_native._confirmed_context_lineage(
+        conn, rid, closing_actor, closing_turn_id
+    )
+    if min_event_id is None or not valid_turns:
+        return set()
+    delivered: set[tuple[int, str, str]] = set()
+    rows = conn.execute(
+        """SELECT event_id, payload_json FROM events
+           WHERE run_id=? AND kind=? AND actor=? AND event_id>?
+           ORDER BY event_id""",
+        (rid, v623_exposure.EVENT_WS_STATUS_DELIVERED, closing_actor, max(int(cursor or 0), int(min_event_id or 0))),
+    ).fetchall()
+    for row in rows:
+        pl = store.loads(row, "payload_json")
+        if not isinstance(pl, dict):
+            continue
+        if pl.get("thread_id") != closing_actor:
+            continue
+        if pl.get("task_id") != closing_task_id:
+            continue
+        if closing_pool_id is not None and pl.get("pool_id") != closing_pool_id:
+            continue
+        if pl.get("turn_id") not in valid_turns:
+            continue
+        call_rowid = pl.get("call_rowid")
+        if min_call_rowid and type(call_rowid) is int and call_rowid <= min_call_rowid:
+            continue
+        for ent in pl.get("delivered") or ():
+            if (isinstance(ent, dict) and type(ent.get("event_id")) is int
+                    and isinstance(ent.get("node_id"), str) and ent.get("status") in _OWN_TERMINAL_NON_SUCCESS):
+                delivered.add((ent["event_id"], ent["node_id"], ent["status"]))
+    return delivered
+
+
+def _confirmed_full_body_read(conn, rid, closing_actor, rref, *, closing_turn_id=None, closing_pool_id=None):
+    """Canonical confirmed DOCUMENT/RAW_SPAN full-body receipt check for `rref`."""
+    from . import derived_handoff, evidence_delivery, v62_sources, v6_native
+    art_row = conn.execute(
+        "SELECT sha256 FROM artifacts WHERE run_id=? AND artifact_ref=?",
+        (rid, rref),
+    ).fetchone()
+    if art_row is None:
+        return False
+    valid_turns = None
+    min_event_id = 0
+    if closing_turn_id is not None:
+        valid_turns, _, min_event_id = v6_native._confirmed_context_lineage(
+            conn, rid, closing_actor, closing_turn_id
+        )
+        if min_event_id is None or not valid_turns:
+            return False
+    pool = closing_pool_id or evidence_delivery.receipt_pool(conn, rid, closing_actor)
+    receipts = evidence_delivery.receipt_metadata(
+        conn,
+        rid,
+        v62_sources.head_seq(conn),
+        closing_actor,
+        rref,
+        kinds=("DOCUMENT", "RAW_SPAN"),
+        pool_id=pool,
+    )
+    matched = [
+        f for f in receipts
+        if f.get("reader_id") == f.get("recipient_id") == closing_actor
+        and f.get("sha256") == art_row["sha256"]
+        and f.get("observed_stage") == "TOOL_OUTPUT_CONFIRMED"
+        and (valid_turns is None or f.get("turn_id") in valid_turns)
+        and (not min_event_id or int(f.get("event_id") or 0) > min_event_id)
+    ]
+    if not matched:
+        return False
+    covered, _, _ = derived_handoff.missing_full_body_offset(conn, rref, matched)
+    return bool(covered)
+
+
+def _compact_own_failure_item(conn, rid, row, pl):
+    jid = pl.get("job_id")
+    cap = (pl.get("slot_reconciliation") or {}).get("capability") if isinstance(pl.get("slot_reconciliation"), dict) else None
+    reason = pl.get("reason")
+    if not reason and jid:
+        jrow = conn.execute("SELECT capability_id, outcome_json FROM jobs WHERE job_id=?", (jid,)).fetchone()
+        if jrow:
+            if not cap:
+                cap = jrow["capability_id"]
+            oc = store.loads(jrow, "outcome_json", {})
+            if isinstance(oc, dict):
+                reason = oc.get("reason") or oc.get("error") or oc.get("result")
+    item = {
+        "event_id": int(row["event_id"]),
+        "node_id": str(row["subject_id"]),
+        "status": str(pl.get("status")),
+    }
+    if jid:
+        item["job_id"] = str(jid)
+    if cap:
+        item["capability"] = str(cap)
+    if isinstance(reason, str) and reason.strip():
+        item["reason"] = reason.strip()[:160]
+    return item
+
+
+def own_terminal_workspace_failures(
+    conn,
+    rid,
+    cursor,
+    *,
+    closing_actor,
+    closing_task_id=None,
+    closing_turn_id=None,
+    closing_pool_id=None,
+    limit=50,
+):
+    """Return compact unseen own terminal non-success workspace step events after `cursor`."""
+    from . import v6_goal, workspace_objects
+    if not closing_actor or not workspace_objects._table_exists(conn, "workspace_steps"):
+        return []
+    delivered = _delivered_own_workspace_statuses(
+        conn, rid, cursor,
+        closing_actor=closing_actor,
+        closing_task_id=closing_task_id,
+        closing_turn_id=closing_turn_id,
+        closing_pool_id=closing_pool_id,
+    )
+    out = []
+    for row in v6_goal._events(conn, rid, cursor):
+        if row["kind"] != "v6.node.settled":
+            continue
+        pl = store.loads(row, "payload_json")
+        st = pl.get("status")
+        if st not in _OWN_TERMINAL_NON_SUCCESS:
+            continue
+        ws_row = conn.execute(
+            """SELECT a.put_by FROM workspace_steps s
+               JOIN artifacts a ON a.run_id=s.run_id AND a.artifact_ref=s.activity_ref
+               WHERE s.run_id=? AND s.node_id=? LIMIT 1""",
+            (rid, row["subject_id"]),
+        ).fetchone()
+        if ws_row is None or ws_row["put_by"] != closing_actor:
+            continue
+        key = (int(row["event_id"]), str(row["subject_id"]), str(st))
+        if key in delivered:
+            continue
+        out.append(_compact_own_failure_item(conn, rid, row, pl))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _scan_late_evidence(
+    conn,
+    rid,
+    cursor,
+    *,
+    closing_actor=None,
+    visible_refs=None,
+    closing_task_id=None,
+    closing_turn_id=None,
+    closing_pool_id=None,
+    collect_own_failures=False,
+):
     from . import harness_policy, module_hierarchy, research_dialogue, v6_goal, v62_lead, v621_policy, workspace_objects
     private = v62_lead.branch_ids(conn, rid)
     has_ws = bool(closing_actor) and workspace_objects._table_exists(conn, "workspace_steps")
     vis_set = set(visible_refs) if visible_refs is not None else None
+    delivered_failures = (
+        _delivered_own_workspace_statuses(
+            conn, rid, cursor,
+            closing_actor=closing_actor,
+            closing_task_id=closing_task_id,
+            closing_turn_id=closing_turn_id,
+            closing_pool_id=closing_pool_id,
+        )
+        if has_ws
+        else set()
+    )
+    own_failures = []
     for row in v6_goal._events(conn, rid, cursor):
         kind = row["kind"]
         if kind in ("v62.module.wake", "v6.node.settled", "v6.observation.added", "v62.claim.reassessed",
@@ -620,51 +808,27 @@ def late_evidence(conn, rid, cursor, *, closing_actor=None, visible_refs=None):
                     rref = pl.get("result_ref")
                     is_own = ws_row["put_by"] == closing_actor
                     if is_own:
-                        if st in ("SUCCEEDED", "REUSED") and rref is not None and vis_set is not None and rref in vis_set:
-                            continue
-                        # For non-success terminal settlements (FAILED/BLOCKED/CANCELLED/SKIPPED_UPSTREAM_EMPTY),
-                        # exempt ONLY when a persisted p0_root_calls receipt on this closing thread explicitly
-                        # delivered this exact node_id + terminal status; never suppress unseen failures!
-                        if st in ("FAILED", "BLOCKED", "CANCELLED", "SKIPPED_UPSTREAM_EMPTY"):
-                            acked = conn.execute(
-                                """SELECT 1 FROM p0_root_calls
-                                   WHERE thread_id=?
-                                     AND json_extract(result_json, '$.node_id')=?
-                                     AND json_extract(result_json, '$.status')=?
-                                   LIMIT 1""",
-                                (closing_actor, row["subject_id"], st),
-                            ).fetchone()
-                            if acked is not None:
+                        if st in ("SUCCEEDED", "REUSED") and rref is not None:
+                            if vis_set is not None and rref in vis_set:
+                                continue
+                            if _confirmed_full_body_read(
+                                conn, rid, closing_actor, rref,
+                                closing_turn_id=closing_turn_id, closing_pool_id=closing_pool_id,
+                            ):
+                                continue
+                        if st in _OWN_TERMINAL_NON_SUCCESS:
+                            key = (int(row["event_id"]), str(row["subject_id"]), str(st))
+                            if key in delivered_failures:
+                                continue
+                            if collect_own_failures:
+                                own_failures.append(_compact_own_failure_item(conn, rid, row, pl))
                                 continue
                     elif st in ("SUCCEEDED", "REUSED") and rref is not None:
-                        # Exempt a child's successful workspace step ONLY when confirmed full-body
-                        # coverage (via GX's canonical evidence_delivery + derived_handoff checker)
-                        # proves this exact closing Lead actually received the complete result bytes
-                        # (rejecting allowlists, child reads, SUMMARY/index views, empty reads, and partial pages).
-                        from . import derived_handoff, evidence_delivery, v62_sources
-                        art_row = conn.execute(
-                            "SELECT sha256 FROM artifacts WHERE run_id=? AND artifact_ref=?",
-                            (rid, rref),
-                        ).fetchone()
-                        if art_row is not None:
-                            receipts = evidence_delivery.receipt_metadata(
-                                conn,
-                                rid,
-                                v62_sources.head_seq(conn),
-                                closing_actor,
-                                rref,
-                                kinds=("DOCUMENT", "RAW_SPAN"),
-                                pool_id=evidence_delivery.receipt_pool(conn, rid, closing_actor),
-                            )
-                            matched = [
-                                f for f in receipts
-                                if f.get("reader_id") == f.get("recipient_id") == closing_actor
-                                and f.get("sha256") == art_row["sha256"]
-                                and f.get("observed_stage") == "TOOL_OUTPUT_CONFIRMED"
-                            ]
-                            covered, _, _ = derived_handoff.missing_full_body_offset(conn, rref, matched)
-                            if matched and covered:
-                                continue
+                        if _confirmed_full_body_read(
+                            conn, rid, closing_actor, rref,
+                            closing_turn_id=closing_turn_id, closing_pool_id=closing_pool_id,
+                        ):
+                            continue
             if kind == "v62.module.wake":
                 w_payload = store.loads(row, "payload_json")
                 w_mids = list(w_payload.get("module_instance_ids") or ())
@@ -685,9 +849,13 @@ def late_evidence(conn, rid, cursor, *, closing_actor=None, visible_refs=None):
                     if all_exempt:
                         continue
             if not v62_lead.internal_event(row, private):
-                return row["event_id"]
+                if collect_own_failures:
+                    return row["event_id"], None
+                return row["event_id"], []
         if kind == "v621.material.assigned" and v621_policy.current(conn, rid):
-            return row["event_id"]
+            if collect_own_failures:
+                return row["event_id"], None
+            return row["event_id"], []
         if kind in (research_dialogue.FEEDBACK, research_dialogue.ANSWER) and harness_policy.current(conn, rid):
             pi = store.loads(row, "payload_json")
             # Main's receipt is independent of the deciding Lead's acknowledged
@@ -695,8 +863,60 @@ def late_evidence(conn, rid, cursor, *, closing_actor=None, visible_refs=None):
             if pi["scope"] == "run" and (kind == research_dialogue.ANSWER or not conn.execute(
                     "SELECT 1 FROM events WHERE run_id=? AND subject_id=? AND kind=? LIMIT 1",
                     (rid, row["subject_id"], research_dialogue.DISPOSE)).fetchone()):
-                return row["event_id"]
-    return None
+                if collect_own_failures:
+                    return row["event_id"], None
+                return row["event_id"], []
+    return None, own_failures
+
+
+def late_evidence(
+    conn,
+    rid,
+    cursor,
+    *,
+    closing_actor=None,
+    visible_refs=None,
+    closing_task_id=None,
+    closing_turn_id=None,
+    closing_pool_id=None,
+):
+    """The normal Lead event view excludes historical Goals, private workers and accounting."""
+    ev_id, _ = _scan_late_evidence(
+        conn, rid, cursor,
+        closing_actor=closing_actor,
+        visible_refs=visible_refs,
+        closing_task_id=closing_task_id,
+        closing_turn_id=closing_turn_id,
+        closing_pool_id=closing_pool_id,
+        collect_own_failures=False,
+    )
+    return ev_id
+
+
+def unseen_own_workspace_failure_only(
+    conn,
+    rid,
+    cursor,
+    *,
+    closing_actor,
+    visible_refs=None,
+    closing_task_id=None,
+    closing_turn_id=None,
+    closing_pool_id=None,
+):
+    """Return compact unseen own workspace failures ONLY when no other late evidence exists."""
+    other_ev, own_failures = _scan_late_evidence(
+        conn, rid, cursor,
+        closing_actor=closing_actor,
+        visible_refs=visible_refs,
+        closing_task_id=closing_task_id,
+        closing_turn_id=closing_turn_id,
+        closing_pool_id=closing_pool_id,
+        collect_own_failures=True,
+    )
+    if other_ev is not None or not own_failures:
+        return None
+    return own_failures[:50]
 
 
 def adopt(conn, request, decision_ref, task):
@@ -966,6 +1186,7 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
         if dedup_key:
             seen_adverse_jobs.add(dedup_key)
         _note(affected_hids, bid)
+        from . import v62_sources as _v62s_adv
         item = {
             "priority": 0,
             "kind": "adverse_verification",
@@ -973,7 +1194,7 @@ def decision_delta(visible_snapshot, since_cursor=None, *, hypothesis_section=No
             **({"job_id": jid} if jid else {}),
             **({"node_id": nid} if nid else {}),
             **({"branch_id": bid} if bid else {}),
-            **({"receipt_ref": rref} if rref else {}),
+            **({"receipt_ref": rref, **_v62s_adv.read_descriptor(None, kind="sci_verification_receipt", proof_only=True)} if rref else {}),
             "overall_verdict": verdict,
             "evidence_refs": vis_ev_refs,
             "reason": f"Independent verification reported {verdict}; unaffected verified work remains reusable.",

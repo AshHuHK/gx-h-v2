@@ -552,9 +552,9 @@ def open_tool(brief):
         "description": "Expected deliverable (maps to expected_delivery).",
     }
     minimal_hint = (
-        " Minimal call: {question, expected_output, input_refs} (opens ad_hoc@1 when enabled, else sole granted "
-        "module; derives round/operation_key/sub_budget). Named catalog modules resolve unique module_version; "
-        "explicit calls and zero quotas remain supported."
+        " Use {question, expected_output, input_refs} (or legacy {focus, expected_delivery, input_refs}); "
+        "send each concept once (opens ad_hoc@1 when enabled, else sole granted module; derives "
+        "round/operation_key/sub_budget). Named catalog modules resolve unique module_version."
     )
     if not harness_policy.enabled(brief):
         return {

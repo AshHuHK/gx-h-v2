@@ -44,7 +44,8 @@ from ..errors import SchemaInvalid, ScopeDenied
 SCHEMA = "gx.context.objects_page/1"
 CONTEXT_VIEW = "objects_page"
 DEFAULT_LIMIT = 12
-MAX_LIMIT = 24
+MAX_LIMIT = 100
+_PAGE_BYTE_HEADROOM = 1024
 _ALLOWED_QUERY_KEYS = frozenset({"object_type", "producer_capability", "semantic_key", "cursor", "limit"})
 _SEMANTIC_KEY_PROVENANCE_FIELDS = ("canonical_object_key",)
 
@@ -56,7 +57,7 @@ OBJECTS_PARAM_SCHEMA: dict[str, Any] = {
         "producer_capability": {"type": "string", "minLength": 1, "maxLength": 160},
         "semantic_key": {"type": "string", "minLength": 1, "maxLength": canonical_json_mod.MAX_SEMANTIC_KEY_LEN},
         "cursor": {"type": "string", "minLength": 1, "maxLength": 1024},
-        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT},
+        "limit": {"type": "integer", "minimum": 1},
     },
 }
 
@@ -152,12 +153,12 @@ def validate_objects_query(raw: Any) -> dict[str, Any]:
     limit = DEFAULT_LIMIT
     if "limit" in raw and raw["limit"] is not None:
         val = raw["limit"]
-        if type(val) is not int or val < 1 or val > MAX_LIMIT:
+        if type(val) is not int or val < 1:
             raise SchemaInvalid(
-                f"objects.limit must be an integer between 1 and {MAX_LIMIT}",
+                "objects.limit must be a positive integer",
                 details={"reason": "invalid_pagination", "field": "objects.limit"},
             )
-        limit = val
+        limit = min(val, MAX_LIMIT)
 
     cursor_token = raw.get("cursor")
     cursor_state = None
@@ -471,37 +472,59 @@ def query_authorized_objects(
     else:
         remaining = items
 
-    page_items = remaining[:limit]
-    has_more = len(remaining) > len(page_items)
-    next_cursor = (
-        _encode_cursor(
-            as_of_seq,
-            int(page_items[-1]["published_event_id"]),
-            page_items[-1]["artifact_ref"],
-            filters,
-        )
-        if has_more and page_items
-        else None
+    page_items = []
+    from .. import contracts as _contracts
+    raw_max = int(_contracts.response_limits()["max_response_bytes"])
+    capped_max = min(24000, raw_max)
+    byte_budget = max(256, capped_max - min(_PAGE_BYTE_HEADROOM, capped_max // 4))
+    note_text = (
+        "Lists only authorized, non-retracted, declared-type objects and verified derived transforms "
+        "published at or before snapshot_event_cursor. Discovery does not read content, expand authority, "
+        "or imply scientific equivalence; derived and type_source are server-attested, and "
+        "whole_job_reusable is emitted only for non-derived outputs affirmed by GX's single reuse predicate. "
+        "When paginating with next_cursor, repeat the same filter fields. Pass artifact_ref explicitly "
+        "to read or bind."
     )
-    return {
-        "schema": SCHEMA,
-        "context_view": CONTEXT_VIEW,
-        "scope": scope,
-        "snapshot_event_cursor": as_of_seq,
-        "query": dict(filters),
-        "items": page_items,
-        "returned": len(page_items),
-        "total_authorized_matching": total,
-        "next_cursor": next_cursor,
-        "note": (
-            "Lists only authorized, non-retracted, declared-type objects and verified derived transforms "
-            "published at or before snapshot_event_cursor. Discovery does not read content, expand authority, "
-            "or imply scientific equivalence; derived and type_source are server-attested, and "
-            "whole_job_reusable is emitted only for non-derived outputs affirmed by GX's single reuse predicate. "
-            "When paginating with next_cursor, repeat the same filter fields. Pass artifact_ref explicitly "
-            "to read or bind."
-        ),
-    }
+
+    def _build_page(items_slice: list[dict[str, Any]]) -> dict[str, Any]:
+        has_more_now = len(remaining) > len(items_slice)
+        nc = (
+            _encode_cursor(
+                as_of_seq,
+                int(items_slice[-1]["published_event_id"]),
+                items_slice[-1]["artifact_ref"],
+                filters,
+            )
+            if has_more_now and items_slice
+            else None
+        )
+        return {
+            "schema": SCHEMA,
+            "context_view": CONTEXT_VIEW,
+            "scope": scope,
+            "snapshot_event_cursor": as_of_seq,
+            "query": dict(filters),
+            "items": items_slice,
+            "returned": len(items_slice),
+            "total_authorized_matching": total,
+            "next_cursor": nc,
+            "note": note_text,
+        }
+
+    for entry in remaining[:limit]:
+        candidate = [*page_items, entry]
+        cand_page = _build_page(candidate)
+        cand_bytes = len(ids.canonical_json(cand_page).encode("utf-8"))
+        if cand_bytes > byte_budget:
+            if page_items:
+                break
+            raise SchemaInvalid(
+                "A single object discovery entry exceeds the response byte budget; narrow the query or read the artifact directly.",
+                details={"reason": "invalid_pagination", "field": "objects.limit", "artifact_ref": entry.get("artifact_ref")},
+            )
+        page_items = candidate
+
+    return _build_page(page_items)
 
 
 def _is_objects_discovery_call(

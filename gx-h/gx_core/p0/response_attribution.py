@@ -53,7 +53,7 @@ _REASONS = frozenset({
     "DECISION_OBJECT_REQUIRED", "module_call_budget_missing",
     "insufficient_delegation_budget", "insufficient_delegation_parallel_slots",
     "derived_delivery_required", "subagent_readonly_catalog",
-    "module_report_structure", "product_structure", "uncited_own_reviews", "endpoint_use_unspecified",
+    "module_report_structure", "product_structure", "uncited_own_reviews", "unseen_own_workspace_failures", "endpoint_use_unspecified",
     "ambiguous_module_version", "module_id_required_with_version", "ambiguous_research_module",
     "module_not_granted", "invalid_module_id", "minimal_open_fields_missing",
     "missing_local_subject_name", "invalid_local_subject_name", "duplicate_local_subject_name",

@@ -122,18 +122,26 @@ def _other_publication(conn, task, frozen, ref, *, parent_module=None, workspace
 
     candidate_nodes = list(frozen.get("nodes") or ())
     if parent_module is not None:
-        existing_ids = {n.get("node_id") for n in candidate_nodes if isinstance(n, dict)}
+        existing_completed = {
+            (n.get("node_id"), n.get("job_id"))
+            for n in candidate_nodes
+            if isinstance(n, dict) and n.get("status") in ("SUCCEEDED", "REUSED") and n.get("job_id")
+        }
         for nrow in conn.execute(
             "SELECT node_id, status, job_id, result_ref FROM v6_nodes WHERE run_id=? AND branch_id=? "
-            "AND status IN ('SUCCEEDED','REUSED')",
+            "AND status IN ('SUCCEEDED','REUSED') AND job_id IS NOT NULL",
             (task["run_id"], parent_module["branch_id"]),
         ).fetchall():
-            if nrow["node_id"] not in existing_ids:
+            if (nrow["node_id"], nrow["job_id"]) not in existing_completed:
                 candidate_nodes.append(dict(nrow))
     elif workspace_publication_head is not None:
         from . import v62_lead
         private_branches = v62_lead.branch_ids(conn, task["run_id"])
-        existing_ids = {n.get("node_id") for n in candidate_nodes if isinstance(n, dict)}
+        existing_completed = {
+            (n.get("node_id"), n.get("job_id"))
+            for n in candidate_nodes
+            if isinstance(n, dict) and n.get("status") in ("SUCCEEDED", "REUSED") and n.get("job_id")
+        }
         for nrow in conn.execute(
             """SELECT n.node_id, n.status, n.job_id, n.result_ref, n.branch_id
                FROM v6_nodes n
@@ -143,13 +151,16 @@ def _other_publication(conn, task, frozen, ref, *, parent_module=None, workspace
                  AND EXISTS (
                      SELECT 1 FROM events e
                      WHERE e.run_id=n.run_id AND e.kind='v6.node.settled'
-                       AND e.subject_id=n.node_id AND e.event_id<=?
+                       AND e.subject_id=n.node_id
+                       AND json_extract(e.payload_json,'$.job_id')=n.job_id
+                       AND json_extract(e.payload_json,'$.status') IN ('SUCCEEDED','REUSED')
+                       AND e.event_id<=?
                  )""",
             (task["run_id"], int(workspace_publication_head)),
         ).fetchall():
             if nrow["branch_id"] and nrow["branch_id"] in private_branches:
                 continue
-            if nrow["node_id"] not in existing_ids:
+            if (nrow["node_id"], nrow["job_id"]) not in existing_completed:
                 candidate_nodes.append(dict(nrow))
 
     for node in candidate_nodes:

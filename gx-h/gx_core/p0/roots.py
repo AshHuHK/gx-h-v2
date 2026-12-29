@@ -3388,7 +3388,7 @@ class Roots:
                 "open_module_ids",
             )
             out.update(code=exc.code, **{key: exc.details[key] for key in forward_keys if key in exc.details})
-            if (out.get("reason") in ("uncited_own_reviews", "field_spelling_error", "prerequisite_missing", "prerequisite_blocked", "unexpected_inputs", "invalid_parameter")
+            if (out.get("reason") in ("uncited_own_reviews", "unseen_own_workspace_failures", "field_spelling_error", "prerequisite_missing", "prerequisite_blocked", "unexpected_inputs", "invalid_parameter")
                     or "handoff_event" in exc.details or "prerequisite_receipt" in exc.details or "valid_syntax" in exc.details):
                 out.update(retryable=exc.retryable, suggested_recovery=exc.suggested_recovery)
                 out.update({key: exc.details[key] for key in ("uncited_review_refs", "handoff_event") if key in exc.details})

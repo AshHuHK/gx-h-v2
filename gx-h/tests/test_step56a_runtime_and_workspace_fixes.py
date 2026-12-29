@@ -1659,5 +1659,596 @@ class TestStep56AR2CodexFindings(unittest.TestCase):
                 self.assertNotIn((ev2, "wsn_p2_1", "FAILED"), delivered)
 
 
+class TestStep56AR3CodexFindings(unittest.TestCase):
+    """Targeted regression tests for every Codex R2 finding (P1 A, B, C; P2 D, E)."""
+
+    @staticmethod
+    def _reissue_lead_lease(s):
+        old_root = dict(s.conn.execute("SELECT * FROM p0_roots WHERE thread_id=?", (s.lead.thread,)).fetchone())
+        old_lease = old_root["lease_id"]
+        with store.transaction(s.conn):
+            old_l = store.validate_lease(s.conn, old_lease, task_id=old_root["task_id"])
+            store.release_lease(s.conn, old_l["lease_id"])
+            reissued = store.issue_lease(
+                s.conn, task_id=old_root["task_id"], owner=old_l["owner"],
+                principal=s.lead.thread, worker_role=old_l["worker_role"],
+                attempt=old_l["attempt"], seconds=600,
+            )
+            new_lease = reissued["lease_id"]
+            s.conn.execute(
+                "UPDATE tasks SET lease_id=? WHERE task_id=? AND lease_id=?",
+                (new_lease, old_root["task_id"], old_l["lease_id"]),
+            )
+            s.conn.execute(
+                "UPDATE p0_roots SET lease_id=? WHERE root_key=?",
+                (new_lease, old_root["root_key"]),
+            )
+        return old_root, dict(s.conn.execute("SELECT * FROM p0_roots WHERE thread_id=?", (s.lead.thread,)).fetchone())
+
+    @staticmethod
+    def _valid_meter_payload():
+        window = {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T02:00:00Z"}
+        return {
+            "site_id": "site_alpha",
+            "unit": "kWh",
+            "window": window,
+            "expected_channels": ["hvac", "lab"],
+            "reported_loss_kwh": 0.0,
+            "intervals": [
+                {"ts": "2026-01-01T00:00:00Z", "main_kwh": 100.0, "submeters": {"hvac": 60.0, "lab": 38.0}},
+                {"ts": "2026-01-01T01:00:00Z", "main_kwh": 100.0, "submeters": {"hvac": 60.0, "lab": 38.0}},
+            ],
+        }
+
+    def test_17_r3_p1a_own_hidden_success_read_bound_to_deciding_lease_no_cross_or_split_lease(self):
+        """Codex R2 P1-A: old-lease reads (before or delayed after reissue) & split-lease pages stay late; deciding-lease read adopts."""
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            note = work / "obs.txt"
+            note.write_text("North gauge reading 21.4 cm.\n", encoding="utf-8")
+            raw_p = work / "raw.json"
+            raw_p.write_text(json.dumps(self._valid_meter_payload()), encoding="utf-8")
+            with _ConfirmedStudy(
+                work / "study_r3_p1a",
+                spec_updates={
+                    "workspace_api": 1,
+                    "workspace": {"objective_scope": "run"},
+                    "research_effort": "deep",
+                    "capabilities": ["meter-telemetry-ingest@3"],
+                    "research_modules": ["ad_hoc@1"],
+                    "input_files": [
+                        {"path": str(note), "role": "material"},
+                        {"path": str(raw_p), "role": "raw_telemetry"},
+                    ],
+                },
+            ) as s:
+                note_ref, raw_ref = s.materials[0], s.materials[1]
+                # Submit real meter step asynchronously so result_ref is NOT in Lead's frozen visible_refs_json!
+                sub = s.call(
+                    s.lead, "gx_run_step",
+                    {"capability": "meter-telemetry-ingest@3", "inputs": {"raw_telemetry": raw_ref}, "wait": False},
+                    "run-meter-async",
+                )
+                self.assertEqual(sub["status"], "RUNNING")
+                settled = s.settle(sub["node_id"])
+                res_ref = settled["result_ref"]
+                vis = set(json.loads(
+                    s.conn.execute(
+                        "SELECT visible_refs_json FROM v6_decision_tasks WHERE task_id=?", (s.lead.task_id,)
+                    ).fetchone()["visible_refs_json"]
+                ))
+                self.assertNotIn(res_ref, vis)
+
+                # 1) Confirmed full read on lease_1 BEFORE reissue + second unconfirmed read on lease_1 (delayed)
+                s.call(s.lead, "gx_read_artifact", {"ref": res_ref}, "rd-lease1-confirmed")
+                delayed_body = s.roots._call({
+                    "threadId": s.lead.thread, "turnId": s.lead.turn, "callId": "rd-lease1-delayed",
+                    "tool": "gx_read_artifact", "arguments": {"ref": res_ref},
+                })
+                _, root2 = self._reissue_lead_lease(s)
+
+                # Deliver delayed confirmation for lease_1 call AFTER reissue to lease_2
+                with store.transaction(s.conn):
+                    v623_exposure.read_completed(
+                        s.conn, root2, s.lead.turn,
+                        {
+                            "type": "dynamicToolCall", "tool": "gx_read_artifact", "status": "completed",
+                            "success": True, "id": "rd-lease1-delayed", "arguments": {"ref": res_ref},
+                            "contentItems": [{"type": "inputText", "text": ids.canonical_json(delayed_body)}],
+                        },
+                        thread_id=s.lead.thread, pool_id=root2.get("pool_id") or "oauth",
+                    )
+
+                # Fresh deciding-lease evidence on obs.txt for otherwise valid close
+                rd_note = s.call(s.lead, "gx_read_source", {"source_ref": note_ref, "segment_id": "p1"}, "rd-note-l2")
+                ext_note = s.call(
+                    s.lead, "gx_extract_evidence",
+                    {
+                        "source_ref": note_ref, "segment_id": "p1", "receipt_id": rd_note["receipt_id"],
+                        "quote": rd_note["text"], "claim": rd_note["text"], "direction": "supports",
+                        "applicability": "North gauge.", "confidence_basis": "Direct note.",
+                    },
+                    "ext-note-l2",
+                )
+                close_args = {
+                    "conclusion": rd_note["text"],
+                    "evidence_refs": [note_ref, ext_note["evidence_ref"]],
+                    "stop_reason": "SCIENTIFIC_COMPLETION",
+                    "unresolved": [],
+                }
+                # 2) Seed 43,012-byte Lead-owned result for split-lease test BEFORE triggering close_context_changed handoff!
+                svc = ArtifactService(s.conn)
+                big_payload = ("A" * 43012).encode("utf-8")
+                with store.transaction(s.conn):
+                    act_big = svc.publish_bytes(
+                        namespace=f"{s.run_id}/ws", rel_path="big_act.json",
+                        kind="workspace_activity", media_type="application/json",
+                        data=b"{}", run_id=s.run_id, actor=s.lead.thread, origin="HOST_PUT", provenance={},
+                    )
+                    res_big = svc.publish_bytes(
+                        namespace=f"{s.run_id}/ws", rel_path="big_res.txt",
+                        kind="job_result", media_type="text/plain",
+                        data=big_payload, run_id=s.run_id, actor=s.lead.thread, origin="JOB_OUTPUT", provenance={},
+                    )
+                    ws_info = s.conn.execute("PRAGMA table_info(workspace_steps)").fetchall()
+                    rv = {
+                        "op_id": "op_split_1", "run_id": s.run_id, "node_id": "wsn_split_1",
+                        "method": "cap@1", "capability": "cap@1", "request_sha": "d" * 64,
+                        "activity_ref": act_big.artifact_ref, "created_at": "2026-12-29T00:00:00Z",
+                    }
+                    cols = [r[1] for r in ws_info if r[1] in rv]
+                    s.conn.execute(
+                        f"INSERT INTO workspace_steps({','.join(cols)}) VALUES({','.join('?' for _ in cols)})",
+                        tuple(rv[c] for c in cols),
+                    )
+                    store.append_event(
+                        s.conn, run_id=s.run_id, kind="v6.node.settled", actor="gx:job",
+                        subject_kind="node", subject_id="wsn_split_1",
+                        payload={"node_id": "wsn_split_1", "status": "SUCCEEDED", "result_ref": res_big.artifact_ref},
+                    )
+                    s.roots._allow_refs(root2["root_key"], [res_big.artifact_ref])
+
+                # Both pre-reissue and delayed old-lease reads of res_ref MUST NOT clear lease_2!
+                self.assertIsNotNone(
+                    v62_rounds.late_evidence(
+                        s.conn, s.run_id, 0,
+                        closing_actor=s.lead.thread, visible_refs=list(vis),
+                        closing_task_id=s.lead.task_id, closing_lease_id=root2["lease_id"],
+                        closing_turn_id=s.lead.turn,
+                    )
+                )
+                # Page 1 of big_res confirmed on lease_2
+                p1 = s.call(s.lead, "gx_read_artifact", {"ref": res_big.artifact_ref, "offset": 0}, "big-p1-l2")
+                off2 = p1["metadata"]["next_offset"]
+                self.assertIsNotNone(off2)
+                # Reissue to lease_3, read full meter result on lease_3, and read ONLY pages 2+3 of big_res on lease_3
+                _, root3 = self._reissue_lead_lease(s)
+                s.call(s.lead, "gx_read_artifact", {"ref": res_ref}, "rd-meter-l3")
+                off = off2
+                idx = 2
+                while off is not None:
+                    pg = s.call(s.lead, "gx_read_artifact", {"ref": res_big.artifact_ref, "offset": off}, f"big-p{idx}-l3")
+                    off = pg["metadata"]["next_offset"]
+                    idx += 1
+                # Split across lease_2 (page 1) + lease_3 (pages 2+3) MUST remain late!
+                self.assertIsNotNone(
+                    v62_rounds.late_evidence(
+                        s.conn, s.run_id, 0,
+                        closing_actor=s.lead.thread, visible_refs=list(vis),
+                        closing_task_id=s.lead.task_id, closing_lease_id=root3["lease_id"],
+                        closing_turn_id=s.lead.turn,
+                    )
+                )
+                # Missing lease binding also fails closed
+                self.assertIsNotNone(
+                    v62_rounds.late_evidence(
+                        s.conn, s.run_id, 0,
+                        closing_actor=s.lead.thread, visible_refs=list(vis),
+                        closing_task_id=s.lead.task_id, closing_lease_id=None,
+                        closing_turn_id=s.lead.turn,
+                    )
+                )
+                # Re-reading page 1 on lease_3 completes full coverage on lease_3 -> close ADOPTS without recomputing!
+                s.call(s.lead, "gx_read_artifact", {"ref": res_big.artifact_ref, "offset": 0}, "big-p1-l3")
+                closed = s.call(s.lead, "gx_close_run", close_args, "close-l3-ok")
+                self.assertEqual(closed["outcome"], "adopted")
+
+            # Separate Run verifying real gx_close_run raises StaleRevision(close_context_changed) when ONLY old-lease reads exist!
+            with _ConfirmedStudy(
+                work / "study_r3_p1a_close_refusal",
+                spec_updates={
+                    "workspace_api": 1,
+                    "workspace": {"objective_scope": "run"},
+                    "research_effort": "deep",
+                    "capabilities": ["meter-telemetry-ingest@3"],
+                    "research_modules": ["ad_hoc@1"],
+                    "input_files": [
+                        {"path": str(note), "role": "material"},
+                        {"path": str(raw_p), "role": "raw_telemetry"},
+                    ],
+                },
+            ) as s2:
+                note2, raw2 = s2.materials[0], s2.materials[1]
+                sub2 = s2.call(
+                    s2.lead, "gx_run_step",
+                    {"capability": "meter-telemetry-ingest@3", "inputs": {"raw_telemetry": raw2}, "wait": False},
+                    "run-meter-async-2",
+                )
+                settled2 = s2.settle(sub2["node_id"])
+                res2 = settled2["result_ref"]
+                # Confirm full read on old lease, reissue to replacement lease, attempt gx_close_run -> MUST refuse!
+                s2.call(s2.lead, "gx_read_artifact", {"ref": res2}, "rd-old-full")
+                self._reissue_lead_lease(s2)
+                rd_n2 = s2.call(s2.lead, "gx_read_source", {"source_ref": note2, "segment_id": "p1"}, "rd-n2")
+                ext_n2 = s2.call(
+                    s2.lead, "gx_extract_evidence",
+                    {
+                        "source_ref": note2, "segment_id": "p1", "receipt_id": rd_n2["receipt_id"],
+                        "quote": rd_n2["text"], "claim": rd_n2["text"], "direction": "supports",
+                        "applicability": "North gauge.", "confidence_basis": "Direct note.",
+                    },
+                    "ext-n2",
+                )
+                with self.assertRaises(StaleRevision) as err_stale:
+                    s2.call(
+                        s2.lead, "gx_close_run",
+                        {
+                            "conclusion": rd_n2["text"],
+                            "evidence_refs": [note2, ext_n2["evidence_ref"]],
+                            "stop_reason": "SCIENTIFIC_COMPLETION",
+                            "unresolved": [],
+                        },
+                        "close-old-lease-must-refuse",
+                    )
+                self.assertEqual(err_stale.exception.details.get("reason"), "close_context_changed")
+
+    def test_18_r3_p1b_report_expansion_blocks_off_cursor_transform_for_consultation(self):
+        """Codex R2 P1-B: consultation refuses off-cursor derived_transform via report expansion [R] identically to [T] and [R,T]."""
+        from gx_core.p0 import v62_reports
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            raw = work / "data.json"
+            raw.write_text(json.dumps({"note": "test note", "value": 42}), encoding="utf-8")
+            with _ConfirmedStudy(
+                work / "study_r3_p1b",
+                spec_updates={
+                    "workspace_api": 1,
+                    "workspace": {"objective_scope": "run"},
+                    "research_effort": "deep",
+                    "research_modules": ["ad_hoc@1"],
+                    "input_files": [{"path": str(raw), "role": "material"}],
+                },
+            ) as s:
+                orig = s.materials[0]
+                tx = s.call(
+                    s.lead, "gx_python_transform",
+                    {
+                        "inputs": [orig],
+                        "code": "import json; d = json.loads(open(INPUTS[0]['path']).read()); open(OUTPUT_PATH, 'w').write(json.dumps({'note': d['note']}))",
+                        "output_filename": "derived.json",
+                        "description": "Extract note",
+                    },
+                    "tx-p1b",
+                )
+                tx_ref = tx["artifact_ref"]
+                # Delegate T to an ordinary Stage Lead, which reads T and submits released report R citing T.
+                m1_open = s.call(
+                    s.lead, "gx_open_module",
+                    {
+                        "question": "Inspect derived note",
+                        "expected_output": "Note report",
+                        "input_refs": [tx_ref],
+                        "communication": "shared",
+                        "seat_category": "research_worker",
+                    },
+                    "open-m1-tx",
+                )
+                m1_scope = m1_open["scope"]
+                m1 = s.next_actor(m1_scope)
+                s.call(m1, "gx_read_artifact", {"ref": tx_ref}, "m1-rd-tx")
+                rep_res = s.report(m1, tx_ref, key="m1-rep-tx", text="Derived note verified.")
+                rep_ref = rep_res["report_ref"]
+                released = {r["report_ref"] for r in v62_reports._released_rows(s.conn, s.run_id, v62_sources.head_seq(s.conn))}
+                self.assertIn(rep_ref, released)
+                lead_vis = set(json.loads(
+                    s.conn.execute(
+                        "SELECT visible_refs_json FROM v6_decision_tasks WHERE task_id=?", (s.lead.task_id,)
+                    ).fetchone()["visible_refs_json"]
+                ))
+                self.assertNotIn(rep_ref, lead_vis)
+                self.assertNotIn(tx_ref, lead_vis)
+
+                mod_count_before = s.conn.execute(
+                    "SELECT count(*) FROM v62_modules WHERE run_id=?", (s.run_id,)
+                ).fetchone()[0]
+                # Test report-only [R] FIRST, then [T], [R,T], [T,R] — all MUST fail identically!
+                for idx, inp in enumerate(([rep_ref], [tx_ref], [rep_ref, tx_ref], [tx_ref, rep_ref])):
+                    with self.assertRaises(ScopeDenied) as err:
+                        s.call(
+                            s.lead, "gx_open_module",
+                            {
+                                "question": f"Consult spelling {idx}",
+                                "expected_output": "Consultation note",
+                                "input_refs": list(inp),
+                                "communication": "shared",
+                                "consultation_kind": "consultation",
+                                "tools": ["gx_read_artifact", "gx_submit_module_report"],
+                                "capabilities": [],
+                            },
+                            f"open-cons-{idx}",
+                        )
+                    self.assertEqual(err.exception.details.get("reason"), "input_outside_parent_visibility")
+                    self.assertIn(tx_ref, err.exception.details.get("missing_refs") or [])
+
+                mod_count_after = s.conn.execute(
+                    "SELECT count(*) FROM v62_modules WHERE run_id=?", (s.run_id,)
+                ).fetchone()[0]
+                self.assertEqual(mod_count_after, mod_count_before)
+
+                # Control 1: Ordinary Stage Lead CAN open [R] (expands R + Lead-owned T).
+                stage_ok = s.call(
+                    s.lead, "gx_open_module",
+                    {
+                        "question": "Follow-up stage on report R",
+                        "expected_output": "Stage follow-up",
+                        "input_refs": [rep_ref],
+                        "communication": "shared",
+                        "seat_category": "research_worker",
+                    },
+                    "open-stage-rep",
+                )
+                g_stage = json.loads(
+                    s.conn.execute(
+                        "SELECT grant_json FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+                        (s.run_id, stage_ok["module_instance_id"]),
+                    ).fetchone()["grant_json"]
+                )
+                self.assertIn(rep_ref, g_stage["input_refs"])
+                self.assertIn(tx_ref, g_stage["input_refs"])
+
+    def test_19_r3_p1c_frozen_running_job_delegates_after_completion_without_cursor_shift(self):
+        """Codex R2 P1-C: a job frozen as RUNNING in Lead's brief delegates cleanly once settled, with or without replay."""
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            note = work / "obs.txt"
+            note.write_text("Auxiliary note.\n", encoding="utf-8")
+            raw_p = work / "raw.json"
+            raw_p.write_text(json.dumps(self._valid_meter_payload()), encoding="utf-8")
+            with _ConfirmedStudy(
+                work / "study_r3_p1c",
+                spec_updates={
+                    "workspace_api": 1,
+                    "workspace": {"objective_scope": "run"},
+                    "research_effort": "deep",
+                    "capabilities": ["meter-telemetry-ingest@3"],
+                    "research_modules": ["ad_hoc@1"],
+                    "input_files": [
+                        {"path": str(note), "role": "material"},
+                        {"path": str(raw_p), "role": "raw_telemetry"},
+                    ],
+                },
+            ) as s:
+                note_ref, raw_ref = s.materials[0], s.materials[1]
+                # 1) Submit meter job asynchronously -> RUNNING
+                sub = s.call(
+                    s.lead, "gx_run_step",
+                    {
+                        "capability": "meter-telemetry-ingest@3",
+                        "inputs": {"raw_telemetry": raw_ref},
+                        "op_id": "op_frozen_running_1",
+                        "wait": False,
+                    },
+                    "submit-async-meter",
+                )
+                self.assertEqual(sub["status"], "RUNNING")
+                node_id = sub["node_id"]
+
+                # 2) Trigger a new Lead decision brief WHILE node_id is still RUNNING (so frozen["nodes"] has status=RUNNING!)
+                v6_goal.record_observation(s.conn, s.run_id, note_ref, source="operator-note")
+                s.call(
+                    s.lead, "gx_decide_revision",
+                    {"decision": {"ops": [], "rationale": "Advance brief while async step runs."}},
+                    "rev-empty",
+                )
+                lead2 = s.next_actor("run")
+                brief2 = s.brief(lead2)
+                frozen_node = next((n for n in brief2.get("nodes", ()) if n.get("node_id") == node_id), None)
+                self.assertIsNotNone(frozen_node)
+                self.assertEqual(frozen_node["status"], "RUNNING")
+                cursor_before = s.conn.execute(
+                    "SELECT rc.event_cursor FROM v6_decision_tasks dt "
+                    "JOIN research_contexts rc ON rc.context_ref=dt.context_ref AND rc.run_id=dt.run_id "
+                    "WHERE dt.run_id=? AND dt.task_id=?",
+                    (s.run_id, lead2.task_id),
+                ).fetchone()["event_cursor"]
+
+                # 3) Advance the real scheduler until node_id settles SUCCEEDED
+                settled = s.settle(node_id)
+                job_out_ref = settled["result_ref"]
+                jobs_before = s.conn.execute("SELECT count(*) FROM jobs WHERE run_id=?", (s.run_id,)).fetchone()[0]
+
+                # 4) Delegate WITHOUT explicit replay -> succeeds at unchanged cursor!
+                m_noreplay = s.call(
+                    lead2, "gx_open_module",
+                    {
+                        "question": "Check settled output without replay",
+                        "expected_output": "Verification note",
+                        "input_refs": [job_out_ref],
+                        "communication": "shared",
+                        "seat_category": "research_worker",
+                    },
+                    "open-frozen-running-no-replay",
+                )
+                w1 = s.next_actor(m_noreplay["scope"])
+                rd1 = s.call(w1, "gx_read_artifact", {"ref": job_out_ref}, "w1-rd-out")
+                self.assertIn("site_alpha", json.dumps(rd1))
+
+                # 5) Explicit replay with same op_id and wait=true -> same job, STILL delegates at unchanged cursor!
+                rep = s.call(
+                    lead2, "gx_run_step",
+                    {
+                        "capability": "meter-telemetry-ingest@3",
+                        "inputs": {"raw_telemetry": raw_ref},
+                        "op_id": "op_frozen_running_1",
+                        "wait": True,
+                        "timeout_s": 30,
+                    },
+                    "replay-meter-sync",
+                )
+                self.assertEqual(rep["job_id"], settled["job_id"])
+                m_replay = s.call(
+                    lead2, "gx_open_module",
+                    {
+                        "question": "Check settled output after replay",
+                        "expected_output": "Verification note 2",
+                        "input_refs": [job_out_ref],
+                        "communication": "shared",
+                        "seat_category": "research_worker",
+                    },
+                    "open-frozen-running-after-replay",
+                )
+                w2 = s.next_actor(m_replay["scope"])
+                rd2 = s.call(w2, "gx_read_artifact", {"ref": job_out_ref}, "w2-rd-out")
+                self.assertIn("site_alpha", json.dumps(rd2))
+
+                jobs_after = s.conn.execute("SELECT count(*) FROM jobs WHERE run_id=?", (s.run_id,)).fetchone()[0]
+                self.assertEqual(jobs_after, jobs_before)
+                cursor_after = s.conn.execute(
+                    "SELECT rc.event_cursor FROM v6_decision_tasks dt "
+                    "JOIN research_contexts rc ON rc.context_ref=dt.context_ref AND rc.run_id=dt.run_id "
+                    "WHERE dt.run_id=? AND dt.task_id=?",
+                    (s.run_id, lead2.task_id),
+                ).fetchone()["event_cursor"]
+                self.assertEqual(cursor_after, cursor_before)
+
+    def test_20_r3_p2d_and_p2e_settlement_summary_location_and_wire_close_refusal_recovery(self):
+        """Codex R2 P2-D & P2-E: summary_location survives on delivered settlement receipts; wire close refusal forwards retryable/suggested_recovery."""
+        from types import SimpleNamespace
+        from gx_core.p0 import design_charter
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            note = work / "obs.txt"
+            note.write_text("Gauge reading 22.0 cm.\n", encoding="utf-8")
+            raw_p = work / "raw.json"
+            raw_p.write_text(json.dumps(self._valid_meter_payload()), encoding="utf-8")
+            with _ConfirmedStudy(
+                work / "study_r3_p2de",
+                spec_updates={
+                    "workspace_api": 1,
+                    "workspace": {"objective_scope": "run"},
+                    "research_effort": "deep",
+                    "capabilities": ["meter-telemetry-ingest@3"],
+                    "input_files": [
+                        {"path": str(note), "role": "material"},
+                        {"path": str(raw_p), "role": "raw_telemetry"},
+                    ],
+                },
+            ) as s:
+                note_ref, raw_ref = s.materials[0], s.materials[1]
+                # --- P2-D: Real completed job + verification receipt + settlement_view fixture ---
+                step_res = s.call(
+                    s.lead, "gx_run_step",
+                    {"capability": "meter-telemetry-ingest@3", "inputs": {"raw_telemetry": raw_ref}, "wait": True, "timeout_s": 30},
+                    "run-meter-p2d",
+                )
+                jid = step_res["job_id"]
+                svc = ArtifactService(s.conn)
+                with store.transaction(s.conn):
+                    rcpt_art = svc.publish_bytes(
+                        namespace=f"{s.run_id}/verif", rel_path="proof_p2d.json",
+                        kind="sci_verification_receipt", media_type="application/json",
+                        data=b'{"verdict":"UNASSESSED"}', run_id=s.run_id,
+                        actor="gx:verifier", origin="BACKEND", provenance={},
+                    )
+                    s.conn.execute(
+                        """INSERT INTO p0_sci_verification_receipts(
+                            job_id, run_id, capability, receipt_artifact_ref, receipt_sha256,
+                            overall_scientific_verdict, schema_valid, chiral_inversion_count,
+                            receptor_mutation_count, operator_version, summary_json, recorded_at
+                        ) VALUES(?, ?, 'meter-telemetry-ingest@3', ?, ?, 'UNASSESSED', 1, 0, 0,
+                                 'verifier@1', ?, '2026-12-29T00:00:00Z')""",
+                        (jid, s.run_id, rcpt_art.artifact_ref, rcpt_art.sha256, json.dumps({"overall_verdict": "UNASSESSED"})),
+                    )
+                orig_settlement_view = design_charter.settlement_view
+
+                def _wrapped_settlement_view(conn, rid, cursor, job_ids=None):
+                    rows = list(orig_settlement_view(conn, rid, cursor, job_ids=job_ids) or ())
+                    if jid in (job_ids or ()):
+                        rows.append({
+                            "job_id": jid,
+                            "status": "settled",
+                            "receipt": {"artifact_ref": rcpt_art.artifact_ref},
+                        })
+                    return rows
+
+                v6_goal.record_observation(s.conn, s.run_id, note_ref, source="operator-note-p2d")
+                with mock.patch.object(design_charter, "settlement_view", side_effect=_wrapped_settlement_view):
+                    s.call(
+                        s.lead, "gx_decide_revision",
+                        {"decision": {"ops": [], "rationale": "Refresh brief for verification receipt."}},
+                        "rev-p2d",
+                    )
+                    lead2 = s.next_actor("run")
+                brief2 = s.brief(lead2)
+                settl_brief = next(x for x in brief2["scientific_settlements"] if x.get("job_id") == jid)
+                self.assertEqual(settl_brief["receipt"].get("read_with"), "proof_only")
+                self.assertEqual(settl_brief["receipt"].get("summary_location"), "brief.nodes[].verification")
+
+                ctx_full = s.call(lead2, "gx_task_context", {"full": True}, "ctx-p2d-full")
+                settl_ctx = next(x for x in ctx_full["scientific_settlements"] if x.get("job_id") == jid)
+                self.assertEqual(settl_ctx["receipt"].get("read_with"), "proof_only")
+                self.assertEqual(settl_ctx["receipt"].get("summary_location"), "brief.nodes[].verification")
+
+                # Tight/omitted-node delivery copy MUST drop summary_location even on a pre-annotated brief!
+                stripped = v6_native.annotate_settlement_receipts_for_delivery(
+                    s.conn, s.run_id, {**brief2, "nodes": []}, include_summary_location=True
+                )
+                settl_stripped = next(x for x in stripped["scientific_settlements"] if x.get("job_id") == jid)
+                self.assertEqual(settl_stripped["receipt"].get("read_with"), "proof_only")
+                self.assertNotIn("summary_location", settl_stripped["receipt"])
+                # And restoring summary_location on a pre-marked receipt when nodes[].verification IS present works too!
+                restored = v6_native.annotate_settlement_receipts_for_delivery(
+                    s.conn, s.run_id, {**stripped, "nodes": brief2["nodes"]}, include_summary_location=True
+                )
+                settl_restored = next(x for x in restored["scientific_settlements"] if x.get("job_id") == jid)
+                self.assertEqual(settl_restored["receipt"].get("summary_location"), "brief.nodes[].verification")
+
+                # --- P2-E: Wire callback _callback for unseen_own_workspace_failures forwards retryable & suggested_recovery ---
+                rd2 = s.call(lead2, "gx_read_source", {"source_ref": note_ref, "segment_id": "p1"}, "rd-p2e")
+                ext2 = s.call(
+                    lead2, "gx_extract_evidence",
+                    {
+                        "source_ref": note_ref, "segment_id": "p1", "receipt_id": rd2["receipt_id"],
+                        "quote": rd2["text"], "claim": rd2["text"], "direction": "supports",
+                        "applicability": "Gauge.", "confidence_basis": "Direct.",
+                    },
+                    "ext-p2e",
+                )
+                TestStep56ABug3CloseAndWorkspace._seed_ws_failure(
+                    self, s.conn, s.run_id, lead2.thread, "wsn_p2e_fail", "FAILED"
+                )
+                wire_params = {
+                    "threadId": lead2.thread,
+                    "turnId": lead2.turn,
+                    "callId": "wire-close-p2e",
+                    "tool": "gx_close_run",
+                    "namespace": "gx",
+                    "arguments": {
+                        "conclusion": rd2["text"],
+                        "evidence_refs": [note_ref, ext2["evidence_ref"]],
+                        "stop_reason": "SCIENTIFIC_COMPLETION",
+                        "unresolved": [],
+                    },
+                }
+                wire_resp = s.roots._callback(SimpleNamespace(message={"method": "item/tool/call", "params": wire_params}))
+                self.assertIs(wire_resp["success"], False)
+                wire_body = json.loads(wire_resp["contentItems"][0]["text"])
+                self.assertEqual(wire_body.get("code"), "SCHEMA_INVALID")
+                self.assertEqual(wire_body.get("reason"), "unseen_own_workspace_failures")
+                self.assertIs(wire_body.get("retryable"), True)
+                self.assertIn("gx_task_context()", str(wire_body.get("suggested_recovery") or ""))
+
+
 if __name__ == "__main__":
     unittest.main()

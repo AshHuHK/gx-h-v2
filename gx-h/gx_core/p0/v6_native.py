@@ -1482,17 +1482,33 @@ def annotate_settlement_receipts_for_delivery(conn, run_id, packet, *, include_s
     }
     changed = False
     new_settlements = []
+    base_desc = dict(v62_sources.read_descriptor(None, kind="sci_verification_receipt", proof_only=True))
+    expected_summary_loc = base_desc.get("summary_location")
     for entry in packet["scientific_settlements"]:
         if isinstance(entry, dict) and isinstance(entry.get("receipt"), dict):
             rcpt = entry["receipt"]
             aref = rcpt.get("artifact_ref")
-            if isinstance(aref, str) and aref in proof_only_refs and "read_with" not in rcpt:
-                desc = dict(v62_sources.read_descriptor(None, kind="sci_verification_receipt", proof_only=True))
-                if not include_summary_location or str(entry.get("job_id") or "") not in jobs_with_summary:
-                    desc.pop("summary_location", None)
-                new_settlements.append({**entry, "receipt": {**rcpt, **desc}})
-                changed = True
-                continue
+            if isinstance(aref, str) and aref in proof_only_refs:
+                want_summary_loc = bool(
+                    include_summary_location and expected_summary_loc and str(entry.get("job_id") or "") in jobs_with_summary
+                )
+                if "read_with" not in rcpt:
+                    desc = dict(base_desc)
+                    if not want_summary_loc:
+                        desc.pop("summary_location", None)
+                    new_settlements.append({**entry, "receipt": {**rcpt, **desc}})
+                    changed = True
+                    continue
+                if rcpt.get("read_with") == "proof_only":
+                    if want_summary_loc and rcpt.get("summary_location") != expected_summary_loc:
+                        new_settlements.append({**entry, "receipt": {**rcpt, "summary_location": expected_summary_loc}})
+                        changed = True
+                        continue
+                    if not want_summary_loc and "summary_location" in rcpt:
+                        updated_rcpt = {k: v for k, v in rcpt.items() if k != "summary_location"}
+                        new_settlements.append({**entry, "receipt": updated_rcpt})
+                        changed = True
+                        continue
         new_settlements.append(entry)
     if not changed:
         return packet

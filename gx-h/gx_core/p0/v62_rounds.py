@@ -651,9 +651,24 @@ def _delivered_own_workspace_statuses(
     return delivered
 
 
-def _confirmed_full_body_read(conn, rid, closing_actor, rref, *, closing_turn_id=None, closing_pool_id=None):
+def _confirmed_full_body_read(
+    conn,
+    rid,
+    closing_actor,
+    rref,
+    *,
+    closing_turn_id=None,
+    closing_pool_id=None,
+    closing_task_id=None,
+    closing_lease_id=None,
+    require_assignment_lease=False,
+):
     """Canonical confirmed DOCUMENT/RAW_SPAN full-body receipt check for `rref`."""
     from . import derived_handoff, evidence_delivery, v62_sources, v6_native
+    if require_assignment_lease and (
+        not closing_actor or not closing_task_id or not closing_lease_id or not closing_turn_id
+    ):
+        return False
     art_row = conn.execute(
         "SELECT sha256 FROM artifacts WHERE run_id=? AND artifact_ref=?",
         (rid, rref),
@@ -692,7 +707,36 @@ def _confirmed_full_body_read(conn, rid, closing_actor, rref, *, closing_turn_id
             continue
         if min_event_id and int(f.get("event_seq") or 0) <= min_event_id:
             continue
-        if min_call_rowid:
+        if require_assignment_lease:
+            if f.get("task_id") != closing_task_id:
+                continue
+            call_row = conn.execute(
+                """SELECT c.rowid AS call_rowid, n.request_json
+                   FROM p0_root_calls c
+                   JOIN p0_v6_native_calls n USING(thread_id, turn_id, call_id)
+                   WHERE c.thread_id=? AND c.turn_id=? AND c.call_id=?
+                   LIMIT 1""",
+                (closing_actor, f.get("turn_id"), f.get("call_id")),
+            ).fetchone()
+            if call_row is None:
+                continue
+            if min_call_rowid and int(call_row["call_rowid"]) <= min_call_rowid:
+                continue
+            try:
+                req = json.loads(call_row["request_json"])
+            except Exception:
+                continue
+            if (
+                not isinstance(req, dict)
+                or req.get("task_id") != closing_task_id
+                or req.get("lease_id") != closing_lease_id
+            ):
+                continue
+            if req.get("child_id") or (
+                isinstance(req.get("arguments"), dict) and "_child_thread_id" in req["arguments"]
+            ):
+                continue
+        elif min_call_rowid:
             call_row = conn.execute(
                 "SELECT rowid FROM p0_root_calls WHERE thread_id=? AND turn_id=? AND call_id=? LIMIT 1",
                 (closing_actor, f.get("turn_id"), f.get("call_id")),
@@ -848,7 +892,11 @@ def _scan_late_evidence(
                                 continue
                             if _confirmed_full_body_read(
                                 conn, rid, closing_actor, rref,
-                                closing_turn_id=closing_turn_id, closing_pool_id=closing_pool_id,
+                                closing_turn_id=closing_turn_id,
+                                closing_pool_id=closing_pool_id,
+                                closing_task_id=closing_task_id,
+                                closing_lease_id=closing_lease_id,
+                                require_assignment_lease=True,
                             ):
                                 continue
                         if st in _OWN_TERMINAL_NON_SUCCESS:

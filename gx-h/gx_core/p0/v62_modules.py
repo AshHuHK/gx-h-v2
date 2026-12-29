@@ -2055,6 +2055,34 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         workspace_publication_head=ws_pub_head,
         allow_live_reports=allow_live_reports,
     )
+    # Apply the same consultation visibility boundary to the final expanded material set so
+    # report expansion cannot admit an off-cursor derived_transform that explicit inputs refuse.
+    if is_consultation and not is_l2 and materials:
+        from . import python_transform as _pyt_cons
+        mat_refs_cons = [
+            m["artifact_ref"]
+            for m in materials
+            if isinstance(m, dict) and isinstance(m.get("artifact_ref"), str) and m["artifact_ref"]
+        ]
+        if mat_refs_cons:
+            frozen_vis_cons = set(json.loads(task["visible_refs_json"]))
+            marks_c = ",".join("?" for _ in mat_refs_cons)
+            off_cursor_tx = sorted(
+                r[0]
+                for r in conn.execute(
+                    f"SELECT artifact_ref FROM artifacts WHERE run_id=? AND kind=? AND artifact_ref IN ({marks_c})",
+                    (run_id, _pyt_cons.ARTIFACT_KIND, *mat_refs_cons),
+                ).fetchall()
+                if r[0] not in frozen_vis_cons
+            )
+            if off_cursor_tx:
+                raise ScopeDenied(
+                    "The selected input is outside the delegating Lead's frozen evidence",
+                    details={
+                        "reason": "input_outside_parent_visibility",
+                        "missing_refs": off_cursor_tx,
+                    },
+                )
     if materials and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources'").fetchone():
         from . import v62_sources as _v62s_mat
         _eq_mat = _v62s_mat.EvidenceQuery.current(conn, run_id, "run")

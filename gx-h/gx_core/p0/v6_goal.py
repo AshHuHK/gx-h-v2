@@ -1406,12 +1406,8 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
         brief["harness_policy"] = data["inputs"]["harness_policy"]
         if rv := data["inputs"].get("read_view_version"):
             brief["read_view_version"] = rv
-        from . import research_joins, v6_native as _v6n_brief
+        from . import research_joins
         research_joins.attach(conn, rid, cursor, brief)
-        if brief.get("scientific_settlements"):
-            annotated = _v6n_brief.annotate_settlement_receipts_for_delivery(conn, rid, brief)
-            if annotated is not brief:
-                brief["scientific_settlements"] = annotated["scientific_settlements"]
     if data["inputs"].get("workspace_api") == 1:
         brief["workspace_api"] = 1
         from . import workspace_objects, workstation
@@ -1776,6 +1772,11 @@ def _brief(conn, run, goal, head, events, cursor, prior, *, branch_hits=None):
                     **({"receipt_sha256": st.receipt_sha256} if st.receipt_sha256 else {}),
                     "evidence_refs": list(dict.fromkeys(ev_refs)),
                 })
+    if harness_policy.enabled(data["inputs"]) and brief.get("scientific_settlements"):
+        from . import v6_native as _v6n_brief
+        annotated = _v6n_brief.annotate_settlement_receipts_for_delivery(conn, rid, brief)
+        if annotated is not brief:
+            brief["scientific_settlements"] = annotated["scientific_settlements"]
     # Single merged visible hypothesis projection shared across decision_delta, pinned_handoff_header,
     # full brief, and compact brief (computed ONCE at cursor, zero duplicate DB queries).
     from . import object_envelope as _oe, v62_rounds as _rounds

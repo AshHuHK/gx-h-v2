@@ -113,6 +113,35 @@ class BlindSandbox:
         self._seats[seat_id] = info
         return info
 
+    def ensure_provisioned(
+        self,
+        *,
+        seat_id: str,
+        run_id: str,
+        artifacts: ArtifactStore,
+        refs: Sequence[str],
+        question: str,
+        bundle_dir: str | None = None,
+    ) -> dict[str, Any]:
+        """Re-hydrate blind seat metadata across process restarts (reusing surviving bundle or re-provisioning)."""
+        if seat_id in self._seats:
+            return self._seats[seat_id]
+        if bundle_dir:
+            bdir = Path(bundle_dir)
+            sdir = bdir.parent
+            odir, hdir, tdir = sdir / "out", sdir / "home", sdir / "tmp"
+            if bdir.is_dir() and odir.is_dir() and hdir.is_dir() and tdir.is_dir():
+                uid, gid, uname = _resolve_unprivileged_user()
+                info = {
+                    "seat_id": seat_id, "uid": uid, "gid": gid, "user": uname,
+                    "seat_dir": str(sdir), "bundle_dir": str(bdir), "out_dir": str(odir),
+                    "home_dir": str(hdir), "tmp_dir": str(tdir),
+                    "bundle_files": sorted(p.name for p in bdir.iterdir()),
+                }
+                self._seats[seat_id] = info
+                return info
+        return self.provision(seat_id=seat_id, run_id=run_id, artifacts=artifacts, refs=refs, question=question)
+
     def exec_command(self, seat_id: str, command: str, *, timeout_seconds: float = 60.0) -> dict[str, Any]:
         info = self._seats.get(seat_id)
         if info is None:

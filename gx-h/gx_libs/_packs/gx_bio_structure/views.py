@@ -844,13 +844,13 @@ def verify_target_render_readback(
                 if closure_res.get("verdict") != "PASS":
                     errors.append(f"readback_closure_broken:{cid}:{chem}:{closure_res.get('verdict')}:{closure_res.get('detail')}")
 
-            # Chirality check for D-AA / MIXED / declared comp_ids (derive full expected comp_ids; NEVER pass None on D!)
+            # Chirality check for ALL explicit L / D / MIXED proteins and declared comp_ids/modifications!
             chiral_res = None
-            if inst["chirality"] in ("D", "MIXED") or inst["comp_ids"] or inst["modifications"]:
+            if (inst["polymer_type"] == "protein" and inst["chirality"] in ("L", "D", "MIXED")) or inst["comp_ids"] or inst["modifications"]:
                 decl_comps, comp_err = _expected_comp_ids_for_instance(inst)
                 if comp_err:
                     errors.append(f"readback_chirality_unresolved:{cid}:{comp_err}")
-                else:
+                elif decl_comps:
                     chiral_res = gbe.check_chirality(bundle, poly, declared_comp_ids=decl_comps)
                     if chiral_res.get("verdict") != "PASS":
                         errors.append(f"readback_chirality_inverted:{cid}:{chiral_res.get('verdict')}:{chiral_res.get('mismatches') or chiral_res.get('detail')}")

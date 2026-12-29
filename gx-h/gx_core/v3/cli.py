@@ -3,32 +3,68 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
 from ..v2.artifacts import ArtifactStore
 from ..v2.budgets import BudgetLedger
 from ..v2.compute import ComputeEngine
+from ..v2.gpu_allocator import GpuAllocator
 from ..v2.store import open_store
-from ..v2.verifier import VerifierRegistry
 from .agent_loop import OpenAICompatibleLLM, ResearchAgentLoop
+from .catalog import V3VerifierRegistry
 from .evidence import fold, scan_all_events
 from .session import ResearchSession
 
+DEFAULT_UNLIMITED_BUDGET: dict[str, int] = {
+    "job_submissions": 1_000_000,
+    "cpu_seconds": 100_000_000,
+    "gpu_jobs": 100_000,
+    "gpu_minutes": 10_000_000,
+    "gpu_seconds": 600_000_000,
+    "wall_seconds": 100_000_000,
+    "memory_mib": 100_000_000,
+}
 
-def open_v3_workspace(root_dir: Path, *, run_id: str | None = None, project: str = "gx-v3-research") -> tuple[ResearchSession, str]:
+
+def open_v3_workspace(
+    root_dir: Path,
+    *,
+    run_id: str | None = None,
+    project: str = "gx-v3-research",
+    create_new_if_completed: bool = False,
+    gpu_slots_db: Path | None = None,
+) -> tuple[ResearchSession, str]:
     root = Path(root_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
     store = open_store(root / "project.db")
     arts = ArtifactStore(store, root / "objects")
     budgets = BudgetLedger(store)
     if store.conn.execute("SELECT 1 FROM budgets WHERE budget_ref='default'").fetchone() is None:
-        budgets.init_budget("default", {"job_submissions": 100_000, "cpu_seconds": 10_000_000})
-    vreg = VerifierRegistry()
-    engine = ComputeEngine(store, arts, budgets, root / "jobs", verifier_registry=vreg)
+        budgets.init_budget("default", DEFAULT_UNLIMITED_BUDGET)
+    else:
+        # Ensure upgraded workspaces also permit GPU resources without blocking real bio folding!
+        cur = budgets.state("default")
+        missing = {k: v for k, v in DEFAULT_UNLIMITED_BUDGET.items() if k not in (cur.get("limits") or {})}
+        if missing:
+            merged_lim = {**(cur.get("limits") or {}), **missing}
+            merged_sp = {**(cur.get("spent") or {}), **{k: 0 for k in missing}}
+            with store.tx():
+                store.conn.execute(
+                    "UPDATE budgets SET limits_json=?, spent_json=? WHERE budget_ref='default'",
+                    (json.dumps(merged_lim, sort_keys=True), json.dumps(merged_sp, sort_keys=True)),
+                )
+    vreg = V3VerifierRegistry()
+    slot_db = Path(gpu_slots_db) if gpu_slots_db else Path(os.environ.get("GX_GPU_LOCK_DB") or "/tmp/gx_v3_gpu_slots.db")
+    gpu_alloc = GpuAllocator(slot_db)
+    engine = ComputeEngine(store, arts, budgets, root / "jobs", verifier_registry=vreg, gpu_allocator=gpu_alloc)
     if run_id is None:
-        row = store.conn.execute("SELECT run_id FROM runs ORDER BY rowid DESC LIMIT 1").fetchone()
-        rid = str(row["run_id"]) if row else store.create_run(project)["run_id"]
+        row = store.conn.execute("SELECT run_id, status FROM runs ORDER BY rowid DESC LIMIT 1").fetchone()
+        if row is None or (create_new_if_completed and row["status"] != "ACTIVE"):
+            rid = store.create_run(project)["run_id"]
+        else:
+            rid = str(row["run_id"])
     else:
         rid = run_id
     sess = ResearchSession(store, arts, budgets, engine, run_id=rid, work_dir=root / "work", budget_ref="default")
@@ -41,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_run = sub.add_parser("run", help="Start or resume an autonomous research run")
     p_run.add_argument("--workspace", required=True, help="Workspace directory (holds project.db, work/, objects/, jobs/)")
-    p_run.add_argument("--prompt", help="Direct prompt string")
+    p_run.add_argument("--prompt", help="Direct prompt string (optional when resuming an active run)")
     p_run.add_argument("--prompt-file", help="Path to prompt file")
     p_run.add_argument("--model", required=True, help="LLM model name")
     p_run.add_argument("--base-url", help="OpenAI-compatible base URL (routed via Clash proxy)")
@@ -58,7 +94,11 @@ def main(argv: list[str] | None = None) -> int:
     p_steer.add_argument("--run-id")
 
     args = parser.parse_args(argv)
-    sess, rid = open_v3_workspace(Path(args.workspace), run_id=args.run_id)
+    sess, rid = open_v3_workspace(
+        Path(args.workspace),
+        run_id=args.run_id,
+        create_new_if_completed=(args.cmd == "run" and args.run_id is None),
+    )
     try:
         if args.cmd == "status":
             sess.engine.reconcile(run_id=rid)
@@ -72,8 +112,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.cmd == "run":
             prompt = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else (args.prompt or "")
-            if not prompt.strip():
-                raise SystemExit("run requires --prompt or --prompt-file")
+            has_history = any(ev["kind"] == "agent.message" for ev in scan_all_events(sess.store, rid))
+            if not prompt.strip() and not has_history:
+                raise SystemExit("run requires --prompt or --prompt-file for a new run")
             llm = OpenAICompatibleLLM(model=args.model, base_url=args.base_url)
             loop = ResearchAgentLoop(sess, llm)
             out = loop.run(prompt, max_turns=args.max_turns)

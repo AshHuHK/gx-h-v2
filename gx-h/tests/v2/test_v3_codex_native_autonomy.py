@@ -316,19 +316,29 @@ class TestGXv3CodexNativeAutonomy(unittest.TestCase):
                             "arguments": {"command": f"cat {root / 'work' / 'secret_lead_note.txt'} 2>&1 || true; echo '---'; cat $GX_BLIND_BUNDLE/item_001.dat > $GX_BLIND_OUT/review.json; cat $GX_BLIND_OUT/review.json"},
                         }],
                     }
-                res_txt = json.loads(messages[-1]["content"])["stdout"]
-                blind_checks["cannot_read_secret"] = "TOP_SECRET_LEAD_BIAS" not in res_txt
-                blind_checks["read_bundle"] = '"a": 10' in res_txt
-                return {
-                    "content": "Submitting blind review.",
-                    "tool_calls": [{"id": "b2", "name": "gx_send", "arguments": {"to": "lead", "text": "Blind check verified a=10, b=2."}}],
-                }
+                if step_counter["blind"] == 2:
+                    res_txt = json.loads(messages[-1]["content"])["stdout"]
+                    blind_checks["cannot_read_secret"] = "TOP_SECRET_LEAD_BIAS" not in res_txt
+                    blind_checks["read_bundle"] = '"a": 10' in res_txt
+                    return {
+                        "content": "Submitting blind review.",
+                        "tool_calls": [{"id": "b2", "name": "gx_send", "arguments": {"to": "lead", "text": "Blind check verified a=10, b=2."}}],
+                    }
+                return {"content": "Blind review finished.", "tool_calls": []}
 
             loop1 = ResearchAgentLoop(sess, mock_brain, issue="auto-e2e")
             out1 = loop1.run("Test hypothesis H_diff autonomously.")
             self.assertEqual(out1["run_status"], "ACTIVE")
             self.assertTrue(blind_checks["cannot_read_secret"], "Blind seat MUST NOT read lead workspace secret!")
             self.assertTrue(blind_checks["read_bundle"], "Blind seat MUST read de-identified bundle!")
+            # Verify lead ACTUALLY received the blind child's submission text & attachment ref (Seat 1 P0-2!)
+            lead_msgs = [
+                ev["payload"]["message"] for ev in scan_all_events(store, run["run_id"])
+                if ev["kind"] == "agent.message" and ev["payload"].get("seat_id") == "lead"
+            ]
+            lead_joined = "\n".join(str(m.get("content", "")) for m in lead_msgs)
+            self.assertIn("Blind check verified a=10, b=2.", lead_joined)
+            self.assertIn("review.json", lead_joined)
 
             # Simulate crash + PI steering + full restart on SAME SQLite DB!
             loop1.send_pi_message("PI_STEER_CHECK: please publish final summary now.")
@@ -421,6 +431,402 @@ with tempfile.TemporaryDirectory() as td:
             p_steer = subprocess.run([sys.executable, "-B", "-m", "gx_core.v3.cli", "steer", "--workspace", td, "--text", "Focus on interface contacts"], capture_output=True, text=True, env=env_cli, timeout=15)
             self.assertEqual(p_steer.returncode, 0, p_steer.stderr)
             self.assertTrue(json.loads(p_steer.stdout)["delivered"])
+
+    def test_06_gpu_site_env_default_from_optional_outputs_seeds_local_paths_and_bio_discovery(self) -> None:
+        """Closes Seat 1/2 P0-1, output contracts, ColabFold default_from, seed binding, local paths & bio lib discovery."""
+        from gx_core.v3.catalog import parse_seeds
+        from gx_core.v3.cli import open_v3_workspace
+
+        with tempfile.TemporaryDirectory(prefix="gx_v3_t6_") as td:
+            sess, rid = open_v3_workspace(Path(td), gpu_slots_db=Path(td) / "gpu_slots.db")
+            try:
+                sess.catalog._ensure_installed()
+                # 1. Default workspace budget permits gpu_jobs & has real GpuAllocator; ALL 62 GPU methods reserve cleanly!
+                self.assertIsNotNone(sess.engine.gpu_allocator)
+                bud_doc = sess.budgets.state("default")
+                self.assertIn("gpu_jobs", bud_doc["limits"])
+                dummy = sess.artifacts.seal(rid, b"{}", media_type="application/json")
+                gpu_specs = [s for s in sess.catalog._methods.values() if s.resources.get("gpu") is not None]
+                self.assertGreaterEqual(len(gpu_specs), 60)
+                for sp in gpu_specs:
+                    edges = [{"role": r, "ref": dummy.ref} for r in sp.input_roles if r not in sp.optional_roles]
+                    params = dict(sp.parameter_defaults)
+                    for tok in sp.argv_template:
+                        for pm in re.findall(r"\{param\.([A-Za-z0-9_-]+)\}", tok):
+                            params.setdefault(pm, "x")
+                    bc = sp.to_bound_call(run_id=rid, op_id=f"gpu_{sp.method_id}", edges=edges, params=params, ops=None, artifacts=sess.artifacts, store=sess.store, budget_ref="default")
+                    # REAL Stage 0 ComputeEngine.submit() succeeds for ALL 62 GPU methods (zero BudgetExceeded: gpu_jobs!)
+                    sub_j = sess.engine.submit(bc)
+                    self.assertEqual(sub_j["status"], "CREATED")
+                    sess.engine.cancel(sub_j["job_id"], reason="submit_smoke_check")
+                # Verify 0/224 broken Python interpreters under auto-detected science-root!
+                broken_py = [
+                    sp.method_id for sp in sess.catalog._methods.values()
+                    if sp.env_python and not os.access(sp.env_python, os.X_OK)
+                ]
+                self.assertEqual(broken_py, [], f"Broken interpreters: {broken_py[:10]}")
+
+                # 1b. REAL bio tool `macrocycle-stage1-filter@10` on closed 6BEN (VERIFIED!) & open-ring 6BEN (SUCCEEDED, 3 outputs!)
+                cif_6ben = HARNESS_ROOT / "tests" / "fixtures" / "phase1_portable" / "6ben" / "6BEN.cif"
+                tgt_6ben = HARNESS_ROOT / "tests" / "fixtures" / "phase1_portable" / "6ben" / "target-6ben.json"
+                cif_open = HARNESS_ROOT.parent / "acceptance" / "science_capabilities" / "structure_controls" / "materials" / "6BEN-minus-closure.cif"
+                if cif_6ben.is_file() and tgt_6ben.is_file():
+                    r_mc_ok = sess.dispatch("gx_run", {
+                        "method": "macrocycle-stage1-filter",
+                        "inputs": [
+                            {"role": "structure", "path": str(cif_6ben)},
+                            {"role": "target_spec", "path": str(tgt_6ben)},
+                        ],
+                    })
+                    self.assertEqual(r_mc_ok["status"], "SUCCEEDED", r_mc_ok)
+                    self.assertEqual(r_mc_ok["scientific_verdict"], "VERIFIED", r_mc_ok)
+                    self.assertIn("passing-candidate.cif", r_mc_ok["outputs"])
+                if cif_open.is_file() and tgt_6ben.is_file():
+                    r_mc_open = sess.dispatch("gx_run", {
+                        "method": "macrocycle-stage1-filter@10",
+                        "inputs": [
+                            {"role": "structure", "path": str(cif_open)},
+                            {"role": "target_spec", "path": str(tgt_6ben)},
+                        ],
+                    })
+                    self.assertEqual(r_mc_open["status"], "SUCCEEDED", r_mc_open)
+                    self.assertGreaterEqual(len(r_mc_open["outputs"]), 3)
+                    self.assertNotIn("passing-candidate.cif", r_mc_open["outputs"])
+
+                # 2. Optional outputs & directory outputs excluded from required expected_outputs; @10 beats @9!
+                mc10 = sess.catalog.resolve_method("macrocycle-stage1-filter")
+                self.assertIsNotNone(mc10)
+                self.assertEqual(mc10.capability_version, "macrocycle-stage1-filter@10")
+                self.assertNotIn("passing-candidate.cif", mc10.expected_outputs)
+                self.assertIn("candidate-cohort.json", mc10.expected_outputs)
+                af3 = sess.catalog.resolve_method("af3-fold@3")
+                self.assertIsNotNone(af3)
+                self.assertNotIn("structures", af3.expected_outputs)
+
+                # 3. ColabFold@4 single-input call auto-inherits msa_a3m from input via default_from!
+                cf4 = sess.catalog.resolve_method("colabfold-af2-fold@4")
+                self.assertIsNotNone(cf4)
+                cf_bc = cf4.to_bound_call(
+                    run_id=rid, op_id="cf4_single", edges=[{"role": "input", "ref": dummy.ref}],
+                    params={}, ops=None, artifacts=sess.artifacts, store=sess.store, budget_ref="default",
+                )
+                self.assertIn("msa_a3m", [e.role for e in cf_bc.inputs])
+
+                # 4. Heldout seeds ACTUALLY bind to execution --seed parameter, and Protenix '101,202' parses!
+                self.assertEqual(parse_seeds("101,202"), [101, 202])
+                af3_bc = af3.to_bound_call(
+                    run_id=rid, op_id="af3_ho", edges=[{"role": "request", "ref": dummy.ref}],
+                    params={}, ops=None, artifacts=sess.artifacts, store=sess.store, budget_ref="default",
+                    effective_seeds=[77],
+                )
+                af3_rendered = sess.engine._render_argv(
+                    {"argv_template": af3_bc.argv_template, "params": af3_bc.params, "env_python": af3_bc.env_python, "entry_script": af3_bc.entry_script},
+                    [{"role": "request", "seq": 0, "staged_path": "/s/req.json"}], Path(td) / "o",
+                )
+                self.assertEqual(af3_rendered[af3_rendered.index("--seed") + 1], "77")
+
+                # 5. Direct local file path in gx_run + plain argparse script without --out + helper import + bio lib import!
+                (sess.work_dir / "helper_mod.py").write_text("FACTOR = 3\n", encoding="utf-8")
+                (sess.work_dir / "vals.json").write_text("[2, 4]", encoding="utf-8")
+                (sess.work_dir / "plain_arg.py").write_text(
+                    "import argparse, json, helper_mod, assay_pack\n"
+                    "from pathlib import Path\n"
+                    "ap = argparse.ArgumentParser()\n"
+                    "ap.add_argument('--data', required=True)\n"
+                    "ap.add_argument('--scale_k', type=int, default=1)\n"
+                    "a = ap.parse_args()\n"
+                    "vals = json.loads(Path(a.data).read_text())\n"
+                    "print(json.dumps({'ans': sum(vals) * helper_mod.FACTOR * a.scale_k, 'has_assay': hasattr(assay_pack, 'bridge_calibrate')}))\n",
+                    encoding="utf-8",
+                )
+                r_loc = sess.dispatch("gx_run", {"method": "plain_arg.py", "inputs": [{"role": "data", "path": "vals.json"}], "params": {"scale_k": 2}})
+                self.assertEqual(r_loc["status"], "SUCCEEDED", r_loc)
+                self.assertEqual(json.loads(r_loc["stdout_tail"]), {"ans": 36, "has_assay": True})
+
+                # 6. Direct bio library import inside gx_exec + gx_find discovery!
+                ex_bio = sess.dispatch("gx_exec", {"command": f"{sys.executable} -B -c \"import assay_pack, evaluation, views, gx_bio_entity; print('BIO_OK')\""})
+                self.assertEqual(ex_bio["returncode"], 0, ex_bio["stderr"])
+                self.assertIn("BIO_OK", ex_bio["stdout"])
+                found_elisa = sess.dispatch("gx_find", {"query": "elisa"})
+                self.assertTrue(any("assay_pack" in it["id"] for it in found_elisa["items"]))
+                found_br = sess.dispatch("gx_find", {"kind": "bridge"})
+                self.assertGreaterEqual(len(found_br["items"]), 2)
+            finally:
+                sess.close()
+                sess.store.close()
+
+    def test_07_async_wakeup_mid_turn_steer_thinking_protocol_crash_tool_repair_and_child_final(self) -> None:
+        """Closes Seat 1/2 P0-2, P0-3, P0-4, and child final=True not closing parent Run."""
+        import http.server
+        import threading
+        from gx_core.v3.agent_loop import OpenAICompatibleLLM
+
+        with tempfile.TemporaryDirectory(prefix="gx_v3_t7_") as td:
+            root = Path(td)
+            store = open_store(root / "proj.db")
+            arts = ArtifactStore(store, root / "objects")
+            bud = BudgetLedger(store)
+            bud.init_budget("b1", {"job_submissions": 100, "cpu_seconds": 3600})
+            eng = ComputeEngine(store, arts, bud, root / "jobs")
+            run = store.create_run("proj-v3-t7")
+            sess = ResearchSession(store, arts, bud, eng, run_id=run["run_id"], work_dir=root / "work", budget_ref="b1", load_installed_catalog=False)
+            try:
+                # 1. Async wait=False job auto-wakes AgentLoop with ZERO polling LLM calls & mid-turn PI steer arrives!
+                (root / "work" / "slow_job.py").write_text(
+                    "import json, sys, time\nfrom pathlib import Path\ntime.sleep(0.35)\n"
+                    "out = Path(sys.argv[sys.argv.index('--out')+1])\n(out / 'done.json').write_text(json.dumps({'ok': 1}))\n",
+                    encoding="utf-8",
+                )
+                seen_events = {"lead_calls": 0, "got_job_wakeup": False, "got_mid_steer": False}
+                loop_ref: dict[str, ResearchAgentLoop] = {}
+
+                def brain(messages, tools, *, seat_id="lead"):
+                    if seat_id != "lead":
+                        # Child calls gx_publish(final=True) -> MUST NOT close parent Run!
+                        return {
+                            "content": "Child sealing its own milestone.",
+                            "tool_calls": [
+                                {"id": "ch1", "name": "gx_send", "arguments": {"to": "lead", "text": "Child finding ready"}},
+                                {"id": "ch2", "name": "gx_publish", "arguments": {"report": "Child sub-report.", "verdict": "INCONCLUSIVE", "final": True}},
+                            ],
+                        }
+                    seen_events["lead_calls"] += 1
+                    n = seen_events["lead_calls"]
+                    joined = "\n".join(str(m.get("content", "")) for m in messages)
+                    if n == 1:
+                        # Inject PI steering MID-LLM-CALL!
+                        loop_ref["loop"].send_pi_message("MID_TURN_PI_STEER")
+                        return {
+                            "content": "Launching async job and child seat.",
+                            "reasoning_content": "thinking_step_1",
+                            "tool_calls": [
+                                {"id": "j1", "name": "gx_run", "arguments": {"method": "./slow_job.py", "wait": False}},
+                                {"id": "d1", "name": "gx_delegate", "arguments": {"question": "Quick check", "kind": "subagent"}},
+                            ],
+                        }
+                    if n == 2:
+                        # Lead pauses with no tool calls while slow_job.py is still running -> MUST sleep & auto-wake!
+                        return {"content": "Waiting for async job.", "tool_calls": []}
+                    if "[Job finished]:" in joined:
+                        seen_events["got_job_wakeup"] = True
+                    if "MID_TURN_PI_STEER" in joined and "Child finding ready" in joined:
+                        seen_events["got_mid_steer"] = True
+                    return {"content": "All async results & steering received!", "tool_calls": []}
+
+                loop = ResearchAgentLoop(sess, brain, issue="async-t7")
+                loop_ref["loop"] = loop
+                out = loop.run("Run async job and delegate child.", poll_interval_seconds=0.05, idle_wait_seconds=10.0)
+                self.assertEqual(out["run_status"], "ACTIVE", "Child gx_publish(final=True) must NOT close parent Run!")
+                self.assertTrue(seen_events["got_job_wakeup"], "Async wait=False job must auto-wake AgentLoop!")
+                self.assertTrue(seen_events["got_mid_steer"], "Mid-turn PI steering & child message must be delivered!")
+                self.assertEqual(seen_events["lead_calls"], 3, "Must make ZERO extra LLM calls while sleeping for job!")
+                self.assertEqual(store.pending_outbox(run["run_id"]), [], "All delivered outbox items must be acked!")
+
+                # Verify reasoning_content was preserved in persisted history!
+                asst_evs = [
+                    ev["payload"]["message"] for ev in scan_all_events(store, run["run_id"])
+                    if ev["kind"] == "agent.message" and ev["payload"]["message"].get("role") == "assistant"
+                ]
+                self.assertTrue(any(m.get("reasoning_content") == "thinking_step_1" for m in asst_evs))
+
+                # 2. Crash-resume repair for dangling tool_calls (simulates crash right after assistant tool_calls write!)
+                with store.tx():
+                    store.append(run["run_id"], "agent.message", "lead", {
+                        "seat_id": "lead",
+                        "message": {"role": "assistant", "content": "", "tool_calls": [{"id": "orphan_tc_1", "type": "function", "function": {"name": "gx_run", "arguments": "{}"}}]},
+                    })
+                rebuilt, _ = loop._reconstruct_messages("lead", "Run async job and delegate child.", blind=False)
+                self.assertEqual(rebuilt[-1]["role"], "tool")
+                self.assertEqual(rebuilt[-1]["tool_call_id"], "orphan_tc_1")
+
+                # 3. OpenAICompatibleLLM preserves reasoning_content & handles truncated JSON without crashing!
+                class _Handler(http.server.BaseHTTPRequestHandler):
+                    def do_POST(self):
+                        _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                        resp = {
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant", "content": None, "reasoning_content": "chain_of_thought_x",
+                                    "tool_calls": [{"id": "bad1", "type": "function", "function": {"name": "gx_find", "arguments": "{\"query\": \"broken"}}],
+                                }
+                            }]
+                        }
+                        body = json.dumps(resp).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    def log_message(self, *args):
+                        pass
+
+                srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    client = OpenAICompatibleLLM(model="deepseek-reasoner", base_url=f"http://127.0.0.1:{srv.server_port}/v1")
+                    r_llm = client([{"role": "user", "content": "hi"}], sess.tool_schemas(), seat_id="lead")
+                    self.assertEqual(r_llm["reasoning_content"], "chain_of_thought_x")
+                    self.assertIn("parse_error", r_llm["tool_calls"][0])
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+            finally:
+                sess.close()
+                store.close()
+
+    def test_08_scientific_truth_auto_provenance_mismatched_job_units_filters_and_bio_bugs(self) -> None:
+        """Closes Seat 1/2 P0-5, P0-6, 3-run transitive R15, refuting-only verdict, and 3 bio-truth bugs."""
+        from gx_core.v3.catalog import V3VerifierRegistry
+        from gx_core.v3.evidence import convert_unit, run_post_filter
+
+        # 1. Units & post_filter fixes
+        self.assertEqual(convert_unit(0.005, "µM", "nM"), (5.0, True))
+        self.assertEqual(convert_unit(1.0, "μM", "nM"), (1000.0, True))
+        self.assertEqual(convert_unit(5.0, "nM", "nm"), (None, False))  # concentration != length!
+        pf_abs = run_post_filter([{"id": "a", "v": 0.1}, {"id": "b", "v": 0.9}], criteria_version="v1", metric="v", threshold=0.8, direction="abs_ge")
+        self.assertEqual(pf_abs["passed_ids"], ["b"])
+        pf_excl = run_post_filter(
+            [{"id": "ok", "v": 0.9, "status": "VALID"}, {"id": "bad", "v": 0.95, "status": "FAILED"}, {"id": "ret", "v": 0.99, "retracted": True}],
+            criteria_version="v2", metric="v", threshold=0.5, direction="ge",
+        )
+        self.assertEqual(pf_excl["passed_ids"], ["ok"])
+        self.assertEqual(pf_excl["excluded_ids"], ["bad", "ret"])
+
+        with tempfile.TemporaryDirectory(prefix="gx_v3_t8_") as td:
+            root = Path(td)
+            store = open_store(root / "proj.db")
+            arts = ArtifactStore(store, root / "objects")
+            bud = BudgetLedger(store)
+            bud.init_budget("b1", {"job_submissions": 200, "cpu_seconds": 3600})
+            eng = ComputeEngine(store, arts, bud, root / "jobs", verifier_registry=V3VerifierRegistry())
+            rA, rB, rC = store.create_run("rA"), store.create_run("rB"), store.create_run("rC")
+            sA = ResearchSession(store, arts, bud, eng, run_id=rA["run_id"], work_dir=root / "wA", budget_ref="b1", load_installed_catalog=True)
+            sB = ResearchSession(store, arts, bud, eng, run_id=rB["run_id"], work_dir=root / "wB", budget_ref="b1", load_installed_catalog=False)
+            sC = ResearchSession(store, arts, bud, eng, run_id=rC["run_id"], work_dir=root / "wC", budget_ref="b1", load_installed_catalog=False)
+            try:
+                # 2. Multi-hop auto-provenance & mismatched job_id guard using REAL meter pipeline!
+                window = {"start": "2026-11-01T00:00:00Z", "end": "2026-11-01T01:00:00Z"}
+                raw_ref = arts.seal(rA["run_id"], json.dumps({
+                    "site_id": "site-t8", "unit": "kWh", "window": window, "cadence_minutes": 30,
+                    "expected_channels": ["ch_a", "ch_b"], "reported_loss_kwh": 0.0,
+                    "intervals": [
+                        {"ts": "2026-11-01T00:00:00Z", "main_kwh": 50.0, "submeters": {"ch_a": 30.0, "ch_b": 18.0}},
+                        {"ts": "2026-11-01T00:30:00Z", "main_kwh": 50.0, "submeters": {"ch_a": 30.0, "ch_b": 18.0}},
+                    ],
+                }).encode("utf-8"), media_type="application/json").ref
+                sA.record_source("raw_meter", raw_ref)
+                spec1 = arts.seal(rA["run_id"], json.dumps({"site_id": "site-t8", "unit": "kWh", "window": window, "tolerance_kwh": 1.0, "expected_channels": ["ch_a", "ch_b"]}).encode("utf-8"), media_type="application/json").ref
+                spec5 = arts.seal(rA["run_id"], json.dumps({"site_id": "site-t8", "unit": "kWh", "window": window, "tolerance_kwh": 5.0, "expected_channels": ["ch_a", "ch_b"]}).encode("utf-8"), media_type="application/json").ref
+
+                j_in = sA.dispatch("gx_run", {"method": "meter-telemetry-ingest@3", "inputs": [{"role": "raw_telemetry", "ref": raw_ref}]})
+                ts_ref = j_in["outputs"]["telemetry_series.json"]
+                j_bad = sA.dispatch("gx_run", {"method": "meter-energy-balance@3", "inputs": [{"role": "telemetry_series", "ref": ts_ref}, {"role": "meter_spec", "ref": spec1}]})
+                j_ok = sA.dispatch("gx_run", {"method": "meter-energy-balance@3", "inputs": [{"role": "telemetry_series", "ref": ts_ref}, {"role": "meter_spec", "ref": spec5}]})
+
+                # Mismatched job_id: pairing CONTRADICTED balance.json with VERIFIED job_id MUST STILL BE CONTRADICTED!
+                sA.record_observation({
+                    "observation_id": "obs_mismatch", "issue": "mis", "supports": ["H_mis"],
+                    "job_id": j_ok["job_id"], "output_ref": j_bad["outputs"]["balance.json"], "output_name": "balance.json",
+                })
+                pub_mis = sA.dispatch("gx_publish", {"report": "Trying to borrow j_ok verdict", "verdict": "SUPPORTED", "claims": ["H_mis"]}, issue="mis")
+                self.assertFalse(pub_mis["sealed"])
+                self.assertIn("obs_mismatch", pub_mis["contradicted_observations"])
+
+                # Multi-hop auto-retraction with ZERO manual source_edges (only output_ref)!
+                sA.record_observation({
+                    "observation_id": "obs_auto_prov", "issue": "auto_r15", "supports": ["H_auto"],
+                    "output_ref": j_ok["outputs"]["balance.json"],
+                })
+                self.assertTrue(sA.dispatch("gx_publish", {"report": "H_auto holds", "verdict": "SUPPORTED", "claims": ["H_auto"]}, issue="auto_r15")["sealed"])
+                sA.retract_source("raw_meter", ref=raw_ref, reason="sensor_fault")
+                self.assertFalse(sA.dispatch("gx_publish", {"report": "H_auto holds", "verdict": "SUPPORTED", "claims": ["H_auto"]}, issue="auto_r15")["sealed"])
+
+                # 3. 3-hop cross-run retraction (rA -> rB -> rC) invalidates rA's cached publish!
+                c_ref = arts.seal(rC["run_id"], b'{"c":1}').ref
+                b_ref = arts.seal(rB["run_id"], b'{"b":1}').ref
+                sC.record_source("src_C", c_ref)
+                with store.tx():
+                    store.append(rB["run_id"], "source.derived", "lead", {"origin_run": rB["run_id"], "ref": b_ref, "parent_edges": [{"origin_run": rC["run_id"], "source_id": "src_C", "ref": c_ref}]})
+                sA.record_observation({"observation_id": "obs_3hop", "issue": "hop3", "supports": ["H3"], "source_edges": [{"origin_run": rB["run_id"], "ref": b_ref}]})
+                self.assertTrue(sA.dispatch("gx_publish", {"report": "H3 supported", "verdict": "SUPPORTED", "claims": ["H3"]}, issue="hop3")["sealed"])
+                sC.retract_source("src_C", ref=c_ref, reason="recalled_in_C")
+                self.assertFalse(sA.dispatch("gx_publish", {"report": "H3 supported", "verdict": "SUPPORTED", "claims": ["H3"]}, issue="hop3")["sealed"])
+
+                # 4. Refuting-only observation NEVER defaults to SUPPORTED and REFUTED never endorses H!
+                sA.record_observation({"observation_id": "obs_only_ref", "issue": "ref_only", "refutes": ["H_bad"]})
+                p_ref_def = sA.dispatch("gx_publish", {"report": "H_bad failed the experiment."}, issue="ref_only")
+                self.assertTrue(p_ref_def["sealed"])
+                self.assertEqual(p_ref_def["claim_verdict"], "REFUTED")
+                self.assertEqual(p_ref_def["endorsed_hypotheses"], [])
+            finally:
+                sA.close(); sB.close(); sC.close(); store.close()
+
+        # 5. Bio-truth library fixes in isolated subprocess (host stays 0 bio imports!)
+        bio_code = r"""
+import json, sys, tempfile
+from pathlib import Path
+sys.path[:0] = [sys.argv[1], sys.argv[2], sys.argv[3]]
+import assay_pack, evaluation
+
+# (a) Cross-representation score mixing prevented (scoreless ATP CIF must NOT steal 0.92 from unassessed LIG PDB!)
+dedup = evaluation.deduplicate_prediction_bundle({
+    "records": [
+        {"observation_id": ["o1","af3","1","0"], "member_id": "m1", "model": "af3", "seed": 1, "sample": 0, "state": "unrelaxed",
+         "format": "mmcif", "structure_ref": "cif_atp", "structure_sha256": "a"*64, "ligand_comp_ids": ["ATP"],
+         "metrics": {}, "eligibility_by_purpose": {"general_downstream": "ELIGIBLE"}},
+        {"observation_id": ["o1","af3","1","0"], "member_id": "m1", "model": "af3", "seed": 1, "sample": 0, "state": "unrelaxed",
+         "format": "pdb", "structure_ref": "pdb_lig", "structure_sha256": "b"*64, "ligand_comp_ids": ["LIG"],
+         "metrics": {"iptm": {"value": 0.92}}, "eligibility_by_purpose": {"general_downstream": "UNASSESSED"}},
+    ]
+}, raw_ref="b_raw")
+assert dedup["records"][0]["canonical_structure_ref"] == "cif_atp"
+assert dedup["records"][0]["metrics"] == {}, f"Leaked PDB metrics onto CIF: {dedup['records'][0]['metrics']}"
+
+# (b) ELISA duplicate seeds counted as distinct models (equal-model-weighted mean) + sequential retraction preserves prior RETRACTED!
+with tempfile.TemporaryDirectory() as td:
+    p = Path(td)
+    pred_doc = {"schema": "gx.bio.evaluation_table/1", "raw_ref": "b1", "rows": [
+        {"row_id": "r1", "bundle_ref": "b1", "member_id": "m1", "model": "af3", "metrics": {"iptm": {"value": 0.9}}, "eligibility_by_purpose": {"general_downstream": "ELIGIBLE"}},
+        {"row_id": "r2", "bundle_ref": "b1", "member_id": "m1", "model": "af3", "metrics": {"iptm": {"value": 0.9}}, "eligibility_by_purpose": {"general_downstream": "ELIGIBLE"}},
+        {"row_id": "r3", "bundle_ref": "b1", "member_id": "m1", "model": "af2", "metrics": {"iptm": {"value": 0.1}}, "eligibility_by_purpose": {"general_downstream": "ELIGIBLE"}},
+        {"row_id": "r4", "bundle_ref": "b1", "member_id": "m2", "model": "af3", "metrics": {"iptm": {"value": 0.8}}, "eligibility_by_purpose": {"general_downstream": "ELIGIBLE"}},
+    ]}
+    w1 = {"plate_id": "P1", "batch_id": "B1", "construct_id": "C1", "sample_id": "S1", "condition": "pH7", "wells": ["A1"], "ec50_nm": 5.0}
+    w2 = {"plate_id": "P1", "batch_id": "B1", "construct_id": "C2", "sample_id": "S2", "condition": "pH7", "wells": ["A2"], "ec50_nm": 25.0}
+    mp = {"mappings": [
+        {"bundle_ref": "b1", "member_id": "m1", "construct_id": "C1", "sample_id": "S1", "condition": "pH7"},
+        {"bundle_ref": "b1", "member_id": "m2", "construct_id": "C2", "sample_id": "S2", "condition": "pH7"},
+    ]}
+    for fn, obj in (("pred.json", pred_doc), ("w1.json", w1), ("w2.json", w2), ("mp.json", mp)):
+        (p / fn).write_text(json.dumps(obj))
+    res = assay_pack.bridge_calibrate({"run_id": "r1", "inputs": [
+        {"role": "pred", "ref": "rp", "sha256": "a"*64, "path": str(p / "pred.json")},
+        {"role": "wet", "ref": "rw1", "sha256": "b"*64, "path": str(p / "w1.json")},
+        {"role": "wet", "ref": "rw2", "sha256": "c"*64, "path": str(p / "w2.json")},
+        {"role": "mapping", "ref": "rm", "sha256": "d"*64, "path": str(p / "mp.json")},
+    ], "params": {"metric": "iptm"}})
+    cal = res["outputs"]["calibrated_table.json"]["content_json"]
+    m1_row = [r for r in cal["rows"] if r["member_id"] == "m1"][0]
+    assert m1_row["pred_model_count"] == 2, m1_row
+    assert m1_row["pred_row_count"] == 3, m1_row
+    assert abs(m1_row["pred_score"] - 0.5) < 1e-6, m1_row
+    cal1 = assay_pack.recompute_after_retraction(cal, retracted_refs=["rw1"])
+    cal2 = assay_pack.recompute_after_retraction(cal1, retracted_refs=["rw2"])
+    assert all(r["status"] == "RETRACTED" for r in cal2["rows"]), cal2["rows"]
+print("BIO_TRUTH_OK")
+"""
+        proc = subprocess.run(
+            [
+                sys.executable, "-I", "-B", "-c", bio_code,
+                str(HARNESS_ROOT / "gx_libs" / "gx_bio_entity_pkg" / "src"),
+                str(HARNESS_ROOT / "gx_libs" / "_packs" / "gx_bio_structure"),
+                str(HARNESS_ROOT / "gx_libs" / "_packs" / "gx_bio_assay"),
+            ],
+            capture_output=True, text=True, env={"PATH": "/usr/local/bin:/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"}, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("BIO_TRUTH_OK", proc.stdout)
 
 
 if __name__ == "__main__":

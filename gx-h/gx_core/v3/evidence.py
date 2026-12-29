@@ -24,61 +24,100 @@ from ..v2.store import Store, canonical_sha256, strict_json_dumps, strict_json_l
 VALID_VERDICTS = frozenset({"SUPPORTED", "REFUTED", "INCONCLUSIVE", "NEGATIVE", "EXPLORATORY"})
 VALID_RELATIONS = frozenset({"propose", "predict", "support", "refute", "recycle", "note", "unclassified"})
 
-_UNIT_FACTORS: dict[str, tuple[str, float]] = {
-    "mwh": ("energy_kwh", 1e-6),  # milliwatt-hour (case-sensitive!)
-    "wh": ("energy_kwh", 1e-3),
-    "kwh": ("energy_kwh", 1.0),
-    "MWh": ("energy_kwh", 1e3),   # megawatt-hour (case-sensitive!)
-    "j": ("energy_kwh", 1.0 / 3_600_000.0),
-    "kj": ("energy_kwh", 1.0 / 3_600.0),
-    "pm": ("conc_nm", 1e-3),
-    "nm": ("conc_nm", 1.0),
-    "um": ("conc_nm", 1e3),
-    "mm": ("conc_nm", 1e6),
-    "m": ("conc_nm", 1e9),
-    "a": ("length_a", 1.0),
+# Case-sensitive biological/physical units (`nM` = nanomolar != `nm` = nanometer; `mWh` != `MWh`!)
+_UNIT_FACTORS_EXACT: dict[str, tuple[str, float]] = {
+    "mWh": ("energy_kwh", 1e-6),
+    "Wh": ("energy_kwh", 1e-3),
+    "kWh": ("energy_kwh", 1.0),
+    "MWh": ("energy_kwh", 1e3),
+    "J": ("energy_kwh", 1.0 / 3_600_000.0),
+    "kJ": ("energy_kwh", 1.0 / 3_600.0),
+    "fM": ("conc_nm", 1e-6),
+    "pM": ("conc_nm", 1e-3),
+    "nM": ("conc_nm", 1.0),
+    "uM": ("conc_nm", 1e3),
+    "µM": ("conc_nm", 1e3),  # U+00B5 micro sign
+    "μM": ("conc_nm", 1e3),  # U+03BC Greek small letter mu
+    "mM": ("conc_nm", 1e6),
+    "M": ("conc_nm", 1e9),
+    "A": ("length_a", 1.0),
+    "Å": ("length_a", 1.0),
     "angstrom": ("length_a", 1.0),
-    "nm_len": ("length_a", 10.0),
+    "nm": ("length_a", 10.0),
+    "um": ("length_a", 1e4),
+    "µm": ("length_a", 1e4),
+    "μm": ("length_a", 1e4),
+    "mm": ("length_a", 1e7),
     "s": ("time_s", 1.0),
     "ms": ("time_s", 1e-3),
     "min": ("time_s", 60.0),
     "h": ("time_s", 3600.0),
+    "kcal/mol": ("energy_kcal", 1.0),
+    "kJ/mol": ("energy_kcal", 1.0 / 4.184),
+}
+
+_UNIT_FACTORS_CI: dict[str, tuple[str, float]] = {
+    "kwh": ("energy_kwh", 1.0),
+    "wh": ("energy_kwh", 1e-3),
+    "kj": ("energy_kwh", 1.0 / 3_600.0),
+    "j": ("energy_kwh", 1.0 / 3_600_000.0),
+    "angstrom": ("length_a", 1.0),
+    "angstroms": ("length_a", 1.0),
+    "kcal/mol": ("energy_kcal", 1.0),
+    "kj/mol": ("energy_kcal", 1.0 / 4.184),
+    "sec": ("time_s", 1.0),
+    "seconds": ("time_s", 1.0),
+    "minutes": ("time_s", 60.0),
+    "hours": ("time_s", 3600.0),
 }
 
 
+def _lookup_unit(unit: str | None) -> tuple[str, float] | None:
+    if not unit:
+        return None
+    u = unit.strip()
+    if u in _UNIT_FACTORS_EXACT:
+        return _UNIT_FACTORS_EXACT[u]
+    # Do NOT case-fold ambiguous symbols (`nM` vs `nm`, `mM` vs `mm`, `MWh` vs `mWh`, `M` vs `m`)
+    if u in ("m", "nm", "nM", "mM", "mm", "M", "MWh", "mWh", "pM", "pm", "uM", "um", "fM", "fm"):
+        return None
+    return _UNIT_FACTORS_CI.get(u.lower())
+
+
 def convert_unit(value: float, from_unit: str | None, to_unit: str | None) -> tuple[float | None, bool]:
-    if not from_unit or not to_unit or from_unit == to_unit:
+    if not from_unit or not to_unit or from_unit.strip() == to_unit.strip():
         return float(value), True
-    f_info = _UNIT_FACTORS.get(from_unit) or _UNIT_FACTORS.get(from_unit.lower())
-    t_info = _UNIT_FACTORS.get(to_unit) or _UNIT_FACTORS.get(to_unit.lower())
-    # Case-sensitive override for mWh vs MWh
-    if from_unit == "mWh":
-        f_info = ("energy_kwh", 1e-6)
-    elif from_unit == "MWh":
-        f_info = ("energy_kwh", 1e3)
-    if to_unit == "mWh":
-        t_info = ("energy_kwh", 1e-6)
-    elif to_unit == "MWh":
-        t_info = ("energy_kwh", 1e3)
+    f_info = _lookup_unit(from_unit)
+    t_info = _lookup_unit(to_unit)
     if f_info is None or t_info is None or f_info[0] != t_info[0]:
         return None, False
     return float(value) * (f_info[1] / t_info[1]), True
 
 
 def _compare(val: float, direction: str, threshold: float) -> bool:
-    if direction == "le":
+    d = str(direction or "le").strip().lower()
+    if d == "le":
         return val <= threshold
-    if direction == "lt":
+    if d == "lt":
         return val < threshold
-    if direction == "ge":
+    if d == "ge":
         return val >= threshold
-    if direction == "gt":
+    if d == "gt":
         return val > threshold
-    if direction == "abs_le":
+    if d == "eq":
+        return val == threshold
+    if d == "abs_le":
         return abs(val) <= threshold
-    if direction == "abs_gt":
+    if d == "abs_lt":
+        return abs(val) < threshold
+    if d == "abs_ge":
+        return abs(val) >= threshold
+    if d == "abs_gt":
         return abs(val) > threshold
-    return val <= threshold
+    raise SchemaInvalid(f"unsupported comparison direction: {direction!r}")
+
+
+_EXCLUDED_ROW_STATUSES = frozenset({"FAILED", "RETRACTED", "UNASSESSED", "INELIGIBLE", "ERROR", "REJECTED"})
 
 
 def run_post_filter(
@@ -93,10 +132,14 @@ def run_post_filter(
     post_hoc: bool = False,
     prior_criteria_version: str | None = None,
 ) -> dict[str, Any]:
-    """Deterministic 0-GPU OpenDDE-style post_filter keeping full denominator visible."""
-    passed, failed, missing = [], [], []
+    """Deterministic 0-GPU OpenDDE-style post_filter keeping full denominator visible and excluding failed/retracted rows."""
+    passed, failed, missing, excluded = [], [], [], []
     for r in rows:
         rid = str(r.get(id_field, ""))
+        row_status = str(r.get("status") or "").strip().upper()
+        if r.get("retracted") is True or r.get("eligible") is False or row_status in _EXCLUDED_ROW_STATUSES:
+            excluded.append(rid)
+            continue
         v = r.get(metric)
         if v is None or isinstance(v, bool):
             missing.append(rid)
@@ -116,6 +159,7 @@ def run_post_filter(
         "passed_ids": passed,
         "failed_ids": failed,
         "missing_ids": missing,
+        "excluded_ids": excluded,
     }
 
 
@@ -326,6 +370,13 @@ def fold(events: Iterable[Mapping[str, Any]], *, watermark_event_id: int | None 
                 if obs.get("row_id") and not ed.get("row_id"):
                     ed["row_id"] = str(obs["row_id"])
                 eff_edges.append(ed)
+            # Automatically trace `output_ref` through derived provenance so brains never have to hand-copy `source_edges`!
+            if obs.get("output_ref"):
+                out_edge = {"origin_run": obs["run_id"], "ref": str(obs["output_ref"])}
+                if obs.get("row_id"):
+                    out_edge["row_id"] = str(obs["row_id"])
+                if out_edge not in eff_edges:
+                    eff_edges.append(out_edge)
             rstat, rreasons = resolve_retraction(
                 eff_edges, retracted_sources, retracted_refs, derived_parents,
                 derived_row_parents=derived_row_parents, lineage_missing=bool(obs.get("lineage_missing")),
@@ -397,6 +448,45 @@ def fold(events: Iterable[Mapping[str, Any]], *, watermark_event_id: int | None 
     return {**body, "board_sha256": canonical_sha256(body)}
 
 
+def _collect_job_provenance(
+    store: Store,
+    artifacts: ArtifactStore,
+    run_id: str,
+) -> tuple[dict[tuple[str, str], list[dict[str, Any]]], set[str]]:
+    """Auto-derive artifact parent edges directly from ComputeEngine jobs (admission inputs -> completion outputs)."""
+    derived: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    referenced_runs: set[str] = set()
+    rows = store.conn.execute(
+        "SELECT job_id, run_id, admission_ref, completion_ref FROM jobs WHERE run_id=? AND completion_ref IS NOT NULL",
+        (run_id,),
+    ).fetchall()
+    for row in rows:
+        try:
+            adm = artifacts.read_json(str(row["admission_ref"]), run_id=run_id)
+            comp = artifacts.read_json(str(row["completion_ref"]), run_id=run_id)
+        except Exception:
+            continue
+        parents: list[dict[str, Any]] = []
+        for inp in (adm.get("inputs") or ()) if isinstance(adm, Mapping) else ():
+            if not isinstance(inp, Mapping):
+                continue
+            iref = str(inp.get("ref") or inp.get("artifact_ref") or "")
+            if not iref:
+                continue
+            orun = str(inp.get("origin_run") or run_id)
+            referenced_runs.add(orun)
+            parents.append({"origin_run": orun, "ref": iref, "role": inp.get("role")})
+        if not parents:
+            continue
+        outputs = comp.get("outputs") if isinstance(comp, Mapping) else None
+        if isinstance(outputs, Mapping):
+            for ent in outputs.values():
+                if isinstance(ent, Mapping) and ent.get("artifact_ref"):
+                    oref = str(ent["artifact_ref"])
+                    derived.setdefault((run_id, oref), []).extend(parents)
+    return derived, referenced_runs
+
+
 def _inspect_job_output(
     store: Store,
     artifacts: ArtifactStore,
@@ -408,18 +498,22 @@ def _inspect_job_output(
 ) -> tuple[str, str]:
     """Return `(scientific_status, verification_tier)` for a job output.
 
-    - `VERIFIED` + `INDEPENDENTLY_VERIFIED`: verifier ran & output is ELIGIBLE in consumption_eligibility.
-    - `CONTRADICTED` + `INDEPENDENTLY_VERIFIED`: verifier explicitly contradicted output.
-    - `UNASSESSED` + `UNASSESSED`: verifier failed/unassessed OR piggyback output omitted from verifier's eligibility!
-    - `EXPLORATORY` + `EXPLORATORY_REPRODUCIBLE`: reproducible brain script/tool with no verifier (`NOT_REQUIRED`).
+    Authoritatively verifies that `out_ref` belongs to the actual producing job's `completion_ref`
+    so a mismatched `job_id` can NEVER borrow another job's `VERIFIED` verdict!
     """
-    if not job_id and out_ref:
+    actual_job_id: str | None = None
+    if out_ref:
         try:
             art = artifacts.describe(out_ref, run_id=run_id)
             if art.origin_ref and store.conn.execute("SELECT 1 FROM jobs WHERE job_id=?", (art.origin_ref,)).fetchone():
-                job_id = art.origin_ref
+                actual_job_id = str(art.origin_ref)
         except Exception:
             pass
+    if actual_job_id and job_id and actual_job_id != job_id:
+        # Caller supplied a mismatched job_id; bind strictly to the real producing job of out_ref!
+        job_id = actual_job_id
+    elif not job_id and actual_job_id:
+        job_id = actual_job_id
     if not job_id:
         return "EXPLORATORY", "EXPLORATORY_REPRODUCIBLE"
     row = store.conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
@@ -428,11 +522,19 @@ def _inspect_job_output(
     comp = artifacts.read_json(str(row["completion_ref"]), run_id=str(row["run_id"]))
     if comp.get("status") != "SUCCEEDED":
         return "UNASSESSED", "UNASSESSED"
-    if not out_name and out_ref and isinstance(comp.get("outputs"), Mapping):
-        for k, ent in comp["outputs"].items():
-            if isinstance(ent, Mapping) and ent.get("artifact_ref") == out_ref:
-                out_name = str(k)
-                break
+    outputs_map = comp.get("outputs") if isinstance(comp.get("outputs"), Mapping) else {}
+    if out_ref:
+        matched_names = [
+            str(k) for k, ent in outputs_map.items()
+            if isinstance(ent, Mapping) and ent.get("artifact_ref") == out_ref
+        ]
+        if not matched_names:
+            # out_ref is NOT one of this job's outputs (piggyback or cross-job mismatch!) -> UNASSESSED!
+            return "UNASSESSED", "UNASSESSED"
+        if out_name and out_name not in matched_names:
+            return "UNASSESSED", "UNASSESSED"
+        if not out_name:
+            out_name = matched_names[0]
     rec_ref = comp.get("verification_receipt_ref")
     if not rec_ref:
         sv = str(comp.get("scientific_verdict") or "NOT_REQUIRED")
@@ -447,7 +549,6 @@ def _inspect_job_output(
     if isinstance(elig, list) and elig and out_name:
         matched = [r for r in elig if isinstance(r, Mapping) and str(r.get("output_name") or "") == out_name]
         if not matched:
-            # Piggyback side-output (e.g. estimate.json=999) omitted from active verifier's eligibility!
             return "UNASSESSED", "UNASSESSED"
         sts = [str(r.get("eligibility_status") or r.get("status") or "").upper() for r in matched]
         if any(s in ("INELIGIBLE_CONTRADICTED", "CONTRADICTED", "FAIL") for s in sts):
@@ -490,21 +591,38 @@ def publish_milestone(
     if claim_verdict is not None and claim_verdict not in VALID_VERDICTS:
         raise SchemaInvalid(f"invalid claim_verdict: {claim_verdict!r}")
 
-    # Collect primary + auto-discovered same-DB + explicit related stores (and ALL heads for R15 freshness!)
+    # Collect primary + RECURSIVELY auto-discovered same-DB + explicit related stores (and ALL heads for R15 freshness!)
     primary_evs = scan_all_events(store, run_id)
     watermark_h = int(primary_evs[-1]["event_id"]) if primary_evs else 0
     all_evs = list(primary_evs)
     run_heads: dict[str, int] = {run_id: max((int(e["event_id"]) for e in primary_evs if e.get("kind") != "milestone.sealed"), default=0)}
     seen_runs = {run_id}
+    job_derived: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
-    # Auto-discover referenced same-DB runs
+    def _enqueue_runs_from_events(evs: Sequence[Mapping[str, Any]], q: list[str]) -> None:
+        for ev in evs:
+            p = ev.get("payload") if isinstance(ev.get("payload"), Mapping) else {}
+            if p.get("origin_run") and str(p["origin_run"]) not in seen_runs:
+                q.append(str(p["origin_run"]))
+            for key in ("source_edges", "parent_edges"):
+                for ed in p.get(key) or ():
+                    if isinstance(ed, Mapping) and ed.get("origin_run") and str(ed["origin_run"]) not in seen_runs:
+                        q.append(str(ed["origin_run"]))
+            for rl in p.get("row_lineage") or ():
+                if isinstance(rl, Mapping):
+                    for ed in rl.get("parent_edges") or ():
+                        if isinstance(ed, Mapping) and ed.get("origin_run") and str(ed["origin_run"]) not in seen_runs:
+                            q.append(str(ed["origin_run"]))
+
     queue: list[str] = []
-    for ev in primary_evs:
-        p = ev.get("payload") if isinstance(ev.get("payload"), Mapping) else {}
-        for key in ("source_edges", "parent_edges"):
-            for ed in p.get(key) or ():
-                if isinstance(ed, Mapping) and ed.get("origin_run") and str(ed["origin_run"]) not in seen_runs:
-                    queue.append(str(ed["origin_run"]))
+    _enqueue_runs_from_events(primary_evs, queue)
+    jder0, jruns0 = _collect_job_provenance(store, artifacts, run_id)
+    for k, v in jder0.items():
+        job_derived.setdefault(k, []).extend(v)
+    for jr in jruns0:
+        if jr not in seen_runs:
+            queue.append(jr)
+
     while queue:
         rr = queue.pop(0)
         if rr in seen_runs:
@@ -514,16 +632,36 @@ def publish_milestone(
             revs = scan_all_events(store, rr)
             all_evs.extend(revs)
             run_heads[rr] = int(revs[-1]["event_id"]) if revs else 0
+            _enqueue_runs_from_events(revs, queue)
+            jder_r, jruns_r = _collect_job_provenance(store, artifacts, rr)
+            for k, v in jder_r.items():
+                job_derived.setdefault(k, []).extend(v)
+            for jr in jruns_r:
+                if jr not in seen_runs:
+                    queue.append(jr)
 
     store_by_run: dict[str, Store] = {r: store for r in seen_runs}
     art_by_run: dict[str, ArtifactStore] = {r: artifacts for r in seen_runs}
     for rs, rr in related_stores:
         store_by_run[rr] = rs
-        if related_artifacts and rr in related_artifacts:
-            art_by_run[rr] = related_artifacts[rr]
+        rart = related_artifacts[rr] if (related_artifacts and rr in related_artifacts) else artifacts
+        art_by_run[rr] = rart
         revs = scan_all_events(rs, rr)
         all_evs.extend(revs)
         run_heads[f"ext:{Path(rs.path).resolve()}::{rr}"] = int(revs[-1]["event_id"]) if revs else 0
+        jder_ext, _ = _collect_job_provenance(rs, rart, rr)
+        for k, v in jder_ext.items():
+            job_derived.setdefault(k, []).extend(v)
+
+    # Inject auto-derived ComputeEngine job provenance into event stream BEFORE folding so multi-hop retractions work automatically!
+    if job_derived:
+        synth_eid = 0
+        for (dr, oref), parents in sorted(job_derived.items()):
+            synth_eid -= 1
+            all_evs.append({
+                "event_id": synth_eid, "run_id": dr, "kind": "source.derived", "actor": "engine",
+                "payload": {"origin_run": dr, "ref": oref, "parent_edges": parents},
+            })
 
     # Idempotency key includes ALL related runs' watermarks -> cross-run R15 retraction NEVER replays stale SEALED!
     req_body = {
@@ -613,15 +751,24 @@ def publish_milestone(
         sci_st, tier = _inspect_job_output(store, artifacts, run_id, job_id=None, out_ref=ref, out_name=None)
         cited_evidence.append({"ref": ref, "sha256": art.sha256, "retraction_status": rstat, "retracted_sources": rreasons, "scientific_status": sci_st, "verification_tier": tier})
 
-    # Smart honest default verdict: NEVER default an empty/zero-evidence report to SUPPORTED!
-    has_any_support = bool(valid_obs) or any(c["retraction_status"] == "VALID" and c["scientific_status"] in ("VERIFIED", "EXPLORATORY") for c in cited_evidence)
+    # Smart honest default verdict: separate positive supporting evidence from refuting-only observations!
+    has_positive_obs = bool(valid_supporting_by_hyp) or any(
+        (not o.get("refutes")) for o in valid_obs
+    )
+    has_any_support = has_positive_obs or any(
+        c["retraction_status"] == "VALID" and c["scientific_status"] in ("VERIFIED", "EXPLORATORY")
+        for c in cited_evidence
+    )
     eff_verdict = claim_verdict
     if eff_verdict is None:
         if claimed_hypothesis_ids:
             eff_verdict = "SUPPORTED"
         elif has_any_support:
-            all_ver = all(o["verification_tier"] == "INDEPENDENTLY_VERIFIED" for o in valid_obs) and bool(valid_obs)
+            pos_obs = [o for o in valid_obs if (o.get("supports") or not o.get("refutes"))]
+            all_ver = all(o["verification_tier"] == "INDEPENDENTLY_VERIFIED" for o in pos_obs) and bool(pos_obs)
             eff_verdict = "SUPPORTED" if all_ver else "EXPLORATORY"
+        elif refuting_by_hyp or contradicted_obs:
+            eff_verdict = "REFUTED"
         else:
             eff_verdict = "INCONCLUSIVE"
 
@@ -673,11 +820,15 @@ def publish_milestone(
         }
 
     # Auto-render transparent Evidence & Caveats appendix (zero regex policing of author's prose!)
-    endorsed = sorted(
-        {str(h) for h in claimed_hypothesis_ids if valid_supporting_by_hyp.get(str(h))}
-        if claimed_hypothesis_ids
-        else ({h for h, sup in valid_supporting_by_hyp.items() if sup} if eff_verdict in ("SUPPORTED", "EXPLORATORY") else set())
-    )
+    # NEVER endorse hypotheses when verdict is REFUTED / NEGATIVE / INCONCLUSIVE!
+    if eff_verdict in ("SUPPORTED", "EXPLORATORY"):
+        endorsed = sorted(
+            {str(h) for h in claimed_hypothesis_ids if valid_supporting_by_hyp.get(str(h))}
+            if claimed_hypothesis_ids
+            else {h for h, sup in valid_supporting_by_hyp.items() if sup}
+        )
+    else:
+        endorsed = []
     post_hoc_flts = [f for f in iss["filters"] if f.get("effective_post_hoc")]
     appendix_lines = [
         "\n\n---\n## Auto-Audited Evidence Summary (GX v3)",
@@ -725,7 +876,7 @@ def publish_milestone(
             },
             subject_id=rep_art.ref,
         )
-        if final:
+        if final and actor == "lead":
             store.conn.execute("UPDATE runs SET status='COMPLETED' WHERE run_id=? AND status='ACTIVE'", (run_id,))
         res = {
             "sealed": True,

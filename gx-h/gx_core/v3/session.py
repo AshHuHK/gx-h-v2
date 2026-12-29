@@ -10,11 +10,14 @@ Key upgrades over v2:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
+import threading
 from typing import Any, Callable, Mapping, Sequence
 import urllib.parse
 import urllib.request
@@ -26,16 +29,17 @@ from ..v2.budgets import BudgetLedger
 from ..v2.compute import ComputeEngine
 from ..v2.store import Store, canonical_sha256, strict_json_dumps, strict_json_loads
 from .blind import BlindSandbox
-from .catalog import MethodSpec, UnifiedCatalog
+from .catalog import MethodSpec, UnifiedCatalog, bio_library_paths, parse_seeds
 from .evidence import fold, publish_milestone, run_post_filter, scan_all_events, validate_post_refold_seeds
 
 CLASH_HTTP_PROXY = "http://127.0.0.1:7890"
+CLASH_SOCKS_PROXY = "socks5h://127.0.0.1:7891"
 MAX_TOOL_SCHEMA_BYTES = 6144
 
 _EDGE_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "properties": {"role": {"type": "string"}, "ref": {"type": "string"}, "output": {"type": "string"}},
-    "required": ["role", "ref"],
+    "properties": {"role": {"type": "string"}, "ref": {"type": "string"}, "path": {"type": "string"}, "output": {"type": "string"}},
+    "required": ["role"],
 }
 
 
@@ -76,13 +80,14 @@ RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "type": "function", "name": "gx_delegate",
-        "description": "委派子代理或开设模块（仅显式 blind=true 时启用物理盲审隔离）",
+        "description": "委派子代理或开设模块（仅显式 blind=true 时启用物理盲审隔离；background=true 可后台并行）",
         "inputSchema": _obj({
             "question": {"type": "string"},
             "kind": {"type": "string", "enum": ["module", "subagent"], "default": "subagent"},
             "module_id": {"type": "string"},
             "refs": {"type": "array", "items": {"type": "string"}},
             "blind": {"type": "boolean", "default": False},
+            "background": {"type": "boolean", "default": False},
         }, ["question"]),
     },
     {
@@ -174,6 +179,7 @@ class ResearchSession:
         self._unshare_bin = unshare_bin
         self._blind: BlindSandbox | None = None  # LAZY: initialized ONLY when blind=True is requested!
         self._child_runner = child_runner
+        self._bg_threads: dict[str, threading.Thread] = {}
         self._seats: dict[str, dict[str, Any]] = {
             "lead": {"seat_id": "lead", "kind": "root", "module_id": None, "blind": False, "parent": None}
         }
@@ -201,13 +207,33 @@ class ResearchSession:
                 if mid:
                     eff_blind = bool(self._modules.get(mid, {}).get("blind") or p.get("blind"))
                     self._modules[mid] = {"module_id": mid, "blind": eff_blind, "refs": list(p.get("refs") or ())}
-                    self._seats[mid] = {"seat_id": mid, "kind": "module", "module_id": mid, "blind": eff_blind, "parent": ev.get("actor"), "allowed_refs": list(p.get("refs") or ())}
+                    self._seats[mid] = {
+                        "seat_id": mid, "kind": "module", "module_id": mid, "blind": eff_blind,
+                        "parent": ev.get("actor"), "allowed_refs": list(p.get("refs") or ()),
+                        "bundle_dir": p.get("bundle_dir"), "question": str(p.get("question") or ""),
+                        "opened_event_id": eid,
+                    }
             elif k == "subagent.spawned":
                 sid = str(p.get("seat_id") or "")
                 if sid:
                     pmod = p.get("module_id")
                     eff_blind = bool(p.get("blind") or (pmod and self._modules.get(str(pmod), {}).get("blind")))
-                    self._seats[sid] = {"seat_id": sid, "kind": "subagent", "module_id": pmod, "blind": eff_blind, "parent": p.get("parent"), "allowed_refs": list(p.get("refs") or ())}
+                    self._seats[sid] = {
+                        "seat_id": sid, "kind": "subagent", "module_id": pmod, "blind": eff_blind,
+                        "parent": p.get("parent"), "allowed_refs": list(p.get("refs") or ()),
+                        "bundle_dir": p.get("bundle_dir"), "question": str(p.get("question") or ""),
+                        "opened_event_id": eid,
+                    }
+
+    def _ensure_blind_seat(self, seat: Mapping[str, Any]) -> dict[str, Any]:
+        return self._get_blind_sandbox().ensure_provisioned(
+            seat_id=str(seat["seat_id"]),
+            run_id=self.run_id,
+            artifacts=self.artifacts,
+            refs=list(seat.get("allowed_refs") or ()),
+            question=str(seat.get("question") or ""),
+            bundle_dir=seat.get("bundle_dir"),
+        )
 
     def _seat(self, seat_id: str) -> dict[str, Any]:
         self._sync_seats()
@@ -219,6 +245,11 @@ class ResearchSession:
     def close(self) -> None:
         if self._blind is not None:
             self._blind.cleanup()
+        if getattr(self.engine, "gpu_allocator", None) is not None:
+            try:
+                self.engine.gpu_allocator.close()
+            except Exception:
+                pass
 
     def set_child_runner(self, runner: Callable[[str, str, dict[str, Any]], dict[str, Any]] | None) -> None:
         self._child_runner = runner
@@ -253,6 +284,7 @@ class ResearchSession:
             return self.gx_delegate(
                 str(a["question"]), kind=str(a.get("kind") or "subagent"),
                 module_id=a.get("module_id"), refs=a.get("refs"), blind=bool(a.get("blind", False)),
+                background=bool(a.get("background", False)),
                 seat_id=seat_id, issue=issue,
             )
         if tool_name == "gx_send":
@@ -275,6 +307,7 @@ class ResearchSession:
     def gx_exec(self, command: str, *, cwd: str | None = None, timeout_seconds: float = 120.0, seat_id: str = "lead") -> dict[str, Any]:
         seat = self._seat(seat_id)
         if seat["blind"]:
+            self._ensure_blind_seat(seat)
             res = self._get_blind_sandbox().exec_command(seat_id, command, timeout_seconds=timeout_seconds)
             with self.store.tx():
                 self.store.append(self.run_id, "exec.completed", seat_id, {"blind": True, "returncode": res["returncode"]})
@@ -283,37 +316,77 @@ class ResearchSession:
         run_cwd = (self.work_dir / cwd).resolve() if cwd else self.work_dir
         out_dir = self.work_dir / "out"
         out_dir.mkdir(exist_ok=True)
-        before = {p.relative_to(out_dir).as_posix(): (p.stat().st_mtime_ns, p.stat().st_size) for p in out_dir.rglob("*") if p.is_file()}
 
+        def _snap_out() -> dict[str, tuple[int, int, str]]:
+            snap: dict[str, tuple[int, int, str]] = {}
+            for p in out_dir.rglob("*"):
+                if p.is_file() and not p.is_symlink():
+                    st = p.stat()
+                    h = hashlib.sha256(p.read_bytes()).hexdigest() if st.st_size <= 8 * 1024 * 1024 else f"sz:{st.st_size}"
+                    snap[p.relative_to(out_dir).as_posix()] = (st.st_mtime_ns, st.st_size, h)
+            return snap
+
+        before = _snap_out()
+        py_parts = [str(self.work_dir), *bio_library_paths()]
+        if os.environ.get("PYTHONPATH"):
+            py_parts.append(os.environ["PYTHONPATH"])
         env = {
             **os.environ,
             "GX_WORK_DIR": str(self.work_dir),
             "GX_OUT_DIR": str(out_dir),
+            "PYTHONPATH": os.pathsep.join(dict.fromkeys(py_parts)),
             "PYTHONDONTWRITEBYTECODE": "1",
         }
-        proc = subprocess.run(["/bin/sh", "-c", command], cwd=str(run_cwd), env=env, capture_output=True, text=True, timeout=timeout_seconds)
+        env.setdefault("HTTP_PROXY", CLASH_HTTP_PROXY)
+        env.setdefault("HTTPS_PROXY", CLASH_HTTP_PROXY)
+        env.setdefault("ALL_PROXY", CLASH_SOCKS_PROXY)
+        env.setdefault("NO_PROXY", "localhost,127.0.0.1,::1")
 
-        # Auto-seal any new or modified files written into work/out/!
+        # Run in own process group so TimeoutExpired cleanly kills the entire subtree (no stray writes to work/out/!)
+        proc = subprocess.Popen(
+            ["/bin/sh", "-c", command],
+            cwd=str(run_cwd), env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
+        )
+        timed_out = False
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_seconds)
+            rc = int(proc.returncode)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            stdout, stderr = proc.communicate()
+            rc = -9
+
+        # Auto-seal any new or modified files written into work/out/ (SHA-verified so same-size same-mtime overwrites seal!)
         sealed: list[dict[str, Any]] = []
-        for p in sorted(out_dir.rglob("*")):
-            if not p.is_file() or p.is_symlink():
-                continue
-            rel = p.relative_to(out_dir).as_posix()
-            sig = (p.stat().st_mtime_ns, p.stat().st_size)
-            if before.get(rel) != sig:
-                mt = "application/json" if p.suffix.lower() == ".json" else ("text/plain" if p.suffix.lower() in (".txt", ".csv", ".tsv", ".md", ".py", ".fasta", ".a3m") else "application/octet-stream")
-                art = self.artifacts.seal(self.run_id, p.read_bytes(), media_type=mt, object_type="gx.work_output/1", origin_ref=f"exec:{seat_id}")
-                sealed.append({"path": f"out/{rel}", "ref": art.ref, "sha256": art.sha256, "bytes": art.bytes})
+        if not timed_out:
+            for p in sorted(out_dir.rglob("*")):
+                if not p.is_file() or p.is_symlink():
+                    continue
+                rel = p.relative_to(out_dir).as_posix()
+                st = p.stat()
+                data = p.read_bytes()
+                sig = (st.st_mtime_ns, st.st_size, hashlib.sha256(data).hexdigest() if st.st_size <= 8 * 1024 * 1024 else f"sz:{st.st_size}")
+                if before.get(rel) != sig:
+                    mt = "application/json" if p.suffix.lower() == ".json" else ("text/plain" if p.suffix.lower() in (".txt", ".csv", ".tsv", ".md", ".py", ".fasta", ".a3m") else "application/octet-stream")
+                    art = self.artifacts.seal(self.run_id, data, media_type=mt, object_type="gx.work_output/1", origin_ref=f"exec:{seat_id}")
+                    sealed.append({"path": f"out/{rel}", "ref": art.ref, "sha256": art.sha256, "bytes": art.bytes})
 
         with self.store.tx():
             self.store.append(
                 self.run_id, "exec.completed", seat_id,
-                {"command": command[:500], "cwd": str(run_cwd), "returncode": proc.returncode, "sealed_outputs": sealed},
+                {"command": command[:500], "cwd": str(run_cwd), "returncode": rc, "timed_out": timed_out, "sealed_outputs": sealed},
             )
         return {
-            "returncode": proc.returncode,
-            "stdout": proc.stdout[-8000:],
-            "stderr": proc.stderr[-4000:],
+            "returncode": rc,
+            "timed_out": timed_out,
+            "stdout": (stdout or "")[-8000:],
+            "stderr": (stderr or "")[-4000:],
             "sealed_outputs": sealed,
         }
 
@@ -343,7 +416,7 @@ class ResearchSession:
     def gx_find(self, *, query: str | None = None, kind: str | None = None, ref: str | None = None, seat_id: str = "lead") -> dict[str, Any]:
         seat = self._seat(seat_id)
         if seat["blind"]:
-            info = self._get_blind_sandbox()._seats.get(seat_id) or {}
+            info = self._ensure_blind_seat(seat)
             return {"blind": True, "seat_id": seat_id, "bundle_dir": info.get("bundle_dir"), "bundle_files": info.get("bundle_files", [])}
 
         # Auto-reconcile any finished ComputeEngine jobs so status is ALWAYS fresh!
@@ -399,6 +472,33 @@ class ResearchSession:
 
         return {"kind": "catalog", "items": self.catalog.search(query=query, kind=kind)}
 
+    def _resolve_input_edges(self, inputs: Sequence[Mapping[str, Any]] | None, *, seat_id: str) -> list[dict[str, Any]]:
+        """Accept artifact refs OR local workspace file paths (`path` or file-path `ref`) transparently."""
+        out: list[dict[str, Any]] = []
+        for raw in inputs or ():
+            e = dict(raw)
+            local_path = e.get("path")
+            ref_val = e.get("ref")
+            if not local_path and isinstance(ref_val, str):
+                # If ref is not an existing artifact in store but IS an existing local workspace file, seal it seamlessly!
+                exists_art = self.store.conn.execute("SELECT 1 FROM artifacts WHERE ref=? AND run_id=?", (ref_val, self.run_id)).fetchone()
+                if exists_art is None:
+                    cand = Path(ref_val) if Path(ref_val).is_absolute() else (self.work_dir / ref_val)
+                    if cand.is_file():
+                        local_path = str(cand)
+            if local_path:
+                cand = Path(str(local_path)) if Path(str(local_path)).is_absolute() else (self.work_dir / str(local_path))
+                if not cand.is_file():
+                    raise SchemaInvalid(f"input file not found: {local_path!r}")
+                sfx = cand.suffix.lower()
+                mt = "application/json" if sfx == ".json" else ("chemical/x-mmcif" if sfx in (".cif", ".mmcif") else ("chemical/x-pdb" if sfx == ".pdb" else "text/plain" if sfx in (".txt", ".csv", ".tsv", ".fasta", ".fa", ".a3m", ".yaml", ".yml") else "application/octet-stream"))
+                art = self.artifacts.seal(self.run_id, cand.read_bytes(), media_type=mt, object_type="gx.local_input/1", origin_ref=f"path:{seat_id}:{cand.name}")
+                e["ref"] = art.ref
+                e.setdefault("output", cand.name)
+                e.pop("path", None)
+            out.append(e)
+        return out
+
     # ------------------------------------------------------------ 4. gx_run
     def gx_run(
         self,
@@ -416,7 +516,7 @@ class ResearchSession:
         if seat["blind"]:
             raise ScopeDenied("blind=True seat cannot dispatch project-scoped gx_run; use gx_exec on local bundle")
 
-        in_list = [dict(e) for e in (inputs or ())]
+        in_list = self._resolve_input_edges(inputs, seat_id=seat_id)
         p_dict = dict(params or {})
         ops_dict = dict(ops or {})
 
@@ -475,9 +575,12 @@ class ResearchSession:
 
         effective_seeds: list[int] | None = None
         if "heldout_seeds" in p_dict:
-            effective_seeds = validate_post_refold_seeds(p_dict.get("search_seeds") or (), p_dict["heldout_seeds"])
+            effective_seeds = validate_post_refold_seeds(parse_seeds(p_dict.get("search_seeds")), parse_seeds(p_dict["heldout_seeds"]))
         elif "seeds" in p_dict:
-            effective_seeds = [int(s) for s in p_dict["seeds"]]
+            parsed_s = parse_seeds(p_dict["seeds"])
+            effective_seeds = parsed_s or None
+        elif "seed" in p_dict and p_dict["seed"] is not None:
+            effective_seeds = parse_seeds(p_dict["seed"])
 
         call_op = op_id or f"run:{spec.method_id}:{uuid.uuid4().hex[:12]}"
         call = spec.to_bound_call(
@@ -491,18 +594,33 @@ class ResearchSession:
             with self.store.tx():
                 self.store.append(
                     self.run_id, "refold.scheduled", seat_id,
-                    {"issue": issue, "job_id": job["job_id"], "search_seeds": list(p_dict.get("search_seeds") or ()), "heldout_seeds": effective_seeds},
+                    {"issue": issue, "job_id": job["job_id"], "search_seeds": parse_seeds(p_dict.get("search_seeds")), "heldout_seeds": effective_seeds},
                     subject_id=job["job_id"],
                 )
         out: dict[str, Any] = {"kind": "job", "method": spec.method_id, "job_id": job["job_id"], "op_id": call_op, "status": job["status"], "science_key": call.science_key}
         if wait:
             done = self.engine.wait(job["job_id"], timeout_seconds=float(call.resolved.wall_seconds or 60) + 15.0)
             out["status"] = done["status"]
+            jdir = Path((done.get("exec") or {}).get("job_dir") or "")
+            if jdir.is_dir():
+                for lf, key in (("stdout.log", "stdout_tail"), ("stderr.log", "stderr_tail")):
+                    lp = jdir / lf
+                    if lp.is_file():
+                        txt = lp.read_text(encoding="utf-8", errors="replace")[-2000:].strip()
+                        if txt:
+                            out[key] = txt
             if done.get("completion_ref"):
                 comp = self.artifacts.read_json(str(done["completion_ref"]), run_id=self.run_id)
                 out["completion_ref"] = done["completion_ref"]
                 out["scientific_verdict"] = comp.get("scientific_verdict")
                 out["outputs"] = {k: v.get("artifact_ref") for k, v in (comp.get("outputs") or {}).items() if isinstance(v, Mapping)}
+                # Auto-record source.derived for every job output so multi-hop retraction requires ZERO manual copying!
+                if in_list and out["outputs"]:
+                    parent_edges = [{"origin_run": self.run_id, "role": e.get("role"), "ref": str(e["ref"])} for e in in_list if e.get("ref")]
+                    with self.store.tx():
+                        for oref in out["outputs"].values():
+                            if oref:
+                                self.store.append(self.run_id, "source.derived", seat_id, {"origin_run": self.run_id, "ref": str(oref), "parent_edges": parent_edges}, subject_id=str(oref))
         return out
 
     # -------------------------------------------------------- 5. gx_delegate
@@ -514,6 +632,7 @@ class ResearchSession:
         module_id: str | None = None,
         refs: Sequence[str] | None = None,
         blind: bool = False,
+        background: bool = False,
         seat_id: str = "lead",
         issue: str = "default",
     ) -> dict[str, Any]:
@@ -545,11 +664,30 @@ class ResearchSession:
             self.store.enqueue_outbox(f"wakeup:{self.run_id}:{child_id}:{eid}", eid)
         self._sync_seats()
 
-        res: dict[str, Any] = {"seat_id": child_id, "kind": kind, "blind": eff_blind, "event_id": eid, "sandbox": sandbox_info}
-        # If a live AgentLoop child runner is attached, actually run the child agent and return its result!
+        res: dict[str, Any] = {"seat_id": child_id, "kind": kind, "blind": eff_blind, "event_id": eid, "refs": ref_list, "sandbox": sandbox_info}
+        # If a live AgentLoop child runner is attached, run inline OR in background thread!
         if self._child_runner is not None:
-            res["child_result"] = self._child_runner(child_id, question, res)
+            if background:
+                def _run_bg() -> None:
+                    try:
+                        self._child_runner(child_id, question, res)
+                    except Exception as exc:
+                        self.gx_send(seat_id, f"[Subagent {child_id} failed]: {type(exc).__name__}: {exc}", seat_id=child_id, issue=issue)
+                t = threading.Thread(target=_run_bg, name=f"gx-child-{child_id}", daemon=True)
+                self._bg_threads[child_id] = t
+                t.start()
+                res["background"] = True
+                res["status"] = "RUNNING"
+            else:
+                res["child_result"] = self._child_runner(child_id, question, res)
         return res
+
+    def active_background_children(self) -> list[str]:
+        alive = [sid for sid, t in list(self._bg_threads.items()) if t.is_alive()]
+        for sid in list(self._bg_threads):
+            if sid not in alive:
+                self._bg_threads.pop(sid, None)
+        return alive
 
     # ------------------------------------------------------------ 6. gx_send
     def gx_send(
@@ -569,6 +707,7 @@ class ResearchSession:
         ref_list = list(refs or ())
         submissions: list[dict[str, Any]] = []
         if seat["blind"]:
+            self._ensure_blind_seat(seat)
             submissions = self._get_blind_sandbox().collect_submissions(seat_id, artifacts=self.artifacts, run_id=self.run_id)
             ref_list.extend(s["ref"] for s in submissions)
         with self.store.tx():

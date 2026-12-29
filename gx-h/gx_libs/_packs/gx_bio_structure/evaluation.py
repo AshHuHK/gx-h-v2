@@ -154,6 +154,12 @@ def deduplicate_prediction_bundle(doc: Mapping[str, Any], *, raw_ref: str) -> di
             raise ValueError(f"invalid structure state {state!r} on prediction[{idx}]")
 
         state_key = (ot[0], ot[1], ot[2], member_id, model, seed, sample, state)
+        rep_elig = {
+            str(pk): str(pv).strip().upper()
+            for pk, pv in (rec.get("eligibility_by_purpose") or {}).items()
+            if pv is not None and str(pv).strip()
+        }
+        rep_rejs = list(dict.fromkeys(str(r) for r in (rec.get("rejection_reasons") or ()) if str(r)))
         rep = {
             "structure_ref": str(rec.get("structure_ref") or ""),
             "structure_sha256": str(rec.get("structure_sha256") or ""),
@@ -164,6 +170,11 @@ def deduplicate_prediction_bundle(doc: Mapping[str, Any], *, raw_ref: str) -> di
             "entity_digest": rec.get("entity_digest"),
             "ligand_comp_ids": sorted(set(str(c).upper() for c in (rec.get("ligand_comp_ids") or ()))),
             "metrics": dict(rec.get("metrics") or {}),
+            "eligibility_by_purpose": rep_elig,
+            "rejection_reasons": rep_rejs,
+            "verified_job_id": rec.get("verified_job_id"),
+            "evaluator_version": rec.get("evaluator_version"),
+            "independent": bool(rec.get("independent", False)),
         }
         if state_key not in grouped_states:
             grouped_states[state_key] = {
@@ -180,12 +191,8 @@ def deduplicate_prediction_bundle(doc: Mapping[str, Any], *, raw_ref: str) -> di
                 "parent_edges": list(rec.get("parent_edges") or ()),
                 "target_ref": rec.get("target_ref") or doc.get("target_ref"),
                 "metrics": {},
-                "eligibility_by_purpose": {
-                    str(pk): str(pv).strip().upper()
-                    for pk, pv in (rec.get("eligibility_by_purpose") or {}).items()
-                    if pv is not None and str(pv).strip()
-                },
-                "rejection_reasons": list(dict.fromkeys(str(r) for r in (rec.get("rejection_reasons") or ()) if str(r))),
+                "eligibility_by_purpose": dict(rep_elig),
+                "rejection_reasons": list(rep_rejs),
                 "verified_job_id": rec.get("verified_job_id"),
                 "evaluator_version": rec.get("evaluator_version"),
                 "independent": bool(rec.get("independent", False)),
@@ -232,23 +239,9 @@ def deduplicate_prediction_bundle(doc: Mapping[str, Any], *, raw_ref: str) -> di
                         }
                         if disc not in discrepancies:
                             discrepancies.append(disc)
-            for pk, pv in (rec.get("eligibility_by_purpose") or {}).items():
-                if pv is not None and str(pv).strip():
-                    merged_st = _merge_elig_status(slot["eligibility_by_purpose"].get(str(pk)), str(pv))
-                    if merged_st:
-                        slot["eligibility_by_purpose"][str(pk)] = merged_st
-            for rr in rec.get("rejection_reasons") or ():
-                if str(rr) and str(rr) not in slot["rejection_reasons"]:
-                    slot["rejection_reasons"].append(str(rr))
             for pe in rec.get("parent_edges") or ():
                 if pe not in slot["parent_edges"]:
                     slot["parent_edges"].append(pe)
-            if not slot["verified_job_id"] and rec.get("verified_job_id"):
-                slot["verified_job_id"] = rec["verified_job_id"]
-            if not slot["evaluator_version"] and rec.get("evaluator_version"):
-                slot["evaluator_version"] = rec["evaluator_version"]
-            if rec.get("independent"):
-                slot["independent"] = True
             slot["representations"].append(rep)
 
     dedup_rows = []
@@ -257,15 +250,15 @@ def deduplicate_prediction_bundle(doc: Mapping[str, Any], *, raw_ref: str) -> di
         reps_sorted = sorted(row["representations"], key=_rep_rank_key)
         row["representations"] = reps_sorted
         canon = reps_sorted[0]
+        # Bind structure, metrics, eligibility, evaluator version, and verified job strictly to the SAME canonical representation!
         row["canonical_structure_ref"] = canon["structure_ref"]
         row["canonical_structure_sha256"] = canon["structure_sha256"]
-        # Whole-representation metric selection ONLY (NEVER splice metric keys across CIF and PDB!)
-        chosen_metrics: dict[str, Any] = {}
-        for r in reps_sorted:
-            if r["metrics"]:
-                chosen_metrics = dict(r["metrics"])
-                break
-        row["metrics"] = chosen_metrics
+        row["metrics"] = dict(canon["metrics"])
+        row["eligibility_by_purpose"] = dict(canon["eligibility_by_purpose"])
+        row["rejection_reasons"] = list(canon["rejection_reasons"])
+        row["verified_job_id"] = canon["verified_job_id"]
+        row["evaluator_version"] = canon["evaluator_version"]
+        row["independent"] = bool(canon["independent"])
         dedup_rows.append(row)
     out = {
         "schema": "gx.bio.prediction_bundle/1",

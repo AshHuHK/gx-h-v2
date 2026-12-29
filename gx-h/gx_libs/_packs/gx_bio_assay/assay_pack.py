@@ -182,9 +182,12 @@ def bridge_calibrate(req: Mapping[str, Any]) -> dict[str, Any]:
                 scores_by_model.setdefault(mname, []).append(fv)
         pred_by_model = {m: round(sum(vs) / len(vs), 6) for m, vs in sorted(scores_by_model.items()) if vs}
         model_spread = round(max(pred_by_model.values()) - min(pred_by_model.values()), 6) if len(pred_by_model) > 1 else 0.0
-        pred_mean = round(sum(all_scores) / len(all_scores), 6) if all_scores else None
+        # Equal-model-weighted mean prevents duplicate seeds from one model biasing cross-model summary!
+        pred_model_mean = round(sum(pred_by_model.values()) / len(pred_by_model), 6) if pred_by_model else None
+        pred_row_mean = round(sum(all_scores) / len(all_scores), 6) if all_scores else None
         iface_passed = sum(1 for sts in iface_by_model.values() for s in sts if s == "PASS")
         iface_total = sum(len(sts) for sts in iface_by_model.values())
+        distinct_models = sorted(set(scores_by_model) | set(iface_by_model))
 
         row_parents = [
             {"origin_run": origin_run, "role": "pred", "ref": pred_inp["ref"], "sha256": pred_inp["sha256"]},
@@ -204,9 +207,12 @@ def bridge_calibrate(req: Mapping[str, Any]) -> dict[str, Any]:
             "batch_id": wdoc["batch_id"],
             "wells": list(wdoc.get("wells") or ()),
             "wet_replicate_count": len(wdoc.get("replicates") or ()) or len(wdoc.get("wells") or ()),
-            "pred_model_count": len(prows),
+            "pred_model_count": len(distinct_models),
+            "pred_row_count": len(prows),
             "pred_metric": metric_name,
-            "pred_score": pred_mean,
+            "pred_score": pred_model_mean,
+            "pred_score_weighting": "equal_per_model" if len(pred_by_model) > 1 else "single_model",
+            "pred_row_mean": pred_row_mean,
             "pred_scores_by_model": pred_by_model,
             "pred_model_spread": model_spread,
             "pred_score_is_cross_model_mean": len(pred_by_model) > 1,
@@ -230,7 +236,7 @@ def bridge_calibrate(req: Mapping[str, Any]) -> dict[str, Any]:
                 "sample_id": wkey[1],
                 "condition": wkey[2],
                 "wet_curve_ref": w_inp["ref"],
-                "cardinality": {"pred_models": len(prows), "wet_replicates": cal_row["wet_replicate_count"]},
+                "cardinality": {"pred_models": len(distinct_models), "pred_rows": len(prows), "wet_replicates": cal_row["wet_replicate_count"]},
             }
         )
 
@@ -259,15 +265,18 @@ def recompute_after_retraction(
     *,
     retracted_refs: Sequence[str],
 ) -> dict[str, Any]:
-    """R15 single-curve retraction: invalidate ONLY rows whose parent_edges hit a retracted ref & recompute summary."""
+    """R15 single-curve retraction: invalidate rows hitting retracted refs while preserving prior retractions."""
     rset = {str(x) for x in retracted_refs}
     new_rows: list[dict[str, Any]] = []
     for row in calibrated_doc.get("rows") or ():
         r = dict(row)
+        prev_by = list(r.get("retracted_by") or ())
         hit = [e["ref"] for e in (r.get("parent_edges") or ()) if str(e.get("ref")) in rset]
-        if hit:
+        if hit or r.get("status") == "RETRACTED":
             r["status"] = "RETRACTED"
-            r["retracted_by"] = hit
+            merged = list(dict.fromkeys([*prev_by, *hit]))
+            if merged:
+                r["retracted_by"] = merged
         else:
             r["status"] = "VALID"
         new_rows.append(r)

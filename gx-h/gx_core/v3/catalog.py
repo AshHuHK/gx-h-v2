@@ -17,23 +17,200 @@ import re
 import sys
 from typing import Any, Callable, Mapping, Sequence
 
-from ..errors import SchemaInvalid
+from ..capabilities import pkg_digest
+from ..errors import ArtifactHashMismatch, SchemaInvalid
 from ..plugins.catalog import Catalog, Key
 from ..v2.artifacts import ArtifactStore, NamedInputEdge
 from ..v2.compute import BoundCall
 from ..v2.ops_policy import compute_science_key, load_package_method, resolve_policy
 from ..v2.store import Store, canonical_sha256, strict_json_loads
+from ..v2.verifier import LoadedVerifier, VerifierContribution, VerifierRegistry
 
 _IN_PH_RE = re.compile(r"\{in\.([A-Za-z0-9_-]+)(?:\.(\d+))?(\?)?\}")
 _PARAM_PH_RE = re.compile(r"\{param\.([A-Za-z0-9_-]+)\}")
 _BRACED_RE = re.compile(r"\{([^{}]+)\}")
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z0-9_]+)\}")
 _DEFAULT_RESOURCES: dict[str, Any] = {"cpu_threads": 1, "wall_seconds": 60, "memory_mib": 256}
-_SITE_ENV_CACHE: dict[str, dict[str, dict[str, Any]]] = {}
+_SITE_ENV_CACHE: dict[tuple[str, str, str], dict[str, dict[str, Any]]] = {}
 
 
 def harness_root() -> Path:
     return Path(__file__).resolve().parents[2]
+
+
+def bio_library_paths(hroot: Path | None = None) -> list[str]:
+    """Return importable direct-Python bio library directories (for child research subprocesses; host stays 0 bio imports)."""
+    root = (hroot or harness_root()).resolve()
+    cands = [
+        root / "gx_libs" / "gx_bio_entity_pkg" / "src",
+        root / "gx_libs" / "_packs" / "gx_bio_structure",
+        root / "gx_libs" / "_packs" / "gx_bio_assay",
+    ]
+    return [str(p) for p in cands if p.is_dir()]
+
+
+def parse_seeds(raw: Any) -> list[int]:
+    """Parse int, list of ints, or comma-separated seed string (e.g. '101,202' for Protenix) into list[int]."""
+    if raw is None:
+        return []
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return [int(raw)]
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.replace(";", ",").split(",") if p.strip()]
+        if not parts:
+            return []
+        return [int(p) for p in parts]
+    if isinstance(raw, Sequence):
+        out: list[int] = []
+        for item in raw:
+            out.extend(parse_seeds(item))
+        return out
+    raise SchemaInvalid(f"invalid seeds specification: {raw!r}")
+
+
+def _version_sort_key(cap_ver: str) -> tuple[Any, ...]:
+    ver = cap_ver.split("@", 1)[1] if "@" in cap_ver else ""
+    parts = re.split(r"([0-9]+)", ver)
+    return tuple((1, int(p)) if p.isdigit() else (0, p) for p in parts if p)
+
+
+# Static lightweight catalog of directly importable Python bio libraries (zero IPC, zero host bio imports!)
+_DIRECT_BIO_LIBRARIES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "bio.assay_pack.bridge_calibrate",
+        "kind": "bridge",
+        "object_type": "assay.calibrated_table/1",
+        "module": "assay_pack",
+        "description": "Calibrate ELISA/wet-lab EC50 curves against multi-model predictions while preserving per-model scores, spread, interface_check, and R15 retraction",
+        "usage": "import assay_pack; res = assay_pack.bridge_calibrate(req); assay_pack.recompute_after_retraction(doc, retracted_refs=[...])",
+    },
+    {
+        "id": "bio.evaluation.deduplicate_prediction_bundle",
+        "kind": "object",
+        "object_type": "bio.prediction_bundle/1",
+        "module": "evaluation",
+        "description": "Deduplicate multi-format (CIF/PDB) folding predictions per observation_id without mixing metrics across representations, and build multi-axis evaluation tables",
+        "usage": "import evaluation; bundle = evaluation.deduplicate_prediction_bundle(doc, raw_ref=ref); tbl = evaluation.build_evaluation_table(bundle, raw_ref=ref)",
+    },
+    {
+        "id": "bio.views.build_target_view",
+        "kind": "object",
+        "object_type": "bio.target/1",
+        "module": "views",
+        "description": "Normalize multi-chain/cyclic/D-AA/ligand target definitions, validate binder/receptor roles, A3M stoichiometry, and Gemmi structure readback (closure + L/D chirality)",
+        "usage": "import views; tv = views.build_target_view(doc, raw_ref=ref); views.verify_target_render_readback(tv, rendered_request=req, readback_structure_path=cif)",
+    },
+    {
+        "id": "bio.folding_builder.render_af3_request",
+        "kind": "bridge",
+        "object_type": "bio.folding_request/1",
+        "module": "folding_builder",
+        "description": "Compile a frozen bio.target/1 view into AF3, Boltz, Protenix, or ColabFold folding requests preserving chains, ligands, covalent bonds, and D-AA modifications",
+        "usage": "import folding_builder; af3_req = folding_builder.render_af3_request(target_view, seed=42)",
+    },
+    {
+        "id": "bio.entity.parse_structure",
+        "kind": "library",
+        "object_type": "bio.structure/1",
+        "module": "gx_bio_entity",
+        "description": "Gemmi-backed mmCIF/PDB structure inspection, polymer/ligand identity, cyclic closure check, L/D chirality check, and cross-plugin handoff validation",
+        "usage": "import gx_bio_entity as gbe; b = gbe.parse_structure(path); gbe.check_closure(b, poly); gbe.check_chirality(b, poly, declared_comp_ids=...)",
+    },
+)
+
+
+class _CompatVerifierContext:
+    """Read-only adapter bridging Stage 0 ReadOnlyVerifierContext to bio-verifier v2/v3/v4 plugin contracts (STAGE0_DIFF=0)."""
+
+    __slots__ = ("_inner", "_hroot")
+
+    def __init__(self, inner: Any, hroot: Path) -> None:
+        self._inner = inner
+        self._hroot = hroot
+
+    def describe(self, ref: str) -> dict[str, Any]:
+        info = dict(self._inner.describe(ref))
+        # Help bio-verifier infer .cif vs .pdb when caller sealed structure with generic media_type
+        if str(info.get("media_type") or "") == "application/octet-stream" and not info.get("rel_path"):
+            try:
+                head = self._inner.read_bytes(ref)[:64].lstrip()
+                if head.startswith(b"data_"):
+                    info["media_type"] = "chemical/x-mmcif"
+                    info["rel_path"] = "structure.cif"
+            except Exception:
+                pass
+        return info
+
+    def read_bytes(self, ref: str, *, expected_sha256: str | None = None) -> bytes:
+        raw = self._inner.read_bytes(ref)
+        if expected_sha256 and hashlib.sha256(raw).hexdigest() != str(expected_sha256):
+            raise ArtifactHashMismatch(f"artifact {ref} sha256 mismatch against expected_sha256")
+        return raw
+
+    def read_json(self, ref: str) -> Any:
+        return self._inner.read_json(ref)
+
+    def contract_schema(self, name: str = "science_io") -> dict[str, str]:
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9_]+", name):
+            raise SchemaInvalid(f"invalid contract schema name: {name!r}")
+        cdir = (self._hroot / "contracts").resolve()
+        path = (cdir / f"{name}.schema.json").resolve()
+        if path.parent != cdir or not path.is_file():
+            raise SchemaInvalid(f"unknown contract schema: {name!r}")
+        return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+    def pkg_digest_helper(self) -> dict[str, str]:
+        path = Path(pkg_digest.__file__).resolve()
+        return {
+            "digest_spec": pkg_digest.DIGEST_SPEC,
+            "module_path": str(path),
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+
+
+class V3VerifierRegistry(VerifierRegistry):
+    """VerifierRegistry subclass adapting Stage 0 ReadOnlyVerifierContext for all 31 bio-verifiers (STAGE0_DIFF=0)."""
+
+    def __init__(self, catalog: Catalog | None = None, *, hroot: Path | None = None) -> None:
+        super().__init__(catalog=catalog)
+        self._hroot = (hroot or harness_root()).resolve()
+        self._wrapped_cache: dict[tuple[str, str | None], LoadedVerifier] = {}
+
+    def load(self, verifier_id: str, *, expected_digest: str | None = None) -> LoadedVerifier:
+        ckey = (verifier_id, expected_digest)
+        if ckey in self._wrapped_cache:
+            return self._wrapped_cache[ckey]
+        base = super().load(verifier_id, expected_digest=expected_digest)
+        orig_eval = base.contribution.evaluate
+        hroot = self._hroot
+
+        def _adapted_evaluate(*, run_id: str, job_id: str, capability: str, staged_files: Any, admission: Any, ctx: Any, **kwargs: Any) -> Any:
+            norm_adm = dict(admission) if isinstance(admission, Mapping) else admission
+            if isinstance(norm_adm, dict) and isinstance(norm_adm.get("inputs"), list):
+                norm_adm["inputs"] = [
+                    {**dict(inp), "artifact_ref": inp.get("artifact_ref") or inp.get("ref")}
+                    if isinstance(inp, Mapping) else inp
+                    for inp in norm_adm["inputs"]
+                ]
+            compat_ctx = _CompatVerifierContext(ctx, hroot) if ctx is not None else None
+            try:
+                return orig_eval(
+                    run_id=run_id, job_id=job_id, capability=capability,
+                    staged_files=staged_files, admission=norm_adm, ctx=compat_ctx,
+                    host_python=sys.executable, **kwargs,
+                )
+            except TypeError:
+                return orig_eval(
+                    run_id=run_id, job_id=job_id, capability=capability,
+                    staged_files=staged_files, admission=norm_adm, ctx=compat_ctx,
+                )
+
+        wrapped = LoadedVerifier(
+            base.verifier_id, base.package_id, base.package_version, base.package_sha,
+            VerifierContribution(base.contribution.verifier_id, base.contribution.operator_version, _adapted_evaluate),
+        )
+        self._wrapped_cache[ckey] = wrapped
+        return wrapped
 
 
 def _expand_vars(text: str, vars_map: Mapping[str, str]) -> str:
@@ -46,9 +223,29 @@ def _expand_vars(text: str, vars_map: Mapping[str, str]) -> str:
     return out
 
 
+def _detect_science_root(root: Path) -> str | None:
+    if os.environ.get("GX_SCIENCE_ROOT"):
+        return os.environ["GX_SCIENCE_ROOT"]
+    cands = [
+        root.parent / "science-root",
+        root.parent.parent / "science-root",
+        root.parent.parent.parent / "gx" / "science-root",
+        root.parent.parent.parent / "science-root",
+    ]
+    for cand in cands:
+        if (cand / "conda" / "envs").is_dir():
+            return str(cand.resolve())
+    for cand in cands:
+        if cand.is_dir():
+            return str(cand.resolve())
+    return None
+
+
 def load_site_environments(hroot: Path | None = None) -> dict[str, dict[str, Any]]:
     root = (hroot or harness_root()).resolve()
-    key = str(root)
+    sci_root = _detect_science_root(root) or ""
+    ash_root_env = os.environ.get("GX_ASH_PROJ_ROOT") or ""
+    key = (str(root), sci_root, ash_root_env)
     if key in _SITE_ENV_CACHE:
         return _SITE_ENV_CACHE[key]
     envs: dict[str, dict[str, Any]] = {
@@ -63,12 +260,16 @@ def load_site_environments(hroot: Path | None = None) -> dict[str, dict[str, Any
     if cfg.is_file():
         try:
             doc = strict_json_loads(cfg.read_bytes(), require_object=True)
-            base_root = os.environ.get("GX_ASH_PROJ_ROOT")
+            base_root = ash_root_env or sci_root
             if not base_root:
-                cand = root.parent.parent / "ash_proj"
+                cand = root.parent.parent.parent / "ash_proj"
                 base_root = str(cand if cand.is_dir() else root.parent)
             vars_map: dict[str, str] = {"GX_ASH_PROJ_ROOT": base_root}
+            if sci_root:
+                vars_map["GX_SCIENCE_ROOT"] = sci_root
             for rname, rmeta in (doc.get("roots") or {}).items():
+                if str(rname) in vars_map:
+                    continue
                 if os.environ.get(str(rname)):
                     vars_map[str(rname)] = os.environ[str(rname)]
                 elif isinstance(rmeta, Mapping) and isinstance(rmeta.get("default"), str):
@@ -146,7 +347,9 @@ class MethodSpec:
     launch_env: Mapping[str, str] = field(default_factory=dict)
     input_roles: tuple[str, ...] = ()
     optional_roles: frozenset[str] = frozenset()
+    input_defaults: Mapping[str, str] = field(default_factory=dict)  # role -> default_from source role
     expected_outputs: tuple[str, ...] = ()
+    declared_outputs: tuple[str, ...] = ()
     output_types: Mapping[str, str] = field(default_factory=dict)
     parameter_defaults: Mapping[str, Any] = field(default_factory=dict)
     resources: Mapping[str, Any] = field(default_factory=lambda: dict(_DEFAULT_RESOURCES))
@@ -158,6 +361,10 @@ class MethodSpec:
     package_sha: str | None = None
 
     def to_summary(self) -> dict[str, Any]:
+        req_params = sorted({
+            pm for tok in self.argv_template for pm in _PARAM_PH_RE.findall(tok)
+            if pm not in self.parameter_defaults
+        })
         return {
             "id": self.method_id,
             "capability_version": self.capability_version,
@@ -165,8 +372,12 @@ class MethodSpec:
             "source_mode": self.source_mode,
             "inputs": list(self.input_roles),
             "optional_inputs": sorted(self.optional_roles),
-            "outputs": list(self.expected_outputs),
+            "input_defaults": dict(self.input_defaults),
+            "outputs": list(self.declared_outputs or self.expected_outputs),
+            "required_outputs": list(self.expected_outputs),
+            "required_params": req_params,
             "parameter_defaults": dict(self.parameter_defaults),
+            "gpu_required": self.resources.get("gpu") is not None,
             "has_verifier": self.verifier is not None,
         }
 
@@ -212,15 +423,77 @@ class MethodSpec:
                             raise SchemaInvalid(
                                 f"input role {role!r} bound ref {art.ref} does not match upstream {src_ref}:{out_name}"
                             )
+            # Infer staged filename extension when caller passed bare ref without `output` (prevents Gemmi/BioPython `.bin` crashes!)
+            if not out_name:
+                if src_ref:
+                    jrow = store.conn.execute("SELECT completion_ref FROM jobs WHERE job_id=? AND run_id=?", (src_ref, run_id)).fetchone()
+                    if jrow and jrow["completion_ref"]:
+                        comp = artifacts.read_json(str(jrow["completion_ref"]), run_id=run_id)
+                        omap = comp.get("outputs") if isinstance(comp, Mapping) else None
+                        if isinstance(omap, Mapping):
+                            for k, ent in omap.items():
+                                if isinstance(ent, Mapping) and ent.get("artifact_ref") == art.ref:
+                                    out_name = str(k)
+                                    break
+                if not out_name:
+                    mt = (art.media_type or "").lower()
+                    if "mmcif" in mt or "cif" in mt:
+                        out_name = f"{role}.cif"
+                    elif "pdb" in mt:
+                        out_name = f"{role}.pdb"
+                    elif "json" in mt:
+                        out_name = f"{role}.json"
+                    else:
+                        try:
+                            head = artifacts.blob_path(art.ref, run_id=run_id).read_bytes()[:64].lstrip()
+                            if head.startswith(b"data_"):
+                                out_name = f"{role}.cif"
+                            elif head.startswith((b"ATOM  ", b"HEADER", b"MODEL ", b"REMARK")):
+                                out_name = f"{role}.pdb"
+                            elif head.startswith(b">"):
+                                out_name = f"{role}.fasta"
+                            elif head.startswith((b"{", b"[")):
+                                out_name = f"{role}.json"
+                        except Exception:
+                            pass
             seq = role_counts.get(role, 0)
             role_counts[role] = seq + 1
             bound_edges.append(NamedInputEdge(role=role, ref=art.ref, output=out_name, seq=seq, origin="explicit", source_ref=src_ref))
             skey_inputs.append({"role": role, "seq": seq, "output": out_name, "sha256": art.sha256})
 
-        # 2. Merge default parameters + caller params
+        # 1b. Apply manifest `default_from` input inheritance (e.g. ColabFold `msa_a3m` <- `input`)
+        if self.input_defaults:
+            edges_by_role: dict[str, list[tuple[NamedInputEdge, dict[str, Any]]]] = {}
+            for be, si in zip(bound_edges, skey_inputs):
+                edges_by_role.setdefault(be.role, []).append((be, si))
+            for dst_role, src_role in self.input_defaults.items():
+                if role_counts.get(dst_role, 0) == 0 and src_role in edges_by_role:
+                    for be, si in edges_by_role[src_role]:
+                        seq = role_counts.get(dst_role, 0)
+                        role_counts[dst_role] = seq + 1
+                        bound_edges.append(
+                            NamedInputEdge(role=dst_role, ref=be.ref, output=be.output, seq=seq, origin="default_from", source_ref=be.source_ref)
+                        )
+                        skey_inputs.append({"role": dst_role, "seq": seq, "output": be.output, "sha256": si["sha256"]})
+
+        # 2. Merge default parameters + caller params + bind effective_seeds into real execution seed params!
         eff_params = dict(self.parameter_defaults)
         if params:
             eff_params.update(params)
+        if effective_seeds:
+            seed_list = [int(s) for s in effective_seeds]
+            argv_param_names = {pm for tok in self.argv_template for pm in _PARAM_PH_RE.findall(tok)}
+            known_params = set(self.parameter_defaults) | argv_param_names
+            if "seed" in known_params:
+                eff_params["seed"] = seed_list[0]
+            if "random_seed" in known_params:
+                eff_params["random_seed"] = seed_list[0]
+            if "seeds" in known_params:
+                eff_params["seeds"] = ",".join(str(s) for s in seed_list) if isinstance(self.parameter_defaults.get("seeds"), str) else list(seed_list)
+            if "num_seeds" in known_params:
+                eff_params["num_seeds"] = len(seed_list)
+            if "model_seeds" in known_params:
+                eff_params["model_seeds"] = ",".join(str(s) for s in seed_list) if isinstance(self.parameter_defaults.get("model_seeds"), str) else list(seed_list)
 
         # 3. Strip omitted optional `{in.ROLE?}` flags, normalize bound `{in.ROLE?}` -> `{in.ROLE}`,
         #    and expand site placeholders (`{data.N}`, `{weights.N}`, `{harness}`, `{env.prefix}`, `{env.bin.*}`).
@@ -398,20 +671,34 @@ def load_python_script_spec(
         )
 
     # Plain Python script (no GX_METHOD_SPEC needed — Codex-native freedom!)
+    src_text = raw.decode("utf-8", errors="ignore")
     stem = re.sub(r"[^a-zA-Z0-9_.-]+", "_", p.stem).strip("_") or "script"
     roles = list(dict.fromkeys(str(r) for r in input_roles))
+
+    def _flag_for(name: str) -> str:
+        dashed = f"--{name.replace('_', '-')}"
+        raw_f = f"--{name}"
+        if "_" in name and raw_f in src_text and dashed not in src_text:
+            return raw_f
+        return dashed
+
     a = ["{env.python}", "-B", "{entry_script}"]
     for r in roles:
-        a.extend([f"--{r.replace('_', '-')}", f"{{in.{r}?}}"])
+        a.extend([_flag_for(r), f"{{in.{r}?}}"])
     for pn in dict.fromkeys(str(k) for k in param_names):
-        a.extend([f"--{pn.replace('_', '-')}", f"{{param.{pn}}}"])
-    a.extend(["--out", "{out.dir}"])
+        a.extend([_flag_for(pn), f"{{param.{pn}}}"])
+    # Only append `--out {out.dir}` when script expects `--out` (or has no argparse and handles sys.argv explicitly)
+    if "--out" in src_text:
+        a.extend(["--out", "{out.dir}"])
+    py_paths = [str(p.parent), *bio_library_paths()]
+    script_env = {"PYTHONPATH": os.pathsep.join(py_paths), "GX_WORK_DIR": str(p.parent)}
     return MethodSpec(
         method_id=p.name,
         capability_version=f"{stem}@local",
         description=f"Local Python script {p.name}",
         argv_template=tuple(a),
         entry_script=p,
+        launch_env=script_env,
         input_roles=tuple(roles),
         optional_roles=frozenset(roles),
         expected_outputs=(),
@@ -439,8 +726,24 @@ def load_installed_method_spec(catalog: Catalog, key: Key, capability_version: s
             if r not in roles:
                 roles.append(r)
             (opt_roles if opt_q == "?" else req_roles).add(r)
-    outs = tuple(str(o["name"]) for o in (man.get("outputs") or ()) if isinstance(o, Mapping) and o.get("name"))
+    # Only require outputs that are BOTH `required != False` AND regular files (not `dir:*`)!
+    all_outs: list[str] = []
+    req_outs: list[str] = []
+    for o in man.get("outputs") or ():
+        if not isinstance(o, Mapping) or not o.get("name"):
+            continue
+        oname = str(o["name"])
+        all_outs.append(oname)
+        okind = str(o.get("kind") or "").lower()
+        if o.get("required", True) is not False and not okind.startswith("dir:"):
+            req_outs.append(oname)
     mc = (man.get("applicable_domain") or {}).get("gx.method_contract/1") or {}
+    in_slots = mc.get("input_slots") if isinstance(mc, Mapping) else {}
+    in_defaults: dict[str, str] = {}
+    if isinstance(in_slots, Mapping):
+        for slot_name, slot_cfg in in_slots.items():
+            if isinstance(slot_cfg, Mapping) and isinstance(slot_cfg.get("default_from"), str) and slot_cfg["default_from"].strip():
+                in_defaults[str(slot_name)] = slot_cfg["default_from"].strip()
     out_meta = mc.get("output_slots") if isinstance(mc, Mapping) else {}
     otypes = {
         str(k): str(v["object_type"])
@@ -459,8 +762,10 @@ def load_installed_method_spec(catalog: Catalog, key: Key, capability_version: s
         placeholder_values=ph_vals,
         launch_env=launch_env,
         input_roles=tuple(roles),
-        optional_roles=frozenset(opt_roles - req_roles),
-        expected_outputs=outs,
+        optional_roles=frozenset((opt_roles - req_roles) | set(in_defaults.keys())),
+        input_defaults=in_defaults,
+        expected_outputs=tuple(req_outs),
+        declared_outputs=tuple(all_outs),
         output_types=otypes,
         parameter_defaults=dict(man.get("parameter_defaults") or {}),
         resources=dict(man.get("resources") or _DEFAULT_RESOURCES),
@@ -560,10 +865,10 @@ class UnifiedCatalog:
         self._ensure_installed()
         if name in self._methods:
             return self._methods[name]
-        # Match bare capability_id without @version (pick highest version!)
+        # Match bare capability_id without @version (pick highest semantic version: @10 > @9!)
         matches = [m for mid, m in self._methods.items() if mid.split("@", 1)[0] == name]
         if matches:
-            matches.sort(key=lambda m: m.capability_version)
+            matches.sort(key=lambda m: _version_sort_key(m.capability_version))
             return matches[-1]
         return None
 
@@ -573,6 +878,10 @@ class UnifiedCatalog:
         if kind in (None, "tool", "mcp", "method"):
             for name, (_fn, meta) in sorted(self._callables.items()):
                 items.append(dict(meta))
+        if kind in (None, "library", "object", "bridge"):
+            for lib in _DIRECT_BIO_LIBRARIES:
+                if kind is None or lib["kind"] == kind or (kind == "library"):
+                    items.append(dict(lib))
         if kind in (None, "method", "script") and self._work_dir and self._work_dir.is_dir():
             for pyf in sorted(self._work_dir.glob("*.py")):
                 items.append({"id": pyf.name, "kind": "script", "path": str(pyf), "description": f"Local script {pyf.name}"})

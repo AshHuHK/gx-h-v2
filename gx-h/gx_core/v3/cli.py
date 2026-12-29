@@ -176,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.out_file:
                 cmd.extend(["-o", str(Path(args.out_file).resolve())])
             cmd.append("-")
-            proc = subprocess.run(cmd, input=full_prompt, env=env)
+            proc = subprocess.run(cmd, input=full_prompt, text=True, env=env)
             return int(proc.returncode)
         if args.cmd == "run":
             prompt = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else (args.prompt or "")

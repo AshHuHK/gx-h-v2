@@ -606,13 +606,14 @@ def _delivered_own_workspace_statuses(
     *,
     closing_actor,
     closing_task_id=None,
+    closing_lease_id=None,
     closing_turn_id=None,
     closing_pool_id=None,
 ):
     """Return confirmed delivered `(event_id, node_id, status)` tuples for `closing_actor` on this assignment."""
     from . import v623_exposure, v6_native
-    # Callers lacking deciding assignment identity remain strictly conservative.
-    if not closing_actor or not closing_task_id or not closing_turn_id:
+    # Callers lacking deciding assignment identity (including lease) remain strictly conservative.
+    if not closing_actor or not closing_task_id or not closing_lease_id or not closing_turn_id:
         return set()
     valid_turns, min_call_rowid, min_event_id = v6_native._confirmed_context_lineage(
         conn, rid, closing_actor, closing_turn_id
@@ -633,6 +634,8 @@ def _delivered_own_workspace_statuses(
         if pl.get("thread_id") != closing_actor:
             continue
         if pl.get("task_id") != closing_task_id:
+            continue
+        if pl.get("lease_id") != closing_lease_id:
             continue
         if closing_pool_id is not None and pl.get("pool_id") != closing_pool_id:
             continue
@@ -658,9 +661,10 @@ def _confirmed_full_body_read(conn, rid, closing_actor, rref, *, closing_turn_id
     if art_row is None:
         return False
     valid_turns = None
+    min_call_rowid = 0
     min_event_id = 0
     if closing_turn_id is not None:
-        valid_turns, _, min_event_id = v6_native._confirmed_context_lineage(
+        valid_turns, min_call_rowid, min_event_id = v6_native._confirmed_context_lineage(
             conn, rid, closing_actor, closing_turn_id
         )
         if min_event_id is None or not valid_turns:
@@ -675,14 +679,27 @@ def _confirmed_full_body_read(conn, rid, closing_actor, rref, *, closing_turn_id
         kinds=("DOCUMENT", "RAW_SPAN"),
         pool_id=pool,
     )
-    matched = [
-        f for f in receipts
-        if f.get("reader_id") == f.get("recipient_id") == closing_actor
-        and f.get("sha256") == art_row["sha256"]
-        and f.get("observed_stage") == "TOOL_OUTPUT_CONFIRMED"
-        and (valid_turns is None or f.get("turn_id") in valid_turns)
-        and (not min_event_id or int(f.get("event_id") or 0) > min_event_id)
-    ]
+    matched = []
+    for f in receipts:
+        if (
+            f.get("reader_id") != closing_actor
+            or f.get("recipient_id") != closing_actor
+            or f.get("sha256") != art_row["sha256"]
+            or f.get("observed_stage") != "TOOL_OUTPUT_CONFIRMED"
+        ):
+            continue
+        if valid_turns is not None and f.get("turn_id") not in valid_turns:
+            continue
+        if min_event_id and int(f.get("event_seq") or 0) <= min_event_id:
+            continue
+        if min_call_rowid:
+            call_row = conn.execute(
+                "SELECT rowid FROM p0_root_calls WHERE thread_id=? AND turn_id=? AND call_id=? LIMIT 1",
+                (closing_actor, f.get("turn_id"), f.get("call_id")),
+            ).fetchone()
+            if call_row is None or int(call_row["rowid"]) <= min_call_rowid:
+                continue
+        matched.append(f)
     if not matched:
         return False
     covered, _, _ = derived_handoff.missing_full_body_offset(conn, rref, matched)
@@ -693,14 +710,28 @@ def _compact_own_failure_item(conn, rid, row, pl):
     jid = pl.get("job_id")
     cap = (pl.get("slot_reconciliation") or {}).get("capability") if isinstance(pl.get("slot_reconciliation"), dict) else None
     reason = pl.get("reason")
-    if not reason and jid:
+    if not (isinstance(reason, str) and reason.strip()):
+        ev_r = conn.execute(
+            "SELECT reason FROM events WHERE run_id=? AND event_id=? LIMIT 1",
+            (rid, int(row["event_id"])),
+        ).fetchone()
+        if ev_r and isinstance(ev_r["reason"], str) and ev_r["reason"].strip():
+            reason = ev_r["reason"]
+    if not (isinstance(reason, str) and reason.strip()):
+        pl_fail = pl.get("failure")
+        if isinstance(pl_fail, dict) and isinstance(pl_fail.get("summary"), str) and pl_fail["summary"].strip():
+            reason = pl_fail["summary"]
+    if jid and (not cap or not (isinstance(reason, str) and reason.strip())):
         jrow = conn.execute("SELECT capability_id, outcome_json FROM jobs WHERE job_id=?", (jid,)).fetchone()
         if jrow:
             if not cap:
                 cap = jrow["capability_id"]
-            oc = store.loads(jrow, "outcome_json", {})
-            if isinstance(oc, dict):
-                reason = oc.get("reason") or oc.get("error") or oc.get("result")
+            if not (isinstance(reason, str) and reason.strip()):
+                oc = store.loads(jrow, "outcome_json", {})
+                if isinstance(oc, dict):
+                    fail_obj = oc.get("failure")
+                    fail_sum = fail_obj.get("summary") if isinstance(fail_obj, dict) else None
+                    reason = fail_sum or oc.get("reason") or oc.get("error") or oc.get("result")
     item = {
         "event_id": int(row["event_id"]),
         "node_id": str(row["subject_id"]),
@@ -722,6 +753,7 @@ def own_terminal_workspace_failures(
     *,
     closing_actor,
     closing_task_id=None,
+    closing_lease_id=None,
     closing_turn_id=None,
     closing_pool_id=None,
     limit=50,
@@ -734,6 +766,7 @@ def own_terminal_workspace_failures(
         conn, rid, cursor,
         closing_actor=closing_actor,
         closing_task_id=closing_task_id,
+        closing_lease_id=closing_lease_id,
         closing_turn_id=closing_turn_id,
         closing_pool_id=closing_pool_id,
     )
@@ -770,6 +803,7 @@ def _scan_late_evidence(
     closing_actor=None,
     visible_refs=None,
     closing_task_id=None,
+    closing_lease_id=None,
     closing_turn_id=None,
     closing_pool_id=None,
     collect_own_failures=False,
@@ -783,6 +817,7 @@ def _scan_late_evidence(
             conn, rid, cursor,
             closing_actor=closing_actor,
             closing_task_id=closing_task_id,
+            closing_lease_id=closing_lease_id,
             closing_turn_id=closing_turn_id,
             closing_pool_id=closing_pool_id,
         )
@@ -877,6 +912,7 @@ def late_evidence(
     closing_actor=None,
     visible_refs=None,
     closing_task_id=None,
+    closing_lease_id=None,
     closing_turn_id=None,
     closing_pool_id=None,
 ):
@@ -886,6 +922,7 @@ def late_evidence(
         closing_actor=closing_actor,
         visible_refs=visible_refs,
         closing_task_id=closing_task_id,
+        closing_lease_id=closing_lease_id,
         closing_turn_id=closing_turn_id,
         closing_pool_id=closing_pool_id,
         collect_own_failures=False,
@@ -901,6 +938,7 @@ def unseen_own_workspace_failure_only(
     closing_actor,
     visible_refs=None,
     closing_task_id=None,
+    closing_lease_id=None,
     closing_turn_id=None,
     closing_pool_id=None,
 ):
@@ -910,6 +948,7 @@ def unseen_own_workspace_failure_only(
         closing_actor=closing_actor,
         visible_refs=visible_refs,
         closing_task_id=closing_task_id,
+        closing_lease_id=closing_lease_id,
         closing_turn_id=closing_turn_id,
         closing_pool_id=closing_pool_id,
         collect_own_failures=True,

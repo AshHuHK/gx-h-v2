@@ -862,6 +862,51 @@ class Opening:
     transform_check: v62b_handoff.TransformCheck | None = None
     predecessor_auto_refs: tuple[str, ...] = ()
     predecessor_report_check_refs: tuple[str, ...] = ()
+    live_workspace_report_refs: tuple[str, ...] = ()
+
+
+def _cards_for_seat(conn, run_id, caps, snapshot_caps=None):
+    from . import v62_catalog
+    from ..plugins import goal as providers
+
+    catalog_rows = providers.catalog(conn, run_id)
+    full_cards = {
+        m["capability_version"]: m
+        for m in catalog_rows
+        if m.get("capability_version") in caps
+    }
+    if snapshot_caps is None:
+        snapshot_caps = [
+            v62_catalog._method_summary(full_cards[c])
+            for c in caps
+            if c in full_cards
+        ]
+    return [
+        {
+            **card,
+            **full_cards.get(card.get("capability_version"), {}),
+            **(
+                {"family": card["category"]}
+                if "family" not in full_cards.get(card.get("capability_version"), {})
+                and card.get("category")
+                else {}
+            ),
+        }
+        for card in snapshot_caps
+    ]
+
+
+def _requested_seat_category(payload, handoffs):
+    raw = payload.get("seat_category")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    if handoffs:
+        first_pred = handoffs[0]
+        if isinstance(first_pred, dict):
+            pred_seat = first_pred.get("predecessor_seat_category")
+            if isinstance(pred_seat, str) and pred_seat.strip():
+                return pred_seat.strip()
+    return None
 
 
 def _delegation_parent(conn, identity, *, allow_l1=True):
@@ -1922,15 +1967,9 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
     current = harness_policy.current(conn, run_id)
     immediate = ()
     unreviewed_handoff: frozenset[str] = frozenset()
-    # Note: is_consultation == (is_l2 or is_l0_consultation), so every L2 sub-module is
-    # already a consultation worker using extra_visible = visible_refs(conn, parent_mod).
-    if current and not is_consultation:
-        from . import derived_handoff
-        missing = set(refs) - set(json.loads(task["visible_refs_json"]))
-        immediate, unreviewed = derived_handoff.owned_handoff_refs(conn, ident, missing)
-        unreviewed_handoff = frozenset(unreviewed)
     ws_pub_head = None
     ws_extra_refs: set[str] = set()
+    live_workspace_report_refs: list[str] = []
     allow_live_reports = True
     is_recipe_holdout_open = str(payload.get("operation_key") or "").startswith("recipe-")
     if (
@@ -1940,47 +1979,67 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         and workspace_objects.workspace_api_version(conn, run_id) >= 1
         and not workspace_objects.is_blind_seat(conn=conn, run_id=run_id, scope=task["scope"], packet=frozen)
     ):
-        from . import pools as _pools_ws, v62_sources as _v62s_ws
-        # Check effective recipient seat BEFORE resolving workspace-live publications using GX's
-        # centralized is_blind_seat check so an independent evidence_audit / isolated reviewer
-        # never silently inherits prior module reports.
-        eff_seat = payload.get("seat_category")
-        if not eff_seat:
-            run_row_ws = conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
-            if run_row_ws is not None:
-                eff_seat = _pools_ws.resolve_seat_spec(
-                    run_row_ws,
-                    scope="module:pending",
-                    module_id=payload["module_id"],
-                    capabilities=caps,
-                    tools=tools,
-                    focus=payload.get("focus"),
-                    expected_delivery=payload.get("expected_delivery"),
-                    deliverable_stage=payload.get("deliverable_stage"),
-                    route_intent=payload.get("route_intent"),
-                ).get("seat_category")
+        from . import pools as _pools_ws, python_transform as _pyt_ws, v62_sources as _v62s_ws
+        # Derive effective recipient seat via the EXACT SAME normalized inputs commit_open persists
+        # (trimmed requested seat_category, retained predecessor_seat_category, capability cards,
+        # and capabilities_inherited) so planning and persistence never disagree.
+        req_seat = _requested_seat_category(payload, handoffs)
+        run_row_ws = conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        seat_spec_ws = (
+            _pools_ws.resolve_seat_spec(
+                run_row_ws,
+                scope="module:pending",
+                module_id=payload["module_id"],
+                capabilities=caps,
+                capability_cards=_cards_for_seat(conn, run_id, caps),
+                tools=tools,
+                requested_seat_category=req_seat,
+                capabilities_inherited=capabilities_inherited,
+                focus=payload.get("focus"),
+                expected_delivery=payload.get("expected_delivery"),
+                deliverable_stage=payload.get("deliverable_stage"),
+                route_intent=payload.get("route_intent"),
+            )
+            if run_row_ws is not None
+            else ({"seat_category": req_seat} if req_seat else None)
+        )
+        eff_seat = seat_spec_ws.get("seat_category") if isinstance(seat_spec_ws, dict) else req_seat
         recipient_blind = workspace_objects.is_blind_seat(
-            seat={"seat_category": eff_seat} if eff_seat else None,
+            seat=seat_spec_ws,
             packet={
                 "module_id": payload["module_id"],
                 "module": {"communication": new_comm, "open_key": payload.get("operation_key") or ""},
             },
         )
         allow_live_reports = not recipient_blind
-        frozen_vis = set(json.loads(task["visible_refs_json"])) | set(immediate or ())
+        frozen_vis = set(json.loads(task["visible_refs_json"]))
         requested_missing = [r for r in refs if r not in frozen_vis]
         ws_pub_head = _v62s_ws.head_seq(conn)
         for r in requested_missing:
             share_row = workspace_objects.is_shareable_scientific_artifact(conn, run_id, r, src_run_id=run_id)
             if share_row is None:
                 continue
-            if recipient_blind and share_row["kind"] == "module_report_bundle":
-                raise ScopeDenied(
-                    f"Cannot delegate prior module report {r} to blind/independent seat "
-                    f"({eff_seat or new_comm or 'isolated'}); omit prior reports or choose a non-blind seat.",
-                    details={"reason": "blind_isolation_violation", "field": "input_refs", "artifact_ref": r},
-                )
+            # Never bypass derived_transform consultation / ownership gates via workspace-live visibility.
+            if share_row["kind"] == _pyt_ws.ARTIFACT_KIND:
+                continue
+            if share_row["kind"] == "module_report_bundle":
+                if recipient_blind:
+                    raise ScopeDenied(
+                        f"Cannot delegate prior module report {r} to blind/independent seat "
+                        f"({eff_seat or new_comm or 'isolated'}); omit prior reports or choose a non-blind seat.",
+                        details={"reason": "blind_isolation_violation", "field": "input_refs", "artifact_ref": r},
+                    )
+                live_workspace_report_refs.append(r)
             ws_extra_refs.add(r)
+    # Note: is_consultation == (is_l2 or is_l0_consultation), so every L2 sub-module is
+    # already a consultation worker using extra_visible = visible_refs(conn, parent_mod).
+    # Resolve missing derived transforms strictly under the existing owner/consultation rules,
+    # keeping eligible non-transform workspace refs separate so mixed transfers work cleanly.
+    if current and not is_consultation:
+        from . import derived_handoff
+        missing_transforms = set(refs) - set(json.loads(task["visible_refs_json"])) - ws_extra_refs
+        immediate, unreviewed = derived_handoff.owned_handoff_refs(conn, ident, missing_transforms)
+        unreviewed_handoff = frozenset(unreviewed)
     combined_extra = (set(immediate or ()) | set(extra_visible or ()) | ws_extra_refs) or None
     materials = v62b_handoff.select_materials(
         conn,
@@ -2163,6 +2222,7 @@ def prepare_open(conn, *, run_id, task_id, lease_id, thread_id, turn_id, call_id
         transform_check=transform_check,
         predecessor_auto_refs=predecessor_auto_refs,
         predecessor_report_check_refs=predecessor_report_check_refs,
+        live_workspace_report_refs=tuple(live_workspace_report_refs),
     )
 
 
@@ -2267,31 +2327,10 @@ def commit_open(conn, plan):
             deliverable_stage=plan.grant.get("deliverable_stage"),
             consultation_kind=plan.grant.get("consultation_kind"),
         )
-        from . import seat_routing
-        from ..plugins import goal as providers
+        from . import seat_routing, workspace_objects
 
-        full_cards = {
-            m["capability_version"]: m
-            for m in providers.catalog(tx, rid)
-            if m.get("capability_version") in plan.grant["capabilities"]
-        }
-        cards_for_seat = [
-            {
-                **card,
-                **full_cards.get(card.get("capability_version"), {}),
-                **(
-                    {"family": card["category"]}
-                    if "family" not in full_cards.get(card.get("capability_version"), {})
-                    and card.get("category")
-                    else {}
-                ),
-            }
-            for card in plan.snapshot["capabilities"]
-        ]
-        handoff_seat_category = None
-        if plan.grant.get("predecessor_handoff"):
-            first_pred = plan.grant["predecessor_handoff"][0]
-            handoff_seat_category = first_pred.get("predecessor_seat_category")
+        cards_for_seat = _cards_for_seat(tx, rid, plan.grant["capabilities"], plan.snapshot["capabilities"])
+        req_seat = _requested_seat_category(p, plan.grant.get("predecessor_handoff"))
         seat_spec = seat_routing.resolve_and_persist_scope_seat(
             tx,
             rid,
@@ -2300,13 +2339,29 @@ def commit_open(conn, plan):
             capabilities=plan.grant["capabilities"],
             capability_cards=cards_for_seat,
             tools=plan.grant["tools"],
-            requested_seat_category=p.get("seat_category") or handoff_seat_category,
+            requested_seat_category=req_seat,
             capabilities_inherited=plan.capabilities_inherited,
             focus=p.get("focus"),
             expected_delivery=p.get("expected_delivery"),
             deliverable_stage=p.get("deliverable_stage"),
             route_intent=p.get("route_intent"),
         )
+        if plan.live_workspace_report_refs and workspace_objects.is_blind_seat(
+            seat=seat_spec,
+            packet={
+                "module_id": p["module_id"],
+                "module": {"communication": p.get("communication") or "shared", "open_key": p["operation_key"]},
+            },
+        ):
+            raise ScopeDenied(
+                f"Cannot delegate prior module report {plan.live_workspace_report_refs[0]} to blind/independent seat "
+                f"({seat_spec.get('seat_category') or 'isolated'})",
+                details={
+                    "reason": "blind_isolation_violation",
+                    "field": "input_refs",
+                    "artifact_ref": plan.live_workspace_report_refs[0],
+                },
+            )
         task = _new_task(tx, _module(tx, rid, scope))
         receipt_grant = {k: v for k, v in plan.grant.items() if k != "method_options"}
         receipt_grant["method_option_count"] = len(plan.grant.get("method_options") or {})

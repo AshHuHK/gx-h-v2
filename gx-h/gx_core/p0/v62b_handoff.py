@@ -385,7 +385,12 @@ def select_materials(
             meta = service.describe(ref)
             if meta["run_id"] != task["run_id"]:
                 raise ScopeDenied("The selected publication belongs to another Run")
-            description = _description(conn, task["run_id"], ref, meta, pin, task["event_cursor"])
+            classify_cursor = (
+                workspace_publication_head
+                if (workspace_publication_head is not None and ("node_id" in pin or "report_ref" in pin))
+                else task["event_cursor"]
+            )
+            description = _description(conn, task["run_id"], ref, meta, pin, classify_cursor)
             if supplied and supplied["role"] not in _GX_RESULT_ROLES and "report_ref" in pin:
                 description["role"] = supplied["role"]
             material = dict(artifact_ref=ref, sha256=meta["sha256"], name=meta["kind"], publication=pin, **description)
@@ -425,7 +430,9 @@ def check_transforms(conn, task, frozen, materials, decl, original_refs, *, owne
                      parent_module, parent_materials, extra_visible, workspace_publication_head=None,
                      allow_live_reports=True):
     from . import derived_handoff
-    visible = frozenset(json.loads(task["visible_refs_json"])) | frozenset(extra_visible or ())
+    imm_set = frozenset(immediate or ())
+    non_imm_extra = frozenset(extra_visible or ()) - imm_set
+    visible = frozenset(json.loads(task["visible_refs_json"])) | non_imm_extra
     run_id = task["run_id"]
     refs = [m["artifact_ref"] for m in materials]
     pins = derived_handoff.require_origins(conn, run_id, refs, owner=owner, visible=visible)

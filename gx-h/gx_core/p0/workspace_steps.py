@@ -581,12 +581,14 @@ def _collect_node_outputs(
     }
     if node["status"] in ("FAILED", "BLOCKED", "CANCELLED", "SKIPPED_UPSTREAM_EMPTY"):
         ev = conn.execute(
-            """SELECT reason, payload_json FROM events
+            """SELECT event_id, reason, payload_json FROM events
                WHERE run_id=? AND kind='v6.node.settled' AND subject_id=?
+                 AND json_extract(payload_json, '$.status')=?
                ORDER BY event_id DESC LIMIT 1""",
-            (run_id, node_id),
+            (run_id, node_id, node["status"]),
         ).fetchone()
         if ev is not None:
+            res_doc["settlement_event_id"] = int(ev["event_id"])
             if ev["reason"]:
                 res_doc["reason"] = ev["reason"]
             try:

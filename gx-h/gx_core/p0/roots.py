@@ -4099,6 +4099,7 @@ class Roots:
                                         int(dt_row["event_cursor"] or 0),
                                         closing_actor=tid,
                                         closing_task_id=row["task_id"],
+                                        closing_lease_id=row["lease_id"],
                                         closing_turn_id=turn,
                                         closing_pool_id=pool_id,
                                     )
@@ -4152,7 +4153,9 @@ class Roots:
                 else:
                     raise SchemaInvalid("invalid arguments to the assigned GX tool")
             if self.mode.decision_root(row):
-                v6_native.record_call(self.conn, p)
+                v6_native.record_call(
+                    self.conn, p, task_id=row["task_id"], lease_id=row["lease_id"]
+                )
             self.conn.execute("INSERT INTO p0_root_calls VALUES(?,?,?,?,?)",
                               (tid,call_id,turn,digest,ids.canonical_json(answer)))
             return answer

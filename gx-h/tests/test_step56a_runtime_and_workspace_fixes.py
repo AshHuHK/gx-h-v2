@@ -1068,5 +1068,596 @@ class TestStep56ABug4And5WorkspaceDiscoveryAndGuidance(unittest.TestCase):
         self.assertEqual(adv_items[0].get("read_with"), "proof_only")
 
 
+class TestStep56AR2CodexFindings(unittest.TestCase):
+    def test_11_r2_p0_predecessor_inherited_audit_seat_and_padded_seat_block_live_report(self):
+        """Codex R1 P0-1: predecessor inheriting evidence_audit & space-padded seat_category MUST block live report."""
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            obs = work / "obs.txt"
+            obs.write_text("North gauge 12.5 cm.\n", encoding="utf-8")
+            with _ConfirmedStudy(
+                work / "study_r2_p0",
+                spec_updates={
+                    "workspace_api": 1,
+                    "workspace": {"objective_scope": "run"},
+                    "research_effort": "deep",
+                    "research_modules": ["ad_hoc@1"],
+                    "input_files": [{"path": str(obs), "role": "material"}],
+                },
+            ) as s:
+                orig = s.materials[0]
+                # 1) Open shared A with review tools (no decision tools) -> routes to evidence_audit!
+                open_a = s.call(
+                    s.lead, "gx_open_module",
+                    {
+                        "question": "Audit original reading",
+                        "expected_output": "Independent audit report",
+                        "input_refs": [orig],
+                        "communication": "shared",
+                        "tools": ["gx_read_source", "gx_review_evidence", "gx_submit_module_report", "gx_read_artifact"],
+                        "capabilities": [],
+                    },
+                    "open-a-audit",
+                )
+                seat_a = s.conn.execute(
+                    "SELECT seat_category FROM p0_scope_seats WHERE run_id=? AND scope=?",
+                    (s.run_id, open_a["scope"]),
+                ).fetchone()
+                self.assertEqual(seat_a["seat_category"], "evidence_audit")
+                mod_a = s.next_actor(open_a["scope"])
+                rd_a = s.call(mod_a, "gx_read_source", {"source_ref": orig, "segment_id": "p1"}, "rd-a")
+                s.report(mod_a, orig, "rep-a", text=rd_a["text"])
+
+                # 2) Adopt empty revision -> next Lead task has A's report in frozen visibility!
+                s.call(s.lead, v6_native.DECIDE, {"decision": {"rationale": "Ack A", "ops": []}}, "ack-a")
+                lead2 = s.next_actor("run")
+
+                # 3) Open shared B after lead2's cursor and submit B's post-cursor report
+                open_b = s.call(
+                    lead2, "gx_open_module",
+                    {
+                        "question": "Analyze gauge",
+                        "expected_output": "Analysis report",
+                        "input_refs": [orig],
+                        "communication": "shared",
+                        "seat_category": "research_worker",
+                    },
+                    "open-b",
+                )
+                mod_b = s.next_actor(open_b["scope"])
+                rd_b = s.call(mod_b, "gx_read_source", {"source_ref": orig, "segment_id": "p1"}, "rd-b")
+                rep_b = s.report(mod_b, orig, "rep-b", text=rd_b["text"])["report_ref"]
+
+                # 4) C inherits evidence_audit from predecessor A -> MUST block B's post-cursor report!
+                with self.assertRaises(ScopeDenied) as pred_err:
+                    s.call(
+                        lead2, "gx_open_module",
+                        {
+                            "question": "Follow up on A",
+                            "expected_output": "Follow-up audit",
+                            "input_refs": [rep_b],
+                            "communication": "shared",
+                            "predecessor_module_instance_id": open_a["module_instance_id"],
+                        },
+                        "open-c-pred-audit",
+                    )
+                self.assertEqual(pred_err.exception.details.get("reason"), "blind_isolation_violation")
+
+                # 5) Space-padded ' evidence_audit ' -> MUST ALSO block B's post-cursor report!
+                with self.assertRaises(ScopeDenied) as pad_err:
+                    s.call(
+                        lead2, "gx_open_module",
+                        {
+                            "question": "Padded audit",
+                            "expected_output": "Audit",
+                            "input_refs": [rep_b],
+                            "communication": "shared",
+                            "seat_category": " evidence_audit ",
+                        },
+                        "open-c-padded-audit",
+                    )
+                self.assertEqual(pad_err.exception.details.get("reason"), "blind_isolation_violation")
+
+                # 6) Ordinary shared non-audit C without audit predecessor -> SUCCEEDS!
+                open_ok = s.call(
+                    lead2, "gx_open_module",
+                    {
+                        "question": "Synthesize B",
+                        "expected_output": "Synthesis",
+                        "input_refs": [rep_b],
+                        "communication": "shared",
+                        "seat_category": "research_worker",
+                    },
+                    "open-c-ok",
+                )
+                m_ok = json.loads(
+                    s.conn.execute(
+                        "SELECT grant_json FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+                        (s.run_id, open_ok["module_instance_id"]),
+                    ).fetchone()["grant_json"]
+                )
+                self.assertIn(rep_b, m_ok["input_refs"])
+
+    def test_12_r2_p1_consultation_rejects_off_cursor_transform_while_stage_lead_mixed_transfer_succeeds(self):
+        """Codex R1 P1-2: consultation worker MUST NOT bypass off-cursor transform restriction; Stage Lead mixed transfer works."""
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            raw = work / "data.json"
+            raw.write_text(json.dumps({"note": "test note", "value": 42}), encoding="utf-8")
+            with _ConfirmedStudy(
+                work / "study_r2_p1_2",
+                spec_updates={
+                    "workspace_api": 1,
+                    "workspace": {"objective_scope": "run"},
+                    "research_effort": "deep",
+                    "research_modules": ["ad_hoc@1"],
+                    "input_files": [{"path": str(raw), "role": "material"}],
+                },
+            ) as s:
+                orig = s.materials[0]
+                tx_res = s.call(
+                    s.lead, "gx_python_transform",
+                    {
+                        "inputs": [orig],
+                        "code": "import json; d = json.loads(open(INPUTS[0]['path']).read()); open(OUTPUT_PATH, 'w').write(json.dumps({'note': d['note']}))",
+                        "output_filename": "derived.json",
+                        "description": "Extract note",
+                    },
+                    "tx-1",
+                )
+                tx_ref = tx_res["artifact_ref"]
+                # Confirm full read of transform by Lead
+                s.call(s.lead, "gx_read_artifact", {"ref": tx_ref}, "rd-tx")
+
+                # 1) Consultation worker MUST reject off-cursor derived_transform!
+                with self.assertRaises(ScopeDenied) as cons_err:
+                    s.call(
+                        s.lead, "gx_open_module",
+                        {
+                            "question": "Consult on transform",
+                            "expected_output": "Consultation note",
+                            "input_refs": [tx_ref],
+                            "communication": "shared",
+                            "consultation_kind": "consultation",
+                            "tools": ["gx_read_artifact", "gx_submit_module_report"],
+                            "capabilities": [],
+                        },
+                        "open-cons-tx",
+                    )
+                self.assertEqual(cons_err.exception.details.get("reason"), "input_outside_parent_visibility")
+
+                # 2) Ordinary Stage Lead with mixed [post-cursor workspace_output, owned derived_transform] SUCCEEDS!
+                svc = ArtifactService(s.conn)
+                with store.transaction(s.conn):
+                    ws_out = svc.publish_bytes(
+                        namespace=f"{s.run_id}/ws", rel_path="mixed_ws.csv",
+                        kind="workspace_output", media_type="text/csv",
+                        data=b"k,v\na,1\n", run_id=s.run_id,
+                        actor=s.lead.thread, origin="HOST_PUT", provenance={},
+                    )
+                stage_open = s.call(
+                    s.lead, "gx_open_module",
+                    {
+                        "question": "Stage work on mixed outputs",
+                        "expected_output": "Mixed report",
+                        "input_refs": [ws_out.artifact_ref, tx_ref],
+                        "communication": "shared",
+                        "seat_category": "research_worker",
+                    },
+                    "open-stage-mixed",
+                )
+                g_stage = json.loads(
+                    s.conn.execute(
+                        "SELECT grant_json FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+                        (s.run_id, stage_open["module_instance_id"]),
+                    ).fetchone()["grant_json"]
+                )
+                self.assertIn(ws_out.artifact_ref, g_stage["input_refs"])
+                self.assertIn(tx_ref, g_stage["input_refs"])
+
+    def test_13_r2_p1_real_same_turn_job_output_delegates_without_cursor_shift(self):
+        """Codex R1 P1-3: fresh same-turn real job output passes BOTH manifest and classification without cursor shift."""
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            raw_p = work / "raw.json"
+            window = {"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T02:00:00Z"}
+            raw_p.write_text(
+                json.dumps({
+                    "site_id": "site_alpha",
+                    "unit": "kWh",
+                    "window": window,
+                    "expected_channels": ["hvac", "lab"],
+                    "reported_loss_kwh": 0.0,
+                    "intervals": [
+                        {"ts": "2026-01-01T00:00:00Z", "main_kwh": 100.0, "submeters": {"hvac": 60.0, "lab": 38.0}},
+                        {"ts": "2026-01-01T01:00:00Z", "main_kwh": 100.0, "submeters": {"hvac": 60.0, "lab": 38.0}},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            with _ConfirmedStudy(
+                work / "study_r2_p1_3",
+                spec_updates={
+                    "workspace_api": 1,
+                    "workspace": {"objective_scope": "run"},
+                    "research_effort": "deep",
+                    "capabilities": ["meter-telemetry-ingest@3"],
+                    "research_modules": ["ad_hoc@1"],
+                    "input_files": [{"path": str(raw_p), "role": "raw_telemetry"}],
+                },
+            ) as s:
+                cursor_before = s.conn.execute(
+                    "SELECT rc.event_cursor FROM v6_decision_tasks dt "
+                    "JOIN research_contexts rc ON rc.context_ref=dt.context_ref AND rc.run_id=dt.run_id "
+                    "WHERE dt.run_id=? AND dt.task_id=?",
+                    (s.run_id, s.lead.task_id),
+                ).fetchone()["event_cursor"]
+
+                step_res = s.call(
+                    s.lead, "gx_run_step",
+                    {
+                        "capability": "meter-telemetry-ingest@3",
+                        "inputs": {"raw_telemetry": s.materials[0]},
+                        "wait": True,
+                        "timeout_s": 30,
+                    },
+                    "run-meter-step",
+                )
+                self.assertIn(step_res["status"], ("SUCCEEDED", "REUSED"), step_res)
+                job_out_ref = step_res["result_ref"]
+                self.assertTrue(job_out_ref)
+
+                # Delegate the fresh post-cursor job output WITHOUT refreshing Lead's brief cursor!
+                opened = s.call(
+                    s.lead, "gx_open_module",
+                    {
+                        "question": "Inspect telemetry series",
+                        "expected_output": "Telemetry check",
+                        "input_refs": [job_out_ref],
+                        "communication": "shared",
+                        "seat_category": "research_worker",
+                    },
+                    "open-with-fresh-job-out",
+                )
+                g_mod = json.loads(
+                    s.conn.execute(
+                        "SELECT grant_json FROM v62_modules WHERE run_id=? AND module_instance_id=?",
+                        (s.run_id, opened["module_instance_id"]),
+                    ).fetchone()["grant_json"]
+                )
+                self.assertIn(job_out_ref, g_mod["input_refs"])
+                cursor_after = s.conn.execute(
+                    "SELECT rc.event_cursor FROM v6_decision_tasks dt "
+                    "JOIN research_contexts rc ON rc.context_ref=dt.context_ref AND rc.run_id=dt.run_id "
+                    "WHERE dt.run_id=? AND dt.task_id=?",
+                    (s.run_id, s.lead.task_id),
+                ).fetchone()["event_cursor"]
+                self.assertEqual(cursor_after, cursor_before)
+
+    def test_14_r2_p1_post_compaction_full_body_read_clears_late_evidence_and_blocks_old_call(self):
+        """Codex R1 P1-4: post-compaction confirmed full read uses event_seq + call rowid cutoff cleanly."""
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            note = work / "obs.txt"
+            note.write_text("North gauge 18.6 cm.\n", encoding="utf-8")
+            with _ConfirmedStudy(
+                work / "study_r2_p1_4",
+                spec_updates={
+                    "workspace_api": 1,
+                    "workspace": {"objective_scope": "run"},
+                    "input_files": [{"path": str(note), "role": "material"}],
+                },
+            ) as s:
+                orig = s.materials[0]
+                rd = s.call(s.lead, "gx_read_source", {"source_ref": orig, "segment_id": "p1"}, "rd-orig")
+                ext = s.call(
+                    s.lead, "gx_extract_evidence",
+                    {
+                        "source_ref": orig, "segment_id": "p1", "receipt_id": rd["receipt_id"],
+                        "quote": rd["text"], "claim": rd["text"], "direction": "supports",
+                        "applicability": "North gauge.", "confidence_basis": "Direct note.",
+                    },
+                    "ext-orig",
+                )
+                svc = ArtifactService(s.conn)
+                with store.transaction(s.conn):
+                    act = svc.publish_bytes(
+                        namespace=f"{s.run_id}/ws", rel_path="ch_act.json",
+                        kind="workspace_activity", media_type="application/json",
+                        data=b"{}", run_id=s.run_id, actor="child-actor-c", origin="HOST_PUT", provenance={},
+                    )
+                    res_art = svc.publish_bytes(
+                        namespace=f"{s.run_id}/ws", rel_path="ch_res.json",
+                        kind="job_result", media_type="application/json",
+                        data=b'{"ok":true}', run_id=s.run_id, actor="child-actor-c", origin="JOB_OUTPUT", provenance={},
+                    )
+                    ws_info = s.conn.execute("PRAGMA table_info(workspace_steps)").fetchall()
+                    row_vals = {
+                        "op_id": "op_comp_1", "run_id": s.run_id, "node_id": "node_comp_1",
+                        "method": "cap@1", "capability": "cap@1",
+                        "request_sha": "b" * 64, "activity_ref": act.artifact_ref,
+                        "created_at": "2026-12-29T00:00:00Z",
+                    }
+                    cols = [r[1] for r in ws_info if r[1] in row_vals]
+                    s.conn.execute(
+                        f"INSERT INTO workspace_steps({','.join(cols)}) VALUES({','.join('?' for _ in cols)})",
+                        tuple(row_vals[c] for c in cols),
+                    )
+                    store.append_event(
+                        s.conn, run_id=s.run_id, kind="v6.node.settled", actor="gx:job",
+                        subject_kind="node", subject_id="node_comp_1",
+                        payload={"node_id": "node_comp_1", "status": "SUCCEEDED", "result_ref": res_art.artifact_ref},
+                    )
+                    lead_rk = s.conn.execute(
+                        "SELECT root_key FROM p0_roots WHERE thread_id=?", (s.lead.thread,)
+                    ).fetchone()["root_key"]
+                    s.roots._allow_refs(lead_rk, [res_art.artifact_ref])
+
+                # Execute a pre-compaction raw read call (NOT yet confirmed)
+                pre_call_body = s.roots._call({
+                    "threadId": s.lead.thread, "turnId": s.lead.turn, "callId": "rd-pre-comp",
+                    "tool": "gx_read_artifact", "arguments": {"ref": res_art.artifact_ref},
+                })
+                # Record real compaction boundary via root_delivery event!
+                last_call_rowid = s.conn.execute(
+                    "SELECT coalesce(max(rowid), 0) FROM p0_root_calls WHERE thread_id=?",
+                    (s.lead.thread,),
+                ).fetchone()[0]
+                with store.transaction(s.conn):
+                    store.append_event(
+                        s.conn, run_id=s.run_id, kind="p0.thread.compacted", actor=s.lead.thread,
+                        subject_kind="thread", subject_id=s.lead.thread,
+                        payload={"method": "thread/compacted", "turn_id": s.lead.turn, "last_call_rowid": int(last_call_rowid)},
+                    )
+
+                # Delayed confirmation of PRE-compaction call MUST NOT clear late_evidence!
+                lead_row = dict(s.conn.execute("SELECT * FROM p0_roots WHERE thread_id=?", (s.lead.thread,)).fetchone())
+                with store.transaction(s.conn):
+                    v623_exposure.read_completed(
+                        s.conn, lead_row, s.lead.turn,
+                        {
+                            "type": "dynamicToolCall", "tool": "gx_read_artifact", "status": "completed",
+                            "success": True, "id": "rd-pre-comp", "arguments": {"ref": res_art.artifact_ref},
+                            "contentItems": [{"type": "inputText", "text": ids.canonical_json(pre_call_body)}],
+                        },
+                        thread_id=s.lead.thread, pool_id=lead_row.get("pool_id") or "oauth",
+                    )
+                close_args = {
+                    "conclusion": rd["text"],
+                    "evidence_refs": [orig, ext["evidence_ref"]],
+                    "stop_reason": "SCIENTIFIC_COMPLETION",
+                    "unresolved": [],
+                }
+                self.assertIsNotNone(
+                    v62_rounds.late_evidence(
+                        s.conn, s.run_id, 0, closing_actor=s.lead.thread,
+                        closing_task_id=s.lead.task_id, closing_lease_id=lead_row["lease_id"],
+                        closing_turn_id=s.lead.turn,
+                    )
+                )
+
+                # Fresh POST-compaction confirmed full read -> clears late_evidence and ADOPTS close!
+                s.call(s.lead, "gx_read_artifact", {"ref": res_art.artifact_ref}, "rd-post-comp")
+                closed = s.call(s.lead, "gx_close_run", close_args, "close-post-comp")
+                self.assertEqual(closed["outcome"], "adopted")
+
+    def test_15_r2_p1_lease_reissue_blocks_old_lease_receipt_and_stale_callback(self):
+        """Codex R1 P1-5: status delivery MUST NOT cross a lease replacement (neither pre-reissue nor delayed callback)."""
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            note = work / "obs.txt"
+            note.write_text("Gauge reading 18.6 cm.\n", encoding="utf-8")
+            with _ConfirmedStudy(
+                work / "study_r2_p1_5",
+                spec_updates={
+                    "workspace_api": 1,
+                    "workspace": {"objective_scope": "run"},
+                    "input_files": [{"path": str(note), "role": "material"}],
+                },
+            ) as s:
+                orig = s.materials[0]
+                rd = s.call(s.lead, "gx_read_source", {"source_ref": orig, "segment_id": "p1"}, "rd-1")
+                ext = s.call(
+                    s.lead, "gx_extract_evidence",
+                    {
+                        "source_ref": orig, "segment_id": "p1", "receipt_id": rd["receipt_id"],
+                        "quote": rd["text"], "claim": rd["text"], "direction": "supports",
+                        "applicability": "Gauge.", "confidence_basis": "Direct.",
+                    },
+                    "ext-1",
+                )
+                ev_id = TestStep56ABug3CloseAndWorkspace._seed_ws_failure(
+                    self, s.conn, s.run_id, s.lead.thread, "wsn_lease_1", "FAILED"
+                )
+                old_root = dict(s.conn.execute("SELECT * FROM p0_roots WHERE thread_id=?", (s.lead.thread,)).fetchone())
+                old_lease = old_root["lease_id"]
+
+                # Call gx_task_context under old_lease (produced under old_lease, two calls: one confirmed before reissue,
+                # one left unconfirmed to simulate delayed callback arriving AFTER reissue!)
+                ctx_old_confirmed = s.roots._call({
+                    "threadId": s.lead.thread, "turnId": s.lead.turn, "callId": "ctx-old-conf",
+                    "tool": "gx_task_context", "arguments": {},
+                })
+                ctx_old_delayed = s.roots._call({
+                    "threadId": s.lead.thread, "turnId": s.lead.turn, "callId": "ctx-old-delay",
+                    "tool": "gx_task_context", "arguments": {"full": True},
+                })
+                TestStep56ABug3CloseAndWorkspace._confirm_ws_status(
+                    self, s, old_root, s.lead.turn, "ctx-old-conf", "gx_task_context", {}, ctx_old_confirmed
+                )
+
+                # Simulate real transport lease reissue on the SAME task & thread (mirrors roots.py:3048-3058)!
+                with store.transaction(s.conn):
+                    old_l = store.validate_lease(s.conn, old_lease, task_id=old_root["task_id"])
+                    store.release_lease(s.conn, old_l["lease_id"])
+                    reissued = store.issue_lease(
+                        s.conn, task_id=old_root["task_id"], owner=old_l["owner"],
+                        principal=s.lead.thread, worker_role=old_l["worker_role"],
+                        attempt=old_l["attempt"], seconds=600,
+                    )
+                    new_lease = reissued["lease_id"]
+                    s.conn.execute(
+                        "UPDATE tasks SET lease_id=? WHERE task_id=? AND lease_id=?",
+                        (new_lease, old_root["task_id"], old_l["lease_id"]),
+                    )
+                    s.conn.execute(
+                        "UPDATE p0_roots SET lease_id=? WHERE root_key=?",
+                        (new_lease, old_root["root_key"]),
+                    )
+                new_root = dict(s.conn.execute("SELECT * FROM p0_roots WHERE thread_id=?", (s.lead.thread,)).fetchone())
+                self.assertEqual(new_root["lease_id"], new_lease)
+
+                # 1) Stale callback for ctx-old-delay arriving AFTER reissue MUST NOT record delivery on new_lease!
+                TestStep56ABug3CloseAndWorkspace._confirm_ws_status(
+                    self, s, new_root, s.lead.turn, "ctx-old-delay", "gx_task_context", {"full": True}, ctx_old_delayed
+                )
+                new_lease_evs = s.conn.execute(
+                    "SELECT count(*) FROM events WHERE run_id=? AND kind=? AND json_extract(payload_json,'$.lease_id')=?",
+                    (s.run_id, v623_exposure.EVENT_WS_STATUS_DELIVERED, new_lease),
+                ).fetchone()[0]
+                self.assertEqual(new_lease_evs, 0)
+
+                # 2) Close on new_lease STILL sees ev_id as unseen_own_workspace_failures (old_lease receipt doesn't cross!)
+                close_args = {
+                    "conclusion": rd["text"],
+                    "evidence_refs": [orig, ext["evidence_ref"]],
+                    "stop_reason": "SCIENTIFIC_COMPLETION",
+                    "unresolved": [],
+                }
+                with self.assertRaises(SchemaInvalid) as err_new:
+                    s.call(s.lead, "gx_close_run", close_args, "close-on-new-lease")
+                self.assertEqual(err_new.exception.details.get("reason"), "unseen_own_workspace_failures")
+                self.assertEqual(err_new.exception.details["unseen_own_failures"][0]["event_id"], ev_id)
+
+                # 3) Fresh gx_task_context() + confirmation on new_lease DOES clear it and adopts close!
+                ctx_new = s.roots._call({
+                    "threadId": s.lead.thread, "turnId": s.lead.turn, "callId": "ctx-new-lease",
+                    "tool": "gx_task_context", "arguments": {},
+                })
+                self.assertEqual([x["event_id"] for x in ctx_new.get("own_terminal_workspace_steps") or []], [ev_id])
+                TestStep56ABug3CloseAndWorkspace._confirm_ws_status(
+                    self, s, new_root, s.lead.turn, "ctx-new-lease", "gx_task_context", {}, ctx_new
+                )
+                closed = s.call(s.lead, "gx_close_run", close_args, "close-new-lease-ok")
+                self.assertEqual(closed["outcome"], "adopted")
+
+    def test_16_r2_p2_direct_run_step_exact_settlement_id_and_failure_summary(self):
+        """Codex R1 P2-6 & P2-7: direct gx_run_step binds exact settlement_event_id; grouped failure surfaces real cause."""
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            note = work / "obs.txt"
+            note.write_text("Gauge reading 18.6 cm.\n", encoding="utf-8")
+            with _ConfirmedStudy(
+                work / "study_r2_p2",
+                spec_updates={
+                    "workspace_api": 1,
+                    "workspace": {"objective_scope": "run"},
+                    "input_files": [{"path": str(note), "role": "material"}],
+                },
+            ) as s:
+                svc = ArtifactService(s.conn)
+                with store.transaction(s.conn):
+                    act = svc.publish_bytes(
+                        namespace=f"{s.run_id}/ws", rel_path="act_p2.json",
+                        kind="workspace_activity", media_type="application/json",
+                        data=b"{}", run_id=s.run_id, actor=s.lead.thread, origin="HOST_PUT", provenance={},
+                    )
+                    ws_info = s.conn.execute("PRAGMA table_info(workspace_steps)").fetchall()
+                    row_vals = {
+                        "op_id": "op_p2_1", "run_id": s.run_id, "node_id": "wsn_p2_1",
+                        "method": "meter-telemetry-ingest@3", "capability": "meter-telemetry-ingest@3",
+                        "request_sha": "c" * 64, "activity_ref": act.artifact_ref,
+                        "created_at": "2026-12-29T00:00:00Z",
+                    }
+                    cols = [r[1] for r in ws_info if r[1] in row_vals]
+                    s.conn.execute(
+                        f"INSERT INTO workspace_steps({','.join(cols)}) VALUES({','.join('?' for _ in cols)})",
+                        tuple(row_vals[c] for c in cols),
+                    )
+                    # Job row with outcome.failure.summary (no top-level reason)
+                    s.conn.execute(
+                        """INSERT INTO jobs(
+                            job_id, run_id, capability_id, capability_version, env_id, status,
+                            idempotency_key, submit_intent_json, scheduler_kind, input_manifest_ref,
+                            resources_json, preflight_json, side_effect_status, timeout_seconds,
+                            staging_ref, outcome_json, created_at
+                        ) VALUES('gxj_p2_fail', ?, 'meter-telemetry-ingest', '3', 'env', 'FAILED',
+                                 'ik_p2', '{}', 'local', 'gxa_in', '{}', '{}', 'APPLIED', 60,
+                                 'stg', ?, '2026-12-29T00:00:00Z')""",
+                        (
+                            s.run_id,
+                            json.dumps({
+                                "result": "exited", "exit_code": 1,
+                                "failure": {"summary": "the tool ended with exit code 1"},
+                            }),
+                        ),
+                    )
+                    ev1 = store.append_event(
+                        s.conn, run_id=s.run_id, kind="v6.node.settled", actor="gx:job",
+                        subject_kind="node", subject_id="wsn_p2_1",
+                        payload={"node_id": "wsn_p2_1", "status": "FAILED", "job_id": "gxj_p2_fail", "result_ref": None},
+                    )
+                    # Second jobless BLOCKED node whose ONLY cause is in events.reason column!
+                    act2 = svc.publish_bytes(
+                        namespace=f"{s.run_id}/ws", rel_path="act_p2_blk.json",
+                        kind="workspace_activity", media_type="application/json",
+                        data=b"{}", run_id=s.run_id, actor=s.lead.thread, origin="HOST_PUT", provenance={},
+                    )
+                    row_vals2 = {**row_vals, "op_id": "op_p2_blk", "node_id": "wsn_p2_blk", "activity_ref": act2.artifact_ref}
+                    s.conn.execute(
+                        f"INSERT INTO workspace_steps({','.join(cols)}) VALUES({','.join('?' for _ in cols)})",
+                        tuple(row_vals2[c] for c in cols),
+                    )
+                    store.append_event(
+                        s.conn, run_id=s.run_id, kind="v6.node.settled", actor="gx:job",
+                        subject_kind="node", subject_id="wsn_p2_blk",
+                        reason="missing prerequisite input artifact",
+                        payload={"node_id": "wsn_p2_blk", "status": "BLOCKED", "result_ref": None},
+                    )
+
+                # P2-7: grouped summary surfaces failure.summary AND events.reason (never generic 'exited'!)
+                lead_row = dict(s.conn.execute("SELECT * FROM p0_roots WHERE thread_id=?", (s.lead.thread,)).fetchone())
+                fails = v62_rounds.own_terminal_workspace_failures(
+                    s.conn, s.run_id, 0,
+                    closing_actor=s.lead.thread,
+                    closing_task_id=s.lead.task_id,
+                    closing_lease_id=lead_row["lease_id"],
+                    closing_turn_id=s.lead.turn,
+                )
+                by_nid = {x["node_id"]: x for x in fails}
+                self.assertEqual(by_nid["wsn_p2_1"]["reason"], "the tool ended with exit code 1")
+                self.assertEqual(by_nid["wsn_p2_blk"]["reason"], "missing prerequisite input artifact")
+
+                # P2-6: delayed direct gx_run_step bound to settlement_event_id=ev1 MUST NOT ack a later ev2 on same node!
+                body_ev1 = {"node_id": "wsn_p2_1", "status": "FAILED", "settlement_event_id": ev1}
+                with store.transaction(s.conn):
+                    v6_native.record_call(
+                        s.conn,
+                        {"threadId": s.lead.thread, "turnId": s.lead.turn, "callId": "rs-ev1",
+                         "tool": "gx_run_step", "arguments": {"capability": "meter-telemetry-ingest@3"}},
+                        task_id=lead_row["task_id"], lease_id=lead_row["lease_id"],
+                    )
+                    s.conn.execute(
+                        "INSERT INTO p0_root_calls VALUES(?,?,?,?,?)",
+                        (s.lead.thread, "rs-ev1", s.lead.turn, "sha", ids.canonical_json(body_ev1)),
+                    )
+                    ev2 = store.append_event(
+                        s.conn, run_id=s.run_id, kind="v6.node.settled", actor="gx:job",
+                        subject_kind="node", subject_id="wsn_p2_1",
+                        payload={"node_id": "wsn_p2_1", "status": "FAILED", "job_id": "gxj_p2_fail_2", "result_ref": None},
+                    )
+                TestStep56ABug3CloseAndWorkspace._confirm_ws_status(
+                    self, s, lead_row, s.lead.turn, "rs-ev1", "gx_run_step",
+                    {"capability": "meter-telemetry-ingest@3"}, body_ev1,
+                )
+                delivered = v62_rounds._delivered_own_workspace_statuses(
+                    s.conn, s.run_id, 0,
+                    closing_actor=s.lead.thread, closing_task_id=s.lead.task_id,
+                    closing_lease_id=lead_row["lease_id"], closing_turn_id=s.lead.turn,
+                )
+                self.assertIn((ev1, "wsn_p2_1", "FAILED"), delivered)
+                self.assertNotIn((ev2, "wsn_p2_1", "FAILED"), delivered)
+
+
 if __name__ == "__main__":
     unittest.main()

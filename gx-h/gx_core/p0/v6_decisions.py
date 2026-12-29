@@ -1417,6 +1417,7 @@ def _require_close_context(conn, run_id, task, root, turn_id, decision):
             closing_actor=root["thread_id"],
             visible_refs=vis_refs,
             closing_task_id=task["task_id"],
+            closing_lease_id=root_dict.get("lease_id"),
             closing_turn_id=turn_id,
             closing_pool_id=root_pool,
         )
@@ -1441,6 +1442,7 @@ def _require_close_context(conn, run_id, task, root, turn_id, decision):
                     closing_actor=root["thread_id"],
                     visible_refs=vis_refs,
                     closing_task_id=task["task_id"],
+                    closing_lease_id=root_dict.get("lease_id"),
                     closing_turn_id=turn_id,
                     closing_pool_id=root_pool,
                 )

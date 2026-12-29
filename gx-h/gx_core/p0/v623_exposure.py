@@ -246,13 +246,18 @@ def workspace_status_completed(conn, root, turn, item, *, thread_id=None, pool_i
         return
     if not isinstance(request, dict) or request.get("tool") != item["tool"] or request.get("arguments") != args:
         return
-    if request.get("child_id"):
+    if request.get("child_id") or (isinstance(request.get("arguments"), dict) and "_child_thread_id" in request["arguments"]):
         return
     if not isinstance(body, dict):
         return
     run_id = root["run_id"]
     task_id = root.get("task_id")
-    if not task_id or not workspace_objects._table_exists(conn, "workspace_steps"):
+    lease_id = root.get("lease_id")
+    if not task_id or not lease_id or not workspace_objects._table_exists(conn, "workspace_steps"):
+        return
+    # Require transactional assignment binding from the producing call so a stale callback
+    # arriving after lease reissue is never credited to the replacement lease.
+    if request.get("task_id") != task_id or request.get("lease_id") != lease_id:
         return
     task = conn.execute(
         """SELECT dt.scope, rc.event_cursor
@@ -281,16 +286,10 @@ def workspace_status_completed(conn, root, turn, item, *, thread_id=None, pool_i
     elif item["tool"] == "gx_run_step":
         st = body.get("status")
         nid = body.get("node_id")
-        if st in _OWN_TERMINAL_FAIL_STATUSES and isinstance(nid, str) and nid:
-            ev_row = conn.execute(
-                """SELECT event_id FROM events
-                   WHERE run_id=? AND kind='v6.node.settled' AND subject_id=?
-                     AND event_id>? AND json_extract(payload_json,'$.status')=?
-                   ORDER BY event_id DESC LIMIT 1""",
-                (run_id, nid, int(task["event_cursor"] or 0), st),
-            ).fetchone()
-            if ev_row is not None:
-                candidates.append((int(ev_row["event_id"]), nid, st))
+        ev_id = body.get("settlement_event_id")
+        if (st in _OWN_TERMINAL_FAIL_STATUSES and isinstance(nid, str) and nid
+                and type(ev_id) is int and ev_id > int(task["event_cursor"] or 0)):
+            candidates.append((ev_id, nid, st))
     if not candidates:
         return
 
@@ -316,7 +315,7 @@ def workspace_status_completed(conn, root, turn, item, *, thread_id=None, pool_i
     if not verified:
         return
 
-    subject_id = ids.sha256_of_obj([pool, thread, turn, call_id, item["tool"]])
+    subject_id = ids.sha256_of_obj([pool, thread, task_id, lease_id, turn, call_id, item["tool"]])
     if conn.execute(
         "SELECT 1 FROM events WHERE run_id=? AND kind=? AND subject_kind='workspace_status_delivery' AND subject_id=? LIMIT 1",
         (run_id, EVENT_WS_STATUS_DELIVERED, subject_id),

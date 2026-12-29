@@ -2701,12 +2701,16 @@ def task_refs(conn, row):
     return json.loads(scope["visible_refs_json"])
 
 
-def record_call(conn, p):
+def record_call(conn, p, *, task_id=None, lease_id=None):
     # Foreign keys bind this public request to the actual Root. Keep no transport
     # headers, secrets, hidden reasoning or unrelated model events.
     request = {k: p[k] for k in ("threadId", "turnId", "callId", "tool", "arguments")}
     if p.get("namespace"):
         request["namespace"] = p["namespace"]
+    if task_id is not None:
+        request["task_id"] = task_id
+    if lease_id is not None:
+        request["lease_id"] = lease_id
     conn.execute("INSERT INTO p0_v6_native_calls VALUES(?,?,?,?)",
                  (p["threadId"], p["callId"], p["turnId"], ids.canonical_json(request)))
 
@@ -2902,7 +2906,12 @@ def execute_workspace_tool(
                         "UPDATE v6_decision_tasks SET visible_refs_json=? WHERE task_id=? AND run_id=?",
                         (ids.canonical_json(cur_vis), parent_row["task_id"], roots.run_id),
                     )
-        record_call(roots.conn, redacted_p)
+        record_call(
+            roots.conn,
+            redacted_p,
+            task_id=parent_row["task_id"],
+            lease_id=parent_row["lease_id"],
+        )
         roots.conn.execute(
             "INSERT INTO p0_root_calls VALUES(?,?,?,?,?)",
             (receipt_thread, receipt_call_id, receipt_turn, req_sha, ids.canonical_json(answer)),
@@ -3562,7 +3571,7 @@ def _call(roots, p, original=None):
                                                     answer.get("aliases") if tool == DECIDE else None)
                     if tool == v6_recipes.INSTANTIATE:
                         answer["logical_join"] = {k:joined[k] for k in ("key","revision","state","registration_event","outcome_event")}
-            record_call(roots.conn, p)
+            record_call(roots.conn, p, task_id=row["task_id"], lease_id=row["lease_id"])
             roots.conn.execute("INSERT INTO p0_root_calls VALUES(?,?,?,?,?)",
                                (thread, call_id, turn, request_sha, ids.canonical_json(answer)))
         # Post-commit (outside SQLite write tx!): if Lead actively requested read-only diagnostic help, open it once!

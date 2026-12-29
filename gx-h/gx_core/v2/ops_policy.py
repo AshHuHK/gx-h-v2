@@ -251,7 +251,13 @@ def _rule_matches(match: Mapping[str, Any], *, capability_version: str, provider
         raise SchemaInvalid(f"unknown ops match field(s): {sorted(unknown)}")
     cap_id = capability_version.split("@", 1)[0]
     if "capabilities" in match:
-        caps = [match["capabilities"]] if isinstance(match["capabilities"], str) else list(match["capabilities"])
+        raw_caps = match["capabilities"]
+        if isinstance(raw_caps, str):
+            caps = [raw_caps]
+        elif isinstance(raw_caps, list) and all(isinstance(c, str) and c.strip() for c in raw_caps):
+            caps = list(raw_caps)
+        else:
+            raise SchemaInvalid(f"ops match.capabilities must be string or list of strings, got {raw_caps!r}")
         if capability_version not in caps and cap_id not in caps and "*" not in caps:
             return False
     if "capability" in match and str(match["capability"]) not in (capability_version, cap_id, "*"):
@@ -341,7 +347,7 @@ def resolve_policy(
         for idx, rule in enumerate(rules):
             if not isinstance(rule, Mapping) or not isinstance(rule.get("set"), Mapping):
                 raise SchemaInvalid(f"ops.{layer}[{idx}] must contain a 'set' mapping")
-            match = rule.get("match") or {}
+            match = rule["match"] if "match" in rule else {}
             if not isinstance(match, Mapping):
                 raise SchemaInvalid(f"ops.{layer}[{idx}].match must be a mapping")
             if _rule_matches(match, capability_version=capability_version, provider_pin=provider_pin, resource_class=resource_class):

@@ -119,6 +119,7 @@ class ArtifactStore:
                 tmp_path.unlink(missing_ok=True)
                 return PreparedBlob(sha256=sha256, bytes=size, blob_path=target)
         os.replace(tmp_path, target)
+        os.chmod(target, 0o444)
         fsync_dir(target.parent)
         return PreparedBlob(sha256=sha256, bytes=size, blob_path=target)
 

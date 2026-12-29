@@ -186,8 +186,20 @@ def _receipt_matches_binding(
     for row in pub:
         if not isinstance(row, Mapping) or not isinstance(row.get("output_name"), str) or not isinstance(row.get("sha256"), str):
             return False
-        reported[row["output_name"]] = row["sha256"]
-    return reported == expected
+        name = row["output_name"]
+        if name in reported:
+            return False  # Reject duplicate/conflicting output rows.
+        reported[name] = row["sha256"]
+    if reported != expected:
+        return False
+    elig = result.get("consumption_eligibility")
+    if isinstance(elig, list):
+        for row in elig:
+            if isinstance(row, Mapping):
+                oname, osha = row.get("output_name"), row.get("structure_sha256")
+                if isinstance(oname, str) and oname in expected and isinstance(osha, str) and osha != expected[oname]:
+                    return False
+    return True
 
 
 def assess(

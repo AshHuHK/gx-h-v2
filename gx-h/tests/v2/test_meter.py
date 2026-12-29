@@ -226,6 +226,19 @@ class TestStage0MeterEndToEnd(unittest.TestCase):
         rec_wrong = assess(adm, {"balance.json": (tampered_path, "0" * 64)}, ro_ctx, registry=_WrongReceiptReg())  # type: ignore[arg-type]
         self.assertEqual(rec_wrong["overall_scientific_verdict"], "UNASSESSED")
         self.assertEqual(rec_wrong["reason"], "verifier_receipt_binding_mismatch")
+        # Duplicate/conflicting published_outputs row in receipt -> rejected as UNASSESSED!
+        dup_rec = dict(rec_ok)
+        dup_rec["job_id"] = adm["job_id"]
+        dup_rec["published_outputs"] = [
+            {"output_name": "balance.json", "sha256": "1" * 64},
+            {"output_name": "balance.json", "sha256": "0" * 64},
+        ]
+        class _DupReceiptReg:
+            def load(self, vid, *, expected_digest=None):
+                return LoadedVerifier(vid, "p", "1", expected_digest or "a" * 64, VerifierContribution(vid, "1", lambda **_kw: dict(dup_rec)))
+        rec_dup = assess(adm, {"balance.json": (tampered_path, "0" * 64)}, ro_ctx, registry=_DupReceiptReg())  # type: ignore[arg-type]
+        self.assertEqual(rec_dup["overall_scientific_verdict"], "UNASSESSED")
+        self.assertEqual(rec_dup["reason"], "verifier_receipt_binding_mismatch")
 
         # Bonus Control 9: TOCTOU tamper during/after prepare_file cannot produce false VERIFIED.
         orig_prep = self.arts.prepare_file
@@ -266,14 +279,45 @@ class TestStage0MeterEndToEnd(unittest.TestCase):
         j_up_done = self.engine.wait(j_up["job_id"], timeout_seconds=15.0)
         self.assertEqual(j_up_done["status"], "SUCCEEDED")
         up_outs = self.arts.read_json(j_up_done["completion_ref"], run_id=rid)["outputs"]
-        # Misbinding loose_ref under output='strict.json' MUST raise SchemaInvalid with zero dispatch!
-        with self.assertRaises(SchemaInvalid):
+        # Misbinding loose_ref under output='strict.json' MUST raise SchemaInvalid with or without source_ref!
+        for src_arg in (j_up_done["job_id"], None, "gxj_nonexistent"):
+            with self.assertRaises(SchemaInvalid):
+                self.engine.submit(BoundCall(
+                    run_id=rid, op_id=f"misbound_{src_arg}", capability_version="use@1",
+                    argv_template=["{env.python}", "-c", "pass", "{in.spec}"],
+                    inputs=[NamedInputEdge("spec", up_outs["loose.json"]["artifact_ref"], output="strict.json", seq=0, source_ref=src_arg)],
+                    resolved=res_up, science_key="sk-bad", budget_ref="b-meter",
+                ))
+        # Placeholder collision (`samples` seq 0 vs literal role `samples.0` seq 1) refused in BOTH orders!
+        e_a = NamedInputEdge("samples", up_outs["strict.json"]["artifact_ref"], output="strict.json", seq=0)
+        e_b = NamedInputEdge("samples.0", up_outs["loose.json"]["artifact_ref"], output="loose.json", seq=1)
+        for pair in ([e_a, e_b], [e_b, e_a]):
+            with self.assertRaises(SchemaInvalid):
+                self.engine.submit(BoundCall(
+                    run_id=rid, op_id="col_test", capability_version="use@1",
+                    argv_template=["{env.python}", "-c", "pass", "{in.samples}", "{in.samples.0}"],
+                    inputs=pair, resolved=res_up, science_key="sk-col", budget_ref="b-meter",
+                ))
+        # Swapping entry_script on same op_id (attempt 1 OR attempt 2) MUST raise IdempotencyConflict!
+        j_es = self.engine.submit(BoundCall(
+            run_id=rid, op_id="es_idem", capability_version="use@1",
+            argv_template=["{env.python}", "-c", "import pathlib,sys; pathlib.Path(sys.argv[1],'x.txt').write_text('1')", "{out.dir}"],
+            inputs=[], resolved=res_up, science_key="sk-es", budget_ref="b-meter", entry_script="script_a.py",
+        ))
+        with self.assertRaises(IdempotencyConflict):
             self.engine.submit(BoundCall(
-                run_id=rid, op_id="misbound_op", capability_version="use@1",
-                argv_template=["{env.python}", "-c", "pass", "{in.spec}"],
-                inputs=[NamedInputEdge("spec", up_outs["loose.json"]["artifact_ref"], output="strict.json", seq=0, source_ref=j_up_done["job_id"])],
-                resolved=res_up, science_key="sk-bad", budget_ref="b-meter",
+                run_id=rid, op_id="es_idem", capability_version="use@1",
+                argv_template=["{env.python}", "-c", "import pathlib,sys; pathlib.Path(sys.argv[1],'x.txt').write_text('1')", "{out.dir}"],
+                inputs=[], resolved=res_up, science_key="sk-es", budget_ref="b-meter", entry_script="script_b.py",
             ))
+        self.engine.launch(j_es["job_id"])
+        self.engine.wait(j_es["job_id"], timeout_seconds=15.0)
+        with self.assertRaises(IdempotencyConflict):
+            self.engine.submit(BoundCall(
+                run_id=rid, op_id="es_idem", capability_version="use@1",
+                argv_template=["{env.python}", "-c", "import pathlib,sys; pathlib.Path(sys.argv[1],'x.txt').write_text('1')", "{out.dir}"],
+                inputs=[], resolved=res_up, science_key="sk-es", budget_ref="b-meter", entry_script="script_b.py",
+            ), attempt_id=2)
         # Ambiguous multi-seq role `{in.s}` MUST raise SchemaInvalid, while `{in.s.0}`/`{in.s.1}` succeeds!
         with self.assertRaises(SchemaInvalid):
             self.engine.submit(BoundCall(

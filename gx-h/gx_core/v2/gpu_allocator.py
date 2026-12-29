@@ -327,7 +327,9 @@ class GpuAllocator:
                     owner["pids"] = sorted(existing_pids | new_pids)
             if never_started:
                 owner["never_started"] = True
-            # Invalidate any older drain proof immediately on entering a new drain attempt.
+            # Increment drain_epoch and clear any older proof so out-of-order probes can NEVER clobber newer state.
+            drain_epoch = int(owner.get("drain_epoch") or 0) + 1
+            owner["drain_epoch"] = drain_epoch
             owner["last_drain_token"] = None
             self.conn.execute(
                 "UPDATE gpu_slots SET state='DRAINING', owner_json=? WHERE uuid=? AND slot=? AND job_id=? AND token=?",
@@ -377,7 +379,7 @@ class GpuAllocator:
         ready = bool(proven_gone and context_clear)
         proof_token = secrets.token_hex(12) if ready else None
         proof = {
-            "uuid": uuid, "slot": slot, "job_id": job_id, "proof_token": proof_token,
+            "uuid": uuid, "slot": slot, "job_id": job_id, "drain_epoch": drain_epoch, "proof_token": proof_token,
             "proven_gone": proven_gone, "gone_reason": gone_reason,
             "context_clear": context_clear, "context_reason": ctx_reason, "ready_to_release": ready,
         }
@@ -388,6 +390,12 @@ class GpuAllocator:
             ).fetchone()
             if row is not None:
                 cur_owner = strict_json_loads(row["owner_json"], require_object=True)
+                if int(cur_owner.get("drain_epoch") or 0) != drain_epoch:
+                    # A newer drain superseded this probe; refuse to overwrite newer decision!
+                    return {
+                        **proof, "proof_token": None, "ready_to_release": False,
+                        "context_reason": "drain_superseded",
+                    }
                 cur_owner["last_drain"] = proof
                 cur_owner["last_drain_token"] = proof_token
                 self.conn.execute(

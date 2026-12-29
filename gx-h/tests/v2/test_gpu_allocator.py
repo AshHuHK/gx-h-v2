@@ -380,6 +380,46 @@ class TestStage0GpuAllocator(unittest.TestCase):
             fin_desc = eng.reconcile_job(j_desc["job_id"])
             self.assertEqual(fin_desc["status"], "FAILED")
             self.assertIsNone(alloc.slot_for_job(j_desc["job_id"]))
+
+            # 8. Concurrent overlapping drain(): earlier probe returning empty AFTER newer HELD_UNKNOWN MUST be superseded!
+            a_entered, a_resume = threading.Event(), threading.Event()
+            apps_b = [{"uuid": dev["uuid"], "pid": 8888, "used_mib": 512}]
+            alloc_a2 = GpuAllocator(
+                node_db,
+                device_probe=lambda _t: {"ok": True, "devices": [dev]},
+                compute_apps_probe=lambda _t: (a_entered.set(), a_resume.wait(timeout=3.0), {"ok": True, "apps": []})[2],
+                group_probe=lambda _pg: {"members": [], "zombies": []},
+                sleep_fn=lambda _s: None,
+            )
+            alloc_b2 = GpuAllocator(
+                node_db,
+                device_probe=lambda _t: {"ok": True, "devices": [dev]},
+                compute_apps_probe=lambda _t: {"ok": True, "apps": list(apps_b)},
+                group_probe=lambda _pg: {"members": [], "zombies": []},
+                sleep_fn=lambda _s: None,
+            )
+            try:
+                so = alloc_b2.acquire("j-overlap", 4096)
+                alloc_b2.bind_owner(so["uuid"], so["slot"], "j-overlap", so["token"], {"pgid": 8888, "tool_pid": 8888, "tool_started": "50"}, state="RUNNING")
+                res_a: dict = {}
+                ta = threading.Thread(target=lambda: res_a.setdefault("p", alloc_a2.drain(so["uuid"], so["slot"], "j-overlap", so["token"], terminate=False, cleanup_timeout_s=0.0)))
+                ta.start()
+                self.assertTrue(a_entered.wait(timeout=3.0))
+                pb_new = alloc_b2.drain(so["uuid"], so["slot"], "j-overlap", so["token"], terminate=False, cleanup_timeout_s=0.0)
+                self.assertFalse(pb_new["ready_to_release"])
+                a_resume.set()
+                ta.join(timeout=5.0)
+                self.assertFalse(res_a["p"]["ready_to_release"])
+                self.assertEqual(res_a["p"]["context_reason"], "drain_superseded")
+                self.assertEqual(alloc_b2.slot_for_job("j-overlap")["state"], "HELD_UNKNOWN")
+                with self.assertRaises(OutcomeUnknown):
+                    alloc_a2.release(so["uuid"], so["slot"], "j-overlap", so["token"], drain_proof=res_a["p"])
+                apps_b.clear()
+                pf = alloc_b2.drain(so["uuid"], so["slot"], "j-overlap", so["token"], terminate=False, cleanup_timeout_s=0.0)
+                alloc_b2.release(so["uuid"], so["slot"], "j-overlap", so["token"], drain_proof=pf)
+            finally:
+                alloc_a2.close()
+                alloc_b2.close()
             st.close()
         finally:
             alloc.close()

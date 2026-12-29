@@ -209,6 +209,44 @@ class TestStage0OpsPolicy(unittest.TestCase):
         # (d) Frozen expected_gpu UUID B when probe only sees UUID 1111... -> refused!
         with self.assertRaises(ResourceDenied):
             eng_live.launch(j_live["job_id"])
+
+        # (e) Live max_concurrent_gpu_jobs lowered 3->1 and min_free_mib raised 8192->10000 enforced at launch!
+        live_lim["gpu"]["max_concurrent_gpu_jobs"] = 1
+        r_plain = resolve_policy("af3-fold@3", base_resources=pm_af3.manifest["resources"], ops_config=ops_path, limits=live_lim)
+        hold_slot = gpu_alloc.acquire("existing-gpu-job", 4096, max_slots=3, min_free_mib=8192)
+        j_cap = eng_live.submit(BoundCall(
+            run_id=run["run_id"], op_id="live_slot_cap", capability_version="af3-fold@3",
+            argv_template=["{env.python}", "-c", "pass"], inputs=[], resolved=r_plain, science_key="sk-cap", budget_ref="b-ops",
+        ))
+        with self.assertRaises(ResourceDenied):
+            eng_live.launch(j_cap["job_id"])
+        p_hold = gpu_alloc.drain(hold_slot["uuid"], hold_slot["slot"], "existing-gpu-job", hold_slot["token"], never_started=True)
+        gpu_alloc.release(hold_slot["uuid"], hold_slot["slot"], "existing-gpu-job", hold_slot["token"], drain_proof=p_hold)
+
+        # (f) Cancelling run during device_probe aborts before detach and releases GPU slot cleanly!
+        cancel_triggered = {"done": False}
+        def cancel_during_probe(_t):
+            if not cancel_triggered["done"]:
+                cancel_triggered["done"] = True
+                store.set_run_status(run["run_id"], "CANCELLED")
+            return fake_dev(_t)
+        gpu_c = GpuAllocator(self.root / "gpu_cancel_probe.db", device_probe=cancel_during_probe, compute_apps_probe=fake_apps)
+        eng_c = ComputeEngine(store, arts, budgets, self.root / "jobs_cprobe", gpu_allocator=gpu_c, limits_provider=lambda: live_lim)
+        j_cp = eng_c.submit(BoundCall(
+            run_id=run["run_id"], op_id="cancel_in_probe", capability_version="af3-fold@3",
+            argv_template=["{env.python}", "-c", "pass"], inputs=[], resolved=r_plain, science_key="sk-cp", budget_ref="b-ops",
+        ))
+        with self.assertRaises(IllegalTransition):
+            eng_c.launch(j_cp["job_id"])
+        self.assertIsNone(gpu_c.slot_for_job(j_cp["job_id"]), "aborted launch must not leak GPU slot")
+        self.assertEqual(gpu_c.list_slots(), [])
+        gpu_c.close()
+
+        # (g) capabilities: null and match: null rejected cleanly with SchemaInvalid!
+        with self.assertRaises(SchemaInvalid):
+            resolve_policy("af3-fold@3", base_resources=pm_af3.manifest["resources"], ops_config={"match": {"capabilities": None}, "set": {"wall_seconds": 2700}}, limits=self.limits)
+        with self.assertRaises(SchemaInvalid):
+            resolve_policy("af3-fold@3", base_resources=pm_af3.manifest["resources"], ops_config={"schema": "gx.ops/1", "site": [{"match": None, "set": {"wall_seconds": 2700}}]}, limits=self.limits)
         gpu_alloc.close()
         store.close()
 

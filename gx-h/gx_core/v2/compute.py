@@ -7,11 +7,13 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Mapping, Sequence
 
@@ -21,6 +23,7 @@ _MIN_ENV = {
     "LC_ALL": "C.UTF-8",
     "PYTHONDONTWRITEBYTECODE": "1",
 }
+_PLACEHOLDER_RE = re.compile(r"\{([^{}]+)\}")
 
 # ------------------------------------------------ standalone detached runner (-I -B)
 
@@ -67,24 +70,31 @@ def _runner_inventory(root: Path) -> dict[str, dict[str, Any]]:
     return out
 
 
-def _subreaper_children(runner_pid: int) -> list[int]:
-    """Find any remaining direct children of runner (catches detached grandchildren adopted via subreaper)."""
-    found: list[int] = []
+def _descendant_tree(roots: set[int], *, exclude: set[int] = frozenset()) -> dict[int, str]:
+    """Return `{pid: start_ticks}` for all live descendants of `roots` via /proc PPid graph."""
+    children: dict[int, list[tuple[int, str]]] = {}
     for entry in Path("/proc").iterdir():
         if not entry.name.isdecimal():
-            continue
-        pid = int(entry.name)
-        if pid == runner_pid:
             continue
         try:
             text = (entry / "stat").read_text(encoding="utf-8")
             tail = text.rsplit(") ", 1)
-            if len(tail) == 2:
-                fields = tail[1].split()
-                if len(fields) >= 2 and int(fields[1]) == runner_pid:
-                    found.append(pid)
+            if len(tail) != 2:
+                continue
+            fields = tail[1].split()
+            if len(fields) >= 20:
+                children.setdefault(int(fields[1]), []).append((int(entry.name), fields[19]))
         except OSError:
             continue
+    found: dict[int, str] = {}
+    stack = list(roots)
+    while stack:
+        cur = stack.pop()
+        for cpid, ticks in children.get(cur, ()):
+            if cpid in found or cpid in exclude:
+                continue
+            found[cpid] = ticks
+            stack.append(cpid)
     return found
 
 
@@ -163,12 +173,13 @@ def _runner_execute(job_dir: Path) -> int:
                 sample = rg.group_sample(tool_pid, maximum=policy["max_members"])
                 for item in sample.get("members", ()) + sample.get("zombies", ()):
                     observed_pids.add(int(item["pid"]))
+                observed_pids.update(_descendant_tree({tool_pid, runner_pid}, exclude={runner_pid}))
                 if max_rss is not None and sample["rss_bytes"] > max_rss:
                     guard_abort = "group_rss_exceeded"
                     break
             except Exception:
                 pass
-            time.sleep(0.05)
+            time.sleep(0.02)
 
         status_word, _usage, cleanup = rg.finish_owned_group(
             tool_pid, tool_started, policy, terminate=(cancelled or timed_out or guard_abort is not None), grace=2.0
@@ -180,18 +191,19 @@ def _runner_execute(job_dir: Path) -> int:
         for item in (cleanup.get("survivors") or ()) + (cleanup.get("zombies") or ()):
             observed_pids.add(int(item["pid"]))
 
-        # Catch any detached grandchildren adopted by PR_SET_CHILD_SUBREAPER outside tool's pgid.
-        adopted = _subreaper_children(runner_pid)
+        # Catch ALL descendants (including detached start_new_session trees adopted by subreaper).
+        adopted = _descendant_tree({runner_pid, tool_pid}, exclude={runner_pid})
         if adopted:
             cleanup["had_descendants"] = True
-            for cpid in adopted:
-                observed_pids.add(cpid)
-                try:
-                    os.kill(cpid, signal.SIGKILL)
-                except OSError:
-                    pass
             end_reap = time.monotonic() + min(5.0, float(policy.get("cleanup_timeout_seconds", 5.0)))
             while time.monotonic() < end_reap:
+                cur_desc = _descendant_tree({runner_pid, tool_pid}, exclude={runner_pid})
+                for cpid in cur_desc:
+                    observed_pids.add(cpid)
+                    try:
+                        os.kill(cpid, signal.SIGKILL)
+                    except OSError:
+                        pass
                 while True:
                     try:
                         rpid, _ = os.waitpid(-1, os.WNOHANG)
@@ -201,13 +213,15 @@ def _runner_execute(job_dir: Path) -> int:
                         break
                     observed_pids.add(int(rpid))
                     cleanup.setdefault("reaped", []).append(int(rpid))
-                if not _subreaper_children(runner_pid):
+                if not _descendant_tree({runner_pid, tool_pid}, exclude={runner_pid}):
                     break
                 time.sleep(0.05)
-            rem = _subreaper_children(runner_pid)
+            rem = _descendant_tree({runner_pid, tool_pid}, exclude={runner_pid})
             if rem:
                 cleanup["proven_gone"] = False
-                cleanup.setdefault("survivors", []).extend({"pid": p} for p in rem)
+                for p, ticks in rem.items():
+                    observed_pids.add(p)
+                    cleanup.setdefault("survivors", []).append({"pid": p, "start_ticks": ticks})
 
         wall_used = round(max(0.0, time.monotonic() - t0), 4)
         inv = _runner_inventory(out_dir) if cleanup.get("proven_gone") else {}
@@ -279,17 +293,11 @@ from .. import config
 from ..capabilities import procs
 from ..domain import clock, ids
 from ..errors import (
-    ApprovalRequired,
-    ArtifactHashMismatch,
-    HoldActive,
-    IdempotencyConflict,
-    IllegalTransition,
-    OutcomeUnknown,
-    ResourceDenied,
-    SchemaInvalid,
+    ApprovalRequired, ArtifactHashMismatch, HoldActive, IdempotencyConflict,
+    IllegalTransition, OutcomeUnknown, ResourceDenied, SchemaInvalid,
 )
 from ..jobs import resource_guard
-from .artifacts import ArtifactStore, NamedInputEdge
+from .artifacts import ArtifactRef, ArtifactStore, NamedInputEdge, _file_sha_and_size
 from .budgets import BudgetLedger, clean_amount
 from .gpu_allocator import GpuAllocator, try_fence_launch
 from .ops_policy import ResolvedResources, _effective_cpu_cap
@@ -358,36 +366,44 @@ class ComputeEngine:
             "admission_ref": row["admission_ref"], "completion_ref": row["completion_ref"],
         }
 
-    def _verify_upstream_edge(self, run_id: str, edge: NamedInputEdge, art_sha: str) -> None:
-        """Verify multi-output edge binding against upstream job completion (ref + output + sha)."""
-        if not edge.source_ref:
-            return
-        row = self.store.conn.execute(
-            "SELECT run_id, status, completion_ref FROM jobs WHERE job_id=?", (edge.source_ref,)
+    def _verify_upstream_edge(self, run_id: str, edge: NamedInputEdge, art: ArtifactRef) -> str | None:
+        """Verify multi-output binding against upstream job completion (even when source_ref omitted)."""
+        origin_job = self.store.conn.execute(
+            "SELECT job_id, run_id, completion_ref FROM jobs WHERE job_id=?", (art.origin_ref,)
         ).fetchone()
+        explicit_job = (
+            self.store.conn.execute("SELECT job_id, run_id, completion_ref FROM jobs WHERE job_id=?", (edge.source_ref,)).fetchone()
+            if edge.source_ref
+            else None
+        )
+        if edge.source_ref and explicit_job is None:
+            if origin_job is not None or edge.source_ref.startswith("gxj_") or edge.output is not None:
+                raise SchemaInvalid(f"input slot {edge.role}[{edge.seq}] names unknown upstream job {edge.source_ref!r}")
+            return edge.source_ref
+        if explicit_job is not None and origin_job is not None and explicit_job["job_id"] != origin_job["job_id"]:
+            raise SchemaInvalid(
+                f"input slot {edge.role}[{edge.seq}] source_ref={edge.source_ref} disagrees with artifact origin {art.origin_ref}"
+            )
+        row = explicit_job or origin_job
         if row is None:
-            return
+            return edge.source_ref
         if row["run_id"] != run_id or not row["completion_ref"]:
-            raise SchemaInvalid(f"input slot {edge.role}[{edge.seq}] references uncompleted/foreign job {edge.source_ref}")
+            raise SchemaInvalid(f"input slot {edge.role}[{edge.seq}] references uncompleted/foreign job {row['job_id']}")
         comp = self.artifacts.read_json(row["completion_ref"], run_id=run_id)
         outputs = comp.get("outputs") if isinstance(comp, Mapping) else {}
         if not isinstance(outputs, Mapping):
-            raise SchemaInvalid(f"upstream job {edge.source_ref} completion lacks outputs map")
+            raise SchemaInvalid(f"upstream job {row['job_id']} completion lacks outputs map")
         if edge.output is not None:
             meta = outputs.get(edge.output)
-            if not isinstance(meta, Mapping):
-                raise SchemaInvalid(f"input slot {edge.role}[{edge.seq}] names absent output {edge.output!r} on {edge.source_ref}")
-            if meta.get("artifact_ref") != edge.ref or meta.get("sha256") != art_sha:
-                raise SchemaInvalid(
-                    f"misbound input slot {edge.role}[{edge.seq}]: output {edge.output!r} on {edge.source_ref} "
-                    f"expects ref={meta.get('artifact_ref')} sha={meta.get('sha256')}, got ref={edge.ref} sha={art_sha}"
-                )
+            if not isinstance(meta, Mapping) or meta.get("artifact_ref") != edge.ref or meta.get("sha256") != art.sha256:
+                raise SchemaInvalid(f"misbound input slot {edge.role}[{edge.seq}] for output {edge.output!r} on {row['job_id']}")
         else:
-            matches = [k for k, m in outputs.items() if isinstance(m, Mapping) and m.get("artifact_ref") == edge.ref and m.get("sha256") == art_sha]
+            matches = [k for k, m in outputs.items() if isinstance(m, Mapping) and m.get("artifact_ref") == edge.ref and m.get("sha256") == art.sha256]
             if len(matches) != 1:
-                raise SchemaInvalid(f"input slot {edge.role}[{edge.seq}] ref={edge.ref} does not uniquely match outputs of {edge.source_ref}")
+                raise SchemaInvalid(f"input slot {edge.role}[{edge.seq}] ref={edge.ref} does not uniquely match outputs of {row['job_id']}")
+        return str(row["job_id"])
 
-    def _check_live_policy(self, resources: Mapping[str, Any]) -> None:
+    def _check_live_policy(self, resources: Mapping[str, Any]) -> dict[str, Any]:
         """Re-check live site holds, switches, CPU and GPU ceilings without mutating frozen snapshot."""
         lim = dict(self._limits_provider())
         cap = str(resources.get("capability_version") or "")
@@ -410,6 +426,7 @@ class ComputeEngine:
             max_wall = int(gpu_lim["max_wall_minutes"]) * 60
             if int(resources["wall_seconds"]) > max_wall:
                 raise ResourceDenied(f"wall_seconds {resources['wall_seconds']}s exceeds live ceiling {max_wall}s", details={"rule": "gpu.max_wall_minutes"})
+        return lim
 
     def submit(
         self, call: BoundCall, *, attempt_id: int = 1, coordinator_lease: tuple[str, int] | None = None
@@ -418,6 +435,7 @@ class ComputeEngine:
         params_dict = dict(call.params) if isinstance(call.params, Mapping) else {}
         out_types = dict(call.output_types) if isinstance(call.output_types, Mapping) else {}
         verifier_doc = dict(call.verifier) if call.verifier else None
+        launch_env = dict(call.launch_env or {})
         frozen_inputs, seen_slots = [], set()
         for edge in call.inputs:
             slot_key = (edge.role, int(edge.seq))
@@ -425,13 +443,12 @@ class ComputeEngine:
                 raise SchemaInvalid(f"duplicate input edge slot {slot_key}")
             seen_slots.add(slot_key)
             art = self.artifacts.verify(edge.ref, run_id=call.run_id)
-            self._verify_upstream_edge(call.run_id, edge, art.sha256)
+            resolved_src = self._verify_upstream_edge(call.run_id, edge, art)
             frozen_inputs.append({
                 "role": edge.role, "seq": int(edge.seq), "artifact_ref": art.ref, "sha256": art.sha256,
                 "bytes": art.bytes, "output": edge.output, "origin": edge.origin,
-                "source_ref": edge.source_ref, "object_type": art.object_type,
+                "source_ref": resolved_src, "object_type": art.object_type,
             })
-        # Validate argv slot bindings before committing (zero dispatch on ambiguous multi-seq roles!).
         self._render_argv(
             {"argv_template": list(call.argv_template), "params": params_dict, "env_python": call.env_python, "entry_script": call.entry_script},
             [{**item, "staged_path": f"/staged/{item['role']}/{item['seq']}"} for item in frozen_inputs],
@@ -442,7 +459,8 @@ class ComputeEngine:
             "capability_version": call.capability_version, "inputs": frozen_inputs, "params": params_dict,
             "effective_seeds": call.effective_seeds, "science_key": call.science_key,
             "expected_outputs": list(call.expected_outputs), "argv_template": list(call.argv_template),
-            "verifier": verifier_doc,
+            "env_python": call.env_python, "entry_script": call.entry_script,
+            "launch_env": launch_env, "cwd": call.cwd, "verifier": verifier_doc,
         }
         req_sha = canonical_sha256({**science_req, "ops_sha": call.resolved.ops_sha, "budget_ref": call.budget_ref})
         job_id = ids.new_id("job")
@@ -455,8 +473,7 @@ class ComputeEngine:
             "params": params_dict, "effective_seeds": call.effective_seeds,
             "expected_outputs": list(call.expected_outputs), "output_types": out_types,
             "argv_template": list(call.argv_template), "env_python": call.env_python,
-            "entry_script": call.entry_script, "launch_env": dict(call.launch_env or {}),
-            "cwd": call.cwd, "verifier": verifier_doc,
+            "entry_script": call.entry_script, "launch_env": launch_env, "cwd": call.cwd, "verifier": verifier_doc,
         }
         prepared_adm = self.artifacts.prepare_bytes(strict_json_dumps(admission_doc).encode("utf-8"))
         exec_init: dict[str, Any] = {"job_dir": str(self.job_dir(job_id)), "budget_ref": call.budget_ref, "cancel_requested": False}
@@ -472,19 +489,13 @@ class ComputeEngine:
                     return self.get_job(existing["job_id"])
             else:
                 prev = self.store.conn.execute(
-                    "SELECT status, attempt_id, science_key, admission_ref FROM jobs "
-                    "WHERE run_id=? AND op_id=? ORDER BY attempt_id DESC LIMIT 1",
+                    "SELECT status, attempt_id, admission_ref FROM jobs WHERE run_id=? AND op_id=? ORDER BY attempt_id DESC LIMIT 1",
                     (call.run_id, call.op_id),
                 ).fetchone()
                 if prev is None or prev["status"] not in TERMINAL_STATUSES or int(attempt_id) != int(prev["attempt_id"]) + 1:
                     raise IllegalTransition(f"invalid retry attempt_id={attempt_id} for op_id={call.op_id!r}")
                 prev_adm = self.artifacts.read_json(prev["admission_ref"], run_id=call.run_id)
-                prev_sci = {
-                    "capability_version": prev_adm["capability_version"], "inputs": prev_adm["inputs"],
-                    "params": prev_adm["params"], "effective_seeds": prev_adm["effective_seeds"],
-                    "science_key": prev_adm["science_key"], "expected_outputs": prev_adm["expected_outputs"],
-                    "argv_template": prev_adm["argv_template"], "verifier": prev_adm["verifier"],
-                }
+                prev_sci = {k: prev_adm.get(k) for k in science_req}
                 if canonical_sha256(prev_sci) != canonical_sha256(science_req):
                     raise IdempotencyConflict(f"retry attempt {attempt_id} for op_id={call.op_id!r} altered scientific request")
 
@@ -525,23 +536,40 @@ class ComputeEngine:
             "out.dir": str(out_dir),
             **{f"param.{k}": str(v) for k, v in (admission.get("params") or {}).items()},
         }
-        ambiguous_roles: set[str] = set()
+        ambiguous: set[str] = set()
+        # Register direct role keys first, then seq-qualified keys, catching ANY collision order-independently!
+        for role, items in by_role.items():
+            key = f"in.{role}"
+            if len(items) == 1:
+                values[key] = items[0]["staged_path"]
+            else:
+                ambiguous.add(key)
         for role, items in by_role.items():
             for it in items:
-                values[f"in.{role}.{int(it['seq'])}"] = it["staged_path"]
-            if len(items) == 1:
-                values[f"in.{role}"] = items[0]["staged_path"]
-            else:
-                ambiguous_roles.add(role)
-        out = []
-        for tok in admission["argv_template"]:
-            for role in ambiguous_roles:
-                if f"{{in.{role}}}" in tok:
-                    raise SchemaInvalid(f"ambiguous multi-seq input slot {role!r}; bind explicitly via {{in.{role}.<seq>}}")
-            for k, v in values.items():
-                tok = tok.replace("{" + k + "}", v)
-            out.append(tok)
-        return out
+                skey = f"in.{role}.{int(it['seq'])}"
+                if skey in values or skey in ambiguous:
+                    ambiguous.add(skey)
+                    values.pop(skey, None)
+                else:
+                    values[skey] = it["staged_path"]
+
+        def _sub(match: re.Match[str]) -> str:
+            k = match.group(1)
+            if k in ambiguous:
+                raise SchemaInvalid(f"ambiguous input placeholder {{{k}}}")
+            return values[k] if k in values else match.group(0)
+
+        return [_PLACEHOLDER_RE.sub(_sub, tok) for tok in admission["argv_template"]]
+
+    def _release_aborted_gpu_slot(self, jdir: Path, job_id: str, gpu_slot: Mapping[str, Any] | None, reason: str) -> None:
+        if gpu_slot is None or self.gpu_allocator is None:
+            return
+        if try_fence_launch(jdir, reason) and self.gpu_allocator.slot_for_job(job_id) is not None:
+            proof = self.gpu_allocator.drain(
+                gpu_slot["uuid"], gpu_slot["slot"], job_id, gpu_slot["token"], never_started=True
+            )
+            if proof["ready_to_release"]:
+                self.gpu_allocator.release(gpu_slot["uuid"], gpu_slot["slot"], job_id, gpu_slot["token"], drain_proof=proof)
 
     def launch(
         self, job_id: str, *, owner: str = "host", ttl_seconds: float = 60.0,
@@ -558,7 +586,7 @@ class ComputeEngine:
             raise IllegalTransition(f"cannot launch job {job_id}: cancel was requested")
         if (run_st := self.store.get_run(job["run_id"])["status"]) != "ACTIVE":
             raise IllegalTransition(f"cannot launch job {job_id} on run in status {run_st}")
-        self._check_live_policy(job["resources"])
+        live_lim = self._check_live_policy(job["resources"])
 
         with self.store.tx():
             self.store.assert_job_lease(job_id, owner, lease["epoch"])
@@ -587,6 +615,11 @@ class ComputeEngine:
             if self.gpu_allocator is None:
                 raise IllegalTransition("GPU job requires a configured GpuAllocator")
             gopts = dict(gpu_opts or {})
+            gpu_lim = live_lim.get("gpu") or {}
+            live_max_slots = int(gpu_lim.get("max_concurrent_gpu_jobs", 3))
+            live_min_free = int(gpu_lim.get("min_free_mib", res["guard_policy"]["gpu_min_free_mib"]))
+            eff_max_slots = min(int(gopts["max_slots"]), live_max_slots) if "max_slots" in gopts else live_max_slots
+            eff_min_free = max(int(gopts["min_free_mib"]), live_min_free) if "min_free_mib" in gopts else max(int(res["guard_policy"]["gpu_min_free_mib"]), live_min_free)
             exp_gpu = (res.get("guard_policy") or {}).get("expected_gpu")
             frozen_uuid = exp_gpu.get("uuid") if isinstance(exp_gpu, Mapping) else None
             opt_uuid = gopts.get("expected_uuid")
@@ -594,19 +627,39 @@ class ComputeEngine:
                 raise ResourceDenied(f"GPU expected_uuid conflict: frozen {frozen_uuid} vs {opt_uuid}")
             gpu_slot = self.gpu_allocator.acquire(
                 job_id, int(res["gpu"]["memory_mib"]),
-                max_slots=int(gopts.get("max_slots", 3)),
-                min_free_mib=int(gopts.get("min_free_mib", res["guard_policy"]["gpu_min_free_mib"])),
-                exclusive=bool(gopts.get("exclusive", False)),
-                expected_uuid=frozen_uuid or opt_uuid,
+                max_slots=eff_max_slots, min_free_mib=eff_min_free,
+                exclusive=bool(gopts.get("exclusive", False)), expected_uuid=frozen_uuid or opt_uuid,
                 owner_meta={"project_db": str(self.store.path), "run_id": job["run_id"], "attempt_id": job["attempt_id"], "job_dir": str(jdir)},
             )
-            with self.store.tx():
-                self.store.assert_job_lease(job_id, owner, lease["epoch"])
-                ex = self.get_job(job_id)["exec"]
-                ex["gpu_slot"] = {"uuid": gpu_slot["uuid"], "slot": gpu_slot["slot"], "token": gpu_slot["token"], "mib": gpu_slot["mib"]}
-                self.store.conn.execute("UPDATE jobs SET exec_json=? WHERE job_id=?", (strict_json_dumps(ex), job_id))
+            try:
+                with self.store.tx():
+                    self.store.assert_job_lease(job_id, owner, lease["epoch"])
+                    cur_after = self.get_job(job_id)
+                    if cur_after["status"] != "SUBMITTING" or cur_after["exec"].get("cancel_requested"):
+                        raise IllegalTransition(f"job {job_id} no longer launchable after GPU acquire ({cur_after['status']})")
+                    if self.store.get_run(job["run_id"])["status"] != "ACTIVE":
+                        raise IllegalTransition(f"run {job['run_id']} not ACTIVE after GPU acquire")
+                    ex = dict(cur_after["exec"])
+                    ex["gpu_slot"] = {"uuid": gpu_slot["uuid"], "slot": gpu_slot["slot"], "token": gpu_slot["token"], "mib": gpu_slot["mib"]}
+                    self.store.conn.execute("UPDATE jobs SET exec_json=? WHERE job_id=?", (strict_json_dumps(ex), job_id))
+            except BaseException:
+                self._release_aborted_gpu_slot(jdir, job_id, gpu_slot, "aborted-after-gpu-acquire")
+                raise
             if "after_gpu_acquire" in hooks:
                 hooks["after_gpu_acquire"](job_id, gpu_slot)
+
+        # Final pre-spawn fence: verify lease, run status, live switches/ceilings, and job state right before detach!
+        try:
+            self.store.assert_job_lease(job_id, owner, lease["epoch"])
+            cur_pre = self.get_job(job_id)
+            if cur_pre["status"] != "SUBMITTING" or cur_pre["exec"].get("cancel_requested"):
+                raise IllegalTransition(f"job {job_id} aborted before detach ({cur_pre['status']})")
+            if self.store.get_run(job["run_id"])["status"] != "ACTIVE":
+                raise IllegalTransition(f"run {job['run_id']} not ACTIVE before detach")
+            self._check_live_policy(job["resources"])
+        except BaseException:
+            self._release_aborted_gpu_slot(jdir, job_id, gpu_slot, "aborted-before-detach")
+            raise
 
         _atomic_write_json(jdir / "spec.json", {
             "job_id": job_id, "run_id": job["run_id"], "argv": argv, "cwd": admission.get("cwd") or str(jdir / "work"),
@@ -650,6 +703,10 @@ class ComputeEngine:
         except Exception as exc:
             return None, str(exc)
 
+    def _is_fenced(self, jdir: Path) -> bool:
+        doc, _ = self._read_json_file(jdir / "launch.claim")
+        return doc is not None and doc.get("mode") == "FENCED"
+
     def observe(self, job_id: str) -> dict[str, Any]:
         job = self.get_job(job_id)
         jdir = Path(job["exec"]["job_dir"])
@@ -663,10 +720,9 @@ class ComputeEngine:
         pid = (runner or {}).get("runner_pid") or job["exec"].get("runner_pid")
         started = (runner or {}).get("runner_started") or job["exec"].get("runner_started")
         if not pid or not started:
-            claim, claim_err = self._read_json_file(jdir / "launch.claim")
-            if claim is not None and claim.get("mode") == "FENCED":
+            if self._is_fenced(jdir):
                 return {"job_id": job_id, "db_status": job["status"], "state": "NOT_STARTED", "fenced": True}
-            if r_err or claim_err or claim is not None or (jdir / "launch.claim").exists():
+            if r_err or (jdir / "launch.claim").exists():
                 return {"job_id": job_id, "db_status": job["status"], "state": "UNKNOWN", "reason": "launch_claimed_without_identity"}
             return {"job_id": job_id, "db_status": job["status"], "state": "NOT_STARTED"}
         if not procs.is_alive(int(pid), str(started)):
@@ -748,6 +804,12 @@ class ComputeEngine:
             hooks["after_blob_install"](job_id, output_blobs)
         fail_settle = bool(hooks.get("fail_budget_settle") and hooks["fail_budget_settle"](job_id))
 
+        # Final pre-commit integrity check on every output blob (eliminates any post-prepare blob corruption!).
+        for name, _ref, prep, _obj in planned_outputs:
+            cur_sha, cur_bytes = _file_sha_and_size(prep.blob_path)
+            if cur_sha != prep.sha256 or cur_bytes != prep.bytes:
+                raise ArtifactHashMismatch(f"installed blob for {name!r} corrupted before commit")
+
         with self.store.tx():
             self.store.assert_job_lease(job_id, owner, lease_epoch)
             current = self.get_job(job_id)
@@ -808,6 +870,25 @@ class ComputeEngine:
             )
         return self.get_job(job_id)
 
+    def _survivors_all_gone(self, cleanup: Mapping[str, Any]) -> bool:
+        for item in list(cleanup.get("survivors") or ()) + list(cleanup.get("zombies") or ()):
+            pid = item.get("pid") if isinstance(item, Mapping) else None
+            ticks = item.get("start_ticks") if isinstance(item, Mapping) else None
+            if not isinstance(pid, int) or pid <= 0:
+                return False
+            if ticks is not None:
+                if procs.is_alive(pid, str(ticks)):
+                    return False
+                # Also reject zombie with matching ticks!
+                try:
+                    if resource_guard.parse_stat(Path(f"/proc/{pid}/stat").read_text())["start_ticks"] == str(ticks):
+                        return False
+                except OSError:
+                    pass
+            elif Path(f"/proc/{pid}").exists():
+                return False
+        return True
+
     def reconcile_job(
         self, job_id: str, *, owner: str = "host", fault_hooks: Mapping[str, Callable[..., Any]] | None = None
     ) -> dict[str, Any]:
@@ -821,11 +902,15 @@ class ComputeEngine:
             if res["status"] == "DUE" and res["actual"] is not None:
                 self.budgets.settle_due(res_ref)
         if job["status"] in TERMINAL_STATUSES:
-            gslot = job["exec"].get("gpu_slot")
-            if gslot and self.gpu_allocator and self.gpu_allocator.slot_for_job(job_id) is not None:
-                proof = self.gpu_allocator.drain(gslot["uuid"], gslot["slot"], job_id, gslot["token"], terminate=False, cleanup_timeout_s=0.5)
+            live_slot = self.gpu_allocator.slot_for_job(job_id) if self.gpu_allocator else None
+            if live_slot is not None and self.gpu_allocator is not None:
+                never_started = self._is_fenced(jdir) and not job["exec"].get("started")
+                proof = self.gpu_allocator.drain(
+                    live_slot["uuid"], live_slot["slot"], job_id, live_slot["token"],
+                    terminate=False, cleanup_timeout_s=0.5, never_started=never_started,
+                )
                 if proof["ready_to_release"]:
-                    self.gpu_allocator.release(gslot["uuid"], gslot["slot"], job_id, gslot["token"], drain_proof=proof)
+                    self.gpu_allocator.release(live_slot["uuid"], live_slot["slot"], job_id, live_slot["token"], drain_proof=proof)
             return self.get_job(job_id)
         if job["status"] == "CREATED":
             if job["exec"].get("cancel_requested"):
@@ -852,14 +937,13 @@ class ComputeEngine:
             return self.get_job(job_id)
 
         if obs["state"] == "NOT_STARTED":
-            # Atomic O_CREAT|O_EXCL fence: if launcher won the race, DO NOT release slot or fail!
             if not try_fence_launch(jdir, "fenced-unstarted"):
                 return self.reconcile_job(job_id, owner=owner, fault_hooks=hooks)
-            gslot = job["exec"].get("gpu_slot")
-            if gslot and self.gpu_allocator and self.gpu_allocator.slot_for_job(job_id) is not None:
-                proof = self.gpu_allocator.drain(gslot["uuid"], gslot["slot"], job_id, gslot["token"], never_started=True)
+            live_slot = self.gpu_allocator.slot_for_job(job_id) if self.gpu_allocator else None
+            if live_slot is not None and self.gpu_allocator is not None:
+                proof = self.gpu_allocator.drain(live_slot["uuid"], live_slot["slot"], job_id, live_slot["token"], never_started=True)
                 if proof["ready_to_release"]:
-                    self.gpu_allocator.release(gslot["uuid"], gslot["slot"], job_id, gslot["token"], drain_proof=proof)
+                    self.gpu_allocator.release(live_slot["uuid"], live_slot["slot"], job_id, live_slot["token"], drain_proof=proof)
             return self._commit_terminal(
                 job_id=job_id, owner=owner, lease_epoch=lease["epoch"],
                 terminal_status="CANCELLED" if job["exec"].get("cancel_requested") else "FAILED",
@@ -879,22 +963,25 @@ class ComputeEngine:
             if isinstance(pgid, int) and pgid > 0:
                 try:
                     sample = resource_guard.group_sample(pgid)
-                    now_empty = not sample["members"] and not sample["zombies"]
+                    now_empty = (not sample["members"]) and (not sample["zombies"]) and self._survivors_all_gone(cleanup)
                 except Exception:
                     now_empty = False
             if not now_empty:
                 return self._mark_unknown(job_id, owner, lease["epoch"], "unproven_process_group_cleanup")
 
-        # Include ALL observed & reaped descendant PIDs when proving GPU context absence!
         all_pids: set[int] = set()
         for p in list(outcome.get("observed_pids") or ()) + list(cleanup.get("reaped") or ()):
             if isinstance(p, int) and p > 0:
                 all_pids.add(p)
-        gslot = job["exec"].get("gpu_slot")
+        for item in list(cleanup.get("survivors") or ()) + list(cleanup.get("zombies") or ()):
+            if isinstance(item, Mapping) and isinstance(item.get("pid"), int) and item["pid"] > 0:
+                all_pids.add(item["pid"])
+
+        live_slot = self.gpu_allocator.slot_for_job(job_id) if self.gpu_allocator else None
         drain_proof: dict[str, Any] | None = None
-        if gslot and self.gpu_allocator and self.gpu_allocator.slot_for_job(job_id) is not None:
+        if live_slot is not None and self.gpu_allocator is not None:
             drain_proof = self.gpu_allocator.drain(
-                gslot["uuid"], gslot["slot"], job_id, gslot["token"],
+                live_slot["uuid"], live_slot["slot"], job_id, live_slot["token"],
                 terminate=False, cleanup_timeout_s=0.5, never_started=(outcome.get("started") is False),
                 owner_patch={
                     "tool_pid": outcome.get("tool_pid"), "tool_started": outcome.get("tool_started"),
@@ -910,7 +997,6 @@ class ComputeEngine:
         actual_usage = self._compute_actual_usage(job["resources"], outcome)
         inv = outcome.get("staged_inventory") or {}
         output_blobs: list[tuple[str, Any, str | None]] = []
-        verified_blob_files: dict[str, tuple[Path, str]] = {}
         integrity_error: str | None = None
         if started and not cleanup_failed_at_exit:
             try:
@@ -920,18 +1006,14 @@ class ComputeEngine:
                     integrity_error = f"missing_expected_outputs:{sorted(expected_outs - set(staged_files))}"
                 else:
                     out_types = admission.get("output_types") or {}
-                    # Install immutable blobs FIRST and re-verify installed blob digest against runner inventory (zero TOCTOU!).
                     for name, (fpath, exp_sha) in sorted(staged_files.items()):
                         prep = self.artifacts.prepare_file(fpath)
-                        exp_bytes = int(inv[name]["bytes"])
-                        if prep.sha256 != exp_sha or prep.bytes != exp_bytes:
+                        if prep.sha256 != exp_sha or prep.bytes != int(inv[name]["bytes"]):
                             raise ArtifactHashMismatch(f"output {name!r} mutated during install")
                         output_blobs.append((name, prep, out_types.get(name)))
-                        verified_blob_files[name] = (prep.blob_path, prep.sha256)
             except ArtifactHashMismatch as exc:
                 integrity_error = str(exc)
                 output_blobs = []
-                verified_blob_files = {}
 
         had_rogue = bool(cleanup.get("had_descendants")) and outcome.get("exit_code") == 0
         if not started and outcome.get("cancelled"):
@@ -947,10 +1029,32 @@ class ComputeEngine:
 
         verification_receipt: dict[str, Any] | None = None
         if terminal_status == "SUCCEEDED":
-            # Verifier reads ONLY the exact immutable installed blobs (NEVER mutable staging dir!).
-            verification_receipt = assess(
-                admission, verified_blob_files, ReadOnlyVerifierContext(self.artifacts, job["run_id"]), registry=self.verifier_registry
-            )
+            # Verifier receives an isolated 0o444 copy of installed blobs; re-verified before & after assess!
+            with tempfile.TemporaryDirectory(dir=jdir, prefix="verify_") as vdir:
+                verify_files: dict[str, tuple[Path, str]] = {}
+                try:
+                    for name, prep, _obj in output_blobs:
+                        b_sha, b_size = _file_sha_and_size(prep.blob_path)
+                        if b_sha != prep.sha256 or b_size != prep.bytes:
+                            raise ArtifactHashMismatch(f"installed blob {name!r} changed before verify")
+                        vpath = Path(vdir) / name
+                        vpath.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(prep.blob_path, vpath)
+                        os.chmod(vpath, 0o444)
+                        verify_files[name] = (vpath, prep.sha256)
+                    verification_receipt = assess(
+                        admission, verify_files, ReadOnlyVerifierContext(self.artifacts, job["run_id"]), registry=self.verifier_registry
+                    )
+                    for name, prep, _obj in output_blobs:
+                        v_sha, v_size = _file_sha_and_size(verify_files[name][0])
+                        b_sha, b_size = _file_sha_and_size(prep.blob_path)
+                        if v_sha != prep.sha256 or v_size != prep.bytes or b_sha != prep.sha256 or b_size != prep.bytes:
+                            raise ArtifactHashMismatch(f"verified/installed bytes for {name!r} altered during verify")
+                except ArtifactHashMismatch as exc:
+                    integrity_error = str(exc)
+                    terminal_status = "FAILED"
+                    output_blobs = []
+                    verification_receipt = None
 
         settled = self._commit_terminal(
             job_id=job_id, owner=owner, lease_epoch=lease["epoch"], terminal_status=terminal_status,
@@ -965,9 +1069,9 @@ class ComputeEngine:
             },
             fault_hooks=hooks,
         )
-        if gslot and drain_proof and drain_proof["ready_to_release"] and self.gpu_allocator:
+        if live_slot and drain_proof and drain_proof["ready_to_release"] and self.gpu_allocator:
             if self.gpu_allocator.slot_for_job(job_id) is not None:
-                self.gpu_allocator.release(gslot["uuid"], gslot["slot"], job_id, gslot["token"], drain_proof=drain_proof)
+                self.gpu_allocator.release(live_slot["uuid"], live_slot["slot"], job_id, live_slot["token"], drain_proof=drain_proof)
         shutil.rmtree(jdir / "out", ignore_errors=True)
         return settled
 

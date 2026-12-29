@@ -164,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.codex_home:
                 env["CODEX_HOME"] = str(Path(args.codex_home).resolve())
             cmd = [
-                codex_bin, "exec", "--dangerously-bypass-approvals-and-sandbox", "--ephemeral",
+                codex_bin, "exec", "--dangerously-bypass-approvals-and-sandbox", "--ephemeral", "--skip-git-repo-check",
                 "-m", args.model,
                 "-c", f'model_reasoning_effort="{args.effort}"',
                 "-c", f"mcp_servers.gx_v3.command={json.dumps(sys.executable)}",

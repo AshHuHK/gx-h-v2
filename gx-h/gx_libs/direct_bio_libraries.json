@@ -1,0 +1,49 @@
+{
+  "paths": [
+    "gx_libs/gx_bio_entity_pkg/src",
+    "gx_libs/_packs/gx_bio_structure",
+    "gx_libs/_packs/gx_bio_assay"
+  ],
+  "libraries": [
+    {
+      "id": "bio.assay_pack.bridge_calibrate",
+      "kind": "bridge",
+      "object_type": "assay.calibrated_table/1",
+      "module": "assay_pack",
+      "description": "Calibrate ELISA/wet-lab EC50 curves against multi-model predictions while preserving per-model scores, spread, interface_check, and R15 retraction",
+      "usage": "import assay_pack; res = assay_pack.bridge_calibrate(req); assay_pack.recompute_after_retraction(doc, retracted_refs=[...])"
+    },
+    {
+      "id": "bio.evaluation.deduplicate_prediction_bundle",
+      "kind": "object",
+      "object_type": "bio.prediction_bundle/1",
+      "module": "evaluation",
+      "description": "Deduplicate multi-format (CIF/PDB) folding predictions per observation_id without mixing metrics across representations, and build multi-axis evaluation tables",
+      "usage": "import evaluation; bundle = evaluation.deduplicate_prediction_bundle(doc, raw_ref=ref); tbl = evaluation.build_evaluation_table(bundle, raw_ref=ref)"
+    },
+    {
+      "id": "bio.views.build_target_view",
+      "kind": "object",
+      "object_type": "bio.target/1",
+      "module": "views",
+      "description": "Normalize multi-chain/cyclic/D-AA/ligand target definitions, validate binder/receptor roles, A3M stoichiometry, and Gemmi structure readback (closure + L/D chirality)",
+      "usage": "import views; tv = views.build_target_view(doc, raw_ref=ref); views.verify_target_render_readback(tv, rendered_request=req, readback_structure_path=cif)"
+    },
+    {
+      "id": "bio.folding_builder.render_for_backend",
+      "kind": "bridge",
+      "object_type": "bio.folding_request/1",
+      "module": "folding_builder",
+      "description": "Prepare and render a frozen bio.target/1 view + shared MSA/templates into AF3, Boltz-2, Protenix, or ColabFold folding requests and audit feature consumption",
+      "usage": "import folding_builder; inp = folding_builder.prepare_prediction_input(target_view, features_view, seeds=[42]); req = folding_builder.render_for_backend('af3', inp)"
+    },
+    {
+      "id": "bio.entity.parse_structure",
+      "kind": "library",
+      "object_type": "bio.structure/1",
+      "module": "gx_bio_entity",
+      "description": "Gemmi-backed mmCIF/PDB structure inspection, polymer/ligand identity, cyclic closure check, L/D chirality check, and cross-plugin handoff validation",
+      "usage": "import gx_bio_entity as gbe; b = gbe.parse_structure(path); gbe.check_closure(b, poly); gbe.check_chirality(b, poly, declared_comp_ids=...)"
+    }
+  ]
+}

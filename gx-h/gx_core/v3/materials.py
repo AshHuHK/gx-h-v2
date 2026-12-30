@@ -249,6 +249,15 @@ def _parse_xlsx_sheet_rows(
     return rows_out, max_row, max_col
 
 
+def _select_xlsx_sheet(raw_sheets: list[dict[str, str]], req_sheet: str | None) -> dict[str, str] | None:
+    if not req_sheet:
+        return raw_sheets[0]
+    for sm in raw_sheets:
+        if sm["name"] == req_sheet or sm["name"].lower() == req_sheet.lower():
+            return sm
+    return None
+
+
 def preview_xlsx(path: Path, *, query: str | None = None) -> dict[str, Any]:
     """Lossless pure-stdlib OOXML workbook preview preserving sheet states, column letters, values & formulas."""
     q = _parse_query(query)
@@ -259,23 +268,16 @@ def preview_xlsx(path: Path, *, query: str | None = None) -> dict[str, Any]:
         if not raw_sheets:
             return {"format": "xlsx", "sheets": [], "preview": "<empty workbook>"}
         req_sheet = q.get("sheet")
-        target_meta = raw_sheets[0]
-        if req_sheet:
-            matched_sheet = None
-            for sm in raw_sheets:
-                if sm["name"] == req_sheet or sm["name"].lower() == req_sheet.lower():
-                    matched_sheet = sm
-                    break
-            if matched_sheet is None:
-                avail = [sm["name"] for sm in raw_sheets]
-                return {
-                    "format": "xlsx",
-                    "error": f"sheet {req_sheet!r} not found; available sheets: {avail}",
-                    "available_sheets": avail,
-                    "sheets": [{"name": sm["name"], "state": sm["state"]} for sm in raw_sheets],
-                    "preview": f"Sheet {req_sheet!r} not found (available: {avail}).",
-                }
-            target_meta = matched_sheet
+        target_meta = _select_xlsx_sheet(raw_sheets, req_sheet)
+        if target_meta is None:
+            avail = [sm["name"] for sm in raw_sheets]
+            return {
+                "format": "xlsx",
+                "error": f"sheet {req_sheet!r} not found; available sheets: {avail}",
+                "available_sheets": avail,
+                "sheets": [{"name": sm["name"], "state": sm["state"]} for sm in raw_sheets],
+                "preview": f"Sheet {req_sheet!r} not found (available: {avail}).",
+            }
         sheets_info: list[dict[str, Any]] = []
         selected_rows: list[dict[str, Any]] = []
         for sm in raw_sheets:
@@ -668,16 +670,9 @@ def load_rows_from_material(path: Path, *, sheet: str | None = None, media_type:
             raw_sheets, shared = _read_xlsx_workbook_meta(zf)
             if not raw_sheets:
                 return []
-            target_meta = raw_sheets[0]
-            if sheet:
-                matched_sheet = None
-                for sm in raw_sheets:
-                    if sm["name"] == sheet or sm["name"].lower() == sheet.lower():
-                        matched_sheet = sm
-                        break
-                if matched_sheet is None:
-                    raise SchemaInvalid(f"sheet {sheet!r} not found; available: {[s['name'] for s in raw_sheets]}")
-                target_meta = matched_sheet
+            target_meta = _select_xlsx_sheet(raw_sheets, sheet)
+            if target_meta is None:
+                raise SchemaInvalid(f"sheet {sheet!r} not found; available: {[s['name'] for s in raw_sheets]}")
             parsed_rows, _, _ = _parse_xlsx_sheet_rows(zf, target_meta["target"], shared, start_row=1, end_row=None)
         if not parsed_rows:
             return []

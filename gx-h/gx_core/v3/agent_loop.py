@@ -26,7 +26,7 @@ from ..v2.budgets import BudgetLedger
 from ..v2.compute import ComputeEngine
 from ..v2.gpu_allocator import GpuAllocator
 from ..v2.store import open_store, strict_json_dumps, strict_json_loads
-from .evidence import fold, scan_all_events
+from .evidence import compact_publish_receipt, fold, fold_with_provenance, scan_all_events
 from .session import CLASH_HTTP_PROXY, ResearchSession
 
 SYSTEM_PROMPT_LEAD = (
@@ -279,15 +279,7 @@ class ResearchAgentLoop:
                 notes.append(f"[Inbox from {p.get('from')}]: {p.get('text')} (refs={p.get('refs') or []}{sub_str})")
                 new_eids.append(eid)
             elif not blind and k == "job.terminal" and seat_id == "lead":
-                out_summary = ""
-                if p.get("completion_ref"):
-                    try:
-                        comp = self.session.artifacts.read_json(str(p["completion_ref"]), run_id=self.session.run_id)
-                        outs = {ok: ov.get("artifact_ref") for ok, ov in (comp.get("outputs") or {}).items() if isinstance(ov, Mapping)}
-                        out_summary = f" outputs={outs}"
-                    except Exception:
-                        pass
-                notes.append(f"[Job finished]: job_id={p.get('job_id')} status={p.get('status')} verdict={p.get('scientific_verdict')}{out_summary}")
+                notes.append(self.session.format_job_notification(p))
                 new_eids.append(eid)
             elif k == "subagent.completed" and p.get("parent") == seat_id:
                 tail = str(p.get("output_tail") or p.get("error") or p.get("stderr_tail") or "")[-500:]
@@ -393,7 +385,7 @@ class ResearchAgentLoop:
 
         turn = 0
         last_content = ""
-        tool_events: list[dict[str, Any]] = []
+        tool_calls_count = 0
         while max_turns is None or turn < max_turns:
             turn += 1
             _deliver_pending()
@@ -468,8 +460,9 @@ class ResearchAgentLoop:
                 # Note: native MCP delivers _mcp_image as an MCP image content block; Chat Completions tool replies carry text JSON.
                 if isinstance(tresult, dict) and "_mcp_image" in tresult:
                     tresult = {k: v for k, v in tresult.items() if k != "_mcp_image"}
-                tool_events.append({"turn": turn, "tool": tname, "ok": ok, "result": tresult})
-                tmsg = {"role": "tool", "tool_call_id": str(tc["id"]), "name": tname, "content": strict_json_dumps(tresult)}
+                wire_res = compact_publish_receipt(tresult) if (tname == "gx_publish" and ok and isinstance(tresult, Mapping)) else tresult
+                tool_calls_count += 1
+                tmsg = {"role": "tool", "tool_call_id": str(tc["id"]), "name": tname, "content": strict_json_dumps(wire_res)}
                 self._append_msg(seat_id, tmsg)
                 messages.append(tmsg)
                 if tname == "gx_publish" and ok and tresult.get("sealed") and tresult.get("final"):
@@ -484,6 +477,6 @@ class ResearchAgentLoop:
             "run_status": run_row["status"],
             "turns": turn,
             "final_message": last_content,
-            "tool_calls_count": len(tool_events),
-            "board": fold(scan_all_events(self.session.store, self.session.run_id), primary_run_id=self.session.run_id) if not blind else None,
+            "tool_calls_count": tool_calls_count,
+            "board": fold_with_provenance(self.session.store, self.session.artifacts, self.session.run_id) if not blind else None,
         }

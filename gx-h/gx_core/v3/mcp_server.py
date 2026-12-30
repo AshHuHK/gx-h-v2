@@ -9,9 +9,75 @@ import shutil
 import subprocess
 import sys
 from typing import Any, Mapping
+import uuid
 
-from ..v2.store import open_store
-from .session import CLASH_HTTP_PROXY, CLASH_SOCKS_PROXY, ResearchSession
+from .evidence import compact_publish_receipt
+from .session import CLASH_HTTP_PROXY, CLASH_SOCKS_PROXY, ResearchSession, persist_subagent_completion
+
+
+def build_codex_env(*, codex_home: Path | str | None = None, extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build mandatory Clash-proxied subprocess environment for Codex Lead, child seats & detached reapers."""
+    env = {
+        **os.environ,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HTTP_PROXY": os.environ.get("HTTP_PROXY") or CLASH_HTTP_PROXY,
+        "HTTPS_PROXY": os.environ.get("HTTPS_PROXY") or CLASH_HTTP_PROXY,
+        "ALL_PROXY": os.environ.get("ALL_PROXY") or CLASH_SOCKS_PROXY,
+        "NO_PROXY": "localhost,127.0.0.1,::1",
+    }
+    if codex_home:
+        env["CODEX_HOME"] = str(Path(codex_home).resolve())
+    if extra:
+        env.update(extra)
+    return env
+
+
+def build_codex_exec_cmd(
+    *,
+    codex_bin: str,
+    workspace: Path,
+    run_id: str,
+    seat_id: str,
+    cwd: Path,
+    model: str,
+    effort: str,
+    codex_home: Path | None = None,
+    blind: bool = False,
+    out_file: Path | None = None,
+    opened_event_id: int | None = None,
+) -> tuple[list[str], str]:
+    """Single shared Codex CLI + gx_v3 MCP server command builder used by Lead (`cli.py`) & child seats."""
+    py_exe = sys.executable
+    hroot = Path(__file__).resolve().parents[2]
+    py_path = f"{hroot.parent}:{hroot}"
+    mcp_args = [
+        "-B", "-m", "gx_core.v3.mcp_server",
+        "--workspace", str(workspace.resolve()),
+        "--run-id", run_id,
+        "--seat-id", seat_id,
+        "--model", model,
+        "--effort", effort,
+    ]
+    if opened_event_id is not None:
+        mcp_args.extend(["--opened-event-id", str(int(opened_event_id))])
+    if codex_home:
+        mcp_args.extend(["--codex-home", str(Path(codex_home).resolve())])
+    sandbox_flags = ["--sandbox", "read-only"] if blind else ["--dangerously-bypass-approvals-and-sandbox"]
+    cmd = [
+        codex_bin, "-a", "never", "exec", "--ephemeral", "--skip-git-repo-check", *sandbox_flags,
+        "-m", model,
+        "-c", f'model_reasoning_effort="{effort}"',
+        "-c", f"mcp_servers.gx_v3.command={json.dumps(py_exe)}",
+        "-c", f"mcp_servers.gx_v3.args={json.dumps(mcp_args)}",
+        "-c", f"mcp_servers.gx_v3.env.PYTHONPATH={json.dumps(py_path)}",
+        "-c", 'mcp_servers.gx_v3.env.PYTHONDONTWRITEBYTECODE="1"',
+        "-c", 'mcp_servers.gx_v3.default_tools_approval_mode="approve"',
+        "-C", str(cwd.resolve()),
+    ]
+    if out_file:
+        cmd.extend(["-o", str(Path(out_file).resolve())])
+    cmd.append("-")
+    return cmd, py_path
 
 
 def _find_codex_bin() -> str | None:
@@ -30,12 +96,11 @@ def make_codex_child_runner(
     model: str = "gpt-6.3-astra",
     effort: str = "max",
     codex_home: Path | None = None,
+    work_dir: Path | None = None,
 ) -> Any:
     """Spawn a real Codex child seat connected to GX v3's MCP server (with isolated CWD/tools for blind=True!)."""
     codex_bin = _find_codex_bin()
     py_exe = sys.executable
-    hroot = Path(__file__).resolve().parents[2]
-    py_path = f"{hroot.parent}:{hroot}"
 
     def _run_child(child_seat_id: str, question: str, info: dict[str, Any]) -> dict[str, Any]:
         if not codex_bin:
@@ -51,59 +116,34 @@ def make_codex_child_runner(
                 f"and send your honest evaluation back to 'lead' via `gx_send(to='lead', text=...)`.\n\n"
                 f"Review question:\n{question}"
             )
-            sandbox_flags = ["--sandbox", "read-only"]
         else:
-            cwd = (workspace / "work").resolve()
+            cwd = (work_dir or (workspace / "work")).resolve()
             prompt = (
                 f"You are delegated research subagent `{child_seat_id}` in GX v3. "
                 f"Use the `gx_v3` MCP tools to complete the delegated scientific task and report findings back to 'lead' via `gx_send(to='lead', text=..., refs=...)`.\n"
                 f"Attached refs: {refs}\n\nTask:\n{question}"
             )
-            sandbox_flags = ["--dangerously-bypass-approvals-and-sandbox"]
 
-        mcp_args = [
-            "-B", "-m", "gx_core.v3.mcp_server",
-            "--workspace", str(workspace.resolve()),
-            "--run-id", run_id,
-            "--seat-id", child_seat_id,
-            "--model", model,
-            "--effort", effort,
-        ]
-        if codex_home:
-            mcp_args.extend(["--codex-home", str(codex_home)])
-        env = {
-            **os.environ,
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "HTTP_PROXY": os.environ.get("HTTP_PROXY") or CLASH_HTTP_PROXY,
-            "HTTPS_PROXY": os.environ.get("HTTPS_PROXY") or CLASH_HTTP_PROXY,
-            "ALL_PROXY": os.environ.get("ALL_PROXY") or CLASH_SOCKS_PROXY,
-            "NO_PROXY": "localhost,127.0.0.1,::1",
-        }
-        if codex_home:
-            env["CODEX_HOME"] = str(codex_home)
-        cmd = [
-            codex_bin, "-a", "never", "exec", "--ephemeral", "--skip-git-repo-check", *sandbox_flags,
-            "-m", model,
-            "-c", f'model_reasoning_effort="{effort}"',
-            "-c", f"mcp_servers.gx_v3.command={json.dumps(py_exe)}",
-            "-c", f"mcp_servers.gx_v3.args={json.dumps(mcp_args)}",
-            "-c", f"mcp_servers.gx_v3.env.PYTHONPATH={json.dumps(py_path)}",
-            "-c", 'mcp_servers.gx_v3.env.PYTHONDONTWRITEBYTECODE="1"',
-            "-c", 'mcp_servers.gx_v3.default_tools_approval_mode="approve"',
-            "-C", str(cwd),
-            "-",
-        ]
+        oeid_val = int(info["event_id"]) if info.get("event_id") is not None else None
+        env = build_codex_env(codex_home=codex_home)
+        cmd, py_path = build_codex_exec_cmd(
+            codex_bin=codex_bin, workspace=workspace, run_id=run_id, seat_id=child_seat_id,
+            cwd=cwd, model=model, effort=effort, codex_home=codex_home, blind=blind,
+            opened_event_id=oeid_val,
+        )
         if info.get("background"):
-            # Launch detached reaper subprocess so child survives parent MCP server disconnect/restart!
+            # Launch detached reaper subprocess with generation-unique spec filename so overlapping modules NEVER collide!
             sub_dir = (workspace.resolve() / "jobs" / "_subagents")
             sub_dir.mkdir(parents=True, exist_ok=True)
-            spec_path = sub_dir / f"{child_seat_id}.json"
+            spec_name = f"{child_seat_id}_e{oeid_val}.json" if oeid_val is not None else f"{child_seat_id}_{uuid.uuid4().hex[:8]}.json"
+            spec_path = sub_dir / spec_name
             spec_doc = {
                 "db_path": str((workspace.resolve() / "project.db")),
                 "run_id": run_id,
                 "seat_id": child_seat_id,
                 "parent": str(info.get("parent") or "lead"),
                 "issue": str(info.get("issue") or "default"),
+                "opened_event_id": oeid_val,
                 "blind": blind,
                 "cmd": cmd,
                 "prompt": prompt,
@@ -135,16 +175,7 @@ def make_codex_child_runner(
 def _run_detached_child_spec(spec_path: Path) -> int:
     """Detached child reaper: runs Codex child and durably writes subagent.completed + outbox even after MCP disconnect."""
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    env = {
-        **os.environ,
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "HTTP_PROXY": os.environ.get("HTTP_PROXY") or CLASH_HTTP_PROXY,
-        "HTTPS_PROXY": os.environ.get("HTTPS_PROXY") or CLASH_HTTP_PROXY,
-        "ALL_PROXY": os.environ.get("ALL_PROXY") or CLASH_SOCKS_PROXY,
-        "NO_PROXY": "localhost,127.0.0.1,::1",
-    }
-    if spec.get("codex_home"):
-        env["CODEX_HOME"] = str(spec["codex_home"])
+    env = build_codex_env(codex_home=spec.get("codex_home"))
     rc: int | None = None
     out_tail = ""
     err_tail = ""
@@ -156,22 +187,13 @@ def _run_detached_child_spec(spec_path: Path) -> int:
         err_tail = (proc.stderr or "")[-1000:] if rc != 0 else ""
     except Exception as exc:
         err_msg = f"{type(exc).__name__}: {exc}"
-    ok = (err_msg is None) and (rc == 0)
-    payload_c = {
-        "issue": str(spec.get("issue") or "default"),
-        "seat_id": str(spec["seat_id"]),
-        "parent": str(spec.get("parent") or "lead"),
-        "blind": bool(spec.get("blind", False)),
-        "status": "OK" if ok else "FAILED",
-        "returncode": rc,
-        "output_tail": out_tail,
-        "stderr_tail": err_tail,
-        "error": err_msg,
-    }
-    with open_store(Path(spec["db_path"])) as bg_store:
-        with bg_store.tx():
-            ceid = bg_store.append(str(spec["run_id"]), "subagent.completed", str(spec["seat_id"]), payload_c, subject_id=str(spec["seat_id"]))
-            bg_store.enqueue_outbox(f"subagent.completed:{spec['run_id']}:{spec['seat_id']}:{ceid}", ceid)
+    persist_subagent_completion(
+        spec["db_path"], str(spec["run_id"]),
+        seat_id=str(spec["seat_id"]), parent=str(spec.get("parent") or "lead"),
+        issue=str(spec.get("issue") or "default"), blind=bool(spec.get("blind", False)),
+        rc=rc, out_tail=out_tail, err_tail=err_tail, err_msg=err_msg,
+        opened_event_id=spec.get("opened_event_id"),
+    )
     if spec.get("cleanup_seat_dir"):
         shutil.rmtree(str(spec["cleanup_seat_dir"]), ignore_errors=True)
     return 0
@@ -180,10 +202,19 @@ def _run_detached_child_spec(spec_path: Path) -> int:
 class GXv3MCPServer:
     """JSON-RPC 2.0 MCP stdio server over a GX v3 ResearchSession."""
 
-    def __init__(self, session: ResearchSession, *, seat_id: str = "lead", issue: str = "default") -> None:
+    def __init__(
+        self,
+        session: ResearchSession,
+        *,
+        seat_id: str = "lead",
+        issue: str = "default",
+        opened_event_id: int | None = None,
+    ) -> None:
         self.session = session
         self.seat_id = seat_id
         self.issue = issue
+        self._bound_opened_event_id: int | None = int(opened_event_id) if opened_event_id is not None else None
+        self._pending_bind_opened_eid: int | None = None
         self._delivered_eids: set[int] = set()
         self._pending_ack_keys: list[str] = []
 
@@ -198,19 +229,54 @@ class GXv3MCPServer:
         notes: list[str] = []
         ack_keys: list[str] = []
         eids: list[int] = []
+        self._pending_bind_opened_eid = None
+        completed_opened_eids: set[int] = set()
+        legacy_completed_max_eid: dict[str, int] = {}
+        if self.seat_id == "lead":
+            for r in self.session.store.conn.execute(
+                "SELECT event_id, subject_id, payload_json FROM events WHERE run_id=? AND kind='subagent.completed' AND subject_id IS NOT NULL",
+                (self.session.run_id,),
+            ).fetchall():
+                try:
+                    cp = json.loads(r["payload_json"])
+                except Exception:
+                    cp = {}
+                oeid = cp.get("opened_event_id") if isinstance(cp, Mapping) else None
+                if isinstance(oeid, int):
+                    completed_opened_eids.add(oeid)
+                else:
+                    sid_r = str(r["subject_id"])
+                    legacy_completed_max_eid[sid_r] = max(legacy_completed_max_eid.get(sid_r, 0), int(r["event_id"]))
         # Read durable unacknowledged outbox rows so MCP server restarts NEVER redeliver acknowledged notifications!
         for ob in self.session.store.pending_outbox(self.session.run_id):
             eid = int(ob["event_id"])
             if eid in self._delivered_eids:
                 continue
             k, p, okey = ob["kind"], ob["payload"], str(ob["idempotency_key"])
-            if k == "message.sent" and p.get("to") in (self.seat_id, "all") and p.get("from") != self.seat_id:
+            if k in ("subagent.spawned", "module.opened"):
+                target_sid = str(p.get("seat_id") or "")
+                # Exact generation match when opened_event_id is recorded (safe under overlapping module reopens!); legacy fallback for older DBs.
+                reconciled_by_lead = (self.seat_id == "lead") and (
+                    (eid in completed_opened_eids) or (legacy_completed_max_eid.get(target_sid, 0) > eid)
+                )
+                child_matches = False
+                if self.seat_id != "lead" and target_sid == self.seat_id:
+                    if self._bound_opened_event_id is not None:
+                        child_matches = (eid == self._bound_opened_event_id)
+                    elif self._pending_bind_opened_eid is None:
+                        # Latch onto the first/oldest opening for this child process so it NEVER consumes future module generations!
+                        self._pending_bind_opened_eid = eid
+                        child_matches = True
+                if child_matches or reconciled_by_lead:
+                    ack_keys.append(okey)
+                    eids.append(eid)
+            elif k == "message.sent" and p.get("to") in (self.seat_id, "all") and p.get("from") != self.seat_id:
                 notes.append(f"[Inbox from {p.get('from')}]: {p.get('text')} (refs={p.get('refs') or []})")
                 eids.append(eid)
                 if p.get("to") == self.seat_id or (p.get("to") == "all" and self.seat_id == "lead"):
                     ack_keys.append(okey)
             elif not blind and k == "job.terminal" and self.seat_id == "lead":
-                notes.append(f"[Job finished]: job_id={p.get('job_id')} status={p.get('status')} verdict={p.get('scientific_verdict')}")
+                notes.append(self.session.format_job_notification(p))
                 eids.append(eid)
                 ack_keys.append(okey)
             elif k == "subagent.completed" and p.get("parent") == self.seat_id:
@@ -223,6 +289,9 @@ class GXv3MCPServer:
 
     def _commit_acks(self, ack_keys: list[str], eids: list[int]) -> None:
         self._delivered_eids.update(eids)
+        if self._bound_opened_event_id is None and self._pending_bind_opened_eid is not None:
+            self._bound_opened_event_id = self._pending_bind_opened_eid
+        self._pending_bind_opened_eid = None
         for okey in ack_keys:
             self.session.store.ack(okey)
 
@@ -258,6 +327,8 @@ class GXv3MCPServer:
             targs = params.get("arguments") if isinstance(params.get("arguments"), Mapping) else {}
             try:
                 res = self.session.dispatch(tname, targs, seat_id=self.seat_id, issue=self.issue)
+                if tname == "gx_publish" and isinstance(res, Mapping):
+                    res = compact_publish_receipt(res)
                 notes, ack_keys, eids = self._collect_notifications()
                 if notes:
                     res = {**res, "_gx_notifications": notes}
@@ -337,6 +408,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run-id")
     ap.add_argument("--seat-id", default="lead")
     ap.add_argument("--issue", default="default")
+    ap.add_argument("--opened-event-id", type=int, default=None)
     ap.add_argument("--model", default="gpt-6.3-astra")
     ap.add_argument("--effort", default="max")
     ap.add_argument("--codex-home")
@@ -357,9 +429,10 @@ def main(argv: list[str] | None = None) -> int:
                 model=args.model,
                 effort=args.effort,
                 codex_home=Path(args.codex_home) if args.codex_home else None,
+                work_dir=sess.work_dir,
             )
         )
-        GXv3MCPServer(sess, seat_id=args.seat_id, issue=args.issue).serve_stdio()
+        GXv3MCPServer(sess, seat_id=args.seat_id, issue=args.issue, opened_event_id=args.opened_event_id).serve_stdio()
     finally:
         sess.close()
         sess.store.close()

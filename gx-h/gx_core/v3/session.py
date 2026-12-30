@@ -10,10 +10,13 @@ Key upgrades over v2:
 """
 from __future__ import annotations
 
+import fcntl
+import fnmatch
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import shutil
 import signal
 import subprocess
 import sys
@@ -30,10 +33,16 @@ from ..v2.budgets import BudgetLedger
 from ..v2.compute import ComputeEngine
 from ..v2.store import Store, canonical_sha256, open_store, strict_json_dumps, strict_json_loads
 from .blind import BlindSandbox
-from .catalog import MethodSpec, UnifiedCatalog, bio_library_paths, parse_seeds
+from .catalog import MethodSpec, UnifiedCatalog, bio_library_paths, parse_seeds, read_optional_skill, validate_or_infer_upstream_output_name
 from .evidence import (
+    build_run_provenance,
     collect_provenance_graph,
+    decode_retraction_graph,
     fold,
+    fold_board_delta,
+    fold_with_provenance,
+    has_concurrent_retraction,
+    normalize_relation,
     publish_milestone,
     resolve_retraction,
     run_post_filter,
@@ -64,8 +73,8 @@ def _obj(props: dict[str, Any], required: list[str] | None = None) -> dict[str, 
 RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
     {
         "type": "function", "name": "gx_exec",
-        "description": "在共享工作区运行任意 Shell/Python 命令（写入 work/out/ 的文件自动封存并返回 ref）",
-        "inputSchema": _obj({"command": {"type": "string"}, "cwd": {"type": "string"}, "timeout_seconds": {"type": "number"}}, ["command"]),
+        "description": "Shell/Python（out/ 自动封存；inputs 如 {\"*.csv\":[\"raw/a.zip\"]}）",
+        "inputSchema": _obj({"command": {"type": "string"}, "cwd": {"type": "string"}, "timeout_seconds": {"type": "number"}, "inputs": {"type": "object"}}, ["command"]),
     },
     {
         "type": "function", "name": "gx_fetch",
@@ -175,6 +184,43 @@ def _default_proxy_fetch(url: str) -> tuple[bytes, str]:
     with opener.open(req, timeout=30.0) as resp:
         ctype = resp.headers.get("Content-Type", "application/octet-stream").split(";")[0].strip()
         return resp.read(), ctype or "application/octet-stream"
+
+
+def persist_subagent_completion(
+    db_path: Path | str,
+    run_id: str,
+    *,
+    seat_id: str,
+    parent: str,
+    issue: str,
+    blind: bool,
+    rc: int | None = None,
+    out_tail: str = "",
+    err_tail: str = "",
+    err_msg: str | None = None,
+    ok: bool | None = None,
+    opened_event_id: int | None = None,
+) -> int:
+    """Shared durable subagent.completed + outbox writer used by thread & detached MCP child reapers."""
+    eff_ok = ((err_msg is None) and (rc is None or rc == 0)) if ok is None else bool(ok)
+    payload_c: dict[str, Any] = {
+        "issue": str(issue or "default"),
+        "seat_id": str(seat_id),
+        "parent": str(parent or "lead"),
+        "blind": bool(blind),
+        "status": "OK" if eff_ok else "FAILED",
+        "returncode": rc,
+        "output_tail": str(out_tail or "")[-2000:],
+        "stderr_tail": str(err_tail or "")[-1000:],
+        "error": err_msg,
+    }
+    if opened_event_id is not None:
+        payload_c["opened_event_id"] = int(opened_event_id)
+    with open_store(Path(db_path)) as bg_store:
+        with bg_store.tx():
+            ceid = bg_store.append(str(run_id), "subagent.completed", str(seat_id), payload_c, subject_id=str(seat_id))
+            bg_store.enqueue_outbox(f"subagent.completed:{run_id}:{seat_id}:{ceid}", ceid)
+            return ceid
 
 
 class ResearchSession:
@@ -303,7 +349,11 @@ class ResearchSession:
     def dispatch(self, tool_name: str, args: Mapping[str, Any], *, seat_id: str = "lead", issue: str = "default") -> dict[str, Any]:
         a = dict(args or {})
         if tool_name == "gx_exec":
-            return self.gx_exec(str(a["command"]), cwd=a.get("cwd"), timeout_seconds=float(a.get("timeout_seconds") or 120.0), seat_id=seat_id)
+            return self.gx_exec(
+                str(a["command"]), cwd=a.get("cwd"),
+                timeout_seconds=float(a.get("timeout_seconds") or 120.0),
+                inputs=a.get("inputs"), seat_id=seat_id,
+            )
         if tool_name == "gx_fetch":
             return self.gx_fetch(str(a["url"]), output=a.get("output"), seat_id=seat_id)
         if tool_name == "gx_find":
@@ -337,10 +387,360 @@ class ResearchSession:
             )
         raise SchemaInvalid(f"unknown tool: {tool_name!r}")
 
+    # ---------------------------------------- Linked-Run & Output Helpers
+    def _ancestor_run_ids(self) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = {self.run_id}
+        cur = self.run_id
+        for _ in range(32):
+            try:
+                r = self.store.get_run(cur)
+            except Exception:
+                break
+            parent = (r.get("pins") or {}).get("continued_from")
+            if not parent or str(parent) in seen:
+                break
+            pid = str(parent)
+            seen.add(pid)
+            out.append(pid)
+            cur = pid
+        return out
+
+    def _find_artifact_run(self, ref: str) -> str | None:
+        for rid in [self.run_id, *self._ancestor_run_ids()]:
+            if self.store.conn.execute("SELECT 1 FROM artifacts WHERE ref=? AND run_id=?", (ref, rid)).fetchone() is not None:
+                return rid
+        return None
+
+    def _link_ancestor_artifact(self, orig_run: str, orig_ref: str) -> str:
+        """Idempotently create a zero-copy CAS link in self.run_id preserving origin_run & retraction lineage."""
+        origin_tag = f"continued:{orig_run}:{orig_ref}"
+        existing = self.store.conn.execute(
+            "SELECT ref FROM artifacts WHERE run_id=? AND origin_ref=? LIMIT 1",
+            (self.run_id, origin_tag),
+        ).fetchone()
+        if existing is not None:
+            return str(existing["ref"])
+        orig_art = self.artifacts.verify(orig_ref, run_id=orig_run)
+        prep = self.artifacts.prepare_file(self.artifacts.blob_path(orig_ref, run_id=orig_run))
+        with self.store.tx():
+            existing2 = self.store.conn.execute(
+                "SELECT ref FROM artifacts WHERE run_id=? AND origin_ref=? LIMIT 1",
+                (self.run_id, origin_tag),
+            ).fetchone()
+            if existing2 is not None:
+                return str(existing2["ref"])
+            new_art = self.artifacts.register_prepared(
+                self.run_id, prep, media_type=orig_art.media_type,
+                object_type=orig_art.object_type, origin_ref=origin_tag,
+            )
+            self.store.append(
+                self.run_id, "source.derived", "engine",
+                {"origin_run": self.run_id, "ref": new_art.ref, "parent_edges": [{"origin_run": orig_run, "role": "continued_from", "ref": orig_ref}]},
+                subject_id=new_art.ref,
+            )
+            return new_art.ref
+
+    def list_runs(self) -> list[dict[str, Any]]:
+        ancestors = set(self._ancestor_run_ids())
+        rows = self.store.conn.execute("SELECT run_id, project_ref, status, pins_json FROM runs ORDER BY rowid DESC LIMIT 50").fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            rid = str(r["run_id"])
+            pins = strict_json_loads(r["pins_json"], require_object=True) if r["pins_json"] else {}
+            m_row = self.store.conn.execute(
+                "SELECT event_id, payload_json FROM events WHERE run_id=? AND kind='milestone.sealed' ORDER BY event_id DESC LIMIT 1",
+                (rid,),
+            ).fetchone()
+            latest_ms: dict[str, Any] | None = None
+            if m_row is not None:
+                mp = strict_json_loads(m_row["payload_json"], require_object=True)
+                latest_ms = {
+                    "event_id": int(m_row["event_id"]),
+                    "final": bool(mp.get("final")),
+                    "claim_verdict": mp.get("claim_verdict"),
+                    "verification_tier": mp.get("verification_tier"),
+                    "report_ref": mp.get("report_ref"),
+                    "evidence_table_ref": mp.get("evidence_table_ref"),
+                    "provenance_ref": mp.get("provenance_ref"),
+                }
+            out.append({
+                "run_id": rid,
+                "project_ref": str(r["project_ref"]),
+                "status": str(r["status"]),
+                "continued_from": pins.get("continued_from"),
+                "work_subdir": pins.get("work_subdir"),
+                "is_current": rid == self.run_id,
+                "is_ancestor": rid in ancestors,
+                "latest_milestone": latest_ms,
+            })
+        return out
+
+    def _run_work_dir(self, run_id: str) -> Path:
+        if run_id == self.run_id:
+            return self.work_dir
+        root = self.store.path.parent.resolve()
+        try:
+            r = self.store.get_run(run_id)
+            wsub = (r.get("pins") or {}).get("work_subdir")
+            if wsub:
+                return (root / str(wsub)).resolve()
+        except Exception:
+            pass
+        return (root / "work").resolve()
+
+    def _materialize_job_outputs(
+        self,
+        job_id: str,
+        outputs_map: Mapping[str, Any],
+        *,
+        run_id: str | None = None,
+        max_bytes: int = 32 * 1024 * 1024,
+    ) -> dict[str, str]:
+        """Materialize safe workspace copies under work/results/<job_id>/<rel> with SHA-256 verification & atomic replace."""
+        target_run = run_id or self.run_id
+        res_dir = (self.work_dir / "results" / job_id).resolve()
+        paths: dict[str, str] = {}
+        for oname, ent in outputs_map.items():
+            oref = ent.get("artifact_ref") if isinstance(ent, Mapping) else (str(ent) if isinstance(ent, str) else None)
+            if not oref:
+                continue
+            try:
+                art = self.artifacts.describe(str(oref), run_id=target_run)
+                bpath = self.artifacts.blob_path(str(oref), run_id=target_run)
+            except Exception:
+                continue
+            raw_rel = str(oname).replace("\\", "/").lstrip("/")
+            rel_parts = [p for p in PurePosixPath(raw_rel).parts if p not in ("", ".", "..", "/")]
+            if not rel_parts or "\x00" in raw_rel:
+                continue
+            dest = (res_dir.joinpath(*rel_parts)).resolve()
+            if not dest.is_relative_to(res_dir):
+                continue
+            if art.bytes <= max_bytes and bpath.is_file():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                need_copy = True
+                if dest.is_file() and not dest.is_symlink() and dest.stat().st_size == art.bytes:
+                    if hashlib.sha256(dest.read_bytes()).hexdigest() == art.sha256:
+                        need_copy = False
+                if need_copy:
+                    tmp = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp"
+                    shutil.copyfile(bpath, tmp)
+                    os.replace(tmp, dest)
+                paths[str(oname)] = str(dest)
+            else:
+                paths[str(oname)] = str(bpath)
+        return paths
+
+    def format_job_summary(self, job_id: str, *, run_id: str | None = None, materialize: bool = True) -> dict[str, Any]:
+        target_run = run_id or self.run_id
+        row = self.store.conn.execute(
+            "SELECT job_id, run_id, op_id, status, science_key, exec_json, admission_ref, completion_ref FROM jobs WHERE job_id=? AND run_id=?",
+            (job_id, target_run),
+        ).fetchone()
+        if row is None:
+            raise SchemaInvalid(f"unknown job_id {job_id!r} in run {target_run!r}")
+        out: dict[str, Any] = {"job_id": str(row["job_id"]), "run_id": target_run, "status": str(row["status"]), "science_key": row["science_key"]}
+        try:
+            adm = self.artifacts.read_json(str(row["admission_ref"]), run_id=target_run)
+            out["method"] = adm.get("capability_version")
+        except Exception:
+            pass
+        ex = strict_json_loads(row["exec_json"], require_object=True) if row["exec_json"] else {}
+        if ex.get("cpu_cores"):
+            out["cpu_cores"] = ex["cpu_cores"]
+        if ex.get("unknown_reason"):
+            out["unknown_reason"] = ex["unknown_reason"]
+        if row["completion_ref"]:
+            out["completion_ref"] = str(row["completion_ref"])
+            try:
+                comp = self.artifacts.read_json(str(row["completion_ref"]), run_id=target_run)
+                out["scientific_verdict"] = comp.get("scientific_verdict")
+                if "exit_code" in comp:
+                    out["exit_code"] = comp.get("exit_code")
+                for dk in ("timed_out", "cancelled", "guard_abort", "integrity_error", "reason"):
+                    if comp.get(dk):
+                        out[dk] = comp.get(dk)
+                if comp.get("actual_usage") is not None:
+                    out["actual_usage"] = comp.get("actual_usage")
+                omap = comp.get("outputs") if isinstance(comp.get("outputs"), Mapping) else {}
+                out["outputs"] = {k: v.get("artifact_ref") for k, v in omap.items() if isinstance(v, Mapping)}
+                if materialize and omap and target_run == self.run_id:
+                    out["output_paths"] = self._materialize_job_outputs(job_id, omap, run_id=target_run)
+            except Exception:
+                out["completion_corrupt"] = True
+        if out["status"] in ("FAILED", "CANCELLED", "OUTCOME_UNKNOWN") and ex.get("job_dir"):
+            jdir = Path(str(ex["job_dir"]))
+            for lf, key in (("stderr.log", "stderr_tail"), ("stdout.log", "stdout_tail")):
+                lp = jdir / lf
+                if lp.is_file():
+                    txt = lp.read_text(encoding="utf-8", errors="replace")[-1200:].strip()
+                    if txt:
+                        out[key] = txt
+        return out
+
+    def format_job_notification(self, payload: Mapping[str, Any]) -> str:
+        jid = str(payload.get("job_id") or "")
+        st = str(payload.get("status") or "")
+        verdict = payload.get("scientific_verdict")
+        try:
+            s = self.format_job_summary(jid, materialize=True)
+            parts = [f"job_id={jid}", f"method={s.get('method')}", f"status={s['status']}", f"verdict={s.get('scientific_verdict')}"]
+            if s.get("timed_out"):
+                parts.append("timed_out=True")
+            if s.get("reason"):
+                parts.append(f"reason={s['reason']}")
+            if s.get("outputs"):
+                parts.append(f"outputs={s['outputs']}")
+            if s.get("output_paths"):
+                parts.append(f"paths={s['output_paths']}")
+            return "[Job finished]: " + " ".join(parts)
+        except Exception:
+            return f"[Job finished]: job_id={jid} status={st} verdict={verdict}"
+
+    def _resolve_exec_input_edge(
+        self,
+        spec_item: str,
+        *,
+        base_dir: Path | None = None,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Resolve an artifact ref, materialized job output, or recorded file path into a verified provenance edge (never bare SHA!)."""
+        s = str(spec_item or "").strip()
+        if not s:
+            return None, "empty input reference"
+        art_run = self._find_artifact_run(s)
+        if art_run is not None:
+            return {"origin_run": art_run, "ref": s}, None
+        p_raw = Path(s)
+        if p_raw.is_absolute():
+            cand = p_raw.resolve()
+        else:
+            bdir = (base_dir or self.work_dir).resolve()
+            cand = (bdir / p_raw).resolve()
+            if not cand.is_file() and bdir != self.work_dir:
+                alt = (self.work_dir / p_raw).resolve()
+                if alt.is_file():
+                    cand = alt
+        if not cand.is_file():
+            return None, f"unresolved input {s!r}: file not found"
+        cur_sha = hashlib.sha256(cand.read_bytes()).hexdigest()
+        cand_str = str(cand)
+        allowed_runs = [self.run_id, *self._ancestor_run_ids()]
+
+        # 1. Check materialized job outputs under <run_wdir>/results/<job_id>/<rel_output>
+        for rid in allowed_runs:
+            rdir = (self._run_work_dir(rid) / "results").resolve()
+            if cand.is_relative_to(rdir):
+                rel_res = cand.relative_to(rdir).parts
+                if len(rel_res) >= 2:
+                    jid = rel_res[0]
+                    oname_cand = "/".join(rel_res[1:])
+                    jrow = self.store.conn.execute(
+                        "SELECT run_id, completion_ref FROM jobs WHERE job_id=? AND run_id=?",
+                        (jid, rid),
+                    ).fetchone()
+                    if jrow and jrow["completion_ref"]:
+                        try:
+                            comp = self.artifacts.read_json(str(jrow["completion_ref"]), run_id=rid)
+                            omap = comp.get("outputs") if isinstance(comp.get("outputs"), Mapping) else {}
+                            ent = omap.get(oname_cand)
+                            if isinstance(ent, Mapping) and ent.get("artifact_ref") and ent.get("sha256") == cur_sha:
+                                return {"origin_run": rid, "ref": str(ent["artifact_ref"]), "output_name": oname_cand}, None
+                        except Exception:
+                            pass
+
+        # 1b. Check GX-issued CAS blob path (<objects>/blobs/<xx>/<sha>) — verify canonical digest binding & uniqueness!
+        blobs_root = self.artifacts.blobs_dir.resolve()
+        if cand.is_relative_to(blobs_root):
+            rel_b = cand.relative_to(blobs_root).parts
+            if len(rel_b) != 2 or len(rel_b[1]) != 64 or rel_b[0] != rel_b[1][:2] or not all(c in "0123456789abcdef" for c in rel_b[1].lower()):
+                return None, f"invalid CAS blob path {s!r}; pass explicit artifact ref"
+            expected_sha = rel_b[1].lower()
+            if cur_sha != expected_sha:
+                return None, f"corrupted CAS blob {s!r}: expected sha256 {expected_sha}, got {cur_sha}"
+            ph_list = ",".join("?" for _ in allowed_runs)
+            arows = self.store.conn.execute(
+                f"SELECT run_id, ref, origin_ref FROM artifacts WHERE sha256=? AND run_id IN ({ph_list})",
+                (expected_sha, *allowed_runs),
+            ).fetchall()
+            # Collapse continued: aliases pointing to the same root original artifact while keeping distinct sources separate!
+            root_groups: dict[tuple[str, str], list[tuple[str, str]]] = {}
+            for ar in arows:
+                rr, rf, oref = str(ar["run_id"]), str(ar["ref"]), str(ar["origin_ref"] or "")
+                root_k = (rr, rf)
+                if oref.startswith("continued:"):
+                    parts = oref.split(":", 2)
+                    if len(parts) == 3:
+                        root_k = (parts[1], parts[2])
+                root_groups.setdefault(root_k, []).append((rr, rf))
+            if len(root_groups) == 1:
+                cands_g = next(iter(root_groups.values()))
+                chosen = next(((rr, rf) for rr, rf in cands_g if rr == self.run_id), cands_g[0])
+                try:
+                    self.artifacts.verify(chosen[1], run_id=chosen[0])
+                except Exception as exc:
+                    return None, f"corrupted CAS blob {s!r}: {exc}"
+                return {"origin_run": chosen[0], "ref": chosen[1]}, None
+            if len(root_groups) > 1:
+                return None, f"ambiguous CAS blob path {s!r} matches {len(root_groups)} distinct artifacts; pass explicit ref instead"
+            return None, f"untracked CAS blob path {s!r}; pass explicit artifact ref"
+
+        # 2. Check recorded source.acquired, source.materialized & exec.completed paths resolved against each Run's work_dir!
+        # Reject ambiguous historical bindings where multiple distinct acquisitions share BOTH the same path AND same sha256!
+        matched_src_owners: dict[tuple[str, str], dict[str, Any]] = {}
+        matched_exec_edge: dict[str, Any] | None = None
+        for rid in allowed_runs:
+            rwdir = self._run_work_dir(rid)
+            for ev in reversed(scan_all_events(self.store, rid)):
+                k, p = ev["kind"], ev["payload"]
+                if k in ("source.acquired", "source.materialized") and p.get("ref"):
+                    rec_abs: set[str] = set()
+                    if p.get("path"):
+                        rec_abs.add(str(Path(str(p["path"])).resolve()))
+                    if p.get("rel_path"):
+                        rec_abs.add(str((rwdir / str(p["rel_path"])).resolve()))
+                    if cand_str in rec_abs and p.get("sha256") == cur_sha:
+                        orun = str(p.get("origin_run") or rid)
+                        rf = str(p["ref"])
+                        root_k = (orun, rf)
+                        try:
+                            arow_m = self.store.conn.execute("SELECT origin_ref FROM artifacts WHERE run_id=? AND ref=?", (orun, rf)).fetchone()
+                            if arow_m and str(arow_m["origin_ref"] or "").startswith("continued:"):
+                                pts = str(arow_m["origin_ref"]).split(":", 2)
+                                if len(pts) == 3:
+                                    root_k = (pts[1], pts[2])
+                        except Exception:
+                            pass
+                        matched_src_owners.setdefault(root_k, {"origin_run": orun, "source_id": p.get("source_id"), "ref": rf})
+                elif k == "exec.completed" and matched_exec_edge is None:
+                    for so in p.get("sealed_outputs") or ():
+                        if isinstance(so, Mapping) and so.get("ref") and so.get("sha256") == cur_sha:
+                            spath = str(so.get("path") or "")
+                            if spath and str((rwdir / spath).resolve()) == cand_str:
+                                matched_exec_edge = {"origin_run": rid, "ref": str(so["ref"])}
+                                break
+        if len(matched_src_owners) == 1:
+            return next(iter(matched_src_owners.values())), None
+        if len(matched_src_owners) > 1:
+            return None, f"ambiguous materialized path {s!r} matches {len(matched_src_owners)} distinct acquisitions; pass explicit artifact ref"
+        if matched_exec_edge is not None:
+            return matched_exec_edge, None
+        return None, f"untracked local path {s!r} (acquire via gx_fetch or pass sealed ref for lineage)"
+
     # ------------------------------------------------------------ 1. gx_exec
-    def gx_exec(self, command: str, *, cwd: str | None = None, timeout_seconds: float = 120.0, seat_id: str = "lead") -> dict[str, Any]:
+    def gx_exec(
+        self,
+        command: str,
+        *,
+        cwd: str | None = None,
+        timeout_seconds: float = 120.0,
+        inputs: Mapping[str, Any] | Sequence[str] | None = None,
+        seat_id: str = "lead",
+    ) -> dict[str, Any]:
         seat = self._seat(seat_id)
         if seat["blind"]:
+            if inputs:
+                raise ScopeDenied("blind=True seat cannot attach project-scoped inputs")
             self._ensure_blind_seat(seat)
             res = self._get_blind_sandbox().exec_command(seat_id, command, timeout_seconds=timeout_seconds)
             with self.store.tx():
@@ -348,8 +748,23 @@ class ResearchSession:
             return res
 
         run_cwd = (self.work_dir / cwd).resolve() if cwd else self.work_dir
+        # Validate optional per-output input lineage mapping upfront; resolve mutable paths INSIDE the execution lock!
+        raw_map: dict[str, list[str]] = {}
+        if inputs is not None:
+            if isinstance(inputs, Mapping):
+                for pat, val in inputs.items():
+                    vals = [str(val)] if isinstance(val, str) else [str(v) for v in (val or ())]
+                    raw_map[str(pat)] = vals
+            elif isinstance(inputs, str):
+                raw_map["*"] = [inputs]
+            elif isinstance(inputs, Sequence):
+                raw_map["*"] = [str(v) for v in inputs]
+            else:
+                raise SchemaInvalid("gx_exec inputs must be a mapping {output_glob: [ref_or_path, ...]} or list")
+
         out_dir = self.work_dir / "out"
         out_dir.mkdir(exist_ok=True)
+        seal_lock_path = self.work_dir / ".gx_out_seal.lock"
 
         def _snap_out() -> dict[str, tuple[int, int, str]]:
             snap: dict[str, tuple[int, int, str]] = {}
@@ -360,71 +775,128 @@ class ResearchSession:
                     snap[p.relative_to(out_dir).as_posix()] = (st.st_mtime_ns, st.st_size, h)
             return snap
 
-        before = _snap_out()
-        py_parts = [str(self.work_dir), *bio_library_paths()]
-        if os.environ.get("PYTHONPATH"):
-            py_parts.append(os.environ["PYTHONPATH"])
-        env = {
-            **os.environ,
-            "GX_WORK_DIR": str(self.work_dir),
-            "GX_OUT_DIR": str(out_dir),
-            "PYTHONPATH": os.pathsep.join(dict.fromkeys(py_parts)),
-            "PYTHONDONTWRITEBYTECODE": "1",
-        }
-        env.setdefault("HTTP_PROXY", CLASH_HTTP_PROXY)
-        env.setdefault("HTTPS_PROXY", CLASH_HTTP_PROXY)
-        env.setdefault("ALL_PROXY", CLASH_SOCKS_PROXY)
-        env.setdefault("NO_PROXY", "localhost,127.0.0.1,::1")
-
-        # Run in own process group so TimeoutExpired cleanly kills the entire subtree (no stray writes to work/out/!)
-        proc = subprocess.Popen(
-            ["/bin/sh", "-c", command],
-            cwd=str(run_cwd), env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            start_new_session=True,
-        )
-        timed_out = False
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout_seconds)
-            rc = int(proc.returncode)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-            stdout, stderr = proc.communicate()
-            rc = -9
-
-        # Auto-seal any new or modified files written into work/out/ (skip empty 0-byte leftovers from failed commands!)
+        # Serialize shared work/out/ input-resolution -> snapshot -> execution -> seal interval!
+        input_rules: list[tuple[str, list[dict[str, Any]], list[str]]] = []
+        lineage_warnings: list[str] = []
         sealed: list[dict[str, Any]] = []
-        if not timed_out:
-            for p in sorted(out_dir.rglob("*")):
-                if not p.is_file() or p.is_symlink():
-                    continue
-                st = p.stat()
-                if rc != 0 and st.st_size == 0:
-                    continue
-                rel = p.relative_to(out_dir).as_posix()
-                data = p.read_bytes()
-                sig = (st.st_mtime_ns, st.st_size, hashlib.sha256(data).hexdigest() if st.st_size <= 8 * 1024 * 1024 else f"sz:{st.st_size}")
-                if before.get(rel) != sig:
-                    mt = "application/json" if p.suffix.lower() == ".json" else ("text/plain" if p.suffix.lower() in (".txt", ".csv", ".tsv", ".md", ".py", ".fasta", ".a3m") else "application/octet-stream")
-                    art = self.artifacts.seal(self.run_id, data, media_type=mt, object_type="gx.work_output/1", origin_ref=f"exec:{seat_id}")
-                    sealed.append({"path": f"out/{rel}", "ref": art.ref, "sha256": art.sha256, "bytes": art.bytes})
+        derived_to_log: list[tuple[str, list[dict[str, Any]]]] = []
+        matched_patterns: set[str] = set()
+        timed_out = False
+        stdout = ""
+        stderr = ""
+        rc = 0
+        with open(seal_lock_path, "a+") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                for pat, items in raw_map.items():
+                    edges: list[dict[str, Any]] = []
+                    unresolved_items: list[str] = []
+                    for item in items:
+                        ed, warn = self._resolve_exec_input_edge(item, base_dir=run_cwd)
+                        if ed is not None:
+                            edges.append(ed)
+                        else:
+                            unresolved_items.append(str(item))
+                            if warn:
+                                lineage_warnings.append(warn)
+                    input_rules.append((pat, edges, unresolved_items))
+                before = _snap_out()
+                py_parts = [str(self.work_dir), *bio_library_paths()]
+                if os.environ.get("PYTHONPATH"):
+                    py_parts.append(os.environ["PYTHONPATH"])
+                env = {
+                    **os.environ,
+                    "GX_WORK_DIR": str(self.work_dir),
+                    "GX_OUT_DIR": str(out_dir),
+                    "PYTHONPATH": os.pathsep.join(dict.fromkeys(py_parts)),
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                }
+                env.setdefault("HTTP_PROXY", CLASH_HTTP_PROXY)
+                env.setdefault("HTTPS_PROXY", CLASH_HTTP_PROXY)
+                env.setdefault("ALL_PROXY", CLASH_SOCKS_PROXY)
+                env.setdefault("NO_PROXY", "localhost,127.0.0.1,::1")
 
-        with self.store.tx():
-            self.store.append(
-                self.run_id, "exec.completed", seat_id,
-                {"command": command[:500], "cwd": str(run_cwd), "returncode": rc, "timed_out": timed_out, "sealed_outputs": sealed},
-            )
-        return {
+                # Run in own process group so TimeoutExpired cleanly kills the entire subtree (no stray writes to work/out/!)
+                proc = subprocess.Popen(
+                    ["/bin/sh", "-c", command],
+                    cwd=str(run_cwd), env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    start_new_session=True,
+                )
+                try:
+                    stdout, stderr = proc.communicate(timeout=timeout_seconds)
+                    rc = int(proc.returncode)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                    stdout, stderr = proc.communicate()
+                    rc = -9
+
+                if not timed_out:
+                    for p in sorted(out_dir.rglob("*")):
+                        if not p.is_file() or p.is_symlink():
+                            continue
+                        st = p.stat()
+                        if rc != 0 and st.st_size == 0:
+                            continue
+                        rel = p.relative_to(out_dir).as_posix()
+                        data = p.read_bytes()
+                        dsha = hashlib.sha256(data).hexdigest()
+                        sig = (st.st_mtime_ns, st.st_size, dsha if st.st_size <= 8 * 1024 * 1024 else f"sz:{st.st_size}")
+                        if before.get(rel) != sig:
+                            mt = "application/json" if p.suffix.lower() == ".json" else ("text/plain" if p.suffix.lower() in (".txt", ".csv", ".tsv", ".md", ".py", ".fasta", ".a3m") else "application/octet-stream")
+                            art = self.artifacts.seal(self.run_id, data, media_type=mt, object_type="gx.work_output/1", origin_ref=f"exec:{seat_id}")
+                            entry: dict[str, Any] = {"path": f"out/{rel}", "ref": art.ref, "sha256": art.sha256, "bytes": art.bytes}
+                            matched_edges: list[dict[str, Any]] = []
+                            for pat, edges, unresolved_items in input_rules:
+                                if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(p.name, pat) or fnmatch.fnmatch(f"out/{rel}", pat):
+                                    matched_patterns.add(pat)
+                                    for ed in edges:
+                                        if ed not in matched_edges:
+                                            matched_edges.append(ed)
+                                    for uitem in unresolved_items:
+                                        ued = {"corrupt": True, "ref": f"unresolved:{uitem}"}
+                                        if ued not in matched_edges:
+                                            matched_edges.append(ued)
+                            if matched_edges:
+                                entry["parent_edges"] = matched_edges
+                                derived_to_log.append((art.ref, matched_edges))
+                            sealed.append(entry)
+
+                for pat, _edges, _unres in input_rules:
+                    if pat not in matched_patterns:
+                        lineage_warnings.append(f"input lineage pattern {pat!r} matched no newly sealed outputs")
+
+                exec_payload: dict[str, Any] = {
+                    "command": command[:500], "cwd": str(run_cwd), "returncode": rc,
+                    "timed_out": timed_out, "sealed_outputs": sealed,
+                }
+                if lineage_warnings:
+                    exec_payload["lineage_warnings"] = lineage_warnings
+                with self.store.tx():
+                    for oref, pedges in derived_to_log:
+                        self.store.append(
+                            self.run_id, "source.derived", seat_id,
+                            {"origin_run": self.run_id, "ref": oref, "parent_edges": pedges},
+                            subject_id=oref,
+                        )
+                    self.store.append(self.run_id, "exec.completed", seat_id, exec_payload)
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+        out_res: dict[str, Any] = {
             "returncode": rc,
             "timed_out": timed_out,
             "stdout": (stdout or "")[-8000:],
             "stderr": (stderr or "")[-4000:],
             "sealed_outputs": sealed,
         }
+        if lineage_warnings:
+            out_res["lineage_warnings"] = lineage_warnings
+        return out_res
 
     # ------------------------------------------------------------ 2. gx_fetch
     def _resolve_fetch_url(self, raw_url: str) -> str:
@@ -465,13 +937,19 @@ class ResearchSession:
             dest.write_bytes(data)
             saved_path = str(dest)
         art = self.artifacts.seal(self.run_id, data, media_type=media_type, object_type="gx.fetched/1", origin_ref=f"fetch:{url}")
-        src_id = f"fetch:{art.sha256[:12]}"
+        src_id = f"fetch:{art.ref}"
         with self.store.tx():
-            self.store.append(
-                self.run_id, "source.acquired", seat_id,
-                {"origin_run": self.run_id, "source_id": src_id, "ref": art.ref, "sha256": art.sha256, "url": url, "resolved_url": resolved_url},
-                subject_id=art.ref,
-            )
+            acq_payload: dict[str, Any] = {
+                "origin_run": self.run_id, "source_id": src_id, "ref": art.ref,
+                "sha256": art.sha256, "url": url, "resolved_url": resolved_url,
+            }
+            if saved_path:
+                acq_payload["path"] = saved_path
+                try:
+                    acq_payload["rel_path"] = Path(saved_path).relative_to(self.work_dir).as_posix()
+                except ValueError:
+                    pass
+            self.store.append(self.run_id, "source.acquired", seat_id, acq_payload, subject_id=art.ref)
         out_res = {"ref": art.ref, "source_id": src_id, "sha256": art.sha256, "bytes": art.bytes, "media_type": media_type, "path": saved_path}
         if resolved_url != url:
             out_res["resolved_url"] = resolved_url
@@ -497,58 +975,85 @@ class ResearchSession:
         except Exception:
             pass
 
-        if ref:
-            # 1. Job lookup
-            jrow = self.store.conn.execute("SELECT job_id FROM jobs WHERE job_id=? AND run_id=?", (ref, self.run_id)).fetchone()
-            if jrow:
-                job = self.engine.get_job(ref)
-                out = {"kind": "job", **job}
-                if job.get("completion_ref"):
-                    out["completion"] = self.artifacts.read_json(str(job["completion_ref"]), run_id=self.run_id)
-                return out
-            # 2. Explicit method card lookup when kind=='method'
-            if kind == "method":
-                card = self.catalog.describe_method(ref, work_dir=self.work_dir)
-                if card is not None:
-                    return {**card, "kind": "method_card"}
-            # 3. Artifact lookup + multimodal / PDF / XLSX / CSV / JSON preview
-            arow = self.store.conn.execute("SELECT 1 FROM artifacts WHERE ref=? AND run_id=?", (ref, self.run_id)).fetchone()
-            if arow is not None:
-                art = self.artifacts.describe(ref, run_id=self.run_id)
-                bpath = self.artifacts.blob_path(ref, run_id=self.run_id)
-                pm = preview_material(bpath, media_type=art.media_type, query=query)
-                return {
-                    "kind": "artifact", "ref": art.ref, "sha256": art.sha256, "bytes": art.bytes,
-                    "media_type": art.media_type, "object_type": art.object_type,
-                    "blob_path": str(bpath),
-                    **pm,
-                }
-            # 4. Local workspace file preview (images, PDFs, XLSX, CSV/TSV, text)
-            cand = Path(ref) if Path(ref).is_absolute() else (self.work_dir / ref)
-            if cand.is_file():
-                pm = preview_material(cand, query=query)
-                return {"kind": "file", "path": str(cand.resolve()), "bytes": cand.stat().st_size, **pm}
-            # 5. On-demand Method Card lookup (e.g. gx_find(ref='deposited-macrocycle-qc@1') or 'post_filter')
-            card = self.catalog.describe_method(ref, work_dir=self.work_dir)
-            if card is not None:
-                return {**card, "kind": "method_card"}
-            # Fall through to standard artifact-not-found error
-            self.artifacts.describe(ref, run_id=self.run_id)
+        allowed_runs = {self.run_id, *self._ancestor_run_ids()}
+        if ref and kind in ("hypothesis", "board", "jobs", "provenance", "events") and ref not in allowed_runs:
+            raise ScopeDenied(f"run_id {ref!r} is not current or linked ancestor of {self.run_id!r}")
+        target_run = ref if (ref and kind in ("hypothesis", "board", "jobs", "provenance", "events")) else self.run_id
 
         if kind in ("hypothesis", "board"):
-            return {"kind": "board", "board": fold(scan_all_events(self.store, self.run_id), primary_run_id=self.run_id)}
+            q_str = (query or "").strip()
+            if q_str.lower().startswith("since="):
+                since_eid = int(q_str.split("=", 1)[1].strip())
+                return {"kind": "board_delta", "run_id": target_run, "delta": fold_board_delta(self.store, self.artifacts, target_run, since_event_id=since_eid)}
+            return {"kind": "board", "run_id": target_run, "board": fold_with_provenance(self.store, self.artifacts, target_run)}
+        if kind == "provenance":
+            return {"kind": "provenance", "provenance": build_run_provenance(self.store, self.artifacts, target_run)}
+        if kind == "runs":
+            return {"kind": "runs", "current_run_id": self.run_id, "runs": self.list_runs()}
+        if kind == "jobs":
+            lim = 500 if (query or "").strip().lower() == "all" else 100
+            rows = self.store.conn.execute("SELECT job_id FROM jobs WHERE run_id=? ORDER BY rowid DESC LIMIT ?", (target_run, lim)).fetchall()
+            return {"kind": "jobs", "run_id": target_run, "jobs": [self.format_job_summary(str(r["job_id"]), run_id=target_run, materialize=False) for r in rows]}
         if kind == "inbox":
             msgs = [
                 ev["payload"] for ev in scan_all_events(self.store, self.run_id)
                 if ev["kind"] == "message.sent" and ev["payload"].get("to") in (seat_id, "all")
             ]
             return {"kind": "inbox", "seat_id": seat_id, "messages": msgs[-50:]}
-        if kind == "jobs":
-            rows = self.store.conn.execute("SELECT job_id, status, science_key FROM jobs WHERE run_id=? ORDER BY rowid DESC LIMIT 30", (self.run_id,)).fetchall()
-            return {"kind": "jobs", "jobs": [dict(r) for r in rows]}
         if kind == "events":
-            evs = scan_all_events(self.store, self.run_id)
-            return {"kind": "events", "events": evs[-50:]}
+            evs = scan_all_events(self.store, target_run)
+            return {"kind": "events", "run_id": target_run, "events": evs[-50:]}
+
+        if ref:
+            # 1. Job lookup (current or linked ancestor run)
+            jrow = self.store.conn.execute("SELECT job_id, run_id FROM jobs WHERE job_id=?", (ref,)).fetchone()
+            if jrow and str(jrow["run_id"]) in allowed_runs:
+                jrun = str(jrow["run_id"])
+                job = self.engine.get_job(ref)
+                summary = self.format_job_summary(ref, run_id=jrun, materialize=(jrun == self.run_id))
+                out = {"kind": "job", **job, **summary}
+                if job.get("completion_ref"):
+                    out["completion"] = self.artifacts.read_json(str(job["completion_ref"]), run_id=jrun)
+                return out
+            # 2. Explicit method card or optional skill lookup
+            if kind == "skill":
+                sk = read_optional_skill(ref)
+                if sk is not None:
+                    return sk
+                raise SchemaInvalid(f"unknown skill: {ref!r}")
+            if kind == "method":
+                card = self.catalog.describe_method(ref, work_dir=self.work_dir)
+                if card is not None:
+                    return {**card, "kind": "method_card"}
+            # 3. Artifact lookup (current run OR linked ancestor run!) + multimodal / PDF / XLSX / CSV / JSON preview
+            art_run = self._find_artifact_run(ref)
+            if art_run is not None:
+                art = self.artifacts.describe(ref, run_id=art_run)
+                bpath = self.artifacts.blob_path(ref, run_id=art_run)
+                pm = preview_material(bpath, media_type=art.media_type, query=query)
+                res_art = {
+                    "kind": "artifact", "ref": art.ref, "sha256": art.sha256, "bytes": art.bytes,
+                    "media_type": art.media_type, "object_type": art.object_type,
+                    "blob_path": str(bpath),
+                    **pm,
+                }
+                if art_run != self.run_id:
+                    res_art["origin_run"] = art_run
+                return res_art
+            # 4. Local workspace file preview (images, PDFs, XLSX, CSV/TSV, text)
+            cand = Path(ref) if Path(ref).is_absolute() else (self.work_dir / ref)
+            if cand.is_file():
+                pm = preview_material(cand, query=query)
+                return {"kind": "file", "path": str(cand.resolve()), "bytes": cand.stat().st_size, **pm}
+            # 5. On-demand Method Card or Optional Skill lookup
+            card = self.catalog.describe_method(ref, work_dir=self.work_dir)
+            if card is not None:
+                return {**card, "kind": "method_card"}
+            sk = read_optional_skill(ref)
+            if sk is not None:
+                return sk
+            # Fall through to standard artifact-not-found error
+            self.artifacts.describe(ref, run_id=self.run_id)
 
         return {"kind": "catalog", "items": self.catalog.search(query=query, kind=kind)}
 
@@ -578,6 +1083,43 @@ class ResearchSession:
                             )
                 except Exception:
                     pass
+            # Also recover prior untracked local-input bindings for built-in post_filter / tool op_id replays!
+            if not prior_by_slot:
+                irow = self.store.conn.execute(
+                    "SELECT response_json FROM idempotency WHERE run_id=? AND op_id=?",
+                    (self.run_id, op_id),
+                ).fetchone()
+                if irow is not None and irow["response_json"]:
+                    try:
+                        iresp = strict_json_loads(irow["response_json"], require_object=True)
+                        out_aref = str(iresp.get("artifact_ref") or "")
+                        if out_aref:
+                            drow = self.store.conn.execute(
+                                "SELECT payload_json FROM events WHERE run_id=? AND kind='source.derived' AND subject_id=? ORDER BY event_id ASC LIMIT 1",
+                                (self.run_id, out_aref),
+                            ).fetchone()
+                            if drow is not None and drow["payload_json"]:
+                                dpay = strict_json_loads(drow["payload_json"], require_object=True)
+                                p_rcounts: dict[str, int] = {}
+                                for pe in dpay.get("parent_edges") or ():
+                                    if not isinstance(pe, Mapping) or not pe.get("ref"):
+                                        continue
+                                    prole = str(pe.get("role") or "")
+                                    pseq = p_rcounts.get(prole, 0)
+                                    p_rcounts[prole] = pseq + 1
+                                    try:
+                                        part = self.artifacts.describe(str(pe["ref"]), run_id=self.run_id)
+                                    except Exception:
+                                        continue
+                                    if part.object_type == "gx.local_input/1":
+                                        pname = pe.get("output")
+                                        if not pname and part.origin_ref and part.origin_ref.startswith("path:"):
+                                            parts_o = part.origin_ref.split(":", 2)
+                                            if len(parts_o) == 3:
+                                                pname = parts_o[2]
+                                        prior_by_slot[(prole, pseq)] = (pname, part.sha256, part.ref)
+                    except Exception:
+                        pass
         role_counts: dict[str, int] = {}
         out: list[dict[str, Any]] = []
         for raw in inputs or ():
@@ -588,9 +1130,11 @@ class ResearchSession:
             local_path = e.get("path")
             ref_val = e.get("ref")
             if not local_path and isinstance(ref_val, str):
-                # If ref is not an existing artifact in store but IS an existing local workspace file, seal it seamlessly!
-                exists_art = self.store.conn.execute("SELECT 1 FROM artifacts WHERE ref=? AND run_id=?", (ref_val, self.run_id)).fetchone()
-                if exists_art is None:
+                # Resolve current-run ref, linked ancestor-run ref (zero-copy CAS link!), or local workspace file seamlessly!
+                art_run = self._find_artifact_run(ref_val)
+                if art_run is not None and art_run != self.run_id:
+                    e["ref"] = self._link_ancestor_artifact(art_run, ref_val)
+                elif art_run is None:
                     cand = Path(ref_val) if Path(ref_val).is_absolute() else (self.work_dir / ref_val)
                     if cand.is_file():
                         local_path = str(cand)
@@ -601,23 +1145,47 @@ class ResearchSession:
                 data = cand.read_bytes()
                 sha = hashlib.sha256(data).hexdigest()
                 out_name = e.get("output") or cand.name
-                reused_prior_ref: str | None = None
-                prior = prior_by_slot.get((role, seq))
-                if prior is not None and prior[0] == out_name and prior[1] == sha:
-                    try:
-                        p_art = self.artifacts.verify(prior[2], run_id=self.run_id)
-                        if p_art.sha256 == sha:
-                            reused_prior_ref = p_art.ref
-                    except Exception:
-                        reused_prior_ref = None
-                if reused_prior_ref is not None:
-                    e["ref"] = reused_prior_ref
+                # Always resolve tracked acquisitions / exec / job / CAS blob bindings FIRST so distinct equal-byte sources never alias!
+                tracked_ed, track_warn = self._resolve_exec_input_edge(str(cand))
+                if tracked_ed is not None and tracked_ed.get("ref"):
+                    t_run = str(tracked_ed.get("origin_run") or self.run_id)
+                    t_ref = str(tracked_ed["ref"])
+                    e["ref"] = self._link_ancestor_artifact(t_run, t_ref) if t_run != self.run_id else t_ref
+                    if tracked_ed.get("output_name"):
+                        e.setdefault("output", str(tracked_ed["output_name"]))
+                    elif not cand.resolve().is_relative_to(self.artifacts.blobs_dir.resolve()):
+                        # Only default filename for non-producer local files; producer outputs infer exact upstream name in catalog.py!
+                        t_art = self.artifacts.describe(e["ref"], run_id=self.run_id)
+                        has_prod = bool(
+                            t_art.origin_ref
+                            and (
+                                t_art.origin_ref.startswith(("reused:", "continued:"))
+                                or self.store.conn.execute("SELECT 1 FROM jobs WHERE job_id=?", (t_art.origin_ref,)).fetchone()
+                            )
+                        )
+                        if not has_prod:
+                            e.setdefault("output", cand.name)
+                elif cand.resolve().is_relative_to(self.artifacts.blobs_dir.resolve()) or (track_warn and track_warn.startswith("ambiguous ")):
+                    raise SchemaInvalid(track_warn or f"invalid or ambiguous input path {local_path!r}; pass explicit artifact ref")
                 else:
-                    sfx = cand.suffix.lower()
-                    mt = "application/json" if sfx == ".json" else ("chemical/x-mmcif" if sfx in (".cif", ".mmcif") else ("chemical/x-pdb" if sfx == ".pdb" else "text/plain" if sfx in (".txt", ".csv", ".tsv", ".fasta", ".fa", ".a3m", ".yaml", ".yml") else "application/octet-stream"))
-                    art = self.artifacts.seal(self.run_id, data, media_type=mt, object_type="gx.local_input/1", origin_ref=f"path:{seat_id}:{cand.name}")
-                    e["ref"] = art.ref
-                e.setdefault("output", cand.name)
+                    reused_prior_ref: str | None = None
+                    prior = prior_by_slot.get((role, seq))
+                    if prior is not None and prior[0] == out_name and prior[1] == sha:
+                        try:
+                            p_art = self.artifacts.verify(prior[2], run_id=self.run_id)
+                            if p_art.sha256 == sha:
+                                reused_prior_ref = p_art.ref
+                        except Exception:
+                            reused_prior_ref = None
+                    if reused_prior_ref is not None:
+                        e["ref"] = reused_prior_ref
+                        e.setdefault("output", cand.name)
+                    else:
+                        sfx = cand.suffix.lower()
+                        mt = "application/json" if sfx == ".json" else ("chemical/x-mmcif" if sfx in (".cif", ".mmcif") else ("chemical/x-pdb" if sfx == ".pdb" else "text/plain" if sfx in (".txt", ".csv", ".tsv", ".fasta", ".fa", ".a3m", ".yaml", ".yml") else "application/octet-stream"))
+                        art = self.artifacts.seal(self.run_id, data, media_type=mt, object_type="gx.local_input/1", origin_ref=f"path:{seat_id}:{cand.name}")
+                        e["ref"] = art.ref
+                        e.setdefault("output", cand.name)
                 e.pop("path", None)
             out.append(e)
         return out
@@ -708,9 +1276,7 @@ class ResearchSession:
         spec: MethodSpec,
         call: Any,
         in_list: Sequence[Mapping[str, Any]],
-        seat_id: str,
         call_op: str,
-        explicit_op_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Opt-in safe cross-run reuse for deterministic installed methods (unified provenance, atomic idempotency & eligibility)."""
         # If this op_id already ran as a real job (e.g. retry after a cache miss), let engine.submit() handle idempotency!
@@ -812,10 +1378,7 @@ class ResearchSession:
             # 2. Verify R15 non-retraction using the EXACT SAME unified provenance collector as publish_milestone!
             graph = collect_provenance_graph(self.store, self.artifacts, [cand_run_id, self.run_id])
             brd = fold(graph["all_evs"], primary_run_id=cand_run_id)
-            r_src = {tuple(s.split("::", 1)) for s in brd["retracted_sources"]}
-            r_ref = {tuple(s.split("::", 1)) for s in brd["retracted_refs"]}
-            d_par = {tuple(k.split("::", 1)): v for k, v in brd["derived_parents"].items()}
-            d_row = {tuple(k.split("::", 2)): v for k, v in brd["derived_row_parents"].items()}
+            r_src, r_ref, d_par, d_row = decode_retraction_graph(brd)
             check_edges = [
                 {"origin_run": cand_run_id, "ref": str(inp["artifact_ref"])}
                 for inp in (cand_adm.get("inputs") or ()) if isinstance(inp, Mapping) and inp.get("artifact_ref")
@@ -841,14 +1404,7 @@ class ResearchSession:
                 is_new, existing_res = self.store.begin_idempotent(self.run_id, call_op, req_sha)
                 if not is_new and existing_res is not None:
                     return existing_res
-                for rr_k, old_head in graph["run_heads"].items():
-                    row_h = self.store.conn.execute(
-                        "SELECT MAX(event_id) AS mx FROM events WHERE run_id=? AND kind='source.retracted'",
-                        (rr_k,),
-                    ).fetchone()
-                    if row_h and row_h["mx"] is not None and int(row_h["mx"]) > int(old_head):
-                        retracted_concurrently = True
-                        break
+                retracted_concurrently = has_concurrent_retraction(self.store, graph["run_heads"])
                 if retracted_concurrently:
                     # Delete uncompleted idempotency row before trying next candidate
                     self.store.conn.execute("DELETE FROM idempotency WHERE run_id=? AND op_id=? AND response_json IS NULL", (self.run_id, call_op))
@@ -922,7 +1478,15 @@ class ResearchSession:
         if method in ("post_filter", "post_filter@builtin"):
             if "rows" in p_dict and in_list:
                 raise SchemaInvalid("post_filter accepts either params.rows or inputs, not both")
-            in_sig = [{"role": e.get("role"), "sha256": self.artifacts.describe(str(e["ref"]), run_id=self.run_id).sha256} for e in in_list if e.get("ref")]
+            in_sig = [
+                {
+                    "role": e.get("role"),
+                    "ref": str(e["ref"]),
+                    "output": e.get("output"),
+                    "sha256": self.artifacts.describe(str(e["ref"]), run_id=self.run_id).sha256,
+                }
+                for e in in_list if e.get("ref")
+            ]
             req_sha = canonical_sha256({"method": "post_filter", "inputs": in_sig, "params": p_dict})
             selected_edge: Mapping[str, Any] | None = None
             if "rows" in p_dict:
@@ -937,6 +1501,12 @@ class ResearchSession:
                     raise SchemaInvalid("post_filter requires a single input edge (or exactly one edge with role='table')")
                 t_ref = str(selected_edge["ref"])
                 t_art = self.artifacts.verify(t_ref, run_id=self.run_id)
+                if selected_edge.get("output"):
+                    src_j = t_art.origin_ref if (t_art.origin_ref and self.store.conn.execute("SELECT 1 FROM jobs WHERE job_id=? AND run_id=?", (t_art.origin_ref, self.run_id)).fetchone()) else None
+                    validate_or_infer_upstream_output_name(
+                        self.store, self.artifacts, self.run_id, t_art,
+                        out_name=str(selected_edge["output"]), src_ref=src_j, role=str(selected_edge.get("role") or "table"),
+                    )
                 rows = load_rows_from_material(
                     self.artifacts.blob_path(t_ref, run_id=self.run_id),
                     sheet=p_dict.get("sheet"),
@@ -960,7 +1530,7 @@ class ResearchSession:
                 res["sheet"] = str(p_dict["sheet"])
             blob = self.artifacts.prepare_bytes(strict_json_dumps(res).encode("utf-8"))
             parent_edges = (
-                [{"origin_run": self.run_id, "role": selected_edge.get("role"), "ref": str(selected_edge["ref"])}]
+                [{"origin_run": self.run_id, "role": selected_edge.get("role"), "ref": str(selected_edge["ref"]), **({"output": selected_edge["output"]} if selected_edge.get("output") else {})}]
                 if selected_edge and selected_edge.get("ref")
                 else []
             )
@@ -1035,6 +1605,74 @@ class ResearchSession:
         elif "seed" in p_dict and p_dict["seed"] is not None:
             effective_seeds = parse_seeds(p_dict["seed"])
 
+        # Fit implicit 300s local-script default to smaller budgets; persist & replay exact implicit/explicit intent
+        # completely independently of current remaining capacity (closes Seat 1 R2-P1-01 & Seat 2 override intent)!
+        caller_explicit_wall = "wall_seconds" in ops_dict
+        script_implicit_wall_fit: bool | None = None
+        script_fitted_wall: int | None = None
+        if spec.source_mode == "script" and spec.resources.get("wall_seconds") == 300:
+            jprev = (
+                self.store.conn.execute(
+                    "SELECT resources_json, exec_json FROM jobs WHERE run_id=? AND op_id=? ORDER BY attempt_id ASC LIMIT 1",
+                    (self.run_id, op_id),
+                ).fetchone()
+                if op_id
+                else None
+            )
+            if jprev is not None:
+                prev_exec: dict[str, Any] = {}
+                prev_wall: int | None = None
+                try:
+                    if jprev["exec_json"]:
+                        prev_exec = strict_json_loads(jprev["exec_json"], require_object=True)
+                except Exception:
+                    prev_exec = {}
+                try:
+                    if jprev["resources_json"]:
+                        prev_res = strict_json_loads(jprev["resources_json"], require_object=True)
+                        if isinstance(prev_res.get("wall_seconds"), (int, float)):
+                            prev_wall = int(prev_res["wall_seconds"])
+                except Exception:
+                    prev_wall = None
+                prev_implicit = prev_exec.get("implicit_wall_fit")
+                if prev_implicit is True and caller_explicit_wall:
+                    raise IdempotencyConflict(f"op_id {op_id!r} originally used implicit wall_seconds, cannot replay with explicit override")
+                if prev_implicit is False and not caller_explicit_wall:
+                    raise IdempotencyConflict(f"op_id {op_id!r} originally used explicit wall_seconds, cannot replay implicitly")
+                if not caller_explicit_wall:
+                    if prev_implicit is True:
+                        if prev_exec.get("implicit_wall_fitted") is not None:
+                            ops_dict["wall_seconds"] = int(prev_exec["implicit_wall_fitted"])
+                        # else: stayed at default 300 -> keep wall_seconds omitted regardless of remaining budget!
+                    elif prev_wall is not None and prev_wall != 300:
+                        # Legacy pre-v3.2 fallback when implicit_wall_fit was not recorded in exec_json
+                        ops_dict["wall_seconds"] = prev_wall
+            else:
+                script_implicit_wall_fit = not caller_explicit_wall
+                if not caller_explicit_wall:
+                    fit_w = 300
+                    try:
+                        bst = self.budgets.state(self.budget_ref)
+                        lim = bst.get("limits") or {}
+                        sp = bst.get("spent") or {}
+                        resv = bst.get("reserved") or {}
+                        cpu_t = max(1, int(ops_dict.get("cpu_threads") or spec.resources.get("cpu_threads") or 1))
+                        caps: list[int] = [300]
+                        if "cpu_seconds" in lim:
+                            rem_cpu = float(lim["cpu_seconds"]) - float(sp.get("cpu_seconds", 0)) - float(resv.get("cpu_seconds", 0))
+                            if 1.0 <= rem_cpu < 300 * cpu_t:
+                                caps.append(max(1, int(rem_cpu // cpu_t)))
+                        if "wall_seconds" in lim:
+                            rem_w = float(lim["wall_seconds"]) - float(sp.get("wall_seconds", 0)) - float(resv.get("wall_seconds", 0))
+                            if 1.0 <= rem_w < 300:
+                                caps.append(max(1, int(rem_w)))
+                        fit_w = min(caps)
+                    except Exception:
+                        fit_w = 300
+                    if fit_w < 300:
+                        ops_dict["wall_seconds"] = fit_w
+                        script_fitted_wall = fit_w
+
         call_op = op_id or f"run:{spec.method_id}:{uuid.uuid4().hex[:12]}"
         call = spec.to_bound_call(
             run_id=self.run_id, op_id=call_op, edges=in_list, params=p_dict, ops=ops_dict or None,
@@ -1044,9 +1682,7 @@ class ResearchSession:
 
         # Opt-in cross-run compute reuse for deterministic reusable installed methods (never for live search, heldout_seeds, or free scripts!)
         if want_reuse and spec.source_mode == "installed" and spec.reusable and "heldout_seeds" not in p_dict:
-            reused_res = self._try_cross_run_reuse(
-                spec=spec, call=call, in_list=in_list, seat_id=seat_id, call_op=call_op, explicit_op_id=op_id
-            )
+            reused_res = self._try_cross_run_reuse(spec=spec, call=call, in_list=in_list, call_op=call_op)
             if reused_res is not None:
                 return reused_res
 
@@ -1055,6 +1691,15 @@ class ResearchSession:
             (self.run_id, call_op),
         ).fetchone() is not None
         job = self.engine.submit(call)
+        if not existed_before_submit and script_implicit_wall_fit is not None:
+            with self.store.tx():
+                jex_row = self.store.conn.execute("SELECT exec_json FROM jobs WHERE job_id=?", (job["job_id"],)).fetchone()
+                if jex_row is not None and jex_row["exec_json"]:
+                    cur_ex_w = strict_json_loads(jex_row["exec_json"], require_object=True)
+                    if "implicit_wall_fit" not in cur_ex_w:
+                        cur_ex_w["implicit_wall_fit"] = bool(script_implicit_wall_fit)
+                        cur_ex_w["implicit_wall_fitted"] = script_fitted_wall
+                        self.store.conn.execute("UPDATE jobs SET exec_json=? WHERE job_id=?", (strict_json_dumps(cur_ex_w), job["job_id"]))
         job = self._launch_with_cpu_spread(job["job_id"], int(call.resolved.cpu_threads))
         if "heldout_seeds" in p_dict:
             with self.store.tx():
@@ -1093,7 +1738,10 @@ class ResearchSession:
                         out[diag_k] = comp.get(diag_k)
                 if (done.get("exec") or {}).get("unknown_reason"):
                     out["unknown_reason"] = done["exec"]["unknown_reason"]
-                out["outputs"] = {k: v.get("artifact_ref") for k, v in (comp.get("outputs") or {}).items() if isinstance(v, Mapping)}
+                omap_done = comp.get("outputs") if isinstance(comp.get("outputs"), Mapping) else {}
+                out["outputs"] = {k: v.get("artifact_ref") for k, v in omap_done.items() if isinstance(v, Mapping)}
+                if omap_done:
+                    out["output_paths"] = self._materialize_job_outputs(job["job_id"], omap_done, run_id=self.run_id)
                 # Auto-record source.derived for every job output (skip on idempotent retry so provenance isn't duplicated!)
                 if not existed_before_submit and in_list and out["outputs"]:
                     parent_edges = [{"origin_run": self.run_id, "role": e.get("role"), "ref": str(e["ref"])} for e in in_list if e.get("ref")]
@@ -1125,6 +1773,14 @@ class ResearchSession:
                 raise ScopeDenied("blind seat cannot grant refs outside its own bundle")
             if not ref_list:
                 ref_list = list(allowed)
+        else:
+            # Transparently link authorized ancestor-run refs so blind review bundles can inspect parent artifacts cleanly!
+            norm_refs: list[str] = []
+            for r in ref_list:
+                sr = str(r)
+                arun = self._find_artifact_run(sr)
+                norm_refs.append(self._link_ancestor_artifact(arun, sr) if (arun and arun != self.run_id) else sr)
+            ref_list = norm_refs
 
         child_id = module_id if (kind == "module" and module_id) else f"{kind}_{uuid.uuid4().hex[:8]}"
         sandbox_info: dict[str, Any] | None = None
@@ -1158,28 +1814,14 @@ class ResearchSession:
                     rc = child_res.get("returncode") if isinstance(child_res, Mapping) else None
                     st_raw = str(child_res.get("status") or "").lower() if isinstance(child_res, Mapping) else ""
                     ok = (err is None) and (rc is None or rc == 0) and st_raw not in ("codex_unavailable", "error", "failed")
-                    out_tail = ""
-                    err_tail = ""
-                    if isinstance(child_res, Mapping):
-                        out_tail = str(child_res.get("output_tail") or child_res.get("final_message") or "")[-2000:]
-                        err_tail = str(child_res.get("stderr_tail") or "")[-1000:]
+                    out_tail = str(child_res.get("output_tail") or child_res.get("final_message") or "") if isinstance(child_res, Mapping) else ""
+                    err_tail = str(child_res.get("stderr_tail") or "") if isinstance(child_res, Mapping) else ""
                     err_msg = f"{type(err).__name__}: {err}" if err is not None else (st_raw if not ok and st_raw else None)
-                    payload_c = {
-                        "issue": issue,
-                        "seat_id": child_id,
-                        "parent": seat_id,
-                        "blind": eff_blind,
-                        "status": "OK" if ok else "FAILED",
-                        "returncode": rc,
-                        "output_tail": out_tail,
-                        "stderr_tail": err_tail,
-                        "error": err_msg,
-                    }
-                    # Use an independent SQLite WAL connection from the background thread so main-thread tx_depth never collides!
-                    with open_store(db_path) as bg_store:
-                        with bg_store.tx():
-                            ceid = bg_store.append(run_id_local, "subagent.completed", child_id, payload_c, subject_id=child_id)
-                            bg_store.enqueue_outbox(f"subagent.completed:{run_id_local}:{child_id}:{ceid}", ceid)
+                    persist_subagent_completion(
+                        db_path, run_id_local, seat_id=child_id, parent=seat_id, issue=issue,
+                        blind=eff_blind, rc=rc, out_tail=out_tail, err_tail=err_tail, err_msg=err_msg, ok=ok,
+                        opened_event_id=eid,
+                    )
 
                 # If child runner natively supports detached background subprocesses (survives MCP server exit!), invoke directly!
                 if getattr(self._child_runner, "_supports_detached_bg", False):
@@ -1201,20 +1843,41 @@ class ResearchSession:
                     except Exception as exc:
                         _persist_bg_completion(err=exc)
 
-                t = threading.Thread(target=_run_bg, name=f"gx-child-{child_id}", daemon=True)
-                self._bg_threads[child_id] = t
+                t = threading.Thread(target=_run_bg, name=f"gx-child-{child_id}-e{eid}", daemon=True)
+                self._bg_threads[f"{child_id}:{eid}"] = t
                 t.start()
                 res["status"] = "RUNNING"
             else:
-                res["child_result"] = self._child_runner(child_id, question, res)
+                try:
+                    cres = self._child_runner(child_id, question, res)
+                except Exception as exc:
+                    with self.store.tx():
+                        self.store.append(
+                            self.run_id, "subagent.completed", child_id,
+                            {"issue": issue, "seat_id": child_id, "parent": seat_id, "blind": eff_blind, "status": "FAILED", "returncode": None, "output_tail": "", "stderr_tail": "", "error": f"{type(exc).__name__}: {exc}", "opened_event_id": eid},
+                            subject_id=child_id,
+                        )
+                    raise
+                res["child_result"] = cres
+                rc_i = cres.get("returncode") if isinstance(cres, Mapping) else None
+                st_i = str(cres.get("status") or "").lower() if isinstance(cres, Mapping) else ""
+                ok_i = (rc_i is None or rc_i == 0) and st_i not in ("codex_unavailable", "error", "failed")
+                out_i = str(cres.get("output_tail") or cres.get("final_message") or "")[-2000:] if isinstance(cres, Mapping) else ""
+                err_i = str(cres.get("stderr_tail") or "")[-1000:] if isinstance(cres, Mapping) else ""
+                with self.store.tx():
+                    self.store.append(
+                        self.run_id, "subagent.completed", child_id,
+                        {"issue": issue, "seat_id": child_id, "parent": seat_id, "blind": eff_blind, "status": "OK" if ok_i else "FAILED", "returncode": rc_i, "output_tail": out_i, "stderr_tail": err_i, "error": None if ok_i else (st_i or "failed"), "opened_event_id": eid},
+                        subject_id=child_id,
+                    )
         return res
 
     def active_background_children(self) -> list[str]:
-        alive = [sid for sid, t in list(self._bg_threads.items()) if t.is_alive()]
-        for sid in list(self._bg_threads):
-            if sid not in alive:
-                self._bg_threads.pop(sid, None)
-        return alive
+        alive_keys = [k for k, t in list(self._bg_threads.items()) if t.is_alive()]
+        for k in list(self._bg_threads):
+            if k not in alive_keys:
+                self._bg_threads.pop(k, None)
+        return list(dict.fromkeys(k.rsplit(":", 1)[0] for k in alive_keys))
 
     # ------------------------------------------------------------ 6. gx_send
     def gx_send(
@@ -1237,6 +1900,13 @@ class ResearchSession:
             self._ensure_blind_seat(seat)
             submissions = self._get_blind_sandbox().collect_submissions(seat_id, artifacts=self.artifacts, run_id=self.run_id)
             ref_list.extend(s["ref"] for s in submissions)
+        # Pre-link ancestor output_ref outside SQLite write lock so file staging never runs inside store.tx()!
+        linked_obs_output_ref: str | None = None
+        if isinstance(observation, Mapping) and observation.get("output_ref"):
+            oref_raw = str(observation["output_ref"])
+            orun_found = self._find_artifact_run(oref_raw)
+            if orun_found and orun_found != self.run_id:
+                linked_obs_output_ref = self._link_ancestor_artifact(orun_found, oref_raw)
         with self.store.tx():
             eid = self.store.append(
                 self.run_id, "message.sent", seat_id,
@@ -1245,18 +1915,51 @@ class ResearchSession:
             if hypothesis_id or relation in ("propose", "predict") or prediction is not None:
                 self.store.append(
                     self.run_id, "hypothesis.noted", seat_id,
-                    {"issue": issue, "id": hypothesis_id or f"hyp:{eid}", "relation": relation or "note", "text": text, "refs": ref_list, "prediction": dict(prediction) if prediction else None},
+                    {"issue": issue, "id": hypothesis_id or f"hyp:{eid}", "relation": relation, "text": text, "refs": ref_list, "prediction": dict(prediction) if prediction else None},
                 )
             if isinstance(observation, Mapping):
-                obs_payload = {"issue": issue, **dict(observation)}
-                # Automatically attach top-level gx_send(refs=...) into observation.source_edges so retracted refs never slip past R15!
-                if ref_list:
-                    edges = [dict(e) for e in (obs_payload.get("source_edges") or ()) if isinstance(e, Mapping)]
-                    seen_r = {str(e.get("ref") or "") for e in edges}
-                    for r in ref_list:
-                        if r and r not in seen_r:
-                            edges.append({"origin_run": self.run_id, "ref": str(r)})
-                            seen_r.add(str(r))
+                # Dispatch issue is authoritative so nested observation.issue never splits hypothesis & observation!
+                obs_payload = {**dict(observation), "issue": issue}
+                if linked_obs_output_ref is not None:
+                    obs_payload["output_ref"] = linked_obs_output_ref
+                norm_top_rel = normalize_relation(relation)
+                if norm_top_rel and "relation" not in obs_payload:
+                    obs_payload["relation"] = norm_top_rel
+                if hypothesis_id:
+                    hids = [str(x) for x in (obs_payload.get("hypothesis_ids") or ())]
+                    if hypothesis_id not in hids:
+                        hids.append(hypothesis_id)
+                    obs_payload["hypothesis_ids"] = hids
+                    eff_rel = normalize_relation(obs_payload.get("relation")) or norm_top_rel
+                    sup_list = [str(x) for x in (obs_payload.get("supports") or ())]
+                    ref_list_h = [str(x) for x in (obs_payload.get("refutes") or ())]
+                    if eff_rel == "supports" and hypothesis_id not in sup_list and hypothesis_id not in ref_list_h:
+                        sup_list.append(hypothesis_id)
+                        obs_payload["supports"] = sup_list
+                    elif eff_rel == "refutes" and hypothesis_id not in ref_list_h and hypothesis_id not in sup_list:
+                        ref_list_h.append(hypothesis_id)
+                        obs_payload["refutes"] = ref_list_h
+                # Normalize origin_run on EVERY existing source_edge BEFORE deduplicating with top-level refs!
+                edges: list[dict[str, Any]] = []
+                seen_r: set[tuple[str, str]] = set()
+                for e in obs_payload.get("source_edges") or ():
+                    if not isinstance(e, Mapping):
+                        continue
+                    ed = dict(e)
+                    if ed.get("ref") and not ed.get("origin_run"):
+                        ed["origin_run"] = self._find_artifact_run(str(ed["ref"])) or self.run_id
+                    k_e = (str(ed.get("origin_run") or ""), str(ed.get("ref") or ""))
+                    edges.append(ed)
+                    if ed.get("ref"):
+                        seen_r.add(k_e)
+                for r in ref_list:
+                    if not r:
+                        continue
+                    r_run = self._find_artifact_run(str(r)) or self.run_id
+                    if (r_run, str(r)) not in seen_r:
+                        edges.append({"origin_run": r_run, "ref": str(r)})
+                        seen_r.add((r_run, str(r)))
+                if edges:
                     obs_payload["source_edges"] = edges
                 self.store.append(self.run_id, "observation.recorded", seat_id, obs_payload)
             if to not in ("board", seat_id):
@@ -1282,9 +1985,14 @@ class ResearchSession:
         seat = self._seat(seat_id)
         if seat["blind"]:
             raise ScopeDenied("blind=True seat cannot call gx_publish; send findings to lead via gx_send")
+        resolved_refs: list[str] = []
+        for r in refs or ():
+            sr = str(r)
+            arun = self._find_artifact_run(sr)
+            resolved_refs.append(self._link_ancestor_artifact(arun, sr) if (arun and arun != self.run_id) else sr)
         return publish_milestone(
             self.store, self.artifacts, self.run_id,
-            issue=issue, report=report, refs=list(refs or ()), actor=seat_id, final=final,
+            issue=issue, report=report, refs=resolved_refs, actor=seat_id, final=final,
             claim_verdict=verdict, claimed_hypothesis_ids=list(claims or ()),
             require_verified=require_verified, op_id=op_id,
             related_stores=related_stores, related_artifacts=related_artifacts,

@@ -32,7 +32,7 @@ _PARAM_PH_RE = re.compile(r"\{param\.([A-Za-z0-9_-]+)\}")
 _BRACED_RE = re.compile(r"\{([^{}]+)\}")
 _ENV_VAR_RE = re.compile(r"\$\{([A-Za-z0-9_]+)\}")
 _DEFAULT_RESOURCES: dict[str, Any] = {"cpu_threads": 1, "wall_seconds": 60, "memory_mib": 256}
-_DEFAULT_SCRIPT_RESOURCES: dict[str, Any] = {"cpu_threads": 1, "wall_seconds": 60, "memory_mib": None}
+_DEFAULT_SCRIPT_RESOURCES: dict[str, Any] = {"cpu_threads": 1, "wall_seconds": 300, "memory_mib": None}
 _NON_REUSABLE_FAMILIES: frozenset[str] = frozenset({
     "public_literature_search",
     "public_literature_acquisition",
@@ -80,15 +80,50 @@ def harness_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def bio_library_paths(hroot: Path | None = None) -> list[str]:
-    """Return importable direct-Python bio library directories (for child research subprocesses; host stays 0 bio imports)."""
+def _load_direct_library_manifest(hroot: Path | None = None) -> dict[str, Any]:
     root = (hroot or harness_root()).resolve()
-    cands = [
-        root / "gx_libs" / "gx_bio_entity_pkg" / "src",
-        root / "gx_libs" / "_packs" / "gx_bio_structure",
-        root / "gx_libs" / "_packs" / "gx_bio_assay",
-    ]
-    return [str(p) for p in cands if p.is_dir()]
+    p = root / "gx_libs" / "direct_bio_libraries.json"
+    if not p.is_file():
+        return {"paths": [], "libraries": []}
+    try:
+        doc = strict_json_loads(p.read_bytes(), require_object=True)
+        return {"paths": list(doc.get("paths") or ()), "libraries": [dict(x) for x in (doc.get("libraries") or ()) if isinstance(x, Mapping)]}
+    except Exception:
+        return {"paths": [], "libraries": []}
+
+
+def bio_library_paths(hroot: Path | None = None) -> list[str]:
+    """Return importable direct-Python library directories from external manifest (host stays 0 bio imports)."""
+    root = (hroot or harness_root()).resolve()
+    return [str((root / rel).resolve()) for rel in _load_direct_library_manifest(root)["paths"] if (root / rel).is_dir()]
+
+
+def discover_optional_skills(hroot: Path | None = None) -> list[dict[str, Any]]:
+    """Zero-ceremony discovery of optional Markdown research skills in gx_libs/skills/ (deletable with zero error)."""
+    sdir = (hroot or harness_root()).resolve() / "gx_libs" / "skills"
+    if not sdir.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    for p in sorted(sdir.glob("*.md")):
+        lines = [ln.strip() for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        title = lines[0].lstrip("#").strip() if lines else p.stem
+        desc = next((ln for ln in lines[1:] if not ln.startswith("#")), title)
+        out.append({"id": p.stem, "kind": "skill", "path": str(p), "title": title, "description": desc[:160]})
+    return out
+
+
+def read_optional_skill(name: str, hroot: Path | None = None) -> dict[str, Any] | None:
+    sdir = (hroot or harness_root()).resolve() / "gx_libs" / "skills"
+    if not sdir.is_dir():
+        return None
+    stem = name[:-3] if name.endswith(".md") else name
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", stem):
+        return None
+    p = (sdir / f"{stem}.md").resolve()
+    if p.parent != sdir.resolve() or not p.is_file():
+        return None
+    text = p.read_text(encoding="utf-8", errors="replace")
+    return {"id": stem, "kind": "skill", "path": str(p), "content": text}
 
 
 def parse_seeds(raw: Any) -> list[int]:
@@ -116,49 +151,8 @@ def _version_sort_key(cap_ver: str) -> tuple[Any, ...]:
     return tuple((1, int(p)) if p.isdigit() else (0, p) for p in parts if p)
 
 
-# Static lightweight catalog of directly importable Python bio libraries (zero IPC, zero host bio imports!)
-_DIRECT_BIO_LIBRARIES: tuple[dict[str, Any], ...] = (
-    {
-        "id": "bio.assay_pack.bridge_calibrate",
-        "kind": "bridge",
-        "object_type": "assay.calibrated_table/1",
-        "module": "assay_pack",
-        "description": "Calibrate ELISA/wet-lab EC50 curves against multi-model predictions while preserving per-model scores, spread, interface_check, and R15 retraction",
-        "usage": "import assay_pack; res = assay_pack.bridge_calibrate(req); assay_pack.recompute_after_retraction(doc, retracted_refs=[...])",
-    },
-    {
-        "id": "bio.evaluation.deduplicate_prediction_bundle",
-        "kind": "object",
-        "object_type": "bio.prediction_bundle/1",
-        "module": "evaluation",
-        "description": "Deduplicate multi-format (CIF/PDB) folding predictions per observation_id without mixing metrics across representations, and build multi-axis evaluation tables",
-        "usage": "import evaluation; bundle = evaluation.deduplicate_prediction_bundle(doc, raw_ref=ref); tbl = evaluation.build_evaluation_table(bundle, raw_ref=ref)",
-    },
-    {
-        "id": "bio.views.build_target_view",
-        "kind": "object",
-        "object_type": "bio.target/1",
-        "module": "views",
-        "description": "Normalize multi-chain/cyclic/D-AA/ligand target definitions, validate binder/receptor roles, A3M stoichiometry, and Gemmi structure readback (closure + L/D chirality)",
-        "usage": "import views; tv = views.build_target_view(doc, raw_ref=ref); views.verify_target_render_readback(tv, rendered_request=req, readback_structure_path=cif)",
-    },
-    {
-        "id": "bio.folding_builder.render_for_backend",
-        "kind": "bridge",
-        "object_type": "bio.folding_request/1",
-        "module": "folding_builder",
-        "description": "Prepare and render a frozen bio.target/1 view + shared MSA/templates into AF3, Boltz-2, Protenix, or ColabFold folding requests and audit feature consumption",
-        "usage": "import folding_builder; inp = folding_builder.prepare_prediction_input(target_view, features_view, seeds=[42]); req = folding_builder.render_for_backend('af3', inp)",
-    },
-    {
-        "id": "bio.entity.parse_structure",
-        "kind": "library",
-        "object_type": "bio.structure/1",
-        "module": "gx_bio_entity",
-        "description": "Gemmi-backed mmCIF/PDB structure inspection, polymer/ligand identity, cyclic closure check, L/D chirality check, and cross-plugin handoff validation",
-        "usage": "import gx_bio_entity as gbe; b = gbe.parse_structure(path); gbe.check_closure(b, poly); gbe.check_chirality(b, poly, declared_comp_ids=...)",
-    },
-)
+def _direct_bio_libraries(hroot: Path | None = None) -> list[dict[str, Any]]:
+    return _load_direct_library_manifest(hroot)["libraries"]
 
 
 class _CompatVerifierContext:
@@ -375,6 +369,62 @@ def resolve_manifest_placeholders(manifest: Mapping[str, Any], *, hroot: Path | 
     return env_py, ph
 
 
+def validate_or_infer_upstream_output_name(
+    store: Store,
+    artifacts: ArtifactStore,
+    run_id: str,
+    art: Any,
+    *,
+    out_name: str | None = None,
+    src_ref: str | None = None,
+    role: str = "input",
+) -> str | None:
+    """Resolve & validate upstream output name across direct jobs, reused artifacts, AND continued linked artifacts."""
+    actual_out_name: str | None = None
+    eff_run, eff_art, eff_src = run_id, art, src_ref
+    for _ in range(16):
+        if not eff_src and eff_art.origin_ref and eff_art.origin_ref.startswith("continued:"):
+            parts = eff_art.origin_ref.split(":", 2)
+            if len(parts) == 3:
+                try:
+                    eff_run = parts[1]
+                    eff_art = artifacts.describe(parts[2], run_id=eff_run)
+                    if eff_art.origin_ref and store.conn.execute("SELECT 1 FROM jobs WHERE job_id=? AND run_id=?", (eff_art.origin_ref, eff_run)).fetchone():
+                        eff_src = eff_art.origin_ref
+                    continue
+                except Exception:
+                    break
+        break
+    is_reused_art = bool(eff_art.origin_ref and eff_art.origin_ref.startswith("reused:"))
+    if not eff_src and is_reused_art:
+        rev_row = store.conn.execute(
+            "SELECT payload_json FROM events WHERE run_id=? AND kind='job.reused' AND subject_id=? LIMIT 1",
+            (eff_run, eff_art.ref),
+        ).fetchone()
+        if rev_row is not None:
+            rpay = strict_json_loads(rev_row["payload_json"], require_object=True)
+            actual_out_name = str(rpay["output_name"]) if rpay.get("output_name") else None
+            if out_name and actual_out_name and actual_out_name != str(out_name):
+                raise SchemaInvalid(
+                    f"input role {role!r} bound ref {art.ref} does not match reused output {out_name!r} (actual {actual_out_name!r})"
+                )
+    elif eff_src:
+        jrow = store.conn.execute("SELECT completion_ref FROM jobs WHERE job_id=? AND run_id=?", (eff_src, eff_run)).fetchone()
+        if jrow and jrow["completion_ref"]:
+            comp = artifacts.read_json(str(jrow["completion_ref"]), run_id=eff_run)
+            omap = comp.get("outputs") if isinstance(comp, Mapping) else None
+            if isinstance(omap, Mapping):
+                if out_name:
+                    ent = omap.get(str(out_name))
+                    if not isinstance(ent, Mapping) or ent.get("artifact_ref") != eff_art.ref:
+                        raise SchemaInvalid(
+                            f"input role {role!r} bound ref {art.ref} does not match upstream {eff_src}:{out_name}"
+                        )
+                else:
+                    actual_out_name = next((str(k) for k, ent in omap.items() if isinstance(ent, Mapping) and ent.get("artifact_ref") == eff_art.ref), None)
+    return out_name or actual_out_name
+
+
 @dataclass(frozen=True)
 class MethodSpec:
     """Minimal, uniform execution descriptor for installed tools, single-file scripts, and registered methods."""
@@ -476,56 +526,21 @@ class MethodSpec:
             if src_ref is None and art.origin_ref:
                 if store.conn.execute("SELECT 1 FROM jobs WHERE job_id=? AND run_id=?", (art.origin_ref, run_id)).fetchone():
                     src_ref = art.origin_ref
-            # If caller named an upstream output on a producer job (or reused artifact), verify ref matches that exact output (Bug #5!)
-            if out_name and not src_ref and art.origin_ref and art.origin_ref.startswith("reused:"):
-                rev_row = store.conn.execute(
-                    "SELECT payload_json FROM events WHERE run_id=? AND kind='job.reused' AND subject_id=? LIMIT 1",
-                    (run_id, art.ref),
-                ).fetchone()
-                if rev_row is not None:
-                    rpay = strict_json_loads(rev_row["payload_json"], require_object=True)
-                    if rpay.get("output_name") and str(rpay["output_name"]) != str(out_name):
-                        raise SchemaInvalid(
-                            f"input role {role!r} bound ref {art.ref} does not match reused output {out_name!r} (actual {rpay['output_name']!r})"
-                        )
-            if src_ref and out_name:
-                jrow = store.conn.execute("SELECT completion_ref FROM jobs WHERE job_id=? AND run_id=?", (src_ref, run_id)).fetchone()
-                if jrow and jrow["completion_ref"]:
-                    comp = artifacts.read_json(str(jrow["completion_ref"]), run_id=run_id)
-                    omap = comp.get("outputs") if isinstance(comp, Mapping) else None
-                    if isinstance(omap, Mapping):
-                        ent = omap.get(str(out_name))
-                        if not isinstance(ent, Mapping) or ent.get("artifact_ref") != art.ref:
-                            raise SchemaInvalid(
-                                f"input role {role!r} bound ref {art.ref} does not match upstream {src_ref}:{out_name}"
-                            )
-            # Infer staged filename extension when caller passed bare ref without `output` (prevents Gemmi/BioPython `.bin` crashes!)
+            # Resolve & validate upstream output name across direct jobs, reused artifacts, AND continued linked artifacts!
+            out_name = validate_or_infer_upstream_output_name(
+                store, artifacts, run_id, art, out_name=out_name, src_ref=src_ref, role=role,
+            )
             if not out_name:
-                if art.origin_ref and art.origin_ref.startswith("reused:"):
-                    rev_row = store.conn.execute(
-                        "SELECT payload_json FROM events WHERE run_id=? AND kind='job.reused' AND subject_id=? LIMIT 1",
-                        (run_id, art.ref),
-                    ).fetchone()
-                    if rev_row is not None:
-                        rpay = strict_json_loads(rev_row["payload_json"], require_object=True)
-                        if rpay.get("output_name"):
-                            out_name = str(rpay["output_name"])
-                if not out_name and src_ref:
-                    jrow = store.conn.execute("SELECT completion_ref FROM jobs WHERE job_id=? AND run_id=?", (src_ref, run_id)).fetchone()
-                    if jrow and jrow["completion_ref"]:
-                        comp = artifacts.read_json(str(jrow["completion_ref"]), run_id=run_id)
-                        omap = comp.get("outputs") if isinstance(comp, Mapping) else None
-                        if isinstance(omap, Mapping):
-                            for k, ent in omap.items():
-                                if isinstance(ent, Mapping) and ent.get("artifact_ref") == art.ref:
-                                    out_name = str(k)
-                                    break
                 if not out_name:
                     mt = (art.media_type or "").lower()
                     if "mmcif" in mt or "cif" in mt:
                         out_name = f"{role}.cif"
                     elif "pdb" in mt:
                         out_name = f"{role}.pdb"
+                    elif "csv" in mt:
+                        out_name = f"{role}.csv"
+                    elif "tab-separated" in mt or "tsv" in mt:
+                        out_name = f"{role}.tsv"
                     elif "json" in mt:
                         out_name = f"{role}.json"
                     else:
@@ -913,7 +928,6 @@ class UnifiedCatalog:
         self._work_dir = Path(work_dir).resolve() if work_dir else None
         self._methods: dict[str, MethodSpec] = {}
         self._callables: dict[str, tuple[Callable[..., Any], dict[str, Any]]] = {}
-        self._objects: dict[str, dict[str, Any]] = {}
         self._installed_loaded = False
         self._load_installed = load_installed
 
@@ -1012,9 +1026,13 @@ class UnifiedCatalog:
 
     def search(self, *, query: str | None = None, kind: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
         self._ensure_installed()
-        items: list[dict[str, Any]] = []
+        front_items: list[dict[str, Any]] = []
+        script_items: list[dict[str, Any]] = []
+        method_items: list[dict[str, Any]] = []
+        skill_items: list[dict[str, Any]] = []
+
         if kind in (None, "method", "tool", "filter"):
-            items.append({
+            front_items.append({
                 "id": _BUILTIN_POST_FILTER_CARD["id"],
                 "kind": _BUILTIN_POST_FILTER_CARD["kind"],
                 "source_mode": "builtin",
@@ -1022,23 +1040,31 @@ class UnifiedCatalog:
                 "inputs": list(_BUILTIN_POST_FILTER_CARD["inputs"]),
             })
         if kind in (None, "tool", "mcp", "method"):
-            for name, (_fn, meta) in sorted(self._callables.items()):
-                items.append(dict(meta))
+            for _name, (_fn, meta) in sorted(self._callables.items()):
+                front_items.append(dict(meta))
         if kind in (None, "library", "object", "bridge"):
-            for lib in _DIRECT_BIO_LIBRARIES:
-                if kind is None or lib["kind"] == kind or (kind == "library"):
-                    items.append(dict(lib))
+            for lib in _direct_bio_libraries():
+                if kind is None or lib["kind"] == kind or kind == "library":
+                    front_items.append(dict(lib))
         if kind in (None, "method", "script") and self._work_dir and self._work_dir.is_dir():
             for pyf in sorted(self._work_dir.glob("*.py")):
-                items.append({"id": pyf.name, "kind": "script", "path": str(pyf), "description": f"Local script {pyf.name}"})
+                script_items.append({"id": pyf.name, "kind": "script", "path": str(pyf), "description": f"Local script {pyf.name}"})
         if kind in (None, "method"):
             for mid in sorted(self._methods):
-                items.append({"kind": "method", **self._methods[mid].to_summary()})
-        if query:
-            q = query.strip().lower()
+                method_items.append({"kind": "method", **self._methods[mid].to_summary()})
+        q = (query or "").strip().lower()
+        if kind == "skill" or (kind is None and q):
+            skill_items.extend(discover_optional_skills())
+
+        if q:
+            all_items = [*front_items, *method_items, *script_items, *skill_items]
+            if "@" in q:
+                exact = [it for it in all_items if str(it.get("id") or "").lower() == q]
+                if exact:
+                    return exact[:limit]
             tokens = [t for t in re.split(r"[\s/_.-]+", q) if t]
             scored: list[tuple[int, str, dict[str, Any]]] = []
-            for it in items:
+            for it in all_items:
                 iid = str(it.get("id") or "").lower()
                 blob = f"{iid} {str(it.get('description') or '').lower()}"
                 score = 0
@@ -1054,5 +1080,24 @@ class UnifiedCatalog:
                 if score > 0:
                     scored.append((-score, iid, it))
             scored.sort(key=lambda x: (x[0], x[1]))
-            items = [x[2] for x in scored]
-        return items[:limit]
+            return [x[2] for x in scored][:limit]
+
+        # Empty query: balance installed methods & local scripts so scripts NEVER bury installed capabilities!
+        if kind == "skill":
+            return skill_items[:limit]
+        if kind == "script":
+            return script_items[:limit]
+        out: list[dict[str, Any]] = list(front_items[:limit])
+        rem = max(0, limit - len(out))
+        if not rem:
+            return out
+        if method_items and script_items:
+            m_quota = min(len(method_items), max(rem - len(script_items), (rem + 1) // 2))
+            s_quota = min(len(script_items), rem - m_quota)
+            m_quota = min(len(method_items), rem - s_quota)
+            out.extend(method_items[:m_quota])
+            out.extend(script_items[:s_quota])
+            return out[:limit]
+        out.extend(method_items[:rem])
+        out.extend(script_items[: max(0, limit - len(out))])
+        return out[:limit]

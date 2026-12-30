@@ -111,7 +111,8 @@ class TestGXv3CodexNativeAutonomy(unittest.TestCase):
             try:
                 # 1. Verify ALL 224 installed capabilities resolve with 0 leftover placeholders!
                 sess.catalog._ensure_installed()
-                self.assertEqual(len(sess.catalog._methods), 224)
+                self.assertEqual(sum(1 for m in sess.catalog._methods.values() if m.source_mode == "installed"), 224)
+                self.assertGreaterEqual(len(sess.catalog._methods), 224)
                 dummy = arts.seal(run["run_id"], b"{}", media_type="application/json")
                 ph_re = re.compile(r"\{(data|weights|harness|workspace|env\.prefix|env\.bin\.[^}]+|data\.\d+|weights\.\d+)\}")
                 for mid, spec in sorted(sess.catalog._methods.items()):

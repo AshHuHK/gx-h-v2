@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 from typing import Any, Sequence
 
@@ -108,42 +107,180 @@ def _atomic_write_bytes(dest: Path, data: bytes) -> None:
         raise
 
 
-def _dir_traversable(path: Path) -> bool:
-    """Check whether directory is traversable under effective UID without spinning on EACCES."""
-    try:
-        # Use raw string `<path>/.` so Path normalization does NOT strip `.`!
-        os.stat(f"{os.fspath(path)}{os.sep}.")
-        return True
-    except OSError:
-        return False
+_MEDIA_BY_SUFFIX: dict[str, str] = {
+    ".json": "application/json",
+    ".csv": "text/csv",
+    ".tsv": "text/tab-separated-values",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
 
 
-def _bounded_candidate_rel(stem: str, suffix: str, tag: str | None) -> str:
-    """Build a data/<name> path clamped safely under Linux's 255-byte NAME_MAX."""
-    if tag is None:
-        raw_name = f"{stem}{suffix}"
-        if len(raw_name.encode("utf-8")) <= 245:
-            return f"data/{raw_name}"
-        tag = "x"
-    sfx_b = suffix.encode("utf-8")
-    tail = f"_{tag}".encode("utf-8") + sfx_b
-    max_stem_b = max(1, 240 - len(tail))
-    stem_b = stem.encode("utf-8")[:max_stem_b]
-    safe_stem = stem_b.decode("utf-8", errors="ignore") or "data"
-    return f"data/{safe_stem}_{tag}{suffix}"
+def _safe_data_filename(orig_name: str) -> str:
+    """Clamp filename safely under Linux NAME_MAX (<=200 UTF-8 bytes) preserving extension."""
+    p = Path(orig_name or "data.bin")
+    name = p.name or "data.bin"
+    if len(name.encode("utf-8")) <= 200:
+        return name
+    sfx_b = p.suffix.encode("utf-8")[:40]
+    safe_stem = p.stem.encode("utf-8")[: max(1, 195 - len(sfx_b))].decode("utf-8", errors="ignore") or "data"
+    return f"{safe_stem}{sfx_b.decode('utf-8', errors='ignore')}"
 
 
 def _reserved_rel_owners(events: list[dict[str, Any]]) -> dict[str, set[str]]:
-    """Map every recorded rel_path across source.acquired & source.materialized to the set of artifact refs owning it."""
     owners: dict[str, set[str]] = {}
     for ev in events:
         if ev.get("kind") in ("source.acquired", "source.materialized"):
             p = ev.get("payload") or {}
-            rp = str(p.get("rel_path") or "")
-            rf = str(p.get("ref") or "")
+            rp, rf = str(p.get("rel_path") or ""), str(p.get("ref") or "")
             if rp and rf:
                 owners.setdefault(rp, set()).add(rf)
     return owners
+
+
+def _materialize_acquisition(
+    work_dir: Path,
+    *,
+    ref: str,
+    orig_name: str,
+    raw: bytes,
+    sha: str,
+    owners_map: dict[str, set[str]],
+    claimed_rels: dict[str, str],
+    preferred_rel: str | None = None,
+) -> tuple[str | None, Path | None, str | None]:
+    """O(1) collision-free materialization: prefers data/<name> if exclusive & unobstructed, else data/<ref>/<name>."""
+    safe_name = _safe_data_filename(orig_name)
+    candidates = list(dict.fromkeys(r for r in (preferred_rel, f"data/{safe_name}", f"data/{ref}/{safe_name}") if r))
+    last_err: str | None = None
+    for rel in candidates:
+        if (owners_map.get(rel, set()) - {ref}) or claimed_rels.get(rel) not in (None, ref):
+            continue
+        dest = (work_dir / rel).resolve()
+        disk_state = _safe_file_matches_sha(dest, sha)
+        if disk_state is None:
+            last_err = f"path occupied or obstructed: {rel}"
+            continue
+        try:
+            if disk_state is False:
+                _atomic_write_bytes(dest, raw)
+            if _safe_file_matches_sha(dest, sha) is True:
+                claimed_rels[rel] = ref
+                owners_map.setdefault(rel, set()).add(ref)
+                return rel, dest, None
+            last_err = f"verification failed after write: {rel}"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+    return None, None, last_err or "materialization path unavailable"
+
+
+def _latest_mat_rel(all_evs: Sequence[Mapping[str, Any]], ref: str, fallback: str | None = None) -> str | None:
+    return fallback or next(
+        (str(e["payload"]["rel_path"]) for e in reversed(all_evs) if e["kind"] == "source.materialized" and e["payload"].get("ref") == ref and e["payload"].get("rel_path")),
+        None,
+    )
+
+
+def _record_mat_binding_in_tx(sess: ResearchSession, all_evs: list[dict[str, Any]], *, ref: str, source_id: str, sha_v: str, dest_p: Path, rel_p: str) -> None:
+    if not any(
+        ev["kind"] in ("source.acquired", "source.materialized")
+        and ev["payload"].get("ref") == ref and ev["payload"].get("rel_path") == rel_p and ev["payload"].get("sha256") == sha_v
+        for ev in all_evs
+    ):
+        sess.store.append(
+            sess.run_id, "source.materialized", "pi",
+            {"origin_run": sess.run_id, "source_id": source_id, "ref": ref, "sha256": sha_v, "path": str(dest_p), "rel_path": rel_p},
+            subject_id=ref,
+        )
+
+
+def _finalize_mat_records(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    for it in items:
+        es = str(it.pop("_sha", "") or "")
+        if it.get("path") and es and _safe_file_matches_sha(Path(str(it["path"])), es) is not True:
+            it.update({"path": None, "rel_path": None, "materialization_unavailable": True})
+    return items
+
+
+def _mat_entry(name: str, ref: str, sid: str, sha: str, rel: str | None, dest: Path | None, err: str | None, *, reused: bool | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {"name": name, "path": str(dest) if dest else None, "rel_path": rel, "ref": ref, "source_id": sid, "_sha": sha}
+    if reused is not None:
+        out["reused_existing"] = reused
+    if not (rel and dest):
+        out["materialization_unavailable"] = True
+        out["error"] = err or "read via gx_find(ref=...)"
+    return out
+
+
+def _ingest_data_files(sess: ResearchSession, data_files: Sequence[Path]) -> list[dict[str, Any]]:
+    """Seal & materialize PI-supplied data files idempotently into sess.work_dir/data/ (O(1) collision-free)."""
+    if not data_files:
+        return []
+    preloaded = [(src, raw, hashlib.sha256(raw).hexdigest()) for src in data_files for raw in (src.read_bytes(),)]
+    claimed_rels: dict[str, str] = {}
+    ingested: list[dict[str, Any]] = []
+    for src, raw, sha in preloaded:
+        mt = _MEDIA_BY_SUFFIX.get(src.suffix.lower(), "application/octet-stream")
+        prep = sess.artifacts.prepare_bytes(raw)
+        with sess.store.tx():
+            all_evs = scan_all_events(sess.store, sess.run_id)
+            owners_map = _reserved_rel_owners(all_evs)
+            matched = next(
+                (
+                    ev["payload"] for ev in all_evs
+                    if ev["kind"] == "source.acquired" and ev["payload"].get("sha256") == sha
+                    and (ev["payload"].get("orig_name") or Path(str(ev["payload"].get("rel_path") or "")).name) == src.name
+                ),
+                None,
+            )
+            if matched is not None:
+                m_ref, m_sid = str(matched["ref"]), str(matched["source_id"])
+                rel, dest, err = _materialize_acquisition(
+                    sess.work_dir, ref=m_ref, orig_name=src.name, raw=raw, sha=sha,
+                    owners_map=owners_map, claimed_rels=claimed_rels, preferred_rel=_latest_mat_rel(all_evs, m_ref, matched.get("rel_path")),
+                )
+                if rel and dest:
+                    _record_mat_binding_in_tx(sess, all_evs, ref=m_ref, source_id=m_sid, sha_v=sha, dest_p=dest, rel_p=rel)
+                ingested.append(_mat_entry(src.name, m_ref, m_sid, sha, rel, dest, err, reused=True))
+                continue
+            art = sess.artifacts.register_prepared(sess.run_id, prep, media_type=mt, object_type="gx.continuation_data/1", origin_ref=f"continue_data:{src.name}")
+            src_id = f"data:{art.ref}"
+            rel, dest, err = _materialize_acquisition(sess.work_dir, ref=art.ref, orig_name=src.name, raw=raw, sha=sha, owners_map=owners_map, claimed_rels=claimed_rels)
+            sess.store.append(
+                sess.run_id, "source.acquired", "pi",
+                {"origin_run": sess.run_id, "source_id": src_id, "ref": art.ref, "sha256": sha, "path": str(dest) if dest else None, "rel_path": rel, "orig_name": src.name, "origin_file": str(src)},
+                subject_id=art.ref,
+            )
+            ingested.append(_mat_entry(src.name, art.ref, src_id, sha, rel, dest, err, reused=False))
+    return _finalize_mat_records(ingested)
+
+
+def _ensure_materialized_acquisitions(sess: ResearchSession) -> list[dict[str, Any]]:
+    """Verify or cleanly re-materialize prior PI acquisitions on resume via the exact same unified helper."""
+    all_evs = scan_all_events(sess.store, sess.run_id)
+    owners_map = _reserved_rel_owners(all_evs)
+    claimed_rels: dict[str, str] = {}
+    shown: list[dict[str, Any]] = []
+    for ev in all_evs:
+        ep = ev["payload"]
+        if ev["kind"] != "source.acquired" or ev.get("actor") != "pi" or not (ep.get("rel_path") or ep.get("orig_name")):
+            continue
+        ref, sha, sid = str(ep.get("ref") or ""), str(ep.get("sha256") or ""), str(ep.get("source_id") or "")
+        orig_name = str(ep.get("orig_name") or Path(str(ep.get("rel_path") or "data.bin")).name)
+        try:
+            raw = sess.artifacts.blob_path(ref, run_id=sess.run_id).read_bytes() if ref else b""
+        except Exception as exc:
+            shown.append(_mat_entry(orig_name, ref, sid, sha, None, None, f"{type(exc).__name__}: {exc}"))
+            continue
+        rel, dest, err = _materialize_acquisition(
+            sess.work_dir, ref=ref, orig_name=orig_name, raw=raw, sha=sha,
+            owners_map=owners_map, claimed_rels=claimed_rels, preferred_rel=_latest_mat_rel(all_evs, ref, ep.get("rel_path")),
+        )
+        if rel and dest and rel != ep.get("rel_path") and ref and sha:
+            with sess.store.tx():
+                _record_mat_binding_in_tx(sess, all_evs, ref=ref, source_id=sid, sha_v=sha, dest_p=dest, rel_p=rel)
+            all_evs.append({"kind": "source.materialized", "payload": {"ref": ref, "rel_path": rel, "sha256": sha}})
+        shown.append(_mat_entry(orig_name, ref, sid, sha, rel, dest, err))
+    return _finalize_mat_records(shown)
 
 
 def continue_v3_run(
@@ -229,165 +366,8 @@ def continue_v3_run(
         sess0.store.close()
         sess, target_rid = open_v3_workspace(root, run_id=target_rid, project=project, gpu_slots_db=gpu_slots_db)
 
-    # Collision-free, SHA-verified, transactionally idempotent data ingestion into target Run's isolated work/data/
     if resolved_data:
-        # Read ALL source bytes before any destination writes so earlier materializations can never alter later inputs!
-        preloaded_data: list[tuple[Path, bytes, str]] = []
-        for src in resolved_data:
-            raw_b = src.read_bytes()
-            preloaded_data.append((src, raw_b, hashlib.sha256(raw_b).hexdigest()))
-        data_dir = sess.work_dir / "data"
-        try:
-            data_dir.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass
-        claimed_batch_rels: dict[str, tuple[str, str]] = {}
-
-        def _record_mat_binding_in_tx(all_evs: list[dict[str, Any]], *, ref: str, source_id: str, sha_v: str, dest_p: Path, rel_p: str) -> None:
-            already = any(
-                ev["kind"] in ("source.acquired", "source.materialized")
-                and ev["payload"].get("ref") == ref
-                and ev["payload"].get("rel_path") == rel_p
-                and ev["payload"].get("sha256") == sha_v
-                for ev in all_evs
-            )
-            if not already:
-                sess.store.append(
-                    target_rid, "source.materialized", "pi",
-                    {"origin_run": target_rid, "source_id": source_id, "ref": ref, "sha256": sha_v, "path": str(dest_p), "rel_path": rel_p},
-                    subject_id=ref,
-                )
-
-        def _pick_exclusive_rel(
-            stem: str,
-            suffix: str,
-            sha_v: str,
-            owner_ref: str | None,
-            owners_map: dict[str, set[str]],
-            *,
-            start_with_plain: bool = False,
-            max_attempts: int = 256,
-        ) -> str | None:
-            if not _dir_traversable(data_dir):
-                return None
-            start_idx = 0 if start_with_plain else 1
-            for attempt_idx in range(start_idx, start_idx + max_attempts):
-                tag = None if attempt_idx == 0 else (f"{sha_v[:8]}" if attempt_idx == 1 else f"{sha_v[:8]}_{attempt_idx}")
-                cand_r = _bounded_candidate_rel(stem, suffix, tag)
-                other_owners = owners_map.get(cand_r, set()) - ({owner_ref} if owner_ref else set())
-                batch_owner = claimed_batch_rels.get(cand_r)
-                batch_conflict = batch_owner is not None and (owner_ref is None or batch_owner[0] != owner_ref)
-                disk_state = _safe_file_matches_sha((sess.work_dir / cand_r).resolve(), sha_v)
-                if not other_owners and not batch_conflict and disk_state is not None:
-                    return cand_r
-            return None
-
-        for src, raw, sha in preloaded_data:
-            sfx = src.suffix.lower()
-            mt = "application/json" if sfx == ".json" else ("text/csv" if sfx == ".csv" else ("text/tab-separated-values" if sfx == ".tsv" else ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" if sfx == ".xlsx" else "application/octet-stream")))
-            prep = sess.artifacts.prepare_bytes(raw)
-            with sess.store.tx():
-                all_run_evs = scan_all_events(sess.store, target_rid)
-                owners_map = _reserved_rel_owners(all_run_evs)
-                acq_events = [ev["payload"] for ev in all_run_evs if ev["kind"] == "source.acquired"]
-                matched_prev = next(
-                    (
-                        p for p in acq_events
-                        if p.get("sha256") == sha
-                        and ((p.get("orig_name") == src.name) if p.get("orig_name") else (Path(str(p.get("rel_path") or "")).name == src.name))
-                    ),
-                    None,
-                )
-                if matched_prev is not None:
-                    m_ref = str(matched_prev["ref"])
-                    m_sid = str(matched_prev["source_id"])
-                    # Look up verified rel_path from source.acquired OR a later verified source.materialized event!
-                    prev_rel: str | None = matched_prev.get("rel_path") or None
-                    if prev_rel is None:
-                        for ev_m in reversed(all_run_evs):
-                            if ev_m["kind"] == "source.materialized" and ev_m["payload"].get("ref") == m_ref and ev_m["payload"].get("rel_path"):
-                                prev_rel = str(ev_m["payload"]["rel_path"])
-                                break
-                    if prev_rel is None:
-                        # Acquisition was never verified on disk yet: allocate a genuinely unoccupied path (NEVER overwrite external files!)
-                        prev_rel = _pick_exclusive_rel(src.stem, src.suffix, sha, m_ref, owners_map, start_with_plain=True)
-                    else:
-                        # Disambiguate if prev_rel is shared with ANY other ref, claimed by another ref in this batch, or obstructed by a dir!
-                        other_owners = owners_map.get(prev_rel, set()) - {m_ref}
-                        batch_owner = claimed_batch_rels.get(prev_rel)
-                        batch_conflict = batch_owner is not None and batch_owner[0] != m_ref
-                        prev_dest = (sess.work_dir / prev_rel).resolve()
-                        prev_is_dir = False
-                        try:
-                            prev_is_dir = prev_dest.exists() and not prev_dest.is_file()
-                        except OSError:
-                            prev_is_dir = True
-                        if other_owners or batch_conflict or prev_is_dir:
-                            prev_rel = _pick_exclusive_rel(src.stem, src.suffix, sha, m_ref, owners_map, start_with_plain=False)
-                    if prev_rel is None:
-                        info["ingested_data"].append({"name": src.name, "path": None, "rel_path": None, "ref": m_ref, "source_id": m_sid, "sha256": sha, "reused_existing": True, "materialization_unavailable": True, "error": "materialization directory or candidate paths unavailable"})
-                        continue
-                    dest = (sess.work_dir / prev_rel).resolve()
-                    repair_err: str | None = None
-                    try:
-                        if _safe_file_matches_sha(dest, sha) is not True:
-                            _atomic_write_bytes(dest, raw)
-                        verified_m = _safe_file_matches_sha(dest, sha) is True
-                    except Exception as exc:
-                        verified_m = False
-                        repair_err = f"{type(exc).__name__}: {exc}"
-                    if verified_m:
-                        claimed_batch_rels[prev_rel] = (m_ref, sha)
-                        _record_mat_binding_in_tx(all_run_evs, ref=m_ref, source_id=m_sid, sha_v=sha, dest_p=dest, rel_p=prev_rel)
-                        info["ingested_data"].append({"name": src.name, "path": str(dest), "rel_path": prev_rel, "ref": m_ref, "source_id": m_sid, "sha256": sha, "reused_existing": True})
-                    else:
-                        info["ingested_data"].append({"name": src.name, "path": None, "rel_path": None, "ref": m_ref, "source_id": m_sid, "sha256": sha, "reused_existing": True, "materialization_unavailable": True, "error": repair_err or "materialization verification failed"})
-                    continue
-
-                cand_rel = _pick_exclusive_rel(src.stem, src.suffix, sha, None, owners_map, start_with_plain=True)
-                art = sess.artifacts.register_prepared(target_rid, prep, media_type=mt, object_type="gx.continuation_data/1", origin_ref=f"continue_data:{src.name}")
-                src_id = f"data:{art.ref}"
-                if cand_rel is None:
-                    # NEVER persist an unverified destination path in source.acquired (prevents later recovery from overwriting unrelated files!)
-                    sess.store.append(
-                        target_rid, "source.acquired", "pi",
-                        {"origin_run": target_rid, "source_id": src_id, "ref": art.ref, "sha256": sha, "path": None, "rel_path": None, "orig_name": src.name, "origin_file": str(src)},
-                        subject_id=art.ref,
-                    )
-                    info["ingested_data"].append({"name": src.name, "path": None, "rel_path": None, "ref": art.ref, "source_id": src_id, "sha256": sha, "reused_existing": False, "materialization_unavailable": True, "error": "materialization directory or candidate paths unavailable"})
-                    continue
-                cand_dest = (sess.work_dir / cand_rel).resolve()
-                write_err: str | None = None
-                try:
-                    if _safe_file_matches_sha(cand_dest, sha) is not True:
-                        _atomic_write_bytes(cand_dest, raw)
-                    verified_new = _safe_file_matches_sha(cand_dest, sha) is True
-                except Exception as exc:
-                    verified_new = False
-                    write_err = f"{type(exc).__name__}: {exc}"
-                sess.store.append(
-                    target_rid, "source.acquired", "pi",
-                    {
-                        "origin_run": target_rid, "source_id": src_id, "ref": art.ref, "sha256": sha,
-                        "path": str(cand_dest) if verified_new else None,
-                        "rel_path": cand_rel if verified_new else None,
-                        "orig_name": src.name, "origin_file": str(src),
-                    },
-                    subject_id=art.ref,
-                )
-                if verified_new:
-                    claimed_batch_rels[cand_rel] = (art.ref, sha)
-                    info["ingested_data"].append({"name": src.name, "path": str(cand_dest), "rel_path": cand_rel, "ref": art.ref, "source_id": src_id, "sha256": sha, "reused_existing": False})
-                else:
-                    info["ingested_data"].append({"name": src.name, "path": None, "rel_path": None, "ref": art.ref, "source_id": src_id, "sha256": sha, "reused_existing": False, "materialization_unavailable": True, "error": write_err or "materialization write failed"})
-        # Final post-write verification: confirm EVERY advertised file still matches its own sealed SHA-256!
-        for item in info["ingested_data"]:
-            exp_s = str(item.pop("sha256", "") or "")
-            p_str = item.get("path")
-            if p_str and exp_s and _safe_file_matches_sha(Path(str(p_str)), exp_s) is not True:
-                item["path"] = None
-                item["rel_path"] = None
-                item["materialization_unavailable"] = True
+        info["ingested_data"] = _ingest_data_files(sess, resolved_data)
     return sess, target_rid, info
 
 
@@ -441,6 +421,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--model", required=True, help="LLM model name")
     p_run.add_argument("--base-url", help="OpenAI-compatible base URL (routed via Clash proxy)")
     p_run.add_argument("--run-id", help="Resume an existing run_id")
+    p_run.add_argument("--data", action="append", default=[], help="Initial data file to seal into the run (repeatable)")
     p_run.add_argument("--max-turns", type=int, default=None, help="Optional turn cap (default: unlimited)")
 
     p_crun = sub.add_parser("codex-run", help="Run GX v3 driven by native Codex OAuth / Kimi brain via 7-tool MCP server")
@@ -451,6 +432,7 @@ def main(argv: list[str] | None = None) -> int:
     p_crun.add_argument("--effort", default="max", help="Reasoning effort (low|medium|high|max)")
     p_crun.add_argument("--codex-home", help="CODEX_HOME path (e.g. gx/codex-homes/oauth or gx/codex-homes/kimi)")
     p_crun.add_argument("--run-id", help="Resume an existing run_id")
+    p_crun.add_argument("--data", action="append", default=[], help="Initial data file to seal into the run (repeatable)")
     p_crun.add_argument("--out-file", help="Optional path to save final assistant output")
 
     p_cont = sub.add_parser("continue", help="Continue an active Run or start a linked follow-up Run from a completed Run with new data")
@@ -495,121 +477,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"(use `gx_find(kind='runs')`, `gx_find(kind='board', ref='{cinfo['parent_run_id']}')`, "
                     f"or `gx_find(ref=<prior_ref>)` to inspect prior sealed conclusions/materials on demand)\n"
                 )
-            shown_data = list(cinfo.get("ingested_data") or ())
-            if not shown_data:
-                all_resume_evs = scan_all_events(sess.store, rid)
-                resume_owners_map = _reserved_rel_owners(all_resume_evs)
-                claimed_resume_rels: dict[str, tuple[str, str]] = {}
-                for ev in all_resume_evs:
-                    if ev["kind"] == "source.acquired" and ev.get("actor") == "pi" and (ev["payload"].get("rel_path") or ev["payload"].get("orig_name")):
-                        ep = ev["payload"]
-                        exp_ref = str(ep.get("ref") or "")
-                        exp_sha = str(ep.get("sha256") or "")
-                        orig_name = str(ep.get("orig_name") or Path(str(ep.get("rel_path") or "data.bin")).name)
-                        # Use verified rel_path from source.acquired or a prior verified source.materialized event; if none, pick an unoccupied path!
-                        verified_rel: str | None = ep.get("rel_path") or None
-                        if verified_rel is None and exp_ref:
-                            for ev_m in reversed(all_resume_evs):
-                                if ev_m["kind"] == "source.materialized" and ev_m["payload"].get("ref") == exp_ref and ev_m["payload"].get("rel_path"):
-                                    verified_rel = str(ev_m["payload"]["rel_path"])
-                                    break
-                        eff_rel_opt: str | None = verified_rel
-                        need_fresh_alloc = verified_rel is None
-                        if not need_fresh_alloc and verified_rel is not None:
-                            other_owners = resume_owners_map.get(verified_rel, set()) - ({exp_ref} if exp_ref else set())
-                            batch_conflict = verified_rel in claimed_resume_rels and claimed_resume_rels[verified_rel][0] != exp_ref
-                            need_fresh_alloc = bool(other_owners or batch_conflict)
-                        if need_fresh_alloc:
-                            resume_data_dir = sess.work_dir / "data"
-                            try:
-                                resume_data_dir.mkdir(parents=True, exist_ok=True)
-                            except OSError:
-                                pass
-                            eff_rel_opt = None
-                            if _dir_traversable(resume_data_dir):
-                                stem_p = Path(orig_name)
-                                base_tag = exp_sha[:8] or exp_ref[-8:] or "x"
-                                start_idx_r = 0 if verified_rel is None else 1
-                                for attempt_idx in range(start_idx_r, start_idx_r + 256):
-                                    tag = None if attempt_idx == 0 else (base_tag if attempt_idx == 1 else f"{base_tag}_{attempt_idx}")
-                                    cand_rel = _bounded_candidate_rel(stem_p.stem, stem_p.suffix, tag)
-                                    cand_p = (sess.work_dir / cand_rel).resolve()
-                                    cand_other = resume_owners_map.get(cand_rel, set()) - ({exp_ref} if exp_ref else set())
-                                    if cand_other or (cand_rel in claimed_resume_rels and claimed_resume_rels[cand_rel][0] != exp_ref):
-                                        continue
-                                    if _safe_file_matches_sha(cand_p, exp_sha) is None:
-                                        continue
-                                    eff_rel_opt = cand_rel
-                                    break
-                        if eff_rel_opt is None:
-                            shown_data.append({
-                                "name": orig_name,
-                                "path": None, "rel_path": None,
-                                "ref": ep.get("ref"), "source_id": ep.get("source_id"),
-                                "materialization_unavailable": True,
-                                "error": "materialization directory or candidate paths unavailable; read via gx_find(ref=...)",
-                            })
-                            continue
-                        eff_rel = eff_rel_opt
-                        dpath = (sess.work_dir / eff_rel).resolve()
-                        repair_err: str | None = None
-                        need_restore = False
-                        try:
-                            if dpath.exists() and not dpath.is_file():
-                                repair_err = f"materialization path is not a regular file: {dpath}"
-                            elif not dpath.is_file():
-                                need_restore = True
-                            elif exp_sha and hashlib.sha256(dpath.read_bytes()).hexdigest() != exp_sha:
-                                need_restore = True
-                        except Exception as exc:
-                            repair_err = f"{type(exc).__name__}: {exc}"
-                        if need_restore and exp_ref and repair_err is None:
-                            try:
-                                src_blob = sess.artifacts.blob_path(exp_ref, run_id=rid)
-                                _atomic_write_bytes(dpath, src_blob.read_bytes())
-                            except Exception as exc:
-                                repair_err = f"{type(exc).__name__}: {exc}"
-                        verified_ok = (repair_err is None) and (_safe_file_matches_sha(dpath, exp_sha) is True)
-                        if verified_ok:
-                            claimed_resume_rels[eff_rel] = (exp_ref, exp_sha)
-                            if exp_ref:
-                                resume_owners_map.setdefault(eff_rel, set()).add(exp_ref)
-                            if eff_rel != ep.get("rel_path") and exp_ref and exp_sha:
-                                already_m = any(
-                                    e["kind"] in ("source.acquired", "source.materialized")
-                                    and e["payload"].get("ref") == exp_ref
-                                    and e["payload"].get("rel_path") == eff_rel
-                                    and e["payload"].get("sha256") == exp_sha
-                                    for e in all_resume_evs
-                                )
-                                if not already_m:
-                                    with sess.store.tx():
-                                        sess.store.append(
-                                            rid, "source.materialized", "pi",
-                                            {"origin_run": rid, "source_id": ep.get("source_id"), "ref": exp_ref, "sha256": exp_sha, "path": str(dpath), "rel_path": eff_rel},
-                                            subject_id=exp_ref,
-                                        )
-                                    all_resume_evs.append({"kind": "source.materialized", "payload": {"ref": exp_ref, "rel_path": eff_rel, "sha256": exp_sha}})
-                            shown_data.append({
-                                "name": orig_name,
-                                "path": str(dpath), "rel_path": eff_rel,
-                                "ref": ep.get("ref"), "source_id": ep.get("source_id"), "_sha": exp_sha,
-                            })
-                        else:
-                            shown_data.append({
-                                "name": orig_name,
-                                "path": None, "rel_path": None,
-                                "ref": ep.get("ref"), "source_id": ep.get("source_id"),
-                                "materialization_unavailable": True,
-                                "error": repair_err or "materialized file verification failed; read via gx_find(ref=...)",
-                            })
-                # Final post-write verification across all resumed items!
-                for it in shown_data:
-                    es = str(it.pop("_sha", "") or "")
-                    if it.get("path") and es and _safe_file_matches_sha(Path(str(it["path"])), es) is not True:
-                        it["path"] = None
-                        it["rel_path"] = None
-                        it["materialization_unavailable"] = True
+            shown_data = list(cinfo.get("ingested_data") or ()) or _ensure_materialized_acquisitions(sess)
             if shown_data:
                 extra_hdr += f"Newly Sealed Follow-Up Data: {json.dumps(shown_data, ensure_ascii=False)}\n"
             if args.backend == "codex":
@@ -630,6 +498,19 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
 
+    # Validate upfront --data files for run / codex-run BEFORE opening or creating a workspace!
+    init_data_paths: list[Path] = []
+    if args.cmd in ("run", "codex-run") and getattr(args, "data", None):
+        for df in args.data:
+            dp = Path(df).resolve()
+            if not dp.is_file():
+                raise FileNotFoundError(f"{args.cmd} --data file not found: {dp}")
+            init_data_paths.append(dp)
+    if args.cmd == "codex-run":
+        prompt_body = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else (args.prompt or "")
+        if not prompt_body.strip():
+            raise SystemExit("codex-run requires --prompt or --prompt-file")
+
     sess, rid = open_v3_workspace(
         Path(args.workspace),
         run_id=args.run_id,
@@ -647,21 +528,23 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"delivered": True, "run_id": rid, "event_id": eid}))
             return 0
         if args.cmd == "codex-run":
-            prompt_body = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else (args.prompt or "")
-            if not prompt_body.strip():
-                raise SystemExit("codex-run requires --prompt or --prompt-file")
+            ing = _ingest_data_files(sess, init_data_paths)
+            extra_hdr = f"Sealed Initial Data: {json.dumps(ing, ensure_ascii=False)}\n" if ing else ""
             return _launch_codex_brain(
                 sess, workspace=Path(args.workspace), rid=rid, prompt_body=prompt_body,
                 model=args.model, effort=args.effort, codex_home=args.codex_home, out_file=args.out_file,
+                extra_header=extra_hdr,
             )
         if args.cmd == "run":
             prompt = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else (args.prompt or "")
             has_history = any(ev["kind"] == "agent.message" for ev in scan_all_events(sess.store, rid))
             if not prompt.strip() and not has_history:
                 raise SystemExit("run requires --prompt or --prompt-file for a new run")
+            ing = _ingest_data_files(sess, init_data_paths)
+            extra_hdr = f"Sealed Initial Data: {json.dumps(ing, ensure_ascii=False)}\n" if ing else ""
             llm = OpenAICompatibleLLM(model=args.model, base_url=args.base_url)
             loop = ResearchAgentLoop(sess, llm)
-            out = loop.run(prompt, max_turns=args.max_turns)
+            out = loop.run(f"{extra_hdr}\n{prompt}".strip(), max_turns=args.max_turns)
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0
     finally:

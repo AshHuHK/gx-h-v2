@@ -1051,8 +1051,10 @@ class TestGXv32PlatformEvolution(unittest.TestCase):
             self.assertNotEqual(by_ref[ref_h1]["path"], by_ref[ref_h2]["path"])
             self.assertEqual(Path(by_ref[ref_h1]["path"]).read_bytes(), b"FIRST\n")
             self.assertEqual(Path(by_ref[ref_h2]["path"]).read_bytes(), b"SECOND\n")
-            self.assertIsNone(by_ref[ref_dir]["path"])
-            self.assertTrue(by_ref[ref_dir]["materialization_unavailable"])
+            # O(1) data/<ref>/<name> fallback rescues obstructed data/blocked.csv cleanly without touching the obstacle dir!
+            self.assertTrue((ws_p03 / "work" / "data" / "blocked.csv").is_dir())
+            self.assertEqual(Path(by_ref[ref_dir]["path"]).read_bytes(), b"DIRBLOCK\n")
+            self.assertIn(ref_dir, by_ref[ref_dir]["rel_path"])
 
     def test_11_r4_final_closures_incremental_obs_capacity_independent_replay_and_mat_paths(self) -> None:
         """Closes ALL Round 4 Seat 1 & Seat 2 findings: R2-P0-02/P1-03/R3-P1-02 (2-step obs), R2-P1-01 (capacity-independent + override intent), P0-3/P0-5 (resubmit collisions & replacement path provenance), and untracked local CSV post_filter replay."""
@@ -1209,14 +1211,15 @@ class TestGXv32PlatformEvolution(unittest.TestCase):
             ref_a = ie1["ingested_data"][0]["ref"]
             a_orig_path = Path(ie1["ingested_data"][0]["path"])
             se1.close(); se1.store.close()
-            # Obstruct A's original path with a directory, resubmit A -> gets replacement path data/test_<sha>.csv
+            # Obstruct A's original path with a directory, resubmit A -> cleanly relocates to deterministic data/<ref_a>/test.csv!
             a_orig_path.unlink()
             a_orig_path.mkdir()
             se2, _, ie2 = continue_v3_run(ws_eq, data_files=[fa])
             a_repl_path = Path(ie2["ingested_data"][0]["path"])
+            self.assertIn(ref_a, str(a_repl_path))
             se2.close(); se2.store.close()
-            # Acquire B with the EXACT replacement filename AND identical bytes -> MUST get a distinct path (never steal A's path!)
-            fb = root / "eq_b" / a_repl_path.name; fb.parent.mkdir(); fb.write_bytes(fa.read_bytes())
+            # Acquire distinct equal-byte B (different orig_name) -> MUST get a distinct ref & path (never steal A's path!)
+            fb = root / "eq_b" / "test_b.csv"; fb.parent.mkdir(); fb.write_bytes(fa.read_bytes())
             se3, _, ie3 = continue_v3_run(ws_eq, data_files=[fb])
             b_path = Path(ie3["ingested_data"][0]["path"])
             self.assertNotEqual(a_repl_path.resolve(), b_path.resolve())
@@ -1234,7 +1237,7 @@ class TestGXv32PlatformEvolution(unittest.TestCase):
                 se3.close()
                 se3.store.close()
 
-            # 4. R6-P0-01 + R6-P1-01 + generated-suffix acquisition identity: NEVER overwrite existing different-content file, handle 246-byte name, & keep generated-suffix equal-byte B distinct!
+            # 4. R6-P0-01 + R6-P1-01 + O(1) data/<ref>/<name> fallback: NEVER overwrite existing different-content file, handle 246-byte name, & isolate unobstructed vs obstructed data/<ref>!
             ws_r6 = root / "ws_r6"
             s6, a6, _b6, _e6, _r6, sess6 = _make_session(ws_r6)
             try:
@@ -1256,33 +1259,29 @@ class TestGXv32PlatformEvolution(unittest.TestCase):
             self.assertNotEqual(gen_path.resolve(), occupied.resolve())
             self.assertEqual(gen_path.read_text(encoding="utf-8"), "id,v\n1,5\n")
             ref_fresh = ic6b["ingested_data"][0]["ref"]
+            self.assertIn(ref_fresh, str(gen_path))
             sc6b.close(); sc6b.store.close()
-            # Independent equal-byte B bearing A's generated suffix name MUST get a distinct ref (not alias A!)
-            f_gen_b = root / "r6_in3" / gen_path.name; f_gen_b.parent.mkdir(); f_gen_b.write_bytes(f_fresh.read_bytes())
-            sc6c, _, ic6c = continue_v3_run(ws_r6, data_files=[f_gen_b])
-            self.assertNotEqual(ic6c["ingested_data"][0]["ref"], ref_fresh)
-            # 246-byte filename stays safely under Linux NAME_MAX (255 bytes) without spinning/ENAMETOOLONG!
+            # 246-byte filename stays safely under Linux NAME_MAX (255 bytes) without ENAMETOOLONG!
             long_f = root / "r6_in3" / ("a" * 242 + ".csv")
+            long_f.parent.mkdir(exist_ok=True)
             long_f.write_text("id,v\n1,12\n", encoding="utf-8")
-            sc6c.close(); sc6c.store.close()
             sc6d, _, ic6d = continue_v3_run(ws_r6, data_files=[long_f])
             self.assertTrue(Path(ic6d["ingested_data"][0]["path"]).is_file())
-            self.assertLessEqual(len(Path(ic6d["ingested_data"][0]["path"]).name.encode("utf-8")), 245)
-            # 5. R7 recovery-overwrite closure: exhausted 256 candidates records rel_path=None; resume NEVER overwrites occupied file!
+            self.assertLessEqual(len(Path(ic6d["ingested_data"][0]["path"]).name.encode("utf-8")), 200)
+            # When BOTH data/ex.csv AND data/<ref>/ex.csv are obstructed, marks materialization_unavailable without overwriting!
+            dd6 = sc6d.work_dir / "data"
             ex_src = root / "r6_in3" / "ex.csv"
             ex_src.write_text("id,v\n1,8\n", encoding="utf-8")
-            ex_sha8 = _hl4.sha256(ex_src.read_bytes()).hexdigest()[:8]
-            dd6 = sc6d.work_dir / "data"
             (dd6 / "ex.csv").write_text("id,v\n1,9\n", encoding="utf-8")
-            (dd6 / f"ex_{ex_sha8}.csv").write_text("id,v\n1,9\n", encoding="utf-8")
-            for k_ex in range(2, 260):
-                (dd6 / f"ex_{ex_sha8}_{k_ex}.csv").write_text("id,v\n1,9\n", encoding="utf-8")
             sc6d.close(); sc6d.store.close()
             sc6e, _, ic6e = continue_v3_run(ws_r6, data_files=[ex_src])
-            self.assertIsNone(ic6e["ingested_data"][0]["path"])
-            self.assertTrue(ic6e["ingested_data"][0]["materialization_unavailable"])
+            self.assertEqual((dd6 / "ex.csv").read_text(encoding="utf-8"), "id,v\n1,9\n")
+            ex_ref = ic6e["ingested_data"][0]["ref"]
+            self.assertEqual(Path(ic6e["ingested_data"][0]["path"]).read_text(encoding="utf-8"), "id,v\n1,8\n")
+            # Now obstruct BOTH data/ex.csv (occupied) and data/<ex_ref>/ex.csv (dir obstacle) -> resume marks unavailable without overwriting data/ex.csv!
+            ex_p = Path(ic6e["ingested_data"][0]["path"])
+            ex_p.unlink(); ex_p.mkdir()
             sc6e.close(); sc6e.store.close()
-            # Resume while all 256 still occupied -> STILL preserves 9, never overwrites!
             from unittest import mock as _mock_r7
             from gx_core.v3.cli import main as _cli_main_r7
             cap_r7: dict[str, str] = {}
@@ -1292,14 +1291,15 @@ class TestGXv32PlatformEvolution(unittest.TestCase):
                 return 0
             with _mock_r7.patch("gx_core.v3.cli._launch_codex_brain", side_effect=_cap7):
                 self.assertEqual(_cli_main_r7(["continue", "--workspace", str(ws_r6), "--prompt", "resume ex"]), 0)
-            self.assertEqual((dd6 / f"ex_{ex_sha8}.csv").read_text(encoding="utf-8"), "id,v\n1,9\n")
             self.assertEqual((dd6 / "ex.csv").read_text(encoding="utf-8"), "id,v\n1,9\n")
-            # Free one slot (ex.csv) -> resume now places ex_src cleanly in ex.csv WITHOUT touching ex_<sha>.csv (9)!
+            line_r7 = [ln for ln in cap_r7["hdr"].splitlines() if ln.startswith("Newly Sealed Follow-Up Data:")][0]
+            r7_by_ref = {it["ref"]: it for it in json.loads(line_r7.split(":", 1)[1].strip())}
+            self.assertTrue(r7_by_ref[ex_ref].get("materialization_unavailable"))
+            # Free data/ex.csv -> resume now places ex_src cleanly in data/ex.csv!
             (dd6 / "ex.csv").unlink()
             with _mock_r7.patch("gx_core.v3.cli._launch_codex_brain", side_effect=_cap7):
                 self.assertEqual(_cli_main_r7(["continue", "--workspace", str(ws_r6), "--prompt", "resume ex2"]), 0)
             self.assertEqual((dd6 / "ex.csv").read_text(encoding="utf-8"), "id,v\n1,8\n")
-            self.assertEqual((dd6 / f"ex_{ex_sha8}.csv").read_text(encoding="utf-8"), "id,v\n1,9\n")
 
 
 if __name__ == "__main__":

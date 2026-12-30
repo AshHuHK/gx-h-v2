@@ -84,12 +84,17 @@ def _load_direct_library_manifest(hroot: Path | None = None) -> dict[str, Any]:
     root = (hroot or harness_root()).resolve()
     p = root / "gx_libs" / "direct_bio_libraries.json"
     if not p.is_file():
-        return {"paths": [], "libraries": []}
+        return {"paths": [], "libraries": [], "search_aliases": {}}
     try:
         doc = strict_json_loads(p.read_bytes(), require_object=True)
-        return {"paths": list(doc.get("paths") or ()), "libraries": [dict(x) for x in (doc.get("libraries") or ()) if isinstance(x, Mapping)]}
+        aliases = {str(k).lower(): str(v).lower() for k, v in (doc.get("search_aliases") or {}).items() if isinstance(v, str)}
+        return {"paths": list(doc.get("paths") or ()), "libraries": [dict(x) for x in (doc.get("libraries") or ()) if isinstance(x, Mapping)], "search_aliases": aliases}
     except Exception:
-        return {"paths": [], "libraries": []}
+        return {"paths": [], "libraries": [], "search_aliases": {}}
+
+
+def _search_aliases(hroot: Path | None = None) -> dict[str, str]:
+    return _load_direct_library_manifest(hroot)["search_aliases"]
 
 
 def bio_library_paths(hroot: Path | None = None) -> list[str]:
@@ -98,17 +103,21 @@ def bio_library_paths(hroot: Path | None = None) -> list[str]:
     return [str((root / rel).resolve()) for rel in _load_direct_library_manifest(root)["paths"] if (root / rel).is_dir()]
 
 
-def discover_optional_skills(hroot: Path | None = None) -> list[dict[str, Any]]:
+def discover_optional_skills(hroot: Path | None = None, *, include_keywords: bool = False) -> list[dict[str, Any]]:
     """Zero-ceremony discovery of optional Markdown research skills in gx_libs/skills/ (deletable with zero error)."""
     sdir = (hroot or harness_root()).resolve() / "gx_libs" / "skills"
     if not sdir.is_dir():
         return []
     out: list[dict[str, Any]] = []
     for p in sorted(sdir.glob("*.md")):
-        lines = [ln.strip() for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+        raw = p.read_text(encoding="utf-8", errors="replace")
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
         title = lines[0].lstrip("#").strip() if lines else p.stem
         desc = next((ln for ln in lines[1:] if not ln.startswith("#")), title)
-        out.append({"id": p.stem, "kind": "skill", "path": str(p), "title": title, "description": desc[:160]})
+        entry: dict[str, Any] = {"id": p.stem, "kind": "skill", "path": str(p), "title": title, "description": desc[:160]}
+        if include_keywords:
+            entry["_keywords"] = raw[:2000].lower()
+        out.append(entry)
     return out
 
 
@@ -531,31 +540,27 @@ class MethodSpec:
                 store, artifacts, run_id, art, out_name=out_name, src_ref=src_ref, role=role,
             )
             if not out_name:
+                mt = (art.media_type or "").lower()
+                out_name = (
+                    f"{role}.cif" if ("mmcif" in mt or "cif" in mt)
+                    else f"{role}.pdb" if "pdb" in mt
+                    else f"{role}.csv" if "csv" in mt
+                    else f"{role}.tsv" if ("tab-separated" in mt or "tsv" in mt)
+                    else f"{role}.json" if "json" in mt
+                    else None
+                )
                 if not out_name:
-                    mt = (art.media_type or "").lower()
-                    if "mmcif" in mt or "cif" in mt:
-                        out_name = f"{role}.cif"
-                    elif "pdb" in mt:
-                        out_name = f"{role}.pdb"
-                    elif "csv" in mt:
-                        out_name = f"{role}.csv"
-                    elif "tab-separated" in mt or "tsv" in mt:
-                        out_name = f"{role}.tsv"
-                    elif "json" in mt:
-                        out_name = f"{role}.json"
-                    else:
-                        try:
-                            head = artifacts.blob_path(art.ref, run_id=run_id).read_bytes()[:64].lstrip()
-                            if head.startswith(b"data_"):
-                                out_name = f"{role}.cif"
-                            elif head.startswith((b"ATOM  ", b"HEADER", b"MODEL ", b"REMARK")):
-                                out_name = f"{role}.pdb"
-                            elif head.startswith(b">"):
-                                out_name = f"{role}.fasta"
-                            elif head.startswith((b"{", b"[")):
-                                out_name = f"{role}.json"
-                        except Exception:
-                            pass
+                    try:
+                        head = artifacts.blob_path(art.ref, run_id=run_id).read_bytes()[:64].lstrip()
+                        out_name = (
+                            f"{role}.cif" if head.startswith(b"data_")
+                            else f"{role}.pdb" if head.startswith((b"ATOM  ", b"HEADER", b"MODEL ", b"REMARK"))
+                            else f"{role}.fasta" if head.startswith(b">")
+                            else f"{role}.json" if head.startswith((b"{", b"["))
+                            else None
+                        )
+                    except Exception:
+                        pass
             seq = role_counts.get(role, 0)
             role_counts[role] = seq + 1
             bound_edges.append(NamedInputEdge(role=role, ref=art.ref, output=out_name, seq=seq, origin="explicit", source_ref=src_ref))
@@ -783,14 +788,17 @@ def load_python_script_spec(
             a.extend(["--out", "{out.dir}"])
             argv = tuple(a)
         res = {**_DEFAULT_SCRIPT_RESOURCES, **(spec_doc.get("resources") if isinstance(spec_doc.get("resources"), Mapping) else {})}
+        env_id = str(spec_doc.get("env_id") or "") or None
+        env_py = str((load_site_environments().get(env_id) or {}).get("python") or "") or None if env_id else None
         py_paths = [str(p.parent), *bio_library_paths()]
-        decl_env = {"PYTHONPATH": os.pathsep.join(py_paths), "GX_WORK_DIR": str(p.parent)}
+        decl_env = {"PYTHONPATH": os.pathsep.join(py_paths), "GX_WORK_DIR": str(p.parent), "GX_HARNESS_ROOT": str(harness_root())}
         return MethodSpec(
             method_id=cap_ref,
             capability_version=cap_ref,
             description=str(spec_doc.get("description") or f"Single-file script {p.name}"),
             argv_template=_with_gx_out_dir(argv),
             entry_script=p,
+            env_python=env_py,
             launch_env=decl_env,
             input_roles=tuple(roles),
             optional_roles=frozenset(opt_roles),
@@ -803,6 +811,10 @@ def load_python_script_spec(
             package_id=cap_id,
             package_version=cap_ver,
             package_sha=sha,
+            method_card=dict(spec_doc.get("method_card") or {}) if isinstance(spec_doc.get("method_card"), Mapping) else {},
+            input_slots=dict(spec_doc.get("input_slots") or {}) if isinstance(spec_doc.get("input_slots"), Mapping) else {},
+            env_id=env_id,
+            reusable=bool(spec_doc.get("reusable", False)),
         )
 
     # Plain Python script (no GX_METHOD_SPEC needed — Codex-native freedom!)
@@ -962,6 +974,16 @@ class UnifiedCatalog:
                         self._methods[cap_ver] = load_installed_method_spec(cat, key, cap_ver)
                     except Exception:
                         continue
+        # Also discover optional zero-ceremony library methods in gx_libs/methods/ (STAGE0_DIFF=0!)
+        mdir = harness_root() / "gx_libs" / "methods"
+        if mdir.is_dir():
+            for pyf in sorted(mdir.glob("*.py")):
+                try:
+                    sp = load_python_script_spec(pyf)
+                    if sp.method_id not in self._methods:
+                        self._methods[sp.method_id] = sp
+                except Exception:
+                    continue
 
     def add_tool(self, name: str, fn: Callable[..., Any], *, description: str = "", kind: str = "tool") -> dict[str, Any]:
         meta = {"id": name, "kind": kind, "description": description or (fn.__doc__ or "").strip().splitlines()[0] if (description or fn.__doc__) else ""}
@@ -1024,80 +1046,103 @@ class UnifiedCatalog:
             return spec.to_detail()
         return None
 
+    def _dedup_methods(self) -> list[tuple[MethodSpec, list[str]]]:
+        groups: dict[str, list[MethodSpec]] = {}
+        for spec in self._methods.values():
+            groups.setdefault(spec.method_id.split("@", 1)[0], []).append(spec)
+        return [
+            (specs[-1], [s.capability_version for s in specs])
+            for base in sorted(groups)
+            for specs in (sorted(groups[base], key=lambda m: _version_sort_key(m.capability_version)),)
+        ]
+
+    def compatible_methods_for(
+        self, *, object_type: str | None = None, media_type: str | None = None, filename: str | None = None, limit: int = 6
+    ) -> list[dict[str, Any]]:
+        """Suggest compatible downstream methods by object_type, media_type, or file extension."""
+        if not self._load_installed:
+            return []
+        self._ensure_installed()
+        ot, mt, ext = (object_type or "").strip().lower(), (media_type or "").strip().lower(), (Path(filename).suffix.lower().lstrip(".") if filename else "")
+        fmt_map = {"cif": {"mmcif", "cif", "bio.structure/1"}, "mmcif": {"mmcif", "cif", "bio.structure/1"}, "pdb": {"pdb", "bio.structure/1"}, "fa": {"fasta", "bio.sequence_fasta/1"}, "fasta": {"fasta", "bio.sequence_fasta/1"}, "faa": {"fasta", "bio.sequence_fasta/1"}, "sdf": {"sdf", "ligand"}, "mol2": {"mol2", "ligand"}, "smi": {"smi", "ligand"}, "csv": {"csv", "table"}, "tsv": {"tsv", "table"}, "xlsx": {"xlsx", "table"}, "a3m": {"a3m", "msa"}}
+        toks = set(fmt_map.get(ext, ()))
+        if "mmcif" in mt:
+            toks |= {"mmcif", "cif", "bio.structure/1"}
+        elif "pdb" in mt:
+            toks |= {"pdb", "bio.structure/1"}
+        if ot and ot not in ("gx.fetched/1", "gx.work_output/1", "gx.local_input/1", "gx.continuation_data/1"):
+            toks.add(ot)
+        if not toks:
+            return []
+        scored: list[tuple[int, str, dict[str, Any]]] = []
+        for spec, _ in self._dedup_methods():
+            stypes = {str(s.get("object_type") or "").lower() for s in (spec.input_slots or {}).values() if isinstance(s, Mapping) and s.get("object_type")}
+            ad_blob = json.dumps((spec.method_card or {}).get("applicable_domain") or {}, ensure_ascii=False).lower()
+            sc = (50 if ot and ot in stypes else 0) + sum(30 if t in stypes else (10 if len(t) >= 3 and t in ad_blob else 0) for t in toks)
+            if sc > 0:
+                scored.append((-sc, spec.method_id, {"id": spec.method_id, "family": (spec.method_card or {}).get("family"), "inputs": list(spec.input_roles), "description": spec.description[:120]}))
+        if toks & {"table", "csv"}:
+            scored.append((-40, "post_filter", {"id": "post_filter", "family": "filter", "inputs": ["table"], "description": _BUILTIN_POST_FILTER_CARD["description"][:120]}))
+        scored.sort(key=lambda x: (x[0], x[1]))
+        return [x[2] for x in scored[:limit]]
+
     def search(self, *, query: str | None = None, kind: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
         self._ensure_installed()
-        front_items: list[dict[str, Any]] = []
-        script_items: list[dict[str, Any]] = []
-        method_items: list[dict[str, Any]] = []
-        skill_items: list[dict[str, Any]] = []
-
-        if kind in (None, "method", "tool", "filter"):
-            front_items.append({
-                "id": _BUILTIN_POST_FILTER_CARD["id"],
-                "kind": _BUILTIN_POST_FILTER_CARD["kind"],
-                "source_mode": "builtin",
-                "description": _BUILTIN_POST_FILTER_CARD["description"],
-                "inputs": list(_BUILTIN_POST_FILTER_CARD["inputs"]),
-            })
-        if kind in (None, "tool", "mcp", "method"):
-            for _name, (_fn, meta) in sorted(self._callables.items()):
-                front_items.append(dict(meta))
-        if kind in (None, "library", "object", "bridge"):
-            for lib in _direct_bio_libraries():
-                if kind is None or lib["kind"] == kind or kind == "library":
-                    front_items.append(dict(lib))
-        if kind in (None, "method", "script") and self._work_dir and self._work_dir.is_dir():
-            for pyf in sorted(self._work_dir.glob("*.py")):
-                script_items.append({"id": pyf.name, "kind": "script", "path": str(pyf), "description": f"Local script {pyf.name}"})
-        if kind in (None, "method"):
-            for mid in sorted(self._methods):
-                method_items.append({"kind": "method", **self._methods[mid].to_summary()})
+        kn = {"skills": "skill", "methods": "method", "scripts": "script", "tools": "tool", "libraries": "library"}.get((kind or "").strip().lower(), (kind or "").strip().lower() or None)
         q = (query or "").strip().lower()
-        if kind == "skill" or (kind is None and q):
-            skill_items.extend(discover_optional_skills())
+        front_items: list[dict[str, Any]] = []
+        if kn in (None, "method", "tool", "filter"):
+            front_items.append({"id": _BUILTIN_POST_FILTER_CARD["id"], "kind": _BUILTIN_POST_FILTER_CARD["kind"], "source_mode": "builtin", "description": _BUILTIN_POST_FILTER_CARD["description"], "inputs": list(_BUILTIN_POST_FILTER_CARD["inputs"])})
+        if kn in (None, "tool", "mcp", "method"):
+            front_items.extend(dict(meta) for _, (_, meta) in sorted(self._callables.items()))
+        if kn in (None, "library", "object", "bridge"):
+            front_items.extend(dict(lib) for lib in _direct_bio_libraries() if kn in (None, "library", lib["kind"]))
+        script_items = [{"id": p.name, "kind": "script", "path": str(p), "description": f"Local script {p.name}"} for p in sorted(self._work_dir.glob("*.py"))] if (kn in (None, "method", "script") and self._work_dir and self._work_dir.is_dir()) else []
+        method_items: list[dict[str, Any]] = []
+        if kn in (None, "method"):
+            if "@" in q:
+                method_items = [{"kind": "method", **self._methods[m].to_summary(), "_meta": self._methods[m]} for m in sorted(self._methods)]
+            else:
+                method_items = [{"kind": "method", **sp.to_summary(), **({"versions": vs} if len(vs) > 1 else {}), "_meta": sp} for sp, vs in self._dedup_methods()]
+        skill_items = discover_optional_skills(include_keywords=bool(q)) if (kn == "skill" or (kn is None and q)) else []
+        clean = lambda it: {k: v for k, v in it.items() if not k.startswith("_")}
 
         if q:
             all_items = [*front_items, *method_items, *script_items, *skill_items]
             if "@" in q:
-                exact = [it for it in all_items if str(it.get("id") or "").lower() == q]
+                exact = [clean(it) for it in all_items if str(it.get("id") or "").lower() == q]
                 if exact:
                     return exact[:limit]
-            tokens = [t for t in re.split(r"[\s/_.-]+", q) if t]
+            raw_toks = [t for t in re.split(r"[\s/_.,;:+()-]+", q) if t]
+            exp_toks = [*raw_toks, *(t for ak, av in _search_aliases().items() if ak in q for t in av.split() if t)]
+            tok_groups = [[tok, *((tok[:-5],) if len(tok) > 7 and tok.endswith("ation") else (tok[:-3],) if len(tok) > 5 and tok.endswith("ing") else (tok[:-3] + "y",) if len(tok) > 5 and tok.endswith("ies") else (tok[:-2],) if len(tok) > 4 and tok.endswith(("ed", "es")) else (tok[:-1],) if len(tok) > 3 and tok.endswith("s") else ())] for tok in dict.fromkeys(exp_toks)]
+            want_skill = q in ("skill", "skills") or bool({"skill", "skills"} & set(raw_toks))
             scored: list[tuple[int, str, dict[str, Any]]] = []
             for it in all_items:
                 iid = str(it.get("id") or "").lower()
-                blob = f"{iid} {str(it.get('description') or '').lower()}"
-                score = 0
-                if iid == q:
-                    score += 100
-                elif q in iid:
-                    score += 40
-                for tok in tokens:
-                    if tok in iid:
-                        score += 15
-                    elif tok in blob:
-                        score += 5
-                if score > 0:
-                    scored.append((-score, iid, it))
+                sp = it.get("_meta")
+                parts = [str(it.get("description") or ""), str(it.get("title") or ""), str(it.get("_keywords") or "")]
+                if isinstance(sp, MethodSpec):
+                    mc = sp.method_card or {}
+                    parts.extend([str(mc.get("family") or ""), str(mc.get("mechanism") or ""), str(mc.get("estimator") or ""), " ".join(sp.input_roles), " ".join(str(s.get("object_type") or "") for s in (sp.input_slots or {}).values() if isinstance(s, Mapping)), " ".join(str(v) for v in (sp.output_types or {}).values())])
+                blob = f"{iid} {' '.join(parts)}".lower()
+                sc = (50 if want_skill and it.get("kind") == "skill" else 0) + (100 if iid == q else (40 if q in iid else 0))
+                for cs in tok_groups:
+                    sc += 15 if any(c in iid for c in cs) else (6 if any(c in blob for c in cs) else 0)
+                if sc > 0:
+                    scored.append((-sc, iid, clean(it)))
             scored.sort(key=lambda x: (x[0], x[1]))
             return [x[2] for x in scored][:limit]
 
-        # Empty query: balance installed methods & local scripts so scripts NEVER bury installed capabilities!
-        if kind == "skill":
-            return skill_items[:limit]
-        if kind == "script":
-            return script_items[:limit]
-        out: list[dict[str, Any]] = list(front_items[:limit])
+        if kn in ("skill", "script"):
+            return [clean(x) for x in (skill_items if kn == "skill" else script_items)[:limit]]
+        out = [clean(x) for x in front_items[:limit]]
         rem = max(0, limit - len(out))
         if not rem:
             return out
         if method_items and script_items:
-            m_quota = min(len(method_items), max(rem - len(script_items), (rem + 1) // 2))
-            s_quota = min(len(script_items), rem - m_quota)
-            m_quota = min(len(method_items), rem - s_quota)
-            out.extend(method_items[:m_quota])
-            out.extend(script_items[:s_quota])
-            return out[:limit]
-        out.extend(method_items[:rem])
-        out.extend(script_items[: max(0, limit - len(out))])
-        return out[:limit]
+            m_q = min(len(method_items), max(rem - len(script_items), (rem + 1) // 2))
+            s_q = min(len(script_items), rem - m_q)
+            m_q = min(len(method_items), rem - s_q)
+            return [*out, *(clean(x) for x in method_items[:m_q]), *(clean(x) for x in script_items[:s_q])][:limit]
+        return [*out, *(clean(x) for x in method_items[:rem]), *(clean(x) for x in script_items[: max(0, rem - len(method_items))])][:limit]

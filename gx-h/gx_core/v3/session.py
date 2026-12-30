@@ -33,7 +33,7 @@ from ..v2.budgets import BudgetLedger
 from ..v2.compute import ComputeEngine
 from ..v2.store import Store, canonical_sha256, open_store, strict_json_dumps, strict_json_loads
 from .blind import BlindSandbox
-from .catalog import MethodSpec, UnifiedCatalog, bio_library_paths, parse_seeds, read_optional_skill, validate_or_infer_upstream_output_name
+from .catalog import MethodSpec, UnifiedCatalog, bio_library_paths, discover_optional_skills, parse_seeds, read_optional_skill, validate_or_infer_upstream_output_name
 from .evidence import (
     build_run_provenance,
     collect_provenance_graph,
@@ -47,6 +47,7 @@ from .evidence import (
     resolve_retraction,
     run_post_filter,
     scan_all_events,
+    summarize_board,
     validate_post_refold_seeds,
 )
 from .materials import load_rows_from_material, preview_material
@@ -61,6 +62,18 @@ _EDGE_SCHEMA: dict[str, Any] = {
     "properties": {"role": {"type": "string"}, "ref": {"type": "string"}, "path": {"type": "string"}, "output": {"type": "string"}},
     "required": ["role"],
 }
+
+
+_MEDIA_BY_EXT: dict[str, str] = {
+    ".json": "application/json", ".cif": "chemical/x-mmcif", ".mmcif": "chemical/x-mmcif",
+    ".pdb": "chemical/x-pdb", ".csv": "text/csv", ".tsv": "text/plain", ".txt": "text/plain",
+    ".md": "text/plain", ".py": "text/plain", ".fasta": "text/plain", ".fa": "text/plain",
+    ".a3m": "text/plain", ".yaml": "text/plain", ".yml": "text/plain",
+}
+
+
+def _guess_media_type(path: Path) -> str:
+    return _MEDIA_BY_EXT.get(path.suffix.lower(), "application/octet-stream")
 
 
 def _obj(props: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -83,7 +96,7 @@ RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "type": "function", "name": "gx_find",
-        "description": "检索工具/脚本/方法、预览产物内容、查询作业最新状态或查看假设看板与收件箱",
+        "description": "检索工具/方法/技能(skill)/runs、预览产物、查作业或看板",
         "inputSchema": _obj({"query": {"type": "string"}, "kind": {"type": "string"}, "ref": {"type": "string"}}),
     },
     {
@@ -100,7 +113,7 @@ RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "type": "function", "name": "gx_delegate",
-        "description": "委派子代理或开设模块（仅显式 blind=true 时启用物理盲审隔离；background=true 可后台并行）",
+        "description": "委派子代理或模块（blind=true 物理盲审；background=true 后台并行）",
         "inputSchema": _obj({
             "question": {"type": "string"},
             "kind": {"type": "string", "enum": ["module", "subagent"], "default": "subagent"},
@@ -125,7 +138,7 @@ RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "type": "function", "name": "gx_publish",
-        "description": "发布里程碑或终稿（自动附带证据/反证/撤回摘要，不拦截大脑自写探索分析）",
+        "description": "发布里程碑或终稿（自动附证据/反证/撤回摘要，不拦截探索分析）",
         "inputSchema": _obj({
             "report": {"type": "string"},
             "refs": {"type": "array", "items": {"type": "string"}},
@@ -567,6 +580,11 @@ class ResearchSession:
                 out["outputs"] = {k: v.get("artifact_ref") for k, v in omap.items() if isinstance(v, Mapping)}
                 if materialize and omap and target_run == self.run_id:
                     out["output_paths"] = self._materialize_job_outputs(job_id, omap, run_id=target_run)
+                # T3-2: Early diagnostic scalar metrics preview from small summary/report JSON (zero gates!)
+                if out["status"] == "SUCCEEDED" and omap:
+                    m_prev = self._extract_job_metrics_preview(omap, run_id=target_run)
+                    if m_prev:
+                        out["metrics_preview"] = m_prev
             except Exception:
                 out["completion_corrupt"] = True
         if out["status"] in ("FAILED", "CANCELLED", "OUTCOME_UNKNOWN") and ex.get("job_dir"):
@@ -594,15 +612,40 @@ class ResearchSession:
                 parts.append(f"outputs={s['outputs']}")
             if s.get("output_paths"):
                 parts.append(f"paths={s['output_paths']}")
+            if s.get("metrics_preview"):
+                parts.append(f"metrics={s['metrics_preview']}")
             return "[Job finished]: " + " ".join(parts)
         except Exception:
             return f"[Job finished]: job_id={jid} status={st} verdict={verdict}"
+
+    def _extract_job_metrics_preview(self, outputs_map: Mapping[str, Any], *, run_id: str) -> dict[str, Any]:
+        """Extract up to 6 compact top-level numeric/bool diagnostic metrics from a small JSON output."""
+        json_names = [k for k in outputs_map if str(k).lower().endswith(".json")]
+        cand = next((p for p in ("summary.json", "metrics.json", "docking_summary.json", "report.json") if p in outputs_map), json_names[0] if len(json_names) == 1 else None)
+        ent = outputs_map.get(cand) if cand else None
+        oref = ent.get("artifact_ref") if isinstance(ent, Mapping) and int(ent.get("bytes") or 0) <= 262144 else None
+        if not oref:
+            return {}
+        try:
+            doc = self.artifacts.read_json(str(oref), run_id=run_id)
+        except Exception:
+            return {}
+        if not isinstance(doc, Mapping):
+            return {}
+        items = [
+            (str(k), round(v, 4) if isinstance(v, float) else v)
+            for k, v in doc.items()
+            if isinstance(v, (int, float, bool)) and str(k).lower() not in {"schema", "version", "seed", "batch_size", "folds"} and not str(k).lower().endswith(("_sha256", "_id", "_ref"))
+        ]
+        return dict(items[:6])
 
     def _resolve_exec_input_edge(
         self,
         spec_item: str,
         *,
         base_dir: Path | None = None,
+        auto_seal_local: bool = False,
+        seat_id: str = "lead",
     ) -> tuple[dict[str, Any] | None, str | None]:
         """Resolve an artifact ref, materialized job output, or recorded file path into a verified provenance edge (never bare SHA!)."""
         s = str(spec_item or "").strip()
@@ -623,14 +666,17 @@ class ResearchSession:
                     cand = alt
         if not cand.is_file():
             return None, f"unresolved input {s!r}: file not found"
-        cur_sha = hashlib.sha256(cand.read_bytes()).hexdigest()
+        raw_bytes = cand.read_bytes()
+        cur_sha = hashlib.sha256(raw_bytes).hexdigest()
         cand_str = str(cand)
         allowed_runs = [self.run_id, *self._ancestor_run_ids()]
+        path_was_tracked = False
 
         # 1. Check materialized job outputs under <run_wdir>/results/<job_id>/<rel_output>
         for rid in allowed_runs:
             rdir = (self._run_work_dir(rid) / "results").resolve()
             if cand.is_relative_to(rdir):
+                path_was_tracked = True
                 rel_res = cand.relative_to(rdir).parts
                 if len(rel_res) >= 2:
                     jid = rel_res[0]
@@ -699,32 +745,49 @@ class ResearchSession:
                         rec_abs.add(str(Path(str(p["path"])).resolve()))
                     if p.get("rel_path"):
                         rec_abs.add(str((rwdir / str(p["rel_path"])).resolve()))
-                    if cand_str in rec_abs and p.get("sha256") == cur_sha:
-                        orun = str(p.get("origin_run") or rid)
-                        rf = str(p["ref"])
-                        root_k = (orun, rf)
-                        try:
-                            arow_m = self.store.conn.execute("SELECT origin_ref FROM artifacts WHERE run_id=? AND ref=?", (orun, rf)).fetchone()
-                            if arow_m and str(arow_m["origin_ref"] or "").startswith("continued:"):
-                                pts = str(arow_m["origin_ref"]).split(":", 2)
-                                if len(pts) == 3:
-                                    root_k = (pts[1], pts[2])
-                        except Exception:
-                            pass
-                        matched_src_owners.setdefault(root_k, {"origin_run": orun, "source_id": p.get("source_id"), "ref": rf})
+                    if cand_str in rec_abs:
+                        path_was_tracked = True
+                        if p.get("sha256") == cur_sha:
+                            orun = str(p.get("origin_run") or rid)
+                            rf = str(p["ref"])
+                            root_k = (orun, rf)
+                            try:
+                                arow_m = self.store.conn.execute("SELECT origin_ref FROM artifacts WHERE run_id=? AND ref=?", (orun, rf)).fetchone()
+                                if arow_m and str(arow_m["origin_ref"] or "").startswith("continued:"):
+                                    pts = str(arow_m["origin_ref"]).split(":", 2)
+                                    if len(pts) == 3:
+                                        root_k = (pts[1], pts[2])
+                            except Exception:
+                                pass
+                            matched_src_owners.setdefault(root_k, {"origin_run": orun, "source_id": p.get("source_id"), "ref": rf})
                 elif k == "exec.completed" and matched_exec_edge is None:
                     for so in p.get("sealed_outputs") or ():
-                        if isinstance(so, Mapping) and so.get("ref") and so.get("sha256") == cur_sha:
+                        if isinstance(so, Mapping) and so.get("ref"):
                             spath = str(so.get("path") or "")
                             if spath and str((rwdir / spath).resolve()) == cand_str:
-                                matched_exec_edge = {"origin_run": rid, "ref": str(so["ref"])}
-                                break
+                                path_was_tracked = True
+                                if so.get("sha256") == cur_sha:
+                                    matched_exec_edge = {"origin_run": rid, "ref": str(so["ref"])}
+                                    break
         if len(matched_src_owners) == 1:
             return next(iter(matched_src_owners.values())), None
         if len(matched_src_owners) > 1:
             return None, f"ambiguous materialized path {s!r} matches {len(matched_src_owners)} distinct acquisitions; pass explicit artifact ref"
         if matched_exec_edge is not None:
             return matched_exec_edge, None
+        if path_was_tracked:
+            return None, f"tampered tracked path {s!r}: content sha256 differs from sealed record"
+        # Unified with gx_run: auto-seal genuinely untracked local workspace files as gx.local_input/1!
+        if auto_seal_local:
+            origin_tag = f"path:{seat_id}:{cand.name}"
+            prev_loc = self.store.conn.execute(
+                "SELECT ref FROM artifacts WHERE run_id=? AND object_type='gx.local_input/1' AND origin_ref=? AND sha256=? LIMIT 1",
+                (self.run_id, origin_tag, cur_sha),
+            ).fetchone()
+            if prev_loc is not None:
+                return {"origin_run": self.run_id, "ref": str(prev_loc["ref"])}, None
+            loc_art = self.artifacts.seal(self.run_id, raw_bytes, media_type=_guess_media_type(cand), object_type="gx.local_input/1", origin_ref=origin_tag)
+            return {"origin_run": self.run_id, "ref": loc_art.ref}, None
         return None, f"untracked local path {s!r} (acquire via gx_fetch or pass sealed ref for lineage)"
 
     # ------------------------------------------------------------ 1. gx_exec
@@ -792,7 +855,7 @@ class ResearchSession:
                     edges: list[dict[str, Any]] = []
                     unresolved_items: list[str] = []
                     for item in items:
-                        ed, warn = self._resolve_exec_input_edge(item, base_dir=run_cwd)
+                        ed, warn = self._resolve_exec_input_edge(item, base_dir=run_cwd, auto_seal_local=True, seat_id=seat_id)
                         if ed is not None:
                             edges.append(ed)
                         else:
@@ -847,8 +910,7 @@ class ResearchSession:
                         dsha = hashlib.sha256(data).hexdigest()
                         sig = (st.st_mtime_ns, st.st_size, dsha if st.st_size <= 8 * 1024 * 1024 else f"sz:{st.st_size}")
                         if before.get(rel) != sig:
-                            mt = "application/json" if p.suffix.lower() == ".json" else ("text/plain" if p.suffix.lower() in (".txt", ".csv", ".tsv", ".md", ".py", ".fasta", ".a3m") else "application/octet-stream")
-                            art = self.artifacts.seal(self.run_id, data, media_type=mt, object_type="gx.work_output/1", origin_ref=f"exec:{seat_id}")
+                            art = self.artifacts.seal(self.run_id, data, media_type=_guess_media_type(p), object_type="gx.work_output/1", origin_ref=f"exec:{seat_id}")
                             entry: dict[str, Any] = {"path": f"out/{rel}", "ref": art.ref, "sha256": art.sha256, "bytes": art.bytes}
                             matched_edges: list[dict[str, Any]] = []
                             for pat, edges, unresolved_items in input_rules:
@@ -894,6 +956,11 @@ class ResearchSession:
             "stderr": (stderr or "")[-4000:],
             "sealed_outputs": sealed,
         }
+        if len(stdout or "") > 8000:
+            out_res["stdout_truncated"] = True
+            out_res["stdout_total_chars"] = len(stdout)
+        if len(stderr or "") > 4000:
+            out_res["stderr_truncated"] = True
         if lineage_warnings:
             out_res["lineage_warnings"] = lineage_warnings
         return out_res
@@ -980,27 +1047,30 @@ class ResearchSession:
             raise ScopeDenied(f"run_id {ref!r} is not current or linked ancestor of {self.run_id!r}")
         target_run = ref if (ref and kind in ("hypothesis", "board", "jobs", "provenance", "events")) else self.run_id
 
-        if kind in ("hypothesis", "board"):
+        kind_norm = "skill" if (kind or "").strip().lower() == "skills" else kind
+        if kind_norm in ("hypothesis", "board"):
             q_str = (query or "").strip()
             if q_str.lower().startswith("since="):
                 since_eid = int(q_str.split("=", 1)[1].strip())
                 return {"kind": "board_delta", "run_id": target_run, "delta": fold_board_delta(self.store, self.artifacts, target_run, since_event_id=since_eid)}
-            return {"kind": "board", "run_id": target_run, "board": fold_with_provenance(self.store, self.artifacts, target_run)}
-        if kind == "provenance":
+            full_board = fold_with_provenance(self.store, self.artifacts, target_run)
+            board_view = full_board if q_str.lower() == "full" else summarize_board(full_board)
+            return {"kind": "board", "run_id": target_run, "board": board_view}
+        if kind_norm == "provenance":
             return {"kind": "provenance", "provenance": build_run_provenance(self.store, self.artifacts, target_run)}
-        if kind == "runs":
+        if kind_norm == "runs":
             return {"kind": "runs", "current_run_id": self.run_id, "runs": self.list_runs()}
-        if kind == "jobs":
+        if kind_norm == "jobs":
             lim = 500 if (query or "").strip().lower() == "all" else 100
             rows = self.store.conn.execute("SELECT job_id FROM jobs WHERE run_id=? ORDER BY rowid DESC LIMIT ?", (target_run, lim)).fetchall()
             return {"kind": "jobs", "run_id": target_run, "jobs": [self.format_job_summary(str(r["job_id"]), run_id=target_run, materialize=False) for r in rows]}
-        if kind == "inbox":
+        if kind_norm == "inbox":
             msgs = [
                 ev["payload"] for ev in scan_all_events(self.store, self.run_id)
                 if ev["kind"] == "message.sent" and ev["payload"].get("to") in (seat_id, "all")
             ]
             return {"kind": "inbox", "seat_id": seat_id, "messages": msgs[-50:]}
-        if kind == "events":
+        if kind_norm == "events":
             evs = scan_all_events(self.store, target_run)
             return {"kind": "events", "run_id": target_run, "events": evs[-50:]}
 
@@ -1016,12 +1086,12 @@ class ResearchSession:
                     out["completion"] = self.artifacts.read_json(str(job["completion_ref"]), run_id=jrun)
                 return out
             # 2. Explicit method card or optional skill lookup
-            if kind == "skill":
+            if kind_norm == "skill":
                 sk = read_optional_skill(ref)
                 if sk is not None:
                     return sk
                 raise SchemaInvalid(f"unknown skill: {ref!r}")
-            if kind == "method":
+            if kind_norm == "method":
                 card = self.catalog.describe_method(ref, work_dir=self.work_dir)
                 if card is not None:
                     return {**card, "kind": "method_card"}
@@ -1031,7 +1101,7 @@ class ResearchSession:
                 art = self.artifacts.describe(ref, run_id=art_run)
                 bpath = self.artifacts.blob_path(ref, run_id=art_run)
                 pm = preview_material(bpath, media_type=art.media_type, query=query)
-                res_art = {
+                res_art: dict[str, Any] = {
                     "kind": "artifact", "ref": art.ref, "sha256": art.sha256, "bytes": art.bytes,
                     "media_type": art.media_type, "object_type": art.object_type,
                     "blob_path": str(bpath),
@@ -1039,12 +1109,21 @@ class ResearchSession:
                 }
                 if art_run != self.run_id:
                     res_art["origin_run"] = art_run
+                src_j = art.origin_ref if (art.origin_ref and self.store.conn.execute("SELECT 1 FROM jobs WHERE job_id=? AND run_id=?", (art.origin_ref, art_run)).fetchone()) else None
+                inferred_fn = validate_or_infer_upstream_output_name(self.store, self.artifacts, art_run, art, src_ref=src_j) or art.origin_ref
+                compat = self.catalog.compatible_methods_for(object_type=art.object_type, media_type=art.media_type, filename=inferred_fn)
+                if compat:
+                    res_art["compatible_methods"] = compat
                 return res_art
             # 4. Local workspace file preview (images, PDFs, XLSX, CSV/TSV, text)
             cand = Path(ref) if Path(ref).is_absolute() else (self.work_dir / ref)
             if cand.is_file():
                 pm = preview_material(cand, query=query)
-                return {"kind": "file", "path": str(cand.resolve()), "bytes": cand.stat().st_size, **pm}
+                res_f: dict[str, Any] = {"kind": "file", "path": str(cand.resolve()), "bytes": cand.stat().st_size, **pm}
+                compat = self.catalog.compatible_methods_for(filename=cand.name)
+                if compat:
+                    res_f["compatible_methods"] = compat
+                return res_f
             # 5. On-demand Method Card or Optional Skill lookup
             card = self.catalog.describe_method(ref, work_dir=self.work_dir)
             if card is not None:
@@ -1055,7 +1134,12 @@ class ResearchSession:
             # Fall through to standard artifact-not-found error
             self.artifacts.describe(ref, run_id=self.run_id)
 
-        return {"kind": "catalog", "items": self.catalog.search(query=query, kind=kind)}
+        cat_res: dict[str, Any] = {"kind": "catalog", "items": self.catalog.search(query=query, kind=kind_norm)}
+        if not query and not kind_norm:
+            skills_avail = [s["id"] for s in discover_optional_skills()]
+            if skills_avail:
+                cat_res["skills_available"] = skills_avail
+        return cat_res
 
     def _resolve_input_edges(
         self,
@@ -1165,7 +1249,7 @@ class ResearchSession:
                         )
                         if not has_prod:
                             e.setdefault("output", cand.name)
-                elif cand.resolve().is_relative_to(self.artifacts.blobs_dir.resolve()) or (track_warn and track_warn.startswith("ambiguous ")):
+                elif cand.resolve().is_relative_to(self.artifacts.blobs_dir.resolve()) or (track_warn and track_warn.startswith(("ambiguous ", "tampered "))):
                     raise SchemaInvalid(track_warn or f"invalid or ambiguous input path {local_path!r}; pass explicit artifact ref")
                 else:
                     reused_prior_ref: str | None = None
@@ -1181,9 +1265,7 @@ class ResearchSession:
                         e["ref"] = reused_prior_ref
                         e.setdefault("output", cand.name)
                     else:
-                        sfx = cand.suffix.lower()
-                        mt = "application/json" if sfx == ".json" else ("chemical/x-mmcif" if sfx in (".cif", ".mmcif") else ("chemical/x-pdb" if sfx == ".pdb" else "text/plain" if sfx in (".txt", ".csv", ".tsv", ".fasta", ".fa", ".a3m", ".yaml", ".yml") else "application/octet-stream"))
-                        art = self.artifacts.seal(self.run_id, data, media_type=mt, object_type="gx.local_input/1", origin_ref=f"path:{seat_id}:{cand.name}")
+                        art = self.artifacts.seal(self.run_id, data, media_type=_guess_media_type(cand), object_type="gx.local_input/1", origin_ref=f"path:{seat_id}:{cand.name}")
                         e["ref"] = art.ref
                         e.setdefault("output", cand.name)
                 e.pop("path", None)
@@ -1605,73 +1687,44 @@ class ResearchSession:
         elif "seed" in p_dict and p_dict["seed"] is not None:
             effective_seeds = parse_seeds(p_dict["seed"])
 
-        # Fit implicit 300s local-script default to smaller budgets; persist & replay exact implicit/explicit intent
-        # completely independently of current remaining capacity (closes Seat 1 R2-P1-01 & Seat 2 override intent)!
         caller_explicit_wall = "wall_seconds" in ops_dict
         script_implicit_wall_fit: bool | None = None
         script_fitted_wall: int | None = None
         if spec.source_mode == "script" and spec.resources.get("wall_seconds") == 300:
-            jprev = (
-                self.store.conn.execute(
-                    "SELECT resources_json, exec_json FROM jobs WHERE run_id=? AND op_id=? ORDER BY attempt_id ASC LIMIT 1",
-                    (self.run_id, op_id),
-                ).fetchone()
-                if op_id
-                else None
-            )
+            jprev = self.store.conn.execute("SELECT resources_json, exec_json FROM jobs WHERE run_id=? AND op_id=? ORDER BY attempt_id ASC LIMIT 1", (self.run_id, op_id)).fetchone() if op_id else None
             if jprev is not None:
-                prev_exec: dict[str, Any] = {}
-                prev_wall: int | None = None
-                try:
-                    if jprev["exec_json"]:
-                        prev_exec = strict_json_loads(jprev["exec_json"], require_object=True)
-                except Exception:
-                    prev_exec = {}
-                try:
-                    if jprev["resources_json"]:
-                        prev_res = strict_json_loads(jprev["resources_json"], require_object=True)
-                        if isinstance(prev_res.get("wall_seconds"), (int, float)):
-                            prev_wall = int(prev_res["wall_seconds"])
-                except Exception:
-                    prev_wall = None
+                prev_exec = strict_json_loads(jprev["exec_json"], require_object=True) if jprev["exec_json"] else {}
+                prev_res = strict_json_loads(jprev["resources_json"], require_object=True) if jprev["resources_json"] else {}
                 prev_implicit = prev_exec.get("implicit_wall_fit")
                 if prev_implicit is True and caller_explicit_wall:
                     raise IdempotencyConflict(f"op_id {op_id!r} originally used implicit wall_seconds, cannot replay with explicit override")
                 if prev_implicit is False and not caller_explicit_wall:
                     raise IdempotencyConflict(f"op_id {op_id!r} originally used explicit wall_seconds, cannot replay implicitly")
                 if not caller_explicit_wall:
-                    if prev_implicit is True:
-                        if prev_exec.get("implicit_wall_fitted") is not None:
-                            ops_dict["wall_seconds"] = int(prev_exec["implicit_wall_fitted"])
-                        # else: stayed at default 300 -> keep wall_seconds omitted regardless of remaining budget!
-                    elif prev_wall is not None and prev_wall != 300:
-                        # Legacy pre-v3.2 fallback when implicit_wall_fit was not recorded in exec_json
-                        ops_dict["wall_seconds"] = prev_wall
+                    if prev_implicit is True and prev_exec.get("implicit_wall_fitted") is not None:
+                        ops_dict["wall_seconds"] = int(prev_exec["implicit_wall_fitted"])
+                    elif prev_implicit is None and isinstance(prev_res.get("wall_seconds"), (int, float)) and int(prev_res["wall_seconds"]) != 300:
+                        ops_dict["wall_seconds"] = int(prev_res["wall_seconds"])
             else:
                 script_implicit_wall_fit = not caller_explicit_wall
                 if not caller_explicit_wall:
-                    fit_w = 300
                     try:
                         bst = self.budgets.state(self.budget_ref)
-                        lim = bst.get("limits") or {}
-                        sp = bst.get("spent") or {}
-                        resv = bst.get("reserved") or {}
+                        lim, sp, resv = bst.get("limits") or {}, bst.get("spent") or {}, bst.get("reserved") or {}
                         cpu_t = max(1, int(ops_dict.get("cpu_threads") or spec.resources.get("cpu_threads") or 1))
-                        caps: list[int] = [300]
+                        caps = [300]
                         if "cpu_seconds" in lim:
-                            rem_cpu = float(lim["cpu_seconds"]) - float(sp.get("cpu_seconds", 0)) - float(resv.get("cpu_seconds", 0))
-                            if 1.0 <= rem_cpu < 300 * cpu_t:
-                                caps.append(max(1, int(rem_cpu // cpu_t)))
+                            rem = float(lim["cpu_seconds"]) - float(sp.get("cpu_seconds", 0)) - float(resv.get("cpu_seconds", 0))
+                            if 1.0 <= rem < 300 * cpu_t:
+                                caps.append(max(1, int(rem // cpu_t)))
                         if "wall_seconds" in lim:
-                            rem_w = float(lim["wall_seconds"]) - float(sp.get("wall_seconds", 0)) - float(resv.get("wall_seconds", 0))
-                            if 1.0 <= rem_w < 300:
-                                caps.append(max(1, int(rem_w)))
-                        fit_w = min(caps)
+                            rem = float(lim["wall_seconds"]) - float(sp.get("wall_seconds", 0)) - float(resv.get("wall_seconds", 0))
+                            if 1.0 <= rem < 300:
+                                caps.append(max(1, int(rem)))
+                        if min(caps) < 300:
+                            ops_dict["wall_seconds"] = script_fitted_wall = min(caps)
                     except Exception:
-                        fit_w = 300
-                    if fit_w < 300:
-                        ops_dict["wall_seconds"] = fit_w
-                        script_fitted_wall = fit_w
+                        pass
 
         call_op = op_id or f"run:{spec.method_id}:{uuid.uuid4().hex[:12]}"
         call = spec.to_bound_call(
@@ -1742,6 +1795,10 @@ class ResearchSession:
                 out["outputs"] = {k: v.get("artifact_ref") for k, v in omap_done.items() if isinstance(v, Mapping)}
                 if omap_done:
                     out["output_paths"] = self._materialize_job_outputs(job["job_id"], omap_done, run_id=self.run_id)
+                    if out["status"] == "SUCCEEDED":
+                        m_prev = self._extract_job_metrics_preview(omap_done, run_id=self.run_id)
+                        if m_prev:
+                            out["metrics_preview"] = m_prev
                 # Auto-record source.derived for every job output (skip on idempotent retry so provenance isn't duplicated!)
                 if not existed_before_submit and in_list and out["outputs"]:
                     parent_edges = [{"origin_run": self.run_id, "role": e.get("role"), "ref": str(e["ref"])} for e in in_list if e.get("ref")]
@@ -1749,6 +1806,8 @@ class ResearchSession:
                         for oref in out["outputs"].values():
                             if oref:
                                 self.store.append(self.run_id, "source.derived", seat_id, {"origin_run": self.run_id, "ref": str(oref), "parent_edges": parent_edges}, subject_id=str(oref))
+                if spec.source_mode == "script" and out["status"] == "SUCCEEDED" and not out.get("outputs"):
+                    out["hint"] = "Script produced 0 sealed outputs; write files into $GX_OUT_DIR (or --out) to seal and pass them downstream."
         return out
 
     # -------------------------------------------------------- 5. gx_delegate
@@ -1907,11 +1966,23 @@ class ResearchSession:
             orun_found = self._find_artifact_run(oref_raw)
             if orun_found and orun_found != self.run_id:
                 linked_obs_output_ref = self._link_ancestor_artifact(orun_found, oref_raw)
+        recorded_obs_id: str | None = None
         with self.store.tx():
             eid = self.store.append(
                 self.run_id, "message.sent", seat_id,
                 {"issue": issue, "from": seat_id, "to": to, "text": text, "refs": ref_list, "submissions": submissions},
             )
+            # Link blind seat submitted artifacts back to its provisioned bundle inputs (closes E149 -> E202 retraction gap!)
+            if seat["blind"] and submissions:
+                b_parents = [{"origin_run": self.run_id, "role": "blind_bundle", "ref": str(r)} for r in (seat.get("allowed_refs") or ()) if r]
+                if b_parents:
+                    for sub in submissions:
+                        if sub.get("ref"):
+                            self.store.append(
+                                self.run_id, "source.derived", seat_id,
+                                {"origin_run": self.run_id, "ref": str(sub["ref"]), "parent_edges": b_parents},
+                                subject_id=str(sub["ref"]),
+                            )
             if hypothesis_id or relation in ("propose", "predict") or prediction is not None:
                 self.store.append(
                     self.run_id, "hypothesis.noted", seat_id,
@@ -1961,10 +2032,14 @@ class ResearchSession:
                         seen_r.add((r_run, str(r)))
                 if edges:
                     obs_payload["source_edges"] = edges
-                self.store.append(self.run_id, "observation.recorded", seat_id, obs_payload)
+                obs_eid = self.store.append(self.run_id, "observation.recorded", seat_id, obs_payload)
+                recorded_obs_id = str(obs_payload.get("observation_id") or f"obs:{self.run_id}:{obs_eid}")
             if to not in ("board", seat_id):
                 self.store.enqueue_outbox(f"msg:{self.run_id}:{to}:{eid}", eid)
-        return {"event_id": eid, "to": to, "refs": ref_list, "submissions": submissions}
+        res_send: dict[str, Any] = {"event_id": eid, "to": to, "refs": ref_list, "submissions": submissions}
+        if recorded_obs_id is not None:
+            res_send["observation_id"] = recorded_obs_id
+        return res_send
 
     # --------------------------------------------------------- 7. gx_publish
     def gx_publish(

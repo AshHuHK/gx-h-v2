@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -26,7 +25,7 @@ from ..v2.budgets import BudgetLedger
 from ..v2.compute import ComputeEngine
 from ..v2.gpu_allocator import GpuAllocator
 from ..v2.store import open_store, strict_json_dumps, strict_json_loads
-from .evidence import compact_publish_receipt, fold, fold_with_provenance, scan_all_events
+from .evidence import compact_publish_receipt, fold_with_provenance, scan_all_events
 from .session import CLASH_HTTP_PROXY, ResearchSession
 
 SYSTEM_PROMPT_LEAD = (

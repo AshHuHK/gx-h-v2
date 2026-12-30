@@ -35,7 +35,7 @@
       "object_type": "bio.folding_request/1",
       "module": "folding_builder",
       "description": "Prepare and render a frozen bio.target/1 view + shared MSA/templates into AF3, Boltz-2, Protenix, or ColabFold folding requests and audit feature consumption",
-      "usage": "import folding_builder; inp = folding_builder.prepare_prediction_input(target_view, features_view, seeds=[42]); req = folding_builder.render_for_backend('af3', inp)"
+      "usage": "import folding_builder; inp = folding_builder.prepare_prediction_input(target_view, features_view=features_view, seeds=[42]); req = folding_builder.render_for_backend(inp, 'af3')"
     },
     {
       "id": "bio.entity.parse_structure",
@@ -44,6 +44,41 @@
       "module": "gx_bio_entity",
       "description": "Gemmi-backed mmCIF/PDB structure inspection, polymer/ligand identity, cyclic closure check, L/D chirality check, and cross-plugin handoff validation",
       "usage": "import gx_bio_entity as gbe; b = gbe.parse_structure(path); gbe.check_closure(b, poly); gbe.check_chirality(b, poly, declared_comp_ids=...)"
+    },
+    {
+      "id": "bio.construct_crosswalk.build_construct_crosswalk",
+      "kind": "bridge",
+      "object_type": "bio.construct_crosswalk/1",
+      "module": "construct_crosswalk",
+      "description": "Inspect multi-chain PDB/mmCIF ambiguity, auto-align assay vs structure numbering offsets, audit WT amino acids, and translate mutations to auth_seq_id or seq_1based",
+      "usage": "import construct_crosswalk as cw; info = cw.inspect_structure_chains(pdb); xw = cw.build_construct_crosswalk(seq, pdb, chain_id='A', assay_mutations=['Y166F']); cw.translate_mutations(xw, ['Y166F'], target='auth_seq_id')"
     }
-  ]
+  ],
+  "search_aliases": {
+    "编号": "crosswalk numbering offset",
+    "多链": "chain multi_chain crosswalk",
+    "酶": "enzyme",
+    "活性": "activity kcat",
+    "酶活性": "enzyme activity kcat",
+    "热稳定性": "thermostability stability tm ddg",
+    "稳定性": "stability tm ddg",
+    "对接": "dock ligand",
+    "分子对接": "dock ligand",
+    "抗体": "antibody fab cdr",
+    "折叠": "fold structure_prediction",
+    "结构预测": "fold structure_prediction",
+    "大环": "macrocycle cyclic",
+    "大环肽": "macrocycle cyclic",
+    "文献": "literature arxiv pubmed",
+    "结合": "binder interface",
+    "上位性": "epistasis coupling",
+    "动力学": "kinetics kcat km",
+    "突变": "mutant mutation variant",
+    "序列设计": "inverse_folding mpnn design",
+    "蛋白设计": "protein_design mpnn",
+    "预测": "predict",
+    "petase": "enzyme hydrolase stability activity",
+    "thermostability": "stability tm ddg thermompnn",
+    "docking": "dock ligand"
+  }
 }

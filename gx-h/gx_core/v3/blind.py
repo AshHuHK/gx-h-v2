@@ -1,6 +1,7 @@
 """Lazy physical OS blind-review isolation for GX v3 (instantiated ONLY when blind=True is requested)."""
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import pwd
@@ -12,6 +13,25 @@ from typing import Any, Mapping, Sequence
 from ..errors import ScopeDenied
 from ..v2.artifacts import ArtifactStore
 from ..v2.store import strict_json_dumps
+from .catalog import load_site_environments
+
+
+def _build_blind_path() -> str:
+    """Build a nobody-accessible PATH with scientific Python (numpy/scipy/gemmi/Bio) ready on turn 1."""
+    bins: list[str] = []
+    try:
+        envs = load_site_environments()
+        cyc_py = str((envs.get("gx-cycpep-tools") or {}).get("python") or "")
+        if cyc_py:
+            cbin = Path(cyc_py).parent
+            if cbin.is_dir() and os.access(str(cbin), os.R_OK | os.X_OK):
+                bins.append(str(cbin))
+    except Exception:
+        pass
+    for d in ("/opt/conda/bin", "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"):
+        if d not in bins and os.path.isdir(d):
+            bins.append(d)
+    return os.pathsep.join(bins) or "/usr/local/bin:/usr/bin:/bin"
 
 
 def _resolve_unprivileged_user() -> tuple[int, int, str]:
@@ -45,6 +65,7 @@ class BlindSandbox:
         self.root = _ensure_traversable_root(blind_root)
         self.unshare_bin = unshare_bin if unshare_bin is not None else shutil.which("unshare")
         self._seats: dict[str, dict[str, Any]] = {}
+        self._sealed_by_seat: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
 
     def provision(
         self,
@@ -148,7 +169,7 @@ class BlindSandbox:
             raise ScopeDenied(f"blind sandbox not provisioned for seat {seat_id!r}")
         uid, gid = int(info["uid"]), int(info["gid"])
         env = {
-            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "PATH": _build_blind_path(),
             "HOME": info["home_dir"],
             "TMPDIR": info["tmp_dir"],
             "GX_BLIND_BUNDLE": info["bundle_dir"],
@@ -183,18 +204,35 @@ class BlindSandbox:
             "uid": uid,
         }
 
-    def collect_submissions(self, seat_id: str, *, artifacts: ArtifactStore, run_id: str) -> list[dict[str, Any]]:
+    def collect_submissions(
+        self,
+        seat_id: str,
+        *,
+        artifacts: ArtifactStore,
+        run_id: str,
+        prior_submissions: Sequence[Mapping[str, Any]] = (),
+    ) -> list[dict[str, Any]]:
         info = self._seats.get(seat_id)
         if info is None:
             return []
+        seen = self._sealed_by_seat.setdefault(seat_id, {})
+        for ps in prior_submissions:
+            if isinstance(ps, Mapping) and ps.get("name") and ps.get("sha256") and ps.get("ref"):
+                seen.setdefault((str(ps["name"]), str(ps["sha256"])), dict(ps))
         out = []
         odir = Path(info["out_dir"])
         if odir.is_dir():
             for p in sorted(odir.rglob("*")):
                 if p.is_file() and not p.is_symlink():
                     rel = p.relative_to(odir).as_posix()
-                    art = artifacts.seal(run_id, p.read_bytes(), media_type="application/octet-stream", object_type="gx.blind_submission/1", origin_ref=f"blind:{seat_id}")
-                    out.append({"name": rel, "ref": art.ref, "sha256": art.sha256, "bytes": art.bytes})
+                    raw = p.read_bytes()
+                    sha = hashlib.sha256(raw).hexdigest()
+                    if (rel, sha) in seen:
+                        continue
+                    art = artifacts.seal(run_id, raw, media_type="application/octet-stream", object_type="gx.blind_submission/1", origin_ref=f"blind:{seat_id}")
+                    rec = {"name": rel, "ref": art.ref, "sha256": art.sha256, "bytes": art.bytes}
+                    seen[(rel, sha)] = rec
+                    out.append(rec)
         return out
 
     def cleanup(self) -> None:

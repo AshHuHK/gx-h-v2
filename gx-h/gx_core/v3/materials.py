@@ -14,12 +14,18 @@ from __future__ import annotations
 
 import base64
 import csv
+import io
 import json
 import math
+import os
 from pathlib import Path
 import posixpath
 import re
+import shutil
 import struct
+import subprocess
+import sys
+import tempfile
 from typing import Any, Mapping
 import xml.etree.ElementTree as ET
 import zipfile
@@ -409,23 +415,151 @@ def _extract_pdf_page_images(page: Any) -> list[tuple[str, bytes, str | None]]:
     return out
 
 
+def _render_pdf_page_png(
+    path: Path,
+    page_num: int,
+    *,
+    dpi: int = 150,
+    max_dim: int = 2200,
+) -> tuple[bytes | None, dict[str, Any]]:
+    """Full-page PDF rasterization via PyMuPDF / pypdfium2 / pdftoppm / system Python fallback."""
+    eff_dpi = max(72, min(240, int(dpi)))
+    pidx = page_num - 1
+
+    # 1. In-process PyMuPDF (fitz)
+    try:
+        import fitz  # type: ignore
+        with fitz.open(str(path)) as doc:
+            pg = doc[pidx]
+            zoom = eff_dpi / 72.0
+            rect = pg.rect
+            max_side = max(float(rect.width), float(rect.height), 1.0)
+            if max_side * zoom > max_dim:
+                zoom = max_dim / max_side
+            pix = pg.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+            return pix.tobytes("png"), {"renderer": "pymupdf", "width": int(pix.width), "height": int(pix.height), "dpi": eff_dpi}
+    except ImportError:
+        pass
+    except Exception as exc:
+        return None, {"error": f"pymupdf render error: {exc}"}
+
+    # 2. In-process pypdfium2 + Pillow
+    try:
+        import pypdfium2 as pdfium  # type: ignore
+        pdf = pdfium.PdfDocument(str(path))
+        try:
+            pg = pdf[pidx]
+            w_pt, h_pt = pg.get_size()
+            scale = eff_dpi / 72.0
+            if max(float(w_pt), float(h_pt), 1.0) * scale > max_dim:
+                scale = max_dim / max(float(w_pt), float(h_pt), 1.0)
+            pil_img = pg.render(scale=scale).to_pil()
+            buf = io.BytesIO()
+            pil_img.save(buf, format="PNG")
+            return buf.getvalue(), {"renderer": "pypdfium2", "width": pil_img.width, "height": pil_img.height, "dpi": eff_dpi}
+        finally:
+            pdf.close()
+    except ImportError:
+        pass
+    except Exception as exc:
+        return None, {"error": f"pypdfium2 render error: {exc}"}
+
+    # 3. pdftoppm CLI
+    pdftoppm_bin = shutil.which("pdftoppm")
+    if pdftoppm_bin:
+        try:
+            with tempfile.TemporaryDirectory(prefix="gx_pdf_render_") as td:
+                prefix = str(Path(td) / "page")
+                proc = subprocess.run(
+                    [pdftoppm_bin, "-png", "-r", str(eff_dpi), "-scale-to", str(max_dim), "-f", str(page_num), "-l", str(page_num), "-singlefile", str(path), prefix],
+                    capture_output=True, timeout=20,
+                )
+                out_png = Path(f"{prefix}.png")
+                if proc.returncode == 0 and out_png.is_file():
+                    return out_png.read_bytes(), {"renderer": "pdftoppm", "dpi": eff_dpi}
+        except Exception:
+            pass
+
+    # 4. Bounded subprocess via system Python (e.g. /opt/conda/bin/python3 with PyMuPDF/pypdfium2)
+    cur_exe = os.path.abspath(sys.executable)
+    helper_code = (
+        "import io, sys\n"
+        "path, pidx, dpi, max_dim = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])\n"
+        "try:\n"
+        "    import fitz\n"
+        "    with fitz.open(path) as doc:\n"
+        "        pg = doc[pidx]\n"
+        "        z = dpi / 72.0\n"
+        "        ms = max(float(pg.rect.width), float(pg.rect.height), 1.0)\n"
+        "        if ms * z > max_dim: z = max_dim / ms\n"
+        "        sys.stdout.buffer.write(pg.get_pixmap(matrix=fitz.Matrix(z, z), alpha=False).tobytes('png'))\n"
+        "except ImportError:\n"
+        "    import pypdfium2 as pdfium\n"
+        "    pdf = pdfium.PdfDocument(path)\n"
+        "    try:\n"
+        "        pg = pdf[pidx]; w, h = pg.get_size(); s = dpi / 72.0\n"
+        "        if max(float(w), float(h), 1.0) * s > max_dim: s = max_dim / max(float(w), float(h), 1.0)\n"
+        "        buf = io.BytesIO(); pg.render(scale=s).to_pil().save(buf, format='PNG')\n"
+        "        sys.stdout.buffer.write(buf.getvalue())\n"
+        "    finally:\n"
+        "        pdf.close()\n"
+    )
+    py_cands: list[str] = []
+    for c in ("/opt/conda/bin/python3", shutil.which("python3")):
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            ac = os.path.abspath(c)
+            if ac != cur_exe and ac not in py_cands:
+                py_cands.append(ac)
+    for py_bin in py_cands:
+        try:
+            proc = subprocess.run(
+                [py_bin, "-B", "-c", helper_code, str(path), str(pidx), str(eff_dpi), str(max_dim)],
+                capture_output=True, timeout=20,
+            )
+            if proc.returncode == 0 and proc.stdout.startswith(b"\x89PNG\r\n\x1a\n"):
+                return proc.stdout, {"renderer": f"subprocess:{Path(py_bin).name}", "dpi": eff_dpi}
+        except Exception:
+            continue
+    return None, {"error": "no PDF page renderer (pymupdf/pypdfium2/pdftoppm) available"}
+
+
 def preview_pdf(path: Path, *, query: str | None = None, max_image_bytes: int = 8 * 1024 * 1024) -> dict[str, Any]:
-    """Paper2Agent / Paper2Skill-style progressive PDF inspection (inventory, page slices, embedded figures)."""
+    """Paper2Agent / Paper2Skill-style progressive PDF inspection (inventory, page slices, full-page render & embedded figures)."""
     from pypdf import PdfReader  # lazy import
 
     q = _parse_query(query)
     reader = PdfReader(str(path))
     num_pages = len(reader.pages)
 
-    # 1. Embedded figure image extraction: query="image=page:3" or "image=page:3:0"
-    if "image" in q:
-        m = re.fullmatch(r"(?:page:)?(\d+)(?::(\d+))?", q["image"].strip(), re.IGNORECASE)
+    # 1. Visual page render (`render=page:3` or `image=page:3`) and raw embedded extraction (`image=page:3:0`)
+    if "render" in q or "image" in q:
+        is_explicit_render = "render" in q
+        raw_spec = (q.get("render") if is_explicit_render else q.get("image")) or ""
+        m = re.fullmatch(r"(?:page:)?(\d+)(?::(\d+))?", raw_spec.strip(), re.IGNORECASE)
         if not m:
-            return {"format": "pdf", "pages": num_pages, "error": f"invalid image query {q['image']!r}; expected 'image=page:<N>' or 'image=page:<N>:<idx>'"}
+            return {"format": "pdf", "pages": num_pages, "error": f"invalid visual query {raw_spec!r}; expected 'render=page:<N>', 'image=page:<N>', or 'image=page:<N>:<idx>'"}
         pno = int(m.group(1))
-        img_idx = int(m.group(2) or "0")
+        idx_group = m.group(2)
         if pno < 1 or pno > num_pages:
             return {"format": "pdf", "pages": num_pages, "error": f"page {pno} out of range 1..{num_pages}"}
+        if is_explicit_render or idx_group is None:
+            try:
+                req_dpi = int(q.get("dpi") or 150)
+            except ValueError:
+                req_dpi = 150
+            png_bytes, rmeta = _render_pdf_page_png(path, pno, dpi=req_dpi)
+            if png_bytes is not None:
+                out_r: dict[str, Any] = {
+                    "format": "pdf_page_render", "pages": num_pages, "page": pno,
+                    "bytes": len(png_bytes), "mime_type": "image/png", **rmeta,
+                    "preview": f"Rendered full PDF page {pno}/{num_pages} as PNG ({len(png_bytes)} bytes, {rmeta.get('renderer')}).",
+                }
+                if len(png_bytes) <= max_image_bytes:
+                    out_r["_mcp_image"] = {"data": base64.b64encode(png_bytes).decode("ascii"), "mimeType": "image/png"}
+                return out_r
+            if is_explicit_render:
+                return {"format": "pdf", "pages": num_pages, "page": pno, "error": rmeta.get("error") or "page render failed"}
+        img_idx = int(idx_group or "0")
         page = reader.pages[pno - 1]
         imgs = _extract_pdf_page_images(page)
         img_list = [{"index": i, "name": nm, "bytes": len(raw_b), "mime": mm} for i, (nm, raw_b, mm) in enumerate(imgs)]
@@ -505,7 +639,7 @@ def preview_pdf(path: Path, *, query: str | None = None, max_image_bytes: int = 
         "page_index": page_index,
         "page_1_excerpt": p1_excerpt,
         "preview": f"PDF document ({num_pages} pages, {len(outline)} outline entries).",
-        "usage_hint": "Pass query='pages=2-4' for exact page text or query='image=page:3:0' to inspect an embedded figure as an image.",
+        "usage_hint": "Pass query='pages=2-4' for page text, query='render=page:3' (or 'image=page:3') to visually render a full page, or query='image=page:3:0' for a raw embedded figure.",
     }
 
 
@@ -588,7 +722,7 @@ def preview_material(
     if sfx == ".csv" or "text/csv" in mt:
         return preview_csv_tsv(p, delimiter=",", query=query)
 
-    # 5. JSON / text (with optional line slicing via query='lines=1-80')
+    # 5. JSON / text (with optional line slicing `lines=1-80` or character slicing `offset=0;chars=8000`)
     q = _parse_query(query)
     if "lines" in q or "line" in q:
         s_ln, e_ln = _parse_range(q.get("lines") or q.get("line"), 1, 80, max_span=200)
@@ -600,6 +734,20 @@ def preview_material(
                 if s_ln <= idx <= e_ln:
                     lines.append(ln.rstrip("\r\n"))
         return {"format": "text", "total_lines": total_lines, "line_range": [s_ln, min(e_ln, total_lines)], "preview": "\n".join(lines)[:16_000]}
+    if "offset" in q or "chars" in q:
+        try:
+            off = max(0, int(q.get("offset") or 0))
+            n_ch = max(1, min(24_000, int(q.get("chars") or 8000)))
+        except ValueError:
+            off, n_ch = 0, 8000
+        with p.open("rb") as fh:
+            fh.seek(off)
+            chunk = fh.read(n_ch)
+        txt_c = chunk.decode("utf-8", errors="replace")
+        return {
+            "format": "text", "bytes": size, "offset": off, "returned_bytes": len(chunk),
+            "has_more": (off + len(chunk)) < size, "preview": txt_c,
+        }
 
     if size <= 65_536:
         raw = p.read_bytes()

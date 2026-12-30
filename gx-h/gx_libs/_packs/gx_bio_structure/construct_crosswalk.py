@@ -1,18 +1,17 @@
 """Unified Gemmi-backed construct, numbering, and multi-chain crosswalk helper for GX bio workflows.
 
-Addresses the three recurring structural-biology failure modes observed across Live Runs 1-3:
-  1. Multi-chain ambiguity (Run 1 5GGS): explicitly reports every polymer/ligand chain and refuses
-     silent chain-A selection when multiple chains match a query sequence equally well.
-  2. Assay-vs-structure numbering offsets (Run 2 PETase +26/+27/+29; Run 3 BglB Carlin +3):
-     auto-aligns assay/query sequence against structure chain(s), builds a bidirectional
-     query_pos <-> (seq_1based, model_index_0based, auth_seq_id, ins_code) crosswalk, and
-     audits WT amino acids on every declared mutation string.
-  3. Downstream plugin coordinate translation (Run 3 LigandMPNN auth_seq_id vs SA-MPNN/CataPro 1-based):
-     translates single and multi-point mutations cleanly into auth_seq_id, seq_1based, or model_index.
+Addresses the three recurring structural-biology failure modes observed across Live Runs 1-4:
+  1. Multi-chain transparency (Run 1 5GGS, Run 4 3TG0): inspects every polymer/ligand chain,
+     ranks all matching candidates, exposes explicit multi-chain ambiguity without blocking,
+     and selects deterministically (preferring canonical Chain A on near-equal homotetramers).
+  2. Assay-vs-structure numbering offsets & crystal point mutations (Run 2 PETase, Run 3 BglB, Run 4 EcAP):
+     uses Gemmi sequence alignment (`gemmi.align_string_sequences`) so mutated crystal residues stay
+     aligned instead of disappearing, builds a bidirectional query_pos <-> (seq_1based, model_index,
+     auth_seq_id, ins_code) crosswalk, and audits WT amino acids on every declared mutation string.
+  3. Downstream plugin coordinate translation (chain-prefixed & insertion-coded mutations round-trip cleanly).
 """
 from __future__ import annotations
 
-from difflib import SequenceMatcher
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
@@ -113,44 +112,60 @@ def _align_query_to_chain(query: str, chain_rec: Mapping[str, Any]) -> dict[str,
     s = str(chain_rec["sequence"])
     residues = chain_rec["residues"]
     if not q or not s:
-        return {"identity": 0.0, "coverage": 0.0, "mapping": {}, "mode": "empty"}
+        return {"identity": 0.0, "coverage": 0.0, "aligned_positions": 0, "exact_matches": 0, "mapping": {}, "mode": "empty"}
 
-    # Fast exact substring checks first (handles PETase/BglB/His-tag/signal-peptide offsets cleanly!)
+    # Fast exact substring checks first (handles His-tag / signal-peptide offsets cleanly)
     pos_in_q = q.find(s)
     if pos_in_q >= 0:
         mapping = {pos_in_q + i + 1: residues[i] for i in range(len(s))}
-        return {"identity": 1.0, "coverage": len(s) / len(q), "mapping": mapping, "mode": "exact_struct_in_query"}
+        return {
+            "identity": 1.0, "coverage": len(s) / len(q), "aligned_positions": len(s),
+            "exact_matches": len(s), "mapping": mapping, "mode": "exact_struct_in_query",
+        }
     pos_in_s = s.find(q)
     if pos_in_s >= 0:
         mapping = {i + 1: residues[pos_in_s + i] for i in range(len(q))}
-        return {"identity": 1.0, "coverage": 1.0, "mapping": mapping, "mode": "exact_query_in_struct"}
+        return {
+            "identity": 1.0, "coverage": 1.0, "aligned_positions": len(q),
+            "exact_matches": len(q), "mapping": mapping, "mode": "exact_query_in_struct",
+        }
 
-    # General sequence alignment supporting missing internal loops / N- or C-terminal truncations
-    sm = SequenceMatcher(None, q, s, autojunk=False)
+    # Gemmi global alignment preserves point-mutated crystal residues (e.g. S102A) at their aligned position!
+    aln = gemmi.align_string_sequences(list(q), list(s), [])
+    q_aln = aln.add_gaps(q, 1)
+    s_aln = aln.add_gaps(s, 2)
     mapping: dict[int, dict[str, Any]] = {}
+    q_idx = 0
+    s_idx = 0
     matches = 0
-    for block in sm.get_matching_blocks():
-        for k in range(block.size):
-            q_pos = block.a + k + 1
-            s_idx = block.b + k
-            mapping[q_pos] = residues[s_idx]
-            if q[q_pos - 1] == residues[s_idx]["aa"]:
+    for qc, sc in zip(q_aln, s_aln):
+        if qc != "-" and sc != "-":
+            mapping[q_idx + 1] = residues[s_idx]
+            if qc == sc:
                 matches += 1
-    denom = max(1, min(len(q), len(s)))
+            q_idx += 1
+            s_idx += 1
+        elif qc != "-":
+            q_idx += 1
+        elif sc != "-":
+            s_idx += 1
+    aligned_n = len(mapping)
     return {
-        "identity": matches / denom,
-        "coverage": len(mapping) / len(q),
+        "identity": (matches / aligned_n) if aligned_n else 0.0,
+        "coverage": aligned_n / len(q),
+        "aligned_positions": aligned_n,
+        "exact_matches": matches,
         "mapping": mapping,
-        "mode": "aligned",
+        "mode": "gemmi_aligned",
     }
 
 
 def parse_mutation_string(mut_str: str) -> list[dict[str, Any]]:
-    """Parse single or '+'/'/'/','/';'-separated multi-point mutation string (e.g. 'Y166F' or 'E166A+Q20P')."""
+    """Parse single or '+'/'/'/','/';'-separated multi-point mutation string (preserving optional 'A:D101A' chain prefixes)."""
     s = str(mut_str or "").strip()
     if not s or s.upper() == "WT":
         return []
-    tokens = [t.strip() for t in re.split(r"[+/,:;\s]+", s) if t.strip()]
+    tokens = [t.strip() for t in re.split(r"[+/,;\s]+", s) if t.strip()]
     out: list[dict[str, Any]] = []
     for tok in tokens:
         m = _MUT_RE.match(tok)
@@ -175,7 +190,7 @@ def build_construct_crosswalk(
     assay_mutations: Sequence[str] = (),
     min_identity: float = 0.85,
 ) -> dict[str, Any]:
-    """Build a verified bidirectional query-to-structure numbering crosswalk with multi-chain ambiguity guard."""
+    """Build a verified bidirectional query-to-structure numbering crosswalk with transparent multi-chain ranking."""
     q = re.sub(r"\s+", "", str(query_sequence or "")).upper()
     if not q:
         raise ValueError("query_sequence must be non-empty")
@@ -184,30 +199,50 @@ def build_construct_crosswalk(
     if not polymers:
         raise ValueError(f"No polymer chains found in {structure_path}")
 
+    scored_all = [(c, _align_query_to_chain(q, c)) for c in polymers]
+    ranked_all = sorted(scored_all, key=lambda x: (-x[1]["identity"], -x[1]["coverage"], x[0]["chain_id"]))
+    candidate_chains = [
+        {
+            "chain_id": c["chain_id"],
+            "length": c["length"],
+            "identity": round(a["identity"], 6),
+            "coverage": round(a["coverage"], 6),
+            "aligned_positions": a["aligned_positions"],
+            "exact_matches": a["exact_matches"],
+            "mode": a["mode"],
+        }
+        for c, a in ranked_all
+    ]
+
+    ambiguous_chains: list[str] = []
+    selection_reason = "explicit_chain_id"
     if chain_id is not None:
-        cands = [c for c in polymers if c["chain_id"] == chain_id]
+        cands = [(c, a) for c, a in scored_all if c["chain_id"] == chain_id]
         if not cands:
             raise ValueError(f"Requested chain_id={chain_id!r} not found; available={info['polymer_chain_ids']}")
-        chosen_chain = cands[0]
-        aln = _align_query_to_chain(q, chosen_chain)
+        chosen_chain, aln = cands[0]
     else:
-        scored = [(c, _align_query_to_chain(q, c)) for c in polymers]
-        passing = [(c, a) for c, a in scored if a["identity"] >= min_identity]
+        passing = [(c, a) for c, a in ranked_all if a["identity"] >= min_identity]
         if not passing:
-            best = max(scored, key=lambda x: (x[1]["identity"], x[1]["coverage"]))
+            best = ranked_all[0]
             raise ValueError(
                 f"No chain reached min_identity={min_identity:.2f} (best chain {best[0]['chain_id']!r}: "
                 f"identity={best[1]['identity']:.3f}, coverage={best[1]['coverage']:.3f})"
             )
-        passing.sort(key=lambda x: (x[1]["identity"], x[1]["coverage"]), reverse=True)
         top_id, top_cov = passing[0][1]["identity"], passing[0][1]["coverage"]
-        tied = [c["chain_id"] for c, a in passing if abs(a["identity"] - top_id) < 1e-6 and abs(a["coverage"] - top_cov) < 1e-6]
-        if len(tied) > 1:
-            raise ValueError(
-                f"Ambiguous multi-chain match ({tied} all match query equally at identity={top_id:.3f}); "
-                f"pass explicit chain_id=..."
-            )
-        chosen_chain, aln = passing[0]
+        near_tied = [
+            (c, a) for c, a in passing
+            if abs(a["identity"] - top_id) <= 0.02 and abs(a["coverage"] - top_cov) <= 0.02
+        ]
+        if len(near_tied) > 1:
+            # Transparent non-blocking multi-chain selection: prefer canonical first chain (e.g. A over D on homotetramers)
+            near_tied.sort(key=lambda x: (0 if x[0]["chain_id"] == "A" else 1, x[0]["chain_id"]))
+            ambiguous_chains = [c["chain_id"] for c, _ in near_tied]
+            chosen_chain, aln = near_tied[0]
+            selection_reason = f"near_tie_canonical_first({','.join(ambiguous_chains)})"
+        else:
+            chosen_chain, aln = passing[0]
+            selection_reason = "unique_best_match"
 
     if aln["identity"] < min_identity:
         raise ValueError(f"Chain {chosen_chain['chain_id']!r} identity {aln['identity']:.3f} < min_identity {min_identity:.2f}")
@@ -238,13 +273,13 @@ def build_construct_crosswalk(
     for mstr in assay_mutations:
         parts = parse_mutation_string(mstr)
         for pt in parts:
-            # Resolve insertion-coded tokens (e.g. G2AV) directly via auth_to_query so identity is preserved without blocking!
+            chain_ok = (pt["chain"] is None) or (pt["chain"] == chosen_chain["chain_id"])
             qp = auth_to_query.get(f"{pt['pos']}{pt['ins_code']}") if pt["ins_code"] else pt["pos"]
             q_aa = q[qp - 1] if (qp is not None and 1 <= qp <= len(q)) else None
             st_rec = query_to_struct.get(qp) if qp is not None else None
-            ok = (q_aa == pt["wt"]) and (st_rec is not None and st_rec["aa"] == pt["wt"])
+            ok = chain_ok and (q_aa == pt["wt"]) and (st_rec is not None and st_rec["aa"] == pt["wt"])
             entry = {
-                "mutation": mstr, "token": pt["token"], "query_pos": qp, "declared_wt": pt["wt"],
+                "mutation": mstr, "token": pt["token"], "declared_chain": pt["chain"], "query_pos": qp, "declared_wt": pt["wt"],
                 "query_aa": q_aa, "struct_aa": st_rec["aa"] if st_rec else None,
                 "auth_seq_id": st_rec["auth_seq_id"] if st_rec else None,
                 "ins_code": st_rec["ins_code"] if st_rec else "",
@@ -252,14 +287,20 @@ def build_construct_crosswalk(
             }
             mut_audit.append(entry)
             if not ok:
-                mismatches.append(f"{pt['token']} (query={q_aa}, struct={entry['struct_aa']}, auth={entry['auth_seq_id']})")
+                mismatches.append(f"{pt['token']} (chain={pt['chain'] or chosen_chain['chain_id']}, query={q_aa}, struct={entry['struct_aa']}, auth={entry['auth_seq_id']})")
 
     return {
         "schema": "gx.bio.construct_crosswalk/1",
         "structure_path": str(Path(structure_path).resolve()),
         "chain_id": chosen_chain["chain_id"],
+        "selection_reason": selection_reason,
+        "multi_chain_match": len(ambiguous_chains) > 1,
+        "ambiguous_chains": ambiguous_chains,
+        "candidate_chains": candidate_chains,
         "polymer_chain_ids": info["polymer_chain_ids"],
         "alignment_mode": aln["mode"],
+        "aligned_positions": aln["aligned_positions"],
+        "exact_matches": aln["exact_matches"],
         "identity": round(aln["identity"], 6),
         "coverage": round(aln["coverage"], 6),
         "dominant_offset": dominant_offset,
@@ -300,6 +341,8 @@ def translate_mutations(
             continue
         out_toks: list[str] = []
         for pt in parts:
+            if pt["chain"] is not None and pt["chain"] != cid:
+                raise ValueError(f"Mutation {pt['token']!r} targets chain {pt['chain']!r}, but crosswalk is for chain {cid!r}")
             qp = a2q.get(f"{pt['pos']}{pt['ins_code']}") if pt["ins_code"] else pt["pos"]
             rec = (q2s.get(qp) or q2s.get(str(qp))) if qp is not None else None
             if rec is None:

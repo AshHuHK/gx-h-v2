@@ -86,7 +86,7 @@ def _obj(props: dict[str, Any], required: list[str] | None = None) -> dict[str, 
 RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
     {
         "type": "function", "name": "gx_exec",
-        "description": "Shell/Python（out/ 自动封存；inputs 如 {\"*.csv\":[\"raw/a.zip\"]}）",
+        "description": "Shell/Python（out/ 自动封存；inputs 按产物声明如 {\"a.csv\":[\"ref\"]}）",
         "inputSchema": _obj({"command": {"type": "string"}, "cwd": {"type": "string"}, "timeout_seconds": {"type": "number"}, "inputs": {"type": "object"}}, ["command"]),
     },
     {
@@ -101,7 +101,7 @@ RESIDENT_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "type": "function", "name": "gx_run",
-        "description": "统一运行任意工作区 .py 脚本、Python/MCP 工具或已安装科学方法（自动封存产物与血缘）",
+        "description": "统一运行脚本/工具/科学方法（method=\"cancel\" 可取消在途作业）",
         "inputSchema": _obj({
             "method": {"type": "string"},
             "inputs": {"type": "array", "items": _EDGE_SCHEMA},
@@ -619,9 +619,9 @@ class ResearchSession:
             return f"[Job finished]: job_id={jid} status={st} verdict={verdict}"
 
     def _extract_job_metrics_preview(self, outputs_map: Mapping[str, Any], *, run_id: str) -> dict[str, Any]:
-        """Extract up to 6 compact top-level numeric/bool diagnostic metrics from a small JSON output."""
+        """Extract up to 8 compact diagnostic scalars (prioritizing gx_metrics & nested summaries; preserves 0/False)."""
         json_names = [k for k in outputs_map if str(k).lower().endswith(".json")]
-        cand = next((p for p in ("summary.json", "metrics.json", "docking_summary.json", "report.json") if p in outputs_map), json_names[0] if len(json_names) == 1 else None)
+        cand = next((p for p in ("gx_metrics.json", "summary.json", "metrics.json", "docking_summary.json", "report.json") if p in outputs_map), json_names[0] if len(json_names) == 1 else None)
         ent = outputs_map.get(cand) if cand else None
         oref = ent.get("artifact_ref") if isinstance(ent, Mapping) and int(ent.get("bytes") or 0) <= 262144 else None
         if not oref:
@@ -632,12 +632,26 @@ class ResearchSession:
             return {}
         if not isinstance(doc, Mapping):
             return {}
-        items = [
-            (str(k), round(v, 4) if isinstance(v, float) else v)
-            for k, v in doc.items()
-            if isinstance(v, (int, float, bool)) and str(k).lower() not in {"schema", "version", "seed", "batch_size", "folds"} and not str(k).lower().endswith(("_sha256", "_id", "_ref"))
-        ]
-        return dict(items[:6])
+        skip = {"schema", "version", "seed", "batch_size", "folds"}
+        out: dict[str, Any] = {}
+
+        def _collect(m: Mapping[str, Any], prefix: str = "") -> None:
+            for k, v in m.items():
+                if len(out) >= 8:
+                    return
+                sk = str(k)
+                lk = sk.lower()
+                if lk in skip or lk.endswith(("_sha256", "_id", "_ref")):
+                    continue
+                if isinstance(v, (int, float, bool)):
+                    out[f"{prefix}{sk}"] = round(v, 4) if (isinstance(v, float) and not isinstance(v, bool)) else v
+
+        for pri_k in ("gx_metrics", "summary", "metrics", "counts", "stats"):
+            sub = doc.get(pri_k)
+            if isinstance(sub, Mapping):
+                _collect(sub, "" if pri_k == "gx_metrics" else f"{pri_k}.")
+        _collect(doc)
+        return out
 
     def _resolve_exec_input_edge(
         self,
@@ -1111,7 +1125,20 @@ class ResearchSession:
                     res_art["origin_run"] = art_run
                 src_j = art.origin_ref if (art.origin_ref and self.store.conn.execute("SELECT 1 FROM jobs WHERE job_id=? AND run_id=?", (art.origin_ref, art_run)).fetchone()) else None
                 inferred_fn = validate_or_infer_upstream_output_name(self.store, self.artifacts, art_run, art, src_ref=src_j) or art.origin_ref
-                compat = self.catalog.compatible_methods_for(object_type=art.object_type, media_type=art.media_type, filename=inferred_fn)
+                j_schema: str | None = None
+                if isinstance(pm.get("preview"), Mapping) and isinstance(pm["preview"].get("schema"), str):
+                    j_schema = pm["preview"]["schema"]
+                elif ("json" in (art.media_type or "").lower() or str(inferred_fn or "").lower().endswith(".json")) and art.bytes <= 2_097_152:
+                    try:
+                        jdoc = strict_json_loads(bpath.read_bytes())
+                        if isinstance(jdoc, Mapping) and isinstance(jdoc.get("schema"), str):
+                            j_schema = jdoc["schema"]
+                    except Exception:
+                        pass
+                compat_lim = 30 if (query and "compatible=all" in str(query).lower()) else 8
+                compat = self.catalog.compatible_methods_for(
+                    object_type=art.object_type, media_type=art.media_type, filename=inferred_fn, json_schema=j_schema, limit=compat_lim,
+                )
                 if compat:
                     res_art["compatible_methods"] = compat
                 return res_art
@@ -1120,7 +1147,9 @@ class ResearchSession:
             if cand.is_file():
                 pm = preview_material(cand, query=query)
                 res_f: dict[str, Any] = {"kind": "file", "path": str(cand.resolve()), "bytes": cand.stat().st_size, **pm}
-                compat = self.catalog.compatible_methods_for(filename=cand.name)
+                f_schema = pm["preview"].get("schema") if isinstance(pm.get("preview"), Mapping) and isinstance(pm["preview"].get("schema"), str) else None
+                compat_lim = 30 if (query and "compatible=all" in str(query).lower()) else 8
+                compat = self.catalog.compatible_methods_for(filename=cand.name, json_schema=f_schema, limit=compat_lim)
                 if compat:
                     res_f["compatible_methods"] = compat
                 return res_f
@@ -1557,6 +1586,24 @@ class ResearchSession:
         ops_dict = dict(ops or {})
 
         # 1. Built-in 0-GPU deterministic OpenDDE post_filter (accepts inline rows OR CSV/TSV/JSON/XLSX artifact ref!)
+        # 0. Built-in job cancellation via existing gx_run (zero extra tools; empowers brain-driven early stop!)
+        if method in ("cancel", "cancel_job"):
+            jid = str(p_dict.get("job_id") or ops_dict.get("job_id") or op_id or "").strip()
+            if not jid:
+                raise SchemaInvalid("cancel requires params.job_id")
+            reason = str(p_dict.get("reason") or "cancelled_by_lead")
+            done = self.engine.cancel(jid, owner="host", reason=reason)
+            if wait and done["status"] not in ("SUCCEEDED", "FAILED", "CANCELLED"):
+                try:
+                    done = self.engine.wait(jid, timeout_seconds=15.0)
+                except Exception:
+                    done = self.engine.get_job(jid)
+            return {
+                "kind": "cancel", "job_id": jid, "status": done["status"],
+                "completion_ref": done.get("completion_ref"), "reason": reason,
+            }
+
+        # 1. Built-in post_filter (deterministic, auto-logged as filter.applied + post_hoc shift check)
         if method in ("post_filter", "post_filter@builtin"):
             if "rows" in p_dict and in_list:
                 raise SchemaInvalid("post_filter accepts either params.rows or inputs, not both")
@@ -1799,13 +1846,6 @@ class ResearchSession:
                         m_prev = self._extract_job_metrics_preview(omap_done, run_id=self.run_id)
                         if m_prev:
                             out["metrics_preview"] = m_prev
-                # Auto-record source.derived for every job output (skip on idempotent retry so provenance isn't duplicated!)
-                if not existed_before_submit and in_list and out["outputs"]:
-                    parent_edges = [{"origin_run": self.run_id, "role": e.get("role"), "ref": str(e["ref"])} for e in in_list if e.get("ref")]
-                    with self.store.tx():
-                        for oref in out["outputs"].values():
-                            if oref:
-                                self.store.append(self.run_id, "source.derived", seat_id, {"origin_run": self.run_id, "ref": str(oref), "parent_edges": parent_edges}, subject_id=str(oref))
                 if spec.source_mode == "script" and out["status"] == "SUCCEEDED" and not out.get("outputs"):
                     out["hint"] = "Script produced 0 sealed outputs; write files into $GX_OUT_DIR (or --out) to seal and pass them downstream."
         return out
@@ -1957,7 +1997,16 @@ class ResearchSession:
         submissions: list[dict[str, Any]] = []
         if seat["blind"]:
             self._ensure_blind_seat(seat)
-            submissions = self._get_blind_sandbox().collect_submissions(seat_id, artifacts=self.artifacts, run_id=self.run_id)
+            prior_subs = [
+                sub
+                for ev in scan_all_events(self.store, self.run_id)
+                if ev["kind"] == "message.sent" and ev.get("actor") == seat_id
+                for sub in (ev.get("payload") or {}).get("submissions") or ()
+                if isinstance(sub, Mapping)
+            ]
+            submissions = self._get_blind_sandbox().collect_submissions(
+                seat_id, artifacts=self.artifacts, run_id=self.run_id, prior_submissions=prior_subs,
+            )
             ref_list.extend(s["ref"] for s in submissions)
         # Pre-link ancestor output_ref outside SQLite write lock so file staging never runs inside store.tx()!
         linked_obs_output_ref: str | None = None

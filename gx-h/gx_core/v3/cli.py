@@ -16,7 +16,7 @@ from ..v2.compute import ComputeEngine
 from ..v2.gpu_allocator import GpuAllocator
 from ..v2.store import open_store, strict_json_loads
 from .agent_loop import OpenAICompatibleLLM, ResearchAgentLoop, SYSTEM_PROMPT_LEAD
-from .catalog import V3VerifierRegistry
+from .catalog import V3VerifierRegistry, v3_limits_provider
 from .evidence import fold_with_provenance, scan_all_events
 from .mcp_server import _find_codex_bin, build_codex_env, build_codex_exec_cmd
 from .session import ResearchSession
@@ -62,7 +62,7 @@ def open_v3_workspace(
     vreg = V3VerifierRegistry()
     slot_db = Path(gpu_slots_db) if gpu_slots_db else Path(os.environ.get("GX_GPU_LOCK_DB") or "/tmp/gx_v3_gpu_slots.db")
     gpu_alloc = GpuAllocator(slot_db)
-    engine = ComputeEngine(store, arts, budgets, root / "jobs", verifier_registry=vreg, gpu_allocator=gpu_alloc)
+    engine = ComputeEngine(store, arts, budgets, root / "jobs", verifier_registry=vreg, gpu_allocator=gpu_alloc, limits_provider=v3_limits_provider)
     if run_id is None:
         row = store.conn.execute("SELECT run_id, status FROM runs ORDER BY rowid DESC LIMIT 1").fetchone()
         if row is None or (create_new_if_completed and row["status"] != "ACTIVE"):

@@ -25,6 +25,7 @@ from ..v2.budgets import BudgetLedger
 from ..v2.compute import ComputeEngine
 from ..v2.gpu_allocator import GpuAllocator
 from ..v2.store import open_store, strict_json_dumps, strict_json_loads
+from .catalog import v3_limits_provider
 from .evidence import compact_publish_receipt, fold_with_provenance, scan_all_events
 from .session import CLASH_HTTP_PROXY, ResearchSession
 
@@ -325,6 +326,7 @@ class ResearchAgentLoop:
                     bg_store, bg_arts, bg_bud, self.session.engine.jobs_root,
                     verifier_registry=self.session.engine.verifier_registry,
                     gpu_allocator=bg_gpu,
+                    limits_provider=v3_limits_provider,
                 )
                 bg_sess = ResearchSession(
                     bg_store, bg_arts, bg_bud, bg_eng,
@@ -434,6 +436,7 @@ class ResearchAgentLoop:
                 break
 
             sealed_final = False
+            batch_images: list[tuple[str, dict[str, Any]]] = []
             for tc in tcalls:
                 tname = str(tc["name"])
                 if sealed_final:
@@ -456,8 +459,11 @@ class ResearchAgentLoop:
                     except Exception as exc:
                         tresult = {"error": f"{type(exc).__name__}: {exc}"}
                         ok = False
-                # Note: native MCP delivers _mcp_image as an MCP image content block; Chat Completions tool replies carry text JSON.
+                # Deliver _mcp_image after tool batch via standard OpenAI multimodal user message (never breaks tool-call ordering!)
                 if isinstance(tresult, dict) and "_mcp_image" in tresult:
+                    img_blk = tresult.get("_mcp_image")
+                    if isinstance(img_blk, Mapping) and img_blk.get("data") and img_blk.get("mimeType"):
+                        batch_images.append((str(tresult.get("preview") or tname), dict(img_blk)))
                     tresult = {k: v for k, v in tresult.items() if k != "_mcp_image"}
                 wire_res = compact_publish_receipt(tresult) if (tname == "gx_publish" and ok and isinstance(tresult, Mapping)) else tresult
                 tool_calls_count += 1
@@ -466,6 +472,14 @@ class ResearchAgentLoop:
                 messages.append(tmsg)
                 if tname == "gx_publish" and ok and tresult.get("sealed") and tresult.get("final"):
                     sealed_final = True
+            if batch_images and not sealed_final:
+                content_parts: list[dict[str, Any]] = []
+                for label, ib in batch_images:
+                    content_parts.append({"type": "text", "text": f"[Visual inspection image]: {label}"})
+                    content_parts.append({"type": "image_url", "image_url": {"url": f"data:{ib['mimeType']};base64,{ib['data']}"}})
+                img_msg = {"role": "user", "content": content_parts}
+                self._append_msg(seat_id, img_msg)
+                messages.append(img_msg)
             if sealed_final:
                 break
 

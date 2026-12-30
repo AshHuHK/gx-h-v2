@@ -84,17 +84,56 @@ def _load_direct_library_manifest(hroot: Path | None = None) -> dict[str, Any]:
     root = (hroot or harness_root()).resolve()
     p = root / "gx_libs" / "direct_bio_libraries.json"
     if not p.is_file():
-        return {"paths": [], "libraries": [], "search_aliases": {}}
+        return {"paths": [], "libraries": [], "search_aliases": {}, "schema_compatibility": {}}
     try:
         doc = strict_json_loads(p.read_bytes(), require_object=True)
         aliases = {str(k).lower(): str(v).lower() for k, v in (doc.get("search_aliases") or {}).items() if isinstance(v, str)}
-        return {"paths": list(doc.get("paths") or ()), "libraries": [dict(x) for x in (doc.get("libraries") or ()) if isinstance(x, Mapping)], "search_aliases": aliases}
+        sc = doc.get("schema_compatibility")
+        return {
+            "paths": list(doc.get("paths") or ()),
+            "libraries": [dict(x) for x in (doc.get("libraries") or ()) if isinstance(x, Mapping)],
+            "search_aliases": aliases,
+            "schema_compatibility": dict(sc) if isinstance(sc, Mapping) else {},
+        }
     except Exception:
-        return {"paths": [], "libraries": [], "search_aliases": {}}
+        return {"paths": [], "libraries": [], "search_aliases": {}, "schema_compatibility": {}}
 
 
 def _search_aliases(hroot: Path | None = None) -> dict[str, str]:
     return _load_direct_library_manifest(hroot)["search_aliases"]
+
+
+def _schema_compatibility(hroot: Path | None = None) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Load declarative schema aliases and legacy method input-slot overlays from direct_bio_libraries.json."""
+    raw = _load_direct_library_manifest(hroot).get("schema_compatibility")
+    aliases: dict[str, set[str]] = {}
+    method_slots: dict[str, set[str]] = {}
+    if isinstance(raw, Mapping):
+        for group in raw.get("aliases") or ():
+            if isinstance(group, Sequence) and not isinstance(group, (str, bytes)):
+                norm = {str(x).strip().lower() for x in group if str(x).strip()}
+                for t in norm:
+                    aliases.setdefault(t, set()).update(norm)
+        raw_ms = raw.get("method_slots")
+        if isinstance(raw_ms, Mapping):
+            for mbase, types in raw_ms.items():
+                if isinstance(types, Sequence) and not isinstance(types, (str, bytes)):
+                    method_slots[str(mbase).strip().lower()] = {str(t).strip().lower() for t in types if str(t).strip()}
+    return aliases, method_slots
+
+
+def v3_limits_provider() -> dict[str, Any]:
+    """Fresh-reading v3 site limits: preserves live holds, explicit switch-off & hardware ceilings, widens GPU scope to all science."""
+    from .. import config as _gx_config
+    base = dict(_gx_config.limits())
+    switches = {k: (dict(v) if isinstance(v, Mapping) else v) for k, v in (base.get("switches") or {}).items()}
+    gpu_sw = switches.get("gpu_jobs")
+    if isinstance(gpu_sw, Mapping) and gpu_sw.get("value") is True:
+        gpu_sw = dict(gpu_sw)
+        gpu_sw["scope"] = None
+        switches["gpu_jobs"] = gpu_sw
+    base["switches"] = switches
+    return base
 
 
 def bio_library_paths(hroot: Path | None = None) -> list[str]:
@@ -454,6 +493,7 @@ class MethodSpec:
     output_types: Mapping[str, str] = field(default_factory=dict)
     parameter_defaults: Mapping[str, Any] = field(default_factory=dict)
     resources: Mapping[str, Any] = field(default_factory=lambda: dict(_DEFAULT_RESOURCES))
+    gpu_resources: Mapping[str, Any] = field(default_factory=dict)
     verifier: Mapping[str, str] | None = None
     code_closure: str = "inline"
     source_mode: str = "script"  # "script" | "installed" | "registered"
@@ -484,6 +524,7 @@ class MethodSpec:
             "required_params": req_params,
             "parameter_defaults": dict(self.parameter_defaults),
             "gpu_required": self.resources.get("gpu") is not None,
+            "gpu_optional": bool(self.gpu_resources),
             "has_verifier": self.verifier is not None,
         }
         if self.limitations:
@@ -499,6 +540,7 @@ class MethodSpec:
             "input_slots": dict(self.input_slots),
             "output_types": dict(self.output_types),
             "resources": dict(self.resources),
+            **({"gpu_resources": dict(self.gpu_resources)} if self.gpu_resources else {}),
             "env_id": self.env_id,
             "env_python": self.env_python,
             "verifier": dict(self.verifier) if self.verifier else None,
@@ -678,11 +720,15 @@ class MethodSpec:
             sart = artifacts.seal(run_id, sbytes, media_type="text/x-python", object_type="gx.script/1", origin_ref=f"script:{self.method_id}")
             eff_entry = str(artifacts.blob_path(sart.ref, run_id=run_id))
 
+        eff_base_resources = dict(self.resources)
+        if self.gpu_resources and str(eff_params.get("device") or "").strip().lower() in ("cuda", "gpu"):
+            eff_base_resources.update(self.gpu_resources)
         ops_cfg = {"schema": "gx.ops/1", "job": [{"match": {"capabilities": [self.capability_version]}, "set": dict(ops)}]} if ops else None
         resolved = resolve_policy(
             self.capability_version,
-            base_resources=self.resources,
+            base_resources=eff_base_resources,
             ops_config=ops_cfg,
+            limits=v3_limits_provider(),
             package_id=self.package_id,
             package_version=self.package_version,
             package_sha=self.package_sha,
@@ -788,8 +834,14 @@ def load_python_script_spec(
             a.extend(["--out", "{out.dir}"])
             argv = tuple(a)
         res = {**_DEFAULT_SCRIPT_RESOURCES, **(spec_doc.get("resources") if isinstance(spec_doc.get("resources"), Mapping) else {})}
+        gpu_res = dict(spec_doc["gpu_resources"]) if isinstance(spec_doc.get("gpu_resources"), Mapping) else {}
         env_id = str(spec_doc.get("env_id") or "") or None
-        env_py = str((load_site_environments().get(env_id) or {}).get("python") or "") or None if env_id else None
+        env_py: str | None = None
+        if env_id:
+            site_envs = load_site_environments()
+            if env_id not in site_envs:
+                raise SchemaInvalid(f"unknown env_id {env_id!r} declared in {p.name}")
+            env_py = str(site_envs[env_id].get("python") or "") or None
         py_paths = [str(p.parent), *bio_library_paths()]
         decl_env = {"PYTHONPATH": os.pathsep.join(py_paths), "GX_WORK_DIR": str(p.parent), "GX_HARNESS_ROOT": str(harness_root())}
         return MethodSpec(
@@ -806,6 +858,7 @@ def load_python_script_spec(
             output_types=otypes,
             parameter_defaults=pdefaults,
             resources=res,
+            gpu_resources=gpu_res,
             code_closure=canonical_sha256({"schema": "gx.v3.script/1", "sha256": sha}),
             source_mode="script",
             package_id=cap_id,
@@ -1057,34 +1110,55 @@ class UnifiedCatalog:
         ]
 
     def compatible_methods_for(
-        self, *, object_type: str | None = None, media_type: str | None = None, filename: str | None = None, limit: int = 6
+        self,
+        *,
+        object_type: str | None = None,
+        media_type: str | None = None,
+        filename: str | None = None,
+        json_schema: str | None = None,
+        limit: int = 8,
     ) -> list[dict[str, Any]]:
-        """Suggest compatible downstream methods by object_type, media_type, or file extension."""
+        """Suggest compatible downstream methods by object_type, JSON schema, media_type, or file extension."""
         if not self._load_installed:
             return []
         self._ensure_installed()
-        ot, mt, ext = (object_type or "").strip().lower(), (media_type or "").strip().lower(), (Path(filename).suffix.lower().lstrip(".") if filename else "")
+        aliases, overlay_slots = _schema_compatibility()
+        ot = (object_type or "").strip().lower()
+        js = (json_schema or "").strip().lower()
+        mt = (media_type or "").strip().lower()
+        ext = Path(filename).suffix.lower().lstrip(".") if filename else ""
         fmt_map = {"cif": {"mmcif", "cif", "bio.structure/1"}, "mmcif": {"mmcif", "cif", "bio.structure/1"}, "pdb": {"pdb", "bio.structure/1"}, "fa": {"fasta", "bio.sequence_fasta/1"}, "fasta": {"fasta", "bio.sequence_fasta/1"}, "faa": {"fasta", "bio.sequence_fasta/1"}, "sdf": {"sdf", "ligand"}, "mol2": {"mol2", "ligand"}, "smi": {"smi", "ligand"}, "csv": {"csv", "table"}, "tsv": {"tsv", "table"}, "xlsx": {"xlsx", "table"}, "a3m": {"a3m", "msa"}}
         toks = set(fmt_map.get(ext, ()))
         if "mmcif" in mt:
             toks |= {"mmcif", "cif", "bio.structure/1"}
         elif "pdb" in mt:
             toks |= {"pdb", "bio.structure/1"}
-        if ot and ot not in ("gx.fetched/1", "gx.work_output/1", "gx.local_input/1", "gx.continuation_data/1"):
-            toks.add(ot)
+        primary_types: set[str] = set()
+        for t in (ot, js):
+            if t and t not in ("gx.fetched/1", "gx.work_output/1", "gx.local_input/1", "gx.continuation_data/1"):
+                primary_types.add(t)
+                primary_types |= aliases.get(t, set())
+        toks |= primary_types
         if not toks:
             return []
         scored: list[tuple[int, str, dict[str, Any]]] = []
         for spec, _ in self._dedup_methods():
+            mbase = spec.method_id.split("@", 1)[0].lower()
             stypes = {str(s.get("object_type") or "").lower() for s in (spec.input_slots or {}).values() if isinstance(s, Mapping) and s.get("object_type")}
+            stypes |= overlay_slots.get(mbase, set())
+            expanded_stypes = set(stypes)
+            for st in list(stypes):
+                expanded_stypes |= aliases.get(st, set())
             ad_blob = json.dumps((spec.method_card or {}).get("applicable_domain") or {}, ensure_ascii=False).lower()
-            sc = (50 if ot and ot in stypes else 0) + sum(30 if t in stypes else (10 if len(t) >= 3 and t in ad_blob else 0) for t in toks)
+            sc = (60 if primary_types and (primary_types & expanded_stypes) else 0) + sum(
+                30 if t in expanded_stypes else (10 if len(t) >= 3 and t in ad_blob else 0) for t in toks
+            )
             if sc > 0:
                 scored.append((-sc, spec.method_id, {"id": spec.method_id, "family": (spec.method_card or {}).get("family"), "inputs": list(spec.input_roles), "description": spec.description[:120]}))
         if toks & {"table", "csv"}:
             scored.append((-40, "post_filter", {"id": "post_filter", "family": "filter", "inputs": ["table"], "description": _BUILTIN_POST_FILTER_CARD["description"][:120]}))
         scored.sort(key=lambda x: (x[0], x[1]))
-        return [x[2] for x in scored[:limit]]
+        return [x[2] for x in scored[:max(1, min(30, int(limit)))]]
 
     def search(self, *, query: str | None = None, kind: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
         self._ensure_installed()
@@ -1114,7 +1188,11 @@ class UnifiedCatalog:
                 if exact:
                     return exact[:limit]
             raw_toks = [t for t in re.split(r"[\s/_.,;:+()-]+", q) if t]
-            exp_toks = [*raw_toks, *(t for ak, av in _search_aliases().items() if ak in q for t in av.split() if t)]
+            exp_toks = [
+                *raw_toks,
+                *("enzyme" for t in raw_toks if len(t) > 4 and t.endswith("ase")),
+                *(t for ak, av in _search_aliases().items() if ak in q for t in av.split() if t),
+            ]
             tok_groups = [[tok, *((tok[:-5],) if len(tok) > 7 and tok.endswith("ation") else (tok[:-3],) if len(tok) > 5 and tok.endswith("ing") else (tok[:-3] + "y",) if len(tok) > 5 and tok.endswith("ies") else (tok[:-2],) if len(tok) > 4 and tok.endswith(("ed", "es")) else (tok[:-1],) if len(tok) > 3 and tok.endswith("s") else ())] for tok in dict.fromkeys(exp_toks)]
             want_skill = q in ("skill", "skills") or bool({"skill", "skills"} & set(raw_toks))
             scored: list[tuple[int, str, dict[str, Any]]] = []

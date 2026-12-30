@@ -28,7 +28,7 @@ GX_METHOD_SPEC = {
     "resources": {"cpu_threads": 2, "memory_mib": 8192, "wall_seconds": 600},
     "method_card": {"family": "enzyme_stability", "mechanism": "shared_backbone_batch_sa_mpnn"},
     "input_slots": {
-        "panel": {"object_type": "bio.enzyme_panel/1"},
+        "panel": {"object_type": "gx.enzyme_variant_panel/2"},
         "structure": {"object_type": "bio.structure/1"},
     },
     "reusable": True,

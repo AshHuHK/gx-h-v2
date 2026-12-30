@@ -66,10 +66,12 @@ class TestTrack3BioUpgrades(unittest.TestCase):
             self.assertEqual(info["polymer_chain_ids"], ["A", "B"])
             self.assertTrue(info["multi_polymer_ambiguous"])
 
-            # Without explicit chain_id on identical homodimer -> MUST raise ambiguity error!
-            with self.assertRaises(ValueError) as cm:
-                cw.build_construct_crosswalk("ACDEF", pdb_dimer)
-            self.assertIn("Ambiguous multi-chain match", str(cm.exception))
+            # Without explicit chain_id on identical homodimer -> transparently reports multi-chain ambiguity and picks canonical Chain A!
+            xw_auto = cw.build_construct_crosswalk("ACDEF", pdb_dimer)
+            self.assertEqual(xw_auto["chain_id"], "A")
+            self.assertTrue(xw_auto["multi_chain_match"])
+            self.assertEqual(xw_auto["ambiguous_chains"], ["A", "B"])
+            self.assertEqual([c["chain_id"] for c in xw_auto["candidate_chains"]], ["A", "B"])
 
             # With explicit chain_id='B' -> builds exact +3 offset crosswalk & audits/translates mutations!
             xw = cw.build_construct_crosswalk("ACDEF", pdb_dimer, chain_id="B", assay_mutations=["A1G", "D3N+F5Y"])

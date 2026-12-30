@@ -48,10 +48,10 @@
     {
       "id": "bio.construct_crosswalk.build_construct_crosswalk",
       "kind": "bridge",
-      "object_type": "bio.construct_crosswalk/1",
+      "object_type": "gx.bio.construct_crosswalk/1",
       "module": "construct_crosswalk",
-      "description": "Inspect multi-chain PDB/mmCIF ambiguity, auto-align assay vs structure numbering offsets, audit WT amino acids, and translate mutations to auth_seq_id or seq_1based",
-      "usage": "import construct_crosswalk as cw; info = cw.inspect_structure_chains(pdb); xw = cw.build_construct_crosswalk(seq, pdb, chain_id='A', assay_mutations=['Y166F']); cw.translate_mutations(xw, ['Y166F'], target='auth_seq_id')"
+      "description": "Inspect multi-chain PDB/mmCIF candidates, Gemmi-align assay vs structure numbering offsets & point mutations, audit WT amino acids, and translate mutations to auth_seq_id or seq_1based",
+      "usage": "import construct_crosswalk as cw; info = cw.inspect_structure_chains(pdb); xw = cw.build_construct_crosswalk(seq, pdb, assay_mutations=['Y166F']); cw.translate_mutations(xw, ['Y166F'], target='auth_seq_id')"
     }
   ],
   "search_aliases": {
@@ -77,8 +77,28 @@
     "序列设计": "inverse_folding mpnn design",
     "蛋白设计": "protein_design mpnn",
     "预测": "predict",
-    "petase": "enzyme hydrolase stability activity",
     "thermostability": "stability tm ddg thermompnn",
     "docking": "dock ligand"
+  },
+  "schema_compatibility": {
+    "aliases": [
+      ["gx.enzyme_variant_panel/2", "bio.enzyme_panel/1"],
+      ["gx.enzyme_assay/2", "gx.glycosidase_activity_assay/1", "bio.enzyme_assay/1"],
+      ["gx.enzyme_substrate/1", "bio.enzyme_substrate/1"],
+      ["bio.structure/1", "pdb", "mmcif", "cif"],
+      ["bio.sequence_fasta/1", "fasta"]
+    ],
+    "method_slots": {
+      "enzyme-panel-build": ["bio.structure/1", "bio.sequence_fasta/1", "gx.enzyme_assay/2"],
+      "enzyme-catpred": ["gx.enzyme_variant_panel/2", "gx.enzyme_substrate/1", "gx.enzyme_assay/2"],
+      "enzyme-thermompnn": ["gx.enzyme_variant_panel/2", "bio.structure/1"],
+      "enzyme-mpnn-epistasis": ["gx.enzyme_variant_panel/2", "bio.structure/1"],
+      "enzyme-mpnn-epistasis-cached": ["gx.enzyme_variant_panel/2", "bio.structure/1"],
+      "enzyme-sa-mpnn": ["gx.enzyme_variant_panel/2", "bio.structure/1"],
+      "enzyme-sa-mpnn-batch": ["gx.enzyme_variant_panel/2", "bio.structure/1"],
+      "enzyme-catapro": ["gx.enzyme_variant_panel/2", "gx.enzyme_assay/2", "gx.enzyme_substrate/1"],
+      "enzyme-catapro-batch": ["gx.enzyme_variant_panel/2", "gx.enzyme_assay/2", "gx.enzyme_substrate/1"],
+      "gnina-ligand-dock": ["bio.structure/1", "ligand"]
+    }
   }
 }

@@ -27,12 +27,13 @@ GX_METHOD_SPEC = {
         {"role": "substrate", "required": False},
     ],
     "outputs": [{"name": "report.json", "object_type": "gx.enzyme_activity_scores/2"}],
-    "parameter_defaults": {"batch_size": 8, "device": "auto", "verify_anchor": 0},
+    "parameter_defaults": {"batch_size": 8, "device": "cpu", "verify_anchor": 0},
     "resources": {"cpu_threads": 4, "memory_mib": 24576, "wall_seconds": 1200},
     "method_card": {"family": "enzyme_activity", "mechanism": "batched_prott5_cached_molt5_catapro"},
     "input_slots": {
-        "panel": {"object_type": "bio.enzyme_panel/1"},
-        "assay": {"object_type": "bio.enzyme_assay/1"},
+        "panel": {"object_type": "gx.enzyme_variant_panel/2"},
+        "assay": {"object_type": "gx.enzyme_assay/2"},
+        "substrate": {"object_type": "gx.enzyme_substrate/1"},
     },
     "reusable": True,
 }
@@ -48,7 +49,7 @@ def main() -> None:
     parser.add_argument("--assay", type=Path, default=None)
     parser.add_argument("--substrate", type=Path, default=None)
     parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
+    parser.add_argument("--device", default="cpu", choices=("cpu", "cuda", "auto"))
     parser.add_argument("--verify-anchor", type=int, default=0)
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
@@ -76,7 +77,8 @@ def main() -> None:
     torch.set_num_threads(4)
     torch.manual_seed(37)
 
-    use_cuda = (args.device == "cuda") or (args.device == "auto" and torch.cuda.is_available())
+    cuda_env = os.environ.get("CUDA_VISIBLE_DEVICES")
+    use_cuda = (args.device == "cuda") or (args.device == "auto" and bool(cuda_env and cuda_env.strip()) and torch.cuda.is_available())
     if args.device == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("--device cuda requested but CUDA is unavailable in this environment")
     if use_cuda:
@@ -88,7 +90,15 @@ def main() -> None:
     sub_bytes = sub_path.read_bytes()
     sub_doc = json.loads(sub_bytes)
     kinetics = runpy.run_path(str(kinetics_lib))
-    assay = kinetics["substrate"](sub_doc, panel["parent_id"])
+    if isinstance(sub_doc, list):
+        raw_sub_items = [x for x in sub_doc if isinstance(x, dict)]
+    elif isinstance(sub_doc, dict) and isinstance(sub_doc.get("substrates"), list):
+        raw_sub_items = [x for x in sub_doc["substrates"] if isinstance(x, dict)]
+    else:
+        raw_sub_items = [sub_doc]
+    if not raw_sub_items:
+        raise ValueError("Substrate/assay JSON contains no substrate entries")
+    assays = [kinetics["substrate"](item, panel["parent_id"]) for item in raw_sub_items]
     input_digests = {"substrate_sha256": sha256_bytes(sub_bytes)}
 
     orig_seq_to_vec = predict.Seq_to_vec
@@ -149,33 +159,67 @@ def main() -> None:
 
     predict.Seq_to_vec = _batched_seq_to_vec
     predict.get_molT5_embed = _cached_mol_embed
+    all_scores: list[tuple[dict, dict]] = []
     try:
         predict_panel = runpy.run_path(str(catapro_scorer))["predict_panel"]
-        scores = predict_panel(sequences, assay["substrate_smiles"], upstream_dir)
+        for asy in assays:
+            all_scores.append((asy, predict_panel(sequences, asy["substrate_smiles"], upstream_dir)))
     finally:
         predict.Seq_to_vec = orig_seq_to_vec
         predict.get_molT5_embed = orig_mol_embed
 
     ep_ns = runpy.run_path(str(catapro_plugin))
+    base_meta = {
+        "device": eff_device,
+        "batch_size": bsz,
+        "folds": 10,
+        "n_substrates": len(assays),
+        "unique_sequences_encoded": len(seq_cache),
+        "unique_smiles_encoded": len(mol_cache),
+        "prott5_anchor_max_abs_diff": round(anchor_diff["max_abs"], 8),
+        "estimator": "Batched ProtT5 + cached MolT5 10-fold CataPro ensemble (mean log10 predictions).",
+    }
+    first_assay, first_scores = all_scores[0]
     ep_ns["_write_activity_report"](
         args.out,
         panel,
-        assay,
+        first_assay,
         input_digests,
         sequences,
         method="enzyme-catapro-batch@1",
-        predictions=scores,
+        predictions=first_scores,
         conditioned_on=[],
-        metadata={
-            "device": eff_device,
-            "batch_size": bsz,
-            "folds": 10,
-            "unique_sequences_encoded": len(seq_cache),
-            "unique_smiles_encoded": len(mol_cache),
-            "prott5_anchor_max_abs_diff": round(anchor_diff["max_abs"], 8),
-            "estimator": "Batched ProtT5 + cached MolT5 10-fold CataPro ensemble (mean log10 predictions).",
-        },
+        metadata=base_meta,
     )
+    if len(all_scores) > 1:
+        multi_entries = []
+        for idx_s, (asy, scs) in enumerate(all_scores, start=1):
+            sid_safe = re.sub(r"[^A-Za-z0-9._-]+", "_", str(asy.get("substrate_id") or f"sub_{idx_s}")).strip("_") or f"sub_{idx_s}"
+            sub_dir = args.out / "substrates" / f"{idx_s:02d}_{sid_safe}"
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            ep_ns["_write_activity_report"](
+                sub_dir,
+                panel,
+                asy,
+                input_digests,
+                sequences,
+                method="enzyme-catapro-batch@1",
+                predictions=scs,
+                conditioned_on=[],
+                metadata={**base_meta, "substrate_index": idx_s},
+            )
+            multi_entries.append({
+                "index": idx_s,
+                "substrate_id": asy.get("substrate_id"),
+                "substrate_name": asy.get("substrate_name"),
+                "substrate_smiles": asy.get("substrate_smiles"),
+                "report_relpath": f"substrates/{idx_s:02d}_{sid_safe}/report.json",
+                "n_variants": len(scs),
+            })
+        (args.out / "multi_substrate_report.json").write_text(
+            json.dumps({"schema": "gx.enzyme_activity_multi_substrate/1", "method": "enzyme-catapro-batch@1", "metadata": base_meta, "substrates": multi_entries}, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
 
 if __name__ == "__main__":

@@ -425,7 +425,7 @@ def fold(
             if p.get("text") and not h["text"]:
                 h["text"] = str(p["text"])
             if isinstance(p.get("prediction"), Mapping):
-                h["predictions"].append({"event_id": eid, **dict(p["prediction"])})
+                h["predictions"].append({**dict(p["prediction"]), "event_id": eid})
             ctx = (rid, str(ev.get("actor") or ""), iss["issue"])
             last_hyp_by_ctx[ctx] = {
                 "event_id": eid, "id": hid, "relation": p.get("relation"),
@@ -1205,6 +1205,44 @@ def compact_publish_receipt(res: Mapping[str, Any]) -> dict[str, Any]:
     return out_r
 
 
+_RAW_INPUT_OBJECT_TYPES = frozenset({"gx.local_input/1", "gx.fetched/1", "gx.continuation_data/1"})
+_DERIVED_EVIDENCE_OBJECT_TYPES = frozenset({
+    "gx.work_output/1", "gx.tool_result/1", "gx.blind_submission/1", "gx.post_filter_result/1",
+    "gx.v3.report/1", "gx.v3.evidence_table/1", "gx.v3.provenance/1",
+})
+
+
+def _is_raw_input_artifact(store: Store, artifacts: ArtifactStore, run_id: str, ref: str) -> bool:
+    """Distinguish untouched raw inputs (FASTA/PDB/CSV/fetched files) from derived analysis/job evidence."""
+    cur_run, cur_ref = run_id, ref
+    for _ in range(16):
+        try:
+            art = artifacts.describe(cur_ref, run_id=cur_run)
+        except Exception:
+            return False
+        oref = str(art.origin_ref or "")
+        if oref.startswith("continued:"):
+            parts = oref.split(":", 2)
+            if len(parts) == 3:
+                cur_run, cur_ref = parts[1], parts[2]
+                continue
+        if oref.startswith("reused:"):
+            return False
+        if oref and store.conn.execute("SELECT 1 FROM jobs WHERE job_id=?", (oref,)).fetchone():
+            return False
+        if art.object_type in _DERIVED_EVIDENCE_OBJECT_TYPES:
+            return False
+        if art.object_type in _RAW_INPUT_OBJECT_TYPES or oref.startswith(("data:", "fetch:", "path:")):
+            return True
+        if store.conn.execute(
+            "SELECT 1 FROM events WHERE run_id=? AND kind='source.acquired' AND subject_id=? LIMIT 1",
+            (cur_run, cur_ref),
+        ).fetchone():
+            return True
+        return False
+    return False
+
+
 def _inspect_job_output(
     store: Store,
     artifacts: ArtifactStore,
@@ -1488,7 +1526,11 @@ def publish_milestone(
             continue
         rstat, rreasons = resolve_retraction([{"origin_run": run_id, "ref": ref}], retracted_sources, retracted_refs, derived_parents, derived_row_parents=derived_row_parents)
         sci_st, tier = _inspect_job_output(store, artifacts, run_id, job_id=None, out_ref=ref, out_name=None, json_cache=json_cache)
-        cited_evidence.append({"ref": ref, "sha256": art.sha256, "retraction_status": rstat, "retracted_sources": rreasons, "scientific_status": sci_st, "verification_tier": tier})
+        is_raw = _is_raw_input_artifact(store, artifacts, run_id, ref)
+        cited_evidence.append({
+            "ref": ref, "sha256": art.sha256, "retraction_status": rstat, "retracted_sources": rreasons,
+            "scientific_status": sci_st, "verification_tier": tier, "is_raw_input": is_raw,
+        })
 
     # Smart honest default verdict: strictly separate supporting, refuting, and neutral/context observations!
     all_supporting_ids = {o["observation_id"] for obs_list in valid_supporting_by_hyp.values() for o in obs_list}
@@ -1512,7 +1554,7 @@ def publish_milestone(
 
     has_positive_obs = bool(supporting_valid_obs)
     has_any_support = has_positive_obs or any(
-        c["retraction_status"] == "VALID" and c["scientific_status"] in ("VERIFIED", "EXPLORATORY")
+        not c.get("is_raw_input") and c["retraction_status"] == "VALID" and c["scientific_status"] in ("VERIFIED", "EXPLORATORY")
         for c in cited_evidence
     )
     eff_verdict = claim_verdict
@@ -1554,7 +1596,9 @@ def publish_milestone(
                 blockers.append({"code": "independent_verification_required"})
 
     # Determine overall verification tier honestly
-    tiers = {o["verification_tier"] for o in valid_obs} | {c["verification_tier"] for c in cited_evidence if c["retraction_status"] == "VALID"}
+    tiers = {o["verification_tier"] for o in valid_obs} | {
+        c["verification_tier"] for c in cited_evidence if not c.get("is_raw_input") and c["retraction_status"] == "VALID"
+    }
     if "INDEPENDENTLY_VERIFIED" in tiers and tiers == {"INDEPENDENTLY_VERIFIED"}:
         overall_tier = "INDEPENDENTLY_VERIFIED"
     elif tiers:

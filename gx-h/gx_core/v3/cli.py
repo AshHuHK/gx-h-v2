@@ -171,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
                 "-c", f"mcp_servers.gx_v3.args={json.dumps(mcp_args)}",
                 "-c", f"mcp_servers.gx_v3.env.PYTHONPATH={json.dumps(py_path)}",
                 "-c", 'mcp_servers.gx_v3.env.PYTHONDONTWRITEBYTECODE="1"',
+                "-c", 'mcp_servers.gx_v3.default_tools_approval_mode="approve"',
                 "-C", str(wdir),
             ]
             if args.out_file:

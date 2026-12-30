@@ -82,13 +82,14 @@ def make_codex_child_runner(
         if codex_home:
             env["CODEX_HOME"] = str(codex_home)
         cmd = [
-            codex_bin, "exec", "--ephemeral", "--skip-git-repo-check", *sandbox_flags,
+            codex_bin, "-a", "never", "exec", "--ephemeral", "--skip-git-repo-check", *sandbox_flags,
             "-m", model,
             "-c", f'model_reasoning_effort="{effort}"',
             "-c", f"mcp_servers.gx_v3.command={json.dumps(py_exe)}",
             "-c", f"mcp_servers.gx_v3.args={json.dumps(mcp_args)}",
             "-c", f"mcp_servers.gx_v3.env.PYTHONPATH={json.dumps(py_path)}",
             "-c", 'mcp_servers.gx_v3.env.PYTHONDONTWRITEBYTECODE="1"',
+            "-c", 'mcp_servers.gx_v3.default_tools_approval_mode="approve"',
             "-C", str(cwd),
             "-",
         ]
